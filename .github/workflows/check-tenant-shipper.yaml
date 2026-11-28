@@ -1,0 +1,83 @@
+# otel-collector-daemonset's tenantShipper preset (0.1.41): the platform's per-child log shipper.
+#
+#   render   helm template only: exactly three objects in namespaceOverride and nothing cluster-scoped,
+#            two hostPaths, one glob, two annotations, the agent's own operators and redaction reused;
+#            the default, auditCollector and child-mode renders byte for byte what the base revision
+#            renders; the schema closed with no `default`; every value the platform sets declared and
+#            not inert (an umbrella chart, as selfservice builds it); every refusal fixture refused.
+#   docker   the rendered ConfigMap in the pinned collector image over a fake /var/log/pods: isolation
+#            with a wide-glob control, the tenant-a_ / tenant-ab boundary, names, the allowlist, a token
+#            sentinel, redaction, checkpoints and a restart; then the real clickhouse exporter against
+#            ClickHouse as the INSERT-only user, with the persistent queue surviving a restart while
+#            ClickHouse is down (an in-memory queue as the control that loses lines).
+#
+# A separate workflow on purpose: lint.yaml is the org-wide canonical chart-repo lint.
+
+name: check-tenant-shipper
+
+on:
+  pull_request:
+    paths:
+      - "charts/otel-collector-daemonset/**"
+      - "tests/tenant-shipper-render.py"
+      - "tests/tenant-shipper-docker.py"
+      - "tests/fixtures/otel_logs.sql"
+      - "tests/fixtures/collector-child-values.yaml"
+      - ".github/workflows/check-tenant-shipper.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "charts/otel-collector-daemonset/**"
+      - "tests/tenant-shipper-render.py"
+      - "tests/tenant-shipper-docker.py"
+      - "tests/fixtures/otel_logs.sql"
+      - "tests/fixtures/collector-child-values.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The identity check renders the base revision (origin/main) beside this one.
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Build the chart's dependency
+        run: |
+          helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
+          helm dependency build charts/otel-collector-daemonset
+      - name: Render the shipper, the namespaces, the schema, the refusals, and the existing renders unchanged
+        run: BASE_REF=origin/main python3 tests/tenant-shipper-render.py .
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Build the chart's dependency
+        run: |
+          helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
+          helm dependency build charts/otel-collector-daemonset
+      - name: Run the rendered shipper in the pinned image, then against ClickHouse
+        run: python3 tests/tenant-shipper-docker.py .

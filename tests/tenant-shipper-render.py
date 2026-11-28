@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""otel-collector-daemonset's tenantShipper preset renders what it promises, and refuses what it must.
+
+The platform's per-child log shipper (0.1.41): three objects in namespaceOverride, two hostPaths,
+one glob, one INSERT-only ClickHouse user. `helm template` is the only instrument here (no cluster,
+no image); tests/tenant-shipper-docker.py runs the rendered config in the pinned collector image.
+
+Checked:
+  1. The default render, the render with auditCollector on and the child-mode render are byte for
+     byte the render of the base revision (BASE_REF, default origin/main): nothing the preset adds
+     reaches an existing install. Skipped, loudly, when the base IS this revision (a push to main).
+  2. namespaceOverride reaches EVERY namespaced object, found by walking the render and not by a list
+     of names, so a template added later cannot be forgotten: with the shipper on (exactly the three
+     objects, nothing cluster-scoped), and with the node agent on, auditCollector on and both
+     overrides set (the subchart's objects, <release>-local, the four audit objects, and the
+     ClusterRoleBinding's subject). A control: with no override the same walk sees the release
+     namespace, so the walk can tell the two apart.
+  3. The schema declares every value the platform sets, and none is inert: an umbrella chart takes
+     this chart as a file:// dependency, sets the five values and the two constants nested under the
+     dependency's name exactly as selfservice does, and each of the five, changed alone, changes the
+     render. A typo in any of them is refused.
+  4. The collector config: one filelog glob built from tenantNamespace, exactly two annotations
+     extracted, no labels, no key_regex, no host receivers, one logs pipeline, the clickhouse exporter
+     as chlog-writer with create_schema false, a persistent bounded sending queue, and the agent's own
+     operators, transform statements, batch and memory_limiter reused unchanged (compared with the
+     node agent's rendered config, not with a copy of it here).
+  5. The pod: exactly two hostPath volumes, no hostPort, hostNetwork, hostPID or hostIPC, no volume at
+     /, /var/lib/docker/containers or /var/lib/otelcol, the agent's container securityContext, no
+     ClusterRole, Role, Service or Secret. Two children and two compositionIds of one child give
+     different checkpoint paths.
+  6. Refusal fixtures: each must fail the render, naming what to fix.
+  7. With --helm4 BINARY: the shipper render is the same object for object under Helm 4.
+
+Run: [HELM=<helm 3 binary>] [BASE_REF=origin/main] python3 tests/tenant-shipper-render.py [repo-root] [--helm4 BINARY]
+Needs helm, git and PyYAML; the chart's dependency must be built. Exit 0 = every check passed.
+"""
+import copy
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import yaml
+
+CHART = "charts/otel-collector-daemonset"
+CHILD = "tests/fixtures/collector-child-values.yaml"
+BASE_REF = os.environ.get("BASE_REF", "origin/main")
+HELM = os.environ.get("HELM", "helm")  # the Helm 3 binary
+NS = "krateo-system"
+LOGS_NS = "krateo-tenant-logs"
+CLUSTER_SCOPED = {"ClusterRole", "ClusterRoleBinding", "Namespace", "PersistentVolume", "StorageClass",
+                  "CustomResourceDefinition", "ValidatingWebhookConfiguration", "MutatingWebhookConfiguration",
+                  "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding", "PriorityClass"}
+POD_SPEC = {"Pod": ("spec",), "Deployment": ("spec", "template", "spec"), "DaemonSet": ("spec", "template", "spec"),
+            "StatefulSet": ("spec", "template", "spec"), "Job": ("spec", "template", "spec")}
+SHIPPER = {
+    "namespaceOverride": LOGS_NS,
+    "hostAgent": {"enabled": False},
+    "global": {"compositionId": "0a1b2c3d-1111-2222-3333-444455556666"},
+    "tenantShipper": {"enabled": True, "tenantNamespace": "tenant-ada", "childName": "ada",
+                      "endpoint": "ada-clickhouse.tenant-ada.svc:9000", "secretName": "ada-chlog-writer"},
+}
+# The allowlist of resource keys that leave the node, and the annotations read; the render must say so.
+ANNOTATIONS = {"vcluster.loft.sh/name", "vcluster.loft.sh/namespace"}
+
+failures = []
+counts = {"objects walked": 0, "refusals": 0, "mutations": 0}
+
+
+def check(ok, what):
+    print(("ok    " if ok else "FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+    return ok
+
+
+def merge(a, b):
+    out = copy.deepcopy(a)
+    for k, v in b.items():
+        out[k] = merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else copy.deepcopy(v)
+    return out
+
+
+def drop(values, dotted):
+    v = copy.deepcopy(values)
+    node = v
+    *path, last = dotted.split(".")
+    for p in path:
+        node = node[p]
+    del node[last]
+    return v
+
+
+class Chart:
+    def __init__(self, path, release="ds"):
+        self.path, self.release = path, release
+
+    def render(self, values=None, sets=(), helm=None, files=()):
+        tmp = None
+        args = [helm or HELM, "template", self.release, str(self.path), "-n", NS]
+        if values is not None:
+            tmp = tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False)
+            yaml.safe_dump(values, tmp)
+            tmp.close()
+            args += ["-f", tmp.name]
+        for f in files:
+            args += ["-f", str(f)]
+        for s in sets:
+            args += ["--set", s]
+        try:
+            return subprocess.run(args, capture_output=True, text=True)
+        finally:
+            if tmp:
+                os.unlink(tmp.name)
+
+
+def docs_of(r):
+    return [d for d in yaml.safe_load_all(r.stdout) if d]
+
+
+def kinds(docs):
+    return sorted((d["kind"], d["metadata"]["name"]) for d in docs)
+
+
+def pod_specs(docs):
+    out = []
+    for d in docs:
+        node = d
+        for key in POD_SPEC.get(d["kind"], ()):
+            node = (node or {}).get(key)
+        if POD_SPEC.get(d["kind"]) and node:
+            out.append((f"{d['kind']}/{d['metadata']['name']}", node))
+    return out
+
+
+def relay_of(docs, name):
+    cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == name)
+    return yaml.safe_load(cm["data"]["relay"]), cm["data"]["relay"]
+
+
+# --- 1: nothing existing moves --------------------------------------------------------------------
+
+def base_chart(root, tmp):
+    """The chart as BASE_REF has it, with this checkout's built dependency copied in."""
+    sha = subprocess.run(["git", "-C", str(root), "rev-parse", BASE_REF], capture_output=True, text=True)
+    head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True)
+    if sha.returncode:
+        check(False, f"base revision {BASE_REF} is not available ({sha.stderr.strip()[:120]}); fetch it, or set BASE_REF")
+        return None
+    if sha.stdout == head.stdout:
+        print(f"SKIP  the base revision {BASE_REF} is this revision ({sha.stdout.strip()[:10]}): the identity check would compare a render with itself")
+        return None
+    dest = pathlib.Path(tmp) / "base"
+    dest.mkdir()
+    arch = subprocess.run(["git", "-C", str(root), "archive", sha.stdout.strip(), CHART], capture_output=True)
+    subprocess.run(["tar", "-x", "-C", str(dest)], input=arch.stdout, check=True)
+    shutil.copytree(root / CHART / "charts", dest / CHART / "charts", dirs_exist_ok=True)
+    print(f"      base = {BASE_REF} {sha.stdout.strip()[:10]}, this = {head.stdout.strip()[:10]}")
+    return Chart(dest / CHART)
+
+
+def test_identity(root, new, tmp):
+    base = base_chart(root, tmp)
+    if base is None:
+        return
+    for label, values, files in (("default values", None, ()),
+                                 ("auditCollector on", {"auditCollector": {"enabled": True}}, ()),
+                                 ("child mode", None, (root / CHILD,))):
+        a, b = base.render(values, files=files), new.render(values, files=files)
+        ok = a.returncode == 0 and b.returncode == 0 and a.stdout.replace(str(base.path), "X") == b.stdout.replace(str(new.path), "X")
+        lines = len(a.stdout.splitlines())
+        check(ok and lines > 100, f"{label}: the render is byte for byte the base revision's ({lines} lines; "
+              f"base rc={a.returncode}, new rc={b.returncode})")
+        if not ok and a.returncode == 0 and b.returncode == 0:
+            import difflib
+            for l in list(difflib.unified_diff(a.stdout.splitlines(), b.stdout.splitlines(), lineterm="", n=0))[:20]:
+                print("      " + l)
+
+
+# --- 2: namespaceOverride -------------------------------------------------------------------------
+
+def namespaces(docs, want):
+    """(object, namespace) of every namespaced object; the ClusterRoleBinding subjects are returned too."""
+    wrong, seen = [], 0
+    for d in docs:
+        if d["kind"] in CLUSTER_SCOPED:
+            for s in d.get("subjects") or []:
+                if s.get("kind") == "ServiceAccount":
+                    seen += 1
+                    if s.get("namespace") != want:
+                        wrong.append(f"{d['kind']}/{d['metadata']['name']} subject in {s.get('namespace')}")
+            continue
+        seen += 1
+        ns = d["metadata"].get("namespace")
+        if ns != want:
+            wrong.append(f"{d['kind']}/{d['metadata']['name']} in {ns}")
+    return seen, wrong
+
+
+def test_namespaces(new):
+    r = new.render(SHIPPER)
+    docs = docs_of(r)
+    check(r.returncode == 0, f"shipper: renders ({r.stderr.strip()[-160:] or 'ok'})")
+    seen, wrong = namespaces(docs, LOGS_NS)
+    counts["objects walked"] += seen
+    check(kinds(docs) == [("ConfigMap", "ada-log-shipper"), ("DaemonSet", "ada-log-shipper"), ("ServiceAccount", "ada-log-shipper")],
+          f"shipper: exactly a ConfigMap, a DaemonSet and a ServiceAccount, all <childName>-log-shipper ({kinds(docs)})")
+    check(not wrong and seen == 3, f"shipper: all {seen} objects are in namespaceOverride {LOGS_NS} ({wrong or 'none elsewhere'})")
+    check(not any(d["kind"] in CLUSTER_SCOPED for d in docs), "shipper: nothing cluster-scoped is rendered")
+
+    every = {"auditCollector": {"enabled": True}, "namespaceOverride": "elsewhere",
+             "opentelemetry-collector": {"namespaceOverride": "elsewhere"}}
+    r = new.render(every)
+    docs = docs_of(r)
+    check(r.returncode == 0, f"node agent, auditCollector on, both overrides: renders ({r.stderr.strip()[-160:] or 'ok'})")
+    seen, wrong = namespaces(docs, "elsewhere")
+    counts["objects walked"] += seen
+    names = {d["metadata"]["name"] for d in docs}
+    check({"ds-local", "ds-audit"} <= names and any(d["kind"] == "DaemonSet" for d in docs) and any(d["kind"] == "ClusterRoleBinding" for d in docs),
+          "node agent: the walk covers the DaemonSet, <release>-local, the audit objects and the ClusterRoleBinding")
+    check(not wrong and seen >= 10, f"node agent: all {seen} namespaced objects and subjects are in the override ({wrong or 'none elsewhere'})")
+    audit = [d for d in docs if d["metadata"]["name"] == "ds-audit"]
+    check(sorted(d["kind"] for d in audit) == ["ConfigMap", "Deployment", "PodDisruptionBudget", "Service"],
+          f"node agent: the four audit objects are in the walk ({sorted(d['kind'] for d in audit)})")
+    # The control: without an override the walk finds the release namespace, so it can tell them apart.
+    docs = docs_of(new.render({"auditCollector": {"enabled": True}}))
+    seen, wrong = namespaces(docs, "elsewhere")
+    check(seen >= 10 and len(wrong) == seen, f"CONTROL no override: the same walk finds {len(wrong)} of {seen} objects NOT in 'elsewhere'")
+    check(all(d["metadata"].get("namespace") == NS for d in docs if d["kind"] not in CLUSTER_SCOPED),
+          f"CONTROL no override: every namespaced object is in the release namespace {NS}")
+
+
+# --- 3: the schema declares what the platform sets ------------------------------------------------
+
+def test_umbrella(root, tmp):
+    """selfservice's shape: this chart as a dependency, values nested under its name."""
+    um = pathlib.Path(tmp) / "umbrella"
+    (um / "templates").mkdir(parents=True)
+    (um / "Chart.yaml").write_text(yaml.safe_dump({
+        "apiVersion": "v2", "name": "umbrella", "version": "0.0.1",
+        "dependencies": [{"name": "otel-collector-daemonset", "version": "0.1.41",
+                          "repository": f"file://{root / CHART}"}]}))
+    r = subprocess.run([HELM, "dependency", "update", "--skip-refresh", str(um)], capture_output=True, text=True)
+    if not check(r.returncode == 0, f"umbrella: the dependency resolves ({(r.stderr.strip() or r.stdout.strip())[-160:]})"):
+        return
+    chart = Chart(um, "umb")
+    own = {k: v for k, v in SHIPPER.items() if k != "global"}
+    values = {"global": SHIPPER["global"], "otel-collector-daemonset": own}
+    base = chart.render(values)
+    check(base.returncode == 0 and "ada-log-shipper" in base.stdout,
+          f"umbrella: the platform's five values and two constants render the shipper ({base.stderr.strip()[-200:] or 'ok'})")
+    if base.returncode:
+        return
+    def mutate(label, edits):
+        v = copy.deepcopy(values)
+        for dotted, new in edits.items():
+            node = v["otel-collector-daemonset"]
+            *path, last = dotted.split(".")
+            for p in path:
+                node = node[p]
+            node[last] = new
+        r = chart.render(v)
+        counts["mutations"] += 1
+        check(r.returncode == 0 and r.stdout != base.stdout, f"umbrella: changing {label} alone changes the render, so it is not inert"
+              + ("" if r.returncode == 0 else f" (render failed: {r.stderr.strip()[-120:]})"))
+    mutate("namespaceOverride", {"namespaceOverride": "krateo-tenant-logs-2"})
+    mutate("tenantShipper.tenantNamespace (with the endpoint that names it)",
+           {"tenantShipper.tenantNamespace": "tenant-bob", "tenantShipper.endpoint": "ada-clickhouse.tenant-bob.svc:9000"})
+    mutate("tenantShipper.childName", {"tenantShipper.childName": "bob"})
+    mutate("tenantShipper.endpoint", {"tenantShipper.endpoint": "ada-clickhouse.tenant-ada.svc:9001"})
+    mutate("tenantShipper.secretName", {"tenantShipper.secretName": "other-secret"})
+    r = chart.render({**values, "global": {"compositionId": "ffffffff-1111-2222-3333-444455556666"}})
+    counts["mutations"] += 1
+    check(r.returncode == 0 and r.stdout != base.stdout, "umbrella: changing global.compositionId alone changes the render")
+    for label, edit in (("tenantShipper.endpont", ("tenantShipper", "endpont", "x:1")),
+                        ("tenantShipper.enable", ("tenantShipper", "enable", True)),
+                        ("hostAgent.enable", ("hostAgent", "enable", False)),
+                        ("tenantShippr", (None, "tenantShippr", {"enabled": True}))):
+        v = copy.deepcopy(values)
+        node = v["otel-collector-daemonset"]
+        if edit[0]:
+            node = node[edit[0]]
+        node[edit[1]] = edit[2]
+        r = chart.render(v)
+        check(r.returncode != 0 and edit[1] in r.stderr, f"umbrella: a typo ({label}) fails schema validation, naming it")
+
+
+# --- 4 and 5: the config and the pod --------------------------------------------------------------
+
+def test_config_and_pod(new, root):
+    docs = docs_of(new.render(SHIPPER))
+    cfg, raw = relay_of(docs, "ada-log-shipper")
+    flog = cfg["receivers"]["filelog"]
+    check(list(cfg["receivers"]) == ["filelog"], f"config: filelog is the only receiver ({list(cfg['receivers'])})")
+    check(flog["include"] == ["/var/log/pods/tenant-ada_*/*/*.log"], f"config: the one glob is built from tenantNamespace ({flog['include']})")
+    check(flog.get("start_at") == "beginning" and flog.get("storage") == "file_storage" and flog.get("include_file_path") is True,
+          "config: start_at beginning, checkpoints in file_storage, file path kept for the container parser")
+    check("exclude" not in flog, "config: no exclude (the glob is the filter)")
+    k8s = cfg["processors"]["k8sattributes/tenant"]
+    ann = k8s["extract"]["annotations"]
+    check({a["key"] for a in ann} == ANNOTATIONS and len(ann) == 2 and all(a.get("from") == "pod" for a in ann),
+          f"config: exactly two annotations are extracted, by explicit key ({sorted(a['key'] for a in ann)})")
+    check(not (set(k8s["extract"]) - {"metadata", "annotations"}) and k8s["extract"]["metadata"] == ["k8s.pod.name"],
+          f"config: no labels, otel_annotations or other metadata are extracted ({sorted(k8s['extract'])})")
+    check("key_regex" not in json.dumps(k8s) and k8s["filter"] == {"namespace": "tenant-ada"} and "node" not in k8s["filter"],
+          "config: no key_regex; k8sattributes watches the one namespace")
+    pipes = cfg["service"]["pipelines"]
+    check(list(pipes) == ["logs"] and pipes["logs"]["receivers"] == ["filelog"] and pipes["logs"]["exporters"] == ["clickhouse"],
+          f"config: one pipeline, logs, filelog to clickhouse ({list(pipes)})")
+    check(pipes["logs"]["processors"] == ["memory_limiter", "k8sattributes/tenant", "filter/unmapped", "transform", "transform/tenant-names", "batch"],
+          f"config: processors in order ({pipes['logs']['processors']})")
+    check(not ({"hostmetrics", "kubeletstats", "otlp", "prometheus"} & set(cfg["receivers"])) and "connectors" not in cfg
+          and set(cfg["service"]["extensions"]) == {"health_check", "file_storage"},
+          "config: no hostmetrics, kubeletstats, otlp or prometheus receiver, no connector, two extensions")
+    ch = cfg["exporters"]["clickhouse"]
+    check(ch["create_schema"] is False and ch["username"] == "chlog-writer" and ch["logs_table_name"] == "otel_logs"
+          and ch["database"] == "default" and ch["endpoint"] == "tcp://ada-clickhouse.tenant-ada.svc:9000"
+          and ch["password"] == "${env:CH_PASSWORD}", "config: clickhouse as chlog-writer, create_schema false, otel_logs, tcp endpoint, password from the environment")
+    q = ch["sending_queue"]
+    check(q["enabled"] is True and q["storage"] == "file_storage" and q["queue_size"] == 100 and q["block_on_overflow"] is True,
+          f"config: a persistent, bounded sending queue on file_storage that blocks the reader when full ({q})")
+    check("tables" not in raw and not [k for k in ch if k.endswith("_table_name") and k != "logs_table_name"],
+          "config: no traces or metrics table is named")
+    check(cfg["extensions"]["file_storage"] == {"directory": "/var/lib/otelcol"}, "config: file_storage at /var/lib/otelcol")
+    # Single source: the agent's own config, rendered, is the reference.
+    agent = docs_of(Chart(new.path).render())
+    acfg, _ = relay_of(agent, "ds-opentelemetry-collector-agent")
+    check(flog["operators"] == acfg["receivers"]["filelog"]["operators"] and len(flog["operators"]) >= 8,
+          f"config: the filelog operators are the node agent's own ({len(flog['operators'])} operators)")
+    check(cfg["processors"]["transform"]["log_statements"] == acfg["processors"]["transform"]["log_statements"]
+          and any("REDACTED-JWT" in s for g in cfg["processors"]["transform"]["log_statements"] for s in g["statements"]),
+          "config: the transform log statements are the node agent's own, JWT redaction included")
+    check(all(cfg["processors"][p] == acfg["processors"][p] for p in ("batch", "memory_limiter")),
+          "config: batch and memory_limiter are the node agent's own")
+    # The pod.
+    ds = next(d for d in docs if d["kind"] == "DaemonSet")
+    spec = ds["spec"]["template"]["spec"]
+    hp = [(v["name"], v["hostPath"]["path"]) for v in spec["volumes"] if "hostPath" in v]
+    check(sorted(p for _, p in hp) == sorted(["/var/log/pods", "/var/lib/otelcol-tenant/ada-0a1b2c3d-1111-2222-3333-444455556666"]) and len(hp) == 2,
+          f"pod: exactly two hostPath volumes ({[p for _, p in hp]})")
+    for forbidden in ("/", "/var/lib/docker/containers", "/var/lib/otelcol"):
+        check(forbidden not in [p for _, p in hp], f"pod: no hostPath volume at {forbidden}")
+    ctr = spec["containers"][0]
+    check(len(spec["containers"]) == 1 and not spec.get("initContainers"), "pod: one container, no init container")
+    check(not any(p.get("hostPort") for p in ctr.get("ports") or []) and [p["containerPort"] for p in ctr["ports"]] == [13133],
+          f"pod: no hostPort; the only port is 13133 ({ctr.get('ports')})")
+    check(not any(spec.get(k) for k in ("hostNetwork", "hostPID", "hostIPC")), "pod: no hostNetwork, hostPID or hostIPC")
+    sc = ctr["securityContext"]
+    check(sc["readOnlyRootFilesystem"] is True and sc["capabilities"] == {"drop": ["ALL"]} and sc["allowPrivilegeEscalation"] is False
+          and sc["runAsUser"] == 0 and not sc.get("privileged"), f"pod: the node agent's container securityContext ({sc})")
+    mounts = {m["mountPath"]: m.get("readOnly", False) for m in ctr["volumeMounts"]}
+    check(mounts == {"/conf": True, "/var/log/pods": True, "/var/lib/otelcol": False},
+          f"pod: /var/log/pods is read only, the checkpoint directory is the one writable mount ({mounts})")
+    env = {e["name"]: e for e in ctr["env"]}
+    check(env["CH_PASSWORD"]["valueFrom"]["secretKeyRef"] == {"name": "ada-chlog-writer", "key": "password"} and "CH_USERNAME" not in env,
+          "pod: the password is read from the named Secret's `password`; the user is not a variable")
+    check(ctr["image"] == "otel/opentelemetry-collector-contrib:0.158.0" and ctr["command"] == ["/otelcol-contrib"],
+          f"pod: the stock contrib image at appVersion ({ctr['image']})")
+    check(ds["spec"]["template"]["metadata"]["annotations"]["checksum/config"]
+          and spec["serviceAccountName"] == "ada-log-shipper", "pod: checksum/config and its own ServiceAccount")
+    labels = ds["spec"]["template"]["metadata"]["labels"]
+    check(labels["app.kubernetes.io/name"] == "otel-collector-tenant-shipper" and labels["app.kubernetes.io/instance"] == "ada"
+          and labels["observability.krateo.io/tenant-namespace"] == "tenant-ada", f"pod: the labels a NetworkPolicy relies on ({labels})")
+    # Two children, and one child recreated.
+    def ckpt(values):
+        d = next(x for x in docs_of(new.render(values)) if x["kind"] == "DaemonSet")
+        return [v["hostPath"]["path"] for v in d["spec"]["template"]["spec"]["volumes"] if v["name"] == "checkpoint"][0]
+    other = merge(SHIPPER, {"tenantShipper": {"tenantNamespace": "tenant-bob", "childName": "bob", "endpoint": "bob-clickhouse.tenant-bob.svc:9000"}})
+    again = merge(SHIPPER, {"global": {"compositionId": "ffffffff-1111-2222-3333-444455556666"}})
+    paths = {ckpt(SHIPPER), ckpt(other), ckpt(again)}
+    check(len(paths) == 3, f"pod: two children and one child with two compositionIds give three checkpoint paths ({sorted(paths)})")
+    # Resources: the default, and an override within the schema.
+    check(ctr["resources"] == {"requests": {"cpu": "50m", "memory": "128Mi"}, "limits": {"cpu": "250m", "memory": "256Mi"}}
+          and env["GOMEMLIMIT"]["value"] == "204MiB", "pod: default resources 50m/128Mi to 250m/256Mi and GOMEMLIMIT 204MiB")
+    big = merge(SHIPPER, {"tenantShipper": {"resources": {"requests": {"cpu": "100m", "memory": "256Mi"}, "limits": {"cpu": "500m", "memory": "1Gi"}}}})
+    d = next(x for x in docs_of(new.render(big)) if x["kind"] == "DaemonSet")
+    c = d["spec"]["template"]["spec"]["containers"][0]
+    check(c["resources"]["limits"]["memory"] == "1Gi" and {e["name"]: e for e in c["env"]}["GOMEMLIMIT"]["value"] == "819MiB",
+          "pod: tenantShipper.resources overrides, and GOMEMLIMIT follows (819MiB of 1Gi)")
+    # Nothing else, anywhere in the render.
+    kinds_all = {d["kind"] for d in docs}
+    check(not ({"ClusterRole", "ClusterRoleBinding", "Role", "RoleBinding", "Service", "Secret", "NetworkPolicy", "ExternalSecret"} & kinds_all),
+          f"render: no ClusterRole, Role, Service, Secret or NetworkPolicy ({sorted(kinds_all)})")
+    text = new.render(SHIPPER).stdout
+    check("hostPort" not in text, "render: the word hostPort appears nowhere")
+    schema = json.load(open(new.path / "values.schema.json"))
+    check('"default"' not in json.dumps(schema), "schema: no `default` keyword anywhere, so nothing is stamped into an existing instance")
+    check(schema["properties"]["tenantShipper"]["additionalProperties"] is False and schema["properties"]["hostAgent"]["additionalProperties"] is False
+          and schema["additionalProperties"] is False, "schema: top level, tenantShipper and hostAgent are closed")
+
+
+# --- 6: refusals ----------------------------------------------------------------------------------
+
+def refuse(new, label, values, needle, sets=()):
+    r = new.render(values, sets=sets)
+    counts["refusals"] += 1
+    check(r.returncode != 0 and needle in r.stderr, f"refused: {label} (names '{needle}')"
+          + ("" if r.returncode and needle in r.stderr else f" [rc={r.returncode}: {r.stderr.strip()[-200:] or 'rendered'}]"))
+
+
+def test_refusals(new):
+    ok = new.render(SHIPPER)
+    check(ok.returncode == 0, "CONTROL: the fixture they all start from renders")
+    refuse(new, "hostAgent and tenantShipper both on", merge(SHIPPER, {"hostAgent": {"enabled": True}}), "both true")
+    refuse(new, "neither on", merge(SHIPPER, {"tenantShipper": {"enabled": False}}), "nothing would render")
+    refuse(new, "auditCollector with the shipper", merge(SHIPPER, {"auditCollector": {"enabled": True}}), "auditCollector.enabled")
+    for key in ("namespaceOverride", "tenantShipper.tenantNamespace", "tenantShipper.childName", "tenantShipper.endpoint",
+                "tenantShipper.secretName", "global.compositionId"):
+        refuse(new, f"{key} missing", drop(SHIPPER, key), key.split(".")[-1])
+    for bad in ("Bad_Name", "-ada", "ada-", "a" * 41, "ada.x", "ada/../x"):
+        refuse(new, f"childName {bad[:12]!r}", merge(SHIPPER, {"tenantShipper": {"childName": bad}}), "childName")
+    for bad in ("tenant-*", "tenant-a?", "tenant-[a]", "tenant/ada", "tenant-ada*", "Tenant-ada", ""):
+        v = merge(SHIPPER, {"tenantShipper": {"tenantNamespace": bad, "endpoint": f"ada-clickhouse.{bad}.svc:9000"}})
+        refuse(new, f"tenantNamespace {bad!r}", v, "tenantNamespace")
+    for plat in ("krateo-system", "kube-system", "default", LOGS_NS):
+        v = merge(SHIPPER, {"tenantShipper": {"tenantNamespace": plat, "endpoint": f"ada-clickhouse.{plat}.svc:9000"}})
+        refuse(new, f"tenantNamespace {plat}", v, "platform namespace")
+    for bad in ("tcp://ada-clickhouse.tenant-ada.svc:9000", "http://ada-clickhouse.tenant-ada.svc:9000", "user:pw@ada-clickhouse.tenant-ada.svc:9000",
+                "ada-clickhouse.tenant-ada.svc", "ada-clickhouse.tenant-ada.svc:9000/x"):
+        refuse(new, f"endpoint {bad}", merge(SHIPPER, {"tenantShipper": {"endpoint": bad}}), "endpoint")
+    refuse(new, "endpoint in another namespace", merge(SHIPPER, {"tenantShipper": {"endpoint": "ada-clickhouse.tenant-bob.svc:9000"}}),
+           "does not name a Service in")
+    refuse(new, "endpoint with no namespace label", merge(SHIPPER, {"tenantShipper": {"endpoint": "clickhouse:9000"}}), "does not name a Service in")
+    refuse(new, "namespaceOverride equal to tenantNamespace", merge(SHIPPER, {"namespaceOverride": "tenant-ada"}), "tenant's own namespace")
+    refuse(new, "secretName not a name", merge(SHIPPER, {"tenantShipper": {"secretName": "Bad_Secret"}}), "secretName")
+    for bad in ("Bad_ID", "a/b", "..", "a" * 64, ""):
+        refuse(new, f"compositionId {bad[:12]!r}", merge(SHIPPER, {"global": {"compositionId": bad}}), "compositionId")
+    refuse(new, "a typo: tenantShipper.endpont", merge(SHIPPER, {"tenantShipper": {"endpont": "x:1"}}), "endpont")
+    refuse(new, "a typo: tenantShipper.enable", merge(SHIPPER, {"tenantShipper": {"enable": True}}), "enable")
+    refuse(new, "a typo: top-level tenantShippr", merge(SHIPPER, {"tenantShippr": {}}), "tenantShippr")
+    refuse(new, "an unknown resources key", merge(SHIPPER, {"tenantShipper": {"resources": {"requestz": {}}}}), "requestz")
+    # The node agent's namespace and the wrapper's must agree.
+    agent = {"namespaceOverride": "elsewhere"}
+    refuse(new, "wrapper override with the node agent left in the release namespace", agent, "renders in")
+    refuse(new, "wrapper and subchart overrides that differ", {**agent, "opentelemetry-collector": {"namespaceOverride": "other"}}, "renders in")
+    r = new.render({**agent, "opentelemetry-collector": {"namespaceOverride": "elsewhere"}})
+    check(r.returncode == 0, "CONTROL: the same override on both renders")
+
+
+# --- 7: Helm 4 -----------------------------------------------------------------------------------
+
+def test_helm4(new, helm4):
+    a, b = new.render(SHIPPER), new.render(SHIPPER, helm=helm4)
+    if not check(a.returncode == 0 and b.returncode == 0, f"helm4: the shipper renders under both (rc {a.returncode}, {b.returncode}: {b.stderr.strip()[-160:]})"):
+        return
+    da, db = docs_of(a), docs_of(b)
+    ra, _ = relay_of(da, "ada-log-shipper")
+    rb, _ = relay_of(db, "ada-log-shipper")
+    strip = lambda ds: [{**d, "data": {}} if d["kind"] == "ConfigMap" else d for d in ds]
+    check(strip(da) == strip(db) and ra == rb and len(da) == 3, f"helm4: {len(da)} objects and the collector config are the same under Helm 3 and Helm 4")
+
+
+def main():
+    args = sys.argv[1:]
+    helm4 = args[args.index("--helm4") + 1] if "--helm4" in args else None
+    pos = [a for i, a in enumerate(args) if not a.startswith("--") and (i == 0 or args[i - 1] != "--helm4")]
+    root = pathlib.Path(pos[0] if pos else ".").resolve()
+    new = Chart(root / CHART)
+    if not list((root / CHART / "charts").glob("*.tgz")):
+        raise SystemExit(f"the dependency is not built: helm dependency build {CHART}")
+    with tempfile.TemporaryDirectory() as tmp:
+        test_identity(root, new, tmp)
+        test_namespaces(new)
+        test_config_and_pod(new, root)
+        test_refusals(new)
+        test_umbrella(root, tmp)
+        if helm4:
+            test_helm4(new, helm4)
+    check(counts["objects walked"] >= 13 and counts["refusals"] >= 45 and counts["mutations"] >= 6,
+          f"denominators: {counts['objects walked']} objects walked, {counts['refusals']} refusals, {counts['mutations']} mutations")
+    print(f"\n{len(failures)} failure(s)")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

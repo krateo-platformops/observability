@@ -7,7 +7,14 @@
     "global": {
       "type": "object",
       "additionalProperties": true,
-      "description": "Global values shared across charts."
+      "description": "Global values shared across charts.",
+      "properties": {
+        "compositionId": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$",
+          "description": "Injected by core-provider. Keys the tenant shipper's checkpoint directory on the node. Required when tenantShipper.enabled."
+        }
+      }
     },
     "opentelemetry-collector": {
       "type": "object",
@@ -608,6 +615,164 @@
           "additionalProperties": true
         }
       }
+    },
+    "namespaceOverride": {
+      "type": "string",
+      "pattern": "^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)?$",
+      "description": "Namespace of every namespaced object this chart renders. Empty: the release namespace. Required when tenantShipper.enabled."
+    },
+    "hostAgent": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The node-level agent (the opentelemetry-collector subchart). Chart.yaml's dependency condition. False only where tenantShipper renders instead.",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "tenantShipper": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The platform's per-child log shipper: three objects in namespaceOverride, reading one child's host namespace and inserting into that child's ClickHouse.",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "tenantNamespace": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$",
+          "description": "The child's host namespace. The filelog glob is built from it."
+        },
+        "childName": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9]{0,38}[a-z0-9])?$",
+          "description": "A DNS label of at most 40 characters. Every object is named <childName>-log-shipper."
+        },
+        "endpoint": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?:[0-9]{1,5}$",
+          "description": "host:port of the child's ClickHouse native port. No scheme, no userinfo. The second DNS label must be tenantNamespace."
+        },
+        "secretName": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$",
+          "description": "A Secret in namespaceOverride with the ClickHouse password under the key `password`."
+        },
+        "resources": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Optional. Empty: 50m/128Mi requests, 250m/256Mi limits.",
+          "properties": {
+            "requests": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "cpu": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^[0-9]+(\\.[0-9]+)?(m|k|Ki|M|Mi|G|Gi|T|Ti)?$"
+                    },
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    }
+                  ]
+                },
+                "memory": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^[0-9]+(\\.[0-9]+)?(m|k|Ki|M|Mi|G|Gi|T|Ti)?$"
+                    },
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    }
+                  ]
+                }
+              }
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "cpu": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^[0-9]+(\\.[0-9]+)?(m|k|Ki|M|Mi|G|Gi|T|Ti)?$"
+                    },
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    }
+                  ]
+                },
+                "memory": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^[0-9]+(\\.[0-9]+)?(m|k|Ki|M|Mi|G|Gi|T|Ti)?$"
+                    },
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "tenantShipper": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "enabled"
+            ]
+          }
+        },
+        "required": [
+          "tenantShipper"
+        ]
+      },
+      "then": {
+        "required": [
+          "namespaceOverride",
+          "global",
+          "tenantShipper"
+        ],
+        "properties": {
+          "namespaceOverride": {
+            "minLength": 1
+          },
+          "global": {
+            "required": [
+              "compositionId"
+            ]
+          },
+          "tenantShipper": {
+            "required": [
+              "tenantNamespace",
+              "childName",
+              "endpoint",
+              "secretName"
+            ]
+          }
+        }
+      }
+    }
+  ]
 }
