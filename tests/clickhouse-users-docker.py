@@ -113,6 +113,9 @@ USERS = {
               {"system.disks": "SELECT", "system.parts": "SELECT", "system.tables": "SELECT",
                **d("otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
                    privs="ALTER DELETE, ALTER MATERIALIZE TTL")}),
+    # The tenant log shipper's user (otel-collector-daemonset tenantShipper): one INSERT, one table.
+    "chlog-writer": ("CLICKHOUSE_USER_CHLOG_WRITER_SHA256", "chlog-writer", "default",
+                     {"default.otel_logs": "INSERT"}),
 }
 # The platform creates `cmp` (extraConfig.startup_scripts); usage_collector never can.
 STARTUP_SCRIPTS = {"throw_on_error": False,
@@ -180,6 +183,11 @@ OVERLAY = {"clickstack": {"clickhouse": {"cluster": {"spec": {"settings": {"extr
 failures = []
 # What this run saw, per user: the rendered `grants` list and SHOW GRANTS' lines, as returned.
 seen = {"rendered": {}, "show_grants": {}}
+
+
+def q(user):
+    """A user name as SHOW GRANTS prints it: backticked when it is not a plain identifier."""
+    return user if re.fullmatch(r"\w+", user) else f"`{user}`"
 
 
 def check(ok, msg):
@@ -412,6 +420,50 @@ def check_usage_collector(port, name, k):
           f"[ch] after the restart: {u} creates-if-not-exists and inserts again")
 
 
+def check_chlog_writer(port, k):
+    """chlog-writer on the real otel_logs DDL: INSERT works, and nothing else does."""
+    u = "chlog-writer"
+    root = pathlib.Path(__file__).resolve().parent / "fixtures"
+    # Real tables beside otel_logs, so a refusal is ACCESS_DENIED and never UNKNOWN_TABLE. The
+    # earlier usage_collector check left a one-column stand-in for otel_logs; replace it.
+    check(ch(port, "DROP TABLE IF EXISTS default.otel_logs")[0], "[ch] (setup) the stand-in otel_logs is dropped")
+    for f in ("otel_logs", "krateo_audit"):
+        ddl = (root / f"{f}.sql").read_text().replace(f"CREATE TABLE {f}", f"CREATE TABLE IF NOT EXISTS default.{f}", 1)
+        check(ch(port, ddl)[0], f"[ch] (setup) default.{f} from tests/fixtures/{f}.sql")
+    check(ch(port, "CREATE TABLE IF NOT EXISTS default.otel_metrics_gauge (x UInt8) ENGINE = MergeTree ORDER BY x")[0],
+          "[ch] (setup) default.otel_metrics_gauge")
+    ok, out = ch(port, "SHOW GRANTS", u, k)
+    check((ok, out) == (True, "GRANT INSERT ON default.otel_logs TO `chlog-writer`"),
+          f"[ch] {u}: SHOW GRANTS is exactly 'GRANT INSERT ON default.otel_logs TO `chlog-writer`'")
+    row = ('{"Timestamp":"2026-11-28 10:00:00.000000000","Body":"hello","ServiceName":"svc",'
+           '"ResourceAttributes":{"k8s.pod.name":"p"}}')
+    check(ch(port, "INSERT INTO default.otel_logs FORMAT JSONEachRow\n" + row, u, k)[0],
+          f"[ch] {u}: INSERT INTO default.otel_logs works")
+    check(ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow\n" + row, u, k, database="default")[0],
+          f"[ch] {u}: INSERT with database=default (the exporter's unqualified form)")
+    check(ch(port, "SELECT count() FROM default.otel_logs") == (True, "2"), "[ch] (as default) the two rows landed")
+    refused = [
+        ("SELECT count() FROM default.otel_logs", "SELECT on otel_logs"),
+        ("SELECT * FROM default.otel_logs", "SELECT * on otel_logs"),
+        ("CREATE TABLE default.chlog_x (x UInt8) ENGINE = MergeTree ORDER BY x", "CREATE TABLE in default"),
+        ("CREATE TABLE IF NOT EXISTS default.otel_logs (x UInt8) ENGINE = MergeTree ORDER BY x", "CREATE TABLE IF NOT EXISTS otel_logs"),
+        ("CREATE DATABASE chlog_db", "CREATE DATABASE"),
+        ("INSERT INTO default.krateo_audit (Body) VALUES ('x')", "INSERT into krateo_audit"),
+        ("INSERT INTO default.otel_metrics_gauge (x) VALUES (1)", "INSERT into otel_metrics_gauge"),
+        ("ALTER TABLE default.otel_logs DELETE WHERE 1", "ALTER DELETE on otel_logs"),
+        ("TRUNCATE TABLE default.otel_logs", "TRUNCATE otel_logs"),
+        ("DROP TABLE default.otel_logs", "DROP TABLE otel_logs"),
+    ]
+    for sql, what in refused:
+        check(ch(port, sql, u, k) == (False, "497"), f"[ch] {u}: refused (497 ACCESS_DENIED): {what}")
+    check(ch(port, "SELECT count() FROM default.otel_logs") == (True, "2"), "[ch] (as default) the refused statements changed nothing")
+    check(ch(port, "SELECT count() FROM default.krateo_audit") == (True, "0"), "[ch] (as default) krateo_audit is still empty")
+    for g, allowed in (("INSERT ON default.otel_logs", True), ("SELECT ON default.otel_logs", False),
+                       ("CREATE TABLE ON default.*", False), ("INSERT ON default.krateo_audit", False),
+                       ("INSERT ON default.otel_metrics_gauge", False), ("ALTER DELETE ON default.otel_logs", False)):
+        check(ch(port, f"CHECK GRANT {g}", u, k) == (True, "1" if allowed else "0"), f"[ch] {u}: CHECK GRANT {g} = {int(allowed)}")
+
+
 def server_log(name, path="/var/log/clickhouse-server/clickhouse-server.err.log"):
     """The server's error log (the image logs to files; `docker logs` has only the entrypoint's lines).
     None when it can't be read, so an unreadable log never passes for a clean one."""
@@ -595,6 +647,7 @@ def check_clickhouse(euc, startup_scripts):
         if not wait_ready(port):
             return check(False, "ClickHouse answered")
         check_usage_collector(port, name, pws["usage_collector"])
+        check_chlog_writer(port, pws["chlog-writer"])
         check_analyst_contract(port, name, pws["analyst"])
         # upstream's app and otelcollector log in with the password in the rendered config.
         show_grants_all(port, {**pws, **{u: euc["users"][u]["password"] for u in ("app", "otelcollector")}})
@@ -605,7 +658,7 @@ def check_clickhouse(euc, startup_scripts):
             ro = str((PROFILES.get(prof) or {}).get("readonly", 0))
             check(ch(port, "SELECT getSetting('readonly')", user, k) == (True, ro), f"[ch] {user}: readonly={ro}")
             ok, out = ch(port, "SHOW GRANTS", user, k)
-            want = sorted(f"GRANT {', '.join(sorted(privset(p)))} ON {o} TO {user}" for o, p in objects.items())
+            want = sorted(f"GRANT {', '.join(sorted(privset(p)))} ON {o} TO {q(user)}" for o, p in objects.items())
             got = sorted(re.sub(r"^GRANT (.+?) ON ", lambda m: "GRANT " + ", ".join(sorted(privset(m.group(1)))) + " ON ", l)
                          for l in out.splitlines()) if ok else [out]
             check(got == want, f"[ch] {user}: SHOW GRANTS is one line per granted object ({len(want)})")
