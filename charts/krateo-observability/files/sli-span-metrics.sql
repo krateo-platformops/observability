@@ -377,17 +377,21 @@ ORDER BY ts;
 
 -- === SERIES tile=widget-fetch-4xx ===
 -- Widget fetch 4xx, shown and not counted as failures: the krateo.widget.fetch calls whose
--- http.response.status_code is 400-499. Not a failure share: a count per bucket. The same rows as
--- SLI 4, so the 4xx here are exactly the calls SLI 4 does not count as failed.
+-- http.response.status_code is 400-499, one series per status code (so 401 and 404 are two lines).
+-- Not a failure share: a count per bucket. The same rows as SLI 4, so the 4xx here are exactly the
+-- calls SLI 4 does not count as failed. 2xx and 5xx calls do not appear; a bucket with no 4xx call
+-- of a code returns no row for it.
 SELECT toDateTime(toStartOfInterval(TimeUnix, INTERVAL {step:UInt32} SECOND)) AS ts,
-       sumIf(Value, match(Attributes['http.response.status_code'], '^4[0-9][0-9]$')) AS widget_fetch_4xx
+       Attributes['http.response.status_code'] AS status_code,
+       sum(Value) AS widget_fetch_4xx
 FROM otel_metrics_sum
 WHERE MetricName = 'traces.span.metrics.calls'
   AND ServiceName = 'krateo-frontend'
   AND Attributes['span.name'] = 'krateo.widget.fetch'
+  AND match(Attributes['http.response.status_code'], '^4[0-9][0-9]$')
   AND TimeUnix >= {start:DateTime64(9)} AND TimeUnix < {end:DateTime64(9)}
-GROUP BY ts
-ORDER BY ts;
+GROUP BY ts, status_code
+ORDER BY ts, status_code;
 
 -- === SERIES tile=sli-spans-by-name ===
 -- SLI spans counted, by span name: the calls behind every SLI above, one series per span name

@@ -182,15 +182,17 @@ def ref_sums(sums, service, span, start, end, step, what):
         if (r["MetricName"] != "traces.span.metrics.calls" or r["ServiceName"] not in service
                 or (span is not None and a.get("span.name") != span) or not start <= t < end):
             continue
-        g = groups.setdefault(bucket(t, step), {"calls": 0, "err": 0, "4xx": 0, "names": {}})
+        g = groups.setdefault(bucket(t, step), {"calls": 0, "err": 0, "codes": {}, "names": {}})
         g["calls"] += r["Value"]
         g["err"] += r["Value"] if a.get("krateo.sli.error") == "true" else 0
-        g["4xx"] += r["Value"] if re.fullmatch(r"4[0-9][0-9]", a.get("http.response.status_code", "")) else 0
+        code = a.get("http.response.status_code", "")
+        if re.fullmatch(r"4[0-9][0-9]", code):
+            g["codes"][code] = g["codes"].get(code, 0) + r["Value"]
         g["names"][a["span.name"]] = g["names"].get(a["span.name"], 0) + r["Value"]
     if what == "failure":
         return sorted((b, fractions.Fraction(g["err"], g["calls"])) for b, g in groups.items() if g["calls"] > 0)
     if what == "4xx":
-        return sorted((b, g["4xx"]) for b, g in groups.items())
+        return sorted((b, c, v) for b, g in groups.items() for c, v in g["codes"].items())
     return sorted((b, n, v) for b, g in groups.items() for n, v in g["names"].items())
 
 
@@ -264,6 +266,23 @@ def cumulative(t, started, pod, metric, value, outcome=None):
     return {"ServiceName": "snowplow", "MetricName": metric, "MetricUnit": "", "Attributes": attrs,
             "ResourceAttributes": {"service.name": "snowplow", "k8s.pod.name": pod}, "ScopeName": "snowplow",
             "StartTimeUnix": started, "TimeUnix": t, "Value": value, "AggregationTemporality": 2, "IsMonotonic": True}
+
+
+def codes_fixture():
+    """krateo.widget.fetch calls by status code, window 10:00-10:30 on 2026-11-12."""
+    FE = "krateo-frontend"
+    rows = [sli.calls(sli.at(10, 1), FE, "krateo.widget.fetch", 3, code="401"),
+            sli.calls(sli.at(10, 2), FE, "krateo.widget.fetch", 5, code="404"),
+            sli.calls(sli.at(10, 14), FE, "krateo.widget.fetch", 2, code="404"),   # another bucket, same code
+            sli.calls(sli.at(10, 15), FE, "krateo.widget.fetch", 7, code="429"),
+            sli.calls(sli.at(10, 3), FE, "krateo.widget.fetch", 100, code="200"),   # not 4xx
+            sli.calls(sli.at(10, 4), FE, "krateo.widget.fetch", 4, err="true", code="500"),  # not 4xx
+            sli.calls(sli.at(10, 5), FE, "krateo.widget.fetch", 9, err="true", code=None),   # no code: not 4xx
+            sli.calls(sli.at(10, 6), FE, "krateo.page.load", 8, code="404"),        # another action
+            sli.calls(sli.at(10, 7), "snowplow", "krateo.widget.fetch", 6, code="404"),  # another service
+            sli.calls(sli.at(9, 59, 59), FE, "krateo.widget.fetch", 50, code="404"),  # before the window
+            sli.calls(sli.at(10, 30), FE, "krateo.widget.fetch", 50, code="404")]     # == end: out
+    return rows
 
 
 def traces_fixture():
@@ -365,6 +384,7 @@ def main():
     sums = [s for c in cases for s in c[2]]
     hists = [h for c in cases for h in c[3]]
     diag = diagnostic_fixture()
+    codes = codes_fixture()
     traces = traces_fixture()
     traces_ddl = re.sub(r"(?m)^TTL .*\n", "", (ROOT / "tests/fixtures/otel_traces.sql").read_text())
     assert "TTL" not in traces_ddl, "could not strip the TTL from the otel_traces fixture"
@@ -388,7 +408,7 @@ def main():
             for stmt in (s for s in schema.split(";") if s.strip() and "CREATE TABLE" in s):
                 sli.http(port, stmt, database=db)
             sli.http(port, traces_ddl, database=db)
-            for table, rows in (("otel_metrics_sum", sums + diag), ("otel_metrics_histogram", hists), ("otel_traces", traces)):
+            for table, rows in (("otel_metrics_sum", sums + diag + codes), ("otel_metrics_histogram", hists), ("otel_traces", traces)):
                 sli.http(port, f"INSERT INTO {table} FORMAT JSONEachRow", "\n".join(json.dumps(x) for x in rows),
                          database=db, date_time_input_format="best_effort")
             print(f"--- {db}")
@@ -440,7 +460,7 @@ def main():
                     check(len(have) == len(want) and all(a[0] == b[0] and math.isclose(a[1], b[1], rel_tol=1e-12) for a, b in zip(have, want)),
                           f"[{db}] {cname} / {tid}: 600 s buckets == the reference {want}, got {have}")
                 series = tile_rows(name, db, tiles["widget-fetch-4xx"]["config"]["sqlTemplate"], s0, e0, step)
-                have = [(int(secs(r["ts"])), int(r["widget_fetch_4xx"])) for r in series]
+                have = sorted((int(secs(r["ts"])), r["status_code"], int(r["widget_fetch_4xx"])) for r in series)
                 want = ref_sums(csums, ("krateo-frontend",), "krateo.widget.fetch", s0, e0, step, "4xx")
                 check(have == want, f"[{db}] {cname} / widget-fetch-4xx: 600 s buckets == the reference {want}, got {have}")
                 series = tile_rows(name, db, tiles["sli-spans-by-name"]["config"]["sqlTemplate"], s0, e0, step)
@@ -464,6 +484,17 @@ def main():
                 total = sum(v for _, v in ref_increase(diag, metric, outcome, s0, e0, 100000))
                 # pod a: 130 -> 151 +... computed by hand below
                 check(total == HAND_TOTAL[tid], f"[{db}] {tid}: the whole window's increase is {HAND_TOTAL[tid]} by hand ({total})")
+            # tile 8 per status code: two different 4xx codes, a 5xx and a 2xx that must not appear
+            c0, c1 = secs(sli.at(10)), secs(sli.at(10, 30))
+            sql8 = tiles["widget-fetch-4xx"]["config"]["sqlTemplate"]
+            for step in (600, 100000):
+                have = sorted((int(secs(r["ts"])), r["status_code"], int(r["widget_fetch_4xx"])) for r in tile_rows(name, db, sql8, c0, c1, step))
+                want = ref_sums(codes, ("krateo-frontend",), "krateo.widget.fetch", c0, c1, step, "4xx")
+                check(have == want, f"[{db}] widget-fetch-4xx by status code: per {step} s bucket == the reference {want}"
+                      + ("" if have == want else f", got {have}"))
+            whole = {r["status_code"]: int(r["widget_fetch_4xx"]) for r in tile_rows(name, db, sql8, c0, c1, 100000)}
+            check(whole == {"401": 3, "404": 7, "429": 7},
+                  f"[{db}] widget-fetch-4xx: one series per 4xx code by hand: 401 3, 404 5+2, 429 7; no 200, 500 or other service ({whole})")
             # tile 12 over otel_traces
             sql12 = tiles["abandoned-share"]["config"]["sqlTemplate"]
             for step in (600, 60, 100000):
