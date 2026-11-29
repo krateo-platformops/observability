@@ -880,6 +880,13 @@ clickstack:
                 secretKeyRef:
                   name: clickhouse-chops-credentials
                   key: password_sha256_hex
+            # chlog-writer, the tenant log shipper's INSERT-only user (0.1.63). A new variable, so
+            # 0.1.63 ROLLS ClickHouse once on every instance.
+            - name: CLICKHOUSE_USER_CHLOG_WRITER_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: chlog-writer
+                  key: password_sha256_hex
             # `default`'s future hash. NOTHING reads it yet: `default` keeps the operator's
             # no_password until the lockdown's last step, which then only edits users.default in
             # extraUsersConfig (a hot reload, no restart) to read this variable. Shipping the
@@ -1290,6 +1297,18 @@ clickstack:
                       ALTER DELETE, ALTER MATERIALIZE TTL ON default.otel_metrics_gauge,
                       ALTER DELETE, ALTER MATERIALIZE TTL ON default.otel_metrics_sum,
                       ALTER DELETE, ALTER MATERIALIZE TTL ON default.otel_metrics_histogram
+              # chlog-writer: the per-child log shipper of otel-collector-daemonset's tenantShipper
+              # preset (0.1.63). It runs in the platform's krateo-tenant-logs namespace and inserts the
+              # child's own pod logs into the child's ClickHouse, nothing else. ONE privilege on ONE
+              # table: no SELECT (it never reads back), no CREATE (the shipper's exporter runs with
+              # create_schema false; the child's own collector made otel_logs), nothing on the other
+              # telemetry tables or krateo_audit. Profile default: INSERT needs readonly=0.
+              chlog-writer:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_CHLOG_WRITER_SHA256
+                profile: default
+                grants:
+                  - query: "GRANT INSERT ON default.otel_logs"
               # exec_reader: people and sessions reading with `kubectl exec <pod> -- clickhouse-client
               # --user exec_reader` (Diego, 2026-11-24). No password, and only from inside the pod: it
               # takes the place of `default` there before `default` gets a password. Whoever may exec
