@@ -284,8 +284,9 @@ type: application
 # child. So (1) ServiceAccount, ConfigMap and DaemonSet are <release>-log-shipper, at most 60 characters, inside 63 (0.1.41 used
 # <childName>-log-shipper); (2) the pod labels are
 # app.kubernetes.io/name=otel-collector-tenant-shipper and app.kubernetes.io/instance=<release>; (3) the
-# checkpoint directory is /var/lib/otelcol-tenant/<release>-<compositionId>, readable on the node and
-# unique per composition twice over; (4) tenantShipper.childName names no object any more, it is the label
+# checkpoint directory is /var/lib/otelcol-tenant/<compositionId> alone: one DNS-label segment (the shipper
+# namespace's hostPath policy allows exactly that, and <release>-<id> would reach 85 characters), unique per
+# composition incarnation, so a recreated child starts fresh; (4) tenantShipper.childName names no object any more, it is the label
 # observability.krateo.io/child-name; (5) namespaceOverride is optional (empty is the release namespace) and
 # no longer required when the shipper is on; the render refuses a release in tenantNamespace instead.
 # The tenantShipper keys are declared in values.yaml (empty while the shipper is off), so a tool that reads

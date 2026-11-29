@@ -352,7 +352,7 @@ def test_config_and_pod(new, root):
     ds = next(d for d in docs if d["kind"] == "DaemonSet")
     spec = ds["spec"]["template"]["spec"]
     hp = [(v["name"], v["hostPath"]["path"]) for v in spec["volumes"] if "hostPath" in v]
-    check(sorted(p for _, p in hp) == sorted(["/var/log/pods", f"/var/lib/otelcol-tenant/{REL}-0a1b2c3d-1111-2222-3333-444455556666"]) and len(hp) == 2,
+    check(sorted(p for _, p in hp) == sorted(["/var/log/pods", "/var/lib/otelcol-tenant/0a1b2c3d-1111-2222-3333-444455556666"]) and len(hp) == 2,
           f"pod: exactly two hostPath volumes ({[p for _, p in hp]})")
     for forbidden in ("/", "/var/lib/docker/containers", "/var/lib/otelcol"):
         check(forbidden not in [p for _, p in hp], f"pod: no hostPath volume at {forbidden}")
@@ -381,10 +381,11 @@ def test_config_and_pod(new, root):
     def ckpt(values, release=None):
         d = next(x for x in docs_of(new.render(values, release=release)) if x["kind"] == "DaemonSet")
         return [v["hostPath"]["path"] for v in d["spec"]["template"]["spec"]["volumes"] if v["name"] == "checkpoint"][0]
-    other = merge(SHIPPER, {"tenantShipper": {"tenantNamespace": "tenant-bob", "childName": "bob", "endpoint": "bob-clickhouse.tenant-bob.svc:9000"}})
+    other = merge(SHIPPER, {"global": {"compositionId": "bbbbbbbb-1111-2222-3333-444455556666"},
+                            "tenantShipper": {"tenantNamespace": "tenant-bob", "childName": "bob", "endpoint": "bob-clickhouse.tenant-bob.svc:9000"}})
     again = merge(SHIPPER, {"global": {"compositionId": "ffffffff-1111-2222-3333-444455556666"}})
     paths = {ckpt(SHIPPER), ckpt(other, "tenant-bob-4a5b6c7d8e"), ckpt(again)}
-    check(len(paths) == 3, f"pod: two children and one child with two compositionIds give three checkpoint paths ({sorted(paths)})")
+    check(len(paths) == 3, f"pod: two children and one child with two compositionIds give three checkpoint paths, one per id ({sorted(paths)})")
     # Resources: the default, and an override within the schema.
     check(ctr["resources"] == {"requests": {"cpu": "50m", "memory": "128Mi"}, "limits": {"cpu": "250m", "memory": "256Mi"}}
           and env["GOMEMLIMIT"]["value"] == "204MiB", "pod: default resources 50m/128Mi to 250m/256Mi and GOMEMLIMIT 204MiB")
@@ -440,7 +441,7 @@ def test_names(new):
     check(all(len(v) <= 63 for v in vols), f"names: volume, mount and ServiceAccount references fit ({max(map(len, vols))} at most)")
     path = next(v["hostPath"]["path"] for v in spec["volumes"] if v["name"] == "checkpoint")
     leaf = path.rsplit("/", 1)[1]
-    check(len(leaf) <= 255 and path.startswith("/var/lib/otelcol-tenant/"), f"names: the checkpoint directory name is {len(leaf)} characters, inside a file name's 255")
+    check(len(leaf) <= 63 and DNS_LABEL.match(leaf) and path.startswith("/var/lib/otelcol-tenant/"), f"names: the checkpoint directory name is a DNS label of {len(leaf)} characters")
     # What the DaemonSet controller makes from the name: a pod name (<name>-<5>) and a ControllerRevision (<name>-<10>) are DNS
     # subdomains of up to 253; the pod's hostname is its name cut at 63 by the kubelet.
     check(len(want) + 6 <= 253 and len(want) + 11 <= 253, f"names: derived pod name ({len(want) + 6}) and ControllerRevision name ({len(want) + 11}) fit 253")
@@ -457,9 +458,15 @@ def test_names(new):
           "names: and their selectors differ, so neither DaemonSet adopts the other's pods")
     pa = lambda ds_: next(v["hostPath"]["path"] for v in ds_["spec"]["template"]["spec"]["volumes"] if v["name"] == "checkpoint")
     check(pa(dsa) != pa(dsb), "names: and their checkpoint directories differ")
+    # The directory is keyed by the compositionId alone: one DNS-label segment under /var/lib/otelcol-tenant (the namespace's
+    # hostPath policy allows exactly that), unique per composition incarnation, so a recreated child starts fresh.
+    path_a = pa(dsa)
+    check(path_a == "/var/lib/otelcol-tenant/0a1b2c3d-1111-2222-3333-444455556666" and len(path_a.rsplit("/", 1)[1]) <= 63 and path_a.count("/") == 4,
+          f"names: the checkpoint directory is /var/lib/otelcol-tenant/<compositionId>, one segment of at most 63 characters ({path_a})")
+    same_release_new_id = next(d for d in docs_of(new.render(merge(SHIPPER, {"global": {"compositionId": "cccccccc-1111-2222-3333-444455556666"}}), release=one)) if d["kind"] == "DaemonSet")
+    check(pa(same_release_new_id) != path_a, "names: the same release with a different compositionId (a recreated child) gets a different directory")
     rc = new.render(SHIPPER, release=two)
-    same_comp = next(d for d in docs_of(rc) if d["kind"] == "DaemonSet")
-    check(pa(same_comp) != pa(dsa), "names: the same compositionId under two releases still gives two checkpoint directories")
+    check(pa(next(d for d in docs_of(rc) if d["kind"] == "DaemonSet")) == path_a, "names: the directory does not depend on the release name (the id is what is unique)")
 
 
 # --- 6: refusals ----------------------------------------------------------------------------------

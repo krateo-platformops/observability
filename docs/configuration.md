@@ -403,8 +403,8 @@ Wraps the same upstream chart in `daemonset` mode, stock
   ClusterRole or NetworkPolicy, no hostPort, no hostNetwork. The DaemonSet reads
   `/var/log/pods/<tenantNamespace>_*/*/*.log` on each node (`_` ends the namespace, so `tenant-a_` does not
   match `tenant-ab`), starts at the beginning of each file, and keeps its position in
-  `/var/lib/otelcol-tenant/<release>-<compositionId>` on the node (readable there, unique per child by the
-  release and per composition by its id, so a recreated child starts fresh). k8sattributes watches that one
+  `/var/lib/otelcol-tenant/<compositionId>` on the node (one DNS-label segment, unique per composition
+  incarnation, so a recreated child starts fresh). k8sattributes watches that one
   namespace and reads exactly two pod annotations, `vcluster.loft.sh/name` and `vcluster.loft.sh/namespace`;
   the child then sees its own pod and namespace names (the host pod name is kept as `host.pod.name`), a
   pod without them is dropped, and only `k8s.pod.name`, `k8s.namespace.name`, `k8s.container.name`,

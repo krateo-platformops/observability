@@ -14,7 +14,7 @@
 {{- $resources = dict "requests" (dict "cpu" "50m" "memory" "128Mi") "limits" (dict "cpu" "250m" "memory" "256Mi") }}
 {{- end }}
 {{- $memLimit := ((($resources).limits).memory | default "") }}
-{{- $checkpoint := printf "/var/lib/otelcol-tenant/%s-%s" .Release.Name .Values.global.compositionId }}
+{{- $checkpoint := printf "/var/lib/otelcol-tenant/%s" .Values.global.compositionId }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
