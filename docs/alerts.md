@@ -131,7 +131,7 @@ about whether your cluster has that problem.
 | `sre-jwt-in-telemetry` | core | logs | above 1 | 15m | 0 (see below) |
 | `sre-jwt-in-traces` | core | traces | above 1 | 15m | 0 of 45,180 spans |
 | `sre-credential-header-in-traces` | core | traces | above 1 | 15m | 0 in 7 days (0.1.38) |
-| `sre-clickhouse-disk-headroom` | core | metric `ClickHouseAsyncMetrics_FilesystemMainPathAvailableBytes`, min | below 3 GiB | 15m | n/a (0.1.30; source changed in 0.1.60) |
+| `sre-clickhouse-disk-headroom` | core | metric `ClickHouseAsyncMetrics_FilesystemMainPathAvailableBytes`, max | below 3 GiB | 15m | n/a (0.1.30; source changed in 0.1.60, max since 0.1.66) |
 | `cmp-slo-api-p95` | core | metric `traces.span.metrics.duration` (snowplow), p95 | above 500 ms | 1h | n/a (0.1.52, see below) |
 | `cmp-slo-api-error-ratio` | core | metric `traces.span.metrics.calls` (snowplow), share with `krateo.sli.error` = "true" | above 0.001 | 1h | n/a (0.1.52) |
 | `cmp-slo-metrics-overflow` | core | metric `traces.span.metrics.calls`, overflow rows | above 1 | 1h | n/a (0.1.52) |
@@ -290,6 +290,17 @@ runbook are unchanged, and there is no claim label to pin. Two consequences: the
 rolled to 0.1.39 **before** this chart, or the metric does not exist yet and the alert fires on the
 empty window; and `below` also fires when ClickHouse stops answering its metrics port, which the
 kubelet's figure did not (the description says so, and step 1 of the runbook is to find out which).
+
+**Sustained low, since 0.1.66.** The aggregation is `max`, not `min`. ClickHouse reports one sample
+of 0 when it restarts: on krateo-057 the metric read 0 at 21:12:30Z on 2026-11-29 (a pod roll) and at
+08:48:07Z the same day, and 7.3-7.5 GiB in every other sample of the 24 hours (1441 samples). The
+15-minute minimum made that one sample fire the alert at 21:19:01Z, and would on every roll. With
+`max` the alert fires only when even the highest sample in the window is below 3 GiB, so a disk that
+stays low or keeps filling still fires, and a restart's single zero does not. Zeros are not filtered
+out: a truly full disk reports about 0, and that is a sustained low. **Trade-off:** a disk that fills
+suddenly is seen up to one window (15 minutes) later, when the last sample above 3 GiB has left the
+window; a slow fill is detected at the same point as before. `tests/disk-headroom-alert-docker.py`
+holds both controls (one 0 among 7 GiB samples does not fire, a whole window below 3 GiB does).
 
 `sre-jwt-in-telemetry` carries `observability.krateo.io/analysis: human` from 0.1.30: its incident
 goes to a person with no RCA, so no agent reads the leaked row.

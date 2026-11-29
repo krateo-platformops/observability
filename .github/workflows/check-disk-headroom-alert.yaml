@@ -1,0 +1,41 @@
+# sre-clickhouse-disk-headroom fires on a sustained low, not on one restart sample: the rendered
+# aggregation is run in ClickHouse over synthetic series, with a negative and a positive control
+# (tests/disk-headroom-alert-docker.py). Separate from lint.yaml, which is the org-wide canonical
+# chart-repo lint.
+
+name: check-disk-headroom-alert
+
+on:
+  pull_request:
+    paths:
+      - "charts/krateo-observability/**"
+      - "tests/disk-headroom-alert-docker.py"
+      - ".github/workflows/check-disk-headroom-alert.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "charts/krateo-observability/**"
+      - "tests/disk-headroom-alert-docker.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  disk-headroom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Add the dependency repository
+        run: helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
+      - name: The alert fires on a sustained low and not on a restart's zero
+        run: python3 tests/disk-headroom-alert-docker.py .
