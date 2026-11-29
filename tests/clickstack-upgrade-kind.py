@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """krateo-observability upgraded in place on kind: an older chart installed, data written, the new
 chart upgraded over it, and the data and wiring checked again. Written for 0.1.48 (clickstack 3.2.0,
-HyperDX 2.35.0) -> 0.1.49 (clickstack 3.5.0, HyperDX 2.39.1, dashboard provisioner left OFF).
+HyperDX 2.35.0) -> 0.1.49 (clickstack 3.5.0, HyperDX 2.39.1, dashboard provisioner left OFF), and
+now run for two old charts: 0.1.48 (--old-tag 2.35.0) and 0.1.64 (--old-tag 2.39.1, --expect-no-restart)
+-> 0.1.65 (clickstack 3.8.0, HyperDX 2.46.0, provisioner still OFF, PromQL off).
 
 The whole stack runs as the platform runs it: this repo's clickhouse-operator and mongodb-operator
-charts in krateo-system, then the chart (only global.storageClassName=standard and
-defaultAlerts.enabled=false differ from its defaults: kind has no standard-rwo, and the Alert and
-Metric CRDs live in alert-provider-crds).
+charts in krateo-system, then the chart (only defaultAlerts.enabled=false differs from its defaults:
+the Alert and Metric CRDs live in alert-provider-crds). global.storageClassName is not set: clickstack
+stopped reading it in 2.0 and 3.6.0 refuses it.
 
 Before the upgrade it writes:
   - ClickHouse: otel_logs, otel_traces (tests/fixtures DDL) and krateo_audit rows; every user's
@@ -17,7 +19,7 @@ Before the upgrade it writes:
     on it, plus a second dashboard standing in for a user's own.
   - The HyperDX pod's ServiceAccount, and what `kubectl auth can-i` answers for it.
 After the upgrade it checks:
-  1. HyperDX's pod rolled to 2.39.1, is Ready, runs the app container only (no dashboard-watcher),
+  1. HyperDX's pod rolled to 2.46.0, is Ready, runs the app container only (no dashboard-watcher),
      on the same ServiceAccount as before, with no DASHBOARD_PROVISIONER_* variable;
   2. the provisioner is absent: no ServiceAccount krateo-clickstack, no Role, RoleBinding,
      ClusterRole or ClusterRoleBinding of it, the same `can-i` answers as before the upgrade (list
@@ -36,7 +38,21 @@ After the upgrade it checks:
      prints that drift. A user present before and still declared logs in after, with the password
      its Secret held before the upgrade. `cmp` present, the otel_* and krateo_audit row counts and
      content hashes identical, no logger in the ClickHouseCluster spec;
-     whether the ClickHouse, Keeper and MongoDB pods restarted is reported (pod UIDs).
+     whether the ClickHouse, Keeper and MongoDB pods restarted is reported (pod UIDs); with
+     --expect-no-restart (an old chart that already carries every ClickHouse change up to this one)
+     none of them restarted, and the ClickHouseCluster, KeeperCluster and MongoDBCommunity specs are
+     identical before and after;
+  8. PromQL is off: clickstack-config says ENABLE_PROMQL false, the ClickHouseCluster spec holds no
+     prometheus handler, http rule or allow_experimental_time_series_table, `app` has no CREATE
+     TEMPORARY TABLE, and no PromQL source appears;
+  7. HyperDX's own telemetry is still emitted (installer#406(c)): a stand-in OTLP receiver on the node's
+     port 4318 (the endpoint the chart sends to, http://$(HOST_IP):4318) logs every POST with its time and
+     whether the body names the service krateo-observability; after the upgraded pod's start time, with
+     requests made to HyperDX to produce sampled spans, it must have received traces and metrics from
+     that service, and NO krateo-observability-next traffic. clickstack-config says
+     HDX_EXPORTER_ENABLED false (upstream's: it serves the HyperDX API key to the browser and adds the
+     Next.js server's own telemetry; the API and task processes' telemetry does not depend on it), and
+     GET /api/config does not return the API key.
 Credentials are generated here or read from the cluster and never printed (hashes only).
 
 Run: python3 tests/clickstack-upgrade-kind.py --from OLD_CHART_DIR [--to NEW_CHART_DIR] [--keep]
@@ -46,6 +62,7 @@ Exit 0 = every check passed.
 """
 import argparse
 import base64
+import calendar
 import hashlib
 import http.client
 import json
@@ -66,6 +83,7 @@ REL = "krateo-observability"
 CLUSTER = "clickstack-upgrade"
 CH_POD = "krateo-clickstack-clickhouse-clickhouse-0-0-0"
 SA = "krateo-clickstack"
+NEW_TAG = "2.46.0"  # clickstack 3.8.0's app version
 USERS = ["default", "app", "otelcollector", "sse_proxy", "snowplow_reader", "analyst", "mcp_reader",
          "nightly_reader", "audit_sealer", "audit_verifier", "otel_writer", "hyperdx", "slo_rollup",
          "usage_collector"]
@@ -323,6 +341,79 @@ def pod_uids(kube):
     return out
 
 
+RECEIVER_SCRIPT = r"""
+import gzip, http.server, time
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        if (self.headers.get('transfer-encoding') or '').lower() == 'chunked':
+            body = b''
+            while True:
+                size = int(self.rfile.readline().split(b';')[0].strip() or b'0', 16)
+                if size == 0:
+                    self.rfile.readline()
+                    break
+                body += self.rfile.read(size)
+                self.rfile.readline()
+        else:
+            body = self.rfile.read(int(self.headers.get('content-length') or 0))
+        if self.headers.get('content-encoding') == 'gzip':
+            try:
+                body = gzip.decompress(body)
+            except Exception:
+                pass
+        print('POST %s t=%d n=%d name=%d next=%d' % (self.path, time.time(), len(body),
+              int(b'krateo-observability' in body), int(b'krateo-observability-next' in body)), flush=True)
+        self.send_response(200)
+        self.send_header('content-type', 'application/x-protobuf')
+        self.send_header('content-length', '0')
+        self.end_headers()
+    def log_message(self, *a):
+        pass
+print('listening', flush=True)
+http.server.ThreadingHTTPServer(('0.0.0.0', 4318), H).serve_forever()
+"""
+
+
+def start_receiver(kube):
+    """A stand-in for the node-local collector on hostPort 4318: logs each OTLP POST, answers 200."""
+    kube.k("apply", "-f", "-", input_=json.dumps({
+        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "otlp-receiver", "namespace": "default"},
+        "spec": {"hostNetwork": True, "containers": [{
+            "name": "r", "image": "python:3.12-alpine", "command": ["python", "-u", "-c", RECEIVER_SCRIPT]}]}}))
+    wait("the OTLP receiver listens", lambda: "listening" in kube.k("logs", "otlp-receiver", "-n", "default", check_=False).stdout,
+         timeout=300)
+
+
+def receiver_posts(kube):
+    """[(path, epoch, names_service, names_next)] for every POST the receiver logged."""
+    out = []
+    for line in kube.k("logs", "otlp-receiver", "-n", "default", check_=False).stdout.splitlines():
+        m = re.match(r"POST (\S+) t=(\d+) n=\d+ name=(\d) next=(\d)", line)
+        if m:
+            out.append((m.group(1), int(m.group(2)), m.group(3) == "1", m.group(4) == "1"))
+    return out
+
+
+def cr_specs(kube):
+    """The specs of the three CRs the stack runs on, as the API serves them."""
+    out = {}
+    for key, kind, name in (("clickhouse", "clickhouseclusters.clickhouse.com", "krateo-clickstack-clickhouse"),
+                            ("keeper", "keeperclusters.clickhouse.com", "krateo-clickstack-keeper"),
+                            ("mongodb", "mongodbcommunity.mongodbcommunity.mongodb.com", "krateo-clickstack-mongodb")):
+        out[key] = json.loads(kube.kn("get", kind, name, "-o", "json").stdout)["spec"]
+    return out
+
+
+def spec_diff(old, new, path=""):
+    """Leaf paths whose value differs, for the log when two specs are not identical."""
+    if isinstance(old, dict) and isinstance(new, dict):
+        out = []
+        for k in sorted(set(old) | set(new)):
+            out += spec_diff(old.get(k), new.get(k), f"{path}.{k}")
+        return out
+    return [] if old == new else [f"{path}: {json.dumps(old)[:120]} -> {json.dumps(new)[:120]}"]
+
+
 def wait_stack(kube):
     wait("ClickHouse Ready", lambda: pod_ready(kube, CH_POD))
     wait("Keeper Ready", lambda: pod_ready(kube, "krateo-clickstack-keeper-keeper-0-0"))
@@ -337,19 +428,22 @@ def main():
     ap.add_argument("--from", dest="old", required=True)
     ap.add_argument("--to", dest="new")
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--old-tag", default="2.35.0", help="the HyperDX app tag the old chart runs")
+    ap.add_argument("--expect-no-restart", action="store_true",
+                    help="assert ClickHouse, Keeper and MongoDB are not restarted and their CR specs are unchanged")
     a = ap.parse_args()
     root = pathlib.Path(a.root)
     old, new = pathlib.Path(a.old), pathlib.Path(a.new or root / "charts" / "krateo-observability")
     tmp = pathlib.Path(tempfile.mkdtemp())
     kubeconfig = tmp / "kubeconfig"
-    values = ["--set", "global.storageClassName=standard", "--set", "defaultAlerts.enabled=false"]
+    values = ["--set", "defaultAlerts.enabled=false"]
 
     step("kind cluster, operators")
     run("kind", "create", "cluster", "--name", CLUSTER, "--kubeconfig", str(kubeconfig), "--wait", "180s")
     kube = Kube(kubeconfig)
     hx = None
     try:
-        for img in ("docker.hyperdx.io/hyperdx/hyperdx:2.35.0", "docker.hyperdx.io/hyperdx/hyperdx:2.39.1"):
+        for img in (f"docker.hyperdx.io/hyperdx/hyperdx:{a.old_tag}", f"docker.hyperdx.io/hyperdx/hyperdx:{NEW_TAG}"):
             if run("docker", "image", "inspect", img, check_=False).returncode == 0:
                 run("kind", "load", "docker-image", img, "--name", CLUSTER, check_=False, timeout=900)
         kube.k("create", "namespace", NS)
@@ -358,13 +452,16 @@ def main():
             kube.helm("upgrade", "--install", op, str(root / "charts" / op), "-n", NS, "--wait", "--timeout", "10m")
         for c in (old, new):
             run("helm", "dependency", "build", str(c))
+        run("docker", "pull", "python:3.12-alpine", check_=False, timeout=600)
+        run("kind", "load", "docker-image", "python:3.12-alpine", "--name", CLUSTER, check_=False, timeout=900)
+        start_receiver(kube)
 
         step(f"install the old chart ({old})")
         kube.helm("upgrade", "--install", REL, str(old), "-n", NS, *values, "--timeout", "15m")
         wait_stack(kube)
         old_hx = hyperdx_pod(kube)
-        check(len(old_hx) == 1 and old_hx[0]["spec"]["containers"][0]["image"].endswith(":2.35.0"),
-              "old chart: one HyperDX pod on 2.35.0")
+        check(len(old_hx) == 1 and old_hx[0]["spec"]["containers"][0]["image"].endswith(":" + a.old_tag),
+              f"old chart: one HyperDX pod on {a.old_tag}")
         sa_before = old_hx[0]["spec"].get("serviceAccountName")
         can_before = can_i(kube, sa_before)
         print(f"     before: HyperDX runs as ServiceAccount {sa_before}; can-i {can_before}")
@@ -388,6 +485,7 @@ def main():
         check(before["cmp"] == "cmp\tAtomic", f"before: database cmp exists ({before['cmp'] or 'missing'})")
         check(all(before["grants"][u] for u in USERS), f"before: SHOW GRANTS answers for all {len(USERS)} users")
         uids_before = pod_uids(kube)
+        specs_before = cr_specs(kube)
 
         step("seed HyperDX (MongoDB)")
         email, password = "e2e-admin@example.com", "Aa1!" + secrets.token_urlsafe(18)
@@ -435,11 +533,11 @@ def main():
         step("1. HyperDX up")
         check(p["metadata"]["uid"] != old_hx[0]["metadata"]["uid"], "the HyperDX pod rolled")
         check(list(cs) == ["app"], f"containers: {list(cs)} (no dashboard-watcher)")
-        check(cs["app"]["image"].endswith(":2.39.1"), f"app image {cs['app']['image']}")
+        check(cs["app"]["image"].endswith(":" + NEW_TAG), f"app image {cs['app']['image']}")
         check(all(c["ready"] for c in p["status"]["containerStatuses"]), "every container Ready")
         check(cs["app"]["readinessProbe"]["httpGet"]["path"] == "/ready", "readiness reads /ready")
         check(p["spec"].get("serviceAccountName") == sa_before,
-              f"the same ServiceAccount as 0.1.48 ({p['spec'].get('serviceAccountName')} vs {sa_before})")
+              f"the same ServiceAccount as before ({p['spec'].get('serviceAccountName')} vs {sa_before})")
         env = {e["name"]: e for e in cs["app"].get("env", [])}
         check(not [n for n in env if n.startswith("DASHBOARD_PROVISIONER")], "no DASHBOARD_PROVISIONER_* variable")
 
@@ -471,13 +569,13 @@ def main():
         refs = sorted({e["valueFrom"]["secretKeyRef"]["name"] for c in p["spec"]["containers"] + p["spec"]["initContainers"]
                        for e in c.get("env", []) if "secretKeyRef" in e.get("valueFrom", {})})
         check(refs == ["mongodb-hyperdx-credentials"], f"the pod's only secretKeyRef is mongodb-hyperdx-credentials ({refs})")
-        cm = kube.json("get", "configmap", "clickstack-config")["data"]
+        cm = cm_after = kube.json("get", "configmap", "clickstack-config")["data"]
         check(not cm.get("MONGO_URI"), "clickstack-config still has no MONGO_URI value (absent, or empty from 0.1.54)")
 
         step("4. MongoDB data")
         hx = HyperDX(kube, email, password)
         st, ok = hx.register_or_login(register=False)
-        check(ok, f"the seeded admin logs in on 2.39.1 (HTTP {st})")
+        check(ok, f"the seeded admin logs in on {NEW_TAG} (HTTP {st})")
         team2, me2 = hx.keys()
         check(((team2 or {}).get("_id") or (team2 or {}).get("id")) == team_id, "the same team")
         check(sha((me2 or {}).get("accessKey", "")) == sha(key), "the same access key (hash)")
@@ -492,14 +590,14 @@ def main():
         old_al = next(x for x in mongo_before["alerts"] if x["id"] == al["id"])
         diff = [f for f in ALERT_FIELDS if (live or {}).get(f) != old_al.get(f)]
         check(live is not None and not diff, f"the alert, same id, fields unchanged ({diff or 'none differ'})")
-        print(f"     alert fields added by 2.39.1: {sorted(set(live or {}) - set(old_al))}")
+        print(f"     alert fields added by the new app: {sorted(set(live or {}) - set(old_al))}")
         st, srcs2 = hx.v2("GET", "/sources", key=key)
         strip = lambda ss: sorted((json.dumps({k: v for k, v in s.items() if k not in ("updatedAt",)}, sort_keys=True) for s in ss))  # noqa: E731
         check(st == 200 and strip(srcs2) == strip(mongo_before["sources"]), "the sources, unchanged (new default sources apply to new installs only)")
         st, whs = hx.v2("GET", "/webhooks", key=key)
         check(st == 200 and [w["id"] for w in whs] == [w["id"] for w in mongo_before["webhooks"]], "the webhook, same id")
 
-        step("5. alert-provider's calls on 2.39.1")
+        step(f"5. alert-provider's calls on {NEW_TAG}")
         st, _ = hx.v2("PUT", f"/alerts/{al['id']}", alert_body("e2e-alert", d1["id"], tile_id, wh["id"]), key=key)
         check(st == 200, f"PUT /api/v2/alerts/:id with the same body (HTTP {st})")
         st, upd = hx.v2("PUT", f"/dashboards/{d1['id']}", {"name": "e2e-alert-tile", "tags": [],
@@ -570,8 +668,66 @@ def main():
             now = uids_after.get(n)
             print(f"     {n}: {'NOT restarted' if now and now[0] == uid and now[1] == rs else 'RESTARTED/replaced'}"
                   f" (restarts {rs} -> {now[1] if now else '?'})")
-        cr = json.loads(kube.kn("get", "clickhouseclusters.clickhouse.com", "krateo-clickstack-clickhouse", "-o", "json").stdout)
-        check("logger" not in cr["spec"].get("settings", {}), "ClickHouseCluster spec.settings has no logger (upstream's nulled)")
+        specs_after = cr_specs(kube)
+        cr = specs_after["clickhouse"]
+        check("logger" not in cr.get("settings", {}), "ClickHouseCluster spec.settings has no logger (upstream's nulled)")
+        if a.expect_no_restart:
+            for n, (uid, rs) in sorted(uids_before.items()):
+                now = uids_after.get(n)
+                check(bool(now) and now[0] == uid and now[1] == rs, f"{n}: not restarted by the upgrade")
+            for k in sorted(specs_before):
+                same = specs_after[k] == specs_before[k]
+                check(same, f"the {k} CR spec is identical before and after the upgrade")
+                if not same:
+                    for line in spec_diff(specs_before[k], specs_after[k]):
+                        print(f"       {line}")
+
+        step("7. HyperDX's own telemetry")
+        check(cm_after.get("HDX_EXPORTER_ENABLED") == "false", f"clickstack-config: HDX_EXPORTER_ENABLED {cm_after.get('HDX_EXPORTER_ENABLED')!r}")
+        st, cfg, _ = req(hx.app.port, "GET", "/api/config")
+        key_val = cfg.get("apiKey") if isinstance(cfg, dict) else "unreadable"
+        check(st == 200 and isinstance(cfg, dict) and not key_val,
+              f"GET /api/config does not serve the HyperDX API key to the browser (HTTP {st}, keys {sorted(cfg) if isinstance(cfg, dict) else cfg})")
+        started = calendar.timegm(time.strptime(p["status"]["startTime"], "%Y-%m-%dT%H:%M:%SZ"))
+        # hx is the admin session opened in step 4 and still open.
+        # Sampled 1 in 20 (OTEL_TRACES_SAMPLER_ARG 0.05): 400 requests leave about 20 traces, and
+        # the chance of none is 0.95^400, about 1e-9. Metrics export every 60 s.
+        for _ in range(400):
+            req(hx.app.port, "GET", "/api/installation")
+            req(hx.api.port, "GET", "/health")
+        want_paths = {"/v1/traces", "/v1/metrics"}
+        deadline = time.time() + 240
+        got = receiver_posts(kube)
+        while time.time() < deadline and not want_paths <= {x[0] for x in got if x[1] >= started and x[2]}:
+            time.sleep(10)
+            got = receiver_posts(kube)
+        summary = {}
+        for path, t, names, nxt in got:
+            k = (path, "after" if t >= started else "before", "names krateo-observability" if names else "does not")
+            summary[k] = summary.get(k, 0) + 1
+        print("     receiver log, by (path, vs the pod start, body):")
+        for k, n in sorted(summary.items()):
+            print(f"       {n:4d}  {k}")
+        if not got:
+            hxpod = kube.kn("logs", name, "-c", "app", "--tail=40", check_=False).stdout
+            print("     the receiver logged nothing; HyperDX's last log lines:")
+            print("\n".join("       " + l[:200] for l in hxpod.splitlines()[-40:]))
+        fresh = [x for x in got if x[1] >= started and x[2]]
+        for path in ("/v1/traces", "/v1/metrics"):
+            n = len([x for x in fresh if x[0] == path])
+            check(n > 0, f"the receiver took {n} POST {path} naming krateo-observability, after the pod started (epoch {started})")
+        nxt = [x for x in got if x[1] >= started and x[3]]
+        check(not nxt, f"no krateo-observability-next traffic after the pod started ({len(nxt)} POSTs)")
+
+        step("8. PromQL is off")
+        check(cm_after.get("ENABLE_PROMQL") == "false" and cm_after.get("NEXT_PUBLIC_ENABLE_PROMQL") == "false",
+              f"clickstack-config: ENABLE_PROMQL {cm_after.get('ENABLE_PROMQL')!r}, NEXT_PUBLIC_ENABLE_PROMQL {cm_after.get('NEXT_PUBLIC_ENABLE_PROMQL')!r}")
+        flat = json.dumps(cr)
+        for needle in ("prometheus_api_v1", "allow_experimental_time_series_table", "remote_write", "remote_read", "metrics_ts"):
+            check(needle not in flat, f"the ClickHouseCluster spec holds no {needle}")
+        check("prometheus" not in (cr.get("settings", {}).get("extraConfig") or {}), "extraConfig has no prometheus element")
+        check("CREATE TEMPORARY TABLE" not in after["grants"].get("app", ""), "`app` has no CREATE TEMPORARY TABLE grant")
+        check(not [x for x in srcs2 if x.get("kind") == "promql" or x.get("name") == "PromQL"], "no PromQL source appeared")
 
     finally:
         if hx:

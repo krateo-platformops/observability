@@ -20,9 +20,10 @@ CompositionDefinition and you create nothing by hand ([usage](../../docs/usage.m
   renders a `ClickHouseCluster` and a `MongoDBCommunity` CR but ships neither CRD
   ([api](../../docs/api.md)). Under the installer these are the `clickhouse-operator` and
   `mongodb-operator` components.
-- A `krateo-system` namespace, and a StorageClass matching
-  `spec.global.storageClassName` in [composition.yaml](./composition.yaml) (`standard`
-  there, for kind; the chart default is GKE's `standard-rwo`).
+- A `krateo-system` namespace, and a default StorageClass (kind ships one). The chart sets no
+  class of its own: `global.storageClassName` is not read by clickstack and 0.1.65 refuses it; set a
+  class in a volume claim spec (`clickstack.clickhouse.cluster.spec.dataVolumeClaimSpec`) if the
+  default is not the one you want.
 
 ## Apply
 

@@ -7,12 +7,7 @@
     "global": {
       "type": "object",
       "additionalProperties": true,
-      "properties": {
-        "storageClassName": {
-          "type": "string"
-        }
-      },
-      "description": "Global values propagated to clickstack and its subcharts."
+      "description": "Global values propagated to clickstack and its subcharts. global.storageClassName is not read and clickstack 3.6.0 refuses it: set a volume's class in its volume claim spec."
     },
     "otelCredentials": {
       "type": "object",

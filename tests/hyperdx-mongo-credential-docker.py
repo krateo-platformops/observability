@@ -46,7 +46,7 @@ import urllib.parse
 import yaml
 
 CHART = "charts/krateo-observability"
-# The vendored clickstack chart at the version Chart.yaml pins (3.5.0 since 0.1.49).
+# The vendored clickstack chart at the version Chart.yaml pins (3.8.0 since 0.1.65).
 _CLICKSTACK = next(d for d in yaml.safe_load(open(pathlib.Path(__file__).resolve().parent.parent / CHART / "Chart.yaml"))["dependencies"]
                    if d["name"] == "clickstack")["version"]
 SUBCHART_TGZ = f"{CHART}/charts/clickstack-{_CLICKSTACK}.tgz"
@@ -106,10 +106,11 @@ def render_with(root, overlay, expect_fail=False):
 
 
 def upstream_default(root):
-    """hyperdx.secrets.MONGODB_PASSWORD from the vendored chart, never written in this file."""
+    """secrets.MONGODB_PASSWORD from the vendored chart, never written in this file. The subchart's
+    key is `clickstack` since 3.8.0 and was `hyperdx` before."""
     with tarfile.open(root / SUBCHART_TGZ) as t:
         values = yaml.safe_load(t.extractfile("clickstack/values.yaml"))
-    return str(values["hyperdx"]["secrets"]["MONGODB_PASSWORD"])
+    return str((values.get("clickstack") or values["hyperdx"])["secrets"]["MONGODB_PASSWORD"])
 
 
 def upstream_uri(root):
@@ -244,8 +245,9 @@ def check_render(root, docs, default):
     for where, c in consumers:
         check(mongo_uri_ref(c) == want, f"{where} container {c['name']}: MONGO_URI from secretKeyRef {SECRET}/uri")
     check(not [d for d in docs if d["kind"] == "CronJob"], "no check-alerts CronJob renders (hyperdx.tasks stays off)")
-    # HyperDX's dashboard provisioner stays off (0.1.49): clickstack 3.5.0 always puts the release
-    # namespace in its scope, i.e. read on every ConfigMap in krateo-system. Off, nothing of it renders.
+    # HyperDX's dashboard provisioner stays off (0.1.49, still in 0.1.65): clickstack 3.5.0 always put the
+    # release namespace in its scope, i.e. read on every ConfigMap in krateo-system; 3.8.0 can leave it
+    # out and a later release turns it on in a dedicated namespace. Off, nothing of it renders.
     rbac = sorted(f"{d['kind']}/{d['metadata']['name']}" for d in docs
                   if d["kind"] in ("ServiceAccount", "Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding"))
     check(not rbac, f"no ServiceAccount, Role, RoleBinding, ClusterRole or ClusterRoleBinding renders ({rbac or 'none'})")

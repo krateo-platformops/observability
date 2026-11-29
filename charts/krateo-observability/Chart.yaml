@@ -335,11 +335,28 @@ type: application
 # failing definition opens one incident (sre-krateo-definition-not-ready), not two. Everything else it
 # counted it still counts. The failed list in the where is held to core-provider's registry by
 # hack/check-cd-ready-reasons.py. Alert change only; no template, image or value-path change.
-version: 0.1.64
-appVersion: "3.5.0"
+# 0.1.65: clickstack 3.5.0 -> 3.8.0 (HyperDX 2.39.1 -> 2.46.0). HyperDX's pod rolls once (new image,
+# and 3.6.0's checksum annotations on the pod template); ClickHouse, Keeper and MongoDB do not (the
+# ClickHouseCluster, KeeperCluster and MongoDBCommunity specs render byte for byte as in 0.1.64).
+# Three 1.x keys our values still carried are refused by the 3.6.0 render guard
+# (clickstack.validateRemovedValues) and are deleted: clickstack.otel, clickstack.clickhouse.persistence
+# and clickstack.mongodb.persistence. Nothing read them: upstream stopped reading them in 2.0, and no
+# template here names them. hyperdx.promql.enabled is false: 3.7.0 turns PromQL on by default, which
+# on our ClickHouse 26.10 would add Prometheus remote write/read handlers and an HTTP rule to
+# extraConfig, a profile setting, a CREATE TEMPORARY TABLE grant on `app`, and restart ClickHouse.
+# The dashboard provisioner stays OFF and the guard still refuses it; 3.8.0's
+# includeReleaseNamespace: false makes the dedicated-namespace form possible, which a later release
+# turns on. The values key stays `hyperdx` (3.8.0 renamed it `clickstack` and still reads `hyperdx`,
+# which wins): templates here read .Values.clickstack.hyperdx.
+# HDX_EXPORTER_ENABLED stays upstream's "false" (3.6.0: on only with a browser-reachable
+# NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT). It gates the Next.js server's own telemetry and serving the
+# HyperDX API key to the browser (/api/config), not the API and task processes' telemetry, which starts on
+# HYPERDX_API_KEY and keeps flowing to the unchanged endpoint (installer#406(c)).
+version: 0.1.65
+appVersion: "3.8.0"
 dependencies:
   - name: clickstack
-    version: "3.5.0"
+    version: "3.8.0"
     repository: https://clickhouse.github.io/ClickStack-helm-charts
 home: https://krateo.io
 icon: https://raw.githubusercontent.com/krateo-platformops/.github/main/brand/logo.svg

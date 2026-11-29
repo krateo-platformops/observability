@@ -77,8 +77,10 @@ top-level `global` propagates into clickstack and all its subcharts
 
 ### Global / exposure
 
-- `global.storageClassName: "standard-rwo"` — overrides the upstream default (`local-path`)
-  for GKE.
+- `global.storageClassName` is gone (0.1.65). clickstack stopped reading it in 2.0 (a render of
+  0.1.64 held no `standard-rwo` anywhere) and 3.6.0 refuses a render that sets it. A volume's
+  class is set in its claim spec: `clickstack.mongodb.spec`, `clickstack.clickhouse.keeper.spec`,
+  `clickstack.clickhouse.cluster.spec`.
 - **HyperDX UI exposure:** `hyperdxLoadBalancer.enabled: true`, `name:
   krateo-clickstack-app-lb`, `port: 3000`. Renders an ADDITIONAL `LoadBalancer` Service
   (upstream only emits the ClusterIP `krateo-clickstack`, ports 3000/4320); selector mirrors
@@ -187,6 +189,52 @@ top-level `global` propagates into clickstack and all its subcharts
   (`query_log`/`text_log`/`metric_log`/`part_log`/`asynchronous_metric_log`/`trace_log`) —
   retention-incident fix, do not remove (see Gotchas).
 
+### clickstack 3.8.0 (`0.1.65`)
+
+`0.1.65` moves the subchart 3.5.0 -> 3.8.0 (HyperDX 2.39.1 -> 2.46.0) and nothing else. Released alone
+so a regression has one cause; the dashboard provisioner is a later release.
+
+- **What rolls.** HyperDX's Deployment only: the new image, and the checksum annotations 3.6.0 adds
+  to its pod template (they roll it on any later change to `clickstack-config` or
+  `clickstack-secret`). The ClickHouseCluster, KeeperCluster and MongoDBCommunity specs render
+  identical to 0.1.64's, so ClickHouse, Keeper and MongoDB do not restart
+  (`tests/clickstack-render.py --old`, and `tests/clickstack-upgrade-kind.py --expect-no-restart`).
+- **Value paths deleted, because 3.6.0 refuses a render that sets them** (the 1.x keys): `clickstack.otel`,
+  `clickstack.clickhouse.persistence`, `clickstack.mongodb.persistence`, `global.storageClassName`. None was
+  read by 3.5.0 either, so none changes what runs. Anyone setting one in componentValues must drop it:
+  the render fails and names the key.
+- **PromQL off** (`clickstack.hyperdx.promql.enabled: false`). 3.7.0 turns it on by default; on our
+  ClickHouse 26.10 it would add Prometheus remote write/read handlers and
+  `allow_experimental_time_series_table` to `cluster.spec.settings` and restart ClickHouse. Our own
+  `http_handlers` would drop its `/prometheus/api/v1` rule, so it would be half applied. Two
+  leftovers upstream does not gate: `clickstack-config` gains `ENABLE_PROMQL` and
+  `NEXT_PUBLIC_ENABLE_PROMQL` (both `false`), and `defaultSources` lists a PromQL source, which only
+  a NEW install receives. The `app` ClickHouse user's grant gained `CREATE TEMPORARY TABLE ON *.*`
+  in 3.7.0, also outside the PromQL switch; `values.yaml` repeats the old statement so the spec does
+  not move.
+- **`HDX_EXPORTER_ENABLED` stays upstream's `"false"`** (3.6.0: on only with a browser-reachable
+  `NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT`). In app 2.46.0 it gates the Next.js server's own telemetry
+  (service `krateo-observability-next`, new) and serving the HyperDX API key to the browser
+  (`pages/api/config.ts:19`); turning it on would add that service and expose the key client-side. It does
+  not gate the API and task processes' telemetry (the `krateo-observability` spans and metrics), which
+  starts on `HYPERDX_API_KEY` (`api/src/telemetry.ts`) and keeps going to the unchanged endpoint
+  (`http://$(HOST_IP):4318`, from `deployment.env`; installer#406(c)). `tests/clickstack-render.py` asserts the
+  effective value, and the kind suite asserts those spans and metrics still reach a receiver on that port
+  after the upgrade, that no `-next` traffic appears, and that `/api/config` returns no API key.
+- **`ENABLE_PROMQL` and `NEXT_PUBLIC_ENABLE_PROMQL` (`false`) change only PromQL features:** the UI
+  hides the PromQL source type, chart editor and onboarding paths; the external API refuses to create
+  or update a PromQL source (`routers/external-api/v2/sources.ts:83`); PromQL tiles and PromQL ad hoc
+  filters are not queryable; the bundled collector's migrate step skips the TimeSeries schema (that
+  collector is disabled here).
+- **The values key stays `hyperdx`.** 3.8.0 renamed it `clickstack` and still reads `hyperdx`, which
+  wins where both are set; this chart's templates read `.Values.clickstack.hyperdx`. Moving it is a
+  later, separate change.
+- **The provisioner stays off and refused** (below). 3.8.0's `dashboards.includeReleaseNamespace:
+  false` now lets the watcher and its grant be confined to one namespace (a Role and RoleBinding
+  there, nothing in `krateo-system`), so the guard's reason is gone; the guard stays so that turning it
+  on is one deliberate release. It reads both key spellings.
+- `wait-for-mongodb-auth` runs `hyperdx:2.46.0`: the template refuses any other tag than the app's.
+
 ### clickstack 3.5.0 and HyperDX's dashboard provisioner (`0.1.49`)
 
 `0.1.49` moves the subchart to clickstack 3.5.0 (HyperDX 2.39.1). Its new dashboard provisioner,
@@ -244,18 +292,15 @@ doesn't.
   — the REAL data-volume size (raised from the upstream 10Gi after the retention incident).
   Helm deep-merges `cluster.spec` over the upstream default, so only the overridden key is
   set.
-- `clickstack.clickhouse.image: clickhouse/clickhouse-server:26.3-alpine` and
-  `clickstack.clickhouse.persistence.size: 50Gi` are **INERT** (top-level keys upstream
-  ignores) and kept un-moved on purpose — realizing the image = a deliberate ClickHouse
-  version upgrade; to realize later move `image` → `cluster.spec.containerTemplate.image`
-  (storage is already real at 15Gi via `dataVolumeClaimSpec`).
-- `clickstack.otel.resources` (the OTel gateway): limits `cpu 1 / memory 512Mi`, requests
-  `cpu 100m / memory 256Mi`.
+- The inert top-level `clickstack.clickhouse.persistence` (50Gi), `clickstack.mongodb.persistence`
+  (10Gi) and `clickstack.otel` (`enabled`, resources) are deleted (0.1.65): upstream never read
+  them, and clickstack 3.6.0 refuses a render that sets any of them. Storage is real at 15Gi via
+  `dataVolumeClaimSpec`; the image is `cluster.spec.containerTemplate.image`.
 - `clickstack.otel-collector.enabled: false` — the bundled OpAMP otel-collector subchart is
   DISABLED: it crashlooped (OpAMP supervisor mode ignoring the chart `--config`) and is
   redundant (Krateo's own collectors do the ClickHouse ingestion with
   `krateo.io/composition-id`).
-- `clickstack.mongodb`: `enabled: true`, `persistence.size: 10Gi`, plus a StatefulSet PVC
+- `clickstack.mongodb`: `enabled: true`, plus a StatefulSet PVC
   retention policy (`whenDeleted: Delete`) passed through `spec.statefulSet.spec` so MongoDB
   PVCs are reaped on teardown. The ClickHouse/Keeper orphaned-PVC reaper is **not** a chart
   hook (a composition post-delete hook doesn't run reliably under cdc uninstall) — it lives
@@ -721,8 +766,8 @@ made at the gateway: agentgateway decides sampling when a request arrives, befor
   `clickhouse-operator` / `mongodb-operator` wrapper charts **in this repo** (their `operator:`
   surface is above); under the installer they are the compositions the wrapper declares as
   dependencies, installed first.
-- **Upstream chart deps** (`Chart.lock`): `clickstack 3.0.2`, `opentelemetry-collector
-  0.158.1`.
+- **Upstream chart deps** (`Chart.lock`): `clickstack 3.8.0` (it bundles `opentelemetry-collector
+  0.146.1`, which this chart disables).
 - **The `otel-clickhouse-credentials` Secret** (rendered by the wrapper) — both collectors'
   `extraEnvs` reference it.
 - **Stable names** via `clickstack.fullnameOverride: krateo-clickstack` — the ClickHouse

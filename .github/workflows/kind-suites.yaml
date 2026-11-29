@@ -5,7 +5,7 @@
 #
 #   audit-worm-e2e    charts/krateo-audit-worm/tests/e2e-kind.sh
 #   slo-rollup-e2e    charts/krateo-slo-rollup/tests/e2e-kind.sh
-#   clickstack-upgrade tests/clickstack-upgrade-kind.py (creates its own kind cluster)
+#   clickstack-upgrade tests/clickstack-upgrade-kind.py (creates its own kind cluster; two old charts)
 #   tenant shipper     tests/tenant-shipper-kind.py, in check-tenant-shipper-kind.yaml (weekly, by hand, and on
 #                      pull requests that touch it)
 #
@@ -58,6 +58,19 @@ jobs:
   clickstack-upgrade:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    # Two old charts, one job each: 0.1.48 (the release the suite was written from; HyperDX 2.35.0) and
+    # 0.1.64 (the release before clickstack 3.8.0; HyperDX 2.39.1). The second carries every ClickHouse
+    # change up to 0.1.65, so ClickHouse, Keeper and MongoDB must not restart and their specs must not move.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - old: 0516cd2ef10fba2c97ccbf9e192922b4aaf7297b
+            old-tag: "2.35.0"
+            flags: ""
+          - old: d41ee9ddcafcc082a014558659afa0ab434372ed
+            old-tag: "2.39.1"
+            flags: "--expect-no-restart"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -77,9 +90,9 @@ jobs:
         run: |
           helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
           helm repo add mongodb https://mongodb.github.io/helm-charts
-      - name: Extract the old chart (krateo-observability 0.1.48, the version the suite was written from)
+      - name: Extract the old chart (${{ matrix.old }})
         run: |
           mkdir -p "$RUNNER_TEMP/old"
-          git archive 0516cd2ef10fba2c97ccbf9e192922b4aaf7297b charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
+          git archive ${{ matrix.old }} charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
       - name: Upgrade the old chart to this checkout's on kind, with data in place
-        run: python3 tests/clickstack-upgrade-kind.py --from "$RUNNER_TEMP/old/charts/krateo-observability"
+        run: python3 tests/clickstack-upgrade-kind.py --from "$RUNNER_TEMP/old/charts/krateo-observability" --old-tag ${{ matrix.old-tag }} ${{ matrix.flags }}
