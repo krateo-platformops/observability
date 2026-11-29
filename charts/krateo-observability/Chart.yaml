@@ -352,7 +352,11 @@ type: application
 # NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT). It gates the Next.js server's own telemetry and serving the
 # HyperDX API key to the browser (/api/config), not the API and task processes' telemetry, which starts on
 # HYPERDX_API_KEY and keeps flowing to the unchanged endpoint (installer#406(c)).
-# 0.1.66: the HyperDX dashboard "CMP performance SLOs" ships with the chart (observability#243). HyperDX's
+# 0.1.66: sre-clickhouse-disk-headroom aggregates max over its 15m window, was min. ClickHouse reports one
+# sample of 0 when it restarts, so the min fired the alert on every roll (krateo-057, 2026-11-29 21:19Z).
+# It now fires when even the highest sample in the window is below 3 GiB. Detection of a sudden fill is
+# up to one window later. Alert spec and description only; no template, image or value-path change.
+# 0.1.67: the HyperDX dashboard "CMP performance SLOs" ships with the chart (observability#243). HyperDX's
 # dashboard provisioner is ON, confined to the dedicated namespace krateo-dashboards (clickstack 3.8.0's
 # includeReleaseNamespace: false: a Role and RoleBinding there, nothing in krateo-system, the sidecar
 # watches that namespace only), for every team (ALL_TEAMS). The namespace is this chart's, with
@@ -366,7 +370,7 @@ type: application
 # dashboard-watcher sidecar and a volume; nothing else restarts. New values: sloDashboard.*,
 # clickstack.hyperdx.dashboards.{enabled, includeReleaseNamespace, namespaces},
 # clickstack.hyperdx.serviceAccount.create.
-version: 0.1.66
+version: 0.1.67
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

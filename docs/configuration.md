@@ -192,7 +192,7 @@ top-level `global` propagates into clickstack and all its subcharts
 ### clickstack 3.8.0 (`0.1.65`)
 
 `0.1.65` moves the subchart 3.5.0 -> 3.8.0 (HyperDX 2.39.1 -> 2.46.0) and nothing else. Released alone
-so a regression has one cause; the dashboard provisioner followed in 0.1.66 (below).
+so a regression has one cause; the dashboard provisioner followed in 0.1.67 (below).
 
 - **What rolls.** HyperDX's Deployment only: the new image, and the checksum annotations 3.6.0 adds
   to its pod template (they roll it on any later change to `clickstack-config` or
@@ -231,12 +231,12 @@ so a regression has one cause; the dashboard provisioner followed in 0.1.66 (bel
   later, separate change.
 - **The provisioner stayed off in 0.1.65.** 3.8.0's `dashboards.includeReleaseNamespace: false` lets
   the watcher and its grant be confined to one namespace (a Role and RoleBinding there, nothing in
-  `krateo-system`); 0.1.66 turns it on in that form (above).
+  `krateo-system`); 0.1.67 turns it on in that form (above).
 - `wait-for-mongodb-auth` runs `hyperdx:2.46.0`: the template refuses any other tag than the app's.
 
-### The dashboard provisioner and the SLO dashboard (`0.1.66`)
+### The dashboard provisioner and the SLO dashboard (`0.1.67`)
 
-`0.1.66` turns HyperDX's dashboard provisioner ON, in one form, and ships the dashboard "CMP performance
+`0.1.67` turns HyperDX's dashboard provisioner ON, in one form, and ships the dashboard "CMP performance
 SLOs" through it (observability#243).
 
 - **Scope.** `clickstack.hyperdx.dashboards`: `enabled: true`, `includeReleaseNamespace: false`,

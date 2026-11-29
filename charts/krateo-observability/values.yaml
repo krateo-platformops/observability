@@ -46,7 +46,7 @@ hyperdxLoadBalancer:
   name: krateo-clickstack-app-lb
   port: 3000
 
-# The HyperDX dashboard "CMP performance SLOs" (0.1.66): a labelled ConfigMap in `namespace`, which
+# The HyperDX dashboard "CMP performance SLOs" (0.1.67): a labelled ConfigMap in `namespace`, which
 # HyperDX's dashboard provisioner (clickstack.hyperdx.dashboards) upserts by name into every team.
 # Each tile's SQL is rendered from files/sli-span-metrics.sql, a copy of ops/slo-alert/sli-span-metrics.sql
 # (the single SLI source; tests/slo-dashboard-sql-docker.py holds the copy byte-equal). `namespace` must be
@@ -665,15 +665,22 @@ defaultAlerts:
     # description says "less than 3 GiB free", which is then not the cause; step 1 of the runbook
     # is to find out. Needs alert-provider 0.2.61, and the collector rolled FIRST: on an older
     # collector the metric does not exist and this fires on the empty window.
+    # 0.1.66: aggregation max, was min. A ClickHouse restart reports ONE sample of 0 (krateo-057,
+    # 2026-11-29: 0 at 21:12:30Z and at 08:48:07Z, every other sample 7.3-7.5 GiB), and the min
+    # over the 15m window made that single sample fire the alert on every roll. With max it fires
+    # only when even the highest sample in the window is below 3 GiB: a disk that stays low or
+    # keeps filling still fires, a one-sample restart artefact does not. Zeros are not filtered
+    # (a truly full disk reports ~0). Cost: a sudden fill is seen up to one window (15m) later,
+    # once the last sample above 3 GiB has left the window.
     - name: sre-clickhouse-disk-headroom
       tier: core
       displayName: ClickHouse disk below 20% free
       metricRef: clickhouse-disk-available
-      aggregation: min
+      aggregation: max
       threshold: 3221225472
       thresholdType: below
       interval: 15m
-      description: "The telemetry database's disk has less than 3 GiB free, or ClickHouse has stopped reporting it; audit partitions must never be dropped to free space."
+      description: "The telemetry database's disk has had less than 3 GiB free for the whole last 15 minutes (the highest reading in the window is below 3 GiB), or ClickHouse has stopped reporting it; a sudden fill is seen up to one window late, and one restart's zero reading does not fire it. Audit partitions must never be dropped to free space."
       runbook: "1. Confirm the disk is the problem. A Ready ClickHouse pod is not evidence of a healthy disk. The definitive symptom is Code: 243 or 'Not enough space' in the ClickHouse log (kubectl logs -n krateo-system -l clickhouse.altinity.com/chi=krateo-clickstack-clickhouse --tail=200). 2. Find and stop the source first, or the disk fills again within the hour: SELECT ServiceName, count() FROM default.otel_logs WHERE Timestamp > now() - INTERVAL 1 HOUR GROUP BY ServiceName ORDER BY 2 DESC LIMIT 10 (works with the shipped otelcollector credentials). Rule out your own diagnostic Jobs, whose output the collectors scrape back into otel_logs. 3. Make room. Expand the volume through the Installer CR, componentValues krateo-observability clickstack.clickhouse.cluster.spec.dataVolumeClaimSpec.resources.requests.storage, never by editing the PVC (the reconciler reverts it). Expansion is one-way; FileSystemResizePending clears when the pod restarts. Or, with an ops principal, drop the oldest partition of otel_logs or otel_traces. 4. NEVER drop a partition of krateo_audit, krateo_audit_seal or krateo_audit_worm: the audit trail is sealed, and removing rows is indistinguishable from tampering. If the audit tables filled the disk, escalate instead. Full runbook: docs/clickhouse-disk-full.md in krateo-platformops/observability."
     # THE SLO ALERTS (0.1.52), the CMP API objectives over the span metrics above, each judged on
     # the last hour. Their specs are the CMP team's SLO generator output, the objects proven on
@@ -1516,7 +1523,7 @@ clickstack:
     secrets:
       MONGODB_PASSWORD: ""
 
-    # HyperDX's DASHBOARD PROVISIONER is ON (0.1.66), confined to ONE dedicated namespace. Until
+    # HyperDX's DASHBOARD PROVISIONER is ON (0.1.67), confined to ONE dedicated namespace. Until
     # clickstack 3.8.0 it could not be: upstream's effectiveNamespaces always added the release
     # namespace, so turning it on let HyperDX read every ConfigMap in krateo-system (319 on
     # krateo-057, authn's config and a hop kubeconfig among them). 3.8.0's includeReleaseNamespace:
@@ -1537,7 +1544,7 @@ clickstack:
         - krateo-dashboards
 
     # The watcher and the provisioner share the app container's ServiceAccount; upstream refuses
-    # dashboards without one. Before 0.1.66 the pod ran as the namespace's `default`.
+    # dashboards without one. Before 0.1.67 the pod ran as the namespace's `default`.
     serviceAccount:
       create: true
 

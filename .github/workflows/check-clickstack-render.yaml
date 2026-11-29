@@ -5,7 +5,7 @@
 # other form is refused. On pull requests it also renders the previous release (krateo-observability
 # 0.1.65, commit 557965d) and holds the ClickHouseCluster, KeeperCluster and MongoDBCommunity specs
 # identical to it, with HyperDX's Deployment the only workload that changes and the dashboard's five
-# objects the only ones added. That last step is release 0.1.66's own claim: delete it once 0.1.66 has
+# objects the only ones added. That last step is release 0.1.67's own claim: delete it once 0.1.67 has
 # shipped and a later change may legitimately move those specs.
 #
 # A separate workflow, like check-clickhouse-image-pin: lint.yaml is the org-wide canonical chart lint.
@@ -50,7 +50,7 @@ jobs:
           helm dependency build charts/krateo-observability
       - name: The chart's renders
         run: python3 tests/clickstack-render.py charts/krateo-observability
-      - name: Against krateo-observability 0.1.65 (release 0.1.66 only)
+      - name: Against krateo-observability 0.1.65 (release 0.1.67 only)
         if: github.event_name == 'pull_request'
         run: |
           mkdir -p "$RUNNER_TEMP/old"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.66: the dashboard provisioner, confined).
+"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined).
 
 Run: python3 tests/clickstack-render.py [CHART_DIR] [--old OLD_CHART_DIR]
      CHART_DIR defaults to charts/krateo-observability. Needs helm and PyYAML, and the chart's
@@ -37,7 +37,7 @@ What it holds:
      MongoDBCommunity specs are IDENTICAL (so no ClickHouse, Keeper or MongoDB restart), and the only
      workload that changes is HyperDX's Deployment, and the objects added are exactly the five of the
      dashboard (Namespace, ConfigMap, ServiceAccount, Role, RoleBinding). Secrets are never printed;
-     only their names. This is release 0.1.66's own claim: the step that runs it names the old commit.
+     only their names. This is release 0.1.67's own claim: the step that runs it names the old commit.
 """
 import argparse
 import json

@@ -233,7 +233,7 @@ signal.
 
 ## Dashboards
 
-- **HyperDX dashboard "CMP performance SLOs"**, shipped by `krateo-observability` (0.1.66) through
+- **HyperDX dashboard "CMP performance SLOs"**, shipped by `krateo-observability` (0.1.67) through
   HyperDX's own dashboard provisioner, from a ConfigMap in the namespace `krateo-dashboards`. Twelve
   raw-SQL line tiles, in the layout of the dashboard on 057: the seven SLI tiles and two more over the
   span metrics, two diagnostics over snowplow's RUM-ingest counters, and the abandoned share per action,

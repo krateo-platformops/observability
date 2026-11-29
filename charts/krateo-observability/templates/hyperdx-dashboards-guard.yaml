@@ -1,5 +1,5 @@
 {{- /*
-  HyperDX's dashboard provisioner may run in ONE form only (0.1.66; Diego 2026-11-16, 2026-11-29):
+  HyperDX's dashboard provisioner may run in ONE form only (0.1.67; Diego 2026-11-16, 2026-11-29):
   confined to the dedicated namespace sloDashboard.namespace, release namespace OUT of its scope.
 
   Why. Until clickstack 3.8.0 upstream's effectiveNamespaces always put the release namespace in the
