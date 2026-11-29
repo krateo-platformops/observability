@@ -71,7 +71,12 @@ type: application
 # NotConsented, ConsentWithdrawn, ConsentUnreadable) as degraded; they are outcome ok. It now names
 # the four cases that degrade (Deleting, a refused finalizer patch, Announce, Disown), checked
 # against provider-runtime v1.22.0. The policy and the render are unchanged.
-version: 0.1.19
+# 0.1.20: decision_wait 30s -> 120s with decision_wait_after_root_received 30s. A trace whose root
+# span ends after the 30s decision (core-provider's ~35s CompositionDefinition delete, whose root
+# carries provider_runtime.acted) was dropped whole. Slot = min(first + 120s, root + 30s); source
+# and numbers in values.yaml. num_traces and the memory limit are unchanged.
+# tests/tailsampling-wait-docker.py.
+version: 0.1.20
 # The collector this chart renders: the upstream chart's own appVersion picks the image tag.
 # Keep equal to otel-collector-daemonset's appVersion, so both tiers run the same build.
 appVersion: "0.158.0"

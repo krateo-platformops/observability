@@ -109,10 +109,29 @@ opentelemetry-collector:
         limit_percentage: 80
         spike_limit_percentage: 25
       tail_sampling:
-        # How long after a trace's FIRST span the decision is taken. The portal path's spans
-        # (gateway, snowplow, api-steps) all end within a request, so 30s covers slow requests with
-        # margin.
-        decision_wait: 30s
+        # WHEN A TRACE IS DECIDED (0.1.20). Slot = min(first span + decision_wait, root arrival +
+        # decision_wait_after_root_received). Source, contrib v0.158.0 tailsamplingprocessor: a "root"
+        # is ANY span with an empty ParentSpanID in an incoming batch (processor.go:1229); each one
+        # re-runs MoveToEarlierBatch, which only ever moves the slot earlier (processor.go:1000-1001,
+        # idbatcher/id_batcher.go:103-128); a trace whose root never arrives is decided at first span +
+        # decision_wait. A span arriving after the decision follows the cached decision
+        # (decision_cache below; processor.go processCachedTrace): kept if kept, dropped if dropped.
+        # WHY 120s: decision_wait was 30s, shorter than some traces. A core-provider reconcile of a
+        # deleting CompositionDefinition lasts ~35s; its root `reconcile` span, which carries
+        # provider_runtime.acted=true (the provider-acted rule), ended after the decision on the early
+        # spans, so the rule missed and the whole trace was dropped (the 2026-11-29 disposable-cluster capture, #711).
+        # krateo-057, 7 days of KEPT traces (a lower bound: dropped ones are not stored): p99.9 58.2s;
+        # the longest sampled-service trace 70s (core-provider). 120s covers that with margin.
+        # WHY 30s AFTER ROOT: without it every trace waits 120s. The root normally ends last, so 30s after
+        # it keeps the window for children that end after the root (a child ending 20s after is kept:
+        # tests/tailsampling-wait-docker.py) and decides the usual trace ~30s after its root, as today.
+        # 5s was rejected: 9 of 241 kept krateo-frontend traces had children ending over 5s after the
+        # root, up to 1,002s; a not-yet-matching trace would be cached as dropped at root+5s.
+        # SIZE (not changed: num_traces 50000, 512Mi): 3.0 new traces/s on krateo-057 x 120s = about 360
+        # traces resident at worst, bursts about 3x (1,100); the usual trace is held ~30s (about 90).
+        # The 120s only holds traces whose root is late or never comes.
+        decision_wait: 120s
+        decision_wait_after_root_received: 30s
         # Upper bound on traces held in memory at once; the oldest are decided early beyond it.
         num_traces: 50000
         expected_new_traces_per_sec: 50
