@@ -348,9 +348,10 @@ type: application
 # includeReleaseNamespace: false makes the dedicated-namespace form possible, which a later release
 # turns on. The values key stays `hyperdx` (3.8.0 renamed it `clickstack` and still reads `hyperdx`,
 # which wins): templates here read .Values.clickstack.hyperdx.
-# hyperdx.config.HDX_EXPORTER_ENABLED is "true", explicitly: 3.6.0 defaults it to false without a
-# browser-reachable NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT, which turns off the Next.js server's own
-# telemetry and hides the browser key. HyperDX's own telemetry stays on, to the unchanged endpoint.
+# HDX_EXPORTER_ENABLED stays upstream's "false" (3.6.0: on only with a browser-reachable
+# NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT). It gates the Next.js server's own telemetry and serving the
+# HyperDX API key to the browser (/api/config), not the API and task processes' telemetry, which starts on
+# HYPERDX_API_KEY and keeps flowing to the unchanged endpoint (installer#406(c)).
 version: 0.1.65
 appVersion: "3.8.0"
 dependencies:

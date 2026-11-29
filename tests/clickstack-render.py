@@ -21,11 +21,12 @@ What it holds:
      alone cannot turn it on, because the legacy key (false in values.yaml) wins.
   4. The wait-for-mongodb-auth init container runs the app image (2.46.0, clickstack 3.8.0's
      appVersion): the chart's own template refuses a render where they differ.
-  5. HyperDX's own telemetry stays on (installer#406(c)): the app container's effective
-     HDX_EXPORTER_ENABLED (a container env entry wins over the clickstack-config ConfigMap) is not
-     "false", the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
+  5. HyperDX's own telemetry (installer#406(c)): the app container's effective
+     HDX_EXPORTER_ENABLED (a container env entry wins over the clickstack-config ConfigMap) is upstream's
+     "false" (it serves the HyperDX API key to the browser and adds the Next.js server's own telemetry;
+     the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
-     API's telemetry. Control: setting the key to "false" is seen as false.
+     API's telemetry. Control: setting the key to "true" is seen as true.
   6. With --old: against the previous release's render, the ClickHouseCluster, KeeperCluster and
      MongoDBCommunity specs are IDENTICAL (so no ClickHouse, Keeper or MongoDB restart), and the only
      workload that changes is HyperDX's Deployment. Secrets are never printed; only their names.
@@ -166,8 +167,11 @@ def main():
         cmap = next(d for d in docs_ if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "clickstack-config")["data"]
         return cmap.get(name)
 
-    check(effective(docs, "HDX_EXPORTER_ENABLED") == "true",
-          f"the app container's effective HDX_EXPORTER_ENABLED is {effective(docs, 'HDX_EXPORTER_ENABLED')!r}, not false")
+    # false on purpose: it serves the HyperDX API key to the browser (pages/api/config.ts:19) and adds the
+    # Next.js server's own telemetry (krateo-observability-next). The telemetry installer#406(c) needs
+    # comes from the API process, which starts on HYPERDX_API_KEY alone (api/src/telemetry.ts).
+    check(effective(docs, "HDX_EXPORTER_ENABLED") == "false",
+          f"the app container's effective HDX_EXPORTER_ENABLED is {effective(docs, 'HDX_EXPORTER_ENABLED')!r}, upstream's false")
     app_env = [e["name"] for e in src["spec"]["template"]["spec"]["containers"][0].get("env", [])]
     check(effective(docs, "OTEL_EXPORTER_OTLP_ENDPOINT") == "http://$(HOST_IP):4318"
           and "HOST_IP" in app_env and app_env.index("HOST_IP") < app_env.index("OTEL_EXPORTER_OTLP_ENDPOINT"),
@@ -176,9 +180,9 @@ def main():
     sec = next(d for d in docs if d["kind"] == "Secret" and d["metadata"]["name"] == "clickstack-secret")
     check(bool((sec.get("stringData") or {}).get("HYPERDX_API_KEY") or (sec.get("data") or {}).get("HYPERDX_API_KEY")),
           "clickstack-secret carries HYPERDX_API_KEY (the key that starts the API's telemetry; the value is not printed)")
-    rc, off_docs, err = helm_template(chart, "clickstack.hyperdx.config.HDX_EXPORTER_ENABLED=false")
-    check(rc == 0 and effective(off_docs, "HDX_EXPORTER_ENABLED") == "false",
-          "control: setting the key to false is seen as false by this check")
+    rc, on_docs, err = helm_template(chart, "clickstack.hyperdx.config.HDX_EXPORTER_ENABLED=true")
+    check(rc == 0 and effective(on_docs, "HDX_EXPORTER_ENABLED") == "true",
+          "control: setting the key to true is seen as true by this check")
 
     if a.old:
         print(f"\n== 6. against the previous release ({a.old})")

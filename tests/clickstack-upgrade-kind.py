@@ -49,7 +49,10 @@ After the upgrade it checks:
      port 4318 (the endpoint the chart sends to, http://$(HOST_IP):4318) logs every POST with its time and
      whether the body names the service krateo-observability; after the upgraded pod's start time, with
      requests made to HyperDX to produce sampled spans, it must have received traces and metrics from
-     that service. clickstack-config says HDX_EXPORTER_ENABLED true.
+     that service, and NO krateo-observability-next traffic. clickstack-config says
+     HDX_EXPORTER_ENABLED false (upstream's: it serves the HyperDX API key to the browser and adds the
+     Next.js server's own telemetry; the API and task processes' telemetry does not depend on it), and
+     GET /api/config does not return the API key.
 Credentials are generated here or read from the cluster and never printed (hashes only).
 
 Run: python3 tests/clickstack-upgrade-kind.py --from OLD_CHART_DIR [--to NEW_CHART_DIR] [--keep]
@@ -680,7 +683,11 @@ def main():
                         print(f"       {line}")
 
         step("7. HyperDX's own telemetry")
-        check(cm_after.get("HDX_EXPORTER_ENABLED") == "true", f"clickstack-config: HDX_EXPORTER_ENABLED {cm_after.get('HDX_EXPORTER_ENABLED')!r}")
+        check(cm_after.get("HDX_EXPORTER_ENABLED") == "false", f"clickstack-config: HDX_EXPORTER_ENABLED {cm_after.get('HDX_EXPORTER_ENABLED')!r}")
+        st, cfg, _ = req(hx.app.port, "GET", "/api/config")
+        key_val = cfg.get("apiKey") if isinstance(cfg, dict) else "unreadable"
+        check(st == 200 and isinstance(cfg, dict) and not key_val,
+              f"GET /api/config does not serve the HyperDX API key to the browser (HTTP {st}, keys {sorted(cfg) if isinstance(cfg, dict) else cfg})")
         started = calendar.timegm(time.strptime(p["status"]["startTime"], "%Y-%m-%dT%H:%M:%SZ"))
         # hx is the admin session opened in step 4 and still open.
         # Sampled 1 in 20 (OTEL_TRACES_SAMPLER_ARG 0.05): 400 requests leave about 20 traces, and
@@ -709,8 +716,8 @@ def main():
         for path in ("/v1/traces", "/v1/metrics"):
             n = len([x for x in fresh if x[0] == path])
             check(n > 0, f"the receiver took {n} POST {path} naming krateo-observability, after the pod started (epoch {started})")
-        print(f"     POSTs after the start: {sorted({x[0] for x in got if x[1] >= started})}; "
-              f"the Next.js server's own service krateo-observability-next seen: {any(x[3] for x in got if x[1] >= started)}")
+        nxt = [x for x in got if x[1] >= started and x[3]]
+        check(not nxt, f"no krateo-observability-next traffic after the pod started ({len(nxt)} POSTs)")
 
         step("8. PromQL is off")
         check(cm_after.get("ENABLE_PROMQL") == "false" and cm_after.get("NEXT_PUBLIC_ENABLE_PROMQL") == "false",

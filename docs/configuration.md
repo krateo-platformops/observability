@@ -212,15 +212,15 @@ so a regression has one cause; the dashboard provisioner is a later release.
   a NEW install receives. The `app` ClickHouse user's grant gained `CREATE TEMPORARY TABLE ON *.*`
   in 3.7.0, also outside the PromQL switch; `values.yaml` repeats the old statement so the spec does
   not move.
-- **HyperDX's own telemetry stays on.** 3.6.0 defaults `HDX_EXPORTER_ENABLED` to `"false"` unless a
-  browser-reachable `NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT` is set, so `hyperdx.config` sets it to
-  `"true"` (installer#406(c): it must reach a Service that exists). In app 2.46.0 the flag gates the
-  Next.js server's own telemetry (service `krateo-observability-next`) and the browser API key served
-  by `/api/config`; it does not gate the API and task processes' telemetry (the `krateo-observability`
-  spans and metrics), which starts on `HYPERDX_API_KEY`. The endpoint is unchanged
-  (`http://$(HOST_IP):4318`, from `deployment.env`). `tests/clickstack-render.py` asserts the effective
-  value, and the kind suite asserts spans and metrics from `krateo-observability` reach a receiver on
-  that port after the upgrade.
+- **`HDX_EXPORTER_ENABLED` stays upstream's `"false"`** (3.6.0: on only with a browser-reachable
+  `NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT`). In app 2.46.0 it gates the Next.js server's own telemetry
+  (service `krateo-observability-next`, new) and serving the HyperDX API key to the browser
+  (`pages/api/config.ts:19`); turning it on would add that service and expose the key client-side. It does
+  not gate the API and task processes' telemetry (the `krateo-observability` spans and metrics), which
+  starts on `HYPERDX_API_KEY` (`api/src/telemetry.ts`) and keeps going to the unchanged endpoint
+  (`http://$(HOST_IP):4318`, from `deployment.env`; installer#406(c)). `tests/clickstack-render.py` asserts the
+  effective value, and the kind suite asserts those spans and metrics still reach a receiver on that port
+  after the upgrade, that no `-next` traffic appears, and that `/api/config` returns no API key.
 - **`ENABLE_PROMQL` and `NEXT_PUBLIC_ENABLE_PROMQL` (`false`) change only PromQL features:** the UI
   hides the PromQL source type, chart editor and onboarding paths; the external API refuses to create
   or update a PromQL source (`routers/external-api/v2/sources.ts:83`); PromQL tiles and PromQL ad hoc
