@@ -76,6 +76,9 @@ type: application
 # carries provider_runtime.acted) was dropped whole. Slot = min(first + 120s, root + 30s); source
 # and numbers in values.yaml. num_traces and the memory limit are unchanged.
 # tests/tailsampling-wait-docker.py.
+# Same release: keep rule credentialuse-degraded (0.1.18) removed. credential-use was withdrawn, so no
+# provider emits the event and the rule matched nothing; acmp's capture on 2026-11-29 had exercised it
+# (3/3 degraded traces kept whole, 2 by that rule alone) before the withdrawal.
 version: 0.1.20
 # The collector this chart renders: the upstream chart's own appVersion picks the image tag.
 # Keep equal to otel-collector-daemonset's appVersion, so both tiers run the same build.
