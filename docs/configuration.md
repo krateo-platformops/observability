@@ -390,16 +390,21 @@ Wraps the same upstream chart in `daemonset` mode, stock
   `sre-clickhouse-disk-headroom` (krateo-observability 0.1.60) reads the first. It needs no kubelet, so
   a child has it too. Only the agent on ClickHouse's node scrapes (a `spec.nodeName` selector); the
   `Disk*` rows are not used, they read `nan` in `system.asynchronous_metrics`.
-- **Tenant shipper** (`tenantShipper`, 0.1.41, named from the release since 0.1.42, off by default): the platform's
-  per-child log shipper. The platform installs it as a composition of this chart in `krateo-tenant-logs`, one
-  release per child, so the release namespace is the shipper's namespace. With `tenantShipper.enabled` the
-  chart renders EXACTLY three objects, all named `<release>-log-shipper`: ServiceAccount, ConfigMap and
-  DaemonSet. The release name is the first 37 characters of `<owner>-<child>`, a dash and ten hex digits of a
-  hash, at most 48 characters (a longer one fails the render), so the objects' name is at most 60 (inside
-  63) and the instance label value at most 48. Pod labels, the two a NetworkPolicy relies on: `app.kubernetes.io/name=otel-collector-tenant-shipper`
-  and `app.kubernetes.io/instance=<release>`; also `observability.krateo.io/tenant-namespace` and
-  `observability.krateo.io/child-name`. The RoleBinding the platform creates in the child's host namespace has
-  as subject the ServiceAccount `<release>-log-shipper` in the release namespace. No Service, Secret, Role,
+- **Tenant shipper** (`tenantShipper`, 0.1.41, named from `tenantShipper.name` since 0.1.43, off by default): the
+  platform's per-child log shipper. The platform installs it as a composition of this chart in
+  `krateo-tenant-logs`, so the release namespace is the shipper's namespace. With `tenantShipper.enabled` the
+  chart renders EXACTLY three objects, all named `<tenantShipper.name>-log-shipper`: ServiceAccount, ConfigMap
+  and DaemonSet. `tenantShipper.name` is REQUIRED when the shipper is on, a DNS label of at most 48
+  characters (the platform passes the composition's name, at most 39), so the objects' name is at most 60.
+  There is no fallback to the release name: core-provider names a composition's Helm release
+  `<composition>-<8 random characters>`, so `.Release.Name` is free to be whatever it makes, and nothing the
+  chart renders depends on it (a render with the name unset fails, naming the key). The name can therefore be
+  chosen before the render: the RoleBinding subject, the NetworkPolicy selector and the Secret go with it in one
+  pass. Pod labels, the two a NetworkPolicy relies on: `app.kubernetes.io/name=otel-collector-tenant-shipper`
+  and `app.kubernetes.io/instance=<tenantShipper.name>`; also `component=tenant-shipper`,
+  `observability.krateo.io/tenant-namespace` and `observability.krateo.io/child-name`. The RoleBinding the
+  platform creates in the child's host namespace has as subject the ServiceAccount
+  `<tenantShipper.name>-log-shipper` in the release namespace. No Service, Secret, Role,
   ClusterRole or NetworkPolicy, no hostPort, no hostNetwork. The DaemonSet reads
   `/var/log/pods/<tenantNamespace>_*/*/*.log` on each node (`_` ends the namespace, so `tenant-a_` does not
   match `tenant-ab`), starts at the beginning of each file, and keeps its position in
@@ -419,13 +424,14 @@ Wraps the same upstream chart in `daemonset` mode, stock
   hostPath allowlist for that namespace, and these tests.
 
   The keys, declared in `values.yaml` (empty while the shipper is off, so a tool that reads the file sees
-  them); the first four are required when it is on and the render names the one that is missing:
+  them); the first five are required when it is on and the render names the one that is missing:
 
   ```yaml
   hostAgent: {enabled: false}            # the node agent must not render beside the shipper
   global: {compositionId: <injected by core-provider>}   # required too
   tenantShipper:
     enabled: true
+    name: tenant-ada-3f9a1c2b4d          # DNS label, at most 48 characters; the composition's name. Not the release name
     tenantNamespace: tenant-ada          # the child's host namespace; the glob is built from it
     childName: ada                       # DNS label, at most 40 characters; a label on the objects, names none
     endpoint: ada-clickhouse.tenant-ada.svc:9000   # no scheme, no userinfo; second label = tenantNamespace

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """otel-collector-daemonset's tenantShipper preset renders what it promises, and refuses what it must.
 
-The platform's per-child log shipper (0.1.41, names from the release in 0.1.42): three objects in the release namespace, two hostPaths,
+The platform's per-child log shipper (0.1.41, named from tenantShipper.name since 0.1.43): three objects in the release namespace, two hostPaths,
 one glob, one INSERT-only ClickHouse user. `helm template` is the only instrument here (no cluster,
 no image); tests/tenant-shipper-docker.py runs the rendered config in the pinned collector image.
 
@@ -52,12 +52,14 @@ BASE_REF = os.environ.get("BASE_REF", "origin/main")
 HELM = os.environ.get("HELM", "helm")  # the Helm 3 binary
 NS = "krateo-system"
 LOGS_NS = "krateo-tenant-logs"
-# The platform's release name: the first 37 characters of <owner>-<child>, a dash and ten hex digits of a hash,
-# at most 48 characters (the render refuses more). The shipper's objects are named <release>-log-shipper.
-REL = "tenant-ada-3f9a1c2b4d"
-SHIP = f"{REL}-log-shipper"
-REL48 = "x" * 34 + "-ca-" + "0123456789"
-assert len(REL48) == 48
+# The shipper's name is an input (tenantShipper.name), the composition's name; the platform passes at most 39
+# characters and the render accepts 48. The Helm release is named by core-provider <composition>-<8 random characters>
+# and nothing in the render may depend on it.
+NAME = "tenant-ada-3f9a1c2b4d"
+SHIP = f"{NAME}-log-shipper"
+RELEASE = "tenant-ada-3f9a1c2b4d-q7x2k9ma"
+NAME48 = "x" * 34 + "-ca-" + "0123456789"
+assert len(NAME48) == 48 and RELEASE not in SHIP and NAME != RELEASE
 CLUSTER_SCOPED = {"ClusterRole", "ClusterRoleBinding", "Namespace", "PersistentVolume", "StorageClass",
                   "CustomResourceDefinition", "ValidatingWebhookConfiguration", "MutatingWebhookConfiguration",
                   "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding", "PriorityClass"}
@@ -66,7 +68,7 @@ POD_SPEC = {"Pod": ("spec",), "Deployment": ("spec", "template", "spec"), "Daemo
 SHIPPER = {
     "hostAgent": {"enabled": False},
     "global": {"compositionId": "0a1b2c3d-1111-2222-3333-444455556666"},
-    "tenantShipper": {"enabled": True, "tenantNamespace": "tenant-ada", "childName": "ada",
+    "tenantShipper": {"enabled": True, "name": NAME, "tenantNamespace": "tenant-ada", "childName": "ada",
                       "endpoint": "ada-clickhouse.tenant-ada.svc:9000", "secretName": "ada-chlog-writer"},
 }
 # The allowlist of resource keys that leave the node, and the annotations read; the render must say so.
@@ -108,7 +110,7 @@ class Chart:
         """A values dict with a tenantShipper key is the platform's install: the release is in krateo-tenant-logs."""
         tmp = None
         shipper = "tenantShipper" in (values or {})
-        args = [helm or HELM, "template", release or (REL if shipper else self.release), str(self.path), "-n",
+        args = [helm or HELM, "template", release or (RELEASE if shipper else self.release), str(self.path), "-n",
                 namespace or (LOGS_NS if shipper else NS)]
         if values is not None:
             tmp = tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False)
@@ -216,7 +218,7 @@ def test_namespaces(new):
     seen, wrong = namespaces(docs, LOGS_NS)
     counts["objects walked"] += seen
     check(kinds(docs) == [("ConfigMap", SHIP), ("DaemonSet", SHIP), ("ServiceAccount", SHIP)],
-          f"shipper: exactly a ConfigMap, a DaemonSet and a ServiceAccount, all <release>-log-shipper ({kinds(docs)})")
+          f"shipper: exactly a ConfigMap, a DaemonSet and a ServiceAccount, all <name>-log-shipper ({kinds(docs)})")
     check(not wrong and seen == 3, f"shipper: all {seen} objects are in the release namespace {LOGS_NS}, with no namespaceOverride set ({wrong or 'none elsewhere'})")
     r = new.render(merge(SHIPPER, {"namespaceOverride": "elsewhere"}))
     seen2, wrong2 = namespaces(docs_of(r), "elsewhere")
@@ -282,6 +284,7 @@ def test_umbrella(root, tmp):
     mutate("namespaceOverride", {"namespaceOverride": "krateo-tenant-logs-2"})
     mutate("tenantShipper.tenantNamespace (with the endpoint that names it)",
            {"tenantShipper.tenantNamespace": "tenant-bob", "tenantShipper.endpoint": "ada-clickhouse.tenant-bob.svc:9000"})
+    mutate("tenantShipper.name", {"tenantShipper.name": "bob-4a5b6c7d8e"})
     mutate("tenantShipper.childName", {"tenantShipper.childName": "bob"})
     mutate("tenantShipper.endpoint", {"tenantShipper.endpoint": "ada-clickhouse.tenant-ada.svc:9001"})
     mutate("tenantShipper.secretName", {"tenantShipper.secretName": "other-secret"})
@@ -375,7 +378,7 @@ def test_config_and_pod(new, root):
     check(ds["spec"]["template"]["metadata"]["annotations"]["checksum/config"]
           and spec["serviceAccountName"] == SHIP, "pod: checksum/config and its own ServiceAccount")
     labels = ds["spec"]["template"]["metadata"]["labels"]
-    check(labels["app.kubernetes.io/name"] == "otel-collector-tenant-shipper" and labels["app.kubernetes.io/instance"] == REL
+    check(labels["app.kubernetes.io/name"] == "otel-collector-tenant-shipper" and labels["app.kubernetes.io/instance"] == NAME
           and labels["observability.krateo.io/tenant-namespace"] == "tenant-ada" and labels["observability.krateo.io/child-name"] == "ada", f"pod: the labels a NetworkPolicy relies on ({labels})")
     # Two children, and one child recreated.
     def ckpt(values, release=None):
@@ -421,37 +424,45 @@ def label_values(d):
 
 
 def test_names(new):
-    """The platform's release name is at most 48 characters; every name the preset derives from it must fit."""
-    r = new.render(SHIPPER, release=REL48)
+    """The shipper's name is tenantShipper.name, at most 48 characters; the release name, whatever core-provider makes it, names nothing."""
+    values = merge(SHIPPER, {"tenantShipper": {"name": NAME48}})
+    r = new.render(values)
     docs = docs_of(r)
-    if not check(r.returncode == 0 and len(docs) == 3, f"names: a {len(REL48)}-character release renders three objects ({r.stderr.strip()[-120:] or 'ok'})"):
+    if not check(r.returncode == 0 and len(docs) == 3, f"names: a {len(NAME48)}-character name renders three objects ({r.stderr.strip()[-120:] or 'ok'})"):
         return
-    want = f"{REL48}-log-shipper"
-    check(all(d["metadata"]["name"] == want for d in docs) and len(want) == 60, f"names: every object is <release>-log-shipper, {len(want)} characters")
+    want = f"{NAME48}-log-shipper"
+    check(all(d["metadata"]["name"] == want for d in docs) and len(want) == 60, f"names: every object is <name>-log-shipper, {len(want)} characters")
     bad = [(d["kind"], d["metadata"]["name"]) for d in docs if len(d["metadata"]["name"]) > 63 or not DNS_LABEL.match(d["metadata"]["name"])]
     check(not bad, f"names: every object name is a DNS label of at most 63 characters ({bad or 'all fit'})")
-    values = [(d["kind"], where, v) for d in docs for where, v in label_values(d)]
-    badv = [(k, w, v) for k, w, v in values if len(v) > 63 or not LABEL_VALUE.match(v)]
-    check(len(values) >= 15 and not badv, f"names: {len(values)} label values (object, selector and pod labels) are all valid and at most 63 characters ({badv or 'all fit'})")
+    lv = [(d["kind"], where, v) for d in docs for where, v in label_values(d)]
+    badv = [(k, w, v) for k, w, v in lv if len(v) > 63 or not LABEL_VALUE.match(v)]
+    check(len(lv) >= 15 and not badv, f"names: {len(lv)} label values (object, selector and pod labels) are all valid and at most 63 characters ({badv or 'all fit'})")
     ds = next(d for d in docs if d["kind"] == "DaemonSet")
-    check(ds["spec"]["selector"]["matchLabels"]["app.kubernetes.io/instance"] == REL48
-          and ds["spec"]["template"]["metadata"]["labels"]["app.kubernetes.io/instance"] == REL48, "names: the instance label is the whole release name")
+    check(ds["spec"]["selector"]["matchLabels"]["app.kubernetes.io/instance"] == NAME48
+          and ds["spec"]["template"]["metadata"]["labels"]["app.kubernetes.io/instance"] == NAME48, "names: the instance label, in the selector and on the pods, is the whole tenantShipper.name")
     spec = ds["spec"]["template"]["spec"]
     vols = [v["name"] for v in spec["volumes"]] + [m["name"] for m in spec["containers"][0]["volumeMounts"]] + [spec["serviceAccountName"]]
     check(all(len(v) <= 63 for v in vols), f"names: volume, mount and ServiceAccount references fit ({max(map(len, vols))} at most)")
     path = next(v["hostPath"]["path"] for v in spec["volumes"] if v["name"] == "checkpoint")
     leaf = path.rsplit("/", 1)[1]
     check(len(leaf) <= 63 and DNS_LABEL.match(leaf) and path.startswith("/var/lib/otelcol-tenant/"), f"names: the checkpoint directory name is a DNS label of {len(leaf)} characters")
-    # What the DaemonSet controller makes from the name: a pod name (<name>-<5>) and a ControllerRevision (<name>-<10>) are DNS
-    # subdomains of up to 253; the pod's hostname is its name cut at 63 by the kubelet.
     check(len(want) + 6 <= 253 and len(want) + 11 <= 253, f"names: derived pod name ({len(want) + 6}) and ControllerRevision name ({len(want) + 11}) fit 253")
-    print(f"      note: a pod name of {len(want) + 6} characters is longer than 63; the kubelet cuts its hostname at 63. The e2e runs this release length.")
-    # Two children with the same name, and a collision-free pair.
-    one, two = "tenant-ada-1111111111", "tenant-ada-2222222222"
-    ra, rb = new.render(SHIPPER, release=one), new.render(merge(SHIPPER, {"global": {"compositionId": "ffffffff-1111-2222-3333-444455556666"}}), release=two)
+    print(f"      note: a pod name of {len(want) + 6} characters is longer than 63; the kubelet cuts its hostname at 63.")
+    # The release name: core-provider's <composition>-<8 random characters>, or anything. It names nothing and appears nowhere.
+    for rel in (RELEASE, "p" * 53, "zq7k2m9x1p", "composition-xyz-1a2b3c4d"):
+        rr = new.render(SHIPPER, release=rel)
+        check(rr.returncode == 0 and rel not in rr.stdout and len(docs_of(rr)) == 3,
+              f"names: release {rel[:24]!r} ({len(rel)} characters) renders, and appears in no object name, label, annotation or config")
+    outputs = {rel: new.render(SHIPPER, release=rel).stdout for rel in (RELEASE, "composition-xyz-1a2b3c4d")}
+    a_, b_ = list(outputs.values())
+    check(a_ == b_, "names: two releases of the same values render the same objects, so a name chosen before the render is the name in it")
+    # Two shippers: two names, two selectors, two checkpoint directories.
+    one, two = "tenant-ada-1111111111", "tenant-bob-2222222222"
+    ra = new.render(merge(SHIPPER, {"tenantShipper": {"name": one}}))
+    rb = new.render(merge(SHIPPER, {"tenantShipper": {"name": two}, "global": {"compositionId": "ffffffff-1111-2222-3333-444455556666"}}))
     da, db = docs_of(ra), docs_of(rb)
     names_a, names_b = {d["metadata"]["name"] for d in da}, {d["metadata"]["name"] for d in db}
-    check(ra.returncode == 0 and rb.returncode == 0 and not (names_a & names_b), f"names: two releases with the same childName share no object name ({sorted(names_a)} / {sorted(names_b)})")
+    check(ra.returncode == 0 and rb.returncode == 0 and not (names_a & names_b), f"names: two shippers share no object name ({sorted(names_a)} / {sorted(names_b)})")
     sel = lambda ds_: ds_["spec"]["selector"]["matchLabels"]
     dsa, dsb = (next(d for d in x if d["kind"] == "DaemonSet") for x in (da, db))
     check(sel(dsa) != sel(dsb) and sel(dsa)["app.kubernetes.io/instance"] == one and sel(dsb)["app.kubernetes.io/instance"] == two,
@@ -463,10 +474,8 @@ def test_names(new):
     path_a = pa(dsa)
     check(path_a == "/var/lib/otelcol-tenant/0a1b2c3d-1111-2222-3333-444455556666" and len(path_a.rsplit("/", 1)[1]) <= 63 and path_a.count("/") == 4,
           f"names: the checkpoint directory is /var/lib/otelcol-tenant/<compositionId>, one segment of at most 63 characters ({path_a})")
-    same_release_new_id = next(d for d in docs_of(new.render(merge(SHIPPER, {"global": {"compositionId": "cccccccc-1111-2222-3333-444455556666"}}), release=one)) if d["kind"] == "DaemonSet")
-    check(pa(same_release_new_id) != path_a, "names: the same release with a different compositionId (a recreated child) gets a different directory")
-    rc = new.render(SHIPPER, release=two)
-    check(pa(next(d for d in docs_of(rc) if d["kind"] == "DaemonSet")) == path_a, "names: the directory does not depend on the release name (the id is what is unique)")
+    new_id = next(d for d in docs_of(new.render(merge(SHIPPER, {"tenantShipper": {"name": one}, "global": {"compositionId": "cccccccc-1111-2222-3333-444455556666"}}))) if d["kind"] == "DaemonSet")
+    check(pa(new_id) != path_a, "names: the same name with a different compositionId (a recreated child) gets a different directory")
 
 
 # --- 6: refusals ----------------------------------------------------------------------------------
@@ -484,7 +493,7 @@ def test_refusals(new):
     refuse(new, "hostAgent and tenantShipper both on", merge(SHIPPER, {"hostAgent": {"enabled": True}}), "both true")
     refuse(new, "neither on", merge(SHIPPER, {"tenantShipper": {"enabled": False}}), "nothing would render")
     refuse(new, "auditCollector with the shipper", merge(SHIPPER, {"auditCollector": {"enabled": True}}), "auditCollector.enabled")
-    for key in ("tenantShipper.tenantNamespace", "tenantShipper.childName", "tenantShipper.endpoint",
+    for key in ("tenantShipper.name", "tenantShipper.tenantNamespace", "tenantShipper.childName", "tenantShipper.endpoint",
                 "tenantShipper.secretName", "global.compositionId"):
         refuse(new, f"{key} missing", drop(SHIPPER, key), key.split(".")[-1])
     for bad in ("Bad_Name", "-ada", "ada-", "a" * 41, "ada.x", "ada/../x"):
@@ -507,13 +516,12 @@ def test_refusals(new):
     r = new.render(merge(SHIPPER, {"namespaceOverride": "tenant-ada"}))
     counts["refusals"] += 1
     check(r.returncode != 0 and "tenant's own namespace" in r.stderr, "refused: namespaceOverride equal to tenantNamespace")
-    r = new.render(SHIPPER, release=REL48 + "x")
+    refuse(new, "a name of 49 characters, one over the limit", merge(SHIPPER, {"tenantShipper": {"name": NAME48 + "x"}}), "name")
+    r = new.render(merge(SHIPPER, {"tenantShipper": {"name": "x" * 49}}))
     counts["refusals"] += 1
-    check(r.returncode != 0 and "longer than 48 characters" in r.stderr and "Shorten the release name" in r.stderr,
-          f"refused: a release name of {len(REL48) + 1} characters, one over the platform's longest, naming the limit")
-    r = new.render(SHIPPER, release="x" * 54)
-    counts["refusals"] += 1
-    check(r.returncode != 0, "refused: a release name of 54 characters (past Helm's own limit too)")
+    check(r.returncode != 0 and "name" in r.stderr, "refused: a 49-character name names the key")
+    for bad in ("Bad_Name", "-ada", "ada-", "ada.x", "ada/x", "ada*"):
+        refuse(new, f"name {bad!r}", merge(SHIPPER, {"tenantShipper": {"name": bad}}), "name")
     refuse(new, "secretName not a name", merge(SHIPPER, {"tenantShipper": {"secretName": "Bad_Secret"}}), "secretName")
     for bad in ("Bad_ID", "a/b", "..", "a" * 64, ""):
         refuse(new, f"compositionId {bad[:12]!r}", merge(SHIPPER, {"global": {"compositionId": bad}}), "compositionId")

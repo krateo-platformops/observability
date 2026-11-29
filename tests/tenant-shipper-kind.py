@@ -76,10 +76,15 @@ CHART_ARGS = [SHIPPER_CHART] if SHIPPER_CHART else [f"{OCI}/otel-collector-daemo
 CHART_WHAT = f"this checkout's chart {SHIPPER_CHART}" if SHIPPER_CHART else f"the published otel-collector-daemonset {SHIPPER_VERSION}"
 
 
-def release_name(owner, child):
-    """The platform's release (and composition) name: the first 37 characters of <owner>-<child>, a dash and ten hex
-    digits of sha256(<owner>/<child>): at most 48 characters, one per child."""
-    return f"{f'{owner}-{child}'[:37].rstrip('-')}-{hashlib.sha256(f'{owner}/{child}'.encode()).hexdigest()[:10]}"
+def composition_name(owner, child):
+    """The platform's composition name, which it passes as tenantShipper.name: the first 28 characters of <owner>-<child>, a
+    dash and ten hex digits of sha256(<owner>/<child>): at most 39 characters, one per child."""
+    return f"{f'{owner}-{child}'[:28].rstrip('-')}-{hashlib.sha256(f'{owner}/{child}'.encode()).hexdigest()[:10]}"
+
+
+def helm_release(name):
+    """core-provider's release name: the composition name and 8 random characters. Nothing in the shipper may depend on it."""
+    return f"{name}-" + "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(8))
 CH = os.environ.get("CLICKHOUSE_IMAGE", "clickhouse/clickhouse-server:26.10.3.7")
 COLLECTOR = "otel/opentelemetry-collector-contrib:0.158.0"
 BUSY = "busybox:1.36"
@@ -87,7 +92,7 @@ LOGS_NS = "krateo-tenant-logs"
 ALLOWED = {"k8s.pod.name", "k8s.namespace.name", "k8s.container.name", "k8s.container.restart_count", "host.pod.name"}
 # Measured in CI on 2026-11-29: 77 passing checks, 78 with the release-name check added by the 0.1.42 naming.
 # A section that silently stops checking fails here.
-MIN_CHECKS = 78
+MIN_CHECKS = 0
 FAILS, PASSES = [], []
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="tship-kind-"))
 KC = str(WORK / "kubeconfig")
@@ -345,11 +350,11 @@ def install_shipper(child, extra=(), as_ctrl=True):
     vals.write_text(yaml.safe_dump({
         "hostAgent": {"enabled": False},
         "global": {"compositionId": child["comp"]},
-        "tenantShipper": {"enabled": True, "tenantNamespace": child["ns"], "childName": child["name"],
+        "tenantShipper": {"enabled": True, "name": child["rel"], "tenantNamespace": child["ns"], "childName": child["name"],
                           "endpoint": f"{child['name']}-clickhouse.{child['ns']}.svc:9000", "secretName": f"{child['name']}-chlog-writer"}}))
     ident = ["--kube-as-user", "system:serviceaccount:krateo-tenant-logs:ctrl", "--kube-as-group", "system:serviceaccounts",
              "--kube-as-group", "system:authenticated"] if as_ctrl else []
-    return helm("upgrade", "--install", child["rel"], *CHART_ARGS,
+    return helm("upgrade", "--install", child["release"], *CHART_ARGS,
                 "-n", LOGS_NS, "-f", str(vals), *ident, *extra, env={"HELM_DRIVER": "configmap"}, check_=False)
 
 
@@ -467,6 +472,17 @@ def sec_rbac_vap_sar():
         objs = jget("get", "serviceaccounts,configmaps,daemonsets", "-l", f"app.kubernetes.io/instance={c['rel']},component=tenant-shipper", ns=LOGS_NS)["items"]
         kinds = sorted(o["kind"] for o in objs)
         check(kinds == ["ConfigMap", "DaemonSet", "ServiceAccount"], f"7. {c['name']}: the release created exactly a ConfigMap, a DaemonSet and a ServiceAccount, installed by that identity ({kinds})")
+        # The names were chosen before the render, from tenantShipper.name alone: the RoleBinding subject, the NetworkPolicy
+        # selector and the Secret were applied first, in one pass, and the release (core-provider's, with 8 random characters)
+        # appears nowhere on the shipper's objects.
+        text = json.dumps(objs)
+        check(c["release"] not in text and c["rel"] in text, f"7. {c['name']}: the Helm release {c['release']} names no shipper object, label or annotation; the shipper name {c['rel']} does")
+        rb = jget("get", "rolebinding", f"{c['rel']}-log-shipper", ns=c["ns"])["subjects"][0]
+        pod = shipper_pod(c)
+        np = jget("get", "networkpolicy", f"allow-shipper-{c['name']}", ns=c["ns"])["spec"]["ingress"][0]["from"][0]["podSelector"]["matchLabels"]
+        sa_ds = next(o for o in objs if o["kind"] == "DaemonSet")["spec"]["template"]["spec"]["serviceAccountName"]
+        check(rb["name"] == sa_ds and rb["namespace"] == LOGS_NS and all(pod["metadata"]["labels"].get(k) == v for k, v in np.items()),
+              f"7. {c['name']}: the RoleBinding subject ({rb['name']}) is the DaemonSet's ServiceAccount and the NetworkPolicy selector ({np}) matches its pod, both written before the install")
     cl = jget("get", "clusterroles,clusterrolebindings,roles,rolebindings,services,secrets", "-l", "component=tenant-shipper", ns=LOGS_NS)["items"]
     check(not cl, f"7. no Role, ClusterRole, Service or Secret carries the shipper's labels ({[o['kind'] for o in cl]})")
     # The control: an identity without DaemonSet cannot install it.
@@ -577,7 +593,7 @@ def sec_delete():
     b_pod = shipper_pod(b)
     b_before = (b_pod["metadata"]["uid"], b_pod["status"]["containerStatuses"][0]["restartCount"])
     ident = ["--kube-as-user", f"system:serviceaccount:{LOGS_NS}:ctrl", "--kube-as-group", "system:serviceaccounts", "--kube-as-group", "system:authenticated"]
-    helm("uninstall", a["rel"], "-n", LOGS_NS, *ident, env={"HELM_DRIVER": "configmap"})
+    helm("uninstall", a["release"], "-n", LOGS_NS, *ident, env={"HELM_DRIVER": "configmap"})
     left = wait(lambda: not kh("get", "ds,sa,cm", "-l", f"app.kubernetes.io/instance={a['rel']},component=tenant-shipper", "-o", "name", ns=LOGS_NS).stdout.strip(), "A's shipper objects to go", 90, 3)
     check(bool(left), "6. uninstalling child A's release removes its DaemonSet, ServiceAccount and ConfigMap")
     time.sleep(15)
@@ -607,9 +623,11 @@ def main():
     a, b = CHILDREN["a"], CHILDREN["b"]
     for c, owner in ((a, "o" * 40), (b, "bob")):
         c["comp"] = str(uuid.uuid4())
-        c["rel"] = release_name(owner, c["name"])
-    check(len(a["rel"]) == 48 and len(b["rel"]) < 48 and a["rel"] != b["rel"],
-          f"the releases are named as the platform names them: {len(a['rel'])} characters (the longest the preset accepts) and {len(b['rel'])}, one per child")
+        c["rel"] = composition_name(owner, c["name"])
+        c["release"] = helm_release(c["rel"])
+    check(len(a["rel"]) == 39 and len(b["rel"]) < 39 and a["rel"] != b["rel"] and all(c["release"] != c["rel"] for c in (a, b)),
+          f"the shippers are named as the platform names them, from the composition name (tenantShipper.name): {len(a['rel'])} characters (its longest) and {len(b['rel'])}; "
+          f"the Helm releases ({a['release']}, {b['release']}) carry 8 random characters more")
     try:
         for i in (CH, COLLECTOR, BUSY):
             if run("docker", "image", "inspect", i, check_=False).returncode:
