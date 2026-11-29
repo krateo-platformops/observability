@@ -92,7 +92,7 @@ LOGS_NS = "krateo-tenant-logs"
 ALLOWED = {"k8s.pod.name", "k8s.namespace.name", "k8s.container.name", "k8s.container.restart_count", "host.pod.name"}
 # Measured in CI on 2026-11-29: 77 passing checks, 78 with the release-name check added by the 0.1.42 naming.
 # A section that silently stops checking fails here.
-MIN_CHECKS = 0
+MIN_CHECKS = 82
 FAILS, PASSES = [], []
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="tship-kind-"))
 KC = str(WORK / "kubeconfig")
@@ -475,8 +475,12 @@ def sec_rbac_vap_sar():
         # The names were chosen before the render, from tenantShipper.name alone: the RoleBinding subject, the NetworkPolicy
         # selector and the Secret were applied first, in one pass, and the release (core-provider's, with 8 random characters)
         # appears nowhere on the shipper's objects.
-        text = json.dumps(objs)
-        check(c["release"] not in text and c["rel"] in text, f"7. {c['name']}: the Helm release {c['release']} names no shipper object, label or annotation; the shipper name {c['rel']} does")
+        # Helm itself records the release on what it installs (annotation meta.helm.sh/release-name); that one is not the chart's.
+        plain = json.loads(json.dumps(objs))
+        for o in plain:
+            (o["metadata"].get("annotations") or {}).pop("meta.helm.sh/release-name", None)
+        text = json.dumps(plain)
+        check(c["release"] not in text and c["rel"] in text, f"7. {c['name']}: the Helm release {c['release']} is on no shipper object, label or annotation the chart renders (Helm's own meta.helm.sh/release-name aside); the shipper name {c['rel']} is")
         rb = jget("get", "rolebinding", f"{c['rel']}-log-shipper", ns=c["ns"])["subjects"][0]
         pod = shipper_pod(c)
         np = jget("get", "networkpolicy", f"allow-shipper-{c['name']}", ns=c["ns"])["spec"]["ingress"][0]["from"][0]["podSelector"]["matchLabels"]
@@ -492,7 +496,7 @@ def sec_rbac_vap_sar():
     vals = WORK / "ship-probe.yaml"
     vals.write_text(yaml.safe_dump({
         "hostAgent": {"enabled": False}, "global": {"compositionId": str(uuid.uuid4())},
-        "tenantShipper": {"enabled": True, "tenantNamespace": a["ns"], "childName": "probe",
+        "tenantShipper": {"enabled": True, "name": "probe", "tenantNamespace": a["ns"], "childName": "probe",
                           "endpoint": f"probe-clickhouse.{a['ns']}.svc:9000", "secretName": "probe-chlog-writer"}}))
     r = helm("install", "lite-probe", *CHART_ARGS, "-n", LOGS_NS, "-f", str(vals),
              "--dry-run=server", *ident, env={"HELM_DRIVER": "configmap"}, check_=False)
