@@ -277,7 +277,25 @@ type: application
 # `default`, so nothing is stamped into an existing instance. A render with none of the new values set
 # is byte-identical to 0.1.40 (tests/tenant-shipper-render.py). Chart.lock's digest follows the new
 # dependency condition. Inert until something enables tenantShipper.
-version: 0.1.41
+# 0.1.42: the tenant shipper's objects are named from the RELEASE, and the release namespace is the
+# shipper's namespace. The platform installs the shipper as a composition of this chart in
+# krateo-tenant-logs, one release per child: the release name is the first 42 characters of
+# <owner>-<child> cut to 37 characters, a dash and ten hex digits of a hash, at most 48 characters (a longer one fails the render) and unique per
+# child. So (1) ServiceAccount, ConfigMap and DaemonSet are <release>-log-shipper, at most 60 characters, inside 63 (0.1.41 used
+# <childName>-log-shipper); (2) the pod labels are
+# app.kubernetes.io/name=otel-collector-tenant-shipper and app.kubernetes.io/instance=<release>; (3) the
+# checkpoint directory is /var/lib/otelcol-tenant/<compositionId> alone: one DNS-label segment (the shipper
+# namespace's hostPath policy allows exactly that, and <release>-<id> would reach 85 characters), unique per
+# composition incarnation, so a recreated child starts fresh; (4) tenantShipper.childName names no object any more, it is the label
+# observability.krateo.io/child-name; (5) namespaceOverride is optional (empty is the release namespace) and
+# no longer required when the shipper is on; the render refuses a release in tenantNamespace instead.
+# The tenantShipper keys are declared in values.yaml (empty while the shipper is off), so a tool that reads
+# values.yaml sees them, and the schema accepts the empty form; with the shipper on the render names the
+# missing one. The schema has no `default` and no if/then: core-provider turns it into a CRD, which cannot
+# carry if/then, and stamps defaults from values.yaml, which are all inert. Resource quantities are strings.
+# Pods and objects of 0.1.41 are renamed by this change, so nothing running 0.1.41 upgrades in place:
+# 0.1.41 was not enabled anywhere. A render with the shipper off is byte-identical to 0.1.41's.
+version: 0.1.42
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector

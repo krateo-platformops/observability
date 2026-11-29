@@ -101,14 +101,14 @@ def sh(*args, check=True, **kw):
 def render(root, tenant_ns, child, composition="0a1b2c3d-1111-2222-3333-444455556666"):
     if not list((root / CHART / "charts").glob("*.tgz")):
         sh("helm", "dependency", "build", str(root / CHART))
-    values = {"namespaceOverride": "krateo-tenant-logs", "hostAgent": {"enabled": False},
+    values = {"hostAgent": {"enabled": False},
               "global": {"compositionId": composition},
               "tenantShipper": {"enabled": True, "tenantNamespace": tenant_ns, "childName": child,
                                 "endpoint": f"{child}-clickhouse.{tenant_ns}.svc:9000", "secretName": f"{child}-chlog-writer"}}
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
         yaml.safe_dump(values, f)
     try:
-        out = sh("helm", "template", "ship", str(root / CHART), "-n", "krateo-system", "-f", f.name).stdout
+        out = sh("helm", "template", "ship", str(root / CHART), "-n", "krateo-tenant-logs", "-f", f.name).stdout
     finally:
         pathlib.Path(f.name).unlink()
     docs = [d for d in yaml.safe_load_all(out) if d]
@@ -430,7 +430,7 @@ def part1_restart(env, relay_a):
 def ch_exec(name, sql, stdin=None, user=None, password=None):
     cmd = ["docker", "exec", "-i", name, "clickhouse-client"]
     if user:
-        cmd += ["--user", user, "--password", password]
+        cmd += ["--user", user, f"--password={password}"]  # one argument: a urlsafe password may start with "-"
     cmd += ["-q", sql]
     return sh(*cmd, check=False, input=stdin)
 
@@ -462,7 +462,7 @@ def part2(root, image, sc, relay_a):
         for sql, what in (("SELECT count() FROM default.otel_logs", "SELECT"), ("CREATE TABLE default.x (a UInt8) ENGINE = Memory", "CREATE TABLE"),
                           ("INSERT INTO default.krateo_audit (Body) VALUES ('x')", "INSERT into another table")):
             r = ch_exec(chname, sql, user="chlog-writer", password=pw)
-            check(r.returncode != 0 and "Code: 497" in r.stderr, f"11. the user is refused {what} with 497, access denied")
+            check(r.returncode != 0 and "Code: 497" in r.stderr, f"11. the user is refused {what} with 497, access denied" + ("" if "Code: 497" in r.stderr else f" [{r.stderr.strip()[:160]}]"))
 
         def real_config(queue_storage=True):
             cfg = routing_config(relay_a)

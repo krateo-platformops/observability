@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""The tenant shipper end to end: two vcluster children on kind, a shipper per child, the PUBLISHED charts.
+"""The tenant shipper end to end: two vcluster children on kind, a shipper per child, from the charts.
 
 CI only (workflow check-tenant-shipper-kind). Nothing here runs a stand-alone collector: the shippers are
-otel-collector-daemonset 0.1.41 installed from its OCI artifact with the six inputs the platform passes, in a
-`privileged` namespace krateo-tenant-logs, reading the kind node's /var/log/pods.
+otel-collector-daemonset 0.1.42, one release per child named as the platform names it (the first 37 characters of
+<owner>-<child>, a dash and ten hex digits: 48 characters for the longer one), installed in the release namespace
+krateo-tenant-logs, a `privileged` namespace, with the inputs the platform passes, reading the kind node's /var/log/pods.
+The chart is the published OCI artifact, or this checkout's chart when SHIPPER_CHART is set (a pull request that
+changes the chart runs against its own).
 
 Topology, and what is a stand-in for the platform's pieces (selfservice and core-provider belong to the platform team, and
 are not installed here; each stand-in is named where it is used):
@@ -65,15 +68,26 @@ import yaml
 
 CLUSTER = "tship-" + uuid.uuid4().hex[:6]
 OCI = "oci://ghcr.io/krateo-platformops/charts"
-SHIPPER_VERSION, OBS_VERSION, VCLUSTER_VERSION = "0.1.41", "0.1.63", "0.36.0"
+SHIPPER_VERSION, OBS_VERSION, VCLUSTER_VERSION = "0.1.42", "0.1.63", "0.36.0"
+# The shipper chart: the published OCI artifact, or (SHIPPER_CHART=<dir>) this checkout's, which is what a pull request
+# that changes the chart runs against.
+SHIPPER_CHART = os.environ.get("SHIPPER_CHART", "")
+CHART_ARGS = [SHIPPER_CHART] if SHIPPER_CHART else [f"{OCI}/otel-collector-daemonset", "--version", SHIPPER_VERSION]
+CHART_WHAT = f"this checkout's chart {SHIPPER_CHART}" if SHIPPER_CHART else f"the published otel-collector-daemonset {SHIPPER_VERSION}"
+
+
+def release_name(owner, child):
+    """The platform's release (and composition) name: the first 37 characters of <owner>-<child>, a dash and ten hex
+    digits of sha256(<owner>/<child>): at most 48 characters, one per child."""
+    return f"{f'{owner}-{child}'[:37].rstrip('-')}-{hashlib.sha256(f'{owner}/{child}'.encode()).hexdigest()[:10]}"
 CH = os.environ.get("CLICKHOUSE_IMAGE", "clickhouse/clickhouse-server:26.10.3.7")
 COLLECTOR = "otel/opentelemetry-collector-contrib:0.158.0"
 BUSY = "busybox:1.36"
 LOGS_NS = "krateo-tenant-logs"
 ALLOWED = {"k8s.pod.name", "k8s.namespace.name", "k8s.container.name", "k8s.container.restart_count", "host.pod.name"}
-# Measured in CI on 2026-11-29: 76 passing checks before the refusal control of section 7 was fixed, 77 with it.
+# Measured in CI on 2026-11-29: 77 passing checks, 78 with the release-name check added by the 0.1.42 naming.
 # A section that silently stops checking fails here.
-MIN_CHECKS = 77
+MIN_CHECKS = 78
 FAILS, PASSES = [], []
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="tship-kind-"))
 KC = str(WORK / "kubeconfig")
@@ -214,7 +228,7 @@ spec:
   ingress:
     - from:
         - namespaceSelector: {{matchLabels: {{kubernetes.io/metadata.name: {LOGS_NS}}}}}
-          podSelector: {{matchLabels: {{app.kubernetes.io/name: otel-collector-tenant-shipper, app.kubernetes.io/instance: {n}}}}}
+          podSelector: {{matchLabels: {{app.kubernetes.io/name: otel-collector-tenant-shipper, app.kubernetes.io/instance: {child['rel']}}}}}
       ports: [{{protocol: TCP, port: 9000}}]
 """
 
@@ -226,7 +240,7 @@ def chq(child, q, user="admin", password=None, ns=None):
         script = 'clickhouse-client -u admin --password "$CLICKHOUSE_PASSWORD" -q "$1"'
         r = kh("exec", "deploy/ch", "--", "sh", "-c", script, "x", q, ns=ns, check_=False)
     else:
-        r = kh("exec", "deploy/ch", "--", "clickhouse-client", "-u", user, "--password", password, "-q", q, ns=ns, check_=False)
+        r = kh("exec", "deploy/ch", "--", "clickhouse-client", "-u", user, f"--password={password}", "-q", q, ns=ns, check_=False)
     return r.returncode, r.stdout.strip(), r.stderr.strip()
 
 
@@ -318,24 +332,24 @@ def host_pod_of(child):
 
 
 def shipper_pod(child):
-    items = jget("get", "pods", "-l", f"app.kubernetes.io/instance={child['name']},component=tenant-shipper", ns=LOGS_NS)["items"]
+    items = jget("get", "pods", "-l", f"app.kubernetes.io/instance={child['rel']},component=tenant-shipper", ns=LOGS_NS)["items"]
     return items[0] if items else None
 
 
 def shipper_logs(child):
-    return kh("logs", f"ds/{child['name']}-log-shipper", "--tail=-1", ns=LOGS_NS, check_=False).stdout
+    return kh("logs", f"ds/{child['rel']}-log-shipper", "--tail=-1", ns=LOGS_NS, check_=False).stdout
 
 
 def install_shipper(child, extra=(), as_ctrl=True):
     vals = WORK / f"ship-{child['name']}.yaml"
     vals.write_text(yaml.safe_dump({
-        "namespaceOverride": LOGS_NS, "hostAgent": {"enabled": False},
+        "hostAgent": {"enabled": False},
         "global": {"compositionId": child["comp"]},
         "tenantShipper": {"enabled": True, "tenantNamespace": child["ns"], "childName": child["name"],
                           "endpoint": f"{child['name']}-clickhouse.{child['ns']}.svc:9000", "secretName": f"{child['name']}-chlog-writer"}}))
     ident = ["--kube-as-user", "system:serviceaccount:krateo-tenant-logs:ctrl", "--kube-as-group", "system:serviceaccounts",
              "--kube-as-group", "system:authenticated"] if as_ctrl else []
-    return helm("upgrade", "--install", f"{child['name']}-ship", f"{OCI}/otel-collector-daemonset", "--version", SHIPPER_VERSION,
+    return helm("upgrade", "--install", child["rel"], *CHART_ARGS,
                 "-n", LOGS_NS, "-f", str(vals), *ident, *extra, env={"HELM_DRIVER": "configmap"}, check_=False)
 
 
@@ -430,7 +444,7 @@ def sec_isolation_names_sentinel_insert_only():
 def sec_rbac_vap_sar():
     a, b = CHILDREN["a"], CHILDREN["b"]
     # 9. the shipper's own ServiceAccount.
-    sa = f"{a['name']}-log-shipper"
+    sa = f"{a['rel']}-log-shipper"
     check(all(sar(LOGS_NS, sa, v, "pods", a["ns"]) for v in ("get", "list", "watch")), "9. the shipper's ServiceAccount can get, list and watch pods in its own child's namespace")
     for what, args in (("exec in its own child's namespace", ("create", "pods", a["ns"], "exec")),
                        ("attach in its own child's namespace", ("create", "pods", a["ns"], "attach")),
@@ -450,7 +464,7 @@ def sec_rbac_vap_sar():
           "7. the installing identity holds no Secret, pod or Role right in krateo-tenant-logs")
     check(not sar(LOGS_NS, ctrl, "create", "clusterroles", "", group="rbac.authorization.k8s.io"), "7. and no ClusterRole right")
     for c in (a, b):
-        objs = jget("get", "serviceaccounts,configmaps,daemonsets", "-l", f"app.kubernetes.io/instance={c['name']},component=tenant-shipper", ns=LOGS_NS)["items"]
+        objs = jget("get", "serviceaccounts,configmaps,daemonsets", "-l", f"app.kubernetes.io/instance={c['rel']},component=tenant-shipper", ns=LOGS_NS)["items"]
         kinds = sorted(o["kind"] for o in objs)
         check(kinds == ["ConfigMap", "DaemonSet", "ServiceAccount"], f"7. {c['name']}: the release created exactly a ConfigMap, a DaemonSet and a ServiceAccount, installed by that identity ({kinds})")
     cl = jget("get", "clusterroles,clusterrolebindings,roles,rolebindings,services,secrets", "-l", "component=tenant-shipper", ns=LOGS_NS)["items"]
@@ -461,10 +475,10 @@ def sec_rbac_vap_sar():
     # A child name no release uses, so the refusal is the missing right and not an object that already exists.
     vals = WORK / "ship-probe.yaml"
     vals.write_text(yaml.safe_dump({
-        "namespaceOverride": LOGS_NS, "hostAgent": {"enabled": False}, "global": {"compositionId": str(uuid.uuid4())},
+        "hostAgent": {"enabled": False}, "global": {"compositionId": str(uuid.uuid4())},
         "tenantShipper": {"enabled": True, "tenantNamespace": a["ns"], "childName": "probe",
                           "endpoint": f"probe-clickhouse.{a['ns']}.svc:9000", "secretName": "probe-chlog-writer"}}))
-    r = helm("install", "lite-probe", f"{OCI}/otel-collector-daemonset", "--version", SHIPPER_VERSION, "-n", LOGS_NS, "-f", str(vals),
+    r = helm("install", "lite-probe", *CHART_ARGS, "-n", LOGS_NS, "-f", str(vals),
              "--dry-run=server", *ident, env={"HELM_DRIVER": "configmap"}, check_=False)
     check(r.returncode != 0 and "daemonsets" in r.stderr and "forbidden" in r.stderr.lower() and "already exists" not in r.stderr,
           f"7. CONTROL an identity without DaemonSet rights is refused ({r.stderr.strip().splitlines()[-1][:160] if r.stderr.strip() else 'rc 0'})")
@@ -542,8 +556,8 @@ def sec_rotation():
     # The ESO copy and the roll of the shipper.
     kh("apply", "-f", "-", ns=LOGS_NS, inp=kh("create", "secret", "generic", f"{a['name']}-chlog-writer", f"--from-literal=password={new}",
                                                 "--dry-run=client", "-o", "yaml", ns=LOGS_NS).stdout)
-    kh("rollout", "restart", f"ds/{a['name']}-log-shipper", ns=LOGS_NS)
-    kh("rollout", "status", f"ds/{a['name']}-log-shipper", "--timeout=240s", ns=LOGS_NS)
+    kh("rollout", "restart", f"ds/{a['rel']}-log-shipper", ns=LOGS_NS)
+    kh("rollout", "status", f"ds/{a['rel']}-log-shipper", "--timeout=240s", ns=LOGS_NS)
     a["cred"]["password"] = new
     ok = wait(lambda: max(seq(a, "A") or [0]) > pre + 400, "rows after the rotation", 240, 5)
     check(bool(ok), f"5. rows flow again after the shipper restarts on the new password (n {pre} -> {max(seq(a, 'A') or [0])})")
@@ -563,8 +577,8 @@ def sec_delete():
     b_pod = shipper_pod(b)
     b_before = (b_pod["metadata"]["uid"], b_pod["status"]["containerStatuses"][0]["restartCount"])
     ident = ["--kube-as-user", f"system:serviceaccount:{LOGS_NS}:ctrl", "--kube-as-group", "system:serviceaccounts", "--kube-as-group", "system:authenticated"]
-    helm("uninstall", f"{a['name']}-ship", "-n", LOGS_NS, *ident, env={"HELM_DRIVER": "configmap"})
-    left = wait(lambda: not kh("get", "ds,sa,cm", "-l", f"app.kubernetes.io/instance={a['name']},component=tenant-shipper", "-o", "name", ns=LOGS_NS).stdout.strip(), "A's shipper objects to go", 90, 3)
+    helm("uninstall", a["rel"], "-n", LOGS_NS, *ident, env={"HELM_DRIVER": "configmap"})
+    left = wait(lambda: not kh("get", "ds,sa,cm", "-l", f"app.kubernetes.io/instance={a['rel']},component=tenant-shipper", "-o", "name", ns=LOGS_NS).stdout.strip(), "A's shipper objects to go", 90, 3)
     check(bool(left), "6. uninstalling child A's release removes its DaemonSet, ServiceAccount and ConfigMap")
     time.sleep(15)
     n0 = tags(a).get("A", 0)
@@ -591,8 +605,11 @@ def main():
     args = [x for x in sys.argv[1:] if not x.startswith("--")]
     root = pathlib.Path(args[0] if args else ".").resolve()
     a, b = CHILDREN["a"], CHILDREN["b"]
-    for c in (a, b):
+    for c, owner in ((a, "o" * 40), (b, "bob")):
         c["comp"] = str(uuid.uuid4())
+        c["rel"] = release_name(owner, c["name"])
+    check(len(a["rel"]) == 48 and len(b["rel"]) < 48 and a["rel"] != b["rel"],
+          f"the releases are named as the platform names them: {len(a['rel'])} characters (the longest the preset accepts) and {len(b['rel'])}, one per child")
     try:
         for i in (CH, COLLECTOR, BUSY):
             if run("docker", "image", "inspect", i, check_=False).returncode:
@@ -676,22 +693,22 @@ subjects: [{{kind: ServiceAccount, name: ctrl-lite, namespace: {LOGS_NS}}}]
             kh("apply", "-f", "-", inp=f"""
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
-metadata: {{name: {c['name']}-log-shipper, namespace: {c['ns']}}}
+metadata: {{name: {c['rel']}-log-shipper, namespace: {c['ns']}}}
 rules: [{{apiGroups: [""], resources: [pods], verbs: [get, list, watch]}}]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
-metadata: {{name: {c['name']}-log-shipper, namespace: {c['ns']}}}
-roleRef: {{apiGroup: rbac.authorization.k8s.io, kind: Role, name: {c['name']}-log-shipper}}
-subjects: [{{kind: ServiceAccount, name: {c['name']}-log-shipper, namespace: {LOGS_NS}}}]
+metadata: {{name: {c['rel']}-log-shipper, namespace: {c['ns']}}}
+roleRef: {{apiGroup: rbac.authorization.k8s.io, kind: Role, name: {c['rel']}-log-shipper}}
+subjects: [{{kind: ServiceAccount, name: {c['rel']}-log-shipper, namespace: {LOGS_NS}}}]
 """)
             kh("create", "secret", "generic", f"{c['name']}-chlog-writer", f"--from-literal=password={c['cred']['password']}", ns=LOGS_NS)
-        # The shippers, from the published chart, as the identity that holds only what the preset needs.
+        # The shippers, from the chart (published, or this checkout's on a pull request), as the identity that holds only what the preset needs.
         for c in (a, b):
             r = install_shipper(c)
-            check(r.returncode == 0, f"{c['name']}: the published otel-collector-daemonset {SHIPPER_VERSION} installs with the six inputs ({r.stderr.strip()[-300:] or 'ok'})")
+            check(r.returncode == 0, f"{c['name']}: {CHART_WHAT} installs with the six inputs, in its release namespace ({r.stderr.strip()[-300:] or 'ok'})")
         for c in (a, b):
-            kh("rollout", "status", f"ds/{c['name']}-log-shipper", "--timeout=300s", ns=LOGS_NS)
+            kh("rollout", "status", f"ds/{c['rel']}-log-shipper", "--timeout=300s", ns=LOGS_NS)
         info("both shippers are running")
         # NetworkPolicy: say whether this CNI enforces it (the rule is applied either way).
         r = kh("run", "np-probe", "--rm", "-i", "--restart=Never", f"--image={BUSY}", "--image-pull-policy=IfNotPresent", "-n", "default", "--",

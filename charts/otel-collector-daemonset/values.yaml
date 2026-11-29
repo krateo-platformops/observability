@@ -4,7 +4,8 @@ global: {}
   # directory, so a recreated child starts with a fresh one.
 
 # Where every namespaced object this chart renders goes: the agent's <release>-local Service, the audit
-# collector's four objects and the tenantShipper's three. Empty: the release namespace, as before. The
+# collector's four objects and the tenantShipper's three. Empty: the release namespace, as before, and
+# that is how the platform installs the shipper (the release is in krateo-tenant-logs). Optional. The
 # upstream subchart has its own opentelemetry-collector.namespaceOverride; with the host agent on, set
 # both to the same value or neither (the render fails when they differ).
 namespaceOverride: ""
@@ -16,21 +17,30 @@ hostAgent:
   enabled: true
 
 # THE TENANT SHIPPER (templates/tenant-shipper.yaml): the platform's per-child log shipper. Off by
-# default. On, this chart renders three objects in namespaceOverride and nothing else, all named
-# <childName>-log-shipper: a ServiceAccount, a ConfigMap and a DaemonSet. The DaemonSet reads
+# default. On, this chart renders three objects in the release namespace (or namespaceOverride) and
+# nothing else, all named <release>-log-shipper: a ServiceAccount, a ConfigMap and a DaemonSet. The
+# release name is the first 37 characters of the platform's <owner>-<child>, a dash and ten hex digits of a
+# hash, at most 48 characters (a longer one fails the render), so the name is at most 60. Pod labels: app.kubernetes.io/name=otel-collector-tenant-shipper and
+# app.kubernetes.io/instance=<release>. The DaemonSet reads
 # /var/log/pods/<tenantNamespace>_*/*/*.log on each node, maps the host pod to the child's virtual pod
 # and namespace, and inserts into the child's ClickHouse as chlog-writer (INSERT on otel_logs only).
 # ISOLATION IS CONFIGURATION: the pod mounts all of /var/log/pods and the glob is its only filter.
-# What the platform sets (selfservice), and nothing else exists as a value:
-#   enabled: true, hostAgent.enabled: false, namespaceOverride: <the platform's shipper namespace>
-#   tenantNamespace: the child's host namespace, e.g. tenant-ada
-#   childName:       a DNS label of at most 40 characters
+# The keys below are empty while the shipper is off; when it is on, the first four are required (the
+# render fails naming the one that is missing), and none is read otherwise:
+#   tenantNamespace: the child's host namespace, e.g. tenant-ada. The glob is built from it.
+#   childName:       the child's name, a DNS label of at most 40 characters. It names no object; it is
+#                    a label (observability.krateo.io/child-name) on them.
 #   endpoint:        host:port of the child's ClickHouse native port (no scheme, no userinfo), whose
 #                    namespace segment is tenantNamespace, e.g. ada-clickhouse.tenant-ada.svc:9000
-#   secretName:      a Secret in namespaceOverride with the user's password under the key `password`
+#   secretName:      a Secret in the shipper's namespace with the user's password under the key `password`
+#   resources:       optional; empty means 50m/128Mi requests and 250m/256Mi limits
+# global.compositionId (injected by core-provider, not set by hand) is required too.
 tenantShipper:
   enabled: false
-  # Optional. Empty: 50m/128Mi requests and 250m/256Mi limits.
+  tenantNamespace: ""
+  childName: ""
+  endpoint: ""
+  secretName: ""
   resources: {}
 
 # NODE-LOCAL Service (templates/service-local.yaml): <release>-local, ClusterIP with
