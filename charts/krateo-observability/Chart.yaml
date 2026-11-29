@@ -330,7 +330,12 @@ type: application
 # clickhouse-user-credentials.yaml cover it like every other user. NEW ENV VARIABLE: ClickHouse rolls
 # ONCE on every instance that takes this version (the platform's and each child's). Nothing uses the
 # user until a shipper is configured, and the grants of every other user are unchanged.
-version: 0.1.63
+# 0.1.64: sre-krateo-composition-reconcile-error no longer counts the CompositionDefinition controller's
+# "Reconciler error" lines for a definition whose latest Ready (status, reason) is failed-class, so one
+# failing definition opens one incident (sre-krateo-definition-not-ready), not two. Everything else it
+# counted it still counts. The failed list in the where is held to core-provider's registry by
+# hack/check-cd-ready-reasons.py. Alert change only; no template, image or value-path change.
+version: 0.1.64
 appVersion: "3.5.0"
 dependencies:
   - name: clickstack

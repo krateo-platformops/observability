@@ -6,7 +6,11 @@
 #  2. that gate is shown refusing a table with an extra healthy reason, and the other cases
 #     (tests/check-cd-ready-reasons.py, offline);
 #  3. both rendered `where` clauses are run in ClickHouse over synthetic definition rows, and every
-#     other default log Alert is shown to count none of them (tests/definition-alerts-docker.py).
+#     other default log Alert is shown to count none of them (tests/definition-alerts-docker.py);
+#  4. one failing definition opens one incident: sre-krateo-composition-reconcile-error leaves out the
+#     CompositionDefinition controller's lines for a definition with a failed-class Ready, and counts
+#     every other reconcile error (tests/reconcile-error-dedup-docker.py). Its failed list is held to
+#     the registry by the gate in 1.
 #
 # It is a separate workflow on purpose. lint.yaml is the org-wide canonical chart-repo lint,
 # identical across every krateo-* chart repo.
@@ -22,6 +26,7 @@ on:
       - "hack/core-provider-pin.yaml"
       - "tests/check-cd-ready-reasons.py"
       - "tests/definition-alerts-docker.py"
+      - "tests/reconcile-error-dedup-docker.py"
       - "tests/fixtures/cd-ready-reasons-2.13.136-ready-rows.json"
       - "tests/fixtures/otel_logs.sql"
       - ".github/workflows/check-definition-alerts.yaml"
@@ -34,6 +39,7 @@ on:
       - "hack/core-provider-pin.yaml"
       - "tests/check-cd-ready-reasons.py"
       - "tests/definition-alerts-docker.py"
+      - "tests/reconcile-error-dedup-docker.py"
       - "tests/fixtures/cd-ready-reasons-2.13.136-ready-rows.json"
       - "tests/fixtures/otel_logs.sql"
   workflow_dispatch:
@@ -73,3 +79,5 @@ jobs:
         run: helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
       - name: Run both where clauses in ClickHouse
         run: python3 tests/definition-alerts-docker.py .
+      - name: One failing definition, one alert
+        run: python3 tests/reconcile-error-dedup-docker.py .

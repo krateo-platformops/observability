@@ -546,6 +546,24 @@ core-provider logs both whenever it restarts. On krateo-057 they were every matc
 conflicts it re-queues too. 0.1.33 excludes both messages, in `err` or `error`. Over the same 4 days
 what still fires is a CompositionDefinition stuck waiting for its compositions to delete, in 10 windows.
 
+## `sre-krateo-composition-reconcile-error` and failed definitions (0.1.64)
+
+One failing CompositionDefinition used to open two incidents. core-provider requeues a definition it
+refused for a failed Ready reason (ValuesSchemaMissing, Unavailable, ...) with error backoff by design,
+so it logs `Reconciler error` about 1.4 times a minute for it, and `sre-krateo-definition-not-ready`
+already fires on the same definition. A reconcile-error line for the CompositionDefinition controller
+(`controllerKind`) is now left out when its definition (the line's `namespace` and `name`) has, at its
+latest pull of the last 35 minutes, a Ready (status, reason) in the failed list: the alert counts nothing
+it did not, and definition-not-ready owns those. The line does not carry the reason as a field, only
+inside `err`, so the reason comes from the pull and never from the message text.
+
+Still counted: any other controller's line (compositions, other providers), and a definition whose Ready
+is converging (Creating, Deleting, NotObserved), healthy, a pair the registry does not list, with no pull
+in 35 minutes, or recovered since (latest pull not failed). The failed list is the registry's
+(`docs/cd-ready-reasons.json` at the tag in `hack/core-provider-pin.yaml`, verdict `failed`), and
+`hack/check-cd-ready-reasons.py` fails when it differs. A reason the registry does not list yet is
+counted by both alerts until the list learns it. Tested in `tests/reconcile-error-dedup-docker.py`.
+
 ## `sre-rest-controller-vendor-5xx` (0.1.50)
 
 A vendor's API answering 5xx to the generated REST controllers: the Deployments that run

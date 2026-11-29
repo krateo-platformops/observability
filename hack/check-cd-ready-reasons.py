@@ -11,6 +11,12 @@ Ready whose status is not True and whose (status, reason) is NOT IN a list of pa
     status that is not True (or the alert would be silent on it);
   - the where holds the `status != 'True'` clause.
 
+It holds the failed list of sre-krateo-composition-reconcile-error to the table too: that alert leaves out
+the CompositionDefinition controller's "Reconciler error" lines for a definition whose latest Ready
+(status, reason) is IN the list, so definition-not-ready owns those and one failing definition opens
+one incident. The list is exactly the table's failed Ready pairs: a failed pair missing from it counts
+twice (both alerts fire), one that is not failed there hides a reconcile error nothing else reports.
+
 It also holds defaultAlerts.definitionConvergenceBounds, the bounds of sre-krateo-definition-converging-too-long,
 to the table: every Ready reason whose verdict is converging, or whose clearance kind is `next pass`,
 has a bound with the table's status, and a bound names no other reason. A new converging or next-pass
@@ -36,6 +42,7 @@ import urllib.request
 import yaml
 
 ALERT = "sre-krateo-definition-not-ready"
+RECONCILE = "sre-krateo-composition-reconcile-error"
 PIN = "hack/core-provider-pin.yaml"
 VALUES = "charts/krateo-observability/values.yaml"
 URL = "https://raw.githubusercontent.com/krateo-platformops/core-provider/{tag}/docs/cd-ready-reasons.json"
@@ -125,6 +132,25 @@ def alert_list(root, values=None):
     return set(items)
 
 
+def reconcile_failed_list(root, values=None):
+    """The (status, reason) pairs of the failed list in the where of RECONCILE. Fails when the where
+    has no exclusion of the CompositionDefinition controller's lines by that list."""
+    values = yaml.safe_load((pathlib.Path(values) if values else root / VALUES).read_text())
+    alerts = [a for a in values["defaultAlerts"]["alerts"] if a["name"] == RECONCILE]
+    if len(alerts) != 1:
+        raise SystemExit(f"FAIL {len(alerts)} alerts named {RECONCILE} in {VALUES}")
+    where = alerts[0]["where"]
+    if "AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionDefinition' AND " not in where:
+        raise SystemExit(f"FAIL the where of {RECONCILE} has no `AND NOT (controllerKind = 'CompositionDefinition' AND ...)` exclusion: one failing definition would open two incidents")
+    found = re.findall(r"\(JSONExtractString\(r, 'status'\), JSONExtractString\(r, 'reason'\)\) IN \(((?:\('[^']*', '[^']*'\)(?:, )?)+)\)", where)
+    if len(found) != 1:
+        raise SystemExit(f"FAIL {len(found)} `(status, reason) IN ((...))` failed lists in the where of {RECONCILE}")
+    items = re.findall(r"\('([^']*)', '([^']*)'\)", found[0])
+    if len(items) != len(set(items)) or not items:
+        raise SystemExit(f"FAIL the failed list {items} is empty or repeats a pair")
+    return set(items)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=str(pathlib.Path(__file__).resolve().parent.parent))
@@ -146,6 +172,13 @@ def main():
         print(f"FAIL converging or unevaluated in the table, missing from the alert's list (it would fire on them): {missing}")
     if extra:
         print(f"FAIL on the alert's list, not a converging or unevaluated Ready pair in the table (it would stay silent on them): {extra}")
+    have_f = reconcile_failed_list(root, a.values)
+    print(f"{RECONCILE} excludes {len(have_f)} failed pairs; the table has {len(bad)}")
+    f_missing, f_extra = sorted(bad - have_f), sorted(have_f - bad)
+    if f_missing:
+        print(f"FAIL failed in the table, missing from {RECONCILE}'s exclusion (both alerts would fire on it): {f_missing}")
+    if f_extra:
+        print(f"FAIL in {RECONCILE}'s exclusion, not a failed Ready pair in the table (its reconcile errors would be hidden): {f_extra}")
     need, have_b = needs_bound(text), bounds(root, a.values)
     print(f"{len(need)} converging or next-pass Ready reasons need a bound; {len(have_b)} have one")
     nob = sorted(set(need) - set(have_b))
@@ -157,9 +190,10 @@ def main():
         print(f"FAIL a bound for a reason that is not converging or next-pass in the table: {stale}")
     if wrong:
         print(f"FAIL a bound whose status is not the table's: {wrong}")
-    if missing or extra or nob or stale or wrong:
+    if missing or extra or nob or stale or wrong or f_missing or f_extra:
         sys.exit(1)
     print("ok   every converging and next-pass reason has a bound, with the table's status")
+    print(f"ok   {RECONCILE}'s failed list is the table's failed Ready pairs")
     print("ok   the alert's (status, reason) list is the table's converging and unevaluated Ready pairs; healthy rows are True, failed rows are not")
 
 
