@@ -390,13 +390,21 @@ Wraps the same upstream chart in `daemonset` mode, stock
   `sre-clickhouse-disk-headroom` (krateo-observability 0.1.60) reads the first. It needs no kubelet, so
   a child has it too. Only the agent on ClickHouse's node scrapes (a `spec.nodeName` selector); the
   `Disk*` rows are not used, they read `nan` in `system.asynchronous_metrics`.
-- **Tenant shipper** (`tenantShipper`, 0.1.41, off by default): the platform's per-child log shipper. With
-  `tenantShipper.enabled` the chart renders EXACTLY three objects, in `namespaceOverride` (the platform's
-  `krateo-tenant-logs`): ServiceAccount, ConfigMap and DaemonSet `<childName>-log-shipper`. No Service,
-  Secret, Role, ClusterRole or NetworkPolicy, no hostPort, no hostNetwork. The DaemonSet reads
+- **Tenant shipper** (`tenantShipper`, 0.1.41, named from the release since 0.1.42, off by default): the platform's
+  per-child log shipper. The platform installs it as a composition of this chart in `krateo-tenant-logs`, one
+  release per child, so the release namespace is the shipper's namespace. With `tenantShipper.enabled` the
+  chart renders EXACTLY three objects, all named `<release>-shipper`: ServiceAccount, ConfigMap and
+  DaemonSet. The release name is the first 42 characters of `<owner>-<child>`, a dash and ten hex digits of a
+  hash, at most 53 characters, so the objects' name is at most 61 (a 63-character label value and a DNS label
+  both fit). Pod labels, the two a NetworkPolicy relies on: `app.kubernetes.io/name=otel-collector-tenant-shipper`
+  and `app.kubernetes.io/instance=<release>`; also `observability.krateo.io/tenant-namespace` and
+  `observability.krateo.io/child-name`. The RoleBinding the platform creates in the child's host namespace has
+  as subject the ServiceAccount `<release>-shipper` in the release namespace. No Service, Secret, Role,
+  ClusterRole or NetworkPolicy, no hostPort, no hostNetwork. The DaemonSet reads
   `/var/log/pods/<tenantNamespace>_*/*/*.log` on each node (`_` ends the namespace, so `tenant-a_` does not
   match `tenant-ab`), starts at the beginning of each file, and keeps its position in
-  `/var/lib/otelcol-tenant/<childName>-<compositionId>` on the node. k8sattributes watches that one
+  `/var/lib/otelcol-tenant/<release>-<compositionId>` on the node (readable there, unique per child by the
+  release and per composition by its id, so a recreated child starts fresh). k8sattributes watches that one
   namespace and reads exactly two pod annotations, `vcluster.loft.sh/name` and `vcluster.loft.sh/namespace`;
   the child then sees its own pod and namespace names (the host pod name is kept as `host.pod.name`), a
   pod without them is dropped, and only `k8s.pod.name`, `k8s.namespace.name`, `k8s.container.name`,
@@ -410,32 +418,35 @@ Wraps the same upstream chart in `daemonset` mode, stock
   only filter. What protects it is that tenants have no RBAC in the shipper namespace, the platform's
   hostPath allowlist for that namespace, and these tests.
 
-  What the platform sets, and nothing else exists as a value:
+  The keys, declared in `values.yaml` (empty while the shipper is off, so a tool that reads the file sees
+  them); the first four are required when it is on and the render names the one that is missing:
 
   ```yaml
-  namespaceOverride: krateo-tenant-logs
   hostAgent: {enabled: false}            # the node agent must not render beside the shipper
-  global: {compositionId: <injected by core-provider>}
+  global: {compositionId: <injected by core-provider>}   # required too
   tenantShipper:
     enabled: true
     tenantNamespace: tenant-ada          # the child's host namespace; the glob is built from it
-    childName: ada                       # DNS label, at most 40 characters
+    childName: ada                       # DNS label, at most 40 characters; a label on the objects, names none
     endpoint: ada-clickhouse.tenant-ada.svc:9000   # no scheme, no userinfo; second label = tenantNamespace
-    secretName: ada-chlog-writer         # in namespaceOverride, key `password`
-    # resources: {}                      # optional; default 50m/128Mi requests, 250m/256Mi limits
+    secretName: ada-chlog-writer         # in the shipper's namespace, key `password`
+    resources: {}                        # optional; empty means 50m/128Mi requests, 250m/256Mi limits
+                                         # (requests and limits, cpu and memory, as quantity strings)
   ```
 
   `hostAgent.enabled` (default true) is the `Chart.yaml` condition of the opentelemetry-collector
-  dependency. `namespaceOverride` now moves every namespaced object of this chart, `<release>-local` and the
-  audit objects included; with the node agent on it must equal `opentelemetry-collector.namespaceOverride`
-  (the render fails otherwise). The schema is closed and has no `default`, so a typo is a render error and
-  nothing is stamped into an existing instance. What the platform must create itself: a Role and
+  dependency. `namespaceOverride` (optional, empty is the release namespace) moves every namespaced object of
+  this chart, `<release>-local` and the audit objects included; with the node agent on it must equal
+  `opentelemetry-collector.namespaceOverride` (the render fails otherwise), and a shipper whose namespace
+  is `tenantNamespace` is refused. The schema is closed, has patterns that accept the empty form, and has
+  no `default` and no `if/then`: core-provider turns it into a CRD, which cannot carry `if/then`, so the
+  required-when-enabled rule is in the template. What the platform must create itself: a Role and
   RoleBinding in the child's host namespace (`pods` get, list, watch, for the shipper's ServiceAccount),
   an ingress rule to the child's ClickHouse on 9000, and the Secret. The shipper reads whole pod objects, so
   the child's ServiceAccount tokens must not be pod annotations (vcluster `useSecretsForSATokens`).
-  `tests/tenant-shipper-render.py` (render, schema, refusals) and `tests/tenant-shipper-docker.py` (the
-  rendered config in the pinned image, then against a real ClickHouse) run in workflow
-  `check-tenant-shipper`.
+  `tests/tenant-shipper-render.py` (render, names at the 53-character worst case, schema, refusals),
+  `tests/tenant-shipper-docker.py` (the rendered config in the pinned image, then against a real
+  ClickHouse) and `tests/tenant-shipper-kind.py` (vcluster children on kind) check it.
 - **Child mode** (0.1.39): `opentelemetry-collector.mode: deployment`, for a cluster whose baseline Pod
   Security Standard refuses the daemonset's hostPath volumes and hostPorts (a vcluster child). One
   Deployment takes OTLP and writes it to that cluster's ClickHouse; it reads no node. No new value:

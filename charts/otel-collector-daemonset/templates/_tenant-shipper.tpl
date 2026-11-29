@@ -26,8 +26,8 @@ character, a missing value. These refuse the combinations.
 {{- fail (printf "tenantShipper.%s is required when tenantShipper.enabled is true." $k) }}
 {{- end }}
 {{- end }}
-{{- if not .Values.namespaceOverride }}
-{{- fail "namespaceOverride is required when tenantShipper.enabled is true: the shipper's objects go in the platform's shipper namespace, never in the release namespace." }}
+{{- if gt (len .Release.Name) 53 }}
+{{- fail (printf "the release name %q is longer than 53 characters (Helm's own limit): <release>-shipper names the DaemonSet, ServiceAccount and ConfigMap." .Release.Name) }}
 {{- end }}
 {{- if not (.Values.global).compositionId }}
 {{- fail "global.compositionId is required when tenantShipper.enabled is true: it keys the shipper's checkpoint directory on the node. core-provider injects it into a composition's values." }}
@@ -35,8 +35,8 @@ character, a missing value. These refuse the combinations.
 {{- if has $ts.tenantNamespace (list "krateo-system" "kube-system" "kube-public" "kube-node-lease" "default" "krateo-tenant-logs") }}
 {{- fail (printf "tenantShipper.tenantNamespace %q is a platform namespace: the shipper reads one child's host namespace only." $ts.tenantNamespace) }}
 {{- end }}
-{{- if eq $ts.tenantNamespace .Values.namespaceOverride }}
-{{- fail "namespaceOverride equals tenantShipper.tenantNamespace: a shipper must never run in the tenant's own namespace." }}
+{{- if eq $ts.tenantNamespace (include "otel-collector-daemonset.namespace" .) }}
+{{- fail (printf "the shipper would render in %q, which is tenantShipper.tenantNamespace: a shipper must never run in the tenant's own namespace. Install the release in the platform's shipper namespace (or set namespaceOverride)." $ts.tenantNamespace) }}
 {{- end }}
 {{- $host := first (splitList ":" $ts.endpoint) }}
 {{- $parts := splitList "." $host }}
@@ -56,10 +56,12 @@ character, a missing value. These refuse the combinations.
 {{- end }}
 
 {{/*
-The shipper's name, shared by its three objects.
+The shipper's name, shared by its three objects: <release>-shipper. The release name is the platform's
+<owner>-<child> prefix plus a hash and is at most 53 characters (Helm's limit), so the name is at most 61:
+inside the 63 of a label value, and of a DNS label wherever one is needed. childName names no object.
 */}}
 {{- define "otel-collector-daemonset.tenantShipperName" -}}
-{{- printf "%s-log-shipper" .Values.tenantShipper.childName -}}
+{{- printf "%s-shipper" .Release.Name -}}
 {{- end }}
 
 {{/*
@@ -68,7 +70,7 @@ a NetworkPolicy or a Role may rely on.
 */}}
 {{- define "otel-collector-daemonset.tenantShipperSelector" -}}
 app.kubernetes.io/name: otel-collector-tenant-shipper
-app.kubernetes.io/instance: {{ .Values.tenantShipper.childName }}
+app.kubernetes.io/instance: {{ .Release.Name }}
 component: tenant-shipper
 {{- end }}
 {{- define "otel-collector-daemonset.tenantShipperLabels" -}}
@@ -76,6 +78,7 @@ component: tenant-shipper
 app.kubernetes.io/part-of: krateo
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 observability.krateo.io/tenant-namespace: {{ .Values.tenantShipper.tenantNamespace }}
+observability.krateo.io/child-name: {{ .Values.tenantShipper.childName }}
 {{- end }}
 
 {{/*

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """otel-collector-daemonset's tenantShipper preset renders what it promises, and refuses what it must.
 
-The platform's per-child log shipper (0.1.41): three objects in namespaceOverride, two hostPaths,
+The platform's per-child log shipper (0.1.41, names from the release in 0.1.42): three objects in the release namespace, two hostPaths,
 one glob, one INSERT-only ClickHouse user. `helm template` is the only instrument here (no cluster,
 no image); tests/tenant-shipper-docker.py runs the rendered config in the pinned collector image.
 
@@ -52,13 +52,18 @@ BASE_REF = os.environ.get("BASE_REF", "origin/main")
 HELM = os.environ.get("HELM", "helm")  # the Helm 3 binary
 NS = "krateo-system"
 LOGS_NS = "krateo-tenant-logs"
+# The platform's release name: the first 42 characters of <owner>-<child>, a dash and ten hex digits of a hash,
+# at most 53 characters (Helm's limit). The shipper's objects are named <release>-shipper.
+REL = "tenant-ada-3f9a1c2b4d"
+SHIP = f"{REL}-shipper"
+REL53 = "x" * 39 + "-ca-" + "0123456789"
+assert len(REL53) == 53
 CLUSTER_SCOPED = {"ClusterRole", "ClusterRoleBinding", "Namespace", "PersistentVolume", "StorageClass",
                   "CustomResourceDefinition", "ValidatingWebhookConfiguration", "MutatingWebhookConfiguration",
                   "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding", "PriorityClass"}
 POD_SPEC = {"Pod": ("spec",), "Deployment": ("spec", "template", "spec"), "DaemonSet": ("spec", "template", "spec"),
             "StatefulSet": ("spec", "template", "spec"), "Job": ("spec", "template", "spec")}
 SHIPPER = {
-    "namespaceOverride": LOGS_NS,
     "hostAgent": {"enabled": False},
     "global": {"compositionId": "0a1b2c3d-1111-2222-3333-444455556666"},
     "tenantShipper": {"enabled": True, "tenantNamespace": "tenant-ada", "childName": "ada",
@@ -99,9 +104,12 @@ class Chart:
     def __init__(self, path, release="ds"):
         self.path, self.release = path, release
 
-    def render(self, values=None, sets=(), helm=None, files=()):
+    def render(self, values=None, sets=(), helm=None, files=(), release=None, namespace=None):
+        """A values dict with a tenantShipper key is the platform's install: the release is in krateo-tenant-logs."""
         tmp = None
-        args = [helm or HELM, "template", self.release, str(self.path), "-n", NS]
+        shipper = "tenantShipper" in (values or {})
+        args = [helm or HELM, "template", release or (REL if shipper else self.release), str(self.path), "-n",
+                namespace or (LOGS_NS if shipper else NS)]
         if values is not None:
             tmp = tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False)
             yaml.safe_dump(values, tmp)
@@ -207,9 +215,13 @@ def test_namespaces(new):
     check(r.returncode == 0, f"shipper: renders ({r.stderr.strip()[-160:] or 'ok'})")
     seen, wrong = namespaces(docs, LOGS_NS)
     counts["objects walked"] += seen
-    check(kinds(docs) == [("ConfigMap", "ada-log-shipper"), ("DaemonSet", "ada-log-shipper"), ("ServiceAccount", "ada-log-shipper")],
-          f"shipper: exactly a ConfigMap, a DaemonSet and a ServiceAccount, all <childName>-log-shipper ({kinds(docs)})")
-    check(not wrong and seen == 3, f"shipper: all {seen} objects are in namespaceOverride {LOGS_NS} ({wrong or 'none elsewhere'})")
+    check(kinds(docs) == [("ConfigMap", SHIP), ("DaemonSet", SHIP), ("ServiceAccount", SHIP)],
+          f"shipper: exactly a ConfigMap, a DaemonSet and a ServiceAccount, all <release>-shipper ({kinds(docs)})")
+    check(not wrong and seen == 3, f"shipper: all {seen} objects are in the release namespace {LOGS_NS}, with no namespaceOverride set ({wrong or 'none elsewhere'})")
+    r = new.render(merge(SHIPPER, {"namespaceOverride": "elsewhere"}))
+    seen2, wrong2 = namespaces(docs_of(r), "elsewhere")
+    counts["objects walked"] += seen2
+    check(r.returncode == 0 and seen2 == 3 and not wrong2, f"shipper: an optional namespaceOverride is honoured ({wrong2 or 'all 3 in elsewhere'})")
     check(not any(d["kind"] in CLUSTER_SCOPED for d in docs), "shipper: nothing cluster-scoped is rendered")
 
     every = {"auditCollector": {"enabled": True}, "namespaceOverride": "elsewhere",
@@ -242,7 +254,7 @@ def test_umbrella(root, tmp):
     (um / "templates").mkdir(parents=True)
     (um / "Chart.yaml").write_text(yaml.safe_dump({
         "apiVersion": "v2", "name": "umbrella", "version": "0.0.1",
-        "dependencies": [{"name": "otel-collector-daemonset", "version": "0.1.41",
+        "dependencies": [{"name": "otel-collector-daemonset", "version": yaml.safe_load((root / CHART / "Chart.yaml").read_text())["version"],
                           "repository": f"file://{root / CHART}"}]}))
     r = subprocess.run([HELM, "dependency", "update", "--skip-refresh", str(um)], capture_output=True, text=True)
     if not check(r.returncode == 0, f"umbrella: the dependency resolves ({(r.stderr.strip() or r.stdout.strip())[-160:]})"):
@@ -251,7 +263,7 @@ def test_umbrella(root, tmp):
     own = {k: v for k, v in SHIPPER.items() if k != "global"}
     values = {"global": SHIPPER["global"], "otel-collector-daemonset": own}
     base = chart.render(values)
-    check(base.returncode == 0 and "ada-log-shipper" in base.stdout,
+    check(base.returncode == 0 and "-shipper" in base.stdout,
           f"umbrella: the platform's five values and two constants render the shipper ({base.stderr.strip()[-200:] or 'ok'})")
     if base.returncode:
         return
@@ -293,7 +305,7 @@ def test_umbrella(root, tmp):
 
 def test_config_and_pod(new, root):
     docs = docs_of(new.render(SHIPPER))
-    cfg, raw = relay_of(docs, "ada-log-shipper")
+    cfg, raw = relay_of(docs, SHIP)
     flog = cfg["receivers"]["filelog"]
     check(list(cfg["receivers"]) == ["filelog"], f"config: filelog is the only receiver ({list(cfg['receivers'])})")
     check(flog["include"] == ["/var/log/pods/tenant-ada_*/*/*.log"], f"config: the one glob is built from tenantNamespace ({flog['include']})")
@@ -340,7 +352,7 @@ def test_config_and_pod(new, root):
     ds = next(d for d in docs if d["kind"] == "DaemonSet")
     spec = ds["spec"]["template"]["spec"]
     hp = [(v["name"], v["hostPath"]["path"]) for v in spec["volumes"] if "hostPath" in v]
-    check(sorted(p for _, p in hp) == sorted(["/var/log/pods", "/var/lib/otelcol-tenant/ada-0a1b2c3d-1111-2222-3333-444455556666"]) and len(hp) == 2,
+    check(sorted(p for _, p in hp) == sorted(["/var/log/pods", f"/var/lib/otelcol-tenant/{REL}-0a1b2c3d-1111-2222-3333-444455556666"]) and len(hp) == 2,
           f"pod: exactly two hostPath volumes ({[p for _, p in hp]})")
     for forbidden in ("/", "/var/lib/docker/containers", "/var/lib/otelcol"):
         check(forbidden not in [p for _, p in hp], f"pod: no hostPath volume at {forbidden}")
@@ -361,17 +373,17 @@ def test_config_and_pod(new, root):
     check(ctr["image"] == "otel/opentelemetry-collector-contrib:0.158.0" and ctr["command"] == ["/otelcol-contrib"],
           f"pod: the stock contrib image at appVersion ({ctr['image']})")
     check(ds["spec"]["template"]["metadata"]["annotations"]["checksum/config"]
-          and spec["serviceAccountName"] == "ada-log-shipper", "pod: checksum/config and its own ServiceAccount")
+          and spec["serviceAccountName"] == SHIP, "pod: checksum/config and its own ServiceAccount")
     labels = ds["spec"]["template"]["metadata"]["labels"]
-    check(labels["app.kubernetes.io/name"] == "otel-collector-tenant-shipper" and labels["app.kubernetes.io/instance"] == "ada"
-          and labels["observability.krateo.io/tenant-namespace"] == "tenant-ada", f"pod: the labels a NetworkPolicy relies on ({labels})")
+    check(labels["app.kubernetes.io/name"] == "otel-collector-tenant-shipper" and labels["app.kubernetes.io/instance"] == REL
+          and labels["observability.krateo.io/tenant-namespace"] == "tenant-ada" and labels["observability.krateo.io/child-name"] == "ada", f"pod: the labels a NetworkPolicy relies on ({labels})")
     # Two children, and one child recreated.
-    def ckpt(values):
-        d = next(x for x in docs_of(new.render(values)) if x["kind"] == "DaemonSet")
+    def ckpt(values, release=None):
+        d = next(x for x in docs_of(new.render(values, release=release)) if x["kind"] == "DaemonSet")
         return [v["hostPath"]["path"] for v in d["spec"]["template"]["spec"]["volumes"] if v["name"] == "checkpoint"][0]
     other = merge(SHIPPER, {"tenantShipper": {"tenantNamespace": "tenant-bob", "childName": "bob", "endpoint": "bob-clickhouse.tenant-bob.svc:9000"}})
     again = merge(SHIPPER, {"global": {"compositionId": "ffffffff-1111-2222-3333-444455556666"}})
-    paths = {ckpt(SHIPPER), ckpt(other), ckpt(again)}
+    paths = {ckpt(SHIPPER), ckpt(other, "tenant-bob-4a5b6c7d8e"), ckpt(again)}
     check(len(paths) == 3, f"pod: two children and one child with two compositionIds give three checkpoint paths ({sorted(paths)})")
     # Resources: the default, and an override within the schema.
     check(ctr["resources"] == {"requests": {"cpu": "50m", "memory": "128Mi"}, "limits": {"cpu": "250m", "memory": "256Mi"}}
@@ -393,6 +405,63 @@ def test_config_and_pod(new, root):
           and schema["additionalProperties"] is False, "schema: top level, tenantShipper and hostAgent are closed")
 
 
+# --- names: the longest release the platform makes, and two children with one name ----------------
+
+DNS_LABEL = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+LABEL_VALUE = re.compile(r"^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$")
+
+
+def label_values(d):
+    out = [("metadata.labels", v) for v in (d["metadata"].get("labels") or {}).values()]
+    spec = d.get("spec") or {}
+    out += [("selector.matchLabels", v) for v in ((spec.get("selector") or {}).get("matchLabels") or {}).values()]
+    out += [("template labels", v) for v in (((spec.get("template") or {}).get("metadata") or {}).get("labels") or {}).values()]
+    return out
+
+
+def test_names(new):
+    """The platform's release name is at most 53 characters; every name the preset derives from it must fit."""
+    r = new.render(SHIPPER, release=REL53)
+    docs = docs_of(r)
+    if not check(r.returncode == 0 and len(docs) == 3, f"names: a {len(REL53)}-character release renders three objects ({r.stderr.strip()[-120:] or 'ok'})"):
+        return
+    want = f"{REL53}-shipper"
+    check(all(d["metadata"]["name"] == want for d in docs) and len(want) == 61, f"names: every object is <release>-shipper, {len(want)} characters")
+    bad = [(d["kind"], d["metadata"]["name"]) for d in docs if len(d["metadata"]["name"]) > 63 or not DNS_LABEL.match(d["metadata"]["name"])]
+    check(not bad, f"names: every object name is a DNS label of at most 63 characters ({bad or 'all fit'})")
+    values = [(d["kind"], where, v) for d in docs for where, v in label_values(d)]
+    badv = [(k, w, v) for k, w, v in values if len(v) > 63 or not LABEL_VALUE.match(v)]
+    check(len(values) >= 15 and not badv, f"names: {len(values)} label values (object, selector and pod labels) are all valid and at most 63 characters ({badv or 'all fit'})")
+    ds = next(d for d in docs if d["kind"] == "DaemonSet")
+    check(ds["spec"]["selector"]["matchLabels"]["app.kubernetes.io/instance"] == REL53
+          and ds["spec"]["template"]["metadata"]["labels"]["app.kubernetes.io/instance"] == REL53, "names: the instance label is the whole release name")
+    spec = ds["spec"]["template"]["spec"]
+    vols = [v["name"] for v in spec["volumes"]] + [m["name"] for m in spec["containers"][0]["volumeMounts"]] + [spec["serviceAccountName"]]
+    check(all(len(v) <= 63 for v in vols), f"names: volume, mount and ServiceAccount references fit ({max(map(len, vols))} at most)")
+    path = next(v["hostPath"]["path"] for v in spec["volumes"] if v["name"] == "checkpoint")
+    leaf = path.rsplit("/", 1)[1]
+    check(len(leaf) <= 255 and path.startswith("/var/lib/otelcol-tenant/"), f"names: the checkpoint directory name is {len(leaf)} characters, inside a file name's 255")
+    # What the DaemonSet controller makes from the name: a pod name (<name>-<5>) and a ControllerRevision (<name>-<10>) are DNS
+    # subdomains of up to 253; the pod's hostname is its name cut at 63 by the kubelet.
+    check(len(want) + 6 <= 253 and len(want) + 11 <= 253, f"names: derived pod name ({len(want) + 6}) and ControllerRevision name ({len(want) + 11}) fit 253")
+    print(f"      note: a pod name of {len(want) + 6} characters is longer than 63; the kubelet cuts its hostname at 63. The e2e runs this release length.")
+    # Two children with the same name, and a collision-free pair.
+    one, two = "tenant-ada-1111111111", "tenant-ada-2222222222"
+    ra, rb = new.render(SHIPPER, release=one), new.render(merge(SHIPPER, {"global": {"compositionId": "ffffffff-1111-2222-3333-444455556666"}}), release=two)
+    da, db = docs_of(ra), docs_of(rb)
+    names_a, names_b = {d["metadata"]["name"] for d in da}, {d["metadata"]["name"] for d in db}
+    check(ra.returncode == 0 and rb.returncode == 0 and not (names_a & names_b), f"names: two releases with the same childName share no object name ({sorted(names_a)} / {sorted(names_b)})")
+    sel = lambda ds_: ds_["spec"]["selector"]["matchLabels"]
+    dsa, dsb = (next(d for d in x if d["kind"] == "DaemonSet") for x in (da, db))
+    check(sel(dsa) != sel(dsb) and sel(dsa)["app.kubernetes.io/instance"] == one and sel(dsb)["app.kubernetes.io/instance"] == two,
+          "names: and their selectors differ, so neither DaemonSet adopts the other's pods")
+    pa = lambda ds_: next(v["hostPath"]["path"] for v in ds_["spec"]["template"]["spec"]["volumes"] if v["name"] == "checkpoint")
+    check(pa(dsa) != pa(dsb), "names: and their checkpoint directories differ")
+    rc = new.render(SHIPPER, release=two)
+    same_comp = next(d for d in docs_of(rc) if d["kind"] == "DaemonSet")
+    check(pa(same_comp) != pa(dsa), "names: the same compositionId under two releases still gives two checkpoint directories")
+
+
 # --- 6: refusals ----------------------------------------------------------------------------------
 
 def refuse(new, label, values, needle, sets=()):
@@ -408,7 +477,7 @@ def test_refusals(new):
     refuse(new, "hostAgent and tenantShipper both on", merge(SHIPPER, {"hostAgent": {"enabled": True}}), "both true")
     refuse(new, "neither on", merge(SHIPPER, {"tenantShipper": {"enabled": False}}), "nothing would render")
     refuse(new, "auditCollector with the shipper", merge(SHIPPER, {"auditCollector": {"enabled": True}}), "auditCollector.enabled")
-    for key in ("namespaceOverride", "tenantShipper.tenantNamespace", "tenantShipper.childName", "tenantShipper.endpoint",
+    for key in ("tenantShipper.tenantNamespace", "tenantShipper.childName", "tenantShipper.endpoint",
                 "tenantShipper.secretName", "global.compositionId"):
         refuse(new, f"{key} missing", drop(SHIPPER, key), key.split(".")[-1])
     for bad in ("Bad_Name", "-ada", "ada-", "a" * 41, "ada.x", "ada/../x"):
@@ -425,7 +494,15 @@ def test_refusals(new):
     refuse(new, "endpoint in another namespace", merge(SHIPPER, {"tenantShipper": {"endpoint": "ada-clickhouse.tenant-bob.svc:9000"}}),
            "does not name a Service in")
     refuse(new, "endpoint with no namespace label", merge(SHIPPER, {"tenantShipper": {"endpoint": "clickhouse:9000"}}), "does not name a Service in")
-    refuse(new, "namespaceOverride equal to tenantNamespace", merge(SHIPPER, {"namespaceOverride": "tenant-ada"}), "tenant's own namespace")
+    r = new.render(SHIPPER, namespace="tenant-ada")
+    counts["refusals"] += 1
+    check(r.returncode != 0 and "tenant's own namespace" in r.stderr, "refused: the release installed in tenantNamespace (names 'tenant's own namespace')")
+    r = new.render(merge(SHIPPER, {"namespaceOverride": "tenant-ada"}))
+    counts["refusals"] += 1
+    check(r.returncode != 0 and "tenant's own namespace" in r.stderr, "refused: namespaceOverride equal to tenantNamespace")
+    r = new.render(SHIPPER, release="x" * 54)
+    counts["refusals"] += 1
+    check(r.returncode != 0, "refused: a release name of 54 characters (Helm's own limit, and the shipper's names would not fit)")
     refuse(new, "secretName not a name", merge(SHIPPER, {"tenantShipper": {"secretName": "Bad_Secret"}}), "secretName")
     for bad in ("Bad_ID", "a/b", "..", "a" * 64, ""):
         refuse(new, f"compositionId {bad[:12]!r}", merge(SHIPPER, {"global": {"compositionId": bad}}), "compositionId")
@@ -448,8 +525,8 @@ def test_helm4(new, helm4):
     if not check(a.returncode == 0 and b.returncode == 0, f"helm4: the shipper renders under both (rc {a.returncode}, {b.returncode}: {b.stderr.strip()[-160:]})"):
         return
     da, db = docs_of(a), docs_of(b)
-    ra, _ = relay_of(da, "ada-log-shipper")
-    rb, _ = relay_of(db, "ada-log-shipper")
+    ra, _ = relay_of(da, SHIP)
+    rb, _ = relay_of(db, SHIP)
     strip = lambda ds: [{**d, "data": {}} if d["kind"] == "ConfigMap" else d for d in ds]
     check(strip(da) == strip(db) and ra == rb and len(da) == 3, f"helm4: {len(da)} objects and the collector config are the same under Helm 3 and Helm 4")
 
@@ -466,6 +543,7 @@ def main():
         test_identity(root, new, tmp)
         test_namespaces(new)
         test_config_and_pod(new, root)
+        test_names(new)
         test_refusals(new)
         test_umbrella(root, tmp)
         if helm4:

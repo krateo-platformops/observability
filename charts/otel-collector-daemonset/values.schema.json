@@ -11,7 +11,7 @@
       "properties": {
         "compositionId": {
           "type": "string",
-          "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$",
+          "pattern": "^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)?$",
           "description": "Injected by core-provider. Keys the tenant shipper's checkpoint directory on the node. Required when tenantShipper.enabled."
         }
       }
@@ -619,7 +619,7 @@
     "namespaceOverride": {
       "type": "string",
       "pattern": "^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)?$",
-      "description": "Namespace of every namespaced object this chart renders. Empty: the release namespace. Required when tenantShipper.enabled."
+      "description": "Namespace of every namespaced object this chart renders. Empty: the release namespace. Optional."
     },
     "hostAgent": {
       "type": "object",
@@ -634,30 +634,30 @@
     "tenantShipper": {
       "type": "object",
       "additionalProperties": false,
-      "description": "The platform's per-child log shipper: three objects in namespaceOverride, reading one child's host namespace and inserting into that child's ClickHouse.",
+      "description": "The platform's per-child log shipper: three objects named <release>-shipper in the release namespace (or namespaceOverride), reading one child's host namespace and inserting into that child's ClickHouse.",
       "properties": {
         "enabled": {
           "type": "boolean"
         },
         "tenantNamespace": {
           "type": "string",
-          "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$",
-          "description": "The child's host namespace. The filelog glob is built from it."
+          "pattern": "^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)?$",
+          "description": "The child's host namespace. The filelog glob is built from it. Empty while the shipper is off; required when it is on (the render fails otherwise)."
         },
         "childName": {
           "type": "string",
-          "pattern": "^[a-z0-9]([-a-z0-9]{0,38}[a-z0-9])?$",
-          "description": "A DNS label of at most 40 characters. Every object is named <childName>-log-shipper."
+          "pattern": "^([a-z0-9]([-a-z0-9]{0,38}[a-z0-9])?)?$",
+          "description": "The child's name, a DNS label of at most 40 characters. Names no object: it is a label on them. Required when the shipper is on."
         },
         "endpoint": {
           "type": "string",
-          "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?:[0-9]{1,5}$",
-          "description": "host:port of the child's ClickHouse native port. No scheme, no userinfo. The second DNS label must be tenantNamespace."
+          "pattern": "^([a-z0-9]([-a-z0-9.]*[a-z0-9])?:[0-9]{1,5})?$",
+          "description": "host:port of the child's ClickHouse native port. No scheme, no userinfo. The second DNS label must be tenantNamespace. Required when the shipper is on."
         },
         "secretName": {
           "type": "string",
-          "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$",
-          "description": "A Secret in namespaceOverride with the ClickHouse password under the key `password`."
+          "pattern": "^([a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)?$",
+          "description": "A Secret in the shipper's namespace with the ClickHouse password under the key `password`. Required when the shipper is on."
         },
         "resources": {
           "type": "object",
@@ -669,28 +669,12 @@
               "additionalProperties": false,
               "properties": {
                 "cpu": {
-                  "anyOf": [
-                    {
-                      "type": "string",
-                      "pattern": "^[0-9]+(\\.[0-9]+)?(m|k|Ki|M|Mi|G|Gi|T|Ti)?$"
-                    },
-                    {
-                      "type": "number",
-                      "minimum": 0
-                    }
-                  ]
+                  "type": "string",
+                  "pattern": "^[0-9]+(\\.[0-9]+)?(m|k|Ki|M|Mi|G|Gi|T|Ti)?$"
                 },
                 "memory": {
-                  "anyOf": [
-                    {
-                      "type": "string",
-                      "pattern": "^[0-9]+(\\.[0-9]+)?(m|k|Ki|M|Mi|G|Gi|T|Ti)?$"
-                    },
-                    {
-                      "type": "number",
-                      "minimum": 0
-                    }
-                  ]
+                  "type": "string",
+                  "pattern": "^[0-9]+(\\.[0-9]+)?(m|k|Ki|M|Mi|G|Gi|T|Ti)?$"
                 }
               }
             },
@@ -699,28 +683,12 @@
               "additionalProperties": false,
               "properties": {
                 "cpu": {
-                  "anyOf": [
-                    {
-                      "type": "string",
-                      "pattern": "^[0-9]+(\\.[0-9]+)?(m|k|Ki|M|Mi|G|Gi|T|Ti)?$"
-                    },
-                    {
-                      "type": "number",
-                      "minimum": 0
-                    }
-                  ]
+                  "type": "string",
+                  "pattern": "^[0-9]+(\\.[0-9]+)?(m|k|Ki|M|Mi|G|Gi|T|Ti)?$"
                 },
                 "memory": {
-                  "anyOf": [
-                    {
-                      "type": "string",
-                      "pattern": "^[0-9]+(\\.[0-9]+)?(m|k|Ki|M|Mi|G|Gi|T|Ti)?$"
-                    },
-                    {
-                      "type": "number",
-                      "minimum": 0
-                    }
-                  ]
+                  "type": "string",
+                  "pattern": "^[0-9]+(\\.[0-9]+)?(m|k|Ki|M|Mi|G|Gi|T|Ti)?$"
                 }
               }
             }
@@ -728,51 +696,5 @@
         }
       }
     }
-  },
-  "allOf": [
-    {
-      "if": {
-        "properties": {
-          "tenantShipper": {
-            "properties": {
-              "enabled": {
-                "const": true
-              }
-            },
-            "required": [
-              "enabled"
-            ]
-          }
-        },
-        "required": [
-          "tenantShipper"
-        ]
-      },
-      "then": {
-        "required": [
-          "namespaceOverride",
-          "global",
-          "tenantShipper"
-        ],
-        "properties": {
-          "namespaceOverride": {
-            "minLength": 1
-          },
-          "global": {
-            "required": [
-              "compositionId"
-            ]
-          },
-          "tenantShipper": {
-            "required": [
-              "tenantNamespace",
-              "childName",
-              "endpoint",
-              "secretName"
-            ]
-          }
-        }
-      }
-    }
-  ]
+  }
 }

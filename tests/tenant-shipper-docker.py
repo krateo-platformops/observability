@@ -101,14 +101,14 @@ def sh(*args, check=True, **kw):
 def render(root, tenant_ns, child, composition="0a1b2c3d-1111-2222-3333-444455556666"):
     if not list((root / CHART / "charts").glob("*.tgz")):
         sh("helm", "dependency", "build", str(root / CHART))
-    values = {"namespaceOverride": "krateo-tenant-logs", "hostAgent": {"enabled": False},
+    values = {"hostAgent": {"enabled": False},
               "global": {"compositionId": composition},
               "tenantShipper": {"enabled": True, "tenantNamespace": tenant_ns, "childName": child,
                                 "endpoint": f"{child}-clickhouse.{tenant_ns}.svc:9000", "secretName": f"{child}-chlog-writer"}}
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
         yaml.safe_dump(values, f)
     try:
-        out = sh("helm", "template", "ship", str(root / CHART), "-n", "krateo-system", "-f", f.name).stdout
+        out = sh("helm", "template", "ship", str(root / CHART), "-n", "krateo-tenant-logs", "-f", f.name).stdout
     finally:
         pathlib.Path(f.name).unlink()
     docs = [d for d in yaml.safe_load_all(out) if d]
