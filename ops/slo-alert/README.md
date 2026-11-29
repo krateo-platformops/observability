@@ -25,8 +25,12 @@ Each SLI has exactly one definition. A reader that needs a different number
 
 ```sh
 clickhouse-client --param_start='2026-11-10 15:12:00' --param_end='2026-11-10 15:41:00' \
-  --queries-file ops/slo-alert/sli-span-metrics.sql
+  --param_step=300 --queries-file ops/slo-alert/sli-span-metrics.sql
 ```
+
+`--param_step` (a bucket in seconds) is read only by the dashboard series at the END of the file, below the line
+`-- ##### DASHBOARD SERIES`: a client that runs the whole file must pass it (the eight SLI statements and the
+30-day ones above that line ignore it), or cut the file at that line.
 
 A percentile is the bucket that holds rank `q*n`, reported as `(lower, upper]`
 ms with no interpolation; buckets are upper-inclusive. Histograms with
@@ -52,7 +56,7 @@ Targets are **configuration, not code** — set them in `.env` (defaults below):
 
 | File | Purpose |
 |------|---------|
-| `sli-span-metrics.sql` | THE SLI definitions from span metrics: availability, API/UI latency p50/p95, widget-fetch failure share, burn rate over `otel_metrics_*` (7 days); then the 30-day statements over `krateo_slo_daily` ([krateo-slo-rollup](../../charts/krateo-slo-rollup/README.md)), whole UTC days read with `FINAL`: **30d-1** availability and error budget per SLI class, **30d-2** API p50/p95, **30d-3** UI p50/p95 per interaction. |
+| `sli-span-metrics.sql` | THE SLI definitions from span metrics: availability, API/UI latency p50/p95, widget-fetch failure share, burn rate over `otel_metrics_*` (7 days); then the 30-day statements over `krateo_slo_daily` ([krateo-slo-rollup](../../charts/krateo-slo-rollup/README.md)), whole UTC days read with `FINAL`: **30d-1** availability and error budget per SLI class, **30d-2** API p50/p95, **30d-3** UI p50/p95 per interaction. Below the line `-- ##### DASHBOARD SERIES`: the time-series statement of each tile of the HyperDX dashboard "CMP performance SLOs" (`-- === SERIES tile=<id> ===`, one row per bucket of `{step:UInt32}` seconds, the same predicates as the statements above) and, under `DASHBOARD DIAGNOSTICS`, the two tiles that are not SLIs (`-- === DIAGNOSTIC tile=<id> ===`). The statements above that line are unchanged and held byte-identical by `tests/slo-dashboard-sql-docker.py`. |
 | `sli-queries.sql` | SLI 3, error-rate over `otel_logs` (no span-metrics equivalent). |
 | `bootstrap-slo-alerts.sh` | Creates HyperDX saved searches + breach alerts via API. |
 | `.env.example` | Configuration template (targets + HyperDX access). |

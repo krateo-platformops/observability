@@ -46,6 +46,19 @@ hyperdxLoadBalancer:
   name: krateo-clickstack-app-lb
   port: 3000
 
+# The HyperDX dashboard "CMP performance SLOs" (0.1.66): a labelled ConfigMap in `namespace`, which
+# HyperDX's dashboard provisioner (clickstack.hyperdx.dashboards) upserts by name into every team.
+# Each tile's SQL is rendered from files/sli-span-metrics.sql, a copy of ops/slo-alert/sli-span-metrics.sql
+# (the single SLI source; tests/slo-dashboard-sql-docker.py holds the copy byte-equal). `namespace` must be
+# the one namespace clickstack.hyperdx.dashboards.namespaces lists (the guard checks), and is created by
+# this chart with helm.sh/resource-policy: keep. `connection` names the HyperDX connection the tiles query
+# through ("Local ClickHouse" is clickstack's default); the dashboard stores the NAME, resolved per install.
+sloDashboard:
+  enabled: true
+  namespace: krateo-dashboards
+  name: CMP performance SLOs
+  connection: Local ClickHouse
+
 # Default Alert rules so a FRESH install lands on a populated /alerts page instead of an
 # empty one (the chart ships the Alert CRD + alert-troubleshooter but seeded zero Alerts).
 # enabled:true by default; extend/override `alerts` freely, or set enabled:false to seed
@@ -1503,20 +1516,30 @@ clickstack:
     secrets:
       MONGODB_PASSWORD: ""
 
-    # HyperDX's DASHBOARD PROVISIONER (new in clickstack 3.5.0) stays OFF, as upstream ships it. It
-    # would let HyperDX read every ConfigMap in krateo-system (319 on krateo-057, authn's config and a
-    # hop kubeconfig among them). Upstream's effectiveNamespaces helper always adds the release
-    # namespace to dashboards.namespaces: with namespaces: [krateo-dashboards] it renders a ClusterRole
-    # (get, list, watch configmaps) bound by a RoleBinding in krateo-system AND one in
-    # krateo-dashboards, and the watcher sidecar lists both. Granting only the dashboards namespace
-    # (rbac.create: false, our own Role) doesn't work either: the sidecar's first sync of krateo-system
-    # is refused (403), it exits 1 and crash-loops, and the HyperDX pod goes NotReady (kind,
-    # 2026-11-16). Decision: Diego 2026-11-16 -- off until an upstream release can leave the release
-    # namespace out, then on in a dedicated namespace. templates/hyperdx-dashboards-guard.yaml fails
-    # the render if this is turned on. Off, upstream renders no ServiceAccount, Role, RoleBinding,
-    # ClusterRole or sidecar, and the pod keeps the namespace's `default` ServiceAccount, as in 0.1.48.
+    # HyperDX's DASHBOARD PROVISIONER is ON (0.1.66), confined to ONE dedicated namespace. Until
+    # clickstack 3.8.0 it could not be: upstream's effectiveNamespaces always added the release
+    # namespace, so turning it on let HyperDX read every ConfigMap in krateo-system (319 on
+    # krateo-057, authn's config and a hop kubeconfig among them). 3.8.0's includeReleaseNamespace:
+    # false renders a Role and RoleBinding in the listed namespace only (no ClusterRole, nothing in
+    # krateo-system) and the watcher sidecar lists that namespace only. The namespace is this chart's
+    # (templates/slo-dashboard-namespace.yaml, kept on uninstall), and holds nothing but dashboard
+    # ConfigMaps: the grant is get/list/watch on ALL ConfigMaps there, and anyone who can write a
+    # labelled ConfigMap there upserts a dashboard whose raw SQL runs as HyperDX's ClickHouse login.
+    # templates/hyperdx-dashboards-guard.yaml allows exactly this form and refuses every other: the
+    # release namespace in scope, [ALL], a second namespace, a cluster-wide or missing scope switch,
+    # rbac.create false, inline configMaps, DASHBOARD_PROVISIONER_* in deployment.env. Every team gets
+    # the dashboards (upstream sets DASHBOARD_PROVISIONER_ALL_TEAMS=true; HyperDX OSS has one team).
+    # The sidecar's memory limit is upstream's 3.8.0 default (128Mi, request 64Mi).
     dashboards:
-      enabled: false
+      enabled: true
+      includeReleaseNamespace: false
+      namespaces:
+        - krateo-dashboards
+
+    # The watcher and the provisioner share the app container's ServiceAccount; upstream refuses
+    # dashboards without one. Before 0.1.66 the pod ran as the namespace's `default`.
+    serviceAccount:
+      create: true
 
     # PromQL (clickstack 3.7.0) is OFF. On, with our ClickHouse 26.10 (>= 26.6), upstream merges
     # Prometheus remote write/read handlers and allow_experimental_time_series_table into

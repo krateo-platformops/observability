@@ -103,7 +103,10 @@ def http(port, sql, data=None, **settings):
 
 
 def statements(text):
-    """The file's statements, in order. Comments go first: one of them contains a ';'."""
+    """The file's SLI statements, in order. Comments go first: one of them contains a ';'.
+    The dashboard series below the DASHBOARD SERIES line are not SLI statements: they are held to
+    these by tests/slo-dashboard-sql-docker.py."""
+    text = text.split("-- ##### DASHBOARD SERIES", 1)[0]
     body = "\n".join(re.sub(r"--.*$", "", line) for line in text.splitlines())
     return [s.strip() for s in body.split(";") if s.strip()]
 

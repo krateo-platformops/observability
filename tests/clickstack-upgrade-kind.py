@@ -17,14 +17,17 @@ Before the upgrade it writes:
     bootstrap does), and through the v2 API with the admin's access key, the objects alert-provider
     creates: a generic webhook, a one-tile dashboard (alert-provider's tile shape) and a tile alert
     on it, plus a second dashboard standing in for a user's own.
-  - The HyperDX pod's ServiceAccount, and what `kubectl auth can-i` answers for it.
+  - The HyperDX pod's ServiceAccount (`default` in the old charts).
 After the upgrade it checks:
-  1. HyperDX's pod rolled to 2.46.0, is Ready, runs the app container only (no dashboard-watcher),
-     on the same ServiceAccount as before, with no DASHBOARD_PROVISIONER_* variable;
-  2. the provisioner is absent: no ServiceAccount krateo-clickstack, no Role, RoleBinding,
-     ClusterRole or ClusterRoleBinding of it, the same `can-i` answers as before the upgrade (list
-     and watch configmaps in krateo-system, get secrets), no provisioner process or log line, and a
-     ConfigMap labelled hyperdx.io/dashboard=true in krateo-system is NOT provisioned (control);
+  1. HyperDX's pod rolled to 2.46.0, is Ready, runs the app container and the dashboard-watcher
+     sidecar, as the new ServiceAccount krateo-clickstack (it was `default`), with
+     DASHBOARD_PROVISIONER_DIR and ALL_TEAMS;
+  2. the provisioner is confined to krateo-dashboards: the Namespace (kept on uninstall), a Role and
+     RoleBinding there and none anywhere else, no ClusterRole or ClusterRoleBinding of it, `can-i` for
+     the ServiceAccount: list and watch configmaps yes in krateo-dashboards, no in krateo-system and
+     default, get secrets no; the provisioner runs; a ConfigMap labelled hyperdx.io/dashboard=true in
+     krateo-system is NOT provisioned (control), and the dashboard "CMP performance SLOs" IS, with 11
+     tiles, next to the dashboards the old release had;
   3. HyperDX's MongoDB credential: MONGO_URI from secretKeyRef mongodb-hyperdx-credentials/uri, the
      pod's only secretKeyRef, and clickstack-config without a MONGO_URI value (empty from 0.1.54);
   4. MongoDB data: the same team, the same access key (compared by hash), the webhook, both
@@ -325,7 +328,8 @@ def can_i(kube, sa):
     who = f"system:serviceaccount:{NS}:{sa}"
     out = {}
     for verb, res, ns in (("list", "configmaps", NS), ("watch", "configmaps", NS), ("get", "secrets", NS),
-                          ("list", "configmaps", "default")):
+                          ("list", "configmaps", "default"), ("list", "configmaps", "krateo-dashboards"),
+                          ("watch", "configmaps", "krateo-dashboards"), ("get", "secrets", "krateo-dashboards")):
         out[f"{verb} {res} -n {ns}"] = kube.k("auth", "can-i", "--as", who, verb, res, "-n", ns, check_=False).stdout.strip()
     return out
 
@@ -532,36 +536,48 @@ def main():
 
         step("1. HyperDX up")
         check(p["metadata"]["uid"] != old_hx[0]["metadata"]["uid"], "the HyperDX pod rolled")
-        check(list(cs) == ["app"], f"containers: {list(cs)} (no dashboard-watcher)")
+        check(list(cs) == ["app", "dashboard-watcher"], f"containers: {list(cs)}")
         check(cs["app"]["image"].endswith(":" + NEW_TAG), f"app image {cs['app']['image']}")
         check(all(c["ready"] for c in p["status"]["containerStatuses"]), "every container Ready")
         check(cs["app"]["readinessProbe"]["httpGet"]["path"] == "/ready", "readiness reads /ready")
-        check(p["spec"].get("serviceAccountName") == sa_before,
-              f"the same ServiceAccount as before ({p['spec'].get('serviceAccountName')} vs {sa_before})")
+        check(p["spec"].get("serviceAccountName") == SA,
+              f"the pod runs as ServiceAccount {SA}, not {sa_before} as before ({p['spec'].get('serviceAccountName')})")
         env = {e["name"]: e for e in cs["app"].get("env", [])}
-        check(not [n for n in env if n.startswith("DASHBOARD_PROVISIONER")], "no DASHBOARD_PROVISIONER_* variable")
+        check(env.get("DASHBOARD_PROVISIONER_ALL_TEAMS", {}).get("value") == "true"
+              and env.get("DASHBOARD_PROVISIONER_DIR", {}).get("value") == "/dashboards", "DASHBOARD_PROVISIONER_DIR and ALL_TEAMS are set")
 
-        step("2. the dashboard provisioner is absent")
+        step("2. the dashboard provisioner is confined to krateo-dashboards")
         sas = [x["metadata"]["name"] for x in kube.json("get", "serviceaccounts")["items"]]
-        check(SA not in sas, f"no ServiceAccount {SA}")
-        rbac = [f"{x['kind']}/{x['metadata']['name']}" for x in
-                json.loads(kube.k("get", "roles,rolebindings,clusterroles,clusterrolebindings", "-A", "-o", "json").stdout)["items"]
-                if "dashboard" in x["metadata"]["name"]]
-        check(not rbac, f"no dashboard-provisioner Role, RoleBinding, ClusterRole or ClusterRoleBinding ({rbac or 'none'})")
-        can_after = can_i(kube, p["spec"].get("serviceAccountName"))
+        check(SA in sas, f"ServiceAccount {SA} exists")
+        ns_obj = json.loads(kube.k("get", "namespace", "krateo-dashboards", "-o", "json").stdout)
+        check(ns_obj["metadata"].get("annotations", {}).get("helm.sh/resource-policy") == "keep",
+              "Namespace krateo-dashboards exists with helm.sh/resource-policy: keep")
+        rbac = sorted(f"{x['kind']}/{x['metadata'].get('namespace', '-')}" for x in
+                      json.loads(kube.k("get", "roles,rolebindings,clusterroles,clusterrolebindings", "-A", "-o", "json").stdout)["items"]
+                      if "dashboard-provisioner" in x["metadata"]["name"])
+        check(rbac == ["Role/krateo-dashboards", "RoleBinding/krateo-dashboards"],
+              f"a Role and RoleBinding in krateo-dashboards and no other, no ClusterRole(Binding) ({rbac or 'none'})")
+        can_after = can_i(kube, SA)
         print(f"     after: can-i {can_after}")
-        check(can_after == can_before, "kubectl auth can-i answers for HyperDX's ServiceAccount unchanged by the upgrade")
-        check(can_after["list configmaps -n krateo-system"] == "no", "HyperDX's ServiceAccount can't list configmaps in krateo-system")
+        check(can_after["list configmaps -n krateo-dashboards"] == "yes" and can_after["watch configmaps -n krateo-dashboards"] == "yes",
+              "the ServiceAccount can list and watch configmaps in krateo-dashboards")
+        check(can_after["list configmaps -n krateo-system"] == "no" and can_after["watch configmaps -n krateo-system"] == "no"
+              and can_after["list configmaps -n default"] == "no" and can_after["get secrets -n krateo-system"] == "no"
+              and can_after["get secrets -n krateo-dashboards"] == "no",
+              "and can't list or watch configmaps in krateo-system or default, or get secrets anywhere")
         kube.kn("apply", "-f", "-", input_=json.dumps({
             "apiVersion": "v1", "kind": "ConfigMap",
             "metadata": {"name": "e2e-dashboard", "namespace": NS, "labels": {"hyperdx.io/dashboard": "true"}},
             "data": {"e2e-provisioned.json": json.dumps({"name": "e2e-provisioned", "tiles": [], "tags": ["e2e"]})}}))
-        time.sleep(130)  # past two of the provisioner's would-be minute ticks
+        time.sleep(130)  # past two of the provisioner's minute ticks
         log = kube.kn("logs", name, "-c", "app").stdout
-        check(not [line for line in log.splitlines() if "DASH-PROVISION" in line or "provision-dashboards" in line],
-              "no provisioner process logs in the app container")
+        check("Created provisioned dashboard" in log and "CMP performance SLOs" in log,
+              "the provisioner logged Created provisioned dashboard for CMP performance SLOs")
+        check("Skipping invalid dashboard file" not in log, "and skipped no dashboard file as invalid")
         ps = kube.kn("exec", name, "-c", "app", "--", "sh", "-c", "ps -eo args 2>/dev/null || ps").stdout
-        check("provision-dashboards" not in ps, "no provision-dashboards process")
+        check("provision-dashboards" in ps, "the provision-dashboards process runs")
+        wlog = kube.kn("logs", name, "-c", "dashboard-watcher").stdout
+        check("403" not in wlog and next(c for c in p["status"]["containerStatuses"] if c["name"] == "dashboard-watcher")["restartCount"] == 0, "the watcher saw no 403 and has not restarted")
 
         step("3. HyperDX's MongoDB credential")
         check(env.get("MONGO_URI", {}).get("valueFrom") == {"secretKeyRef": {"name": "mongodb-hyperdx-credentials", "key": "uri"}},
@@ -584,7 +600,10 @@ def main():
         check(d1["id"] in by and by[d1["id"]]["tiles"][0]["id"] == tile_id, "alert-provider's dashboard, same id and tile id")
         check(d2["id"] in by and by[d2["id"]]["name"] == "e2e-user-dashboard", "the user's dashboard, same id")
         check(not [d for d in dash if d["name"] == "e2e-provisioned"],
-              "the labelled ConfigMap in krateo-system was NOT provisioned (control: the provisioner is off)")
+              "the labelled ConfigMap in krateo-system was NOT provisioned (control: the provisioner reads krateo-dashboards only)")
+        slo = [d for d in dash if d["name"] == "CMP performance SLOs"]
+        check(len(slo) == 1 and len(slo[0]["tiles"]) == 11 and sorted(slo[0]["tags"]) == ["cmp", "slo"],
+              f"the dashboard CMP performance SLOs is provisioned once, with 11 tiles and its tags ({len(slo)})")
         st, alerts = hx.v2("GET", "/alerts", key=key)
         live = next((x for x in alerts if x["id"] == al["id"]), None) if st == 200 else None
         old_al = next(x for x in mongo_before["alerts"] if x["id"] == al["id"])

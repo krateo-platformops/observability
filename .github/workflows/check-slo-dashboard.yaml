@@ -1,0 +1,66 @@
+# The HyperDX dashboard "CMP performance SLOs" that krateo-observability ships (observability#243),
+# held to the single SLI source:
+#   sql      tests/slo-dashboard-sql-docker.py: the SQL file's original statements are byte-identical, the
+#            chart's copy is byte-equal to ops/slo-alert/sli-span-metrics.sql, every rendered tile is its
+#            statement with only the parameters swapped, and each rendered tile query runs on ClickHouse
+#            26.10.3.7 and returns what the corresponding SLI statement (and an independent computation)
+#            returns over the fixture rows.
+#   tile12   tests/slo-dashboard-tile12-pending.py: RED ON PURPOSE until frontend gives tile 12's
+#            definition. It is its own job so everything else is readable around it.
+#
+# A separate workflow, like check-sli-span-metrics: lint.yaml is the org-wide canonical chart lint.
+
+name: check-slo-dashboard
+
+on:
+  pull_request:
+    paths:
+      - "ops/slo-alert/sli-span-metrics.sql"
+      - "charts/krateo-observability/**"
+      - "tests/slo-dashboard-sql-docker.py"
+      - "tests/slo-dashboard-tile12-pending.py"
+      - "tests/sli-span-metrics-docker.py"
+      - "charts/krateo-slo-rollup/tests/otel-metrics-tables.sql"
+      - ".github/workflows/check-slo-dashboard.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "ops/slo-alert/sli-span-metrics.sql"
+      - "charts/krateo-observability/**"
+      - "tests/slo-dashboard-sql-docker.py"
+      - "tests/slo-dashboard-tile12-pending.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sql:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Add the dependency repository and build the chart
+        run: |
+          helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
+          helm dependency build charts/krateo-observability
+      - name: The dashboard's tile queries against the SLI file and the fixture rows
+        run: python3 tests/slo-dashboard-sql-docker.py .
+
+  tile12:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Tile 12 has a definition (red until frontend gives it)
+        run: python3 tests/slo-dashboard-tile12-pending.py .

@@ -1,35 +1,73 @@
 {{- /*
-  HyperDX's dashboard provisioner must stay off in 0.1.65 (Diego 2026-11-16; revisited 2026-11-29).
+  HyperDX's dashboard provisioner may run in ONE form only (0.1.66; Diego 2026-11-16, 2026-11-29):
+  confined to the dedicated namespace sloDashboard.namespace, release namespace OUT of its scope.
 
-  Why it was off. clickstack 3.5.0's effectiveNamespaces helper always put the release namespace in
-  the watcher's scope, whatever hyperdx.dashboards.namespaces said, so turning it on granted HyperDX's
-  ServiceAccount get/list/watch on EVERY ConfigMap in krateo-system (319 on krateo-057, authn's config
-  and a hop kubeconfig among them): a Role there with namespaces [], a ClusterRole plus a RoleBinding
-  there with [ns, ...], a ClusterRoleBinding with [ALL]. With rbac.create false and the grant made
-  elsewhere, the sidecar was refused in krateo-system on its first sync, exited and crash-looped, and
-  the HyperDX pod went NotReady (measured on kind).
+  Why. Until clickstack 3.8.0 upstream's effectiveNamespaces always put the release namespace in the
+  watcher's scope, so turning the provisioner on granted HyperDX's ServiceAccount get/list/watch on
+  EVERY ConfigMap in krateo-system (319 on krateo-057, authn's config and a hop kubeconfig among them):
+  a Role there with namespaces [], a ClusterRole plus a RoleBinding there with [ns, ...], a
+  ClusterRoleBinding with [ALL]. With rbac.create false and the grant made elsewhere, the sidecar was
+  refused in krateo-system on its first sync, exited and crash-looped, and the pod went NotReady (kind).
+  3.8.0 (ClickStack-helm-charts#315) adds dashboards.includeReleaseNamespace: with false and
+  namespaces: [<ns>] it renders a Role and RoleBinding in <ns> only and the sidecar watches <ns> only.
 
-  What changed. clickstack 3.8.0 (ClickStack-helm-charts#315) adds dashboards.includeReleaseNamespace.
-  With false and namespaces: [<ns>] the chart renders a Role and RoleBinding in <ns> only, no
-  ClusterRole, nothing in the release namespace, and the sidecar watches <ns> only. So the dedicated
-  namespace form is now possible, and a later release turns it on. THIS release does not: it moves the
-  subchart (HyperDX 2.39.1 -> 2.46.0) and nothing else, so a regression has one cause.
+  What this allows, and refuses with a message naming the value:
+    dashboards.enabled            true, or off (then sloDashboard must be off too: nothing would read it)
+    includeReleaseNamespace       explicitly false (a missing key means true upstream)
+    namespaces                    exactly [sloDashboard.namespace]: not the release namespace, not ALL,
+                                  not a second one
+    rbac.create                   true or absent (false would leave the sidecar without a grant)
+    configMaps                    empty (inline dashboards land in the release namespace)
+    deployment.env                no DASHBOARD_PROVISIONER_* entry (it would retarget the directory or
+                                  the teams the chart sets)
+    serviceAccount                create true or a name (upstream refuses without one)
+    sloDashboard.namespace        not the release namespace
 
-  Both value spellings are read. 3.8.0 renamed the subchart's `hyperdx` key to `clickstack`; its
-  normalizeValues overlays `hyperdx` onto `clickstack` (hyperdx wins, a null deletes) in the values map
-  this chart shares with the subchart, so which spelling this guard sees depends on which template
-  renders first. Reading both makes the guard hold either way. Our own values.yaml sets
-  hyperdx.dashboards.enabled: false, so the renamed spelling alone cannot turn the provisioner on
-  (tests/clickstack-render.py asserts that too). It does not condition on hyperdx.enabled, which
-  upstream never reads: a refusal that a switch upstream ignores could skip is no refusal.
-
-  Release B replaces this with the rule #243 states: fail whenever the release namespace or ALL would
-  be in the provisioner's scope (includeReleaseNamespace not explicitly false, namespaces empty or
-  holding the release namespace or ALL).
+  Both value spellings are read: 3.8.0 renamed the subchart's `hyperdx` key to `clickstack`, and its
+  normalizeValues overlays `hyperdx` onto `clickstack` (hyperdx wins) in the values map this chart shares
+  with the subchart. Calling it here, as upstream does first in every template (it acts once), makes
+  `clickstack.clickstack` the merged, effective values whichever template renders first, so the guard
+  reads exactly what the subchart will render. It does not condition on hyperdx.enabled, which upstream
+  never reads.
 */}}
-{{- $sub := .Values.clickstack }}
-{{- $legacy := default (dict) (default (dict) $sub.hyperdx).dashboards }}
-{{- $renamed := default (dict) (default (dict) $sub.clickstack).dashboards }}
-{{- if or $legacy.enabled $renamed.enabled }}
-{{- fail (printf "clickstack.hyperdx.dashboards.enabled must stay false in this release (so must its renamed spelling, clickstack.clickstack.dashboards.enabled): the dashboard provisioner is turned on in a dedicated namespace by a later release, with the release namespace (%s) out of its scope. clickstack %s can leave the release namespace out (dashboards.includeReleaseNamespace: false), but nothing here sets that up yet." .Release.Namespace (index .Subcharts "clickstack").Chart.Version) }}
+{{- $_ := include "clickstack.normalizeValues" (dict "Values" .Values.clickstack) }}
+{{- $sub := .Values.clickstack.clickstack }}
+{{- $d := default (dict) $sub.dashboards }}
+{{- $slo := .Values.sloDashboard }}
+{{- if $d.enabled }}
+{{- $ns := default (list) $d.namespaces }}
+{{- if or (not (hasKey $d "includeReleaseNamespace")) $d.includeReleaseNamespace }}
+{{- fail "clickstack.hyperdx.dashboards.includeReleaseNamespace must be explicitly false: with it true (upstream's default, and the meaning of a missing key) the provisioner's scope includes the release namespace, which grants HyperDX read on every ConfigMap there." }}
+{{- end }}
+{{- if ne (len $ns) 1 }}
+{{- fail (printf "clickstack.hyperdx.dashboards.namespaces must list exactly one namespace, sloDashboard.namespace (%s); it lists %d." $slo.namespace (len $ns)) }}
+{{- end }}
+{{- if has "ALL" $ns }}
+{{- fail "clickstack.hyperdx.dashboards.namespaces must not be [ALL]: it grants HyperDX read on every ConfigMap in the cluster." }}
+{{- end }}
+{{- if has .Release.Namespace $ns }}
+{{- fail (printf "clickstack.hyperdx.dashboards.namespaces must not hold the release namespace (%s): it grants HyperDX read on every ConfigMap there." .Release.Namespace) }}
+{{- end }}
+{{- if ne (toString (first $ns)) (toString $slo.namespace) }}
+{{- fail (printf "clickstack.hyperdx.dashboards.namespaces (%s) must be sloDashboard.namespace (%s): the dashboard would be written where the provisioner does not read." (first $ns) $slo.namespace) }}
+{{- end }}
+{{- if eq (toString $slo.namespace) .Release.Namespace }}
+{{- fail (printf "sloDashboard.namespace must not be the release namespace (%s)." .Release.Namespace) }}
+{{- end }}
+{{- if and (hasKey (default (dict) $d.rbac) "create") (not $d.rbac.create) }}
+{{- fail "clickstack.hyperdx.dashboards.rbac.create must stay true: with false nothing grants the watcher read in its namespace and it crash-loops." }}
+{{- end }}
+{{- if $d.configMaps }}
+{{- fail "clickstack.hyperdx.dashboards.configMaps must stay empty: inline dashboards are created in the release namespace, which the provisioner does not read. Ship dashboards as labelled ConfigMaps in sloDashboard.namespace." }}
+{{- end }}
+{{- range $e := default (list) (default (dict) $sub.deployment).env }}
+{{- if hasPrefix "DASHBOARD_PROVISIONER_" (toString $e.name) }}
+{{- fail (printf "clickstack.hyperdx.deployment.env must not set %s: the chart sets DASHBOARD_PROVISIONER_DIR and ALL_TEAMS, and a second entry would retarget them." $e.name) }}
+{{- end }}
+{{- end }}
+{{- if not (or $sub.serviceAccount.create $sub.serviceAccount.name) }}
+{{- fail "clickstack.hyperdx.serviceAccount.create must be true (or a name given): the dashboard watcher needs a ServiceAccount to bind its Role to." }}
+{{- end }}
+{{- else if $slo.enabled }}
+{{- fail "sloDashboard.enabled needs clickstack.hyperdx.dashboards.enabled: with the provisioner off nothing reads the dashboard ConfigMap." }}
 {{- end }}

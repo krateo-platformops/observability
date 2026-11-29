@@ -1,0 +1,19 @@
+{{- if .Values.sloDashboard.enabled }}
+{{- /*
+  The dedicated namespace the HyperDX dashboard provisioner reads (and reads ONLY: 3.8.0's
+  includeReleaseNamespace: false keeps krateo-system out of its scope). It holds nothing but dashboard
+  ConfigMaps. `keep` leaves it, and the dashboards in it, in place when the release is uninstalled
+  (helm uninstall deletes everything else in the stored manifest). Helm creates Namespaces before
+  the Role, RoleBinding and ConfigMap that live in it, on install and on upgrade.
+*/}}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.sloDashboard.namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: observability
+    app.kubernetes.io/part-of: krateo-observability-stack
+{{- end }}
