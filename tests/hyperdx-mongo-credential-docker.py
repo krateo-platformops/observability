@@ -106,10 +106,11 @@ def render_with(root, overlay, expect_fail=False):
 
 
 def upstream_default(root):
-    """hyperdx.secrets.MONGODB_PASSWORD from the vendored chart, never written in this file."""
+    """secrets.MONGODB_PASSWORD from the vendored chart, never written in this file. The subchart's
+    key is `clickstack` since 3.8.0 and was `hyperdx` before."""
     with tarfile.open(root / SUBCHART_TGZ) as t:
         values = yaml.safe_load(t.extractfile("clickstack/values.yaml"))
-    return str(values["hyperdx"]["secrets"]["MONGODB_PASSWORD"])
+    return str((values.get("clickstack") or values["hyperdx"])["secrets"]["MONGODB_PASSWORD"])
 
 
 def upstream_uri(root):
