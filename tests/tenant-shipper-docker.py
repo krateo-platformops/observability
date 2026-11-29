@@ -42,6 +42,7 @@ Run: python3 tests/tenant-shipper-docker.py [repo-root]
 Needs docker and helm, with the images already present (nothing is pulled), and PyYAML.
 Exit 0 = every check passed.
 """
+import base64
 import copy
 import json
 import pathlib
@@ -58,7 +59,13 @@ CHART = "charts/otel-collector-daemonset"
 HELPER = "python:3.12-alpine"
 CH_IMAGE = "clickhouse/clickhouse-server:26.10.3.7"
 SENTINEL = "SENTINEL-TOKEN-do-not-ship-9f3a"
-JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+def _b64(obj):
+    return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
+
+
+# Built at run time from random parts, so no token-shaped literal is committed.
+JWT = ".".join([_b64({"alg": "HS256"}), _b64({"sub": secrets.token_hex(8), "marker": "tship-" + secrets.token_hex(4)}),
+                base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")])
 ALLOWED = {"k8s.pod.name", "k8s.namespace.name", "k8s.container.name", "k8s.container.restart_count", "host.pod.name"}
 
 # name: (host namespace, host pod, uid, (virtual pod, virtual namespace) or None)
@@ -554,13 +561,17 @@ def main():
     check(sc.get("runAsUser") == 0 and sc.get("capabilities") == {"drop": ["ALL"]} and sc.get("readOnlyRootFilesystem") is True
           and sc.get("allowPrivilegeEscalation") is False, "rendered: root with no capabilities, read-only root, no escalation")
     # 10: validate the unmodified rendered config.
-    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
-        f.write(raw_a)
+    # The image runs as a non-root uid: the directory and file must be readable by it.
+    work = pathlib.Path(tempfile.mkdtemp(prefix="tship-validate-"))
+    work.chmod(0o755)
+    (work / "relay.yaml").write_text(raw_a)
+    (work / "relay.yaml").chmod(0o644)
     try:
-        r = sh("docker", "run", "--rm", "--tmpfs", "/var/lib/otelcol", "-v", f"{f.name}:/conf/relay.yaml:ro", "-e", "MY_POD_IP=127.0.0.1",
+        r = sh("docker", "run", "--rm", "--tmpfs", "/var/lib/otelcol", "-v", f"{work}:/conf:ro", "-e", "MY_POD_IP=127.0.0.1",
                "-e", "CH_PASSWORD=x", image, "validate", "--config=/conf/relay.yaml", check=False)
     finally:
-        pathlib.Path(f.name).unlink()
+        (work / "relay.yaml").unlink()
+        work.rmdir()
     check(r.returncode == 0, f"10. otelcol-contrib validate accepts the unmodified rendered config ({(r.stderr or r.stdout).strip()[-200:] or 'ok'})")
     try:
         env = part1(root, image, sc, relay_a, relay_b, raw_a, pod)
