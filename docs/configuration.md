@@ -423,6 +423,17 @@ Wraps the same upstream chart in `daemonset` mode, stock
   only filter. What protects it is that tenants have no RBAC in the shipper namespace, the platform's
   hostPath allowlist for that namespace, and these tests.
 
+  **First start on a new child: expect the DaemonSet not Ready for several minutes.** Measured on a
+  disposable cluster (2026-11-29, otel-collector-daemonset 0.1.43, selfservice#151): about 9 minutes from
+  creation to Ready. The password Secret (`secretName`) is the host copy of the child's `chlog-writer`
+  Secret, which exists only after the child's krateo-observability has created it and vcluster has synced
+  it; the ExternalSecret retries until then. This is expected, not a fault. Look at the ExternalSecret's
+  status first, not at the DaemonSet. In the same run the RoleBinding, NetworkPolicy and composition were
+  created in one pass and the shipper's ServiceAccount, ConfigMap and DaemonSet followed 3 s later; once the
+  Secret existed the DaemonSet reached 3/3 on 3 nodes, 11,415 rows reached the child's `otel_logs`, a
+  planted marker arrived exactly once, and TCP 9000 from the shipper connected while a pod with a different
+  instance label timed out.
+
   The keys, declared in `values.yaml` (empty while the shipper is off, so a tool that reads the file sees
   them); the first five are required when it is on and the render names the one that is missing:
 
