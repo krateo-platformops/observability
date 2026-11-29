@@ -677,10 +677,24 @@ def main():
         # the chance of none is 0.95^400, about 1e-9. Metrics export every 60 s.
         for _ in range(400):
             req(hx.app.port, "GET", "/api/installation")
-        got = wait("traces and metrics from krateo-observability after the upgraded pod started",
-                   lambda: (lambda ps: ps if {"/v1/traces", "/v1/metrics"} <=
-                            {x[0] for x in ps if x[1] >= started and x[2]} else None)(receiver_posts(kube)),
-                   timeout=240, every=10)
+            req(hx.api.port, "GET", "/health")
+        want_paths = {"/v1/traces", "/v1/metrics"}
+        deadline = time.time() + 240
+        got = receiver_posts(kube)
+        while time.time() < deadline and not want_paths <= {x[0] for x in got if x[1] >= started and x[2]}:
+            time.sleep(10)
+            got = receiver_posts(kube)
+        summary = {}
+        for path, t, names, nxt in got:
+            k = (path, "after" if t >= started else "before", "names krateo-observability" if names else "does not")
+            summary[k] = summary.get(k, 0) + 1
+        print("     receiver log, by (path, vs the pod start, body):")
+        for k, n in sorted(summary.items()):
+            print(f"       {n:4d}  {k}")
+        if not got:
+            hxpod = kube.kn("logs", name, "-c", "app", "--tail=40", check_=False).stdout
+            print("     the receiver logged nothing; HyperDX's last log lines:")
+            print("\n".join("       " + l[:200] for l in hxpod.splitlines()[-40:]))
         fresh = [x for x in got if x[1] >= started and x[2]]
         for path in ("/v1/traces", "/v1/metrics"):
             n = len([x for x in fresh if x[0] == path])
