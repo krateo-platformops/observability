@@ -71,9 +71,9 @@ COLLECTOR = "otel/opentelemetry-collector-contrib:0.158.0"
 BUSY = "busybox:1.36"
 LOGS_NS = "krateo-tenant-logs"
 ALLOWED = {"k8s.pod.name", "k8s.namespace.name", "k8s.container.name", "k8s.container.restart_count", "host.pod.name"}
-# Measured: set from the first complete CI run (see the workflow's log), so a section that silently
-# stops checking fails here. 0 until then.
-MIN_CHECKS = 0
+# Measured in CI on 2026-11-29: 76 passing checks before the refusal control of section 7 was fixed, 77 with it.
+# A section that silently stops checking fails here.
+MIN_CHECKS = 77
 FAILS, PASSES = [], []
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="tship-kind-"))
 KC = str(WORK / "kubeconfig")
@@ -458,10 +458,15 @@ def sec_rbac_vap_sar():
     # The control: an identity without DaemonSet cannot install it.
     lite = "ctrl-lite"
     ident = ["--kube-as-user", f"system:serviceaccount:{LOGS_NS}:{lite}", "--kube-as-group", "system:serviceaccounts", "--kube-as-group", "system:authenticated"]
-    vals = WORK / "ship-ca.yaml"
+    # A child name no release uses, so the refusal is the missing right and not an object that already exists.
+    vals = WORK / "ship-probe.yaml"
+    vals.write_text(yaml.safe_dump({
+        "namespaceOverride": LOGS_NS, "hostAgent": {"enabled": False}, "global": {"compositionId": str(uuid.uuid4())},
+        "tenantShipper": {"enabled": True, "tenantNamespace": a["ns"], "childName": "probe",
+                          "endpoint": f"probe-clickhouse.{a['ns']}.svc:9000", "secretName": "probe-chlog-writer"}}))
     r = helm("install", "lite-probe", f"{OCI}/otel-collector-daemonset", "--version", SHIPPER_VERSION, "-n", LOGS_NS, "-f", str(vals),
              "--dry-run=server", *ident, env={"HELM_DRIVER": "configmap"}, check_=False)
-    check(r.returncode != 0 and "daemonsets" in r.stderr and "forbidden" in r.stderr.lower(),
+    check(r.returncode != 0 and "daemonsets" in r.stderr and "forbidden" in r.stderr.lower() and "already exists" not in r.stderr,
           f"7. CONTROL an identity without DaemonSet rights is refused ({r.stderr.strip().splitlines()[-1][:160] if r.stderr.strip() else 'rc 0'})")
     info("7. the derivation of this RBAC by core-provider (RBACComplete) is NOT exercised here: it is the platform team's proof")
     # 8. the VAP stand-in.
@@ -691,7 +696,7 @@ subjects: [{{kind: ServiceAccount, name: {c['name']}-log-shipper, namespace: {LO
         # NetworkPolicy: say whether this CNI enforces it (the rule is applied either way).
         r = kh("run", "np-probe", "--rm", "-i", "--restart=Never", f"--image={BUSY}", "--image-pull-policy=IfNotPresent", "-n", "default", "--",
                "sh", "-c", f"nc -z -w 3 {a['name']}-clickhouse.{a['ns']}.svc 9000 && echo reached || echo blocked", check_=False)
-        info(f"NetworkPolicy from outside krateo-tenant-logs to A's ClickHouse: {r.stdout.strip().splitlines()[-1:] or r.stderr[-100:]}")
+        info(f"NetworkPolicy from outside krateo-tenant-logs to A's ClickHouse: {[l for l in r.stdout.splitlines() if l.strip() in ("reached", "blocked")] or r.stderr[-100:]}")
         sec_isolation_names_sentinel_insert_only()
         sec_rbac_vap_sar()
         sec_rotation()
