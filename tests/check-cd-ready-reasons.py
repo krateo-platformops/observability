@@ -13,7 +13,9 @@ and against variants of it, offline:
   an extra CONVERGING pair, an extra UNEVALUATED pair -> exit 1 each, naming it
   a converging pair the table dropped                 -> exit 1 (the alert lists one that is gone)
   a FAILED pair that is True, or now converging       -> exit 1
-  an extra FAILED pair                                -> exit 0 (the alert fires on it already)
+  an extra FAILED pair                                -> exit 1, naming it (the reconcile-error exclusion lacks it)
+  the reconcile-error exclusion lacking a failed pair,
+  listing a non-failed one, or absent                 -> exit 1, naming it
   the same reason under another status               -> told apart (the pairs, not the reasons)
   fewer Ready rows than the floor, and none           -> exit 1 (a comparison over nothing)
   a verdict the gate does not know                    -> exit 1
@@ -123,7 +125,9 @@ check("a failed reason that became converging is refused and named", rc == 1 and
 rc, out = with_table(variant(add("converging", "Creating", status="Unknown")))
 check("Creating under another status is a different pair, refused", rc == 1 and "Unknown" in out and "Creating" in out, out)
 rc, out = with_table(variant(add("failed", "SomethingNewBroke", status="False")))
-check("an extra failed reason passes (the alert fires on it already)", rc == 0, out)
+check("an extra failed reason is refused by the reconcile-error list only (definition-not-ready fires on it already)",
+      rc == 1 and "SomethingNewBroke" in out and "missing from sre-krateo-composition-reconcile-error" in out
+      and "missing from the alert's list" not in out, out)
 rc, out = with_table(variant(lambda rows: rows.remove(next(r for r in rows if r["reason"] == "ScaledToZero"))))
 check("one Ready row fewer than the floor is refused", rc == 1 and "fewer than" in out, out)
 # The bounds of sre-krateo-definition-converging-too-long.
@@ -147,6 +151,26 @@ def drop_status_clause(v):
 
 rc, out = with_values(drop_status_clause)
 check("a where without the status != 'True' clause is refused", rc == 1 and "status" in out, out)
+# The failed list of sre-krateo-composition-reconcile-error.
+rc, out = with_table(variant(add("failed", "SomethingNewBroke", status="False")))
+check("an extra failed reason the reconcile-error exclusion lacks is refused and named",
+      rc == 1 and "SomethingNewBroke" in out and "both alerts would fire" in out, out)
+
+
+def reconcile(fn):
+    def mutate(v):
+        a = next(a for a in v["defaultAlerts"]["alerts"] if a["name"] == "sre-krateo-composition-reconcile-error")
+        a["where"] = fn(a["where"])
+    return mutate
+
+
+rc, out = with_values(reconcile(lambda w: w.replace(", ('False', 'DerivedNameTooLong')", "")))
+check("a failed reason dropped from the exclusion is refused and named", rc == 1 and "DerivedNameTooLong" in out, out)
+rc, out = with_values(reconcile(lambda w: w.replace("('False', 'CreateWithheldByPolicy'))))", "('False', 'CreateWithheldByPolicy'), ('False', 'Creating'))))")))
+check("a converging reason in the exclusion is refused and named (it would hide a reconcile error)",
+      rc == 1 and "Creating" in out and "would be hidden" in out, out)
+rc, out = with_values(reconcile(lambda w: w.replace("AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionDefinition' AND ", "AND (")))
+check("a where with no CompositionDefinition exclusion is refused", rc == 1 and "exclusion" in out, out)
 rc, out = with_table({"reasons": []})
 check("an empty table is refused", rc == 1 and "0 Ready rows" in out, out)
 rc, out = with_table(variant(add("mystery", "Odd", status="False")))
