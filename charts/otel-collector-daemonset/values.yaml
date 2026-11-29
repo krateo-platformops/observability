@@ -18,9 +18,9 @@ hostAgent:
 
 # THE TENANT SHIPPER (templates/tenant-shipper.yaml): the platform's per-child log shipper. Off by
 # default. On, this chart renders three objects in the release namespace (or namespaceOverride) and
-# nothing else, all named <release>-shipper: a ServiceAccount, a ConfigMap and a DaemonSet. The
-# release name is the platform's <owner>-<child> prefix plus a hash, at most 53 characters, so the name
-# is at most 61. Pod labels: app.kubernetes.io/name=otel-collector-tenant-shipper and
+# nothing else, all named <release>-log-shipper: a ServiceAccount, a ConfigMap and a DaemonSet. The
+# release name is the first 37 characters of the platform's <owner>-<child>, a dash and ten hex digits of a
+# hash, at most 48 characters (a longer one fails the render), so the name is at most 60. Pod labels: app.kubernetes.io/name=otel-collector-tenant-shipper and
 # app.kubernetes.io/instance=<release>. The DaemonSet reads
 # /var/log/pods/<tenantNamespace>_*/*/*.log on each node, maps the host pod to the child's virtual pod
 # and namespace, and inserts into the child's ClickHouse as chlog-writer (INSERT on otel_logs only).

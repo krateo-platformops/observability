@@ -26,8 +26,8 @@ character, a missing value. These refuse the combinations.
 {{- fail (printf "tenantShipper.%s is required when tenantShipper.enabled is true." $k) }}
 {{- end }}
 {{- end }}
-{{- if gt (len .Release.Name) 53 }}
-{{- fail (printf "the release name %q is longer than 53 characters (Helm's own limit): <release>-shipper names the DaemonSet, ServiceAccount and ConfigMap." .Release.Name) }}
+{{- if gt (len .Release.Name) 48 }}
+{{- fail (printf "the release name %q is longer than 48 characters, the platform's longest (the first 37 characters of <owner>-<child>, a dash and ten hex digits): <release>-log-shipper names the DaemonSet, ServiceAccount and ConfigMap and must stay within 63 characters, and the release is also an app.kubernetes.io/instance label value. Shorten the release name." .Release.Name) }}
 {{- end }}
 {{- if not (.Values.global).compositionId }}
 {{- fail "global.compositionId is required when tenantShipper.enabled is true: it keys the shipper's checkpoint directory on the node. core-provider injects it into a composition's values." }}
@@ -56,12 +56,12 @@ character, a missing value. These refuse the combinations.
 {{- end }}
 
 {{/*
-The shipper's name, shared by its three objects: <release>-shipper. The release name is the platform's
-<owner>-<child> prefix plus a hash and is at most 53 characters (Helm's limit), so the name is at most 61:
+The shipper's name, shared by its three objects: <release>-log-shipper. The release name is the platform's
+first 37 characters of <owner>-<child>, a dash and ten hex digits of a hash: at most 48 (the render refuses more), so the name is at most 60:
 inside the 63 of a label value, and of a DNS label wherever one is needed. childName names no object.
 */}}
 {{- define "otel-collector-daemonset.tenantShipperName" -}}
-{{- printf "%s-shipper" .Release.Name -}}
+{{- printf "%s-log-shipper" .Release.Name -}}
 {{- end }}
 
 {{/*

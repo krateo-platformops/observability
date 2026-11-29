@@ -52,12 +52,12 @@ BASE_REF = os.environ.get("BASE_REF", "origin/main")
 HELM = os.environ.get("HELM", "helm")  # the Helm 3 binary
 NS = "krateo-system"
 LOGS_NS = "krateo-tenant-logs"
-# The platform's release name: the first 42 characters of <owner>-<child>, a dash and ten hex digits of a hash,
-# at most 53 characters (Helm's limit). The shipper's objects are named <release>-shipper.
+# The platform's release name: the first 37 characters of <owner>-<child>, a dash and ten hex digits of a hash,
+# at most 48 characters (the render refuses more). The shipper's objects are named <release>-log-shipper.
 REL = "tenant-ada-3f9a1c2b4d"
-SHIP = f"{REL}-shipper"
-REL53 = "x" * 39 + "-ca-" + "0123456789"
-assert len(REL53) == 53
+SHIP = f"{REL}-log-shipper"
+REL48 = "x" * 34 + "-ca-" + "0123456789"
+assert len(REL48) == 48
 CLUSTER_SCOPED = {"ClusterRole", "ClusterRoleBinding", "Namespace", "PersistentVolume", "StorageClass",
                   "CustomResourceDefinition", "ValidatingWebhookConfiguration", "MutatingWebhookConfiguration",
                   "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding", "PriorityClass"}
@@ -216,7 +216,7 @@ def test_namespaces(new):
     seen, wrong = namespaces(docs, LOGS_NS)
     counts["objects walked"] += seen
     check(kinds(docs) == [("ConfigMap", SHIP), ("DaemonSet", SHIP), ("ServiceAccount", SHIP)],
-          f"shipper: exactly a ConfigMap, a DaemonSet and a ServiceAccount, all <release>-shipper ({kinds(docs)})")
+          f"shipper: exactly a ConfigMap, a DaemonSet and a ServiceAccount, all <release>-log-shipper ({kinds(docs)})")
     check(not wrong and seen == 3, f"shipper: all {seen} objects are in the release namespace {LOGS_NS}, with no namespaceOverride set ({wrong or 'none elsewhere'})")
     r = new.render(merge(SHIPPER, {"namespaceOverride": "elsewhere"}))
     seen2, wrong2 = namespaces(docs_of(r), "elsewhere")
@@ -263,7 +263,7 @@ def test_umbrella(root, tmp):
     own = {k: v for k, v in SHIPPER.items() if k != "global"}
     values = {"global": SHIPPER["global"], "otel-collector-daemonset": own}
     base = chart.render(values)
-    check(base.returncode == 0 and "-shipper" in base.stdout,
+    check(base.returncode == 0 and "-log-shipper" in base.stdout,
           f"umbrella: the platform's five values and two constants render the shipper ({base.stderr.strip()[-200:] or 'ok'})")
     if base.returncode:
         return
@@ -420,21 +420,21 @@ def label_values(d):
 
 
 def test_names(new):
-    """The platform's release name is at most 53 characters; every name the preset derives from it must fit."""
-    r = new.render(SHIPPER, release=REL53)
+    """The platform's release name is at most 48 characters; every name the preset derives from it must fit."""
+    r = new.render(SHIPPER, release=REL48)
     docs = docs_of(r)
-    if not check(r.returncode == 0 and len(docs) == 3, f"names: a {len(REL53)}-character release renders three objects ({r.stderr.strip()[-120:] or 'ok'})"):
+    if not check(r.returncode == 0 and len(docs) == 3, f"names: a {len(REL48)}-character release renders three objects ({r.stderr.strip()[-120:] or 'ok'})"):
         return
-    want = f"{REL53}-shipper"
-    check(all(d["metadata"]["name"] == want for d in docs) and len(want) == 61, f"names: every object is <release>-shipper, {len(want)} characters")
+    want = f"{REL48}-log-shipper"
+    check(all(d["metadata"]["name"] == want for d in docs) and len(want) == 60, f"names: every object is <release>-log-shipper, {len(want)} characters")
     bad = [(d["kind"], d["metadata"]["name"]) for d in docs if len(d["metadata"]["name"]) > 63 or not DNS_LABEL.match(d["metadata"]["name"])]
     check(not bad, f"names: every object name is a DNS label of at most 63 characters ({bad or 'all fit'})")
     values = [(d["kind"], where, v) for d in docs for where, v in label_values(d)]
     badv = [(k, w, v) for k, w, v in values if len(v) > 63 or not LABEL_VALUE.match(v)]
     check(len(values) >= 15 and not badv, f"names: {len(values)} label values (object, selector and pod labels) are all valid and at most 63 characters ({badv or 'all fit'})")
     ds = next(d for d in docs if d["kind"] == "DaemonSet")
-    check(ds["spec"]["selector"]["matchLabels"]["app.kubernetes.io/instance"] == REL53
-          and ds["spec"]["template"]["metadata"]["labels"]["app.kubernetes.io/instance"] == REL53, "names: the instance label is the whole release name")
+    check(ds["spec"]["selector"]["matchLabels"]["app.kubernetes.io/instance"] == REL48
+          and ds["spec"]["template"]["metadata"]["labels"]["app.kubernetes.io/instance"] == REL48, "names: the instance label is the whole release name")
     spec = ds["spec"]["template"]["spec"]
     vols = [v["name"] for v in spec["volumes"]] + [m["name"] for m in spec["containers"][0]["volumeMounts"]] + [spec["serviceAccountName"]]
     check(all(len(v) <= 63 for v in vols), f"names: volume, mount and ServiceAccount references fit ({max(map(len, vols))} at most)")
@@ -500,9 +500,13 @@ def test_refusals(new):
     r = new.render(merge(SHIPPER, {"namespaceOverride": "tenant-ada"}))
     counts["refusals"] += 1
     check(r.returncode != 0 and "tenant's own namespace" in r.stderr, "refused: namespaceOverride equal to tenantNamespace")
+    r = new.render(SHIPPER, release=REL48 + "x")
+    counts["refusals"] += 1
+    check(r.returncode != 0 and "longer than 48 characters" in r.stderr and "Shorten the release name" in r.stderr,
+          f"refused: a release name of {len(REL48) + 1} characters, one over the platform's longest, naming the limit")
     r = new.render(SHIPPER, release="x" * 54)
     counts["refusals"] += 1
-    check(r.returncode != 0, "refused: a release name of 54 characters (Helm's own limit, and the shipper's names would not fit)")
+    check(r.returncode != 0, "refused: a release name of 54 characters (past Helm's own limit too)")
     refuse(new, "secretName not a name", merge(SHIPPER, {"tenantShipper": {"secretName": "Bad_Secret"}}), "secretName")
     for bad in ("Bad_ID", "a/b", "..", "a" * 64, ""):
         refuse(new, f"compositionId {bad[:12]!r}", merge(SHIPPER, {"global": {"compositionId": bad}}), "compositionId")

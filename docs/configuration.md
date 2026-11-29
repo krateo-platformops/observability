@@ -393,13 +393,13 @@ Wraps the same upstream chart in `daemonset` mode, stock
 - **Tenant shipper** (`tenantShipper`, 0.1.41, named from the release since 0.1.42, off by default): the platform's
   per-child log shipper. The platform installs it as a composition of this chart in `krateo-tenant-logs`, one
   release per child, so the release namespace is the shipper's namespace. With `tenantShipper.enabled` the
-  chart renders EXACTLY three objects, all named `<release>-shipper`: ServiceAccount, ConfigMap and
-  DaemonSet. The release name is the first 42 characters of `<owner>-<child>`, a dash and ten hex digits of a
-  hash, at most 53 characters, so the objects' name is at most 61 (a 63-character label value and a DNS label
-  both fit). Pod labels, the two a NetworkPolicy relies on: `app.kubernetes.io/name=otel-collector-tenant-shipper`
+  chart renders EXACTLY three objects, all named `<release>-log-shipper`: ServiceAccount, ConfigMap and
+  DaemonSet. The release name is the first 37 characters of `<owner>-<child>`, a dash and ten hex digits of a
+  hash, at most 48 characters (a longer one fails the render), so the objects' name is at most 60 (inside
+  63) and the instance label value at most 48. Pod labels, the two a NetworkPolicy relies on: `app.kubernetes.io/name=otel-collector-tenant-shipper`
   and `app.kubernetes.io/instance=<release>`; also `observability.krateo.io/tenant-namespace` and
   `observability.krateo.io/child-name`. The RoleBinding the platform creates in the child's host namespace has
-  as subject the ServiceAccount `<release>-shipper` in the release namespace. No Service, Secret, Role,
+  as subject the ServiceAccount `<release>-log-shipper` in the release namespace. No Service, Secret, Role,
   ClusterRole or NetworkPolicy, no hostPort, no hostNetwork. The DaemonSet reads
   `/var/log/pods/<tenantNamespace>_*/*/*.log` on each node (`_` ends the namespace, so `tenant-a_` does not
   match `tenant-ab`), starts at the beginning of each file, and keeps its position in
@@ -444,7 +444,7 @@ Wraps the same upstream chart in `daemonset` mode, stock
   RoleBinding in the child's host namespace (`pods` get, list, watch, for the shipper's ServiceAccount),
   an ingress rule to the child's ClickHouse on 9000, and the Secret. The shipper reads whole pod objects, so
   the child's ServiceAccount tokens must not be pod annotations (vcluster `useSecretsForSATokens`).
-  `tests/tenant-shipper-render.py` (render, names at the 53-character worst case, schema, refusals),
+  `tests/tenant-shipper-render.py` (render, names at the 48-character worst case, and a 49-character release refused, schema, refusals),
   `tests/tenant-shipper-docker.py` (the rendered config in the pinned image, then against a real
   ClickHouse) and `tests/tenant-shipper-kind.py` (vcluster children on kind) check it.
 - **Child mode** (0.1.39): `opentelemetry-collector.mode: deployment`, for a cluster whose baseline Pod

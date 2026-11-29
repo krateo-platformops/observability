@@ -280,9 +280,9 @@ type: application
 # 0.1.42: the tenant shipper's objects are named from the RELEASE, and the release namespace is the
 # shipper's namespace. The platform installs the shipper as a composition of this chart in
 # krateo-tenant-logs, one release per child: the release name is the first 42 characters of
-# <owner>-<child>, a dash and ten hex digits of a hash, at most 53 characters (Helm's limit) and unique per
-# child. So (1) ServiceAccount, ConfigMap and DaemonSet are <release>-shipper, at most 61 characters (was
-# <childName>-log-shipper, which does not fit a 53-character release in 63); (2) the pod labels are
+# <owner>-<child> cut to 37 characters, a dash and ten hex digits of a hash, at most 48 characters (a longer one fails the render) and unique per
+# child. So (1) ServiceAccount, ConfigMap and DaemonSet are <release>-log-shipper, at most 60 characters, inside 63 (0.1.41 used
+# <childName>-log-shipper); (2) the pod labels are
 # app.kubernetes.io/name=otel-collector-tenant-shipper and app.kubernetes.io/instance=<release>; (3) the
 # checkpoint directory is /var/lib/otelcol-tenant/<release>-<compositionId>, readable on the node and
 # unique per composition twice over; (4) tenantShipper.childName names no object any more, it is the label

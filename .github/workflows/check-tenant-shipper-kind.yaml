@@ -4,6 +4,9 @@
 # virtual names, a token sentinel on a real annotated pod, INSERT-only, a password rotation with the
 # persistent queue, uninstall, the RBAC the preset needs, a hostPath refusal, SubjectAccessReviews.
 #
+# The shipper chart is this checkout's on a pull request (so a change to the chart is run before it is published)
+# and the published 0.1.42 artifact on the schedule and by hand.
+#
 # Weekly and by hand like the other kind suites (kind-suites.yaml points here), and on pull requests that
 # change the test or this file. A separate workflow so it can run on a pull request at all: workflow_dispatch
 # only works for a workflow already on the default branch.
@@ -14,6 +17,7 @@ on:
   pull_request:
     paths:
       - "tests/tenant-shipper-kind.py"
+      - "charts/otel-collector-daemonset/**"
       - "tests/fixtures/otel_logs.sql"
       - "tests/fixtures/krateo_audit.sql"
       - ".github/workflows/check-tenant-shipper-kind.yaml"
@@ -43,5 +47,12 @@ jobs:
         uses: helm/kind-action@v1
         with:
           install_only: true
-      - name: Two vcluster children, a shipper each, the published charts
+      - name: Build the chart's dependency (the chart under test on a pull request)
+        if: ${{ github.event_name == 'pull_request' }}
+        run: |
+          helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
+          helm dependency build charts/otel-collector-daemonset
+      - name: Two vcluster children, a shipper each
+        env:
+          SHIPPER_CHART: ${{ github.event_name == 'pull_request' && 'charts/otel-collector-daemonset' || '' }}
         run: python3 tests/tenant-shipper-kind.py .
