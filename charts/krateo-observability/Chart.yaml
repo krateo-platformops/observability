@@ -320,7 +320,17 @@ type: application
 # own lastTransitionTime. The bounds are one map the alert's where is built from, and the gate fails
 # on a converging or next-pass reason in the table with no bound. On krateo-057 on 2026-11-28 all 79 definitions are Ready=True with the two generations
 # equal, so no alert has a row to fire on.
-version: 0.1.62
+# 0.1.63: ClickHouse user chlog-writer, for the per-child log shipper of otel-collector-daemonset's
+# tenantShipper preset (0.1.41). ONE grant statement, `GRANT INSERT ON default.otel_logs`: no SELECT,
+# no CREATE, nothing on the other telemetry tables or krateo_audit, profile default (INSERT needs
+# readonly=0). The password is generated once and kept (lookup) in Secret `chlog-writer`, with the
+# usual username, password and password_sha256_hex keys; the name is short on purpose, because vcluster
+# hashes a host Secret's name past 63 characters. ClickHouse reads the hash through the new
+# containerTemplate.env variable CLICKHOUSE_USER_CHLOG_WRITER_SHA256, and the guards in
+# clickhouse-user-credentials.yaml cover it like every other user. NEW ENV VARIABLE: ClickHouse rolls
+# ONCE on every instance that takes this version (the platform's and each child's). Nothing uses the
+# user until a shipper is configured, and the grants of every other user are unchanged.
+version: 0.1.63
 appVersion: "3.5.0"
 dependencies:
   - name: clickstack

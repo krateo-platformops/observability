@@ -154,6 +154,18 @@ top-level `global` propagates into clickstack and all its subcharts
   `settings.extraConfig.startup_scripts`: `CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic`, run
   by the server on every start before its client ports open. Nothing here is meant to be overridden:
   the user, Secret and database names are fixed.
+- **`chlog-writer`, the tenant log shipper's user** (`0.1.63`): profile `default`, ONE grant statement,
+  `GRANT INSERT ON default.otel_logs`. It is the credential of otel-collector-daemonset's `tenantShipper`
+  preset, which inserts a child's own pod logs into the child's ClickHouse: no SELECT, no CREATE (the
+  shipper runs its exporter with `create_schema: false`; the child's own collector created `otel_logs`),
+  nothing on the other telemetry tables or `krateo_audit`. `tests/clickhouse-users-docker.py` proves it
+  against the real `otel_logs` DDL: INSERT works, and SELECT, CREATE TABLE, CREATE DATABASE, ALTER,
+  TRUNCATE, DROP and INSERT into `krateo_audit` or a metrics table are each refused with 497. Its
+  Secret is named `chlog-writer`, not `clickhouse-<user>-credentials`, on purpose: vcluster syncs it to
+  the host as `<name>-x-<namespace>-x-<cluster>` and hashes the name past 63 characters, so a short name
+  stays readable by name. Same keys as the other users' Secrets, read by
+  `CLICKHOUSE_USER_CHLOG_WRITER_SHA256` alone. A new `containerTemplate.env` variable: taking `0.1.63`
+  rolls ClickHouse once on every instance, the platform's and each child's.
 - **`analyst` reads the CMP contract tables** (`0.1.48`): its one GRANT statement adds
   `SELECT ON cmp.health_records` (cmp-usage-collector's health rows) and
   `SELECT ON showback.usage_records` (showback's usage), for ops reading per-tenant health and usage.

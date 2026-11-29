@@ -20,6 +20,11 @@
         "query": "GRANT SELECT ON default.krateo_audit, SELECT ON default.krateo_audit_worm, SELECT ON default.krateo_audit_seal, SHOW TABLES ON default.krateo_audit_worm_mv"
       }
     ],
+    "chlog-writer": [
+      {
+        "query": "GRANT INSERT ON default.otel_logs"
+      }
+    ],
     "chops": [
       {
         "query": "GRANT SELECT ON system.disks, SELECT ON system.parts, SELECT ON system.tables, ALTER DELETE, ALTER MATERIALIZE TTL ON default.otel_logs, ALTER DELETE, ALTER MATERIALIZE TTL ON default.otel_traces, ALTER DELETE, ALTER MATERIALIZE TTL ON default.otel_metrics_gauge, ALTER DELETE, ALTER MATERIALIZE TTL ON default.otel_metrics_sum, ALTER DELETE, ALTER MATERIALIZE TTL ON default.otel_metrics_histogram"
@@ -105,6 +110,9 @@
       "GRANT SELECT ON default.krateo_audit_seal TO audit_verifier",
       "GRANT SELECT ON default.krateo_audit_worm TO audit_verifier",
       "GRANT SHOW TABLES ON default.krateo_audit_worm_mv TO audit_verifier"
+    ],
+    "chlog-writer": [
+      "GRANT INSERT ON default.otel_logs TO `chlog-writer`"
     ],
     "chops": [
       "GRANT ALTER DELETE, ALTER MATERIALIZE TTL ON default.otel_logs TO chops",
