@@ -697,7 +697,6 @@ made at the gateway: agentgateway decides sampling when a request arrives, befor
   | `jwt-shaped-value` | the `sre-jwt-in-traces` pattern in span attributes, status message, resource attributes or event attributes, so sampling never hides a leaked token |
   | `alert-provider-incident` | any trace with an `incident.*` span: alert-provider's RCA path (`incident.fire`, `incident.compare`, `incident.analyze`), kept whole whatever else is in the trace |
   | `audited-write` | any trace with a span carrying `krateo.audit.recorded = true` (installer#415): a request that wrote an audit record, so the audit view's trace link resolves (within the 7-day TTL) |
-  | `credentialuse-degraded` | any trace with a `credentialuse.acquire` span event whose `provider_runtime.credentialuse.outcome` is `degraded` (provider-runtime#125): an established holder connected although some of its credentials weren't held. Such a pass ends OK, so the error rule misses it; `must_not_connect` errors and is kept by `error-status`, while `conflict` and `ok` stay sampled |
   | `sample-5pct` | 5% of what's left, hashed on TraceId |
 
 - **Config.** OTLP/gRPC in, one `traces` pipeline out. The chart renders the collector's ConfigMap
@@ -706,6 +705,12 @@ made at the gateway: agentgateway decides sampling when a request arrives, befor
   pipelines while they hold upstream's default value; no `null` in `values.yaml`, so Helm 3 and
   Helm 4 render the same. A left-out receiver that a pipeline names is kept (0.1.17), with
   upstream's default unless you set one.
+- **When a trace is decided** (0.1.20). `decision_wait: 120s` and `decision_wait_after_root_received: 30s`:
+  the decision is taken at min(first span + 120s, root arrival + 30s), where a root is any span with no
+  parent. A trace whose root ends last (core-provider's ~35s CompositionDefinition delete, whose root
+  carries `provider_runtime.acted`) is decided after its root, so `provider-acted` can match; the usual
+  trace is decided ~30s after its root. Children arriving after the decision follow it. Source and
+  measurements in `values.yaml`; test `tests/tailsampling-wait-docker.py`.
 - **Late spans.** `decision_cache` makes a span that arrives after its trace was decided follow that
   decision. snowplow's `GET /refreshes` (SSE) span ends only when the stream closes.
 - **The SLIs are not sampled.** They come from the daemonset's `traces/slo` pipeline, which turns
@@ -715,7 +720,7 @@ made at the gateway: agentgateway decides sampling when a request arrives, befor
   daemonset used. The exporter creates a signal's tables only when that signal's exporter starts, so
   once the daemonset routes traces here it no longer creates them.
 - **Sizing.** One replica and 512Mi suit krateo-057, a few spans a second. `num_traces` bounds
-  what's held in memory for `decision_wait`. Re-size from a production-scale bench before a large
+  what's held in memory for `decision_wait` (3 traces/s x 120s is about 360 resident at worst). Re-size from a production-scale bench before a large
   install.
 - **Tested** by `tests/tailsampling-docker.py` (workflow `check-tailsampling`). `otelcol validate`
   doesn't compile the policies' OTTL, so the test runs the pinned image with the chart's own
