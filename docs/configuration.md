@@ -212,8 +212,20 @@ so a regression has one cause; the dashboard provisioner is a later release.
   a NEW install receives. The `app` ClickHouse user's grant gained `CREATE TEMPORARY TABLE ON *.*`
   in 3.7.0, also outside the PromQL switch; `values.yaml` repeats the old statement so the spec does
   not move.
-- **Also new in `clickstack-config`:** `HDX_EXPORTER_ENABLED: "false"` (3.6.0): HyperDX's own server
-  and browser telemetry stop unless `NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+- **HyperDX's own telemetry stays on.** 3.6.0 defaults `HDX_EXPORTER_ENABLED` to `"false"` unless a
+  browser-reachable `NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT` is set, so `hyperdx.config` sets it to
+  `"true"` (installer#406(c): it must reach a Service that exists). In app 2.46.0 the flag gates the
+  Next.js server's own telemetry (service `krateo-observability-next`) and the browser API key served
+  by `/api/config`; it does not gate the API and task processes' telemetry (the `krateo-observability`
+  spans and metrics), which starts on `HYPERDX_API_KEY`. The endpoint is unchanged
+  (`http://$(HOST_IP):4318`, from `deployment.env`). `tests/clickstack-render.py` asserts the effective
+  value, and the kind suite asserts spans and metrics from `krateo-observability` reach a receiver on
+  that port after the upgrade.
+- **`ENABLE_PROMQL` and `NEXT_PUBLIC_ENABLE_PROMQL` (`false`) change only PromQL features:** the UI
+  hides the PromQL source type, chart editor and onboarding paths; the external API refuses to create
+  or update a PromQL source (`routers/external-api/v2/sources.ts:83`); PromQL tiles and PromQL ad hoc
+  filters are not queryable; the bundled collector's migrate step skips the TimeSeries schema (that
+  collector is disabled here).
 - **The values key stays `hyperdx`.** 3.8.0 renamed it `clickstack` and still reads `hyperdx`, which
   wins where both are set; this chart's templates read `.Values.clickstack.hyperdx`. Moving it is a
   later, separate change.

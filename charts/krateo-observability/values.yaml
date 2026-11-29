@@ -1492,6 +1492,16 @@ clickstack:
       # here set their own ttl (168h). Emptied so clickstack-config doesn't state a 30-day
       # retention that nothing applies (empty, not null: see MONGO_URI above).
       HYPERDX_OTEL_EXPORTER_TABLES_TTL: ""
+      # HDX_EXPORTER_ENABLED (clickstack 3.6.0) defaults to "false" unless a browser-reachable
+      # NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT is set, so it is set explicitly here: HyperDX's own
+      # telemetry stays on (installer#406(c): it must reach a Service that exists). What the flag gates
+      # in app 2.46.0 (packages/app/src/utils/nextServerTelemetry.ts:105, pages/api/config.ts:19): the
+      # Next.js SERVER's own telemetry (service `<OTEL_SERVICE_NAME>-next`, so krateo-observability-next)
+      # and the browser API key served by /api/config. It does NOT gate the API and task processes' telemetry
+      # (the `krateo-observability` spans and metrics): packages/api/src/telemetry.ts starts on
+      # HYPERDX_API_KEY alone. "true" is what 2.39.1 ran. The endpoint is unchanged: deployment.env
+      # sends it to the node-local agent, http://$(HOST_IP):4318, and env wins over this ConfigMap.
+      HDX_EXPORTER_ENABLED: "true"
     # MONGODB_PASSWORD is emptied (0.1.46). It is upstream's public default, rendered into
     # krateo-clickstack-mongodb-password and clickstack-secret. Nothing has read it since 0.1.44 (the
     # MongoDB user's passwordSecretRef names mongodb-hyperdx-credentials, HyperDX's MONGO_URI comes

@@ -42,9 +42,14 @@ After the upgrade it checks:
      --expect-no-restart (an old chart that already carries every ClickHouse change up to this one)
      none of them restarted, and the ClickHouseCluster, KeeperCluster and MongoDBCommunity specs are
      identical before and after;
-  7. PromQL is off: clickstack-config says ENABLE_PROMQL false, the ClickHouseCluster spec holds no
+  8. PromQL is off: clickstack-config says ENABLE_PROMQL false, the ClickHouseCluster spec holds no
      prometheus handler, http rule or allow_experimental_time_series_table, `app` has no CREATE
-     TEMPORARY TABLE, and no PromQL source appears.
+     TEMPORARY TABLE, and no PromQL source appears;
+  7. HyperDX's own telemetry is still emitted (installer#406(c)): a stand-in OTLP receiver on the node's
+     port 4318 (the endpoint the chart sends to, http://$(HOST_IP):4318) logs every POST with its time and
+     whether the body names the service krateo-observability; after the upgraded pod's start time, with
+     requests made to HyperDX to produce sampled spans, it must have received traces and metrics from
+     that service. clickstack-config says HDX_EXPORTER_ENABLED true.
 Credentials are generated here or read from the cluster and never printed (hashes only).
 
 Run: python3 tests/clickstack-upgrade-kind.py --from OLD_CHART_DIR [--to NEW_CHART_DIR] [--keep]
@@ -54,6 +59,7 @@ Exit 0 = every check passed.
 """
 import argparse
 import base64
+import calendar
 import hashlib
 import http.client
 import json
@@ -332,6 +338,49 @@ def pod_uids(kube):
     return out
 
 
+RECEIVER_SCRIPT = r"""
+import gzip, http.server, time
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get('content-length') or 0))
+        if self.headers.get('content-encoding') == 'gzip':
+            try:
+                body = gzip.decompress(body)
+            except Exception:
+                pass
+        print('POST %s t=%d n=%d name=%d next=%d' % (self.path, time.time(), len(body),
+              int(b'krateo-observability' in body), int(b'krateo-observability-next' in body)), flush=True)
+        self.send_response(200)
+        self.send_header('content-type', 'application/x-protobuf')
+        self.send_header('content-length', '0')
+        self.end_headers()
+    def log_message(self, *a):
+        pass
+print('listening', flush=True)
+http.server.ThreadingHTTPServer(('0.0.0.0', 4318), H).serve_forever()
+"""
+
+
+def start_receiver(kube):
+    """A stand-in for the node-local collector on hostPort 4318: logs each OTLP POST, answers 200."""
+    kube.k("apply", "-f", "-", input_=json.dumps({
+        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "otlp-receiver", "namespace": "default"},
+        "spec": {"hostNetwork": True, "containers": [{
+            "name": "r", "image": "python:3.12-alpine", "command": ["python", "-u", "-c", RECEIVER_SCRIPT]}]}}))
+    wait("the OTLP receiver listens", lambda: "listening" in kube.k("logs", "otlp-receiver", "-n", "default", check_=False).stdout,
+         timeout=300)
+
+
+def receiver_posts(kube):
+    """[(path, epoch, names_service, names_next)] for every POST the receiver logged."""
+    out = []
+    for line in kube.k("logs", "otlp-receiver", "-n", "default", check_=False).stdout.splitlines():
+        m = re.match(r"POST (\S+) t=(\d+) n=\d+ name=(\d) next=(\d)", line)
+        if m:
+            out.append((m.group(1), int(m.group(2)), m.group(3) == "1", m.group(4) == "1"))
+    return out
+
+
 def cr_specs(kube):
     """The specs of the three CRs the stack runs on, as the API serves them."""
     out = {}
@@ -390,6 +439,9 @@ def main():
             kube.helm("upgrade", "--install", op, str(root / "charts" / op), "-n", NS, "--wait", "--timeout", "10m")
         for c in (old, new):
             run("helm", "dependency", "build", str(c))
+        run("docker", "pull", "python:3.12-alpine", check_=False, timeout=600)
+        run("kind", "load", "docker-image", "python:3.12-alpine", "--name", CLUSTER, check_=False, timeout=900)
+        start_receiver(kube)
 
         step(f"install the old chart ({old})")
         kube.helm("upgrade", "--install", REL, str(old), "-n", NS, *values, "--timeout", "15m")
@@ -617,7 +669,26 @@ def main():
                     for line in spec_diff(specs_before[k], specs_after[k]):
                         print(f"       {line}")
 
-        step("7. PromQL is off")
+        step("7. HyperDX's own telemetry")
+        check(cm_after.get("HDX_EXPORTER_ENABLED") == "true", f"clickstack-config: HDX_EXPORTER_ENABLED {cm_after.get('HDX_EXPORTER_ENABLED')!r}")
+        started = calendar.timegm(time.strptime(p["status"]["startTime"], "%Y-%m-%dT%H:%M:%SZ"))
+        # hx is the admin session opened in step 4 and still open.
+        # Sampled 1 in 20 (OTEL_TRACES_SAMPLER_ARG 0.05): 400 requests leave about 20 traces, and
+        # the chance of none is 0.95^400, about 1e-9. Metrics export every 60 s.
+        for _ in range(400):
+            req(hx.app.port, "GET", "/api/installation")
+        got = wait("traces and metrics from krateo-observability after the upgraded pod started",
+                   lambda: (lambda ps: ps if {"/v1/traces", "/v1/metrics"} <=
+                            {x[0] for x in ps if x[1] >= started and x[2]} else None)(receiver_posts(kube)),
+                   timeout=240, every=10)
+        fresh = [x for x in got if x[1] >= started and x[2]]
+        for path in ("/v1/traces", "/v1/metrics"):
+            n = len([x for x in fresh if x[0] == path])
+            check(n > 0, f"the receiver took {n} POST {path} naming krateo-observability, after the pod started (epoch {started})")
+        print(f"     POSTs after the start: {sorted({x[0] for x in got if x[1] >= started})}; "
+              f"the Next.js server's own service krateo-observability-next seen: {any(x[3] for x in got if x[1] >= started)}")
+
+        step("8. PromQL is off")
         check(cm_after.get("ENABLE_PROMQL") == "false" and cm_after.get("NEXT_PUBLIC_ENABLE_PROMQL") == "false",
               f"clickstack-config: ENABLE_PROMQL {cm_after.get('ENABLE_PROMQL')!r}, NEXT_PUBLIC_ENABLE_PROMQL {cm_after.get('NEXT_PUBLIC_ENABLE_PROMQL')!r}")
         flat = json.dumps(cr)
