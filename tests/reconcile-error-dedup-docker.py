@@ -126,20 +126,20 @@ def main():
         for status, r in (("False", "Creating"), ("False", "Deleting"), ("Unknown", "NotObserved"), ("True", "Available"),
                           ("True", "ScaledToZero"), ("False", "SomeReasonAddedIn2_14"), ("Unknown", "SomeReasonAddedIn2_14"),
                           ("Unknown", "ValuesSchemaMissing"), ("True", "Unavailable")):
-            case(lines(now, "d1") + pulled("d1", status, r), f"a definition with Ready={status} {r} (not a failed pair)", True)
-        case(lines(now, "d1"), "a definition with no pull at all", True)
-        case(lines(now, "d1") + pulled("d1", "False", "ValuesSchemaMissing", ts=[now - dt.timedelta(minutes=40 + 5 * k) for k in range(3)]),
+            case(lines(now, "plain-def") + pulled("plain-def", status, r), f"a definition with Ready={status} {r} (not a failed pair)", True)
+        case(lines(now, "plain-def"), "a definition with no pull at all", True)
+        case(lines(now, "plain-def") + pulled("plain-def", "False", "ValuesSchemaMissing", ts=[now - dt.timedelta(minutes=40 + 5 * k) for k in range(3)]),
              "a definition whose failed pulls are all older than 35 minutes", True)
-        case(lines(now, "d1") + pulled("d1", "False", "ValuesSchemaMissing", ns="other-ns"), "a failed definition of the same name in another namespace", True)
-        case(lines(now, "d1", ns="other-ns") + pulled("d1", "False", "ValuesSchemaMissing"), "a line for the same name in another namespace", True)
-        recovered = pulled("d1", "False", "ValuesSchemaMissing", ts=[now - dt.timedelta(minutes=12.5), now - dt.timedelta(minutes=7.5)]) \
-            + pulled("d1", "True", "Available", ts=[now - dt.timedelta(minutes=2.5)])
-        case(lines(now, "d1") + recovered, "a definition failed earlier whose latest pull is Ready=True", True)
-        failing_now = pulled("d1", "True", "Available", ts=[now - dt.timedelta(minutes=12.5), now - dt.timedelta(minutes=7.5)]) \
-            + pulled("d1", "False", "ValuesSchemaMissing", ts=[now - dt.timedelta(minutes=2.5)])
-        case(lines(now, "d1") + failing_now, "a definition healthy earlier whose latest pull is failed", False, nr_fires=True)
+        case(lines(now, "plain-def") + pulled("plain-def", "False", "ValuesSchemaMissing", ns="other-ns"), "a failed definition of the same name in another namespace", True)
+        case(lines(now, "plain-def", ns="other-ns") + pulled("plain-def", "False", "ValuesSchemaMissing"), "a line for the same name in another namespace", True)
+        recovered = pulled("plain-def", "False", "ValuesSchemaMissing", ts=[now - dt.timedelta(minutes=12.5), now - dt.timedelta(minutes=7.5)]) \
+            + pulled("plain-def", "True", "Available", ts=[now - dt.timedelta(minutes=2.5)])
+        case(lines(now, "plain-def") + recovered, "a definition failed earlier whose latest pull is Ready=True", True)
+        failing_now = pulled("plain-def", "True", "Available", ts=[now - dt.timedelta(minutes=12.5), now - dt.timedelta(minutes=7.5)]) \
+            + pulled("plain-def", "False", "ValuesSchemaMissing", ts=[now - dt.timedelta(minutes=2.5)])
+        case(lines(now, "plain-def") + failing_now, "a definition healthy earlier whose latest pull is failed", False, nr_fires=True)
         # the other exclusions of the alert are unchanged
-        case(lines(now, "d1") + [line(now - dt.timedelta(seconds=5), "x", err="context canceled", kind="Composition")] * 3,
+        case(lines(now, "plain-def") + [line(now - dt.timedelta(seconds=5), "x", err="context canceled", kind="Composition")] * 3,
              "controller-runtime's own retries are still not counted, the rest are", True)
         db.load([line(now - dt.timedelta(seconds=20 + k), f"c{k}", kind="Composition", err="context canceled") for k in range(MIN)])
         da.check(db.count(where) == 0, "context canceled lines still do not count")
