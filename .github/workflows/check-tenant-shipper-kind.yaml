@@ -1,0 +1,47 @@
+# The tenant shipper end to end (tests/tenant-shipper-kind.py): two vcluster 0.36.0 children on kind, a
+# ClickHouse per child with chlog-writer as krateo-observability 0.1.63 declares it, and a shipper per child
+# from the PUBLISHED otel-collector-daemonset 0.1.41, in a `privileged` krateo-tenant-logs. Isolation,
+# virtual names, a token sentinel on a real annotated pod, INSERT-only, a password rotation with the
+# persistent queue, uninstall, the RBAC the preset needs, a hostPath refusal, SubjectAccessReviews.
+#
+# Weekly and by hand like the other kind suites (kind-suites.yaml points here), and on pull requests that
+# change the test or this file. A separate workflow so it can run on a pull request at all: workflow_dispatch
+# only works for a workflow already on the default branch.
+
+name: check-tenant-shipper-kind
+
+on:
+  pull_request:
+    paths:
+      - "tests/tenant-shipper-kind.py"
+      - "tests/fixtures/otel_logs.sql"
+      - "tests/fixtures/krateo_audit.sql"
+      - ".github/workflows/check-tenant-shipper-kind.yaml"
+  schedule:
+    - cron: "37 4 * * 1" # Mondays 04:37 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Install kind
+        uses: helm/kind-action@v1
+        with:
+          install_only: true
+      - name: Two vcluster children, a shipper each, the published charts
+        run: python3 tests/tenant-shipper-kind.py .

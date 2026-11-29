@@ -6,6 +6,8 @@
 #   audit-worm-e2e    charts/krateo-audit-worm/tests/e2e-kind.sh
 #   slo-rollup-e2e    charts/krateo-slo-rollup/tests/e2e-kind.sh
 #   clickstack-upgrade tests/clickstack-upgrade-kind.py (creates its own kind cluster)
+#   tenant shipper     tests/tenant-shipper-kind.py, in check-tenant-shipper-kind.yaml (weekly, by hand, and on
+#                      pull requests that touch it)
 #
 # The kind suites that run on pull requests (audit-collector-kind.py, mongodb-skip-guard-kind.py)
 # stay in their own check-* workflows.
