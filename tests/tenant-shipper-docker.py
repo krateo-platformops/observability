@@ -103,7 +103,7 @@ def render(root, tenant_ns, child, composition="0a1b2c3d-1111-2222-3333-44445555
         sh("helm", "dependency", "build", str(root / CHART))
     values = {"hostAgent": {"enabled": False},
               "global": {"compositionId": composition},
-              "tenantShipper": {"enabled": True, "tenantNamespace": tenant_ns, "childName": child,
+              "tenantShipper": {"enabled": True, "name": f"{child}-ship", "tenantNamespace": tenant_ns, "childName": child,
                                 "endpoint": f"{child}-clickhouse.{tenant_ns}.svc:9000", "secretName": f"{child}-chlog-writer"}}
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
         yaml.safe_dump(values, f)

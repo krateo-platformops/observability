@@ -295,7 +295,17 @@ type: application
 # carry if/then, and stamps defaults from values.yaml, which are all inert. Resource quantities are strings.
 # Pods and objects of 0.1.41 are renamed by this change, so nothing running 0.1.41 upgrades in place:
 # 0.1.41 was not enabled anywhere. A render with the shipper off is byte-identical to 0.1.41's.
-version: 0.1.42
+# 0.1.43: the tenant shipper's objects are named from an input, tenantShipper.name, and not from the release
+# name. core-provider names a composition's Helm release <composition>-<8 random characters>, so a name
+# derived from .Release.Name cannot be known when the platform renders the RoleBinding subject, the
+# NetworkPolicy selector or the Secret that go with the shipper. The platform passes the composition's name
+# (at most 39 characters); the render accepts a DNS label of up to 48. ServiceAccount, ConfigMap and DaemonSet are
+# <name>-log-shipper (at most 60), the pods carry app.kubernetes.io/instance=<name>, and the release name
+# names nothing in shipper mode. REQUIRED when the shipper is on, with no fallback to the release name: the
+# render fails naming tenantShipper.name. The keys are declared in values.yaml (empty while off); the schema
+# is closed, with a pattern and maxLength, no default and no if/then. The checkpoint directory stays
+# /var/lib/otelcol-tenant/<global.compositionId>. 0.1.42 was not enabled anywhere.
+version: 0.1.43
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector

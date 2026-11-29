@@ -21,13 +21,13 @@ character, a missing value. These refuse the combinations.
 {{- if .Values.auditCollector.enabled }}
 {{- fail "tenantShipper.enabled and auditCollector.enabled are both true. The shipper namespace is shared by every child and never holds an audit Deployment: set auditCollector.enabled to false." }}
 {{- end }}
-{{- range $k := list "tenantNamespace" "childName" "endpoint" "secretName" }}
+{{- range $k := list "name" "tenantNamespace" "childName" "endpoint" "secretName" }}
 {{- if not (index $ts $k) }}
 {{- fail (printf "tenantShipper.%s is required when tenantShipper.enabled is true." $k) }}
 {{- end }}
 {{- end }}
-{{- if gt (len .Release.Name) 48 }}
-{{- fail (printf "the release name %q is longer than 48 characters, the platform's longest (the first 37 characters of <owner>-<child>, a dash and ten hex digits): <release>-log-shipper names the DaemonSet, ServiceAccount and ConfigMap and must stay within 63 characters, and the release is also an app.kubernetes.io/instance label value. Shorten the release name." .Release.Name) }}
+{{- if gt (len $ts.name) 48 }}
+{{- fail (printf "tenantShipper.name %q is longer than 48 characters: <name>-log-shipper names the DaemonSet, ServiceAccount and ConfigMap and must stay within 63 characters." $ts.name) }}
 {{- end }}
 {{- if not (.Values.global).compositionId }}
 {{- fail "global.compositionId is required when tenantShipper.enabled is true: it keys the shipper's checkpoint directory on the node. core-provider injects it into a composition's values." }}
@@ -56,12 +56,14 @@ character, a missing value. These refuse the combinations.
 {{- end }}
 
 {{/*
-The shipper's name, shared by its three objects: <release>-log-shipper. The release name is the platform's
-first 37 characters of <owner>-<child>, a dash and ten hex digits of a hash: at most 48 (the render refuses more), so the name is at most 60:
-inside the 63 of a label value, and of a DNS label wherever one is needed. childName names no object.
+The shipper's name, shared by its three objects: <tenantShipper.name>-log-shipper. The name is an input, not the
+release name: core-provider names a composition's Helm release <composition>-<8 random characters>, so
+nothing here may depend on .Release.Name, and there is no fallback to it. The platform passes the composition's
+name (at most 39 characters); the render accepts up to 48, so the objects' name is at most 60. childName names no
+object.
 */}}
 {{- define "otel-collector-daemonset.tenantShipperName" -}}
-{{- printf "%s-log-shipper" .Release.Name -}}
+{{- printf "%s-log-shipper" .Values.tenantShipper.name -}}
 {{- end }}
 
 {{/*
@@ -70,7 +72,7 @@ a NetworkPolicy or a Role may rely on.
 */}}
 {{- define "otel-collector-daemonset.tenantShipperSelector" -}}
 app.kubernetes.io/name: otel-collector-tenant-shipper
-app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/instance: {{ .Values.tenantShipper.name }}
 component: tenant-shipper
 {{- end }}
 {{- define "otel-collector-daemonset.tenantShipperLabels" -}}

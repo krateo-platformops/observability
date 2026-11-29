@@ -634,10 +634,16 @@
     "tenantShipper": {
       "type": "object",
       "additionalProperties": false,
-      "description": "The platform's per-child log shipper: three objects named <release>-shipper in the release namespace (or namespaceOverride), reading one child's host namespace and inserting into that child's ClickHouse.",
+      "description": "The platform's per-child log shipper: three objects named <tenantShipper.name>-log-shipper in the release namespace (or namespaceOverride), reading one child's host namespace and inserting into that child's ClickHouse.",
       "properties": {
         "enabled": {
           "type": "boolean"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 48,
+          "pattern": "^([a-z0-9]([-a-z0-9]{0,46}[a-z0-9])?)?$",
+          "description": "The name of the shipper's objects: <name>-log-shipper, and the value of app.kubernetes.io/instance on its pods. A DNS label of at most 48 characters; the platform passes the composition's name. Not derived from the release name. Required when the shipper is on (the render fails otherwise)."
         },
         "tenantNamespace": {
           "type": "string",
