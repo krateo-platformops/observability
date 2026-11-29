@@ -569,7 +569,11 @@ def main():
             "apiVersion": "v1", "kind": "ConfigMap",
             "metadata": {"name": "e2e-dashboard", "namespace": NS, "labels": {"hyperdx.io/dashboard": "true"}},
             "data": {"e2e-provisioned.json": json.dumps({"name": "e2e-provisioned", "tiles": [], "tags": ["e2e"]})}}))
-        time.sleep(130)  # past two of the provisioner's minute ticks
+        # The sidecar syncs first, then the provisioner's minute tick writes the dashboard; then a further
+        # minute and a half so a ConfigMap it was going to read would have been.
+        wait("the provisioner to write the dashboard",
+             lambda: "Created provisioned dashboard" in kube.kn("logs", name, "-c", "app").stdout, timeout=420, every=10)
+        time.sleep(90)
         log = kube.kn("logs", name, "-c", "app").stdout
         check("Created provisioned dashboard" in log and "CMP performance SLOs" in log,
               "the provisioner logged Created provisioned dashboard for CMP performance SLOs")
