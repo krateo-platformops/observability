@@ -240,7 +240,7 @@ def chq(child, q, user="admin", password=None, ns=None):
         script = 'clickhouse-client -u admin --password "$CLICKHOUSE_PASSWORD" -q "$1"'
         r = kh("exec", "deploy/ch", "--", "sh", "-c", script, "x", q, ns=ns, check_=False)
     else:
-        r = kh("exec", "deploy/ch", "--", "clickhouse-client", "-u", user, "--password", password, "-q", q, ns=ns, check_=False)
+        r = kh("exec", "deploy/ch", "--", "clickhouse-client", "-u", user, f"--password={password}", "-q", q, ns=ns, check_=False)
     return r.returncode, r.stdout.strip(), r.stderr.strip()
 
 
