@@ -1,19 +1,35 @@
 {{- /*
-  HyperDX's dashboard provisioner (clickstack 3.5.0) must stay off (0.1.49, Diego 2026-11-16).
+  HyperDX's dashboard provisioner must stay off in 0.1.65 (Diego 2026-11-16; revisited 2026-11-29).
 
-  Upstream's effectiveNamespaces helper always puts the release namespace in the watcher's scope,
-  whatever hyperdx.dashboards.namespaces says, so turning it on grants HyperDX's ServiceAccount
-  get/list/watch on EVERY ConfigMap in krateo-system (319 on krateo-057, authn's config and a hop
-  kubeconfig among them): a Role there with namespaces [], a ClusterRole plus a RoleBinding there
-  with [ns, ...], a ClusterRoleBinding with [ALL]. With rbac.create false and the grant made
-  elsewhere, the sidecar is refused in krateo-system on its first sync, exits and crash-loops, and
-  the HyperDX pod goes NotReady (measured on kind). So any value that turns it on fails here.
+  Why it was off. clickstack 3.5.0's effectiveNamespaces helper always put the release namespace in
+  the watcher's scope, whatever hyperdx.dashboards.namespaces said, so turning it on granted HyperDX's
+  ServiceAccount get/list/watch on EVERY ConfigMap in krateo-system (319 on krateo-057, authn's config
+  and a hop kubeconfig among them): a Role there with namespaces [], a ClusterRole plus a RoleBinding
+  there with [ns, ...], a ClusterRoleBinding with [ALL]. With rbac.create false and the grant made
+  elsewhere, the sidecar was refused in krateo-system on its first sync, exited and crash-looped, and
+  the HyperDX pod went NotReady (measured on kind).
 
-  Turn it on only once an upstream release can leave the release namespace out, in a dedicated
-  namespace, and change this guard in the same version: it must then fail whenever the release
-  namespace or ALL would be in the provisioner's scope.
+  What changed. clickstack 3.8.0 (ClickStack-helm-charts#315) adds dashboards.includeReleaseNamespace.
+  With false and namespaces: [<ns>] the chart renders a Role and RoleBinding in <ns> only, no
+  ClusterRole, nothing in the release namespace, and the sidecar watches <ns> only. So the dedicated
+  namespace form is now possible, and a later release turns it on. THIS release does not: it moves the
+  subchart (HyperDX 2.39.1 -> 2.46.0) and nothing else, so a regression has one cause.
+
+  Both value spellings are read. 3.8.0 renamed the subchart's `hyperdx` key to `clickstack`; its
+  normalizeValues overlays `hyperdx` onto `clickstack` (hyperdx wins, a null deletes) in the values map
+  this chart shares with the subchart, so which spelling this guard sees depends on which template
+  renders first. Reading both makes the guard hold either way. Our own values.yaml sets
+  hyperdx.dashboards.enabled: false, so the renamed spelling alone cannot turn the provisioner on
+  (tests/clickstack-render.py asserts that too). It does not condition on hyperdx.enabled, which
+  upstream never reads: a refusal that a switch upstream ignores could skip is no refusal.
+
+  Release B replaces this with the rule #243 states: fail whenever the release namespace or ALL would
+  be in the provisioner's scope (includeReleaseNamespace not explicitly false, namespaces empty or
+  holding the release namespace or ALL).
 */}}
-{{- $dashboards := default (dict) .Values.clickstack.hyperdx.dashboards }}
-{{- if and .Values.clickstack.hyperdx.enabled $dashboards.enabled }}
-{{- fail (printf "clickstack.hyperdx.dashboards.enabled must stay false: clickstack %s always adds the release namespace (%s) to the dashboard provisioner's scope, which grants HyperDX read on every ConfigMap there. It waits for an upstream release that can leave the release namespace out." (index .Subcharts "clickstack").Chart.Version .Release.Namespace) }}
+{{- $sub := .Values.clickstack }}
+{{- $legacy := default (dict) (default (dict) $sub.hyperdx).dashboards }}
+{{- $renamed := default (dict) (default (dict) $sub.clickstack).dashboards }}
+{{- if or $legacy.enabled $renamed.enabled }}
+{{- fail (printf "clickstack.hyperdx.dashboards.enabled must stay false in this release (so must its renamed spelling, clickstack.clickstack.dashboards.enabled): the dashboard provisioner is turned on in a dedicated namespace by a later release, with the release namespace (%s) out of its scope. clickstack %s can leave the release namespace out (dashboards.includeReleaseNamespace: false), but nothing here sets that up yet." .Release.Namespace (index .Subcharts "clickstack").Chart.Version) }}
 {{- end }}

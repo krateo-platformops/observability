@@ -46,7 +46,7 @@ import urllib.parse
 import yaml
 
 CHART = "charts/krateo-observability"
-# The vendored clickstack chart at the version Chart.yaml pins (3.5.0 since 0.1.49).
+# The vendored clickstack chart at the version Chart.yaml pins (3.8.0 since 0.1.65).
 _CLICKSTACK = next(d for d in yaml.safe_load(open(pathlib.Path(__file__).resolve().parent.parent / CHART / "Chart.yaml"))["dependencies"]
                    if d["name"] == "clickstack")["version"]
 SUBCHART_TGZ = f"{CHART}/charts/clickstack-{_CLICKSTACK}.tgz"
@@ -244,8 +244,9 @@ def check_render(root, docs, default):
     for where, c in consumers:
         check(mongo_uri_ref(c) == want, f"{where} container {c['name']}: MONGO_URI from secretKeyRef {SECRET}/uri")
     check(not [d for d in docs if d["kind"] == "CronJob"], "no check-alerts CronJob renders (hyperdx.tasks stays off)")
-    # HyperDX's dashboard provisioner stays off (0.1.49): clickstack 3.5.0 always puts the release
-    # namespace in its scope, i.e. read on every ConfigMap in krateo-system. Off, nothing of it renders.
+    # HyperDX's dashboard provisioner stays off (0.1.49, still in 0.1.65): clickstack 3.5.0 always put the
+    # release namespace in its scope, i.e. read on every ConfigMap in krateo-system; 3.8.0 can leave it
+    # out and a later release turns it on in a dedicated namespace. Off, nothing of it renders.
     rbac = sorted(f"{d['kind']}/{d['metadata']['name']}" for d in docs
                   if d["kind"] in ("ServiceAccount", "Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding"))
     check(not rbac, f"no ServiceAccount, Role, RoleBinding, ClusterRole or ClusterRoleBinding renders ({rbac or 'none'})")

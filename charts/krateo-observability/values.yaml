@@ -4,9 +4,11 @@
 # passed through verbatim. Helm's top-level `global` propagates into clickstack and
 # all of its subcharts (clickhouse / otel / hyperdx / mongodb).
 
-# storageClassName overrides the chart default (local-path) for GKE.
-global:
-  storageClassName: "standard-rwo"
+# global.storageClassName is gone (0.1.65): clickstack stopped reading it in 2.0 (a render of 0.1.64
+# holds no `standard-rwo` anywhere), and 3.6.0 refuses a render that still sets it. A volume's
+# class is set in the volume claim spec: clickstack.mongodb.spec, clickstack.clickhouse.keeper.spec
+# and clickstack.clickhouse.cluster.spec, each under dataVolumeClaimSpec / volumeClaimTemplates.
+global: {}
 
 # ---------------------------------------------------------------------------
 # Krateo additions (rendered by this chart's own templates)
@@ -1141,6 +1143,14 @@ clickstack:
               audit_readonly:
                 readonly: 2
             users:
+              # app: HyperDX's own login. clickstack 3.7.0 adds CREATE TEMPORARY TABLE ON *.* to its
+              # grant for PromQL, in the base values and NOT behind promql.enabled, so with PromQL off it
+              # would still widen `app` and change the ClickHouseCluster spec. This is the 3.5.0
+              # statement, repeated whole (a list override replaces the list; users.d reads only the
+              # first item). Only the grants key is set: the password and profile stay upstream's.
+              app:
+                grants:
+                  - query: "GRANT SHOW ON *.*, SELECT ON system.*, SELECT ON default.*"
               # Grants: ONE statement per user. users.d YAML applies only the FIRST `grants` item
               # and drops the rest without a word (docs/clickhouse-disk-full.md). Per table, never
               # ON default.* or ON system.*: default.* would reach krateo_audit's sealing tables.
@@ -1446,26 +1456,6 @@ clickstack:
                   handler:
                     type: dynamic_query_handler
                     query_param_name: query
-    # STILL INERT (same wrong-path bug): upstream ignores these top-level keys — it renders
-    # ONLY cluster.spec. The image is now set for real above at
-    # cluster.spec.containerTemplate.image.tag (26.8-alpine); the old inert top-level
-    # `image: clickhouse/clickhouse-server:26.3-alpine` placeholder was DELETED because it
-    # implied a live version that was never applied. Storage is likewise REAL at 15Gi via
-    # cluster.spec.dataVolumeClaimSpec above (retention incident); the 50Gi below remains
-    # an inert aspiration — raising the real value later is a plain PVC expansion.
-    persistence:
-      enabled: true
-      size: 50Gi
-
-  otel:
-    enabled: true
-    resources:
-      limits:
-        cpu: "1"
-        memory: 512Mi
-      requests:
-        cpu: 100m
-        memory: 256Mi
 
   # Disable ClickStack/HyperDX's bundled OpAMP otel-collector (opentelemetry-collector
   # subchart). It crashlooped (exit 2): the image runs in OpAMP supervisor mode, ignores the
@@ -1526,6 +1516,17 @@ clickstack:
     # the render if this is turned on. Off, upstream renders no ServiceAccount, Role, RoleBinding,
     # ClusterRole or sidecar, and the pod keeps the namespace's `default` ServiceAccount, as in 0.1.48.
     dashboards:
+      enabled: false
+
+    # PromQL (clickstack 3.7.0) is OFF. On, with our ClickHouse 26.10 (>= 26.6), upstream merges
+    # Prometheus remote write/read handlers and allow_experimental_time_series_table into
+    # cluster.spec.settings: ClickHouse would restart and gain a write endpoint nothing here uses. Its
+    # /prometheus/api/v1 HTTP rule is lost to our own http_handlers (a render with PromQL on has no
+    # prometheus_api_v1), so it would be half applied. Off renders none of it. Two PromQL leftovers
+    # upstream does NOT gate: the default sources still list a PromQL source (new installs only: an
+    # existing install's sources are never modified), and the `app` grant, pinned below. The
+    # ClickHouseCluster spec is identical to 0.1.64's (tests/clickstack-render.py --old).
+    promql:
       enabled: false
 
     # The HyperDX app flapped 15 times on krateo-057 (2026-10-11), every one a SIGKILL after a
@@ -1617,14 +1618,14 @@ clickstack:
       # the same driver the app uses (/app/node_modules/mongodb in the HyperDX image, so no extra image
       # pull). On a credential change the old pod keeps serving until the new one passes this. The image
       # must be the app container's image: the template refuses to render otherwise.
-      # HyperDX 2.39.1 (clickstack 3.5.0) retries the initial connect forever (connectDBWithRetry) and
+      # HyperDX 2.39.1 and later (clickstack 3.5.0 and later) retry the initial connect forever (connectDBWithRetry) and
       # its readiness probe, /ready, stays 503 until it is connected, so a pod on a refused credential
       # is no longer Ready. This init container stays: it still keeps the new pod's app (and its
       # in-process alert checks) from starting before MongoDB takes the password, and the logs then
       # say why the pod waits.
       initContainers:
         - name: wait-for-mongodb-auth
-          image: docker.hyperdx.io/hyperdx/hyperdx:2.39.1
+          image: docker.hyperdx.io/hyperdx/hyperdx:2.46.0
           imagePullPolicy: IfNotPresent
           workingDir: /app
           command:
@@ -1662,8 +1663,6 @@ clickstack:
 
   mongodb:
     enabled: true
-    persistence:
-      size: 10Gi
     # #93: reap the MongoDB PVCs (data + logs) on teardown. The mongodb-community operator
     # passes spec.statefulSet.spec through to its StatefulSet (x-kubernetes-preserve-unknown-fields),
     # so we can set the GA StatefulSet PVC retention policy directly (unlike the ClickHouse operator,
