@@ -342,7 +342,17 @@ RECEIVER_SCRIPT = r"""
 import gzip, http.server, time
 class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
-        body = self.rfile.read(int(self.headers.get('content-length') or 0))
+        if (self.headers.get('transfer-encoding') or '').lower() == 'chunked':
+            body = b''
+            while True:
+                size = int(self.rfile.readline().split(b';')[0].strip() or b'0', 16)
+                if size == 0:
+                    self.rfile.readline()
+                    break
+                body += self.rfile.read(size)
+                self.rfile.readline()
+        else:
+            body = self.rfile.read(int(self.headers.get('content-length') or 0))
         if self.headers.get('content-encoding') == 'gzip':
             try:
                 body = gzip.decompress(body)
