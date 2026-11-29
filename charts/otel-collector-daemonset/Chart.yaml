@@ -255,12 +255,35 @@ type: application
 # count/gateway-refused-hop; the audit collector (auditCollector.enabled) carries them too. The same
 # in a child: no gateway there, the pipeline sees nothing. The render changes by those entries and the
 # config checksum, so every agent rolls once. No value path added or renamed.
-version: 0.1.40
+# 0.1.41: the `tenantShipper` preset, the platform's per-child log shipper, and the values it needs.
+# With tenantShipper.enabled the chart renders EXACTLY three objects, in namespaceOverride (the
+# platform's krateo-tenant-logs): ServiceAccount, ConfigMap and DaemonSet <childName>-log-shipper. The
+# DaemonSet reads only /var/log/pods/<tenantNamespace>_*/*/*.log, adds the child's virtual pod and
+# namespace names from two pod annotations (k8sattributes scoped to that one namespace), drops a pod
+# the syncer did not make, keeps an allowlist of resource keys, applies the agent's own redaction, and
+# inserts into the child's ClickHouse as the INSERT-only user chlog-writer (krateo-observability
+# 0.1.63) through a persistent sending queue on the shipper's checkpoint directory. It is rendered by
+# this chart, not by the upstream subchart: upstream's logsCollection preset always mounts
+# /var/lib/docker/containers, hardcodes the checkpoint directory, and the kubernetesAttributes preset
+# forces a ClusterRole. No hostPort, no hostNetwork, no ClusterRole, no Service; two hostPaths only:
+# /var/log/pods (read only) and /var/lib/otelcol-tenant/<childName>-<compositionId>.
+# NEW VALUE PATHS, none renamed or removed: namespaceOverride, hostAgent.enabled,
+# tenantShipper.{enabled,tenantNamespace,childName,endpoint,secretName,resources}, and
+# global.compositionId (injected by core-provider; it keys the checkpoint directory, so a recreated
+# child starts fresh). hostAgent.enabled is the Chart.yaml dependency condition of
+# opentelemetry-collector; with the shipper on it must be false (both on fails the render), and it is
+# true by default. namespaceOverride now moves EVERY wrapper object (<release>-local and the four
+# audit objects too; they were pinned to the release namespace). The schema is closed and carries no
+# `default`, so nothing is stamped into an existing instance. A render with none of the new values set
+# is byte-identical to 0.1.40 (tests/tenant-shipper-render.py). Chart.lock's digest follows the new
+# dependency condition. Inert until something enables tenantShipper.
+version: 0.1.41
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector
     version: 0.170.0
     repository: https://open-telemetry.github.io/opentelemetry-helm-charts
+    condition: hostAgent.enabled
 home: https://krateo.io
 icon: https://raw.githubusercontent.com/krateo-platformops/.github/main/brand/logo.svg
 keywords:

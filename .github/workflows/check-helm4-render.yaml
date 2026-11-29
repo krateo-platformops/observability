@@ -30,6 +30,7 @@ on:
       - "charts/otel-collector-daemonset/**"
       - "tests/helm4-render.py"
       - "tests/collector-helm4-render.py"
+      - "tests/tenant-shipper-render.py"
       - "tests/fixtures/collector-child-values.yaml"
       - ".github/ci/injected-global.yaml"
       - ".github/workflows/check-helm4-render.yaml"
@@ -42,6 +43,7 @@ on:
       - "charts/otel-collector-daemonset/**"
       - "tests/helm4-render.py"
       - "tests/collector-helm4-render.py"
+      - "tests/tenant-shipper-render.py"
       - "tests/fixtures/collector-child-values.yaml"
       - ".github/ci/injected-global.yaml"
   workflow_dispatch:
@@ -101,3 +103,9 @@ jobs:
           python3 tests/collector-helm4-render.py .
           "$RUNNER_TEMP/helm3/linux-amd64/helm"
           "$RUNNER_TEMP/helm4/linux-amd64/helm"
+      - name: Render the tenant shipper under both and compare
+        if: ${{ !cancelled() }}
+        run: >-
+          HELM="$RUNNER_TEMP/helm3/linux-amd64/helm" BASE_REF=HEAD
+          python3 tests/tenant-shipper-render.py .
+          --helm4 "$RUNNER_TEMP/helm4/linux-amd64/helm"

@@ -390,6 +390,52 @@ Wraps the same upstream chart in `daemonset` mode, stock
   `sre-clickhouse-disk-headroom` (krateo-observability 0.1.60) reads the first. It needs no kubelet, so
   a child has it too. Only the agent on ClickHouse's node scrapes (a `spec.nodeName` selector); the
   `Disk*` rows are not used, they read `nan` in `system.asynchronous_metrics`.
+- **Tenant shipper** (`tenantShipper`, 0.1.41, off by default): the platform's per-child log shipper. With
+  `tenantShipper.enabled` the chart renders EXACTLY three objects, in `namespaceOverride` (the platform's
+  `krateo-tenant-logs`): ServiceAccount, ConfigMap and DaemonSet `<childName>-log-shipper`. No Service,
+  Secret, Role, ClusterRole or NetworkPolicy, no hostPort, no hostNetwork. The DaemonSet reads
+  `/var/log/pods/<tenantNamespace>_*/*/*.log` on each node (`_` ends the namespace, so `tenant-a_` does not
+  match `tenant-ab`), starts at the beginning of each file, and keeps its position in
+  `/var/lib/otelcol-tenant/<childName>-<compositionId>` on the node. k8sattributes watches that one
+  namespace and reads exactly two pod annotations, `vcluster.loft.sh/name` and `vcluster.loft.sh/namespace`;
+  the child then sees its own pod and namespace names (the host pod name is kept as `host.pod.name`), a
+  pod without them is dropped, and only `k8s.pod.name`, `k8s.namespace.name`, `k8s.container.name`,
+  `k8s.container.restart_count` and `host.pod.name` leave the node. The agent's own redaction applies. It
+  inserts into the child's ClickHouse (native port) as `chlog-writer`
+  (krateo-observability 0.1.63: INSERT on `otel_logs`, nothing else) through a persistent sending queue on
+  the same directory, bounded at 100 batches; a full queue stops the reader instead of dropping. It is
+  rendered by this chart and not by the subchart, whose logsCollection preset always mounts
+  `/var/lib/docker/containers`, hardcodes the checkpoint directory and forces a ClusterRole.
+  **Isolation is configuration, not a boundary:** the pod mounts all of `/var/log/pods` and the glob is its
+  only filter. What protects it is that tenants have no RBAC in the shipper namespace, the platform's
+  hostPath allowlist for that namespace, and these tests.
+
+  What the platform sets, and nothing else exists as a value:
+
+  ```yaml
+  namespaceOverride: krateo-tenant-logs
+  hostAgent: {enabled: false}            # the node agent must not render beside the shipper
+  global: {compositionId: <injected by core-provider>}
+  tenantShipper:
+    enabled: true
+    tenantNamespace: tenant-ada          # the child's host namespace; the glob is built from it
+    childName: ada                       # DNS label, at most 40 characters
+    endpoint: ada-clickhouse.tenant-ada.svc:9000   # no scheme, no userinfo; second label = tenantNamespace
+    secretName: ada-chlog-writer         # in namespaceOverride, key `password`
+    # resources: {}                      # optional; default 50m/128Mi requests, 250m/256Mi limits
+  ```
+
+  `hostAgent.enabled` (default true) is the `Chart.yaml` condition of the opentelemetry-collector
+  dependency. `namespaceOverride` now moves every namespaced object of this chart, `<release>-local` and the
+  audit objects included; with the node agent on it must equal `opentelemetry-collector.namespaceOverride`
+  (the render fails otherwise). The schema is closed and has no `default`, so a typo is a render error and
+  nothing is stamped into an existing instance. What the platform must create itself: a Role and
+  RoleBinding in the child's host namespace (`pods` get, list, watch, for the shipper's ServiceAccount),
+  an ingress rule to the child's ClickHouse on 9000, and the Secret. The shipper reads whole pod objects, so
+  the child's ServiceAccount tokens must not be pod annotations (vcluster `useSecretsForSATokens`).
+  `tests/tenant-shipper-render.py` (render, schema, refusals) and `tests/tenant-shipper-docker.py` (the
+  rendered config in the pinned image, then against a real ClickHouse) run in workflow
+  `check-tenant-shipper`.
 - **Child mode** (0.1.39): `opentelemetry-collector.mode: deployment`, for a cluster whose baseline Pod
   Security Standard refuses the daemonset's hostPath volumes and hostPorts (a vcluster child). One
   Deployment takes OTLP and writes it to that cluster's ClickHouse; it reads no node. No new value:

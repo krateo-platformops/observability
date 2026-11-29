@@ -1,0 +1,222 @@
+{{/*
+Where a namespaced object of THIS chart (not the upstream subchart, which has its own
+namespaceOverride) is rendered: namespaceOverride, else the release namespace. Takes the parent
+context.
+*/}}
+{{- define "otel-collector-daemonset.namespace" -}}
+{{- default .Release.Namespace .Values.namespaceOverride -}}
+{{- end }}
+
+{{/*
+The checks no schema can express. Rendered by every wrapper template that needs them; prints
+nothing. Takes the parent context. Schema (values.schema.json) refuses the shapes: a typo, a bad
+character, a missing value. These refuse the combinations.
+*/}}
+{{- define "otel-collector-daemonset.guards" -}}
+{{- $ts := .Values.tenantShipper }}
+{{- if $ts.enabled }}
+{{- if .Values.hostAgent.enabled }}
+{{- fail "tenantShipper.enabled and hostAgent.enabled are both true. The shipper replaces the node agent (hostPorts, hostPath /, a ClusterRole) and must not render beside it: set hostAgent.enabled to false." }}
+{{- end }}
+{{- if .Values.auditCollector.enabled }}
+{{- fail "tenantShipper.enabled and auditCollector.enabled are both true. The shipper namespace is shared by every child and never holds an audit Deployment: set auditCollector.enabled to false." }}
+{{- end }}
+{{- range $k := list "tenantNamespace" "childName" "endpoint" "secretName" }}
+{{- if not (index $ts $k) }}
+{{- fail (printf "tenantShipper.%s is required when tenantShipper.enabled is true." $k) }}
+{{- end }}
+{{- end }}
+{{- if not .Values.namespaceOverride }}
+{{- fail "namespaceOverride is required when tenantShipper.enabled is true: the shipper's objects go in the platform's shipper namespace, never in the release namespace." }}
+{{- end }}
+{{- if not (.Values.global).compositionId }}
+{{- fail "global.compositionId is required when tenantShipper.enabled is true: it keys the shipper's checkpoint directory on the node. core-provider injects it into a composition's values." }}
+{{- end }}
+{{- if has $ts.tenantNamespace (list "krateo-system" "kube-system" "kube-public" "kube-node-lease" "default" "krateo-tenant-logs") }}
+{{- fail (printf "tenantShipper.tenantNamespace %q is a platform namespace: the shipper reads one child's host namespace only." $ts.tenantNamespace) }}
+{{- end }}
+{{- if eq $ts.tenantNamespace .Values.namespaceOverride }}
+{{- fail "namespaceOverride equals tenantShipper.tenantNamespace: a shipper must never run in the tenant's own namespace." }}
+{{- end }}
+{{- $host := first (splitList ":" $ts.endpoint) }}
+{{- $parts := splitList "." $host }}
+{{- if or (lt (len $parts) 2) (ne (index $parts 1) $ts.tenantNamespace) }}
+{{- fail (printf "tenantShipper.endpoint %q does not name a Service in tenantShipper.tenantNamespace %q: its second DNS label must be the namespace (<service>.%s.svc:9000)." $ts.endpoint $ts.tenantNamespace $ts.tenantNamespace) }}
+{{- end }}
+{{- else if not .Values.hostAgent.enabled }}
+{{- fail "hostAgent.enabled is false and tenantShipper.enabled is false: nothing would render. Enable one of them." }}
+{{- end }}
+{{- if and .Values.hostAgent.enabled .Values.namespaceOverride }}
+{{- $sub := index .Values "opentelemetry-collector" }}
+{{- $subNs := default .Release.Namespace (default "" $sub.namespaceOverride) }}
+{{- if ne $subNs .Values.namespaceOverride }}
+{{- fail (printf "namespaceOverride is %q but the node agent (the opentelemetry-collector subchart) renders in %q: <release>-local selects the agent's pods and must be in their namespace. Set opentelemetry-collector.namespaceOverride to the same value, or leave both unset." .Values.namespaceOverride $subNs) }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+The shipper's name, shared by its three objects.
+*/}}
+{{- define "otel-collector-daemonset.tenantShipperName" -}}
+{{- printf "%s-log-shipper" .Values.tenantShipper.childName -}}
+{{- end }}
+
+{{/*
+Labels on the DaemonSet and its pods. app.kubernetes.io/name and app.kubernetes.io/instance are the two
+a NetworkPolicy or a Role may rely on.
+*/}}
+{{- define "otel-collector-daemonset.tenantShipperSelector" -}}
+app.kubernetes.io/name: otel-collector-tenant-shipper
+app.kubernetes.io/instance: {{ .Values.tenantShipper.childName }}
+component: tenant-shipper
+{{- end }}
+{{- define "otel-collector-daemonset.tenantShipperLabels" -}}
+{{ include "otel-collector-daemonset.tenantShipperSelector" . }}
+app.kubernetes.io/part-of: krateo
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+observability.krateo.io/tenant-namespace: {{ .Values.tenantShipper.tenantNamespace }}
+{{- end }}
+
+{{/*
+GOMEMLIMIT: 80% of the container's memory limit, as the upstream chart does. Only Mi and Gi limits
+are understood; any other unit leaves it unset (memory_limiter still holds the line).
+*/}}
+{{- define "otel-collector-daemonset.tenantShipperGomemlimit" -}}
+{{- $m := . | toString }}
+{{- if hasSuffix "Mi" $m }}{{ div (mul (trimSuffix "Mi" $m | int) 80) 100 }}MiB
+{{- else if hasSuffix "Gi" $m }}{{ div (mul (trimSuffix "Gi" $m | int) 1024 80) 100 }}MiB
+{{- end }}
+{{- end }}
+
+{{/*
+The shipper's collector config. ONE SOURCE for what the node agent already does: the filelog
+operators (the container parser, recombine, the JSON severity and trace promotion) and the log
+statements of the `transform` processor (ANSI strip, JWT redaction, authorization and cookie keys),
+batch and memory_limiter are read from opentelemetry-collector.config in this chart's values, so a
+change there reaches the shipper in the same release. Only a subchart that is switched off still has
+its values here; its templates are not loaded, so nothing of the subchart is included.
+
+What is new here, and the reason each line exists:
+- include: the ONE glob. `_` ends the namespace, so tenant-a_ does not match tenant-ab.
+- k8sattributes/tenant: one namespace watched (a Role suffices, no ClusterRole), the pod found by
+  uid (the container parser takes it from the file path), and EXACTLY two annotations extracted:
+  never key_regex, so the vcluster.loft.sh/token-* annotations are not read into the pipeline.
+- filter/unmapped: fail closed. A line from a pod the syncer did not make (no annotation) is dropped.
+- transform/tenant-names: the child sees its own names; the host pod name is kept as host.pod.name;
+  every resource key outside the allowlist is deleted; the file path is deleted.
+- clickhouse: native port, INSERT only (create_schema false), logs table only, and a persistent
+  sending queue on the same file_storage, bounded, so a restart or a credential rotation loses no
+  queued batch. A full queue blocks the reader (the checkpoint does not move) instead of dropping.
+*/}}
+{{- define "otel-collector-daemonset.tenantShipperConfig" -}}
+{{- $ts := .Values.tenantShipper }}
+{{- $host := (index .Values "opentelemetry-collector").config }}
+{{- $operators := ((($host.receivers).filelog).operators) }}
+{{- $statements := ((($host.processors).transform).log_statements) }}
+{{- $batch := (($host.processors).batch) }}
+{{- $limiter := (($host.processors).memory_limiter) }}
+{{- if not (and $operators $statements $batch $limiter) }}
+{{- fail "tenantShipper reads the filelog operators, the transform log_statements, batch and memory_limiter from opentelemetry-collector.config, and one of them is missing there." }}
+{{- end -}}
+extensions:
+  health_check:
+    endpoint: ${env:MY_POD_IP}:13133
+  file_storage:
+    directory: /var/lib/otelcol
+receivers:
+  filelog:
+    include:
+      - /var/log/pods/{{ $ts.tenantNamespace }}_*/*/*.log
+    start_at: beginning
+    include_file_path: true
+    include_file_name: false
+    storage: file_storage
+    retry_on_failure:
+      enabled: true
+    operators:
+      {{- toYaml $operators | nindent 6 }}
+processors:
+  memory_limiter:
+    {{- toYaml $limiter | nindent 4 }}
+  k8sattributes/tenant:
+    auth_type: serviceAccount
+    filter:
+      namespace: {{ $ts.tenantNamespace }}
+    wait_for_metadata: true
+    wait_for_metadata_timeout: 10s
+    pod_association:
+      - sources:
+          - from: resource_attribute
+            name: k8s.pod.uid
+    extract:
+      metadata:
+        - k8s.pod.name
+      annotations:
+        - from: pod
+          key: vcluster.loft.sh/name
+          tag_name: vcluster.pod.name
+        - from: pod
+          key: vcluster.loft.sh/namespace
+          tag_name: vcluster.namespace
+  filter/unmapped:
+    error_mode: ignore
+    logs:
+      log_record:
+        - 'resource.attributes["vcluster.pod.name"] == nil or resource.attributes["vcluster.namespace"] == nil'
+  transform:
+    error_mode: ignore
+    log_statements:
+      {{- toYaml $statements | nindent 6 }}
+  transform/tenant-names:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - 'delete_key(attributes, "log.file.path")'
+      - context: resource
+        statements:
+          - 'set(attributes["host.pod.name"], attributes["k8s.pod.name"])'
+          - 'set(attributes["k8s.pod.name"], attributes["vcluster.pod.name"])'
+          - 'set(attributes["k8s.namespace.name"], attributes["vcluster.namespace"])'
+          - 'keep_matching_keys(attributes, "^(k8s\\.pod\\.name|k8s\\.namespace\\.name|k8s\\.container\\.name|k8s\\.container\\.restart_count|host\\.pod\\.name)$")'
+  batch:
+    {{- toYaml $batch | nindent 4 }}
+exporters:
+  clickhouse:
+    endpoint: tcp://{{ $ts.endpoint }}
+    username: chlog-writer
+    password: ${env:CH_PASSWORD}
+    database: default
+    logs_table_name: otel_logs
+    create_schema: false
+    timeout: 10s
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 300s
+    sending_queue:
+      enabled: true
+      num_consumers: 2
+      queue_size: 100
+      block_on_overflow: true
+      storage: file_storage
+service:
+  extensions:
+    - health_check
+    - file_storage
+  pipelines:
+    logs:
+      receivers:
+        - filelog
+      processors:
+        - memory_limiter
+        - k8sattributes/tenant
+        - filter/unmapped
+        - transform
+        - transform/tenant-names
+        - batch
+      exporters:
+        - clickhouse
+{{- end }}
