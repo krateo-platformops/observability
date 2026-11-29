@@ -403,7 +403,7 @@ GROUP BY ts, span_name
 ORDER BY ts, span_name;
 
 -- ##### DASHBOARD DIAGNOSTICS ##############################################################
--- Tiles that are NOT SLIs: what snowplow's RUM ingest drops. They read snowplow's own counters,
+-- Tiles that are NOT SLIs. Two read what snowplow's RUM ingest drops: snowplow's own counters,
 -- not the span metrics, and those are CUMULATIVE (AggregationTemporality 2, monotonic: measured on
 -- krateo-057, 2026-11-29; the span metrics above are DELTA, 1). So a bucket's value is the INCREASE:
 -- per series (resource, attributes, start time), each point minus the point before it, a point
@@ -452,6 +452,19 @@ WHERE rn > 1 AND TimeUnix >= {start:DateTime64(9)}
 GROUP BY ts
 ORDER BY ts;
 
--- Tile 12, "Abandoned share per action, from SAMPLED traces", reads otel_traces, not metrics. Its
--- definition has not been given yet (frontend): there is deliberately no statement for it here, and
--- tests/slo-dashboard-tile12-pending.py fails until there is one.
+-- === DIAGNOSTIC tile=abandoned-share ===
+-- Abandoned share per action, FROM SAMPLED TRACES (a sudden fall with steady traffic = the flag
+-- broke). NOT an SLI and not a count of traffic: it reads otel_traces, which the tail sampler thins,
+-- so it is a share of the SAMPLED interactions. Per action (span name), the share of the RUM spans
+-- snowplow ingested for it that carry krateo.interaction.abandoned = 'true'. A bucket with no sampled
+-- interaction of an action returns no row for it.
+SELECT toDateTime(toStartOfInterval(Timestamp, INTERVAL {step:UInt32} SECOND)) AS ts,
+       SpanName,
+       countIf(SpanAttributes['krateo.interaction.abandoned'] = 'true') / count() AS abandoned
+FROM otel_traces
+WHERE ServiceName = 'krateo-frontend'
+  AND ScopeName = 'snowplow/rum-ingest'
+  AND SpanName IN ('krateo.composition.open', 'krateo.form.submit', 'krateo.page.publish')
+  AND Timestamp >= {start:DateTime64(9)} AND Timestamp < {end:DateTime64(9)}
+GROUP BY ts, SpanName
+ORDER BY ts, SpanName;

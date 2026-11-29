@@ -5,8 +5,6 @@
 #            statement with only the parameters swapped, and each rendered tile query runs on ClickHouse
 #            26.10.3.7 and returns what the corresponding SLI statement (and an independent computation)
 #            returns over the fixture rows.
-#   tile12   tests/slo-dashboard-tile12-pending.py: RED ON PURPOSE until frontend gives tile 12's
-#            definition. It is its own job so everything else is readable around it.
 #
 # A separate workflow, like check-sli-span-metrics: lint.yaml is the org-wide canonical chart lint.
 
@@ -18,7 +16,6 @@ on:
       - "ops/slo-alert/sli-span-metrics.sql"
       - "charts/krateo-observability/**"
       - "tests/slo-dashboard-sql-docker.py"
-      - "tests/slo-dashboard-tile12-pending.py"
       - "tests/sli-span-metrics-docker.py"
       - "charts/krateo-slo-rollup/tests/otel-metrics-tables.sql"
       - ".github/workflows/check-slo-dashboard.yaml"
@@ -28,7 +25,6 @@ on:
       - "ops/slo-alert/sli-span-metrics.sql"
       - "charts/krateo-observability/**"
       - "tests/slo-dashboard-sql-docker.py"
-      - "tests/slo-dashboard-tile12-pending.py"
   workflow_dispatch:
 
 permissions:
@@ -54,13 +50,3 @@ jobs:
           helm dependency build charts/krateo-observability
       - name: The dashboard's tile queries against the SLI file and the fixture rows
         run: python3 tests/slo-dashboard-sql-docker.py .
-
-  tile12:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Tile 12 has a definition (red until frontend gives it)
-        run: python3 tests/slo-dashboard-tile12-pending.py .

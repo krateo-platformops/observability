@@ -257,8 +257,8 @@ SLOs" through it (observability#243).
   provisioner off. It reads both key spellings by calling clickstack's `normalizeValues` first.
 - **The dashboard.** `sloDashboard.{enabled, namespace, name, connection}`; ConfigMap `krateo-slo-dashboard`
   (label `hyperdx.io/dashboard: "true"`, key `cmp-performance-slos.json`) rendered by
-  `templates/_slo-dashboard.tpl`. Eleven raw-SQL line tiles; the twelfth (abandoned share from sampled traces)
-  has no definition yet and `tests/slo-dashboard-tile12-pending.py` is red until it does. One CONNECTION
+  `templates/_slo-dashboard.tpl`. Twelve raw-SQL line tiles, in the order, titles and layout of the dashboard
+  on krateo-057; the twelfth (abandoned share per action) reads SAMPLED traces and is not an SLI. One CONNECTION
   variable `$conn`, seeded by name (`sloDashboard.connection`, "Local ClickHouse"): HyperDX resolves a
   connection by id or name in the browser, so no id is written. The tiles name their tables, so no source
   variable is needed. Each tile's query is the statement under its marker in

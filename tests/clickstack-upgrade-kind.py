@@ -26,7 +26,7 @@ After the upgrade it checks:
      RoleBinding there and none anywhere else, no ClusterRole or ClusterRoleBinding of it, `can-i` for
      the ServiceAccount: list and watch configmaps yes in krateo-dashboards, no in krateo-system and
      default, get secrets no; the provisioner runs; a ConfigMap labelled hyperdx.io/dashboard=true in
-     krateo-system is NOT provisioned (control), and the dashboard "CMP performance SLOs" IS, with 11
+     krateo-system is NOT provisioned (control), and the dashboard "CMP performance SLOs" IS, with 12
      tiles, next to the dashboards the old release had;
   3. HyperDX's MongoDB credential: MONGO_URI from secretKeyRef mongodb-hyperdx-credentials/uri, the
      pod's only secretKeyRef, and clickstack-config without a MONGO_URI value (empty from 0.1.54);
@@ -606,8 +606,8 @@ def main():
         check(not [d for d in dash if d["name"] == "e2e-provisioned"],
               "the labelled ConfigMap in krateo-system was NOT provisioned (control: the provisioner reads krateo-dashboards only)")
         slo = [d for d in dash if d["name"] == "CMP performance SLOs"]
-        check(len(slo) == 1 and len(slo[0]["tiles"]) == 11 and sorted(slo[0]["tags"]) == ["cmp", "slo"],
-              f"the dashboard CMP performance SLOs is provisioned once, with 11 tiles and its tags ({len(slo)})")
+        check(len(slo) == 1 and len(slo[0]["tiles"]) == 12 and sorted(slo[0]["tags"]) == ["cmp", "slo"],
+              f"the dashboard CMP performance SLOs is provisioned once, with 12 tiles and its tags ({len(slo)})")
         st, alerts = hx.v2("GET", "/alerts", key=key)
         live = next((x for x in alerts if x["id"] == al["id"]), None) if st == 200 else None
         old_al = next(x for x in mongo_before["alerts"] if x["id"] == al["id"])

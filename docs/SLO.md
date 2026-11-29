@@ -234,10 +234,10 @@ signal.
 ## Dashboards
 
 - **HyperDX dashboard "CMP performance SLOs"**, shipped by `krateo-observability` (0.1.66) through
-  HyperDX's own dashboard provisioner, from a ConfigMap in the namespace `krateo-dashboards`. Eleven
-  raw-SQL line tiles (the twelfth, the abandoned share from sampled traces, is not defined yet): the
-  seven SLI tiles and two more over the span metrics, and two diagnostics over snowplow's RUM-ingest
-  counters. Every tile's query is the statement under its marker in
+  HyperDX's own dashboard provisioner, from a ConfigMap in the namespace `krateo-dashboards`. Twelve
+  raw-SQL line tiles, in the layout of the dashboard on 057: the seven SLI tiles and two more over the
+  span metrics, two diagnostics over snowplow's RUM-ingest counters, and the abandoned share per action,
+  which reads SAMPLED traces (`otel_traces`) and is not an SLI. Every tile's query is the statement under its marker in
   [`sli-span-metrics.sql`](../ops/slo-alert/sli-span-metrics.sql) (below its `DASHBOARD SERIES` line), with
   only the window and bucket parameters swapped for HyperDX's, so a number changes in that file and
   nowhere else. The dashboard on krateo-057 that was made through the API before this

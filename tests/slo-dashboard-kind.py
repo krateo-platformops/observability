@@ -7,7 +7,7 @@ platform does), registers HyperDX's first admin and team (POST /api/register/pas
 alert-provider's bootstrap does), and checks:
 
   1. UPSERT. Within the provisioner's minute tick the dashboard "CMP performance SLOs" is in HyperDX's
-     MongoDB, provisioned: true, with the 11 tiles of the chart, raw SQL (configType sql) on the
+     MongoDB, provisioned: true, with the 12 tiles of the chart, raw SQL (configType sql) on the
      connection variable `$conn`, the CONNECTION filter and its saved value naming the connection
      "Local ClickHouse" (by name, no id), tags slo and cmp. It is written once (the log says "Created
      provisioned dashboard" once, not on later ticks) and two ticks later it is still one dashboard
@@ -107,8 +107,8 @@ def main():
         d = got[0]
         check(len(got) == 1 and d.get("provisioned") is True, f"one dashboard, provisioned: true ({len(got)})")
         tiles = d["tiles"]
-        check(len(tiles) == 11 and all(t["config"].get("configType") == "sql" and t["config"].get("connection") == "$conn" for t in tiles),
-              f"11 tiles, all raw SQL on $conn ({len(tiles)})")
+        check(len(tiles) == 12 and all(t["config"].get("configType") == "sql" and t["config"].get("connection") == "$conn" for t in tiles),
+              f"12 tiles, all raw SQL on $conn ({len(tiles)})")
         check([f["type"] for f in d.get("filters", [])] == ["CONNECTION"] and d["filters"][0].get("variableName") == "conn",
               "the CONNECTION filter conn")
         check(d.get("savedFilterValues") == [{"type": "variable", "name": "conn", "values": ["Local ClickHouse"]}],

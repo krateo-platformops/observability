@@ -1,22 +1,23 @@
 {{- /*
-  The tiles of the dashboard "CMP performance SLOs", in layout order (12 columns, two tiles of 6 a row).
-  `kind` is the marker the tile's statement carries in files/sli-span-metrics.sql: SERIES for an SLI
-  tile, DIAGNOSTIC for one that is not. Tile 12, "Abandoned share per action, from SAMPLED traces", is
-  NOT here: its definition has not been given, and a guess would be a second SLI definition. Add it with
-  its statement, in the same change that tests/slo-dashboard-tile12-pending.py stops failing.
+  The 12 tiles of the dashboard "CMP performance SLOs", in the order and layout of the dashboard on
+  krateo-057 (12 columns; x, y, w, h in grid units). `kind` is the marker the tile's statement carries in
+  files/sli-span-metrics.sql: SERIES for an SLI tile, DIAGNOSTIC for one that is not (the two RUM-ingest
+  counters, and the abandoned share, which is read from SAMPLED traces and is not an SLI). Titles are
+  verbatim from 057.
 */ -}}
 {{- define "krateo-observability.sloTileList" -}}
-- {id: page-load-p95, kind: SERIES, "x": 0, "y": 0, title: "Page load p95 (ms) — krateo.page.load (target 2 s)"}
-- {id: rum-attributes-dropped, kind: DIAGNOSTIC, "x": 6, "y": 0, title: "RUM attributes dropped by snowplow"}
-- {id: composition-open-p95, kind: SERIES, "x": 0, "y": 4, title: "Composition open p95 (ms) (target 2 s)"}
-- {id: form-submit-p95, kind: SERIES, "x": 6, "y": 4, title: "Form submit p95 (ms) (target 2 s)"}
-- {id: rum-spans-dropped-name, kind: DIAGNOSTIC, "x": 0, "y": 8, title: "RUM spans dropped for their NAME (a naming mistake if > 0)"}
-- {id: page-publish-p95, kind: SERIES, "x": 6, "y": 8, title: "Page publish p95 (ms) (target 2 s)"}
-- {id: widget-fetch-failure-share, kind: SERIES, "x": 0, "y": 12, title: "Widget fetch failure share (5xx or no response; 4xx is not a failure)"}
-- {id: widget-fetch-4xx, kind: SERIES, "x": 6, "y": 12, title: "Widget fetch 4xx (shown, not counted as failures)"}
-- {id: api-p95, kind: SERIES, "x": 0, "y": 16, title: "snowplow p95 (ms), all routes — Server spans (target 500 ms)"}
-- {id: api-failure-share, kind: SERIES, "x": 6, "y": 16, title: "snowplow failure share (5xx or no response)"}
-- {id: sli-spans-by-name, kind: SERIES, "x": 0, "y": 20, title: "SLI spans counted, by span name (the traffic behind every SLI)"}
+- {id: page-load-p95, kind: SERIES, "x": 0, "y": 0, "w": 8, "h": 3, title: "Page load p95 (ms) — krateo.page.load (target 2 s)"}
+- {id: rum-attributes-dropped, kind: DIAGNOSTIC, "x": 8, "y": 0, "w": 4, "h": 3, title: "RUM attributes dropped by snowplow"}
+- {id: composition-open-p95, kind: SERIES, "x": 0, "y": 3, "w": 4, "h": 3, title: "Composition open p95 (ms) (target 2 s)"}
+- {id: form-submit-p95, kind: SERIES, "x": 4, "y": 3, "w": 4, "h": 3, title: "Form submit p95 (ms) (target 2 s)"}
+- {id: rum-spans-dropped-name, kind: DIAGNOSTIC, "x": 8, "y": 3, "w": 4, "h": 3, title: "RUM spans dropped for their NAME (a naming mistake if > 0)"}
+- {id: page-publish-p95, kind: SERIES, "x": 0, "y": 6, "w": 4, "h": 3, title: "Page publish p95 (ms) (target 2 s)"}
+- {id: widget-fetch-failure-share, kind: SERIES, "x": 4, "y": 6, "w": 4, "h": 3, title: "Widget fetch failure share (5xx or no response; 4xx is not a failure)"}
+- {id: widget-fetch-4xx, kind: SERIES, "x": 8, "y": 6, "w": 4, "h": 3, title: "Widget fetch 4xx (shown, not counted as failures)"}
+- {id: api-p95, kind: SERIES, "x": 0, "y": 9, "w": 6, "h": 3, title: "snowplow p95 (ms), all routes — Server spans (target 500 ms)"}
+- {id: api-failure-share, kind: SERIES, "x": 6, "y": 9, "w": 6, "h": 3, title: "snowplow failure share (5xx or no response)"}
+- {id: sli-spans-by-name, kind: SERIES, "x": 0, "y": 12, "w": 6, "h": 3, title: "SLI spans counted, by span name (the traffic behind every SLI)"}
+- {id: abandoned-share, kind: DIAGNOSTIC, "x": 6, "y": 12, "w": 6, "h": 3, title: "Abandoned share per action, from SAMPLED traces (a sudden fall with steady traffic = the flag broke)"}
 {{- end -}}
 
 {{- /*
@@ -58,7 +59,7 @@
 {{- range $t := (include "krateo-observability.sloTileList" . | fromYamlArray) -}}
 {{- $sql := include "krateo-observability.sloTileSQL" (dict "id" $t.id "kind" $t.kind "Files" $.Files) -}}
 {{- $cfg := dict "configType" "sql" "name" $t.title "displayType" "line" "connection" "$conn" "sqlTemplate" $sql -}}
-{{- $tiles = append $tiles (dict "id" $t.id "x" $t.x "y" $t.y "w" 6 "h" 4 "config" $cfg) -}}
+{{- $tiles = append $tiles (dict "id" $t.id "x" $t.x "y" $t.y "w" $t.w "h" $t.h "config" $cfg) -}}
 {{- end -}}
 {{- $conn := dict "id" "conn" "type" "CONNECTION" "name" "ClickHouse connection" "variableName" "conn" "minSelections" 1 "maxSelections" 1 "isBroadcastEnabled" false "isVariableEnabled" true -}}
 {{- $saved := dict "type" "variable" "name" "conn" "values" (list .Values.sloDashboard.connection) -}}

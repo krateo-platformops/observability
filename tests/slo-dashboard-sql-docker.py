@@ -11,7 +11,8 @@ Holds, for the HyperDX dashboard "CMP performance SLOs" that charts/krateo-obser
   3. Every tile's sqlTemplate in the rendered dashboard is the text of its statement in the file with
      nothing changed but the comments, the final `;` and the three parameters (the same rule
      _slo-dashboard.tpl applies, re-done here in Python), and every SERIES/DIAGNOSTIC statement in
-     the file is a tile of the dashboard and the other way round. Tile 12 is not a tile yet.
+     the file is a tile of the dashboard and the other way round; and the 12 tiles have the order, titles
+     and layout of the dashboard on krateo-057 (x, y, w, h on 12 columns).
   4. Each RENDERED tile query (HyperDX's {startDateMilliseconds:Int64} etc.) runs on ClickHouse
      26.10.3.7, the version krateo-057 runs, over the fixture rows of tests/sli-span-metrics-docker.py,
      twice (TimeUnix DateTime and DateTime64(9), as that test does):
@@ -21,8 +22,11 @@ Holds, for the HyperDX dashboard "CMP performance SLOs" that charts/krateo-obser
        * with 10-minute buckets it returns, bucket by bucket, what an independent Python computation
          of the definition gives, for every SLI tile including the two with no statement above
          (widget fetch 4xx, SLI spans by span name);
-       * the two diagnostics, over CUMULATIVE counters with a pod restart (a new series), a series
-         whose only baseline is outside the 5-minute lookback, and another outcome that must not count.
+       * the two RUM-ingest diagnostics, over CUMULATIVE counters with a pod restart (a new series), a
+         series whose only baseline is outside the 5-minute lookback, and another outcome that must not count;
+       * tile 12, the abandoned share, over otel_traces: per action and bucket, abandoned / interactions,
+         with spans of another service, another scope, another action, another value of the attribute, no
+         attribute, and the window's edges.
 
 Run: python3 tests/slo-dashboard-sql-docker.py [repo-root]     (needs helm, docker, PyYAML)
 Exit 0 = every expectation held, 1 = at least one did not.
@@ -56,9 +60,22 @@ ORIGINAL_SHA256 = "3c1425bf836e71087cf909c286294d8a1bea42580eacc91b0600a2fbea28f
 # Tile id -> the SLI statement of the file it is the time series of (None: no statement above).
 LATENCY = {"page-load-p95": "krateo.page.load", "composition-open-p95": "krateo.composition.open",
            "form-submit-p95": "krateo.form.submit", "page-publish-p95": "krateo.page.publish", "api-p95": None}
-EXPECTED_TILES = ["page-load-p95", "rum-attributes-dropped", "composition-open-p95", "form-submit-p95",
-                  "rum-spans-dropped-name", "page-publish-p95", "widget-fetch-failure-share", "widget-fetch-4xx",
-                  "api-p95", "api-failure-share", "sli-spans-by-name"]
+# The dashboard on krateo-057, as frontend gave it: id -> (x, y, w, h, title), in order.
+LAYOUT = {
+    "page-load-p95": (0, 0, 8, 3, "Page load p95 (ms) — krateo.page.load (target 2 s)"),
+    "rum-attributes-dropped": (8, 0, 4, 3, "RUM attributes dropped by snowplow"),
+    "composition-open-p95": (0, 3, 4, 3, "Composition open p95 (ms) (target 2 s)"),
+    "form-submit-p95": (4, 3, 4, 3, "Form submit p95 (ms) (target 2 s)"),
+    "rum-spans-dropped-name": (8, 3, 4, 3, "RUM spans dropped for their NAME (a naming mistake if > 0)"),
+    "page-publish-p95": (0, 6, 4, 3, "Page publish p95 (ms) (target 2 s)"),
+    "widget-fetch-failure-share": (4, 6, 4, 3, "Widget fetch failure share (5xx or no response; 4xx is not a failure)"),
+    "widget-fetch-4xx": (8, 6, 4, 3, "Widget fetch 4xx (shown, not counted as failures)"),
+    "api-p95": (0, 9, 6, 3, "snowplow p95 (ms), all routes — Server spans (target 500 ms)"),
+    "api-failure-share": (6, 9, 6, 3, "snowplow failure share (5xx or no response)"),
+    "sli-spans-by-name": (0, 12, 6, 3, "SLI spans counted, by span name (the traffic behind every SLI)"),
+    "abandoned-share": (6, 12, 6, 3, "Abandoned share per action, from SAMPLED traces (a sudden fall with steady traffic = the flag broke)"),
+}
+EXPECTED_TILES = list(LAYOUT)
 SUBS = (("{start:DateTime64(9)}", "fromUnixTimestamp64Milli({startDateMilliseconds:Int64})"),
         ("{end:DateTime64(9)}", "fromUnixTimestamp64Milli({endDateMilliseconds:Int64})"),
         ("{step:UInt32}", "{intervalSeconds:Int64}"))
@@ -177,6 +194,20 @@ def ref_sums(sums, service, span, start, end, step, what):
     return sorted((b, n, v) for b, g in groups.items() for n, v in g["names"].items())
 
 
+def ref_abandoned(rows, start, end, step):
+    """Per (bucket, action): abandoned / interactions of the spans tile 12 counts."""
+    groups = {}
+    for r in rows:
+        t = secs(r["Timestamp"])
+        if (r["ServiceName"] != "krateo-frontend" or r["ScopeName"] != "snowplow/rum-ingest" or not start <= t < end
+                or r["SpanName"] not in ("krateo.composition.open", "krateo.form.submit", "krateo.page.publish")):
+            continue
+        g = groups.setdefault((bucket(t, step), r["SpanName"]), [0, 0])
+        g[0] += r["SpanAttributes"].get("krateo.interaction.abandoned") == "true"
+        g[1] += 1
+    return sorted((b, n, fractions.Fraction(a, c)) for (b, n), (a, c) in groups.items())
+
+
 def ref_increase(rows, metric, outcome, start, end, step):
     """Per bucket: the increase of a cumulative counter. Per series (resource, attributes, start
     time) each point minus the one before it, whole when it is lower (a reset); points are read from
@@ -235,6 +266,28 @@ def cumulative(t, started, pod, metric, value, outcome=None):
             "StartTimeUnix": started, "TimeUnix": t, "Value": value, "AggregationTemporality": 2, "IsMonotonic": True}
 
 
+def traces_fixture():
+    """otel_traces rows for tile 12, window 02:00-02:30 on 2026-11-12, buckets of 600 s."""
+    def span(t, name, abandoned, svc="krateo-frontend", scope="snowplow/rum-ingest"):
+        attrs = {} if abandoned is None else {"krateo.interaction.abandoned": abandoned}
+        return {"Timestamp": t, "TraceId": "t", "SpanId": "s", "SpanName": name, "SpanKind": "SPAN_KIND_INTERNAL",
+                "ServiceName": svc, "ScopeName": scope, "SpanAttributes": attrs, "Duration": 1, "StatusCode": "STATUS_CODE_UNSET"}
+    CO, FS, PP = "krateo.composition.open", "krateo.form.submit", "krateo.page.publish"
+    rows = [span(sli.at(2, 0), CO, "false"), span(sli.at(2, 3), CO, "true"), span(sli.at(2, 5), CO, "false"),
+            span(sli.at(2, 9, 59), CO, "false"),                                  # 4 in bucket 02:00, 1 abandoned
+            span(sli.at(2, 10), CO, "true"), span(sli.at(2, 12), CO, "true"),     # 2 in 02:10, 2 abandoned
+            span(sli.at(2, 1), FS, "false"), span(sli.at(2, 2), FS, None), span(sli.at(2, 4), FS, "false"),  # 3, none abandoned
+            span(sli.at(2, 20), PP, "true"), span(sli.at(2, 21), PP, "false"), span(sli.at(2, 22), PP, "false"),  # 1 of 3
+            span(sli.at(2, 29, 59, 999999999), PP, "true"),                       # just inside the window
+            # none of these counts:
+            span(sli.at(2, 1), CO, "true", svc="snowplow"),                       # another service
+            span(sli.at(2, 1), CO, "true", scope="other"),                        # another scope
+            span(sli.at(2, 1), "krateo.page.load", "true"),                       # another action
+            span(sli.at(1, 59, 59), CO, "true"),                                  # before the window
+            span(sli.at(2, 30), PP, "true")]                                      # == end: out
+    return rows
+
+
 def diagnostic_fixture():
     """Cumulative counters, 1 point a minute. Window 02:00-02:30 on 2026-11-12."""
     A, B = "snowplow-a", "snowplow-b"
@@ -280,8 +333,9 @@ def main():
     dash = rendered_dashboard()
     tiles = {t["id"]: t for t in dash["tiles"]}
     check(list(tiles) == EXPECTED_TILES, f"the dashboard has the {len(EXPECTED_TILES)} defined tiles, in layout order ({list(tiles)})")
-    check("abandoned-share" not in tiles and not any(k[1].startswith("abandoned") for k in blocks),
-          "tile 12 (abandoned share) has no tile and no statement: its definition is pending, not guessed")
+    check({tid: (t["x"], t["y"], t["w"], t["h"], t["config"]["name"]) for tid, t in tiles.items()} == LAYOUT,
+          "every tile has the position, size and title of the dashboard on krateo-057")
+    check(("DIAGNOSTIC", "abandoned-share") in blocks, "tile 12 (abandoned share) is a DIAGNOSTIC statement: from sampled traces, not an SLI")
     check(sorted(k[1] for k in blocks) == sorted(tiles), "every SERIES/DIAGNOSTIC statement is a tile, and every tile has one")
     for tid, t in tiles.items():
         cfg = t["config"]
@@ -311,6 +365,9 @@ def main():
     sums = [s for c in cases for s in c[2]]
     hists = [h for c in cases for h in c[3]]
     diag = diagnostic_fixture()
+    traces = traces_fixture()
+    traces_ddl = re.sub(r"(?m)^TTL .*\n", "", (ROOT / "tests/fixtures/otel_traces.sql").read_text())
+    assert "TTL" not in traces_ddl, "could not strip the TTL from the otel_traces fixture"
 
     port = sli.free_port()
     name = f"slo-dashboard-sql-test-{port}"
@@ -330,7 +387,8 @@ def main():
             sli.http(port, f"CREATE DATABASE {db}")
             for stmt in (s for s in schema.split(";") if s.strip() and "CREATE TABLE" in s):
                 sli.http(port, stmt, database=db)
-            for table, rows in (("otel_metrics_sum", sums + diag), ("otel_metrics_histogram", hists)):
+            sli.http(port, traces_ddl, database=db)
+            for table, rows in (("otel_metrics_sum", sums + diag), ("otel_metrics_histogram", hists), ("otel_traces", traces)):
                 sli.http(port, f"INSERT INTO {table} FORMAT JSONEachRow", "\n".join(json.dumps(x) for x in rows),
                          database=db, date_time_input_format="best_effort")
             print(f"--- {db}")
@@ -406,6 +464,18 @@ def main():
                 total = sum(v for _, v in ref_increase(diag, metric, outcome, s0, e0, 100000))
                 # pod a: 130 -> 151 +... computed by hand below
                 check(total == HAND_TOTAL[tid], f"[{db}] {tid}: the whole window's increase is {HAND_TOTAL[tid]} by hand ({total})")
+            # tile 12 over otel_traces
+            sql12 = tiles["abandoned-share"]["config"]["sqlTemplate"]
+            for step in (600, 60, 100000):
+                series = tile_rows(name, db, sql12, s0, e0, step)
+                have = sorted((int(secs(r["ts"])), r["SpanName"], float(r["abandoned"])) for r in series)
+                want = [(b, n, float(v)) for b, n, v in ref_abandoned(traces, s0, e0, step)]
+                check(len(have) == len(want) and all(a[:2] == b[:2] and math.isclose(a[2], b[2], rel_tol=1e-12) for a, b in zip(have, want)),
+                      f"[{db}] abandoned-share: per {step} s bucket == the reference ({len(want)} rows)"
+                      + ("" if have == want else f"\n       got      {have}\n       expected {want}"))
+            whole = {r["SpanName"]: float(r["abandoned"]) for r in tile_rows(name, db, sql12, s0, e0, 100000)}
+            check(whole == {"krateo.composition.open": 0.5, "krateo.form.submit": 0.0, "krateo.page.publish": 0.5},
+                  f"[{db}] abandoned-share: the whole window by hand: open 3/6, submit 0/3, publish 2/4 ({whole})")
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
     print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} failed expectation(s)")
