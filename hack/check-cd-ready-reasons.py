@@ -11,11 +11,11 @@ Ready whose status is not True and whose (status, reason) is NOT IN a list of pa
     status that is not True (or the alert would be silent on it);
   - the where holds the `status != 'True'` clause.
 
-It holds the failed list of sre-krateo-composition-reconcile-error to the table too: that alert leaves out
-the CompositionDefinition controller's "Reconciler error" lines for a definition whose latest Ready
-(status, reason) is IN the list, so definition-not-ready owns those and one failing definition opens
-one incident. The list is exactly the table's failed Ready pairs: a failed pair missing from it counts
-twice (both alerts fire), one that is not failed there hides a reconcile error nothing else reports.
+It holds the message and key names sre-krateo-composition-reconcile-error reads to core-provider's log-line
+contract (docs/internals/engine-log-lines.md at the same tag). That alert leaves out the
+CompositionDefinition controller's "Reconciler error" lines whose reconcileID is on a `definition refused`
+line with verdict `failed`; a renamed msg or key in the contract, or a typo here, would silently leave the
+duplicate in, so the msg, every key the subquery reads and the verdict literal must be in the contract.
 
 It also holds defaultAlerts.definitionConvergenceBounds, the bounds of sre-krateo-definition-converging-too-long,
 to the table: every Ready reason whose verdict is converging, or whose clearance kind is `next pass`,
@@ -30,6 +30,7 @@ failed and not, or a list it cannot find, all exit 1.
 Run: python3 hack/check-cd-ready-reasons.py [--root DIR] [--table FILE | --url URL] [--values FILE]
   --table FILE  read the table from a file (the self-test, tests/check-cd-ready-reasons.py)
   --url URL     fetch from URL instead of the pinned tag's
+  --contract FILE  read the log-line contract from a file (the self-test)
 """
 import argparse
 import json
@@ -49,6 +50,7 @@ URL = "https://raw.githubusercontent.com/krateo-platformops/core-provider/{tag}/
 # 2026-11-28: core-provider 2.13.136 has 12 Ready rows. A table with fewer has lost rows, or this
 # read the wrong thing, and a comparison over nothing passes.
 MIN_READY_ROWS = 12
+CONTRACT_URL = "https://raw.githubusercontent.com/krateo-platformops/core-provider/{tag}/docs/internals/engine-log-lines.md"
 KNOWN = {"healthy", "converging", "unevaluated", "failed"}
 
 
@@ -132,9 +134,20 @@ def alert_list(root, values=None):
     return set(items)
 
 
-def reconcile_failed_list(root, values=None):
-    """The (status, reason) pairs of the failed list in the where of RECONCILE. Fails when the where
-    has no exclusion of the CompositionDefinition controller's lines by that list."""
+def contract(text):
+    """(msg, keys, verdict) of the `definition refused` table in the contract doc. Fails closed."""
+    m = re.search(r"^\|\s*`msg`\s*\|\s*`([^`]+)`\s*\|", text, re.M)
+    keys = set(re.findall(r"^\|\s*`(\w+)`\s*\|", text, re.M))
+    v = re.search(r"^\|\s*`verdict`\s*\|\s*`([^`]+)`", text, re.M)
+    need = {"reason", "verdict", "namespace", "name", "reconcileID", "generation"}
+    if not m or not v or not need <= keys:
+        raise SystemExit(f"FAIL the log-line contract has no `msg` row, `verdict` row, or lacks keys {sorted(need - keys)}: cannot read it")
+    return m.group(1), keys, v.group(1)
+
+
+def reconcile_refusal(root, values=None):
+    """(msg literal, keys read in the subquery, verdict literal) of the refusal exclusion in the where
+    of RECONCILE. Fails when the where has no such exclusion."""
     values = yaml.safe_load((pathlib.Path(values) if values else root / VALUES).read_text())
     alerts = [a for a in values["defaultAlerts"]["alerts"] if a["name"] == RECONCILE]
     if len(alerts) != 1:
@@ -142,13 +155,16 @@ def reconcile_failed_list(root, values=None):
     where = alerts[0]["where"]
     if "AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionDefinition' AND " not in where:
         raise SystemExit(f"FAIL the where of {RECONCILE} has no `AND NOT (controllerKind = 'CompositionDefinition' AND ...)` exclusion: one failing definition would open two incidents")
-    found = re.findall(r"\(JSONExtractString\(r, 'status'\), JSONExtractString\(r, 'reason'\)\) IN \(((?:\('[^']*', '[^']*'\)(?:, )?)+)\)", where)
-    if len(found) != 1:
-        raise SystemExit(f"FAIL {len(found)} `(status, reason) IN ((...))` failed lists in the where of {RECONCILE}")
-    items = re.findall(r"\('([^']*)', '([^']*)'\)", found[0])
-    if len(items) != len(set(items)) or not items:
-        raise SystemExit(f"FAIL the failed list {items} is empty or repeats a pair")
-    return set(items)
+    if where.count("IN (SELECT") != 1:
+        raise SystemExit(f"FAIL the where of {RECONCILE} has {where.count('IN (SELECT')} refusal subqueries, want 1")
+    outer, sub = where.split("IN (SELECT", 1)
+    if "JSONExtractString(Body, 'reconcileID')" not in outer.split("controllerKind", 1)[1]:
+        raise SystemExit(f"FAIL the exclusion of {RECONCILE} does not read reconcileID of the error line")
+    msgs = re.findall(r"JSONExtractString\(Body, 'msg'\) = '([^']*)'", sub)
+    verdicts = re.findall(r"JSONExtractString\(Body, 'verdict'\) = '([^']*)'", sub)
+    if len(msgs) != 1 or len(verdicts) != 1:
+        raise SystemExit(f"FAIL the refusal subquery of {RECONCILE} has {len(msgs)} msg and {len(verdicts)} verdict equality terms, want 1 each")
+    return msgs[0], set(re.findall(r"JSONExtractString\(Body, '(\w+)'\)", sub)) - {"msg"}, verdicts[0]
 
 
 def main():
@@ -156,6 +172,7 @@ def main():
     ap.add_argument("--root", default=str(pathlib.Path(__file__).resolve().parent.parent))
     ap.add_argument("--table")
     ap.add_argument("--url")
+    ap.add_argument("--contract")
     ap.add_argument("--values", help="read the alerts and bounds from this values file (the self-test)")
     a = ap.parse_args()
     root = pathlib.Path(a.root)
@@ -172,13 +189,21 @@ def main():
         print(f"FAIL converging or unevaluated in the table, missing from the alert's list (it would fire on them): {missing}")
     if extra:
         print(f"FAIL on the alert's list, not a converging or unevaluated Ready pair in the table (it would stay silent on them): {extra}")
-    have_f = reconcile_failed_list(root, a.values)
-    print(f"{RECONCILE} excludes {len(have_f)} failed pairs; the table has {len(bad)}")
-    f_missing, f_extra = sorted(bad - have_f), sorted(have_f - bad)
-    if f_missing:
-        print(f"FAIL failed in the table, missing from {RECONCILE}'s exclusion (both alerts would fire on it): {f_missing}")
-    if f_extra:
-        print(f"FAIL in {RECONCILE}'s exclusion, not a failed Ready pair in the table (its reconcile errors would be hidden): {f_extra}")
+    ctext = pathlib.Path(a.contract).read_text() if a.contract else fetch(CONTRACT_URL.format(tag=tag))
+    c_msg, c_keys, c_verdict = contract(ctext)
+    a_msg, a_keys, a_verdict = reconcile_refusal(root, a.values)
+    print(f"{RECONCILE} reads msg {a_msg!r}, keys {sorted(a_keys)}, verdict {a_verdict!r}; the contract at {tag} has msg {c_msg!r}, {len(c_keys)} keys")
+    c_bad = []
+    if a_msg != c_msg:
+        c_bad.append(f"msg {a_msg!r} is not the contract's {c_msg!r}")
+    if sorted(a_keys - c_keys):
+        c_bad.append(f"key(s) {sorted(a_keys - c_keys)} are not in the contract")
+    if "reconcileID" not in a_keys:
+        c_bad.append("the subquery does not read reconcileID")
+    if a_verdict != c_verdict or a_verdict not in {r for r in KNOWN}:
+        c_bad.append(f"verdict {a_verdict!r} is not the contract's {c_verdict!r}")
+    for b_ in c_bad:
+        print(f"FAIL {RECONCILE}: {b_} (the duplicate with {ALERT} would return)")
     need, have_b = needs_bound(text), bounds(root, a.values)
     print(f"{len(need)} converging or next-pass Ready reasons need a bound; {len(have_b)} have one")
     nob = sorted(set(need) - set(have_b))
@@ -190,10 +215,10 @@ def main():
         print(f"FAIL a bound for a reason that is not converging or next-pass in the table: {stale}")
     if wrong:
         print(f"FAIL a bound whose status is not the table's: {wrong}")
-    if missing or extra or nob or stale or wrong or f_missing or f_extra:
+    if missing or extra or nob or stale or wrong or c_bad:
         sys.exit(1)
     print("ok   every converging and next-pass reason has a bound, with the table's status")
-    print(f"ok   {RECONCILE}'s failed list is the table's failed Ready pairs")
+    print(f"ok   {RECONCILE}'s refusal exclusion reads the contract's msg, keys and verdict")
     print("ok   the alert's (status, reason) list is the table's converging and unevaluated Ready pairs; healthy rows are True, failed rows are not")
 
 

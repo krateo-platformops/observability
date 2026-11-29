@@ -359,29 +359,36 @@ defaultAlerts:
     # were conflicts it re-queues too. What still fires is real: a CompositionDefinition stuck
     # waiting for its compositions to delete, 10 windows in those 4 days.
     #
-    # ONE ALERT PER CAUSE (0.1.64). core-provider requeues a CompositionDefinition it refused for a
-    # failed-class Ready reason with error backoff, by design (schemacontradiction.go returns
-    # reconciler.ReadyAssessed(err): the runtime writes Synced=False/ReconcileError with the same text),
-    # about 1.4 "Reconciler error" lines a minute per definition, so one such definition opened this
-    # alert AND sre-krateo-definition-not-ready (krateo-057, 2026-11-29, b3-smoke-*). The last clause
-    # leaves out a line of the CompositionDefinition controller (controllerKind, structured, not
-    # prose) whose definition's LATEST pull (35 minutes back, one per 5) has a Ready (status, reason)
-    # in the failed list: definition-not-ready owns those. The line carries the definition's namespace
-    # and name but not the reason, so the reason is read from that pull, not from the message text.
-    # Counted as before: every other controller's line (compositions, other providers), and a definition
-    # with a Ready that is not failed-class (converging, healthy, or a pair the registry does not list),
-    # or with no pull at all. The failed list is core-provider's registry at the pinned tag
-    # (docs/cd-ready-reasons.json, verdict failed); hack/check-cd-ready-reasons.py holds it to the
-    # registry, so a failed reason added there fails CI until it is here. The subquery names the table
+    # ONE ALERT PER CAUSE (0.1.64, made atomic in 0.1.68). core-provider requeues a CompositionDefinition it
+    # refused for a failed-verdict Ready reason with error backoff, by design (the runtime writes
+    # Synced=False/ReconcileError with the same text), about 1.4 "Reconciler error" lines a minute per
+    # definition, so one such definition opened this alert AND sre-krateo-definition-not-ready (krateo-057,
+    # 2026-11-29, b3-smoke-*). 0.1.64 told those lines apart by joining the definition to its latest Ready
+    # in the 5-minute k8s-objects pull, which has an entry gap: the alert could fire before the first pull
+    # showed the failure. From core-provider 2.13.146 the engine logs ONE Info line per refused reconcile,
+    # `definition refused` (keys reason, verdict, namespace, name, reconcileID, generation; contract:
+    # core-provider docs/internals/engine-log-lines.md), and its reconcileID is the SAME value as on
+    # controller-runtime's "Reconciler error" line of that reconcile. So the last clause leaves out a line
+    # of the CompositionDefinition controller (controllerKind, structured, not prose) whose reconcileID
+    # also appears on a `definition refused` line with verdict `failed` (ServiceName `installer`, as
+    # core-provider logs on krateo-057) in the last 20 minutes: the alert's 15 plus 5 for the refusal being
+    # logged just before the error. No pull is involved, so there is no gap. An empty reconcileID never
+    # matches (a reconcile not from controller-runtime has none). Counted as before: every other
+    # controller's line, and a definition error with no refusal line (a converging or transient error).
+    # ORDER: this is right only where core-provider >= 2.13.146 runs; against an older one no refusal
+    # line exists and the duplicate returns. Chart.yaml declares krateo.io/requires-core-provider
+    # ">= 2.13.146", which installer's check-chart-requires-floors holds at pin time. The msg and key
+    # names are held to the contract at the tag pinned in hack/core-provider-pin.yaml by
+    # hack/check-cd-ready-reasons.py, so a renamed key fails CI. The subquery names the table
     # unqualified (`otel_logs`), as the stuck alert's does.
     - name: sre-krateo-composition-reconcile-error
       tier: core
       displayName: Krateo — composition reconcile errors
-      where: (positionCaseInsensitive(Body, 'Reconciler error') > 0 OR JSONExtractString(Body, 'object', 'reason') = 'CannotObserveExternalResource') AND ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND positionCaseInsensitive(concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), 'context canceled') = 0 AND positionCaseInsensitive(concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), 'the object has been modified') = 0 AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionDefinition' AND (JSONExtractString(Body, 'namespace'), JSONExtractString(Body, 'name')) IN (SELECT ns, nm FROM (SELECT JSONExtractString(Body, 'metadata', 'namespace') AS ns, JSONExtractString(Body, 'metadata', 'name') AS nm, argMax(arrayFirst(c -> JSONExtractString(c, 'type') = 'Ready', JSONExtractArrayRaw(Body, 'status', 'conditions')), Timestamp) AS r FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = 'k8s-objects' AND LogAttributes['k8s.resource.name'] = 'compositiondefinitions' AND Timestamp >= now() - INTERVAL 35 MINUTE GROUP BY ns, nm) WHERE (JSONExtractString(r, 'status'), JSONExtractString(r, 'reason')) IN (('False', 'Unavailable'), ('False', 'RemoteChartUnreachable'), ('False', 'SchemaDefaultContradiction'), ('False', 'ValuesSchemaMissing'), ('False', 'DerivedNameTooLong'), ('False', 'CreateWithheldByPolicy'))))
+      where: (positionCaseInsensitive(Body, 'Reconciler error') > 0 OR JSONExtractString(Body, 'object', 'reason') = 'CannotObserveExternalResource') AND ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND positionCaseInsensitive(concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), 'context canceled') = 0 AND positionCaseInsensitive(concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), 'the object has been modified') = 0 AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionDefinition' AND JSONExtractString(Body, 'reconcileID') != '' AND JSONExtractString(Body, 'reconcileID') IN (SELECT JSONExtractString(Body, 'reconcileID') FROM otel_logs WHERE ServiceName = 'installer' AND JSONExtractString(Body, 'msg') = 'definition refused' AND JSONExtractString(Body, 'verdict') = 'failed' AND Timestamp >= now() - INTERVAL 20 MINUTE))
       threshold: 3
       thresholdType: above
       interval: 15m
-      description: Krateo compositions are failing to reconcile, even if they still show Ready. A CompositionDefinition whose Ready reason is a failed one is sre-krateo-definition-not-ready's, not counted here.
+      description: Krateo compositions are failing to reconcile, even if they still show Ready. A CompositionDefinition reconcile that core-provider logged as refused (`definition refused`, same reconcileID) is sre-krateo-definition-not-ready's, not counted here. Needs core-provider 2.13.146 or later.
     - name: sre-krateo-provider-connection-failure
       tier: core
       displayName: Krateo — provider cannot reach its target

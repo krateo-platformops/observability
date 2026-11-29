@@ -8,9 +8,10 @@
 #  3. both rendered `where` clauses are run in ClickHouse over synthetic definition rows, and every
 #     other default log Alert is shown to count none of them (tests/definition-alerts-docker.py);
 #  4. one failing definition opens one incident: sre-krateo-composition-reconcile-error leaves out the
-#     CompositionDefinition controller's lines for a definition with a failed-class Ready, and counts
-#     every other reconcile error (tests/reconcile-error-dedup-docker.py). Its failed list is held to
-#     the registry by the gate in 1.
+#     CompositionDefinition controller's "Reconciler error" lines whose reconcileID is on a core-provider
+#     `definition refused` line, and counts every other reconcile error
+#     (tests/reconcile-error-dedup-docker.py). Its msg and key names are held to core-provider's log-line
+#     contract at the pinned tag by the gate in 1.
 #
 # It is a separate workflow on purpose. lint.yaml is the org-wide canonical chart-repo lint,
 # identical across every krateo-* chart repo.
@@ -28,6 +29,7 @@ on:
       - "tests/definition-alerts-docker.py"
       - "tests/reconcile-error-dedup-docker.py"
       - "tests/fixtures/cd-ready-reasons-2.13.136-ready-rows.json"
+      - "tests/fixtures/engine-log-lines-2.13.146.md"
       - "tests/fixtures/otel_logs.sql"
       - ".github/workflows/check-definition-alerts.yaml"
   push:
@@ -41,6 +43,7 @@ on:
       - "tests/definition-alerts-docker.py"
       - "tests/reconcile-error-dedup-docker.py"
       - "tests/fixtures/cd-ready-reasons-2.13.136-ready-rows.json"
+      - "tests/fixtures/engine-log-lines-2.13.146.md"
       - "tests/fixtures/otel_logs.sql"
   workflow_dispatch:
 

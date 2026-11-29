@@ -557,23 +557,34 @@ core-provider logs both whenever it restarts. On krateo-057 they were every matc
 conflicts it re-queues too. 0.1.33 excludes both messages, in `err` or `error`. Over the same 4 days
 what still fires is a CompositionDefinition stuck waiting for its compositions to delete, in 10 windows.
 
-## `sre-krateo-composition-reconcile-error` and failed definitions (0.1.64)
+## `sre-krateo-composition-reconcile-error` and failed definitions (0.1.64, by reconcileID in 0.1.68)
 
 One failing CompositionDefinition used to open two incidents. core-provider requeues a definition it
 refused for a failed Ready reason (ValuesSchemaMissing, Unavailable, ...) with error backoff by design,
 so it logs `Reconciler error` about 1.4 times a minute for it, and `sre-krateo-definition-not-ready`
-already fires on the same definition. A reconcile-error line for the CompositionDefinition controller
-(`controllerKind`) is now left out when its definition (the line's `namespace` and `name`) has, at its
-latest pull of the last 35 minutes, a Ready (status, reason) in the failed list: the alert counts nothing
-it did not, and definition-not-ready owns those. The line does not carry the reason as a field, only
-inside `err`, so the reason comes from the pull and never from the message text.
+already fires on the same definition.
 
-Still counted: any other controller's line (compositions, other providers), and a definition whose Ready
-is converging (Creating, Deleting, NotObserved), healthy, a pair the registry does not list, with no pull
-in 35 minutes, or recovered since (latest pull not failed). The failed list is the registry's
-(`docs/cd-ready-reasons.json` at the tag in `hack/core-provider-pin.yaml`, verdict `failed`), and
-`hack/check-cd-ready-reasons.py` fails when it differs. A reason the registry does not list yet is
-counted by both alerts until the list learns it. Tested in `tests/reconcile-error-dedup-docker.py`.
+0.1.64 left those lines out by joining the definition to its latest Ready in the 5-minute definitions
+pull. That had an entry gap: the alert could fire before the first pull showed the failure. Since
+0.1.68 the exclusion is atomic. core-provider 2.13.146 logs one Info line per refused reconcile,
+`definition refused`, with `reason`, `verdict` (`failed`), `namespace`, `name`, `generation` and the
+`reconcileID` controller-runtime also puts on that reconcile's `Reconciler error` line (contract:
+core-provider `docs/internals/engine-log-lines.md`). A reconcile-error line for the CompositionDefinition
+controller (`controllerKind`) is left out when a `definition refused` line with verdict `failed` and the
+same `reconcileID` exists (ServiceName `installer`) in the last 20 minutes, the alert's 15 plus 5 for the
+refusal being logged just before the error. No pull is involved. The field paths follow the documented
+contract; no 2.13.146 line was read on krateo-057 when this was written.
+
+Still counted: any other controller's line (compositions, other providers), and a CompositionDefinition
+error with no refusal line (a converging or transient error, or a refusal with another `reconcileID`).
+A line with an empty `reconcileID` is never left out.
+
+**Order.** The alert is right only where core-provider is 2.13.146 or later: against an older one no
+refusal line exists and the duplicate returns. The chart declares `krateo.io/requires-core-provider:
+">= 2.13.146"`, which installer's `check-chart-requires-floors` holds at pin time, so this chart cannot be
+pinned before core-provider. The message and key names are held to the contract at the tag in
+`hack/core-provider-pin.yaml` by `hack/check-cd-ready-reasons.py`; a renamed key fails CI. Tested in
+`tests/reconcile-error-dedup-docker.py`.
 
 ## `sre-rest-controller-vendor-5xx` (0.1.50)
 

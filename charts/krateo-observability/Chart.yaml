@@ -356,7 +356,13 @@ type: application
 # sample of 0 when it restarts, so the min fired the alert on every roll (krateo-057, 2026-11-29 21:19Z).
 # It now fires when even the highest sample in the window is below 3 GiB. Detection of a sudden fill is
 # up to one window later. Alert spec and description only; no template, image or value-path change.
-version: 0.1.66
+# 0.1.68 (0.1.67 is #245's): sre-krateo-composition-reconcile-error leaves out a CompositionDefinition
+# controller "Reconciler error" line when a `definition refused` line (core-provider 2.13.146) has the same
+# reconcileID, in place of the join on the 5-minute definitions pull (which could fire before the first
+# pull). ORDER: the alert is right only with core-provider >= 2.13.146, so the chart declares
+# krateo.io/requires-core-provider ">= 2.13.146" (installer's check-chart-requires-floors reads it).
+# Alert change and one annotation; no template, image or value-path change.
+version: 0.1.68
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack
@@ -374,6 +380,7 @@ keywords:
 annotations:
   krateo.io/category: observability
   krateo.io/maturity: beta
+  krateo.io/requires-core-provider: ">= 2.13.146"
   krateoSupportedVersion: ">= 2.5.1"
 sources:
   - https://github.com/krateo-platformops/observability
