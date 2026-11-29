@@ -1,0 +1,2 @@
+{{- /* Refuses the value combinations no schema can express; renders nothing. */ -}}
+{{- include "otel-collector-daemonset.guards" . -}}

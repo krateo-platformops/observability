@@ -1,4 +1,4 @@
-{{- if .Values.localService.enabled }}
+{{- if and .Values.localService.enabled .Values.hostAgent.enabled }}
 {{- /* CHILD MODE (opentelemetry-collector.mode: deployment): the pods are the Deployment's, labelled
        component standalone-collector, not the agents' agent-collector, so the selector follows the
        mode or this Service would have no endpoints. And Local would be wrong: there is one replica,
@@ -27,7 +27,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: {{ .Release.Name }}-local
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ include "otel-collector-daemonset.namespace" . }}
   labels:
     app.kubernetes.io/name: opentelemetry-collector
     app.kubernetes.io/instance: {{ .Release.Name }}

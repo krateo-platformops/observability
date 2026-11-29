@@ -1,0 +1,128 @@
+{{- if .Values.tenantShipper.enabled }}
+{{- /* THE TENANT SHIPPER: three objects in namespaceOverride, nothing else (see values.yaml and
+       _tenant-shipper.tpl). No ClusterRole, no Role, no Service, no Secret, no hostPort, no
+       hostNetwork. Its Role in the child's host namespace, its NetworkPolicy rule and the Secret
+       named by tenantShipper.secretName belong to the platform that installs it. */}}
+{{- $ts := .Values.tenantShipper }}
+{{- $ns := include "otel-collector-daemonset.namespace" . }}
+{{- $name := include "otel-collector-daemonset.tenantShipperName" . }}
+{{- $relay := include "otel-collector-daemonset.tenantShipperConfig" . }}
+{{- $agent := index .Values "opentelemetry-collector" }}
+{{- $image := $agent.image | default dict }}
+{{- $resources := $ts.resources | default dict }}
+{{- if not $resources }}
+{{- $resources = dict "requests" (dict "cpu" "50m" "memory" "128Mi") "limits" (dict "cpu" "250m" "memory" "256Mi") }}
+{{- end }}
+{{- $memLimit := ((($resources).limits).memory | default "") }}
+{{- $checkpoint := printf "/var/lib/otelcol-tenant/%s-%s" $ts.childName .Values.global.compositionId }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels: {{- include "otel-collector-daemonset.tenantShipperLabels" . | nindent 4 }}
+# k8sattributes reads pods through the API.
+automountServiceAccountToken: true
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels: {{- include "otel-collector-daemonset.tenantShipperLabels" . | nindent 4 }}
+data:
+  relay: |
+    {{- $relay | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels: {{- include "otel-collector-daemonset.tenantShipperLabels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels: {{- include "otel-collector-daemonset.tenantShipperSelector" . | nindent 6 }}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels: {{- include "otel-collector-daemonset.tenantShipperLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ $relay | sha256sum }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: true
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      {{- with $agent.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: shipper
+          image: "{{ $image.repository | default "otel/opentelemetry-collector-contrib" }}:{{ $image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ $image.pullPolicy | default "IfNotPresent" }}
+          command: [/otelcol-contrib]
+          args: ["--config=/conf/relay.yaml"]
+          securityContext: {{- toYaml $agent.securityContext | nindent 12 }}
+          ports:
+            - name: health
+              containerPort: 13133
+              protocol: TCP
+          env:
+            - name: MY_POD_IP
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: status.podIP
+            {{- $gomem := include "otel-collector-daemonset.tenantShipperGomemlimit" $memLimit }}
+            {{- if $gomem }}
+            - name: GOMEMLIMIT
+              value: {{ $gomem | quote }}
+            {{- end }}
+            - name: CH_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $ts.secretName }}
+                  key: password
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 13133
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 13133
+            initialDelaySeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources: {{- toYaml $resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /conf
+              readOnly: true
+            - name: varlogpods
+              mountPath: /var/log/pods
+              readOnly: true
+            - name: checkpoint
+              mountPath: /var/lib/otelcol
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $name }}
+            items:
+              - key: relay
+                path: relay.yaml
+        - name: varlogpods
+          hostPath:
+            path: /var/log/pods
+        - name: checkpoint
+          hostPath:
+            path: {{ $checkpoint }}
+            type: DirectoryOrCreate
+{{- end }}
