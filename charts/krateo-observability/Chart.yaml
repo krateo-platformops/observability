@@ -380,7 +380,15 @@ type: application
 # (the @from_env variable name, the networks, the grant statement); both variables are on the pod, so a flip
 # is a users.d hot reload. 0.1.68 itself adds the OPEN variable to containerTemplate.env: it ROLLS ClickHouse
 # once. The installer turns the switch on only after system.query_log shows zero network `default` queries.
-version: 0.1.68
+# 0.1.69: defaultAlerts.containerLogs (default true), the capability flag for installs whose collector does
+# not collect container logs: the child collector runs otel-collector-daemonset in deployment mode with
+# presets.logsCollection: false (tests/fixtures/collector-child-values.yaml), so OTLP arrives and container
+# stdout/stderr never does. A default rule whose signal is those lines (`signal: containerLogs` on 10 rules,
+# the ones reading telemetry.source = '' and incident-provider's own line) then false-fired when `below`
+# (sre-alert-provider-stalled) or went blind when `above`. With the flag false the ONE gate in
+# templates/default-alerts.yaml does not render them; no Metric is dropped. Default true: the render is
+# unchanged from 0.1.68 (tests/clickstack-render.py section 6). Pair false with the child collector's values.
+version: 0.1.69
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

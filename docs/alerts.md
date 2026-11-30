@@ -172,6 +172,43 @@ One caveat on the control: the 839 tracks whatever is currently leaking into log
 leak is fixed (installer#395 removes a bearer token from a URL), that count legitimately drops and
 the control weakens. Re-measure it rather than assuming it holds.
 
+## `defaultAlerts.containerLogs`: rules that need container logs (0.1.69)
+
+A child cluster's collector runs `otel-collector-daemonset` in `mode: deployment` with
+`presets.logsCollection: false` (`tests/fixtures/collector-child-values.yaml`): OTLP only, so container
+stdout/stderr lines never reach `otel_logs`. A default rule whose signal is those lines is then wrong: a
+`below` rule (`sre-alert-provider-stalled`, which counts `krateo-alert-provider`'s "External resource is up
+to date" lines and fires under 5) fires forever, and an `above` rule can never fire.
+
+`defaultAlerts.containerLogs` (default `true`) is the switch. Set it `false` on an install whose collector
+does not collect container logs, and every default rule whose signal is container stdout/stderr is not
+rendered. Such a rule declares it with `signal: containerLogs` in `defaultAlerts.alerts`; the one gate in
+`templates/default-alerts.yaml` reads it, so a new rule needs the marker and nothing else.
+`tests/container-logs-gate.py` fails a rule that reads `ResourceAttributes['telemetry.source'] = ''`
+without it. No Metric is dropped: none is read only by these rules. Pair `false` with the child collector's
+`mode: deployment`.
+
+| rule | tier | class | why |
+|---|---|---|---|
+| `sre-alert-provider-stalled` | core | container-log | counts the `msg` lines of `krateo-alert-provider`'s stdout, `telemetry.source = ''`; `below` |
+| `sre-krateo-composition-reconcile-error` | core | container-log | "Reconciler error" lines of controllers' stdout, `telemetry.source = ''` (one OR-arm, the `CannotObserveExternalResource` reason, is also an event field, but the clause requires the filelog source) |
+| `sre-rest-controller-vendor-5xx` | core | container-log | `rest-dynamic-controller`'s "Cannot observe external resource" stdout line, `telemetry.source = ''` |
+| `sre-rest-controller-vendor-5xx-persistent` | core | container-log | the same line, `telemetry.source = ''` |
+| `sre-app-panic` | core | container-log | panic and traceback text in any container's stdout, `telemetry.source = ''` |
+| `sre-app-out-of-memory` | core | container-log | out-of-memory text in any container's stdout, `telemetry.source = ''` |
+| `sre-certificate-expiry-warning` | core | container-log | TLS text in any container's stdout, `telemetry.source = ''` |
+| `sre-incident-checks-unknown` | core | container-log | `incident-provider`'s own `reason=ChecksUnknown` stdout line, whose fields filelog leaves in `Body`; no `telemetry.source` predicate, classified by its signal, so the guard cannot see it and the marker is set by hand |
+| `sre-rbac-denied-burst` | extended | container-log | permission-denied text in any container's stdout, `telemetry.source = ''` |
+| `sre-upstream-timeouts` | extended | container-log | timeout text in any container's stdout, `telemetry.source = ''` |
+| `sre-telemetry-pipeline-stalled` | core | not | counts every log row of any source (k8s-objects and OTLP included), not container lines; `below 100` |
+| `sre-jwt-in-telemetry` | core | not | a redaction detector over every log row and attribute, whatever its source; it stays where logs exist |
+| the 14 event rules (`sre-pod-crashloop` to `sre-loadbalancer-failure`, `sre-krateo-provider-connection-failure`) and the 5 extended event rules (`sre-volume-resize-issue`, `sre-krateo-external-resource-failure`, `sre-kubernetes-warning-burst`, `sre-kubernetes-events-missing`) | core, extended | not | `telemetry.source = 'k8s-events'`, written by the k8s-events collector, not read from a container |
+| `sre-krateo-definition-not-ready`, `-stuck-converging`, `-converging-too-long` | core | not | `telemetry.source = 'k8s-objects'` |
+| `sre-jwt-in-traces`, `sre-credential-header-in-traces` | core | not | traces |
+| `sre-container-not-ready`, `sre-clickhouse-disk-headroom`, `cmp-slo-api-p95`, `cmp-slo-api-error-ratio`, `cmp-slo-metrics-overflow` | core | not | metrics |
+
+With `false` the default render drops 8 core rules (35 -> 27), and 10 with `extended` (41 -> 31).
+
 ## What a threshold means
 
 `above N` is **`count >= N`**, not `count > N`. Read from the running HyperDX build (2.35.0,

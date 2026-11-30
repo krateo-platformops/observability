@@ -1,0 +1,46 @@
+# defaultAlerts.containerLogs (krateo-observability 0.1.69): a default rule that reads container
+# stdout/stderr declares `signal: containerLogs`, and the one gate in templates/default-alerts.yaml drops it
+# when the flag is false (a child collector in deployment mode collects no container logs). The test fails
+# when a rule reading telemetry.source = '' has no marker, when the marked set is not the named one, when
+# the flag false drops anything else, and when the gate does not follow a marker added through values.
+#
+# A separate workflow, like check-slo-defaults: lint.yaml is the org-wide canonical chart lint.
+
+name: check-container-logs-gate
+
+on:
+  pull_request:
+    paths:
+      - "charts/krateo-observability/**"
+      - "tests/container-logs-gate.py"
+      - ".github/workflows/check-container-logs-gate.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "charts/krateo-observability/**"
+      - "tests/container-logs-gate.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Build the chart's dependency
+        run: |
+          helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
+          helm dependency build charts/krateo-observability
+      - name: The container-log rules and the gate
+        run: python3 tests/container-logs-gate.py .

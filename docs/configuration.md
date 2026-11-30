@@ -597,6 +597,11 @@ Wraps the same upstream chart in `daemonset` mode, stock
   `<release>-local` selects the Deployment's pods (`component: standalone-collector`) with
   `internalTrafficPolicy: Cluster`, one replica being on one node. Container logs of a child's pods
   are not collected: only what apps send over OTLP. Not tested here: vcluster itself.
+  Pair this mode with `defaultAlerts.containerLogs: false` (krateo-observability 0.1.69, default `true`) in the
+  child's krateo-observability values: the default alerts that read container stdout/stderr are then not
+  rendered, rather than `sre-alert-provider-stalled` firing forever (a `below` rule) or the `above` ones going
+  blind. The 10 rules and why are in `docs/alerts.md`. Not in `tests/fixtures/collector-child-values.yaml`,
+  which is the collector's values.
 - **Credential headers** (0.1.24): `transform` drops every span, span-event and log attribute
   whose **key** names a credential header (`delete_matching_keys(attributes, "(?i)(authorization|cookie)")`:
   `http.header.Authorization`, `http.request.header.authorization`, `…cookie`, `set-cookie`,

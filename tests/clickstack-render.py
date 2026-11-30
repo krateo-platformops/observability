@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined).
+"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.69: containerLogs changes no default render).
 
 Run: python3 tests/clickstack-render.py [CHART_DIR] [--old OLD_CHART_DIR]
      CHART_DIR defaults to charts/krateo-observability. Needs helm and PyYAML, and the chart's
@@ -33,11 +33,11 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.67), the KeeperCluster and MongoDBCommunity
-     specs are IDENTICAL, the ClickHouseCluster differs in exactly two places (containerTemplate.env gains
-     CLICKHOUSE_USER_DEFAULT_SHA256_OPEN; extraUsersConfig.users gains `default`), no object is added or
-     removed, and no workload (HyperDX's Deployment included) changes. Secrets are never printed; only
-     their names. This is release 0.1.68's own claim: the step that runs it names the old commit.
+  6. With --old: against the previous release's render (0.1.68), at the default values 0.1.69 changes nothing:
+     no object added, removed or changed (so no workload and no spec), no Secret gains or loses a key (Secrets
+     are never printed; only their names). Control: with defaultAlerts.containerLogs=false the same comparison
+     reports exactly the 8 core container-log Alerts removed. This is release 0.1.69's own claim: the step
+     that runs it names the old commit.
 """
 import argparse
 import json
@@ -230,42 +230,38 @@ def main():
         rc, old_docs, err = helm_template(pathlib.Path(a.old))
         if not check(rc == 0, "the previous release renders" + ("" if rc == 0 else f": {err[:300]}")):
             return 1
-        for kind in ("KeeperCluster", "MongoDBCommunity"):
-            same = spec(old_docs, kind) == spec(docs, kind)
-            check(same, f"the {kind} spec is identical to the previous release's")
-            if not same:
-                print("\n".join("     " + l for l in spec_diff(spec(old_docs, kind), spec(docs, kind))))
-        # 0.1.68: the ClickHouseCluster differs in exactly two places, and nowhere else.
-        oc, nc = json.loads(json.dumps(spec(old_docs, "ClickHouseCluster"))), json.loads(json.dumps(ch))
-        oenv, nenv = oc["containerTemplate"]["env"], nc["containerTemplate"]["env"]
-        added_env = [e["name"] for e in nenv if e["name"] not in {x["name"] for x in oenv}]
-        check(added_env == ["CLICKHOUSE_USER_DEFAULT_SHA256_OPEN"]
-              and [e for e in nenv if e["name"] != "CLICKHOUSE_USER_DEFAULT_SHA256_OPEN"] == oenv,
-              f"containerTemplate.env gains exactly CLICKHOUSE_USER_DEFAULT_SHA256_OPEN, nothing removed or changed ({added_env})")
-        ou, nu = oc["settings"]["extraUsersConfig"]["users"], nc["settings"]["extraUsersConfig"]["users"]
-        check(sorted(set(nu) - set(ou)) == ["default"] and not set(ou) - set(nu) and all(nu[k] == ou[k] for k in ou),
-              f"settings.extraUsersConfig.users gains exactly `default` ({sorted(set(nu) - set(ou))})")
-        oenv_, nenv_ = oc["containerTemplate"].pop("env"), nc["containerTemplate"].pop("env")
-        oc["settings"]["extraUsersConfig"]["users"], nc["settings"]["extraUsersConfig"]["users"] = {}, {}
-        same = oc == nc
-        check(same, "the rest of the ClickHouseCluster spec is identical to the previous release's")
-        if not same:
-            print("\n".join("     " + l for l in spec_diff(oc, nc)))
-        o, n = by_key(old_docs), by_key(docs)
-        changed = sorted(k for k in o if k in n and o[k] != n[k] and k[0] != "Secret")
-        gone = sorted(k for k in o if k not in n and k[0] != "Secret")
-        new = sorted(k for k in n if k not in o and k[0] != "Secret")
-        print(f"     changed (Secrets not compared, they hold generated values): {[f'{k[0]}/{k[2]}' for k in changed]}")
-        print(f"     removed: {[f'{k[0]}/{k[2]}' for k in gone]}  added: {[f'{k[0]}/{k[2]}' for k in new]}")
-        check(not gone and not new, f"no object removed, none added ({[k[2] for k in gone + new]})")
-        for k in (k for k in changed if k[0] in ("KeeperCluster", "MongoDBCommunity")):
-            check({kk: vv for kk, vv in o[k].items() if kk != "metadata"} == {kk: vv for kk, vv in n[k].items() if kk != "metadata"},
-                  f"{k[0]}/{k[2]} differs from the previous release in its metadata (labels) only")
-        workloads = [k for k in changed if k[0] in ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob")]
-        check(workloads == [], f"no workload changes, HyperDX's Deployment included; ClickHouse is the one CR that rolls ({workloads})")
-        sec = sorted(k for k in o if k[0] == "Secret" and k in n and set(o[k].get("data", {}) | o[k].get("stringData", {}))
-                     != set(n[k].get("data", {}) | n[k].get("stringData", {})))
+
+        def compare(o_docs, n_docs):
+            """What differs between two renders: (changed, removed, added, secret key changes). Secrets are
+            compared by key set only (they hold generated values) and are never printed."""
+            o, n = by_key(o_docs), by_key(n_docs)
+            keys = lambda d: set(d.get("data", {}) | d.get("stringData", {}))
+            changed = sorted(k for k in o if k in n and o[k] != n[k] and k[0] != "Secret")
+            gone = sorted(k for k in o if k not in n and k[0] != "Secret")
+            new = sorted(k for k in n if k not in o and k[0] != "Secret")
+            sec = sorted(k for k in o if k[0] == "Secret" and (k not in n or keys(o[k]) != keys(n[k]))) \
+                + sorted(k for k in n if k[0] == "Secret" and k not in o)
+            return changed, gone, new, sec
+
+        # 0.1.69 adds defaultAlerts.containerLogs, default true: at the default values it changes nothing.
+        changed, gone, new, sec = compare(old_docs, docs)
+        names = lambda ks: [f"{k[0]}/{k[2]}" for k in ks]
+        print(f"     changed (Secrets compared by key only): {names(changed)}  removed: {names(gone)}  added: {names(new)}")
+        check(not gone and not new, f"no object removed, none added ({names(gone + new)})")
+        check(not changed, f"no object changed, and so no workload and no spec ({names(changed)})")
         check(not sec, f"no Secret gains or loses a key ({[k[2] for k in sec]})")
+        for kind in ("KeeperCluster", "MongoDBCommunity", "ClickHouseCluster"):
+            check(spec(old_docs, kind) == spec(docs, kind), f"the {kind} spec is identical to the previous release's")
+        # Negative control: the comparator sees a change. With the flag false the new render drops Alerts,
+        # which must show as removed; a comparator that read this as no difference would pass anything.
+        rc, off_docs, err = helm_template(chart, "defaultAlerts.containerLogs=false")
+        if check(rc == 0, "control: containerLogs=false renders" + ("" if rc == 0 else f": {err[:300]}")):
+            c_changed, c_gone, c_new, c_sec = compare(old_docs, off_docs)
+            check(sorted(k[2] for k in c_gone) == sorted([
+                "sre-alert-provider-stalled", "sre-app-out-of-memory", "sre-app-panic", "sre-certificate-expiry-warning",
+                "sre-incident-checks-unknown", "sre-krateo-composition-reconcile-error", "sre-rest-controller-vendor-5xx",
+                "sre-rest-controller-vendor-5xx-persistent"]) and all(k[0] == "Alert" for k in c_gone) and not c_new and not c_changed,
+                f"control: with containerLogs=false the comparison reports exactly the 8 core container-log Alerts removed ({names(c_gone)})")
 
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0
