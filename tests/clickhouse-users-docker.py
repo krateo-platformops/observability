@@ -11,8 +11,15 @@
    - containerTemplate.env maps each variable to <Secret>/password_sha256_hex;
    - one Secret per user with exactly username, password, password_sha256_hex, and the hash is the
      sha256 of the password; no generated password appears in the ClickHouseCluster CR;
-   - default, app and otelcollector are untouched (no users.default entry, no defaultUserPassword),
-     and otel-clickhouse-credentials still names otelcollector: no client is switched;
+   - app and otelcollector are untouched (no defaultUserPassword), and otel-clickhouse-credentials
+     still names otelcollector: no client is switched;
+   - `default` (0.1.69): the switch global.clickhouseDefaultUser.closed, off by default. Rendered in
+     both positions: OPEN reads the empty-string hash from CLICKHOUSE_USER_DEFAULT_SHA256_OPEN, any
+     host, GRANT ALL with grant option; CLOSED reads the Secret's hash through
+     CLICKHOUSE_USER_DEFAULT_SHA256, ::1 and 127.0.0.1, GRANT ALL without grant option; one grants
+     item each; `@replace`. Everything else in the two renders is identical (the whole
+     ClickHouseCluster spec but users.default, and every non-Secret object), so a flip changes only
+     the users config and the pod does not restart;
    - each user's variable reads its own Secret and no other variable reads it;
    - the render fails if an override of containerTemplate.env drops an entry, or points another
      variable at a user's Secret;
@@ -30,7 +37,12 @@
    exist, with no error in the server log; once both tables exist (their real DDLs) analyst reads
    them, can't write, alter, drop or truncate them, and can't read cmp.other or showback.other; a
    restart with `showback` present changes nothing. Last, every user's SHOW GRANTS is
-   byte-identical to the fixture.
+   byte-identical to the fixture. Then `default` in both positions, on one server that is never
+   restarted: next to a stand-in for the operator's own no_password `default` (without `@replace`
+   the server does not start: the control), OPEN answers an empty password from anywhere and refuses
+   another; CLOSED refuses everything from another address, even the right password, and answers
+   the right password (and no other) over 127.0.0.1 and ::1; rewriting users.d flips it both ways
+   while uptime keeps counting.
    Passwords are generated here and never printed.
 
 Run: python3 tests/clickhouse-users-docker.py [repo-root]   (--render-only skips step 2)
@@ -285,7 +297,7 @@ def check_render(root, docs):
                                        "grants": [{"query": "GRANT SELECT ON default.*, SELECT ON system.*, SHOW ACCESS ON *.*"}]},
           "exec_reader: no password, localhost only, SELECT and SHOW ACCESS")
     check([u for u, v in users.items() if "no_password" in v] == ["exec_reader"], "no other user is passwordless in the chart")
-    check("default" not in users, "users.default is not overridden (default stays as the operator makes it)")
+    check("default" in users and "no_password" not in users["default"], "users.default is the chart's switch, never no_password")
     check("defaultUserPassword" not in spec["settings"], "no settings.defaultUserPassword")
     check({"app", "otelcollector"} <= set(users) and all("password" in users[u] for u in ("app", "otelcollector")),
           "app and otelcollector keep upstream's definition")
@@ -293,6 +305,56 @@ def check_render(root, docs):
     check((otel.get("stringData") or {}).get("username") == "otelcollector",
           "otel-clickhouse-credentials still names otelcollector (the collectors are not switched)")
     return chc, euc
+
+
+DEFAULT_OPEN_VAR = "CLICKHOUSE_USER_DEFAULT_SHA256_OPEN"
+
+
+def check_default_user(root, open_docs, closed_docs):
+    """`default` in both positions, and that a flip changes the users config and nothing else."""
+    def chc_of(docs):
+        return next(x for x in docs if x["kind"] == "ClickHouseCluster")
+    o, c = chc_of(open_docs), chc_of(closed_docs)
+    ou, cu = o["spec"]["settings"]["extraUsersConfig"]["users"]["default"], c["spec"]["settings"]["extraUsersConfig"]["users"]["default"]
+    for pos, u, var, ips, grant in (
+            ("OPEN", ou, DEFAULT_OPEN_VAR, ["::/0", "::/0"], "GRANT ALL ON *.* WITH GRANT OPTION"),
+            ("CLOSED", cu, DEFAULT_PW[0], ["::1", "127.0.0.1"], "GRANT ALL ON *.*")):
+        check(u == {"@replace": "replace", "password_sha256_hex": {"@from_env": var}, "networks": {"ip": ips},
+                    "profile": "default", "quota": "default", "grants": [{"query": grant}]},
+              f"default {pos}: @replace, hash from {var}, networks {ips}, ONE grants item '{grant}'")
+        check(not ({"password", "no_password", "password_double_sha1_hex"} & set(u)), f"default {pos}: no plaintext or empty password key")
+    # Both variables are on the pod in both positions; OPEN's is the hash of the empty string,
+    # CLOSED's reads the Secret. Neither hash is written in values.yaml.
+    for pos, docs in (("OPEN", open_docs), ("CLOSED", closed_docs)):
+        env = {e["name"]: e for e in chc_of(docs)["spec"]["containerTemplate"]["env"]}
+        check(env.get(DEFAULT_OPEN_VAR) == {"name": DEFAULT_OPEN_VAR, "value": hashlib.sha256(b"").hexdigest()},
+              f"{pos}: {DEFAULT_OPEN_VAR} is sha256 of the empty string, computed by the template")
+        check(env.get(DEFAULT_PW[0], {}).get("valueFrom", {}).get("secretKeyRef") == {"name": DEFAULT_PW[1], "key": "password_sha256_hex"},
+              f"{pos}: {DEFAULT_PW[0]} reads {DEFAULT_PW[1]}/password_sha256_hex")
+    check(not re.search(r"\b[0-9a-f]{64}\b", (root / CHART / "values.yaml").read_text()), "values.yaml holds no 64-hex hash literal")
+    # THE FLIP TOUCHES ONLY THE USERS CONFIG. Strip users.default from both specs: nothing else may
+    # differ (podTemplate, containerTemplate and its env, volumes, every other user and setting).
+    so, sc = json.loads(json.dumps(o["spec"])), json.loads(json.dumps(c["spec"]))
+    del so["settings"]["extraUsersConfig"]["users"]["default"], sc["settings"]["extraUsersConfig"]["users"]["default"]
+    check(so == sc, "flipping the switch changes nothing in the ClickHouseCluster spec outside users.default")
+    check(o["spec"]["containerTemplate"] == c["spec"]["containerTemplate"] and o["spec"].get("podTemplate") == c["spec"].get("podTemplate"),
+          "containerTemplate (env included) and podTemplate are identical in both positions")
+    nonsecret = lambda docs: [x for x in docs if x["kind"] != "Secret"]
+    strip = lambda docs: [x if x["kind"] != "ClickHouseCluster" else
+                          {**x, "spec": so if docs is open_docs else sc} for x in nonsecret(docs)]
+    check(strip(open_docs) == strip(closed_docs), "every non-Secret object of the chart (ClickHouseCluster aside) is identical in both positions")
+    # The Secret exists in both positions, with the three keys: closing needs it already there.
+    for pos, docs in (("OPEN", open_docs), ("CLOSED", closed_docs)):
+        sec = next((x for x in docs if x["kind"] == "Secret" and x["metadata"]["name"] == DEFAULT_PW[1]), None)
+        check(bool(sec) and set(sec["data"]) == {"username", "password", "password_sha256_hex"}
+              and base64.b64decode(sec["data"]["username"]).decode() == "default",
+              f"{pos}: Secret {DEFAULT_PW[1]} rendered with username=default, password, password_sha256_hex")
+    # Generated once and kept: the same lookup-and-reuse every chart user's Secret has.
+    tpl_text = (root / CHART / "templates/clickhouse-user-credentials.yaml").read_text()
+    check('(dict "user" "default"         "secret" "clickhouse-default-password"' in tpl_text
+          and 'lookup "v1" "Secret" $.Release.Namespace $r.secret' in tpl_text
+          and 'index $existing.data "password" | b64dec' in tpl_text,
+          "default's Secret goes through the same lookup-and-keep as chops (no cluster here to run it)")
 
 
 def env_entry(var, sec):
@@ -312,12 +374,16 @@ def check_guard(root):
     r = render_env(root, [env_entry("CLICKHOUSE_USER_SSE_PROXY_SHA256", "clickhouse-sse-proxy-credentials")])
     check(r.returncode != 0 and "must contain CLICKHOUSE_USER_SNOWPLOW_READER_SHA256" in r.stderr,
           "a containerTemplate.env override that drops entries fails the render")
-    full = [env_entry(var, sec) for var, sec, *_r in list(USERS.values()) + [DEFAULT_PW]]
+    full = [env_entry(var, sec) for var, sec, *_r in list(USERS.values()) + [DEFAULT_PW]] + [
+        {"name": DEFAULT_OPEN_VAR, "value": hashlib.sha256(b"").hexdigest()}]
+    r = render_env(root, full[:-1])
+    check(r.returncode != 0 and f"must contain {DEFAULT_OPEN_VAR}" in r.stderr,
+          "an env override without the OPEN variable fails the render (a flip would need a restart)")
     r = render_env(root, full)
     check(r.returncode == 0, "the chart's own env list, repeated in an override, renders")
     # usage_collector's variable borrowing another user's Secret (the krateo-slo-rollup 0.1.1 shape).
     borrowed = [env_entry(v, "clickhouse-otel-writer-credentials" if v == "CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256" else s)
-                for v, s in ((e["name"], e["valueFrom"]["secretKeyRef"]["name"]) for e in full)]
+                for v, s in ((e["name"], e["valueFrom"]["secretKeyRef"]["name"]) for e in full[:-1])] + full[-1:]
     r = render_env(root, borrowed)
     check(r.returncode != 0 and "CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256 reads Secret clickhouse-otel-writer-credentials" in r.stderr,
           "usage_collector's variable reading another user's Secret fails the render")
@@ -332,6 +398,16 @@ def check_guard(root):
         os.unlink(f.name)
     check(r.returncode != 0 and 'users.chops.password_sha256_hex must be {"@from_env": CLICKHOUSE_USER_CHOPS_SHA256}' in r.stderr,
           "an inline password hash for a chart user (chops before 0.1.59) fails the render")
+    inline_default = {"clickstack": {"clickhouse": {"cluster": {"spec": {"settings": {"extraUsersConfig": {"users": {
+        "default": {"password_sha256_hex": "0" * 64}}}}}}}}}
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        yaml.safe_dump(inline_default, f)
+    try:
+        r = render(root, "-f", f.name, expect_fail=True)
+    finally:
+        os.unlink(f.name)
+    check(r.returncode != 0 and "users.default.password_sha256_hex must be" in r.stderr,
+          "an inline password hash for `default` fails the render")
     r = render_env(root, full + [env_entry("CLICKHOUSE_USER_OTHER_SHA256", "clickhouse-usage-collector-credentials")])
     check(r.returncode != 0 and "entry CLICKHOUSE_USER_OTHER_SHA256 reads Secret clickhouse-usage-collector-credentials" in r.stderr,
           "another variable reading usage_collector's Secret fails the render")
@@ -618,8 +694,108 @@ def check_exec_reader(port, name):
     ch(port, "DROP TABLE default.er")
 
 
+def check_default_flip(open_users, closed_users):
+    """`default` in both positions on ONE server that is never restarted. A stand-in for the operator's
+    own `default` (no_password, any host) sits in users.d beside the chart's, as it does in the pod."""
+    pw = secrets.token_urlsafe(24)
+    work = tempfile.mkdtemp(prefix="ch-default-")
+    os.chmod(work, 0o700)
+    operator, usersd, envfile = (os.path.join(work, n) for n in ("00-operator.yaml", "99-extra-users-config.yaml", "env"))
+    with open(operator, "w") as f:
+        yaml.safe_dump({"users": {"default": {"no_password": True, "networks": {"ip": "::/0"}, "profile": "default", "quota": "default"}}}, f)
+    os.chmod(operator, 0o644)
+
+    def write(users):
+        with open(usersd, "w") as f:  # in place: the bind mount follows the inode
+            yaml.safe_dump({"users": {"default": users["default"]}}, f, sort_keys=True)
+    write(open_users)
+    os.chmod(usersd, 0o644)
+    fd = os.open(envfile, os.O_WRONLY | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(f"{DEFAULT_PW[0]}={hashlib.sha256(pw.encode()).hexdigest()}\n{DEFAULT_OPEN_VAR}={hashlib.sha256(b'').hexdigest()}\nCLICKHOUSE_SKIP_USER_SETUP=1\n")
+    port = free_port()
+    name = f"ch-default-test-{port}"
+    run = ["docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{port}:8123", "--env-file", envfile,
+           "-v", f"{operator}:/etc/clickhouse-server/users.d/00-operator.yaml:ro",
+           "-v", f"{usersd}:/etc/clickhouse-server/users.d/99-extra-users-config.yaml:ro", IMAGE]
+
+    def inside(sql, *flags, password=None):
+        pwf = ["--password", password] if password is not None else []
+        p = subprocess.run(["docker", "exec", name, "clickhouse-client", *pwf, *flags, "-q", sql], capture_output=True, text=True)
+        m = re.search(r"Code: (\d+)", p.stderr)
+        return (True, p.stdout.strip()) if p.returncode == 0 else (False, m.group(1) if m else p.stderr[:120])
+
+    def settle(pred):
+        for _ in range(40):  # ClickHouse reloads users.d on its own; no restart, no SYSTEM RELOAD
+            if pred():
+                return True
+            time.sleep(1)
+        return False
+    try:
+        # CONTROL: the same users config without @replace next to the operator's `default` is two
+        # password kinds on one user, and the server does not start.
+        bad = {"users": {"default": {k: v for k, v in open_users["default"].items() if k != "@replace"}}}
+        with open(usersd, "w") as f:
+            yaml.safe_dump(bad, f, sort_keys=True)
+        subprocess.run(run, check=True, capture_output=True)
+        time.sleep(8)
+        st = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", name], capture_output=True, text=True).stdout.strip()
+        check(st == "false" and ch(port, "SELECT 1")[0] is False, "[default] CONTROL without @replace, beside the operator's no_password default: the server does not start")
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        write(open_users)
+        subprocess.run(run, check=True, capture_output=True)
+        if not wait_ready(port):
+            return check(False, "[default] ClickHouse answered")
+        started = subprocess.run(["docker", "inspect", "-f", "{{.State.StartedAt}}", name], capture_output=True, text=True).stdout.strip()
+        up0 = int(inside("SELECT uptime()", "--user", "default")[1])
+        # OPEN
+        check(ch(port, "SELECT currentUser()") == (True, "default"), "[default] OPEN: an empty password is answered over the network")
+        ok, code = ch(port, "SELECT 1", "default", "x")
+        check(not ok and code in ("516", "194"), f"[default] OPEN: a non-empty password is refused ({code})")
+        check(inside("SELECT currentUser()", "--user", "default", password="") == (True, "default"), "[default] OPEN: in the pod, default answers with no password")
+        check(ch(port, "SHOW GRANTS") == (True, "GRANT ALL ON *.* TO default WITH GRANT OPTION"), "[default] OPEN: SHOW GRANTS is ALL with GRANT OPTION")
+        ip = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name], capture_output=True, text=True).stdout.strip()
+        p = subprocess.run(["docker", "run", "--rm", "--entrypoint", "clickhouse-client", IMAGE, "--host", ip, "--user", "default", "-q", "SELECT 1"], capture_output=True, text=True)
+        check(p.returncode == 0, "[default] OPEN: another container (another address) is answered, as today")
+        # FLIP to CLOSED: users.d rewritten in place.
+        write(closed_users)
+        check(settle(lambda: ch(port, "SELECT 1")[0] is False), "[default] the flip to CLOSED took effect without a restart")
+        ok, code = ch(port, "SELECT 1", "default", "")
+        check(not ok, f"[default] CLOSED: an empty password is refused over the network ({code})")
+        ok, code = ch(port, "SELECT 1", "default", pw)
+        check(not ok, f"[default] CLOSED: even the right password is refused over the network, which is not localhost ({code})")
+        p = subprocess.run(["docker", "run", "--rm", "--entrypoint", "clickhouse-client", IMAGE, "--host", ip, "--user", "default", "--password", pw, "-q", "SELECT 1"], capture_output=True, text=True)
+        check(p.returncode != 0, "[default] CLOSED: another container with the right password is refused")
+        for host in ("127.0.0.1", "::1"):
+            check(inside("SELECT currentUser()", "--user", "default", "--host", host, password=pw) == (True, "default"), f"[default] CLOSED: the right password over {host} logs in")
+            ok, code = inside("SELECT 1", "--user", "default", "--host", host, password="not-" + pw)
+            check(not ok, f"[default] CLOSED: a wrong password over {host} is refused ({code})")
+            ok, code = inside("SELECT 1", "--user", "default", "--host", host)
+            check(not ok, f"[default] CLOSED: no password over {host} is refused ({code})")
+        ok, out = inside("SHOW GRANTS", "--user", "default", password=pw)
+        check((ok, out) == (True, "GRANT ALL ON *.* TO default"), "[default] CLOSED: SHOW GRANTS is exactly GRANT ALL ON *.* TO default, no GRANT OPTION")
+        check(inside("SELECT sum(grant_option) FROM system.grants WHERE user_name = 'default'", "--user", "default", password=pw) == (True, "0"),
+              "[default] CLOSED: no grant has grant_option")
+        check(inside("CREATE TABLE default.dflt (x UInt8) ENGINE = Memory", "--user", "default", password=pw)[0]
+              and inside("DROP TABLE default.dflt", "--user", "default", password=pw)[0], "[default] CLOSED: ALL still creates and drops a table")
+        up1 = int(inside("SELECT uptime()", "--user", "default", password=pw)[1])
+        # FLIP BACK
+        write(open_users)
+        check(settle(lambda: ch(port, "SELECT 1") == (True, "1")), "[default] the flip back to OPEN took effect without a restart")
+        up2 = int(inside("SELECT uptime()", "--user", "default")[1])
+        started2 = subprocess.run(["docker", "inspect", "-f", "{{.State.StartedAt}}", name], capture_output=True, text=True).stdout.strip()
+        check(started == started2 and up0 <= up1 <= up2, f"[default] two flips, no restart: same StartedAt, uptime {up0} -> {up1} -> {up2}")
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        for p_ in (operator, usersd, envfile):
+            if os.path.exists(p_):
+                os.unlink(p_)
+        os.rmdir(work)
+
+
 def check_clickhouse(euc, startup_scripts):
     pws = {u: secrets.token_urlsafe(24) for u in USERS}
+    pws["default"] = secrets.token_urlsafe(24)  # only CLOSED reads it; this server is OPEN
     work = tempfile.mkdtemp(prefix="ch-users-")
     os.chmod(work, 0o700)
     usersd, envfile = os.path.join(work, "99-extra-users-config.yaml"), os.path.join(work, "env")
@@ -636,6 +812,8 @@ def check_clickhouse(euc, startup_scripts):
     with os.fdopen(fd, "w") as f:
         for u, (var, *_r) in USERS.items():
             f.write(f"{var}={hashlib.sha256(pws[u].encode()).hexdigest()}\n")
+        f.write(f"{DEFAULT_PW[0]}={hashlib.sha256(pws['default'].encode()).hexdigest()}\n")
+        f.write(f"{DEFAULT_OPEN_VAR}={hashlib.sha256(b'').hexdigest()}\n")
         f.write("CLICKHOUSE_SKIP_USER_SETUP=1\n")
     port = free_port()
     name = f"ch-users-test-{port}"
@@ -650,7 +828,8 @@ def check_clickhouse(euc, startup_scripts):
         check_chlog_writer(port, pws["chlog-writer"])
         check_analyst_contract(port, name, pws["analyst"])
         # upstream's app and otelcollector log in with the password in the rendered config.
-        show_grants_all(port, {**pws, **{u: euc["users"][u]["password"] for u in ("app", "otelcollector")}})
+        show_grants_all(port, {**{u: k for u, k in pws.items() if u != "default"}, "default": "",
+                               **{u: euc["users"][u]["password"] for u in ("app", "otelcollector")}})
         for user, (var, sec, prof, objects) in USERS.items():
             k = pws[user]
             check(ch(port, "SELECT currentUser()", user, k) == (True, user), f"[ch] {user}: logs in")
@@ -706,7 +885,11 @@ def main():
     args = [a for a in argv if not a.startswith("--") and a != write]
     root = pathlib.Path(args[0] if args else ".").resolve()
     subprocess.run(["helm", "dependency", "build", str(root / CHART)], check=True, capture_output=True)
-    chc, euc = check_render(root, render(root))
+    open_docs = render(root)
+    chc, euc = check_render(root, open_docs)
+    closed_docs = render(root, "--set", "global.clickhouseDefaultUser.closed=true")
+    check_default_user(root, open_docs, closed_docs)
+    closed_euc = next(x for x in closed_docs if x["kind"] == "ClickHouseCluster")["spec"]["settings"]["extraUsersConfig"]
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
         yaml.safe_dump(OVERLAY, f)
     try:
@@ -718,6 +901,7 @@ def main():
     check_guard(root)
     if "--render-only" not in sys.argv:
         check_clickhouse(euc, chc["spec"]["settings"]["extraConfig"]["startup_scripts"])
+        check_default_flip(euc["users"], closed_euc["users"])
     if write:
         pathlib.Path(write).write_text(json.dumps(seen, indent=2, sort_keys=True) + "\n")
         print(f"wrote {write} (not compared with the fixture)")

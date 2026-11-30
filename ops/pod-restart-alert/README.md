@@ -116,7 +116,7 @@ Add the KAgent Slack bot to `#krateo-troubleshooting` so it receives @mentions w
 - **No events in ClickHouse**: Ensure the OTel deployment collector is running and watching K8s events. Verify with:
   ```bash
   kubectl exec -it -n clickhouse-system svc/krateo-clickstack-clickhouse -- \
-    clickhouse-client -q "SELECT count() FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = 'k8s-events'"
+    clickhouse-client --user exec_reader -q "SELECT count() FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = 'k8s-events'"
   ```
 
 - **Slack webhook fails**: Check the URL is correct and the webhook is enabled. Test with:

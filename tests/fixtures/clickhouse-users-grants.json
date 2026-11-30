@@ -30,6 +30,11 @@
         "query": "GRANT SELECT ON system.disks, SELECT ON system.parts, SELECT ON system.tables, ALTER DELETE, ALTER MATERIALIZE TTL ON default.otel_logs, ALTER DELETE, ALTER MATERIALIZE TTL ON default.otel_traces, ALTER DELETE, ALTER MATERIALIZE TTL ON default.otel_metrics_gauge, ALTER DELETE, ALTER MATERIALIZE TTL ON default.otel_metrics_sum, ALTER DELETE, ALTER MATERIALIZE TTL ON default.otel_metrics_histogram"
       }
     ],
+    "default": [
+      {
+        "query": "GRANT ALL ON *.* WITH GRANT OPTION"
+      }
+    ],
     "exec_reader": [
       {
         "query": "GRANT SELECT ON default.*, SELECT ON system.*, SHOW ACCESS ON *.*"
@@ -123,6 +128,9 @@
       "GRANT SELECT ON system.disks TO chops",
       "GRANT SELECT ON system.parts TO chops",
       "GRANT SELECT ON system.tables TO chops"
+    ],
+    "default": [
+      "GRANT ALL ON *.* TO default WITH GRANT OPTION"
     ],
     "hyperdx": [
       "GRANT SELECT ON default.krateo_audit TO hyperdx",

@@ -8,7 +8,25 @@
 # holds no `standard-rwo` anywhere), and 3.6.0 refuses a render that still sets it. A volume's
 # class is set in the volume claim spec: clickstack.mongodb.spec, clickstack.clickhouse.keeper.spec
 # and clickstack.clickhouse.cluster.spec, each under dataVolumeClaimSpec / volumeClaimTemplates.
-global: {}
+global:
+  # clickhouseDefaultUser.closed: the switch that closes ClickHouse's `default` user (0.1.69).
+  #   false (the default), OPEN: `default` is as it has been, any host, no password (its hash is the
+  #     hash of the empty string), all privileges. The operator's no_password is replaced by an empty
+  #     password: a client that sends a NON-empty password as `default` is now refused (516); none is
+  #     known to.
+  #   true, CLOSED: `default` needs the password in Secret clickhouse-default-password (generated
+  #     once and kept, keys username, password, password_sha256_hex), only from localhost (::1 and
+  #     127.0.0.1), with GRANT ALL ON *.* and no GRANT OPTION.
+  # The installer turns it on only after system.query_log shows zero network `default` queries (a
+  # query from any address but localhost); everything that still connects as `default` stops working.
+  # It is under `global` because clickstack renders the ClickHouseCluster spec through
+  # tpl(toYaml spec), in the subchart's context, and a parent's top-level key is not visible there;
+  # `global` is. The switch changes only leaf values of the users config (the @from_env variable
+  # name, the networks and the grant statement), and both variables are always on the pod, so a flip
+  # is a users.d change that ClickHouse hot-reloads: the pod template does not change, nothing
+  # restarts.
+  clickhouseDefaultUser:
+    closed: false
 
 # ---------------------------------------------------------------------------
 # Krateo additions (rendered by this chart's own templates)
@@ -925,15 +943,18 @@ clickstack:
                 secretKeyRef:
                   name: chlog-writer
                   key: password_sha256_hex
-            # `default`'s future hash. NOTHING reads it yet: `default` keeps the operator's
-            # no_password until the lockdown's last step, which then only edits users.default in
-            # extraUsersConfig (a hot reload, no restart) to read this variable. Shipping the
-            # variable now is what saves that step a restart.
+            # `default`'s two hashes (see global.clickhouseDefaultUser). Both are ALWAYS on the pod, so
+            # flipping the switch changes only users.default in extraUsersConfig (a hot reload, no
+            # restart). CLOSED: the generated password's hash. OPEN: the hash of the empty string,
+            # computed here, not written out. 0.1.69 adds the OPEN variable, so it ROLLS ClickHouse
+            # once.
             - name: CLICKHOUSE_USER_DEFAULT_SHA256
               valueFrom:
                 secretKeyRef:
                   name: clickhouse-default-password
                   key: password_sha256_hex
+            - name: CLICKHOUSE_USER_DEFAULT_SHA256_OPEN
+              value: '{{ "" | sha256sum }}'
           resources:
             limits:
               cpu: "4"
@@ -1367,7 +1388,31 @@ clickstack:
                 profile: exec_reader
                 grants:
                   - query: "GRANT SELECT ON default.*, SELECT ON system.*, SHOW ACCESS ON *.*"
-              # `default`, `app` and `otelcollector` are NOT changed here (0.1.42 switches no client).
+              # default (0.1.69), behind global.clickhouseDefaultUser.closed. Every switched value is a
+              # LEAF (the spec goes through tpl(toYaml spec), so entries can't be conditional): the
+              # @from_env variable name, the two networks items and the grant statement. `@replace`
+              # makes this element replace the operator's own `default` (which is no_password): merged
+              # instead, ClickHouse would see two password kinds on one user and refuse the config.
+              # ONE grants item, one statement (users.d applies only the first).
+              #   OPEN : hash of the empty string, ::/0, GRANT ALL ON *.* WITH GRANT OPTION.
+              #   CLOSED: the Secret's hash, ::1 and 127.0.0.1 (an IPv4 client is matched as
+              #     ::ffff:127.0.0.1, which `::1` does not cover, hence two items), GRANT ALL ON *.*
+              #     without GRANT OPTION.
+              # With CLOSED, `kubectl exec ... clickhouse-client` needs --user exec_reader (reads) or
+              # the Secret's password.
+              default:
+                "@replace": replace
+                password_sha256_hex:
+                  "@from_env": '{{ if dig "clickhouseDefaultUser" "closed" false .Values.global }}CLICKHOUSE_USER_DEFAULT_SHA256{{ else }}CLICKHOUSE_USER_DEFAULT_SHA256_OPEN{{ end }}'
+                networks:
+                  ip:
+                    - '{{ if dig "clickhouseDefaultUser" "closed" false .Values.global }}::1{{ else }}::/0{{ end }}'
+                    - '{{ if dig "clickhouseDefaultUser" "closed" false .Values.global }}127.0.0.1{{ else }}::/0{{ end }}'
+                profile: default
+                quota: default
+                grants:
+                  - query: '{{ if dig "clickhouseDefaultUser" "closed" false .Values.global }}GRANT ALL ON *.*{{ else }}GRANT ALL ON *.* WITH GRANT OPTION{{ end }}'
+              # `app` and `otelcollector` are NOT changed here (0.1.42 switches no client).
           extraConfig:
             # SERVER LOG FILES — the other half of the retention incident below.
             # That fix bounded the system.* log TABLES with a 3-day ttl, but the server's own
