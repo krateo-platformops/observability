@@ -49,12 +49,12 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      # kind v0.26.0 (kubernetes-sigs/kind release of 2024-12-02); the node image is pinned in the test.
+      # The kind binary is helm/kind-action v1's default, as in the repo's other kind suites (an explicit `version:`
+      # made the action fail its checksum step for v0.26.0). The test prints `kind version`; the node image is pinned there.
       - name: Install kind
         uses: helm/kind-action@v1
         with:
           install_only: true
-          version: v0.26.0
       - name: The test's own helpers (no cluster)
         run: python3 -I tests/otel-gateway-e2e.py --self-test
       - name: Build the charts' dependencies

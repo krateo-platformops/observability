@@ -58,9 +58,8 @@ import uuid
 
 # --- PINS: every tool and image, and where the version comes from -----------------------------------------------
 PINS = {
-    # kind binary: helm/kind-action `version:` in the workflow (kind release v0.26.0, 2024-12-02, kubernetes-sigs/kind).
-    "kind": "v0.26.0",
-    # the node image kind v0.26.0 documents for Kubernetes 1.32 (kind release notes; tag only, digest not pinned).
+    # kind binary: helm/kind-action v1's default in the workflow (printed at start); only the node image is pinned here.
+    # a kind node image for Kubernetes 1.32 (kind release notes; tag only, digest not pinned).
     "node": "kindest/node:v1.32.0",
     # Calico manifest, a tagged release of projectcalico/calico (3.29.1 supports Kubernetes 1.30 to 1.32).
     "calico": "https://raw.githubusercontent.com/projectcalico/calico/v3.29.1/manifests/calico.yaml",
@@ -407,7 +406,7 @@ def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     root = pathlib.Path(args[0] if args else ".").resolve()
     try:
-        info("kind with Calico")
+        info("kind with Calico; " + run("kind", "version").stdout.strip())
         make_cluster()
         for n, (labels, ann) in NAMESPACES.items():
             ensure_ns(n)
