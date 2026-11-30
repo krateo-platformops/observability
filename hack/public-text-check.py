@@ -8,6 +8,9 @@ that defines the SLOs, its issue or PR numbers, its file paths, or the team by i
 name. Say what the work is instead. Public GitHub references (installer#406, helm/helm#32132)
 are fine. Earlier history is not rewritten; this check keeps new text clean.
 
+It also fails on a git conflict marker left in a tracked file: a line that starts with seven
+angle brackets and a space (either direction). A bare line of equals signs is never flagged.
+
 Checked:
   - the content of every tracked file (binary files are skipped);
   - every tracked file's path;
@@ -42,6 +45,9 @@ PATTERNS = [
     ("private repository name", re.compile(r"krateo-a[c]mp", re.I)),
     ("internal team name", re.compile(r"\ba[c]mp\b", re.I)),
     ("private repository path", re.compile(r"assembl[y]/|sli[s]\.py|target[s]\.yaml", re.I)),
+    # A leftover git conflict marker: seven angle brackets then a space, at the start of a line.
+    # A bare run of equals signs is not matched: it is a markdown heading underline.
+    ("git conflict marker", re.compile(r"^(?:<{7}|>{7}) ")),
 ]
 # Id-shaped patterns: a match fails unless STANDARD or the allowlist exempts it.
 ALLOWABLE = [
@@ -116,7 +122,8 @@ def scan(name, text, allow, used, findings, listed=frozenset()):
 
 def planted_leak():
     """A string that must produce findings, assembled here so no file in the repository holds it."""
-    return "decided in " + "D" + "3" + " for " + "X" + "5" + ", see " + "krateo-a" + "cmp" + "\n"
+    return ("decided in " + "D" + "3" + " for " + "X" + "5" + ", see " + "krateo-a" + "cmp" + "\n"
+            + ">" * 7 + " abc1234 (a leftover marker)\n")
 
 
 def control_findings():

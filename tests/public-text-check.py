@@ -35,6 +35,36 @@ check("planted leak is found by the real matcher", len(ptc.control_findings()) >
 rc, out = run()
 check("working matcher: control passes and the repo is clean", rc == 0 and "planted control caught" in out, out.strip().splitlines()[-1])
 
+# 1b. A conflict marker is flagged in either direction, only at the start of a line, and a bare
+# run of equals signs (a markdown heading underline) is not. Built at run time: no file holds one.
+def marker_findings(text):
+    found = []
+    ptc.scan("(marker control)", text, {}, set(), found)
+    return [f for f in found if "git conflict marker" in f]
+
+
+check("marker: closing marker flagged", len(marker_findings(">" * 7 + " abc1234 (fix)\n")) == 1)
+check("marker: opening marker flagged", len(marker_findings("<" * 7 + " HEAD\n")) == 1)
+check("marker: flagged after other lines", len(marker_findings("text\n\n" + ">" * 7 + " x\n")) == 1)
+check("marker: setext underline not flagged", marker_findings("Title\n" + "=" * 7 + "\n" + "=" * 12 + "\n") == [])
+check("marker: mid-line and indented text not flagged",
+      marker_findings("a " + ">" * 7 + " b\n  " + ">" * 7 + " b\n" + ">" * 7 + "\n") == [])
+check("marker: control string contains one", any("git conflict marker" in f for f in ptc.control_findings()))
+
+# 1c. A temp git repository holding a planted marker file fails the whole check, and the clean one passes.
+import subprocess
+import tempfile
+with tempfile.TemporaryDirectory() as d:
+    subprocess.run(["git", "init", "-q", d], check=True)
+    pathlib.Path(d, "a.md").write_text("ok\n" + "=" * 7 + "\n")
+    pathlib.Path(d, "b.md").write_text("one\n" + ">" * 7 + " afbdc4d (msg)\n")
+    subprocess.run(["git", "-C", d, "add", "."], check=True)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = ptc.main([d])
+    check("marker: planted file in a temp repo fails with its line", rc == 1 and "FAIL b.md:2: git conflict marker" in buf.getvalue()
+          and "a.md" not in buf.getvalue().replace("planted", ""), buf.getvalue().strip().splitlines()[-2])
+
 # 2. scan() stubbed to find nothing: exit 2 with the message, before any file is read.
 real_scan = ptc.scan
 ptc.scan = lambda *a, **k: None
