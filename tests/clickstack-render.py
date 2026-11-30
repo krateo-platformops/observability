@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.69: containerLogs changes no default render).
+"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.69: containerLogs changes no default render; 0.1.70: memory limits and one logger).
 
 Run: python3 tests/clickstack-render.py [CHART_DIR] [--old OLD_CHART_DIR]
      CHART_DIR defaults to charts/krateo-observability. Needs helm and PyYAML, and the chart's
@@ -33,12 +33,12 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.69), at the default values the KeeperCluster,
+  6. With --old: against the previous release's render (0.1.70), at the default values the KeeperCluster,
      MongoDBCommunity and ClickHouseCluster specs are IDENTICAL, no object is added or removed, no
      workload (HyperDX's Deployment included) changes, no Secret gains or loses a key (Secrets are never
      printed; only their names), and the one object that differs is the Alert CR
      sre-krateo-composition-reconcile-error. Control: with defaultAlerts.containerLogs=false the same
-     comparison reports exactly the 8 core container-log Alerts removed. This is release 0.1.70's own
+     comparison reports exactly the 8 core container-log Alerts removed. This is release 0.1.71's own
      claim: the step that runs it names the old commit.
 """
 import argparse
@@ -244,7 +244,7 @@ def main():
                 + sorted(k for k in n if k[0] == "Secret" and k not in o)
             return changed, gone, new, sec
 
-        # 0.1.70 changes one Alert's query and nothing else at the default values.
+        # 0.1.71 changes one Alert's query and nothing else at the default values.
         changed, gone, new, sec = compare(old_docs, docs)
         names = lambda ks: [f"{k[0]}/{k[2]}" for k in ks]
         print(f"     changed (Secrets compared by key only): {names(changed)}  removed: {names(gone)}  added: {names(new)}")

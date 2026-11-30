@@ -594,7 +594,7 @@ core-provider logs both whenever it restarts. On krateo-057 they were every matc
 conflicts it re-queues too. 0.1.33 excludes both messages, in `err` or `error`. Over the same 4 days
 what still fires is a CompositionDefinition stuck waiting for its compositions to delete, in 10 windows.
 
-## `sre-krateo-composition-reconcile-error` and failed definitions (0.1.64, by reconcileID in 0.1.70)
+## `sre-krateo-composition-reconcile-error` and failed definitions (0.1.64, by reconcileID in 0.1.71)
 
 One failing CompositionDefinition used to open two incidents. core-provider requeues a definition it
 refused for a failed Ready reason (ValuesSchemaMissing, Unavailable, ...) with error backoff by design,
@@ -603,7 +603,7 @@ already fires on the same definition.
 
 0.1.64 left those lines out by joining the definition to its latest Ready in the 5-minute definitions
 pull. That had an entry gap: the alert could fire before the first pull showed the failure. Since
-0.1.70 the exclusion is atomic. core-provider 2.13.146 logs one Info line per refused reconcile,
+0.1.71 the exclusion is atomic. core-provider 2.13.146 logs one Info line per refused reconcile,
 `definition refused`, with `reason`, `verdict` (`failed`), `namespace`, `name`, `generation` and the
 `reconcileID` controller-runtime also puts on that reconcile's `Reconciler error` line (contract:
 core-provider `docs/internals/engine-log-lines.md`). A reconcile-error line for the CompositionDefinition

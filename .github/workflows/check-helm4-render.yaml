@@ -1,10 +1,12 @@
 # krateo-observability under Helm 3 and Helm 4 (0.1.54). The platform renders the chart with Helm 3
 # (3.20); Helm 4.2 and later drop nulls from a parent chart's own values.yaml before the subchart's
 # defaults merge in (helm/helm#31979, reported as helm/helm#32132), which brought upstream's MongoDB
-# URI back into clickstack-config under 0.1.53. tests/helm4-render.py renders the default values, and
-# again with .github/ci/injected-global.yaml, under both, and fails on a non-empty MONGO_URI or any
-# difference between the two renders other than the one it allows (ClickHouseCluster
-# spec.settings.logger).
+# URI back into clickstack-config under 0.1.53. tests/helm4-render.py renders krateo-observability and
+# (0.1.70) krateo-sse-proxy, which has no subchart but its own `key: null` defaults, with the default
+# values and again with .github/ci/injected-global.yaml, under both, and fails on a non-empty MONGO_URI,
+# on a ClickHouseCluster that does not have exactly one logger definition, or on ANY difference between
+# the two renders (its ALLOWED set has been empty since 0.1.70, when `settings.logger: null` became the
+# operator's own explicit logger).
 #
 # Both binaries come from get.helm.sh at pinned versions, each checked against the sha256 written
 # here (the same as in the release notes). The repo's other workflows use azure/setup-helm, which
@@ -25,6 +27,7 @@ on:
   pull_request:
     paths:
       - "charts/krateo-observability/**"
+      - "charts/krateo-sse-proxy/**"
       - "charts/otel-collector-deployment/**"
       - "charts/otel-collector-tailsampling/**"
       - "charts/otel-collector-daemonset/**"
@@ -38,6 +41,7 @@ on:
     branches: [main]
     paths:
       - "charts/krateo-observability/**"
+      - "charts/krateo-sse-proxy/**"
       - "charts/otel-collector-deployment/**"
       - "charts/otel-collector-tailsampling/**"
       - "charts/otel-collector-daemonset/**"

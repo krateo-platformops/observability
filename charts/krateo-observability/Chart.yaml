@@ -388,13 +388,32 @@ type: application
 # (sre-alert-provider-stalled) or went blind when `above`. With the flag false the ONE gate in
 # templates/default-alerts.yaml does not render them; no Metric is dropped. Default true: the render is
 # unchanged from 0.1.68 (tests/clickstack-render.py section 6). Pair false with the child collector's values.
-# 0.1.70 (0.1.67 is #245's, 0.1.68 is #251's, 0.1.69 is #252's): sre-krateo-composition-reconcile-error leaves out a CompositionDefinition
+# 0.1.70: three measured limits, one logger. (1) The HyperDX pod's dashboard-watcher sidecar memory
+# limit 128Mi -> 256Mi (clickstack.hyperdx.dashboards.resources.limits.memory; requests 10m/64Mi and the
+# cpu limit 50m unchanged): its own working set peaked at 112.6 MiB during the startup list on krateo-057
+# (88% of 128Mi), steady 72.5 MiB. (2) MongoDB (HyperDX's metadata store): its mongod container ran at its
+# limit, the operator's 500M default (working set max 477 MiB, avg 452 MiB over 7 days). WiredTiger's cache
+# was at its 256 MB floor and, with mongod's own overhead, exceeded the default. clickstack.mongodb.spec now
+# has additionalMongodConfig storage.wiredTiger.engineConfig.cacheSizeGB 0.25 (explicit, so the cache stays
+# bounded and the headroom is real) and the mongod container (merged by name) with requests.memory 512Mi,
+# limits.memory 1Gi; no cpu, and mongodb-agent is untouched. (3) ClickHouse has ONE logger definition, the
+# operator's own clickhouse.cluster.spec.settings.logger {level information, size 100M, count 5}; the
+# extraConfig.logger of 0.1.22 is removed and `settings.logger: null` is gone. The null deleted upstream's
+# field under Helm 3 only; Helm 4.2 and later drop it (helm/helm#31979, #32132), so there upstream's field
+# (100M x 10) came back next to extraConfig.logger. Helm 3 and Helm 4 now render the chart identically
+# (tests/helm4-render.py allows no difference, and also compares charts/krateo-sse-proxy). Rendered
+# against 0.1.69 at the default values: the Deployment krateo-clickstack, the MongoDBCommunity and the
+# ClickHouseCluster change, in those leaves only (tests/clickstack-render.py section 6); nothing else, no
+# Secret key, KeeperCluster identical. On upgrade, once each: HyperDX rolls (pod template), ClickHouse
+# restarts (the operator rewrites its config; the same 100M x 5 bounds as before, one definition),
+# MongoDB restarts (container resources and mongod config); Keeper does not.
+# 0.1.71 (0.1.67 is #245's, 0.1.68 is #251's, 0.1.69 is #252's, 0.1.70 is #255's): sre-krateo-composition-reconcile-error leaves out a CompositionDefinition
 # controller "Reconciler error" line when a `definition refused` line (core-provider 2.13.146) has the same
 # reconcileID, in place of the join on the 5-minute definitions pull (which could fire before the first
 # pull). ORDER: the alert is right only with core-provider >= 2.13.146, so the chart declares
 # krateo.io/requires-core-provider ">= 2.13.146" (installer's check-chart-requires-floors reads it).
 # Alert change and one annotation; no template, image or value-path change.
-version: 0.1.70
+version: 0.1.71
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

@@ -3,10 +3,10 @@
 # the dashboard provisioner stays refused by this chart's guard, and the wait-for-mongodb-auth init
 # container runs the app image, the dashboard provisioner renders in its one confined form and every
 # other form is refused. On pull requests it also renders the previous release (krateo-observability
-# 0.1.69, commit e7b1e1a) and holds the KeeperCluster, MongoDBCommunity and ClickHouseCluster specs
+# 0.1.70, commit d9e9e9d) and holds the KeeperCluster, MongoDBCommunity and ClickHouseCluster specs
 # identical to it, no object added or removed, no workload changed, no Secret key gained or lost and only
 # the reconcile-error Alert different, with a negative control that sees the 8 core container-log Alerts go
-# when defaultAlerts.containerLogs is false. That last step is release 0.1.70's own claim, and it is not gated
+# when defaultAlerts.containerLogs is false. That last step is release 0.1.71's own claim, and it is not gated
 # by release: a later release must move the baseline to its predecessor and rewrite the expectation, or
 # delete the step.
 #
@@ -52,10 +52,10 @@ jobs:
           helm dependency build charts/krateo-observability
       - name: The chart's renders
         run: python3 tests/clickstack-render.py charts/krateo-observability
-      - name: Against krateo-observability 0.1.69 (release 0.1.70 only)
+      - name: Against krateo-observability 0.1.70 (release 0.1.71 only)
         if: github.event_name == 'pull_request'
         run: |
           mkdir -p "$RUNNER_TEMP/old"
-          git archive e7b1e1a9c5d0218606725e8ce7c6e6f578ccb462 charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
+          git archive d9e9e9d934dce4c7fe18cecf98e220773644e59c charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
           helm dependency build "$RUNNER_TEMP/old/charts/krateo-observability"
           python3 tests/clickstack-render.py charts/krateo-observability --old "$RUNNER_TEMP/old/charts/krateo-observability"

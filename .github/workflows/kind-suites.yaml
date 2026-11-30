@@ -5,7 +5,7 @@
 #
 #   audit-worm-e2e    charts/krateo-audit-worm/tests/e2e-kind.sh
 #   slo-rollup-e2e    charts/krateo-slo-rollup/tests/e2e-kind.sh
-#   clickstack-upgrade tests/clickstack-upgrade-kind.py (creates its own kind cluster; two old charts)
+#   clickstack-upgrade tests/clickstack-upgrade-kind.py (creates its own kind cluster; four old charts)
 #   slo-dashboard      tests/slo-dashboard-kind.py (creates its own kind cluster): the dashboard provisioner
 #                      upserts the chart's dashboard, a decoy ConfigMap is not read, invalid JSON is reported
 #   tenant shipper     tests/tenant-shipper-kind.py, in check-tenant-shipper-kind.yaml (weekly, by hand, and on
@@ -69,6 +69,8 @@ jobs:
         uses: azure/setup-helm@v5
         with:
           version: v3.19.0
+      - name: The ClickHouse spec comparison refuses what it should (no cluster)
+        run: python3 tests/clickstack-upgrade-kind.py --self-test
       - name: Install kind
         uses: helm/kind-action@v1
         with:
@@ -83,9 +85,22 @@ jobs:
   clickstack-upgrade:
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    # Two old charts, one job each: 0.1.48 (the release the suite was written from; HyperDX 2.35.0) and
-    # 0.1.64 (the release before clickstack 3.8.0; HyperDX 2.39.1). The second carries every ClickHouse
-    # change up to 0.1.65, so ClickHouse, Keeper and MongoDB must not restart and their specs must not move.
+    # Five old charts, one job each, each with the intended changes its release implies, named with
+    # --expect-change (tests/clickstack-upgrade-kind.py, the CHANGES allow-list): the CR a change touches
+    # must restart exactly once and its spec must be the old one plus exactly those changes; every other CR
+    # must not restart and must be identical; Keeper never has a change.
+    #   0.1.48 (the release the suite was written from; HyperDX 2.35.0): no flags, so the ClickHouse
+    #     pod may or may not roll and the report says which (only the end state is asserted: one logger).
+    #   0.1.64 (the release before clickstack 3.8.0; HyperDX 2.39.1): default-user (0.1.68's switch adds the
+    #     CLICKHOUSE_USER_DEFAULT_SHA256_OPEN env entry and the `default` user on purpose), single-logger and
+    #     mongo-memory (0.1.70). ClickHouse restarts once, MongoDB once, Keeper not at all.
+    #   0.1.68 (HyperDX 2.46.0): already carries the default user, so single-logger and mongo-memory only.
+    #   0.1.69 (HyperDX 2.46.0, e7b1e1a): the same two changes: ClickHouse (the one logger) and MongoDB
+    #     (cacheSizeGB, the mongod container's memory) restart once each, HyperDX rolls once (the
+    #     dashboard-watcher's memory limit), Keeper stays.
+    #   0.1.70 (HyperDX 2.46.0, d9e9e9d): the release just before this one, which changes only an Alert: no
+    #     change named, so --expect-no-restart: nothing restarts and every CR spec is identical (HyperDX's pod
+    #     template is identical too, so it does not roll).
     strategy:
       fail-fast: false
       matrix:
@@ -95,6 +110,15 @@ jobs:
             flags: ""
           - old: d41ee9ddcafcc082a014558659afa0ab434372ed
             old-tag: "2.39.1"
+            flags: "--expect-change default-user --expect-change single-logger --expect-change mongo-memory"
+          - old: 7f9537a1ba03a877c40acdb1571a1784ddd6c715
+            old-tag: "2.46.0"
+            flags: "--expect-change single-logger --expect-change mongo-memory"
+          - old: e7b1e1a9c5d0218606725e8ce7c6e6f578ccb462
+            old-tag: "2.46.0"
+            flags: "--expect-change single-logger --expect-change mongo-memory"
+          - old: d9e9e9d934dce4c7fe18cecf98e220773644e59c
+            old-tag: "2.46.0"
             flags: "--expect-no-restart"
     steps:
       - uses: actions/checkout@v7

@@ -2,8 +2,11 @@
 """krateo-observability upgraded in place on kind: an older chart installed, data written, the new
 chart upgraded over it, and the data and wiring checked again. Written for 0.1.48 (clickstack 3.2.0,
 HyperDX 2.35.0) -> 0.1.49 (clickstack 3.5.0, HyperDX 2.39.1, dashboard provisioner left OFF), and
-now run for two old charts: 0.1.48 (--old-tag 2.35.0) and 0.1.64 (--old-tag 2.39.1, --expect-no-restart)
--> 0.1.65 (clickstack 3.8.0, HyperDX 2.46.0, provisioner still OFF, PromQL off).
+now run for five old charts, each with the changes its release implies (--expect-change NAME, below):
+0.1.48 (--old-tag 2.35.0, none named: report only), 0.1.64 (--old-tag 2.39.1: default-user, single-logger,
+mongo-memory), 0.1.68 (--old-tag 2.46.0: single-logger, mongo-memory), 0.1.69 (--old-tag 2.46.0:
+single-logger, mongo-memory) and 0.1.70 (--old-tag 2.46.0: none, --expect-no-restart) -> the checkout (clickstack 3.8.0, HyperDX 2.46.0, dashboard provisioner on,
+PromQL off).
 
 The whole stack runs as the platform runs it: this repo's clickhouse-operator and mongodb-operator
 charts in krateo-system, then the chart (only defaultAlerts.enabled=false differs from its defaults:
@@ -19,7 +22,8 @@ Before the upgrade it writes:
     on it, plus a second dashboard standing in for a user's own.
   - The HyperDX pod's ServiceAccount (`default` in the old charts).
 After the upgrade it checks:
-  1. HyperDX's pod rolled to 2.46.0, is Ready, runs the app container and the dashboard-watcher
+  1. HyperDX's pod rolled to 2.46.0 (only when the Deployment's pod template changed between the two
+     releases; otherwise it must NOT roll, and the log says which), is Ready, runs the app container and the dashboard-watcher
      sidecar, as the new ServiceAccount krateo-clickstack (it was `default`), with
      DASHBOARD_PROVISIONER_DIR and ALL_TEAMS;
   2. the provisioner is confined to krateo-dashboards: the Namespace (kept on uninstall), a Role and
@@ -40,11 +44,28 @@ After the upgrade it checks:
      the old release had: the chart has added users and narrowed grants since 0.1.48, and the log
      prints that drift. A user present before and still declared logs in after, with the password
      its Secret held before the upgrade. `cmp` present, the otel_* and krateo_audit row counts and
-     content hashes identical, no logger in the ClickHouseCluster spec;
+     content hashes identical, ONE logger in the ClickHouseCluster spec: the operator's own
+     settings.logger (information, 100M, 5 files; 0.1.70) and none in settings.extraConfig;
+     the server itself agrees: after the upgrade (every entry) /var/lib/clickhouse/preprocessed_configs/config.xml, read
+     with cat, holds exactly ONE <logger> (console true, information, 100M, 5, the two log paths) and
+     config.d/99-extra-config.yaml has no `logger` key;
      whether the ClickHouse, Keeper and MongoDB pods restarted is reported (pod UIDs); with
      --expect-no-restart (an old chart that already carries every ClickHouse change up to this one)
      none of them restarted, and the ClickHouseCluster, KeeperCluster and MongoDBCommunity specs are
-     identical before and after;
+     identical before and after; with --expect-change NAME (repeatable; excludes --expect-no-restart) the
+     named intended changes are an explicit allow-list (CHANGES below): each says which CR it touches and
+     exactly what it adds, removes or sets. A CR with a named change must be restarted exactly once and
+     Ready again, and its spec must equal the old one with those changes applied and NOTHING else (any other
+     difference fails); a CR with none must not restart and must be identical; Keeper never has one.
+       default-user  ClickHouse (0.1.68): containerTemplate.env gains exactly CLICKHOUSE_USER_DEFAULT_SHA256_OPEN
+                     and settings.extraUsersConfig.users gains exactly `default`;
+       single-logger ClickHouse (0.1.70): settings.logger is set (information, 100M, 5, plus the CRD's own
+                     defaults jsonLogs false and logToFile true) where the old one had none, and
+                     settings.extraConfig.logger (the same three values) is gone;
+       mongo-memory  MongoDB (0.1.70): additionalMongodConfig gains cacheSizeGB 0.25, and statefulSet.spec.template
+                     gains exactly the mongod container with requests.memory 512Mi and limits.memory 1Gi.
+     HyperDX rolls iff its pod template changed (check 1; the watcher's memory limit). `--self-test` runs the
+     spec comparison against planted controls without kind;
   8. PromQL is off: clickstack-config says ENABLE_PROMQL false, the ClickHouseCluster spec holds no
      prometheus handler, http rule or allow_experimental_time_series_table, `app` has no CREATE
      TEMPORARY TABLE, and no PromQL source appears;
@@ -58,7 +79,7 @@ After the upgrade it checks:
      GET /api/config does not return the API key.
 Credentials are generated here or read from the cluster and never printed (hashes only).
 
-Run: python3 tests/clickstack-upgrade-kind.py --from OLD_CHART_DIR [--to NEW_CHART_DIR] [--keep]
+Run: python3 tests/clickstack-upgrade-kind.py --from OLD_CHART_DIR [--to NEW_CHART_DIR] [--keep] [--expect-change NAME ...]
      OLD_CHART_DIR: e.g. `git archive origin/main charts | tar -x -C /tmp/old` -> /tmp/old/charts/krateo-observability
 It creates kind cluster clickstack-upgrade and deletes it at the end (--keep keeps it).
 Exit 0 = every check passed.
@@ -334,9 +355,25 @@ def can_i(kube, sa):
     return out
 
 
+def is_server_pod(p):
+    """A pod of a long-running workload. A pod a Job owns (the operator's ClickHouse version probe) runs once
+    and completes: never Ready, never restarted, and not part of the server, so no restart or Ready
+    expectation applies to it."""
+    return not any(o.get("kind") == "Job" for o in p["metadata"].get("ownerReferences") or [])
+
+
+def hyperdx_should_roll(old_template, new_template):
+    """(rolls, why): a Deployment rolls its pod iff its pod template changed."""
+    if old_template != new_template:
+        return True, "the Deployment's pod template differs between the old and the new release"
+    return False, "the Deployment's pod template is identical in the old and the new release"
+
+
 def pod_uids(kube):
     out = {}
     for p in kube.json("get", "pods")["items"]:
+        if not is_server_pod(p):
+            continue
         name = p["metadata"]["name"]
         for prefix in ("krateo-clickstack-clickhouse", "krateo-clickstack-keeper", "krateo-clickstack-mongodb"):
             if name.startswith(prefix):
@@ -418,6 +455,253 @@ def spec_diff(old, new, path=""):
     return [] if old == new else [f"{path}: {json.dumps(old)[:120]} -> {json.dumps(new)[:120]}"]
 
 
+DEFAULT_USER_ENV = "CLICKHOUSE_USER_DEFAULT_SHA256_OPEN"
+# ClickHouse's server logger, 0.1.70: the operator's own settings.logger, the single definition.
+LOGGER = {"level": "information", "size": "100M", "count": 5}
+# What the apiserver adds to a logger object from the CRD's own defaults (clickhouse-operator 0.0.7).
+LOGGER_CRD_DEFAULTS = {"jsonLogs": False, "logToFile": True}
+MONGOD_CONTAINER = {"name": "mongod", "resources": {"requests": {"memory": "512Mi"}, "limits": {"memory": "1Gi"}}}
+CACHE_KEY = "storage.wiredTiger.engineConfig.cacheSizeGB"
+
+
+def logger_problems(spec):
+    """Why a ClickHouseCluster spec does not have exactly one logger definition (0.1.70); [] when it does."""
+    st = spec.get("settings") or {}
+    lg = st.get("logger")
+    out = []
+    if not isinstance(lg, dict):
+        return [f"settings.logger is {lg!r}, want {LOGGER}"]
+    if {k: lg.get(k) for k in LOGGER} != LOGGER:
+        out.append(f"settings.logger is {lg}, want {LOGGER} (the CRD's own defaults aside)")
+    extra = {k: v for k, v in lg.items() if k not in LOGGER}
+    if any(LOGGER_CRD_DEFAULTS.get(k, object()) != v for k, v in extra.items()):
+        out.append(f"settings.logger has fields beyond {sorted(LOGGER)} and the CRD defaults: {extra}")
+    if "logger" in (st.get("extraConfig") or {}):
+        out.append("settings.extraConfig.logger is still there: a second logger definition")
+    return out
+
+
+PREPROCESSED_CONFIG = "/var/lib/clickhouse/preprocessed_configs/config.xml"
+EXTRA_CONFIG = "/etc/clickhouse-server/config.d/99-extra-config.yaml"
+EFFECTIVE_LOGGER = {"console": "true", "level": "information", "size": "100M", "count": "5",
+                    "log": "/var/log/clickhouse-server/clickhouse-server.log",
+                    "errorlog": "/var/log/clickhouse-server/clickhouse-server.err.log"}
+
+
+def effective_logger_problems(config_xml):
+    """Why the server's merged config (preprocessed_configs/config.xml) does not hold exactly ONE <logger>
+    section with EFFECTIVE_LOGGER's values; [] when it does. Pure: takes the file's text."""
+    import xml.etree.ElementTree as ET
+    try:
+        root = ET.fromstring(config_xml)
+    except ET.ParseError as e:
+        return [f"config.xml does not parse: {e}"]
+    loggers = root.findall("logger")
+    if len(loggers) != 1:
+        return [f"config.xml has {len(loggers)} <logger> sections, want exactly 1"]
+    got = {c.tag: (c.text or "").strip() for c in loggers[0]}
+    return [f"<logger><{k}> is {got.get(k)!r}, want {v!r}" for k, v in EFFECTIVE_LOGGER.items() if got.get(k) != v]
+
+
+def extra_config_logger_problems(extra_yaml):
+    """[] when config.d/99-extra-config.yaml (the operator's rendering of extraConfig) has no top-level `logger` key."""
+    import re
+    return ["99-extra-config.yaml still has a `logger` key (a second definition)"] if re.search(r"(?m)^[\"']?logger[\"']?\s*:", extra_yaml) else []
+
+
+def _strip_default_user(old, new):
+    """0.1.68. Remove from `new` (in place) what the change adds; return what is wrong with how it adds it."""
+    problems = []
+    old_env = (old.get("containerTemplate") or {}).get("env") or []
+    new_env = (new.get("containerTemplate") or {}).get("env") or []
+    old_names = [e.get("name") for e in old_env]
+    added = [e for e in new_env if e.get("name") not in old_names]
+    if [e.get("name") for e in added] != [DEFAULT_USER_ENV]:
+        problems.append(f"containerTemplate.env gained {[e.get('name') for e in added]}, want exactly [{DEFAULT_USER_ENV!r}]")
+    old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    gained = sorted(set(new_users) - set(old_users))
+    if gained != ["default"]:
+        problems.append(f"settings.extraUsersConfig.users gained {gained}, want exactly ['default']")
+    if not problems:
+        new["containerTemplate"]["env"] = [e for e in new_env if e.get("name") != DEFAULT_USER_ENV]
+        del new["settings"]["extraUsersConfig"]["users"]["default"]
+    return problems
+
+
+def _strip_single_logger(old, new):
+    """0.1.70. settings.logger set where there was none; settings.extraConfig.logger (LOGGER) gone."""
+    problems = []
+    old_st, new_st = old.get("settings") or {}, new.get("settings") or {}
+    if "logger" in old_st:
+        problems.append(f"the old spec already has settings.logger ({old_st['logger']}); not a release that sets it")
+    problems += [p for p in logger_problems(new) if "extraConfig" not in p]
+    if (old_st.get("extraConfig") or {}).get("logger") != LOGGER:
+        problems.append(f"the old settings.extraConfig.logger is {(old_st.get('extraConfig') or {}).get('logger')}, want {LOGGER}")
+    if "logger" in (new_st.get("extraConfig") or {}):
+        problems.append("settings.extraConfig.logger is still there: a second logger definition")
+    if not problems:
+        del new["settings"]["logger"]
+        new["settings"]["extraConfig"]["logger"] = old["settings"]["extraConfig"]["logger"]
+    return problems
+
+
+def _strip_mongo_memory(old, new):
+    """0.1.70. additionalMongodConfig gains cacheSizeGB 0.25; statefulSet.spec.template gains the mongod container."""
+    problems = []
+    old_cfg, new_cfg = old.get("additionalMongodConfig") or {}, new.get("additionalMongodConfig") or {}
+    if CACHE_KEY in old_cfg:
+        problems.append(f"the old additionalMongodConfig already has {CACHE_KEY}")
+    if new_cfg.get(CACHE_KEY) != 0.25:
+        problems.append(f"additionalMongodConfig {CACHE_KEY} is {new_cfg.get(CACHE_KEY)!r}, want 0.25")
+    old_sts = (old.get("statefulSet") or {}).get("spec") or {}
+    new_sts = (new.get("statefulSet") or {}).get("spec") or {}
+    if "template" in old_sts:
+        problems.append("the old statefulSet.spec already has a template")
+    if new_sts.get("template") != {"spec": {"containers": [MONGOD_CONTAINER]}}:
+        problems.append(f"statefulSet.spec.template is {json.dumps(new_sts.get('template'))[:200]}, want exactly the mongod "
+                        f"container with requests.memory 512Mi and limits.memory 1Gi")
+    if not problems:
+        del new["additionalMongodConfig"][CACHE_KEY]
+        del new["statefulSet"]["spec"]["template"]
+    return problems
+
+
+# The allow-list of intended changes: name -> (the CR it touches, the function that checks and strips it).
+CHANGES = {
+    "default-user": ("clickhouse", _strip_default_user),
+    "single-logger": ("clickhouse", _strip_single_logger),
+    "mongo-memory": ("mongodb", _strip_mongo_memory),
+}
+
+
+def change_problems(cr, old, new, names):
+    """Why `new` (the `cr` spec after the upgrade) is not `old` plus exactly the named changes that touch `cr`;
+    [] when it is. With none named for `cr`, the two must be identical."""
+    import copy
+    rest, problems = copy.deepcopy(new), []
+    for n in names:
+        if CHANGES[n][0] == cr:
+            problems += [f"{n}: {line}" for line in CHANGES[n][1](old, rest)]
+    if problems:
+        return problems
+    return [f"beyond the intended changes ({', '.join(n for n in names if CHANGES[n][0] == cr) or 'none'}): {line}"
+            for line in spec_diff(old, rest)]
+
+
+def self_test():
+    """Planted controls for the spec comparison (change_problems, logger_problems); no cluster needed."""
+    import copy
+    ch_old = {"containerTemplate": {"image": "x", "env": [{"name": "A", "value": "1"}]},
+              "settings": {"extraUsersConfig": {"users": {"app": {"p": 1}}}, "extraConfig": {"logger": dict(LOGGER), "keep": 1}},
+              "replicas": 1}
+    mg_old = {"members": 1, "additionalMongodConfig": {"storage.wiredTiger.engineConfig.journalCompressor": "zlib"},
+              "statefulSet": {"spec": {"persistentVolumeClaimRetentionPolicy": {"whenDeleted": "Delete"}}}}
+
+    def ch_new(fn=lambda n: None, user=True, logger=True):
+        n = copy.deepcopy(ch_old)
+        if user:
+            n["containerTemplate"]["env"].append({"name": DEFAULT_USER_ENV, "valueFrom": {"secretKeyRef": {}}})
+            n["settings"]["extraUsersConfig"]["users"]["default"] = {"password": {"@from_env": DEFAULT_USER_ENV}}
+        if logger:
+            n["settings"]["logger"] = {**LOGGER, **LOGGER_CRD_DEFAULTS}
+            del n["settings"]["extraConfig"]["logger"]
+        fn(n)
+        return n
+
+    def mg_new(fn=lambda n: None, memory=True):
+        n = copy.deepcopy(mg_old)
+        if memory:
+            n["additionalMongodConfig"][CACHE_KEY] = 0.25
+            n["statefulSet"]["spec"]["template"] = {"spec": {"containers": [copy.deepcopy(MONGOD_CONTAINER)]}}
+        fn(n)
+        return n
+    bad = 0
+
+    def cfg(n_loggers=1, **over):
+        one = "".join(f"<{k}>{over.get(k, v)}</{k}>" for k, v in EFFECTIVE_LOGGER.items())
+        return "<clickhouse><max_connections>4096</max_connections>" + f"<logger>{one}</logger>" * n_loggers + "</clickhouse>"
+    for name, got_ok in (
+            ("effective logger: one section, the right values", not effective_logger_problems(cfg())),
+            ("effective logger: two logger sections fail", bool(effective_logger_problems(cfg(2)))),
+            ("effective logger: no logger section fails", bool(effective_logger_problems(cfg(0)))),
+            ("effective logger: count 50 fails", bool(effective_logger_problems(cfg(count="50")))),
+            ("effective logger: level trace fails", bool(effective_logger_problems(cfg(level="trace")))),
+            ("effective logger: size 1000M fails", bool(effective_logger_problems(cfg(size="1000M")))),
+            ("effective logger: console false fails", bool(effective_logger_problems(cfg(console="false")))),
+            ("effective logger: another log path fails", bool(effective_logger_problems(cfg(log="/tmp/x.log")))),
+            ("effective logger: not XML fails", bool(effective_logger_problems("nope"))),
+            ("extra config: no logger key passes", not extra_config_logger_problems("max_connections: 4096\nquery_log:\n  ttl: x\n")),
+            ("extra config: a top-level logger key fails", bool(extra_config_logger_problems("max_connections: 4096\nlogger:\n  count: 5\n"))),
+            ("extra config: a nested key named logger is not a second definition", not extra_config_logger_problems("a:\n  logger: 1\n"))):
+        ok = got_ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}")
+        bad += not ok
+    DU, SL, MM = ["default-user"], ["single-logger"], ["mongo-memory"]
+    cases = [
+        # (name, cr, old, new, changes named, should be accepted)
+        ("default-user: exactly the two intended changes", "clickhouse", ch_old, ch_new(logger=False), DU, True),
+        ("default-user: an extra env var", "clickhouse", ch_old, ch_new(lambda n: n["containerTemplate"]["env"].append({"name": "B", "value": "2"}), logger=False), DU, False),
+        ("default-user: an extra user", "clickhouse", ch_old, ch_new(lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}}), logger=False), DU, False),
+        ("default-user: an existing env var changed", "clickhouse", ch_old, ch_new(lambda n: n["containerTemplate"]["env"][0].update({"value": "9"}), logger=False), DU, False),
+        ("default-user: an existing user changed", "clickhouse", ch_old, ch_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["app"].update({"p": 2}), logger=False), DU, False),
+        ("default-user: an unrelated field changed", "clickhouse", ch_old, ch_new(lambda n: n.update({"replicas": 2}), logger=False), DU, False),
+        ("default-user: the image changed", "clickhouse", ch_old, ch_new(lambda n: n["containerTemplate"].update({"image": "y"}), logger=False), DU, False),
+        ("default-user: no change at all", "clickhouse", ch_old, ch_old, DU, False),
+        ("default-user: only the env entry, no default user", "clickhouse", ch_old, ch_new(lambda n: n["settings"]["extraUsersConfig"]["users"].pop("default"), logger=False), DU, False),
+        ("single-logger: exactly the logger change", "clickhouse", ch_old, ch_new(user=False), SL, True),
+        ("single-logger: without the CRD's own defaults on it", "clickhouse", ch_old, ch_new(lambda n: n["settings"].update({"logger": dict(LOGGER)}), user=False), SL, True),
+        ("single-logger: the two together with default-user", "clickhouse", ch_old, ch_new(), DU + SL, True),
+        ("single-logger: extraConfig.logger left in (two definitions)", "clickhouse", ch_old, ch_new(lambda n: n["settings"]["extraConfig"].update({"logger": dict(LOGGER)}), user=False), SL, False),
+        ("single-logger: count 10 (upstream's)", "clickhouse", ch_old, ch_new(lambda n: n["settings"]["logger"].update({"count": 10}), user=False), SL, False),
+        ("single-logger: level trace", "clickhouse", ch_old, ch_new(lambda n: n["settings"]["logger"].update({"level": "trace"}), user=False), SL, False),
+        ("single-logger: an unknown logger field", "clickhouse", ch_old, ch_new(lambda n: n["settings"]["logger"].update({"x": 1}), user=False), SL, False),
+        ("single-logger: jsonLogs true", "clickhouse", ch_old, ch_new(lambda n: n["settings"]["logger"].update({"jsonLogs": True}), user=False), SL, False),
+        ("single-logger: another extraConfig key changed", "clickhouse", ch_old, ch_new(lambda n: n["settings"]["extraConfig"].update({"keep": 2}), user=False), SL, False),
+        ("single-logger: logger set but the old one stays out of the list (nothing named)", "clickhouse", ch_old, ch_new(user=False), [], False),
+        ("single-logger: named, but no logger change", "clickhouse", ch_old, ch_old, SL, False),
+        ("single-logger: default-user changes present but not named", "clickhouse", ch_old, ch_new(), SL, False),
+        ("mongo-memory: exactly the two intended changes", "mongodb", mg_old, mg_new(), MM, True),
+        ("mongo-memory: cacheSizeGB 0.5", "mongodb", mg_old, mg_new(lambda n: n["additionalMongodConfig"].update({CACHE_KEY: 0.5})), MM, False),
+        ("mongo-memory: limit 2Gi", "mongodb", mg_old, mg_new(lambda n: n["statefulSet"]["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"].update({"memory": "2Gi"})), MM, False),
+        ("mongo-memory: a cpu limit as well", "mongodb", mg_old, mg_new(lambda n: n["statefulSet"]["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"].update({"cpu": "1"})), MM, False),
+        ("mongo-memory: the agent container as well", "mongodb", mg_old, mg_new(lambda n: n["statefulSet"]["spec"]["template"]["spec"]["containers"].append({"name": "mongodb-agent"})), MM, False),
+        ("mongo-memory: journalCompressor changed", "mongodb", mg_old, mg_new(lambda n: n["additionalMongodConfig"].update({"storage.wiredTiger.engineConfig.journalCompressor": "snappy"})), MM, False),
+        ("mongo-memory: members changed", "mongodb", mg_old, mg_new(lambda n: n.update({"members": 3})), MM, False),
+        ("mongo-memory: not named", "mongodb", mg_old, mg_new(), [], False),
+        ("mongo-memory: no change, none named", "mongodb", mg_old, mg_old, [], True),
+        ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
+        ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
+        ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),
+    ]
+    for name, got_ok in (("logger_problems: the one logger passes", not logger_problems(ch_new(user=False))),
+                         ("logger_problems: the old spec (logger only in extraConfig) fails", bool(logger_problems(ch_old))),
+                         ("logger_problems: both definitions fail", bool(logger_problems(ch_new(lambda n: n["settings"]["extraConfig"].update({"logger": dict(LOGGER)}), user=False))))):
+        bad += not got_ok
+        print(f"{'ok  ' if got_ok else 'FAIL'} {name}")
+    job_pod = {"metadata": {"name": "x-version-probe-abc", "ownerReferences": [{"kind": "Job"}]}}
+    sts_pod = {"metadata": {"name": "x-0", "ownerReferences": [{"kind": "StatefulSet"}]}}
+    bare_pod = {"metadata": {"name": "y"}}
+    t1 = {"metadata": {"annotations": {"checksum": "a"}}, "spec": {"containers": [{"image": "h:1"}]}}
+    t2 = {"metadata": {"annotations": {"checksum": "b"}}, "spec": {"containers": [{"image": "h:1"}]}}
+    for name, got, want in (
+            ("a Job-owned pod is not a server pod", is_server_pod(job_pod), False),
+            ("a StatefulSet pod is", is_server_pod(sts_pod), True),
+            ("a pod without owners is", is_server_pod(bare_pod), True),
+            ("HyperDX rolls when the template changed", hyperdx_should_roll(t1, t2)[0], True),
+            ("HyperDX stays when the template is identical", hyperdx_should_roll(t1, dict(t1))[0], False)):
+        ok = got == want
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}")
+    for name, cr, old, new, names, want_ok in cases:
+        probs = change_problems(cr, old, new, names)
+        ok = (not probs) == want_ok
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}: {'accepted' if not probs else 'refused (' + probs[0] + ')'}")
+    print(f"{bad} failure(s)")
+    return 1 if bad else 0
+
+
 def wait_stack(kube):
     wait("ClickHouse Ready", lambda: pod_ready(kube, CH_POD))
     wait("Keeper Ready", lambda: pod_ready(kube, "krateo-clickstack-keeper-keeper-0-0"))
@@ -427,6 +711,8 @@ def wait_stack(kube):
 
 
 def main():
+    if "--self-test" in sys.argv:
+        return self_test()
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=str(pathlib.Path(__file__).resolve().parent.parent))
     ap.add_argument("--from", dest="old", required=True)
@@ -435,7 +721,16 @@ def main():
     ap.add_argument("--old-tag", default="2.35.0", help="the HyperDX app tag the old chart runs")
     ap.add_argument("--expect-no-restart", action="store_true",
                     help="assert ClickHouse, Keeper and MongoDB are not restarted and their CR specs are unchanged")
+    ap.add_argument("--expect-change", action="append", default=[], choices=sorted(CHANGES), metavar="NAME",
+                    help="an intended change of the old release's CR specs, from the allow-list CHANGES "
+                         f"({', '.join(sorted(CHANGES))}); repeatable. The CR it touches must restart once and its spec must be "
+                         "the old one plus exactly the named changes; every other CR must not restart or change. "
+                         "(--self-test: run the spec-comparison controls, no kind)")
     a = ap.parse_args()
+    if a.expect_no_restart and a.expect_change:
+        ap.error("--expect-no-restart and --expect-change exclude each other")
+    if len(set(a.expect_change)) != len(a.expect_change):
+        ap.error("--expect-change names a change twice")
     root = pathlib.Path(a.root)
     old, new = pathlib.Path(a.old), pathlib.Path(a.new or root / "charts" / "krateo-observability")
     tmp = pathlib.Path(tempfile.mkdtemp())
@@ -490,6 +785,7 @@ def main():
         check(all(before["grants"][u] for u in USERS), f"before: SHOW GRANTS answers for all {len(USERS)} users")
         uids_before = pod_uids(kube)
         specs_before = cr_specs(kube)
+        hx_template_before = kube.json("get", "deploy", "krateo-clickstack")["spec"]["template"]
 
         step("seed HyperDX (MongoDB)")
         email, password = "e2e-admin@example.com", "Aa1!" + secrets.token_urlsafe(18)
@@ -527,6 +823,14 @@ def main():
         check(r.returncode == 0, "helm upgrade succeeds" + ("" if r.returncode == 0 else f": {r.stderr.strip()[-400:]}"))
         time.sleep(10)
         wait_stack(kube)
+        # A CR with an intended change rolls its pod: wait for the roll to have happened and the pod to be Ready
+        # again, so the checks below do not read the old pod while the operator has not started yet.
+        for n, (uid, rs) in sorted(uids_before.items()):
+            cr_key = "clickhouse" if n.startswith("krateo-clickstack-clickhouse") else "mongodb" if n.startswith("krateo-clickstack-mongodb") else "keeper"
+            if any(CHANGES[c][0] == cr_key for c in a.expect_change):
+                wait(f"{n} restarted by the upgrade and Ready again",
+                     lambda n=n, uid=uid, rs=rs: (lambda now: bool(now) and (now[0] != uid or now[1] != rs) and pod_ready(kube, n))(pod_uids(kube).get(n)),
+                     timeout=900)
         pods = wait("one HyperDX pod", lambda: (lambda p: p if len(p) == 1 else None)(hyperdx_pod(kube)), timeout=300)
         p = pods[0]
         name = p["metadata"]["name"]
@@ -535,7 +839,12 @@ def main():
         cs = {c["name"]: c for c in p["spec"]["containers"]}
 
         step("1. HyperDX up")
-        check(p["metadata"]["uid"] != old_hx[0]["metadata"]["uid"], "the HyperDX pod rolled")
+        hx_template_after = kube.json("get", "deploy", "krateo-clickstack")["spec"]["template"]
+        should_roll, why = hyperdx_should_roll(hx_template_before, hx_template_after)
+        rolled = p["metadata"]["uid"] != old_hx[0]["metadata"]["uid"]
+        print(f"     HyperDX pod expected to {'roll' if should_roll else 'stay'}: {why}")
+        check(rolled == should_roll, f"the HyperDX pod {'rolled' if rolled else 'did not roll'}, "
+              f"as expected ({why})")
         check(list(cs) == ["app", "dashboard-watcher"], f"containers: {list(cs)}")
         check(cs["app"]["image"].endswith(":" + NEW_TAG), f"app image {cs['app']['image']}")
         check(all(c["ready"] for c in p["status"]["containerStatuses"]), "every container Ready")
@@ -693,7 +1002,16 @@ def main():
                   f" (restarts {rs} -> {now[1] if now else '?'})")
         specs_after = cr_specs(kube)
         cr = specs_after["clickhouse"]
-        check("logger" not in cr.get("settings", {}), "ClickHouseCluster spec.settings has no logger (upstream's nulled)")
+        lp = logger_problems(cr)
+        check(not lp, f"ClickHouseCluster has ONE logger definition: spec.settings.logger {LOGGER}, none in extraConfig ({'; '.join(lp) or 'ok'})")
+        # The effective outcome, read from the server (cat only): ONE <logger> in the merged config, none in extraConfig.
+        wait("ClickHouse Ready for the config read", lambda: pod_ready(kube, CH_POD), timeout=600)
+        for what, path, fn in (("merged config", PREPROCESSED_CONFIG, effective_logger_problems),
+                               ("extraConfig file", EXTRA_CONFIG, extra_config_logger_problems)):
+            r = kube.kn("exec", CH_POD, "-c", "clickhouse-server", "--", "cat", path, check_=False)
+            lp2 = fn(r.stdout) if r.returncode == 0 else [f"cannot read {path}: {r.stderr.strip()[-200:]}"]
+            check(not lp2, f"ClickHouse {what} ({path}): " + ("one logger " + str(EFFECTIVE_LOGGER) if fn is effective_logger_problems
+                                                              else "no logger key") + ("" if not lp2 else f" ({'; '.join(lp2)})"))
         if a.expect_no_restart:
             for n, (uid, rs) in sorted(uids_before.items()):
                 now = uids_after.get(n)
@@ -704,6 +1022,26 @@ def main():
                 if not same:
                     for line in spec_diff(specs_before[k], specs_after[k]):
                         print(f"       {line}")
+        if a.expect_change:
+            print(f"     intended changes named: {a.expect_change}")
+            for n, (uid, rs) in sorted(uids_before.items()):
+                now = uids_after.get(n)
+                moved = bool(now) and (now[0] != uid or now[1] != rs)
+                cr_key = "clickhouse" if n.startswith("krateo-clickstack-clickhouse") else "mongodb" if n.startswith("krateo-clickstack-mongodb") else "keeper"
+                named = [c for c in a.expect_change if CHANGES[c][0] == cr_key]
+                if named:
+                    # A StatefulSet roll replaces the pod (new UID); an in-place restart raises restartCount. Once, not more.
+                    check(moved and (now[0] != uid or now[1] == rs + 1),
+                          f"{n}: restarted exactly once by the upgrade ({', '.join(named)})")
+                    check(pod_ready(kube, n), f"{n}: Ready again")
+                else:
+                    check(bool(now) and not moved, f"{n}: not restarted by the upgrade")
+            for k in sorted(specs_before):
+                probs = change_problems(k, specs_before[k], specs_after[k], a.expect_change)
+                named = [c for c in a.expect_change if CHANGES[c][0] == k]
+                check(not probs, f"the {k} CR spec is the old one plus exactly: {', '.join(named) or 'nothing'}")
+                for line in probs:
+                    print(f"       {line}")
 
         step("7. HyperDX's own telemetry")
         check(cm_after.get("HDX_EXPORTER_ENABLED") == "false", f"clickstack-config: HDX_EXPORTER_ENABLED {cm_after.get('HDX_EXPORTER_ENABLED')!r}")

@@ -323,23 +323,29 @@ pick one team), flagged `provisioned: true`, with the app's own `MONGO_URI`. It 
 `dashboards.{enabled, namespaces, rbac.create, sidecarImage, sidecarPullPolicy, configMaps,
 resources}`; upstream also refuses `enabled` without `hyperdx.serviceAccount.create` or `.name`.
 Upstream's sidecar limit, 64Mi, OOMKilled it within a minute of each start on kind (peak 95Mi,
-steady 72-79Mi): raise it when turning it on.
+steady 72-79Mi). Since 0.1.70 the chart sets `clickstack.hyperdx.dashboards.resources.limits.memory: 256Mi`
+(requests 10m/64Mi and the cpu limit 50m stay upstream's): on krateo-057 its own working set peaked at
+112.6 MiB during the startup list (88% of upstream's 128Mi) and sits at 72.5 MiB.
 
 Also from clickstack 3.5.0: the readiness probe reads `/ready` (503 until MongoDB is connected)
 where it read `/health`; the default sources changed, which HyperDX applies only where none exist.
-Two upstream additions are overridden to keep what runs unchanged:
-`clickhouse.cluster.spec.settings.logger` is null (`extraConfig.logger` stays the bound) and
-`hyperdx.config.HYPERDX_OTEL_EXPORTER_TABLES_TTL` is empty (read only by the disabled bundled
-collector).
+Upstream's `hyperdx.config.HYPERDX_OTEL_EXPORTER_TABLES_TTL` is overridden to empty (read only by the
+disabled bundled collector). Upstream's operator logger field is not nulled: since 0.1.70
+`clickhouse.cluster.spec.settings.logger` is the one definition of the server's log rotation
+(`level: information`, `size: 100M`, `count: 5`, a 500MB ceiling; the clickhouse-operator 0.0.7 CRD's keys),
+and `extraConfig.logger` (0.1.22) is gone, so there is exactly one logger section. Do not set `logger` in
+`extraConfig` again.
 
 **Helm 3 and Helm 4.** The platform renders the chart with Helm 3 (3.20). Helm 4.2 and later drop a
 null in a parent chart's own `values.yaml` before the subchart's defaults merge in
 ([helm/helm#31979](https://github.com/helm/helm/pull/31979), reported as
 [helm/helm#32132](https://github.com/helm/helm/issues/32132)), so a null there no longer deletes the
 subchart's key. Since 0.1.54 `hyperdx.config.MONGO_URI` and `HYPERDX_OTEL_EXPORTER_TABLES_TTL` are
-empty strings, not null, and render the same in both. `settings.logger` stays null: under Helm 4 the
-ClickHouseCluster spec gets upstream's logger (information, 100M x 10) until Helm 4 changes this (helm/helm#32132).
-`check-helm4-render` renders the chart under both and allows only that difference.
+empty strings, not null, and render the same in both. Until 0.1.69 `settings.logger` was null, and under
+Helm 4 the ClickHouseCluster spec got upstream's logger (information, 100M x 10) next to `extraConfig.logger`;
+since 0.1.70 it is the explicit logger above and Helm 3 and Helm 4 render the chart identically.
+`check-helm4-render` renders `krateo-observability` and `krateo-sse-proxy` (its own `key: null` defaults) under
+both and allows no difference.
 The `wait-for-mongodb-auth` init container must run the app's image; the render now fails if it
 doesn't.
 
@@ -360,6 +366,12 @@ doesn't.
   DISABLED: it crashlooped (OpAMP supervisor mode ignoring the chart `--config`) and is
   redundant (Krateo's own collectors do the ClickHouse ingestion with
   `krateo.io/composition-id`).
+- `clickstack.mongodb.spec` memory (0.1.70): the `mongod` container (merged by name into the operator's
+  StatefulSet through `spec.statefulSet.spec.template.spec.containers`) has requests `memory 512Mi` and
+  limits `memory 1Gi`, no cpu; `mongodb-agent` is not listed. `additionalMongodConfig` has
+  `storage.wiredTiger.engineConfig.cacheSizeGB: 0.25` next to `journalCompressor: zlib`, so the WiredTiger
+  cache stays at its 256 MB floor and the extra limit is headroom. Before, the operator's 500M default
+  applied and, on krateo-057 over 7 days, mongod's working set peaked at 477 MiB (average 452 MiB), at the limit.
 - `clickstack.mongodb`: `enabled: true`, plus a StatefulSet PVC
   retention policy (`whenDeleted: Delete`) passed through `spec.statefulSet.spec` so MongoDB
   PVCs are reaped on teardown. The ClickHouse/Keeper orphaned-PVC reaper is **not** a chart
