@@ -1,11 +1,12 @@
 # The clickstack subchart as krateo-observability wraps it (tests/clickstack-render.py): the 1.x keys
 # clickstack 3.6.0 refuses stay deleted, PromQL stays off (no ClickHouse handler, grant or setting),
 # the dashboard provisioner stays refused by this chart's guard, and the wait-for-mongodb-auth init
-# container runs the app image. On pull requests it also renders the release before clickstack 3.8.0
-# (krateo-observability 0.1.64, commit d41ee9d) and holds the ClickHouseCluster, KeeperCluster and
-# MongoDBCommunity specs identical to it, with HyperDX's Deployment the only workload that changes.
-# That last step is release 0.1.65's own claim: delete it once 0.1.65 has shipped and a later change
-# may legitimately move those specs.
+# container runs the app image, the dashboard provisioner renders in its one confined form and every
+# other form is refused. On pull requests it also renders the previous release (krateo-observability
+# 0.1.65, commit 557965d) and holds the ClickHouseCluster, KeeperCluster and MongoDBCommunity specs
+# identical to it, with HyperDX's Deployment the only workload that changes and the dashboard's five
+# objects the only ones added. That last step is release 0.1.67's own claim: delete it once 0.1.67 has
+# shipped and a later change may legitimately move those specs.
 #
 # A separate workflow, like check-clickhouse-image-pin: lint.yaml is the org-wide canonical chart lint.
 
@@ -49,10 +50,10 @@ jobs:
           helm dependency build charts/krateo-observability
       - name: The chart's renders
         run: python3 tests/clickstack-render.py charts/krateo-observability
-      - name: Against krateo-observability 0.1.64 (release 0.1.65 only)
+      - name: Against krateo-observability 0.1.65 (release 0.1.67 only)
         if: github.event_name == 'pull_request'
         run: |
           mkdir -p "$RUNNER_TEMP/old"
-          git archive d41ee9d charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
+          git archive 557965d charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
           helm dependency build "$RUNNER_TEMP/old/charts/krateo-observability"
           python3 tests/clickstack-render.py charts/krateo-observability --old "$RUNNER_TEMP/old/charts/krateo-observability"

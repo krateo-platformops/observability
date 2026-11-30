@@ -88,10 +88,12 @@ run() { # run : trigger apply, wait, print Complete|Failed; the log is left in $
 }
 refresh() { CH "SYSTEM REFRESH VIEW ${T}_mv"; CH "SYSTEM WAIT VIEW ${T}_mv"; }
 wipe() { CH "DROP VIEW IF EXISTS ${T}_mv"; CH "DROP TABLE IF EXISTS $T"; }
-# The statements of sli-span-metrics.sql, cut as tests/sli-span-metrics-docker.py cuts them:
-# comments out first (one holds a ';'), then split on ';'. 6, 7, 8 are 30d-1, 30d-2, 30d-3.
-stmt() { sed 's/--.*$//' "$SLI_SQL" | awk -v n="$1" 'BEGIN { RS = ";" } /[^[:space:]]/ { if (++c == n) { print; exit } }'; }
-nstmt() { sed 's/--.*$//' "$SLI_SQL" | awk 'BEGIN { RS = ";" } /[^[:space:]]/ { c++ } END { print c }'; }
+# The statements of sli-span-metrics.sql, cut as tests/sli-span-metrics-docker.py cuts them: the dashboard
+# series below the `-- ##### DASHBOARD SERIES` line are not SLI statements and go first; then comments out
+# (one holds a ';'), then split on ';'. 6, 7, 8 are 30d-1, 30d-2, 30d-3.
+sli_text() { sed '/^-- ##### DASHBOARD SERIES/,$d' "$SLI_SQL" | sed 's/--.*$//'; }
+stmt() { sli_text | awk -v n="$1" 'BEGIN { RS = ";" } /[^[:space:]]/ { if (++c == n) { print; exit } }'; }
+nstmt() { sli_text | awk 'BEGIN { RS = ";" } /[^[:space:]]/ { c++ } END { print c }'; }
 # CHP <start> <end> <sql>: run as a reader does, with clickhouse-client's --param_start/--param_end.
 CHP() { k exec deploy/clickhouse -- clickhouse-client --user e2e --password "$ADMINPW" --format TSV \
           --param_start="$1" --param_end="$2" -q "$3"; }

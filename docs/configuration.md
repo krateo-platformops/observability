@@ -192,7 +192,7 @@ top-level `global` propagates into clickstack and all its subcharts
 ### clickstack 3.8.0 (`0.1.65`)
 
 `0.1.65` moves the subchart 3.5.0 -> 3.8.0 (HyperDX 2.39.1 -> 2.46.0) and nothing else. Released alone
-so a regression has one cause; the dashboard provisioner is a later release.
+so a regression has one cause; the dashboard provisioner followed in 0.1.67 (below).
 
 - **What rolls.** HyperDX's Deployment only: the new image, and the checksum annotations 3.6.0 adds
   to its pod template (they roll it on any later change to `clickstack-config` or
@@ -229,11 +229,56 @@ so a regression has one cause; the dashboard provisioner is a later release.
 - **The values key stays `hyperdx`.** 3.8.0 renamed it `clickstack` and still reads `hyperdx`, which
   wins where both are set; this chart's templates read `.Values.clickstack.hyperdx`. Moving it is a
   later, separate change.
-- **The provisioner stays off and refused** (below). 3.8.0's `dashboards.includeReleaseNamespace:
-  false` now lets the watcher and its grant be confined to one namespace (a Role and RoleBinding
-  there, nothing in `krateo-system`), so the guard's reason is gone; the guard stays so that turning it
-  on is one deliberate release. It reads both key spellings.
+- **The provisioner stayed off in 0.1.65.** 3.8.0's `dashboards.includeReleaseNamespace: false` lets
+  the watcher and its grant be confined to one namespace (a Role and RoleBinding there, nothing in
+  `krateo-system`); 0.1.67 turns it on in that form (above).
 - `wait-for-mongodb-auth` runs `hyperdx:2.46.0`: the template refuses any other tag than the app's.
+
+### The dashboard provisioner and the SLO dashboard (`0.1.67`)
+
+`0.1.67` turns HyperDX's dashboard provisioner ON, in one form, and ships the dashboard "CMP performance
+SLOs" through it (observability#243).
+
+- **Scope.** `clickstack.hyperdx.dashboards`: `enabled: true`, `includeReleaseNamespace: false`,
+  `namespaces: [krateo-dashboards]`. clickstack 3.8.0 renders a Role and RoleBinding in that namespace only
+  (get/list/watch on configmaps), nothing in `krateo-system`, no ClusterRole; the `dashboard-watcher` sidecar
+  watches that namespace only. `clickstack.hyperdx.serviceAccount.create: true`: HyperDX now runs as
+  `krateo-clickstack` (it was `default`), so the app container also holds the read grant, in
+  `krateo-dashboards` only. The sidecar and provisioner use upstream's defaults (128Mi limit; every team:
+  `DASHBOARD_PROVISIONER_ALL_TEAMS=true`).
+- **The namespace** `krateo-dashboards` is this chart's (`templates/slo-dashboard-namespace.yaml`) with
+  `helm.sh/resource-policy: keep`, so an uninstall leaves it and its dashboards. Keep nothing else in it:
+  the grant is on ALL configmaps there, and anyone who can write a labelled ConfigMap in it upserts a
+  dashboard whose raw SQL runs as HyperDX's ClickHouse login (`app`).
+- **The guard** (`templates/hyperdx-dashboards-guard.yaml`) allows exactly that form and refuses every
+  other with a message naming the value: includeReleaseNamespace true or missing, the release namespace or
+  `ALL` in scope, a second namespace, one other than `sloDashboard.namespace`, `rbac.create: false`, inline
+  `configMaps`, `DASHBOARD_PROVISIONER_*` in `deployment.env`, no ServiceAccount, the dashboard on with the
+  provisioner off. It reads both key spellings by calling clickstack's `normalizeValues` first.
+- **The dashboard.** `sloDashboard.{enabled, namespace, name, connection}`; ConfigMap `krateo-slo-dashboard`
+  (label `hyperdx.io/dashboard: "true"`, key `cmp-performance-slos.json`) rendered by
+  `templates/_slo-dashboard.tpl`. Twelve raw-SQL line tiles, in the order, titles and layout of the dashboard
+  on krateo-057; the twelfth (abandoned share per action) reads SAMPLED traces and is not an SLI. One CONNECTION
+  variable `$conn`, seeded by name (`sloDashboard.connection`, "Local ClickHouse"): HyperDX resolves a
+  connection by id or name in the browser, so no id is written. The tiles name their tables, so no source
+  variable is needed. Each tile's query is the statement under its marker in
+  `files/sli-span-metrics.sql`, the chart's copy of `ops/slo-alert/sli-span-metrics.sql` (a CI check holds
+  them byte-equal; change the canonical file and copy it), with only comments, the final `;` and the
+  window/bucket parameters changed.
+- **How HyperDX treats it.** Upserted by name every minute (`$set` of tiles, tags, filters, saved filter
+  values): a UI edit to it is reverted, and a default time range cannot be shipped. It is never deleted: a
+  removed ConfigMap leaves the dashboard, and a renamed one makes a second. A same-named dashboard made
+  through the API coexists (two in the list); the provisioned one is `provisioned: true`. An invalid file is
+  skipped with a warn log only (`Skipping invalid dashboard file`) and the pod stays Ready: look for that line.
+- **Cumulative diagnostics.** Tiles "RUM attributes dropped" and "RUM spans dropped for their NAME" read
+  snowplow's own counters, which are CUMULATIVE (AggregationTemporality 2, measured on krateo-057), so each
+  bucket is an increase per series, not a sum.
+- **RBAC on the platform.** The composition's controller creates these objects with the RBAC core-provider
+  generates from the chart: it needs `namespaces` (create), Role/RoleBinding in `krateo-dashboards`,
+  ServiceAccount in `krateo-system` and ConfigMap in `krateo-dashboards`. On krateo-057's controller for 0.1.62
+  the base ClusterRole holds `namespaces` create and `roles`/`rolebindings` `*`, but its Role in `krateo-system`
+  has no `serviceaccounts` and nothing grants configmaps in `krateo-dashboards`: check that the controller of
+  the new version has them before pinning.
 
 ### clickstack 3.5.0 and HyperDX's dashboard provisioner (`0.1.49`)
 

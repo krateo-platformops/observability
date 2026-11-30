@@ -356,7 +356,21 @@ type: application
 # sample of 0 when it restarts, so the min fired the alert on every roll (krateo-057, 2026-11-29 21:19Z).
 # It now fires when even the highest sample in the window is below 3 GiB. Detection of a sudden fill is
 # up to one window later. Alert spec and description only; no template, image or value-path change.
-version: 0.1.66
+# 0.1.67: the HyperDX dashboard "CMP performance SLOs" ships with the chart (observability#243). HyperDX's
+# dashboard provisioner is ON, confined to the dedicated namespace krateo-dashboards (clickstack 3.8.0's
+# includeReleaseNamespace: false: a Role and RoleBinding there, nothing in krateo-system, the sidecar
+# watches that namespace only), for every team (ALL_TEAMS). The namespace is this chart's, with
+# helm.sh/resource-policy: keep, and holds one ConfigMap, krateo-slo-dashboard, labelled
+# hyperdx.io/dashboard=true: the 12 raw-SQL line tiles of the dashboard on krateo-057 (same order, titles and
+# layout), each rendered from
+# files/sli-span-metrics.sql, a byte-equal copy of ops/slo-alert/sli-span-metrics.sql, which gained the
+# dashboard's time-series statements below its SLI statements (those are unchanged). One CONNECTION
+# variable, seeded by name. The guard allows exactly this form and refuses every other. HyperDX's pod
+# rolls once more: it runs as a new ServiceAccount (krateo-clickstack, was `default`) and gains the
+# dashboard-watcher sidecar and a volume; nothing else restarts. New values: sloDashboard.*,
+# clickstack.hyperdx.dashboards.{enabled, includeReleaseNamespace, namespaces},
+# clickstack.hyperdx.serviceAccount.create.
+version: 0.1.67
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

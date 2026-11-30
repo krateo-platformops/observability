@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0).
+"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined).
 
 Run: python3 tests/clickstack-render.py [CHART_DIR] [--old OLD_CHART_DIR]
      CHART_DIR defaults to charts/krateo-observability. Needs helm and PyYAML, and the chart's
@@ -14,11 +14,17 @@ What it holds:
      no allow_experimental_time_series_table, `app` has no CREATE TEMPORARY TABLE grant, and
      clickstack-config says ENABLE_PROMQL false. Control: with promql.enabled=true the same needles
      DO appear, so the check can see them.
-  3. The dashboard provisioner is off and stays refused: by default there is no ServiceAccount, Role,
-     RoleBinding, ClusterRole, ClusterRoleBinding or watcher sidecar, and turning it on fails the
-     render through this chart's guard, by every route (the legacy `hyperdx` key, the dedicated-
-     namespace form 3.8.0 makes possible, with hyperdx.enabled false). The renamed `clickstack` key
-     alone cannot turn it on, because the legacy key (false in values.yaml) wins.
+  3. The dashboard provisioner runs in ONE form: scoped to the dedicated namespace krateo-dashboards,
+     release namespace out, every team. Rendered: the Namespace (helm.sh/resource-policy: keep), one
+     ConfigMap labelled hyperdx.io/dashboard=true in it, a ServiceAccount, and a Role and RoleBinding in
+     krateo-dashboards only (get/list/watch on configmaps), nothing in krateo-system, no ClusterRole or
+     ClusterRoleBinding; the app container has DASHBOARD_PROVISIONER_DIR and ALL_TEAMS, the sidecar
+     watches krateo-dashboards only, on the label the ConfigMap carries. Every other form is refused by
+     the guard with a message naming the value: includeReleaseNamespace true or missing, the release
+     namespace in scope, [ALL], a second namespace, a namespace other than sloDashboard.namespace,
+     rbac.create false, inline configMaps, DASHBOARD_PROVISIONER_* in deployment.env, no ServiceAccount, and
+     the dashboard on with the provisioner off. The renamed `clickstack` key cannot widen the scope: the
+     legacy key wins. With the provisioner and the dashboard both off, none of it renders.
   4. The wait-for-mongodb-auth init container runs the app image (2.46.0, clickstack 3.8.0's
      appVersion): the chart's own template refuses a render where they differ.
   5. HyperDX's own telemetry (installer#406(c)): the app container's effective
@@ -29,8 +35,9 @@ What it holds:
      API's telemetry. Control: setting the key to "true" is seen as true.
   6. With --old: against the previous release's render, the ClickHouseCluster, KeeperCluster and
      MongoDBCommunity specs are IDENTICAL (so no ClickHouse, Keeper or MongoDB restart), and the only
-     workload that changes is HyperDX's Deployment. Secrets are never printed; only their names.
-     This is release 0.1.65's own claim: the step that runs it names the old commit.
+     workload that changes is HyperDX's Deployment, and the objects added are exactly the five of the
+     dashboard (Namespace, ConfigMap, ServiceAccount, Role, RoleBinding). Secrets are never printed;
+     only their names. This is release 0.1.67's own claim: the step that runs it names the old commit.
 """
 import argparse
 import json
@@ -123,32 +130,66 @@ def main():
         check("prometheus_api_v1" not in on,
               "control: with PromQL on, our own http_handlers still drop upstream's /prometheus/api/v1 rule (why it is not enabled half applied)")
 
-    print("\n== 3. the dashboard provisioner stays off and refused")
-    kinds = {(d["kind"], d["metadata"]["name"]) for d in docs}
-    check(not [k for k in kinds if k[0] in ("ServiceAccount", "Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding")
-               and "clickstack" in k[1] or "dashboard" in k[1]],
-          "no ServiceAccount, Role, RoleBinding, ClusterRole or ClusterRoleBinding of the provisioner")
-    containers = [c["name"] for c in src["spec"]["template"]["spec"]["containers"]]
-    check(containers == ["app"], f"HyperDX's pod runs the app container only ({containers})")
-    check(not [n for n in env if n.startswith("DASHBOARD_PROVISIONER")], "no DASHBOARD_PROVISIONER_* variable")
-    sa = ["clickstack.hyperdx.serviceAccount.create=true"]  # without it upstream refuses first, and the guard is not reached
-    for label, sets in (
-            ("hyperdx.dashboards.enabled=true", sa + ["clickstack.hyperdx.dashboards.enabled=true"]),
-            ("the dedicated-namespace form (includeReleaseNamespace false, namespaces [krateo-dashboards])",
-             sa + ["clickstack.hyperdx.dashboards.enabled=true", "clickstack.hyperdx.dashboards.includeReleaseNamespace=false",
-                   "clickstack.hyperdx.dashboards.namespaces={krateo-dashboards}"]),
-            ("hyperdx.enabled=false with the provisioner on (upstream never reads hyperdx.enabled)",
-             sa + ["clickstack.hyperdx.enabled=false", "clickstack.hyperdx.dashboards.enabled=true"]),
-            ("the cluster-wide form (namespaces [ALL])",
-             sa + ["clickstack.hyperdx.dashboards.enabled=true", "clickstack.hyperdx.dashboards.namespaces={ALL}"])):
+    print("\n== 3. the dashboard provisioner: one form, refused in every other")
+    ns = "krateo-dashboards"
+    by = by_key(docs)
+    check(("Namespace", "", ns) in by and by[("Namespace", "", ns)]["metadata"]["annotations"].get("helm.sh/resource-policy") == "keep",
+          f"Namespace {ns} renders with helm.sh/resource-policy: keep")
+    cm = by.get(("ConfigMap", ns, "krateo-slo-dashboard"))
+    check(cm is not None and cm["metadata"]["labels"].get("hyperdx.io/dashboard") == "true"
+          and list(cm["data"]) == ["cmp-performance-slos.json"], "one labelled dashboard ConfigMap in it, one .json key")
+    rbac_kinds = ("Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding", "ServiceAccount")
+    rbac = sorted((d["kind"], d["metadata"].get("namespace", "")) for d in docs if d["kind"] in rbac_kinds)
+    check(rbac == [("Role", ns), ("RoleBinding", ns), ("ServiceAccount", "")] or
+          rbac == [("Role", ns), ("RoleBinding", ns), ("ServiceAccount", "krateo-system")],
+          f"RBAC objects: a Role and RoleBinding in {ns} only, one ServiceAccount, no ClusterRole(Binding), nothing in krateo-system ({rbac})")
+    role = next(d for d in docs if d["kind"] == "Role")
+    check(role["rules"] == [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["list", "get", "watch"]}],
+          f"the Role grants list/get/watch on configmaps and nothing else ({role['rules']})")
+    containers = {c["name"]: c for c in src["spec"]["template"]["spec"]["containers"]}
+    check(list(containers) == ["app", "dashboard-watcher"], f"HyperDX's pod runs app and dashboard-watcher ({list(containers)})")
+    check(src["spec"]["template"]["spec"].get("serviceAccountName") == "krateo-clickstack", "the pod runs as ServiceAccount krateo-clickstack")
+    wenv = {e["name"]: e.get("value") for e in containers["dashboard-watcher"]["env"]}
+    check(wenv.get("NAMESPACE") == ns and wenv.get("LABEL") == "hyperdx.io/dashboard" and wenv.get("LABEL_VALUE") == "true",
+          f"the sidecar watches {ns} only, on the ConfigMap's label ({wenv.get('NAMESPACE')}, {wenv.get('LABEL')}={wenv.get('LABEL_VALUE')})")
+    check(env.get("DASHBOARD_PROVISIONER_ALL_TEAMS") == "true" and env.get("DASHBOARD_PROVISIONER_DIR") == "/dashboards"
+          and "DASHBOARD_PROVISIONER_TEAM_ID" not in env, "the app provisions every team from /dashboards")
+    for label, sets, needles in (
+            ("includeReleaseNamespace true", ["clickstack.hyperdx.dashboards.includeReleaseNamespace=true"],
+             ["includeReleaseNamespace must be explicitly false"]),
+            ("the release namespace in scope", ["clickstack.hyperdx.dashboards.namespaces={krateo-system}"],
+             ["must not hold the release namespace", "must be sloDashboard.namespace"]),
+            ("[ALL]", ["clickstack.hyperdx.dashboards.namespaces={ALL}"], ["must not be [ALL]"]),
+            ("a second namespace", ["clickstack.hyperdx.dashboards.namespaces={krateo-dashboards,other}"], ["exactly one namespace"]),
+            ("a namespace that is not sloDashboard.namespace", ["clickstack.hyperdx.dashboards.namespaces={other}"], ["must be sloDashboard.namespace"]),
+            ("no namespace", ["clickstack.hyperdx.dashboards.namespaces={}"], ["exactly one namespace", "at least one entry", "non-empty namespace names"]),
+            ("sloDashboard.namespace the release namespace", ["sloDashboard.namespace=krateo-system",
+                                                              "clickstack.hyperdx.dashboards.namespaces={krateo-system}"],
+             ["must not hold the release namespace", "must not be the release namespace"]),
+            ("rbac.create false", ["clickstack.hyperdx.dashboards.rbac.create=false"], ["rbac.create must stay true"]),
+            ("inline configMaps", ["clickstack.hyperdx.dashboards.configMaps.x\\.json={}"], ["configMaps must stay empty", "must be a JSON string", "inline dashboards are created"]),
+            ("DASHBOARD_PROVISIONER_TEAM_ID in deployment.env", ["clickstack.hyperdx.deployment.env[0].name=DASHBOARD_PROVISIONER_TEAM_ID",
+                                                                 "clickstack.hyperdx.deployment.env[0].value=abc"],
+             ["must not set DASHBOARD_PROVISIONER_", "must contain MONGO_URI", "MONGO_URI from secretKeyRef"]),
+            ("no ServiceAccount", ["clickstack.hyperdx.serviceAccount.create=false"], ["serviceAccount.create must be true", "needs a ServiceAccount"]),
+            ("the dashboard on with the provisioner off", ["clickstack.hyperdx.dashboards.enabled=false"],
+             ["sloDashboard.enabled needs clickstack.hyperdx.dashboards.enabled"]),
+            ("hyperdx.enabled=false does not switch it off", ["clickstack.hyperdx.enabled=false",
+                                                             "clickstack.hyperdx.dashboards.includeReleaseNamespace=true"],
+             ["includeReleaseNamespace must be explicitly false"])):
         rc, _, err = helm_template(chart, *sets)
-        check(rc != 0 and "must stay false in this release" in err, f"{label}: the guard refuses the render"
-              + ("" if rc != 0 else " (it rendered)") + ("" if rc == 0 or "must stay false" in err else f" ({err[:200]})"))
-    rc, rdocs, err = helm_template(chart, *sa, "clickstack.clickstack.dashboards.enabled=true")
-    names = [c["name"] for d in rdocs if d["kind"] == "Deployment" and d["metadata"]["name"] == "krateo-clickstack"
-             for c in d["spec"]["template"]["spec"]["containers"]]
-    check(rc == 0 and names == ["app"],
-          f"the renamed key alone does not turn it on: the legacy key (false) wins (rendered={rc == 0}, containers {names})")
+        check(rc != 0 and any(n in err for n in needles), f"{label}: the render is refused"
+              + ("" if rc != 0 else " (it rendered)") + ("" if rc == 0 or any(n in err for n in needles) else f" (other error: {err[:240]})"))
+    rc, rdocs, err = helm_template(chart, "clickstack.clickstack.dashboards.namespaces={ALL}")
+    wn = [{e["name"]: e.get("value") for e in c["env"]}.get("NAMESPACE") for d in rdocs if d["kind"] == "Deployment"
+          and d["metadata"]["name"] == "krateo-clickstack" for c in d["spec"]["template"]["spec"]["containers"] if c["name"] == "dashboard-watcher"]
+    check(rc == 0 and wn == [ns], f"the renamed key cannot widen the scope: the legacy key wins (rendered={rc == 0}, watcher NAMESPACE {wn})")
+    rc, off_docs, err = helm_template(chart, "clickstack.hyperdx.dashboards.enabled=false", "sloDashboard.enabled=false")
+    leftovers = sorted((d["kind"], d["metadata"]["name"]) for d in off_docs if d["kind"] in ("Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding", "Namespace")
+                       or d["metadata"]["name"] == "krateo-slo-dashboard")
+    off_pod = next(d for d in off_docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "krateo-clickstack")["spec"]["template"]["spec"]
+    check(rc == 0 and not leftovers and [c["name"] for c in off_pod["containers"]] == ["app"],
+          f"both off: no Namespace, ConfigMap, Role or RoleBinding, one container (the ServiceAccount stays: its own value) ({rc == 0}, {leftovers})")
 
     print("\n== 4. the app image")
     app = src["spec"]["template"]["spec"]["containers"][0]["image"]
@@ -202,7 +243,9 @@ def main():
         new = sorted(k for k in n if k not in o and k[0] != "Secret")
         print(f"     changed (Secrets not compared, they hold generated values): {[f'{k[0]}/{k[2]}' for k in changed]}")
         print(f"     removed: {[f'{k[0]}/{k[2]}' for k in gone]}  added: {[f'{k[0]}/{k[2]}' for k in new]}")
-        check(not gone and not new, "no object removed or added")
+        added = sorted((k[0], k[1] or "-", k[2]) for k in new)
+        check(not gone and sorted(k[0] for k in new) == ["ConfigMap", "Namespace", "Role", "RoleBinding", "ServiceAccount"],
+              f"no object removed; added exactly the dashboard's Namespace, ConfigMap, ServiceAccount, Role, RoleBinding ({added})")
         workloads = [k for k in changed if k[0] in ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob")]
         for k in changed_cr:
             check({kk: vv for kk, vv in o[k].items() if kk != "metadata"} == {kk: vv for kk, vv in n[k].items() if kk != "metadata"},

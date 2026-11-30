@@ -1,0 +1,67 @@
+{{- /*
+  The 12 tiles of the dashboard "CMP performance SLOs", in the order and layout of the dashboard on
+  krateo-057 (12 columns; x, y, w, h in grid units). `kind` is the marker the tile's statement carries in
+  files/sli-span-metrics.sql: SERIES for an SLI tile, DIAGNOSTIC for one that is not (the two RUM-ingest
+  counters, and the abandoned share, which is read from SAMPLED traces and is not an SLI). Titles are
+  verbatim from 057.
+*/ -}}
+{{- define "krateo-observability.sloTileList" -}}
+- {id: page-load-p95, kind: SERIES, "x": 0, "y": 0, "w": 8, "h": 3, title: "Page load p95 (ms) — krateo.page.load (target 2 s)"}
+- {id: rum-attributes-dropped, kind: DIAGNOSTIC, "x": 8, "y": 0, "w": 4, "h": 3, title: "RUM attributes dropped by snowplow"}
+- {id: composition-open-p95, kind: SERIES, "x": 0, "y": 3, "w": 4, "h": 3, title: "Composition open p95 (ms) (target 2 s)"}
+- {id: form-submit-p95, kind: SERIES, "x": 4, "y": 3, "w": 4, "h": 3, title: "Form submit p95 (ms) (target 2 s)"}
+- {id: rum-spans-dropped-name, kind: DIAGNOSTIC, "x": 8, "y": 3, "w": 4, "h": 3, title: "RUM spans dropped for their NAME (a naming mistake if > 0)"}
+- {id: page-publish-p95, kind: SERIES, "x": 0, "y": 6, "w": 4, "h": 3, title: "Page publish p95 (ms) (target 2 s)"}
+- {id: widget-fetch-failure-share, kind: SERIES, "x": 4, "y": 6, "w": 4, "h": 3, title: "Widget fetch failure share (5xx or no response; 4xx is not a failure)"}
+- {id: widget-fetch-4xx, kind: SERIES, "x": 8, "y": 6, "w": 4, "h": 3, title: "Widget fetch 4xx (shown, not counted as failures)"}
+- {id: api-p95, kind: SERIES, "x": 0, "y": 9, "w": 6, "h": 3, title: "snowplow p95 (ms), all routes — Server spans (target 500 ms)"}
+- {id: api-failure-share, kind: SERIES, "x": 6, "y": 9, "w": 6, "h": 3, title: "snowplow failure share (5xx or no response)"}
+- {id: sli-spans-by-name, kind: SERIES, "x": 0, "y": 12, "w": 6, "h": 3, title: "SLI spans counted, by span name (the traffic behind every SLI)"}
+- {id: abandoned-share, kind: DIAGNOSTIC, "x": 6, "y": 12, "w": 6, "h": 3, title: "Abandoned share per action, from SAMPLED traces (a sudden fall with steady traffic = the flag broke)"}
+{{- end -}}
+
+{{- /*
+  One tile's query, from the statement under its marker in files/sli-span-metrics.sql (a copy of
+  ops/slo-alert/sli-span-metrics.sql). Takes the lines that are not comments, drops blank lines and the
+  final `;`, and changes nothing else but the three parameters: HyperDX supplies the window and the
+  bucket as {startDateMilliseconds:Int64}, {endDateMilliseconds:Int64} and {intervalSeconds:Int64}.
+  tests/slo-dashboard-sql-docker.py does the same in Python and holds the two equal.
+  Call with (dict "id" <tile id> "kind" <marker kind> "Files" $.Files).
+*/ -}}
+{{- define "krateo-observability.sloTileSQL" -}}
+{{- $found := "" -}}
+{{- range $piece := regexSplit "(?m)^-- === " ($.Files.Get "files/sli-span-metrics.sql") -1 -}}
+{{- if hasPrefix (printf "%s tile=%s ===\n" $.kind $.id) $piece -}}
+{{- $found = $piece -}}
+{{- end -}}
+{{- end -}}
+{{- if not $found -}}
+{{- fail (printf "files/sli-span-metrics.sql has no `-- === %s tile=%s ===` statement" $.kind $.id) -}}
+{{- end -}}
+{{- $body := regexReplaceAll "^[^\n]*\n" $found "" -}}
+{{- $body = regexReplaceAll "(?m)^[ \t]*--[^\n]*(\n|$)" $body "" -}}
+{{- $body = regexReplaceAll "(?m)^[ \t]*\n" $body "" -}}
+{{- $body = $body | trim | trimSuffix ";" -}}
+{{- $body = replace "{start:DateTime64(9)}" "fromUnixTimestamp64Milli({startDateMilliseconds:Int64})" $body -}}
+{{- $body = replace "{end:DateTime64(9)}" "fromUnixTimestamp64Milli({endDateMilliseconds:Int64})" $body -}}
+{{- $body = replace "{step:UInt32}" "{intervalSeconds:Int64}" $body -}}
+{{- $body -}}
+{{- end -}}
+
+{{- /*
+  The dashboard file HyperDX's provisioner reads (DashboardWithoutIdSchema, common-utils types.ts at
+  app 2.46.0). Raw SQL tiles (configType: sql) take no source: they name their tables, so the one
+  variable they need is the CONNECTION, `$conn`, which savedFilterValues seeds by NAME (HyperDX resolves
+  a connection by id or name in the browser, useDashboardFilters.tsx), so no id is written here.
+*/ -}}
+{{- define "krateo-observability.sloDashboardJSON" -}}
+{{- $tiles := list -}}
+{{- range $t := (include "krateo-observability.sloTileList" . | fromYamlArray) -}}
+{{- $sql := include "krateo-observability.sloTileSQL" (dict "id" $t.id "kind" $t.kind "Files" $.Files) -}}
+{{- $cfg := dict "configType" "sql" "name" $t.title "displayType" "line" "connection" "$conn" "sqlTemplate" $sql -}}
+{{- $tiles = append $tiles (dict "id" $t.id "x" $t.x "y" $t.y "w" $t.w "h" $t.h "config" $cfg) -}}
+{{- end -}}
+{{- $conn := dict "id" "conn" "type" "CONNECTION" "name" "ClickHouse connection" "variableName" "conn" "minSelections" 1 "maxSelections" 1 "isBroadcastEnabled" false "isVariableEnabled" true -}}
+{{- $saved := dict "type" "variable" "name" "conn" "values" (list .Values.sloDashboard.connection) -}}
+{{- dict "name" .Values.sloDashboard.name "tags" (list "slo" "cmp") "tiles" $tiles "filters" (list $conn) "savedFilterValues" (list $saved) | toPrettyJson -}}
+{{- end -}}
