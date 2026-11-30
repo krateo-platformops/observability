@@ -4,6 +4,9 @@
 # pull request also its title, body and commit messages. Id-shaped tokens that are really a
 # variable, a code or a name live in hack/public-text-allowlist.txt, each with its reason.
 #
+# The same scan fails on a git conflict marker (a line starting with seven angle brackets and a
+# space) in any tracked file.
+#
 # It is a separate workflow on purpose. lint.yaml is the org-wide canonical chart-repo lint,
 # identical across every krateo-* chart repo.
 
