@@ -1,0 +1,22 @@
+{{- if .Values.sloDashboard.enabled }}
+{{- /*
+  The dashboard, as a ConfigMap HyperDX's dashboard watcher copies to /dashboards and its provisioner
+  upserts by name (matched on {name, team, provisioned: true}, every minute, never deleted). The label
+  is the one the watcher selects on (hyperdx.io/dashboard: "true", clickstack's dashboardLabelKey).
+  templates/_slo-dashboard.tpl builds the JSON; templates/hyperdx-dashboards-guard.yaml refuses the
+  render if the provisioner is not confined to this namespace.
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: krateo-slo-dashboard
+  namespace: {{ .Values.sloDashboard.namespace }}
+  labels:
+    hyperdx.io/dashboard: "true"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: observability
+    app.kubernetes.io/part-of: krateo-observability-stack
+data:
+  cmp-performance-slos.json: |
+{{ include "krateo-observability.sloDashboardJSON" . | indent 4 }}
+{{- end }}

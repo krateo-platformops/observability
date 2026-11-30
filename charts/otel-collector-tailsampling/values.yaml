@@ -109,10 +109,29 @@ opentelemetry-collector:
         limit_percentage: 80
         spike_limit_percentage: 25
       tail_sampling:
-        # How long after a trace's FIRST span the decision is taken. The portal path's spans
-        # (gateway, snowplow, api-steps) all end within a request, so 30s covers slow requests with
-        # margin.
-        decision_wait: 30s
+        # WHEN A TRACE IS DECIDED (0.1.20). Slot = min(first span + decision_wait, root arrival +
+        # decision_wait_after_root_received). Source, contrib v0.158.0 tailsamplingprocessor: a "root"
+        # is ANY span with an empty ParentSpanID in an incoming batch (processor.go:1229); each one
+        # re-runs MoveToEarlierBatch, which only ever moves the slot earlier (processor.go:1000-1001,
+        # idbatcher/id_batcher.go:103-128); a trace whose root never arrives is decided at first span +
+        # decision_wait. A span arriving after the decision follows the cached decision
+        # (decision_cache below; processor.go processCachedTrace): kept if kept, dropped if dropped.
+        # WHY 120s: decision_wait was 30s, shorter than some traces. A core-provider reconcile of a
+        # deleting CompositionDefinition lasts ~35s; its root `reconcile` span, which carries
+        # provider_runtime.acted=true (the provider-acted rule), ended after the decision on the early
+        # spans, so the rule missed and the whole trace was dropped (the 2026-11-29 disposable-cluster capture, #711).
+        # krateo-057, 7 days of KEPT traces (a lower bound: dropped ones are not stored): p99.9 58.2s;
+        # the longest sampled-service trace 70s (core-provider). 120s covers that with margin.
+        # WHY 30s AFTER ROOT: without it every trace waits 120s. The root normally ends last, so 30s after
+        # it keeps the window for children that end after the root (a child ending 20s after is kept:
+        # tests/tailsampling-wait-docker.py) and decides the usual trace ~30s after its root, as today.
+        # 5s was rejected: 9 of 241 kept krateo-frontend traces had children ending over 5s after the
+        # root, up to 1,002s; a not-yet-matching trace would be cached as dropped at root+5s.
+        # SIZE (not changed: num_traces 50000, 512Mi): 3.0 new traces/s on krateo-057 x 120s = about 360
+        # traces resident at worst, bursts about 3x (1,100); the usual trace is held ~30s (about 90).
+        # The 120s only holds traces whose root is late or never comes.
+        decision_wait: 120s
+        decision_wait_after_root_received: 30s
         # Upper bound on traces held in memory at once; the oldest are decided early beyond it.
         num_traces: 50000
         expected_new_traces_per_sec: 50
@@ -240,34 +259,6 @@ opentelemetry-collector:
                 - >-
                   span.name == "reconcile" and span.attributes["provider_runtime.acted"] == true
                   and IsMatch(resource.attributes["service.name"], "^(krateo-alert-provider|core-provider|git-provider|incident-provider)$")
-          # A credential-use Acquire that DEGRADED (Diego, 2026-11-22, provider-runtime#125): an
-          # established holder's Acquire ended outcome=degraded, from `fail` (provider-runtime
-          # v1.22.0 pkg/credentialuse/acquire.go:438-446; mapped at pkg/reconciler/credentialuse.go:942-943)
-          # in one of four cases. Deleting: the named Secret is Terminating without this holder's
-          # finalizer, so the finalizer patch gets the 422 (acquire.go:850-856; classify.go:26-30,
-          # :150-151). Refused: that finalizer patch is refused by RBAC 403, an admission webhook or
-          # a VAP, or fails another way (acquire.go:857-860, reason = the class name). Announce: the
-          # write of the holder record fails other than with a conflict, including the write that
-          # drops withdrawn refs, or the context ends while withdrawals are pending (acquire.go:476-477,
-          # :735-739; kept.go:131-135, :152-161). Disown: the live read of the Disown switch fails
-          # (acquire.go:807-809). Not degraded, outcome ok with an unheld reason: Missing,
-          # NotConsented, ConsentWithdrawn, ConsentUnreadable (acquire.go:845-847, :703-714).
-          # provider-runtime puts one `credentialuse.acquire` event on the `reconcile` root per pass
-          # that runs Acquire (pkg/reconciler/credentialuse.go), and a degraded pass still ends OK,
-          # so without this rule it would be stored at 5% like a routine pass. The other outcomes
-          # need no rule here: must_not_connect ends the root with status Error (kept above;
-          # provider-runtime#150), conflict is a write race that requeues like k8s.conflict at every
-          # other step (sampled), and ok is routine (sampled).
-          # Not scoped by service: only provider-runtime emits this event, and a provider outside the
-          # sampled list is kept whole anyway. Matches nothing until a provider enables credential-use.
-          - name: credentialuse-degraded
-            type: ottl_condition
-            ottl_condition:
-              error_mode: ignore
-              spanevent:
-                - >-
-                  spanevent.name == "credentialuse.acquire"
-                  and spanevent.attributes["provider_runtime.credentialuse.outcome"] == "degraded"
           # An audited write (installer#415; Diego): the shared krateo-platformops/audit library
           # (v0.4.0, used by snowplow and rest-dynamic-controller) sets krateo.audit.recorded=true on the
           # request's Server span once the audit record is handed to the log pipeline. Keeping those
