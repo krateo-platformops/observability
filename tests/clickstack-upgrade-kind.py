@@ -590,7 +590,7 @@ SANDBOX_QUERY = None  # files/sandbox-verdict.sql of the chart under test (main 
 
 
 def _strip_sandbox_verdict(old, new):
-    """0.1.72 (W2, the sandbox verdict). containerTemplate.env gains CLICKHOUSE_USER_SANDBOX_READER_SHA256 (Secret
+    """0.1.72 (the sandbox verdict). containerTemplate.env gains CLICKHOUSE_USER_SANDBOX_READER_SHA256 (Secret
     sandbox-reader, key password_sha256_hex); extraUsersConfig.users gains sandbox-reader (@from_env hash, profile
     sandbox_reader, ONE grants item: SELECT on the three metric tables, and the row filter on the histogram table);
     extraUsersConfig.profiles gains sandbox_reader; extraConfig.http_handlers.rule gains exactly ONE rule, right after
@@ -861,7 +861,7 @@ def self_test():
         ("gateway-writer: an unrelated field changed", "clickhouse", ch_old, gw_new(lambda n: n.update({"replicas": 2})), GW, False),
         ("gateway-writer: present but not named", "clickhouse", ch_old, gw_new(), [], False),
         ("gateway-writer: named, no change", "clickhouse", ch_old, ch_old, GW, False),
-        # planted controls for sandbox-verdict (W2): the exact change passes, every deviation is refused
+        # planted controls for sandbox-verdict: the exact change passes, every deviation is refused
         ("sandbox-verdict: exactly the four intended changes", "clickhouse", ch_old, sb_new(), SB, True),
         ("sandbox-verdict: together with gateway-writer", "clickhouse", ch_old, both(), GW + SB, True),
         ("sandbox-verdict: both present, only gateway-writer named", "clickhouse", ch_old, both(), GW, False),

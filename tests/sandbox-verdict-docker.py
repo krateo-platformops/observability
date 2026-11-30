@@ -274,7 +274,12 @@ def qs(oas_params, run, svc, declared_literal, deadline):
 
 def one_row(body):
     lines = [l for l in body.split("\n") if l.strip()]
-    return json.loads(lines[0]) if len(lines) == 1 else None
+    if len(lines) != 1:
+        return None
+    try:
+        return json.loads(lines[0])
+    except ValueError:  # ClickHouse's error text is not JSON
+        return None
 
 
 def verdict_case(srv, validator, name, run, rows, declared, deadline, want, reasons, svc=SVC, observed=None, health_want=None,
@@ -475,7 +480,6 @@ def run_checks(srv, oas, validator):
     r = rid()
     vc("isolation: the same run id under another service is another run", r, good(r, svc="svc-other"), "pending",
        [("", "health_missing")] + [(d[0], "declared_missing") for d in D])
-    r = rid()
     vc("isolation: that other service's own call passes", r, [], "pass", [], svc="svc-other")
     r = rid()
     vc("a metric name with a quote in the declared literal is data, not SQL", r, [], "pending",

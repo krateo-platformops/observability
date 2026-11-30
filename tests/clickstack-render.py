@@ -39,7 +39,7 @@ What it holds:
          CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (secretKeyRef gateway-writer / password_sha256_hex) and
          spec.settings.extraUsersConfig.users gains gateway-writer (password_sha256_hex @from_env, profile default,
          ONE grants item: INSERT on otel_metrics_gauge, otel_metrics_sum and otel_metrics_histogram);
-         and, for the sandbox verdict (W2), spec.containerTemplate.env gains CLICKHOUSE_USER_SANDBOX_READER_SHA256 (secretKeyRef
+         and, for the sandbox verdict, spec.containerTemplate.env gains CLICKHOUSE_USER_SANDBOX_READER_SHA256 (secretKeyRef
          sandbox-reader / password_sha256_hex), extraUsersConfig.users gains sandbox-reader (@from_env hash, profile
          sandbox_reader, ONE grants item: SELECT on the three metric tables, and the row filter on the histogram table),
          extraUsersConfig.profiles gains sandbox_reader, and extraConfig.http_handlers.rule gains exactly one rule, right
