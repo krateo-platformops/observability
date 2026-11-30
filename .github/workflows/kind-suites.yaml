@@ -5,7 +5,7 @@
 #
 #   audit-worm-e2e    charts/krateo-audit-worm/tests/e2e-kind.sh
 #   slo-rollup-e2e    charts/krateo-slo-rollup/tests/e2e-kind.sh
-#   clickstack-upgrade tests/clickstack-upgrade-kind.py (creates its own kind cluster; two old charts)
+#   clickstack-upgrade tests/clickstack-upgrade-kind.py (creates its own kind cluster; three old charts)
 #   slo-dashboard      tests/slo-dashboard-kind.py (creates its own kind cluster): the dashboard provisioner
 #                      upserts the chart's dashboard, a decoy ConfigMap is not read, invalid JSON is reported
 #   tenant shipper     tests/tenant-shipper-kind.py, in check-tenant-shipper-kind.yaml (weekly, by hand, and on
@@ -69,6 +69,8 @@ jobs:
         uses: azure/setup-helm@v5
         with:
           version: v3.19.0
+      - name: The ClickHouse spec comparison refuses what it should (no cluster)
+        run: python3 tests/clickstack-upgrade-kind.py --self-test
       - name: Install kind
         uses: helm/kind-action@v1
         with:
@@ -83,9 +85,16 @@ jobs:
   clickstack-upgrade:
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    # Two old charts, one job each: 0.1.48 (the release the suite was written from; HyperDX 2.35.0) and
-    # 0.1.64 (the release before clickstack 3.8.0; HyperDX 2.39.1). The second carries every ClickHouse
-    # change up to 0.1.65, so ClickHouse, Keeper and MongoDB must not restart and their specs must not move.
+    # Three old charts, one job each, each with the expectation its release implies:
+    #   0.1.48 (the release the suite was written from; HyperDX 2.35.0): no flags, so the ClickHouse
+    #     pod may or may not roll and the report says which.
+    #   0.1.64 (the release before clickstack 3.8.0; HyperDX 2.39.1): carries every ClickHouse change
+    #     up to 0.1.65 but not 0.1.68's close-default switch, which adds the CLICKHOUSE_USER_DEFAULT_SHA256_OPEN
+    #     env entry and the `default` user on purpose. So ClickHouse restarts exactly once and its spec
+    #     differs only by those two additions (--expect-default-user-roll); Keeper and MongoDB must not
+    #     restart or move.
+    #   0.1.68 (HyperDX 2.46.0): already carries the default user, so ClickHouse, Keeper and MongoDB
+    #     must not restart and their specs must not move (--expect-no-restart).
     strategy:
       fail-fast: false
       matrix:
@@ -95,6 +104,9 @@ jobs:
             flags: ""
           - old: d41ee9ddcafcc082a014558659afa0ab434372ed
             old-tag: "2.39.1"
+            flags: "--expect-default-user-roll"
+          - old: 7f9537a1ba03a877c40acdb1571a1784ddd6c715
+            old-tag: "2.46.0"
             flags: "--expect-no-restart"
     steps:
       - uses: actions/checkout@v7
