@@ -386,6 +386,13 @@
                 ],
                 "description": "core ships whenever defaultAlerts.enabled; extended also requires defaultAlerts.extended. Absent is treated as core."
               },
+              "signal": {
+                "type": "string",
+                "enum": [
+                  "containerLogs"
+                ],
+                "description": "Where the rule's signal comes from, when that is a source some installs lack: containerLogs = container stdout/stderr collected by filelog (ResourceAttributes['telemetry.source'] = ''). Such a rule is not rendered when defaultAlerts.containerLogs is false. Absent: not gated."
+              },
               "metricRef": {
                 "type": "string",
                 "minLength": 1,
@@ -462,6 +469,10 @@
               }
             }
           }
+        },
+        "containerLogs": {
+          "type": "boolean",
+          "description": "false on installs whose collector does not collect container logs (e.g. the child collector in deployment mode with presets.logsCollection: false); every default rule whose signal is container stdout/stderr (signal: containerLogs) is then not rendered, rather than false-firing (below) or going blind (above). Default true."
         },
         "extended": {
           "type": "boolean",
