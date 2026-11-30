@@ -139,6 +139,13 @@ def helm(*a, ns=None, kubeconfig=None, **kw):
     return run("helm", "--kubeconfig", KC, "--kube-context", f"kind-{CLUSTER}", *(["-n", ns] if ns else []), *a, **kw)
 
 
+def ensure_ns(name, kube=None):
+    """Create a namespace if it is not there (a vcluster child already has krateo-system, for one)."""
+    kube = kube or kh
+    if kube("get", "ns", name, check_=False).returncode != 0:
+        kube("create", "ns", name)
+
+
 def wait(fn, what, timeout=180, every=3):
     end = time.monotonic() + timeout
     last = None
@@ -344,7 +351,7 @@ def np_enforced():
     """True when the CNI enforces NetworkPolicy, by a canary on its own pods: a server that a client reaches, a default-deny
     ingress policy, and a client that must then not reach it. False when it still can; None when the canary could not run."""
     ns = "np-canary"
-    kh("create", "ns", ns, check_=False)
+    ensure_ns(ns)
     srv = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "srv", "namespace": ns, "labels": {"app": "srv"}},
            "spec": {"containers": [{"name": "c", "image": PINS["busybox"], "command": ["sh", "-c", "while true; do echo ok | nc -l -p 8080; done"]}]}}
     apply(srv)
@@ -403,12 +410,12 @@ def main():
         info("kind with Calico")
         make_cluster()
         for n, (labels, ann) in NAMESPACES.items():
-            kh("create", "ns", n)
+            ensure_ns(n)
             for k, v in labels.items():
                 kh("label", "ns", n, f"{k}={v}")
             for k, v in ann.items():
                 kh("annotate", "ns", n, f"{k}={v}")
-        kh("create", "ns", SYS)
+        ensure_ns(SYS)
 
         # --- ClickHouse (host): the chart's user, the exporter's own tables made by an admin one-shot ------------------
         entry, ref, data, _y = gateway_writer_from_chart(root)
@@ -460,7 +467,7 @@ def main():
         helm("upgrade", "--install", CHILD["name"], "vcluster", "--repo", "https://charts.loft.sh", "--version", PINS["vcluster"],
              "-n", CHILD["ns"], "-f", str(vals), "--wait", "--timeout", "600s")
         check(bool(connect_child()), "the vcluster child's API answers")
-        kc("create", "ns", SYS)
+        ensure_ns(SYS, kc)
         ch_child = clickhouse_objects(SYS, {"password_sha256_hex": "0" * 64, "profile": "default"}, {"name": "unused", "key": "k"},
                                       {"k": "v"}, yaml, name="ch")
         # A stand-in for the child's own ClickHouse: the child collector's default exporters need a ClickHouse and the
