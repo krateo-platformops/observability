@@ -106,7 +106,7 @@ top-level `global` propagates into clickstack and all its subcharts
   [clickhouse-disk-full.md](clickhouse-disk-full.md). Its password is in Secret `clickhouse-chops-credentials`
   (`username`, `password`), generated once and kept. Do not set `users.chops.password_sha256_hex` in
   componentValues: the render fails on an inline hash for any chart user.
-- **The `default` switch** (`0.1.69`): `global.clickhouseDefaultUser.closed`, `false` unless set. OPEN
+- **The `default` switch** (`0.1.68`): `global.clickhouseDefaultUser.closed`, `false` unless set. OPEN
   (`false`): `default` as it has been, any host, all privileges, and it asks for no password (its hash is
   that of the empty string, so a client that sends a non-empty password is refused, 516). CLOSED (`true`):
   the password in Secret `clickhouse-default-password` (`username`, `password`, `password_sha256_hex`,
@@ -116,7 +116,7 @@ top-level `global` propagates into clickstack and all its subcharts
   shows no `default` query from a network address. It sits under `global` because clickstack renders the
   ClickHouseCluster spec through `tpl` in its own context; the switch changes only leaf values of
   `users.default` (the `@from_env` name, the networks, the grant statement), and both hash variables are
-  always on the pod, so flipping it is a users.d hot reload with no ClickHouse restart. `0.1.69`'s own
+  always on the pod, so flipping it is a users.d hot reload with no ClickHouse restart. `0.1.68`'s own
   upgrade adds `CLICKHOUSE_USER_DEFAULT_SHA256_OPEN` to the pod and rolls ClickHouse once. `default` is
   declared with `@replace`: merged with the operator's own `default` (no_password) ClickHouse would see two
   password kinds and not start. With CLOSED, `kubectl exec ... clickhouse-client` needs `--user exec_reader`
@@ -124,7 +124,7 @@ top-level `global` propagates into clickstack and all its subcharts
 - **In-pod reads** (`0.1.58`): `kubectl exec <clickhouse pod> -c clickhouse-server -- clickhouse-client --user exec_reader`.
   No password, accepted only from inside the pod (a port-forward counts as inside). SELECT on `default` and
   `system`, SHOW ACCESS, 30 s, 4 threads, 4 GiB, 8 at a time; `--readonly=1` is accepted. Use it instead of
-  `default`, which the `0.1.69` switch can close.
+  `default`, which the `0.1.68` switch can close.
 - **Portal endpoint** (`0.1.57`): Secret `clickhouse-portal-endpoint` in the release namespace, with
   `server-url`, `username` and `password` of `snowplow_reader`, the shape snowplow reads an `endpointRef`
   in. The portal chart names it; nothing else reads it. The password is the user's own Secret's.
@@ -159,7 +159,7 @@ top-level `global` propagates into clickstack and all its subcharts
   `otel_writer` needs SELECT on `otel_traces` and `krateo_audit`: the two materialized views have no
   definer and push with the inserter's rights, so without it the source row commits and the view's
   copy is refused. `clickhouse-default-password` and `CLICKHOUSE_USER_DEFAULT_SHA256` have shipped
-  since `0.1.42`; `0.1.69` reads them (see the `default` switch below).
+  since `0.1.42`; `0.1.68` reads them (see the `default` switch below).
   `tests/clickhouse-users-docker.py` (workflow `check-clickhouse-users`) checks the rendered config
   and loads it into ClickHouse 26.10.3.7.
 - **`usage_collector` and the `cmp` database** (`0.1.47`): the user for the CMP team's cmp-usage-collector,

@@ -13,7 +13,7 @@
      sha256 of the password; no generated password appears in the ClickHouseCluster CR;
    - app and otelcollector are untouched (no defaultUserPassword), and otel-clickhouse-credentials
      still names otelcollector: no client is switched;
-   - `default` (0.1.69): the switch global.clickhouseDefaultUser.closed, off by default. Rendered in
+   - `default` (0.1.68): the switch global.clickhouseDefaultUser.closed, off by default. Rendered in
      both positions: OPEN reads the empty-string hash from CLICKHOUSE_USER_DEFAULT_SHA256_OPEN, any
      host, GRANT ALL with grant option; CLOSED reads the Secret's hash through
      CLICKHOUSE_USER_DEFAULT_SHA256, ::1 and 127.0.0.1, GRANT ALL without grant option; one grants

@@ -370,7 +370,7 @@ type: application
 # dashboard-watcher sidecar and a volume; nothing else restarts. New values: sloDashboard.*,
 # clickstack.hyperdx.dashboards.{enabled, includeReleaseNamespace, namespaces},
 # clickstack.hyperdx.serviceAccount.create.
-# 0.1.69: the switch that closes ClickHouse's `default` user, global.clickhouseDefaultUser.closed, off. OPEN
+# 0.1.68: the switch that closes ClickHouse's `default` user, global.clickhouseDefaultUser.closed, off. OPEN
 # (false) is today's `default`: any host, no password asked (users.default now reads the hash of the empty
 # string, so a client that sends a NON-empty password is refused, 516; none is known to), all privileges.
 # CLOSED (true): the password in Secret clickhouse-default-password (shipped since 0.1.42, generated once and
@@ -378,10 +378,9 @@ type: application
 # grants item. The switch is under `global` because clickstack renders the spec through tpl in its own
 # context, where a parent's top-level key is not visible. It changes only leaf values of users.default
 # (the @from_env variable name, the networks, the grant statement); both variables are on the pod, so a flip
-# is a users.d hot reload. 0.1.69 itself adds the OPEN variable to containerTemplate.env: it ROLLS ClickHouse
+# is a users.d hot reload. 0.1.68 itself adds the OPEN variable to containerTemplate.env: it ROLLS ClickHouse
 # once. The installer turns the switch on only after system.query_log shows zero network `default` queries.
-# 0.1.68 is held by observability#249; the merge order decides the final numbers.
-version: 0.1.69
+version: 0.1.68
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

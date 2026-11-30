@@ -120,7 +120,7 @@ Krateo additions rendered by THIS chart's own templates
   `snowplow_reader`, `analyst`, `mcp_reader`, `nightly_reader`, `audit_sealer`, `audit_verifier`,
   `otel_writer` (`clickhouse-otel-writer-credentials`), `hyperdx`, `slo_rollup` and (`0.1.47`)
   `usage_collector`, all named `clickhouse-<user>-credentials`, and (`0.1.63`) `chlog-writer` (Secret `chlog-writer`, a short name on purpose), plus `clickhouse-default-password` for `default`'s password
-  (read only while `global.clickhouseDefaultUser.closed` is true, `0.1.69`). The password is generated on first install and kept
+  (read only while `global.clickhouseDefaultUser.closed` is true, `0.1.68`). The password is generated on first install and kept
   on upgrade (lookup). ClickHouse reads only the hash, through `containerTemplate.env`.
 - **`krateo-clickstack-app-lb` LoadBalancer Service** (`hyperdx-loadbalancer.yaml`, gated on
   `hyperdxLoadBalancer.enabled`) — an ADDITIONAL Service exposing the HyperDX UI on port
