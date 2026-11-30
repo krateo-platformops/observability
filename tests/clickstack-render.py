@@ -44,8 +44,17 @@ What it holds:
          sandbox_reader, ONE grants item: SELECT on the three metric tables, and the row filter on the histogram table),
          extraUsersConfig.profiles gains sandbox_reader, and extraConfig.http_handlers.rule gains exactly one rule, right
          after /events: GET /sandbox-verdict, a predefined_query_handler whose query is files/sandbox-verdict.sql;
+         and, for the billing views, spec.containerTemplate.env gains CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256 (secretKeyRef
+         billing-mv-definer / password_sha256_hex), extraUsersConfig.users gains billing-mv-definer (@from_env hash, profile
+         default, ONE grants item: SELECT on the two source metric tables, INSERT on the two targets), extraUsersConfig.profiles
+         gains ingest (`default` plus materialized_views_ignore_errors = 1), users.otel_writer.profile and
+         users.gateway-writer.profile move from default to ingest (nothing else of those users changes), and
+         extraConfig.startup_scripts.scripts keeps its first script (the cmp database) and gains exactly six after it: the
+         showback database, the two target tables and the three views (every one CREATE ... IF NOT EXISTS; the DDL itself is
+         held by tests/billing-views-docker.py);
        - Secrets gateway-writer, sandbox-reader (username, password, password_sha256_hex) and clickhouse-sandbox-endpoint
-         (server-url, username, password) are new (Secrets are never printed; only their names and key sets). No other
+         (server-url, username, password) and billing-mv-definer (username, password, password_sha256_hex) are new (Secrets are
+         never printed; only their names and key sets). No other
          Secret gains or loses a key.
      Controls: the new Secret missing a key, an extra change in an object that is not expected to change (the watcher's
      memory request), a changed value at the expected user (its profile), a changed value elsewhere in ClickHouse (logger
@@ -58,6 +67,7 @@ What it holds:
 import argparse
 import json
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -287,7 +297,7 @@ def main():
 
         CH = ("ClickHouseCluster", "", "krateo-clickstack-clickhouse")
         GW_ENV = "CLICKHOUSE_USER_GATEWAY_WRITER_SHA256"
-        GW_USER = {"password_sha256_hex": {"@from_env": GW_ENV}, "profile": "default",
+        GW_USER = {"password_sha256_hex": {"@from_env": GW_ENV}, "profile": "ingest",
                    "grants": [{"query": "GRANT INSERT ON default.otel_metrics_gauge, INSERT ON default.otel_metrics_sum, "
                                         "INSERT ON default.otel_metrics_histogram"}]}
         SB_ENV = "CLICKHOUSE_USER_SANDBOX_READER_SHA256"
@@ -295,6 +305,23 @@ def main():
                    "grants": [{"query": "GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, "
                                         "SELECT ON default.otel_metrics_histogram"}],
                    "databases": {"default": {"otel_metrics_histogram": {"filter": "startsWith(MetricName, 'krateo.usage.')"}}}}
+        BM_ENV = "CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256"
+        BM_USER = {"password_sha256_hex": {"@from_env": BM_ENV}, "profile": "default",
+                   "grants": [{"query": "GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, "
+                                        "INSERT ON showback.usage_records, INSERT ON cmp.health_records"}]}
+        INGEST = {"profile": "default", "materialized_views_ignore_errors": 1}
+        SCRIPTS = ".spec.settings.extraConfig.startup_scripts.scripts"
+        old_scripts = spec(old_docs, "ClickHouseCluster")["settings"]["extraConfig"]["startup_scripts"]["scripts"]
+        new_scripts = spec(docs, "ClickHouseCluster")["settings"]["extraConfig"]["startup_scripts"]["scripts"]
+        # The expectation: the old list with exactly six scripts after it, each a CREATE ... IF NOT EXISTS of the named
+        # object, in this order. The statements' text is held by tests/billing-views-docker.py.
+        want_objs = ["DATABASE showback", "TABLE showback.usage_records", "TABLE cmp.health_records",
+                     "MATERIALIZED VIEW showback.mv_otel_usage_gauge", "MATERIALIZED VIEW showback.mv_otel_usage_sum",
+                     "MATERIALIZED VIEW cmp.mv_otel_health"]
+        got_objs = [re.match(r"CREATE (.+?) IF NOT EXISTS (\S+)", x["query"]) for x in new_scripts[len(old_scripts):]]
+        got_objs = [f"{m.group(1)} {m.group(2)}" if m else "?" for m in got_objs]
+        check(new_scripts[:len(old_scripts)] == old_scripts and got_objs == want_objs,
+              f"the startup scripts are the previous list plus exactly these six {want_objs} ({got_objs})")
         GiB = 1024 ** 3
         SB_PROFILE = {"readonly": 2, "cancel_http_readonly_queries_on_client_close": 1, "max_execution_time": 10, "max_threads": 2,
                       "max_rows_to_read": 20000000, "max_bytes_to_read": 2 * GiB, "max_memory_usage": GiB // 2,
@@ -320,12 +347,19 @@ def main():
                      "name": "sandbox-reader", "key": "password_sha256_hex"}}}),
                  ".spec.settings.extraUsersConfig.users.sandbox-reader": (None, SB_USER),
                  ".spec.settings.extraUsersConfig.profiles.sandbox_reader": (None, SB_PROFILE),
+                 f".spec.containerTemplate.env.{BM_ENV}": (None, {"name": BM_ENV, "valueFrom": {"secretKeyRef": {
+                     "name": "billing-mv-definer", "key": "password_sha256_hex"}}}),
+                 ".spec.settings.extraUsersConfig.users.billing-mv-definer": (None, BM_USER),
+                 ".spec.settings.extraUsersConfig.profiles.ingest": (None, INGEST),
+                 ".spec.settings.extraUsersConfig.users.otel_writer.profile": ("default", "ingest"),
+                 SCRIPTS: (old_scripts, new_scripts),
                  RULES: (old_rules, new_rules)},
         }
         # The new Secrets, by name, and the keys each must carry (never its values).
         NEW_SECRETS = {"gateway-writer": {"username", "password", "password_sha256_hex"},
                        "sandbox-reader": {"username", "password", "password_sha256_hex"},
-                       "clickhouse-sandbox-endpoint": {"server-url", "username", "password"}}
+                       "clickhouse-sandbox-endpoint": {"server-url", "username", "password"},
+                       "billing-mv-definer": {"username", "password", "password_sha256_hex"}}
 
         def unexpected(o_docs, n_docs):
             """Every difference the 0.1.70 expectation does not name, or names with another value; [] when the
@@ -361,7 +395,9 @@ def main():
               "CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (from Secret gateway-writer) and extraUsersConfig.users gains gateway-writer "
               "(one grants item, INSERT on the three metric tables); the sandbox verdict adds CLICKHOUSE_USER_SANDBOX_READER_SHA256, "
               "the user sandbox-reader with its row filter, the profile sandbox_reader and ONE http_handlers rule after /events; "
-              "the Secrets gateway-writer, sandbox-reader and clickhouse-sandbox-endpoint are new with exactly their keys")
+              "the billing views add CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256, the user billing-mv-definer, the profile ingest, "
+              "otel_writer and gateway-writer moving to it, and six startup scripts after the cmp database; "
+              "the Secrets gateway-writer, sandbox-reader, clickhouse-sandbox-endpoint and billing-mv-definer are new with exactly their keys")
         for line in probs:
             print(f"       {line}")
         check(spec(old_docs, "KeeperCluster") == spec(docs, "KeeperCluster"), "the KeeperCluster spec is identical to the previous release's")
@@ -395,6 +431,21 @@ def main():
                 ("another profile on sandbox-reader",
                  ["clickstack.clickhouse.cluster.spec.settings.extraUsersConfig.users.sandbox-reader.profile=other"],
                  ".spec.settings.extraUsersConfig.users.sandbox-reader"),
+                ("another profile on billing-mv-definer",
+                 ["clickstack.clickhouse.cluster.spec.settings.extraUsersConfig.users.billing-mv-definer.profile=other"],
+                 ".spec.settings.extraUsersConfig.users.billing-mv-definer"),
+                ("the ingest profile with another setting",
+                 ["clickstack.clickhouse.cluster.spec.settings.extraUsersConfig.profiles.ingest.max_threads=1"],
+                 ".spec.settings.extraUsersConfig.profiles.ingest"),
+                ("the ingest profile without the setting that matters",
+                 ["clickstack.clickhouse.cluster.spec.settings.extraUsersConfig.profiles.ingest.materialized_views_ignore_errors=0"],
+                 ".spec.settings.extraUsersConfig.profiles.ingest"),
+                ("otel_writer back on the default profile",
+                 ["clickstack.clickhouse.cluster.spec.settings.extraUsersConfig.users.otel_writer.profile=default"],
+                 ".spec.settings.extraUsersConfig.users.otel_writer.profile"),
+                ("a billing view script changed (the list is compared whole)",
+                 ["clickstack.clickhouse.cluster.spec.settings.extraConfig.startup_scripts.scripts[0].query=SELECT 1"],
+                 SCRIPTS),
                 ("another row filter on sandbox-reader",
                  ["clickstack.clickhouse.cluster.spec.settings.extraUsersConfig.users.sandbox-reader.databases.default.otel_metrics_histogram.filter=1"],
                  ".spec.settings.extraUsersConfig.users.sandbox-reader"),

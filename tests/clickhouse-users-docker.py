@@ -23,7 +23,7 @@
    - each user's variable reads its own Secret and no other variable reads it;
    - the render fails if an override of containerTemplate.env drops an entry, or points another
      variable at a user's Secret;
-   - extraConfig.startup_scripts holds exactly the one CREATE DATABASE IF NOT EXISTS cmp;
+   - extraConfig.startup_scripts starts with CREATE DATABASE IF NOT EXISTS cmp, and every script is a CREATE ... IF NOT EXISTS;
    - every user's rendered `grants` (the chart's, and upstream's app and otelcollector) is
      byte-identical to tests/fixtures/clickhouse-users-grants.json, so a change to one user's grants
      shows up in that file's diff and nobody else's moves with it.
@@ -109,7 +109,7 @@ USERS = {
                        "audit_readonly",
                        {**d("krateo_audit", "krateo_audit_worm", "krateo_audit_seal"),
                         "default.krateo_audit_worm_mv": "SHOW TABLES"}),
-    "otel_writer": ("CLICKHOUSE_USER_OTEL_WRITER_SHA256", "clickhouse-otel-writer-credentials", "default",
+    "otel_writer": ("CLICKHOUSE_USER_OTEL_WRITER_SHA256", "clickhouse-otel-writer-credentials", "ingest",
                     {**d(*OTEL_TABLES, privs="SELECT, INSERT, CREATE TABLE"),
                      "default.otel_traces_trace_id_ts_mv": "CREATE VIEW"}),
     "hyperdx": ("CLICKHOUSE_USER_HYPERDX_SHA256", "clickhouse-hyperdx-credentials", "hyperdx",
@@ -129,16 +129,21 @@ USERS = {
     "chlog-writer": ("CLICKHOUSE_USER_CHLOG_WRITER_SHA256", "chlog-writer", "default",
                      {"default.otel_logs": "INSERT"}),
     # otel-collector-gateway's user (0.1.72): INSERT on the three metric tables its pipeline writes.
-    "gateway-writer": ("CLICKHOUSE_USER_GATEWAY_WRITER_SHA256", "gateway-writer", "default",
+    "gateway-writer": ("CLICKHOUSE_USER_GATEWAY_WRITER_SHA256", "gateway-writer", "ingest",
                        d("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram", privs="INSERT")),
     # GET /sandbox-verdict's user (0.1.72): SELECT on the three metric tables the verdict reads, a row filter on
     # the histogram one (tests/sandbox-verdict-docker.py proves the handler, the filter and the limits).
     "sandbox-reader": ("CLICKHOUSE_USER_SANDBOX_READER_SHA256", "sandbox-reader", "sandbox_reader",
                        d("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram")),
+    # The billing views' DEFINER (0.1.72): SELECT on the two source tables, INSERT on the two targets
+    # (tests/billing-views-docker.py proves the views, the exclusions and the limits of this grant).
+    "billing-mv-definer": ("CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256", "billing-mv-definer", "default",
+                           {**d("otel_metrics_gauge", "otel_metrics_sum"),
+                            "showback.usage_records": "INSERT", "cmp.health_records": "INSERT"}),
 }
-# The platform creates `cmp` (extraConfig.startup_scripts); usage_collector never can.
-STARTUP_SCRIPTS = {"throw_on_error": False,
-                   "scripts": [{"query": "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic"}]}
+# The platform creates `cmp` (extraConfig.startup_scripts); usage_collector never can. The billing views'
+# scripts follow it (0.1.72); tests/billing-views-docker.py holds their DDL.
+CMP_SCRIPT = {"query": "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic"}
 # cmp-usage-collector's own DDL (internal/health/clickhouse.go TableDDL), for cmp.health_records.
 HEALTH_DDL = ("CREATE TABLE IF NOT EXISTS cmp.health_records ( record_id String, org LowCardinality(String),"
               " tenant LowCardinality(String), service LowCardinality(String), component LowCardinality(String),"
@@ -192,6 +197,8 @@ PROFILES = {
     "hyperdx": caps(60),
     "audit_readonly": {"readonly": 2},
     "exec_reader": caps(30, 4, 8, 4 * GiB, ro=0, cancel=False),
+    # The two telemetry inserters' profile (0.1.72): `default` plus one setting.
+    "ingest": {"profile": "default", "materialized_views_ignore_errors": 1},
     "sandbox_reader": {
         "readonly": 2, "cancel_http_readonly_queries_on_client_close": 1, "max_execution_time": 10, "max_threads": 2,
         "max_rows_to_read": 20000000, "max_bytes_to_read": 2 * GiB, "max_memory_usage": 512 * 1024 ** 2,
@@ -312,8 +319,11 @@ def check_render(root, docs):
               f"Secret {sec}: neither password nor hash appears in the ClickHouseCluster CR")
 
     # Nothing about default, app, otelcollector or the clients changes.
-    check(spec["settings"].get("extraConfig", {}).get("startup_scripts") == STARTUP_SCRIPTS,
-          "extraConfig.startup_scripts is exactly CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic")
+    ss = spec["settings"].get("extraConfig", {}).get("startup_scripts") or {}
+    check(ss.get("throw_on_error") is False and (ss.get("scripts") or [None])[0] == CMP_SCRIPT,
+          "extraConfig.startup_scripts: throw_on_error false, and CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic first")
+    check(all(re.match(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS ", x["query"]) for x in ss.get("scripts", [])),
+          "every startup script is a CREATE ... IF NOT EXISTS (nothing drops or alters)")
     check(all("CREATE DATABASE" not in (u.get("grants") or [{}])[0].get("query", "").upper()
               for u in users.values() if u.get("grants")),
           "no user is granted CREATE DATABASE")
@@ -623,12 +633,20 @@ def server_errors(lines):
 
 
 def check_analyst_contract(port, name, k):
-    """analyst's grants on cmp.health_records and showback.usage_records: they load while `showback`
-    does not exist, then read the real tables and nothing else in cmp or showback."""
+    """analyst's grants on cmp.health_records and showback.usage_records: they load, then read the real tables and
+    nothing else in cmp or showback. Since 0.1.72 the platform's startup scripts create `showback`, usage_records
+    and health_records (IF NOT EXISTS, their owners' DDL), so both exist before the first client; the grants were
+    first proven (0.1.48) against a database that did not exist, and tests/billing-views-docker.py holds the new
+    startup."""
     u = "analyst"
     new = {"GRANT SELECT ON cmp.health_records TO analyst", "GRANT SELECT ON showback.usage_records TO analyst"}
-    check(ch(port, "SELECT count() FROM system.databases WHERE name = 'showback'") == (True, "0"),
-          "[ch] (setup) no database showback: the grant meets a database that does not exist")
+    check(ch(port, "SELECT engine FROM system.databases WHERE name = 'showback'") == (True, "Atomic"),
+          "[ch] (setup) database showback exists (Atomic), created by the startup scripts before the first client")
+    # The metric tables so far are one-column stand-ins of the earlier checks; a billing view over one would fail
+    # at the restart below. A cluster has them only once its collectors made them (the views' `condition`).
+    for t in ("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
+              "otel_metrics_exponential_histogram", "otel_metrics_summary"):
+        check(ch(port, f"DROP TABLE IF EXISTS default.{t}")[0], f"[ch] (setup) the stand-in default.{t} is dropped")
     log = server_log(name)
     # The instrument first: usage_collector's refused queries above are in this log, so it is the
     # file the server writes to and it can be read.
@@ -639,9 +657,9 @@ def check_analyst_contract(port, name, k):
         check(not [l for l in log if "showback" in l],
               "[ch] the error log does not mention showback before analyst queries it")
     ok, out = ch(port, "SHOW GRANTS", u, k)
-    check(ok and new <= set(out.splitlines()), f"[ch] {u}: SHOW GRANTS holds both new grants while showback is missing")
-    check(ch(port, "SELECT count() FROM showback.usage_records", u, k) == (False, "81"),
-          f"[ch] {u}: SELECT on showback.usage_records before it exists is UNKNOWN_DATABASE (81), not a grant error")
+    check(ok and new <= set(out.splitlines()), f"[ch] {u}: SHOW GRANTS holds both new grants")
+    check(ch(port, "SELECT count() FROM showback.usage_records", u, k) == (True, "0"),
+          f"[ch] {u}: SELECT on showback.usage_records answers 0 rows from the table the startup scripts made")
     # As the admin, the way the components do it: showback's database and table, cmp's (already
     # there from usage_collector), and one table beside each that analyst must not read.
     for sql in ("CREATE DATABASE IF NOT EXISTS showback ENGINE = Atomic", SHOWBACK_DDL, HEALTH_DDL,
@@ -690,17 +708,17 @@ def check_analyst_contract(port, name, k):
         check(got[0] is False and got[1] in ("497", "164"), f"[ch] {u}: refused ({got[1]}): {what}")
     for t in ("cmp.health_records", "showback.usage_records", "cmp.other", "showback.other"):
         check(ch(port, f"EXISTS TABLE {t}") == (True, "1"), f"[ch] (as default) {t} still exists")
-    # Restart with showback present: the same grants, and no error.
+    # Restart: the same grants, and no error.
     seen_lines = len(server_log(name) or [])
     subprocess.run(["docker", "restart", name], check=True, capture_output=True)
-    if not check(wait_ready(port), "[ch] ClickHouse answered after a restart with showback present"):
+    if not check(wait_ready(port), "[ch] ClickHouse answered after a restart"):
         return
     log = server_log(name)
     if check(log is not None and len(log) >= seen_lines > 0, "[ch] the server error log survives the restart, readable"):
         errs = server_errors(log[seen_lines:])
-        check(not errs, f"[ch] no server <Error> after the restart with showback present ({errs[:3]})")
+        check(not errs, f"[ch] no server <Error> after the restart ({errs[:3]})")
     ok, out2 = ch(port, "SHOW GRANTS", u, k)
-    check(ok and out2 == out, f"[ch] {u}: SHOW GRANTS after the restart is byte-identical to before showback existed")
+    check(ok and out2 == out, f"[ch] {u}: SHOW GRANTS after the restart is byte-identical to before the restart")
     check(ch(port, "SELECT count() FROM showback.usage_records", u, k) == ch(port, "SELECT count() FROM showback.usage_records"),
           f"[ch] {u}: reads showback.usage_records after the restart")
 

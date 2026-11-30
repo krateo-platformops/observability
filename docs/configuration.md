@@ -184,6 +184,12 @@ top-level `global` propagates into clickstack and all its subcharts
   (same keys as the others), read by `CLICKHOUSE_USER_SANDBOX_READER_SHA256` alone, and Secret `clickhouse-sandbox-endpoint`
   (`server-url`, `username`, `password`) for the KOG resource generated from `files/sandbox-verdict.openapi.yaml`.
   It is the only user of `GET /sandbox-verdict` ([sandbox-verdict.md](sandbox-verdict.md)), the `http_handlers` rule next to `/events`.
+- **`billing-mv-definer`, the billing views' definer** (`0.1.72`): profile `default`, ONE grant statement,
+  `GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, INSERT ON showback.usage_records, INSERT ON cmp.health_records`.
+  The three materialized views in [billing-views.md](billing-views.md) run as it. Secret `billing-mv-definer` (same keys as the others),
+  read by `CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256` alone. `otel_writer` and `gateway-writer` run under the new profile `ingest`
+  (`default` plus `materialized_views_ignore_errors = 1`). The startup scripts also create the database `showback` and the two target tables
+  `IF NOT EXISTS`, ahead of the views.
 - **`chlog-writer`, the tenant log shipper's user** (`0.1.63`): profile `default`, ONE grant statement,
   `GRANT INSERT ON default.otel_logs`. It is the credential of otel-collector-daemonset's `tenantShipper`
   preset, which inserts a child's own pod logs into the child's ClickHouse: no SELECT, no CREATE (the

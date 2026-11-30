@@ -4,9 +4,9 @@ chart upgraded over it, and the data and wiring checked again. Written for 0.1.4
 HyperDX 2.35.0) -> 0.1.49 (clickstack 3.5.0, HyperDX 2.39.1, dashboard provisioner left OFF), and
 now run for five old charts, each with the changes its release implies (--expect-change NAME, below):
 0.1.48 (--old-tag 2.35.0, none named: report only), 0.1.64 (--old-tag 2.39.1: default-user, single-logger,
-mongo-memory, gateway-writer, sandbox-verdict), 0.1.68 (--old-tag 2.46.0: single-logger, mongo-memory, gateway-writer, sandbox-verdict),
-0.1.69 (--old-tag 2.46.0: single-logger, mongo-memory, gateway-writer, sandbox-verdict) and 0.1.70 (--old-tag 2.46.0:
-gateway-writer, sandbox-verdict; 0.1.72 adds the ClickHouse users gateway-writer and sandbox-reader and the /sandbox-verdict HTTP rule, which restart ClickHouse once) -> the checkout (clickstack 3.8.0, HyperDX 2.46.0, dashboard provisioner on,
+mongo-memory, gateway-writer, sandbox-verdict, billing-views), 0.1.68 (--old-tag 2.46.0: single-logger, mongo-memory, gateway-writer, sandbox-verdict, billing-views),
+0.1.69 (--old-tag 2.46.0: single-logger, mongo-memory, gateway-writer, sandbox-verdict, billing-views) and 0.1.70 (--old-tag 2.46.0:
+gateway-writer, sandbox-verdict, billing-views; 0.1.72 adds the ClickHouse users gateway-writer, sandbox-reader and billing-mv-definer, the /sandbox-verdict HTTP rule and the billing views' startup scripts, which restart ClickHouse once) -> the checkout (clickstack 3.8.0, HyperDX 2.46.0, dashboard provisioner on,
 PromQL off).
 
 The whole stack runs as the platform runs it: this repo's clickhouse-operator and mongodb-operator
@@ -538,7 +538,8 @@ GATEWAY_GRANT = ("GRANT INSERT ON default.otel_metrics_gauge, INSERT ON default.
 def _strip_gateway_writer(old, new):
     """0.1.72. containerTemplate.env gains CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (Secret gateway-writer,
     key password_sha256_hex) and extraUsersConfig.users gains gateway-writer: the @from_env hash, profile
-    default, ONE grants item holding INSERT on the three metric tables, nothing more."""
+    ingest (the profile the billing views add: `default` plus materialized_views_ignore_errors), ONE grants item holding INSERT
+    on the three metric tables, nothing more."""
     problems = []
     old_env = (old.get("containerTemplate") or {}).get("env") or []
     new_env = (new.get("containerTemplate") or {}).get("env") or []
@@ -557,7 +558,7 @@ def _strip_gateway_writer(old, new):
         problems.append(f"settings.extraUsersConfig.users gained {gained}, want exactly ['gateway-writer']")
     else:
         u = new_users["gateway-writer"]
-        if u.get("password_sha256_hex") != {"@from_env": GATEWAY_ENV} or u.get("profile") != "default":
+        if u.get("password_sha256_hex") != {"@from_env": GATEWAY_ENV} or u.get("profile") != "ingest":
             problems.append(f"users.gateway-writer password/profile is {json.dumps({k: u.get(k) for k in ('password_sha256_hex', 'profile')})}")
         if u.get("grants") != [{"query": GATEWAY_GRANT}]:
             problems.append(f"users.gateway-writer.grants is {json.dumps(u.get('grants'))[:200]}, want one item: {GATEWAY_GRANT}")
@@ -573,8 +574,10 @@ SANDBOX_ENV = "CLICKHOUSE_USER_SANDBOX_READER_SHA256"
 # What the user-adding changes (default-user, gateway-writer, sandbox-verdict) add to env and users. Each change checks that IT is the
 # only one of these it finds missing from the old spec by ignoring the others': whichever of them is named is stripped by its own
 # function; whichever is present but not named stays in what is left, and the final comparison names it as beyond the intended changes.
-KNOWN_ENV = {DEFAULT_USER_ENV, GATEWAY_ENV, SANDBOX_ENV}
-KNOWN_USERS = {"default", "gateway-writer", "sandbox-reader"}
+BILLING_ENV = "CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256"
+KNOWN_ENV = {DEFAULT_USER_ENV, GATEWAY_ENV, SANDBOX_ENV, BILLING_ENV}
+KNOWN_USERS = {"default", "gateway-writer", "sandbox-reader", "billing-mv-definer"}
+KNOWN_PROFILES = {"sandbox_reader", "ingest"}
 SANDBOX_GRANT = ("GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, "
                  "SELECT ON default.otel_metrics_histogram")
 SANDBOX_FILTER = {"default": {"otel_metrics_histogram": {"filter": "startsWith(MetricName, 'krateo.usage.')"}}}
@@ -626,7 +629,7 @@ def _strip_sandbox_verdict(old, new):
             problems.append(f"users.sandbox-reader has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants', 'databases'})}")
     old_prof = (ost.get("extraUsersConfig") or {}).get("profiles") or {}
     new_prof = (nst.get("extraUsersConfig") or {}).get("profiles") or {}
-    gained_p = sorted(set(new_prof) - set(old_prof))
+    gained_p = sorted(p for p in set(new_prof) - set(old_prof) if p == "sandbox_reader" or p not in KNOWN_PROFILES)
     if gained_p != ["sandbox_reader"]:
         problems.append(f"settings.extraUsersConfig.profiles gained {gained_p}, want exactly ['sandbox_reader']")
     elif new_prof["sandbox_reader"] != SANDBOX_PROFILE:
@@ -655,6 +658,86 @@ def _strip_sandbox_verdict(old, new):
         del new["settings"]["extraUsersConfig"]["profiles"]["sandbox_reader"]
         del new["settings"]["extraConfig"]["http_handlers"]["rule"][1]
     return problems
+
+
+BILLING_GRANT = ("GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, "
+                 "INSERT ON showback.usage_records, INSERT ON cmp.health_records")
+INGEST_PROFILE = {"profile": "default", "materialized_views_ignore_errors": 1}
+BILLING_OBJECTS = ["DATABASE showback", "TABLE showback.usage_records", "TABLE cmp.health_records",
+                   "MATERIALIZED VIEW showback.mv_otel_usage_gauge", "MATERIALIZED VIEW showback.mv_otel_usage_sum",
+                   "MATERIALIZED VIEW cmp.mv_otel_health"]
+
+
+def _strip_billing_views(old, new):
+    """0.1.72 (the billing views). containerTemplate.env gains CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256 (Secret
+    billing-mv-definer, key password_sha256_hex); extraUsersConfig.users gains billing-mv-definer (@from_env hash, profile
+    default, ONE grants item: SELECT on the two source metric tables, INSERT on the two targets); extraUsersConfig.profiles
+    gains ingest (`default` plus materialized_views_ignore_errors 1); otel_writer moves from profile default to ingest (and
+    gateway-writer is on it from the start, checked by its own change); extraConfig.startup_scripts.scripts keeps the old
+    list and gains exactly six CREATE ... IF NOT EXISTS after it: the showback database, the two target tables and the three
+    views (each view DEFINER = billing-mv-definer SQL SECURITY DEFINER, gated by a condition, excluding run-tagged,
+    sandbox-namespace and tenant-less rows). The statements' text is held by tests/billing-views-docker.py."""
+    import re
+    problems = []
+    old_env = (old.get("containerTemplate") or {}).get("env") or []
+    new_env = (new.get("containerTemplate") or {}).get("env") or []
+    old_names = [e.get("name") for e in old_env]
+    added = [e for e in new_env if e.get("name") not in old_names and (e.get("name") == BILLING_ENV or e.get("name") not in KNOWN_ENV)]
+    if [e.get("name") for e in added] != [BILLING_ENV]:
+        problems.append(f"containerTemplate.env gained {[e.get('name') for e in added]}, want exactly [{BILLING_ENV!r}]")
+    else:
+        ref = ((added[0].get("valueFrom") or {}).get("secretKeyRef") or {})
+        if (ref.get("name"), ref.get("key")) != ("billing-mv-definer", "password_sha256_hex"):
+            problems.append(f"{BILLING_ENV} reads {ref.get('name')}/{ref.get('key')}, want billing-mv-definer/password_sha256_hex")
+    ost, nst = old.get("settings") or {}, new.get("settings") or {}
+    old_users = (ost.get("extraUsersConfig") or {}).get("users") or {}
+    new_users = (nst.get("extraUsersConfig") or {}).get("users") or {}
+    gained = sorted(u for u in set(new_users) - set(old_users) if u == "billing-mv-definer" or u not in KNOWN_USERS)
+    if gained != ["billing-mv-definer"]:
+        problems.append(f"settings.extraUsersConfig.users gained {gained}, want exactly ['billing-mv-definer']")
+    else:
+        u = new_users["billing-mv-definer"]
+        if u.get("password_sha256_hex") != {"@from_env": BILLING_ENV} or u.get("profile") != "default":
+            problems.append(f"users.billing-mv-definer password/profile is {json.dumps({k: u.get(k) for k in ('password_sha256_hex', 'profile')})}")
+        if u.get("grants") != [{"query": BILLING_GRANT}]:
+            problems.append(f"users.billing-mv-definer.grants is {json.dumps(u.get('grants'))[:200]}, want one item: {BILLING_GRANT}")
+        if set(u) - {"password_sha256_hex", "profile", "grants"}:
+            problems.append(f"users.billing-mv-definer has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants'})}")
+    old_prof = (ost.get("extraUsersConfig") or {}).get("profiles") or {}
+    new_prof = (nst.get("extraUsersConfig") or {}).get("profiles") or {}
+    gained_p = sorted(p for p in set(new_prof) - set(old_prof) if p == "ingest" or p not in KNOWN_PROFILES)
+    if gained_p != ["ingest"]:
+        problems.append(f"settings.extraUsersConfig.profiles gained {gained_p}, want exactly ['ingest']")
+    elif new_prof["ingest"] != INGEST_PROFILE:
+        problems.append(f"profiles.ingest is {json.dumps(new_prof['ingest'])[:200]}, want {json.dumps(INGEST_PROFILE)}")
+    ow_old, ow_new = old_users.get("otel_writer"), new_users.get("otel_writer")
+    if not ow_old or not ow_new or ow_old.get("profile") != "default" or ow_new.get("profile") != "ingest":
+        problems.append(f"users.otel_writer.profile is {(ow_old or {}).get('profile')!r} -> {(ow_new or {}).get('profile')!r}, want 'default' -> 'ingest'")
+    old_sc = ((ost.get("extraConfig") or {}).get("startup_scripts") or {}).get("scripts") or []
+    new_sc = ((nst.get("extraConfig") or {}).get("startup_scripts") or {}).get("scripts") or []
+    got = [re.match(r"CREATE (.+?) IF NOT EXISTS (\S+)", x.get("query", "")) for x in new_sc[len(old_sc):]]
+    got = [f"{m.group(1)} {m.group(2)}" if m else "?" for m in got]
+    if new_sc[:len(old_sc)] != old_sc or got != BILLING_OBJECTS:
+        problems.append(f"startup_scripts.scripts is the old list plus {got}, want the old list unchanged plus {BILLING_OBJECTS}")
+    else:
+        for x in new_sc[len(old_sc):]:
+            q = x.get("query", "")
+            if "MATERIALIZED VIEW" in q and not ("DEFINER = `billing-mv-definer` SQL SECURITY DEFINER" in q and x.get("condition", "").startswith("SELECT count() = 1 FROM system.tables")
+                                                  and "ResourceAttributes['krateo.sandbox.run_id'] = ''" in q and "NOT LIKE 'svc-sbx-%'" in q
+                                                  and "ResourceAttributes['krateo.tenant'] != ''" in q):
+                problems.append(f"the view script {q.split()[5] if len(q.split()) > 5 else '?'} lacks its DEFINER, condition or exclusions")
+            if "MATERIALIZED VIEW" not in q and set(x) != {"query"}:
+                problems.append(f"a non-view script carries keys {sorted(set(x))}, want only query")
+        if (nst.get("extraConfig") or {}).get("startup_scripts", {}).get("throw_on_error") is not False:
+            problems.append("startup_scripts.throw_on_error is not false")
+    if not problems:
+        new["containerTemplate"]["env"] = [e for e in new_env if e.get("name") != BILLING_ENV]
+        del new["settings"]["extraUsersConfig"]["users"]["billing-mv-definer"]
+        del new["settings"]["extraUsersConfig"]["profiles"]["ingest"]
+        new["settings"]["extraUsersConfig"]["users"]["otel_writer"]["profile"] = "default"
+        new["settings"]["extraConfig"]["startup_scripts"]["scripts"] = new_sc[:len(old_sc)]
+    return problems
+
 
 
 def _strip_single_logger(old, new):
@@ -700,6 +783,7 @@ CHANGES = {
     "default-user": ("clickhouse", _strip_default_user),
     "gateway-writer": ("clickhouse", _strip_gateway_writer),
     "sandbox-verdict": ("clickhouse", _strip_sandbox_verdict),
+    "billing-views": ("clickhouse", _strip_billing_views),
     "single-logger": ("clickhouse", _strip_single_logger),
     "mongo-memory": ("mongodb", _strip_mongo_memory),
 }
@@ -725,8 +809,10 @@ def self_test():
     global SANDBOX_QUERY
     SANDBOX_QUERY = "WITH {deadline:DateTime('UTC')} AS dl SELECT 1 FORMAT JSONEachRow\n"
     ch_old = {"containerTemplate": {"image": "x", "env": [{"name": "A", "value": "1"}]},
-              "settings": {"extraUsersConfig": {"users": {"app": {"p": 1}}, "profiles": {"portal_reader": {"readonly": 2}}},
+              "settings": {"extraUsersConfig": {"users": {"app": {"p": 1}, "otel_writer": {"profile": "default", "grants": [{"query": "GRANT x"}]}},
+                                                "profiles": {"portal_reader": {"readonly": 2}}},
                            "extraConfig": {"logger": dict(LOGGER), "keep": 1,
+                                           "startup_scripts": {"throw_on_error": False, "scripts": [{"query": "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic"}]},
                                            "http_handlers": {"rule": [{"url": "/events", "methods": "GET", "handler": {"type": "predefined_query_handler", "query": "SELECT 2"}},
                                                                       {"url": "/ping", "handler": {"type": "static"}},
                                                                       {"url": "/", "methods": "GET,POST", "handler": {"type": "dynamic_query_handler"}}]}}},
@@ -782,7 +868,7 @@ def self_test():
                 "name": "gateway-writer", "key": "password_sha256_hex"}}})
         if user:
             n["settings"]["extraUsersConfig"]["users"]["gateway-writer"] = {
-                "password_sha256_hex": {"@from_env": GATEWAY_ENV}, "profile": "default",
+                "password_sha256_hex": {"@from_env": GATEWAY_ENV}, "profile": "ingest",
                 "grants": [{"query": GATEWAY_GRANT}]}
         fn(n)
         return n
@@ -805,6 +891,53 @@ def self_test():
             n["settings"]["extraUsersConfig"]["profiles"]["sandbox_reader"] = copy.deepcopy(SANDBOX_PROFILE)
         if rule:
             n["settings"]["extraConfig"]["http_handlers"]["rule"].insert(1, sb_rule())
+        fn(n)
+        return n
+    BL = ["billing-views"]
+
+    def bl_scripts():
+        view = lambda name, src: {"query": f"CREATE MATERIALIZED VIEW IF NOT EXISTS {name} TO t DEFINER = `billing-mv-definer` SQL SECURITY DEFINER AS SELECT 1 FROM default.{src} "
+                                            "WHERE ResourceAttributes['krateo.sandbox.run_id'] = '' AND ResourceAttributes['k8s.namespace.name'] NOT LIKE 'svc-sbx-%' "
+                                            "AND ResourceAttributes['krateo.tenant'] != ''",
+                                  "condition": f"SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = '{src}'"}
+        return [{"query": "CREATE DATABASE IF NOT EXISTS showback ENGINE = Atomic"},
+                {"query": "CREATE TABLE IF NOT EXISTS showback.usage_records (x UInt8) ENGINE = MergeTree ORDER BY x"},
+                {"query": "CREATE TABLE IF NOT EXISTS cmp.health_records (x UInt8) ENGINE = MergeTree ORDER BY x"},
+                view("showback.mv_otel_usage_gauge", "otel_metrics_gauge"), view("showback.mv_otel_usage_sum", "otel_metrics_sum"),
+                view("cmp.mv_otel_health", "otel_metrics_gauge")]
+
+    def bl_apply(n, env=True, user=True, profile=True, writer=True, scripts=True):
+        if env:
+            n["containerTemplate"]["env"].append({"name": BILLING_ENV, "valueFrom": {"secretKeyRef": {
+                "name": "billing-mv-definer", "key": "password_sha256_hex"}}})
+        if user:
+            n["settings"]["extraUsersConfig"]["users"]["billing-mv-definer"] = {
+                "password_sha256_hex": {"@from_env": BILLING_ENV}, "profile": "default", "grants": [{"query": BILLING_GRANT}]}
+        if profile:
+            n["settings"]["extraUsersConfig"]["profiles"]["ingest"] = copy.deepcopy(INGEST_PROFILE)
+        if writer:
+            n["settings"]["extraUsersConfig"]["users"]["otel_writer"]["profile"] = "ingest"
+        if scripts:
+            n["settings"]["extraConfig"]["startup_scripts"]["scripts"].extend(bl_scripts())
+        return n
+
+    def bl_new(fn=lambda n: None, **kw):
+        n = bl_apply(copy.deepcopy(ch_old), **kw)
+        fn(n)
+        return n
+    blu = lambda n: n["settings"]["extraUsersConfig"]["users"]["billing-mv-definer"]
+    scr = lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"]
+
+    def all_three(fn=lambda n: None):
+        n = bl_apply(copy.deepcopy(ch_old))
+        n["containerTemplate"]["env"].append({"name": GATEWAY_ENV, "valueFrom": {"secretKeyRef": {"name": "gateway-writer", "key": "password_sha256_hex"}}})
+        n["settings"]["extraUsersConfig"]["users"]["gateway-writer"] = {"password_sha256_hex": {"@from_env": GATEWAY_ENV}, "profile": "ingest",
+                                                                       "grants": [{"query": GATEWAY_GRANT}]}
+        n["containerTemplate"]["env"].append({"name": SANDBOX_ENV, "valueFrom": {"secretKeyRef": {"name": "sandbox-reader", "key": "password_sha256_hex"}}})
+        n["settings"]["extraUsersConfig"]["users"]["sandbox-reader"] = {"password_sha256_hex": {"@from_env": SANDBOX_ENV}, "profile": "sandbox_reader",
+                                                                       "grants": [{"query": SANDBOX_GRANT}], "databases": copy.deepcopy(SANDBOX_FILTER)}
+        n["settings"]["extraUsersConfig"]["profiles"]["sandbox_reader"] = copy.deepcopy(SANDBOX_PROFILE)
+        n["settings"]["extraConfig"]["http_handlers"]["rule"].insert(1, sb_rule())
         fn(n)
         return n
     rules = lambda n: n["settings"]["extraConfig"]["http_handlers"]["rule"]
@@ -896,6 +1029,42 @@ def self_test():
         ("sandbox-verdict: no env entry", "clickhouse", ch_old, sb_new(env=False), SB, False),
         ("sandbox-verdict: present but not named", "clickhouse", ch_old, sb_new(), [], False),
         ("sandbox-verdict: named, no change", "clickhouse", ch_old, ch_old, SB, False),
+        # planted controls for billing-views: the exact change passes, every deviation is refused
+        ("billing-views: exactly the intended changes", "clickhouse", ch_old, bl_new(), BL, True),
+        ("billing-views: with gateway-writer and sandbox-verdict, all three named", "clickhouse", ch_old, all_three(), GW + SB + BL, True),
+        ("billing-views: all three present, billing-views not named", "clickhouse", ch_old, all_three(), GW + SB, False),
+        ("billing-views: all three present, only billing-views named", "clickhouse", ch_old, all_three(), BL, False),
+        ("billing-views: all three present, gateway-writer not named", "clickhouse", ch_old, all_three(), SB + BL, False),
+        ("billing-views: with single-logger", "clickhouse", ch_old, bl_new(lambda n: (n["settings"].update({"logger": {**LOGGER, **LOGGER_CRD_DEFAULTS}}), n["settings"]["extraConfig"].pop("logger"))), BL + SL, True),
+        ("billing-views: a broader grant (the histogram table)", "clickhouse", ch_old, bl_new(lambda n: blu(n)["grants"][0].update({"query": BILLING_GRANT + ", SELECT ON default.otel_metrics_histogram"})), BL, False),
+        ("billing-views: SELECT on a target as well", "clickhouse", ch_old, bl_new(lambda n: blu(n)["grants"][0].update({"query": BILLING_GRANT + ", SELECT ON showback.usage_records"})), BL, False),
+        ("billing-views: a second grants item", "clickhouse", ch_old, bl_new(lambda n: blu(n)["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), BL, False),
+        ("billing-views: another profile on the definer", "clickhouse", ch_old, bl_new(lambda n: blu(n).update({"profile": "ingest"})), BL, False),
+        ("billing-views: an inline hash instead of @from_env", "clickhouse", ch_old, bl_new(lambda n: blu(n).update({"password_sha256_hex": "abc"})), BL, False),
+        ("billing-views: the env entry reads another Secret", "clickhouse", ch_old, bl_new(lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "gateway-writer"})), BL, False),
+        ("billing-views: the ingest profile without the setting", "clickhouse", ch_old, bl_new(lambda n: n["settings"]["extraUsersConfig"]["profiles"]["ingest"].update({"materialized_views_ignore_errors": 0})), BL, False),
+        ("billing-views: the ingest profile with another setting", "clickhouse", ch_old, bl_new(lambda n: n["settings"]["extraUsersConfig"]["profiles"]["ingest"].update({"max_threads": 1})), BL, False),
+        ("billing-views: otel_writer not moved to ingest", "clickhouse", ch_old, bl_new(writer=False), BL, False),
+        ("billing-views: otel_writer on another profile", "clickhouse", ch_old, bl_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["otel_writer"].update({"profile": "analyst"})), BL, False),
+        ("billing-views: otel_writer's grants also changed", "clickhouse", ch_old, bl_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["otel_writer"].update({"grants": [{"query": "GRANT ALL ON *.*"}]})), BL, False),
+        ("billing-views: a view without its DEFINER", "clickhouse", ch_old, bl_new(lambda n: scr(n)[4].update({"query": scr(n)[4]["query"].replace("SQL SECURITY DEFINER", "SQL SECURITY INVOKER")})), BL, False),
+        ("billing-views: a view without its condition", "clickhouse", ch_old, bl_new(lambda n: scr(n)[4].pop("condition")), BL, False),
+        ("billing-views: a view without the sandbox-namespace exclusion", "clickhouse", ch_old, bl_new(lambda n: scr(n)[5].update({"query": scr(n)[5]["query"].replace("NOT LIKE 'svc-sbx-%'", "NOT LIKE 'x%'")})), BL, False),
+        ("billing-views: a view without the run-id exclusion", "clickhouse", ch_old, bl_new(lambda n: scr(n)[4].update({"query": scr(n)[4]["query"].replace("run_id'] = ''", "run_id'] != 'x'")})), BL, False),
+        ("billing-views: a view before its target table", "clickhouse", ch_old, bl_new(lambda n: scr(n).insert(1, scr(n).pop(4))), BL, False),
+        ("billing-views: a seventh new script", "clickhouse", ch_old, bl_new(lambda n: scr(n).append({"query": "DROP TABLE IF EXISTS showback.usage_records"})), BL, False),
+        ("billing-views: a script missing", "clickhouse", ch_old, bl_new(lambda n: scr(n).pop()), BL, False),
+        ("billing-views: the old script changed", "clickhouse", ch_old, bl_new(lambda n: scr(n)[0].update({"query": "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Replicated"})), BL, False),
+        ("billing-views: throw_on_error true", "clickhouse", ch_old, bl_new(lambda n: n["settings"]["extraConfig"]["startup_scripts"].update({"throw_on_error": True})), BL, False),
+        ("billing-views: no scripts", "clickhouse", ch_old, bl_new(scripts=False), BL, False),
+        ("billing-views: no user", "clickhouse", ch_old, bl_new(user=False), BL, False),
+        ("billing-views: no env entry", "clickhouse", ch_old, bl_new(env=False), BL, False),
+        ("billing-views: no profile", "clickhouse", ch_old, bl_new(profile=False), BL, False),
+        ("billing-views: an extra user as well", "clickhouse", ch_old, bl_new(lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), BL, False),
+        ("billing-views: an extra profile as well", "clickhouse", ch_old, bl_new(lambda n: n["settings"]["extraUsersConfig"]["profiles"].update({"evil": {}})), BL, False),
+        ("billing-views: an unrelated field changed", "clickhouse", ch_old, bl_new(lambda n: n.update({"replicas": 2})), BL, False),
+        ("billing-views: present but not named", "clickhouse", ch_old, bl_new(), [], False),
+        ("billing-views: named, no change", "clickhouse", ch_old, ch_old, BL, False),
         ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),
