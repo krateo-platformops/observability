@@ -20,7 +20,8 @@ Before the upgrade it writes:
     on it, plus a second dashboard standing in for a user's own.
   - The HyperDX pod's ServiceAccount (`default` in the old charts).
 After the upgrade it checks:
-  1. HyperDX's pod rolled to 2.46.0, is Ready, runs the app container and the dashboard-watcher
+  1. HyperDX's pod rolled to 2.46.0 (only when the Deployment's pod template changed between the two
+     releases; otherwise it must NOT roll, and the log says which), is Ready, runs the app container and the dashboard-watcher
      sidecar, as the new ServiceAccount krateo-clickstack (it was `default`), with
      DASHBOARD_PROVISIONER_DIR and ALL_TEAMS;
   2. the provisioner is confined to krateo-dashboards: the Namespace (kept on uninstall), a Role and
@@ -340,9 +341,25 @@ def can_i(kube, sa):
     return out
 
 
+def is_server_pod(p):
+    """A pod of a long-running workload. A pod a Job owns (the operator's ClickHouse version probe) runs once
+    and completes: never Ready, never restarted, and not part of the server, so no restart or Ready
+    expectation applies to it."""
+    return not any(o.get("kind") == "Job" for o in p["metadata"].get("ownerReferences") or [])
+
+
+def hyperdx_should_roll(old_template, new_template):
+    """(rolls, why): a Deployment rolls its pod iff its pod template changed."""
+    if old_template != new_template:
+        return True, "the Deployment's pod template differs between the old and the new release"
+    return False, "the Deployment's pod template is identical in the old and the new release"
+
+
 def pod_uids(kube):
     out = {}
     for p in kube.json("get", "pods")["items"]:
+        if not is_server_pod(p):
+            continue
         name = p["metadata"]["name"]
         for prefix in ("krateo-clickstack-clickhouse", "krateo-clickstack-keeper", "krateo-clickstack-mongodb"):
             if name.startswith(prefix):
@@ -477,7 +494,21 @@ def self_test():
         ("no change at all", old, False),
         ("only the env entry, no default user", variant(lambda n: n["settings"]["extraUsersConfig"]["users"].pop("default")), False),
     ]
+    job_pod = {"metadata": {"name": "x-version-probe-abc", "ownerReferences": [{"kind": "Job"}]}}
+    sts_pod = {"metadata": {"name": "x-0", "ownerReferences": [{"kind": "StatefulSet"}]}}
+    bare_pod = {"metadata": {"name": "y"}}
+    t1 = {"metadata": {"annotations": {"checksum": "a"}}, "spec": {"containers": [{"image": "h:1"}]}}
+    t2 = {"metadata": {"annotations": {"checksum": "b"}}, "spec": {"containers": [{"image": "h:1"}]}}
     bad = 0
+    for name, got, want in (
+            ("a Job-owned pod is not a server pod", is_server_pod(job_pod), False),
+            ("a StatefulSet pod is", is_server_pod(sts_pod), True),
+            ("a pod without owners is", is_server_pod(bare_pod), True),
+            ("HyperDX rolls when the template changed", hyperdx_should_roll(t1, t2)[0], True),
+            ("HyperDX stays when the template is identical", hyperdx_should_roll(t1, dict(t1))[0], False)):
+        ok = got == want
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}")
     for name, new, want_ok in cases:
         probs = default_user_roll_problems(old, new)
         ok = (not probs) == want_ok
@@ -566,6 +597,7 @@ def main():
         check(all(before["grants"][u] for u in USERS), f"before: SHOW GRANTS answers for all {len(USERS)} users")
         uids_before = pod_uids(kube)
         specs_before = cr_specs(kube)
+        hx_template_before = kube.json("get", "deploy", "krateo-clickstack")["spec"]["template"]
 
         step("seed HyperDX (MongoDB)")
         email, password = "e2e-admin@example.com", "Aa1!" + secrets.token_urlsafe(18)
@@ -611,7 +643,12 @@ def main():
         cs = {c["name"]: c for c in p["spec"]["containers"]}
 
         step("1. HyperDX up")
-        check(p["metadata"]["uid"] != old_hx[0]["metadata"]["uid"], "the HyperDX pod rolled")
+        hx_template_after = kube.json("get", "deploy", "krateo-clickstack")["spec"]["template"]
+        should_roll, why = hyperdx_should_roll(hx_template_before, hx_template_after)
+        rolled = p["metadata"]["uid"] != old_hx[0]["metadata"]["uid"]
+        print(f"     HyperDX pod expected to {'roll' if should_roll else 'stay'}: {why}")
+        check(rolled == should_roll, f"the HyperDX pod {'rolled' if rolled else 'did not roll'}, "
+              f"as expected ({why})")
         check(list(cs) == ["app", "dashboard-watcher"], f"containers: {list(cs)}")
         check(cs["app"]["image"].endswith(":" + NEW_TAG), f"app image {cs['app']['image']}")
         check(all(c["ready"] for c in p["status"]["containerStatuses"]), "every container Ready")
