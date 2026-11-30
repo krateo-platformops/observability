@@ -87,7 +87,7 @@ reads only the first. So eight items give the user one privilege, with no error 
 This is what happened on krateo-057 on 2026-11-08 (installer 0.3.532): `chops` could log in, but
 `SHOW GRANTS FOR chops` listed only `SELECT ON system.disks`. One `GRANT` with several
 `privilege ON target` pairs is standard syntax, and every pair lands. After any change, check with
-`SHOW GRANTS FOR chops` (as `exec_reader` or `default`), never by reading the values or the
+`SHOW GRANTS FOR chops` (as `exec_reader`, or as `default` while it is open), never by reading the values or the
 ClickHouseCluster CR, which both look correct when only the first item was applied.
 
 **Grant per table, never `ON system.*` or `ON default.*` for a human principal.** `INSERT ON

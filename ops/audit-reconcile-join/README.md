@@ -83,7 +83,7 @@ attributions rather than being hidden.
 
 ```sh
 kubectl exec -i -n krateo-system krateo-clickstack-clickhouse-clickhouse-0-0-0 -- \
-  clickhouse-client --readonly=1 \
+  clickhouse-client --user exec_reader --readonly=1 \
   --param_from='2026-11-09 00:00:00' --param_to='2026-11-10 00:00:00' --param_window_s=600 \
   --queries-file /dev/stdin < ops/audit-reconcile-join/query.sql
 ```
