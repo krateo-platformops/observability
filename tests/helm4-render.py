@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""krateo-observability renders the same under Helm 3 and Helm 4 (0.1.54).
+"""krateo-observability and krateo-sse-proxy render the same under Helm 3 and Helm 4 (0.1.54; 0.1.70: no allowed difference).
 
 The platform renders the chart with Helm 3 (composition-dynamic-controller, Helm 3.20). Helm 4.2 and
 later coalesce values differently: a null in a parent chart's own values.yaml is dropped before the
@@ -8,15 +8,19 @@ the subchart's key. Under Helm 4.3.2, 0.1.53's `hyperdx.config.MONGO_URI: null` 
 URI, with its default password, back into clickstack-config, and the chart's guard refused the render.
 
 For the default values, and again with .github/ci/injected-global.yaml (the `global` block the
-platform injects), this renders the chart with both binaries and checks:
+platform injects), this renders each chart in CHARTS with both binaries and checks:
   1. both renders succeed;
-  2. in each, clickstack-config's MONGO_URI and HYPERDX_OTEL_EXPORTER_TABLES_TTL are empty, and no
-     ConfigMap holds a mongodb://user:password@ URI;
-  3. the two renders are the same object for object, field for field, except:
-     - values that differ between two renders by the SAME binary (generated passwords), and
-     - ALLOWED: ClickHouseCluster spec.settings.logger, present under Helm 4 only. It stays null in
-       values.yaml (no value renders as "no logger" in both versions); once Helm 4 changes this (helm/helm#32132) the
-       difference goes away, and this check still passes.
+  2. krateo-observability only: in each, clickstack-config's MONGO_URI and
+     HYPERDX_OTEL_EXPORTER_TABLES_TTL are empty, and no ConfigMap holds a mongodb://user:password@ URI;
+  3. krateo-observability only: in each, the ClickHouseCluster has ONE logger definition, the
+     operator's own spec.settings.logger (information, 100M, 5 files), and none in
+     spec.settings.extraConfig (0.1.70; before it, `logger: null` deleted upstream's field under Helm 3
+     only, and under Helm 4 both definitions rendered);
+  4. the two renders are the same object for object, field for field, except values that differ
+     between two renders by the SAME binary (generated passwords). ALLOWED, the differences a known
+     Helm 4 issue forces, is EMPTY since 0.1.70: any other difference fails. krateo-sse-proxy has
+     no subchart but its own `key: null` defaults (verb, resource, tracing...), which the same
+     comparison covers.
 Values are never printed for a Secret (path only).
 
 Run: python3 tests/helm4-render.py <repo-root> <helm3-binary> <helm4-binary>
@@ -32,10 +36,13 @@ import sys
 import yaml
 
 CHART = "charts/krateo-observability"
+CHARTS = (CHART, "charts/krateo-sse-proxy")
 INJECTED = ".github/ci/injected-global.yaml"
 RELEASE = "krateo-observability"
 NAMESPACE = "krateo-system"
-ALLOWED = {("ClickHouseCluster", "spec.settings.logger")}
+# (kind, path) differences between Helm 3 and Helm 4 that are accepted. Empty: the chart renders identically.
+ALLOWED = set()
+WANT_LOGGER = {"level": "information", "size": "100M", "count": 5}
 CRED_URI = re.compile(r"mongodb(\+srv)?://[^/\s@]*:[^/\s@]*@", re.I)
 
 failures = []
@@ -51,8 +58,8 @@ def version(helm):
     return subprocess.run([helm, "version", "--short"], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def render(helm, root, args):
-    r = subprocess.run([helm, "template", RELEASE, str(root / CHART), "--namespace", NAMESPACE, *args],
+def render(helm, root, chart, args):
+    r = subprocess.run([helm, "template", RELEASE, str(root / chart), "--namespace", NAMESPACE, *args],
                        capture_output=True, text=True)
     if r.returncode != 0:
         # The error names the template and the guard; it carries no value.
@@ -102,6 +109,15 @@ def check_credential(docs, label):
     check(not held, f"{label}: no ConfigMap holds a mongodb://user:password@ URI ({held or 'none'})")
 
 
+def check_logger(docs, label):
+    spec = (docs.get(("ClickHouseCluster", "krateo-clickstack-clickhouse")) or {}).get("spec") or {}
+    settings = spec.get("settings") or {}
+    check(settings.get("logger") == WANT_LOGGER,
+          f"{label}: ClickHouseCluster spec.settings.logger is {settings.get('logger')} (want {WANT_LOGGER})")
+    check("logger" not in (settings.get("extraConfig") or {}),
+          f"{label}: no second logger definition in spec.settings.extraConfig")
+
+
 def main():
     if len(sys.argv) != 4:
         raise SystemExit(__doc__)
@@ -109,40 +125,41 @@ def main():
     v3, v4 = version(h3), version(h4)
     check(v3.startswith("v3."), f"first binary is Helm 3 ({v3})")
     check(v4.startswith("v4."), f"second binary is Helm 4 ({v4})")
-    for label, args in (("defaults", []), ("injected global", ["-f", str(root / INJECTED)])):
-        a, err_a = render(h3, root, args)
-        a2, _ = render(h3, root, args)
-        b, err_b = render(h4, root, args)
-        check(a is not None, f"{label}: renders under {v3} ({err_a or 'ok'})")
-        check(b is not None, f"{label}: renders under {v4} ({err_b or 'ok'})")
-        if a is None or b is None:
-            continue
-        check_credential(a, f"{label}, {v3}")
-        check_credential(b, f"{label}, {v4}")
+    for chart in CHARTS:
+        print(f"\n== {chart}")
+        for label, args in (("defaults", []), ("injected global", ["-f", str(root / INJECTED)])):
+            label = f"{pathlib.Path(chart).name}, {label}"
+            a, err_a = render(h3, root, chart, args)
+            a2, _ = render(h3, root, chart, args)
+            b, err_b = render(h4, root, chart, args)
+            check(a is not None, f"{label}: renders under {v3} ({err_a or 'ok'})")
+            check(b is not None, f"{label}: renders under {v4} ({err_b or 'ok'})")
+            if a is None or b is None:
+                continue
+            if chart == CHART:
+                check_credential(a, f"{label}, {v3}")
+                check_credential(b, f"{label}, {v4}")
+                check_logger(a, f"{label}, {v3}")
+                check_logger(b, f"{label}, {v4}")
 
-        fa, fa2, fb = flat(a), flat(a2 or {}), flat(b)
-        random = {k for k in fa if fa2.get(k, object()) != fa[k]}
-        if random:
-            print(f"      {label}: {len(random)} generated value(s) differ between two {v3} renders; "
-                  f"not compared: {sorted({f'{k[0]}/{k[1]}' for k in random})}")
-        seen_allowed, unexpected = set(), []
-        for k in sorted(set(fa) | set(fb), key=str):
-            if k in random or fa.get(k, object()) == fb.get(k, object()):
-                continue
-            kind, name, path = k
-            if allowed(kind, path):
-                seen_allowed.add(f"{kind}/{name} {path.rsplit('.', 1)[0] if '.' in path else path}")
-                continue
-            unexpected.append(f"{kind}/{name} {path}: {v3}={show(kind, fa.get(k, '<absent>'))} "
-                              f"{v4}={show(kind, fb.get(k, '<absent>'))}")
-        for line in unexpected[:40]:
-            print(f"      {line}")
-        check(not unexpected, f"{label}: {v3} and {v4} render the same except the allowed difference "
-                              f"({len(unexpected)} other difference(s))")
-        for s in sorted(seen_allowed):
-            print(f"      {label}: allowed difference present: {s} (helm/helm#32132)")
-        if not seen_allowed:
-            print(f"      {label}: the allowed difference is gone; {v4} keeps the parent's null")
+            fa, fa2, fb = flat(a), flat(a2 or {}), flat(b)
+            random = {k for k in fa if fa2.get(k, object()) != fa[k]}
+            if random:
+                print(f"      {label}: {len(random)} generated value(s) differ between two {v3} renders; "
+                      f"not compared: {sorted({f'{k[0]}/{k[1]}' for k in random})}")
+            unexpected = []
+            for k in sorted(set(fa) | set(fb), key=str):
+                if k in random or fa.get(k, object()) == fb.get(k, object()):
+                    continue
+                kind, name, path = k
+                if allowed(kind, path):
+                    continue
+                unexpected.append(f"{kind}/{name} {path}: {v3}={show(kind, fa.get(k, '<absent>'))} "
+                                  f"{v4}={show(kind, fb.get(k, '<absent>'))}")
+            for line in unexpected[:40]:
+                print(f"      {line}")
+            check(not unexpected, f"{label}: {v3} and {v4} render the same, object for object "
+                                  f"({len(unexpected)} difference(s); {len(ALLOWED)} allowed)")
     print(f"\n{len(failures)} check(s) failed" if failures else "\nall checks passed")
     sys.exit(1 if failures else 0)
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.69: containerLogs changes no default render).
+"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger).
 
 Run: python3 tests/clickstack-render.py [CHART_DIR] [--old OLD_CHART_DIR]
      CHART_DIR defaults to charts/krateo-observability. Needs helm and PyYAML, and the chart's
@@ -33,11 +33,19 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.68), at the default values 0.1.69 changes nothing:
-     no object added, removed or changed (so no workload and no spec), no Secret gains or loses a key (Secrets
-     are never printed; only their names). Control: with defaultAlerts.containerLogs=false the same comparison
-     reports exactly the 8 core container-log Alerts removed. This is release 0.1.69's own claim: the step
-     that runs it names the old commit.
+  6. With --old: against the previous release's render (0.1.69), at the default values 0.1.70 changes exactly
+     three objects and exactly these leaves, and nothing else: no object added or removed, no Secret gains or
+     loses a key (Secrets are never printed; only their names), KeeperCluster identical.
+       - Deployment krateo-clickstack: container dashboard-watcher resources.limits.memory 128Mi -> 256Mi;
+       - MongoDBCommunity krateo-clickstack-mongodb: additionalMongodConfig
+         storage.wiredTiger.engineConfig.cacheSizeGB gained (0.25) and statefulSet.spec.template gained
+         (containers: mongod, requests.memory 512Mi, limits.memory 1Gi);
+       - ClickHouseCluster krateo-clickstack-clickhouse: settings.logger gained {level information,
+         size 100M, count 5} and settings.extraConfig.logger (the same three values) removed.
+     Controls: an extra change in an object that is expected to change (the watcher's memory request), and a
+     different value at an expected path (logger count 7), are each reported; with
+     defaultAlerts.containerLogs=false the comparison also reports the 8 core container-log Alerts removed.
+     This is release 0.1.70's own claim: the step that runs it names the old commit.
 """
 import argparse
 import json
@@ -226,7 +234,7 @@ def main():
           "control: setting the key to true is seen as true by this check")
 
     if a.old:
-        print(f"\n== 6. against the previous release ({a.old})")
+        print(f"\n== 6. against the previous release, 0.1.69 ({a.old})")
         rc, old_docs, err = helm_template(pathlib.Path(a.old))
         if not check(rc == 0, "the previous release renders" + ("" if rc == 0 else f": {err[:300]}")):
             return 1
@@ -243,24 +251,92 @@ def main():
                 + sorted(k for k in n if k[0] == "Secret" and k not in o)
             return changed, gone, new, sec
 
-        # 0.1.69 adds defaultAlerts.containerLogs, default true: at the default values it changes nothing.
+        def named(node):
+            """A list of objects that all carry a `name` becomes a dict by name, so a leaf's path does not depend
+            on the order of containers or env entries."""
+            if isinstance(node, dict):
+                return {k: named(v) for k, v in node.items()}
+            if isinstance(node, list) and node and all(isinstance(x, dict) and "name" in x for x in node):
+                return {x["name"]: named(x) for x in node}
+            if isinstance(node, list):
+                return [named(x) for x in node]
+            return node
+
+        def leaves(old_node, new_node, path=""):
+            """{path: (old, new)} for every point where the two differ; an object present on one side only is ONE
+            entry (its whole value)."""
+            if isinstance(old_node, dict) and isinstance(new_node, dict):
+                out = {}
+                for k in sorted(set(old_node) | set(new_node)):
+                    out.update(leaves(old_node.get(k), new_node.get(k), f"{path}.{k}"))
+                return out
+            return {} if old_node == new_node else {path: (old_node, new_node)}
+
+        def changes(o_docs, n_docs, key):
+            """The leaf changes of one object (a Deployment by its pod spec, the CRs by their spec)."""
+            o, n = by_key(o_docs)[key], by_key(n_docs)[key]
+            return leaves(named(o), named(n))
+
+        LOG = {"level": "information", "size": "100M", "count": 5}
+        DEP = ("Deployment", "", "krateo-clickstack")
+        MONGO = ("MongoDBCommunity", "", "krateo-clickstack-mongodb")
+        CH = ("ClickHouseCluster", "", "krateo-clickstack-clickhouse")
+        EXPECTED = {
+            DEP: {".spec.template.spec.containers.dashboard-watcher.resources.limits.memory": ("128Mi", "256Mi")},
+            MONGO: {".spec.additionalMongodConfig.storage.wiredTiger.engineConfig.cacheSizeGB": (None, 0.25),
+                    ".spec.statefulSet.spec.template": (None, {"spec": {"containers": {"mongod": {
+                        "name": "mongod", "resources": {"requests": {"memory": "512Mi"}, "limits": {"memory": "1Gi"}}}}}})},
+            CH: {".spec.settings.logger": (None, LOG), ".spec.settings.extraConfig.logger": (LOG, None)},
+        }
+
+        def unexpected(o_docs, n_docs):
+            """Every difference the 0.1.70 expectation does not name, or names with another value; [] when the
+            two renders differ by exactly EXPECTED. Secrets only by their key set, never printed."""
+            ch, gone, new, sec = compare(o_docs, n_docs)
+            problems = [f"object removed: {k[0]}/{k[2]}" for k in gone] + [f"object added: {k[0]}/{k[2]}" for k in new]
+            problems += [f"Secret {k[2]} gained or lost a key (or is new or gone)" for k in sec]
+            for k in sorted(set(ch) | set(EXPECTED)):
+                if k not in by_key(o_docs) or k not in by_key(n_docs):
+                    continue
+                got = changes(o_docs, n_docs, k)
+                want = EXPECTED.get(k, {})
+                for path in sorted(set(got) | set(want)):
+                    if got.get(path) != want.get(path):
+                        problems.append(f"{k[0]}/{k[2]} {path}: got {json.dumps(got.get(path))[:200]}, want {json.dumps(want.get(path))[:200]}")
+            return problems
+
         changed, gone, new, sec = compare(old_docs, docs)
         names = lambda ks: [f"{k[0]}/{k[2]}" for k in ks]
         print(f"     changed (Secrets compared by key only): {names(changed)}  removed: {names(gone)}  added: {names(new)}")
         check(not gone and not new, f"no object removed, none added ({names(gone + new)})")
-        check(not changed, f"no object changed, and so no workload and no spec ({names(changed)})")
+        check(changed == sorted(EXPECTED), f"exactly the Deployment krateo-clickstack, the MongoDBCommunity and the ClickHouseCluster changed ({names(changed)})")
         check(not sec, f"no Secret gains or loses a key ({[k[2] for k in sec]})")
-        for kind in ("KeeperCluster", "MongoDBCommunity", "ClickHouseCluster"):
-            check(spec(old_docs, kind) == spec(docs, kind), f"the {kind} spec is identical to the previous release's")
-        # Negative control: the comparator sees a change. With the flag false the new render drops Alerts,
-        # which must show as removed; a comparator that read this as no difference would pass anything.
+        probs = unexpected(old_docs, docs)
+        check(not probs, "the leaves that changed are exactly: the dashboard-watcher memory limit 128Mi -> 256Mi; MongoDB "
+              "cacheSizeGB 0.25 and the mongod container's requests 512Mi / limits 1Gi; ClickHouse settings.logger set and "
+              "extraConfig.logger removed")
+        for line in probs:
+            print(f"       {line}")
+        check(spec(old_docs, "KeeperCluster") == spec(docs, "KeeperCluster"), "the KeeperCluster spec is identical to the previous release's")
+        # Negative controls: a change the expectation does not name, and a changed value at a name it does.
+        for label, sets, want in (
+                ("an extra change in the Deployment (the watcher's memory request)",
+                 ["clickstack.hyperdx.dashboards.resources.requests.memory=80Mi"], ".spec.template.spec.containers.dashboard-watcher.resources.requests.memory"),
+                ("another value at an expected path (logger count 7)",
+                 ["clickstack.clickhouse.cluster.spec.settings.logger.count=7"], ".spec.settings.logger"),
+                ("an extra change in MongoDB (members 3)", ["clickstack.mongodb.spec.members=3"], ".spec.members")):
+            rc, c_docs, err = helm_template(chart, *sets)
+            if check(rc == 0, f"control: {label} renders" + ("" if rc == 0 else f": {err[:300]}")):
+                c_probs = unexpected(old_docs, c_docs)
+                check(len(c_probs) == 1 and want in c_probs[0], f"control: {label} is reported, and it alone ({[p[:110] for p in c_probs]})")
+        # Negative control for the comparator: with the flag false the new render drops Alerts, which must show as removed.
         rc, off_docs, err = helm_template(chart, "defaultAlerts.containerLogs=false")
         if check(rc == 0, "control: containerLogs=false renders" + ("" if rc == 0 else f": {err[:300]}")):
             c_changed, c_gone, c_new, c_sec = compare(old_docs, off_docs)
             check(sorted(k[2] for k in c_gone) == sorted([
                 "sre-alert-provider-stalled", "sre-app-out-of-memory", "sre-app-panic", "sre-certificate-expiry-warning",
                 "sre-incident-checks-unknown", "sre-krateo-composition-reconcile-error", "sre-rest-controller-vendor-5xx",
-                "sre-rest-controller-vendor-5xx-persistent"]) and all(k[0] == "Alert" for k in c_gone) and not c_new and not c_changed,
+                "sre-rest-controller-vendor-5xx-persistent"]) and all(k[0] == "Alert" for k in c_gone) and not c_new,
                 f"control: with containerLogs=false the comparison reports exactly the 8 core container-log Alerts removed ({names(c_gone)})")
 
     print(f"\n{len(failures)} failure(s)")
