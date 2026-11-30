@@ -2,8 +2,9 @@
 """krateo-observability upgraded in place on kind: an older chart installed, data written, the new
 chart upgraded over it, and the data and wiring checked again. Written for 0.1.48 (clickstack 3.2.0,
 HyperDX 2.35.0) -> 0.1.49 (clickstack 3.5.0, HyperDX 2.39.1, dashboard provisioner left OFF), and
-now run for two old charts: 0.1.48 (--old-tag 2.35.0) and 0.1.64 (--old-tag 2.39.1, --expect-no-restart)
--> 0.1.65 (clickstack 3.8.0, HyperDX 2.46.0, provisioner still OFF, PromQL off).
+now run for three old charts: 0.1.48 (--old-tag 2.35.0), 0.1.64 (--old-tag 2.39.1,
+--expect-default-user-roll: 0.1.68 rolls ClickHouse once on purpose) and 0.1.68 (--old-tag 2.46.0,
+--expect-no-restart) -> 0.1.65 (clickstack 3.8.0, HyperDX 2.46.0, provisioner still OFF, PromQL off).
 
 The whole stack runs as the platform runs it: this repo's clickhouse-operator and mongodb-operator
 charts in krateo-system, then the chart (only defaultAlerts.enabled=false differs from its defaults:
@@ -44,7 +45,12 @@ After the upgrade it checks:
      whether the ClickHouse, Keeper and MongoDB pods restarted is reported (pod UIDs); with
      --expect-no-restart (an old chart that already carries every ClickHouse change up to this one)
      none of them restarted, and the ClickHouseCluster, KeeperCluster and MongoDBCommunity specs are
-     identical before and after;
+     identical before and after; with --expect-default-user-roll (an old chart from before 0.1.68, whose
+     close-default switch adds the default user) ClickHouse must be restarted and Ready again, and its CR
+     spec may differ ONLY by containerTemplate.env gaining exactly one entry, CLICKHOUSE_USER_DEFAULT_SHA256_OPEN,
+     and settings.extraUsersConfig.users gaining exactly `default`; any other difference fails, and Keeper
+     and MongoDB still must not restart or move. `--self-test` runs the spec comparison against planted
+     controls without kind;
   8. PromQL is off: clickstack-config says ENABLE_PROMQL false, the ClickHouseCluster spec holds no
      prometheus handler, http rule or allow_experimental_time_series_table, `app` has no CREATE
      TEMPORARY TABLE, and no PromQL source appears;
@@ -418,6 +424,69 @@ def spec_diff(old, new, path=""):
     return [] if old == new else [f"{path}: {json.dumps(old)[:120]} -> {json.dumps(new)[:120]}"]
 
 
+DEFAULT_USER_ENV = "CLICKHOUSE_USER_DEFAULT_SHA256_OPEN"
+
+
+def default_user_roll_problems(old, new):
+    """Why `new` (a ClickHouseCluster spec) is not `old` plus 0.1.68's one intended change; [] when it is.
+
+    The change: containerTemplate.env gains exactly one entry named CLICKHOUSE_USER_DEFAULT_SHA256_OPEN,
+    and settings.extraUsersConfig.users gains exactly the key `default`. Everything else must be equal.
+    """
+    import copy
+    problems = []
+    old_env = (old.get("containerTemplate") or {}).get("env") or []
+    new_env = (new.get("containerTemplate") or {}).get("env") or []
+    old_names = [e.get("name") for e in old_env]
+    added = [e for e in new_env if e.get("name") not in old_names]
+    if [e.get("name") for e in added] != [DEFAULT_USER_ENV]:
+        problems.append(f"containerTemplate.env gained {[e.get('name') for e in added]}, want exactly [{DEFAULT_USER_ENV!r}]")
+    old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    gained = sorted(set(new_users) - set(old_users))
+    if gained != ["default"]:
+        problems.append(f"settings.extraUsersConfig.users gained {gained}, want exactly ['default']")
+    if problems:
+        return problems
+    rest = copy.deepcopy(new)
+    rest["containerTemplate"]["env"] = [e for e in new_env if e.get("name") != DEFAULT_USER_ENV]
+    del rest["settings"]["extraUsersConfig"]["users"]["default"]
+    return [f"beyond the two intended changes: {line}" for line in spec_diff(old, rest)]
+
+
+def self_test():
+    """Planted controls for default_user_roll_problems; no cluster needed."""
+    old = {"containerTemplate": {"image": "x", "env": [{"name": "A", "value": "1"}]},
+           "settings": {"extraUsersConfig": {"users": {"app": {"p": 1}}}}, "replicas": 1}
+
+    def variant(fn):
+        import copy
+        n = copy.deepcopy(old)
+        n["containerTemplate"]["env"].append({"name": DEFAULT_USER_ENV, "valueFrom": {"secretKeyRef": {}}})
+        n["settings"]["extraUsersConfig"]["users"]["default"] = {"password": {"@from_env": DEFAULT_USER_ENV}}
+        fn(n)
+        return n
+    cases = [
+        ("exactly the two intended changes", variant(lambda n: None), True),
+        ("an extra env var", variant(lambda n: n["containerTemplate"]["env"].append({"name": "B", "value": "2"})), False),
+        ("an extra user", variant(lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), False),
+        ("an existing env var changed", variant(lambda n: n["containerTemplate"]["env"][0].update({"value": "9"})), False),
+        ("an existing user changed", variant(lambda n: n["settings"]["extraUsersConfig"]["users"]["app"].update({"p": 2})), False),
+        ("an unrelated field changed", variant(lambda n: n.update({"replicas": 2})), False),
+        ("the image changed", variant(lambda n: n["containerTemplate"].update({"image": "y"})), False),
+        ("no change at all", old, False),
+        ("only the env entry, no default user", variant(lambda n: n["settings"]["extraUsersConfig"]["users"].pop("default")), False),
+    ]
+    bad = 0
+    for name, new, want_ok in cases:
+        probs = default_user_roll_problems(old, new)
+        ok = (not probs) == want_ok
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}: {'accepted' if not probs else 'refused (' + probs[0] + ')'}")
+    print(f"{bad} failure(s)")
+    return 1 if bad else 0
+
+
 def wait_stack(kube):
     wait("ClickHouse Ready", lambda: pod_ready(kube, CH_POD))
     wait("Keeper Ready", lambda: pod_ready(kube, "krateo-clickstack-keeper-keeper-0-0"))
@@ -427,6 +496,8 @@ def wait_stack(kube):
 
 
 def main():
+    if "--self-test" in sys.argv:
+        return self_test()
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=str(pathlib.Path(__file__).resolve().parent.parent))
     ap.add_argument("--from", dest="old", required=True)
@@ -435,7 +506,12 @@ def main():
     ap.add_argument("--old-tag", default="2.35.0", help="the HyperDX app tag the old chart runs")
     ap.add_argument("--expect-no-restart", action="store_true",
                     help="assert ClickHouse, Keeper and MongoDB are not restarted and their CR specs are unchanged")
+    ap.add_argument("--expect-default-user-roll", action="store_true",
+                    help="assert ClickHouse restarts and its spec changes only by 0.1.68's default-user entries; "
+                         "Keeper and MongoDB must not restart or change (--self-test: run the spec-comparison controls, no kind)")
     a = ap.parse_args()
+    if a.expect_no_restart and a.expect_default_user_roll:
+        ap.error("--expect-no-restart and --expect-default-user-roll exclude each other")
     root = pathlib.Path(a.root)
     old, new = pathlib.Path(a.old), pathlib.Path(a.new or root / "charts" / "krateo-observability")
     tmp = pathlib.Path(tempfile.mkdtemp())
@@ -704,6 +780,29 @@ def main():
                 if not same:
                     for line in spec_diff(specs_before[k], specs_after[k]):
                         print(f"       {line}")
+        if a.expect_default_user_roll:
+            for n, (uid, rs) in sorted(uids_before.items()):
+                now = uids_after.get(n)
+                moved = bool(now) and (now[0] != uid or now[1] != rs)
+                if n.startswith("krateo-clickstack-clickhouse"):
+                    # A StatefulSet roll replaces the pod (new UID); an in-place restart raises restartCount. Once, not more.
+                    check(moved and (now[0] != uid or now[1] == rs + 1),
+                          f"{n}: restarted exactly once by the upgrade (0.1.68's default user)")
+                    check(pod_ready(kube, n), f"{n}: Ready again")
+                else:
+                    check(bool(now) and not moved, f"{n}: not restarted by the upgrade")
+            probs = default_user_roll_problems(specs_before["clickhouse"], specs_after["clickhouse"])
+            check(not probs, "the clickhouse CR spec differs only by the CLICKHOUSE_USER_DEFAULT_SHA256_OPEN env entry "
+                  "and the `default` user")
+            for line in probs:
+                print(f"       {line}")
+            for k in sorted(specs_before):
+                if k != "clickhouse":
+                    same = specs_after[k] == specs_before[k]
+                    check(same, f"the {k} CR spec is identical before and after the upgrade")
+                    if not same:
+                        for line in spec_diff(specs_before[k], specs_after[k]):
+                            print(f"       {line}")
 
         step("7. HyperDX's own telemetry")
         check(cm_after.get("HDX_EXPORTER_ENABLED") == "false", f"clickstack-config: HDX_EXPORTER_ENABLED {cm_after.get('HDX_EXPORTER_ENABLED')!r}")
