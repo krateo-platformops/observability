@@ -133,9 +133,9 @@
     ],
     "billing-mv-definer": [
       "GRANT INSERT ON cmp.health_records TO `billing-mv-definer`",
-      "GRANT INSERT ON showback.usage_records TO `billing-mv-definer`",
       "GRANT SELECT ON default.otel_metrics_gauge TO `billing-mv-definer`",
-      "GRANT SELECT ON default.otel_metrics_sum TO `billing-mv-definer`"
+      "GRANT SELECT ON default.otel_metrics_sum TO `billing-mv-definer`",
+      "GRANT INSERT ON showback.usage_records TO `billing-mv-definer`"
     ],
     "chlog-writer": [
       "GRANT INSERT ON default.otel_logs TO `chlog-writer`"
