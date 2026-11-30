@@ -251,14 +251,16 @@ def gateway_writer_from_chart(root):
     docs = [d for d in yaml.safe_load_all(out) if d]
     chc = next(d for d in docs if d["kind"] == "ClickHouseCluster")
     entry = chc["spec"]["settings"]["extraUsersConfig"]["users"]["gateway-writer"]
+    # The profile the user runs under, as the chart defines it (a user naming a profile this server lacks does not load).
+    profiles = {entry["profile"]: chc["spec"]["settings"]["extraUsersConfig"]["profiles"][entry["profile"]]} if entry["profile"] != "default" else {}
     env = next(e for e in chc["spec"]["containerTemplate"]["env"] if e["name"] == "CLICKHOUSE_USER_GATEWAY_WRITER_SHA256")
     sec = next(d for d in docs if d["kind"] == "Secret" and d["metadata"]["name"] == "gateway-writer")
-    return entry, env["valueFrom"]["secretKeyRef"], {k: base64.b64decode(v).decode() for k, v in sec["data"].items()}, yaml
+    return entry, env["valueFrom"]["secretKeyRef"], {k: base64.b64decode(v).decode() for k, v in sec["data"].items()}, yaml, profiles
 
 
-def clickhouse_objects(ns, entry, ref, data, yaml, name="ch", users_name="gateway-writer"):
-    """ClickHouse with an admin login and the gateway-writer user exactly as the chart renders it."""
-    users = yaml.safe_dump({"users": {users_name: entry}})
+def clickhouse_objects(ns, entry, ref, data, yaml, name="ch", users_name="gateway-writer", profiles=None):
+    """ClickHouse with an admin login and the gateway-writer user exactly as the chart renders it (and its profile)."""
+    users = yaml.safe_dump({"users": {users_name: entry}, **({"profiles": profiles} if profiles else {})})
     return [
         {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": ref["name"], "namespace": ns}, "stringData": data},
         {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "ch-admin", "namespace": ns}, "stringData": {"password": ADMIN_PW}},
@@ -417,8 +419,8 @@ def main():
         ensure_ns(SYS)
 
         # --- ClickHouse (host): the chart's user, the exporter's own tables made by an admin one-shot ------------------
-        entry, ref, data, _y = gateway_writer_from_chart(root)
-        for o in clickhouse_objects(SYS, entry, ref, data, yaml):
+        entry, ref, data, _y, profiles = gateway_writer_from_chart(root)
+        for o in clickhouse_objects(SYS, entry, ref, data, yaml, profiles=profiles):
             apply(o)
         kh("rollout", "status", "deploy/ch", "--timeout=240s", ns=SYS)
         creator = {
