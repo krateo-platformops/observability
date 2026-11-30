@@ -46,6 +46,9 @@ After the upgrade it checks:
      its Secret held before the upgrade. `cmp` present, the otel_* and krateo_audit row counts and
      content hashes identical, ONE logger in the ClickHouseCluster spec: the operator's own
      settings.logger (information, 100M, 5 files; 0.1.70) and none in settings.extraConfig;
+     the server itself agrees: after the upgrade (every entry) /var/lib/clickhouse/preprocessed_configs/config.xml, read
+     with cat, holds exactly ONE <logger> (console true, information, 100M, 5, the two log paths) and
+     config.d/99-extra-config.yaml has no `logger` key;
      whether the ClickHouse, Keeper and MongoDB pods restarted is reported (pod UIDs); with
      --expect-no-restart (an old chart that already carries every ClickHouse change up to this one)
      none of them restarted, and the ClickHouseCluster, KeeperCluster and MongoDBCommunity specs are
@@ -478,6 +481,34 @@ def logger_problems(spec):
     return out
 
 
+PREPROCESSED_CONFIG = "/var/lib/clickhouse/preprocessed_configs/config.xml"
+EXTRA_CONFIG = "/etc/clickhouse-server/config.d/99-extra-config.yaml"
+EFFECTIVE_LOGGER = {"console": "true", "level": "information", "size": "100M", "count": "5",
+                    "log": "/var/log/clickhouse-server/clickhouse-server.log",
+                    "errorlog": "/var/log/clickhouse-server/clickhouse-server.err.log"}
+
+
+def effective_logger_problems(config_xml):
+    """Why the server's merged config (preprocessed_configs/config.xml) does not hold exactly ONE <logger>
+    section with EFFECTIVE_LOGGER's values; [] when it does. Pure: takes the file's text."""
+    import xml.etree.ElementTree as ET
+    try:
+        root = ET.fromstring(config_xml)
+    except ET.ParseError as e:
+        return [f"config.xml does not parse: {e}"]
+    loggers = root.findall("logger")
+    if len(loggers) != 1:
+        return [f"config.xml has {len(loggers)} <logger> sections, want exactly 1"]
+    got = {c.tag: (c.text or "").strip() for c in loggers[0]}
+    return [f"<logger><{k}> is {got.get(k)!r}, want {v!r}" for k, v in EFFECTIVE_LOGGER.items() if got.get(k) != v]
+
+
+def extra_config_logger_problems(extra_yaml):
+    """[] when config.d/99-extra-config.yaml (the operator's rendering of extraConfig) has no top-level `logger` key."""
+    import re
+    return ["99-extra-config.yaml still has a `logger` key (a second definition)"] if re.search(r"(?m)^[\"']?logger[\"']?\s*:", extra_yaml) else []
+
+
 def _strip_default_user(old, new):
     """0.1.68. Remove from `new` (in place) what the change adds; return what is wrong with how it adds it."""
     problems = []
@@ -585,6 +616,27 @@ def self_test():
             n["statefulSet"]["spec"]["template"] = {"spec": {"containers": [copy.deepcopy(MONGOD_CONTAINER)]}}
         fn(n)
         return n
+    bad = 0
+
+    def cfg(n_loggers=1, **over):
+        one = "".join(f"<{k}>{over.get(k, v)}</{k}>" for k, v in EFFECTIVE_LOGGER.items())
+        return "<clickhouse><max_connections>4096</max_connections>" + f"<logger>{one}</logger>" * n_loggers + "</clickhouse>"
+    for name, got_ok in (
+            ("effective logger: one section, the right values", not effective_logger_problems(cfg())),
+            ("effective logger: two logger sections fail", bool(effective_logger_problems(cfg(2)))),
+            ("effective logger: no logger section fails", bool(effective_logger_problems(cfg(0)))),
+            ("effective logger: count 50 fails", bool(effective_logger_problems(cfg(count="50")))),
+            ("effective logger: level trace fails", bool(effective_logger_problems(cfg(level="trace")))),
+            ("effective logger: size 1000M fails", bool(effective_logger_problems(cfg(size="1000M")))),
+            ("effective logger: console false fails", bool(effective_logger_problems(cfg(console="false")))),
+            ("effective logger: another log path fails", bool(effective_logger_problems(cfg(log="/tmp/x.log")))),
+            ("effective logger: not XML fails", bool(effective_logger_problems("nope"))),
+            ("extra config: no logger key passes", not extra_config_logger_problems("max_connections: 4096\nquery_log:\n  ttl: x\n")),
+            ("extra config: a top-level logger key fails", bool(extra_config_logger_problems("max_connections: 4096\nlogger:\n  count: 5\n"))),
+            ("extra config: a nested key named logger is not a second definition", not extra_config_logger_problems("a:\n  logger: 1\n"))):
+        ok = got_ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}")
+        bad += not ok
     DU, SL, MM = ["default-user"], ["single-logger"], ["mongo-memory"]
     cases = [
         # (name, cr, old, new, changes named, should be accepted)
@@ -622,7 +674,6 @@ def self_test():
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),
     ]
-    bad = 0
     for name, got_ok in (("logger_problems: the one logger passes", not logger_problems(ch_new(user=False))),
                          ("logger_problems: the old spec (logger only in extraConfig) fails", bool(logger_problems(ch_old))),
                          ("logger_problems: both definitions fail", bool(logger_problems(ch_new(lambda n: n["settings"]["extraConfig"].update({"logger": dict(LOGGER)}), user=False))))):
@@ -633,7 +684,6 @@ def self_test():
     bare_pod = {"metadata": {"name": "y"}}
     t1 = {"metadata": {"annotations": {"checksum": "a"}}, "spec": {"containers": [{"image": "h:1"}]}}
     t2 = {"metadata": {"annotations": {"checksum": "b"}}, "spec": {"containers": [{"image": "h:1"}]}}
-    bad = 0
     for name, got, want in (
             ("a Job-owned pod is not a server pod", is_server_pod(job_pod), False),
             ("a StatefulSet pod is", is_server_pod(sts_pod), True),
@@ -954,6 +1004,14 @@ def main():
         cr = specs_after["clickhouse"]
         lp = logger_problems(cr)
         check(not lp, f"ClickHouseCluster has ONE logger definition: spec.settings.logger {LOGGER}, none in extraConfig ({'; '.join(lp) or 'ok'})")
+        # The effective outcome, read from the server (cat only): ONE <logger> in the merged config, none in extraConfig.
+        wait("ClickHouse Ready for the config read", lambda: pod_ready(kube, CH_POD), timeout=600)
+        for what, path, fn in (("merged config", PREPROCESSED_CONFIG, effective_logger_problems),
+                               ("extraConfig file", EXTRA_CONFIG, extra_config_logger_problems)):
+            r = kube.kn("exec", CH_POD, "-c", "clickhouse-server", "--", "cat", path, check_=False)
+            lp2 = fn(r.stdout) if r.returncode == 0 else [f"cannot read {path}: {r.stderr.strip()[-200:]}"]
+            check(not lp2, f"ClickHouse {what} ({path}): " + ("one logger " + str(EFFECTIVE_LOGGER) if fn is effective_logger_problems
+                                                              else "no logger key") + ("" if not lp2 else f" ({'; '.join(lp2)})"))
         if a.expect_no_restart:
             for n, (uid, rs) in sorted(uids_before.items()):
                 now = uids_after.get(n)
