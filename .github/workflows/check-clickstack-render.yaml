@@ -5,7 +5,8 @@
 # other form is refused. On pull requests it also renders the previous release (krateo-observability
 # 0.1.70, commit d9e9e9d) and holds the default render to exactly release 0.1.72's change: the ClickHouse
 # user gateway-writer (one containerTemplate.env entry and one extraUsersConfig user in the
-# ClickHouseCluster) and its new Secret with exactly three keys; no other object or Secret key changed,
+# ClickHouseCluster) and its new Secret with exactly three keys, and the sandbox verdict (the user sandbox-reader, its profile and
+# env entry, ONE new http_handlers rule after /events, and the Secrets sandbox-reader and clickhouse-sandbox-endpoint); no other object or Secret key changed,
 # KeeperCluster identical, with negative controls that see an extra change and a changed value. That last
 # step is release 0.1.72's own claim (open PR #249 claims 0.1.71 and needs its own baseline), and it is not
 # gated by release: a later release must move the baseline to its predecessor and rewrite the expectation,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.72: gateway-writer).
+"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.72: gateway-writer, sandbox-reader and GET /sandbox-verdict).
 
 Run: python3 tests/clickstack-render.py [CHART_DIR] [--old OLD_CHART_DIR]
      CHART_DIR defaults to charts/krateo-observability. Needs helm and PyYAML, and the chart's
@@ -39,8 +39,14 @@ What it holds:
          CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (secretKeyRef gateway-writer / password_sha256_hex) and
          spec.settings.extraUsersConfig.users gains gateway-writer (password_sha256_hex @from_env, profile default,
          ONE grants item: INSERT on otel_metrics_gauge, otel_metrics_sum and otel_metrics_histogram);
-       - Secret gateway-writer is new, with exactly the keys username, password, password_sha256_hex (Secrets are never
-         printed; only their names and key sets). No other Secret gains or loses a key.
+         and, for the sandbox verdict (W2), spec.containerTemplate.env gains CLICKHOUSE_USER_SANDBOX_READER_SHA256 (secretKeyRef
+         sandbox-reader / password_sha256_hex), extraUsersConfig.users gains sandbox-reader (@from_env hash, profile
+         sandbox_reader, ONE grants item: SELECT on the three metric tables, and the row filter on the histogram table),
+         extraUsersConfig.profiles gains sandbox_reader, and extraConfig.http_handlers.rule gains exactly one rule, right
+         after /events: GET /sandbox-verdict, a predefined_query_handler whose query is files/sandbox-verdict.sql;
+       - Secrets gateway-writer, sandbox-reader (username, password, password_sha256_hex) and clickhouse-sandbox-endpoint
+         (server-url, username, password) are new (Secrets are never printed; only their names and key sets). No other
+         Secret gains or loses a key.
      Controls: the new Secret missing a key, an extra change in an object that is not expected to change (the watcher's
      memory request), a changed value at the expected user (its profile), a changed value elsewhere in ClickHouse (logger
      count 7) and an extra MongoDB change are each reported alone; with defaultAlerts.containerLogs=false the comparison
@@ -284,13 +290,42 @@ def main():
         GW_USER = {"password_sha256_hex": {"@from_env": GW_ENV}, "profile": "default",
                    "grants": [{"query": "GRANT INSERT ON default.otel_metrics_gauge, INSERT ON default.otel_metrics_sum, "
                                         "INSERT ON default.otel_metrics_histogram"}]}
+        SB_ENV = "CLICKHOUSE_USER_SANDBOX_READER_SHA256"
+        SB_USER = {"password_sha256_hex": {"@from_env": SB_ENV}, "profile": "sandbox_reader",
+                   "grants": [{"query": "GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, "
+                                        "SELECT ON default.otel_metrics_histogram"}],
+                   "databases": {"default": {"otel_metrics_histogram": {"filter": "startsWith(MetricName, 'krateo.usage.')"}}}}
+        GiB = 1024 ** 3
+        SB_PROFILE = {"readonly": 2, "cancel_http_readonly_queries_on_client_close": 1, "max_execution_time": 10, "max_threads": 2,
+                      "max_rows_to_read": 20000000, "max_bytes_to_read": 2 * GiB, "max_memory_usage": GiB // 2,
+                      "max_concurrent_queries_for_user": 8,
+                      "constraints": {"max_execution_time": {"max": 10}, "max_threads": {"max": 2},
+                                      "max_rows_to_read": {"max": 20000000}, "max_bytes_to_read": {"max": 2 * GiB},
+                                      "max_memory_usage": {"max": GiB // 2}, "max_concurrent_queries_for_user": {"const": True}}}
+        SQL = (pathlib.Path(a.chart) / "files" / "sandbox-verdict.sql").read_text()
+        SB_RULE = {"url": "/sandbox-verdict", "methods": "GET",
+                   "handler": {"type": "predefined_query_handler", "query": SQL,
+                               "http_response_headers": {"Content-Type": "application/json; charset=UTF-8"}}}
+        RULES = ".spec.settings.extraConfig.http_handlers.rule"
+        old_rules = spec(old_docs, "ClickHouseCluster")["settings"]["extraConfig"]["http_handlers"]["rule"]
+        # The new rule goes right after /events (index 1): the old list with exactly that one rule inserted.
+        new_rules = old_rules[:1] + [SB_RULE] + old_rules[1:]
+        check([r_["url"] for r_ in old_rules][0] == "/events" and old_rules[-1]["url"] == "/",
+              "the previous release's rules start with /events and end with the catch-all `/`")
         EXPECTED = {
             CH: {f".spec.containerTemplate.env.{GW_ENV}": (None, {"name": GW_ENV, "valueFrom": {"secretKeyRef": {
                      "name": "gateway-writer", "key": "password_sha256_hex"}}}),
-                 ".spec.settings.extraUsersConfig.users.gateway-writer": (None, GW_USER)},
+                 ".spec.settings.extraUsersConfig.users.gateway-writer": (None, GW_USER),
+                 f".spec.containerTemplate.env.{SB_ENV}": (None, {"name": SB_ENV, "valueFrom": {"secretKeyRef": {
+                     "name": "sandbox-reader", "key": "password_sha256_hex"}}}),
+                 ".spec.settings.extraUsersConfig.users.sandbox-reader": (None, SB_USER),
+                 ".spec.settings.extraUsersConfig.profiles.sandbox_reader": (None, SB_PROFILE),
+                 RULES: (old_rules, new_rules)},
         }
-        # The one new Secret, by name, and the keys it must carry (never its values).
-        NEW_SECRETS = {"gateway-writer": {"username", "password", "password_sha256_hex"}}
+        # The new Secrets, by name, and the keys each must carry (never its values).
+        NEW_SECRETS = {"gateway-writer": {"username", "password", "password_sha256_hex"},
+                       "sandbox-reader": {"username", "password", "password_sha256_hex"},
+                       "clickhouse-sandbox-endpoint": {"server-url", "username", "password"}}
 
         def unexpected(o_docs, n_docs):
             """Every difference the 0.1.70 expectation does not name, or names with another value; [] when the
@@ -320,12 +355,13 @@ def main():
         print(f"     changed (Secrets compared by key only): {names(changed)}  removed: {names(gone)}  added: {names(new)}")
         check(not gone and not new, f"no object removed, none added ({names(gone + new)})")
         check(changed == sorted(EXPECTED), f"exactly the ClickHouseCluster changed ({names(changed)})")
-        check([k[2] for k in sec] == sorted(NEW_SECRETS), f"the only Secret difference is the new Secret gateway-writer ({[k[2] for k in sec]})")
+        check([k[2] for k in sec] == sorted(NEW_SECRETS), f"the only Secret differences are the new Secrets {sorted(NEW_SECRETS)} ({[k[2] for k in sec]})")
         probs = unexpected(old_docs, docs)
         check(not probs, "the leaves that changed are exactly: ClickHouse containerTemplate.env gains "
               "CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (from Secret gateway-writer) and extraUsersConfig.users gains gateway-writer "
-              "(one grants item, INSERT on the three metric tables); the Secret gateway-writer is new with username, password, "
-              "password_sha256_hex")
+              "(one grants item, INSERT on the three metric tables); the sandbox verdict adds CLICKHOUSE_USER_SANDBOX_READER_SHA256, "
+              "the user sandbox-reader with its row filter, the profile sandbox_reader and ONE http_handlers rule after /events; "
+              "the Secrets gateway-writer, sandbox-reader and clickhouse-sandbox-endpoint are new with exactly their keys")
         for line in probs:
             print(f"       {line}")
         check(spec(old_docs, "KeeperCluster") == spec(docs, "KeeperCluster"), "the KeeperCluster spec is identical to the previous release's")
@@ -339,6 +375,14 @@ def main():
         c_probs = unexpected(old_docs, c_docs)
         check(len(c_probs) == 1 and "gateway-writer" in c_probs[0],
               f"control: the new Secret without password_sha256_hex is reported, and it alone ({[p[:90] for p in c_probs]})")
+        # The rule in the wrong place (after /ping), and a query that differs from files/sandbox-verdict.sql by a byte.
+        for label, mutate in (("the handler rule after /ping instead of next to /events", lambda rl: rl.insert(2, rl.pop(1))),
+                              ("the handler query one character different", lambda rl: rl[1]["handler"].update({"query": rl[1]["handler"]["query"] + " "})),
+                              ("the handler rule gone", lambda rl: rl.pop(1))):
+            c_docs = copy.deepcopy(docs)
+            mutate(next(d_ for d_ in c_docs if d_["kind"] == "ClickHouseCluster")["spec"]["settings"]["extraConfig"]["http_handlers"]["rule"])
+            c_probs = unexpected(old_docs, c_docs)
+            check(len(c_probs) == 1 and RULES in c_probs[0], f"control: {label} is reported, and it alone ({[p[:100] for p in c_probs]})")
         for label, sets, want in (
                 ("an extra change in the Deployment (the watcher's memory request)",
                  ["clickstack.hyperdx.dashboards.resources.requests.memory=80Mi"], ".spec.template.spec.containers.dashboard-watcher.resources.requests.memory"),
@@ -347,7 +391,19 @@ def main():
                 ("an extra change in MongoDB (members 3)", ["clickstack.mongodb.spec.members=3"], ".spec.members"),
                 ("another profile on gateway-writer (users.gateway-writer.profile)",
                  ["clickstack.clickhouse.cluster.spec.settings.extraUsersConfig.users.gateway-writer.profile=other"],
-                 ".spec.settings.extraUsersConfig.users.gateway-writer")):
+                 ".spec.settings.extraUsersConfig.users.gateway-writer"),
+                ("another profile on sandbox-reader",
+                 ["clickstack.clickhouse.cluster.spec.settings.extraUsersConfig.users.sandbox-reader.profile=other"],
+                 ".spec.settings.extraUsersConfig.users.sandbox-reader"),
+                ("another row filter on sandbox-reader",
+                 ["clickstack.clickhouse.cluster.spec.settings.extraUsersConfig.users.sandbox-reader.databases.default.otel_metrics_histogram.filter=1"],
+                 ".spec.settings.extraUsersConfig.users.sandbox-reader"),
+                ("a looser limit in the sandbox_reader profile",
+                 ["clickstack.clickhouse.cluster.spec.settings.extraUsersConfig.profiles.sandbox_reader.max_execution_time=60"],
+                 ".spec.settings.extraUsersConfig.profiles.sandbox_reader"),
+                ("a changed handler query is reported at the rules (the list is compared whole)",
+                 ["clickstack.clickhouse.cluster.spec.settings.extraConfig.http_handlers.rule[0].handler.query=SELECT 1"],
+                 RULES)):
             rc, c_docs, err = helm_template(chart, *sets)
             if check(rc == 0, f"control: {label} renders" + ("" if rc == 0 else f": {err[:300]}")):
                 c_probs = unexpected(old_docs, c_docs)

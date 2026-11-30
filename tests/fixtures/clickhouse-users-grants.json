@@ -70,6 +70,11 @@
         "query": "GRANT SELECT,INSERT,CREATE,SHOW ON default.*"
       }
     ],
+    "sandbox-reader": [
+      {
+        "query": "GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram"
+      }
+    ],
     "slo_rollup": [
       {
         "query": "GRANT SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL ON default.krateo_slo_daily, CREATE VIEW ON default.krateo_slo_daily_mv"
@@ -176,6 +181,11 @@
     ],
     "otelcollector": [
       "GRANT SHOW, SELECT, INSERT, CREATE DATABASE, CREATE TABLE, CREATE VIEW, CREATE DICTIONARY ON default.* TO otelcollector"
+    ],
+    "sandbox-reader": [
+      "GRANT SELECT ON default.otel_metrics_gauge TO `sandbox-reader`",
+      "GRANT SELECT ON default.otel_metrics_histogram TO `sandbox-reader`",
+      "GRANT SELECT ON default.otel_metrics_sum TO `sandbox-reader`"
     ],
     "slo_rollup": [
       "GRANT SELECT, INSERT, ALTER TTL, CREATE TABLE ON default.krateo_slo_daily TO slo_rollup",

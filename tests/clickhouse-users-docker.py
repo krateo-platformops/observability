@@ -131,6 +131,10 @@ USERS = {
     # otel-collector-gateway's user (0.1.72): INSERT on the three metric tables its pipeline writes.
     "gateway-writer": ("CLICKHOUSE_USER_GATEWAY_WRITER_SHA256", "gateway-writer", "default",
                        d("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram", privs="INSERT")),
+    # GET /sandbox-verdict's user (0.1.72): SELECT on the three metric tables the verdict reads, a row filter on
+    # the histogram one (tests/sandbox-verdict-docker.py proves the handler, the filter and the limits).
+    "sandbox-reader": ("CLICKHOUSE_USER_SANDBOX_READER_SHA256", "sandbox-reader", "sandbox_reader",
+                       d("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram")),
 }
 # The platform creates `cmp` (extraConfig.startup_scripts); usage_collector never can.
 STARTUP_SCRIPTS = {"throw_on_error": False,
@@ -188,6 +192,14 @@ PROFILES = {
     "hyperdx": caps(60),
     "audit_readonly": {"readonly": 2},
     "exec_reader": caps(30, 4, 8, 4 * GiB, ro=0, cancel=False),
+    "sandbox_reader": {
+        "readonly": 2, "cancel_http_readonly_queries_on_client_close": 1, "max_execution_time": 10, "max_threads": 2,
+        "max_rows_to_read": 20000000, "max_bytes_to_read": 2 * GiB, "max_memory_usage": 512 * 1024 ** 2,
+        "max_concurrent_queries_for_user": 8,
+        "constraints": {"max_execution_time": {"max": 10}, "max_threads": {"max": 2},
+                        "max_rows_to_read": {"max": 20000000}, "max_bytes_to_read": {"max": 2 * GiB},
+                        "max_memory_usage": {"max": 512 * 1024 ** 2},
+                        "max_concurrent_queries_for_user": {"const": True}}},
 }
 
 # A componentValues-shaped overlay: an extra user an installer adds, which must deep-merge with
@@ -237,6 +249,16 @@ def check_render(root, docs):
     check((ep.get("username"), ep.get("password")) == (own["username"], own["password"]), "clickhouse-portal-endpoint carries snowplow_reader's own login")
     check(base64.b64decode(ep.get("server-url", "")).decode() == "http://krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc:8123",
           "clickhouse-portal-endpoint points at the ClickHouse headless Service")
+    # The sandbox verdict's login for KOG's *Configuration: the same three keys, sandbox-reader's own login.
+    sep, sown = secrets_.get("clickhouse-sandbox-endpoint", {}).get("data", {}), secrets_["sandbox-reader"]["data"]
+    check(set(sep) == {"server-url", "username", "password"}, "clickhouse-sandbox-endpoint has server-url, username, password and nothing else")
+    check((sep.get("username"), sep.get("password")) == (sown["username"], sown["password"]), "clickhouse-sandbox-endpoint carries sandbox-reader's own login")
+    check(base64.b64decode(sep.get("server-url", "")).decode() == base64.b64decode(ep.get("server-url", "")).decode(),
+          "clickhouse-sandbox-endpoint points at the same ClickHouse headless Service as the portal's")
+    # The row filter: the one `databases` entry in the chart's users, on this user and this table.
+    check(users.get("sandbox-reader", {}).get("databases") == {"default": {"otel_metrics_histogram": {"filter": "startsWith(MetricName, 'krateo.usage.')"}}},
+          "sandbox-reader: a row filter on default.otel_metrics_histogram for MetricName starting krateo.usage.")
+    check([u for u, v in users.items() if "databases" in v] == ["sandbox-reader"], "no other user carries a `databases` row filter")
     chc_text = json.dumps(chc)
 
     for prof, want in PROFILES.items():

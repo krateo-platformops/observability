@@ -99,7 +99,8 @@ jobs:
     #     (cacheSizeGB, the mongod container's memory) restart once each, HyperDX rolls once (the
     #     dashboard-watcher's memory limit), Keeper stays.
     #   0.1.70 (HyperDX 2.46.0, d9e9e9d): the release just before 0.1.72, so the one change 0.1.72 makes:
-    #     gateway-writer (the ClickHouse user and its env entry) rolls ClickHouse once; HyperDX, MongoDB
+    #     gateway-writer (the ClickHouse user and its env entry) and sandbox-verdict (the sandbox-reader user, its
+    #     env entry and profile, and the /sandbox-verdict HTTP rule) roll ClickHouse once together; HyperDX, MongoDB
     #     and Keeper stay. Every other entry gains the same change with its own.
     strategy:
       fail-fast: false
@@ -110,16 +111,16 @@ jobs:
             flags: ""
           - old: d41ee9ddcafcc082a014558659afa0ab434372ed
             old-tag: "2.39.1"
-            flags: "--expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer"
+            flags: "--expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
           - old: 7f9537a1ba03a877c40acdb1571a1784ddd6c715
             old-tag: "2.46.0"
-            flags: "--expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer"
+            flags: "--expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
           - old: e7b1e1a9c5d0218606725e8ce7c6e6f578ccb462
             old-tag: "2.46.0"
-            flags: "--expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer"
+            flags: "--expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
           - old: d9e9e9d934dce4c7fe18cecf98e220773644e59c
             old-tag: "2.46.0"
-            flags: "--expect-change gateway-writer"
+            flags: "--expect-change gateway-writer --expect-change sandbox-verdict"
     steps:
       - uses: actions/checkout@v7
         with:

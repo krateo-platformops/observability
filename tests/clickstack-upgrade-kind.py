@@ -4,9 +4,9 @@ chart upgraded over it, and the data and wiring checked again. Written for 0.1.4
 HyperDX 2.35.0) -> 0.1.49 (clickstack 3.5.0, HyperDX 2.39.1, dashboard provisioner left OFF), and
 now run for five old charts, each with the changes its release implies (--expect-change NAME, below):
 0.1.48 (--old-tag 2.35.0, none named: report only), 0.1.64 (--old-tag 2.39.1: default-user, single-logger,
-mongo-memory, gateway-writer), 0.1.68 (--old-tag 2.46.0: single-logger, mongo-memory, gateway-writer),
-0.1.69 (--old-tag 2.46.0: single-logger, mongo-memory, gateway-writer) and 0.1.70 (--old-tag 2.46.0:
-gateway-writer; 0.1.72 adds the ClickHouse user gateway-writer, which restarts ClickHouse once) -> the checkout (clickstack 3.8.0, HyperDX 2.46.0, dashboard provisioner on,
+mongo-memory, gateway-writer, sandbox-verdict), 0.1.68 (--old-tag 2.46.0: single-logger, mongo-memory, gateway-writer, sandbox-verdict),
+0.1.69 (--old-tag 2.46.0: single-logger, mongo-memory, gateway-writer, sandbox-verdict) and 0.1.70 (--old-tag 2.46.0:
+gateway-writer, sandbox-verdict; 0.1.72 adds the ClickHouse users gateway-writer and sandbox-reader and the /sandbox-verdict HTTP rule, which restart ClickHouse once) -> the checkout (clickstack 3.8.0, HyperDX 2.46.0, dashboard provisioner on,
 PromQL off).
 
 The whole stack runs as the platform runs it: this repo's clickhouse-operator and mongodb-operator
@@ -516,12 +516,12 @@ def _strip_default_user(old, new):
     old_env = (old.get("containerTemplate") or {}).get("env") or []
     new_env = (new.get("containerTemplate") or {}).get("env") or []
     old_names = [e.get("name") for e in old_env]
-    added = [e for e in new_env if e.get("name") not in old_names]
+    added = [e for e in new_env if e.get("name") not in old_names and (e.get("name") == DEFAULT_USER_ENV or e.get("name") not in KNOWN_ENV)]
     if [e.get("name") for e in added] != [DEFAULT_USER_ENV]:
         problems.append(f"containerTemplate.env gained {[e.get('name') for e in added]}, want exactly [{DEFAULT_USER_ENV!r}]")
     old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
     new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
-    gained = sorted(set(new_users) - set(old_users))
+    gained = sorted(u for u in set(new_users) - set(old_users) if u == "default" or u not in KNOWN_USERS)
     if gained != ["default"]:
         problems.append(f"settings.extraUsersConfig.users gained {gained}, want exactly ['default']")
     if not problems:
@@ -543,7 +543,7 @@ def _strip_gateway_writer(old, new):
     old_env = (old.get("containerTemplate") or {}).get("env") or []
     new_env = (new.get("containerTemplate") or {}).get("env") or []
     old_names = [e.get("name") for e in old_env]
-    added = [e for e in new_env if e.get("name") not in old_names]
+    added = [e for e in new_env if e.get("name") not in old_names and (e.get("name") == GATEWAY_ENV or e.get("name") not in KNOWN_ENV)]
     if [e.get("name") for e in added] != [GATEWAY_ENV]:
         problems.append(f"containerTemplate.env gained {[e.get('name') for e in added]}, want exactly [{GATEWAY_ENV!r}]")
     else:
@@ -552,7 +552,7 @@ def _strip_gateway_writer(old, new):
             problems.append(f"{GATEWAY_ENV} reads {ref.get('name')}/{ref.get('key')}, want gateway-writer/password_sha256_hex")
     old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
     new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
-    gained = sorted(set(new_users) - set(old_users))
+    gained = sorted(u for u in set(new_users) - set(old_users) if u == "gateway-writer" or u not in KNOWN_USERS)
     if gained != ["gateway-writer"]:
         problems.append(f"settings.extraUsersConfig.users gained {gained}, want exactly ['gateway-writer']")
     else:
@@ -566,6 +566,94 @@ def _strip_gateway_writer(old, new):
     if not problems:
         new["containerTemplate"]["env"] = [e for e in new_env if e.get("name") != GATEWAY_ENV]
         del new["settings"]["extraUsersConfig"]["users"]["gateway-writer"]
+    return problems
+
+
+SANDBOX_ENV = "CLICKHOUSE_USER_SANDBOX_READER_SHA256"
+# What the user-adding changes (default-user, gateway-writer, sandbox-verdict) add to env and users. Each change checks that IT is the
+# only one of these it finds missing from the old spec by ignoring the others': whichever of them is named is stripped by its own
+# function; whichever is present but not named stays in what is left, and the final comparison names it as beyond the intended changes.
+KNOWN_ENV = {DEFAULT_USER_ENV, GATEWAY_ENV, SANDBOX_ENV}
+KNOWN_USERS = {"default", "gateway-writer", "sandbox-reader"}
+SANDBOX_GRANT = ("GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, "
+                 "SELECT ON default.otel_metrics_histogram")
+SANDBOX_FILTER = {"default": {"otel_metrics_histogram": {"filter": "startsWith(MetricName, 'krateo.usage.')"}}}
+_GiB = 1024 ** 3
+SANDBOX_PROFILE = {"readonly": 2, "cancel_http_readonly_queries_on_client_close": 1, "max_execution_time": 10, "max_threads": 2,
+                   "max_rows_to_read": 20000000, "max_bytes_to_read": 2 * _GiB, "max_memory_usage": _GiB // 2,
+                   "max_concurrent_queries_for_user": 8,
+                   "constraints": {"max_execution_time": {"max": 10}, "max_threads": {"max": 2}, "max_rows_to_read": {"max": 20000000},
+                                   "max_bytes_to_read": {"max": 2 * _GiB}, "max_memory_usage": {"max": _GiB // 2},
+                                   "max_concurrent_queries_for_user": {"const": True}}}
+SANDBOX_HEADERS = {"Content-Type": "application/json; charset=UTF-8"}
+SANDBOX_QUERY = None  # files/sandbox-verdict.sql of the chart under test (main sets it); None skips the byte comparison
+
+
+def _strip_sandbox_verdict(old, new):
+    """0.1.72 (W2, the sandbox verdict). containerTemplate.env gains CLICKHOUSE_USER_SANDBOX_READER_SHA256 (Secret
+    sandbox-reader, key password_sha256_hex); extraUsersConfig.users gains sandbox-reader (@from_env hash, profile
+    sandbox_reader, ONE grants item: SELECT on the three metric tables, and the row filter on the histogram table);
+    extraUsersConfig.profiles gains sandbox_reader; extraConfig.http_handlers.rule gains exactly ONE rule, right after
+    the first (/events): GET /sandbox-verdict, a predefined_query_handler whose query is the chart's
+    files/sandbox-verdict.sql. The rest of the rules keep their order, the catch-all `/` last. It rides the same
+    ClickHouse restart as gateway-writer."""
+    problems = []
+    old_env = (old.get("containerTemplate") or {}).get("env") or []
+    new_env = (new.get("containerTemplate") or {}).get("env") or []
+    old_names = [e.get("name") for e in old_env]
+    added = [e for e in new_env if e.get("name") not in old_names and (e.get("name") == SANDBOX_ENV or e.get("name") not in KNOWN_ENV)]
+    if [e.get("name") for e in added] != [SANDBOX_ENV]:
+        problems.append(f"containerTemplate.env gained {[e.get('name') for e in added]}, want exactly [{SANDBOX_ENV!r}]")
+    else:
+        ref = ((added[0].get("valueFrom") or {}).get("secretKeyRef") or {})
+        if (ref.get("name"), ref.get("key")) != ("sandbox-reader", "password_sha256_hex"):
+            problems.append(f"{SANDBOX_ENV} reads {ref.get('name')}/{ref.get('key')}, want sandbox-reader/password_sha256_hex")
+    ost, nst = old.get("settings") or {}, new.get("settings") or {}
+    old_users = (ost.get("extraUsersConfig") or {}).get("users") or {}
+    new_users = (nst.get("extraUsersConfig") or {}).get("users") or {}
+    gained = sorted(u for u in set(new_users) - set(old_users) if u == "sandbox-reader" or u not in KNOWN_USERS)
+    if gained != ["sandbox-reader"]:
+        problems.append(f"settings.extraUsersConfig.users gained {gained}, want exactly ['sandbox-reader']")
+    else:
+        u = new_users["sandbox-reader"]
+        if u.get("password_sha256_hex") != {"@from_env": SANDBOX_ENV} or u.get("profile") != "sandbox_reader":
+            problems.append(f"users.sandbox-reader password/profile is {json.dumps({k: u.get(k) for k in ('password_sha256_hex', 'profile')})}")
+        if u.get("grants") != [{"query": SANDBOX_GRANT}]:
+            problems.append(f"users.sandbox-reader.grants is {json.dumps(u.get('grants'))[:200]}, want one item: {SANDBOX_GRANT}")
+        if u.get("databases") != SANDBOX_FILTER:
+            problems.append(f"users.sandbox-reader.databases is {json.dumps(u.get('databases'))[:200]}, want the krateo.usage. row filter on the histogram table")
+        if set(u) - {"password_sha256_hex", "profile", "grants", "databases"}:
+            problems.append(f"users.sandbox-reader has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants', 'databases'})}")
+    old_prof = (ost.get("extraUsersConfig") or {}).get("profiles") or {}
+    new_prof = (nst.get("extraUsersConfig") or {}).get("profiles") or {}
+    gained_p = sorted(set(new_prof) - set(old_prof))
+    if gained_p != ["sandbox_reader"]:
+        problems.append(f"settings.extraUsersConfig.profiles gained {gained_p}, want exactly ['sandbox_reader']")
+    elif new_prof["sandbox_reader"] != SANDBOX_PROFILE:
+        problems.append(f"profiles.sandbox_reader is {json.dumps(new_prof['sandbox_reader'])[:300]}, want the profile with its limits and constraints")
+    old_rules = ((ost.get("extraConfig") or {}).get("http_handlers") or {}).get("rule") or []
+    new_rules = ((nst.get("extraConfig") or {}).get("http_handlers") or {}).get("rule") or []
+    rule_ok = len(new_rules) == len(old_rules) + 1 and len(old_rules) > 0 and new_rules[:1] == old_rules[:1] and new_rules[2:] == old_rules[1:]
+    if not rule_ok:
+        problems.append(f"http_handlers.rule is {[r.get('url') for r in new_rules]}, want {[r.get('url') for r in old_rules[:1]]} + ['/sandbox-verdict'] + "
+                        f"{[r.get('url') for r in old_rules[1:]]}: the old rules unchanged, in order, plus one")
+    else:
+        r = new_rules[1]
+        h = r.get("handler") or {}
+        if r.get("url") != "/sandbox-verdict" or r.get("methods") != "GET" or set(r) != {"url", "methods", "handler"}:
+            problems.append(f"the new rule is {json.dumps({k: v for k, v in r.items() if k != 'handler'})}, want GET /sandbox-verdict")
+        if h.get("type") != "predefined_query_handler" or set(h) != {"type", "query", "http_response_headers"} or h.get("http_response_headers") != SANDBOX_HEADERS:
+            problems.append(f"the new rule's handler is {json.dumps({k: v for k, v in h.items() if k != 'query'})}, want a predefined_query_handler with the JSON Content-Type header")
+        q = h.get("query")
+        if not isinstance(q, str) or "{deadline:DateTime('UTC')}" not in q or not q.rstrip().endswith("FORMAT JSONEachRow"):
+            problems.append("the new rule's query is not the verdict statement (no typed deadline placeholder, or not ending in FORMAT JSONEachRow)")
+        elif SANDBOX_QUERY is not None and q != SANDBOX_QUERY:
+            problems.append("the new rule's query differs from the chart's files/sandbox-verdict.sql")
+    if not problems:
+        new["containerTemplate"]["env"] = [e for e in new_env if e.get("name") != SANDBOX_ENV]
+        del new["settings"]["extraUsersConfig"]["users"]["sandbox-reader"]
+        del new["settings"]["extraUsersConfig"]["profiles"]["sandbox_reader"]
+        del new["settings"]["extraConfig"]["http_handlers"]["rule"][1]
     return problems
 
 
@@ -611,6 +699,7 @@ def _strip_mongo_memory(old, new):
 CHANGES = {
     "default-user": ("clickhouse", _strip_default_user),
     "gateway-writer": ("clickhouse", _strip_gateway_writer),
+    "sandbox-verdict": ("clickhouse", _strip_sandbox_verdict),
     "single-logger": ("clickhouse", _strip_single_logger),
     "mongo-memory": ("mongodb", _strip_mongo_memory),
 }
@@ -633,8 +722,14 @@ def change_problems(cr, old, new, names):
 def self_test():
     """Planted controls for the spec comparison (change_problems, logger_problems); no cluster needed."""
     import copy
+    global SANDBOX_QUERY
+    SANDBOX_QUERY = "WITH {deadline:DateTime('UTC')} AS dl SELECT 1 FORMAT JSONEachRow\n"
     ch_old = {"containerTemplate": {"image": "x", "env": [{"name": "A", "value": "1"}]},
-              "settings": {"extraUsersConfig": {"users": {"app": {"p": 1}}}, "extraConfig": {"logger": dict(LOGGER), "keep": 1}},
+              "settings": {"extraUsersConfig": {"users": {"app": {"p": 1}}, "profiles": {"portal_reader": {"readonly": 2}}},
+                           "extraConfig": {"logger": dict(LOGGER), "keep": 1,
+                                           "http_handlers": {"rule": [{"url": "/events", "methods": "GET", "handler": {"type": "predefined_query_handler", "query": "SELECT 2"}},
+                                                                      {"url": "/ping", "handler": {"type": "static"}},
+                                                                      {"url": "/", "methods": "GET,POST", "handler": {"type": "dynamic_query_handler"}}]}}},
               "replicas": 1}
     mg_old = {"members": 1, "additionalMongodConfig": {"storage.wiredTiger.engineConfig.journalCompressor": "zlib"},
               "statefulSet": {"spec": {"persistentVolumeClaimRetentionPolicy": {"whenDeleted": "Delete"}}}}
@@ -691,6 +786,34 @@ def self_test():
                 "grants": [{"query": GATEWAY_GRANT}]}
         fn(n)
         return n
+    SB = ["sandbox-verdict"]
+
+    def sb_rule():
+        return {"url": "/sandbox-verdict", "methods": "GET",
+                "handler": {"type": "predefined_query_handler", "http_response_headers": dict(SANDBOX_HEADERS), "query": SANDBOX_QUERY}}
+
+    def sb_new(fn=lambda n: None, env=True, user=True, profile=True, rule=True):
+        n = copy.deepcopy(ch_old)
+        if env:
+            n["containerTemplate"]["env"].append({"name": SANDBOX_ENV, "valueFrom": {"secretKeyRef": {
+                "name": "sandbox-reader", "key": "password_sha256_hex"}}})
+        if user:
+            n["settings"]["extraUsersConfig"]["users"]["sandbox-reader"] = {
+                "password_sha256_hex": {"@from_env": SANDBOX_ENV}, "profile": "sandbox_reader",
+                "grants": [{"query": SANDBOX_GRANT}], "databases": copy.deepcopy(SANDBOX_FILTER)}
+        if profile:
+            n["settings"]["extraUsersConfig"]["profiles"]["sandbox_reader"] = copy.deepcopy(SANDBOX_PROFILE)
+        if rule:
+            n["settings"]["extraConfig"]["http_handlers"]["rule"].insert(1, sb_rule())
+        fn(n)
+        return n
+    rules = lambda n: n["settings"]["extraConfig"]["http_handlers"]["rule"]
+    both = lambda: gw_new(lambda n: (n["containerTemplate"]["env"].append({"name": SANDBOX_ENV, "valueFrom": {"secretKeyRef": {"name": "sandbox-reader", "key": "password_sha256_hex"}}}),
+                                     n["settings"]["extraUsersConfig"]["users"].update({"sandbox-reader": {"password_sha256_hex": {"@from_env": SANDBOX_ENV}, "profile": "sandbox_reader",
+                                                                                                              "grants": [{"query": SANDBOX_GRANT}], "databases": copy.deepcopy(SANDBOX_FILTER)}}),
+                                     n["settings"]["extraUsersConfig"]["profiles"].update({"sandbox_reader": copy.deepcopy(SANDBOX_PROFILE)}),
+                                     rules(n).insert(1, sb_rule())))
+    sbu = lambda n: n["settings"]["extraUsersConfig"]["users"]["sandbox-reader"]
     DU, SL, MM = ["default-user"], ["single-logger"], ["mongo-memory"]
     cases = [
         # (name, cr, old, new, changes named, should be accepted)
@@ -738,6 +861,41 @@ def self_test():
         ("gateway-writer: an unrelated field changed", "clickhouse", ch_old, gw_new(lambda n: n.update({"replicas": 2})), GW, False),
         ("gateway-writer: present but not named", "clickhouse", ch_old, gw_new(), [], False),
         ("gateway-writer: named, no change", "clickhouse", ch_old, ch_old, GW, False),
+        # planted controls for sandbox-verdict (W2): the exact change passes, every deviation is refused
+        ("sandbox-verdict: exactly the four intended changes", "clickhouse", ch_old, sb_new(), SB, True),
+        ("sandbox-verdict: together with gateway-writer", "clickhouse", ch_old, both(), GW + SB, True),
+        ("sandbox-verdict: both present, only gateway-writer named", "clickhouse", ch_old, both(), GW, False),
+        ("sandbox-verdict: both present, only sandbox-verdict named", "clickhouse", ch_old, both(), SB, False),
+        ("sandbox-verdict: together with default-user", "clickhouse", ch_old, sb_new(lambda n: (n["containerTemplate"]["env"].append({"name": DEFAULT_USER_ENV, "valueFrom": {"secretKeyRef": {}}}),
+                                                                                                n["settings"]["extraUsersConfig"]["users"].update({"default": {"password": {"@from_env": DEFAULT_USER_ENV}}}))), DU + SB, True),
+        ("sandbox-verdict: the rule at the end", "clickhouse", ch_old, sb_new(lambda n: rules(n).append(rules(n).pop(1))), SB, False),
+        ("sandbox-verdict: the rule first", "clickhouse", ch_old, sb_new(lambda n: rules(n).insert(0, rules(n).pop(1))), SB, False),
+        ("sandbox-verdict: the query differs from the chart's file", "clickhouse", ch_old, sb_new(lambda n: rules(n)[1]["handler"].update({"query": SANDBOX_QUERY + " "})), SB, False),
+        ("sandbox-verdict: another URL", "clickhouse", ch_old, sb_new(lambda n: rules(n)[1].update({"url": "/sandbox-verdict2"})), SB, False),
+        ("sandbox-verdict: POST allowed too", "clickhouse", ch_old, sb_new(lambda n: rules(n)[1].update({"methods": "GET,POST"})), SB, False),
+        ("sandbox-verdict: a dynamic handler", "clickhouse", ch_old, sb_new(lambda n: rules(n)[1]["handler"].update({"type": "dynamic_query_handler"})), SB, False),
+        ("sandbox-verdict: an existing rule changed", "clickhouse", ch_old, sb_new(lambda n: rules(n)[0]["handler"].update({"query": "SELECT 3"})), SB, False),
+        ("sandbox-verdict: a second new rule", "clickhouse", ch_old, sb_new(lambda n: rules(n).insert(2, {"url": "/x", "handler": {"type": "static"}})), SB, False),
+        ("sandbox-verdict: an old rule removed", "clickhouse", ch_old, sb_new(lambda n: rules(n).pop(2)), SB, False),
+        ("sandbox-verdict: the rule only", "clickhouse", ch_old, sb_new(env=False, user=False, profile=False), SB, False),
+        ("sandbox-verdict: the user without its row filter", "clickhouse", ch_old, sb_new(lambda n: sbu(n).pop("databases")), SB, False),
+        ("sandbox-verdict: a different row filter", "clickhouse", ch_old, sb_new(lambda n: sbu(n)["databases"]["default"]["otel_metrics_histogram"].update({"filter": "1"})), SB, False),
+        ("sandbox-verdict: a row filter on another table", "clickhouse", ch_old, sb_new(lambda n: sbu(n)["databases"]["default"].update({"otel_logs": {"filter": "1"}})), SB, False),
+        ("sandbox-verdict: a second grants item", "clickhouse", ch_old, sb_new(lambda n: sbu(n)["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), SB, False),
+        ("sandbox-verdict: a broader grant (otel_logs added)", "clickhouse", ch_old, sb_new(lambda n: sbu(n)["grants"][0].update({"query": SANDBOX_GRANT + ", SELECT ON default.otel_logs"})), SB, False),
+        ("sandbox-verdict: another profile", "clickhouse", ch_old, sb_new(lambda n: sbu(n).update({"profile": "analyst"})), SB, False),
+        ("sandbox-verdict: an inline hash instead of @from_env", "clickhouse", ch_old, sb_new(lambda n: sbu(n).update({"password_sha256_hex": "abc"})), SB, False),
+        ("sandbox-verdict: the env entry reads another Secret", "clickhouse", ch_old, sb_new(lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "gateway-writer"})), SB, False),
+        ("sandbox-verdict: a looser profile (max_execution_time 60)", "clickhouse", ch_old, sb_new(lambda n: n["settings"]["extraUsersConfig"]["profiles"]["sandbox_reader"].update({"max_execution_time": 60})), SB, False),
+        ("sandbox-verdict: a profile without its constraints", "clickhouse", ch_old, sb_new(lambda n: n["settings"]["extraUsersConfig"]["profiles"]["sandbox_reader"].pop("constraints")), SB, False),
+        ("sandbox-verdict: an extra profile", "clickhouse", ch_old, sb_new(lambda n: n["settings"]["extraUsersConfig"]["profiles"].update({"evil": {}})), SB, False),
+        ("sandbox-verdict: an extra user as well", "clickhouse", ch_old, sb_new(lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), SB, False),
+        ("sandbox-verdict: an unrelated field changed", "clickhouse", ch_old, sb_new(lambda n: n.update({"replicas": 2})), SB, False),
+        ("sandbox-verdict: no profile", "clickhouse", ch_old, sb_new(profile=False), SB, False),
+        ("sandbox-verdict: no user", "clickhouse", ch_old, sb_new(user=False), SB, False),
+        ("sandbox-verdict: no env entry", "clickhouse", ch_old, sb_new(env=False), SB, False),
+        ("sandbox-verdict: present but not named", "clickhouse", ch_old, sb_new(), [], False),
+        ("sandbox-verdict: named, no change", "clickhouse", ch_old, ch_old, SB, False),
         ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),
@@ -801,6 +959,9 @@ def main():
         ap.error("--expect-change names a change twice")
     root = pathlib.Path(a.root)
     old, new = pathlib.Path(a.old), pathlib.Path(a.new or root / "charts" / "krateo-observability")
+    global SANDBOX_QUERY
+    if "sandbox-verdict" in a.expect_change:
+        SANDBOX_QUERY = (new / "files" / "sandbox-verdict.sql").read_text()  # the live rule's query must be this file, byte for byte
     tmp = pathlib.Path(tempfile.mkdtemp())
     kubeconfig = tmp / "kubeconfig"
     values = ["--set", "defaultAlerts.enabled=false"]

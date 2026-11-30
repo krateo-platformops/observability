@@ -415,6 +415,18 @@ type: application
 # Rendered against 0.1.70 at the default values: exactly the new Secret, that env entry and that user, and
 # nothing else (tests/clickstack-render.py section 6). A new env variable changes the ClickHouse pod
 # template, so on upgrade ClickHouse restarts ONCE; HyperDX, MongoDB and Keeper do not.
+# 0.1.72 also carries the sandbox verdict (same release, same restart): the SELECT-only ClickHouse user sandbox-reader
+# (ONE grants item over otel_metrics_gauge, otel_metrics_sum and otel_metrics_histogram; a users.d row filter that shows it
+# only the krateo.usage.* rows of the histogram table, for this user alone; the profile sandbox_reader written out in
+# full: readonly 2, 10 s, 2 threads, 20M rows and 2 GiB read, 512 MiB, 8 concurrent queries, constraints), its Secrets
+# sandbox-reader (username, password, password_sha256_hex) and clickhouse-sandbox-endpoint (server-url, username, password,
+# the login KOG's ServiceTestVerdict resource reads), the env variable CLICKHOUSE_USER_SANDBOX_READER_SHA256, and ONE new
+# http_handlers rule right after /events: GET /sandbox-verdict, a predefined_query_handler with typed parameters
+# (param_run_id, param_service, param_declared, param_deadline) that always answers ONE JSON row, verdict pass | fail |
+# pending | invalid_request. files/sandbox-verdict.sql is the statement (values.yaml carries it byte for byte) and
+# files/sandbox-verdict.openapi.yaml its OpenAPI 3 document; docs/sandbox-verdict.md is the contract. Rendered against
+# 0.1.70 at the default values (tests/clickstack-render.py section 6): the two users, the profile, the three Secrets, the two
+# env entries and that one rule, nothing else; tests/sandbox-verdict-docker.py calls the handler on ClickHouse 26.10.3.7.
 version: 0.1.72
 appVersion: "3.8.0"
 dependencies:

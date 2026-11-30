@@ -1,0 +1,166 @@
+openapi: 3.0.3
+info:
+  title: Sandbox verdict
+  version: 1.0.0
+  description: |
+    The verdict of one sandbox run, judged by ClickHouse from the telemetry rows the host OTLP gateway stored
+    (krateo-observability 0.1.72; docs/sandbox-verdict.md). One GET, typed parameters only, ONE JSON object back
+    every time: a run with no rows yet is `pending`, never an empty answer.
+
+    The parameter names are the ones ClickHouse's HTTP interface takes for a typed query parameter: `param_<name>`
+    for the placeholder `{<name>:Type}` of files/sandbox-verdict.sql. ClickHouse parses each value as its type
+    before the statement runs, so a malformed value is an HTTP error (400), never a verdict.
+servers:
+  - url: http://krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc:8123
+    description: The ClickHouse HTTP port, as in Secret clickhouse-sandbox-endpoint (server-url).
+security:
+  - clickhouseBasic: []
+paths:
+  /sandbox-verdict:
+    get:
+      operationId: getSandboxVerdict
+      security:
+        - clickhouseBasic: []
+      summary: The verdict of a sandbox run
+      description: |
+        Reads this run's and service's rows of `otel_metrics_gauge`, `otel_metrics_sum` and `otel_metrics_histogram`
+        in the window [deadline - 24 hours, deadline + 5 minutes] and answers one object.
+      parameters:
+        - name: param_run_id
+          in: query
+          required: true
+          description: The run key, the resource attribute `krateo.sandbox.run_id` the platform stamps on sandbox telemetry. Not empty.
+          schema:
+            type: string
+          example: run-7f3a
+        - name: param_service
+          in: query
+          required: true
+          description: The service name the rows carry (`service.name`, column ServiceName). Not empty.
+          schema:
+            type: string
+          example: openstack
+        - name: param_declared
+          in: query
+          required: true
+          description: |
+            The declared usage metrics as a ClickHouse literal, `[(name,unit,kind),...]`, URL-encoded. 1 to 200 entries.
+            `kind` is the contract's kind: gauge, capacity or counter. A metric `<name>` is observed as `krateo.usage.<name>`.
+          schema:
+            type: string
+          example: "[('instances.count','count','gauge'),('requests.total','1','counter')]"
+        - name: param_deadline
+          in: query
+          required: true
+          description: The deadline in UTC, `YYYY-MM-DD hh:mm:ss`. Within 24 hours of the server's clock. Unmet criteria are `pending` before it and `fail` from it.
+          schema:
+            type: string
+            pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$'
+          example: "2026-12-01 09:30:00"
+      responses:
+        "200":
+          description: The verdict, as one line of JSON (ClickHouse's JSONEachRow, exactly one row).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Verdict"
+              example:
+                verdict: pending
+                reasons:
+                  - metric: requests.total
+                    reason: declared_missing
+                observed_metrics: 1
+                health:
+                  components: 1
+                  not_ok: []
+                evaluated_at: "2026-12-01T09:12:03Z"
+                deadline: "2026-12-01T09:30:00Z"
+                run_id: run-7f3a
+                service: openstack
+        "400":
+          description: A parameter ClickHouse could not parse as its type, or a missing one. The body is ClickHouse's error text.
+          content:
+            text/plain:
+              schema:
+                type: string
+        "403":
+          description: Bad credentials, or a user without the grants the statement needs.
+          content:
+            text/plain:
+              schema:
+                type: string
+components:
+  securitySchemes:
+    clickhouseBasic:
+      type: http
+      scheme: basic
+      description: The ClickHouse user `sandbox-reader` (Secret clickhouse-sandbox-endpoint, keys username and password).
+  schemas:
+    Verdict:
+      type: object
+      additionalProperties: false
+      required: [verdict, reasons, observed_metrics, health, evaluated_at, deadline, run_id, service]
+      properties:
+        verdict:
+          type: string
+          enum: [pass, fail, pending, invalid_request]
+          description: |
+            pass: no reason. invalid_request: the input is out of bounds (reasons say which). Otherwise pending before
+            the deadline and fail from it.
+        reasons:
+          type: array
+          description: One entry per failed criterion, sorted by reason then metric. Empty exactly when the verdict is pass.
+          items:
+            type: object
+            additionalProperties: false
+            required: [metric, reason]
+            properties:
+              metric:
+                type: string
+                description: The declared or observed metric name, or the health component; empty when the reason is about the whole run or request.
+              reason:
+                type: string
+                enum:
+                  - declared_missing
+                  - unit_mismatch
+                  - kind_mismatch
+                  - undeclared_metric
+                  - interval_missing
+                  - counter_gap
+                  - health_missing
+                  - health_not_ok
+                  - run_id_empty
+                  - service_empty
+                  - declared_size_out_of_range
+                  - kind_invalid
+                  - deadline_out_of_range
+        observed_metrics:
+          type: integer
+          minimum: 0
+          description: The number of distinct krateo.usage.* metric names the run emitted, in any of the three tables.
+        health:
+          type: object
+          additionalProperties: false
+          required: [components, not_ok]
+          properties:
+            components:
+              type: integer
+              minimum: 0
+              description: The number of components with a value-1 krateo.service.health.status row in the window.
+            not_ok:
+              type: array
+              items:
+                type: string
+              description: The components whose latest status is not OK.
+        evaluated_at:
+          type: string
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+          description: The server's clock when it answered, UTC.
+        deadline:
+          type: string
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+          description: The deadline as parsed, UTC.
+        run_id:
+          type: string
+        service:
+          type: string
