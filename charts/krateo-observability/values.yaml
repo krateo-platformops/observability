@@ -152,6 +152,16 @@ defaultAlerts:
   # against the cluster's own baseline before they are trusted.
   extended: false
 
+  # false on installs whose collector does not collect container logs (e.g. the child collector in
+  # deployment mode with presets.logsCollection: false); every default rule whose signal is container
+  # stdout/stderr is then not rendered, rather than false-firing (below) or going blind (above).
+  # A rule declares that signal with `signal: containerLogs` in the alerts list below, and the one
+  # gate in templates/default-alerts.yaml reads it: a rule whose where reads
+  # ResourceAttributes['telemetry.source'] = '' (filelog) must carry it, which
+  # tests/container-logs-gate.py holds. No Metric is dropped: none is read only by those rules.
+  # tests/fixtures/collector-child-values.yaml's mode pairs with false.
+  containerLogs: true
+
   # THE ALERT SET.
   #
   # Every `where` below was RUN against 7 days of real rows before it was written here, and the
@@ -376,6 +386,7 @@ defaultAlerts:
     # sre-telemetry-pipeline-stalled fires with it then, and the runbook says how to tell them apart.
     - name: sre-alert-provider-stalled
       tier: core
+      signal: containerLogs
       displayName: Alert provider stopped evaluating
       where: ResourceAttributes['telemetry.source'] = '' AND ServiceName = 'krateo-alert-provider' AND JSONExtractString(Body, 'msg') = 'External resource is up to date'
       threshold: 5
@@ -390,7 +401,7 @@ defaultAlerts:
     # were conflicts it re-queues too. What still fires is real: a CompositionDefinition stuck
     # waiting for its compositions to delete, 10 windows in those 4 days.
     #
-    # ONE ALERT PER CAUSE (0.1.64, made atomic in 0.1.69). core-provider requeues a CompositionDefinition it
+    # ONE ALERT PER CAUSE (0.1.64, made atomic in 0.1.70). core-provider requeues a CompositionDefinition it
     # refused for a failed-verdict Ready reason with error backoff, by design (the runtime writes
     # Synced=False/ReconcileError with the same text), about 1.4 "Reconciler error" lines a minute per
     # definition, so one such definition opened this alert AND sre-krateo-definition-not-ready (krateo-057,
@@ -414,6 +425,7 @@ defaultAlerts:
     # unqualified (`otel_logs`), as the stuck alert's does.
     - name: sre-krateo-composition-reconcile-error
       tier: core
+      signal: containerLogs
       displayName: Krateo — composition reconcile errors
       where: (positionCaseInsensitive(Body, 'Reconciler error') > 0 OR JSONExtractString(Body, 'object', 'reason') = 'CannotObserveExternalResource') AND ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND positionCaseInsensitive(concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), 'context canceled') = 0 AND positionCaseInsensitive(concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), 'the object has been modified') = 0 AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionDefinition' AND JSONExtractString(Body, 'reconcileID') != '' AND JSONExtractString(Body, 'reconcileID') IN (SELECT JSONExtractString(Body, 'reconcileID') FROM otel_logs WHERE ServiceName = 'installer' AND JSONExtractString(Body, 'msg') = 'definition refused' AND JSONExtractString(Body, 'verdict') = 'failed' AND Timestamp >= now() - INTERVAL 20 MINUTE))
       threshold: 3
@@ -544,6 +556,7 @@ defaultAlerts:
     # Needs alert-provider 0.2.69 (runbook; consecutiveWindows on a log alert since 0.2.64).
     - name: sre-rest-controller-vendor-5xx
       tier: core
+      signal: containerLogs
       displayName: Krateo — vendor API failing with 5xx
       where: "ResourceAttributes['telemetry.source'] = '' AND JSONExtractString(Body, 'service') = 'rest-dynamic-controller' AND JSONExtractString(Body, 'msg') = 'Cannot observe external resource' AND match(JSONExtractString(Body, 'err'), 'status( code)?: 5[0-9][0-9]')"
       threshold: 20
@@ -566,6 +579,7 @@ defaultAlerts:
     # failing for 75 and 45 minutes, jittered and intermittent, in tests/vendor-5xx-alert-docker.py.
     - name: sre-rest-controller-vendor-5xx-persistent
       tier: core
+      signal: containerLogs
       displayName: Krateo — vendor API failing with 5xx for an hour
       where: "ResourceAttributes['telemetry.source'] = '' AND JSONExtractString(Body, 'service') = 'rest-dynamic-controller' AND JSONExtractString(Body, 'msg') = 'Cannot observe external resource' AND match(JSONExtractString(Body, 'err'), 'status( code)?: 5[0-9][0-9]')"
       threshold: 4
@@ -576,6 +590,7 @@ defaultAlerts:
       runbook: "1. Name the kind, the status and how many resources, without printing the error text, which can carry the vendor's identifiers: SELECT ServiceName AS controller, JSONExtractString(Body, 'kind') AS kind, extract(JSONExtractString(Body, 'err'), 'status(?: code)?: (5[0-9][0-9])') AS status, count() AS failures, uniqExact(JSONExtractString(Body, 'name')) AS resources, min(Timestamp) AS first, max(Timestamp) AS last FROM default.otel_logs WHERE Timestamp > now() - INTERVAL 2 HOUR AND JSONExtractString(Body, 'service') = 'rest-dynamic-controller' AND JSONExtractString(Body, 'msg') = 'Cannot observe external resource' AND match(JSONExtractString(Body, 'err'), 'status( code)?: 5[0-9][0-9]') GROUP BY ALL ORDER BY failures DESC. Report it as '<kind>: vendor <status>, <resources> resources, since <first>'. Do not select err or vendorResponse. 2. If sre-rest-controller-vendor-5xx is firing too, it is the same outage: work it there. 3. One or a few resources failing while others of the same kind succeed is usually that resource's endpoint or object on the vendor side. Compare a failing resource with a working one of the same kind (status.conditions, and the spec fields that form the request path) and check the vendor's status page for that API. 4. A 5xx is the vendor's side. The controller retries on every resync and the resource recovers when the vendor does. Restarting the controller, rotating credentials or recreating the resource does not change the vendor's answer. 5. If the vendor reports healthy and it persists, report the failing endpoint to the vendor."
     - name: sre-app-panic
       tier: core
+      signal: containerLogs
       displayName: Application panic or unhandled traceback
       where: 'ResourceAttributes[''telemetry.source''] = '''' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND (position(Body, ''panic: '') > 0 OR position(Body, ''Traceback (most recent call last)'') > 0 OR position(Body, ''Unhandled exception'') > 0)'
       threshold: 1
@@ -584,6 +599,7 @@ defaultAlerts:
       description: An application crashed on an unhandled error.
     - name: sre-app-out-of-memory
       tier: core
+      signal: containerLogs
       displayName: Out-of-memory reported by an application
       where: ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND (positionCaseInsensitive(Body, 'out of memory') > 0 OR position(Body, 'OutOfMemoryError') > 0 OR positionCaseInsensitive(Body, 'cannot allocate memory') > 0)
       threshold: 1
@@ -594,6 +610,7 @@ defaultAlerts:
     # alert's own name holds both words it searches for, so it fired on its own update.
     - name: sre-certificate-expiry-warning
       tier: core
+      signal: containerLogs
       displayName: Certificate expiry or TLS verification failure
       where: 'ResourceAttributes[''telemetry.source''] = '''' AND JSONExtractString(Body, ''msg'') != ''Composition drift detected and self-healed'' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND ((positionCaseInsensitive(Body, ''certificate'') > 0 AND (positionCaseInsensitive(Body, ''expir'') > 0 OR positionCaseInsensitive(Body, ''has expired'') > 0)) OR positionCaseInsensitive(Body, ''x509: certificate'') > 0)'
       threshold: 1
@@ -669,6 +686,7 @@ defaultAlerts:
     # Decision: Diego 2026-11-10 (ChecksUnknown only, not "Open too long").
     - name: sre-incident-checks-unknown
       tier: core
+      signal: containerLogs
       metadataLabels:
         observability.krateo.io/analysis: human
       displayName: Incident stuck, its checks give no verdict
@@ -760,6 +778,7 @@ defaultAlerts:
       description: "The spanmetrics connector folded SLI span combinations into its overflow row: more label combinations than its cap (2,000 per service per agent per flush), most likely from new http.route values. Those calls no longer carry service.name, http.route or krateo.sli.error, so the latency and error SLIs under-count without going NO DATA. Find the new routes in otel_traces and raise the cap or narrow the dimensions."
     - name: sre-rbac-denied-burst
       tier: extended
+      signal: containerLogs
       displayName: Authorization failures elevated
       where: 'ResourceAttributes[''telemetry.source''] = '''' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND (positionCaseInsensitive(Body, ''is forbidden: user'') > 0 OR positionCaseInsensitive(Body, ''permission denied'') > 0 OR position(Body, ''AccessDenied'') > 0)'
       threshold: 20
@@ -768,6 +787,7 @@ defaultAlerts:
       description: Many requests are being refused for missing permissions.
     - name: sre-upstream-timeouts
       tier: extended
+      signal: containerLogs
       displayName: Upstream timeouts elevated
       where: ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND (position(Body, 'context deadline exceeded') > 0 OR positionCaseInsensitive(Body, 'i/o timeout') > 0 OR positionCaseInsensitive(Body, 'connection refused') > 0)
       threshold: 50

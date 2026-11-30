@@ -380,13 +380,21 @@ type: application
 # (the @from_env variable name, the networks, the grant statement); both variables are on the pod, so a flip
 # is a users.d hot reload. 0.1.68 itself adds the OPEN variable to containerTemplate.env: it ROLLS ClickHouse
 # once. The installer turns the switch on only after system.query_log shows zero network `default` queries.
-# 0.1.69 (0.1.67 is #245's, 0.1.68 is #251's): sre-krateo-composition-reconcile-error leaves out a CompositionDefinition
+# 0.1.69: defaultAlerts.containerLogs (default true), the capability flag for installs whose collector does
+# not collect container logs: the child collector runs otel-collector-daemonset in deployment mode with
+# presets.logsCollection: false (tests/fixtures/collector-child-values.yaml), so OTLP arrives and container
+# stdout/stderr never does. A default rule whose signal is those lines (`signal: containerLogs` on 10 rules,
+# the ones reading telemetry.source = '' and incident-provider's own line) then false-fired when `below`
+# (sre-alert-provider-stalled) or went blind when `above`. With the flag false the ONE gate in
+# templates/default-alerts.yaml does not render them; no Metric is dropped. Default true: the render is
+# unchanged from 0.1.68 (tests/clickstack-render.py section 6). Pair false with the child collector's values.
+# 0.1.70 (0.1.67 is #245's, 0.1.68 is #251's, 0.1.69 is #252's): sre-krateo-composition-reconcile-error leaves out a CompositionDefinition
 # controller "Reconciler error" line when a `definition refused` line (core-provider 2.13.146) has the same
 # reconcileID, in place of the join on the 5-minute definitions pull (which could fire before the first
 # pull). ORDER: the alert is right only with core-provider >= 2.13.146, so the chart declares
 # krateo.io/requires-core-provider ">= 2.13.146" (installer's check-chart-requires-floors reads it).
 # Alert change and one annotation; no template, image or value-path change.
-version: 0.1.69
+version: 0.1.70
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

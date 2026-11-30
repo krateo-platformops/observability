@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""defaultAlerts.containerLogs (0.1.69): the default rules whose signal is container stdout/stderr, and the one gate.
+
+A child cluster's collector runs in deployment mode with presets.logsCollection: false, so container
+lines are never collected. A default rule that reads them then false-fires (`below`) or is blind (`above`).
+Each such rule declares `signal: containerLogs` in values.yaml; templates/default-alerts.yaml does not render
+it when defaultAlerts.containerLogs is false. This holds:
+
+  1. Guard. Every alert whose where reads ResourceAttributes['telemetry.source'] = '' (the filelog source)
+     carries signal: containerLogs, so a new rule cannot skip the gate by forgetting the marker. Negative
+     control: the same check on a synthetic rule without it FAILS.
+  2. The set. The rules with the marker are EXACTLY CONTAINER_LOG below (named, with the reason in the PR and
+     docs/alerts.md); a marker added or removed on purpose is a change to this list.
+  3. Render. Default (true): every core rule renders, and with extended every rule (nothing dropped: the set
+     is today's). false: exactly the CONTAINER_LOG rules that the tier would have rendered are gone and no
+     other Alert; sre-alert-provider-stalled is among them; the Metrics are unchanged (none is read only by
+     these rules). The flag off with defaultAlerts.enabled=false renders none.
+  4. Generality. A rule added through a values override with the marker is dropped with the flag false and
+     one without it is not: the gate reads the marker, not a list of names.
+
+Run: python3 tests/container-logs-gate.py [repo-root]     Needs helm (dependency built) and PyYAML.
+"""
+import json
+import pathlib
+import subprocess
+import sys
+
+import yaml
+
+CHART = "charts/krateo-observability"
+CONTAINER_LOG = {
+    "sre-alert-provider-stalled", "sre-krateo-composition-reconcile-error", "sre-rest-controller-vendor-5xx",
+    "sre-rest-controller-vendor-5xx-persistent", "sre-app-panic", "sre-app-out-of-memory",
+    "sre-certificate-expiry-warning", "sre-incident-checks-unknown", "sre-rbac-denied-burst", "sre-upstream-timeouts",
+}
+FILELOG = "ResourceAttributes['telemetry.source'] = ''"
+failures = []
+
+
+def check(ok, what):
+    print(("ok    " if ok else "FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def unmarked_filelog(alerts):
+    return sorted(a["name"] for a in alerts if FILELOG in (a.get("where") or "") and a.get("signal") != "containerLogs")
+
+
+def render(root, *args):
+    out = subprocess.run(["helm", "template", "obs", str(root / CHART), "-n", "krateo-system", *args],
+                         check=True, capture_output=True, text=True).stdout
+    docs = [d for d in yaml.safe_load_all(out) if d]
+    return ({d["metadata"]["name"] for d in docs if d["kind"] == "Alert"},
+            {d["metadata"]["name"] for d in docs if d["kind"] == "Metric"})
+
+
+def main():
+    root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
+    values = yaml.safe_load((root / CHART / "values.yaml").read_text())
+    da = values["defaultAlerts"]
+    alerts = da["alerts"]
+
+    print("== 1. guard")
+    check(da["containerLogs"] is True, "defaultAlerts.containerLogs defaults to true")
+    bad = unmarked_filelog(alerts)
+    check(not bad, f"every rule reading telemetry.source = '' carries signal: containerLogs ({bad})")
+    control = unmarked_filelog([{"name": "new-rule", "where": f"{FILELOG} AND Body LIKE '%x%'"}])
+    check(control == ["new-rule"], "control: a new rule reading telemetry.source = '' with no marker is flagged")
+    check(unmarked_filelog([{"name": "ok", "where": FILELOG, "signal": "containerLogs"}]) == [], "control: the same rule with the marker passes")
+
+    print("\n== 2. the set")
+    marked = {a["name"] for a in alerts if a.get("signal") == "containerLogs"}
+    check(marked == CONTAINER_LOG, f"the marked rules are the {len(CONTAINER_LOG)} named (extra {sorted(marked - CONTAINER_LOG)}, missing {sorted(CONTAINER_LOG - marked)})")
+
+    print("\n== 3. render")
+    core = {a["name"] for a in alerts if a.get("tier", "core") != "extended"}
+    every = {a["name"] for a in alerts}
+    for label, extra, universe in (("core", [], core), ("extended", ["--set", "defaultAlerts.extended=true"], every)):
+        on, m_on = render(root, *extra)
+        check(on == universe, f"{label}, containerLogs true (default): all {len(universe)} rules render ({sorted(on ^ universe)})")
+        off, m_off = render(root, *extra, "--set", "defaultAlerts.containerLogs=false")
+        dropped = on - off
+        check(dropped == universe & CONTAINER_LOG and off == universe - CONTAINER_LOG,
+              f"{label}, containerLogs false: exactly the container-log rules are dropped, nothing else ({sorted(dropped)}; unexpected {sorted(off - on)})")
+        check("sre-alert-provider-stalled" in on and "sre-alert-provider-stalled" not in off, f"{label}: sre-alert-provider-stalled is dropped when false")
+        check(m_on == m_off and m_on, f"{label}: the Metrics are unchanged ({len(m_on)})")
+    off, m_off = render(root, "--set", "defaultAlerts.enabled=false", "--set", "defaultAlerts.containerLogs=false")
+    check(not off and not m_off, "defaultAlerts.enabled=false still renders none")
+
+    print("\n== 4. the gate reads the marker")
+    new = [{"name": "x-marked", "signal": "containerLogs", "where": "1", "threshold": 1, "thresholdType": "above", "interval": "15m"},
+           {"name": "x-plain", "where": "1", "threshold": 1, "thresholdType": "above", "interval": "15m"}]
+    args = ["--set-json", "defaultAlerts.alerts=" + json.dumps(new)]
+    on, _ = render(root, *args)
+    off, _ = render(root, *args, "--set", "defaultAlerts.containerLogs=false")
+    check(on == {"x-marked", "x-plain"} and off == {"x-plain"}, f"a new marked rule is dropped with the flag false, an unmarked one is not ({sorted(on)} -> {sorted(off)})")
+
+    print(f"\n{len(failures)} failure(s)")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
