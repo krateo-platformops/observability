@@ -1,3 +1,12 @@
+---
+type: Configuration
+title: observability — the billing views
+description: The three ClickHouse materialized views that copy production usage and health rows from the host OTel metric tables into showback.usage_records and cmp.health_records — sources, exclusions, idempotence, the definer, ingestion safety, no backfill, changing a view.
+resource: oci://ghcr.io/krateo-platformops/charts/krateo-observability
+tags: [billing, showback, clickhouse, materialized-view, usage, health]
+timestamp: 2026-11-30T00:00:00Z
+---
+
 # Billing views
 
 Production usage and health reach the billing tables from the same OTLP rows everything else reads. Three

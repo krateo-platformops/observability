@@ -300,7 +300,7 @@ def start(chc, scripts):
 def usage(srv, where):
     """The usage_records rows matching `where`, as tab-separated lines."""
     return srv.s(f"SELECT org, tenant, service, resource_id, metric, quantity, unit, toString(window_start), toString(window_end), "
-                 f"toString(tags), source, length(record_id) FROM showback.usage_records WHERE {where} ORDER BY metric, resource_id, window_end")
+                 f"toString(tags), source, length(record_id) FROM showback.usage_records WHERE {where} ORDER BY metric, resource_id, window_end FORMAT TSVRaw")
 
 
 def n(srv, sql):
@@ -354,8 +354,8 @@ def run_checks(srv, sv, scripts):
     check(all(ok for ok, _ in r1), f"production rows insert as otel_writer (gauge, capacity) and gateway-writer (counter) ({r1})")
     got = usage(srv, "service = 'svc-a'").split("\n")
     want = [f"default\tt1\tsvc-a\tr1\tinstances.count\t3\tcount\t{ts(T - dt.timedelta(seconds=300))}\t{ts(T)}\t{{'region':'eu','tier':'gold'}}\totel\t32",
-            f"acme\tt1\tsvc-a\tvol-1\tstorage.bytes\t1024\tBy\t{ts(T - dt.timedelta(seconds=300))}\t{ts(T)}\t{{}}\totel\t32",
-            f"default\tt1\tsvc-a\tr1\trequests.total\t5\t1\t{ts(T - dt.timedelta(seconds=60))}\t{ts(T)}\t{{}}\totel\t32"]
+            f"default\tt1\tsvc-a\tr1\trequests.total\t5\t1\t{ts(T - dt.timedelta(seconds=60))}\t{ts(T)}\t{{}}\totel\t32",
+            f"acme\tt1\tsvc-a\tvol-1\tstorage.bytes\t1024\tBy\t{ts(T - dt.timedelta(seconds=300))}\t{ts(T)}\t{{}}\totel\t32"]
     check(got == want, f"exactly the three production rows, every field as expected\n       got  {got}\n       want {want}")
 
     print("\n== rows that must NOT land, each beside a production twin that does")
@@ -393,8 +393,10 @@ def run_checks(srv, sv, scripts):
     check(all(ok for ok, _ in srv.plant([dup])), "insert #1 of a source row")
     time.sleep(0.05)
     check(all(ok for ok, _ in srv.plant([dup])), "insert #2 of the same source row")
-    check(n(srv, "SELECT count(), uniqExact(record_id) FROM showback.usage_records WHERE metric = 'dup.metric'") == "2\t1",
-          "before any merge: 2 rows, ONE record_id")
+    got = n(srv, "SELECT count(), uniqExact(record_id) FROM showback.usage_records WHERE metric = 'dup.metric'")
+    info(f"rows and distinct record_ids of the doubly inserted point, before OPTIMIZE (a background merge may already have run): {got}")
+    check(got.split("\t")[1:] == ["1"] and got.split("\t")[0] in ("1", "2"), "both inserts have ONE and the same record_id")
+    check(srv.s("SELECT count() FROM default.otel_metrics_gauge WHERE MetricName = 'krateo.usage.dup.metric'") == "2", "(control) the source table holds both inserts")
     later = prow(sv, GAUGE, "svc-a", "dup.metric", "count", "gauge", T, 8, rid="dup-a")
     time.sleep(0.05)
     check(all(ok for ok, _ in srv.plant([later])), "insert #3: the same point re-delivered with a corrected value")
