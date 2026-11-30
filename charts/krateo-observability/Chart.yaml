@@ -407,7 +407,15 @@ type: application
 # Secret key, KeeperCluster identical. On upgrade, once each: HyperDX rolls (pod template), ClickHouse
 # restarts (the operator rewrites its config; the same 100M x 5 bounds as before, one definition),
 # MongoDB restarts (container resources and mongod config); Keeper does not.
-version: 0.1.70
+# 0.1.72 (open PR #249 keeps 0.1.71): the INSERT-only ClickHouse user gateway-writer for the new chart
+# otel-collector-gateway. One grants item, one statement: INSERT ON default.otel_metrics_gauge,
+# otel_metrics_sum and otel_metrics_histogram, nothing else (same shape as chlog-writer). Its Secret is
+# named gateway-writer (username, password, password_sha256_hex; generated once and kept, as the others),
+# read by the new containerTemplate.env variable CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 through @from_env.
+# Rendered against 0.1.70 at the default values: exactly the new Secret, that env entry and that user, and
+# nothing else (tests/clickstack-render.py section 6). A new env variable changes the ClickHouse pod
+# template, so on upgrade ClickHouse restarts ONCE; HyperDX, MongoDB and Keeper do not.
+version: 0.1.72
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

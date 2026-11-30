@@ -963,6 +963,13 @@ clickstack:
                 secretKeyRef:
                   name: chlog-writer
                   key: password_sha256_hex
+            # gateway-writer, the otel-collector-gateway's INSERT-only user (0.1.72). A new variable, so
+            # 0.1.72 ROLLS ClickHouse once on every instance.
+            - name: CLICKHOUSE_USER_GATEWAY_WRITER_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: gateway-writer
+                  key: password_sha256_hex
             # `default`'s two hashes (see global.clickhouseDefaultUser). Both are ALWAYS on the pod, so
             # flipping the switch changes only users.default in extraUsersConfig (a hot reload, no
             # restart). CLOSED: the generated password's hash. OPEN: the hash of the empty string,
@@ -1398,6 +1405,20 @@ clickstack:
                 profile: default
                 grants:
                   - query: "GRANT INSERT ON default.otel_logs"
+              # gateway-writer: otel-collector-gateway (0.1.72), the host-side OTLP gateway that takes the
+              # sandbox and tenant child clusters' metrics. It inserts into the three metric tables the
+              # gateway's pipeline can write (gauge, sum, histogram) and nothing else: no SELECT, no
+              # CREATE (the gateway runs with create_schema false; the node collectors' exporters made the
+              # tables), nothing on logs, traces, krateo_audit or the other metric tables. ONE grants item,
+              # ONE statement (users.d applies only the first). Profile default: INSERT needs readonly=0.
+              gateway-writer:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_GATEWAY_WRITER_SHA256
+                profile: default
+                grants:
+                  - query: >-
+                      GRANT INSERT ON default.otel_metrics_gauge, INSERT ON default.otel_metrics_sum,
+                      INSERT ON default.otel_metrics_histogram
               # exec_reader: people and sessions reading with `kubectl exec <pod> -- clickhouse-client
               # --user exec_reader` (Diego, 2026-11-24). No password, and only from inside the pod: it
               # takes the place of `default` there before `default` gets a password. Whoever may exec

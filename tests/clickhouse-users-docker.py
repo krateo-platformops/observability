@@ -128,6 +128,9 @@ USERS = {
     # The tenant log shipper's user (otel-collector-daemonset tenantShipper): one INSERT, one table.
     "chlog-writer": ("CLICKHOUSE_USER_CHLOG_WRITER_SHA256", "chlog-writer", "default",
                      {"default.otel_logs": "INSERT"}),
+    # otel-collector-gateway's user (0.1.72): INSERT on the three metric tables its pipeline writes.
+    "gateway-writer": ("CLICKHOUSE_USER_GATEWAY_WRITER_SHA256", "gateway-writer", "default",
+                       d("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram", privs="INSERT")),
 }
 # The platform creates `cmp` (extraConfig.startup_scripts); usage_collector never can.
 STARTUP_SCRIPTS = {"throw_on_error": False,
@@ -540,6 +543,48 @@ def check_chlog_writer(port, k):
         check(ch(port, f"CHECK GRANT {g}", u, k) == (True, "1" if allowed else "0"), f"[ch] {u}: CHECK GRANT {g} = {int(allowed)}")
 
 
+def check_gateway_writer(port, k):
+    """gateway-writer: INSERT into the three metric tables works, and nothing else does. The metric tables are
+    stand-ins with one column (the grants do not depend on the columns); the tables it must NOT write are real
+    (otel_logs and krateo_audit from the earlier check) or stand-ins, so a refusal is ACCESS_DENIED and never
+    UNKNOWN_TABLE."""
+    u = "gateway-writer"
+    for t in ("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
+              "otel_metrics_exponential_histogram", "otel_metrics_summary"):
+        check(ch(port, f"CREATE TABLE IF NOT EXISTS default.{t} (x UInt8) ENGINE = MergeTree ORDER BY x")[0],
+              f"[ch] (setup) default.{t} exists")
+    ok, out = ch(port, "SHOW GRANTS", u, k)
+    want = "\n".join(f"GRANT INSERT ON default.{t} TO `gateway-writer`" for t in
+                     ("otel_metrics_gauge", "otel_metrics_histogram", "otel_metrics_sum"))
+    check((ok, out) == (True, want), f"[ch] {u}: SHOW GRANTS is exactly INSERT on gauge, histogram and sum")
+    for t in ("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram"):
+        check(ch(port, f"INSERT INTO default.{t} (x) VALUES (7)", u, k)[0], f"[ch] {u}: INSERT INTO default.{t} works")
+        check(ch(port, f"INSERT INTO {t} (x) VALUES (7)", u, k, database="default")[0],
+              f"[ch] {u}: INSERT INTO {t} with database=default (the exporter's unqualified form)")
+    refused = [
+        ("SELECT count() FROM default.otel_metrics_gauge", "SELECT on a metric table"),
+        ("CREATE TABLE default.gw_x (x UInt8) ENGINE = MergeTree ORDER BY x", "CREATE TABLE in default"),
+        ("CREATE TABLE IF NOT EXISTS default.otel_metrics_sum (x UInt8) ENGINE = MergeTree ORDER BY x", "CREATE TABLE IF NOT EXISTS (create_schema must stay false)"),
+        ("CREATE DATABASE gw_db", "CREATE DATABASE"),
+        ("INSERT INTO default.otel_logs (Body) VALUES ('x')", "INSERT into otel_logs"),
+        ("INSERT INTO default.krateo_audit (Body) VALUES ('x')", "INSERT into krateo_audit"),
+        ("INSERT INTO default.otel_metrics_exponential_histogram (x) VALUES (1)", "INSERT into otel_metrics_exponential_histogram"),
+        ("INSERT INTO default.otel_metrics_summary (x) VALUES (1)", "INSERT into otel_metrics_summary"),
+        ("ALTER TABLE default.otel_metrics_gauge DELETE WHERE 1", "ALTER DELETE on a metric table"),
+        ("TRUNCATE TABLE default.otel_metrics_sum", "TRUNCATE a metric table"),
+        ("DROP TABLE default.otel_metrics_histogram", "DROP a metric table"),
+    ]
+    for sql, what in refused:
+        check(ch(port, sql, u, k) == (False, "497"), f"[ch] {u}: refused (497 ACCESS_DENIED): {what}")
+    check(ch(port, "SELECT count() FROM default.otel_metrics_sum") == (True, "2"), "[ch] (as default) the refused statements changed nothing")
+    check(ch(port, "SELECT count() FROM default.krateo_audit") == (True, "0"), "[ch] (as default) krateo_audit is still empty")
+    # Clean up what this check made, so the checks after it see what the earlier ones left.
+    for t in ("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram"):
+        ch(port, f"TRUNCATE TABLE default.{t}")
+    for t in ("otel_metrics_sum", "otel_metrics_histogram", "otel_metrics_exponential_histogram", "otel_metrics_summary"):
+        ch(port, f"DROP TABLE IF EXISTS default.{t}")
+
+
 def server_log(name, path="/var/log/clickhouse-server/clickhouse-server.err.log"):
     """The server's error log (the image logs to files; `docker logs` has only the entrypoint's lines).
     None when it can't be read, so an unreadable log never passes for a clean one."""
@@ -826,6 +871,7 @@ def check_clickhouse(euc, startup_scripts):
             return check(False, "ClickHouse answered")
         check_usage_collector(port, name, pws["usage_collector"])
         check_chlog_writer(port, pws["chlog-writer"])
+        check_gateway_writer(port, pws["gateway-writer"])
         check_analyst_contract(port, name, pws["analyst"])
         # upstream's app and otelcollector log in with the password in the rendered config.
         show_grants_all(port, {**{u: k for u, k in pws.items() if u != "default"}, "default": "",

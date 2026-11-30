@@ -476,6 +476,25 @@
                   }
                 }
               }
+            },
+            "krateoGateway": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Optional metrics forwarding to the host's otel-collector-gateway. Empty endpoint = off.",
+              "properties": {
+                "endpoint": {
+                  "type": "string",
+                  "description": "host:port of the gateway's OTLP/gRPC port, e.g. krateo-otel-gateway.krateo-system.svc:4317. Empty disables forwarding."
+                },
+                "runId": {
+                  "type": "string",
+                  "description": "krateo.sandbox.run_id to upsert on forwarded metrics. Needs endpoint."
+                },
+                "insecure": {
+                  "type": "boolean",
+                  "description": "Plaintext gRPC (default true)."
+                }
+              }
             }
           }
         },

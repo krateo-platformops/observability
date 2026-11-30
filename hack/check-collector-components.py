@@ -39,15 +39,17 @@ CHARTS = {
     "charts/otel-collector-deployment": "Deployment",
     "charts/otel-collector-daemonset": "DaemonSet",
     "charts/otel-collector-tailsampling": "Deployment",
+    "charts/otel-collector-gateway": "Deployment",
 }
 # The denominator: configured components compared per chart (receivers, processors, exporters,
 # connectors and extensions in the rendered relay config). Measured 2026-11-28 with
-# `helm template`: deployment 14, daemonset 28, tailsampling 7. Floor = measured minus ~20%,
+# `helm template`: deployment 14, daemonset 28, tailsampling 7, gateway 11 (2026-11-30). Floor = measured minus ~20%,
 # rounded down. Raise it when a config grows; lower it only with a reason.
 MIN_COMPONENTS = {
     "charts/otel-collector-deployment": 11,
     "charts/otel-collector-daemonset": 22,
     "charts/otel-collector-tailsampling": 5,
+    "charts/otel-collector-gateway": 8,
 }
 SECTIONS = ("receivers", "processors", "exporters", "connectors", "extensions")
 

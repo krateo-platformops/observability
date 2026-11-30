@@ -1,0 +1,70 @@
+# The host OTLP gateway end to end (tests/otel-gateway-e2e.py): kind with Calico (the NetworkPolicy
+# must be enforced, which the default kindnet does not do), a ClickHouse with the gateway-writer user as this
+# checkout's krateo-observability renders it, the gateway (charts/otel-collector-gateway), and a vcluster child
+# whose collector (charts/otel-collector-daemonset with tests/fixtures/collector-child-gateway-values.yaml)
+# forwards metrics to the host Service krateo-otel-gateway. Asserted: the tenant and run id of the rows, a forged
+# tenant replaced, a foreign run id dropped, an unattributable namespace dropped, the NetworkPolicy refusing
+# non-child pods (explicit SKIP with a reason when the CNI does not enforce), latency reported (under 120 s),
+# flush on shutdown, a flood that does not restart the gateway, and INSERT-only.
+#
+# What it does NOT prove: that the platform's vcluster replication, its tenant-isolation policy and its namespace
+# stamping match this stand-in; the test applies the labels and the replicateServices rule itself.
+#
+# Every tool and image is pinned (the PINS block in the test says where each version comes from). Pull requests
+# that touch the gateway, the child collector's forwarding or the ClickHouse user run it; weekly; and by hand.
+# A separate workflow on purpose: lint.yaml is the org-wide canonical chart-repo lint.
+
+name: check-otel-gateway-e2e
+
+on:
+  pull_request:
+    paths:
+      - "charts/otel-collector-gateway/**"
+      - "charts/otel-collector-daemonset/**"
+      - "charts/krateo-observability/templates/clickhouse-user-credentials.yaml"
+      - "charts/krateo-observability/values.yaml"
+      - "tests/otel-gateway-e2e.py"
+      - "tests/otel-gateway-render.py"
+      - "tests/fixtures/collector-child-gateway-values.yaml"
+      - ".github/workflows/check-otel-gateway-e2e.yaml"
+  schedule:
+    - cron: "47 4 * * 2" # Tuesdays 04:47 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      # kind v0.26.0 (kubernetes-sigs/kind release of 2024-12-02); the node image is pinned in the test.
+      - name: Install kind
+        uses: helm/kind-action@v1
+        with:
+          install_only: true
+          version: v0.26.0
+      - name: The test's own helpers (no cluster)
+        run: python3 -I tests/otel-gateway-e2e.py --self-test
+      - name: Build the charts' dependencies
+        run: |
+          helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
+          helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
+          helm dependency build charts/otel-collector-gateway
+          helm dependency build charts/otel-collector-daemonset
+          helm dependency build charts/krateo-observability
+      - name: The gateway's rendered trust boundary (order, contracts, controls)
+        run: python3 tests/otel-gateway-render.py .
+      - name: Gateway, vcluster child, forged tenant, foreign run id, NetworkPolicy, flood
+        run: python3 tests/otel-gateway-e2e.py .

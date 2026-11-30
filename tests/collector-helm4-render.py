@@ -78,6 +78,13 @@ CHARTS = {
         ("service", "pipelines", "logs"): "upstream default pipeline",
         ("service", "pipelines", "metrics"): "upstream default pipeline",
     }),
+    "otel-collector-gateway": ("Deployment", {
+        ("receivers", "jaeger"): "upstream default receiver",
+        ("receivers", "zipkin"): "upstream default receiver",
+        ("receivers", "prometheus"): "upstream default self-scrape",
+        ("service", "pipelines", "logs"): "upstream default pipeline; the gateway takes metrics only",
+        ("service", "pipelines", "traces"): "upstream default pipeline; the gateway takes metrics only",
+    }),
     "otel-collector-daemonset": ("DaemonSet", {
         ("receivers", "jaeger"): "upstream default receiver; no pipeline runs it, its ports are closed",
         ("receivers", "zipkin"): "upstream default receiver; no pipeline runs it, its port is closed",
@@ -118,6 +125,8 @@ NAMED_DEFAULTS = [
      ["opentelemetry-collector.config.service.pipelines.traces.receivers={otlp}",
       "opentelemetry-collector.config.service.pipelines.traces.exporters={clickhouse}"]),
     ("otel-collector-tailsampling", "zipkin",
+     ["opentelemetry-collector.config.service.pipelines.traces.receivers={otlp,zipkin}"]),
+    ("otel-collector-gateway", "zipkin",
      ["opentelemetry-collector.config.service.pipelines.traces.receivers={otlp,zipkin}"]),
 ]
 

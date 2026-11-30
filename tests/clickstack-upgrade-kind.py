@@ -2,10 +2,11 @@
 """krateo-observability upgraded in place on kind: an older chart installed, data written, the new
 chart upgraded over it, and the data and wiring checked again. Written for 0.1.48 (clickstack 3.2.0,
 HyperDX 2.35.0) -> 0.1.49 (clickstack 3.5.0, HyperDX 2.39.1, dashboard provisioner left OFF), and
-now run for four old charts, each with the changes its release implies (--expect-change NAME, below):
+now run for five old charts, each with the changes its release implies (--expect-change NAME, below):
 0.1.48 (--old-tag 2.35.0, none named: report only), 0.1.64 (--old-tag 2.39.1: default-user, single-logger,
-mongo-memory), 0.1.68 (--old-tag 2.46.0: single-logger, mongo-memory) and 0.1.69 (--old-tag 2.46.0:
-single-logger, mongo-memory) -> the checkout (clickstack 3.8.0, HyperDX 2.46.0, dashboard provisioner on,
+mongo-memory, gateway-writer), 0.1.68 (--old-tag 2.46.0: single-logger, mongo-memory, gateway-writer),
+0.1.69 (--old-tag 2.46.0: single-logger, mongo-memory, gateway-writer) and 0.1.70 (--old-tag 2.46.0:
+gateway-writer; 0.1.72 adds the ClickHouse user gateway-writer, which restarts ClickHouse once) -> the checkout (clickstack 3.8.0, HyperDX 2.46.0, dashboard provisioner on,
 PromQL off).
 
 The whole stack runs as the platform runs it: this repo's clickhouse-operator and mongodb-operator
@@ -529,6 +530,45 @@ def _strip_default_user(old, new):
     return problems
 
 
+GATEWAY_ENV = "CLICKHOUSE_USER_GATEWAY_WRITER_SHA256"
+GATEWAY_GRANT = ("GRANT INSERT ON default.otel_metrics_gauge, INSERT ON default.otel_metrics_sum, "
+                 "INSERT ON default.otel_metrics_histogram")
+
+
+def _strip_gateway_writer(old, new):
+    """0.1.72. containerTemplate.env gains CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (Secret gateway-writer,
+    key password_sha256_hex) and extraUsersConfig.users gains gateway-writer: the @from_env hash, profile
+    default, ONE grants item holding INSERT on the three metric tables, nothing more."""
+    problems = []
+    old_env = (old.get("containerTemplate") or {}).get("env") or []
+    new_env = (new.get("containerTemplate") or {}).get("env") or []
+    old_names = [e.get("name") for e in old_env]
+    added = [e for e in new_env if e.get("name") not in old_names]
+    if [e.get("name") for e in added] != [GATEWAY_ENV]:
+        problems.append(f"containerTemplate.env gained {[e.get('name') for e in added]}, want exactly [{GATEWAY_ENV!r}]")
+    else:
+        ref = ((added[0].get("valueFrom") or {}).get("secretKeyRef") or {})
+        if (ref.get("name"), ref.get("key")) != ("gateway-writer", "password_sha256_hex"):
+            problems.append(f"{GATEWAY_ENV} reads {ref.get('name')}/{ref.get('key')}, want gateway-writer/password_sha256_hex")
+    old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    gained = sorted(set(new_users) - set(old_users))
+    if gained != ["gateway-writer"]:
+        problems.append(f"settings.extraUsersConfig.users gained {gained}, want exactly ['gateway-writer']")
+    else:
+        u = new_users["gateway-writer"]
+        if u.get("password_sha256_hex") != {"@from_env": GATEWAY_ENV} or u.get("profile") != "default":
+            problems.append(f"users.gateway-writer password/profile is {json.dumps({k: u.get(k) for k in ('password_sha256_hex', 'profile')})}")
+        if u.get("grants") != [{"query": GATEWAY_GRANT}]:
+            problems.append(f"users.gateway-writer.grants is {json.dumps(u.get('grants'))[:200]}, want one item: {GATEWAY_GRANT}")
+        if set(u) - {"password_sha256_hex", "profile", "grants"}:
+            problems.append(f"users.gateway-writer has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants'})}")
+    if not problems:
+        new["containerTemplate"]["env"] = [e for e in new_env if e.get("name") != GATEWAY_ENV]
+        del new["settings"]["extraUsersConfig"]["users"]["gateway-writer"]
+    return problems
+
+
 def _strip_single_logger(old, new):
     """0.1.70. settings.logger set where there was none; settings.extraConfig.logger (LOGGER) gone."""
     problems = []
@@ -570,6 +610,7 @@ def _strip_mongo_memory(old, new):
 # The allow-list of intended changes: name -> (the CR it touches, the function that checks and strips it).
 CHANGES = {
     "default-user": ("clickhouse", _strip_default_user),
+    "gateway-writer": ("clickhouse", _strip_gateway_writer),
     "single-logger": ("clickhouse", _strip_single_logger),
     "mongo-memory": ("mongodb", _strip_mongo_memory),
 }
@@ -637,6 +678,19 @@ def self_test():
         ok = got_ok
         print(f"{'ok  ' if ok else 'FAIL'} {name}")
         bad += not ok
+    GW = ["gateway-writer"]
+
+    def gw_new(fn=lambda n: None, env=True, user=True):
+        n = copy.deepcopy(ch_old)
+        if env:
+            n["containerTemplate"]["env"].append({"name": GATEWAY_ENV, "valueFrom": {"secretKeyRef": {
+                "name": "gateway-writer", "key": "password_sha256_hex"}}})
+        if user:
+            n["settings"]["extraUsersConfig"]["users"]["gateway-writer"] = {
+                "password_sha256_hex": {"@from_env": GATEWAY_ENV}, "profile": "default",
+                "grants": [{"query": GATEWAY_GRANT}]}
+        fn(n)
+        return n
     DU, SL, MM = ["default-user"], ["single-logger"], ["mongo-memory"]
     cases = [
         # (name, cr, old, new, changes named, should be accepted)
@@ -670,6 +724,20 @@ def self_test():
         ("mongo-memory: members changed", "mongodb", mg_old, mg_new(lambda n: n.update({"members": 3})), MM, False),
         ("mongo-memory: not named", "mongodb", mg_old, mg_new(), [], False),
         ("mongo-memory: no change, none named", "mongodb", mg_old, mg_old, [], True),
+        # planted controls for gateway-writer: the exact change passes, every deviation is refused
+        ("gateway-writer: exactly the two intended changes", "clickhouse", ch_old, gw_new(), GW, True),
+        ("gateway-writer: together with single-logger", "clickhouse", ch_old, gw_new(lambda n: (n["settings"].update({"logger": {**LOGGER, **LOGGER_CRD_DEFAULTS}}), n["settings"]["extraConfig"].pop("logger"))), GW + SL, True),
+        ("gateway-writer: a second grants item", "clickhouse", ch_old, gw_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["gateway-writer"]["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), GW, False),
+        ("gateway-writer: a broader grant (SELECT added)", "clickhouse", ch_old, gw_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["gateway-writer"]["grants"][0].update({"query": GATEWAY_GRANT + ", SELECT ON default.otel_metrics_sum"})), GW, False),
+        ("gateway-writer: another profile", "clickhouse", ch_old, gw_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["gateway-writer"].update({"profile": "analyst"})), GW, False),
+        ("gateway-writer: an inline hash instead of @from_env", "clickhouse", ch_old, gw_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["gateway-writer"].update({"password_sha256_hex": "abc"})), GW, False),
+        ("gateway-writer: the env entry reads another Secret", "clickhouse", ch_old, gw_new(lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "chlog-writer"})), GW, False),
+        ("gateway-writer: the env entry only", "clickhouse", ch_old, gw_new(user=False), GW, False),
+        ("gateway-writer: the user only", "clickhouse", ch_old, gw_new(env=False), GW, False),
+        ("gateway-writer: an extra user as well", "clickhouse", ch_old, gw_new(lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), GW, False),
+        ("gateway-writer: an unrelated field changed", "clickhouse", ch_old, gw_new(lambda n: n.update({"replicas": 2})), GW, False),
+        ("gateway-writer: present but not named", "clickhouse", ch_old, gw_new(), [], False),
+        ("gateway-writer: named, no change", "clickhouse", ch_old, ch_old, GW, False),
         ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),

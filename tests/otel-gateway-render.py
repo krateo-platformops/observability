@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""otel-collector-gateway's rendered shape: the trust boundary in order, metrics only, the contracts, by `helm template` only.
+
+  1. one pipeline, metrics, and it is the only one; receivers otlp only (4317 gRPC, 4318 HTTP); exporter clickhouse with
+     create_schema false and the gateway-writer Secret as its login; no jaeger, zipkin, prometheus receiver, no logs or
+     traces pipeline;
+  2. processor ORDER: memory_limiter, transform/untrust, k8sattributes, transform/tenant, filter/drop-unattributed,
+     transform/allowlist, batch. The untrust step before k8sattributes is the point: k8sattributes does not overwrite;
+  3. the untrust step deletes krateo.tenant, krateo.org, k8s.* and krateo.gw.*, and keeps krateo.sandbox.run_id;
+  4. k8sattributes: pod association by connection only; extracts the namespace, the annotation krateo.io/tenant-username
+     and the labels krateo.io/tenant-user and krateo.io/sandbox-run-id, all from the namespace; not krateo.io/tenant;
+  5. the tenant is set from the label, then from the annotation (so the annotation wins);
+  6. the drop conditions: unresolved namespace, no tenant, a run id that differs from the namespace's, unsupported types;
+  7. the allow-lists are the documented ones and delete the helper keys;
+  8. Service krateo-otel-gateway with ports 4317 and 4318 in the release namespace; the ClusterRole is pods and namespaces,
+     get/list/watch, nothing else; the NetworkPolicy admits 4317 and 4318 from exactly the two default peers;
+  9. a changed label key in values reaches the config (the keys are values), and networkPolicy.enabled=false renders no policy.
+Controls: the order check fails on a pipeline with the two steps swapped (a mutation of the parsed config), and the
+cluster-role check fails on a rule that adds secrets.
+
+Run: python3 tests/otel-gateway-render.py [repo-root]   (needs helm and PyYAML; the chart's dependency built)
+"""
+import copy
+import pathlib
+import subprocess
+import sys
+
+import yaml
+
+CHART = "charts/otel-collector-gateway"
+ORDER = ["memory_limiter", "transform/untrust", "k8sattributes", "transform/tenant", "filter/drop-unattributed",
+         "transform/allowlist", "batch"]
+failures = []
+
+
+def check(ok, what):
+    print(("ok    " if ok else "FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+    return ok
+
+
+def render(root, *args):
+    r = subprocess.run(["helm", "template", "gw", str(root / CHART), "-n", "krateo-system", *args], capture_output=True, text=True)
+    if r.returncode:
+        print(r.stderr[-400:])
+        return None
+    return [d for d in yaml.safe_load_all(r.stdout) if d]
+
+
+def relay(docs):
+    cm = next(d for d in docs if d["kind"] == "ConfigMap")
+    return yaml.safe_load(cm["data"]["relay"])
+
+
+def order_ok(cfg):
+    return cfg["service"]["pipelines"]["metrics"]["processors"] == ORDER
+
+
+def rules_ok(role):
+    return role["rules"] == [{"apiGroups": [""], "resources": ["pods", "namespaces"], "verbs": ["get", "list", "watch"]}]
+
+
+def main():
+    root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+    docs = render(root)
+    if not check(docs is not None, "the chart renders"):
+        return 1
+    cfg = relay(docs)
+    pipes = cfg["service"]["pipelines"]
+    check(list(pipes) == ["metrics"], f"exactly one pipeline, metrics ({list(pipes)})")
+    check(list(cfg["receivers"]) == ["otlp"] and set(cfg["receivers"]["otlp"]["protocols"]) == {"grpc", "http"},
+          "receivers: otlp (grpc and http) only")
+    check(pipes["metrics"]["receivers"] == ["otlp"] and pipes["metrics"]["exporters"] == ["clickhouse"], "metrics: otlp in, clickhouse out")
+    ex = cfg["exporters"]["clickhouse"]
+    check(ex["create_schema"] is False and ex["database"] == "default", "clickhouse exporter: create_schema false, database default")
+    dep = next(d for d in docs if d["kind"] == "Deployment")
+    env = {e["name"]: e for e in dep["spec"]["template"]["spec"]["containers"][0]["env"]}
+    check(all(env[n]["valueFrom"]["secretKeyRef"]["name"] == "gateway-writer" for n in ("CH_USERNAME", "CH_PASSWORD")),
+          "the exporter's login comes from Secret gateway-writer")
+    check(dep["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["memory"], "the Deployment has its own memory limit")
+
+    print("== order and content of the trust boundary")
+    check(order_ok(cfg), f"processors in order {ORDER}")
+    mutated = copy.deepcopy(cfg)
+    p = mutated["service"]["pipelines"]["metrics"]["processors"]
+    p[1], p[2] = p[2], p[1]
+    check(not order_ok(mutated), "CONTROL: the order check fails when k8sattributes runs before the untrust step")
+    untrust = "\n".join(cfg["processors"]["transform/untrust"]["metric_statements"][0]["statements"])
+    check(all(k in untrust for k in ('"krateo.tenant"', '"krateo.org"', '^k8s\\\\.', '^krateo\\\\.gw\\\\.')) and "run_id" not in untrust,
+          "untrust deletes krateo.tenant, krateo.org, k8s.* and krateo.gw.*, and leaves krateo.sandbox.run_id")
+    k8s = cfg["processors"]["k8sattributes"]
+    check(k8s["pod_association"] == [{"sources": [{"from": "connection"}]}], "pod association is by connection only")
+    ann = {(a["key"], a["from"]) for a in k8s["extract"]["annotations"]}
+    lab = {(a["key"], a["from"]) for a in k8s["extract"]["labels"]}
+    check(ann == {("krateo.io/tenant-username", "namespace")}, f"annotation extracted from the namespace: {sorted(ann)}")
+    check(lab == {("krateo.io/tenant-user", "namespace"), ("krateo.io/sandbox-run-id", "namespace")}, f"labels extracted from the namespace: {sorted(lab)}")
+    check(k8s["extract"]["metadata"] == ["k8s.namespace.name"] and "krateo.io/tenant" not in {a["key"] for a in k8s["extract"]["labels"]},
+          "extracts the namespace name, and never the boolean marker krateo.io/tenant")
+    st = cfg["processors"]["transform/tenant"]["metric_statements"][0]["statements"]
+    check(len(st) == 2 and "tenant_user" in st[0] and "tenant_username" in st[1], "tenant: label first, annotation second (annotation wins)")
+    drops = cfg["processors"]["filter/drop-unattributed"]["metrics"]["metric"]
+    check(any('k8s.namespace.name"] == nil' in c for c in drops) and any('krateo.tenant"] == nil' in c for c in drops)
+          and any("ns_run_id" in c and "run_id" in c for c in drops) and any("EXPONENTIAL_HISTOGRAM" in c for c in drops),
+          "drops: unresolved namespace, no tenant, a run id that differs from the namespace's, exponential histogram and summary")
+    check(cfg["processors"]["filter/drop-unattributed"]["error_mode"] == "propagate", "the filter fails closed (error_mode propagate)")
+    al = cfg["processors"]["transform/allowlist"]["metric_statements"]
+    res = "\n".join(al[0]["statements"]).replace("\\", "")  # the regexes escape their dots
+    dp = "\n".join(al[1]["statements"]).replace("\\", "")
+    check(al[0]["context"] == "resource" and al[1]["context"] == "datapoint" and "krateo.gw" in res and "keep_matching_keys" in res and "keep_matching_keys" in dp,
+          "the allow-lists keep resource and datapoint keys and delete the helpers")
+    check(all(k in dp for k in ("krateo.usage.kind", "krateo.resource.id", "krateo.usage.dim", "krateo.health")), "datapoint list is design 1.1's")
+    check(all(k in res for k in ("service", "krateo.sandbox.run_id", "krateo.usage.interval", "krateo.tenant")), "resource list holds the documented keys")
+
+    print("== objects")
+    svc = next(d for d in docs if d["kind"] == "Service")
+    check(svc["metadata"]["name"] == "krateo-otel-gateway" and svc["metadata"]["namespace"] == "krateo-system"
+          and sorted(p["port"] for p in svc["spec"]["ports"]) == [4317, 4318], "Service krateo-otel-gateway, krateo-system, 4317 and 4318")
+    role = next(d for d in docs if d["kind"] == "ClusterRole")
+    check(rules_ok(role), "the ClusterRole is get/list/watch on pods and namespaces only")
+    bad = copy.deepcopy(role)
+    bad["rules"].append({"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]})
+    check(not rules_ok(bad), "CONTROL: the role check fails when a rule for secrets is added")
+    np = next(d for d in docs if d["kind"] == "NetworkPolicy")
+    peers = np["spec"]["ingress"][0]["from"]
+    check(np["spec"]["policyTypes"] == ["Ingress"] and [p["port"] for p in np["spec"]["ingress"][0]["ports"]] == [4317, 4318] and len(peers) == 2,
+          "NetworkPolicy: ingress only, 4317 and 4318, two peers")
+    pod = {p["podSelector"]["matchLabels"]["app.kubernetes.io/instance"] for p in peers}
+    exists = all(p["podSelector"]["matchExpressions"] == [{"key": "vcluster.loft.sh/managed-by", "operator": "Exists"}] for p in peers)
+    check(pod == {"otel-collector-daemonset"} and exists, "both peers select pods by instance otel-collector-daemonset AND vcluster.loft.sh/managed-by Exists")
+    ns = [p["namespaceSelector"] for p in peers]
+    check({"matchLabels": {"krateo.io/tenant": "true"}} in ns and {"matchExpressions": [{"key": "krateo.io/sandbox-run-id", "operator": "Exists"}]} in ns,
+          "namespaces: krateo.io/tenant=true OR krateo.io/sandbox-run-id present")
+
+    print("== values reach the config")
+    docs2 = render(root, "--set", "opentelemetry-collector.config.processors.k8sattributes.extract.annotations[0].key=example.org/tenant",
+                "--set", "networkPolicy.enabled=false")
+    check(docs2 is not None and relay(docs2)["processors"]["k8sattributes"]["extract"]["annotations"][0]["key"] == "example.org/tenant",
+          "a changed annotation key in values is in the config")
+    check(docs2 is not None and not [d for d in docs2 if d["kind"] == "NetworkPolicy"], "networkPolicy.enabled=false renders no NetworkPolicy")
+
+    print(f"\n{len(failures)} failure(s)")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

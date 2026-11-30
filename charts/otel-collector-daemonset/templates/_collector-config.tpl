@@ -65,6 +65,10 @@ upstream rendered the ConfigMap.
 */}}
 {{- define "otel-collector-daemonset.collectorConfig" -}}
 {{- $ctx := deepCopy . }}
+{{- /* config.krateoGateway is this chart's own key, not a collector setting: read it, and take it out of
+       the copy upstream builds the config from. */}}
+{{- $gw := $ctx.Values.config.krateoGateway | default dict }}
+{{- $_ := unset $ctx.Values.config "krateoGateway" }}
 {{- $drops := include "otel-collector-daemonset.upstreamDefaultsNotRun" . | fromYamlArray }}
 {{- /* Pipelines first, so a receiver named only by a default pipeline left out here counts as
        unused; then receivers and extensions. */}}
@@ -100,13 +104,64 @@ upstream rendered the ConfigMap.
   {{- end }}
 {{- end }}
 {{- end }}
+{{- $base := "" }}
 {{- if eq $ctx.Values.mode "daemonset" }}
-{{- include "opentelemetry-collector.daemonsetConfig" $ctx }}
+{{- $base = include "opentelemetry-collector.daemonsetConfig" $ctx }}
 {{- else if eq $ctx.Values.mode "deployment" }}
-{{- include "otel-collector-daemonset.childConfig" $ctx }}
+{{- $base = include "otel-collector-daemonset.childConfig" $ctx }}
 {{- else }}
-{{- include "opentelemetry-collector.deploymentConfig" $ctx }}
+{{- $base = include "opentelemetry-collector.deploymentConfig" $ctx }}
 {{- end }}
+{{- if and (not $gw.endpoint) $gw.runId }}
+{{- fail "opentelemetry-collector.config.krateoGateway.runId is set but krateoGateway.endpoint is empty: the run id is stamped only on what is forwarded to the gateway. Set the endpoint, or clear the run id." }}
+{{- end }}
+{{- if $gw.endpoint }}
+{{- include "otel-collector-daemonset.withGateway" (dict "config" $base "gw" $gw) }}
+{{- else }}
+{{- $base }}
+{{- end }}
+{{- end }}
+
+{{/*
+FORWARDING TO THE HOST GATEWAY (0.1.44), only while config.krateoGateway.endpoint is set (default empty:
+nothing here is rendered, and the ConfigMap is byte for byte what 0.1.43 rendered). Takes the finished
+config and adds, for METRICS ONLY:
+  - exporter otlp/gateway: OTLP/gRPC to the host's otel-collector-gateway (a replicated Service,
+    krateo-otel-gateway.krateo-system.svc:4317), plaintext (in-cluster), with a bounded queue and retry;
+  - processor resource/sandbox-run-id, only when krateoGateway.runId is set: UPSERTS the resource attribute
+    krateo.sandbox.run_id, so what the adapter sent never decides it (the sandbox provisioner sets the value);
+  - pipeline metrics/gateway: the otlp receiver -> memory_limiter, the run id processor, batch ->
+    otlp/gateway. A pipeline of its own, so the child's own `metrics` pipeline (its ClickHouse rows,
+    k8sattributes) is unchanged and the run id lands only on what leaves the cluster. Logs and traces
+    are never forwarded.
+The gateway, not this collector, is the trust boundary: it deletes a sender-set krateo.tenant and
+checks the run id against the namespace it came from (docs/gateway.md).
+*/}}
+{{- define "otel-collector-daemonset.withGateway" -}}
+{{- $cfg := .config | fromYaml }}
+{{- if hasKey $cfg "Error" }}{{ fail (printf "krateoGateway: the collector config does not parse: %s" $cfg.Error) }}{{ end }}
+{{- $gw := .gw }}
+{{- $insecure := true }}
+{{- if hasKey $gw "insecure" }}{{ $insecure = $gw.insecure }}{{ end }}
+{{- $exporters := $cfg.exporters | default dict }}
+{{- $_ := set $exporters "otlp/gateway" (dict
+      "endpoint" $gw.endpoint
+      "tls" (dict "insecure" $insecure)
+      "timeout" "10s"
+      "retry_on_failure" (dict "enabled" true "initial_interval" "5s" "max_interval" "30s" "max_elapsed_time" "300s")
+      "sending_queue" (dict "enabled" true "queue_size" 1000)) }}
+{{- $_ := set $cfg "exporters" $exporters }}
+{{- $processors := $cfg.processors | default dict }}
+{{- $list := list "memory_limiter" }}
+{{- if $gw.runId }}
+{{- $_ := set $processors "resource/sandbox-run-id" (dict "attributes" (list (dict "key" "krateo.sandbox.run_id" "value" (toString $gw.runId) "action" "upsert"))) }}
+{{- $list = append $list "resource/sandbox-run-id" }}
+{{- end }}
+{{- $list = append $list "batch" }}
+{{- $_ := set $cfg "processors" $processors }}
+{{- $pipelines := $cfg.service.pipelines | default dict }}
+{{- $_ := set $pipelines "metrics/gateway" (dict "receivers" (list "otlp") "processors" $list "exporters" (list "otlp/gateway")) }}
+{{- toYaml $cfg }}
 {{- end }}
 
 {{/*

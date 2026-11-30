@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger).
+"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.72: gateway-writer).
 
 Run: python3 tests/clickstack-render.py [CHART_DIR] [--old OLD_CHART_DIR]
      CHART_DIR defaults to charts/krateo-observability. Needs helm and PyYAML, and the chart's
@@ -33,19 +33,21 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.69), at the default values 0.1.70 changes exactly
-     three objects and exactly these leaves, and nothing else: no object added or removed, no Secret gains or
-     loses a key (Secrets are never printed; only their names), KeeperCluster identical.
-       - Deployment krateo-clickstack: container dashboard-watcher resources.limits.memory 128Mi -> 256Mi;
-       - MongoDBCommunity krateo-clickstack-mongodb: additionalMongodConfig
-         storage.wiredTiger.engineConfig.cacheSizeGB gained (0.25) and statefulSet.spec.template gained
-         (containers: mongod, requests.memory 512Mi, limits.memory 1Gi);
-       - ClickHouseCluster krateo-clickstack-clickhouse: settings.logger gained {level information,
-         size 100M, count 5} and settings.extraConfig.logger (the same three values) removed.
-     Controls: an extra change in an object that is expected to change (the watcher's memory request), and a
-     different value at an expected path (logger count 7), are each reported; with
-     defaultAlerts.containerLogs=false the comparison also reports the 8 core container-log Alerts removed.
-     This is release 0.1.70's own claim: the step that runs it names the old commit.
+  6. With --old: against the previous release's render (0.1.70, commit d9e9e9d), at the default values 0.1.72 changes
+     exactly one object and these leaves, and nothing else: no object added or removed, KeeperCluster identical.
+       - ClickHouseCluster krateo-clickstack-clickhouse: spec.containerTemplate.env gains
+         CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (secretKeyRef gateway-writer / password_sha256_hex) and
+         spec.settings.extraUsersConfig.users gains gateway-writer (password_sha256_hex @from_env, profile default,
+         ONE grants item: INSERT on otel_metrics_gauge, otel_metrics_sum and otel_metrics_histogram);
+       - Secret gateway-writer is new, with exactly the keys username, password, password_sha256_hex (Secrets are never
+         printed; only their names and key sets). No other Secret gains or loses a key.
+     Controls: the new Secret missing a key, an extra change in an object that is not expected to change (the watcher's
+     memory request), a changed value at the expected user (its profile), a changed value elsewhere in ClickHouse (logger
+     count 7) and an extra MongoDB change are each reported alone; with defaultAlerts.containerLogs=false the comparison
+     also reports the 8 core container-log Alerts removed.
+     This is release 0.1.72's own claim: the step that runs it names the old commit. Open PR #249 claims 0.1.71 and
+     will need its own baseline (0.1.70 for its changes, and this step's expectation moved to 0.1.71 -> 0.1.72 once both
+     are merged).
 """
 import argparse
 import json
@@ -234,7 +236,7 @@ def main():
           "control: setting the key to true is seen as true by this check")
 
     if a.old:
-        print(f"\n== 6. against the previous release, 0.1.69 ({a.old})")
+        print(f"\n== 6. against the previous release, 0.1.70 ({a.old})")
         rc, old_docs, err = helm_template(pathlib.Path(a.old))
         if not check(rc == 0, "the previous release renders" + ("" if rc == 0 else f": {err[:300]}")):
             return 1
@@ -277,24 +279,32 @@ def main():
             o, n = by_key(o_docs)[key], by_key(n_docs)[key]
             return leaves(named(o), named(n))
 
-        LOG = {"level": "information", "size": "100M", "count": 5}
-        DEP = ("Deployment", "", "krateo-clickstack")
-        MONGO = ("MongoDBCommunity", "", "krateo-clickstack-mongodb")
         CH = ("ClickHouseCluster", "", "krateo-clickstack-clickhouse")
+        GW_ENV = "CLICKHOUSE_USER_GATEWAY_WRITER_SHA256"
+        GW_USER = {"password_sha256_hex": {"@from_env": GW_ENV}, "profile": "default",
+                   "grants": [{"query": "GRANT INSERT ON default.otel_metrics_gauge, INSERT ON default.otel_metrics_sum, "
+                                        "INSERT ON default.otel_metrics_histogram"}]}
         EXPECTED = {
-            DEP: {".spec.template.spec.containers.dashboard-watcher.resources.limits.memory": ("128Mi", "256Mi")},
-            MONGO: {".spec.additionalMongodConfig.storage.wiredTiger.engineConfig.cacheSizeGB": (None, 0.25),
-                    ".spec.statefulSet.spec.template": (None, {"spec": {"containers": {"mongod": {
-                        "name": "mongod", "resources": {"requests": {"memory": "512Mi"}, "limits": {"memory": "1Gi"}}}}}})},
-            CH: {".spec.settings.logger": (None, LOG), ".spec.settings.extraConfig.logger": (LOG, None)},
+            CH: {f".spec.containerTemplate.env.{GW_ENV}": (None, {"name": GW_ENV, "valueFrom": {"secretKeyRef": {
+                     "name": "gateway-writer", "key": "password_sha256_hex"}}}),
+                 ".spec.settings.extraUsersConfig.users.gateway-writer": (None, GW_USER)},
         }
+        # The one new Secret, by name, and the keys it must carry (never its values).
+        NEW_SECRETS = {"gateway-writer": {"username", "password", "password_sha256_hex"}}
 
         def unexpected(o_docs, n_docs):
             """Every difference the 0.1.70 expectation does not name, or names with another value; [] when the
             two renders differ by exactly EXPECTED. Secrets only by their key set, never printed."""
             ch, gone, new, sec = compare(o_docs, n_docs)
             problems = [f"object removed: {k[0]}/{k[2]}" for k in gone] + [f"object added: {k[0]}/{k[2]}" for k in new]
-            problems += [f"Secret {k[2]} gained or lost a key (or is new or gone)" for k in sec]
+            n_by = by_key(n_docs)
+            for k in sec:
+                if k[2] in NEW_SECRETS and k not in by_key(o_docs) and k in n_by \
+                        and set(n_by[k].get("data", {}) | n_by[k].get("stringData", {})) == NEW_SECRETS[k[2]]:
+                    continue
+                problems.append(f"Secret {k[2]} gained or lost a key (or is new or gone)")
+            problems += [f"expected new Secret {name} is missing" for name in NEW_SECRETS
+                         if not any(k[2] == name for k in sec)]
             for k in sorted(set(ch) | set(EXPECTED)):
                 if k not in by_key(o_docs) or k not in by_key(n_docs):
                     continue
@@ -309,22 +319,35 @@ def main():
         names = lambda ks: [f"{k[0]}/{k[2]}" for k in ks]
         print(f"     changed (Secrets compared by key only): {names(changed)}  removed: {names(gone)}  added: {names(new)}")
         check(not gone and not new, f"no object removed, none added ({names(gone + new)})")
-        check(changed == sorted(EXPECTED), f"exactly the Deployment krateo-clickstack, the MongoDBCommunity and the ClickHouseCluster changed ({names(changed)})")
-        check(not sec, f"no Secret gains or loses a key ({[k[2] for k in sec]})")
+        check(changed == sorted(EXPECTED), f"exactly the ClickHouseCluster changed ({names(changed)})")
+        check([k[2] for k in sec] == sorted(NEW_SECRETS), f"the only Secret difference is the new Secret gateway-writer ({[k[2] for k in sec]})")
         probs = unexpected(old_docs, docs)
-        check(not probs, "the leaves that changed are exactly: the dashboard-watcher memory limit 128Mi -> 256Mi; MongoDB "
-              "cacheSizeGB 0.25 and the mongod container's requests 512Mi / limits 1Gi; ClickHouse settings.logger set and "
-              "extraConfig.logger removed")
+        check(not probs, "the leaves that changed are exactly: ClickHouse containerTemplate.env gains "
+              "CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (from Secret gateway-writer) and extraUsersConfig.users gains gateway-writer "
+              "(one grants item, INSERT on the three metric tables); the Secret gateway-writer is new with username, password, "
+              "password_sha256_hex")
         for line in probs:
             print(f"       {line}")
         check(spec(old_docs, "KeeperCluster") == spec(docs, "KeeperCluster"), "the KeeperCluster spec is identical to the previous release's")
-        # Negative controls: a change the expectation does not name, and a changed value at a name it does.
+        # Negative controls: a change the expectation does not name, a changed value at a name it does, and the new
+        # Secret losing a key or the user's grant growing.
+        import copy
+        c_docs = copy.deepcopy(docs)
+        for d_ in c_docs:
+            if d_["kind"] == "Secret" and d_["metadata"]["name"] == "gateway-writer":
+                d_["data"].pop("password_sha256_hex", None)
+        c_probs = unexpected(old_docs, c_docs)
+        check(len(c_probs) == 1 and "gateway-writer" in c_probs[0],
+              f"control: the new Secret without password_sha256_hex is reported, and it alone ({[p[:90] for p in c_probs]})")
         for label, sets, want in (
                 ("an extra change in the Deployment (the watcher's memory request)",
                  ["clickstack.hyperdx.dashboards.resources.requests.memory=80Mi"], ".spec.template.spec.containers.dashboard-watcher.resources.requests.memory"),
                 ("another value at an expected path (logger count 7)",
                  ["clickstack.clickhouse.cluster.spec.settings.logger.count=7"], ".spec.settings.logger"),
-                ("an extra change in MongoDB (members 3)", ["clickstack.mongodb.spec.members=3"], ".spec.members")):
+                ("an extra change in MongoDB (members 3)", ["clickstack.mongodb.spec.members=3"], ".spec.members"),
+                ("another profile on gateway-writer (users.gateway-writer.profile)",
+                 ["clickstack.clickhouse.cluster.spec.settings.extraUsersConfig.users.gateway-writer.profile=other"],
+                 ".spec.settings.extraUsersConfig.users.gateway-writer")):
             rc, c_docs, err = helm_template(chart, *sets)
             if check(rc == 0, f"control: {label} renders" + ("" if rc == 0 else f": {err[:300]}")):
                 c_probs = unexpected(old_docs, c_docs)

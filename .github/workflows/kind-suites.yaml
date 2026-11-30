@@ -85,7 +85,7 @@ jobs:
   clickstack-upgrade:
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    # Four old charts, one job each, each with the intended changes its release implies, named with
+    # Five old charts, one job each, each with the intended changes its release implies, named with
     # --expect-change (tests/clickstack-upgrade-kind.py, the CHANGES allow-list): the CR a change touches
     # must restart exactly once and its spec must be the old one plus exactly those changes; every other CR
     # must not restart and must be identical; Keeper never has a change.
@@ -95,9 +95,12 @@ jobs:
     #     CLICKHOUSE_USER_DEFAULT_SHA256_OPEN env entry and the `default` user on purpose), single-logger and
     #     mongo-memory (0.1.70). ClickHouse restarts once, MongoDB once, Keeper not at all.
     #   0.1.68 (HyperDX 2.46.0): already carries the default user, so single-logger and mongo-memory only.
-    #   0.1.69 (HyperDX 2.46.0, e7b1e1a): the release just before this one, the same two changes: ClickHouse
-    #     (the one logger) and MongoDB (cacheSizeGB, the mongod container's memory) restart once each, HyperDX
-    #     rolls once (the dashboard-watcher's memory limit), Keeper stays.
+    #   0.1.69 (HyperDX 2.46.0, e7b1e1a): the same two changes: ClickHouse (the one logger) and MongoDB
+    #     (cacheSizeGB, the mongod container's memory) restart once each, HyperDX rolls once (the
+    #     dashboard-watcher's memory limit), Keeper stays.
+    #   0.1.70 (HyperDX 2.46.0, d9e9e9d): the release just before 0.1.72, so the one change 0.1.72 makes:
+    #     gateway-writer (the ClickHouse user and its env entry) rolls ClickHouse once; HyperDX, MongoDB
+    #     and Keeper stay. Every other entry gains the same change with its own.
     strategy:
       fail-fast: false
       matrix:
@@ -107,13 +110,16 @@ jobs:
             flags: ""
           - old: d41ee9ddcafcc082a014558659afa0ab434372ed
             old-tag: "2.39.1"
-            flags: "--expect-change default-user --expect-change single-logger --expect-change mongo-memory"
+            flags: "--expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer"
           - old: 7f9537a1ba03a877c40acdb1571a1784ddd6c715
             old-tag: "2.46.0"
-            flags: "--expect-change single-logger --expect-change mongo-memory"
+            flags: "--expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer"
           - old: e7b1e1a9c5d0218606725e8ce7c6e6f578ccb462
             old-tag: "2.46.0"
-            flags: "--expect-change single-logger --expect-change mongo-memory"
+            flags: "--expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer"
+          - old: d9e9e9d934dce4c7fe18cecf98e220773644e59c
+            old-tag: "2.46.0"
+            flags: "--expect-change gateway-writer"
     steps:
       - uses: actions/checkout@v7
         with:

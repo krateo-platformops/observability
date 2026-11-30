@@ -1,0 +1,32 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- /*
+  Ingress to the gateway's OTLP ports from the configured peers only (values.yaml: networkPolicy). Hygiene,
+  not the trust boundary: identity is the connection's source IP, resolved in the collector. Only the
+  Ingress policy type is set, so the gateway's egress (the API server, ClickHouse) is untouched.
+*/ -}}
+{{- $sub := index .Subcharts "opentelemetry-collector" }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "opentelemetry-collector.fullname" $sub }}-ingress
+  namespace: {{ include "opentelemetry-collector.namespace" $sub }}
+  labels:
+    {{- include "opentelemetry-collector.labels" $sub | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "opentelemetry-collector.selectorLabels" $sub | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        {{- toYaml .Values.networkPolicy.peers | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: 4317
+        - protocol: TCP
+          port: 4318
+    {{- with .Values.networkPolicy.extraIngress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

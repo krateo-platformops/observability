@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""otel-collector-daemonset's optional forwarding to the host gateway (0.1.44), by `helm template` only.
+
+  1. default values, and the default child fixture: no otlp/gateway exporter, no metrics/gateway pipeline,
+     no resource/sandbox-run-id processor, no `krateoGateway` key left in the collector config;
+  2. the gateway child fixture (tests/fixtures/collector-child-gateway-values.yaml): exporter otlp/gateway
+     with the endpoint, pipeline metrics/gateway fed by otlp and with the run id processor, exactly one
+     pipeline exports to it, and it is a METRICS pipeline (no logs or traces pipeline names the exporter,
+     and the pipelines the default child has are unchanged);
+  3. the run id processor upserts krateo.sandbox.run_id with the value, and is absent when runId is empty;
+  4. runId without an endpoint fails the render (a run id nothing would carry);
+  5. the daemonset (not child) render takes the same key and wires the same pipeline;
+  6. the gateway-off render is byte for byte the render without the key (the ConfigMap, so pods do not roll).
+Controls: the checks above are run against a render where the exporter IS present, so a check that cannot
+fail is seen (check 1's predicate finds the exporter in the gateway fixture).
+
+Run: python3 tests/collector-gateway-render.py [repo-root]   (needs helm and PyYAML; dependency built)
+"""
+import pathlib
+import subprocess
+import sys
+
+import yaml
+
+CHART = "charts/otel-collector-daemonset"
+failures = []
+
+
+def check(ok, what):
+    print(("ok    " if ok else "FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def render(root, *args):
+    r = subprocess.run(["helm", "template", "otel-collector-daemonset", str(root / CHART), "-n", "krateo-system", *args],
+                       capture_output=True, text=True)
+    return r
+
+
+def relay(r):
+    for d in yaml.safe_load_all(r.stdout):
+        if d and d["kind"] == "ConfigMap" and "relay" in (d.get("data") or {}):
+            return yaml.safe_load(d["data"]["relay"])
+    return None
+
+
+def gateway_bits(cfg):
+    exp = cfg["exporters"].get("otlp/gateway")
+    pipes = {n: p for n, p in cfg["service"]["pipelines"].items() if "otlp/gateway" in (p.get("exporters") or [])}
+    proc = cfg["processors"].get("resource/sandbox-run-id")
+    return exp, pipes, proc
+
+
+def main():
+    root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+    child = str(root / "tests/fixtures/collector-child-values.yaml")
+    gw = str(root / "tests/fixtures/collector-child-gateway-values.yaml")
+
+    rd = render(root)
+    rc = render(root, "-f", child)
+    rg = render(root, "-f", gw)
+    for name, r in (("default", rd), ("default child", rc), ("gateway child", rg)):
+        check(r.returncode == 0, f"{name} renders" + ("" if r.returncode == 0 else f": {r.stderr[-300:]}"))
+    if failures:
+        return 1
+    cd, cc, cg = relay(rd), relay(rc), relay(rg)
+
+    print("== 1. off by default")
+    for name, cfg in (("default", cd), ("default child", cc)):
+        exp, pipes, proc = gateway_bits(cfg)
+        check(exp is None and not pipes and proc is None and "metrics/gateway" not in cfg["service"]["pipelines"],
+              f"{name}: no otlp/gateway exporter, no pipeline into it, no run id processor")
+        check("krateoGateway" not in cfg, f"{name}: no krateoGateway key in the collector config")
+    check("krateoGateway" not in yaml.safe_dump(cd) and "krateoGateway" not in yaml.safe_dump(cc), "the key is not rendered anywhere in the ConfigMap")
+
+    print("== 2. on: exporter, one metrics pipeline")
+    exp, pipes, proc = gateway_bits(cg)
+    check(exp is not None and exp["endpoint"] == "krateo-otel-gateway.krateo-system.svc:4317" and exp["tls"] == {"insecure": True},
+          "otlp/gateway has the endpoint and plaintext TLS (control: this predicate finds the exporter here and not above)")
+    check(list(pipes) == ["metrics/gateway"], f"exactly one pipeline exports to the gateway, metrics/gateway ({list(pipes)})")
+    p = pipes.get("metrics/gateway", {})
+    check(p.get("receivers") == ["otlp"] and p.get("exporters") == ["otlp/gateway"], "metrics/gateway: otlp in, otlp/gateway out")
+    check(p.get("processors") == ["memory_limiter", "resource/sandbox-run-id", "batch"], f"metrics/gateway processors ({p.get('processors')})")
+    check(not [n for n in pipes if not n.startswith("metrics")], "no logs or traces pipeline exports to the gateway")
+    others = {n: v for n, v in cg["service"]["pipelines"].items() if n != "metrics/gateway"}
+    check(others == cc["service"]["pipelines"], "every other pipeline is exactly the default child's")
+    check(cg["receivers"] == cc["receivers"] and {k: v for k, v in cg["exporters"].items() if k != "otlp/gateway"} == cc["exporters"],
+          "receivers and the other exporters are the default child's")
+
+    print("== 3. the run id processor")
+    check(proc == {"attributes": [{"key": "krateo.sandbox.run_id", "value": "r1", "action": "upsert"}]},
+          f"resource/sandbox-run-id upserts krateo.sandbox.run_id=r1 ({proc})")
+    r_noid = render(root, "-f", gw, "--set", "opentelemetry-collector.config.krateoGateway.runId=")
+    c_noid = relay(r_noid) if r_noid.returncode == 0 else None
+    exp2, pipes2, proc2 = gateway_bits(c_noid) if c_noid else (None, {}, "render failed")
+    check(exp2 is not None and proc2 is None and pipes2["metrics/gateway"]["processors"] == ["memory_limiter", "batch"],
+          "runId empty: the exporter and pipeline stay, the run id processor is absent")
+
+    print("== 4. a run id with no endpoint is refused")
+    r_bad = render(root, "-f", child, "--set", "opentelemetry-collector.config.krateoGateway.runId=r9")
+    check(r_bad.returncode != 0 and "krateoGateway.endpoint is empty" in r_bad.stderr, "runId without endpoint fails the render naming the endpoint")
+
+    print("== 5. the daemonset takes the same key")
+    r_ds = render(root, "--set", "opentelemetry-collector.config.krateoGateway.endpoint=gw.example:4317")
+    c_ds = relay(r_ds) if r_ds.returncode == 0 else None
+    check(c_ds is not None and list(gateway_bits(c_ds)[1]) == ["metrics/gateway"] and gateway_bits(c_ds)[2] is None,
+          "daemonset render: one metrics/gateway pipeline, no run id processor")
+
+    print("== 6. off = byte for byte")
+    r_plain = render(root, "--set", "opentelemetry-collector.config.krateoGateway.endpoint=")
+    check(r_plain.stdout == rd.stdout, "an explicit empty endpoint renders exactly the default")
+
+    print(f"\n{len(failures)} failure(s)")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
