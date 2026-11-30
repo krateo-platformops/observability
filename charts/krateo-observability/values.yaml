@@ -1047,19 +1047,21 @@ clickstack:
         # dynamic_query_handler rules are required: once http_handlers is defined ClickHouse stops
         # serving its default routes, so the operator probes + native query API must be re-declared.
         settings:
-          # Upstream clickstack 3.5.0 adds the operator's own logger field (information, 100M x 10).
-          # The server log files are already bounded by extraConfig.logger below (information,
-          # 100M x 5, 0.1.22), and that is the one this chart keeps. null deletes upstream's key, so
-          # the ClickHouseCluster spec stays as it was and the clickstack 3.5.0 upgrade changes
-          # nothing in ClickHouse's config.
-          # HELM 4: this null holds under Helm 3 only, the version the platform renders with (3.20).
-          # Helm 4.2 and later drop nulls from a parent chart's own values.yaml before the subchart's
-          # defaults merge in (helm/helm#31979; reported as helm/helm#32132), so there the spec gets
-          # upstream's logger back: still bounded (information, 100M x 10), but a spec change. No
-          # value renders as "no logger" in both versions, and an explicit logger would change the
-          # spec under Helm 3 as well, so it stays null. tests/helm4-render.py allows exactly this
-          # difference between the two renders, and nothing else.
-          logger: null
+          # THE ONE SERVER LOGGER (0.1.70). The operator's own `logger` field is the single place the
+          # server's log rotation is set: information, 100M x 5 files = a 500MB ceiling (~3% of the
+          # 15Gi volume; the operator's default is trace, 1000M x 50, and upstream clickstack's is
+          # information, 100M x 10). The field's keys are level, size and count (the ClickHouseCluster
+          # CRD of clickhouse-operator 0.0.7, settings.logger). Before 0.1.70 this was `logger: null`,
+          # to delete upstream's field, with the same bounds in extraConfig.logger (0.1.22). Helm 4.2 and
+          # later drop a parent chart's null before the subchart's defaults merge in (helm/helm#31979,
+          # reported as helm/helm#32132), so under Helm 4 upstream's field came back next to
+          # extraConfig.logger: two logger definitions. Now there is one definition and no null, and
+          # Helm 3 and Helm 4 render the chart identically (tests/helm4-render.py allows no difference).
+          # Do not put a `logger` element back in extraConfig below.
+          logger:
+            level: information
+            size: 100M
+            count: 5
           # PORTAL READER USERS. sse-proxy and snowplow read ClickHouse as `default` today, which has
           # no password and GRANT ALL. These two users bound portal reads instead: read-only, a time
           # limit, two threads each and a per-user query cap, so reads can't fill the server's 100
@@ -1434,7 +1436,7 @@ clickstack:
                   - query: '{{ if dig "clickhouseDefaultUser" "closed" false .Values.global }}GRANT ALL ON *.*{{ else }}GRANT ALL ON *.* WITH GRANT OPTION{{ end }}'
               # `app` and `otelcollector` are NOT changed here (0.1.42 switches no client).
           extraConfig:
-            # SERVER LOG FILES — the other half of the retention incident below.
+            # SERVER LOG FILES — the other half of the retention incident below (set in settings.logger).
             # That fix bounded the system.* log TABLES with a 3-day ttl, but the server's own
             # log FILES on /var/log/clickhouse-server share the SAME PVC as the data, and nothing
             # bounded them. Upstream defaults are level=trace, size=1000M, count=50 — a rotation
@@ -1450,10 +1452,8 @@ clickstack:
             # query pipeline step and also feeds system.text_log (29M rows / 1.13GiB here), so it
             # costs CPU and write bandwidth on a server that is already CPU-throttled.
             # size x count = 100M x 5 = 500MB ceiling, ~3% of the volume instead of 333%.
-            logger:
-              level: information
-              size: 100M
-              count: 5
+            # Since 0.1.70 these bounds are set by the operator's own settings.logger (above), and
+            # NOT here: a `logger` element in extraConfig would be a second definition of it.
             # THE `cmp` DATABASE (0.1.47), for usage_collector's cmp.health_records. The platform
             # creates it, not the collector, so the collector's user needs no CREATE DATABASE.
             # startup_scripts runs each query once per server start, as the server itself (no user),
@@ -1601,12 +1601,20 @@ clickstack:
     # release namespace in scope, [ALL], a second namespace, a cluster-wide or missing scope switch,
     # rbac.create false, inline configMaps, DASHBOARD_PROVISIONER_* in deployment.env. Every team gets
     # the dashboards (upstream sets DASHBOARD_PROVISIONER_ALL_TEAMS=true; HyperDX OSS has one team).
-    # The sidecar's memory limit is upstream's 3.8.0 default (128Mi, request 64Mi).
+    # The sidecar's memory LIMIT is 256Mi (0.1.70); its requests (10m, 64Mi) and cpu limit (50m) are
+    # upstream's 3.8.0 defaults. Measured on krateo-057: its own working set peaks at 112.6 MiB during the
+    # startup list of ConfigMaps (88% of upstream's 128Mi limit) and sits at 72.5 MiB afterwards, so a
+    # slightly larger list or a slower start would have OOM-killed it. The key is the subchart's
+    # hyperdx.dashboards.resources (templates/hyperdx/deployment.yaml renders it on the dashboard-watcher
+    # container); a map override merges, so only limits.memory is stated here.
     dashboards:
       enabled: true
       includeReleaseNamespace: false
       namespaces:
         - krateo-dashboards
+      resources:
+        limits:
+          memory: 256Mi
 
     # The watcher and the provisioner share the app container's ServiceAccount; upstream refuses
     # dashboards without one. Before 0.1.67 the pod ran as the namespace's `default`.
@@ -1762,12 +1770,37 @@ clickstack:
     # passes spec.statefulSet.spec through to its StatefulSet (x-kubernetes-preserve-unknown-fields),
     # so we can set the GA StatefulSet PVC retention policy directly (unlike the ClickHouse operator,
     # which exposes no such field — hence the pvcReaper hook below for CH/Keeper).
+    #
+    # MEMORY (0.1.70). The chart set no resources, so the operator's default applied: a 500M limit on the
+    # mongod container (477 MiB). Measured on krateo-057 over 7 days: mongod's working set max 477 MiB,
+    # average 452 MiB, i.e. AT the limit. WiredTiger's cache defaults to its 256 MB floor, and that plus
+    # mongod's own overhead (connections, index builds, the oplog and journal buffers) exceeded 500M.
+    #   - additionalMongodConfig storage.wiredTiger.engineConfig.cacheSizeGB: 0.25 states the cache
+    #     explicitly (the floor, 256 MB, as 0.25 GB), so it stays bounded and the extra limit below is real
+    #     headroom for everything that is not cache. journalCompressor stays as upstream has it.
+    #   - the mongod container (MCK merges a container of spec.statefulSet.spec.template.spec.containers
+    #     by NAME) gets requests.memory 512Mi and limits.memory 1Gi. No cpu is set (the operator does not
+    #     require one). The mongodb-agent container is not listed, so it keeps the operator's own defaults.
+    # Both change the MongoDB pod's spec: it restarts once on the upgrade (a one-member replica set, so
+    # HyperDX waits for it; its init container waits for MongoDB to accept the credentials).
     spec:
+      additionalMongodConfig:
+        storage.wiredTiger.engineConfig.journalCompressor: zlib
+        storage.wiredTiger.engineConfig.cacheSizeGB: 0.25
       statefulSet:
         spec:
           persistentVolumeClaimRetentionPolicy:
             whenDeleted: Delete
             whenScaled: Retain
+          template:
+            spec:
+              containers:
+                - name: mongod
+                  resources:
+                    requests:
+                      memory: 512Mi
+                    limits:
+                      memory: 1Gi
       # Upstream's one user, repeated whole because a list override replaces the list. The only
       # change is passwordSecretRef: the generated Secret, key `password` (MCK's default key, named
       # explicitly). The operator watches that Secret: when its password changes it computes new
