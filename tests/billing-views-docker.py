@@ -389,13 +389,13 @@ def run_checks(srv, sv, scripts):
     check(srv.s(DIAGNOSTIC) == "1", "the documented diagnostic counts the one production row that had no tenant (n.notenant)")
 
     print("\n== idempotence: the same source row twice is one record")
-    dup = prow(sv, GAUGE, "svc-a", "dup.metric", "count", "gauge", T, 7, rid="d1")
+    dup = prow(sv, GAUGE, "svc-a", "dup.metric", "count", "gauge", T, 7, rid="dup-a")
     check(all(ok for ok, _ in srv.plant([dup])), "insert #1 of a source row")
     time.sleep(0.05)
     check(all(ok for ok, _ in srv.plant([dup])), "insert #2 of the same source row")
     check(n(srv, "SELECT count(), uniqExact(record_id) FROM showback.usage_records WHERE metric = 'dup.metric'") == "2\t1",
           "before any merge: 2 rows, ONE record_id")
-    later = prow(sv, GAUGE, "svc-a", "dup.metric", "count", "gauge", T, 8, rid="d1")
+    later = prow(sv, GAUGE, "svc-a", "dup.metric", "count", "gauge", T, 8, rid="dup-a")
     time.sleep(0.05)
     check(all(ok for ok, _ in srv.plant([later])), "insert #3: the same point re-delivered with a corrected value")
     check(srv.cli("OPTIMIZE TABLE showback.usage_records FINAL")[0], "OPTIMIZE TABLE showback.usage_records FINAL")
@@ -419,24 +419,24 @@ def run_checks(srv, sv, scripts):
           "the same dimensions sent in another order give the same record_id")
 
     print("\n== health rows")
-    T1, T2 = T, T + dt.timedelta(seconds=60)
-    hrows = [prow_health(sv, "svc-h", "_service", "OK", T1),
-             prow_health(sv, "svc-h", "_service", "Critical", T2, reason="db down"),
-             prow_health(sv, "svc-h", "api", "Warning", T1, reason="slow"),
-             prow_health(sv, "svc-h", None, "OK", T1 + dt.timedelta(seconds=30)),
-             prow_health(sv, "svc-h", "weird", "Bogus", T1),
-             prow_health(sv, "svc-h", "ignored", "OK", T1, value=0.0),
-             prow_health(sv, "svc-h", "n.run", "OK", T1, run="run-9"),
-             prow_health(sv, "svc-h", "n.ns", "OK", T1, ns="svc-sbx-abc"),
-             prow_health(sv, "svc-h", "n.notenant", "OK", T1, tenant=""),
-             prow_health(sv, "svc-h", "twin", "OK", T1)]
+    HA, HB = T, T + dt.timedelta(seconds=60)
+    hrows = [prow_health(sv, "svc-h", "_service", "OK", HA),
+             prow_health(sv, "svc-h", "_service", "Critical", HB, reason="db down"),
+             prow_health(sv, "svc-h", "api", "Warning", HA, reason="slow"),
+             prow_health(sv, "svc-h", None, "OK", HA + dt.timedelta(seconds=30)),
+             prow_health(sv, "svc-h", "weird", "Bogus", HA),
+             prow_health(sv, "svc-h", "ignored", "OK", HA, value=0.0),
+             prow_health(sv, "svc-h", "n.run", "OK", HA, run="run-9"),
+             prow_health(sv, "svc-h", "n.ns", "OK", HA, ns="svc-sbx-abc"),
+             prow_health(sv, "svc-h", "n.notenant", "OK", HA, tenant=""),
+             prow_health(sv, "svc-h", "twin", "OK", HA)]
     check(all(ok for ok, _ in srv.plant(hrows, "otel_writer")), "health rows insert as otel_writer")
-    check(all(ok for ok, _ in srv.plant([prow_health(sv, "svc-g", "_service", "Warning", T1)], "gateway-writer")), "a health row inserts as gateway-writer")
+    check(all(ok for ok, _ in srv.plant([prow_health(sv, "svc-g", "_service", "Warning", HA)], "gateway-writer")), "a health row inserts as gateway-writer")
     got = srv.s("SELECT component, status, reason, toString(checked_at), org, tenant FROM cmp.health_records WHERE service = 'svc-h' ORDER BY component, checked_at")
-    want = "\n".join(["_service\tOK\t\t" + ts(T1) + "\tdefault\tt1", "_service\tOK\t\t" + ts(T1 + dt.timedelta(seconds=30)) + "\tdefault\tt1",
-                      "_service\tCritical\tdb down\t" + ts(T2) + "\tdefault\tt1",
-                      "api\tWarning\tslow\t" + ts(T1) + "\tdefault\tt1", "twin\tOK\t\t" + ts(T1) + "\tdefault\tt1",
-                      "weird\tUnknown\t\t" + ts(T1) + "\tdefault\tt1"])
+    want = "\n".join(["_service\tOK\t\t" + ts(HA) + "\tdefault\tt1", "_service\tOK\t\t" + ts(HA + dt.timedelta(seconds=30)) + "\tdefault\tt1",
+                      "_service\tCritical\tdb down\t" + ts(HB) + "\tdefault\tt1",
+                      "api\tWarning\tslow\t" + ts(HA) + "\tdefault\tt1", "twin\tOK\t\t" + ts(HA) + "\tdefault\tt1",
+                      "weird\tUnknown\t\t" + ts(HA) + "\tdefault\tt1"])
     check(got == want, f"health_records holds the history, the missing component as _service, Bogus as Unknown\n       got  {got.splitlines()}\n       want {want.splitlines()}")
     for c, why in (("n.run", "a run-tagged health row"), ("n.ns", "a health row from a svc-sbx-* namespace"),
                    ("n.notenant", "a health row without a tenant"), ("ignored", "a value-0 health row")):
@@ -445,7 +445,7 @@ def run_checks(srv, sv, scripts):
                 "FROM cmp.health_records WHERE service = 'svc-h' AND component = '_service')") == "Critical\tdb down",
           "the latest status per component by argMax(status, checked_at) is Critical")
     check(srv.s("SELECT count() FROM cmp.health_records WHERE service = 'svc-g'") == "1", "the gateway-writer's health row landed")
-    hd = prow_health(sv, "svc-h", "dup", "OK", T1)
+    hd = prow_health(sv, "svc-h", "dup", "OK", HA)
     srv.plant([hd])
     srv.plant([hd])
     srv.cli("OPTIMIZE TABLE cmp.health_records FINAL")
