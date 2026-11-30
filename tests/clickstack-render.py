@@ -33,11 +33,11 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.67), the KeeperCluster and MongoDBCommunity
-     specs are IDENTICAL, the ClickHouseCluster differs in exactly two places (containerTemplate.env gains
-     CLICKHOUSE_USER_DEFAULT_SHA256_OPEN; extraUsersConfig.users gains `default`), no object is added or
-     removed, and no workload (HyperDX's Deployment included) changes. Secrets are never printed; only
-     their names. This is release 0.1.68's own claim: the step that runs it names the old commit.
+  6. With --old: against the previous release's render (0.1.68), the KeeperCluster, MongoDBCommunity and
+     ClickHouseCluster specs are IDENTICAL, no object is added or removed, no workload (HyperDX's
+     Deployment included) changes, and the one object that differs is the Alert CR
+     sre-krateo-composition-reconcile-error. Secrets are never printed; only their names. This is release
+     0.1.69's own claim: the step that runs it names the old commit.
 """
 import argparse
 import json
@@ -235,22 +235,11 @@ def main():
             check(same, f"the {kind} spec is identical to the previous release's")
             if not same:
                 print("\n".join("     " + l for l in spec_diff(spec(old_docs, kind), spec(docs, kind))))
-        # 0.1.68: the ClickHouseCluster differs in exactly two places, and nowhere else.
-        oc, nc = json.loads(json.dumps(spec(old_docs, "ClickHouseCluster"))), json.loads(json.dumps(ch))
-        oenv, nenv = oc["containerTemplate"]["env"], nc["containerTemplate"]["env"]
-        added_env = [e["name"] for e in nenv if e["name"] not in {x["name"] for x in oenv}]
-        check(added_env == ["CLICKHOUSE_USER_DEFAULT_SHA256_OPEN"]
-              and [e for e in nenv if e["name"] != "CLICKHOUSE_USER_DEFAULT_SHA256_OPEN"] == oenv,
-              f"containerTemplate.env gains exactly CLICKHOUSE_USER_DEFAULT_SHA256_OPEN, nothing removed or changed ({added_env})")
-        ou, nu = oc["settings"]["extraUsersConfig"]["users"], nc["settings"]["extraUsersConfig"]["users"]
-        check(sorted(set(nu) - set(ou)) == ["default"] and not set(ou) - set(nu) and all(nu[k] == ou[k] for k in ou),
-              f"settings.extraUsersConfig.users gains exactly `default` ({sorted(set(nu) - set(ou))})")
-        oenv_, nenv_ = oc["containerTemplate"].pop("env"), nc["containerTemplate"].pop("env")
-        oc["settings"]["extraUsersConfig"]["users"], nc["settings"]["extraUsersConfig"]["users"] = {}, {}
-        same = oc == nc
-        check(same, "the rest of the ClickHouseCluster spec is identical to the previous release's")
+        # 0.1.69: the ClickHouseCluster is identical too (the alert change touches no database object).
+        same = spec(old_docs, "ClickHouseCluster") == spec(docs, "ClickHouseCluster")
+        check(same, "the ClickHouseCluster spec is identical to the previous release's")
         if not same:
-            print("\n".join("     " + l for l in spec_diff(oc, nc)))
+            print("\n".join("     " + l for l in spec_diff(spec(old_docs, "ClickHouseCluster"), spec(docs, "ClickHouseCluster"))))
         o, n = by_key(old_docs), by_key(docs)
         changed = sorted(k for k in o if k in n and o[k] != n[k] and k[0] != "Secret")
         gone = sorted(k for k in o if k not in n and k[0] != "Secret")
@@ -261,6 +250,9 @@ def main():
         for k in (k for k in changed if k[0] in ("KeeperCluster", "MongoDBCommunity")):
             check({kk: vv for kk, vv in o[k].items() if kk != "metadata"} == {kk: vv for kk, vv in n[k].items() if kk != "metadata"},
                   f"{k[0]}/{k[2]} differs from the previous release in its metadata (labels) only")
+        check([k[2] for k in changed if k[0] == "Alert"] == ["sre-krateo-composition-reconcile-error"]
+              and all(k[0] == "Alert" or k[0] in ("KeeperCluster", "MongoDBCommunity") for k in changed),
+              f"the only objects that differ are the Alert sre-krateo-composition-reconcile-error (and label-only metadata) ({[f'{k[0]}/{k[2]}' for k in changed]})")
         workloads = [k for k in changed if k[0] in ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob")]
         check(workloads == [], f"no workload changes, HyperDX's Deployment included; ClickHouse is the one CR that rolls ({workloads})")
         sec = sorted(k for k in o if k[0] == "Secret" and k in n and set(o[k].get("data", {}) | o[k].get("stringData", {}))

@@ -380,13 +380,13 @@ type: application
 # (the @from_env variable name, the networks, the grant statement); both variables are on the pod, so a flip
 # is a users.d hot reload. 0.1.68 itself adds the OPEN variable to containerTemplate.env: it ROLLS ClickHouse
 # once. The installer turns the switch on only after system.query_log shows zero network `default` queries.
-# 0.1.68 (0.1.67 is #245's): sre-krateo-composition-reconcile-error leaves out a CompositionDefinition
+# 0.1.69 (0.1.67 is #245's, 0.1.68 is #251's): sre-krateo-composition-reconcile-error leaves out a CompositionDefinition
 # controller "Reconciler error" line when a `definition refused` line (core-provider 2.13.146) has the same
 # reconcileID, in place of the join on the 5-minute definitions pull (which could fire before the first
 # pull). ORDER: the alert is right only with core-provider >= 2.13.146, so the chart declares
 # krateo.io/requires-core-provider ">= 2.13.146" (installer's check-chart-requires-floors reads it).
 # Alert change and one annotation; no template, image or value-path change.
-version: 0.1.68
+version: 0.1.69
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack
