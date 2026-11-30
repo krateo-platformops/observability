@@ -366,6 +366,24 @@ def main():
               f"control: the same rows tagged 'k8s-events' are counted by {leaked}")
         db.load(rows)
 
+        # sre-kubernetes-warning-burst leaves out two kept-on-delete reasons by exact name
+        burst = everything["sre-kubernetes-warning-burst"]["where"]
+
+        def event(reason, etype="Warning", kind="MODIFIED"):
+            return {"Timestamp": now.strftime("%Y-%m-%d %H:%M:%S.%f"), "ServiceName": "", "SeverityText": "",
+                    "Body": json.dumps({"type": kind, "object": {"type": etype, "reason": reason, "message": "m"}}),
+                    "ResourceAttributes": {"telemetry.source": "k8s-events"}, "LogAttributes": {}}
+        for reason, want in (("FailedMount", 1), ("DeleteNotDeclared", 0), ("KeptExistenceUnanswerable", 0),
+                             ("DeleteNotDeclaredX", 1)):
+            db.load([event(reason)])
+            got = db.count(burst)
+            check(got == want, f"warning-burst counts {got} of a Warning with reason {reason}, want {want}")
+        db.load([event("DeleteNotDeclared", "Normal"), event("FailedMount", "Normal")])
+        check(db.count(burst) == 0, "warning-burst does not count a Normal event")
+        db.load([event("FailedMount"), event("DeleteNotDeclared"), event("KeptExistenceUnanswerable")] * 4)
+        check(db.count(burst) == 4, f"warning-burst counts only the FailedMount of a mixed batch ({db.count(burst)} of 12 rows, want 4)")
+        db.load(rows)
+
         # runbooks
         db.load([row(t, "alpha", ready("False", "ValuesSchemaMissing")) for t in pulls(now, 30)])
         q = re.search(r"SELECT .*? GROUP BY namespace, definition, reason", specs[NOT_READY]["runbook"]).group(0)

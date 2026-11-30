@@ -142,6 +142,8 @@ about whether your cluster has that problem.
 | `sre-kubernetes-warning-burst` | extended | events | above 100 | 15m | 71,291 |
 | `sre-kubernetes-events-missing` | extended | events, any | below 1 | 30m | quietest 30 minutes: 718 (2026-11-24) |
 
+`sre-kubernetes-warning-burst` does not count the Warning reasons `DeleteNotDeclared` and `KeptExistenceUnanswerable` (exact names, chart 0.1.71). rest-dynamic-controller (oasgen-provider 1.8.0, declared verbs) and unstructured-runtime (`releaseUnanswerableOnDelete`) emit them when a CR is deleted and its external resource is deliberately kept: correct, nothing for on-call to act on, but a bulk composition cleanup would read as a burst. The events stay in the portal's per-composition events view, whose `/events` handler is not filtered. The 71,291 above was measured before the exclusion.
+
 ### `sre-jwt-in-telemetry`: a zero that is not vacuous
 
 Unlike the other log alerts, this one has neither `telemetry.source = ''` nor a `ServiceName`

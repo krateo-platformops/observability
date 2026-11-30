@@ -810,10 +810,16 @@ defaultAlerts:
       thresholdType: above
       interval: 15m
       description: Krateo providers are failing to manage their external resources far more often than usual.
+    # DeleteNotDeclared and KeptExistenceUnanswerable are left out by exact reason. They are Warnings that
+    # rest-dynamic-controller (oasgen-provider 1.8.0, declared verbs) and unstructured-runtime
+    # (releaseUnanswerableOnDelete) emit when a CR is deleted and the external resource is deliberately
+    # KEPT and the finalizer released: correct and intentional, nothing for on-call to act on, yet a bulk
+    # composition cleanup (17 PullRequest children per BuilderPublish) would read as a warning burst.
+    # The events stay visible in the portal's per-composition events view, whose /events handler is not filtered.
     - name: sre-kubernetes-warning-burst
       tier: extended
       displayName: Kubernetes warning events elevated
-      where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'type') = 'Warning'
+      where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'type') = 'Warning' AND JSONExtractString(Body, 'object', 'reason') NOT IN ('DeleteNotDeclared', 'KeptExistenceUnanswerable')
       threshold: 100
       thresholdType: above
       interval: 15m
