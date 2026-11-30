@@ -618,8 +618,9 @@ def check_scope(srv, NOW, T):
         check(got == total, f"{other}: the row filter is not its own: sees all {total[1]} histogram rows (got {got})")
     for t in ("otel_metrics_gauge", "otel_metrics_sum"):
         srv.plant([row(t, "run-f", SVC, "", "1", "", T, metric="process.cpu.time")])
-        check(srv.cli(f"SELECT count() FROM default.{t} WHERE MetricName = 'process.cpu.time'", u, k) == (True, "1"),
-              f"{u}: no row filter on default.{t}")
+        want_n = srv.cli(f"SELECT count() FROM default.{t} WHERE MetricName = 'process.cpu.time'")
+        check(want_n[0] and int(want_n[1]) >= 1 and srv.cli(f"SELECT count() FROM default.{t} WHERE MetricName = 'process.cpu.time'", u, k) == want_n,
+              f"{u}: no row filter on default.{t} (sees the {want_n[1]} non-krateo.usage.* rows default sees)")
     ok, pol = srv.cli("SELECT count() FROM system.row_policies")
     info(f"system.row_policies holds {pol} policy/policies (as default)")
 
@@ -627,7 +628,9 @@ def check_scope(srv, NOW, T):
     for setting, want in (("readonly", "2"), ("max_execution_time", "10"), ("max_threads", "2"), ("max_rows_to_read", "20000000"),
                           ("max_bytes_to_read", str(2 * 1024 ** 3)), ("max_memory_usage", str(512 * 1024 ** 2)), ("max_concurrent_queries_for_user", "8"),
                           ("cancel_http_readonly_queries_on_client_close", "1")):
-        check(srv.cli(f"SELECT getSetting('{setting}')", u, k) == (True, want), f"{u}: {setting} = {want}")
+        got = srv.cli(f"SELECT getSetting('{setting}')", u, k)
+        # a Bool setting prints as true
+        check(got == (True, want) or (setting.startswith("cancel_") and got == (True, "true")), f"{u}: {setting} = {want} (got {got[1]})")
     for sql, allowed in (("SELECT 1 SETTINGS max_execution_time = 10", True), ("SELECT 1 SETTINGS max_execution_time = 11", False),
                          ("SELECT 1 SETTINGS max_threads = 1", True), ("SELECT 1 SETTINGS max_threads = 3", False),
                          ("SELECT 1 SETTINGS max_rows_to_read = 1000", True), ("SELECT 1 SETTINGS max_rows_to_read = 20000001", False),
@@ -640,7 +643,8 @@ def check_scope(srv, NOW, T):
     # A slow statement is cut at max_execution_time.
     t0 = time.time()
     got = srv.cli("SELECT sum(sleepEachRow(0.2)) FROM default.otel_metrics_gauge", u, k, settings=("--max_block_size=1",))
-    check(got == (False, "159") and time.time() - t0 < 30, f"{u}: a runaway statement is stopped at max_execution_time (TIMEOUT_EXCEEDED 159; got {got[1]} after {time.time() - t0:.0f} s)")
+    check(got[0] is False and got[1] in ("159", "160") and time.time() - t0 < 30,
+          f"{u}: a runaway statement is stopped by max_execution_time (TIMEOUT_EXCEEDED 159 or TOO_SLOW 160; got {got[1]} after {time.time() - t0:.0f} s)")
 
 
 def main():
