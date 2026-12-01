@@ -527,18 +527,31 @@ def extra_config_logger_problems(extra_yaml):
     return ["99-extra-config.yaml still has a `logger` key (a second definition)"] if re.search(r"(?m)^[\"']?logger[\"']?\s*:", extra_yaml) else []
 
 
-def _strip_default_user(old, new):
+# What each user-adding change puts in containerTemplate.env and extraUsersConfig.users. When two of them are
+# named for one upgrade (0.1.64 gains both), each is checked alone: the other's entries are not its to judge.
+USER_CHANGES = {"default-user": ("CLICKHOUSE_USER_DEFAULT_SHA256_OPEN", "default"),
+                "gateway-writer": ("CLICKHOUSE_USER_GATEWAY_WRITER_SHA256", "gateway-writer")}
+
+
+def _others(me, others):
+    """(env names, user names) the other named user-adding changes own."""
+    return ({USER_CHANGES[o][0] for o in others if o in USER_CHANGES and o != me},
+            {USER_CHANGES[o][1] for o in others if o in USER_CHANGES and o != me})
+
+
+def _strip_default_user(old, new, others=()):
     """0.1.68. Remove from `new` (in place) what the change adds; return what is wrong with how it adds it."""
     problems = []
     old_env = (old.get("containerTemplate") or {}).get("env") or []
     new_env = (new.get("containerTemplate") or {}).get("env") or []
     old_names = [e.get("name") for e in old_env]
-    added = [e for e in new_env if e.get("name") not in old_names]
+    skip_env, skip_users = _others("default-user", others)
+    added = [e for e in new_env if e.get("name") not in old_names and e.get("name") not in skip_env]
     if [e.get("name") for e in added] != [DEFAULT_USER_ENV]:
         problems.append(f"containerTemplate.env gained {[e.get('name') for e in added]}, want exactly [{DEFAULT_USER_ENV!r}]")
     old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
     new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
-    gained = sorted(set(new_users) - set(old_users))
+    gained = sorted(set(new_users) - set(old_users) - skip_users)
     if gained != ["default"]:
         problems.append(f"settings.extraUsersConfig.users gained {gained}, want exactly ['default']")
     if not problems:
@@ -552,7 +565,7 @@ GATEWAY_GRANT = ("GRANT INSERT ON default.otel_metrics_gauge, INSERT ON default.
                  "INSERT ON default.otel_metrics_histogram")
 
 
-def _strip_gateway_writer(old, new):
+def _strip_gateway_writer(old, new, others=()):
     """0.1.72. containerTemplate.env gains CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (Secret gateway-writer,
     key password_sha256_hex) and extraUsersConfig.users gains gateway-writer: the @from_env hash, profile
     default, ONE grants item holding INSERT on the three metric tables, nothing more."""
@@ -560,7 +573,8 @@ def _strip_gateway_writer(old, new):
     old_env = (old.get("containerTemplate") or {}).get("env") or []
     new_env = (new.get("containerTemplate") or {}).get("env") or []
     old_names = [e.get("name") for e in old_env]
-    added = [e for e in new_env if e.get("name") not in old_names]
+    skip_env, skip_users = _others("gateway-writer", others)
+    added = [e for e in new_env if e.get("name") not in old_names and e.get("name") not in skip_env]
     if [e.get("name") for e in added] != [GATEWAY_ENV]:
         problems.append(f"containerTemplate.env gained {[e.get('name') for e in added]}, want exactly [{GATEWAY_ENV!r}]")
     else:
@@ -569,7 +583,7 @@ def _strip_gateway_writer(old, new):
             problems.append(f"{GATEWAY_ENV} reads {ref.get('name')}/{ref.get('key')}, want gateway-writer/password_sha256_hex")
     old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
     new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
-    gained = sorted(set(new_users) - set(old_users))
+    gained = sorted(set(new_users) - set(old_users) - skip_users)
     if gained != ["gateway-writer"]:
         problems.append(f"settings.extraUsersConfig.users gained {gained}, want exactly ['gateway-writer']")
     else:
@@ -586,7 +600,7 @@ def _strip_gateway_writer(old, new):
     return problems
 
 
-def _strip_single_logger(old, new):
+def _strip_single_logger(old, new, others=()):
     """0.1.70. settings.logger set where there was none; settings.extraConfig.logger (LOGGER) gone."""
     problems = []
     old_st, new_st = old.get("settings") or {}, new.get("settings") or {}
@@ -603,7 +617,7 @@ def _strip_single_logger(old, new):
     return problems
 
 
-def _strip_mongo_memory(old, new):
+def _strip_mongo_memory(old, new, others=()):
     """0.1.70. additionalMongodConfig gains cacheSizeGB 0.25; statefulSet.spec.template gains the mongod container."""
     problems = []
     old_cfg, new_cfg = old.get("additionalMongodConfig") or {}, new.get("additionalMongodConfig") or {}
@@ -640,7 +654,7 @@ def change_problems(cr, old, new, names):
     rest, problems = copy.deepcopy(new), []
     for n in names:
         if CHANGES[n][0] == cr:
-            problems += [f"{n}: {line}" for line in CHANGES[n][1](old, rest)]
+            problems += [f"{n}: {line}" for line in CHANGES[n][1](old, rest, names)]
     if problems:
         return problems
     return [f"beyond the intended changes ({', '.join(n for n in names if CHANGES[n][0] == cr) or 'none'}): {line}"
@@ -743,6 +757,15 @@ def self_test():
         ("mongo-memory: no change, none named", "mongodb", mg_old, mg_old, [], True),
         # planted controls for gateway-writer: the exact change passes, every deviation is refused
         ("gateway-writer: exactly the two intended changes", "clickhouse", ch_old, gw_new(), GW, True),
+        ("default-user and gateway-writer together (0.1.64 gains both)", "clickhouse", ch_old,
+         gw_new(lambda n: (n["containerTemplate"]["env"].append({"name": DEFAULT_USER_ENV, "valueFrom": {"secretKeyRef": {}}}),
+                           n["settings"]["extraUsersConfig"]["users"].update({"default": {"password": {"@from_env": DEFAULT_USER_ENV}}}))),
+         DU + GW, True),
+        ("default-user and gateway-writer together: a third user is refused", "clickhouse", ch_old,
+         gw_new(lambda n: (n["containerTemplate"]["env"].append({"name": DEFAULT_USER_ENV, "valueFrom": {"secretKeyRef": {}}}),
+                           n["settings"]["extraUsersConfig"]["users"].update({"default": {"password": {"@from_env": DEFAULT_USER_ENV}}, "evil": {}}))),
+         DU + GW, False),
+        ("default-user and gateway-writer named, only default-user present", "clickhouse", ch_old, ch_new(logger=False), DU + GW, False),
         ("gateway-writer: together with single-logger", "clickhouse", ch_old, gw_new(lambda n: (n["settings"].update({"logger": {**LOGGER, **LOGGER_CRD_DEFAULTS}}), n["settings"]["extraConfig"].pop("logger"))), GW + SL, True),
         ("gateway-writer: a second grants item", "clickhouse", ch_old, gw_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["gateway-writer"]["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), GW, False),
         ("gateway-writer: a broader grant (SELECT added)", "clickhouse", ch_old, gw_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["gateway-writer"]["grants"][0].update({"query": GATEWAY_GRANT + ", SELECT ON default.otel_metrics_sum"})), GW, False),
