@@ -370,6 +370,22 @@ def hyperdx_should_roll(old_template, new_template):
     return False, "the Deployment's pod template is identical in the old and the new release"
 
 
+def forbidden_lines(log):
+    """The watcher's log lines that report a refused (403) API call. Its lines are JSON with a
+    microsecond `time` ("...:35.440374+00:00"), so a bare "403" substring matches timestamps by chance
+    (one failing run, 2026-12-01, matched exactly that); only the message is searched, for the status
+    as a whole word or the reason the API server gives."""
+    out = []
+    for line in log.splitlines():
+        try:
+            msg = str(json.loads(line).get("msg", ""))
+        except (ValueError, AttributeError):
+            msg = line
+        if re.search(r"\b403\b|Forbidden", msg):
+            out.append(line)
+    return out
+
+
 def pod_uids(kube):
     out = {}
     for p in kube.json("get", "pods")["items"]:
@@ -890,8 +906,26 @@ def main():
         check("Skipping invalid dashboard file" not in log, "and skipped no dashboard file as invalid")
         ps = kube.kn("exec", name, "-c", "app", "--", "sh", "-c", "ps -eo args 2>/dev/null || ps").stdout
         check("provision-dashboards" in ps, "the provision-dashboards process runs")
+        # A fresh read: `p` was fetched minutes ago, before the sleeps above, so its restartCount
+        # could not show a restart that happened since.
+        fresh = kube.json("get", "pod", name)
+        wst = next(c for c in fresh["status"]["containerStatuses"] if c["name"] == "dashboard-watcher")
         wlog = kube.kn("logs", name, "-c", "dashboard-watcher").stdout
-        check("403" not in wlog and next(c for c in p["status"]["containerStatuses"] if c["name"] == "dashboard-watcher")["restartCount"] == 0, "the watcher saw no 403 and has not restarted")
+        term = (wst.get("lastState") or {}).get("terminated") or {}
+        print(f"     watcher: restartCount {wst['restartCount']}, lastState.terminated "
+              f"{ {k: term.get(k) for k in ('reason', 'exitCode', 'startedAt', 'finishedAt')} or 'none' }, "
+              f"started {(wst.get('state') or {}).get('running', {}).get('startedAt')}")
+        hits_403 = forbidden_lines(wlog)
+        print(f"     watcher log: {len(wlog.splitlines())} lines, {len(hits_403)} reporting a 403; last 50:")
+        for l in wlog.splitlines()[-50:]:
+            print(f"       | {l[:300]}")
+        for l in hits_403:
+            print(f"     403 line: {l[:300]}")
+        # Controls: the matcher must catch a real refusal and must not read a timestamp as one.
+        check(len(forbidden_lines('{"time": "2026-12-01T08:37:35.440374+00:00", "level": "INFO", "msg": "Loading"}')) == 0
+              and len(forbidden_lines('{"time": "2026-12-01T08:37:35.1+00:00", "level": "ERROR", "msg": "ApiException: (403) Reason: Forbidden"}')) == 1
+              and len(forbidden_lines("Reason: Forbidden")) == 1, "control: the 403 matcher reads messages, not timestamps")
+        check(not hits_403 and wst["restartCount"] == 0, "the watcher saw no 403 and has not restarted")
 
         step("3. HyperDX's MongoDB credential")
         check(env.get("MONGO_URI", {}).get("valueFrom") == {"secretKeyRef": {"name": "mongodb-hyperdx-credentials", "key": "uri"}},
