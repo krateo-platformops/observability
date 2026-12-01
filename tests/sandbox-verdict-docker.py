@@ -477,31 +477,31 @@ def run_checks(srv, oas, validator):
                     temporality=1, interval=interval, attrs=attrs) for i in range(n)]
     r = rid()
     vc("counter_stopped: the last point is minutes before the deadline: fail at the deadline", r,
-       good(r, drop=("requests.total",)) + ctr(r, 600), "fail", [("requests.total", "counter_stopped")])
+       good(r, drop=("requests.total",)) + ctr(r, 600), "fail", [("requests.total", "counter_stopped")], deadline=PAST)
     vc("counter_stopped: the same rows before the deadline: pending, already named", r, [], "pending", [("requests.total", "counter_stopped")], deadline=FUT)
     r = rid()
     vc("counter_stopped: 91 s before the deadline is past 1.5 intervals", r, good(r, drop=("requests.total",)) + ctr(r, 91), "fail",
-       [("requests.total", "counter_stopped")])
+       [("requests.total", "counter_stopped")], deadline=PAST)
     r = rid()
-    vc("a counter 89 s before the deadline is within 1.5 intervals: pass", r, good(r, drop=("requests.total",)) + ctr(r, 89), "pass", [])
+    vc("a counter 89 s before the deadline is within 1.5 intervals: pass", r, good(r, drop=("requests.total",)) + ctr(r, 89), "pass", [], deadline=PAST)
     r = rid()
     vc("a counter that keeps emitting to the last interval before the deadline: no counter_stopped, pass", r,
-       good(r, drop=("requests.total",)) + ctr(r, 30, n=10), "pass", [])
+       good(r, drop=("requests.total",)) + ctr(r, 30, n=10), "pass", [], deadline=PAST)
     r = rid()
     vc("counter_stopped: one of two series stopped, the other did not", r, good(r, drop=("requests.total",))
-       + ctr(r, 30, attrs={"krateo.resource.id": "a"}) + ctr(r, 600, attrs={"krateo.resource.id": "b"}), "fail", [("requests.total", "counter_stopped")])
+       + ctr(r, 30, attrs={"krateo.resource.id": "a"}) + ctr(r, 600, attrs={"krateo.resource.id": "b"}), "fail", [("requests.total", "counter_stopped")], deadline=PAST)
     r = rid()
     vc("a counter that stopped and also had a gap names both reasons", r, good(r, drop=("requests.total",)) + [
         row(SUM, r, SVC, "requests.total", "1", "counter", PAST - dt.timedelta(seconds=s), 1, temporality=1) for s in (900, 700, 600)],
-       "fail", [("requests.total", "counter_gap"), ("requests.total", "counter_stopped")])
+       "fail", [("requests.total", "counter_gap"), ("requests.total", "counter_stopped")], deadline=PAST)
     r = rid()
     vc("counter_stopped is not added to interval_missing (no interval, no reference)", r, good(r, drop=("requests.total",)) + [
         row(SUM, r, SVC, "requests.total", "1", "counter", PAST - dt.timedelta(minutes=15), 1, temporality=1, interval="")],
-       "fail", [("requests.total", "interval_missing")])
+       "fail", [("requests.total", "interval_missing")], deadline=PAST)
     r = rid()
     vc("a stopped gauge is not a stopped counter: gauges are not required to repeat", r,
        good(r, drop=("instances.count",)) + [row(GAUGE, r, SVC, "instances.count", "count", "gauge", PAST - dt.timedelta(minutes=15), 3)],
-       "pass", [])
+       "pass", [], deadline=PAST)
     print("\n== the window, and other runs and services")
     r = rid()
     rows = good(r, drop=("storage.bytes",)) + [row(GAUGE, r, SVC, "storage.bytes", "By", "capacity", NOW - dt.timedelta(hours=30), 1)]
