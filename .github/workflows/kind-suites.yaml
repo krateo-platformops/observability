@@ -26,6 +26,7 @@ on:
       - "tests/fixtures/old-subcharts/**"
       - "tests/clickstack-upgrade-kind.py"
       - "tests/slo-dashboard-kind.py"
+      - "tests/slo_grid.py"
       - "tests/clickhouse_users_expected.py"
       - "charts/krateo-audit-worm/tests/**"
       - "charts/krateo-slo-rollup/tests/**"
