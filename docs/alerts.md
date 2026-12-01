@@ -191,7 +191,7 @@ without it. No Metric is dropped: none is read only by these rules. Pair `false`
 | rule | tier | class | why |
 |---|---|---|---|
 | `sre-alert-provider-stalled` | core | container-log | counts the `msg` lines of `krateo-alert-provider`'s stdout, `telemetry.source = ''`; `below` |
-| `sre-krateo-composition-reconcile-error` | core | container-log | "Reconciler error" lines of controllers' stdout, `telemetry.source = ''` (one OR-arm, the `CannotObserveExternalResource` reason, is also an event field, but the clause requires the filelog source) |
+| `sre-krateo-composition-reconcile-error` | core | container-log | controller reconcile errors and composition observe failures (0.1.74 wording): "Reconciler error" lines of controller-runtime operators' stdout (measured over 7 days: core-provider's CompositionDefinition controller, external-secrets and git-provider; the composition dynamic controllers never emit that line), and the `CannotObserveExternalResource` reason, `telemetry.source = ''` (that arm is also an event field, but the clause requires the filelog source) |
 | `sre-rest-controller-vendor-5xx` | core | container-log | `rest-dynamic-controller`'s "Cannot observe external resource" stdout line, `telemetry.source = ''` |
 | `sre-rest-controller-vendor-5xx-persistent` | core | container-log | the same line, `telemetry.source = ''` |
 | `sre-app-panic` | core | container-log | panic and traceback text in any container's stdout, `telemetry.source = ''` |
@@ -406,8 +406,10 @@ the generator. displayName and description are the generator's text.
   `runbook` (0.1.40), so the chart's minimum doesn't move.
 - **otel-collector-daemonset 0.1.26**: the spanmetrics connector that emits both metrics, with the
   bucket bounds the descriptions name.
-- **`krateo.sli.error` stamped on the SLI spans by snowplow and the frontend.** Without it the error
-  ratio's numerator is empty and the alert reads 0.
+- **`krateo.sli.error`, computed in the collector, not stamped by snowplow or the frontend.**
+  otel-collector-daemonset's `transform/slo-error` processor, ahead of the spanmetrics connector, sets
+  `"true"` when `http.response.status_code >= 500`, or when there is no status code and the span status is
+  ERROR, otherwise `"false"`. Without it the error ratio's numerator is empty and the alert reads 0.
 
 They are core. They stay silent while the API meets its objectives, and on a cluster with no snowplow
 traffic: HyperDX evaluates an empty window as 0, and all three are `above`. They don't open incidents:
@@ -877,3 +879,14 @@ These arms need snowplow 1.12.88 or later, whose log lines carry `err` this way;
 `krateo.io/requires-snowplow: ">= 1.12.88"`, next to `krateo.io/requires-alert-provider: ">= 0.2.90"`. Before that release they
 match nothing and the alerts behave as in 0.1.72. Run in `tests/definition-alerts-docker.py` (case g), over
 snowplow's own sample line and the same group with other statuses.
+
+## `sre-krateo-composition-reconcile-error` says what it covers (0.1.74)
+
+The rule's displayName and description said "composition reconcile errors". Measured over 7 days, its log arm
+(controller-runtime "Reconciler error" lines) matched only core-provider's CompositionDefinition controller (210 rows),
+external-secrets (8) and git-provider (5): the composition dynamic controllers never write that literal (it is not in
+unstructured-runtime at any version in use). The composition side is the other arm, the `CannotObserveExternalResource`
+reason. The displayName is now "Krateo — controller reconcile errors and composition observe failures" and the
+description names both arms. The `where`, threshold and interval are unchanged, so the rule fires on exactly the same rows.
+
+Separately, the SLO prerequisites no longer say snowplow and the frontend stamp `krateo.sli.error`: the collector computes it (comment and docs only, nothing rendered changes).
