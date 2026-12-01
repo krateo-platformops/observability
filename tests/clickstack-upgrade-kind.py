@@ -890,8 +890,22 @@ def main():
         check("Skipping invalid dashboard file" not in log, "and skipped no dashboard file as invalid")
         ps = kube.kn("exec", name, "-c", "app", "--", "sh", "-c", "ps -eo args 2>/dev/null || ps").stdout
         check("provision-dashboards" in ps, "the provision-dashboards process runs")
+        # A fresh read: `p` was fetched minutes ago, before the sleeps above, so its restartCount
+        # could not show a restart that happened since.
+        fresh = kube.json("get", "pod", name)
+        wst = next(c for c in fresh["status"]["containerStatuses"] if c["name"] == "dashboard-watcher")
         wlog = kube.kn("logs", name, "-c", "dashboard-watcher").stdout
-        check("403" not in wlog and next(c for c in p["status"]["containerStatuses"] if c["name"] == "dashboard-watcher")["restartCount"] == 0, "the watcher saw no 403 and has not restarted")
+        term = (wst.get("lastState") or {}).get("terminated") or {}
+        print(f"     watcher: restartCount {wst['restartCount']}, lastState.terminated "
+              f"{ {k: term.get(k) for k in ('reason', 'exitCode', 'startedAt', 'finishedAt')} or 'none' }, "
+              f"started {(wst.get('state') or {}).get('running', {}).get('startedAt')}")
+        hits_403 = [l for l in wlog.splitlines() if "403" in l]
+        print(f"     watcher log: {len(wlog.splitlines())} lines, {len(hits_403)} containing '403'; last 50:")
+        for l in wlog.splitlines()[-50:]:
+            print(f"       | {l[:300]}")
+        for l in hits_403:
+            print(f"     403 line: {l[:300]}")
+        check(not hits_403 and wst["restartCount"] == 0, "the watcher saw no 403 and has not restarted")
 
         step("3. HyperDX's MongoDB credential")
         check(env.get("MONGO_URI", {}).get("valueFrom") == {"secretKeyRef": {"name": "mongodb-hyperdx-credentials", "key": "uri"}},
