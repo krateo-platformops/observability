@@ -968,12 +968,12 @@ def main():
                      timeout=900)
         # Ready again is not the end: an in-place restart can come before a replacement (or after). Keep polling until
         # every named workload has had its expected disruptions, all are Ready and nothing has moved for a quiet period.
-        expected = {"clickhouse": 0, "keeper": 0, "mongodb": 0}
-        for w in expected:
-            expected[w] = 1 if any(CHANGES[c][0] == w for c in a.expect_change) else 0
+        want_disruptions = {"clickhouse": 0, "keeper": 0, "mongodb": 0}
+        for w in want_disruptions:
+            want_disruptions[w] = 1 if any(CHANGES[c][0] == w for c in a.expect_change) else 0
         wait("every watched pod Ready with its expected disruptions and no movement for 60 s",
              lambda: tracker.all_ready() and time.time() - tracker.last_change >= 60
-             and all(tracker.disruptions(w) >= e for w, e in expected.items()), timeout=900, every=5)
+             and all(tracker.disruptions(w) >= e for w, e in want_disruptions.items()), timeout=900, every=5)
         tracker.stop()
         for w in ("hyperdx", "clickhouse", "keeper", "mongodb"):
             print(f"     {w}: {tracker.disruptions(w)} disruption(s); {tracker.report(w)}")
