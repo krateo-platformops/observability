@@ -6,8 +6,10 @@
 
   Values-gated (defaultAlerts.enabled, default true) and fully overridable via
   defaultAlerts.alerts. Each renders as a normal Alert the operator can edit or delete,
-  and is labelled app.kubernetes.io/managed-by=krateo-observability-defaults for easy
-  identification/removal.
+  and carries the selectable label krateo.io/defaults-set=krateo-observability for easy
+  identification/removal (kubectl get alerts,metrics -A -l krateo.io/defaults-set=krateo-observability).
+  app.kubernetes.io/managed-by is the release's own, .Release.Service (Helm): Helm 4 uninstall deletes
+  only objects whose managed-by is exactly Helm, and Helm's 3-way merge removes a label the chart drops.
 
   The set itself lives in values.yaml, where the rules that decide whether an Alert can
   fire AT ALL are documented — `where` is ClickHouse SQL and not the Lucene the CRD's own
@@ -37,7 +39,8 @@ metadata:
   name: {{ .name }}
   namespace: {{ $.Release.Namespace }}
   labels:
-    app.kubernetes.io/managed-by: krateo-observability-defaults
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+    krateo.io/defaults-set: krateo-observability
     app.kubernetes.io/part-of: krateo-observability
     {{- with .metadataLabels }}
     {{- toYaml . | nindent 4 }}
