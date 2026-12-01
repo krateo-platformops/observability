@@ -105,11 +105,12 @@ components:
           type: string
           enum: [pass, fail, pending, invalid_request]
           description: |
-            pass: no reason. invalid_request: the input is out of bounds (reasons say which). Otherwise pending before
-            the deadline and fail from it.
+            The verdict is decided AT the deadline. Before it: pending, always (never an early pass, even when every
+            criterion is already met), unless the input is out of bounds. From it: pass when there is no reason, else fail.
+            invalid_request: the input is out of bounds (reasons say which).
         reasons:
           type: array
-          description: One entry per failed criterion, sorted by reason then metric. Empty exactly when the verdict is pass.
+          description: One entry per failed criterion, sorted by reason then metric. Empty when the verdict is pass; before the deadline it is also empty when every criterion is met so far (pending).
           items:
             type: object
             additionalProperties: false
@@ -127,6 +128,7 @@ components:
                   - undeclared_metric
                   - interval_missing
                   - counter_gap
+                  - counter_stopped
                   - health_missing
                   - health_not_ok
                   - run_id_empty
