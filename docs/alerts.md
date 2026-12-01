@@ -317,16 +317,15 @@ unexercised rather than unavailable. `sre-clickhouse-disk-headroom` (0.1.30) is 
 alert: the minimum of `k8s.volume.available` on the ClickHouse claim, below 3 GiB. It needs
 `otel-collector-daemonset` 0.1.19 for `k8s.volume.*`, and `alert-provider` 0.2.61, whose `labels`
 match resource attributes. With an older `alert-provider` the claim filter matches no points, and a
-`below` alert fires on the empty window. See installer#393.
+`below` alert fired on the empty window (not from alert-provider 0.2.90, see below). See installer#393.
 
 **Source since 0.1.60.** It reads `ClickHouseAsyncMetrics_FilesystemMainPathAvailableBytes` instead,
 ClickHouse's own figure for the filesystem its data is on (Metric `clickhouse-disk-available`),
 scraped from its Prometheus port by `otel-collector-daemonset` 0.1.39 or later. The kubelet is no longer
 needed, so a cluster without kubelet access (a child) has the alert too. The threshold, interval and
 runbook are unchanged, and there is no claim label to pin. Two consequences: the collector must be
-rolled to 0.1.39 **before** this chart, or the metric does not exist yet and the alert fires on the
-empty window; and `below` also fires when ClickHouse stops answering its metrics port, which the
-kubelet's figure did not (the description says so, and step 1 of the runbook is to find out which).
+rolled to 0.1.39 **before** this chart (with alert-provider older than 0.2.90 the metric does not
+exist yet and the alert fires on the empty window; see "No data" below).
 
 **Sustained low, since 0.1.66.** The aggregation is `max`, not `min`. ClickHouse reports one sample
 of 0 when it restarts: on krateo-057 the metric read 0 at 21:12:30Z on 2026-11-29 (a pod roll) and at
@@ -338,6 +337,23 @@ out: a truly full disk reports about 0, and that is a sustained low. **Trade-off
 suddenly is seen up to one window (15 minutes) later, when the last sample above 3 GiB has left the
 window; a slow fill is detected at the same point as before. `tests/disk-headroom-alert-docker.py`
 holds both controls (one 0 among 7 GiB samples does not fire, a whole window below 3 GiB does).
+
+**No data, since 0.1.72.** A window with no points does not fire the alert. HyperDX has no no-data
+option: its alert checker reads a window with no rows as the value 0 and compares that with the
+threshold, so a plain `below 3 GiB` fired as CRITICAL on every new tenant child cluster, 8 to 10
+minutes after creation, until the first scrape arrived (cleared by about 15 minutes). Absent data is no
+evidence about the disk. alert-provider **0.2.90** pushes a metric `below` rule as its shortfall
+(`threshold - value`, fires above 0), which an empty window does not exceed, while a full disk, which
+reports about 0, still fires (the spec here is unchanged). With an older alert-provider the alert
+still fires on the empty window. Cost: ClickHouse not answering its metrics port no longer fires this
+alert by itself; a ClickHouse pod that is not Ready raises `sre-container-not-ready`.
+
+`below` rules over metrics, audited at 0.1.72: `sre-clickhouse-disk-headroom` and
+`sre-container-not-ready` (grouped, `k8s.container.ready`, below 1 for 5 consecutive windows) are the
+two, both core, none in the extended tier, and both are covered. The row-count `below` rules
+(`sre-telemetry-pipeline-stalled`, `sre-alert-provider-stalled`, `sre-kubernetes-events-missing`) count
+rows, where an empty window is a true 0 and the intended signal, so they are not turned around. No
+`above` rule is affected: an empty window reads 0, which is not above a positive threshold.
 
 `sre-jwt-in-telemetry` carries `observability.krateo.io/analysis: human` from 0.1.30: its incident
 goes to a person with no RCA, so no agent reads the leaked row.

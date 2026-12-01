@@ -33,15 +33,14 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.70), at the default values 0.1.71 changes the
-     labels of every default Alert and Metric and nothing else: no object added or removed, no Secret gains
-     or loses a key (Secrets are never printed; only their names), the KeeperCluster, MongoDBCommunity and
-     ClickHouseCluster specs identical, no workload changes. On each Alert and Metric exactly two leaves
-     differ: app.kubernetes.io/managed-by krateo-observability-defaults -> Helm, and krateo.io/defaults-set
-     gained (krateo-observability). Controls: an extra change in a workload (the watcher's memory request)
-     and in MongoDB (members 3) are each reported, alone; with defaultAlerts.containerLogs=false the
-     comparison also reports the 8 core container-log Alerts removed.
-     This is release 0.1.71's own claim: the step that runs it names the old commit.
+  6. With --old: against the previous release's render (0.1.71), at the default values 0.1.72 changes one
+     leaf and nothing else: the description of the Alert sre-clickhouse-disk-headroom (it no longer says an
+     empty window fires it). No object added or removed, no Secret gains or loses a key (Secrets are never
+     printed; only their names), the KeeperCluster, MongoDBCommunity and ClickHouseCluster specs identical, no
+     workload changes, no other Alert or Metric changes. Controls: an extra change in a workload (the
+     watcher's memory request) and in MongoDB (members 3) are each reported, alone; with
+     defaultAlerts.containerLogs=false the comparison also reports the 8 core container-log Alerts removed.
+     This is release 0.1.72's own claim: the step that runs it names the old commit.
 """
 import argparse
 import json
@@ -230,7 +229,7 @@ def main():
           "control: setting the key to true is seen as true by this check")
 
     if a.old:
-        print(f"\n== 6. against the previous release, 0.1.70 ({a.old})")
+        print(f"\n== 6. against the previous release, 0.1.71 ({a.old})")
         rc, old_docs, err = helm_template(pathlib.Path(a.old))
         if not check(rc == 0, "the previous release renders" + ("" if rc == 0 else f": {err[:300]}")):
             return 1
@@ -273,36 +272,38 @@ def main():
             o, n = by_key(o_docs)[key], by_key(n_docs)[key]
             return leaves(named(o), named(n))
 
-        # 0.1.71 changes two labels on every default Alert and Metric and nothing else at the default values.
-        LABELS = {".metadata.labels.app.kubernetes.io/managed-by": ("krateo-observability-defaults", "Helm"),
-                  ".metadata.labels.krateo.io/defaults-set": (None, "krateo-observability")}
+        # 0.1.72 changes one leaf at the default values: the description of the disk headroom Alert.
+        CHANGED_ALERT = "sre-clickhouse-disk-headroom"
+        CHANGED_LEAF = ".spec.description"
 
         def unexpected(o_docs, n_docs):
-            """Every difference other than: each default Alert and Metric changes exactly the LABELS leaves. []
-            when the two renders differ by exactly that. Secrets only by their key set, never printed."""
+            """Every difference other than: the disk headroom Alert changes exactly its description, to one that
+            no longer says it fires on no data. [] when the two renders differ by exactly that. Secrets only by
+            their key set, never printed."""
             ch, gone, new, sec = compare(o_docs, n_docs)
             problems = [f"object removed: {k[0]}/{k[2]}" for k in gone] + [f"object added: {k[0]}/{k[2]}" for k in new]
             problems += [f"Secret {k[2]} gained or lost a key (or is new or gone)" for k in sec]
-            defaults = sorted(k for k in by_key(n_docs) if k[0] in ("Alert", "Metric"))
-            problems += [f"{k[0]}/{k[2]} does not change" for k in defaults if k not in ch and k in by_key(o_docs)]
+            target = sorted(k for k in by_key(n_docs) if k[0] == "Alert" and k[2] == CHANGED_ALERT)
+            problems += [f"Alert/{CHANGED_ALERT} does not change" for k in target if k not in ch and k in by_key(o_docs)]
             for k in ch:
                 got = changes(o_docs, n_docs, k)
-                want = LABELS if k[0] in ("Alert", "Metric") else {}
-                for path in sorted(set(got) | set(want)):
-                    if got.get(path) != want.get(path):
-                        problems.append(f"{k[0]}/{k[2]} {path}: got {json.dumps(got.get(path))[:200]}, want {json.dumps(want.get(path))[:200]}")
+                is_target = k[0] == "Alert" and k[2] == CHANGED_ALERT
+                for path in sorted(got):
+                    if not (is_target and path == CHANGED_LEAF):
+                        problems.append(f"{k[0]}/{k[2]} {path}: got {json.dumps(got.get(path))[:200]}, want no change")
+                if is_target and CHANGED_LEAF in got and "stopped reporting" in str(got[CHANGED_LEAF][1]):
+                    problems.append(f"Alert/{CHANGED_ALERT} description still says ClickHouse stopped reporting fires it")
             return problems
 
         changed, gone, new, sec = compare(old_docs, docs)
         names = lambda ks: [f"{k[0]}/{k[2]}" for k in ks]
         print(f"     changed (Secrets compared by key only): {len(changed)} objects  removed: {names(gone)}  added: {names(new)}")
         check(not gone and not new, f"no object removed, none added ({names(gone + new)})")
-        check(changed and all(k[0] in ("Alert", "Metric") for k in changed),
-              f"only Alerts and Metrics changed ({sorted({k[0] for k in changed})}, {len(changed)} objects)")
+        check([k[2] for k in changed] == [CHANGED_ALERT] and changed[0][0] == "Alert",
+              f"only the Alert {CHANGED_ALERT} changed ({names(changed)})")
         check(not sec, f"no Secret gains or loses a key ({[k[2] for k in sec]})")
         probs = unexpected(old_docs, docs)
-        check(not probs, "every default Alert and Metric changes exactly app.kubernetes.io/managed-by "
-              "krateo-observability-defaults -> Helm and gains krateo.io/defaults-set; nothing else")
+        check(not probs, f"the Alert {CHANGED_ALERT} changes exactly its description; nothing else")
         for line in probs[:10]:
             print(f"       {line}")
         for kind in ("KeeperCluster", "MongoDBCommunity", "ClickHouseCluster"):
