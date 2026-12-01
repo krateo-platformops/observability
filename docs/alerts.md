@@ -122,6 +122,7 @@ about whether your cluster has that problem.
 | `sre-telemetry-pipeline-stalled` | core | all rows | below 100 | 15m | 58,302,075 |
 | `sre-alert-provider-stalled` | core | logs, krateo-alert-provider's "External resource is up to date" | below 5 | 15m | 331,491; per 15m window 462 to 495 (see below) |
 | `sre-krateo-composition-reconcile-error` | core | logs | above 2 | 15m | 59,811 |
+| `sre-krateo-composition-observe-failure` | core | events | above 3 | 15m | 930 events in 7 days (0.1.74) |
 | `sre-krateo-provider-connection-failure` | core | events | above 10 | 15m | 1,706 |
 | `sre-rest-controller-vendor-5xx` | core | logs, generated REST controllers' failed observes with a vendor 5xx | above 19 for 2 consecutive windows | 15m | 328 (1 firing run, the 2026-11-12 outage) |
 | `sre-rest-controller-vendor-5xx-persistent` | core | logs, the same rows | above 3 for 4 consecutive windows | 15m | 328 (1 firing run, the 2026-11-12 outage) |
@@ -191,7 +192,7 @@ without it. No Metric is dropped: none is read only by these rules. Pair `false`
 | rule | tier | class | why |
 |---|---|---|---|
 | `sre-alert-provider-stalled` | core | container-log | counts the `msg` lines of `krateo-alert-provider`'s stdout, `telemetry.source = ''`; `below` |
-| `sre-krateo-composition-reconcile-error` | core | container-log | controller reconcile errors and composition observe failures (0.1.74 wording): "Reconciler error" lines of controller-runtime operators' stdout (measured over 7 days: core-provider's CompositionDefinition controller, external-secrets and git-provider; the composition dynamic controllers never emit that line), and the `CannotObserveExternalResource` reason, `telemetry.source = ''` (that arm is also an event field, but the clause requires the filelog source) |
+| `sre-krateo-composition-reconcile-error` | core | container-log | "Reconciler error" lines of controller-runtime operators' stdout, `telemetry.source = ''` (measured over 7 days: core-provider's CompositionDefinition controller, external-secrets and git-provider; the composition dynamic controllers never emit that line). Until 0.1.73 an OR-arm for the `CannotObserveExternalResource` reason sat here and never matched (those rows are events); it is `sre-krateo-composition-observe-failure` since 0.1.74 |
 | `sre-rest-controller-vendor-5xx` | core | container-log | `rest-dynamic-controller`'s "Cannot observe external resource" stdout line, `telemetry.source = ''` |
 | `sre-rest-controller-vendor-5xx-persistent` | core | container-log | the same line, `telemetry.source = ''` |
 | `sre-app-panic` | core | container-log | panic and traceback text in any container's stdout, `telemetry.source = ''` |
@@ -880,13 +881,28 @@ These arms need snowplow 1.12.88 or later, whose log lines carry `err` this way;
 match nothing and the alerts behave as in 0.1.72. Run in `tests/definition-alerts-docker.py` (case g), over
 snowplow's own sample line and the same group with other statuses.
 
-## `sre-krateo-composition-reconcile-error` says what it covers (0.1.74)
+## `sre-krateo-composition-reconcile-error` is split in two (0.1.74)
 
-The rule's displayName and description said "composition reconcile errors". Measured over 7 days, its log arm
+The rule was named and described as "composition reconcile errors". Measured over 7 days, its log arm
 (controller-runtime "Reconciler error" lines) matched only core-provider's CompositionDefinition controller (210 rows),
 external-secrets (8) and git-provider (5): the composition dynamic controllers never write that literal (it is not in
-unstructured-runtime at any version in use). The composition side is the other arm, the `CannotObserveExternalResource`
-reason. The displayName is now "Krateo — controller reconcile errors and composition observe failures" and the
-description names both arms. The `where`, threshold and interval are unchanged, so the rule fires on exactly the same rows.
+unstructured-runtime at any version in use). Its second arm, the `CannotObserveExternalResource` reason, was meant to
+cover the composition side, but the clause also requires `telemetry.source = ''` (container logs), and all 930
+`CannotObserveExternalResource` rows in 7 days on krateo-057 carry `k8s-events`: **that arm never matched**.
+
+- `sre-krateo-composition-reconcile-error` keeps the "Reconciler error" arm and every exclusion unchanged; the
+  `CannotObserveExternalResource` arm is removed, and the displayName is "Krateo — controller reconcile errors"
+  (the CompositionDefinition controller and other controller-runtime operators), with no claim about compositions.
+  Its behaviour does not change, since the removed arm matched nothing.
+- `sre-krateo-composition-observe-failure` (core, new): `telemetry.source = 'k8s-events'`, type not `DELETED`, reason
+  `CannotObserveExternalResource`; more than 3 rows in 15m (the dead arm's numbers). It counts event rows, so it opens
+  incidents. Event alerts are not gated by `containerLogs` (that flag gates only rules with `signal: containerLogs`, the
+  filelog-source rules), so it renders on every install. It is one series: alert-provider refuses `groupBy` on a log
+  alert (CRD rule `!has(self.groupBy) || has(self.metricRef)`), so the stuck resource is named by the runbook's query,
+  which groups the event rows by the involved object's kind, namespace and name and prints no event message.
+
+Tested in `tests/definition-alerts-docker.py` (case h): events above the threshold count in the new rule and in no
+reconcile-error row; the same under `telemetry.source = ''`, type `DELETED` or another reason do not count; the
+"Reconciler error" arm counts exactly as before; and the 0.1.73 where counted no `k8s-events` row.
 
 Separately, the SLO prerequisites no longer say snowplow and the frontend stamp `krateo.sli.error`: the collector computes it (comment and docs only, nothing rendered changes).

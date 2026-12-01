@@ -446,13 +446,15 @@ type: application
 # 256 MB (268435456 bytes), which tests/clickstack-upgrade-kind.py reads from db.serverStatus() after the
 # install and after the upgrade. The kind test also counts in-place restarts as disruptions and runs from a
 # release before 0.1.70 (one pod roll) and from 0.1.72 (one in-place restart).
-# 0.1.74: two small corrections, no behaviour change.
-# (1) sre-krateo-composition-reconcile-error said "composition reconcile errors", but over 7 days its log arm
-# (controller-runtime "Reconciler error" lines) matched only core-provider's CompositionDefinition controller,
-# external-secrets and git-provider; composition dynamic controllers never emit that literal, and the composition
-# side is the other arm (reason CannotObserveExternalResource). Its displayName and description now say that; the
-# where, threshold and interval are unchanged. tests/clickstack-render.py --old holds this release against 0.1.73:
-# that Alert's displayName and description, and nothing else.
+# 0.1.74: sre-krateo-composition-reconcile-error is split, and a check is added.
+# (1) The alert said "composition reconcile errors", but over 7 days its log arm (controller-runtime "Reconciler
+# error" lines) matched only core-provider's CompositionDefinition controller, external-secrets and git-provider;
+# composition dynamic controllers never emit that literal. Its other arm (reason CannotObserveExternalResource)
+# never matched: the clause requires telemetry.source = '' and all 930 such rows in 7 days are 'k8s-events'. The
+# arm is removed (displayName "controller reconcile errors", exclusions unchanged) and a new core Alert,
+# sre-krateo-composition-observe-failure (k8s-events, above 3 in 15m, no groupBy: a log alert cannot have one),
+# counts those events. Default Alerts 35 -> 36. tests/clickstack-render.py --old holds this release against
+# 0.1.73: that Alert's where, displayName and description, and the one new Alert, nothing else.
 # (2) hack/check-schema-defaults.py (run by lint.yaml) fails when a `default` in a chart's values.schema.json
 # differs from values.yaml, the class core-provider reports as SchemaDefaultsMatchValues=False. This chart's
 # values.schema.json carries no `default` at all, so the schema is unchanged.

@@ -55,6 +55,14 @@ metadata.name, namespace, generation and status.observedGeneration, conditions.
          same object, an old-key line, a top-level status and another telemetry.source fire neither; with the
          object arm removed the 403, 504 and 429 lines fire nothing (the arm is what counts them)
 
+   composition observe failures (0.1.74: sre-krateo-composition-observe-failure took the
+         CannotObserveExternalResource arm out of sre-krateo-composition-reconcile-error, which never matched it:
+         the arm sat in a clause that requires telemetry.source = '', and every such row carries 'k8s-events')
+     (h) 4 events for one object fire the new Alert (more than its threshold of 3); 3 do not; the same events under
+         telemetry.source '' , type DELETED, or another reason do not; the reconcile-error Alert counts none of the
+         events, and still counts a "Reconciler error" line exactly as before; the old where (with the arm) counted
+         no k8s-events row either (control); the runbook's query names the object
+
 Run: python3 tests/definition-alerts-docker.py [repo-root]
 Exit 0 = every expectation held, 1 = at least one did not.
 """
@@ -415,6 +423,70 @@ def main():
         q = re.search(r"SELECT .*? HAVING generation != observed", specs[STUCK]["runbook"]).group(0)
         out = ch(db.port, q + " FORMAT TSV").split()
         check(out[:2] == [NS, "alpha"] and out[2:4] == ["3", "2"], f"stuck runbook query names the definition, generation and observed: {out}")
+
+        # (h) composition observe failures: the new Alert, and the reconcile-error Alert without the arm
+        OBS, REC = "sre-krateo-composition-observe-failure", "sre-krateo-composition-reconcile-error"
+        obs_spec, rec_spec = alerts.get(OBS), alerts.get(REC)
+        check(obs_spec is not None and rec_spec is not None, f"(h) {OBS} and {REC} render in the default tier")
+        if obs_spec is not None and rec_spec is not None:
+            ow, rw = obs_spec["where"], rec_spec["where"]
+            check(obs_spec["threshold"] == 3 and obs_spec["thresholdType"] == "above" and obs_spec["interval"] == "15m"
+                  and not any(k in obs_spec for k in ("groupBy", "metricRef", "aggregation", "source")),
+                  f"(h) {OBS}: threshold 3 above 15m, a log count (a log alert takes no groupBy)")
+            rbk = obs_spec.get("runbook", "")
+            check(bool(rbk) and "{{" not in rbk and not re.search(r"(^|\s)@[A-Za-z]", rbk)
+                  and len(obs_spec.get("description", "")) + 2 + len(rbk) <= 4096, f"(h) {OBS}: runbook is set and HyperDX-safe ({len(rbk)} characters)")
+            check("CannotObserveExternalResource" not in rw, "(h) the reconcile-error where holds no CannotObserveExternalResource")
+            check(rw.startswith("positionCaseInsensitive(Body, 'Reconciler error') > 0 AND "), "(h) the reconcile-error where starts with the Reconciler error arm alone")
+            # The where as 0.1.73 had it: the arm ORed in front.
+            old_where = ("(positionCaseInsensitive(Body, 'Reconciler error') > 0 OR JSONExtractString(Body, 'object', 'reason') = "
+                         "'CannotObserveExternalResource') AND " + rw.split(" AND ", 1)[1])
+
+            def event(ts, reason="CannotObserveExternalResource", name="comp-a", etype="ADDED", source="k8s-events", kind="Widget"):
+                body = {"type": etype, "object": {"reason": reason, "type": "Warning", "message": "observe failed",
+                                                  "involvedObject": {"kind": kind, "namespace": NS, "name": name}}}
+                r = log_row(ts, body, "", source)
+                r["ResourceAttributes"] = {"telemetry.source": source}
+                return r
+
+            def evs(n, **kw):
+                return [event(now - dt.timedelta(seconds=30 + 20 * i), **kw) for i in range(n)]
+
+            def obs_case(label, rows, want_obs):
+                """The new rule counts more than its threshold (or does not); reconcile-error counts none of these rows."""
+                db.load(rows)
+                o, r = db.count(ow), db.count(rw)
+                check((o > obs_spec["threshold"]) == want_obs and r == 0,
+                      f"(h) {label}: {OBS} {o} rows (fires: {o > obs_spec['threshold']}, want {want_obs}), {REC} {r} (want 0)")
+
+            obs_case("(a)(e) 5 CannotObserveExternalResource events for one object", evs(5), True)
+            db.load(evs(3))
+            check(db.count(ow) == 3 and not db.count(ow) > obs_spec["threshold"], "(h) 3 events are at the threshold, not above it")
+            obs_case("(b)(e) the same 5 events under telemetry.source ''", evs(5, source=""), False)
+            obs_case("(c) 5 events of type DELETED", evs(5, etype="DELETED"), False)
+            obs_case("(d) 5 events with another reason (CannotCreateExternalResource)", evs(5, reason="CannotCreateExternalResource"), False)
+            obs_case("(d) 5 events with reason BackOff", evs(5, reason="BackOff"), False)
+            obs_case("(a)(e) 40 events, two objects", evs(20) + evs(20, name="comp-b", kind="Gadget"), True)
+            # (f) the Reconciler-error arm counts exactly as before
+            rec_lines = [log_row(now - dt.timedelta(seconds=20 + 10 * i),
+                                 {"level": "error", "msg": "Reconciler error", "controller": "compositiondefinition",
+                                  "controllerKind": "CompositionDefinition", "namespace": NS, "name": "x%d" % i,
+                                  "error": "boom"}, "core-provider") for i in range(5)]
+            db.load(rec_lines)
+            check(db.count(rw) == 5 and db.count(old_where) == 5 and db.count(ow) == 0,
+                  f"(h)(f) 5 Reconciler error lines: reconcile-error {db.count(rw)}, the old where {db.count(old_where)}, the new rule {db.count(ow)}")
+            mixed = rec_lines + evs(5)
+            db.load(mixed)
+            check(db.count(rw) == 5 and db.count(ow) == 5, "(h)(f) lines and events together: each rule counts its own 5")
+            # control: the old where never matched a k8s-events row
+            db.load(evs(30))
+            check(db.count(old_where) == 0 and db.count(rw) == 0 and db.count(ow) == 30,
+                  f"(h) control: 30 k8s-events rows, the 0.1.73 where counted {db.count(old_where)} (the arm never matched), the new rule {db.count(ow)}")
+            # runbook
+            db.load(evs(5) + evs(2, name="comp-b", kind="Gadget"))
+            q = re.search(r"SELECT .*? ORDER BY events DESC", rbk).group(0)
+            out = [l.split("\t") for l in ch(db.port, q + " FORMAT TSV").strip().splitlines()]
+            check(out == [["Widget", NS, "comp-a", "5"], ["Gadget", NS, "comp-b", "2"]], f"(h) the runbook query names each object and its count: {out}")
 
         # (g) snowplow's err object (extended tier)
         rb, to = everything[RBAC]["where"], everything[TIMEOUTS]["where"]

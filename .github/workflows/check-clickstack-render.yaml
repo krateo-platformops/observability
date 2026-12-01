@@ -4,10 +4,11 @@
 # container runs the app image, the dashboard provisioner renders in its one confined form and every
 # other form is refused. On pull requests it also renders the previous release (krateo-observability
 # 0.1.73, tag 3.1.138, commit e400afb) and holds the render to exactly release 0.1.74's full claim: the
-# Alert sre-krateo-composition-reconcile-error changes in its displayName and description (it now says it covers
-# controller reconcile errors and composition observe failures) and nothing else, at the default values and with
+# Alert sre-krateo-composition-reconcile-error changes in its where (the CannotObserveExternalResource arm is cut
+# out), displayName and description, and the Alert sre-krateo-composition-observe-failure is added, nothing else, at
+# the default values and with
 # the extended tier; the values.schema.json change does not reach the render. No other object changes, none is
-# added or removed, no Secret key gained or lost, the KeeperCluster, ClickHouseCluster and MongoDBCommunity
+# removed or added, no Secret key gained or lost, the KeeperCluster, ClickHouseCluster and MongoDBCommunity
 # specs identical, with negative controls that see an extra change. That last step is release 0.1.74's own
 # claim, and it is not gated by release: a later release must move the baseline to its predecessor and
 # rewrite the expectation, or delete the step.
