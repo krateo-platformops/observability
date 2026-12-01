@@ -1,12 +1,15 @@
 # The tenant shipper end to end (tests/tenant-shipper-kind.py): two vcluster 0.36.0 children on kind, a
 # ClickHouse per child with chlog-writer as krateo-observability 0.1.63 declares it, and a shipper per child
-# from the PUBLISHED otel-collector-daemonset 0.1.41, in a `privileged` krateo-tenant-logs. Isolation,
+# from the PUBLISHED otel-collector-daemonset, in a `privileged` krateo-tenant-logs. Isolation,
 # virtual names, a token sentinel on a real annotated pod, INSERT-only, a password rotation with the
 # persistent queue, uninstall, the RBAC the preset needs, a hostPath refusal, SubjectAccessReviews.
 #
-# The shipper chart is this checkout's on a pull request (so a change to the chart is run before it is published)
-# and the published 0.1.42 artifact on the schedule and by hand. Called by release-candidate.yaml (inputs.ref set)
-# it is the candidate's chart too: the gate tests what is about to be tagged, not what was published.
+# Two modes, a matrix entry each. `checkout` installs this checkout's chart (so a change to the chart is run before
+# it is published); `published` installs the newest published artifact, the version SHIPPER_VERSION in the test
+# names. Both run on pull requests, the schedule and by hand, so a stale pin or a published chart the test no longer
+# fits fails in the pull request. tests/tenant-shipper-pin.py holds the pin equal to the newest
+# otel-collector-daemonset-* tag. Called by release-candidate.yaml (inputs.ref set) only `checkout` runs: the gate
+# tests what is about to be tagged, not what was published.
 #
 # Weekly and by hand like the other kind suites (kind-suites.yaml points here), and on pull requests that
 # change the test or this file. A separate workflow so it can run on a pull request at all: workflow_dispatch
@@ -21,6 +24,7 @@ on:
       - "charts/otel-collector-daemonset/**"
       - "tests/fixtures/otel_logs.sql"
       - "tests/fixtures/krateo_audit.sql"
+      - "tests/tenant-shipper-pin.py"
       - ".github/workflows/check-tenant-shipper-kind.yaml"
   schedule:
     - cron: "37 4 * * 1" # Mondays 04:37 UTC
@@ -37,12 +41,20 @@ permissions:
 
 jobs:
   e2e:
+    name: e2e (${{ matrix.mode }})
+    if: ${{ matrix.mode == 'checkout' || inputs.ref == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [checkout, published]
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -52,11 +64,13 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
+      - name: The published-artifact pin is the newest published otel-collector-daemonset (with controls)
+        run: python3 tests/tenant-shipper-pin.py .
       - name: Install kind
         uses: helm/kind-action@v1
         with:
           install_only: true
-      - name: Two vcluster children, a shipper each
+      - name: Two vcluster children, a shipper each (${{ matrix.mode }} chart)
         env:
-          SHIPPER_CHART: ${{ (github.event_name == 'pull_request' || inputs.ref != '') && 'charts/otel-collector-daemonset' || '' }}
+          SHIPPER_CHART: ${{ matrix.mode == 'checkout' && 'charts/otel-collector-daemonset' || '' }}
         run: python3 tests/tenant-shipper-kind.py .
