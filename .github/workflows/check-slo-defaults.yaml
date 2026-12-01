@@ -17,6 +17,7 @@ on:
       - "tests/slo-defaults.py"
       - "tests/fixtures/slo-objects-render.yaml"
       - ".github/workflows/check-slo-defaults.yaml"
+      - ".github/actions/install-helm-unittest/**"
   push:
     branches: [main]
     paths:
@@ -41,8 +42,7 @@ jobs:
         with:
           version: v3.19.0
       - name: Install helm-unittest
-        # Required: the step fails rather than skips without it.
-        run: helm plugin install https://github.com/helm-unittest/helm-unittest --version 1.2.1
+        uses: ./.github/actions/install-helm-unittest
       - name: Install PyYAML
         run: pip install --quiet pyyaml
       - name: Compare the rendered defaults with the generator's output
