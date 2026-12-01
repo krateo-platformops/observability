@@ -12,7 +12,9 @@ What it holds (docs/sandbox-verdict.md is the contract):
      ClickHouse exporter's DDL, and call the REAL handler over HTTP as sandbox-reader with basic auth, planted
      rows and an explicit expected verdict and reason list per case, each answer ONE row and valid against the
      OpenAPI response schema:
-       pass; pending (zero rows, before the deadline); fail (zero rows, after it); declared_missing; unit_mismatch;
+       pending, never an early pass, while every criterion is met and the deadline is ahead; pass from the deadline;
+       pending (zero rows, before the deadline); fail (zero rows, after it); counter_stopped (a counter whose last point is
+       older than 1.5 intervals before the deadline; the boundary at 89 s and 91 s); declared_missing; unit_mismatch;
        kind_mismatch (a counter sent as a gauge, a cumulative sum, a wrong krateo.usage.kind attribute, a
        histogram under krateo.usage.*); undeclared_metric (also in a histogram); health_missing; health_not_ok
        (the latest value-1 row per component wins, either way round; a value-0 row is ignored); counter gaps
@@ -360,9 +362,12 @@ def run_checks(srv, oas, validator):
     T = NOW - dt.timedelta(minutes=10)
     D = [("instances.count", "count", "gauge"), ("storage.bytes", "By", "capacity"), ("requests.total", "1", "counter")]
     GAUGE, SUM, HIST = "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram"
+    TC = NOW - dt.timedelta(minutes=5)  # a 60 s counter planted from here is still emitting at PAST (the last interval before it)
 
     def good(run, svc=SVC, drop=(), t=T, points=3, step=60, cstep=None):
-        """The rows of a conformant run: both gauges, the counter's delta points every interval (zero deltas too), health OK."""
+        """The rows of a conformant run: both gauges, the counter's delta points every interval (zero deltas too), health OK.
+        The counter declares an interval of one hour, so a run that is still going (the deadline an hour away) is not
+        stopped; the cases about stopping and gaps plant their own series with a 60 s interval."""
         rows = []
         if "instances.count" not in drop:
             rows.append(row(GAUGE, run, svc, "instances.count", "count", "gauge", t, 3))
@@ -371,7 +376,7 @@ def run_checks(srv, oas, validator):
         if "requests.total" not in drop:
             for i in range(points):
                 rows.append(row(SUM, run, svc, "requests.total", "1", "counter", t + dt.timedelta(seconds=(cstep or step) * i), 0 if i == 1 else 5,
-                                temporality=1))
+                                temporality=1, interval="3600"))
         if "health" not in drop:
             rows.append(health(run, svc, "_service", "OK", t))
         return rows
@@ -386,9 +391,9 @@ def run_checks(srv, oas, validator):
 
     print("\n== the verdict branches, over HTTP as sandbox-reader")
     r = rid()
-    vc("pass", r, good(r), "pass", [], observed=3, health_want={"components": 1, "not_ok": []})
-    r = rid()
-    vc("pass after the deadline (rows inside the window)", r, good(r), "pass", [], deadline=PAST)
+    vc("every criterion met, before the deadline: pending, never an early pass", r, good(r), "pending", [], observed=3, health_want={"components": 1, "not_ok": []})
+    vc("the same rows once the deadline has passed (rows inside the window): pass", r, [], "pass", [], deadline=PAST, observed=3,
+       health_want={"components": 1, "not_ok": []})
     r = rid()
     vc("pending: zero rows before the deadline", r, [], "pending",
        [("", "health_missing")] + [(d[0], "declared_missing") for d in D], observed=0, health_want={"components": 0, "not_ok": []})
@@ -426,7 +431,7 @@ def run_checks(srv, oas, validator):
     vc("undeclared_metric, before the deadline: pending", r, good(r) + [row(SUM, r, SVC, "extra.sum", "1", "counter", T, 1, temporality=1)],
        "pending", [("extra.sum", "undeclared_metric")])
     r = rid()
-    vc("a metric that is not krateo.usage.* is not undeclared", r, good(r) + [row(GAUGE, r, SVC, "", "1", "", T, 1, metric="process.cpu.time")], "pass", [])
+    vc("a metric that is not krateo.usage.* is not undeclared", r, good(r) + [row(GAUGE, r, SVC, "", "1", "", T, 1, metric="process.cpu.time")], "pass", [], deadline=PAST)
     r = rid()
     vc("health_missing", r, good(r, drop=("health",)), "fail", [("", "health_missing")], deadline=PAST, health_want={"components": 0, "not_ok": []})
     r = rid()
@@ -435,9 +440,9 @@ def run_checks(srv, oas, validator):
        health_want={"components": 2, "not_ok": ["db"]})
     r = rid()
     rows = good(r) + [health(r, SVC, "db", "Critical", T - dt.timedelta(minutes=5)), health(r, SVC, "db", "OK", T - dt.timedelta(minutes=1))]
-    vc("health: an older Critical and a newer OK (the latest wins)", r, rows, "pass", [])
+    vc("health: an older Critical and a newer OK (the latest wins)", r, rows, "pass", [], deadline=PAST)
     r = rid()
-    vc("health: a newer value-0 Critical row is ignored", r, good(r) + [health(r, SVC, "_service", "Critical", T + dt.timedelta(minutes=1), value=0)], "pass", [])
+    vc("health: a newer value-0 Critical row is ignored", r, good(r) + [health(r, SVC, "_service", "Critical", T + dt.timedelta(minutes=1), value=0)], "pass", [], deadline=PAST)
     for status in ("Warning", "Unknown", "ok", "Fine"):
         r = rid()
         vc(f"health_not_ok: status {status!r} is not OK", r, good(r, drop=("health",)) + [health(r, SVC, "_service", status, T)], "fail",
@@ -445,25 +450,58 @@ def run_checks(srv, oas, validator):
     print("\n== counters: every interval, zero deltas included")
     r = rid()
     vc("counter_gap: a missed interval (points 60 s, 60 s, 180 s)", r, good(r, drop=("requests.total",)) + [
-        row(SUM, r, SVC, "requests.total", "1", "counter", T + dt.timedelta(seconds=s), 1, temporality=1) for s in (0, 60, 240)],
+        row(SUM, r, SVC, "requests.total", "1", "counter", TC + dt.timedelta(seconds=s), 1, temporality=1) for s in (0, 60, 240)],
        "fail", [("requests.total", "counter_gap")], deadline=PAST)
     r = rid()
     vc("a counter with timestamp jitter (61.4 s, 59.1 s) passes", r, good(r, drop=("requests.total",)) + [
-        row(SUM, r, SVC, "requests.total", "1", "counter", T + dt.timedelta(seconds=s), 0, temporality=1) for s in (0, 61.4, 120.5)],
-       "pass", [])
+        row(SUM, r, SVC, "requests.total", "1", "counter", TC + dt.timedelta(seconds=s), 0, temporality=1) for s in (0, 61.4, 120.5)],
+       "pass", [], deadline=PAST)
     r = rid()
-    vc("a counter with one point passes", r, good(r, points=1), "pass", [])
+    vc("a counter with one point passes", r, good(r, points=1), "pass", [], deadline=PAST)
     r = rid()
     vc("a counter's two series, each regular, interleaved, pass", r, good(r, drop=("requests.total",)) + [
-        row(SUM, r, SVC, "requests.total", "1", "counter", T + dt.timedelta(seconds=s), 1, temporality=1, attrs={"krateo.resource.id": rid_})
-        for rid_ in ("a", "b") for s in (0, 60, 120)], "pass", [])
+        row(SUM, r, SVC, "requests.total", "1", "counter", TC + dt.timedelta(seconds=s), 1, temporality=1, attrs={"krateo.resource.id": rid_})
+        for rid_ in ("a", "b") for s in (0, 60, 120)], "pass", [], deadline=PAST)
     r = rid()
     vc("counter_gap: one of two series has a gap", r, good(r, drop=("requests.total",)) + [
-        row(SUM, r, SVC, "requests.total", "1", "counter", T + dt.timedelta(seconds=s), 1, temporality=1, attrs={"krateo.resource.id": rid_})
+        row(SUM, r, SVC, "requests.total", "1", "counter", TC + dt.timedelta(seconds=s), 1, temporality=1, attrs={"krateo.resource.id": rid_})
         for rid_, ss in (("a", (0, 60, 120)), ("b", (0, 200))) for s in ss], "fail", [("requests.total", "counter_gap")], deadline=PAST)
     r = rid()
     vc("interval_missing: a counter without krateo.usage.interval", r, good(r, drop=("requests.total",)) + [
         row(SUM, r, SVC, "requests.total", "1", "counter", T, 1, temporality=1, interval="")], "fail", [("requests.total", "interval_missing")], deadline=PAST)
+    print("\n== judging the whole window: a counter must keep emitting to the last interval before the deadline")
+
+    def ctr(run, last_before_dl, n=3, step=60, interval="60", attrs=None, dl=PAST):
+        """n delta points of the counter `step` s apart, the last one `last_before_dl` s before `dl`."""
+        return [row(SUM, run, SVC, "requests.total", "1", "counter", dl - dt.timedelta(seconds=last_before_dl + step * (n - 1 - i)), 1,
+                    temporality=1, interval=interval, attrs=attrs) for i in range(n)]
+    r = rid()
+    vc("counter_stopped: the last point is minutes before the deadline: fail at the deadline", r,
+       good(r, drop=("requests.total",)) + ctr(r, 600), "fail", [("requests.total", "counter_stopped")])
+    vc("counter_stopped: the same rows before the deadline: pending, already named", r, [], "pending", [("requests.total", "counter_stopped")], deadline=FUT)
+    r = rid()
+    vc("counter_stopped: 91 s before the deadline is past 1.5 intervals", r, good(r, drop=("requests.total",)) + ctr(r, 91), "fail",
+       [("requests.total", "counter_stopped")])
+    r = rid()
+    vc("a counter 89 s before the deadline is within 1.5 intervals: pass", r, good(r, drop=("requests.total",)) + ctr(r, 89), "pass", [])
+    r = rid()
+    vc("a counter that keeps emitting to the last interval before the deadline: no counter_stopped, pass", r,
+       good(r, drop=("requests.total",)) + ctr(r, 30, n=10), "pass", [])
+    r = rid()
+    vc("counter_stopped: one of two series stopped, the other did not", r, good(r, drop=("requests.total",))
+       + ctr(r, 30, attrs={"krateo.resource.id": "a"}) + ctr(r, 600, attrs={"krateo.resource.id": "b"}), "fail", [("requests.total", "counter_stopped")])
+    r = rid()
+    vc("a counter that stopped and also had a gap names both reasons", r, good(r, drop=("requests.total",)) + [
+        row(SUM, r, SVC, "requests.total", "1", "counter", PAST - dt.timedelta(seconds=s), 1, temporality=1) for s in (900, 700, 600)],
+       "fail", [("requests.total", "counter_gap"), ("requests.total", "counter_stopped")])
+    r = rid()
+    vc("counter_stopped is not added to interval_missing (no interval, no reference)", r, good(r, drop=("requests.total",)) + [
+        row(SUM, r, SVC, "requests.total", "1", "counter", PAST - dt.timedelta(minutes=15), 1, temporality=1, interval="")],
+       "fail", [("requests.total", "interval_missing")])
+    r = rid()
+    vc("a stopped gauge is not a stopped counter: gauges are not required to repeat", r,
+       good(r, drop=("instances.count",)) + [row(GAUGE, r, SVC, "instances.count", "count", "gauge", PAST - dt.timedelta(minutes=15), 3)],
+       "pass", [])
     print("\n== the window, and other runs and services")
     r = rid()
     rows = good(r, drop=("storage.bytes",)) + [row(GAUGE, r, SVC, "storage.bytes", "By", "capacity", NOW - dt.timedelta(hours=30), 1)]
@@ -476,11 +514,11 @@ def run_checks(srv, oas, validator):
     vc("isolation: run B has rows, run A has none: A is pending", r_a, other, "pending", [("", "health_missing")] + [(d[0], "declared_missing") for d in D])
     vc("isolation: run B's undeclared metric and Critical health are B's own", r_b, [], "pending", [("db", "health_not_ok"), ("extra.thing", "undeclared_metric")])
     r_c = rid()
-    vc("isolation: run A conformant beside run B's bad rows", r_c, good(r_c), "pass", [])
+    vc("isolation: run A conformant beside run B's bad rows", r_c, good(r_c), "pass", [], deadline=PAST)
     r = rid()
     vc("isolation: the same run id under another service is another run", r, good(r, svc="svc-other"), "pending",
        [("", "health_missing")] + [(d[0], "declared_missing") for d in D])
-    vc("isolation: that other service's own call passes", r, [], "pass", [], svc="svc-other")
+    vc("isolation: that other service's own call passes", r, [], "pass", [], svc="svc-other", deadline=PAST)
     r = rid()
     vc("a metric name with a quote in the declared literal is data, not SQL", r, [], "pending",
        [("", "health_missing"), ("a'b", "declared_missing")], declared=[("a'b", "1", "gauge")])
@@ -502,7 +540,7 @@ def run_checks(srv, oas, validator):
     r = rid()
     vc("invalid_request: a deadline 30 h ago", r, good(r), "invalid_request", [("", "deadline_out_of_range")], deadline=NOW - dt.timedelta(hours=30))
     r = rid()
-    vc("a deadline 23 h away is valid", r, good(r), "pass", [], deadline=NOW + dt.timedelta(hours=23))
+    vc("a deadline 23 h away is valid (and pending, not rejected)", r, good(r), "pending", [], deadline=NOW + dt.timedelta(hours=23))
     vc("invalid_request: an empty run id", "", good("x"), "invalid_request", [("", "run_id_empty")])
     r = rid()
     vc("invalid_request: an empty service", r, good(r), "invalid_request", [("", "service_empty")], svc="")

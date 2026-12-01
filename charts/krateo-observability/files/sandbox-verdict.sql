@@ -7,9 +7,11 @@
 --   run_id   String                                  the run key (resource attribute krateo.sandbox.run_id)
 --   service  String                                  the service.name the rows carry (column ServiceName)
 --   declared Array(Tuple(String, String, String))    (name, unit, kind), kind in gauge | capacity | counter
---   deadline DateTime('UTC')                          after it, unmet criteria are `fail` instead of `pending`
+--   deadline DateTime('UTC')                          the verdict is decided AT it: `pass` or `fail` from it, `pending` before it
 --
 -- Always ONE row (a top-level aggregate with no FROM), verdict in pass | fail | pending | invalid_request.
+-- The whole window is judged: before the deadline the verdict is always `pending` (never an early `pass`, even when every
+-- criterion is already met); from it, `pass` only with no reason, else `fail`.
 -- Reads only rows of this run and service in [deadline - 24 hours, deadline + 5 minutes]; an invalid request reads nothing.
 -- A metric is declared as <name> and observed as krateo.usage.<name>.
 WITH
@@ -66,12 +68,14 @@ WITH
           AND startsWith(MetricName, 'krateo.usage.')
     ),
     -- Counters: per series (metric name and datapoint attributes) the declared interval (resource attribute
-    -- krateo.usage.interval, seconds) and the largest gap in milliseconds between consecutive points.
+    -- krateo.usage.interval, seconds), the largest gap in milliseconds between consecutive points and the time of
+    -- the last point in milliseconds.
     gaps AS (
         SELECT
             substring(MetricName, 14)                                                                           AS name,
             toInt64(max(toUInt32OrZero(ResourceAttributes['krateo.usage.interval'])))                           AS iv,
-            arrayMax(arrayDifference(arraySort(groupArray(toUnixTimestamp64Milli(TimeUnix)))))                  AS gap_ms
+            arrayMax(arrayDifference(arraySort(groupArray(toUnixTimestamp64Milli(TimeUnix)))))                  AS gap_ms,
+            toInt64(max(toUnixTimestamp64Milli(TimeUnix)))                                                      AS last_ms
         FROM default.otel_metrics_sum
         WHERE (SELECT ok FROM v)
           AND ServiceName = {service:String}
@@ -103,7 +107,7 @@ WITH
     {deadline:DateTime('UTC')}                                              AS dl,
     (SELECT ok FROM v)                                                      AS valid,
     (SELECT groupArray((fam, name, unit, kind)) FROM em)                    AS em_arr,
-    (SELECT groupArray((name, iv, gap_ms)) FROM gaps)                       AS gap_arr,
+    (SELECT groupArray((name, iv, gap_ms, last_ms)) FROM gaps)              AS gap_arr,
     (SELECT groupArray((component, status)) FROM hl)                        AS hl_arr,
     arrayMap(x -> x.2, em_arr)                                              AS em_names,
     arrayMap(d -> d.1, decl)                                                AS decl_names,
@@ -119,6 +123,12 @@ WITH
     -- points is a missed interval (1.5 absorbs timestamp jitter); no krateo.usage.interval is its own reason.
     arrayFilter(d -> d.3 = 'counter' AND arrayExists(g -> g.1 = d.1 AND g.2 = 0, gap_arr), decl)                AS interval_mm,
     arrayFilter(d -> d.3 = 'counter' AND arrayExists(g -> g.1 = d.1 AND g.2 > 0 AND g.3 > g.2 * 1500, gap_arr), decl) AS gap_mm,
+    -- A counter keeps emitting up to the last interval before the deadline: a series whose last point is older than
+    -- 1.5 intervals before the deadline (an adapter that died mid-run) is counter_stopped. Before the deadline the
+    -- reference is now(), so a live run is not accused for the time it has not yet run; from the deadline it is the
+    -- deadline itself.
+    arrayFilter(d -> d.3 = 'counter' AND arrayExists(g -> g.1 = d.1 AND g.2 > 0
+                                      AND g.4 < toInt64(toUnixTimestamp(least(now(), dl))) * 1000 - g.2 * 1500, gap_arr), decl) AS stopped_mm,
     arrayFilter(h -> h.2 != 'OK', hl_arr)                                   AS hl_bad,
     arraySort(r -> (r.2, r.1), arrayConcat(
         arrayMap(n -> CAST((n, 'undeclared_metric'), 'Tuple(metric String, reason String)'), undeclared),
@@ -127,6 +137,7 @@ WITH
         arrayMap(d -> CAST((d.1, 'kind_mismatch'), 'Tuple(metric String, reason String)'), kind_mm),
         arrayMap(d -> CAST((d.1, 'interval_missing'), 'Tuple(metric String, reason String)'), interval_mm),
         arrayMap(d -> CAST((d.1, 'counter_gap'), 'Tuple(metric String, reason String)'), gap_mm),
+        arrayMap(d -> CAST((d.1, 'counter_stopped'), 'Tuple(metric String, reason String)'), stopped_mm),
         arrayMap(h -> CAST((h.1, 'health_not_ok'), 'Tuple(metric String, reason String)'), hl_bad),
         arrayMap(i -> CAST(('', 'health_missing'), 'Tuple(metric String, reason String)'), if(length(hl_arr) = 0, [1], []))
     ))                                                                      AS found,
@@ -139,7 +150,7 @@ WITH
     ))                                                                      AS refused,
     if(valid, found, refused)                                               AS why
 SELECT
-    multiIf(NOT valid, 'invalid_request', empty(why), 'pass', now() < dl, 'pending', 'fail')   AS verdict,
+    multiIf(NOT valid, 'invalid_request', now() < dl, 'pending', empty(why), 'pass', 'fail')   AS verdict,
     why                                                                                         AS reasons,
     toUInt32(length(arrayDistinct(em_names)))                                                   AS observed_metrics,
     CAST((toUInt32(length(hl_arr)), arrayMap(h -> h.1, hl_bad)), 'Tuple(components UInt32, not_ok Array(String))') AS health,

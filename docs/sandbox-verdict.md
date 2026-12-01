@@ -65,9 +65,11 @@ statement is a top-level aggregate with no `FROM`, so no input, however empty, g
 1. **Input first, inside the SQL.** `run_id` and `service` not empty; `declared` between 1 and 200 entries;
    every kind in `gauge | capacity | counter`; the deadline within 24 hours of `now()`. Any violation is
    `invalid_request` with the reasons below, **never a pass**, and an invalid request reads no table.
-2. Otherwise: `pass` when there is no failure reason; else `pending` while `now() < deadline`; else `fail`.
-   Zero rows is `pending` before the deadline (every declared metric `declared_missing`, plus `health_missing`)
-   and `fail` from it. There is no partial pass.
+2. Otherwise **the verdict is decided at the deadline, over the whole window**: while `now() < deadline` it is
+   always `pending`, never `pass`, even when every criterion is already met (the reasons are the progress, and may
+   be empty); from the deadline it is `pass` when there is no failure reason, else `fail`. Zero rows is `pending`
+   before the deadline (every declared metric `declared_missing`, plus `health_missing`) and `fail` from it. There
+   is no partial pass and no early pass: a poller reads `pass` only at or after the deadline.
 
 | Reason | `metric` | When |
 |---|---|---|
@@ -77,6 +79,7 @@ statement is a top-level aggregate with no `FROM`, so no input, however empty, g
 | `undeclared_metric` | the observed name, without `krateo.usage.` | a `krateo.usage.*` metric the run emitted that is not declared. **Fail, not warn.** |
 | `interval_missing` | the declared counter | a series of it with no resource attribute `krateo.usage.interval` |
 | `counter_gap` | the declared counter | a series of it with a gap above 1.5 intervals between two consecutive points |
+| `counter_stopped` | the declared counter | a series of it whose last point is older than `reference - 1.5 x interval`, `reference` being the deadline (an adapter that died mid-run) |
 | `health_missing` | empty | no value-1 `krateo.service.health.status` row in the window |
 | `health_not_ok` | the component | the latest value-1 row of that component says anything but `OK` |
 | `run_id_empty`, `service_empty`, `declared_size_out_of_range`, `deadline_out_of_range` | empty | invalid input (only with `invalid_request`) |
@@ -92,10 +95,13 @@ difference is carried by the datapoint attribute `krateo.usage.kind`, which must
 
 **Counters emit every interval.** Per series (metric and datapoint attributes) the largest gap between consecutive
 points, within the window, must not exceed 1.5 times the resource attribute `krateo.usage.interval` (seconds): one
-missed interval is a gap of about two, timestamp jitter stays near one. Zero deltas are points like any other. This is
-the simplest strict reading of the contract's emission rule: the SQL does not demand points up to the deadline
-(adapters flush on shutdown, and the window's end is `deadline + 5 minutes`), only that none was skipped between the first
-and the last.
+missed interval is a gap of about two, timestamp jitter stays near one. Zero deltas are points like any other. A counter must also **keep emitting to the last interval before the deadline**: a series whose last
+point (milliseconds) is older than `reference - 1.5 x interval` is `counter_stopped`, where `reference` is
+`least(now(), deadline)`: from the deadline it is the deadline itself, so an adapter that died mid-run fails at the
+deadline; before it, it is now, so a live run is not accused for the time it has not yet run (the reason appears once
+1.5 intervals have passed without a point, and goes away if the points resume). A series with no
+`krateo.usage.interval` is `interval_missing` only. The SQL condition is
+`last_ms < toUnixTimestamp(least(now(), deadline)) * 1000 - interval * 1500`, per series, for a declared counter.
 
 **Health.** The gauge `krateo.service.health.status` with value `1` marks the current state (a row with another value
 is ignored). For each `krateo.health.component` the **latest** value-1 row decides (`argMax` by `TimeUnix`);
@@ -132,8 +138,8 @@ so the deadline should leave room: `3 x health.interval + 2 minutes` after the r
 `.github/workflows/check-sandbox-verdict.yaml` (`tests/sandbox-verdict-docker.py`) starts ClickHouse 26.10.3.7 with this
 checkout's rendered users and HTTP handlers, creates the three tables with the ClickHouse exporter's DDL, plants
 rows and calls the real handler over HTTP as `sandbox-reader` with basic authentication. One case per branch with an
-explicit expected verdict and reason list: `pass`; `pending` and `fail` with zero rows; every reason; both orders of
-older and newer health rows; counter gaps and jitter; the window's edges; another run's and another service's rows;
+explicit expected verdict and reason list: `pending` while every criterion is met and the deadline is ahead, `pass` from the deadline; `pending` and `fail` with zero rows; every reason; both orders of
+older and newer health rows; counter gaps and jitter; `counter_stopped` with its boundary at 89 and 91 seconds before the deadline; the window's edges; another run's and another service's rows;
 each `invalid_request`; the malformed and missing parameters as HTTP errors. Every answer is ONE row and is validated
 against the OpenAPI response schema (`jsonschema`, `openapi-spec-validator`, both pinned). It then asserts the grant
 scope, the row filter (and that other users see every histogram row), and the profile's limits and constraints.
