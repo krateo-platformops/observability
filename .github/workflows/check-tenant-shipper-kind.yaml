@@ -42,13 +42,13 @@ permissions:
 jobs:
   e2e:
     name: e2e (${{ matrix.mode }})
-    if: ${{ matrix.mode == 'checkout' || inputs.ref == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        mode: [checkout, published]
+        # release-candidate.yaml passes inputs.ref: only the checkout's chart is the candidate
+        mode: ${{ fromJSON(inputs.ref == '' && '["checkout", "published"]' || '["checkout"]') }}
     steps:
       - uses: actions/checkout@v7
         with:
