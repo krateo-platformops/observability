@@ -96,9 +96,11 @@ operator watches all namespaces at defaults. The hardcoded ClickHouse Service re
 
 ## Local validation
 
+The subcharts are vendored under each chart's `charts/` (see [release](./release.md#bumping-a-subchart)): no
+`helm dependency build`, no network.
+
 ```sh
 for d in charts/*/; do
-  helm dependency build "$d" 2>/dev/null || true   # clickstack / opentelemetry-collector deps
   helm lint "$d"
   helm template smoke "$d" --namespace krateo-system >/dev/null
 done

@@ -45,10 +45,6 @@ jobs:
         run: helm plugin install https://github.com/helm-unittest/helm-unittest --version 1.2.1
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      - name: Build the chart's dependency
-        run: |
-          helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
-          helm dependency build charts/krateo-observability
       - name: Compare the rendered defaults with the generator's output
         run: python3 tests/slo-defaults.py .
       - name: helm unittest

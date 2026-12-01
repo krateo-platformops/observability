@@ -3,7 +3,7 @@
 
 Run: python3 tests/clickstack-render.py [CHART_DIR] [--old OLD_CHART_DIR]
      CHART_DIR defaults to charts/krateo-observability. Needs helm and PyYAML, and the chart's
-     dependency built (helm dependency build). Exit 0 = every check passed.
+     the vendored subchart in charts/ (nothing is downloaded). Exit 0 = every check passed.
 
 What it holds:
   1. The default render succeeds, so none of the 1.x keys clickstack 3.6.0 refuses is set

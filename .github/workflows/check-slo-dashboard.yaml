@@ -44,9 +44,5 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      - name: Add the dependency repository and build the chart
-        run: |
-          helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
-          helm dependency build charts/krateo-observability
       - name: The dashboard's tile queries against the SLI file and the fixture rows
         run: python3 tests/slo-dashboard-sql-docker.py .

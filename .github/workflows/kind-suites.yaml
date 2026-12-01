@@ -75,10 +75,6 @@ jobs:
         uses: helm/kind-action@v1
         with:
           install_only: true
-      - name: Add the dependency repositories
-        run: |
-          helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
-          helm repo add mongodb https://mongodb.github.io/helm-charts
       - name: Install the chart on kind and check what the dashboard provisioner does
         run: python3 tests/slo-dashboard-kind.py
 
@@ -129,13 +125,12 @@ jobs:
         uses: helm/kind-action@v1
         with:
           install_only: true
-      - name: Add the dependency repositories
-        run: |
-          helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
-          helm repo add mongodb https://mongodb.github.io/helm-charts
       - name: Extract the old chart (${{ matrix.old }})
         run: |
           mkdir -p "$RUNNER_TEMP/old"
           git archive ${{ matrix.old }} charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
+          # The old commit has no archive: copy in the one its Chart.lock pins, from this checkout's charts/ or
+          # tests/fixtures/old-subcharts/. If neither has it this step fails and nothing is downloaded.
+          python3 tests/vendored.py seed-old "$RUNNER_TEMP/old/charts/krateo-observability" charts/krateo-observability
       - name: Upgrade the old chart to this checkout's on kind, with data in place
         run: python3 tests/clickstack-upgrade-kind.py --from "$RUNNER_TEMP/old/charts/krateo-observability" --old-tag ${{ matrix.old-tag }} ${{ matrix.flags }}

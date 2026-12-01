@@ -49,9 +49,10 @@ jobs:
               python3 -c "import json; json.load(open('${dir}/values.schema.json'))" \
                 && echo "values.schema.json: valid JSON" || { echo "values.schema.json: INVALID"; fail=1; }
             fi
-            if grep -q '^dependencies:' "${dir}/Chart.yaml"; then
-              helm dependency build "${dir}" >/dev/null 2>&1 || helm dependency update "${dir}" >/dev/null 2>&1 \
-                || { echo "${dir}: chart dependencies could not be fetched"; fail=1; }
+            # Subcharts are vendored (hack/vendored-subcharts.json); nothing is downloaded. The exact
+            # check is check-vendored-subcharts.yaml; this one says why a lint below would fail.
+            if grep -q '^dependencies:' "${dir}/Chart.yaml" && ! ls "${dir}"/charts/*.tgz >/dev/null 2>&1; then
+              echo "::error::${dir}: declares dependencies but charts/ has no vendored archive"; fail=1
             fi
             helm lint "${dir}" || fail=1
             helm template smoke "${dir}" >/dev/null || fail=1

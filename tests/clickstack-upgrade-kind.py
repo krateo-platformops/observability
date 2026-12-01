@@ -101,6 +101,7 @@ import time
 import urllib.parse
 
 import clickhouse_users_expected as expected
+from vendored import require as require_vendored
 
 NS = "krateo-system"
 REL = "krateo-observability"
@@ -747,10 +748,10 @@ def main():
                 run("kind", "load", "docker-image", img, "--name", CLUSTER, check_=False, timeout=900)
         kube.k("create", "namespace", NS)
         for op in ("clickhouse-operator", "mongodb-operator"):
-            run("helm", "dependency", "build", str(root / "charts" / op))
+            require_vendored(str(root / "charts" / op))
             kube.helm("upgrade", "--install", op, str(root / "charts" / op), "-n", NS, "--wait", "--timeout", "10m")
         for c in (old, new):
-            run("helm", "dependency", "build", str(c))
+            require_vendored(str(c))
         run("docker", "pull", "python:3.12-alpine", check_=False, timeout=600)
         run("kind", "load", "docker-image", "python:3.12-alpine", "--name", CLUSTER, check_=False, timeout=900)
         start_receiver(kube)

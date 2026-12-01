@@ -31,6 +31,7 @@ import time
 import uuid
 
 import yaml
+from vendored import require as require_vendored
 
 CHART = "charts/otel-collector-daemonset"
 NS, REL, CLUSTER = "krateo-system", "audit-test", "audit-" + uuid.uuid4().hex[:6]
@@ -184,8 +185,7 @@ def render(root):
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     root = pathlib.Path(args[0] if args else ".").resolve()
-    if not list((root / CHART / "charts").glob("*")):
-        sh("helm", "dependency", "build", str(root / CHART))
+    require_vendored(str(root / CHART))
     img = "otel/opentelemetry-collector-contrib:0.158.0"
     render(root)
     out = sh("helm", "template", REL, str(root / CHART), "-n", NS, "--set", "auditCollector.enabled=true")

@@ -16,6 +16,7 @@ on:
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/otlp-log-routing-docker.py"
+      - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
       - "tests/agentgateway_access_log_v16.py"
       - "tests/fixtures/collector-child-values.yaml"
@@ -25,6 +26,7 @@ on:
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/otlp-log-routing-docker.py"
+      - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
       - "tests/agentgateway_access_log_v16.py"
       - "tests/fixtures/collector-child-values.yaml"
@@ -47,7 +49,5 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      - name: Add the dependency repository
-        run: helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
       - name: Route audit, gateway and controller OTLP logs and check each table
         run: python3 tests/otlp-log-routing-docker.py .

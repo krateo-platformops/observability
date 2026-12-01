@@ -19,12 +19,14 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/clickstack-render.py"
+      - "tests/vendored.py"
       - ".github/workflows/check-clickstack-render.yaml"
   push:
     branches: [main]
     paths:
       - "charts/krateo-observability/**"
       - "tests/clickstack-render.py"
+      - "tests/vendored.py"
   workflow_dispatch:
 
 permissions:
@@ -46,10 +48,6 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      - name: Add the dependency repository and build the chart
-        run: |
-          helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
-          helm dependency build charts/krateo-observability
       - name: The chart's renders
         run: python3 tests/clickstack-render.py charts/krateo-observability
       - name: Against krateo-observability 0.1.70 (release 0.1.71 only)
@@ -57,5 +55,6 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/old"
           git archive 3359c4c5e76bc4cb1a273ab5240811fee49a34c5 charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
-          helm dependency build "$RUNNER_TEMP/old/charts/krateo-observability"
+          # the archive 0.1.70's Chart.lock pins is copied in from this checkout or the test fixtures; if neither has it this fails, nothing is fetched
+          python3 tests/vendored.py seed-old "$RUNNER_TEMP/old/charts/krateo-observability" charts/krateo-observability
           python3 tests/clickstack-render.py charts/krateo-observability --old "$RUNNER_TEMP/old/charts/krateo-observability"

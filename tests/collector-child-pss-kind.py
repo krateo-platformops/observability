@@ -33,6 +33,7 @@ import sys
 import tempfile
 import time
 import uuid
+from vendored import require as require_vendored
 
 CHART = "charts/otel-collector-daemonset"
 CHILD_VALUES = "tests/fixtures/collector-child-values.yaml"
@@ -118,8 +119,7 @@ def collector_pods():
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     root = pathlib.Path(args[0] if args else ".").resolve()
-    if not list((root / CHART / "charts").glob("*")):
-        sh("helm", "dependency", "build", str(root / CHART))
+    require_vendored(str(root / CHART))
     # Both of the chart's own pull-ables, then only one platform each into kind: `kind load
     # docker-image` imports every platform an index names, and fails on those never pulled.
     for i in (IMG, CH):
