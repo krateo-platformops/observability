@@ -780,20 +780,30 @@ defaultAlerts:
       thresholdType: above
       interval: 1h
       description: "The spanmetrics connector folded SLI span combinations into its overflow row: more label combinations than its cap (2,000 per service per agent per flush), most likely from new http.route values. Those calls no longer carry service.name, http.route or krateo.sli.error, so the latency and error SLIs under-count without going NO DATA. Find the new routes in otel_traces and raise the cap or narrow the dimensions."
+    # The last arm of the where reads snowplow's error shape: its log lines carry an apiserver Status as the
+    # OBJECT `err` {status, reason, msg_sha256, service_accounts} and never the Status text, so the text arms
+    # cannot see them. Snowplow's own faults stay strings and the text arms still match them. Needs a
+    # snowplow release that writes `err` this way (1.12.88 or later, krateo.io/requires-snowplow); before it
+    # the arm matches nothing.
     - name: sre-rbac-denied-burst
       tier: extended
       signal: containerLogs
       displayName: Authorization failures elevated
-      where: 'ResourceAttributes[''telemetry.source''] = '''' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND (positionCaseInsensitive(Body, ''is forbidden: user'') > 0 OR positionCaseInsensitive(Body, ''permission denied'') > 0 OR position(Body, ''AccessDenied'') > 0)'
+      where: 'ResourceAttributes[''telemetry.source''] = '''' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND (positionCaseInsensitive(Body, ''is forbidden: user'') > 0 OR positionCaseInsensitive(Body, ''permission denied'') > 0 OR position(Body, ''AccessDenied'') > 0 OR (ServiceName = ''snowplow'' AND JSONType(Body, ''err'') = ''Object'' AND JSONExtractInt(Body, ''err'', ''status'') = 403))'
       threshold: 20
       thresholdType: above
       interval: 15m
       description: Many requests are being refused for missing permissions.
+    # The last arm of the where reads snowplow's error shape: its log lines carry an apiserver Status as the
+    # OBJECT `err` {status, reason, msg_sha256, service_accounts} and never the Status text, so the text arms
+    # cannot see them. Snowplow's own faults stay strings and the text arms still match them. Needs a
+    # snowplow release that writes `err` this way (1.12.88 or later, krateo.io/requires-snowplow); before it
+    # the arm matches nothing.
     - name: sre-upstream-timeouts
       tier: extended
       signal: containerLogs
       displayName: Upstream timeouts elevated
-      where: ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND (position(Body, 'context deadline exceeded') > 0 OR positionCaseInsensitive(Body, 'i/o timeout') > 0 OR positionCaseInsensitive(Body, 'connection refused') > 0)
+      where: ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND (position(Body, 'context deadline exceeded') > 0 OR positionCaseInsensitive(Body, 'i/o timeout') > 0 OR positionCaseInsensitive(Body, 'connection refused') > 0 OR (ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (504, 429)))
       threshold: 50
       thresholdType: above
       interval: 15m

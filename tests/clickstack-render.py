@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.71: default Alert and Metric labels; 0.1.73: the certificate-expiry Alert's where).
+"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.71: default Alert and Metric labels; 0.1.74: the certificate-expiry Alert's where).
 
 Run: python3 tests/clickstack-render.py [CHART_DIR] [--old OLD_CHART_DIR]
      CHART_DIR defaults to charts/krateo-observability. Needs helm and PyYAML, and the chart's
@@ -33,7 +33,7 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.72), at the default values 0.1.73 changes one
+  6. With --old: against the previous release's render (0.1.73), at the default values 0.1.74 changes one
      object and nothing else: the Alert sre-certificate-expiry-warning, one leaf, its where (it gains the
      exclusion of cert-manager's dynamic_source.go "Certificate needs renewal" line and is otherwise the old
      where). No object added or removed, no Secret gains or loses a key (Secrets are never printed; only their
@@ -42,7 +42,7 @@ What it holds:
      and in MongoDB (members 3) are each reported, alone; a changed tile query is reported; another leaf of
      the Alert is reported; a where that differs from the old one by more than the exclusion is reported;
      with defaultAlerts.containerLogs=false the comparison also reports the 8 core container-log Alerts removed.
-     This is release 0.1.73's own claim: the step that runs it names the old commit.
+     This is release 0.1.74's own claim: the step that runs it names the old commit.
 """
 import argparse
 import json
@@ -231,7 +231,7 @@ def main():
           "control: setting the key to true is seen as true by this check")
 
     if a.old:
-        print(f"\n== 6. against the previous release, 0.1.72 ({a.old})")
+        print(f"\n== 6. against the previous release, 0.1.73 ({a.old})")
         rc, old_docs, err = helm_template(pathlib.Path(a.old))
         if not check(rc == 0, "the previous release renders" + ("" if rc == 0 else f": {err[:300]}")):
             return 1
@@ -274,7 +274,7 @@ def main():
             o, n = by_key(o_docs)[key], by_key(n_docs)[key]
             return leaves(named(o), named(n))
 
-        # 0.1.73's full claim at the default values: the certificate-expiry Alert's where gains one exclusion. Nothing else.
+        # 0.1.74's full claim at the default values: the certificate-expiry Alert's where gains one exclusion. Nothing else.
         CHANGED_ALERT = "sre-certificate-expiry-warning"
         CHANGED_LEAF = ".spec.where"
         EXCLUSION = ("NOT (positionCaseInsensitive(Body, 'dynamic_source.go') > 0 "
