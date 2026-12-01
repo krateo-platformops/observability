@@ -55,6 +55,12 @@ metadata.name, namespace, generation and status.observedGeneration, conditions.
          same object, an old-key line, a top-level status and another telemetry.source fire neither; with the
          object arm removed the 403, 504 and 429 lines fire nothing (the arm is what counts them)
 
+   snowplow work_origin (0.1.75: sre-rbac-denied-burst counts denied USER requests only)
+     (i) (a) customer 403s count in the rbac rule, with sa_dial absent, false or true; (b)(c) 403s from refresher,
+         cohort-seed and the other background origins count in no rule, with sa_dial absent, false or true (they are
+         snowplow's per-identity re-check denials, by design); (e) other statuses count in neither (504 and 429 stay
+         the timeouts rule's); (f) control: the 0.1.74 where counted the background rows
+
    composition observe failures (0.1.74: sre-krateo-composition-observe-failure took the
          CannotObserveExternalResource arm out of sre-krateo-composition-reconcile-error, which never matched it:
          the arm sat in a clause that requires telemetry.source = '', and every such row carries 'k8s-events')
@@ -166,8 +172,11 @@ SNOWPLOW_403 = ('{"time":"2026-12-01T09:14:07.512+01:00","level":"WARN","msg":"d
                 '"reason":"review_unavailable","path":"/debug/vars","err":{"status":403,"reason":"Forbidden",'
                 '"msg_sha256":"3f7a91c04b2e","service_accounts":"system:serviceaccount:krateo-system:snowplow"}}')
 RBAC, TIMEOUTS = "sre-rbac-denied-burst", "sre-upstream-timeouts"
+# 0.1.74's arm counted every snowplow 403 object; 0.1.75's counts only a real user's (work_origin customer).
+OBJECT_ARM_RBAC_074 = ("(ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' "
+                       "AND JSONExtractInt(Body, 'err', 'status') = 403)")
 OBJECT_ARM_RBAC = ("(ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' "
-                   "AND JSONExtractInt(Body, 'err', 'status') = 403)")
+                   "AND JSONExtractInt(Body, 'err', 'status') = 403 AND JSONExtractString(Body, 'work_origin') = 'customer')")
 OBJECT_ARM_TIMEOUTS = ("(ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' "
                        "AND JSONExtractInt(Body, 'err', 'status') IN (504, 429))")
 
@@ -178,6 +187,19 @@ def snowplow_status(status, reason, **top):
     line["err"] = {"status": status, "reason": reason, "msg_sha256": "3f7a91c04b2e",
                    "service_accounts": "system:serviceaccount:krateo-system:snowplow"}
     return {**line, **top}
+
+
+def snowplow_line(origin, status=403, sa_dial=None, reason="Forbidden"):
+    """A snowplow failure line as it is written: work_origin stamped at the driver's root, sa_dial a JSON boolean
+    that is absent unless snowplow dialled with its own service account. The error text is never on the line, only
+    a msg_sha256."""
+    line = {"time": "2026-12-01T09:14:07.512+01:00", "level": "WARN", "msg": "restaction failed", "work_origin": origin,
+            "traceId": "4bf92f3577b34da6a3ce929d0e0e4736", "name": "widgets", "restaction_namespace": "krateo-system",
+            "restaction_name": "widgets-list", "host": "snowplow.krateo-system.svc", "path": "/call", "dispatch": "list"}
+    if sa_dial is not None:
+        line["sa_dial"] = sa_dial
+    line["err"] = {"status": status, "reason": reason, "msg_sha256": "3f7a91c04b2e"}
+    return line
 
 
 def log_row(ts, body, service="snowplow", source=""):
@@ -492,6 +514,7 @@ def main():
         rb, to = everything[RBAC]["where"], everything[TIMEOUTS]["where"]
         check(rb.endswith(" OR " + OBJECT_ARM_RBAC + ")") and to.endswith(" OR " + OBJECT_ARM_TIMEOUTS + ")"),
               "(g) each where ends with its snowplow object arm, ORed with the text match")
+        rb_074 = rb.replace(OBJECT_ARM_RBAC, OBJECT_ARM_RBAC_074)     # the rule as 0.1.74 rendered it
         rb_old = rb.replace(" OR " + OBJECT_ARM_RBAC, "")
         to_old = to.replace(" OR " + OBJECT_ARM_TIMEOUTS, "")
         check(rb_old != rb and to_old != to, "(g) the text-only wheres are the rendered ones without the arm")
@@ -502,7 +525,8 @@ def main():
             check((got_rb >= 1) == want_rb and (got_to >= 1) == want_to,
                   f"(g) {label}: rbac {got_rb}, timeouts {got_to}, want {int(want_rb)} and {int(want_to)} (1 = counted)")
 
-        err_case("snowplow's sample line, err.status 403", SNOWPLOW_403, True, False)
+        # The document's own sample carries no work_origin (it predates the key): it is no user's request.
+        err_case("snowplow's sample line, err.status 403, no work_origin: not a user's request", SNOWPLOW_403, False, False)
         err_case("err.status 504 (GatewayTimeout)", snowplow_status(504, "GatewayTimeout"), False, True)
         err_case("err.status 429 (TooManyRequests)", snowplow_status(429, "TooManyRequests"), False, True)
         err_case("an own fault: err is the string 'context deadline exceeded' (text arm of timeouts)",
@@ -514,11 +538,11 @@ def main():
                  {"level": "WARN", "msg": "stage error", "err": "the request ended before every item was dispatched"}, False, False)
         for st, rs in ((200, "OK"), (404, "NotFound"), (401, "Unauthorized"), (500, "InternalError")):
             err_case(f"control: err.status {st} is neither", snowplow_status(st, rs), False, False)
-        err_case("control: err.status 403 with an empty reason still counts", snowplow_status(403, ""), True, False)
+        err_case("control: err.status 403 with an empty reason still counts", snowplow_status(403, "", work_origin="customer"), True, False)
         for st, rs in ((403, "Forbidden"), (504, "GatewayTimeout"), (429, "TooManyRequests")):
-            err_case(f"control: a non-snowplow line with the err object, status {st}", snowplow_status(st, rs), False, False,
-                     service="some-other-service")
-        err_case("control: snowplow's object under telemetry.source 'k8s-events'", SNOWPLOW_403, False, False, source="k8s-events")
+            err_case(f"control: a non-snowplow line with the err object, status {st}",
+                     snowplow_status(st, rs, work_origin="customer", sa_dial=True), False, False, service="some-other-service")
+        err_case("control: snowplow's object under telemetry.source 'k8s-events'", snowplow_line("customer", sa_dial=True), False, False, source="k8s-events")
         err_case("control: status 403 at the top level of the line, no err (the shape snowplow no longer writes)",
                  {"level": "WARN", "msg": "x", "status": 403, "reason": "Forbidden"}, False, False)
         err_case("control: the object under the old key `error`, not `err`",
@@ -532,6 +556,51 @@ def main():
                                    ("429", snowplow_status(429, "TooManyRequests"), to_old)):
             db.load([log_row(now - dt.timedelta(minutes=1), body)])
             check(db.count(which) == 0, f"(g) negative control: the {label} object line is not counted by the text arm alone")
+        # (i) 0.1.75: work_origin. Only work_origin 'customer' is a real user's request; every other origin is snowplow's own
+        # background work, whose 403s are its per-identity re-check denying an identity that lacks access, by design. sa_dial
+        # records the endpoint the call went through, not who refused, so nothing here keys on it. Real line shapes.
+        keys = ["time", "level", "msg", "work_origin", "traceId", "name", "restaction_namespace", "restaction_name", "host",
+                "path", "dispatch", "sa_dial", "err"]
+        sample = snowplow_line("refresher", sa_dial=True)
+        check(list(sample) == keys and sample["err"] == {"status": 403, "reason": "Forbidden", "msg_sha256": "3f7a91c04b2e"},
+              "(i) the test's line has the keys a snowplow failure line carries")
+        rb_spec = everything[RBAC]
+        from_values = {a["name"]: a for a in yaml.safe_load((root / CHART / "values.yaml").read_text())["defaultAlerts"]["alerts"]}
+        check("sre-snowplow-sa-denied" not in from_values and "sre-snowplow-sa-denied" not in everything,
+              "(i) no alert keys on sa_dial: there is no separate snowplow service-account alert")
+        check(from_values[RBAC].get("tier") == "extended" and from_values[RBAC].get("signal") == "containerLogs"
+              and rb_spec["threshold"] == 20 and rb_spec["thresholdType"] == "above" and rb_spec["interval"] == "15m",
+              f"(i) {RBAC}: tier, signal, threshold (above 20) and interval (15m) unchanged")
+        check("sa_dial" not in rb and "sa_dial" not in to, "(i) neither where reads sa_dial")
+        check("USER" in rb_spec["description"] and "work_origin" in rb_spec["description"], "(i) the rbac rule's description says it counts denied USER requests, and why")
+        check("denied" in rb_spec["displayName"].lower() and "user" in rb_spec["displayName"].lower(), "(i) the rbac rule's displayName speaks of denied users")
+        check(rb_074 != rb and rb_074.endswith(" OR " + OBJECT_ARM_RBAC_074 + ")"), "(i) the 0.1.74 where is the rendered one without the work_origin term")
+        # (a) customer 403s count in the rbac rule, whatever sa_dial says
+        for sd in (None, False, True):
+            err_case(f"(a) customer 403, sa_dial {sd}", snowplow_line("customer", sa_dial=sd), True, False)
+        db.load([log_row(now - dt.timedelta(seconds=i), snowplow_line("customer")) for i in range(21)])
+        check(db.count(rb) == 21 and db.count(rb) > rb_spec["threshold"],
+              f"(i)(a) 21 customer 403s: rbac {db.count(rb)} (above its threshold of {rb_spec['threshold']})")
+        # (b)(c) background 403s, sa_dial absent, false or TRUE: no rule
+        for origin in ("refresher", "cohort-seed", "background", "prewarm-path", "prewarm-engine-boot", "unknown"):
+            for sd in (None, False, True):
+                err_case(f"(b) {origin} 403, sa_dial {sd}", snowplow_line(origin, sa_dial=sd), False, False)
+        err_case("(b) a 403 with no work_origin key and no sa_dial", {"level": "WARN", "msg": "x", "err": {"status": 403, "reason": "Forbidden", "msg_sha256": "3f7a91c04b2e"}}, False, False)
+        # (e) other statuses: neither (504 and 429 stay the timeouts rule's)
+        for st, rs in ((200, "OK"), (401, "Unauthorized"), (404, "NotFound"), (500, "InternalError")):
+            for origin, sa in (("customer", True), ("refresher", True), ("customer", None)):
+                err_case(f"(e) {origin} status {st}, sa_dial {sa}", snowplow_line(origin, st, sa, rs), False, False)
+        for st, rs in ((504, "GatewayTimeout"), (429, "TooManyRequests")):
+            err_case(f"(e) refresher status {st}: timeouts only", snowplow_line("refresher", st, True, rs), False, True)
+        err_case("(e) a customer 403 from another service", snowplow_line("customer"), False, False, service="some-other-service")
+        err_case("(e) a customer 403 under another telemetry.source", snowplow_line("customer"), False, False, source="k8s-events")
+        # (f) control: 0.1.74's where counted the background rows
+        db.load([log_row(now - dt.timedelta(minutes=1), snowplow_line(o, sa_dial=sd)) for o in ("refresher", "cohort-seed", "background")
+                 for sd in (None, False, True)])
+        check(db.count(rb_074) == 9 and db.count(rb) == 0,
+              f"(i)(f) control: 9 background 403s: the 0.1.74 where counted {db.count(rb_074)}, the 0.1.75 where {db.count(rb)}")
+        db.load([log_row(now - dt.timedelta(minutes=1), snowplow_line("customer", sa_dial=sd)) for sd in (None, False, True)])
+        check(db.count(rb_074) == 3 and db.count(rb) == 3, f"(i)(f) control: customer 403s are counted by both wheres ({db.count(rb_074)}, {db.count(rb)})")
         # a flood of ordinary snowplow lines, no error among them, counts nothing
         db.load([log_row(now - dt.timedelta(seconds=i), {"level": "INFO", "msg": "api call response", "status": 200}) for i in range(200)])
         check(db.count(rb) == 0 and db.count(to) == 0, "(g) 200 ordinary snowplow lines count nothing")

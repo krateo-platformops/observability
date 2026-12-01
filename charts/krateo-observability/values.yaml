@@ -801,16 +801,18 @@ defaultAlerts:
     # OBJECT `err` {status, reason, msg_sha256, service_accounts} and never the Status text, so the text arms
     # cannot see them. Snowplow's own faults stay strings and the text arms still match them. Needs a
     # snowplow release that writes `err` this way (1.12.88 or later, krateo.io/requires-snowplow); before it
-    # the arm matches nothing.
+    # the arm matches nothing. From 0.1.75 the snowplow arm also requires work_origin = 'customer' (a real
+    # user's request): the other origins are snowplow's own background work, refused for identities that
+    # legitimately lack access.
     - name: sre-rbac-denied-burst
       tier: extended
       signal: containerLogs
-      displayName: Authorization failures elevated
-      where: 'ResourceAttributes[''telemetry.source''] = '''' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND (positionCaseInsensitive(Body, ''is forbidden: user'') > 0 OR positionCaseInsensitive(Body, ''permission denied'') > 0 OR position(Body, ''AccessDenied'') > 0 OR (ServiceName = ''snowplow'' AND JSONType(Body, ''err'') = ''Object'' AND JSONExtractInt(Body, ''err'', ''status'') = 403))'
+      displayName: Users are being denied access
+      where: 'ResourceAttributes[''telemetry.source''] = '''' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND (positionCaseInsensitive(Body, ''is forbidden: user'') > 0 OR positionCaseInsensitive(Body, ''permission denied'') > 0 OR position(Body, ''AccessDenied'') > 0 OR (ServiceName = ''snowplow'' AND JSONType(Body, ''err'') = ''Object'' AND JSONExtractInt(Body, ''err'', ''status'') = 403 AND JSONExtractString(Body, ''work_origin'') = ''customer''))'
       threshold: 20
       thresholdType: above
       interval: 15m
-      description: Many requests are being refused for missing permissions.
+      description: "Many requests are being refused for missing permissions. For snowplow this counts denied USER requests only (work_origin customer), not its own background work: warm-up and refresh are denied by its per-identity re-check for identities that legitimately lack access, which is steady state."
     # The last arm of the where reads snowplow's error shape: its log lines carry an apiserver Status as the
     # OBJECT `err` {status, reason, msg_sha256, service_accounts} and never the Status text, so the text arms
     # cannot see them. Snowplow's own faults stay strings and the text arms still match them. Needs a
