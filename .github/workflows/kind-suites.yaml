@@ -101,7 +101,7 @@ jobs:
     #   0.1.70 (HyperDX 2.46.0, d9e9e9d): the release just before 0.1.72, so the one change 0.1.72 makes:
     #     gateway-writer (the ClickHouse user and its env entry) and sandbox-verdict (the sandbox-reader user, its
     #     env entry and profile, and the /sandbox-verdict HTTP rule) and billing-views (the billing-mv-definer user and
-    #     its env entry, the ingest profile and otel_writer moving to it, six startup scripts) roll ClickHouse once
+    #     its env entry and localhost-only networks, the ingest profile gateway-writer runs under, six startup scripts) roll ClickHouse once
     #     together; HyperDX, MongoDB and Keeper stay. Every other entry gains the same change with its own.
     strategy:
       fail-fast: false

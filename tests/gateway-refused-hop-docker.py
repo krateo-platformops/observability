@@ -91,7 +91,7 @@ def test_config(relay):
     pipes = {p: copy.deepcopy(svc[p]) for p in PIPES}
     used = {x for p in pipes.values() for x in p.get("processors", [])}
     for p in pipes.values():
-        p["exporters"] = [{"clickhouse/audit": "file/audit", "clickhouse": "file/metrics"}.get(e, e) for e in p["exporters"]]
+        p["exporters"] = [{"clickhouse/audit": "file/audit", "clickhouse": "file/metrics", "clickhouse/metrics": "file/metrics"}.get(e, e) for e in p["exporters"]]
     if "k8sattributes" in used:
         raise SystemExit("a gateway pipeline uses k8sattributes: the test config would need the API server")
     return {
@@ -343,9 +343,9 @@ def main():
     rc, text = validate(cimage, child, "child")
     check(rc == 0, f"the child config validates ({text[-300:] or 'no output'})")
     sub = copy.deepcopy(cfg)
-    sub["exporters"] = {k: v for k, v in relay["exporters"].items() if k in ("clickhouse", "clickhouse/audit")}
+    sub["exporters"] = {k: v for k, v in relay["exporters"].items() if k in ("clickhouse", "clickhouse/audit", "clickhouse/metrics")}
     for p in sub["service"]["pipelines"].values():
-        p["exporters"] = [{"file/audit": "clickhouse/audit", "file/metrics": "clickhouse"}.get(e, e) for e in p["exporters"]]
+        p["exporters"] = [{"file/audit": "clickhouse/audit", "file/metrics": "clickhouse/metrics"}.get(e, e) for e in p["exporters"]]
     sub["receivers"]["otlp"] = relay["receivers"]["otlp"]
     rc, text = validate(image, sub, "daemonset gateway pipelines")
     check(rc == 0, f"the daemonset's gateway pipelines validate with its own exporters ({text[-300:] or 'no output'})")

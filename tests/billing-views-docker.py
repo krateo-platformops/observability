@@ -5,9 +5,10 @@ What it holds (docs/billing-views.md is the contract):
   1. Render (helm template, default values): the startup scripts create the databases and the two target tables
      (their owners' DDL, IF NOT EXISTS) BEFORE the three views, every view is DEFINER = `billing-mv-definer` with
      SQL SECURITY DEFINER and is gated on its source table by a `condition`; the user billing-mv-definer has ONE
-     grants item with exactly SELECT on the two source tables and INSERT on the two targets; otel_writer and
-     gateway-writer run under the profile `ingest` (`default` plus materialized_views_ignore_errors = 1); the Secret
-     and the env variable are wired like every other user's.
+     grants item with exactly SELECT on the two source tables and INSERT on the two targets and `networks` limited
+     to ::1 and 127.0.0.1 (it never logs in); ONLY gateway-writer (metrics only) runs under the profile `ingest`
+     (`default` plus materialized_views_ignore_errors = 1), otel_writer stays on `default`; the Secret and the env
+     variable are wired like every other user's.
   2. Start clickhouse/clickhouse-server:26.10.3.7 with the rendered users.d and startup scripts and prove, with the
      exporter's real DDL for the metric tables and rows inserted AS otel_writer and AS gateway-writer:
        - a first start, before the collectors made the metric tables, skips the views (no error) and still makes
@@ -22,12 +23,16 @@ What it holds (docs/billing-views.md is the contract):
          OPTIMIZE FINAL (the later insert wins); rows that differ only by a dimension, a resource or a time do not;
        - health rows land in cmp.health_records with the status as an Enum8 and the latest status per component by
          argMax(status, checked_at); an unknown status becomes Unknown;
-       - a failing view does not stop ingestion: with the target dropped, renamed, or its INSERT grant revoked, the
-         source INSERT still succeeds as otel_writer and as gateway-writer and the source row is stored; the same
-         INSERT FAILS for a user without the setting and for otel_writer with the setting turned off per query (so
-         the setting, and nothing else, is what saves it); the views work again once the target is back;
+       - a failing METRIC view does not stop ingestion: with the target dropped, renamed or replaced, the source
+         INSERT still succeeds as gateway-writer (its profile) and as otel_writer WITH the per-connection setting
+         materialized_views_ignore_errors=1 (what the host collectors' metrics exporter sends), and the source row is
+         stored; the SAME insert as otel_writer WITHOUT the setting FAILS (so audit and trace inserts stay strict), as
+         does it for `default` and with the setting turned off per query; the views work again once the target is back;
+       - an insert into default.krateo_audit (the audit view's source table, which otel_writer feeds) FAILS while its
+         view's target is broken, and works again once the target is back;
        - billing-mv-definer holds exactly its four grants and cannot do anything else; the inserters cannot write
-         the targets; the views' create_table_query says SQL SECURITY DEFINER with that user.
+         the targets; the views' create_table_query says SQL SECURITY DEFINER with that user; the views still write
+         with the definer limited to localhost, and a network login as the definer is refused.
 
 Needs docker, helm with the chart's dependency built, PyYAML.
 Run: python3 tests/billing-views-docker.py [repo-root]
@@ -204,12 +209,16 @@ def check_render(root, docs):
     u = users.get(DEFINER, {})
     g = u.get("grants") or []
     check(u.get("password_sha256_hex") == {"@from_env": DEFINER_ENV} and u.get("profile") == "default"
-          and set(u) == {"password_sha256_hex", "profile", "grants"}, f"{DEFINER}: password from {DEFINER_ENV}, profile default, no other key")
+          and set(u) == {"password_sha256_hex", "profile", "grants", "networks"},
+          f"{DEFINER}: password from {DEFINER_ENV}, profile default, grants and networks, no other key")
+    check(u.get("networks") == {"ip": ["::1", "127.0.0.1"]}, f"{DEFINER}: networks are ::1 and 127.0.0.1, two ip items (it is only ever a DEFINER)")
     check(len(g) == 1 and set(g[0]) == {"query"} and g[0]["query"].count("GRANT") == 1, f"{DEFINER}: ONE grants item, ONE statement")
     check(profiles.get("ingest") == {"profile": "default", "materialized_views_ignore_errors": 1},
           "the profile ingest is `default` plus materialized_views_ignore_errors = 1 and nothing else")
-    check(sorted(n for n, x in users.items() if x.get("profile") == "ingest") == ["gateway-writer", "otel_writer"],
-          "exactly otel_writer and gateway-writer run under the profile ingest")
+    check(sorted(n for n, x in users.items() if x.get("profile") == "ingest") == ["gateway-writer"],
+          "exactly gateway-writer (metrics only) runs under the profile ingest")
+    check(users.get("otel_writer", {}).get("profile") == "default",
+          "otel_writer stays on the default profile: its audit and trace views must fail an insert they cannot serve")
     env = {e["name"]: e for e in spec["containerTemplate"]["env"]}
     check(((env.get(DEFINER_ENV) or {}).get("valueFrom") or {}).get("secretKeyRef") == {"name": DEFINER, "key": "password_sha256_hex"},
           f"env {DEFINER_ENV} reads Secret {DEFINER}/password_sha256_hex")
@@ -453,10 +462,16 @@ def run_checks(srv, sv, scripts):
     srv.cli("OPTIMIZE TABLE cmp.health_records FINAL")
     check(n(srv, "SELECT count() FROM cmp.health_records WHERE component = 'dup'") == "1", "the same health row twice is one record after OPTIMIZE FINAL")
 
-    print("\n== a failing view must not stop ingestion")
+    print("\n== a failing METRIC view must not stop ingestion; an audit view must")
+    MV_OFF = ("--materialized_views_ignore_errors=1",)  # the per-connection setting the collectors' metrics exporter sends in its DSN
+    check(srv.s("SELECT getSetting('materialized_views_ignore_errors')", "gateway-writer") == "true",
+          "gateway-writer: materialized_views_ignore_errors is on in its profile (it writes metrics only)")
+    check(srv.s("SELECT getSetting('materialized_views_ignore_errors')", "otel_writer") == "false",
+          "otel_writer: the setting is OFF in its profile (audit and trace inserts stay strict)")
+    check(srv.cli("SELECT getSetting('materialized_views_ignore_errors')", "otel_writer", settings=MV_OFF) == (True, "true"),
+          "otel_writer: the per-connection setting is accepted and takes effect (what the metrics exporter's DSN sets)")
+    q_ = "SELECT getSetting('readonly'), getSetting('max_execution_time'), getSetting('max_threads'), getSetting('max_memory_usage')"
     for u in ("otel_writer", "gateway-writer"):
-        check(srv.s("SELECT getSetting('materialized_views_ignore_errors')", u) == "true", f"{u}: materialized_views_ignore_errors is on in its profile")
-        q_ = "SELECT getSetting('readonly'), getSetting('max_execution_time'), getSetting('max_threads'), getSetting('max_memory_usage')"
         check(srv.s(q_, u) == srv.s(q_),
               f"{u}: the profile inherits `default` (readonly, time, threads and memory limits as default's)")
     check(srv.s("SELECT getSetting('materialized_views_ignore_errors')") == "false", "(control) `default` does not have the setting on")
@@ -470,8 +485,8 @@ def run_checks(srv, sv, scripts):
         g = prow(sv, GAUGE, "svc-b", gauge_metric, "count", "gauge", T, 1, rid="ie")
         sm = prow(sv, SUM, "svc-b", sum_metric, "1", "counter", T, 1, rid="ie")
         h = prow_health(sv, "svc-b", f"ie-{gauge_metric}", "OK", T)
-        res = srv.plant([g, h], "otel_writer") + srv.plant([sm], "gateway-writer")
-        check(all(ok for ok, _ in res), f"{label}: the INSERT succeeds as otel_writer (gauge and health) and gateway-writer (counter) ({res})")
+        res = srv.plant([g, h], "otel_writer", settings=MV_OFF) + srv.plant([sm], "gateway-writer")
+        check(all(ok for ok, _ in res), f"{label}: the metric INSERT succeeds as otel_writer WITH the per-connection setting (gauge and health) and as gateway-writer (counter) ({res})")
         check(srv.s(f"SELECT count() FROM default.{GAUGE} WHERE MetricName = 'krateo.usage.{gauge_metric}'") == "1"
               and srv.s(f"SELECT count() FROM default.{GAUGE} WHERE MetricName = 'krateo.service.health.status' AND Attributes['krateo.health.component'] = 'ie-{gauge_metric}'") == "1"
               and srv.s(f"SELECT count() FROM default.{SUM} WHERE MetricName = 'krateo.usage.{sum_metric}'") == "1",
@@ -481,9 +496,12 @@ def run_checks(srv, sv, scripts):
         off = srv.plant([prow(sv, GAUGE, "svc-b", gauge_metric + ".off", "count", "gauge", T, 1, rid="ie")], "otel_writer",
                         settings=("--materialized_views_ignore_errors=0",))[0]
         check(off[0] is False, f"{label}: (control) otel_writer with the setting turned off for the query fails ({off[1]})")
+        strict = srv.plant([g, h], "otel_writer")
+        check(all(ok is False for ok, _ in strict),
+              f"{label}: (control) the SAME metric insert as otel_writer WITHOUT the setting FAILS, so audit-type inserts stay strict ({strict})")
         for s_ in fix_sql:
             check(srv.cli(s_)[0], f"(fix) {s_}")
-        srv.plant([prow(sv, GAUGE, "svc-b", gauge_metric + ".after", "count", "gauge", T, 1, rid="ie")], "otel_writer")
+        srv.plant([prow(sv, GAUGE, "svc-b", gauge_metric + ".after", "count", "gauge", T, 1, rid="ie")], "otel_writer", settings=MV_OFF)
         return srv.s(f"SELECT count() FROM showback.usage_records WHERE metric = '{gauge_metric}.after'")
 
     usage_ddl = next(x["query"] for x in scripts if "EXISTS showback.usage_records " in x["query"])
@@ -503,6 +521,24 @@ def run_checks(srv, sv, scripts):
                    [f"DROP TABLE showback.usage_records {no_dep}", bad], [f"DROP TABLE showback.usage_records {no_dep}", usage_ddl],
                    "ie.bad", "ie.badsum")
     check(after == "1", f"the incompatible target replaced by the real one: rows copy again ({after})")
+
+    print("\n== an audit view stays strict: its source insert FAILS while its target is broken")
+    # default.krateo_audit is the table otel_writer feeds (the clickhouse/audit exporter) and the WORM view hangs off; a stand-in
+    # target and a view with no definer, as the audit-worm chart creates it, are enough to prove the insert's behaviour.
+    audit_target = "CREATE TABLE IF NOT EXISTS default.krateo_audit_worm_target (x UInt8) ENGINE = MergeTree ORDER BY x"
+    audit_ins = lambda u, st=(): srv.cli("INSERT INTO default.krateo_audit FORMAT JSONEachRow", u, '{"x":1}\n', st)
+    for s_ in (audit_target, "CREATE MATERIALIZED VIEW IF NOT EXISTS default.krateo_audit_worm_mv TO default.krateo_audit_worm_target AS SELECT x FROM default.krateo_audit"):
+        check(srv.cli(s_)[0], f"(setup) {s_[:90]}")
+    r = audit_ins("otel_writer")
+    check(r[0] and srv.s("SELECT count() FROM default.krateo_audit_worm_target") == "1", f"(control) with its target in place an audit insert as otel_writer works and the view copies the row ({r})")
+    check(srv.cli("DROP TABLE default.krateo_audit_worm_target SETTINGS check_table_dependencies = 0")[0], "(break) the audit view's target dropped")
+    r = audit_ins("otel_writer")
+    check(r[0] is False, f"an insert into the audit source table as otel_writer FAILS while the view's target is broken, so the collector retries ({r[1]})")
+    r = audit_ins("otel_writer", MV_OFF)
+    check(r[0] is True, f"(control) the per-connection setting WOULD have hidden that failure, which is why only the metrics exporter sends it ({r})")
+    check(srv.cli(audit_target)[0], "(fix) the audit view's target is back")
+    r = audit_ins("otel_writer")
+    check(r[0] is True, f"after the target is back the audit insert works again ({r})")
 
     print("\n== billing-mv-definer holds exactly its grants")
     got = srv.s("SHOW GRANTS", DEFINER).split("\n")
@@ -542,6 +578,26 @@ def run_checks(srv, sv, scripts):
         check(r[0] is False and r[1] == "497", f"{u}: cannot read usage_records ({r[1]})")
     r = srv.cli("INSERT INTO cmp.health_records FORMAT JSONEachRow", "otel_writer", '{"record_id":"x","org":"o","tenant":"t","service":"s","component":"c","status":"OK","reason":""}\n')
     check(r[0] is False and r[1] == "497", f"otel_writer: cannot write health_records itself ({r[1]})")
+
+    print("\n== billing-mv-definer is only a DEFINER: localhost only, and the views still write")
+    check(srv.s("SELECT arraySort(host_ip) FROM system.users WHERE name = 'billing-mv-definer'") == "['127.0.0.1','::1']",
+          "system.users: billing-mv-definer's host_ip is exactly 127.0.0.1 and ::1")
+    check(srv.cli("SELECT currentUser()", DEFINER) == (True, DEFINER), f"{DEFINER} still logs in from inside the server (localhost)")
+    ip = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", srv.name], capture_output=True, text=True).stdout.strip()
+
+    def from_other_container(user):
+        p = subprocess.run(["docker", "run", "--rm", "--entrypoint", "clickhouse-client", IMAGE, "--host", ip, "--user", user,
+                            "--password", srv.pws[user], "-q", "SELECT currentUser()"], capture_output=True, text=True)
+        m = re.search(r"Code: (\d+)", p.stderr)
+        return (True, p.stdout.strip()) if p.returncode == 0 else (False, m.group(1) if m else p.stderr[:200])
+    check(bool(ip) and from_other_container("otel_writer") == (True, "otel_writer"),
+          "(control) another container reaches the server over the network as otel_writer")
+    r = from_other_container(DEFINER)
+    check(r == (False, "516"), f"a network login as {DEFINER} with the right password is refused (516) ({r})")
+    t_new = T + dt.timedelta(minutes=5)
+    srv.plant([prow(sv, GAUGE, "svc-net", "net.check", "count", "gauge", t_new, 7)], "otel_writer", settings=MV_OFF)
+    check(srv.s("SELECT count() FROM showback.usage_records WHERE service = 'svc-net' AND metric = 'net.check'") == "1",
+          f"the views still write usage_records with {DEFINER} limited to localhost")
 
 
 def main():

@@ -671,9 +671,10 @@ BILLING_OBJECTS = ["DATABASE showback", "TABLE showback.usage_records", "TABLE c
 def _strip_billing_views(old, new):
     """0.1.72 (the billing views). containerTemplate.env gains CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256 (Secret
     billing-mv-definer, key password_sha256_hex); extraUsersConfig.users gains billing-mv-definer (@from_env hash, profile
-    default, ONE grants item: SELECT on the two source metric tables, INSERT on the two targets); extraUsersConfig.profiles
-    gains ingest (`default` plus materialized_views_ignore_errors 1); otel_writer moves from profile default to ingest (and
-    gateway-writer is on it from the start, checked by its own change); extraConfig.startup_scripts.scripts keeps the old
+    default, networks ::1 and 127.0.0.1 as two ip items, ONE grants item: SELECT on the two source metric tables, INSERT on
+    the two targets); extraUsersConfig.profiles gains ingest (`default` plus materialized_views_ignore_errors 1), which only
+    gateway-writer runs under (checked by its own change); otel_writer stays on profile default (it also feeds the audit and
+    trace views, whose failure must fail the insert); extraConfig.startup_scripts.scripts keeps the old
     list and gains exactly six CREATE ... IF NOT EXISTS after it: the showback database, the two target tables and the three
     views (each view DEFINER = billing-mv-definer SQL SECURITY DEFINER, gated by a condition, excluding run-tagged,
     sandbox-namespace and tenant-less rows). The statements' text is held by tests/billing-views-docker.py."""
@@ -701,8 +702,10 @@ def _strip_billing_views(old, new):
             problems.append(f"users.billing-mv-definer password/profile is {json.dumps({k: u.get(k) for k in ('password_sha256_hex', 'profile')})}")
         if u.get("grants") != [{"query": BILLING_GRANT}]:
             problems.append(f"users.billing-mv-definer.grants is {json.dumps(u.get('grants'))[:200]}, want one item: {BILLING_GRANT}")
-        if set(u) - {"password_sha256_hex", "profile", "grants"}:
-            problems.append(f"users.billing-mv-definer has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants'})}")
+        if u.get("networks") != {"ip": ["::1", "127.0.0.1"]}:
+            problems.append(f"users.billing-mv-definer.networks is {json.dumps(u.get('networks'))}, want {{\"ip\": [\"::1\", \"127.0.0.1\"]}} (it never logs in)")
+        if set(u) - {"password_sha256_hex", "profile", "grants", "networks"}:
+            problems.append(f"users.billing-mv-definer has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants', 'networks'})}")
     old_prof = (ost.get("extraUsersConfig") or {}).get("profiles") or {}
     new_prof = (nst.get("extraUsersConfig") or {}).get("profiles") or {}
     gained_p = sorted(p for p in set(new_prof) - set(old_prof) if p == "ingest" or p not in KNOWN_PROFILES)
@@ -711,8 +714,8 @@ def _strip_billing_views(old, new):
     elif new_prof["ingest"] != INGEST_PROFILE:
         problems.append(f"profiles.ingest is {json.dumps(new_prof['ingest'])[:200]}, want {json.dumps(INGEST_PROFILE)}")
     ow_old, ow_new = old_users.get("otel_writer"), new_users.get("otel_writer")
-    if not ow_old or not ow_new or ow_old.get("profile") != "default" or ow_new.get("profile") != "ingest":
-        problems.append(f"users.otel_writer.profile is {(ow_old or {}).get('profile')!r} -> {(ow_new or {}).get('profile')!r}, want 'default' -> 'ingest'")
+    if not ow_old or not ow_new or ow_old.get("profile") != "default" or ow_new.get("profile") != "default":
+        problems.append(f"users.otel_writer.profile is {(ow_old or {}).get('profile')!r} -> {(ow_new or {}).get('profile')!r}, want 'default' -> 'default' (unchanged)")
     old_sc = ((ost.get("extraConfig") or {}).get("startup_scripts") or {}).get("scripts") or []
     new_sc = ((nst.get("extraConfig") or {}).get("startup_scripts") or {}).get("scripts") or []
     got = [re.match(r"CREATE (.+?) IF NOT EXISTS (\S+)", x.get("query", "")) for x in new_sc[len(old_sc):]]
@@ -734,7 +737,6 @@ def _strip_billing_views(old, new):
         new["containerTemplate"]["env"] = [e for e in new_env if e.get("name") != BILLING_ENV]
         del new["settings"]["extraUsersConfig"]["users"]["billing-mv-definer"]
         del new["settings"]["extraUsersConfig"]["profiles"]["ingest"]
-        new["settings"]["extraUsersConfig"]["users"]["otel_writer"]["profile"] = "default"
         new["settings"]["extraConfig"]["startup_scripts"]["scripts"] = new_sc[:len(old_sc)]
     return problems
 
@@ -906,13 +908,14 @@ def self_test():
                 view("showback.mv_otel_usage_gauge", "otel_metrics_gauge"), view("showback.mv_otel_usage_sum", "otel_metrics_sum"),
                 view("cmp.mv_otel_health", "otel_metrics_gauge")]
 
-    def bl_apply(n, env=True, user=True, profile=True, writer=True, scripts=True):
+    def bl_apply(n, env=True, user=True, profile=True, writer=False, scripts=True):
         if env:
             n["containerTemplate"]["env"].append({"name": BILLING_ENV, "valueFrom": {"secretKeyRef": {
                 "name": "billing-mv-definer", "key": "password_sha256_hex"}}})
         if user:
             n["settings"]["extraUsersConfig"]["users"]["billing-mv-definer"] = {
-                "password_sha256_hex": {"@from_env": BILLING_ENV}, "profile": "default", "grants": [{"query": BILLING_GRANT}]}
+                "password_sha256_hex": {"@from_env": BILLING_ENV}, "networks": {"ip": ["::1", "127.0.0.1"]}, "profile": "default",
+                "grants": [{"query": BILLING_GRANT}]}
         if profile:
             n["settings"]["extraUsersConfig"]["profiles"]["ingest"] = copy.deepcopy(INGEST_PROFILE)
         if writer:
@@ -1044,7 +1047,10 @@ def self_test():
         ("billing-views: the env entry reads another Secret", "clickhouse", ch_old, bl_new(lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "gateway-writer"})), BL, False),
         ("billing-views: the ingest profile without the setting", "clickhouse", ch_old, bl_new(lambda n: n["settings"]["extraUsersConfig"]["profiles"]["ingest"].update({"materialized_views_ignore_errors": 0})), BL, False),
         ("billing-views: the ingest profile with another setting", "clickhouse", ch_old, bl_new(lambda n: n["settings"]["extraUsersConfig"]["profiles"]["ingest"].update({"max_threads": 1})), BL, False),
-        ("billing-views: otel_writer not moved to ingest", "clickhouse", ch_old, bl_new(writer=False), BL, False),
+        ("billing-views: otel_writer moved onto ingest (its audit and trace views would stop failing its inserts)", "clickhouse", ch_old, bl_new(writer=True), BL, False),
+        ("billing-views: the definer without its localhost-only networks", "clickhouse", ch_old, bl_new(lambda n: blu(n).pop("networks")), BL, False),
+        ("billing-views: the definer open to every address", "clickhouse", ch_old, bl_new(lambda n: blu(n).update({"networks": {"ip": "::/0"}})), BL, False),
+        ("billing-views: the definer with one ip item only", "clickhouse", ch_old, bl_new(lambda n: blu(n).update({"networks": {"ip": ["::1"]}})), BL, False),
         ("billing-views: otel_writer on another profile", "clickhouse", ch_old, bl_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["otel_writer"].update({"profile": "analyst"})), BL, False),
         ("billing-views: otel_writer's grants also changed", "clickhouse", ch_old, bl_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["otel_writer"].update({"grants": [{"query": "GRANT ALL ON *.*"}]})), BL, False),
         ("billing-views: a view without its DEFINER", "clickhouse", ch_old, bl_new(lambda n: scr(n)[4].update({"query": scr(n)[4]["query"].replace("SQL SECURITY DEFINER", "SQL SECURITY INVOKER")})), BL, False),

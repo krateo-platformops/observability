@@ -187,8 +187,10 @@ top-level `global` propagates into clickstack and all its subcharts
 - **`billing-mv-definer`, the billing views' definer** (`0.1.72`): profile `default`, ONE grant statement,
   `GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, INSERT ON showback.usage_records, INSERT ON cmp.health_records`.
   The three materialized views in [billing-views.md](billing-views.md) run as it. Secret `billing-mv-definer` (same keys as the others),
-  read by `CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256` alone. `otel_writer` and `gateway-writer` run under the new profile `ingest`
-  (`default` plus `materialized_views_ignore_errors = 1`). The startup scripts also create the database `showback` and the two target tables
+  read by `CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256` alone. `networks` limits it to `::1` and `127.0.0.1` (two `ip` items): it is only a
+  DEFINER and never logs in. `gateway-writer` runs under the new profile `ingest`
+  (`default` plus `materialized_views_ignore_errors = 1`); `otel_writer` stays on `default` and the host collectors' metrics exporter sets the
+  same value on its own connection (see [billing-views.md](billing-views.md)). The startup scripts also create the database `showback` and the two target tables
   `IF NOT EXISTS`, ahead of the views.
 - **`chlog-writer`, the tenant log shipper's user** (`0.1.63`): profile `default`, ONE grant statement,
   `GRANT INSERT ON default.otel_logs`. It is the credential of otel-collector-daemonset's `tenantShipper`

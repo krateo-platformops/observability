@@ -46,9 +46,10 @@ What it holds:
          after /events: GET /sandbox-verdict, a predefined_query_handler whose query is files/sandbox-verdict.sql;
          and, for the billing views, spec.containerTemplate.env gains CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256 (secretKeyRef
          billing-mv-definer / password_sha256_hex), extraUsersConfig.users gains billing-mv-definer (@from_env hash, profile
-         default, ONE grants item: SELECT on the two source metric tables, INSERT on the two targets), extraUsersConfig.profiles
-         gains ingest (`default` plus materialized_views_ignore_errors = 1), users.otel_writer.profile and
-         users.gateway-writer.profile move from default to ingest (nothing else of those users changes), and
+         default, networks ::1 and 127.0.0.1 (two ip items), ONE grants item: SELECT on the two source metric tables, INSERT on
+         the two targets), extraUsersConfig.profiles gains ingest (`default` plus materialized_views_ignore_errors = 1) that
+         ONLY gateway-writer runs under (otel_writer keeps profile default: it also feeds the audit and trace views, which must
+         fail their insert, so nothing of otel_writer changes), and
          extraConfig.startup_scripts.scripts keeps its first script (the cmp database) and gains exactly six after it: the
          showback database, the two target tables and the three views (every one CREATE ... IF NOT EXISTS; the DDL itself is
          held by tests/billing-views-docker.py);
@@ -306,7 +307,7 @@ def main():
                                         "SELECT ON default.otel_metrics_histogram"}],
                    "databases": {"default": {"otel_metrics_histogram": {"filter": "startsWith(MetricName, 'krateo.usage.')"}}}}
         BM_ENV = "CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256"
-        BM_USER = {"password_sha256_hex": {"@from_env": BM_ENV}, "profile": "default",
+        BM_USER = {"password_sha256_hex": {"@from_env": BM_ENV}, "networks": {"ip": ["::1", "127.0.0.1"]}, "profile": "default",
                    "grants": [{"query": "GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, "
                                         "INSERT ON showback.usage_records, INSERT ON cmp.health_records"}]}
         INGEST = {"profile": "default", "materialized_views_ignore_errors": 1}
@@ -351,7 +352,6 @@ def main():
                      "name": "billing-mv-definer", "key": "password_sha256_hex"}}}),
                  ".spec.settings.extraUsersConfig.users.billing-mv-definer": (None, BM_USER),
                  ".spec.settings.extraUsersConfig.profiles.ingest": (None, INGEST),
-                 ".spec.settings.extraUsersConfig.users.otel_writer.profile": ("default", "ingest"),
                  SCRIPTS: (old_scripts, new_scripts),
                  RULES: (old_rules, new_rules)},
         }
@@ -440,8 +440,8 @@ def main():
                 ("the ingest profile without the setting that matters",
                  ["clickstack.clickhouse.cluster.spec.settings.extraUsersConfig.profiles.ingest.materialized_views_ignore_errors=0"],
                  ".spec.settings.extraUsersConfig.profiles.ingest"),
-                ("otel_writer back on the default profile",
-                 ["clickstack.clickhouse.cluster.spec.settings.extraUsersConfig.users.otel_writer.profile=default"],
+                ("otel_writer moved onto the ingest profile (audit and trace views would stop failing its inserts)",
+                 ["clickstack.clickhouse.cluster.spec.settings.extraUsersConfig.users.otel_writer.profile=ingest"],
                  ".spec.settings.extraUsersConfig.users.otel_writer.profile"),
                 ("a billing view script changed (the list is compared whole)",
                  ["clickstack.clickhouse.cluster.spec.settings.extraConfig.startup_scripts.scripts[0].query=SELECT 1"],

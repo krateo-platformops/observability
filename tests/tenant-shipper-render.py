@@ -173,6 +173,27 @@ def base_chart(root, tmp):
     return Chart(dest / CHART)
 
 
+def without_metrics_exporter(text):
+    """The render as objects, minus the ONE intended difference of 0.1.45 against a base that predates it: the metrics
+    pipelines' own exporter instance clickhouse/metrics (the pipelines go back to `clickhouse`, the instance is dropped) and
+    the config checksum that changes with it. Nothing else is touched, so any other difference still shows."""
+    out = []
+    for d in yaml.safe_load_all(text):
+        if not d:
+            continue
+        if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
+            relay = yaml.safe_load(d["data"]["relay"])
+            relay["exporters"].pop("clickhouse/metrics", None)
+            for p in relay["service"]["pipelines"].values():
+                p["exporters"] = ["clickhouse" if e == "clickhouse/metrics" else e for e in p["exporters"]]
+            d["data"]["relay"] = relay
+        ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
+        if ann:
+            ann.pop("checksum/config", None)
+        out.append(d)
+    return out
+
+
 def test_identity(root, new, tmp):
     base = base_chart(root, tmp)
     if base is None:
@@ -181,7 +202,11 @@ def test_identity(root, new, tmp):
                                  ("auditCollector on", {"auditCollector": {"enabled": True}}, ()),
                                  ("child mode", None, (root / CHILD,))):
         a, b = base.render(values, files=files), new.render(values, files=files)
-        ok = a.returncode == 0 and b.returncode == 0 and a.stdout.replace(str(base.path), "X") == b.stdout.replace(str(new.path), "X")
+        ta, tb = a.stdout.replace(str(base.path), "X"), b.stdout.replace(str(new.path), "X")
+        ok = a.returncode == 0 and b.returncode == 0 and ta == tb
+        if not ok and a.returncode == 0 and b.returncode == 0 and "clickhouse/metrics" not in ta and "clickhouse/metrics" in tb:
+            # The base predates the metrics exporter instance (0.1.45): equal once exactly that is undone.
+            ok = without_metrics_exporter(ta) == without_metrics_exporter(tb)
         lines = len(a.stdout.splitlines())
         check(ok and lines > 100, f"{label}: the render is byte for byte the base revision's ({lines} lines; "
               f"base rc={a.returncode}, new rc={b.returncode})")

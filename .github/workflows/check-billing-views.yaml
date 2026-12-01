@@ -3,8 +3,10 @@
 # as otel_writer and gateway-writer. Production usage and health rows land with the right fields; a row with a
 # krateo.sandbox.run_id, a row from a svc-sbx-* namespace and a row without a tenant never do (each beside a
 # production twin that does); the same source row twice is one record after OPTIMIZE FINAL; ingestion survives a
-# dropped, renamed or incompatible target (materialized_views_ignore_errors, with controls that fail without it);
-# billing-mv-definer holds exactly its four grants; the views are SQL SECURITY DEFINER; no backfill.
+# dropped, renamed or incompatible target for METRIC inserts only (gateway-writer, and otel_writer with the per-connection
+# materialized_views_ignore_errors, with controls that fail without it); an audit view's source insert still fails while its
+# target is broken; billing-mv-definer holds exactly its four grants, logs in from localhost only, and the views are SQL
+# SECURITY DEFINER; no backfill.
 #
 # A separate workflow, like check-sandbox-verdict: lint.yaml is the org-wide canonical chart lint.
 

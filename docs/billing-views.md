@@ -111,23 +111,44 @@ GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum,
 
 No CREATE, ALTER, DROP or TRUNCATE, no SELECT on the targets, nothing on logs, traces, `krateo_audit` or the
 histogram table. Its Secret `billing-mv-definer` (username, password, password_sha256_hex) is generated once and
-kept, read by `CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256` alone. Nothing logs in as it, but it is a normal password
-user like the others.
+kept, read by `CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256` alone. Nothing logs in as it: ClickHouse uses it only as
+`SQL SECURITY DEFINER`, so its `networks` allows localhost only, `::1` and `127.0.0.1` as two `ip` items (an IPv4 client
+is matched as `::ffff:127.0.0.1`, which `::1` does not cover; the closed `default` user does the same). A login as it
+from another address is refused, with the right password too, and the views still write. The test proves both.
 
 ## A failing view does not stop ingestion
 
 A materialized view that fails (its target dropped or renamed, a schema drift, a rejected type) fails the INSERT
 into its source table unless the inserting session says otherwise. The 2026-07 incident was inserts stopping, so
-`otel_writer` (the host collectors) and `gateway-writer` run under the profile `ingest`: `default` plus
-`materialized_views_ignore_errors = 1`. The source row is stored, the view's failure is logged
-(`system.text_log`), and billing misses that point until the target is back. The test breaks the target three ways
-(dropped, renamed, replaced by an incompatible table) and asserts that the INSERT succeeds as both users and the
-source row is stored; that the same INSERT fails for `default` and for `otel_writer` with the setting turned off
-per query (so the setting is what saves it); and that the views write again once the target is back.
+**metric** inserts run with `materialized_views_ignore_errors = 1`: the source row is stored, the view's failure is
+logged (`system.text_log`), and billing misses that point until the target is back. The setting is scoped to
+metric inserts ONLY, because it belongs to the inserting session and covers every view on the table it writes:
 
-The setting belongs to the inserting user, so it covers every materialized view on every table these two users
-write, including the audit and trace views that `otel_writer` also feeds. A failure of those views is now logged
-instead of failing the insert. Alert on view errors in `system.text_log` rather than on insert failures.
+- `gateway-writer` (the host OTLP gateway, which writes the three metric tables and nothing else) runs under the
+  profile `ingest`, `default` plus the setting.
+- `otel_writer` (the host collectors) stays on `default`: it also feeds the audit and trace views, and a broken
+  audit or trace view MUST fail its insert so the collector retries, never a silent gap in the WORM trail. The
+  collectors' **metrics** exporter alone carries the setting, as a dedicated exporter instance `clickhouse/metrics`
+  whose `connection_params` is `materialized_views_ignore_errors: "1"` (the exporter adds `connection_params` to the DSN,
+  and the ClickHouse client takes an unknown DSN key as a setting of the connection). Every metrics pipeline of
+  otel-collector-daemonset (0.1.45) and otel-collector-deployment (0.3.26) writes through it; logs, traces and the
+  audit exporter keep the plain exporters. The collectors' render tests hold that the setting is on that exporter only.
+
+The test breaks a metric view's target three ways (dropped, renamed, replaced by an incompatible table) and asserts
+that the INSERT succeeds as `gateway-writer` and as `otel_writer` WITH the per-connection setting and the source
+row is stored; that the SAME insert as `otel_writer` WITHOUT the setting fails (so audit-type inserts stay strict),
+as it does for `default` and with the setting turned off per query; and that the views write again once the target
+is back. It also proves the audit side: an INSERT into the source table of an audit view (`default.krateo_audit`, which
+`otel_writer` feeds) fails while that view's target is broken, and works again when the target is back.
+
+A failure of a billing view is only logged on the metric path. Alert on view errors in `system.text_log` rather than on
+insert failures.
+
+## Shadow rule: rating excludes `source = 'otel'` until cutover
+
+The views write rows with `source = 'otel'` beside the existing path's `source = 'adapter'`. Until the cutover,
+rating must **exclude `source = 'otel'`**, so nothing is rated twice. That rule belongs to the rating view's owner
+(showback); this chart provides the views only and changes no rating.
 
 ## No backfill
 
@@ -151,6 +172,6 @@ their rows.
 `tests/billing-views-docker.py` (workflow `check-billing-views`) renders the chart and starts ClickHouse 26.10.3.7
 with the rendered users and startup scripts: the first start without the metric tables, the views after the
 tables exist, no backfill, the fields of every kind of row, the exclusions with their controls, idempotence after
-`OPTIMIZE ... FINAL`, health with latest-status semantics, ingestion with a broken target, and the definer's
-exact grants and refusals. `tests/clickstack-render.py` holds the render against 0.1.70 to exactly these
+`OPTIMIZE ... FINAL`, health with latest-status semantics, ingestion with a broken metric target (and the audit side staying strict), and the definer's
+exact grants, its localhost-only networks and its refusals. `tests/clickstack-render.py` holds the render against 0.1.70 to exactly these
 additions, and the kind upgrade suite names the change `billing-views`.

@@ -109,7 +109,7 @@ USERS = {
                        "audit_readonly",
                        {**d("krateo_audit", "krateo_audit_worm", "krateo_audit_seal"),
                         "default.krateo_audit_worm_mv": "SHOW TABLES"}),
-    "otel_writer": ("CLICKHOUSE_USER_OTEL_WRITER_SHA256", "clickhouse-otel-writer-credentials", "ingest",
+    "otel_writer": ("CLICKHOUSE_USER_OTEL_WRITER_SHA256", "clickhouse-otel-writer-credentials", "default",
                     {**d(*OTEL_TABLES, privs="SELECT, INSERT, CREATE TABLE"),
                      "default.otel_traces_trace_id_ts_mv": "CREATE VIEW"}),
     "hyperdx": ("CLICKHOUSE_USER_HYPERDX_SHA256", "clickhouse-hyperdx-credentials", "hyperdx",
@@ -197,7 +197,8 @@ PROFILES = {
     "hyperdx": caps(60),
     "audit_readonly": {"readonly": 2},
     "exec_reader": caps(30, 4, 8, 4 * GiB, ro=0, cancel=False),
-    # The two telemetry inserters' profile (0.1.72): `default` plus one setting.
+    # gateway-writer's profile (0.1.72): `default` plus one setting. otel_writer stays on `default`: it also feeds
+    # the audit and trace views, whose failure must fail the insert.
     "ingest": {"profile": "default", "materialized_views_ignore_errors": 1},
     "sandbox_reader": {
         "readonly": 2, "cancel_http_readonly_queries_on_client_close": 1, "max_execution_time": 10, "max_threads": 2,
@@ -332,6 +333,13 @@ def check_render(root, docs):
                                        "grants": [{"query": "GRANT SELECT ON default.*, SELECT ON system.*, SHOW ACCESS ON *.*"}]},
           "exec_reader: no password, localhost only, SELECT and SHOW ACCESS")
     check([u for u, v in users.items() if "no_password" in v] == ["exec_reader"], "no other user is passwordless in the chart")
+    # billing-mv-definer is only ever a SQL SECURITY DEFINER, never a login: localhost only, two ip items.
+    check(users.get("billing-mv-definer", {}).get("networks") == {"ip": ["::1", "127.0.0.1"]},
+          "billing-mv-definer: networks are ::1 and 127.0.0.1 (two ip items), nothing else")
+    check(sorted(u for u, v in users.items() if "networks" in v) == ["billing-mv-definer", "default", "exec_reader"],
+          "only default, exec_reader and billing-mv-definer carry a `networks` limit")
+    check(sorted(u for u, v in users.items() if v.get("profile") == "ingest") == ["gateway-writer"],
+          "only gateway-writer runs under the ingest profile; otel_writer stays on default (audit and trace views stay strict)")
     check("default" in users and "no_password" not in users["default"], "users.default is the chart's switch, never no_password")
     check("defaultUserPassword" not in spec["settings"], "no settings.defaultUserPassword")
     check({"app", "otelcollector"} <= set(users) and all("password" in users[u] for u in ("app", "otelcollector")),
@@ -456,7 +464,20 @@ def free_port():
         return s.getsockname()[1]
 
 
-def ch(port, sql, user="default", key="", database=None):
+LOCAL_ONLY = {"billing-mv-definer"}  # users whose `networks` is localhost: a login from the host through the port is refused
+CONTAINER = [None]
+
+
+def ch(port, sql, user="default", key="", database=None, net=False):
+    """One statement over HTTP from the host. A localhost-only user (and net=False) logs in INSIDE the container instead,
+    with clickhouse-client over 127.0.0.1; net=True forces the network path (to prove it is refused)."""
+    if user in LOCAL_ONLY and CONTAINER[0] and not net:
+        cmd = ["docker", "exec", CONTAINER[0], "clickhouse-client", "--host", "127.0.0.1", "--user", user, "--password", key]
+        if database:
+            cmd += ["--database", database]
+        p = subprocess.run(cmd + ["-q", sql], capture_output=True, text=True)
+        m = re.search(r"Code: (\d+)", p.stderr)
+        return (True, p.stdout.strip()) if p.returncode == 0 else (False, m.group(1) if m else p.stderr[:120])
     headers = {"X-ClickHouse-User": user, "X-ClickHouse-Key": key}
     if database:
         headers["X-ClickHouse-Database"] = database
@@ -906,6 +927,7 @@ def check_clickhouse(euc, startup_scripts):
                     "-v", f"{usersd}:/etc/clickhouse-server/users.d/99-extra-users-config.yaml:ro",
                     "-v", f"{configd}:/etc/clickhouse-server/config.d/99-extra-config.yaml:ro", IMAGE],
                    check=True, capture_output=True)
+    CONTAINER[0] = name
     try:
         if not wait_ready(port):
             return check(False, "ClickHouse answered")
@@ -942,6 +964,15 @@ def check_clickhouse(euc, startup_scripts):
             check(ch(port, f"CHECK GRANT {g}", "chops", k) == (True, "1" if allowed else "0"),
                   f"[ch] chops: CHECK GRANT {g} = {int(allowed)} (docs/clickhouse-disk-full.md)")
         check_exec_reader(port, name)
+        # billing-mv-definer: a login only ever happens inside the pod; over the network it is refused (516, AUTHENTICATION_FAILED).
+        dk = pws["billing-mv-definer"]
+        check(ch(port, "SELECT 1", "billing-mv-definer", dk, net=True) == (False, "516"),
+              "[ch] billing-mv-definer: the right password over the network is refused")
+        ip = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name], capture_output=True, text=True).stdout.strip()
+        p = subprocess.run(["docker", "run", "--rm", "--entrypoint", "clickhouse-client", IMAGE, "--host", ip, "--user", "billing-mv-definer",
+                            "--password", dk, "-q", "SELECT 1"], capture_output=True, text=True)
+        got = (re.search(r"Code: (\d+)", p.stderr) or [None, p.stderr[:80]])[1] if p.returncode else ""
+        check(bool(ip) and got == "516", f"[ch] billing-mv-definer: refused from another container with the right password ({got or 'answered'})")
         # The per-query settings each client sends, under its profile.
         probes = [
             ("sse_proxy", "SELECT 1 SETTINGS readonly=2, cancel_http_readonly_queries_on_client_close=1, max_execution_time=8", True),

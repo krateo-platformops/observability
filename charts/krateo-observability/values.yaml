@@ -1173,14 +1173,17 @@ clickstack:
                     max: 536870912
                   max_concurrent_queries_for_user:
                     const: true
-              # ingest: the profile of the two users that INSERT telemetry (otel_writer, the host collectors, and
-              # gateway-writer, the host OTLP gateway), 0.1.72. It is `default` plus ONE setting,
-              # materialized_views_ignore_errors = 1: when a materialized view hanging off a table they insert into
-              # fails (the billing views of docs/billing-views.md, whose targets belong to other components),
-              # the INSERT into the source table still succeeds and the failure is logged. `profile: default` is
-              # inheritance, which is safe here because nothing is overridden (the note at portal_reader_snowplow is
-              # about overriding an inherited value). NOTE: the setting is the INSERTING user's, so it covers every
-              # materialized view on every table these users insert into, the audit and trace views included.
+              # ingest: the profile of gateway-writer (the host OTLP gateway), 0.1.72. It is `default` plus ONE
+              # setting, materialized_views_ignore_errors = 1: when a materialized view hanging off a table it
+              # inserts into fails (the billing views of docs/billing-views.md, whose targets belong to other
+              # components), the INSERT into the source table still succeeds and the failure is logged.
+              # `profile: default` is inheritance, which is safe here because nothing is overridden (the note at
+              # portal_reader_snowplow is about overriding an inherited value). The setting is the INSERTING
+              # user's, so it covers every view on every table that user inserts into: that is why only
+              # gateway-writer, which writes the three metric tables and nothing else, runs under it. otel_writer
+              # also feeds the audit and trace views, whose failure must fail the insert so the collector retries
+              # (no silent gap in the WORM trail), so it stays on `default`; the host collectors' METRIC exporter
+              # alone sets the same value for its own connection (charts/otel-collector-*).
               ingest:
                 profile: default
                 materialized_views_ignore_errors: 1
@@ -1379,7 +1382,7 @@ clickstack:
               otel_writer:
                 password_sha256_hex:
                   "@from_env": CLICKHOUSE_USER_OTEL_WRITER_SHA256
-                profile: ingest
+                profile: default
                 grants:
                   - query: >-
                       GRANT SELECT, INSERT, CREATE TABLE ON default.otel_logs,
@@ -1502,10 +1505,17 @@ clickstack:
               # gateway-writer need nothing on showback or cmp. Exactly what a DEFINER view needs and no more: SELECT on the
               # two source tables it reads, INSERT on the two targets. No CREATE, no ALTER, no DROP, no SELECT on the
               # targets, nothing on logs, traces, krateo_audit or the histogram table. ONE grants item, ONE statement
-              # (users.d applies only the first). Profile default: INSERT needs readonly=0.
+              # (users.d applies only the first). Profile default: INSERT needs readonly=0. It never logs in:
+              # ClickHouse uses it only as SQL SECURITY DEFINER, so `networks` allows localhost only (two ip
+              # items, as the closed `default` below: an IPv4 client is matched as ::ffff:127.0.0.1, which
+              # `::1` does not cover). A network login as it is refused; the views still write.
               billing-mv-definer:
                 password_sha256_hex:
                   "@from_env": CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256
+                networks:
+                  ip:
+                    - "::1"
+                    - "127.0.0.1"
                 profile: default
                 grants:
                   - query: >-
