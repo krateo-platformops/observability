@@ -198,8 +198,8 @@ without it. No Metric is dropped: none is read only by these rules. Pair `false`
 | `sre-app-out-of-memory` | core | container-log | out-of-memory text in any container's stdout, `telemetry.source = ''` |
 | `sre-certificate-expiry-warning` | core | container-log | TLS text in any container's stdout, `telemetry.source = ''` |
 | `sre-incident-checks-unknown` | core | container-log | `incident-provider`'s own `reason=ChecksUnknown` stdout line, whose fields filelog leaves in `Body`; no `telemetry.source` predicate, classified by its signal, so the guard cannot see it and the marker is set by hand |
-| `sre-rbac-denied-burst` | extended | container-log | permission-denied text in any container's stdout, `telemetry.source = ''` |
-| `sre-upstream-timeouts` | extended | container-log | timeout text in any container's stdout, `telemetry.source = ''` |
+| `sre-rbac-denied-burst` | extended | container-log | permission-denied text in any container's stdout, and snowplow's `err` object with status 403 (0.1.73), `telemetry.source = ''` |
+| `sre-upstream-timeouts` | extended | container-log | timeout text in any container's stdout, and snowplow's `err` object with status 504 or 429 (0.1.73), `telemetry.source = ''` |
 | `sre-telemetry-pipeline-stalled` | core | not | counts every log row of any source (k8s-objects and OTLP included), not container lines; `below 100` |
 | `sre-jwt-in-telemetry` | core | not | a redaction detector over every log row and attribute, whatever its source; it stays where logs exist |
 | the 15 core event rules (`sre-pod-crashloop` to `sre-loadbalancer-failure`, `sre-krateo-provider-connection-failure`) and the 4 extended event rules (`sre-volume-resize-issue`, `sre-krateo-external-resource-failure`, `sre-kubernetes-warning-burst`, `sre-kubernetes-events-missing`) | core, extended | not | `telemetry.source = 'k8s-events'`, written by the k8s-events collector, not read from a container |
@@ -851,3 +851,29 @@ minutes; for the few pulls between, neither counts it. Run in `tests/definition-
 119 and 10 does not, `NotObserved` since 16 fires and since 14 and 5 does not; the wrong status for a
 reason, a healthy or a failed reason, another source and an unparseable time do not; and `Creating`
 for 40 minutes is this alert's with equal generations and the stuck alert's with a lagging one.
+
+## `sre-rbac-denied-burst` and `sre-upstream-timeouts` read snowplow's `err` object (0.1.73)
+
+Both are extended-tier rules over container text. Snowplow no longer logs an apiserver Status's text: its
+failure lines carry the key `err`, an OBJECT `{status, reason, msg_sha256, service_accounts}` for a
+Status, and a scrubbed STRING for its own faults (dial, parse, context, page-budget timeout, refused
+destination). A refused request therefore no longer contains `is forbidden: user`, and a Status 504 or 429
+contains no timeout text, so the text match alone stopped seeing snowplow's.
+
+Each `where` gains one arm, ORed with the existing text match:
+
+| Alert | Added arm |
+|---|---|
+| `sre-rbac-denied-burst` | `ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') = 403` |
+| `sre-upstream-timeouts` | the same guard with `JSONExtractInt(Body, 'err', 'status') IN (504, 429)` |
+
+The text match stays: it still counts other services, and snowplow's own faults, which are strings
+(`"err":"context deadline exceeded"` matches the timeouts' text arm). A Status with another status (200,
+404, 401, 500), a line of another service with the same object, and a line with the object under an old
+key (`error`) match neither arm. `ServiceName` for a container line is the Deployment, `snowplow`, as for
+`sre-incident-checks-unknown` and `incident-provider`.
+
+These arms need snowplow 1.12.88 or later, whose log lines carry `err` this way; the chart declares the floor as the annotation
+`krateo.io/requires-snowplow: ">= 1.12.88"`, next to `krateo.io/requires-alert-provider: ">= 0.2.90"`. Before that release they
+match nothing and the alerts behave as in 0.1.72. Run in `tests/definition-alerts-docker.py` (case g), over
+snowplow's own sample line and the same group with other statuses.
