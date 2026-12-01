@@ -22,6 +22,7 @@ Run: python3 tests/otel-gateway-render.py [repo-root]   (needs helm and PyYAML; 
 """
 import copy
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -59,6 +60,31 @@ def order_ok(cfg):
     return cfg["service"]["pipelines"]["metrics"]["processors"] == ORDER
 
 
+def credential_in(cm):
+    """True when the rendered ConfigMap carries a credential: a password/username key anywhere in the collector
+    config, or userinfo (user:secret@) in any URL-shaped value."""
+    found = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if str(k).lower() in ("password", "username", "passwd", "token", "secret"):
+                    found.append(k)
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+        elif isinstance(o, str) and re.search(r"://[^/\s:@]+:[^/\s@]+@", o):
+            found.append(o)
+
+    for v in (cm.get("data") or {}).values():
+        try:
+            walk(yaml.safe_load(v))
+        except yaml.YAMLError:
+            found.append("unparseable")
+    return bool(found)
+
+
 def rules_ok(role):
     return role["rules"] == [{"apiGroups": [""], "resources": ["pods", "namespaces"], "verbs": ["get", "list", "watch"]}]
 
@@ -80,6 +106,21 @@ def main():
     env = {e["name"]: e for e in dep["spec"]["template"]["spec"]["containers"][0]["env"]}
     check(all(env[n]["valueFrom"]["secretKeyRef"]["name"] == "gateway-writer" for n in ("CH_USERNAME", "CH_PASSWORD")),
           "the exporter's login comes from Secret gateway-writer")
+    # No credential in the ConfigMap, literal or by reference: the login is assembled in the pod from the Secret.
+    names = list(env)
+    check(ex["endpoint"] == "${env:CH_ENDPOINT}" and "username" not in ex and "password" not in ex,
+          "clickhouse exporter: endpoint is the CH_ENDPOINT reference, no username or password key")
+    check(env["CH_ENDPOINT"]["value"].startswith("tcp://$(CH_USERNAME):$(CH_PASSWORD)@")
+          and names.index("CH_ENDPOINT") > max(names.index("CH_USERNAME"), names.index("CH_PASSWORD")),
+          "CH_ENDPOINT is built from the two Secret values and listed after them (Kubernetes expands only earlier entries)")
+    cm = next(d for d in docs if d["kind"] == "ConfigMap")
+    check(not credential_in(cm), "the ConfigMap holds no password or username key and no literal credential")
+    leaky = copy.deepcopy(cm)
+    leaky["data"]["relay"] += "\n  password: hunter2\n"
+    check(credential_in(leaky), "CONTROL: the ConfigMap check fails on a rendered password key")
+    leaky = copy.deepcopy(cm)
+    leaky["data"]["relay"] = leaky["data"]["relay"].replace("${env:CH_ENDPOINT}", "tcp://gw:s3cret@ch:9000")
+    check(credential_in(leaky), "CONTROL: the ConfigMap check fails on a credential inside the endpoint")
     check(dep["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["memory"], "the Deployment has its own memory limit")
 
     print("== order and content of the trust boundary")
