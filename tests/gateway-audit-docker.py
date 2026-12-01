@@ -43,6 +43,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from agentgateway_access_log_v16 import convert_request  # noqa: E402
 
 import yaml
+from vendored import require as require_vendored
 
 CHART = "charts/otel-collector-daemonset"
 AUDIT_LIB = "github.com/krateo-platformops/audit/cmd/auditschema@v0.13.0"
@@ -64,7 +65,7 @@ def sh(*args, check=True, **kw):
 
 
 def render(root):
-    sh("helm", "dependency", "build", str(root / CHART))
+    require_vendored(str(root / CHART))
     out = sh("helm", "template", "gate", str(root / CHART), "-n", "krateo-system").stdout
     docs = [d for d in yaml.safe_load_all(out) if d]
     cm = next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))

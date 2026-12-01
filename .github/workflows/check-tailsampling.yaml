@@ -44,8 +44,6 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      - name: Add the dependency repository
-        run: helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
       - name: Run each sampling policy against the pinned collector
         run: python3 tests/tailsampling-docker.py .
       # The daemonset's rendered loadbalancing exporter, from two stand-in agents, to two sampler

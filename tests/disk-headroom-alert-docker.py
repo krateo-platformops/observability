@@ -36,6 +36,7 @@ import urllib.parse
 import urllib.request
 
 import yaml
+from vendored import require as require_vendored
 
 IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on krateo-057 (since 2026-11-11)
 CHART = "charts/krateo-observability"
@@ -56,7 +57,7 @@ def check(ok, msg):
 
 def render(root):
     chart = root / CHART
-    subprocess.run(["helm", "dependency", "build", str(chart)], check=True, capture_output=True)
+    require_vendored(str(chart))
     out = subprocess.run(["helm", "template", "x", str(chart), "-n", "krateo-system"],
                          check=True, capture_output=True, text=True).stdout
     docs = [d for d in yaml.safe_load_all(out) if d]

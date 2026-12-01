@@ -58,7 +58,7 @@ import uuid
 
 # --- PINS: every tool and image, and where the version comes from -----------------------------------------------
 PINS = {
-    # kind binary: helm/kind-action v1's default in the workflow (printed at start); only the node image is pinned here.
+    # kind binary: v0.31.0 from .github/actions/install-kind in the workflow (printed at start); only the node image is pinned here.
     # a kind node image for Kubernetes 1.32 (kind release notes; tag only, digest not pinned).
     "node": "kindest/node:v1.32.0",
     # Calico manifest, a tagged release of projectcalico/calico (3.29.1 supports Kubernetes 1.30 to 1.32).
@@ -407,6 +407,10 @@ def main():
     import yaml
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     root = pathlib.Path(args[0] if args else ".").resolve()
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    from vendored import require as require_vendored
+    for chart in ("otel-collector-gateway", "otel-collector-daemonset", "krateo-observability"):
+        require_vendored(str(root / "charts" / chart))
     try:
         info("kind with Calico; " + run("kind", "version").stdout.strip())
         make_cluster()

@@ -41,7 +41,7 @@ left alone (NAMED_DEFAULTS below), under both binaries:
      that is not declared, which the collector refuses at startup.
 
 Run: python3 tests/collector-helm4-render.py <repo-root> <helm3-binary> <helm4-binary>
-Each chart's dependency must already be built (helm dependency build charts/<chart>).
+Each chart's subchart is vendored under charts/<chart>/charts/ (nothing is downloaded).
 Exit 0 = every check passed, 1 = at least one did not.
 """
 import copy

@@ -25,7 +25,7 @@ What it holds (docs/sandbox-verdict.md is the contract):
      histogram rows (the row filter), while other users see all of them; it cannot read any other table, write,
      create or alter; the profile's limits are in force and its constraints refuse a raise.
 
-Needs docker, helm with the chart's dependency built (helm dependency build), PyYAML, jsonschema and openapi-spec-validator (the workflow pins both libraries).
+Needs docker, helm with the chart's subchart vendored under charts/ (nothing is downloaded), PyYAML, jsonschema and openapi-spec-validator (the workflow pins both libraries).
 Run: python3 tests/sandbox-verdict-docker.py [repo-root]
      --render-only   step 1 only (no docker; the OpenAPI document is validated only if the libraries are present)
      --self-test     the helpers' own controls (no docker, no helm)
@@ -183,6 +183,9 @@ def self_test():
 # --- step 1: the render and the OpenAPI document -----------------------------------------------------------------
 
 def render(root, *extra):
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # not on the path under `python3 -I`
+    from vendored import require as require_vendored
+    require_vendored(str(root / CHART))
     r = subprocess.run(["helm", "template", "krateo-observability", str(root / CHART), "-n", "krateo-system", *extra],
                        capture_output=True, text=True)
     if r.returncode != 0:

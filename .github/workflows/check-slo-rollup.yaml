@@ -14,6 +14,7 @@ on:
     paths:
       - "charts/krateo-slo-rollup/**"
       - ".github/workflows/check-slo-rollup.yaml"
+      - ".github/actions/install-helm-unittest/**"
   push:
     branches: [main]
     paths:
@@ -33,8 +34,7 @@ jobs:
         with:
           version: v3.19.0
       - name: Install helm-unittest
-        # Required: the step fails rather than skips without it.
-        run: helm plugin install https://github.com/helm-unittest/helm-unittest --version 1.2.1
+        uses: ./.github/actions/install-helm-unittest
       - name: helm unittest
         run: |
           set -euo pipefail

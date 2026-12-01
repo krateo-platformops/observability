@@ -34,7 +34,7 @@ What it holds (docs/billing-views.md is the contract):
          the targets; the views' create_table_query says SQL SECURITY DEFINER with that user; the views still write
          with the definer limited to localhost, and a network login as the definer is refused.
 
-Needs docker, helm with the chart's dependency built, PyYAML.
+Needs docker, helm with the chart's subchart vendored under charts/ (nothing is downloaded), PyYAML.
 Run: python3 tests/billing-views-docker.py [repo-root]
      --render-only   step 1 only (no docker)
      --self-test     the helpers' own controls (no docker, no helm)
@@ -166,6 +166,9 @@ def self_test(sv):
 # --- step 1: the render ---------------------------------------------------------------------------------------------
 
 def render(root, *extra):
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # not on the path under `python3 -I`
+    from vendored import require as require_vendored
+    require_vendored(str(root / CHART))
     r = subprocess.run(["helm", "template", "krateo-observability", str(root / CHART), "-n", "krateo-system", *extra],
                        capture_output=True, text=True)
     if r.returncode != 0:

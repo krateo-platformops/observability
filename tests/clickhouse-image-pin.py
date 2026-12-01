@@ -17,6 +17,7 @@ import subprocess
 import sys
 
 import yaml
+from vendored import require as require_vendored
 
 EXACT = re.compile(r"^\d+\.\d+\.\d+(\.\d+)?(-alpine)?$")
 
@@ -59,7 +60,7 @@ def check_audit_worm(root):
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     chart = root / "charts" / "krateo-observability"
-    subprocess.run(["helm", "dependency", "build", str(chart)], check=True, capture_output=True)
+    require_vendored(str(chart))
     out = subprocess.run(["helm", "template", "x", str(chart), "-n", "krateo-system"],
                          check=True, capture_output=True, text=True).stdout
     docs = [d for d in yaml.safe_load_all(out) if d]

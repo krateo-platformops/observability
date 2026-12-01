@@ -14,6 +14,7 @@ on:
       - "charts/krateo-observability/**"
       - "charts/krateo-audit-worm/**"
       - "tests/clickhouse-image-pin.py"
+      - "tests/vendored.py"
       - ".github/workflows/check-clickhouse-image-pin.yaml"
   push:
     branches: [main]
@@ -21,6 +22,7 @@ on:
       - "charts/krateo-observability/**"
       - "charts/krateo-audit-worm/**"
       - "tests/clickhouse-image-pin.py"
+      - "tests/vendored.py"
   workflow_dispatch:
 
 permissions:
@@ -40,7 +42,5 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      - name: Add the dependency repository
-        run: helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
       - name: Render both CRs and resolve their images the way the operator does
         run: python3 tests/clickhouse-image-pin.py .

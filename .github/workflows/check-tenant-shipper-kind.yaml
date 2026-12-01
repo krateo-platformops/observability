@@ -47,11 +47,6 @@ jobs:
         uses: helm/kind-action@v1
         with:
           install_only: true
-      - name: Build the chart's dependency (the chart under test on a pull request)
-        if: ${{ github.event_name == 'pull_request' }}
-        run: |
-          helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
-          helm dependency build charts/otel-collector-daemonset
       - name: Two vcluster children, a shipper each
         env:
           SHIPPER_CHART: ${{ github.event_name == 'pull_request' && 'charts/otel-collector-daemonset' || '' }}

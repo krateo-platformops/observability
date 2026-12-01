@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.72: gateway-writer, sandbox-reader and GET /sandbox-verdict).
+"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.71: default Alert and Metric labels; 0.1.72: gateway-writer, sandbox-reader and GET /sandbox-verdict).
 
 Run: python3 tests/clickstack-render.py [CHART_DIR] [--old OLD_CHART_DIR]
      CHART_DIR defaults to charts/krateo-observability. Needs helm and PyYAML, and the chart's
-     dependency built (helm dependency build). Exit 0 = every check passed.
+     the vendored subchart in charts/ (nothing is downloaded). Exit 0 = every check passed.
 
 What it holds:
   1. The default render succeeds, so none of the 1.x keys clickstack 3.6.0 refuses is set
@@ -33,7 +33,7 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.70, commit d9e9e9d), at the default values 0.1.72 changes
+  6. With --old: against the previous release's render (0.1.71, commit c47462c), at the default values 0.1.72 changes
      exactly one object and these leaves, and nothing else: no object added or removed, KeeperCluster identical.
        - ClickHouseCluster krateo-clickstack-clickhouse: spec.containerTemplate.env gains
          CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (secretKeyRef gateway-writer / password_sha256_hex) and
@@ -61,9 +61,7 @@ What it holds:
      memory request), a changed value at the expected user (its profile), a changed value elsewhere in ClickHouse (logger
      count 7) and an extra MongoDB change are each reported alone; with defaultAlerts.containerLogs=false the comparison
      also reports the 8 core container-log Alerts removed.
-     This is release 0.1.72's own claim: the step that runs it names the old commit. Open PR #249 claims 0.1.71 and
-     will need its own baseline (0.1.70 for its changes, and this step's expectation moved to 0.1.71 -> 0.1.72 once both
-     are merged).
+     This is release 0.1.72's own claim: the step that runs it names the old commit.
 """
 import argparse
 import json
@@ -253,7 +251,7 @@ def main():
           "control: setting the key to true is seen as true by this check")
 
     if a.old:
-        print(f"\n== 6. against the previous release, 0.1.70 ({a.old})")
+        print(f"\n== 6. against the previous release, 0.1.71 ({a.old})")
         rc, old_docs, err = helm_template(pathlib.Path(a.old))
         if not check(rc == 0, "the previous release renders" + ("" if rc == 0 else f": {err[:300]}")):
             return 1
@@ -362,7 +360,7 @@ def main():
                        "billing-mv-definer": {"username", "password", "password_sha256_hex"}}
 
         def unexpected(o_docs, n_docs):
-            """Every difference the 0.1.70 expectation does not name, or names with another value; [] when the
+            """Every difference the 0.1.71 expectation does not name, or names with another value; [] when the
             two renders differ by exactly EXPECTED. Secrets only by their key set, never printed."""
             ch, gone, new, sec = compare(o_docs, n_docs)
             problems = [f"object removed: {k[0]}/{k[2]}" for k in gone] + [f"object added: {k[0]}/{k[2]}" for k in new]
@@ -386,7 +384,7 @@ def main():
 
         changed, gone, new, sec = compare(old_docs, docs)
         names = lambda ks: [f"{k[0]}/{k[2]}" for k in ks]
-        print(f"     changed (Secrets compared by key only): {names(changed)}  removed: {names(gone)}  added: {names(new)}")
+        print(f"     changed (Secrets compared by key only): {len(changed)} objects  removed: {names(gone)}  added: {names(new)}")
         check(not gone and not new, f"no object removed, none added ({names(gone + new)})")
         check(changed == sorted(EXPECTED), f"exactly the ClickHouseCluster changed ({names(changed)})")
         check([k[2] for k in sec] == sorted(NEW_SECRETS), f"the only Secret differences are the new Secrets {sorted(NEW_SECRETS)} ({[k[2] for k in sec]})")

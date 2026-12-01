@@ -40,6 +40,7 @@ import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from agentgateway_access_log_v16 import convert_request  # noqa: E402
+from vendored import require as require_vendored
 
 CHART = "charts/otel-collector-daemonset"
 CHILD = "tests/fixtures/collector-child-values.yaml"
@@ -73,7 +74,7 @@ def sh(*args, check=True, **kw):
 
 
 def render(root, *values):
-    sh("helm", "dependency", "build", str(root / CHART))
+    require_vendored(str(root / CHART))
     args = ["helm", "template", "gate", str(root / CHART), "-n", "krateo-system"]
     for v in values:
         args += ["-f", str(root / v)]

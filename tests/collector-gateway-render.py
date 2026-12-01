@@ -14,13 +14,14 @@
 Controls: the checks above are run against a render where the exporter IS present, so a check that cannot
 fail is seen (check 1's predicate finds the exporter in the gateway fixture).
 
-Run: python3 tests/collector-gateway-render.py [repo-root]   (needs helm and PyYAML; dependency built)
+Run: python3 tests/collector-gateway-render.py [repo-root]   (needs helm and PyYAML; the chart's subchart is vendored under charts/, nothing is downloaded)
 """
 import pathlib
 import subprocess
 import sys
 
 import yaml
+from vendored import require as require_vendored
 
 CHART = "charts/otel-collector-daemonset"
 failures = []
@@ -33,6 +34,7 @@ def check(ok, what):
 
 
 def render(root, *args):
+    require_vendored(str(root / CHART))
     r = subprocess.run(["helm", "template", "otel-collector-daemonset", str(root / CHART), "-n", "krateo-system", *args],
                        capture_output=True, text=True)
     return r

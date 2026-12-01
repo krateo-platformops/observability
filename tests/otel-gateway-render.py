@@ -18,7 +18,7 @@
 Controls: the order check fails on a pipeline with the two steps swapped (a mutation of the parsed config), and the
 cluster-role check fails on a rule that adds secrets.
 
-Run: python3 tests/otel-gateway-render.py [repo-root]   (needs helm and PyYAML; the chart's dependency built)
+Run: python3 tests/otel-gateway-render.py [repo-root]   (needs helm and PyYAML; the chart's subchart is vendored under charts/, nothing is downloaded)
 """
 import copy
 import pathlib
@@ -26,6 +26,7 @@ import subprocess
 import sys
 
 import yaml
+from vendored import require as require_vendored
 
 CHART = "charts/otel-collector-gateway"
 ORDER = ["memory_limiter", "transform/untrust", "k8sattributes", "transform/tenant", "filter/drop-unattributed",
@@ -41,6 +42,7 @@ def check(ok, what):
 
 
 def render(root, *args):
+    require_vendored(str(root / CHART))
     r = subprocess.run(["helm", "template", "gw", str(root / CHART), "-n", "krateo-system", *args], capture_output=True, text=True)
     if r.returncode:
         print(r.stderr[-400:])

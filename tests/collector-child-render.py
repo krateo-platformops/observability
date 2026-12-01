@@ -27,7 +27,7 @@ volumes, the Service on agent-collector with internalTrafficPolicy Local, filelo
 selector in place, and none of the child-only entries.
 
 Run: python3 tests/collector-child-render.py [repo-root]
-Needs helm and PyYAML; the chart's dependency must be built. Exit 0 = every check passed.
+Needs helm and PyYAML; the chart's subchart is vendored under charts/. Exit 0 = every check passed.
 """
 import json
 import pathlib

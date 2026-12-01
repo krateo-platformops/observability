@@ -23,6 +23,7 @@ import tempfile
 import time
 
 import yaml
+from vendored import require as require_vendored
 
 HERE = pathlib.Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("ts", HERE / "tailsampling-docker.py")
@@ -33,7 +34,7 @@ DAEMONSET = "charts/otel-collector-daemonset"
 
 
 def rendered_relay(root, chart, kind):
-    subprocess.run(["helm", "dependency", "build", str(root / chart)], check=True, capture_output=True)
+    require_vendored(str(root / chart))
     out = subprocess.run(["helm", "template", "gate", str(root / chart), "-n", "krateo-system"],
                          check=True, capture_output=True, text=True).stdout
     docs = [d for d in yaml.safe_load_all(out) if d]

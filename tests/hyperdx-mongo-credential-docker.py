@@ -44,6 +44,7 @@ import time
 import urllib.parse
 
 import yaml
+from vendored import require as require_vendored
 
 CHART = "charts/krateo-observability"
 # The vendored clickstack chart at the version Chart.yaml pins (3.8.0 since 0.1.65).
@@ -448,7 +449,7 @@ def check_mongo(docs, pw, uri, init, default):
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     root = pathlib.Path(args[0] if args else ".").resolve()
-    subprocess.run(["helm", "dependency", "build", str(root / CHART)], check=True, capture_output=True)
+    require_vendored(str(root / CHART))
     default = upstream_default(root)
     docs = render(root)
     res = check_render(root, docs, default)

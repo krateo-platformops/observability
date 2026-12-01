@@ -13,6 +13,7 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/alert-provider-stalled-docker.py"
+      - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
       - ".github/workflows/check-alert-provider-stalled.yaml"
   push:
@@ -20,6 +21,7 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/alert-provider-stalled-docker.py"
+      - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
   workflow_dispatch:
 
@@ -40,7 +42,5 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      - name: Add the dependency repository
-        run: helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
       - name: Render the Alert and replay alert-provider's logs through its where
         run: python3 tests/alert-provider-stalled-docker.py .

@@ -29,6 +29,7 @@ import tempfile
 import time
 
 import yaml
+from vendored import require as require_vendored
 
 CHART = "charts/otel-collector-daemonset"
 RECEIVER = "prometheus/clickhouse"
@@ -74,8 +75,7 @@ def docker(*args, check=True):
 
 
 def render(root, child):
-    if not list((root / CHART / "charts").glob("opentelemetry-collector-*.tgz")):  # CI has none yet
-        subprocess.run(["helm", "dependency", "build", str(root / CHART)], check=True, capture_output=True)
+    require_vendored(str(root / CHART))
     args = ["helm", "template", "gate", str(root / CHART), "-n", "krateo-system"]
     tmp = None
     if child:

@@ -70,6 +70,7 @@ import urllib.request
 import yaml
 
 from clickhouse_users_expected import GRANTS_FIXTURE, parse_grant, privset  # noqa: E402
+from vendored import require as require_vendored
 
 CHART = "charts/krateo-observability"
 IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on krateo-057 (since 2026-11-11)
@@ -1001,7 +1002,7 @@ def main():
     write = argv[argv.index("--write-grants") + 1] if "--write-grants" in argv else None
     args = [a for a in argv if not a.startswith("--") and a != write]
     root = pathlib.Path(args[0] if args else ".").resolve()
-    subprocess.run(["helm", "dependency", "build", str(root / CHART)], check=True, capture_output=True)
+    require_vendored(str(root / CHART))
     open_docs = render(root)
     chc, euc = check_render(root, open_docs)
     closed_docs = render(root, "--set", "global.clickhouseDefaultUser.closed=true")
