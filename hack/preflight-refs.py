@@ -281,7 +281,7 @@ MIN_IMAGES = 4
 
 # Directories the scan skips, each with the reason. Everything else is scanned, charts/ included.
 #   .git, node_modules      not ours: VCS metadata and installed JS dependencies.
-#   charts/<name>/charts/   vendored subcharts (`helm dependency build`): upstream's refs, which
+#   charts/<name>/charts/   vendored subcharts (committed, hack/vendored-subcharts.json): upstream's refs, which
 #                           we do not pin and which are not ours to fix. Detected by path shape,
 #                           not by the name "charts", so charts/ itself is scanned.
 #   testdata/, test/, tests/  fixtures: refs there are deliberately fake or illustrative.

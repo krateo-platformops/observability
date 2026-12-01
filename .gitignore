@@ -3,6 +3,8 @@ chart/charts/
 chart/Chart.lock
 dist/
 *.tgz
+# Vendored Helm subcharts (hack/vendored-subcharts.json): CI reads these, it never downloads them.
+!charts/*/charts/*.tgz
 .DS_Store
 
 # Compiled Python from running tests/ and hack/ locally; main carried three of them until now.

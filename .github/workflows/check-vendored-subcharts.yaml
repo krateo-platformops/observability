@@ -1,0 +1,52 @@
+# The Helm subcharts are vendored: every chart's dependency archive is committed under charts/<chart>/charts/
+# and no CI job downloads one (GitHub's release-asset downloads failed some of ~30 parallel jobs on every push).
+# This check, with no network, holds what makes that safe: each Chart.yaml dependency has its archive, the
+# archive's sha256 is the one in hack/vendored-subcharts.json, nothing is vendored that nothing depends on, and
+# Chart.lock agrees with Chart.yaml. check-vendored-upstream.yaml (weekly) proves the bytes are upstream's.
+
+name: check-vendored-subcharts
+
+on:
+  pull_request:
+    paths:
+      - "charts/*/Chart.yaml"
+      - "charts/*/Chart.lock"
+      - "charts/*/charts/**"
+      - "hack/vendored-subcharts.json"
+      - "hack/check-vendored-subcharts.py"
+      - ".gitignore"
+      - ".github/workflows/check-vendored-subcharts.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "charts/*/Chart.yaml"
+      - "charts/*/Chart.lock"
+      - "charts/*/charts/**"
+      - "hack/vendored-subcharts.json"
+      - "hack/check-vendored-subcharts.py"
+      - ".gitignore"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vendored:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: The vendored archives match the manifest, Chart.yaml and Chart.lock
+        run: python3 hack/check-vendored-subcharts.py .
+      - name: Negative controls (a tampered byte, a missing file, an extra file, a version mismatch)
+        run: python3 hack/check-vendored-subcharts.py --self-test
+      - name: Every vendored archive is tracked by git (an ignored one would pass here and be missing in CI)
+        run: |
+          tracked="$(git ls-files 'charts/*/charts/*.tgz' | wc -l)"
+          present="$(find charts -path 'charts/*/charts/*.tgz' | wc -l)"
+          echo "tracked=${tracked} present=${present}"
+          [ "${tracked}" -gt 0 ] && [ "${tracked}" -eq "${present}" ]

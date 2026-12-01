@@ -29,6 +29,7 @@ import sys
 import tempfile
 
 import yaml
+from vendored import require as require_vendored
 
 NS = "krateo-system"
 NAME = "mongodb-hyperdx-credentials"
@@ -54,7 +55,7 @@ def main():
     a = ap.parse_args()
     root = pathlib.Path(a.root).resolve()
     chart = root / "charts" / "krateo-observability"
-    run("helm", "dependency", "build", str(chart))
+    require_vendored(str(chart))
 
     tmp = pathlib.Path(tempfile.mkdtemp())
     kubeconfig = tmp / "kubeconfig"

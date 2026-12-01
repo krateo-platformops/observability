@@ -48,6 +48,7 @@ import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from agentgateway_access_log_v16 import SCOPE_V16, convert_request  # noqa: E402
+from vendored import require as require_vendored
 
 CHART = "charts/otel-collector-daemonset"
 PIPES = ["logs/audit", "logs/gateway"]
@@ -66,8 +67,7 @@ def sh(*args, check=True, **kw):
 
 
 def render(root, child):
-    if not list((root / CHART / "charts").glob("opentelemetry-collector-*.tgz")):  # CI has none yet
-        sh("helm", "dependency", "build", str(root / CHART))
+    require_vendored(str(root / CHART))
     values = ["-f", str(root / CHILD_VALUES)] if child else []
     out = sh("helm", "template", "route", str(root / CHART), "-n", "krateo-system", *values).stdout
     docs = [d for d in yaml.safe_load_all(out) if d]

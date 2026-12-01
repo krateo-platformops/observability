@@ -28,6 +28,7 @@ import time
 import uuid
 
 import yaml
+from vendored import require as require_vendored
 
 CHART = "charts/otel-collector-daemonset"
 HELPER = "python:3.12-alpine"
@@ -49,8 +50,7 @@ def sh(*args, check=True, **kw):
 
 
 def render(root):
-    if not list((root / CHART / "charts").glob("*")):
-        sh("helm", "dependency", "build", str(root / CHART))
+    require_vendored(str(root / CHART))
     out = sh("helm", "template", "ckpt", str(root / CHART), "-n", "krateo-system").stdout
     docs = [d for d in yaml.safe_load_all(out) if d]
     cm = next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))

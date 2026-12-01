@@ -21,8 +21,8 @@ krateo-* package repos). One tag publishes **all six charts**, each at its own v
    `core-provider`/helm cache charts by version tag and never re-pull an unchanged version
    ([configuration → gotchas](./configuration.md)). Keep the `Chart.yaml` comment history
    (each bump documents why). For the operator wrappers, bump `appVersion` + the aliased
-   upstream dependency pin together when moving to a new upstream operator release (and
-   refresh the vendored `.tgz` with `helm dependency update`).
+   upstream dependency pin together when moving to a new upstream operator release, and
+   replace the vendored `.tgz` as described in [Bumping a subchart](#bumping-a-subchart).
 2. **Merge to `main`** with PR CI green: [`lint.yaml`](../.github/workflows/lint.yaml)
    (helm lint + schema well-formedness + render smoke per chart, and the docs-standard
    lint), plus the org security workflow.
@@ -36,7 +36,7 @@ krateo-* package repos). One tag publishes **all six charts**, each at its own v
    `otel-collector-deployment`, `otel-collector-daemonset`, `krateo-sse-proxy`. Upstream
    dependencies (`clickstack`, `opentelemetry-collector`, the vendored `clickhouse-operator-helm`
    / `community-operator` `.tgz` under each operator chart's `charts/`) are
-   `helm dependency build`-vendored at package time and skipped by discovery.
+   vendored (committed under each chart's `charts/`, nothing is downloaded by CI) and skipped by discovery.
    Then the `chart-tags` job creates a lightweight tag `<chart>-<version>` at the released commit for every
    chart version that has none (`otel-collector-daemonset-0.1.38`), so a deployed chart version is a ref of
    this repository. It never moves a tag, and these names trigger no workflow. A chart whose version did not
@@ -59,3 +59,41 @@ Image versions are pinned inside values (`otel-collector:1.0.2`, `sse-proxy:1.1.
 from their own code repos (`krateo-platformops/otel-collector`,
 `krateo-platformops/sse-proxy`) — releasing a new image requires a chart values bump here
 plus a chart version bump.
+
+## Bumping a subchart
+
+Every Helm subchart a chart depends on (`clickstack`, `opentelemetry-collector`, `clickhouse-operator-helm`,
+`mongodb-kubernetes`) is **vendored**: the exact upstream archive is committed at
+`charts/<chart>/charts/<name>-<version>.tgz`, and CI jobs read it from the checkout. No job runs
+`helm dependency build`, `helm dependency update` or `helm repo add` for these: GitHub answered some of the
+~30 parallel release-asset downloads per push with errors, and a re-run was the only cure. `helm lint`,
+`helm template`, `helm package` and `helm install` read `charts/*.tgz` directly, so nothing else changes
+locally either (the loop in [usage](./usage.md#local-validation) has no `dependency build`).
+
+To move a subchart, one PR carries all of:
+
+1. the new archive at `charts/<chart>/charts/<name>-<version>.tgz` (get it once with
+   `helm pull <repo>/<name> --version <version>`; delete the old `.tgz`; `.gitignore` un-ignores exactly
+   `charts/*/charts/*.tgz`);
+2. `Chart.yaml`: the dependency `version`;
+3. `Chart.lock`: the same version (`helm dependency update charts/<chart>` writes it, or edit it by hand);
+4. `hack/vendored-subcharts.json`: `path`, `version` and the new `sha256` (`shasum -a 256 <file>`);
+5. the chart's own `version` bump, as for any behavioural change.
+
+[`check-vendored-subcharts.yaml`](../.github/workflows/check-vendored-subcharts.yaml) runs
+`hack/check-vendored-subcharts.py` on every PR and push, with no network: a missing or altered archive, a
+dependency with no archive, an archive nothing depends on, or a `Chart.lock` that disagrees with `Chart.yaml`
+fails it. [`check-vendored-upstream.yaml`](../.github/workflows/check-vendored-upstream.yaml) is the only place
+CI fetches a subchart: weekly and by hand, one job pulls each manifest entry from its upstream repository and
+fails if the `sha256` differs, which proves the committed bytes are upstream's. It never runs on a pull
+request, so run it with `workflow_dispatch` on the branch after a bump if you want that proof before merging.
+
+Suites that compare against an older commit (`clickstack-render.py --old`, the kind upgrade suite) extract a
+commit that has no archives. `python3 tests/vendored.py seed-old <old chart> <current chart>` copies the
+current archive in only when the old `Chart.yaml` pins the same version, and fails with a message otherwise;
+it never fetches. A suite whose old commit pinned another clickstack version therefore cannot run until that
+entry is retired or its archive is committed.
+
+The release itself runs the org-wide reusable workflow, which still tries `helm dependency build` once and,
+when that fails, packages "with what is vendored" (it warns and carries on), so a GitHub error there no longer
+changes or blocks a release.

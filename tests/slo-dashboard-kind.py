@@ -37,6 +37,7 @@ import secrets
 import sys
 import tempfile
 import time
+from vendored import require as require_vendored
 
 TESTS = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS))
@@ -76,9 +77,9 @@ def main():
     try:
         kube.k("create", "namespace", up.NS)
         for op in ("clickhouse-operator", "mongodb-operator"):
-            up.run("helm", "dependency", "build", str(root / "charts" / op))
+            require_vendored(str(root / "charts" / op))
             kube.helm("upgrade", "--install", op, str(root / "charts" / op), "-n", up.NS, "--wait", "--timeout", "10m")
-        up.run("helm", "dependency", "build", str(chart))
+        require_vendored(str(chart))
         kube.helm("upgrade", "--install", up.REL, str(chart), "-n", up.NS, "--set", "defaultAlerts.enabled=false",
                   "--timeout", "15m")
         up.wait_stack(kube)

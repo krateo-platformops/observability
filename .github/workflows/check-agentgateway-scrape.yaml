@@ -16,12 +16,14 @@ on:
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/agentgateway-scrape-docker.py"
+      - "tests/vendored.py"
       - ".github/workflows/check-agentgateway-scrape.yaml"
   push:
     branches: [main]
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/agentgateway-scrape-docker.py"
+      - "tests/vendored.py"
   workflow_dispatch:
 
 permissions:
@@ -41,7 +43,5 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      - name: Add the dependency repository
-        run: helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
       - name: Scrape a stand-in gateway with the chart's own job
         run: python3 tests/agentgateway-scrape-docker.py .

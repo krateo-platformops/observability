@@ -20,6 +20,7 @@ on:
       - "charts/otel-collector-daemonset/**"
       - "charts/krateo-observability/values.yaml"
       - "tests/collector-child-render.py"
+      - "tests/vendored.py"
       - "tests/collector-child-validate-docker.py"
       - "tests/collector-child-pss-kind.py"
       - "tests/clickhouse-disk-scrape-docker.py"
@@ -31,6 +32,7 @@ on:
       - "charts/otel-collector-daemonset/**"
       - "charts/krateo-observability/values.yaml"
       - "tests/collector-child-render.py"
+      - "tests/vendored.py"
       - "tests/collector-child-validate-docker.py"
       - "tests/collector-child-pss-kind.py"
       - "tests/clickhouse-disk-scrape-docker.py"
@@ -55,10 +57,6 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      - name: Build the chart's dependency
-        run: |
-          helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
-          helm dependency build charts/otel-collector-daemonset
       - name: Render the child, refuse a deployment with a host preset on, keep the daemonset as it was
         run: python3 tests/collector-child-render.py .
       - name: The child config passes the pinned image's validate
@@ -86,9 +84,5 @@ jobs:
         uses: helm/kind-action@v1
         with:
           install_only: true
-      - name: Add the dependency repository and build it
-        run: |
-          helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
-          helm dependency build charts/otel-collector-daemonset
       - name: Install the child under enforced baseline, and the daemonset as the control
         run: python3 tests/collector-child-pss-kind.py .

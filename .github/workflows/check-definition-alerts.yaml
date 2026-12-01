@@ -26,6 +26,7 @@ on:
       - "hack/core-provider-pin.yaml"
       - "tests/check-cd-ready-reasons.py"
       - "tests/definition-alerts-docker.py"
+      - "tests/vendored.py"
       - "tests/reconcile-error-dedup-docker.py"
       - "tests/fixtures/cd-ready-reasons-2.13.136-ready-rows.json"
       - "tests/fixtures/otel_logs.sql"
@@ -39,6 +40,7 @@ on:
       - "hack/core-provider-pin.yaml"
       - "tests/check-cd-ready-reasons.py"
       - "tests/definition-alerts-docker.py"
+      - "tests/vendored.py"
       - "tests/reconcile-error-dedup-docker.py"
       - "tests/fixtures/cd-ready-reasons-2.13.136-ready-rows.json"
       - "tests/fixtures/otel_logs.sql"
@@ -75,8 +77,6 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      - name: Add the dependency repository
-        run: helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
       - name: Run both where clauses in ClickHouse
         run: python3 tests/definition-alerts-docker.py .
       - name: One failing definition, one alert
