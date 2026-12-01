@@ -19,6 +19,12 @@ on:
     paths:
       - "ops/budget-alert/**"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -28,6 +34,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - name: Run the DDL against clickhouse-local
         # Exit 2 means no ClickHouse runtime was found (the script skips); that must fail here.
         run: bash ops/budget-alert/tests/smoke-budget-ddl.sh
