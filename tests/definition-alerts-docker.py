@@ -46,6 +46,14 @@ metadata.name, namespace, generation and status.observedGeneration, conditions.
    leak  every other Alert's where (both tiers), over the rows of 79 definitions (some failed), counts 0
          (but the ones that count every row, `where: ''`)
    runbooks  both runbooks' first query runs and names the definition
+   snowplow err (the extended sre-rbac-denied-burst and sre-upstream-timeouts, which also read snowplow's
+         error-log shape: `err` an OBJECT {status, reason, msg_sha256, service_accounts} for an apiserver
+         Status, a string for its own faults)
+     (g) an object with status 403 fires the first and not the second; 504 and 429 fire the second and not
+         the first; the own-fault string "context deadline exceeded" is not the object arm's but the
+         timeouts' text arm still counts it; an object with status 200 or 404, a non-snowplow line with the
+         same object, an old-key line, a top-level status and another telemetry.source fire neither; with the
+         object arm removed the 403, 504 and 429 lines fire nothing (the arm is what counts them)
 
 Run: python3 tests/definition-alerts-docker.py [repo-root]
 Exit 0 = every expectation held, 1 = at least one did not.
@@ -140,6 +148,37 @@ def ready_since(status, reason, now, minutes):
     c = cond("Ready", status, reason)
     c["lastTransitionTime"] = (now - dt.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
     return [c, cond("Synced", "True", "ReconcileSuccess")]
+
+
+# Snowplow's error-log shape (krateo-platformops/snowplow, go/snowplow/docs/architecture/observability.md,
+# "err" section, and internal/redact/upstream_err_1684_test.go, internal/cache/stage_error_sink_upstream_1688_test.go).
+# The first line is the document's own sample, verbatim. The status/reason/digest of the others follow the
+# same four-field group; the own-fault string is the document's `"err":"context deadline exceeded"`.
+SNOWPLOW_403 = ('{"time":"2026-12-01T09:14:07.512+01:00","level":"WARN","msg":"debug.authz.unavailable",'
+                '"reason":"review_unavailable","path":"/debug/vars","err":{"status":403,"reason":"Forbidden",'
+                '"msg_sha256":"3f7a91c04b2e","service_accounts":"system:serviceaccount:krateo-system:snowplow"}}')
+RBAC, TIMEOUTS = "sre-rbac-denied-burst", "sre-upstream-timeouts"
+OBJECT_ARM_RBAC = ("(ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' "
+                   "AND JSONExtractInt(Body, 'err', 'status') = 403)")
+OBJECT_ARM_TIMEOUTS = ("(ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' "
+                       "AND JSONExtractInt(Body, 'err', 'status') IN (504, 429))")
+
+
+def snowplow_status(status, reason, **top):
+    """SNOWPLOW_403 with the group's status and reason replaced (same keys, same order)."""
+    line = json.loads(SNOWPLOW_403)
+    line["err"] = {"status": status, "reason": reason, "msg_sha256": "3f7a91c04b2e",
+                   "service_accounts": "system:serviceaccount:krateo-system:snowplow"}
+    return {**line, **top}
+
+
+def log_row(ts, body, service="snowplow", source=""):
+    """A container line as filelog writes it: the JSON line in Body, the Deployment as ServiceName."""
+    return {"Timestamp": ts.strftime("%Y-%m-%d %H:%M:%S.%f"), "ServiceName": service,
+            "SeverityText": "", "Body": body if isinstance(body, str) else json.dumps(body),
+            "ResourceAttributes": {"telemetry.source": source, "k8s.deployment.name": service,
+                                   "k8s.namespace.name": NS, "service.name": service},
+            "LogAttributes": {}}
 
 
 def pulls(now, minutes, every=5, skip=()):
@@ -376,6 +415,54 @@ def main():
         q = re.search(r"SELECT .*? HAVING generation != observed", specs[STUCK]["runbook"]).group(0)
         out = ch(db.port, q + " FORMAT TSV").split()
         check(out[:2] == [NS, "alpha"] and out[2:4] == ["3", "2"], f"stuck runbook query names the definition, generation and observed: {out}")
+
+        # (g) snowplow's err object (extended tier)
+        rb, to = everything[RBAC]["where"], everything[TIMEOUTS]["where"]
+        check(rb.endswith(" OR " + OBJECT_ARM_RBAC + ")") and to.endswith(" OR " + OBJECT_ARM_TIMEOUTS + ")"),
+              "(g) each where ends with its snowplow object arm, ORed with the text match")
+        rb_old = rb.replace(" OR " + OBJECT_ARM_RBAC, "")
+        to_old = to.replace(" OR " + OBJECT_ARM_TIMEOUTS, "")
+        check(rb_old != rb and to_old != to, "(g) the text-only wheres are the rendered ones without the arm")
+
+        def err_case(label, body, want_rb, want_to, service="snowplow", source=""):
+            db.load([log_row(now - dt.timedelta(minutes=1), body, service, source)])
+            got_rb, got_to = db.count(rb), db.count(to)
+            check((got_rb >= 1) == want_rb and (got_to >= 1) == want_to,
+                  f"(g) {label}: rbac {got_rb}, timeouts {got_to}, want {int(want_rb)} and {int(want_to)} (1 = counted)")
+
+        err_case("snowplow's sample line, err.status 403", SNOWPLOW_403, True, False)
+        err_case("err.status 504 (GatewayTimeout)", snowplow_status(504, "GatewayTimeout"), False, True)
+        err_case("err.status 429 (TooManyRequests)", snowplow_status(429, "TooManyRequests"), False, True)
+        err_case("an own fault: err is the string 'context deadline exceeded' (text arm of timeouts)",
+                 {"time": "2026-12-01T09:14:07.512+01:00", "level": "ERROR", "msg": "api call response failure",
+                  "err": "context deadline exceeded"}, False, True)
+        err_case("an own fault with another string ('dial tcp: connection refused')",
+                 {"level": "ERROR", "msg": "api call response failure", "err": "dial tcp: connection refused"}, False, True)
+        err_case("an own fault, a string that says nothing the text arms read",
+                 {"level": "WARN", "msg": "stage error", "err": "the request ended before every item was dispatched"}, False, False)
+        for st, rs in ((200, "OK"), (404, "NotFound"), (401, "Unauthorized"), (500, "InternalError")):
+            err_case(f"control: err.status {st} is neither", snowplow_status(st, rs), False, False)
+        err_case("control: err.status 403 with an empty reason still counts", snowplow_status(403, ""), True, False)
+        for st, rs in ((403, "Forbidden"), (504, "GatewayTimeout"), (429, "TooManyRequests")):
+            err_case(f"control: a non-snowplow line with the err object, status {st}", snowplow_status(st, rs), False, False,
+                     service="some-other-service")
+        err_case("control: snowplow's object under telemetry.source 'k8s-events'", SNOWPLOW_403, False, False, source="k8s-events")
+        err_case("control: status 403 at the top level of the line, no err (the shape snowplow no longer writes)",
+                 {"level": "WARN", "msg": "x", "status": 403, "reason": "Forbidden"}, False, False)
+        err_case("control: the object under the old key `error`, not `err`",
+                 {"level": "WARN", "msg": "x", "error": {"status": 403, "reason": "Forbidden"}}, False, False)
+        err_case("control: a plain-text line that is not JSON", "level=warn msg=x status 403", False, False)
+        # other services keep the text arm
+        err_case("control: another service's text match still counts ('permission denied' / 'i/o timeout')",
+                 {"level": "ERROR", "msg": "write failed: permission denied; read: i/o timeout"}, True, True, service="some-other-service")
+        # negative control of the arms: without them the object lines count nothing
+        for label, body, which in (("403", SNOWPLOW_403, rb_old), ("504", snowplow_status(504, "GatewayTimeout"), to_old),
+                                   ("429", snowplow_status(429, "TooManyRequests"), to_old)):
+            db.load([log_row(now - dt.timedelta(minutes=1), body)])
+            check(db.count(which) == 0, f"(g) negative control: the {label} object line is not counted by the text arm alone")
+        # a flood of ordinary snowplow lines, no error among them, counts nothing
+        db.load([log_row(now - dt.timedelta(seconds=i), {"level": "INFO", "msg": "api call response", "status": 200}) for i in range(200)])
+        check(db.count(rb) == 0 and db.count(to) == 0, "(g) 200 ordinary snowplow lines count nothing")
     print(f"\n{FAILS} failure(s)")
     sys.exit(1 if FAILS else 0)
 

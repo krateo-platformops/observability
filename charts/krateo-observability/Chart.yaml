@@ -418,7 +418,13 @@ type: application
 # short to draw its plot (legend only). Every x and w doubled, rows 8 high (the last, a DIAGNOSTIC tile,
 # 6), y recomputed, reading order and pairing kept. Queries unchanged. The provisioner rewrites the
 # dashboard on its minute tick, so the new layout needs no manual step.
-version: 0.1.72
+# 0.1.73: two extended alerts read snowplow's new error-log shape. Snowplow now writes the key `err` on every
+# line that carries an error: an OBJECT {status, reason, msg_sha256, service_accounts} for an apiserver Status
+# (the Status text is no longer logged), a scrubbed string for its own faults. sre-rbac-denied-burst gains
+# the arm snowplow AND err is an object AND err.status = 403; sre-upstream-timeouts the same with err.status
+# IN (504, 429). The existing text match is unchanged and still sees other services and snowplow's string
+# errors. The arms match nothing until a snowplow release with the new shape is live.
+version: 0.1.73
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack
