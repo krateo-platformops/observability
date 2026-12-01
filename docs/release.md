@@ -26,7 +26,22 @@ krateo-* package repos). One tag publishes **all six charts**, each at its own v
 2. **Merge to `main`** with PR CI green: [`lint.yaml`](../.github/workflows/lint.yaml)
    (helm lint + schema well-formedness + render smoke per chart, and the docs-standard
    lint), plus the org security workflow.
-3. **Tag with plain semver — `X.Y.Z`, no `v` prefix.** The workflow triggers on
+3. **Qualify the commit, then tag it.** Dispatch
+   [`release-candidate.yaml`](../.github/workflows/release-candidate.yaml) on the candidate SHA
+   (`gh workflow run release-candidate.yaml --ref main -f ref=<sha>`; the default `ref` is `main`) and
+   **tag that SHA only if the run's `gate` job is green.** Do not read "every run on the SHA is green"
+   as the rule: most `check-*` workflows are path-filtered on push, so on a test-only or CI-only commit
+   they do not run at all and are absent rather than red (tag 3.1.136 sat on such a commit and published
+   chart changes whose own push runs had failed). The release-candidate run calls every test workflow
+   (lint, vendored subcharts, helm-unittest, render, docker and kind suites, preflight-refs) unfiltered on
+   that one SHA; a skipped, cancelled or failed job turns `gate` red. It excludes only what publishes
+   (`release-oci`, `release-notes`) or runs against external systems (`security`,
+   `check-vendored-upstream`); the table is in the workflow header and in
+   `hack/check-release-candidate-coverage.py`, which `lint.yaml` runs on every pull request so a new
+   check workflow cannot be left out. A green run on one SHA says nothing about another: re-dispatch if
+   `main` moved and you tag a different commit.
+
+   **Tag with plain semver — `X.Y.Z`, no `v` prefix.** The workflow triggers on
    `[0-9]+.[0-9]+.[0-9]+` only. Historically this repo's tags track the upstream
    clickstack line (`3.0.x`, `3.1.0`) — the tag value does not touch chart versions here
    (no placeholders), it only triggers the publish.

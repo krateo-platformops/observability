@@ -5,7 +5,8 @@
 # persistent queue, uninstall, the RBAC the preset needs, a hostPath refusal, SubjectAccessReviews.
 #
 # The shipper chart is this checkout's on a pull request (so a change to the chart is run before it is published)
-# and the published 0.1.42 artifact on the schedule and by hand.
+# and the published 0.1.42 artifact on the schedule and by hand. Called by release-candidate.yaml (inputs.ref set)
+# it is the candidate's chart too: the gate tests what is about to be tagged, not what was published.
 #
 # Weekly and by hand like the other kind suites (kind-suites.yaml points here), and on pull requests that
 # change the test or this file. A separate workflow so it can run on a pull request at all: workflow_dispatch
@@ -24,6 +25,12 @@ on:
   schedule:
     - cron: "37 4 * * 1" # Mondays 04:37 UTC
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -34,6 +41,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -49,5 +58,5 @@ jobs:
           install_only: true
       - name: Two vcluster children, a shipper each
         env:
-          SHIPPER_CHART: ${{ github.event_name == 'pull_request' && 'charts/otel-collector-daemonset' || '' }}
+          SHIPPER_CHART: ${{ (github.event_name == 'pull_request' || inputs.ref != '') && 'charts/otel-collector-daemonset' || '' }}
         run: python3 tests/tenant-shipper-kind.py .
