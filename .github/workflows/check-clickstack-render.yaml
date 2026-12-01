@@ -3,13 +3,12 @@
 # the dashboard provisioner stays refused by this chart's guard, and the wait-for-mongodb-auth init
 # container runs the app image, the dashboard provisioner renders in its one confined form and every
 # other form is refused. On pull requests it also renders the previous release (krateo-observability
-# 0.1.69, commit e7b1e1a) and holds the default render to exactly release 0.1.70's three changes: the
-# dashboard-watcher memory limit (Deployment krateo-clickstack), MongoDB's cacheSizeGB and mongod container
-# resources (MongoDBCommunity), and ClickHouse's one logger (settings.logger set, extraConfig.logger removed);
-# no object added or removed, no Secret key gained or lost, KeeperCluster identical, with negative controls
-# that see an extra change and a changed value. That last step is release 0.1.70's own claim, and it is not
-# gated by release: a later release must move the baseline to its predecessor and rewrite the expectation,
-# or delete the step.
+# 0.1.70, commit 3359c4c) and holds the default render to exactly release 0.1.73's change: every default
+# Alert and Metric changes app.kubernetes.io/managed-by (krateo-observability-defaults -> Helm) and gains
+# krateo.io/defaults-set, and nothing else; no object added or removed, no Secret key gained or lost, the
+# KeeperCluster, MongoDBCommunity and ClickHouseCluster specs identical, with negative controls that see an
+# extra change. That last step is release 0.1.73's own claim, and it is not gated by release: a later
+# release must move the baseline to its predecessor and rewrite the expectation, or delete the step.
 #
 # A separate workflow, like check-clickhouse-image-pin: lint.yaml is the org-wide canonical chart lint.
 
@@ -53,10 +52,10 @@ jobs:
           helm dependency build charts/krateo-observability
       - name: The chart's renders
         run: python3 tests/clickstack-render.py charts/krateo-observability
-      - name: Against krateo-observability 0.1.69 (release 0.1.70 only)
+      - name: Against krateo-observability 0.1.70 (release 0.1.73 only)
         if: github.event_name == 'pull_request'
         run: |
           mkdir -p "$RUNNER_TEMP/old"
-          git archive e7b1e1a9c5d0218606725e8ce7c6e6f578ccb462 charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
+          git archive 3359c4c5e76bc4cb1a273ab5240811fee49a34c5 charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
           helm dependency build "$RUNNER_TEMP/old/charts/krateo-observability"
           python3 tests/clickstack-render.py charts/krateo-observability --old "$RUNNER_TEMP/old/charts/krateo-observability"

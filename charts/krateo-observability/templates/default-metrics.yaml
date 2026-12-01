@@ -11,7 +11,8 @@ metadata:
   name: {{ .name }}
   namespace: {{ $.Release.Namespace }}
   labels:
-    app.kubernetes.io/managed-by: krateo-observability-defaults
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+    krateo.io/defaults-set: krateo-observability
     app.kubernetes.io/part-of: krateo-observability
 spec:
   metricName: {{ .metricName | quote }}
