@@ -26,6 +26,7 @@ on:
       - "tests/clickhouse-disk-scrape-docker.py"
       - "tests/fixtures/collector-child-values.yaml"
       - ".github/workflows/check-collector-child-mode.yaml"
+      - ".github/actions/install-kind/**"
   push:
     branches: [main]
     paths:
@@ -38,6 +39,7 @@ on:
       - "tests/clickhouse-disk-scrape-docker.py"
       - "tests/fixtures/collector-child-values.yaml"
       - ".github/workflows/check-collector-child-mode.yaml"
+      - ".github/actions/install-kind/**"
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -91,8 +93,6 @@ jobs:
       - name: Install PyYAML
         run: pip install --quiet pyyaml
       - name: Install kind
-        uses: helm/kind-action@v1
-        with:
-          install_only: true
+        uses: ./.github/actions/install-kind
       - name: Install the child under enforced baseline, and the daemonset as the control
         run: python3 tests/collector-child-pss-kind.py .
