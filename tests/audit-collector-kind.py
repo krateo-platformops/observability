@@ -31,6 +31,7 @@ import time
 import uuid
 
 import yaml
+from vendored import require as require_vendored
 
 CHART = "charts/otel-collector-daemonset"
 NS, REL, CLUSTER = "krateo-system", "audit-test", "audit-" + uuid.uuid4().hex[:6]
@@ -61,7 +62,6 @@ def k(*a, **kw):
 
 SENDER = """
 import json, sys, time, urllib.request
-from vendored import require as require_vendored
 run, n, url = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 bad = 0
 for i in range(1, n + 1):
