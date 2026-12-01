@@ -54,7 +54,9 @@ After the upgrade it checks:
      none of them restarted, and the ClickHouseCluster, KeeperCluster and MongoDBCommunity specs are
      identical before and after; with --expect-change NAME (repeatable; excludes --expect-no-restart) the
      named intended changes are an explicit allow-list (CHANGES below): each says which CR it touches and
-     exactly what it adds, removes or sets. A CR with a named change must be restarted exactly once and
+     exactly what it adds, removes or sets. A CR with a named change must be disrupted exactly once (a Tracker polls
+     the pods every 3 s during the upgrade and counts UID changes plus restartCount increments, so an in-place
+     mongod restart before a replacement counts as two; the sequence is printed) and
      Ready again, and its spec must equal the old one with those changes applied and NOTHING else (any other
      difference fails); a CR with none must not restart and must be identical; Keeper never has one.
        default-user  ClickHouse (0.1.68): containerTemplate.env gains exactly CLICKHOUSE_USER_DEFAULT_SHA256_OPEN
@@ -97,6 +99,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 
@@ -399,6 +402,105 @@ def pod_uids(kube):
     return out
 
 
+def workload_of(name):
+    """The watched workload a pod name belongs to (None: not watched). HyperDX's pod is found by label, not name."""
+    for prefix, w in (("krateo-clickstack-clickhouse", "clickhouse"), ("krateo-clickstack-keeper", "keeper"),
+                      ("krateo-clickstack-mongodb", "mongodb")):
+        if name.startswith(prefix):
+            return w
+    return None
+
+
+def pod_state(p):
+    """(uid, per-container restartCounts, Ready) of a pod: what one poll sees of it."""
+    rs = tuple(sorted((c["name"], c.get("restartCount", 0)) for c in p["status"].get("containerStatuses", [])))
+    ready = any(c["type"] == "Ready" and c["status"] == "True" for c in p["status"].get("conditions", []))
+    return (p["metadata"]["uid"], rs, ready)
+
+
+def count_disruptions(states):
+    """Disruptions in a sequence of (uid, restartCounts, ready) states of one workload's pod: every UID change
+    (the pod was replaced) plus every restartCount increment on a container of a pod that kept its UID (an
+    in-place restart) or that a replacement pod's containers have gone through since it started. A replacement
+    starts its counts at 0 and does not count again for that; only increments above the previous state do."""
+    n = 0
+    for (u0, r0, _), (u1, r1, _) in zip(states, states[1:]):
+        if u1 != u0:
+            n += 1
+            n += sum(v for _, v in r1)  # a new pod that has already restarted: each restart is a disruption
+        else:
+            old = dict(r0)
+            n += sum(max(0, v - old.get(k, 0)) for k, v in r1)
+    return n
+
+
+def sequence_text(states):
+    return " -> ".join(f"{u[:8]}(restarts {','.join(f'{k}={v}' for k, v in r) or '-'}{'' if ready else ', not Ready'})" for u, r, ready in states)
+
+
+class Tracker:
+    """Polls the watched pods every few seconds from a thread and keeps, per workload, every distinct state
+    (uid, restartCounts, Ready) it passed through, so a restart in place that came before a replacement is seen
+    (comparing pod UIDs before and after cannot see it)."""
+
+    def __init__(self, kube, every=3):
+        self.kube, self.every = kube, every
+        self.seq = {}      # workload -> [(uid, restarts, ready)]
+        self.at = {}       # workload -> [seconds since start of each state]
+        self.last_change = time.time()
+        self.t0 = time.time()
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._loop, daemon=True)
+
+    def poll(self):
+        pods = self.kube.json("get", "pods")["items"]
+        seen = {}
+        for p in pods:
+            if not is_server_pod(p):
+                continue
+            w = workload_of(p["metadata"]["name"])
+            if w is None and (p["metadata"].get("labels") or {}).get("app") == "krateo-clickstack":
+                w = "hyperdx"
+            if w is None:
+                continue
+            # A Deployment rolls with old and new pod side by side: the newest pod is the one that stays.
+            if w not in seen or p["metadata"]["creationTimestamp"] > seen[w]["metadata"]["creationTimestamp"]:
+                seen[w] = p
+        for w, p in seen.items():
+            st = pod_state(p)
+            seq = self.seq.setdefault(w, [])
+            if not seq or seq[-1] != st:
+                seq.append(st)
+                self.at.setdefault(w, []).append(round(time.time() - self.t0))
+                self.last_change = time.time()
+
+    def _loop(self):
+        while not self._stop.is_set():
+            try:
+                self.poll()
+            except Exception:  # noqa: BLE001 -- the API server may blip during the roll; poll again
+                pass
+            self._stop.wait(self.every)
+
+    def start(self):
+        self.poll()
+        self._t.start()
+
+    def stop(self):
+        self._stop.set()
+        self._t.join(timeout=30)
+
+    def disruptions(self, w):
+        return count_disruptions(self.seq.get(w, []))
+
+    def all_ready(self):
+        return bool(self.seq) and all(s[-1][2] for s in self.seq.values())
+
+    def report(self, w):
+        seq, at = self.seq.get(w, []), self.at.get(w, [])
+        return "; ".join(f"t+{t}s {sequence_text([s])}" for t, s in zip(at, seq))
+
+
 RECEIVER_SCRIPT = r"""
 import gzip, http.server, time
 class H(http.server.BaseHTTPRequestHandler):
@@ -696,6 +798,20 @@ def self_test():
                          ("logger_problems: both definitions fail", bool(logger_problems(ch_new(lambda n: n["settings"]["extraConfig"].update({"logger": dict(LOGGER)}), user=False))))):
         bad += not got_ok
         print(f"{'ok  ' if got_ok else 'FAIL'} {name}")
+    A, B = ("uid-a", (("mongod", 1),), True), ("uid-a", (("mongod", 2),), True)
+    B2, C = ("uid-a", (("mongod", 2),), False), ("uid-b", (("mongod", 0),), False)
+    C2 = ("uid-b", (("mongod", 0),), True)
+    for name, states, want in (
+            ("count_disruptions: no change is 0", [A, A], 0),
+            ("count_disruptions: one replacement is 1", [A, C, C2], 1),
+            ("count_disruptions: one in-place restart is 1", [A, B], 1),
+            ("count_disruptions: readiness flapping on the same pod is 0", [B, B2, B], 0),
+            ("count_disruptions: in-place restart then replacement is 2 (UID-only comparison sees 1)", [A, B, B2, C, C2], 2),
+            ("count_disruptions: a replacement that restarts once is 2", [A, C, ("uid-b", (("mongod", 1),), True)], 2)):
+        got = count_disruptions(states)
+        ok = got == want
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}: {got}")
     job_pod = {"metadata": {"name": "x-version-probe-abc", "ownerReferences": [{"kind": "Job"}]}}
     sts_pod = {"metadata": {"name": "x-0", "ownerReferences": [{"kind": "StatefulSet"}]}}
     bare_pod = {"metadata": {"name": "y"}}
@@ -836,6 +952,8 @@ def main():
         hx = None
 
         step(f"upgrade to the new chart ({new})")
+        tracker = Tracker(kube)
+        tracker.start()
         r = kube.helm("upgrade", REL, str(new), "-n", NS, *values, "--timeout", "15m", check_=False)
         check(r.returncode == 0, "helm upgrade succeeds" + ("" if r.returncode == 0 else f": {r.stderr.strip()[-400:]}"))
         time.sleep(10)
@@ -848,6 +966,17 @@ def main():
                 wait(f"{n} restarted by the upgrade and Ready again",
                      lambda n=n, uid=uid, rs=rs: (lambda now: bool(now) and (now[0] != uid or now[1] != rs) and pod_ready(kube, n))(pod_uids(kube).get(n)),
                      timeout=900)
+        # Ready again is not the end: an in-place restart can come before a replacement (or after). Keep polling until
+        # every named workload has had its expected disruptions, all are Ready and nothing has moved for a quiet period.
+        expected = {"clickhouse": 0, "keeper": 0, "mongodb": 0}
+        for w in expected:
+            expected[w] = 1 if any(CHANGES[c][0] == w for c in a.expect_change) else 0
+        wait("every watched pod Ready with its expected disruptions and no movement for 60 s",
+             lambda: tracker.all_ready() and time.time() - tracker.last_change >= 60
+             and all(tracker.disruptions(w) >= e for w, e in expected.items()), timeout=900, every=5)
+        tracker.stop()
+        for w in ("hyperdx", "clickhouse", "keeper", "mongodb"):
+            print(f"     {w}: {tracker.disruptions(w)} disruption(s); {tracker.report(w)}")
         pods = wait("one HyperDX pod", lambda: (lambda p: p if len(p) == 1 else None)(hyperdx_pod(kube)), timeout=300)
         p = pods[0]
         name = p["metadata"]["name"]
@@ -1066,11 +1195,15 @@ def main():
                 named = [c for c in a.expect_change if CHANGES[c][0] == cr_key]
                 if named:
                     # A StatefulSet roll replaces the pod (new UID); an in-place restart raises restartCount. Once, not more.
-                    check(moved and (now[0] != uid or now[1] == rs + 1),
-                          f"{n}: restarted exactly once by the upgrade ({', '.join(named)})")
+                    check(moved, f"{n}: restarted by the upgrade ({', '.join(named)})")
+                    d = tracker.disruptions(cr_key)
+                    check(d == 1, f"{n}: disrupted exactly once by the upgrade ({', '.join(named)}): {d} observed "
+                                  f"(UID changes plus restartCount increments); sequence: {tracker.report(cr_key)}")
                     check(pod_ready(kube, n), f"{n}: Ready again")
                 else:
-                    check(bool(now) and not moved, f"{n}: not restarted by the upgrade")
+                    check(bool(now) and not moved and tracker.disruptions(cr_key) == 0,
+                          f"{n}: not restarted by the upgrade ({tracker.disruptions(cr_key)} disruption(s) observed; "
+                          f"sequence: {tracker.report(cr_key)})")
             for k in sorted(specs_before):
                 probs = change_problems(k, specs_before[k], specs_after[k], a.expect_change)
                 named = [c for c in a.expect_change if CHANGES[c][0] == k]
