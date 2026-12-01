@@ -9,6 +9,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -17,13 +23,38 @@ jobs:
   # Krateo Documentation Standard conformance (shared org workflow): the invariant
   # docs/ file set, frontmatter, link integrity, banned dead-org strings, examples
   # pairing.
+  # Skipped when release-candidate.yaml calls this workflow: the shared workflow checks out the triggering commit
+  # and takes no ref, so it could not test the candidate. It runs on every push and pull request (no path filter),
+  # so it cannot vanish from a commit's runs the way the path-filtered checks do.
   lint-docs:
+    if: ${{ inputs.ref == '' }}
     uses: krateo-platformops/.github/.github/workflows/lint-docs.yaml@705b79c738b9ccb78b5070abfe344d3b18850e44 # 2.2.0
   lint:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      # release-candidate.yaml must call every workflow, or say why not (hack/check-release-candidate-coverage.py),
+      # so a new check cannot be left out of the gate that qualifies a commit for tagging.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Release-candidate gate covers every workflow
+        run: |
+          python3 hack/check-release-candidate-coverage.py --self-test
+          python3 hack/check-release-candidate-coverage.py
+
+      # kind and helm plugins come from pinned, sha256-verified downloads (.github/actions/install-*), never
+      # from helm/kind-action or a plugin install hook, which failed intermittently on their checksum fetch.
+      - name: No unpinned kind or helm-plugin install
+        run: |
+          python3 hack/check-pinned-installs.py --self-test
+          python3 hack/check-pinned-installs.py
 
       - name: Install Helm
         uses: azure/setup-helm@v5
