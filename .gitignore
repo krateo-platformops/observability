@@ -5,6 +5,8 @@ dist/
 *.tgz
 # Vendored Helm subcharts (hack/vendored-subcharts.json): CI reads these, it never downloads them.
 !charts/*/charts/*.tgz
+# Old-release test fixtures (hack/vendored-subcharts.json, "fixtures"): archives the upgrade suites need for older commits.
+!tests/fixtures/old-subcharts/*.tgz
 .DS_Store
 
 # Compiled Python from running tests/ and hack/ locally; main carried three of them until now.

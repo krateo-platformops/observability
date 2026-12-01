@@ -14,6 +14,8 @@ on:
       - "charts/*/charts/**"
       - "hack/vendored-subcharts.json"
       - "hack/check-vendored-subcharts.py"
+      - "tests/fixtures/old-subcharts/**"
+      - "tests/vendored.py"
       - ".gitignore"
       - ".github/workflows/check-vendored-subcharts.yaml"
   push:
@@ -24,6 +26,8 @@ on:
       - "charts/*/charts/**"
       - "hack/vendored-subcharts.json"
       - "hack/check-vendored-subcharts.py"
+      - "tests/fixtures/old-subcharts/**"
+      - "tests/vendored.py"
       - ".gitignore"
   workflow_dispatch:
 
@@ -46,7 +50,7 @@ jobs:
         run: python3 hack/check-vendored-subcharts.py --self-test
       - name: Every vendored archive is tracked by git (an ignored one would pass here and be missing in CI)
         run: |
-          tracked="$(git ls-files 'charts/*/charts/*.tgz' | wc -l)"
-          present="$(find charts -path 'charts/*/charts/*.tgz' | wc -l)"
+          tracked="$(git ls-files 'charts/*/charts/*.tgz' 'tests/fixtures/old-subcharts/*.tgz' | wc -l)"
+          present="$(( $(find charts -path 'charts/*/charts/*.tgz' | wc -l) + $(find tests/fixtures/old-subcharts -name '*.tgz' | wc -l) ))"
           echo "tracked=${tracked} present=${present}"
           [ "${tracked}" -gt 0 ] && [ "${tracked}" -eq "${present}" ]

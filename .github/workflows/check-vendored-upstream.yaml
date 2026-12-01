@@ -1,4 +1,4 @@
-# Provenance of the vendored Helm subcharts. Each entry of hack/vendored-subcharts.json is pulled from its
+# Provenance of the vendored Helm subcharts and of the old-release test fixtures. Each entry ("subcharts" and "fixtures") of hack/vendored-subcharts.json is pulled from its
 # upstream repository at the pinned version and its sha256 must equal the manifest's, so the committed bytes
 # are upstream's. This is the ONLY place CI fetches a subchart: one job, weekly and by hand, never on a pull
 # request or a push (check-vendored-subcharts.yaml is the offline check that runs there).
@@ -33,8 +33,9 @@ jobs:
           python3 - "${work}/entries.tsv" <<'PY'
           import json, sys
           seen = set()
+          m = json.load(open("hack/vendored-subcharts.json"))
           with open(sys.argv[1], "w") as out:
-              for e in json.load(open("hack/vendored-subcharts.json"))["subcharts"]:
+              for e in m["subcharts"] + m.get("fixtures", []):
                   key = (e["repository"], e["name"], e["version"], e["sha256"])
                   if key not in seen:
                       seen.add(key)

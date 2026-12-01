@@ -89,10 +89,15 @@ fails if the `sha256` differs, which proves the committed bytes are upstream's. 
 request, so run it with `workflow_dispatch` on the branch after a bump if you want that proof before merging.
 
 Suites that compare against an older commit (`clickstack-render.py --old`, the kind upgrade suite) extract a
-commit that has no archives. `python3 tests/vendored.py seed-old <old chart> <current chart>` copies the
-current archive in only when the old `Chart.yaml` pins the same version, and fails with a message otherwise;
-it never fetches. A suite whose old commit pinned another clickstack version therefore cannot run until that
-entry is retired or its archive is committed.
+commit that has no archives. `python3 tests/vendored.py seed-old <old chart> <current chart>` copies in the
+archive that commit's `Chart.lock` pins: from the current chart's `charts/` when the version is the same,
+else from `tests/fixtures/old-subcharts/`; it fails with a message when neither has it, and never fetches.
+
+Those fixtures (clickstack 3.2.0 and 3.5.0, for the kind upgrade suite's older entries) are test files, not
+chart dependencies. They sit in the `fixtures` section of `hack/vendored-subcharts.json`, are held by
+`check-vendored-subcharts.py` (sha256, content, no unlisted file) and re-pulled weekly by
+`check-vendored-upstream.yaml`. To add an old-release test entry whose clickstack version has no archive, commit
+it there with its manifest entry; when an entry is retired, remove its fixture and manifest entry.
 
 The release itself runs the org-wide reusable workflow, which still tries `helm dependency build` once and,
 when that fails, packages "with what is vendored" (it warns and carries on), so a GitHub error there no longer

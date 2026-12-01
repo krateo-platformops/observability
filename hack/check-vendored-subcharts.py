@@ -12,9 +12,12 @@ That is only safe while three things stay true, and this check holds all of them
   3. Chart.lock lists the same (name, version, repository) as Chart.yaml, and the manifest names the same
      repository, so the weekly provenance job (check-vendored-upstream.yaml) pulls what the chart asks for.
 
+The manifest's "fixtures" are archives of older releases kept for tests only (tests/vendored.py seed-old); each is
+checked by sha256 and by what it holds, and an unlisted file in the fixtures directory fails.
+
 Run:  python3 hack/check-vendored-subcharts.py [repo-root] [--self-test]
 Needs PyYAML. Exit 0 = every check passed. --self-test plants a tampered byte, a missing file, an extra file,
-a version mismatch, a lock disagreement and a stale entry in a temporary copy; each must be reported.
+a version mismatch, a lock disagreement, a stale entry and a tampered, missing or unlisted fixture in a temporary copy; each must be reported.
 """
 import hashlib
 import json
@@ -27,6 +30,7 @@ import tempfile
 import yaml
 
 MANIFEST = "hack/vendored-subcharts.json"
+FIXTURES = "tests/fixtures/old-subcharts"  # test-only archives of older releases, not chart dependencies
 
 
 def sha256(path):
@@ -71,7 +75,23 @@ def check(root):
     mpath = root / MANIFEST
     if not mpath.is_file():
         return [f"{MANIFEST} is missing"]
-    entries = json.loads(mpath.read_text())["subcharts"]
+    doc = json.loads(mpath.read_text())
+    entries = doc["subcharts"]
+    for e in doc.get("fixtures", []):
+        p = e["path"]
+        f = root / p
+        if not p.startswith(FIXTURES + "/"):
+            problems.append(f"{p}: a fixture must live under {FIXTURES}/")
+        elif not f.is_file():
+            problems.append(f"{p}: fixture archive is missing")
+        elif sha256(f) != e["sha256"]:
+            problems.append(f"{p}: fixture sha256 {sha256(f)} differs from the manifest's {e['sha256']}")
+        elif archive_identity(f) != (e["name"], e["version"]) or p != f"{FIXTURES}/{e['name']}-{e['version']}.tgz":
+            problems.append(f"{p}: fixture does not hold {e['name']} {e['version']} under its own name")
+    listed = {e["path"] for e in doc.get("fixtures", [])}
+    for f in sorted((root / FIXTURES).glob("*")):
+        if f.relative_to(root).as_posix() not in listed:
+            problems.append(f"{f.relative_to(root).as_posix()}: fixture file with no manifest entry")
     by_path = {}
     for e in entries:
         if e["path"] in by_path:
@@ -123,6 +143,10 @@ def check(root):
 def copy_tree(root, dest):
     """The files check() reads, copied: Chart.yaml, Chart.lock, charts/*, the manifest."""
     for f in list(root.glob("charts/*/Chart.yaml")) + list(root.glob("charts/*/Chart.lock")) + list(root.glob("charts/*/charts/*")):
+        t = dest / f.relative_to(root)
+        t.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(f, t)
+    for f in (root / FIXTURES).glob("*"):
         t = dest / f.relative_to(root)
         t.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(f, t)
@@ -179,6 +203,15 @@ def self_test(root):
         print(f"{'ok  ' if not clean else 'FAIL'}  positive control: an untouched copy has no problem {clean or ''}")
         if clean:
             failures.append("positive control")
+    def tamper_fixture(t):
+        p = sorted((t / FIXTURES).glob("*.tgz"))[0]
+        b = bytearray(p.read_bytes())
+        b[len(b) // 2] ^= 0xFF
+        p.write_bytes(bytes(b))
+
+    expect("a tampered fixture", tamper_fixture, "fixture sha256")
+    expect("a missing fixture", lambda t: sorted((t / FIXTURES).glob("*.tgz"))[0].unlink(), "fixture archive is missing")
+    expect("an unlisted fixture", lambda t: (t / FIXTURES / "stray-1.0.0.tgz").write_bytes(b"x"), "fixture file with no manifest entry")
     expect("a tampered byte", tamper, "differs from the manifest")
     expect("a missing file", lambda t: (t / first).unlink(), "vendored archive is missing")
     expect("an extra file", extra, "vendored file that no Chart.yaml dependency")

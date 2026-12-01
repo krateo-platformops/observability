@@ -1,5 +1,5 @@
 {
-  "_comment": "Vendored Helm subcharts. Bump procedure: docs/release.md. check-vendored-subcharts.py proves these match Chart.yaml/Chart.lock; check-vendored-upstream.yaml proves the bytes are upstream's.",
+  "_comment": "Vendored Helm subcharts. Bump procedure: docs/release.md. check-vendored-subcharts.py proves these match Chart.yaml/Chart.lock; check-vendored-upstream.yaml proves the bytes are upstream's. \"fixtures\" are test-only archives of older releases (not chart dependencies) that the kind upgrade suite seeds into old checkouts.",
   "subcharts": [
     {
       "chart": "charts/clickhouse-operator",
@@ -48,6 +48,22 @@
       "version": "0.170.0",
       "repository": "https://open-telemetry.github.io/opentelemetry-helm-charts",
       "sha256": "ed140b332233075c7fd15eaebba571fdf100926f08c0a5a274c7b32895315137"
+    }
+  ],
+  "fixtures": [
+    {
+      "path": "tests/fixtures/old-subcharts/clickstack-3.2.0.tgz",
+      "name": "clickstack",
+      "version": "3.2.0",
+      "repository": "https://clickhouse.github.io/ClickStack-helm-charts",
+      "sha256": "f92d4a22c950e672981c6caa8d106e63a71fc88441cdb054a7cfef13fa17be95"
+    },
+    {
+      "path": "tests/fixtures/old-subcharts/clickstack-3.5.0.tgz",
+      "name": "clickstack",
+      "version": "3.5.0",
+      "repository": "https://clickhouse.github.io/ClickStack-helm-charts",
+      "sha256": "a8a781cf8fb0c272351c39daf01ced7db85769eacd6f92fc18897b85f451513a"
     }
   ]
 }
