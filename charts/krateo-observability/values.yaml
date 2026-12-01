@@ -602,11 +602,17 @@ defaultAlerts:
       description: An application logged that it ran out of memory.
     # The drift exclusion: a composition controller's drift line lists changedObjects, and this
     # alert's own name holds both words it searches for, so it fired on its own update.
+    # The renewal exclusion: cert-manager renews its own webhook serving certificate in process and logs
+    # I... dynamic_source.go "Certificate needs renewal" reason="certificateAboutToExpire" at Info (pkg/server/tls/
+    # dynamic_source.go, the only place that message is written). That is the renewal working, and its reason holds
+    # "Expire", so it fired this rule on a routine renewal. Only that message from that file is excluded: the same
+    # file's Error lines ("Failed to generate serving certificate, retrying..."), the certificates controllers' lines
+    # and every other service's expiry text still count. A code search of cert-manager found no "Failed to renew" message to key on.
     - name: sre-certificate-expiry-warning
       tier: core
       signal: containerLogs
       displayName: Certificate expiry or TLS verification failure
-      where: 'ResourceAttributes[''telemetry.source''] = '''' AND JSONExtractString(Body, ''msg'') != ''Composition drift detected and self-healed'' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND ((positionCaseInsensitive(Body, ''certificate'') > 0 AND (positionCaseInsensitive(Body, ''expir'') > 0 OR positionCaseInsensitive(Body, ''has expired'') > 0)) OR positionCaseInsensitive(Body, ''x509: certificate'') > 0)'
+      where: 'ResourceAttributes[''telemetry.source''] = '''' AND JSONExtractString(Body, ''msg'') != ''Composition drift detected and self-healed'' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND NOT (positionCaseInsensitive(Body, ''dynamic_source.go'') > 0 AND positionCaseInsensitive(Body, ''"Certificate needs renewal"'') > 0) AND ((positionCaseInsensitive(Body, ''certificate'') > 0 AND (positionCaseInsensitive(Body, ''expir'') > 0 OR positionCaseInsensitive(Body, ''has expired'') > 0)) OR positionCaseInsensitive(Body, ''x509: certificate'') > 0)'
       threshold: 1
       thresholdType: above
       interval: 1h

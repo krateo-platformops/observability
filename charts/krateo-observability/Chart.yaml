@@ -431,6 +431,10 @@ type: application
 # IN (504, 429). The existing text match is unchanged and still sees other services and snowplow's string
 # errors. The arms need snowplow 1.12.88's `err` shape; on an older snowplow they match nothing, so the
 # chart declares krateo.io/requires-snowplow ">= 1.12.88".
+# 0.1.73: sre-certificate-expiry-warning no longer fires on cert-manager renewing its own webhook serving
+# certificate. That Info line ("Certificate needs renewal", pkg/server/tls/dynamic_source.go, reason
+# certificateAboutToExpire) is the renewal working; the rule's where now excludes that one message from that one
+# file. cert-manager's Error lines and every other service's expiry text still count. Only the rule's where changes.
 # 0.1.73: MongoDB is disrupted at most once per upgrade; clusters on 0.1.70-0.1.72 take one in-place mongod restart
 # when adopting 0.1.73 (the cache returns to the default 256 MB floor, the same size). 0.1.70 added
 # additionalMongodConfig storage.wiredTiger.engineConfig.cacheSizeGB: 0.25 next to the mongod container's
