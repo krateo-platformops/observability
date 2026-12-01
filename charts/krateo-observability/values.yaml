@@ -420,12 +420,27 @@ defaultAlerts:
     - name: sre-krateo-composition-reconcile-error
       tier: core
       signal: containerLogs
-      displayName: Krateo — composition reconcile errors
-      where: (positionCaseInsensitive(Body, 'Reconciler error') > 0 OR JSONExtractString(Body, 'object', 'reason') = 'CannotObserveExternalResource') AND ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND positionCaseInsensitive(concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), 'context canceled') = 0 AND positionCaseInsensitive(concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), 'the object has been modified') = 0 AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionDefinition' AND (JSONExtractString(Body, 'namespace'), JSONExtractString(Body, 'name')) IN (SELECT ns, nm FROM (SELECT JSONExtractString(Body, 'metadata', 'namespace') AS ns, JSONExtractString(Body, 'metadata', 'name') AS nm, argMax(arrayFirst(c -> JSONExtractString(c, 'type') = 'Ready', JSONExtractArrayRaw(Body, 'status', 'conditions')), Timestamp) AS r FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = 'k8s-objects' AND LogAttributes['k8s.resource.name'] = 'compositiondefinitions' AND Timestamp >= now() - INTERVAL 35 MINUTE GROUP BY ns, nm) WHERE (JSONExtractString(r, 'status'), JSONExtractString(r, 'reason')) IN (('False', 'Unavailable'), ('False', 'RemoteChartUnreachable'), ('False', 'SchemaDefaultContradiction'), ('False', 'ValuesSchemaMissing'), ('False', 'DerivedNameTooLong'), ('False', 'CreateWithheldByPolicy'))))
+      displayName: Krateo — controller reconcile errors
+      where: positionCaseInsensitive(Body, 'Reconciler error') > 0 AND ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND positionCaseInsensitive(concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), 'context canceled') = 0 AND positionCaseInsensitive(concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), 'the object has been modified') = 0 AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionDefinition' AND (JSONExtractString(Body, 'namespace'), JSONExtractString(Body, 'name')) IN (SELECT ns, nm FROM (SELECT JSONExtractString(Body, 'metadata', 'namespace') AS ns, JSONExtractString(Body, 'metadata', 'name') AS nm, argMax(arrayFirst(c -> JSONExtractString(c, 'type') = 'Ready', JSONExtractArrayRaw(Body, 'status', 'conditions')), Timestamp) AS r FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = 'k8s-objects' AND LogAttributes['k8s.resource.name'] = 'compositiondefinitions' AND Timestamp >= now() - INTERVAL 35 MINUTE GROUP BY ns, nm) WHERE (JSONExtractString(r, 'status'), JSONExtractString(r, 'reason')) IN (('False', 'Unavailable'), ('False', 'RemoteChartUnreachable'), ('False', 'SchemaDefaultContradiction'), ('False', 'ValuesSchemaMissing'), ('False', 'DerivedNameTooLong'), ('False', 'CreateWithheldByPolicy'))))
       threshold: 3
       thresholdType: above
       interval: 15m
-      description: Krateo compositions are failing to reconcile, even if they still show Ready. A CompositionDefinition whose Ready reason is a failed one is sre-krateo-definition-not-ready's, not counted here.
+      description: 'Krateo controllers are failing to reconcile, even if their resources still show Ready. Counts controller-runtime "Reconciler error" lines of the CompositionDefinition controller and other controller-runtime operators. A CompositionDefinition whose Ready reason is a failed one is sre-krateo-definition-not-ready''s, not counted here. A composition that cannot be observed is sre-krateo-composition-observe-failure''s.'
+    # Composition observe failures: the Kubernetes Event a composition's controller records when it cannot
+    # observe the external resource. Until 0.1.74 this was an OR-arm of sre-krateo-composition-reconcile-error,
+    # which also required telemetry.source = '' (container logs), so it never matched: all 930 such rows in
+    # 7 days on krateo-057 carried 'k8s-events'. It is its own alert, with the numbers the dead arm had. A log
+    # alert cannot groupBy (CRD rule `!has(self.groupBy) || has(self.metricRef)`), so it is one series; the
+    # stuck resource is named by the runbook's query over the event rows.
+    - name: sre-krateo-composition-observe-failure
+      tier: core
+      displayName: Krateo — composition cannot be observed
+      where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') = 'CannotObserveExternalResource'
+      threshold: 3
+      thresholdType: above
+      interval: 15m
+      description: A composition's controller cannot observe the external resource it manages, so the composition is not being reconciled even if it still shows Ready. The runbook names the composition.
+      runbook: "1. Name the stuck resource, without the message: SELECT JSONExtractString(Body, 'object', 'involvedObject', 'kind') AS kind, JSONExtractString(Body, 'object', 'involvedObject', 'namespace') AS namespace, JSONExtractString(Body, 'object', 'involvedObject', 'name') AS name, count() AS events FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') = 'CannotObserveExternalResource' AND Timestamp > now() - INTERVAL 15 MINUTE GROUP BY kind, namespace, name ORDER BY events DESC. 2. Read the composition: kubectl get KIND NAME -n NAMESPACE -o yaml, and take status.conditions (Ready and Synced, their reasons and messages). 3. Read the log of its composition controller (the dynamic controller Deployment for that composition kind, in the namespace of the composition definition) for that name. 4. If the composition's own conditions point at the provider, sre-krateo-provider-connection-failure may be firing too."
     - name: sre-krateo-provider-connection-failure
       tier: core
       displayName: Krateo — provider cannot reach its target
@@ -738,7 +753,9 @@ defaultAlerts:
     # on a cluster without snowplow traffic (an empty window is 0, and every one is `above`).
     # Needs alert-provider 0.2.68 (spec.description; metricRef and p95 since 0.2.51, ratio since
     # 0.2.58), otel-collector-daemonset 0.1.26 (the span metrics, with the 2000 ms bucket bound) and
-    # krateo.sli.error stamped on the SLI spans by snowplow and the frontend.
+    # krateo.sli.error computed in the collector, not stamped by snowplow or the frontend: otel-collector-daemonset's
+    # transform/slo-error processor, ahead of the spanmetrics connector, sets "true" when http.response.status_code >= 500,
+    # or when there is no status code and the span status is ERROR, otherwise "false".
     - name: cmp-slo-api-p95
       tier: core
       displayName: API p95 latency above its objective

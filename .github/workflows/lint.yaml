@@ -56,6 +56,12 @@ jobs:
           python3 hack/check-pinned-installs.py --self-test
           python3 hack/check-pinned-installs.py
 
+      # A schema `default` becomes the CRD default: it must equal values.yaml (core-provider's SchemaDefaultsMatchValues).
+      - name: Schema defaults equal values.yaml
+        run: |
+          python3 hack/check-schema-defaults.py --self-test
+          python3 hack/check-schema-defaults.py
+
       - name: Install Helm
         uses: azure/setup-helm@v5
         with:
