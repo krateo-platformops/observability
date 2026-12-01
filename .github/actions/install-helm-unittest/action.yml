@@ -1,0 +1,35 @@
+name: Install helm-unittest
+description: >-
+  Installs helm-unittest 1.2.1 (linux amd64) from the release archive, verified against a pinned sha256,
+  without running the plugin's install hook. Needs helm on PATH (run azure/setup-helm first).
+runs:
+  using: composite
+  steps:
+    - name: Install helm-unittest 1.2.1 (pinned sha256, no install hook)
+      shell: bash
+      # Required, not optional: without it the suites cannot run, and the step fails.
+      # Not `helm plugin install <url>`: its install hook fetches the release checksum with a bare
+      # curl (no -f, no retry) and fails intermittently ("no properly formatted checksum lines
+      # found"). The release tgz already holds plugin.yaml and the untt binary, so it is downloaded
+      # with retries, verified against a sha256 pinned here, and unpacked straight into the plugins
+      # dir: nothing is fetched at install time and no hook runs.
+      # The pinned sha256 is of bytes whose release signature was verified on 2026-12-01 (gpg --verify
+      # of the .tgz.asc and helm-unittest-checksum.sha.asc against the project's public-key.asc,
+      # fingerprint 853008CD0B0A5A2DA04FF8A5616AD47F65B54AC7). To bump: download the new tgz, its .asc
+      # and helm-unittest-checksum.sha(.asc); gpg --verify both against that fingerprint; take the
+      # tgz's sha256 and confirm it equals the checksum file's line; then update ver and sha here.
+      # Same pin as krateo-agentiko/agentgateway-policies#148.
+      # HELM_PLUGINS is resolved by the helm already on PATH, so this must run after the Helm setup
+      # step and before any `helm unittest` step in the same job.
+      run: |
+        set -euo pipefail
+        ver=1.2.1
+        sha=48e86ecc1467b009630e5954375e5d8494139f73b466df5fe8c04fa45b634939
+        f="helm-unittest-linux-amd64-${ver}.tgz"
+        curl -fsSL --retry 3 --retry-all-errors -o "${RUNNER_TEMP}/${f}" \
+          "https://github.com/helm-unittest/helm-unittest/releases/download/v${ver}/${f}"
+        echo "${sha}  ${RUNNER_TEMP}/${f}" | sha256sum -c -
+        d="$(helm env HELM_PLUGINS)/helm-unittest"
+        mkdir -p "$d"
+        tar -xzf "${RUNNER_TEMP}/${f}" -C "$d"
+        helm plugin list | grep -E '^unittest\s+1\.2\.1\s'
