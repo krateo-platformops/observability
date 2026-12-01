@@ -41,8 +41,9 @@
    restarted: next to a stand-in for the operator's own no_password `default` (without `@replace`
    the server does not start: the control), OPEN answers an empty password from anywhere and refuses
    another; CLOSED refuses everything from another address, even the right password, and answers
-   the right password (and no other) over 127.0.0.1 and ::1; rewriting users.d flips it both ways
-   while uptime keeps counting.
+   the right password (and no other) over 127.0.0.1 and ::1; a rename inside a mounted users.d (what the kubelet's symlink swap does)
+   flips it both ways while uptime keeps counting; a failed uptime query or a restart is a failure, and
+   a red run prints the server's error log.
    Passwords are generated here and never printed.
 
 Run: python3 tests/clickhouse-users-docker.py [repo-root]   (--render-only skips step 2)
@@ -698,33 +699,54 @@ def check_exec_reader(port, name):
 def check_default_flip(open_users, closed_users):
     """`default` in both positions on ONE server that is never restarted. A stand-in for the operator's
     own `default` (no_password, any host) sits in users.d beside the chart's, as it does in the pod."""
+    failures_before = len(failures)
     pw = secrets.token_urlsafe(24)
     work = tempfile.mkdtemp(prefix="ch-default-")
     os.chmod(work, 0o700)
-    operator, usersd, envfile = (os.path.join(work, n) for n in ("00-operator.yaml", "99-extra-users-config.yaml", "env"))
+    # The whole users.d directory is mounted, not two files: a single-file bind mount pins the inode, so
+    # only an in-place rewrite (truncate, then write) could reach the server, and ClickHouse may read the
+    # half-written file. The kubelet swaps a symlink under a mounted directory, atomically; this does the
+    # same with a rename inside the directory.
+    udir = os.path.join(work, "users.d")
+    os.mkdir(udir, 0o755)
+    operator, usersd, envfile = (os.path.join(udir, "00-operator.yaml"), os.path.join(udir, "99-extra-users-config.yaml"),
+                                 os.path.join(work, "env"))
+    usersd_tmp = usersd + ".tmp"  # not *.yaml: the server does not read it
     with open(operator, "w") as f:
         yaml.safe_dump({"users": {"default": {"no_password": True, "networks": {"ip": "::/0"}, "profile": "default", "quota": "default"}}}, f)
     os.chmod(operator, 0o644)
 
     def write(users):
-        with open(usersd, "w") as f:  # in place: the bind mount follows the inode
+        with open(usersd_tmp, "w") as f:
             yaml.safe_dump({"users": {"default": users["default"]}}, f, sort_keys=True)
+        os.chmod(usersd_tmp, 0o644)
+        os.replace(usersd_tmp, usersd)  # atomic: the server sees the old file or the whole new one
     write(open_users)
-    os.chmod(usersd, 0o644)
     fd = os.open(envfile, os.O_WRONLY | os.O_CREAT, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(f"{DEFAULT_PW[0]}={hashlib.sha256(pw.encode()).hexdigest()}\n{DEFAULT_OPEN_VAR}={hashlib.sha256(b'').hexdigest()}\nCLICKHOUSE_SKIP_USER_SETUP=1\n")
     port = free_port()
     name = f"ch-default-test-{port}"
     run = ["docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{port}:8123", "--env-file", envfile,
-           "-v", f"{operator}:/etc/clickhouse-server/users.d/00-operator.yaml:ro",
-           "-v", f"{usersd}:/etc/clickhouse-server/users.d/99-extra-users-config.yaml:ro", IMAGE]
+           "-v", f"{udir}:/etc/clickhouse-server/users.d:ro", IMAGE]
 
     def inside(sql, *flags, password=None):
         pwf = ["--password", password] if password is not None else []
         p = subprocess.run(["docker", "exec", name, "clickhouse-client", *pwf, *flags, "-q", sql], capture_output=True, text=True)
         m = re.search(r"Code: (\d+)", p.stderr)
         return (True, p.stdout.strip()) if p.returncode == 0 else (False, m.group(1) if m else p.stderr[:120])
+
+    def uptime(*flags, password=None):
+        """uptime() in seconds, or None when the query failed: inside() returns an error CODE as its
+        second item then, and int() of that is not an uptime (the 0 -> 516 -> 5 of a failed run)."""
+        ok, out = inside("SELECT uptime()", *flags, password=password)
+        return int(out) if ok and out.isdigit() else None
+
+    def closed_effective():
+        # the CLOSED state, seen from both sides: the network is refused AND the right password answers
+        # inside. A half-applied reload satisfies one of these, never both.
+        return (ch(port, "SELECT 1")[0] is False
+                and inside("SELECT currentUser()", "--user", "default", "--host", "127.0.0.1", password=pw) == (True, "default"))
 
     def settle(pred):
         for _ in range(40):  # ClickHouse reloads users.d on its own; no restart, no SYSTEM RELOAD
@@ -738,6 +760,7 @@ def check_default_flip(open_users, closed_users):
         bad = {"users": {"default": {k: v for k, v in open_users["default"].items() if k != "@replace"}}}
         with open(usersd, "w") as f:
             yaml.safe_dump(bad, f, sort_keys=True)
+        os.chmod(usersd, 0o644)
         subprocess.run(run, check=True, capture_output=True)
         time.sleep(8)
         st = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", name], capture_output=True, text=True).stdout.strip()
@@ -748,7 +771,7 @@ def check_default_flip(open_users, closed_users):
         if not wait_ready(port):
             return check(False, "[default] ClickHouse answered")
         started = subprocess.run(["docker", "inspect", "-f", "{{.State.StartedAt}}", name], capture_output=True, text=True).stdout.strip()
-        up0 = int(inside("SELECT uptime()", "--user", "default")[1])
+        up0 = uptime("--user", "default")
         # OPEN
         check(ch(port, "SELECT currentUser()") == (True, "default"), "[default] OPEN: an empty password is answered over the network")
         ok, code = ch(port, "SELECT 1", "default", "x")
@@ -760,7 +783,7 @@ def check_default_flip(open_users, closed_users):
         check(p.returncode == 0, "[default] OPEN: another container (another address) is answered, as today")
         # FLIP to CLOSED: users.d rewritten in place.
         write(closed_users)
-        check(settle(lambda: ch(port, "SELECT 1")[0] is False), "[default] the flip to CLOSED took effect without a restart")
+        check(settle(closed_effective), "[default] the flip to CLOSED took effect without a restart")
         ok, code = ch(port, "SELECT 1", "default", "")
         check(not ok, f"[default] CLOSED: an empty password is refused over the network ({code})")
         ok, code = ch(port, "SELECT 1", "default", pw)
@@ -779,18 +802,26 @@ def check_default_flip(open_users, closed_users):
               "[default] CLOSED: no grant has grant_option")
         check(inside("CREATE TABLE default.dflt (x UInt8) ENGINE = Memory", "--user", "default", password=pw)[0]
               and inside("DROP TABLE default.dflt", "--user", "default", password=pw)[0], "[default] CLOSED: ALL still creates and drops a table")
-        up1 = int(inside("SELECT uptime()", "--user", "default", password=pw)[1])
+        up1 = uptime("--user", "default", password=pw)
         # FLIP BACK
         write(open_users)
         check(settle(lambda: ch(port, "SELECT 1") == (True, "1")), "[default] the flip back to OPEN took effect without a restart")
-        up2 = int(inside("SELECT uptime()", "--user", "default")[1])
+        up2 = uptime("--user", "default")
         started2 = subprocess.run(["docker", "inspect", "-f", "{{.State.StartedAt}}", name], capture_output=True, text=True).stdout.strip()
-        check(started == started2 and up0 <= up1 <= up2, f"[default] two flips, no restart: same StartedAt, uptime {up0} -> {up1} -> {up2}")
+        check(None not in (up0, up1, up2) and started == started2 and up0 <= up1 <= up2,
+              f"[default] two flips, no restart: same StartedAt, uptime {up0} -> {up1} -> {up2} (None = the query failed)")
     finally:
+        if len(failures) > failures_before:  # the evidence a red run needs: what the server itself said
+            log = server_log(name)
+            print(f"--- [default] server error log ({'unreadable' if log is None else f'{len(log)} lines'}), last 60:")
+            print("\n".join((log or [])[-60:]))
+            print("--- [default] docker logs, last 30:")
+            print("\n".join(subprocess.run(["docker", "logs", "--tail", "30", name], capture_output=True, text=True).stderr.splitlines()))
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
-        for p_ in (operator, usersd, envfile):
+        for p_ in (operator, usersd, usersd_tmp, envfile):
             if os.path.exists(p_):
                 os.unlink(p_)
+        os.rmdir(udir)
         os.rmdir(work)
 
 
