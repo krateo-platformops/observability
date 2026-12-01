@@ -26,6 +26,7 @@ on:
       - "tests/fixtures/krateo_audit.sql"
       - "tests/tenant-shipper-pin.py"
       - ".github/workflows/check-tenant-shipper-kind.yaml"
+      - ".github/actions/install-kind/**"
   schedule:
     - cron: "37 4 * * 1" # Mondays 04:37 UTC
   workflow_dispatch:
@@ -67,9 +68,7 @@ jobs:
       - name: The published-artifact pin is the newest published otel-collector-daemonset (with controls)
         run: python3 tests/tenant-shipper-pin.py .
       - name: Install kind
-        uses: helm/kind-action@v1
-        with:
-          install_only: true
+        uses: ./.github/actions/install-kind
       - name: Two vcluster children, a shipper each (${{ matrix.mode }} chart)
         env:
           SHIPPER_CHART: ${{ matrix.mode == 'checkout' && 'charts/otel-collector-daemonset' || '' }}

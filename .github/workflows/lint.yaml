@@ -49,6 +49,13 @@ jobs:
           python3 hack/check-release-candidate-coverage.py --self-test
           python3 hack/check-release-candidate-coverage.py
 
+      # kind and helm plugins come from pinned, sha256-verified downloads (.github/actions/install-*), never
+      # from helm/kind-action or a plugin install hook, which failed intermittently on their checksum fetch.
+      - name: No unpinned kind or helm-plugin install
+        run: |
+          python3 hack/check-pinned-installs.py --self-test
+          python3 hack/check-pinned-installs.py
+
       - name: Install Helm
         uses: azure/setup-helm@v5
         with:
