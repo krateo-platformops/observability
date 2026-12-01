@@ -2,10 +2,12 @@
 # clickstack 3.6.0 refuses stay deleted, PromQL stays off (no ClickHouse handler, grant or setting),
 # the dashboard provisioner stays refused by this chart's guard, and the wait-for-mongodb-auth init
 # container runs the app image, the dashboard provisioner renders in its one confined form and every
-# other form is refused. The comparison against the previous release (`--old` in the test, release 0.1.71's own claim:
-# labels only, against 0.1.70) is no longer run: release 0.1.72 changes the SLO dashboard's tile geometry, a
-# change that claim forbids, and the claim said a later release must move the baseline or delete the step.
-# The step is deleted; `--old` stays in the test for the next release that makes such a claim.
+# other form is refused. On pull requests it also renders the previous release (krateo-observability
+# 0.1.71, commit 1b05154) and holds the default render to exactly release 0.1.72's change: the SLO dashboard
+# ConfigMap's tile geometry (x, y, w, h) and nothing else; no object added or removed, no Secret key gained or
+# lost, no workload, Alert, Metric or database CR change, with negative controls that see an extra change. That
+# last step is release 0.1.72's own claim, and it is not gated by release: a later release must move the
+# baseline to its predecessor and rewrite the expectation, or delete the step.
 #
 # A separate workflow, like check-clickhouse-image-pin: lint.yaml is the org-wide canonical chart lint.
 
@@ -54,3 +56,11 @@ jobs:
         run: pip install --quiet pyyaml
       - name: The chart's renders
         run: python3 tests/clickstack-render.py charts/krateo-observability
+      - name: Against krateo-observability 0.1.71 (release 0.1.72 only)
+        if: github.event_name == 'pull_request'
+        run: |
+          mkdir -p "$RUNNER_TEMP/old"
+          git archive 1b05154305c482c7f5f2f1ebbab243e52c2b9d05 charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
+          # the archive 0.1.71's Chart.lock pins is copied in from this checkout or the test fixtures; if neither has it this fails, nothing is fetched
+          python3 tests/vendored.py seed-old "$RUNNER_TEMP/old/charts/krateo-observability" charts/krateo-observability
+          python3 tests/clickstack-render.py charts/krateo-observability --old "$RUNNER_TEMP/old/charts/krateo-observability"
