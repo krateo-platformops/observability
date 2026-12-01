@@ -1,0 +1,53 @@
+# sre-certificate-expiry-warning: renders the Alert, then runs its where in the ClickHouse version krateo-057
+# runs, against otel_logs from 057's own DDL: cert-manager's routine "Certificate needs renewal" line must not
+# count, cert-manager's failure lines and other services' expiry warnings must. No cluster needed.
+#
+# It is a separate workflow on purpose. lint.yaml is the org-wide canonical chart-repo lint,
+# identical across every krateo-* chart repo.
+
+name: check-certificate-expiry-alert
+
+on:
+  pull_request:
+    paths:
+      - "charts/krateo-observability/**"
+      - "tests/certificate-expiry-alert-docker.py"
+      - "tests/vendored.py"
+      - "tests/fixtures/otel_logs.sql"
+      - ".github/workflows/check-certificate-expiry-alert.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "charts/krateo-observability/**"
+      - "tests/certificate-expiry-alert-docker.py"
+      - "tests/vendored.py"
+      - "tests/fixtures/otel_logs.sql"
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Render the Alert and run its where over cert-manager and other services' lines
+        run: python3 tests/certificate-expiry-alert-docker.py .

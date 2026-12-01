@@ -424,7 +424,11 @@ type: application
 # NEEDS alert-provider 0.2.90, which pushes a metric `below` rule as its shortfall; with an older one the
 # alert still fires on the empty window, so the chart declares krateo.io/requires-alert-provider
 # ">= 0.2.90". Same for sre-container-not-ready, the only other `below` metric rule: it needs no change.
-version: 0.1.72
+# 0.1.73: sre-certificate-expiry-warning no longer fires on cert-manager renewing its own webhook serving
+# certificate. That Info line ("Certificate needs renewal", pkg/server/tls/dynamic_source.go, reason
+# certificateAboutToExpire) is the renewal working; the rule's where now excludes that one message from that one
+# file. cert-manager's Error lines and every other service's expiry text still count. Only the rule's where changes.
+version: 0.1.73
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

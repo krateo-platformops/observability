@@ -132,6 +132,12 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
+  check-certificate-expiry-alert:
+    needs: resolve
+    uses: ./.github/workflows/check-certificate-expiry-alert.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
   check-chart-tags:
     needs: resolve
     uses: ./.github/workflows/check-chart-tags.yaml
@@ -338,6 +344,7 @@ jobs:
       - check-audit-verify
       - check-browser-resource
       - check-budget-ddl
+      - check-certificate-expiry-alert
       - check-chart-tags
       - check-clickhouse-image-pin
       - check-clickhouse-users
