@@ -319,7 +319,7 @@ type: application
 # traces and audit exporters are unchanged and do NOT carry it: a broken audit or trace view must still fail its
 # insert so the collector retries. Same user, same endpoint and retention; the metric tables are created by
 # clickhouse/metrics. Nothing else in the config changes.
-version: 0.1.45
+version: 0.1.45-rc.1
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector

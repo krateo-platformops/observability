@@ -454,7 +454,7 @@ type: application
 # WORM trail). The host collectors' METRICS exporter alone sends the same setting for its own connection
 # (otel-collector-daemonset 0.1.45 and otel-collector-deployment 0.3.26, connection_params). Rendered against 0.1.70
 # (tests/clickstack-render.py section 6): that user, Secret, env entry, profile and six startup scripts, nothing else; tests/billing-views-docker.py runs the views, the exclusions and the broken-target cases on 26.10.3.7.
-version: 0.1.72
+version: 0.1.73-rc.1
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

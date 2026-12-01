@@ -131,7 +131,7 @@ type: application
 # connection carries materialized_views_ignore_errors=1 (connection_params), so a metric insert no longer fails
 # when a materialized view on a metric table breaks (the billing views of krateo-observability 0.1.72). The logs
 # pipelines keep the clickhouse exporter without it. Same user, endpoint and retention.
-version: 0.3.26
+version: 0.3.26-rc.1
 appVersion: "1.0.10"
 dependencies:
   - name: opentelemetry-collector
