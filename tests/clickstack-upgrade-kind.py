@@ -798,16 +798,16 @@ def self_test():
                          ("logger_problems: both definitions fail", bool(logger_problems(ch_new(lambda n: n["settings"]["extraConfig"].update({"logger": dict(LOGGER)}), user=False))))):
         bad += not got_ok
         print(f"{'ok  ' if got_ok else 'FAIL'} {name}")
-    A, B = ("uid-a", (("mongod", 1),), True), ("uid-a", (("mongod", 2),), True)
-    B2, C = ("uid-a", (("mongod", 2),), False), ("uid-b", (("mongod", 0),), False)
-    C2 = ("uid-b", (("mongod", 0),), True)
+    POD_A, RESTARTED_ONCE = ("uid-a", (("mongod", 1),), True), ("uid-a", (("mongod", 2),), True)
+    RESTARTED_NOT_READY, REPLACED = ("uid-a", (("mongod", 2),), False), ("uid-b", (("mongod", 0),), False)
+    REPLACED_READY = ("uid-b", (("mongod", 0),), True)
     for name, states, want in (
-            ("count_disruptions: no change is 0", [A, A], 0),
-            ("count_disruptions: one replacement is 1", [A, C, C2], 1),
-            ("count_disruptions: one in-place restart is 1", [A, B], 1),
-            ("count_disruptions: readiness flapping on the same pod is 0", [B, B2, B], 0),
-            ("count_disruptions: in-place restart then replacement is 2 (UID-only comparison sees 1)", [A, B, B2, C, C2], 2),
-            ("count_disruptions: a replacement that restarts once is 2", [A, C, ("uid-b", (("mongod", 1),), True)], 2)):
+            ("count_disruptions: no change is 0", [POD_A, POD_A], 0),
+            ("count_disruptions: one replacement is 1", [POD_A, REPLACED, REPLACED_READY], 1),
+            ("count_disruptions: one in-place restart is 1", [POD_A, RESTARTED_ONCE], 1),
+            ("count_disruptions: readiness flapping on the same pod is 0", [RESTARTED_ONCE, RESTARTED_NOT_READY, RESTARTED_ONCE], 0),
+            ("count_disruptions: in-place restart then replacement is 2 (UID-only comparison sees 1)", [POD_A, RESTARTED_ONCE, RESTARTED_NOT_READY, REPLACED, REPLACED_READY], 2),
+            ("count_disruptions: a replacement that restarts once is 2", [POD_A, REPLACED, ("uid-b", (("mongod", 1),), True)], 2)):
         got = count_disruptions(states)
         ok = got == want
         bad += not ok
