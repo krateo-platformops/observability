@@ -3,15 +3,15 @@
 # the dashboard provisioner stays refused by this chart's guard, and the wait-for-mongodb-auth init
 # container runs the app image, the dashboard provisioner renders in its one confined form and every
 # other form is refused. On pull requests it also renders the previous release (krateo-observability
-# 0.1.72, commit 0c99c23) and holds the render to this change's part of release 0.1.73's claim: at the
-# default values the Alert sre-certificate-expiry-warning's where gains the exclusion of cert-manager's routine
-# "Certificate needs renewal" line, and nothing else; with defaultAlerts.extended=true the where of the
-# extended Alerts sre-rbac-denied-burst and sre-upstream-timeouts also gains snowplow's err arm. No object
-# added or removed, no Secret key gained or lost, the KeeperCluster, MongoDBCommunity and ClickHouseCluster
-# specs identical, no workload, Metric, dashboard or other Alert change, with negative controls that see an
-# extra change. (The MongoDB cacheSizeGB removal is a separate change in the same release; whichever merges
-# second folds the other's expectation in.) That last step is release 0.1.73's own claim, and it is not gated
-# by release: a later release must move the baseline to its predecessor and
+# 0.1.72, commit 0c99c23) and holds the render to exactly release 0.1.73's full claim: the MongoDBCommunity
+# spec loses the one additionalMongodConfig key storage.wiredTiger.engineConfig.cacheSizeGB (MongoDB is then
+# disrupted once per upgrade, not twice) and the Alert sre-certificate-expiry-warning's where gains the
+# exclusion of cert-manager's routine "Certificate needs renewal" line, at the default values and with the
+# extended tier; with defaultAlerts.extended=true the where of the extended Alerts sre-rbac-denied-burst and
+# sre-upstream-timeouts also gains snowplow's err arm (the extended tier is off by default). No other object
+# changes, none is added or removed, no Secret key gained or lost, the KeeperCluster and ClickHouseCluster
+# specs identical, with negative controls that see an extra change. That last step is release 0.1.73's own
+# claim, and it is not gated by release: a later release must move the baseline to its predecessor and
 # rewrite the expectation, or delete the step.
 #
 # A separate workflow, like check-clickhouse-image-pin: lint.yaml is the org-wide canonical chart lint.
