@@ -47,6 +47,8 @@ import time
 import yaml
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+sys.path.insert(0, str(ROOT / "tests"))
+from slo_grid import grid_problems  # noqa: E402
 spec = importlib.util.spec_from_file_location("sli", ROOT / "tests" / "sli-span-metrics-docker.py")
 sli = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sli)
@@ -60,20 +62,20 @@ ORIGINAL_SHA256 = "3c1425bf836e71087cf909c286294d8a1bea42580eacc91b0600a2fbea28f
 # Tile id -> the SLI statement of the file it is the time series of (None: no statement above).
 LATENCY = {"page-load-p95": "krateo.page.load", "composition-open-p95": "krateo.composition.open",
            "form-submit-p95": "krateo.form.submit", "page-publish-p95": "krateo.page.publish", "api-p95": None}
-# The dashboard on krateo-057, as frontend gave it: id -> (x, y, w, h, title), in order.
+# The dashboard on krateo-057 (frontend's order and pairing) on HyperDX's 24-column grid: id -> (x, y, w, h, title).
 LAYOUT = {
-    "page-load-p95": (0, 0, 8, 3, "Page load p95 (ms) — krateo.page.load (target 2 s)"),
-    "rum-attributes-dropped": (8, 0, 4, 3, "RUM attributes dropped by snowplow"),
-    "composition-open-p95": (0, 3, 4, 3, "Composition open p95 (ms) (target 2 s)"),
-    "form-submit-p95": (4, 3, 4, 3, "Form submit p95 (ms) (target 2 s)"),
-    "rum-spans-dropped-name": (8, 3, 4, 3, "RUM spans dropped for their NAME (a naming mistake if > 0)"),
-    "page-publish-p95": (0, 6, 4, 3, "Page publish p95 (ms) (target 2 s)"),
-    "widget-fetch-failure-share": (4, 6, 4, 3, "Widget fetch failure share (5xx or no response; 4xx is not a failure)"),
-    "widget-fetch-4xx": (8, 6, 4, 3, "Widget fetch 4xx (shown, not counted as failures)"),
-    "api-p95": (0, 9, 6, 3, "snowplow p95 (ms), all routes — Server spans (target 500 ms)"),
-    "api-failure-share": (6, 9, 6, 3, "snowplow failure share (5xx or no response)"),
-    "sli-spans-by-name": (0, 12, 6, 3, "SLI spans counted, by span name (the traffic behind every SLI)"),
-    "abandoned-share": (6, 12, 6, 3, "Abandoned share per action, from SAMPLED traces (a sudden fall with steady traffic = the flag broke)"),
+    "page-load-p95": (0, 0, 16, 8, "Page load p95 (ms) — krateo.page.load (target 2 s)"),
+    "rum-attributes-dropped": (16, 0, 8, 8, "RUM attributes dropped by snowplow"),
+    "composition-open-p95": (0, 8, 8, 8, "Composition open p95 (ms) (target 2 s)"),
+    "form-submit-p95": (8, 8, 8, 8, "Form submit p95 (ms) (target 2 s)"),
+    "rum-spans-dropped-name": (16, 8, 8, 8, "RUM spans dropped for their NAME (a naming mistake if > 0)"),
+    "page-publish-p95": (0, 16, 8, 8, "Page publish p95 (ms) (target 2 s)"),
+    "widget-fetch-failure-share": (8, 16, 8, 8, "Widget fetch failure share (5xx or no response; 4xx is not a failure)"),
+    "widget-fetch-4xx": (16, 16, 8, 8, "Widget fetch 4xx (shown, not counted as failures)"),
+    "api-p95": (0, 24, 12, 8, "snowplow p95 (ms), all routes — Server spans (target 500 ms)"),
+    "api-failure-share": (12, 24, 12, 8, "snowplow failure share (5xx or no response)"),
+    "sli-spans-by-name": (0, 32, 12, 8, "SLI spans counted, by span name (the traffic behind every SLI)"),
+    "abandoned-share": (12, 32, 12, 6, "Abandoned share per action, from SAMPLED traces (a sudden fall with steady traffic = the flag broke)"),
 }
 EXPECTED_TILES = list(LAYOUT)
 SUBS = (("{start:DateTime64(9)}", "fromUnixTimestamp64Milli({startDateMilliseconds:Int64})"),
@@ -354,6 +356,7 @@ def main():
     check(list(tiles) == EXPECTED_TILES, f"the dashboard has the {len(EXPECTED_TILES)} defined tiles, in layout order ({list(tiles)})")
     check({tid: (t["x"], t["y"], t["w"], t["h"], t["config"]["name"]) for tid, t in tiles.items()} == LAYOUT,
           "every tile has the position, size and title of the dashboard on krateo-057")
+    check(grid_problems(dash["tiles"]) == [], f"the rendered grid is 24 columns, in bounds, no overlap ({grid_problems(dash['tiles'])})")
     check(("DIAGNOSTIC", "abandoned-share") in blocks, "tile 12 (abandoned share) is a DIAGNOSTIC statement: from sampled traces, not an SLI")
     check(sorted(k[1] for k in blocks) == sorted(tiles), "every SERIES/DIAGNOSTIC statement is a tile, and every tile has one")
     for tid, t in tiles.items():
