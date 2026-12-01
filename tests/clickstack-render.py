@@ -33,16 +33,24 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.73), at the default values 0.1.74 changes one
-     object and nothing else: the Alert sre-certificate-expiry-warning, one leaf, its where (it gains the
-     exclusion of cert-manager's dynamic_source.go "Certificate needs renewal" line and is otherwise the old
-     where). No object added or removed, no Secret gains or loses a key (Secrets are never printed; only their
-     names), the KeeperCluster, MongoDBCommunity and ClickHouseCluster specs identical, no workload, Metric,
-     dashboard or other Alert change. Controls: an extra change in a workload (the watcher's memory request)
-     and in MongoDB (members 3) are each reported, alone; a changed tile query is reported; another leaf of
-     the Alert is reported; a where that differs from the old one by more than the exclusion is reported;
-     with defaultAlerts.containerLogs=false the comparison also reports the 8 core container-log Alerts removed.
-     This is release 0.1.74's own claim: the step that runs it names the old commit.
+  6. With --old: against the previous release's render (0.1.72), release 0.1.73's claim as this change
+     makes it. At the default values 0.1.73 changes one object and nothing else: the Alert
+     sre-certificate-expiry-warning, one leaf, its where (it gains the exclusion of cert-manager's
+     dynamic_source.go "Certificate needs renewal" line and is otherwise the old where). The snowplow `err`
+     arms of sre-rbac-denied-burst and sre-upstream-timeouts are extended tier, so with
+     defaultAlerts.extended=true on both sides those two Alerts change too, each in .spec.where only (it gains
+     the err arm and keeps the old text arms). No object added or removed, no Secret gains or loses a key
+     (Secrets are never printed; only their names), the KeeperCluster, MongoDBCommunity and ClickHouseCluster
+     specs identical, no workload, Metric, dashboard or other Alert change. Controls: an extra change in a
+     workload (the watcher's memory request) and in MongoDB (members 3) are each reported, alone; a changed
+     tile query is reported; another leaf of the Alert is reported; a where that differs from the old one by
+     more than the exclusion is reported; another leaf of an arm Alert and a where without the err arm are
+     reported; with defaultAlerts.containerLogs=false the comparison also reports the 8 core container-log
+     Alerts removed.
+     NOTE: this is this change's own claim against 0.1.72. The MongoDB cacheSizeGB removal (a separate
+     change in the same release) also alters the MongoDBCommunity spec against 0.1.72: whichever of the two
+     merges second folds the other's expectation into this step (the removed key, and the MongoDBCommunity
+     spec no longer being identical).
 """
 import argparse
 import json
@@ -231,9 +239,15 @@ def main():
           "control: setting the key to true is seen as true by this check")
 
     if a.old:
-        print(f"\n== 6. against the previous release, 0.1.73 ({a.old})")
+        print(f"\n== 6. against the previous release, 0.1.72 ({a.old})")
         rc, old_docs, err = helm_template(pathlib.Path(a.old))
         if not check(rc == 0, "the previous release renders" + ("" if rc == 0 else f": {err[:300]}")):
+            return 1
+        rc, old_ext, err = helm_template(pathlib.Path(a.old), "defaultAlerts.extended=true")
+        if not check(rc == 0, "the previous release renders with the extended tier" + ("" if rc == 0 else f": {err[:300]}")):
+            return 1
+        rc, ext_docs, err = helm_template(chart, "defaultAlerts.extended=true")
+        if not check(rc == 0, "this release renders with the extended tier" + ("" if rc == 0 else f": {err[:300]}")):
             return 1
 
         def compare(o_docs, n_docs):
@@ -274,7 +288,10 @@ def main():
             o, n = by_key(o_docs)[key], by_key(n_docs)[key]
             return leaves(named(o), named(n))
 
-        # 0.1.74's full claim at the default values: the certificate-expiry Alert's where gains one exclusion. Nothing else.
+        # 0.1.73's claim: the certificate-expiry Alert's where gains one exclusion (default values), and with the extended
+        # tier the two snowplow-arm Alerts' where gains the err arm. Nothing else.
+        ARM_ALERTS = {"sre-rbac-denied-burst": "JSONExtractInt(Body, 'err', 'status') = 403",
+                      "sre-upstream-timeouts": "JSONExtractInt(Body, 'err', 'status') IN (504, 429)"}
         CHANGED_ALERT = "sre-certificate-expiry-warning"
         CHANGED_LEAF = ".spec.where"
         EXCLUSION = ("NOT (positionCaseInsensitive(Body, 'dynamic_source.go') > 0 "
@@ -284,15 +301,32 @@ def main():
         def is_alert(k):
             return k[0] == "Alert" and k[2] == CHANGED_ALERT
 
-        def unexpected(o_docs, n_docs):
+        def unexpected(o_docs, n_docs, extended=False):
             """Every difference other than the certificate-expiry Alert's where, which must change and must be the
-            old where plus the exclusion, inserted after the ServiceName list. [] when the two renders differ by
-            exactly that. Secrets only by their key set, never printed."""
+            old where plus the exclusion, inserted after the ServiceName list, and, when `extended`, the where of the
+            two arm Alerts, which must change by gaining the err arm after the old arms. [] when the two renders
+            differ by exactly that. Secrets only by their key set, never printed."""
             ch, gone, new, sec = compare(o_docs, n_docs)
             problems = [f"object removed: {k[0]}/{k[2]}" for k in gone] + [f"object added: {k[0]}/{k[2]}" for k in new]
             problems += [f"Secret {k[2]} gained or lost a key (or is new or gone)" for k in sec]
-            problems += [f"{k[0]}/{k[2]} changes (only the {CHANGED_ALERT} Alert's where may)"
-                         for k in ch if not is_alert(k)]
+            allowed = lambda k: is_alert(k) or (extended and k[0] == "Alert" and k[2] in ARM_ALERTS)  # noqa: E731
+            problems += [f"{k[0]}/{k[2]} changes (only the {CHANGED_ALERT} Alert's where may"
+                         + (f", and the where of {' and '.join(ARM_ALERTS)}" if extended else "") + ")"
+                         for k in ch if not allowed(k)]
+            if extended:
+                for name, arm in ARM_ALERTS.items():
+                    ak2 = next((k for k in ch if k[0] == "Alert" and k[2] == name), None)
+                    if ak2 is None:
+                        problems.append(f"Alert/{name} does not change")
+                        continue
+                    got2 = changes(o_docs, n_docs, ak2)
+                    for path in sorted(got2):
+                        if path != CHANGED_LEAF:
+                            problems.append(f"Alert/{name} {path}: got {json.dumps(got2.get(path))[:200]}, want no change")
+                    if CHANGED_LEAF in got2:
+                        ow, nw = got2[CHANGED_LEAF]
+                        if arm not in str(nw) or arm in str(ow) or not str(nw).startswith(str(ow).rstrip(")")):
+                            problems.append(f"Alert/{name} where does not gain the err arm {arm} after the old arms")
             alerts = [k for k in ch if is_alert(k)]
             if not alerts:
                 problems.append(f"Alert/{CHANGED_ALERT} does not change")
@@ -320,6 +354,31 @@ def main():
             print(f"       {line}")
         for kind in ("KeeperCluster", "MongoDBCommunity", "ClickHouseCluster"):
             check(spec(old_docs, kind) == spec(docs, kind), f"the {kind} spec is identical to the previous release's")
+        # With the extended tier on both sides: the certificate Alert and the two arm Alerts, nothing else.
+        e_changed, e_gone, e_new, e_sec = compare(old_ext, ext_docs)
+        print(f"     extended tier on, changed: {names(e_changed)}  removed: {names(e_gone)}  added: {names(e_new)}")
+        check(sorted(k[2] for k in e_changed) == sorted([CHANGED_ALERT, *ARM_ALERTS]) and all(k[0] == "Alert" for k in e_changed)
+              and not e_gone and not e_new and not e_sec,
+              f"extended: only the Alerts {CHANGED_ALERT}, {' and '.join(ARM_ALERTS)} changed, no object added or removed, no Secret key moved ({names(e_changed)})")
+        e_probs = unexpected(old_ext, ext_docs, extended=True)
+        check(not e_probs, "extended: the certificate Alert changes by the exclusion and each arm Alert by the err arm in .spec.where only; nothing else")
+        for line in e_probs[:10]:
+            print(f"       {line}")
+        for kind in ("KeeperCluster", "MongoDBCommunity", "ClickHouseCluster"):
+            check(spec(old_ext, kind) == spec(ext_docs, kind), f"extended: the {kind} spec is identical to the previous release's")
+        tampered = json.loads(json.dumps(ext_docs))
+        arm_key = next(k for k in by_key(tampered) if k[0] == "Alert" and k[2] in ARM_ALERTS)
+        by_key(tampered)[arm_key]["spec"]["threshold"] = 1
+        t2 = unexpected(old_ext, tampered, extended=True)
+        check(len(t2) == 1 and f"Alert/{arm_key[2]} .spec.threshold" in t2[0] and "want no change" in t2[0],
+              f"control: another change in {arm_key[2]} is reported, and it alone ({[p[:110] for p in t2]})")
+        tampered = json.loads(json.dumps(ext_docs))
+        by_key(tampered)[arm_key]["spec"]["where"] = by_key(old_ext)[arm_key]["spec"]["where"] + " "
+        t3 = unexpected(old_ext, tampered, extended=True)
+        check(any("does not gain the err arm" in p for p in t3), f"control: a where without the err arm is reported ({[p[:110] for p in t3]})")
+        check(len(unexpected(old_ext, old_ext, extended=True)) == 3 and sorted(unexpected(old_ext, old_ext, extended=True)) == sorted(
+                  [f"Alert/{CHANGED_ALERT} does not change", *[f"Alert/{n} does not change" for n in ARM_ALERTS]]),
+              "control: two identical extended renders are reported as no Alert changing")
         # Negative controls: a change the expectation does not name is reported, alone.
         for label, sets, want in (
                 ("an extra change in the Deployment (the watcher's memory request)",
