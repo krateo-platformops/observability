@@ -410,8 +410,11 @@ type: application
 # 0.1.71 (0.1.67 is #245's, 0.1.68 is #251's, 0.1.69 is #252's, 0.1.70 is #255's): sre-krateo-composition-reconcile-error leaves out a CompositionDefinition
 # controller "Reconciler error" line when a `definition refused` line (core-provider 2.13.146) has the same
 # reconcileID, in place of the join on the 5-minute definitions pull (which could fire before the first
-# pull). ORDER: the alert is right only with core-provider >= 2.13.146, so the chart declares
-# krateo.io/requires-core-provider ">= 2.13.146" (installer's check-chart-requires-floors reads it).
+# pull). ORDER: the alert is right only with core-provider >= 2.13.153, so the chart declares
+# krateo.io/requires-core-provider ">= 2.13.153" (installer's check-chart-requires-floors reads it). The
+# floor is 2.13.153 and not 2.13.146 because that release also logs `definition refused` (reason
+# CreateWithheldByPolicy, verdict failed) for the observe-only CreateWithheldByPolicy error, which 2.13.146
+# to 2.13.152 leave to the alert as a counted error; no text fallback is needed.
 # sre-kubernetes-warning-burst (extended tier) also leaves out the Warning reasons DeleteNotDeclared and
 # KeptExistenceUnanswerable (a CR deleted with its external resource deliberately kept).
 # Alert change and one annotation; no template, image or value-path change.
@@ -433,7 +436,7 @@ keywords:
 annotations:
   krateo.io/category: observability
   krateo.io/maturity: beta
-  krateo.io/requires-core-provider: ">= 2.13.146"
+  krateo.io/requires-core-provider: ">= 2.13.153"
   krateoSupportedVersion: ">= 2.5.1"
 sources:
   - https://github.com/krateo-platformops/observability

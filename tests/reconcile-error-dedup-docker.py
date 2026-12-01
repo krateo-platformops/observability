@@ -13,15 +13,15 @@ this file runs that old clause on the same rows to show it.
 
 Rows are shaped as read from krateo-057 on 2026-11-29 for the error line (ServiceName `installer`, JSON Body
 with msg "Reconciler error", controllerKind, namespace, name, err) and as the contract documents for the
-refusal line (no 2.13.146 line was available to read). reconcileID is a top-level Body key on both. Each
+refusal line (no live line was available to read; the observe-only case is the 2.13.153 row of the contract). reconcileID is a top-level Body key on both. Each
 case is its own table state, dated from now(). The alert FIRES when its where counts at least its threshold
 (3, `above`) rows in the last 15 minutes. MIN is the number of error lines per case.
 
 Every case that expects silence first shows, with the exclusion cut out of the where, that the same rows
 DO count at least the threshold: zero rows cannot pass.
 
-  excluded           a CD error line with a refusal line of the same reconcileID, for each of the five failed
-                     reasons core-provider logs and in the live shape (long err); with the refusal and the
+  excluded           a CD error line with a refusal line of the same reconcileID, for each of the six failed
+                     reasons core-provider 2.13.153 logs, the observe-only CreateWithheldByPolicy among them, and in the live shape (long err); with the refusal and the
                      error in the same minute and NO definitions pull at all (the entry case the old join
                      missed: the old clause counts it, the new one does not)
   counted            a refusal line of a DIFFERENT reconcileID; no refusal line (converging or transient
@@ -57,7 +57,8 @@ OLD_JOIN = (" AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionD
             "JSONExtractString(r, 'reason')) IN (('False', 'Unavailable'), ('False', 'RemoteChartUnreachable'), "
             "('False', 'SchemaDefaultContradiction'), ('False', 'ValuesSchemaMissing'), ('False', 'DerivedNameTooLong'), "
             "('False', 'CreateWithheldByPolicy'))))")
-FAILED_LOGGED = ("Unavailable", "RemoteChartUnreachable", "SchemaDefaultContradiction", "ValuesSchemaMissing", "DerivedNameTooLong")
+FAILED_LOGGED = ("Unavailable", "RemoteChartUnreachable", "SchemaDefaultContradiction", "ValuesSchemaMissing", "DerivedNameTooLong",
+                 "CreateWithheldByPolicy")
 
 
 def ts_str(ts):
@@ -129,6 +130,20 @@ def main():
         # excluded: each failed reason core-provider logs
         for r in FAILED_LOGGED:
             case(lines(now, "b3-smoke-a") + refusals(now, "b3-smoke-a", reason=r), f"refused for {r}", False)
+        # the 2.13.153 observe-only line, in the exact shape of docs/internals/engine-log-lines.md at that tag
+        # (msg, keys and values as for any refusal; reason CreateWithheldByPolicy, verdict failed), and the
+        # illustrative provider-runtime error text it pairs with (the join does not read it). Excluded by the reconcileID join, with no text match.
+        obs_err = "cannot create: management policy is observe-only and the external resource does not exist"
+        case([line(now - dt.timedelta(seconds=20 + 40 * k), "obs-def", err=obs_err, rid=f"o-{k}") for k in range(MIN)]
+             + [refused(now - dt.timedelta(seconds=21 + 40 * k), "obs-def", f"o-{k}", reason="CreateWithheldByPolicy") for k in range(MIN)],
+             "an observe-only CreateWithheldByPolicy reconcile with its refusal line", False)
+        # control: the same window also holds errors that were not refused. They still fire, and only they are counted.
+        db.load([line(now - dt.timedelta(seconds=20 + 40 * k), "obs-def", err=obs_err, rid=f"o-{k}") for k in range(MIN)]
+                + [refused(now - dt.timedelta(seconds=21 + 40 * k), "obs-def", f"o-{k}", reason="CreateWithheldByPolicy") for k in range(MIN)]
+                + lines(now, "transient-def", tag="t"))
+        n, names = db.count(where), ch_names(db, where)
+        da.check(n == MIN and n >= thr and names == ["transient-def"],
+                 f"observe-only refusals beside non-refused errors: {n} rows counted, names {names}, still fires")
         # the live shape of the error line, long err text
         long_err = ("observe failed: chart https://example.invalid/ (x) 3.14.0 has no values.schema.json at its root; "
                     "core-provider needs one to type the composition CRD: file does not exist")

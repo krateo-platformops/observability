@@ -612,17 +612,28 @@ core-provider `docs/internals/engine-log-lines.md`). A reconcile-error line for 
 controller (`controllerKind`) is left out when a `definition refused` line with verdict `failed` and the
 same `reconcileID` exists (ServiceName `installer`) in the last 20 minutes, the alert's 15 plus 5 for the
 refusal being logged just before the error. No pull is involved. The field paths follow the documented
-contract; no 2.13.146 line was read on krateo-057 when this was written.
+contract; no live line was read on krateo-057 when this was written.
+
+The observe-only case is covered from 2.13.153. A definition that carries `krateo.io/management-policy`
+observe-only and whose resource is absent gets provider-runtime's `CreateWithheldByPolicy` error, which
+`Reconciler error` logs like any other. core-provider 2.13.153 logs a `definition refused` line for it too,
+with `reason` `CreateWithheldByPolicy`, `verdict` `failed` and the same message and keys as every other
+refusal (core-provider `docs/internals/engine-log-lines.md` at 2.13.153), so the same `reconcileID` join
+leaves it out. Between 2.13.146 and 2.13.152 that reconcile had no refusal line and was counted; there is
+no text match standing in for it any more. Nothing is left to a fallback: the one other failed-verdict
+reason written by provider-runtime (`CreateWithheldByPolicy`, a create withheld by policy that is not
+observe-only) returns no error, so it logs no `Reconciler error` line and has nothing to pair.
 
 Still counted: any other controller's line (compositions, other providers), and a CompositionDefinition
 error with no refusal line (a converging or transient error, or a refusal with another `reconcileID`).
 A line with an empty `reconcileID` is never left out.
 
-**Order.** The alert is right only where core-provider is 2.13.146 or later: against an older one no
-refusal line exists and the duplicate returns. The chart declares `krateo.io/requires-core-provider:
-">= 2.13.146"`, which installer's `check-chart-requires-floors` holds at pin time, so this chart cannot be
+**Order.** The alert is right only where core-provider is 2.13.153 or later: against an older one no
+refusal line exists (or none for the observe-only reason) and the duplicate returns. The chart declares
+`krateo.io/requires-core-provider: ">= 2.13.153"`, which installer's `check-chart-requires-floors` holds at pin time, so this chart cannot be
 pinned before core-provider. The message and key names are held to the contract at the tag in
-`hack/core-provider-pin.yaml` by `hack/check-cd-ready-reasons.py`; a renamed key fails CI. Tested in
+`hack/core-provider-pin.yaml` (2.13.153) by `hack/check-cd-ready-reasons.py`; a renamed key, or a contract
+that no longer says the observe-only error logs the refusal line, fails CI. Tested in
 `tests/reconcile-error-dedup-docker.py`.
 
 ## `sre-rest-controller-vendor-5xx` (0.1.50)

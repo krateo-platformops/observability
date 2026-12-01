@@ -37,7 +37,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 GATE = ROOT / "hack" / "check-cd-ready-reasons.py"
-CONTRACT = ROOT / "tests/fixtures/engine-log-lines-2.13.146.md"
+CONTRACT = ROOT / "tests/fixtures/engine-log-lines-2.13.153.md"
 BASE = json.loads((ROOT / "tests/fixtures/cd-ready-reasons-2.13.136-ready-rows.json").read_text())
 FAILS = 0
 
@@ -177,7 +177,7 @@ def with_contract(text):
 
 
 rc, out = with_contract(CONTRACT.read_text())
-check("the saved 2.13.146 contract passes", rc == 0 and "refusal exclusion reads the contract" in out, out)
+check("the saved 2.13.153 contract passes", rc == 0 and "refusal exclusion reads the contract" in out, out)
 rc, out = with_values(reconcile(lambda w: w.replace("= 'definition refused'", "= 'definition rejected'")))
 check("a renamed msg in the alert is refused and named", rc == 1 and "definition rejected" in out, out)
 rc, out = with_values(reconcile(lambda w: w.replace("JSONExtractString(Body, 'reconcileID') FROM otel_logs", "JSONExtractString(Body, 'reconcile_id') FROM otel_logs")))
@@ -188,6 +188,8 @@ rc, out = with_contract(contract_text(lambda t: t.replace("`definition refused` 
 check("a contract whose msg was renamed fails the alert, naming both", rc == 1 and "definition declined" in out and "definition refused" in out, out)
 rc, out = with_contract(contract_text(lambda t: t.replace("| `reconcileID` |", "| `reconcile_id` |", 1)))
 check("a contract whose key was renamed is refused", rc == 1 and "reconcileID" in out, out)
+rc, out = with_contract(contract_text(lambda t: t.replace("`CreateWithheldByPolicy` error", "other error")))
+check("a contract that does not cover the observe-only CreateWithheldByPolicy error is refused", rc == 1 and "observe-only" in out, out)
 rc, out = with_contract("# nothing here\n")
 check("a contract that cannot be read is refused", rc == 1 and "cannot read it" in out, out)
 rc, out = with_values(reconcile(lambda w: w.replace("AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionDefinition' AND ", "AND (")))

@@ -9,4 +9,6 @@
 # out of the list: the check says which).
 # Moved 2026-11-29 to 2.13.146: the release that logs `definition refused` (docs/internals/engine-log-lines.md),
 # which sre-krateo-composition-reconcile-error reads. The reason table is unchanged from 2.13.136 (12 Ready rows).
-tag: 2.13.146
+tag: 2.13.153
+# Moved 2026-12-01 to 2.13.153: the release whose `definition refused` line also covers the observe-only
+# `CreateWithheldByPolicy` error (same message and keys). The reason table is unchanged (12 Ready rows).

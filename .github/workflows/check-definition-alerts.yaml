@@ -29,7 +29,7 @@ on:
       - "tests/definition-alerts-docker.py"
       - "tests/reconcile-error-dedup-docker.py"
       - "tests/fixtures/cd-ready-reasons-2.13.136-ready-rows.json"
-      - "tests/fixtures/engine-log-lines-2.13.146.md"
+      - "tests/fixtures/engine-log-lines-2.13.153.md"
       - "tests/fixtures/otel_logs.sql"
       - ".github/workflows/check-definition-alerts.yaml"
   push:
@@ -43,7 +43,7 @@ on:
       - "tests/definition-alerts-docker.py"
       - "tests/reconcile-error-dedup-docker.py"
       - "tests/fixtures/cd-ready-reasons-2.13.136-ready-rows.json"
-      - "tests/fixtures/engine-log-lines-2.13.146.md"
+      - "tests/fixtures/engine-log-lines-2.13.153.md"
       - "tests/fixtures/otel_logs.sql"
   workflow_dispatch:
 

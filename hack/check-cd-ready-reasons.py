@@ -202,6 +202,10 @@ def main():
         c_bad.append("the subquery does not read reconcileID")
     if a_verdict != c_verdict or a_verdict not in {r for r in KNOWN}:
         c_bad.append(f"verdict {a_verdict!r} is not the contract's {c_verdict!r}")
+    # The alert counts every CD-controller error line without a refusal line, so it is right about the observe-only
+    # reason only where the contract says that error logs the refusal line too (core-provider 2.13.153).
+    if not re.search(r"observe-only\s+`CreateWithheldByPolicy`\s+error", ctext):
+        c_bad.append("the contract does not say the observe-only `CreateWithheldByPolicy` error logs `definition refused`")
     for b_ in c_bad:
         print(f"FAIL {RECONCILE}: {b_} (the duplicate with {ALERT} would return)")
     need, have_b = needs_bound(text), bounds(root, a.values)
