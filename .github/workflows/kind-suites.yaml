@@ -20,6 +20,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/kind-suites.yaml"
+      - ".github/actions/install-kind/**"
       - "tests/vendored.py"
       - "hack/vendored-subcharts.json"
       - "tests/fixtures/old-subcharts/**"
@@ -46,8 +47,15 @@ jobs:
         uses: azure/setup-helm@v5
         with:
           version: v3.19.0
+      - name: Install kind
+        uses: ./.github/actions/install-kind
       - name: Create a kind cluster
-        uses: helm/kind-action@v1
+        # What helm/kind-action did: cluster chart-testing, default config, node image v1.35.0 (kind
+        # v0.31.0's default), wait 60s; the kubeconfig goes to ~/.kube/config. kubectl is the runner's own.
+        run: |
+          kind create cluster --name chart-testing --wait 60s \
+            --image kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
+          kubectl version --client
       - name: Seal and verify against a real ClickHouse (clickhouse-server 24.8.14.39-alpine)
         env:
           KUBECONFIG: /home/runner/.kube/config
@@ -62,8 +70,15 @@ jobs:
         uses: azure/setup-helm@v5
         with:
           version: v3.19.0
+      - name: Install kind
+        uses: ./.github/actions/install-kind
       - name: Create a kind cluster
-        uses: helm/kind-action@v1
+        # What helm/kind-action did: cluster chart-testing, default config, node image v1.35.0 (kind
+        # v0.31.0's default), wait 60s; the kubeconfig goes to ~/.kube/config. kubectl is the runner's own.
+        run: |
+          kind create cluster --name chart-testing --wait 60s \
+            --image kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
+          kubectl version --client
       - name: Apply the rollup against a real ClickHouse (clickhouse-server 26.10.3.7)
         env:
           KUBECONFIG: /home/runner/.kube/config
@@ -86,9 +101,7 @@ jobs:
       - name: The ClickHouse spec comparison refuses what it should (no cluster)
         run: python3 tests/clickstack-upgrade-kind.py --self-test
       - name: Install kind
-        uses: helm/kind-action@v1
-        with:
-          install_only: true
+        uses: ./.github/actions/install-kind
       - name: Install the chart on kind and check what the dashboard provisioner does
         run: python3 tests/slo-dashboard-kind.py
 
@@ -136,9 +149,7 @@ jobs:
         with:
           version: v3.19.0
       - name: Install kind
-        uses: helm/kind-action@v1
-        with:
-          install_only: true
+        uses: ./.github/actions/install-kind
       - name: Install PyYAML
         run: pip install --quiet pyyaml
       - name: Extract the old chart (${{ matrix.old }})
