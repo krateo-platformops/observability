@@ -413,11 +413,17 @@ type: application
 # the old value would have left every default behind. The label is not dropped: Helm's three-way merge
 # removes a dropped label and Helm 4 rejects that. Nothing selected on the old value (checked in both orgs).
 # No object is removed; label change only.
-# 0.1.72: sre-clickhouse-disk-headroom no longer fires on a window with no data (description, comments and
-# docs/alerts.md; the rule's spec is unchanged: max, below, 3221225472, 15m). HyperDX reads an empty window as
-# 0, so a plain `below` fired as CRITICAL on every new child cluster until the first scrape. NEEDS alert-provider
-# 0.2.90, which pushes a metric `below` rule as its shortfall; with an older one the alert still fires on the
-# empty window. Same for sre-container-not-ready, the only other `below` metric rule: it needs no change.
+# 0.1.72: the SLO dashboard's tiles are laid out for HyperDX's grid. The geometry was written for 12
+# columns and h 3; HyperDX's grid is 24 wide, so the dashboard filled the left half and each tile was too
+# short to draw its plot (legend only). Every x and w doubled, rows 8 high (the last, a DIAGNOSTIC tile,
+# 6), y recomputed, reading order and pairing kept. Queries unchanged. The provisioner rewrites the
+# dashboard on its minute tick, so the new layout needs no manual step.
+# Also in 0.1.72: sre-clickhouse-disk-headroom no longer fires on a window with no data (description,
+# comments and docs/alerts.md; the rule's spec is unchanged: max, below, 3221225472, 15m). HyperDX reads an
+# empty window as 0, so a plain `below` fired as CRITICAL on every new child cluster until the first scrape.
+# NEEDS alert-provider 0.2.90, which pushes a metric `below` rule as its shortfall; with an older one the
+# alert still fires on the empty window, so the chart declares krateo.io/requires-alert-provider
+# ">= 0.2.90". Same for sre-container-not-ready, the only other `below` metric rule: it needs no change.
 version: 0.1.72
 appVersion: "3.8.0"
 dependencies:
@@ -436,6 +442,7 @@ keywords:
 annotations:
   krateo.io/category: observability
   krateo.io/maturity: beta
+  krateo.io/requires-alert-provider: ">= 0.2.90"
   krateoSupportedVersion: ">= 2.5.1"
 sources:
   - https://github.com/krateo-platformops/observability

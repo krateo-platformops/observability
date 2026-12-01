@@ -33,12 +33,15 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.71), at the default values 0.1.72 changes one
-     leaf and nothing else: the description of the Alert sre-clickhouse-disk-headroom (it no longer says an
-     empty window fires it). No object added or removed, no Secret gains or loses a key (Secrets are never
-     printed; only their names), the KeeperCluster, MongoDBCommunity and ClickHouseCluster specs identical, no
-     workload changes, no other Alert or Metric changes. Controls: an extra change in a workload (the
-     watcher's memory request) and in MongoDB (members 3) are each reported, alone; with
+  6. With --old: against the previous release's render (0.1.71), at the default values 0.1.72 changes two
+     objects and nothing else: the SLO dashboard ConfigMap (krateo-dashboards/krateo-slo-dashboard), inside
+     it only the x, y, w, h of the tiles (the 24-column grid), not a name, query or any other field; and the
+     Alert sre-clickhouse-disk-headroom, one leaf, its description (it no longer says an empty window fires
+     it). No object added or removed, no Secret gains or loses a key (Secrets are never printed; only their
+     names), the KeeperCluster, MongoDBCommunity and ClickHouseCluster specs identical, no workload, Metric
+     or other Alert change. Controls: an extra change in a workload (the watcher's memory request) and in
+     MongoDB (members 3) are each reported, alone; a changed tile query is reported; another leaf of the
+     disk headroom Alert is reported; with
      defaultAlerts.containerLogs=false the comparison also reports the 8 core container-log Alerts removed.
      This is release 0.1.72's own claim: the step that runs it names the old commit.
 """
@@ -272,26 +275,49 @@ def main():
             o, n = by_key(o_docs)[key], by_key(n_docs)[key]
             return leaves(named(o), named(n))
 
-        # 0.1.72 changes one leaf at the default values: the description of the disk headroom Alert.
+        # 0.1.72's full claim at the default values: the SLO dashboard's tile geometry, and the description of
+        # the disk headroom Alert. Nothing else.
+        DASH = ("ConfigMap", "krateo-dashboards", "krateo-slo-dashboard")
+        GEOMETRY = ("x", "y", "w", "h")
         CHANGED_ALERT = "sre-clickhouse-disk-headroom"
         CHANGED_LEAF = ".spec.description"
 
+        def without_geometry(cm):
+            """The dashboard ConfigMap with the tiles' x, y, w, h removed (and the JSON parsed)."""
+            cm = json.loads(json.dumps(cm))
+            for k, v in cm.get("data", {}).items():
+                dash = json.loads(v)
+                for t in dash["tiles"]:
+                    for g in GEOMETRY:
+                        t.pop(g, None)
+                cm["data"][k] = dash
+            return cm
+
+        def is_alert(k):
+            return k[0] == "Alert" and k[2] == CHANGED_ALERT
+
         def unexpected(o_docs, n_docs):
-            """Every difference other than: the disk headroom Alert changes exactly its description, to one that
-            no longer says it fires on no data. [] when the two renders differ by exactly that. Secrets only by
-            their key set, never printed."""
+            """Every difference other than: the dashboard ConfigMap's tile geometry, and the disk headroom Alert's
+            description (to one that no longer says it fires on no data); both must change. [] when the two
+            renders differ by exactly that. Secrets only by their key set, never printed."""
             ch, gone, new, sec = compare(o_docs, n_docs)
             problems = [f"object removed: {k[0]}/{k[2]}" for k in gone] + [f"object added: {k[0]}/{k[2]}" for k in new]
             problems += [f"Secret {k[2]} gained or lost a key (or is new or gone)" for k in sec]
-            target = sorted(k for k in by_key(n_docs) if k[0] == "Alert" and k[2] == CHANGED_ALERT)
-            problems += [f"Alert/{CHANGED_ALERT} does not change" for k in target if k not in ch and k in by_key(o_docs)]
-            for k in ch:
+            problems += [f"{k[0]}/{k[2]} changes (only the dashboard's tile geometry and the disk headroom Alert's description may)"
+                         for k in ch if k != DASH and not is_alert(k)]
+            if DASH not in ch:
+                problems.append("the dashboard ConfigMap does not change")
+            elif without_geometry(by_key(o_docs)[DASH]) != without_geometry(by_key(n_docs)[DASH]):
+                problems.append("the dashboard ConfigMap changes in more than the tiles' x, y, w, h")
+            alerts = [k for k in ch if is_alert(k)]
+            if not alerts:
+                problems.append(f"Alert/{CHANGED_ALERT} does not change")
+            for k in alerts:
                 got = changes(o_docs, n_docs, k)
-                is_target = k[0] == "Alert" and k[2] == CHANGED_ALERT
                 for path in sorted(got):
-                    if not (is_target and path == CHANGED_LEAF):
-                        problems.append(f"{k[0]}/{k[2]} {path}: got {json.dumps(got.get(path))[:200]}, want no change")
-                if is_target and CHANGED_LEAF in got and "stopped reporting" in str(got[CHANGED_LEAF][1]):
+                    if path != CHANGED_LEAF:
+                        problems.append(f"Alert/{CHANGED_ALERT} {path}: got {json.dumps(got.get(path))[:200]}, want no change")
+                if CHANGED_LEAF in got and "stopped reporting" in str(got[CHANGED_LEAF][1]):
                     problems.append(f"Alert/{CHANGED_ALERT} description still says ClickHouse stopped reporting fires it")
             return problems
 
@@ -299,11 +325,11 @@ def main():
         names = lambda ks: [f"{k[0]}/{k[2]}" for k in ks]
         print(f"     changed (Secrets compared by key only): {len(changed)} objects  removed: {names(gone)}  added: {names(new)}")
         check(not gone and not new, f"no object removed, none added ({names(gone + new)})")
-        check([k[2] for k in changed] == [CHANGED_ALERT] and changed[0][0] == "Alert",
-              f"only the Alert {CHANGED_ALERT} changed ({names(changed)})")
+        check(sorted(k[2] for k in changed) == sorted([DASH[2], CHANGED_ALERT]) and DASH in changed,
+              f"only the SLO dashboard ConfigMap and the Alert {CHANGED_ALERT} changed ({names(changed)})")
         check(not sec, f"no Secret gains or loses a key ({[k[2] for k in sec]})")
         probs = unexpected(old_docs, docs)
-        check(not probs, f"the Alert {CHANGED_ALERT} changes exactly its description; nothing else")
+        check(not probs, f"the dashboard's tiles change in x, y, w, h and the Alert {CHANGED_ALERT} in its description; nothing else")
         for line in probs[:10]:
             print(f"       {line}")
         for kind in ("KeeperCluster", "MongoDBCommunity", "ClickHouseCluster"):
@@ -311,12 +337,30 @@ def main():
         # Negative controls: a change the expectation does not name is reported, alone.
         for label, sets, want in (
                 ("an extra change in the Deployment (the watcher's memory request)",
-                 ["clickstack.hyperdx.dashboards.resources.requests.memory=80Mi"], ".spec.template.spec.containers.dashboard-watcher.resources.requests.memory"),
-                ("an extra change in MongoDB (members 3)", ["clickstack.mongodb.spec.members=3"], ".spec.members")):
+                 ["clickstack.hyperdx.dashboards.resources.requests.memory=80Mi"], "Deployment/krateo-clickstack changes"),
+                ("an extra change in MongoDB (members 3)", ["clickstack.mongodb.spec.members=3"], "MongoDBCommunity/krateo-clickstack-mongodb changes")):
             rc, c_docs, err = helm_template(chart, *sets)
             if check(rc == 0, f"control: {label} renders" + ("" if rc == 0 else f": {err[:300]}")):
                 c_probs = unexpected(old_docs, c_docs)
                 check(len(c_probs) == 1 and want in c_probs[0], f"control: {label} is reported, and it alone ({[p[:110] for p in c_probs]})")
+        # Negative control: a changed tile query (not geometry) in the dashboard is reported, alone.
+        tampered = json.loads(json.dumps(docs))
+        cm = by_key(tampered)[DASH]
+        for k, v in cm["data"].items():
+            dash = json.loads(v)
+            dash["tiles"][0]["config"]["sqlTemplate"] += " "
+            cm["data"][k] = json.dumps(dash)
+        t_probs = unexpected(old_docs, tampered)
+        check(len(t_probs) == 1 and "more than the tiles' x, y, w, h" in t_probs[0], f"control: a changed tile query is reported, and it alone ({t_probs})")
+        # Negative control: another leaf of the disk headroom Alert (its threshold) is reported, alone.
+        tampered = json.loads(json.dumps(docs))
+        ak = [k for k in by_key(tampered) if is_alert(k)][0]
+        by_key(tampered)[ak]["spec"]["threshold"] = 1
+        a_probs = unexpected(old_docs, tampered)
+        check(len(a_probs) == 1 and "Alert/sre-clickhouse-disk-headroom .spec.threshold" in a_probs[0] and "want no change" in a_probs[0],
+              f"control: another change in the disk headroom Alert is reported, and it alone ({[p[:110] for p in a_probs]})")
+        check(unexpected(old_docs, old_docs) == ["the dashboard ConfigMap does not change", f"Alert/{CHANGED_ALERT} does not change"],
+              "control: two identical renders are reported as neither the dashboard nor the Alert changing")
         # Negative control for the comparator: with the flag false the new render drops Alerts, which must show as removed.
         rc, off_docs, err = helm_template(chart, "defaultAlerts.containerLogs=false")
         if check(rc == 0, "control: containerLogs=false renders" + ("" if rc == 0 else f": {err[:300]}")):

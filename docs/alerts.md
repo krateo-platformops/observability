@@ -345,7 +345,9 @@ minutes after creation, until the first scrape arrived (cleared by about 15 minu
 evidence about the disk. alert-provider **0.2.90** pushes a metric `below` rule as its shortfall
 (`threshold - value`, fires above 0), which an empty window does not exceed, while a full disk, which
 reports about 0, still fires (the spec here is unchanged). With an older alert-provider the alert
-still fires on the empty window. Cost: ClickHouse not answering its metrics port no longer fires this
+still fires on the empty window, so the chart declares `krateo.io/requires-alert-provider: ">= 0.2.90"`
+(the same annotation form as `krateo.io/requires-core-provider`; the installer's floors check reads it at
+pin time), and this chart cannot be pinned with an older alert-provider. Cost: ClickHouse not answering its metrics port no longer fires this
 alert by itself; a ClickHouse pod that is not Ready raises `sre-container-not-ready`.
 
 `below` rules over metrics, audited at 0.1.72: `sre-clickhouse-disk-headroom` and
