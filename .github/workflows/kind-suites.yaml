@@ -5,7 +5,7 @@
 #
 #   audit-worm-e2e    charts/krateo-audit-worm/tests/e2e-kind.sh
 #   slo-rollup-e2e    charts/krateo-slo-rollup/tests/e2e-kind.sh
-#   clickstack-upgrade tests/clickstack-upgrade-kind.py (creates its own kind cluster; four old charts)
+#   clickstack-upgrade tests/clickstack-upgrade-kind.py (creates its own kind cluster; five old charts)
 #   slo-dashboard      tests/slo-dashboard-kind.py (creates its own kind cluster): the dashboard provisioner
 #                      upserts the chart's dashboard, a decoy ConfigMap is not read, invalid JSON is reported
 #   tenant shipper     tests/tenant-shipper-kind.py, in check-tenant-shipper-kind.yaml (weekly, by hand, and on
@@ -121,7 +121,7 @@ jobs:
   clickstack-upgrade:
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    # Four old charts, one job each, each with the intended changes its release implies, named with
+    # Five old charts, one job each, each with the intended changes its release implies, named with
     # --expect-change (tests/clickstack-upgrade-kind.py, the CHANGES allow-list): the CR a change touches
     # must restart exactly once and its spec must be the old one plus exactly those changes; every other CR
     # must not restart and must be identical; Keeper never has a change.
@@ -129,11 +129,18 @@ jobs:
     #     pod may or may not roll and the report says which (only the end state is asserted: one logger).
     #   0.1.64 (the release before clickstack 3.8.0; HyperDX 2.39.1): default-user (0.1.68's switch adds the
     #     CLICKHOUSE_USER_DEFAULT_SHA256_OPEN env entry and the `default` user on purpose), single-logger and
-    #     mongo-memory (0.1.70). ClickHouse restarts once, MongoDB once, Keeper not at all.
+    #     mongo-memory (the mongod container's resources, 0.1.70). ClickHouse restarts once, MongoDB once (the
+    #     pod roll for the resources; the explicit cache size is gone, so there is no in-place restart before
+    #     it), Keeper not at all.
     #   0.1.68 (HyperDX 2.46.0): already carries the default user, so single-logger and mongo-memory only.
     #   0.1.69 (HyperDX 2.46.0, e7b1e1a): the release just before this one, the same two changes: ClickHouse
-    #     (the one logger) and MongoDB (cacheSizeGB, the mongod container's memory) restart once each, HyperDX
+    #     (the one logger) and MongoDB (the mongod container's memory) restart once each, HyperDX
     #     rolls once (the dashboard-watcher's memory limit), Keeper stays.
+    #   0.1.72 (HyperDX 2.46.0, 0c99c23): carries the 0.1.70 resources AND the explicit cache size, so the only
+    #     MongoDB change is the cache size going: mongo-cache-default, ONE in-place mongod restart (counted:
+    #     the Tracker counts restartCount increments), no pod roll. ClickHouse and Keeper: 0 disruptions.
+    # Every entry also reads mongod's WiredTiger cache from the server after the install and after the upgrade
+    # (256 MiB, the default under the memory limit).
     strategy:
       fail-fast: false
       matrix:
@@ -150,6 +157,9 @@ jobs:
           - old: e7b1e1a9c5d0218606725e8ce7c6e6f578ccb462
             old-tag: "2.46.0"
             flags: "--expect-change single-logger --expect-change mongo-memory"
+          - old: 0c99c23abc87d53600b556ffdec930e8a3c77ebb
+            old-tag: "2.46.0"
+            flags: "--expect-change mongo-cache-default"
     steps:
       - uses: actions/checkout@v7
         with:

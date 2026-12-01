@@ -33,19 +33,25 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.72), release 0.1.73's claim: it changes the
-     `where` of two Alerts, sre-rbac-denied-burst and sre-upstream-timeouts (the snowplow `err` arms), and
-     nothing else. Both are extended tier, and the extended tier is off by default, so at the DEFAULT values
-     the render is unchanged: no object differs at all (Secrets by key set only, never printed), and the
-     check says so. With defaultAlerts.extended=true on both sides the two renders differ in exactly those
-     two Alerts, and in each exactly one leaf, .spec.where, which must gain the err arm and keep the old
-     text arms. No object added or removed, no Secret key gained or lost, the KeeperCluster,
-     MongoDBCommunity and ClickHouseCluster specs identical, no workload, Metric or other Alert change.
+  6. With --old: against the previous release's render (0.1.72), release 0.1.73's claim, two parts:
+     (i) the MongoDBCommunity spec loses exactly one key, additionalMongodConfig
+     storage.wiredTiger.engineConfig.cacheSizeGB (0.25 in 0.1.72, absent now), and nothing else of it
+     (the mongod container's resources and journalCompressor stay): MongoDB is disrupted once per upgrade,
+     not twice. It is not tier-dependent, so at the DEFAULT values the render differs in exactly that one
+     object and exactly that one leaf (Secrets by key set only, never printed).
+     (ii) the `where` of two Alerts, sre-rbac-denied-burst and sre-upstream-timeouts (the snowplow `err`
+     arms). Both are extended tier, and the extended tier is off by default, so at the default values they
+     are not in the render. With defaultAlerts.extended=true on both sides the two renders differ in
+     exactly the MongoDBCommunity leaf and those two Alerts, and in each Alert exactly one leaf,
+     .spec.where, which must gain the err arm and keep the old text arms. No object added or removed, no
+     Secret key gained or lost, the KeeperCluster and ClickHouseCluster specs identical, no workload,
+     Metric or other Alert change.
      Controls: an extra change in a workload (the watcher's memory request) and in MongoDB (members 3) are
-     each reported, alone; another leaf of one of the two Alerts (its threshold) and a change in a third
-     extended Alert are each reported, alone; the default render differing is reported; two identical
-     extended renders are reported as neither Alert changing; with defaultAlerts.containerLogs=false the
-     comparison also reports the 8 core container-log Alerts removed.
+     each reported, alone; the cache key kept (0.25) and changed (0.5) instead of removed are each
+     reported, alone; another leaf of one of the two Alerts (its threshold) and a change in a third
+     extended Alert are each reported, alone; a planted object in the default render is reported; two
+     identical extended renders are reported as neither the MongoDB key nor either Alert changing; with
+     defaultAlerts.containerLogs=false the comparison also reports the 8 core container-log Alerts removed.
      This is release 0.1.73's own claim: the step that runs it names the old commit.
 """
 import argparse
@@ -235,6 +241,7 @@ def main():
           "control: setting the key to true is seen as true by this check")
 
     if a.old:
+        CACHE_KEY = "storage.wiredTiger.engineConfig.cacheSizeGB"
         print(f"\n== 6. against the previous release, 0.1.72 ({a.old})")
         old_chart = pathlib.Path(a.old)
         rc, old_docs, err = helm_template(old_chart)
@@ -285,7 +292,8 @@ def main():
             o, n = by_key(o_docs)[key], by_key(n_docs)[key]
             return leaves(named(o), named(n))
 
-        # 0.1.73's full claim: the `where` of two extended Alerts. Nothing else.
+        # 0.1.73's full claim: the one MongoDBCommunity key gone, and the `where` of two extended Alerts. Nothing else.
+        MONGO_LEAF = ".spec.additionalMongodConfig.storage.wiredTiger.engineConfig.cacheSizeGB"
         CHANGED_ALERTS = ("sre-rbac-denied-burst", "sre-upstream-timeouts")
         CHANGED_LEAF = ".spec.where"
         ARM = {"sre-rbac-denied-burst": "JSONExtractInt(Body, 'err', 'status') = 403",
@@ -294,15 +302,32 @@ def main():
         def is_alert(k):
             return k[0] == "Alert" and k[2] in CHANGED_ALERTS
 
-        def unexpected(o_docs, n_docs):
-            """Every difference other than: the `where` of the two Alerts, which must both change, by gaining the
-            err arm and keeping the old text arms. [] when the two renders differ by exactly that. Secrets only
-            by their key set, never printed."""
+        def is_mongo(k):
+            return k[0] == "MongoDBCommunity"
+
+        def unexpected(o_docs, n_docs, extended=True):
+            """Every difference other than: the MongoDBCommunity spec losing the one cacheSizeGB key (it must
+            change, by exactly that), and, when `extended`, the `where` of the two Alerts, which must both
+            change, by gaining the err arm and keeping the old text arms. [] when the two renders differ by
+            exactly that. Secrets only by their key set, never printed."""
             ch, gone, new, sec = compare(o_docs, n_docs)
             problems = [f"object removed: {k[0]}/{k[2]}" for k in gone] + [f"object added: {k[0]}/{k[2]}" for k in new]
             problems += [f"Secret {k[2]} gained or lost a key (or is new or gone)" for k in sec]
-            problems += [f"{k[0]}/{k[2]} changes (only the where of {' and '.join(CHANGED_ALERTS)} may)"
-                         for k in ch if not is_alert(k)]
+            problems += [f"{k[0]}/{k[2]} changes (only the {MONGO_LEAF} of the MongoDBCommunity"
+                         + (f" and the where of {' and '.join(CHANGED_ALERTS)}" if extended else "") + " may)"
+                         for k in ch if not is_mongo(k) and not (extended and is_alert(k))]
+            mongo = [k for k in ch if is_mongo(k)]
+            if not mongo:
+                problems.append("MongoDBCommunity does not change")
+            for k in mongo:
+                got = changes(o_docs, n_docs, k)
+                for path in sorted(got):
+                    if path != MONGO_LEAF:
+                        problems.append(f"MongoDBCommunity/{k[2]} {path}: got {json.dumps(got.get(path))[:200]}, want no change")
+                if MONGO_LEAF in got and got[MONGO_LEAF] != (0.25, None):
+                    problems.append(f"MongoDBCommunity/{k[2]} cacheSizeGB is {json.dumps(got[MONGO_LEAF])}, want 0.25 -> removed")
+            if not extended:
+                return problems
             alerts = {k[2]: k for k in ch if is_alert(k)}
             for name in CHANGED_ALERTS:
                 if name not in alerts:
@@ -326,30 +351,48 @@ def main():
         print(f"     default values, changed (Secrets compared by key only): {len(changed)} objects")
         check(not any(k[0] == "Alert" and k[2] in CHANGED_ALERTS for k in by_key(docs)),
               "at the default values the extended tier is not rendered: neither Alert is in the render")
-        check(not changed and not gone and not new and not sec,
-              f"at the default values the render is UNCHANGED against 0.1.72 (changed {names(changed)}, removed {names(gone)}, added {names(new)}, Secrets {[k[2] for k in sec]})")
+        check(not gone and not new and not sec,
+              f"at the default values no object is removed or added and no Secret gains or loses a key against 0.1.72 (removed {names(gone)}, added {names(new)}, Secrets {[k[2] for k in sec]})")
+        d_probs = unexpected(old_docs, docs, extended=False)
+        check(len(changed) == 1 and is_mongo(changed[0]) and not d_probs,
+              f"at the default values the render differs from 0.1.72 in the MongoDBCommunity only, by the one key {MONGO_LEAF} (changed {names(changed)}; {d_probs})")
         # (b) extended tier on, both sides: exactly the two where changes.
         changed, gone, new, sec = compare(old_ext, ext_docs)
         print(f"     extended tier on, changed: {names(changed)}  removed: {names(gone)}  added: {names(new)}")
         check(not gone and not new, f"extended: no object removed, none added ({names(gone + new)})")
-        check(sorted(k[2] for k in changed) == sorted(CHANGED_ALERTS) and all(k[0] == "Alert" for k in changed),
-              f"extended: only the Alerts {' and '.join(CHANGED_ALERTS)} changed ({names(changed)})")
+        check(sorted(k[2] for k in changed if k[0] == "Alert") == sorted(CHANGED_ALERTS)
+              and sorted(k[0] for k in changed if k[0] != "Alert") == ["MongoDBCommunity"] and len(changed) == 3,
+              f"extended: only the MongoDBCommunity and the Alerts {' and '.join(CHANGED_ALERTS)} changed ({names(changed)})")
         check(not sec, f"extended: no Secret gains or loses a key ({[k[2] for k in sec]})")
         probs = unexpected(old_ext, ext_docs)
-        check(not probs, "extended: each of the two Alerts changes in .spec.where only (the err arm added after the old text arms); nothing else")
+        check(not probs, "extended: the MongoDBCommunity loses the one cacheSizeGB key, and each of the two Alerts changes in .spec.where only (the err arm added after the old text arms); nothing else")
         for line in probs[:10]:
             print(f"       {line}")
-        for kind in ("KeeperCluster", "MongoDBCommunity", "ClickHouseCluster"):
+        for kind in ("KeeperCluster", "ClickHouseCluster"):
             check(spec(old_ext, kind) == spec(ext_docs, kind), f"extended: the {kind} spec is identical to the previous release's")
+        mg_old, mg_new = spec(old_ext, "MongoDBCommunity"), spec(ext_docs, "MongoDBCommunity")
+        mg_cfg = lambda sp: dict(sp.get("additionalMongodConfig") or {})  # noqa: E731
+        check(mg_cfg(mg_old).get(CACHE_KEY) == 0.25 and CACHE_KEY not in mg_cfg(mg_new)
+              and {k: v for k, v in mg_cfg(mg_old).items() if k != CACHE_KEY} == mg_cfg(mg_new)
+              and mg_new["statefulSet"] == mg_old["statefulSet"] and mg_cfg(mg_new) == {"storage.wiredTiger.engineConfig.journalCompressor": "zlib"},
+              f"extended: the MongoDBCommunity's additionalMongodConfig is journalCompressor zlib only (0.1.72 also had {CACHE_KEY} 0.25) and its statefulSet is identical ({mg_cfg(mg_new)})")
         # Negative controls: a change the expectation does not name is reported, alone.
         for label, sets, want in (
                 ("an extra change in the Deployment (the watcher's memory request)",
                  ["clickstack.hyperdx.dashboards.resources.requests.memory=80Mi"], "Deployment/krateo-clickstack changes"),
-                ("an extra change in MongoDB (members 3)", ["clickstack.mongodb.spec.members=3"], "MongoDBCommunity/krateo-clickstack-mongodb changes")):
+                ("an extra change in MongoDB (members 3)", ["clickstack.mongodb.spec.members=3"], "MongoDBCommunity/krateo-clickstack-mongodb .spec.members")):
             rc, c_docs, err = helm_template(chart, "defaultAlerts.extended=true", *sets)
             if check(rc == 0, f"control: {label} renders" + ("" if rc == 0 else f": {err[:300]}")):
                 c_probs = unexpected(old_ext, c_docs)
                 check(len(c_probs) == 1 and want in c_probs[0], f"control: {label} is reported, and it alone ({[p[:110] for p in c_probs]})")
+        # Negative controls on the MongoDB key: kept (0.25, so MongoDB does not change) and changed (0.5) are each reported, alone.
+        mg_key = next(k for k in by_key(ext_docs) if is_mongo(k))
+        for label, value, want in (("the cache key kept at 0.25 (no MongoDB change)", 0.25, "MongoDBCommunity does not change"),
+                                   ("the cache key changed to 0.5 instead of removed", 0.5, "want 0.25 -> removed")):
+            tampered = json.loads(json.dumps(ext_docs))
+            by_key(tampered)[mg_key]["spec"]["additionalMongodConfig"][CACHE_KEY] = value
+            m_probs = unexpected(old_ext, tampered)
+            check(len(m_probs) == 1 and want in m_probs[0], f"control: {label} is reported, and it alone ({[p[:110] for p in m_probs]})")
         # Negative control: another leaf of one of the two Alerts (its threshold) is reported, alone.
         tampered = json.loads(json.dumps(ext_docs))
         ak = [k for k in by_key(tampered) if is_alert(k)][0]
@@ -373,9 +416,10 @@ def main():
               f"control: a where change without the err arm is reported ({[p[:110] for p in w_probs]})")
         # Negative control: the default render differing is reported, by this comparison and not another.
         d_changed, d_gone, d_new, d_sec = compare(old_docs, json.loads(json.dumps(docs)) + [{"kind": "ConfigMap", "metadata": {"name": "planted", "namespace": "x"}}])
-        check(names(d_new) == ["ConfigMap/planted"] and not d_changed and not d_gone, "control: an object added to the default render is seen as added, and nothing else")
-        check(unexpected(old_ext, old_ext) == [f"Alert/{n} does not change" for n in CHANGED_ALERTS],
-              "control: two identical extended renders are reported as neither Alert changing")
+        check(names(d_new) == ["ConfigMap/planted"] and names(d_changed) == ["MongoDBCommunity/krateo-clickstack-mongodb"] and not d_gone,
+              "control: an object added to the default render is seen as added, with the MongoDBCommunity the only change")
+        check(unexpected(old_ext, old_ext) == ["MongoDBCommunity does not change"] + [f"Alert/{n} does not change" for n in CHANGED_ALERTS],
+              "control: two identical extended renders are reported as neither the MongoDB key nor either Alert changing")
         # Negative control for the comparator: with the flag false the new render drops Alerts, which must show as removed.
         rc, off_docs, err = helm_template(chart, "defaultAlerts.containerLogs=false")
         if check(rc == 0, "control: containerLogs=false renders" + ("" if rc == 0 else f": {err[:300]}")):

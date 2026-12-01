@@ -431,6 +431,17 @@ type: application
 # IN (504, 429). The existing text match is unchanged and still sees other services and snowplow's string
 # errors. The arms need snowplow 1.12.88's `err` shape; on an older snowplow they match nothing, so the
 # chart declares krateo.io/requires-snowplow ">= 1.12.88".
+# 0.1.73: MongoDB is disrupted at most once per upgrade; clusters on 0.1.70-0.1.72 take one in-place mongod restart
+# when adopting 0.1.73 (the cache returns to the default 256 MB floor, the same size). 0.1.70 added
+# additionalMongodConfig storage.wiredTiger.engineConfig.cacheSizeGB: 0.25 next to the mongod container's
+# resources (512Mi request, 1Gi limit), so an upgrade across 0.1.70 disrupted MongoDB twice: the operator's
+# automation agent restarts mongod IN PLACE for a changed mongod config, then the StatefulSet replaces the pod
+# about 40 s later for the changed resources. The cacheSizeGB line is gone, so a change to the resources is
+# one pod roll and a change to the mongod config is one in-place restart. mongod 5.0.32 sizes the default cache
+# as max(50% of (RAM - 1 GB), 256 MB) with RAM the container's cgroup limit, so under the 1Gi limit it is
+# 256 MB (268435456 bytes), which tests/clickstack-upgrade-kind.py reads from db.serverStatus() after the
+# install and after the upgrade. The kind test also counts in-place restarts as disruptions and runs from a
+# release before 0.1.70 (one pod roll) and from 0.1.72 (one in-place restart).
 version: 0.1.73
 appVersion: "3.8.0"
 dependencies:
