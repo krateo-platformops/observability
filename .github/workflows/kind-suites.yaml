@@ -1,6 +1,6 @@
-# The suites that need a kind cluster, run weekly and by hand (workflow_dispatch), not on pull
-# requests: each pulls ClickHouse (and for the upgrade suite MongoDB and HyperDX) images and takes
-# minutes. One job per suite. Nothing here holds a credential: kind clusters are created on the
+# The suites that need a kind cluster, run weekly, by hand (workflow_dispatch) and on pull requests that
+# change this file or what it runs (the paths below): each pulls ClickHouse (and for the upgrade suite
+# MongoDB and HyperDX) images and a full run takes about 12 minutes. One job per suite. Nothing here holds a credential: kind clusters are created on the
 # runner and deleted with it, and the workflow has read-only contents permission.
 #
 #   audit-worm-e2e    charts/krateo-audit-worm/tests/e2e-kind.sh
@@ -17,6 +17,18 @@
 name: kind-suites
 
 on:
+  pull_request:
+    paths:
+      - ".github/workflows/kind-suites.yaml"
+      - "tests/vendored.py"
+      - "hack/vendored-subcharts.json"
+      - "tests/fixtures/old-subcharts/**"
+      - "tests/clickstack-upgrade-kind.py"
+      - "tests/slo-dashboard-kind.py"
+      - "tests/clickhouse_users_expected.py"
+      - "charts/krateo-audit-worm/tests/**"
+      - "charts/krateo-slo-rollup/tests/**"
+      - "ops/slo-alert/sli-span-metrics.sql"
   schedule:
     - cron: "17 4 * * 1" # Mondays 04:17 UTC
   workflow_dispatch:
@@ -69,6 +81,8 @@ jobs:
         uses: azure/setup-helm@v5
         with:
           version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
       - name: The ClickHouse spec comparison refuses what it should (no cluster)
         run: python3 tests/clickstack-upgrade-kind.py --self-test
       - name: Install kind
@@ -125,6 +139,8 @@ jobs:
         uses: helm/kind-action@v1
         with:
           install_only: true
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
       - name: Extract the old chart (${{ matrix.old }})
         run: |
           mkdir -p "$RUNNER_TEMP/old"
