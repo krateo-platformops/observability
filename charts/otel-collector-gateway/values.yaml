@@ -56,6 +56,12 @@ opentelemetry-collector:
         verbs: [get, list, watch]
   # The ClickHouse login: the INSERT-only user gateway-writer (krateo-observability 0.1.72), Secret
   # gateway-writer with keys username and password. Change the Secret name here if you keep it elsewhere.
+  # The login never enters the ConfigMap, not even as an ${env:} reference to a password key: the exporter
+  # reads its credentials from the userinfo of its endpoint, and the endpoint is built HERE, in the pod's
+  # environment, from the two Secret values (Kubernetes expands $(NAME) from entries listed ABOVE it, so
+  # keep CH_ENDPOINT after the two). The ConfigMap carries `endpoint: ${env:CH_ENDPOINT}` only.
+  # A password with URL-reserved characters (: / @ ? # %) must be percent-encoded in its Secret; the
+  # generated one is alphanumeric. To point at another ClickHouse, change the host in CH_ENDPOINT.
   extraEnvs:
     - name: CH_USERNAME
       valueFrom:
@@ -67,6 +73,8 @@ opentelemetry-collector:
         secretKeyRef:
           name: gateway-writer
           key: password
+    - name: CH_ENDPOINT
+      value: "tcp://$(CH_USERNAME):$(CH_PASSWORD)@krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc:9000"
   # THIS GATEWAY'S OWN RESOURCES: it shares nothing with the platform's collectors, so a tenant flood
   # can exhaust only this pod. memory_limiter below sits at 80% of the memory limit (spike 25%) and
   # refuses data (the sender's exporter retries, then drops) before the kernel kills the pod.
@@ -213,10 +221,11 @@ opentelemetry-collector:
     exporters:
       clickhouse:
         # The same Service the other collectors write to (the ClickHouse headless Service the
-        # krateo-observability chart's ClickHouseCluster creates).
-        endpoint: "tcp://krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc:9000"
-        username: "${env:CH_USERNAME}"
-        password: "${env:CH_PASSWORD}"
+        # krateo-observability chart's ClickHouseCluster creates), with the gateway-writer login in
+        # the endpoint's userinfo. CH_ENDPOINT is assembled in the pod from Secret gateway-writer
+        # (extraEnvs above), so no username or password key exists in this ConfigMap: the exporter
+        # takes the credentials from the endpoint when username is not set (clickhouseexporter v0.158.0, buildDSN).
+        endpoint: "${env:CH_ENDPOINT}"
         database: default
         metrics_table_name: otel_metrics
         # NEVER create tables here: gateway-writer has INSERT only. The tables come from the node
