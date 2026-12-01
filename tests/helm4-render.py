@@ -24,7 +24,7 @@ platform injects), this renders each chart in CHARTS with both binaries and chec
 Values are never printed for a Secret (path only).
 
 Run: python3 tests/helm4-render.py <repo-root> <helm3-binary> <helm4-binary>
-The chart's dependency must already be built (helm dependency build charts/krateo-observability).
+The chart's subchart is vendored under charts/krateo-observability/charts/ (nothing is downloaded).
 Exit 0 = every check passed, 1 = at least one did not.
 """
 import json

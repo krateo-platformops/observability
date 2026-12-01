@@ -395,9 +395,15 @@ They are core. They stay silent while the API meets its objectives, and on a clu
 traffic: HyperDX evaluates an empty window as 0, and all three are `above`. They don't open incidents:
 alert-provider marks an alert on an aggregated value `OpensIncidents=False` (`AggregatedValue`).
 
-**Labels.** The chart's standard two, `app.kubernetes.io/managed-by: krateo-observability-defaults` and
-`app.kubernetes.io/part-of: krateo-observability`, like every other default. The extra label the
-hand-applied objects carry on 057 is not rendered: nothing selects on it.
+**Labels.** The chart's standard three, like every other default: `app.kubernetes.io/managed-by`, which is
+the release's own (`{{ .Release.Service }}`, so `Helm`), `app.kubernetes.io/part-of: krateo-observability`
+and `krateo.io/defaults-set: krateo-observability`. The last one is how to select the chart's default
+Alerts and Metrics: `kubectl get alerts,metrics -A -l krateo.io/defaults-set=krateo-observability`.
+Before 0.1.71 `managed-by` read `krateo-observability-defaults`; Helm 4's uninstall deletes only objects
+whose `managed-by` is exactly `Helm` (with the release's annotations), so the old value would have left
+every default Alert and Metric behind. The label stays on the objects: Helm's three-way merge removes a
+label the chart stops rendering, and Helm 4 rejects that too. The extra label the hand-applied objects
+carry on 057 is not rendered: nothing selects on it.
 
 ### Adoption on krateo-057
 
@@ -479,9 +485,9 @@ kubectl -n krateo-system annotate \
 ```
 
 `kubectl label` and `annotate` refuse to change a key that's already set to something else, which is
-what you want here; don't add `--overwrite`. The `managed-by=Helm` label is temporary: the chart
-renders `krateo-observability-defaults`, and the controller's next reconcile sets it, as on every other
-default alert.
+what you want here; don't add `--overwrite`. The `managed-by=Helm` label is what the chart renders too
+(from 0.1.71), so it stays; the composition-dynamic-controller re-applies the chart's render, and the
+label reads `Helm` throughout, as on every other default alert.
 
 **What the controller's reconcile changes on each live object on 057.** Compared on 2026-11-17
 against the chart's render (0.1.55, with 057's values):
@@ -496,8 +502,8 @@ against the chart's render (0.1.55, with 057's values):
 - **`where: ""`** on the three Alerts, the CRD's default, which the chart doesn't render, stays: an
   adoption deletes nothing it didn't last apply.
 - **labels added:** `app.kubernetes.io/part-of: krateo-observability`; `app.kubernetes.io/managed-by`
-  (`Helm` from the upgrade itself, then `krateo-observability-defaults` once the controller
-  reconciles); the controller's `krateo.io/composition-*` labels (`composition-id`,
+  (`Helm`, from the upgrade itself and from the chart's render alike), and
+  `krateo.io/defaults-set: krateo-observability`; the controller's `krateo.io/composition-*` labels (`composition-id`,
   `composition-installed-version`, and the rest, as on the 26 default alerts).
 - **annotations added:** `meta.helm.sh/release-name: krateo-observability`,
   `meta.helm.sh/release-namespace: krateo-system`, and the controller's `krateo.io/traceparent`.

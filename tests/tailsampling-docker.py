@@ -23,6 +23,7 @@ import time
 import urllib.request
 
 import yaml
+from vendored import require as require_vendored
 
 CHART = "charts/otel-collector-tailsampling"
 DECISION_WAIT_S = 3
@@ -38,7 +39,7 @@ JWT = ".".join([b64url({"alg": "none", "typ": "JWT"}), b64url({"sub": "tailsampl
 
 
 def render(root):
-    subprocess.run(["helm", "dependency", "build", str(root / CHART)], check=True, capture_output=True)
+    require_vendored(str(root / CHART))
     out = subprocess.run(
         ["helm", "template", "gate", str(root / CHART), "-n", "krateo-system"],
         check=True, capture_output=True, text=True,

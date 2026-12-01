@@ -1,6 +1,6 @@
-# The suites that need a kind cluster, run weekly and by hand (workflow_dispatch), not on pull
-# requests: each pulls ClickHouse (and for the upgrade suite MongoDB and HyperDX) images and takes
-# minutes. One job per suite. Nothing here holds a credential: kind clusters are created on the
+# The suites that need a kind cluster, run weekly, by hand (workflow_dispatch) and on pull requests that
+# change this file or what it runs (the paths below): each pulls ClickHouse (and for the upgrade suite
+# MongoDB and HyperDX) images and a full run takes about 12 minutes. One job per suite. Nothing here holds a credential: kind clusters are created on the
 # runner and deleted with it, and the workflow has read-only contents permission.
 #
 #   audit-worm-e2e    charts/krateo-audit-worm/tests/e2e-kind.sh
@@ -17,6 +17,19 @@
 name: kind-suites
 
 on:
+  pull_request:
+    paths:
+      - ".github/workflows/kind-suites.yaml"
+      - ".github/actions/install-kind/**"
+      - "tests/vendored.py"
+      - "hack/vendored-subcharts.json"
+      - "tests/fixtures/old-subcharts/**"
+      - "tests/clickstack-upgrade-kind.py"
+      - "tests/slo-dashboard-kind.py"
+      - "tests/clickhouse_users_expected.py"
+      - "charts/krateo-audit-worm/tests/**"
+      - "charts/krateo-slo-rollup/tests/**"
+      - "ops/slo-alert/sli-span-metrics.sql"
   schedule:
     - cron: "17 4 * * 1" # Mondays 04:17 UTC
   workflow_dispatch:
@@ -34,8 +47,15 @@ jobs:
         uses: azure/setup-helm@v5
         with:
           version: v3.19.0
+      - name: Install kind
+        uses: ./.github/actions/install-kind
       - name: Create a kind cluster
-        uses: helm/kind-action@v1
+        # What helm/kind-action did: cluster chart-testing, default config, node image v1.35.0 (kind
+        # v0.31.0's default), wait 60s; the kubeconfig goes to ~/.kube/config. kubectl is the runner's own.
+        run: |
+          kind create cluster --name chart-testing --wait 60s \
+            --image kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
+          kubectl version --client
       - name: Seal and verify against a real ClickHouse (clickhouse-server 24.8.14.39-alpine)
         env:
           KUBECONFIG: /home/runner/.kube/config
@@ -50,8 +70,15 @@ jobs:
         uses: azure/setup-helm@v5
         with:
           version: v3.19.0
+      - name: Install kind
+        uses: ./.github/actions/install-kind
       - name: Create a kind cluster
-        uses: helm/kind-action@v1
+        # What helm/kind-action did: cluster chart-testing, default config, node image v1.35.0 (kind
+        # v0.31.0's default), wait 60s; the kubeconfig goes to ~/.kube/config. kubectl is the runner's own.
+        run: |
+          kind create cluster --name chart-testing --wait 60s \
+            --image kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
+          kubectl version --client
       - name: Apply the rollup against a real ClickHouse (clickhouse-server 26.10.3.7)
         env:
           KUBECONFIG: /home/runner/.kube/config
@@ -69,16 +96,12 @@ jobs:
         uses: azure/setup-helm@v5
         with:
           version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
       - name: The ClickHouse spec comparison refuses what it should (no cluster)
         run: python3 tests/clickstack-upgrade-kind.py --self-test
       - name: Install kind
-        uses: helm/kind-action@v1
-        with:
-          install_only: true
-      - name: Add the dependency repositories
-        run: |
-          helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
-          helm repo add mongodb https://mongodb.github.io/helm-charts
+        uses: ./.github/actions/install-kind
       - name: Install the chart on kind and check what the dashboard provisioner does
         run: python3 tests/slo-dashboard-kind.py
 
@@ -98,7 +121,8 @@ jobs:
     #   0.1.69 (HyperDX 2.46.0, e7b1e1a): the same two changes: ClickHouse (the one logger) and MongoDB
     #     (cacheSizeGB, the mongod container's memory) restart once each, HyperDX rolls once (the
     #     dashboard-watcher's memory limit), Keeper stays.
-    #   0.1.70 (HyperDX 2.46.0, d9e9e9d): the release just before 0.1.72, so the one change 0.1.72 makes:
+    #   0.1.70 (HyperDX 2.46.0, d9e9e9d): the release before 0.1.71 (default Alert and Metric labels only, no
+    #     workload) and 0.1.72, so the one change to the ClickHouse CR is 0.1.72's:
     #     gateway-writer (the ClickHouse user and its env entry) rolls ClickHouse once; HyperDX, MongoDB
     #     and Keeper stay. Every other entry gains the same change with its own.
     strategy:
@@ -132,16 +156,15 @@ jobs:
         with:
           version: v3.19.0
       - name: Install kind
-        uses: helm/kind-action@v1
-        with:
-          install_only: true
-      - name: Add the dependency repositories
-        run: |
-          helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
-          helm repo add mongodb https://mongodb.github.io/helm-charts
+        uses: ./.github/actions/install-kind
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
       - name: Extract the old chart (${{ matrix.old }})
         run: |
           mkdir -p "$RUNNER_TEMP/old"
           git archive ${{ matrix.old }} charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
+          # The old commit has no archive: copy in the one its Chart.lock pins, from this checkout's charts/ or
+          # tests/fixtures/old-subcharts/. If neither has it this step fails and nothing is downloaded.
+          python3 tests/vendored.py seed-old "$RUNNER_TEMP/old/charts/krateo-observability" charts/krateo-observability
       - name: Upgrade the old chart to this checkout's on kind, with data in place
         run: python3 tests/clickstack-upgrade-kind.py --from "$RUNNER_TEMP/old/charts/krateo-observability" --old-tag ${{ matrix.old-tag }} ${{ matrix.flags }}

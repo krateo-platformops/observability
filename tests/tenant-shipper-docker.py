@@ -54,6 +54,7 @@ import time
 import uuid
 
 import yaml
+from vendored import require as require_vendored
 
 CHART = "charts/otel-collector-daemonset"
 HELPER = "python:3.12-alpine"
@@ -99,8 +100,7 @@ def sh(*args, check=True, **kw):
 # --- the render ----------------------------------------------------------------------------------
 
 def render(root, tenant_ns, child, composition="0a1b2c3d-1111-2222-3333-444455556666"):
-    if not list((root / CHART / "charts").glob("*.tgz")):
-        sh("helm", "dependency", "build", str(root / CHART))
+    require_vendored(str(root / CHART))
     values = {"hostAgent": {"enabled": False},
               "global": {"compositionId": composition},
               "tenantShipper": {"enabled": True, "name": f"{child}-ship", "tenantNamespace": tenant_ns, "childName": child,
