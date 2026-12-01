@@ -368,10 +368,12 @@ doesn't.
   `krateo.io/composition-id`).
 - `clickstack.mongodb.spec` memory (0.1.70): the `mongod` container (merged by name into the operator's
   StatefulSet through `spec.statefulSet.spec.template.spec.containers`) has requests `memory 512Mi` and
-  limits `memory 1Gi`, no cpu; `mongodb-agent` is not listed. `additionalMongodConfig` has
-  `storage.wiredTiger.engineConfig.cacheSizeGB: 0.25` next to `journalCompressor: zlib`, so the WiredTiger
-  cache stays at its 256 MB floor and the extra limit is headroom. Before, the operator's 500M default
-  applied and, on krateo-057 over 7 days, mongod's working set peaked at 477 MiB (average 452 MiB), at the limit.
+  limits `memory 1Gi`, no cpu; `mongodb-agent` is not listed. `additionalMongodConfig` has only
+  `storage.wiredTiger.engineConfig.journalCompressor: zlib`: 0.1.70-0.1.72 also stated `cacheSizeGB: 0.25`,
+  removed in 0.1.73 so that an upgrade disrupts MongoDB once (a changed mongod config restarts mongod in place,
+  changed resources replace the pod; together they were two disruptions). mongod's default cache under the
+  1Gi limit is the same 256 MB (`max(50% of (RAM - 1 GB), 256 MB)`, RAM being the cgroup limit). Before 0.1.70, the
+  operator's 500M default applied and, on krateo-057 over 7 days, mongod's working set peaked at 477 MiB (average 452 MiB), at the limit.
 - `clickstack.mongodb`: `enabled: true`, plus a StatefulSet PVC
   retention policy (`whenDeleted: Delete`) passed through `spec.statefulSet.spec` so MongoDB
   PVCs are reaped on teardown. The ClickHouse/Keeper orphaned-PVC reaper is **not** a chart

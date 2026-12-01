@@ -2,10 +2,10 @@
 """krateo-observability upgraded in place on kind: an older chart installed, data written, the new
 chart upgraded over it, and the data and wiring checked again. Written for 0.1.48 (clickstack 3.2.0,
 HyperDX 2.35.0) -> 0.1.49 (clickstack 3.5.0, HyperDX 2.39.1, dashboard provisioner left OFF), and
-now run for four old charts, each with the changes its release implies (--expect-change NAME, below):
+now run for five old charts, each with the changes its release implies (--expect-change NAME, below):
 0.1.48 (--old-tag 2.35.0, none named: report only), 0.1.64 (--old-tag 2.39.1: default-user, single-logger,
-mongo-memory), 0.1.68 (--old-tag 2.46.0: single-logger, mongo-memory) and 0.1.69 (--old-tag 2.46.0:
-single-logger, mongo-memory) -> the checkout (clickstack 3.8.0, HyperDX 2.46.0, dashboard provisioner on,
+mongo-memory), 0.1.68 (--old-tag 2.46.0: single-logger, mongo-memory), 0.1.69 (--old-tag 2.46.0:
+single-logger, mongo-memory) and 0.1.72 (--old-tag 2.46.0: mongo-cache-default) -> the checkout (clickstack 3.8.0, HyperDX 2.46.0, dashboard provisioner on,
 PromQL off).
 
 The whole stack runs as the platform runs it: this repo's clickhouse-operator and mongodb-operator
@@ -64,8 +64,16 @@ After the upgrade it checks:
        single-logger ClickHouse (0.1.70): settings.logger is set (information, 100M, 5, plus the CRD's own
                      defaults jsonLogs false and logToFile true) where the old one had none, and
                      settings.extraConfig.logger (the same three values) is gone;
-       mongo-memory  MongoDB (0.1.70): additionalMongodConfig gains cacheSizeGB 0.25, and statefulSet.spec.template
-                     gains exactly the mongod container with requests.memory 512Mi and limits.memory 1Gi.
+       mongo-memory  MongoDB (from a release before 0.1.70): statefulSet.spec.template gains exactly the mongod
+                     container with requests.memory 512Mi and limits.memory 1Gi; additionalMongodConfig has no
+                     cacheSizeGB before or after. One pod roll, so one disruption.
+       mongo-cache-default
+                     MongoDB (from 0.1.70-0.1.72): additionalMongodConfig loses cacheSizeGB 0.25, nothing else
+                     changes. One in-place mongod restart, so one disruption.
+     After the install and after the upgrade the test also reads mongod's WiredTiger cache from the running server
+     (db.serverStatus().wiredTiger.cache["maximum bytes configured"], through the HyperDX app container's own mongodb
+     driver, outside the capped mongod container) and asserts it is 256 MiB, 268435456 bytes, the default under the
+     1Gi limit (and under the old 500M limit): max(50% of (RAM - 1 GB), 256 MB), RAM the cgroup limit.
      HyperDX rolls iff its pod template changed (check 1; the watcher's memory limit). `--self-test` runs the
      spec comparison against planted controls without kind;
   8. PromQL is off: clickstack-config says ENABLE_PROMQL false, the ClickHouseCluster spec holds no
@@ -581,6 +589,46 @@ LOGGER = {"level": "information", "size": "100M", "count": 5}
 LOGGER_CRD_DEFAULTS = {"jsonLogs": False, "logToFile": True}
 MONGOD_CONTAINER = {"name": "mongod", "resources": {"requests": {"memory": "512Mi"}, "limits": {"memory": "1Gi"}}}
 CACHE_KEY = "storage.wiredTiger.engineConfig.cacheSizeGB"
+# max(50% of (RAM - 1 GB), 256 MB) with RAM = the container's 1Gi cgroup limit (or the old 500M): the 256 MB floor.
+WT_CACHE_BYTES = 256 * 1024 * 1024
+WT_CACHE_TOLERANCE = 1024 * 1024
+# No single quote anywhere in it: it travels inside sh -c '...'.
+CACHE_SCRIPT = (
+    'const { MongoClient } = require("mongodb");'
+    "(async () => {"
+    ' const c = new MongoClient(process.env.MONGO_URI, { serverSelectionTimeoutMS: 15000 });'
+    ' try { await c.connect();'
+    '  const s = await c.db("admin").command({ serverStatus: 1 });'
+    '  console.log("CACHE_BYTES=" + s.wiredTiger.cache["maximum bytes configured"]);'
+    ' } finally { await c.close().catch(() => {}); }'
+    '})().catch((e) => { console.log("ERR " + (e.codeName || e.name)); process.exit(1); });')
+assert "'" not in CACHE_SCRIPT
+
+
+def parse_cache_bytes(text):
+    """The number in a `CACHE_BYTES=<n>` line of the probe's output, or None."""
+    m = re.search(r"(?m)^CACHE_BYTES=(\d+)\s*$", text or "")
+    return int(m.group(1)) if m else None
+
+
+def cache_problems(value):
+    """Why a measured 'maximum bytes configured' is not the 256 MiB default; [] when it is (within 1 MiB)."""
+    if value is None:
+        return ["no CACHE_BYTES value read from the server"]
+    if abs(value - WT_CACHE_BYTES) > WT_CACHE_TOLERANCE:
+        return [f"maximum bytes configured is {value}, want {WT_CACHE_BYTES} (256 MiB) within {WT_CACHE_TOLERANCE}"]
+    return []
+
+
+def mongod_cache_bytes(kube):
+    """mongod's WiredTiger cache size as the running server reports it, read with the app container's mongodb driver
+    and the hyperdx user's MONGO_URI (it holds clusterMonitor on admin). Not a mongosh in the mongod container: that
+    one is capped and a client there can OOM-kill mongod."""
+    pod = hyperdx_pod(kube)[0]["metadata"]["name"]
+    r = kube.kn("exec", pod, "-c", "app", "--", "sh", "-c", f"cd /app && node -e '{CACHE_SCRIPT}'", check_=False)
+    if r.returncode != 0:
+        raise RuntimeError(f"cache probe failed: {(r.stdout + r.stderr).strip()[-300:]}")
+    return parse_cache_bytes(r.stdout)
 
 
 def logger_problems(spec):
@@ -666,13 +714,15 @@ def _strip_single_logger(old, new):
 
 
 def _strip_mongo_memory(old, new):
-    """0.1.70. additionalMongodConfig gains cacheSizeGB 0.25; statefulSet.spec.template gains the mongod container."""
+    """0.1.70 (an upgrade from a release before it). statefulSet.spec.template gains the mongod container; the
+    explicit cache size is NOT there before or after (0.1.73 dropped it), so additionalMongodConfig is untouched."""
     problems = []
     old_cfg, new_cfg = old.get("additionalMongodConfig") or {}, new.get("additionalMongodConfig") or {}
     if CACHE_KEY in old_cfg:
-        problems.append(f"the old additionalMongodConfig already has {CACHE_KEY}")
-    if new_cfg.get(CACHE_KEY) != 0.25:
-        problems.append(f"additionalMongodConfig {CACHE_KEY} is {new_cfg.get(CACHE_KEY)!r}, want 0.25")
+        problems.append(f"the old additionalMongodConfig already has {CACHE_KEY} (use mongo-cache-default)")
+    if CACHE_KEY in new_cfg:
+        problems.append(f"additionalMongodConfig has {CACHE_KEY} ({new_cfg.get(CACHE_KEY)!r}): a mongod config change "
+                        f"restarts mongod in place before the pod roll, two disruptions")
     old_sts = (old.get("statefulSet") or {}).get("spec") or {}
     new_sts = (new.get("statefulSet") or {}).get("spec") or {}
     if "template" in old_sts:
@@ -681,8 +731,26 @@ def _strip_mongo_memory(old, new):
         problems.append(f"statefulSet.spec.template is {json.dumps(new_sts.get('template'))[:200]}, want exactly the mongod "
                         f"container with requests.memory 512Mi and limits.memory 1Gi")
     if not problems:
-        del new["additionalMongodConfig"][CACHE_KEY]
         del new["statefulSet"]["spec"]["template"]
+    return problems
+
+
+def _strip_mongo_cache_default(old, new):
+    """0.1.73 (an upgrade from 0.1.70-0.1.72). additionalMongodConfig loses cacheSizeGB 0.25 and nothing else, and the
+    StatefulSet's template (the resources) is the same on both sides: one in-place mongod restart, no pod roll."""
+    problems = []
+    old_cfg, new_cfg = old.get("additionalMongodConfig") or {}, new.get("additionalMongodConfig") or {}
+    if old_cfg.get(CACHE_KEY) != 0.25:
+        problems.append(f"the old additionalMongodConfig {CACHE_KEY} is {old_cfg.get(CACHE_KEY)!r}, want 0.25")
+    if CACHE_KEY in new_cfg:
+        problems.append(f"additionalMongodConfig still has {CACHE_KEY} ({new_cfg.get(CACHE_KEY)!r})")
+    old_tpl = ((old.get("statefulSet") or {}).get("spec") or {}).get("template")
+    new_tpl = ((new.get("statefulSet") or {}).get("spec") or {}).get("template")
+    if old_tpl != {"spec": {"containers": [MONGOD_CONTAINER]}} or new_tpl != old_tpl:
+        problems.append(f"statefulSet.spec.template must be the mongod container's resources on both sides "
+                        f"(old {json.dumps(old_tpl)[:120]}, new {json.dumps(new_tpl)[:120]})")
+    if not problems:
+        new["additionalMongodConfig"][CACHE_KEY] = old_cfg[CACHE_KEY]
     return problems
 
 
@@ -691,6 +759,7 @@ CHANGES = {
     "default-user": ("clickhouse", _strip_default_user),
     "single-logger": ("clickhouse", _strip_single_logger),
     "mongo-memory": ("mongodb", _strip_mongo_memory),
+    "mongo-cache-default": ("mongodb", _strip_mongo_cache_default),
 }
 
 
@@ -731,10 +800,12 @@ def self_test():
     def mg_new(fn=lambda n: None, memory=True):
         n = copy.deepcopy(mg_old)
         if memory:
-            n["additionalMongodConfig"][CACHE_KEY] = 0.25
             n["statefulSet"]["spec"]["template"] = {"spec": {"containers": [copy.deepcopy(MONGOD_CONTAINER)]}}
         fn(n)
         return n
+    # A release from 0.1.70-0.1.72: the explicit cache size and the mongod container's resources.
+    mg_172 = mg_new()
+    mg_172["additionalMongodConfig"][CACHE_KEY] = 0.25
     bad = 0
 
     def cfg(n_loggers=1, **over):
@@ -756,7 +827,19 @@ def self_test():
         ok = got_ok
         print(f"{'ok  ' if ok else 'FAIL'} {name}")
         bad += not ok
-    DU, SL, MM = ["default-user"], ["single-logger"], ["mongo-memory"]
+    for name, got_ok in (
+            ("cache: parse reads CACHE_BYTES=268435456", parse_cache_bytes("noise\nCACHE_BYTES=268435456\n") == 268435456),
+            ("cache: parse of an error line is None", parse_cache_bytes("ERR Unauthorized\n") is None),
+            ("cache: parse of a mid-line match is None", parse_cache_bytes("x CACHE_BYTES=1") is None),
+            ("cache: 268435456 passes", not cache_problems(268435456)),
+            ("cache: within 1 MiB passes", not cache_problems(268435456 + 1024 * 1024)),
+            ("cache: 0.25 GB written as 250 MB (262144000) fails", bool(cache_problems(262144000))),
+            ("cache: 512 MiB (a 2Gi limit's default) fails", bool(cache_problems(536870912))),
+            ("cache: 0.5 GB fails", bool(cache_problems(536870912 // 2 + 1024 * 1024 * 2))),
+            ("cache: nothing read fails", bool(cache_problems(None)))):
+        bad += not got_ok
+        print(f"{'ok  ' if got_ok else 'FAIL'} {name}")
+    DU, SL, MM, MCD = ["default-user"], ["single-logger"], ["mongo-memory"], ["mongo-cache-default"]
     cases = [
         # (name, cr, old, new, changes named, should be accepted)
         ("default-user: exactly the two intended changes", "clickhouse", ch_old, ch_new(logger=False), DU, True),
@@ -780,8 +863,9 @@ def self_test():
         ("single-logger: logger set but the old one stays out of the list (nothing named)", "clickhouse", ch_old, ch_new(user=False), [], False),
         ("single-logger: named, but no logger change", "clickhouse", ch_old, ch_old, SL, False),
         ("single-logger: default-user changes present but not named", "clickhouse", ch_old, ch_new(), SL, False),
-        ("mongo-memory: exactly the two intended changes", "mongodb", mg_old, mg_new(), MM, True),
-        ("mongo-memory: cacheSizeGB 0.5", "mongodb", mg_old, mg_new(lambda n: n["additionalMongodConfig"].update({CACHE_KEY: 0.5})), MM, False),
+        ("mongo-memory: exactly the template gains the mongod container", "mongodb", mg_old, mg_new(), MM, True),
+        ("mongo-memory: the cache size added as well (two disruptions)", "mongodb", mg_old, mg_new(lambda n: n["additionalMongodConfig"].update({CACHE_KEY: 0.25})), MM, False),
+        ("mongo-memory: the old spec already has the cache size", "mongodb", mg_172, mg_new(lambda n: n["additionalMongodConfig"].update({CACHE_KEY: 0.25})), MM, False),
         ("mongo-memory: limit 2Gi", "mongodb", mg_old, mg_new(lambda n: n["statefulSet"]["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"].update({"memory": "2Gi"})), MM, False),
         ("mongo-memory: a cpu limit as well", "mongodb", mg_old, mg_new(lambda n: n["statefulSet"]["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"].update({"cpu": "1"})), MM, False),
         ("mongo-memory: the agent container as well", "mongodb", mg_old, mg_new(lambda n: n["statefulSet"]["spec"]["template"]["spec"]["containers"].append({"name": "mongodb-agent"})), MM, False),
@@ -789,6 +873,16 @@ def self_test():
         ("mongo-memory: members changed", "mongodb", mg_old, mg_new(lambda n: n.update({"members": 3})), MM, False),
         ("mongo-memory: not named", "mongodb", mg_old, mg_new(), [], False),
         ("mongo-memory: no change, none named", "mongodb", mg_old, mg_old, [], True),
+        ("mongo-cache-default: exactly the cache size removed", "mongodb", mg_172, mg_new(), MCD, True),
+        ("mongo-cache-default: cache size still 0.25", "mongodb", mg_172, mg_172, MCD, False),
+        ("mongo-cache-default: cache size changed to 0.5 instead of removed", "mongodb", mg_172, mg_new(lambda n: n["additionalMongodConfig"].update({CACHE_KEY: 0.5})), MCD, False),
+        ("mongo-cache-default: the resources changed as well (a pod roll, two disruptions)", "mongodb", mg_172, mg_new(lambda n: n["statefulSet"]["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"].update({"memory": "2Gi"})), MCD, False),
+        ("mongo-cache-default: the resources removed as well", "mongodb", mg_172, mg_new(memory=False), MCD, False),
+        ("mongo-cache-default: journalCompressor changed as well", "mongodb", mg_172, mg_new(lambda n: n["additionalMongodConfig"].update({"storage.wiredTiger.engineConfig.journalCompressor": "snappy"})), MCD, False),
+        ("mongo-cache-default: members changed as well", "mongodb", mg_172, mg_new(lambda n: n.update({"members": 3})), MCD, False),
+        ("mongo-cache-default: applied to a spec that never had the cache size", "mongodb", mg_new(), mg_new(), MCD, False),
+        ("mongo-cache-default: not named", "mongodb", mg_172, mg_new(), [], False),
+        ("mongo-cache-default: named alone, a ClickHouse logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MCD, False),
         ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),
@@ -894,6 +988,9 @@ def main():
         old_hx = hyperdx_pod(kube)
         check(len(old_hx) == 1 and old_hx[0]["spec"]["containers"][0]["image"].endswith(":" + a.old_tag),
               f"old chart: one HyperDX pod on {a.old_tag}")
+        cache_before = wait("mongod reports its WiredTiger cache (old chart)", lambda: mongod_cache_bytes(kube), timeout=300, every=10)
+        cp = cache_problems(cache_before)
+        check(not cp, f"old chart: mongod's WiredTiger cache is {cache_before} bytes, the 256 MiB default ({'; '.join(cp) or 'ok'})")
         sa_before = old_hx[0]["spec"].get("serviceAccountName")
         can_before = can_i(kube, sa_before)
         print(f"     before: HyperDX runs as ServiceAccount {sa_before}; can-i {can_before}")
@@ -981,6 +1078,9 @@ def main():
         p = pods[0]
         name = p["metadata"]["name"]
         wait("HyperDX Ready", lambda: pod_ready(kube, name), timeout=600)
+        cache_after = wait("mongod reports its WiredTiger cache (new chart)", lambda: mongod_cache_bytes(kube), timeout=300, every=10)
+        cp = cache_problems(cache_after)
+        check(not cp, f"new chart: mongod's WiredTiger cache is {cache_after} bytes, the 256 MiB default ({'; '.join(cp) or 'ok'})")
         p = kube.json("get", "pod", name)
         cs = {c["name"]: c for c in p["spec"]["containers"]}
 

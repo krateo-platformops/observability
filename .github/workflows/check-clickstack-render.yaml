@@ -3,12 +3,13 @@
 # the dashboard provisioner stays refused by this chart's guard, and the wait-for-mongodb-auth init
 # container runs the app image, the dashboard provisioner renders in its one confined form and every
 # other form is refused. On pull requests it also renders the previous release (krateo-observability
-# 0.1.72, commit 0c99c23) and holds the render to exactly release 0.1.73's full claim: the `where` of
-# the extended Alerts sre-rbac-denied-burst and sre-upstream-timeouts, and nothing else. The extended tier is
-# off by default, so at the default values the render is unchanged, and the step asserts that; with
-# defaultAlerts.extended=true the two Alerts change in .spec.where only. No object added or removed, no
-# Secret key gained or lost, the KeeperCluster, MongoDBCommunity and ClickHouseCluster specs identical, no
-# workload, Metric or other Alert change, with negative controls that see an extra change. That last step is
+# 0.1.72, commit 0c99c23) and holds the render to exactly release 0.1.73's full claim: the MongoDBCommunity
+# spec loses the one additionalMongodConfig key storage.wiredTiger.engineConfig.cacheSizeGB (MongoDB is then
+# disrupted once per upgrade, not twice), at the default values and with the extended tier, and the `where` of
+# the extended Alerts sre-rbac-denied-burst and sre-upstream-timeouts (the extended tier is off by default, so
+# those two appear only with defaultAlerts.extended=true). No other object changes, none is added or removed,
+# no Secret key gained or lost, the KeeperCluster and ClickHouseCluster specs identical, with negative
+# controls that see an extra change. That last step is
 # release 0.1.73's own claim, and it is not gated by release: a later release must move the baseline to its predecessor and
 # rewrite the expectation, or delete the step.
 #
