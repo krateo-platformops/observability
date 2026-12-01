@@ -399,7 +399,7 @@ alert-provider marks an alert on an aggregated value `OpensIncidents=False` (`Ag
 the release's own (`{{ .Release.Service }}`, so `Helm`), `app.kubernetes.io/part-of: krateo-observability`
 and `krateo.io/defaults-set: krateo-observability`. The last one is how to select the chart's default
 Alerts and Metrics: `kubectl get alerts,metrics -A -l krateo.io/defaults-set=krateo-observability`.
-Before 0.1.73 `managed-by` read `krateo-observability-defaults`; Helm 4's uninstall deletes only objects
+Before 0.1.71 `managed-by` read `krateo-observability-defaults`; Helm 4's uninstall deletes only objects
 whose `managed-by` is exactly `Helm` (with the release's annotations), so the old value would have left
 every default Alert and Metric behind. The label stays on the objects: Helm's three-way merge removes a
 label the chart stops rendering, and Helm 4 rejects that too. The extra label the hand-applied objects
@@ -486,7 +486,7 @@ kubectl -n krateo-system annotate \
 
 `kubectl label` and `annotate` refuse to change a key that's already set to something else, which is
 what you want here; don't add `--overwrite`. The `managed-by=Helm` label is what the chart renders too
-(from 0.1.73), so it stays; the composition-dynamic-controller re-applies the chart's render, and the
+(from 0.1.71), so it stays; the composition-dynamic-controller re-applies the chart's render, and the
 label reads `Helm` throughout, as on every other default alert.
 
 **What the controller's reconcile changes on each live object on 057.** Compared on 2026-11-17

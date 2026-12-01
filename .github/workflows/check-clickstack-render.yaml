@@ -3,11 +3,11 @@
 # the dashboard provisioner stays refused by this chart's guard, and the wait-for-mongodb-auth init
 # container runs the app image, the dashboard provisioner renders in its one confined form and every
 # other form is refused. On pull requests it also renders the previous release (krateo-observability
-# 0.1.70, commit 3359c4c) and holds the default render to exactly release 0.1.73's change: every default
+# 0.1.70, commit 3359c4c) and holds the default render to exactly release 0.1.71's change: every default
 # Alert and Metric changes app.kubernetes.io/managed-by (krateo-observability-defaults -> Helm) and gains
 # krateo.io/defaults-set, and nothing else; no object added or removed, no Secret key gained or lost, the
 # KeeperCluster, MongoDBCommunity and ClickHouseCluster specs identical, with negative controls that see an
-# extra change. That last step is release 0.1.73's own claim, and it is not gated by release: a later
+# extra change. That last step is release 0.1.71's own claim, and it is not gated by release: a later
 # release must move the baseline to its predecessor and rewrite the expectation, or delete the step.
 #
 # A separate workflow, like check-clickhouse-image-pin: lint.yaml is the org-wide canonical chart lint.
@@ -52,7 +52,7 @@ jobs:
           helm dependency build charts/krateo-observability
       - name: The chart's renders
         run: python3 tests/clickstack-render.py charts/krateo-observability
-      - name: Against krateo-observability 0.1.70 (release 0.1.73 only)
+      - name: Against krateo-observability 0.1.70 (release 0.1.71 only)
         if: github.event_name == 'pull_request'
         run: |
           mkdir -p "$RUNNER_TEMP/old"

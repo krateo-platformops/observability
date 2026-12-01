@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.73: default Alert and Metric labels).
+"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.71: default Alert and Metric labels).
 
 Run: python3 tests/clickstack-render.py [CHART_DIR] [--old OLD_CHART_DIR]
      CHART_DIR defaults to charts/krateo-observability. Needs helm and PyYAML, and the chart's
@@ -33,7 +33,7 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.70), at the default values 0.1.73 changes the
+  6. With --old: against the previous release's render (0.1.70), at the default values 0.1.71 changes the
      labels of every default Alert and Metric and nothing else: no object added or removed, no Secret gains
      or loses a key (Secrets are never printed; only their names), the KeeperCluster, MongoDBCommunity and
      ClickHouseCluster specs identical, no workload changes. On each Alert and Metric exactly two leaves
@@ -41,7 +41,7 @@ What it holds:
      gained (krateo-observability). Controls: an extra change in a workload (the watcher's memory request)
      and in MongoDB (members 3) are each reported, alone; with defaultAlerts.containerLogs=false the
      comparison also reports the 8 core container-log Alerts removed.
-     This is release 0.1.73's own claim: the step that runs it names the old commit.
+     This is release 0.1.71's own claim: the step that runs it names the old commit.
 """
 import argparse
 import json
@@ -273,7 +273,7 @@ def main():
             o, n = by_key(o_docs)[key], by_key(n_docs)[key]
             return leaves(named(o), named(n))
 
-        # 0.1.73 changes two labels on every default Alert and Metric and nothing else at the default values.
+        # 0.1.71 changes two labels on every default Alert and Metric and nothing else at the default values.
         LABELS = {".metadata.labels.app.kubernetes.io/managed-by": ("krateo-observability-defaults", "Helm"),
                   ".metadata.labels.krateo.io/defaults-set": (None, "krateo-observability")}
 
