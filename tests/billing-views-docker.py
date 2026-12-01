@@ -580,7 +580,7 @@ def run_checks(srv, sv, scripts):
     check(r[0] is False and r[1] == "497", f"otel_writer: cannot write health_records itself ({r[1]})")
 
     print("\n== billing-mv-definer is only a DEFINER: localhost only, and the views still write")
-    check(srv.s("SELECT arraySort(host_ip) FROM system.users WHERE name = 'billing-mv-definer'") == "['127.0.0.1','::1']",
+    check(srv.s("SELECT arrayStringConcat(arraySort(host_ip), ',') FROM system.users WHERE name = 'billing-mv-definer'") == "127.0.0.1,::1",
           "system.users: billing-mv-definer's host_ip is exactly 127.0.0.1 and ::1")
     check(srv.cli("SELECT currentUser()", DEFINER) == (True, DEFINER), f"{DEFINER} still logs in from inside the server (localhost)")
     ip = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", srv.name], capture_output=True, text=True).stdout.strip()
