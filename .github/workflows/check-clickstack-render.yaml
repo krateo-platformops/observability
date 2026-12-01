@@ -4,10 +4,10 @@
 # container runs the app image, the dashboard provisioner renders in its one confined form and every
 # other form is refused. On pull requests it also renders the previous release (krateo-observability
 # 0.1.74, tag 3.1.139, commit 7eea24435a55) and holds the render to exactly release 0.1.75's full claim: at the default
-# values NOTHING differs (both Alerts the release touches are extended tier); with the extended tier the Alert
-# sre-rbac-denied-burst changes in its where (the snowplow arm gains work_origin = 'customer'), displayName and
-# description, and the Alert sre-snowplow-sa-denied is added, nothing else. No other object changes, none is
-# removed or added, no Secret key gained or lost, every workload, Secret and database spec identical, with
+# values NOTHING differs (the Alert the release touches is extended tier); with the extended tier exactly the Alert
+# sre-rbac-denied-burst changes, in its where (the snowplow arm gains work_origin = 'customer'), displayName and
+# description, and nothing is added. No other object changes, none is removed or added, no Secret key gained or
+# lost, every workload, Secret and database spec identical, with
 # negative controls that see an extra change. That last step is release 0.1.75's own
 # claim, and it is not gated by release: a later release must move the baseline to its predecessor and
 # rewrite the expectation, or delete the step.

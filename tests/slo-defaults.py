@@ -18,7 +18,7 @@ from drifting apart:
 3. References. Every rendered metric Alert names a rendered Metric (alert-provider refuses one whose
    Metric is missing).
 4. Counts and gates. Default render: 36 Alerts (the core tier) and 4 Metrics; with defaultAlerts.extended,
-   43 Alerts; with defaultAlerts.enabled=false, none of either.
+   42 Alerts; with defaultAlerts.enabled=false, none of either.
 5. Threshold. The `threshold` of every rendered Alert is a YAML number, and only the ratio alert's is a
    fraction.
 
@@ -42,7 +42,7 @@ STANDARD_LABELS = {
 }
 COUNTS = {  # (Alerts, Metrics)
     "default": (36, 4),
-    "extended": (43, 4),
+    "extended": (42, 4),
     "disabled": (0, 0),
 }
 

@@ -31,7 +31,7 @@ CHART = "charts/krateo-observability"
 CONTAINER_LOG = {
     "sre-alert-provider-stalled", "sre-krateo-composition-reconcile-error", "sre-rest-controller-vendor-5xx",
     "sre-rest-controller-vendor-5xx-persistent", "sre-app-panic", "sre-app-out-of-memory",
-    "sre-certificate-expiry-warning", "sre-incident-checks-unknown", "sre-rbac-denied-burst", "sre-upstream-timeouts", "sre-snowplow-sa-denied",
+    "sre-certificate-expiry-warning", "sre-incident-checks-unknown", "sre-rbac-denied-burst", "sre-upstream-timeouts",
 }
 FILELOG = "ResourceAttributes['telemetry.source'] = ''"
 failures = []
