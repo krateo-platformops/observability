@@ -33,8 +33,10 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.71, commit c47462c), at the default values 0.1.72 changes
-     exactly one object and these leaves, and nothing else: no object added or removed, KeeperCluster identical.
+  6. With --old: against the previous release's render (0.1.71, commit 1b05154), at the default values 0.1.72 changes
+     exactly two objects and these leaves, and nothing else: no object added or removed, KeeperCluster identical.
+       - the SLO dashboard ConfigMap (krateo-dashboards/krateo-slo-dashboard): only the x, y, w, h of the tiles
+         (the 24-column grid), not a name, query or any other field;
        - ClickHouseCluster krateo-clickstack-clickhouse: spec.containerTemplate.env gains
          CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (secretKeyRef gateway-writer / password_sha256_hex) and
          spec.settings.extraUsersConfig.users gains gateway-writer (password_sha256_hex @from_env, profile default,
@@ -43,8 +45,8 @@ What it holds:
          printed; only their names and key sets). No other Secret gains or loses a key.
      Controls: the new Secret missing a key, an extra change in an object that is not expected to change (the watcher's
      memory request), a changed value at the expected user (its profile), a changed value elsewhere in ClickHouse (logger
-     count 7) and an extra MongoDB change are each reported alone; with defaultAlerts.containerLogs=false the comparison
-     also reports the 8 core container-log Alerts removed.
+     count 7), an extra MongoDB change and a changed tile query are each reported alone; with
+     defaultAlerts.containerLogs=false the comparison also reports the 8 core container-log Alerts removed.
      This is release 0.1.72's own claim: the step that runs it names the old commit.
 """
 import argparse
@@ -282,6 +284,20 @@ def main():
         GW_USER = {"password_sha256_hex": {"@from_env": GW_ENV}, "profile": "default",
                    "grants": [{"query": "GRANT INSERT ON default.otel_metrics_gauge, INSERT ON default.otel_metrics_sum, "
                                         "INSERT ON default.otel_metrics_histogram"}]}
+        DASH = ("ConfigMap", "krateo-dashboards", "krateo-slo-dashboard")
+        GEOMETRY = ("x", "y", "w", "h")
+
+        def without_geometry(cm):
+            """The dashboard ConfigMap with the tiles' x, y, w, h removed (and the JSON parsed)."""
+            cm = json.loads(json.dumps(cm))
+            for k, v in cm.get("data", {}).items():
+                dash = json.loads(v)
+                for t in dash["tiles"]:
+                    for g in GEOMETRY:
+                        t.pop(g, None)
+                cm["data"][k] = dash
+            return cm
+
         EXPECTED = {
             CH: {f".spec.containerTemplate.env.{GW_ENV}": (None, {"name": GW_ENV, "valueFrom": {"secretKeyRef": {
                      "name": "gateway-writer", "key": "password_sha256_hex"}}}),
@@ -304,27 +320,31 @@ def main():
             problems += [f"expected new Secret {name} is missing" for name in NEW_SECRETS
                          if not any(k[2] == name for k in sec)]
             for k in sorted(set(ch) | set(EXPECTED)):
-                if k not in by_key(o_docs) or k not in by_key(n_docs):
+                if k == DASH or k not in by_key(o_docs) or k not in by_key(n_docs):
                     continue
                 got = changes(o_docs, n_docs, k)
                 want = EXPECTED.get(k, {})
                 for path in sorted(set(got) | set(want)):
                     if got.get(path) != want.get(path):
                         problems.append(f"{k[0]}/{k[2]} {path}: got {json.dumps(got.get(path))[:200]}, want {json.dumps(want.get(path))[:200]}")
+            if DASH not in ch:
+                problems.append("the dashboard ConfigMap does not change")
+            elif without_geometry(by_key(o_docs)[DASH]) != without_geometry(by_key(n_docs)[DASH]):
+                problems.append("the dashboard ConfigMap changes in more than the tiles' x, y, w, h")
             return problems
 
         changed, gone, new, sec = compare(old_docs, docs)
         names = lambda ks: [f"{k[0]}/{k[2]}" for k in ks]
         print(f"     changed (Secrets compared by key only): {len(changed)} objects  removed: {names(gone)}  added: {names(new)}")
         check(not gone and not new, f"no object removed, none added ({names(gone + new)})")
-        check(changed == sorted(EXPECTED), f"exactly the ClickHouseCluster changed ({names(changed)})")
+        check(changed == sorted(set(EXPECTED) | {DASH}), f"exactly the ClickHouseCluster and the SLO dashboard ConfigMap changed ({names(changed)})")
         check([k[2] for k in sec] == sorted(NEW_SECRETS), f"the only Secret difference is the new Secret gateway-writer ({[k[2] for k in sec]})")
         probs = unexpected(old_docs, docs)
         check(not probs, "the leaves that changed are exactly: ClickHouse containerTemplate.env gains "
               "CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (from Secret gateway-writer) and extraUsersConfig.users gains gateway-writer "
               "(one grants item, INSERT on the three metric tables); the Secret gateway-writer is new with username, password, "
-              "password_sha256_hex")
-        for line in probs:
+              "password_sha256_hex; the dashboard ConfigMap changes in the tiles' x, y, w, h and nothing else")
+        for line in probs[:10]:
             print(f"       {line}")
         check(spec(old_docs, "KeeperCluster") == spec(docs, "KeeperCluster"), "the KeeperCluster spec is identical to the previous release's")
         # Negative controls: a change the expectation does not name, a changed value at a name it does, and the new
@@ -350,6 +370,17 @@ def main():
             if check(rc == 0, f"control: {label} renders" + ("" if rc == 0 else f": {err[:300]}")):
                 c_probs = unexpected(old_docs, c_docs)
                 check(len(c_probs) == 1 and want in c_probs[0], f"control: {label} is reported, and it alone ({[p[:110] for p in c_probs]})")
+        # Negative control: a changed tile query (not geometry) in the dashboard is reported, alone.
+        tampered = json.loads(json.dumps(docs))
+        cm = by_key(tampered)[DASH]
+        for k, v in cm["data"].items():
+            dash = json.loads(v)
+            dash["tiles"][0]["config"]["sqlTemplate"] += " "
+            cm["data"][k] = json.dumps(dash)
+        t_probs = unexpected(old_docs, tampered)
+        check(len(t_probs) == 1 and "more than the tiles' x, y, w, h" in t_probs[0], f"control: a changed tile query is reported, and it alone ({t_probs})")
+        check("the dashboard ConfigMap does not change" in unexpected(old_docs, old_docs),
+              "control: two identical renders are reported as the dashboard not changing")
         # Negative control for the comparator: with the flag false the new render drops Alerts, which must show as removed.
         rc, off_docs, err = helm_template(chart, "defaultAlerts.containerLogs=false")
         if check(rc == 0, "control: containerLogs=false renders" + ("" if rc == 0 else f": {err[:300]}")):
