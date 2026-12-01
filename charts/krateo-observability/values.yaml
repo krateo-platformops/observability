@@ -801,16 +801,18 @@ defaultAlerts:
     # OBJECT `err` {status, reason, msg_sha256, service_accounts} and never the Status text, so the text arms
     # cannot see them. Snowplow's own faults stay strings and the text arms still match them. Needs a
     # snowplow release that writes `err` this way (1.12.88 or later, krateo.io/requires-snowplow); before it
-    # the arm matches nothing.
+    # the arm matches nothing. From 0.1.75 the snowplow arm also requires work_origin = 'customer' (a real
+    # user's request): the other origins are snowplow's own background work, refused for identities that
+    # legitimately lack access.
     - name: sre-rbac-denied-burst
       tier: extended
       signal: containerLogs
-      displayName: Authorization failures elevated
-      where: 'ResourceAttributes[''telemetry.source''] = '''' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND (positionCaseInsensitive(Body, ''is forbidden: user'') > 0 OR positionCaseInsensitive(Body, ''permission denied'') > 0 OR position(Body, ''AccessDenied'') > 0 OR (ServiceName = ''snowplow'' AND JSONType(Body, ''err'') = ''Object'' AND JSONExtractInt(Body, ''err'', ''status'') = 403))'
+      displayName: Users are being denied access
+      where: 'ResourceAttributes[''telemetry.source''] = '''' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND (positionCaseInsensitive(Body, ''is forbidden: user'') > 0 OR positionCaseInsensitive(Body, ''permission denied'') > 0 OR position(Body, ''AccessDenied'') > 0 OR (ServiceName = ''snowplow'' AND JSONType(Body, ''err'') = ''Object'' AND JSONExtractInt(Body, ''err'', ''status'') = 403 AND JSONExtractString(Body, ''work_origin'') = ''customer''))'
       threshold: 20
       thresholdType: above
       interval: 15m
-      description: Many requests are being refused for missing permissions.
+      description: "Many requests are being refused for missing permissions. For snowplow this counts denied USER requests only (work_origin customer), not its own background work: warm-up and refresh are refused for identities that legitimately lack access, which is steady state. Snowplow's own service account being refused is sre-snowplow-sa-denied."
     # The last arm of the where reads snowplow's error shape: its log lines carry an apiserver Status as the
     # OBJECT `err` {status, reason, msg_sha256, service_accounts} and never the Status text, so the text arms
     # cannot see them. Snowplow's own faults stay strings and the text arms still match them. Needs a
@@ -825,6 +827,16 @@ defaultAlerts:
       thresholdType: above
       interval: 15m
       description: Calls between services are timing out or being refused more than usual.
+    - name: sre-snowplow-sa-denied
+      tier: extended
+      signal: containerLogs
+      displayName: Snowplow's own service account was refused
+      where: ResourceAttributes['telemetry.source'] = '' AND ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') = 403 AND JSONExtractBool(Body, 'sa_dial') = 1
+      threshold: 0
+      thresholdType: above
+      interval: 15m
+      description: Snowplow dialled the API server with its OWN service account and was refused (403, sa_dial true), whatever work_origin the line carries. Snowplow is missing an RBAC grant, or its service-account endpoint token is stale. The owner is snowplow. A refusal of an impersonated warm-up or refresh (sa_dial false or absent) is not counted.
+      runbook: "1. Group the refusals, without the error text (the line carries only a msg_sha256): SELECT JSONExtractString(Body, 'work_origin') AS work_origin, JSONExtractString(Body, 'restaction_namespace') AS restaction_namespace, JSONExtractString(Body, 'restaction_name') AS restaction_name, JSONExtractString(Body, 'path') AS path, count() AS refusals FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') = 403 AND JSONExtractBool(Body, 'sa_dial') = 1 AND Timestamp > now() - INTERVAL 15 MINUTE GROUP BY work_origin, restaction_namespace, restaction_name, path ORDER BY refusals DESC. 2. One restaction or path that repeats means a missing grant: check what the snowplow ServiceAccount may do on the resource that restaction reads (kubectl auth can-i --as=system:serviceaccount:krateo-system:snowplow). Refusals across many paths at once mean a stale token on the service-account endpoint: restart the snowplow Deployment and see whether they stop. 3. The owner is snowplow."
     - name: sre-volume-resize-issue
       tier: extended
       displayName: Volume resize pending or failed

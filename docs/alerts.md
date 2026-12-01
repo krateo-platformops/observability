@@ -1,7 +1,7 @@
 ---
 type: Configuration
 title: observability — the default alert set
-description: The 38 Alert CRs (32 core, 6 extended) and 4 Metric CRs the chart seeds, among them the SLO objects adopted from krateo-057 (0.1.52), the measured evidence behind every filter and threshold, and the three rules that decide whether an Alert can fire at all — `where` is ClickHouse SQL and not the Lucene the CRD advertises, severity needs `otel-collector-daemonset` ≥ 0.1.17 and JSON logs, and log alerts must exclude the observability stack or they diagnose themselves. Event alerts skip the DELETED copy of an expired Event.
+description: The 43 Alert CRs (36 core, 7 extended) and 4 Metric CRs the chart seeds, among them the SLO objects adopted from krateo-057 (0.1.52), the measured evidence behind every filter and threshold, and the three rules that decide whether an Alert can fire at all — `where` is ClickHouse SQL and not the Lucene the CRD advertises, severity needs `otel-collector-daemonset` ≥ 0.1.17 and JSON logs, and log alerts must exclude the observability stack or they diagnose themselves. Event alerts skip the DELETED copy of an expired Event.
 resource: oci://ghcr.io/krateo-platformops/charts/krateo-observability
 tags: [alerting, alerts, observability, clickhouse, hyperdx, sre, runbook]
 timestamp: 2026-09-18T00:00:00Z
@@ -136,7 +136,8 @@ about whether your cluster has that problem.
 | `cmp-slo-api-p95` | core | metric `traces.span.metrics.duration` (snowplow), p95 | above 500 ms | 1h | n/a (0.1.52, see below) |
 | `cmp-slo-api-error-ratio` | core | metric `traces.span.metrics.calls` (snowplow), share with `krateo.sli.error` = "true" | above 0.001 | 1h | n/a (0.1.52) |
 | `cmp-slo-metrics-overflow` | core | metric `traces.span.metrics.calls`, overflow rows | above 1 | 1h | n/a (0.1.52) |
-| `sre-rbac-denied-burst` | extended | logs | above 20 | 15m | 3,240 |
+| `sre-rbac-denied-burst` | extended | logs | above 20 | 15m | 3,240 text rows; the snowplow arm, 0 of 407 lines from a user (7 days, 0.1.75) |
+| `sre-snowplow-sa-denied` | extended | logs | above 0 | 15m | 192 lines in 9 windows over 7 days (0.1.75) |
 | `sre-upstream-timeouts` | extended | logs | above 50 | 15m | 1,217 |
 | `sre-volume-resize-issue` | extended | events | above 0 | 1h | 4 |
 | `sre-krateo-external-resource-failure` | extended | events | above 200 | 15m | 57,567 |
@@ -199,7 +200,8 @@ without it. No Metric is dropped: none is read only by these rules. Pair `false`
 | `sre-app-out-of-memory` | core | container-log | out-of-memory text in any container's stdout, `telemetry.source = ''` |
 | `sre-certificate-expiry-warning` | core | container-log | TLS text in any container's stdout, `telemetry.source = ''`; cert-manager's routine "Certificate needs renewal" line (`dynamic_source.go`, its own webhook certificate renewing) is excluded, its failure lines and other services' expiry text still count |
 | `sre-incident-checks-unknown` | core | container-log | `incident-provider`'s own `reason=ChecksUnknown` stdout line, whose fields filelog leaves in `Body`; no `telemetry.source` predicate, classified by its signal, so the guard cannot see it and the marker is set by hand |
-| `sre-rbac-denied-burst` | extended | container-log | permission-denied text in any container's stdout, and snowplow's `err` object with status 403 (0.1.73), `telemetry.source = ''` |
+| `sre-rbac-denied-burst` | extended | container-log | permission-denied text in any container's stdout, and snowplow's `err` object with status 403 from a user's request (`work_origin` `customer`, 0.1.75), `telemetry.source = ''` |
+| `sre-snowplow-sa-denied` | extended | container-log | snowplow's `err` object with status 403 and `sa_dial` true (its own service account refused), any origin, `telemetry.source = ''` (0.1.75) |
 | `sre-upstream-timeouts` | extended | container-log | timeout text in any container's stdout, and snowplow's `err` object with status 504 or 429 (0.1.73), `telemetry.source = ''` |
 | `sre-telemetry-pipeline-stalled` | core | not | counts every log row of any source (k8s-objects and OTLP included), not container lines; `below 100` |
 | `sre-jwt-in-telemetry` | core | not | a redaction detector over every log row and attribute, whatever its source; it stays where logs exist |
@@ -208,7 +210,7 @@ without it. No Metric is dropped: none is read only by these rules. Pair `false`
 | `sre-jwt-in-traces`, `sre-credential-header-in-traces` | core | not | traces |
 | `sre-container-not-ready`, `sre-clickhouse-disk-headroom`, `cmp-slo-api-p95`, `cmp-slo-api-error-ratio`, `cmp-slo-metrics-overflow` | core | not | metrics |
 
-With `false` the default render drops 8 core rules (35 -> 27), and 10 with `extended` (41 -> 31).
+With `false` the default render drops 8 core rules (36 -> 28), and 11 with `extended` (43 -> 32).
 
 ## What a threshold means
 
@@ -880,6 +882,32 @@ These arms need snowplow 1.12.88 or later, whose log lines carry `err` this way;
 `krateo.io/requires-snowplow: ">= 1.12.88"`, next to `krateo.io/requires-alert-provider: ">= 0.2.90"`. Before that release they
 match nothing and the alerts behave as in 0.1.72. Run in `tests/definition-alerts-docker.py` (case g), over
 snowplow's own sample line and the same group with other statuses.
+
+## `sre-rbac-denied-burst` counts denied users, `sre-snowplow-sa-denied` counts snowplow's own refusals (0.1.75)
+
+Measured on krateo-057 over 7 days, the snowplow arm of `sre-rbac-denied-burst` (status 403) matched 407 lines and
+**0 came from a real user's request**. Snowplow stamps `work_origin` at each driver's root, a closed set: `unknown`,
+`customer`, `background`, `prewarm-path`, `refresher`, `cohort-seed`, `prewarm-engine-boot` and one more stale-replace origin. Only
+`customer` is a user's request; the rest is snowplow's own warm-up, refresh and background work. The line also carries
+`sa_dial`, a JSON boolean: true means snowplow dialled with its OWN service account and was refused, which is actionable
+for snowplow (a missing RBAC grant or a stale service-account endpoint token): 192 lines in 9 windows over the 7 days.
+`sa_dial` false or absent on a non-customer origin is an impersonated warm-up or refresh for an identity that
+legitimately lacks access, which is steady state and needs no alert.
+
+| Alert | Counts (snowplow `err` object, status 403) | Threshold |
+|---|---|---|
+| `sre-rbac-denied-burst` | `work_origin` = `customer`: denied USER requests (text arms for other services unchanged) | above 20 in 15m (unchanged) |
+| `sre-snowplow-sa-denied` (new, extended) | `sa_dial` = true, any origin: snowplow's own service account refused; the owner is snowplow | above 0 in 15m |
+
+Both are extended tier, so the default render is identical to 0.1.74's. A customer 403 with `sa_dial` true counts in
+BOTH rules: it is a user refused and snowplow's own account refused. `sre-upstream-timeouts` (status 504 or 429) is
+unchanged: it never read the origin, a gateway timeout or throttle from any origin is a real upstream problem.
+
+The new rule's runbook groups by `work_origin` and the line's `restaction_namespace`, `restaction_name` and `path`, and
+prints no error text (the line carries only `msg_sha256`). Run in `tests/definition-alerts-docker.py` (case i) over real
+line shapes: customer 403s count in the rbac rule; refresher and cohort-seed 403s with `sa_dial` false or absent count in
+neither; with `sa_dial` true they count in the SA rule only; other statuses count in neither; and a control shows the
+0.1.74 where counted the background rows.
 
 ## `sre-krateo-composition-reconcile-error` is split in two (0.1.74)
 
