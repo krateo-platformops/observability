@@ -1,0 +1,30 @@
+name: Install kind
+description: >-
+  Installs kind v0.31.0 (linux amd64) from the release binary, verified against a pinned sha256.
+  Installs the binary only; the job creates its own cluster with `kind create cluster`.
+runs:
+  using: composite
+  steps:
+    - name: Install kind v0.31.0 (pinned sha256)
+      shell: bash
+      # Replaces helm/kind-action, which fetches the binary and its .sha256sum from GitHub release assets
+      # at run time and fails intermittently ("no properly formatted checksum lines found"). The binary
+      # is downloaded with retries and checked against a sha256 pinned here; the checksum is not fetched.
+      # The pin is the digest GitHub's release API publishes for the asset:
+      #   gh api repos/kubernetes-sigs/kind/releases/tags/v0.31.0 \
+      #     --jq '.assets[]|select(.name=="kind-linux-amd64")|[.digest,.size]'
+      # (11097044 bytes). To bump: read the new version's digest the same way, then update ver and sha.
+      # v0.31.0 is what helm/kind-action@v1 installed (checked in the 2026-12-01 kind-suites logs).
+      # Its default node image is already digest-pinned in the binary
+      # (kindest/node:v1.35.0@sha256:452d707d...), so `kind create cluster` with no --image is pinned too.
+      # /usr/local/bin is on PATH; a kind the runner image already has there is overwritten.
+      run: |
+        set -euo pipefail
+        ver=v0.31.0
+        sha=eb244cbafcc157dff60cf68693c14c9a75c4e6e6fedaf9cd71c58117cb93e3fa
+        f="${RUNNER_TEMP}/kind-linux-amd64"
+        curl -fsSL --retry 3 --retry-all-errors -o "${f}" \
+          "https://github.com/kubernetes-sigs/kind/releases/download/${ver}/kind-linux-amd64"
+        echo "${sha}  ${f}" | sha256sum -c -
+        sudo install -m 0755 "${f}" /usr/local/bin/kind
+        kind version | grep -E "^kind ${ver} "

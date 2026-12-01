@@ -12,8 +12,8 @@ from drifting apart:
    integer, 0.001 a number, "true" a string). Nothing in the chart's render may carry one of those
    names without being in the fixture.
 2. Metadata. Each of the five carries exactly the chart's standard labels
-   (app.kubernetes.io/managed-by: krateo-observability-defaults, app.kubernetes.io/part-of:
-   krateo-observability) and nothing else, and no annotations (Helm adds its own
+   (app.kubernetes.io/managed-by: Helm, app.kubernetes.io/part-of: krateo-observability,
+   krateo.io/defaults-set: krateo-observability) and nothing else, and no annotations (Helm adds its own
    ownership metadata when it applies them).
 3. References. Every rendered metric Alert names a rendered Metric (alert-provider refuses one whose
    Metric is missing).
@@ -36,8 +36,9 @@ FIXTURE = "tests/fixtures/slo-objects-render.yaml"
 NAMESPACE = "krateo-system"
 RELEASE = "krateo-observability"
 STANDARD_LABELS = {
-    "app.kubernetes.io/managed-by": "krateo-observability-defaults",
+    "app.kubernetes.io/managed-by": "Helm",  # .Release.Service; `helm template` and `helm install` both say Helm
     "app.kubernetes.io/part-of": "krateo-observability",
+    "krateo.io/defaults-set": "krateo-observability",
 }
 COUNTS = {  # (Alerts, Metrics)
     "default": (35, 4),
@@ -108,7 +109,7 @@ def main():
         d = diff(want["spec"], got["spec"])
         check(not d, f"{key[1]}: spec equals the generator's" + ("" if not d else ": " + "; ".join(d)))
         check(got["metadata"].get("labels") == STANDARD_LABELS,
-              f"{key[1]}: labels are exactly the chart's standard two ({got['metadata'].get('labels')})")
+              f"{key[1]}: labels are exactly the chart's standard three ({got['metadata'].get('labels')})")
         check(not got["metadata"].get("annotations"), f"{key[1]}: no annotations in the render")
 
     stray = sorted(n for (k, n) in by_key if (n.startswith("cmp-slo-") or n.startswith("slo-span-")) and n not in names)
@@ -120,6 +121,15 @@ def main():
         ref = (d["spec"].get("metricRef") or {}).get("name") if k == "Alert" else None
         if ref:
             check(ref in metrics, f"{n}: its Metric {ref} renders")
+
+    # Every default Alert and Metric, the extended tier included: managed-by is the release service, and the
+    # defaults-set label is there to select them. No object carries the old value.
+    for label, args in (("default", ()), ("extended", ("--set", "defaultAlerts.extended=true"))):
+        for d in docs if label == "default" else render(root, *args):
+            lab = d["metadata"].get("labels") or {}
+            n = f"{label} {d['kind']} {d['metadata']['name']}"
+            check(lab.get("app.kubernetes.io/managed-by") == "Helm", f"{n}: managed-by is Helm ({lab.get('app.kubernetes.io/managed-by')!r})")
+            check(lab.get("krateo.io/defaults-set") == "krateo-observability", f"{n}: carries krateo.io/defaults-set")
 
     # 5: thresholds are numbers; only the ratio alert's is a fraction.
     for (k, n), d in sorted(by_key.items()):

@@ -34,6 +34,8 @@ import subprocess
 import sys
 
 import yaml
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "tests"))
+from vendored import require as require_vendored  # noqa: E402
 
 CHARTS = {
     "charts/otel-collector-deployment": "Deployment",
@@ -61,7 +63,7 @@ def normalise(name):
 def render(root, chart, workload_kind):
     """Return (relay config, pinned image) from the chart as it would really install."""
     path = root / chart
-    subprocess.run(["helm", "dependency", "build", str(path)], check=True, capture_output=True)
+    require_vendored(str(path))
     out = subprocess.run(
         ["helm", "template", "gate", str(path), "-n", "krateo-system"],
         check=True, capture_output=True, text=True,

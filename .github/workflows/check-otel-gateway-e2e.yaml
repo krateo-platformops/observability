@@ -25,6 +25,8 @@ on:
       - "charts/krateo-observability/values.yaml"
       - "tests/otel-gateway-e2e.py"
       - "tests/otel-gateway-render.py"
+      - "tests/vendored.py"
+      - ".github/actions/install-kind/**"
       - "tests/fixtures/collector-child-gateway-values.yaml"
       - ".github/workflows/check-otel-gateway-e2e.yaml"
   schedule:
@@ -49,21 +51,12 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      # The kind binary is helm/kind-action v1's default, as in the repo's other kind suites (an explicit `version:`
-      # made the action fail its checksum step for v0.26.0). The test prints `kind version`; the node image is pinned there.
+      # The kind binary is the pinned, checksummed one (.github/actions/install-kind); the test creates its own
+      # cluster and pins the node image. It prints `kind version`.
       - name: Install kind
-        uses: helm/kind-action@v1
-        with:
-          install_only: true
+        uses: ./.github/actions/install-kind
       - name: The test's own helpers (no cluster)
         run: python3 -I tests/otel-gateway-e2e.py --self-test
-      - name: Build the charts' dependencies
-        run: |
-          helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
-          helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
-          helm dependency build charts/otel-collector-gateway
-          helm dependency build charts/otel-collector-daemonset
-          helm dependency build charts/krateo-observability
       - name: The gateway's rendered trust boundary (order, contracts, controls)
         run: python3 tests/otel-gateway-render.py .
       - name: Gateway, vcluster child, forged tenant, foreign run id, NetworkPolicy, flood

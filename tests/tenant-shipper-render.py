@@ -32,7 +32,7 @@ Checked:
   7. With --helm4 BINARY: the shipper render is the same object for object under Helm 4.
 
 Run: [HELM=<helm 3 binary>] [BASE_REF=origin/main] python3 tests/tenant-shipper-render.py [repo-root] [--helm4 BINARY]
-Needs helm, git and PyYAML; the chart's dependency must be built. Exit 0 = every check passed.
+Needs helm, git and PyYAML; the chart's subchart is vendored under charts/. Exit 0 = every check passed.
 """
 import copy
 import json
@@ -45,6 +45,8 @@ import sys
 import tempfile
 
 import yaml
+
+import vendored
 
 CHART = "charts/otel-collector-daemonset"
 CHILD = "tests/fixtures/collector-child-values.yaml"
@@ -155,7 +157,7 @@ def relay_of(docs, name):
 # --- 1: nothing existing moves --------------------------------------------------------------------
 
 def base_chart(root, tmp):
-    """The chart as BASE_REF has it, with this checkout's built dependency copied in."""
+    """The chart as BASE_REF has it, with this checkout's vendored subchart copied in when it pins the same version (else the check fails, nothing is downloaded)."""
     sha = subprocess.run(["git", "-C", str(root), "rev-parse", BASE_REF], capture_output=True, text=True)
     head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True)
     if sha.returncode:
@@ -168,7 +170,7 @@ def base_chart(root, tmp):
     dest.mkdir()
     arch = subprocess.run(["git", "-C", str(root), "archive", sha.stdout.strip(), CHART], capture_output=True)
     subprocess.run(["tar", "-x", "-C", str(dest)], input=arch.stdout, check=True)
-    shutil.copytree(root / CHART / "charts", dest / CHART / "charts", dirs_exist_ok=True)
+    vendored.seed_old(dest / CHART, root / CHART)
     print(f"      base = {BASE_REF} {sha.stdout.strip()[:10]}, this = {head.stdout.strip()[:10]}")
     return Chart(dest / CHART)
 
@@ -556,8 +558,7 @@ def main():
     pos = [a for i, a in enumerate(args) if not a.startswith("--") and (i == 0 or args[i - 1] != "--helm4")]
     root = pathlib.Path(pos[0] if pos else ".").resolve()
     new = Chart(root / CHART)
-    if not list((root / CHART / "charts").glob("*.tgz")):
-        raise SystemExit(f"the dependency is not built: helm dependency build {CHART}")
+    vendored.require(root / CHART)
     with tempfile.TemporaryDirectory() as tmp:
         test_identity(root, new, tmp)
         test_namespaces(new)

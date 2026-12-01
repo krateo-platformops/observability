@@ -27,6 +27,7 @@ import time
 import urllib.request
 
 import yaml
+from vendored import require as require_vendored
 
 CHART = "charts/otel-collector-deployment"
 # The contrib release matching the custom image's filterprocessor/transformprocessor v0.118.0.
@@ -38,7 +39,7 @@ TMP = "krateo.tmp.pod.component"
 
 
 def render(root):
-    subprocess.run(["helm", "dependency", "build", str(root / CHART)], check=True, capture_output=True)
+    require_vendored(str(root / CHART))
     out = subprocess.run(["helm", "template", "gate", str(root / CHART), "-n", "krateo-system"],
                          check=True, capture_output=True, text=True).stdout
     docs = [d for d in yaml.safe_load_all(out) if d]

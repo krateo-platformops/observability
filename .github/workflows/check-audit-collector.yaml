@@ -10,12 +10,16 @@ on:
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/audit-collector-kind.py"
+      - "tests/vendored.py"
       - ".github/workflows/check-audit-collector.yaml"
+      - ".github/actions/install-kind/**"
   push:
     branches: [main]
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/audit-collector-kind.py"
+      - "tests/vendored.py"
+      - ".github/actions/install-kind/**"
   workflow_dispatch:
 
 permissions:
@@ -36,10 +40,6 @@ jobs:
       - name: Install PyYAML
         run: pip install --quiet pyyaml
       - name: Install kind
-        uses: helm/kind-action@v1
-        with:
-          install_only: true
-      - name: Add the dependency repository
-        run: helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
+        uses: ./.github/actions/install-kind
       - name: Roll and delete copies under load and count the records
         run: python3 tests/audit-collector-kind.py .

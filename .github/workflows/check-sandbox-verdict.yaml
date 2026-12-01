@@ -16,6 +16,7 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/sandbox-verdict-docker.py"
+      - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
       - "tests/fixtures/otel_traces.sql"
       - "tests/fixtures/krateo_audit.sql"
@@ -25,6 +26,7 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/sandbox-verdict-docker.py"
+      - "tests/vendored.py"
   workflow_dispatch:
 
 permissions:
@@ -47,9 +49,5 @@ jobs:
         run: pip install --quiet pyyaml jsonschema==4.23.0 openapi-spec-validator==0.7.1
       - name: The test's own helpers
         run: python3 -I tests/sandbox-verdict-docker.py --self-test
-      - name: Build the chart's dependency
-        run: |
-          helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
-          helm dependency build charts/krateo-observability
       - name: The handler on ClickHouse 26.10.3.7
         run: python3 tests/sandbox-verdict-docker.py .
