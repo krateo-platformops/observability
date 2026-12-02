@@ -1340,10 +1340,52 @@ def main():
             "apiVersion": "v1", "kind": "ConfigMap",
             "metadata": {"name": "e2e-dashboard", "namespace": NS, "labels": {"hyperdx.io/dashboard": "true"}},
             "data": {"e2e-provisioned.json": json.dumps({"name": "e2e-provisioned", "tiles": [], "tags": ["e2e"]})}}))
-        # The sidecar syncs first, then the provisioner's minute tick writes the dashboard; then a further
-        # minute and a half so a ConfigMap it was going to read would have been.
-        wait("the provisioner to write the dashboard",
-             lambda: "Created provisioned dashboard" in kube.kn("logs", name, "-c", "app").stdout, timeout=420, every=10)
+        # The real condition is the dashboard in HyperDX, not a log line in THIS pod: the old release
+        # (0.1.67 on) ran the same provisioner, and the team is registered seconds before the upgrade, so
+        # the old pod, still serving while the new one starts (about two minutes), can create the dashboard
+        # in a tick of its own, and the new pod then has nothing to "Create". (Run 46986599979 waited
+        # 420 s for a "Created" line that this pod was never going to log.) So: wait for the dashboard to
+        # exist (bound: watcher sync + one minute tick + slack, with the pod already Ready); delete it; and
+        # require THIS pod to create it again, within one tick + the same slack. That proves this pod's
+        # watcher and provisioner whoever created it first.
+        def dump(why):
+            print(f"     {why}: diagnostics")
+            for c in ("app", "dashboard-watcher"):
+                r = kube.kn("logs", name, "-c", c, check_=False)
+                lines = (r.stdout or r.stderr).splitlines()
+                print(f"     {c} log, {len(lines)} lines, last 60:")
+                for l in lines[-60:]:
+                    print(f"       | {l[:300]}")
+            print(f"     pod {name} started {p['status'].get('startTime')}, now {time.strftime('%H:%M:%S', time.gmtime())}Z")
+
+        hxp = HyperDX(kube, email, password)
+        try:
+            hxp.register_or_login(register=False)
+
+            def slo_dashboards():
+                st, ds = hxp.v2("GET", "/dashboards", key=key)
+                return [d for d in ds if d["name"] == "CMP performance SLOs"] if st == 200 else False
+
+            try:
+                wait("the dashboard CMP performance SLOs to exist in HyperDX", slo_dashboards, timeout=240, every=10)
+            except SystemExit:
+                dump("the dashboard never appeared")
+                raise
+            created_before = kube.kn("logs", name, "-c", "app").stdout.count("Created provisioned dashboard for CMP performance SLOs")
+            print(f"     the dashboard exists; this pod has logged Created {created_before} time(s) so far")
+            for d in slo_dashboards():
+                st, _ = hxp.v2("DELETE", f"/dashboards/{d['id']}", key=key)
+                check(st in (200, 204), f"deleted the provisioned dashboard {d['id']} (HTTP {st})")
+            try:
+                wait("this pod's provisioner to create the deleted dashboard again",
+                     lambda: kube.kn("logs", name, "-c", "app").stdout.count(
+                         "Created provisioned dashboard for CMP performance SLOs") > created_before and slo_dashboards(),
+                     timeout=150, every=5)
+            except SystemExit:
+                dump("the provisioner did not re-create the dashboard")
+                raise
+        finally:
+            hxp.close()
         time.sleep(90)
         log = kube.kn("logs", name, "-c", "app").stdout
         check("Created provisioned dashboard" in log and "CMP performance SLOs" in log,
