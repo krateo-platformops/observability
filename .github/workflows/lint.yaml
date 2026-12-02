@@ -70,8 +70,8 @@ jobs:
       - name: Lint, validate schema, render
         run: |
           set -euo pipefail
-          # measured 2026-11-28: 9 chart(s) (clickhouse-operator, krateo-audit-worm, krateo-observability, krateo-slo-rollup, krateo-sse-proxy, mongodb-operator, otel-collector-daemonset, otel-collector-deployment, otel-collector-tailsampling); lower only when a chart is deliberately removed
-          MIN_CHARTS=9
+          # measured 2026-12-02: 10 chart(s) (clickhouse-operator, krateo-audit-worm, krateo-observability, krateo-portal-rollup, krateo-slo-rollup, krateo-sse-proxy, mongodb-operator, otel-collector-daemonset, otel-collector-deployment, otel-collector-tailsampling); lower only when a chart is deliberately removed
+          MIN_CHARTS=10
           # All first-class charts (chart/, crd-chart/, charts/*). Vendored dependency
           # charts live at depth >=4 (e.g. charts/x/charts/dep), so -maxdepth 3 excludes them.
           mapfile -t dirs < <(find . -maxdepth 3 -name Chart.yaml -printf '%h\n' | sort -u)

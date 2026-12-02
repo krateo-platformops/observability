@@ -234,6 +234,12 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
+  check-portal-rollups:
+    needs: resolve
+    uses: ./.github/workflows/check-portal-rollups.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
   check-public-text:
     needs: resolve
     uses: ./.github/workflows/check-public-text.yaml
@@ -361,6 +367,7 @@ jobs:
       - check-helm4-render
       - check-hyperdx-mongo-credential
       - check-otlp-log-routing
+      - check-portal-rollups
       - check-public-text
       - check-retracted-versions
       - check-run-to-completion-readiness

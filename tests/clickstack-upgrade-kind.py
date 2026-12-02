@@ -69,6 +69,9 @@ After the upgrade it checks:
                      user usage_collector are added, analyst's one GRANT gains cmp.health_records and showback.usage_records,
                      extraConfig.startup_scripts is added (CREATE DATABASE IF NOT EXISTS cmp). The old release has no `cmp`
                      database (checked before the upgrade) and the new variable rolls ClickHouse once;
+       portal-rollup ClickHouse (0.1.78, from any older release): the env variable CLICKHOUSE_USER_PORTAL_ROLLUP_SHA256 and the user
+                     portal_rollup are added, and snowplow_reader's one GRANT gains SELECT on the five krateo_portal_* rollup tables
+                     (at its end: name this BEFORE ops-users). The new variable rolls ClickHouse once;
        ops-users     ClickHouse (0.1.57-0.1.64, from a release before them): users chops, chlog-writer and exec_reader (and the
                      two password variables), profiles.exec_reader, portal_reader_snowplow's limits (same keys, new values),
                      snowplow_reader's GRANT gains default.krateo_slo_daily;
@@ -130,7 +133,7 @@ SA = "krateo-clickstack"
 NEW_TAG = "2.46.0"  # clickstack 3.8.0's app version
 USERS = ["default", "app", "otelcollector", "sse_proxy", "snowplow_reader", "analyst", "mcp_reader",
          "nightly_reader", "audit_sealer", "audit_verifier", "otel_writer", "hyperdx", "slo_rollup",
-         "usage_collector"]
+         "portal_rollup", "usage_collector"]
 OPERATOR_USERS = {"operator"}  # created by the ClickHouse operator, not by this chart
 OTEL_LOGS_DDL = """CREATE TABLE IF NOT EXISTS default.otel_logs (
     Timestamp DateTime64(9) CODEC(Delta(8), ZSTD(1)),
@@ -840,6 +843,31 @@ def _strip_usage_collector(old, new):
     return problems
 
 
+PORTAL_ROLLUP_ENV = "CLICKHOUSE_USER_PORTAL_ROLLUP_SHA256"
+PORTAL_ROLLUP_READS = "".join(f", SELECT ON default.krateo_portal_{t}" for t in ("error_1m", "usage_1m", "hist_1m", "log_stream", "log_services"))
+
+
+def _strip_portal_rollup(old, new):
+    """0.1.78 (from any older release). ClickHouse gains the portal_rollup user and its password variable, and snowplow_reader's
+    one GRANT gains SELECT on the five krateo_portal_* rollup tables, at the END of the statement: name this change BEFORE
+    ops-users, whose own suffix (krateo_slo_daily) sits before it. The new variable rolls ClickHouse once."""
+    problems = []
+    _strip_env(old, new, [PORTAL_ROLLUP_ENV], problems)
+    _strip_users(old, new, ["portal_rollup"], problems)
+    users = lambda x: ((x.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    og = (users(old).get("snowplow_reader") or {}).get("grants") or []
+    ng = (users(new).get("snowplow_reader") or {}).get("grants") or []
+    if len(og) != 1 or len(ng) != 1:
+        problems.append("snowplow_reader must have one GRANT statement on both sides")
+    elif "krateo_portal" in og[0].get("query", ""):
+        problems.append("the old snowplow_reader statement already reads krateo_portal_* tables")
+    elif not ng[0].get("query", "").endswith(PORTAL_ROLLUP_READS):
+        problems.append(f"snowplow_reader.grants does not end with the five rollup SELECTs: {json.dumps(ng)[:200]}")
+    elif not problems:
+        ng[0]["query"] = ng[0]["query"][:-len(PORTAL_ROLLUP_READS)]
+    return problems
+
+
 def _strip_ops_users(old, new):
     """0.1.57-0.1.64 (from before 0.1.48). Users chops, chlog-writer (env variables for both) and the passwordless
     exec_reader with its profile; portal_reader_snowplow's profile limits change value (same keys); snowplow_reader reads
@@ -862,6 +890,7 @@ def _strip_ops_users(old, new):
 
 # The allow-list of intended changes: name -> (the CR it touches, the function that checks and strips it).
 CHANGES = {
+    "portal-rollup": ("clickhouse", _strip_portal_rollup),
     "usage-collector": ("clickhouse", _strip_usage_collector),
     "ops-users": ("clickhouse", _strip_ops_users),
     "default-user": ("clickhouse", _strip_default_user),
@@ -932,6 +961,15 @@ def self_test():
             us["snowplow_reader"]["grants"][0]["query"] += SNOWPLOW_SLO_GRANT
             n["settings"]["extraUsersConfig"]["profiles"]["exec_reader"] = {"max_threads": 1}
             n["settings"]["extraUsersConfig"]["profiles"]["portal_reader_snowplow"] = {"max_threads": 4, "constraints": {"t": {"max": 4}}}
+        fn(n)
+        return n
+    PR = ["portal-rollup"]
+
+    def with_portal(n, fn=lambda n: None):
+        n = copy.deepcopy(n)
+        n["containerTemplate"]["env"].append({"name": PORTAL_ROLLUP_ENV, "valueFrom": {}})
+        n["settings"]["extraUsersConfig"]["users"]["portal_rollup"] = {"grants": [{"query": "GRANT SELECT ON default.otel_logs"}]}
+        n["settings"]["extraUsersConfig"]["users"]["snowplow_reader"]["grants"][0]["query"] += PORTAL_ROLLUP_READS
         fn(n)
         return n
     # A release from 0.1.70-0.1.72: the explicit cache size and the mongod container's resources.
@@ -1045,6 +1083,15 @@ def self_test():
         ("ops-users: another profile as well", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraUsersConfig"]["profiles"].update({"other": {}}), uc=False), OU, False),
         ("ops-users: an unrelated field changed", "clickhouse", ch45_old, ch45_new(lambda n: n.update({"replicas": 2}), uc=False), OU, False),
         ("ops-users: not named", "clickhouse", ch45_old, ch45_new(uc=False), [], False),
+        ("portal-rollup: exactly its changes", "clickhouse", ch45_old, with_portal(ch45_new(uc=False, ops=False)), PR, True),
+        ("portal-rollup: with usage-collector and ops-users (named first, before ops-users)", "clickhouse", ch45_old, with_portal(ch45_new()), PR + UC + OU, True),
+        ("portal-rollup: named after ops-users is refused (its suffix sits last)", "clickhouse", ch45_old, with_portal(ch45_new()), UC + OU + PR, False),
+        ("portal-rollup: not named", "clickhouse", ch45_old, with_portal(ch45_new(uc=False, ops=False)), [], False),
+        ("portal-rollup: named, no change", "clickhouse", ch45_old, ch45_old, PR, False),
+        ("portal-rollup: snowplow_reader reads one table more", "clickhouse", ch45_old, with_portal(ch45_new(uc=False, ops=False), lambda n: n["settings"]["extraUsersConfig"]["users"]["snowplow_reader"]["grants"][0].update({"query": n["settings"]["extraUsersConfig"]["users"]["snowplow_reader"]["grants"][0]["query"] + ", SELECT ON default.krateo_portal_rollup_state"})), PR, False),
+        ("portal-rollup: another user as well", "clickhouse", ch45_old, with_portal(ch45_new(uc=False, ops=False), lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), PR, False),
+        ("portal-rollup: an unrelated field changed", "clickhouse", ch45_old, with_portal(ch45_new(uc=False, ops=False), lambda n: n.update({"replicas": 2})), PR, False),
+        ("portal-rollup: the old spec already has the user", "clickhouse", with_portal(ch45_new(uc=False, ops=False)), with_portal(ch45_new(uc=False, ops=False)), PR, False),
         ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),
@@ -1178,7 +1225,9 @@ def main():
                   f"before: no database cmp and no user usage_collector, as before 0.1.47 ({before['cmp'] or 'no cmp'})")
         else:
             check(before["cmp"] == "cmp\tAtomic", f"before: database cmp exists ({before['cmp'] or 'missing'})")
-        have = [u for u in USERS if not ("usage-collector" in a.expect_change and u == "usage_collector")]
+        have = [u for u in USERS if not ("usage-collector" in a.expect_change and u == "usage_collector")
+                and not (u == "portal_rollup" and "portal_rollup" not in before["users"] and not a.expect_no_restart)]
+        # portal_rollup (0.1.78) is absent from every older release; the report-only run (no flags) has no allow-list to name it in
         check(all(before["grants"][u] for u in have), f"before: SHOW GRANTS answers for all {len(have)} users")
         uids_before = pod_uids(kube)
         specs_before = cr_specs(kube)

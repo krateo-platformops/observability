@@ -1,0 +1,232 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "krateo-portal-rollup.fullname" . }}-scripts
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-portal-rollup.labels" . | nindent 4 }}
+data:
+  tables.sql: |
+    -- Per-minute rollups for the portal's observability page. Every table is AggregatingMergeTree
+    -- over SimpleAggregateFunction columns (sum, max, min), so a read merges whatever parts exist
+    -- with sum()/max()/min() and needs no FINAL and no -Merge combinator. The key always starts with
+    -- the minute: the portal reads a rolling window ending at now().
+
+    -- State of each rollup's cutover and backfill. One row per rollup and state change; the newest
+    -- version wins (read it FINAL). Not read by any portal stage.
+    CREATE TABLE IF NOT EXISTS krateo_portal_rollup_state
+    (
+        rollup        LowCardinality(String),
+        cutover       DateTime,
+        backfilled_at DateTime,
+        version       UInt64
+    )
+    ENGINE = ReplacingMergeTree(version)
+    ORDER BY rollup;
+
+    -- obs-error-log-digest, stages digest and tot: error lines per minute per (service, message cut
+    -- to 160 characters), with the newest timestamp.
+    CREATE TABLE IF NOT EXISTS krateo_portal_error_1m
+    (
+        minute      DateTime,
+        service     LowCardinality(String),
+        msg         String,
+        occurrences SimpleAggregateFunction(sum, UInt64),
+        last_ts     SimpleAggregateFunction(max, DateTime64(9))
+    )
+    ENGINE = AggregatingMergeTree
+    PARTITION BY toDate(minute)
+    ORDER BY (minute, service, msg)
+    TTL minute + toIntervalDay({{ .Values.rollup.ttlDays }})
+    SETTINGS ttl_only_drop_parts = 1;
+
+    -- obs-resource-usage-series, stage usage: per minute and pod, the sum and the count of the
+    -- samples of one of the two pod metrics. A pod's value in a minute is sum/count (the portal
+    -- averages a minute that holds two scrape rounds), and the minute's cluster total is the sum of
+    -- those over pods: that is why the pod is in the key, a total of sums would weigh a pod by its
+    -- sample count.
+    CREATE TABLE IF NOT EXISTS krateo_portal_usage_1m
+    (
+        minute DateTime,
+        m      LowCardinality(String),
+        ns     LowCardinality(String),
+        pod    LowCardinality(String),
+        sum_v  SimpleAggregateFunction(sum, Float64),
+        n      SimpleAggregateFunction(sum, UInt64)
+    )
+    ENGINE = AggregatingMergeTree
+    PARTITION BY toDate(minute)
+    ORDER BY (minute, m, ns, pod)
+    TTL minute + toIntervalDay({{ .Values.rollup.ttlDays }})
+    SETTINGS ttl_only_drop_parts = 1;
+
+    -- obs-log-stream, stage stream: the error and non-snowplow warn lines, only the columns the stage
+    -- selects (the message already cut to 120 characters, the level upper-cased). Raw rows, not an
+    -- aggregate. msg160 is the error digest's grouping message (the same expression as
+    -- krateo_portal_error_1m.msg): the digest reads the one minute at its window edge from here, not from
+    -- otel_logs. Sorted by time first: "the newest N", scoped to a service or not, reads from the end of
+    -- the table and stops at N, and the minute at a window edge is one granule. (By service first, the
+    -- newest N of a service is as short a read, but the unscoped tail and the edge minute are a granule
+    -- per service.) TimestampTime is toDateTime(Timestamp), the exporter's default.
+    CREATE TABLE IF NOT EXISTS krateo_portal_log_stream
+    (
+        Timestamp     DateTime64(9) CODEC(Delta(8), ZSTD(1)),
+        TimestampTime DateTime CODEC(Delta(4), ZSTD(1)),
+        ServiceName   LowCardinality(String),
+        lvl           LowCardinality(String),
+        msg           String CODEC(ZSTD(1)),
+        msg160        String CODEC(ZSTD(1))
+    )
+    ENGINE = MergeTree
+    PARTITION BY toDate(TimestampTime)
+    ORDER BY (TimestampTime, Timestamp)
+    TTL TimestampTime + toIntervalDay({{ .Values.rollup.ttlDays }})
+    SETTINGS ttl_only_drop_parts = 1;
+
+    -- obs-log-stream's service resolver: the services that have logged, of any level (the stage
+    -- resolves ?serviceName= against every service in otel_logs, not only those with an error line).
+    CREATE TABLE IF NOT EXISTS krateo_portal_log_services
+    (
+        ServiceName LowCardinality(String),
+        last_seen   SimpleAggregateFunction(max, DateTime)
+    )
+    ENGINE = AggregatingMergeTree
+    ORDER BY ServiceName
+    TTL last_seen + toIntervalDay({{ .Values.rollup.ttlDays }});
+
+    -- obs-reconcile-perf, stage phases: per minute and series, the smallest and largest Sum and Count
+    -- of a cumulative histogram. The stage's delta (largest minus smallest, or the largest alone for a
+    -- series that started inside the window) is computed over the window from these.
+    CREATE TABLE IF NOT EXISTS krateo_portal_hist_1m
+    (
+        minute    DateTime,
+        metric    LowCardinality(String),
+        sid       LowCardinality(String),
+        gvr       LowCardinality(String),
+        pgvr      LowCardinality(String),
+        st        DateTime64(9),
+        min_sum   SimpleAggregateFunction(min, Float64),
+        max_sum   SimpleAggregateFunction(max, Float64),
+        min_count SimpleAggregateFunction(min, UInt64),
+        max_count SimpleAggregateFunction(max, UInt64)
+    )
+    ENGINE = AggregatingMergeTree
+    PARTITION BY toDate(minute)
+    ORDER BY (minute, metric, sid, gvr, pgvr, st)
+    TTL minute + toIntervalDay({{ .Values.rollup.ttlDays }})
+    SETTINGS ttl_only_drop_parts = 1;
+
+  # Each view takes the rows with an event time at or after @CUTOVER@ (a minute boundary, replaced by
+  # apply.sh when it creates the view). The rows before it are the backfill's.
+  krateo_portal_error_1m.mv.sql: |
+    CREATE MATERIALIZED VIEW IF NOT EXISTS krateo_portal_error_1m_mv TO krateo_portal_error_1m AS
+    {{ include "krateo-portal-rollup.select.error" (dict "cond" (include "krateo-portal-rollup.cond.live" .)) | nindent 4 }};
+  krateo_portal_error_1m.backfill.sql: |
+    INSERT INTO krateo_portal_error_1m
+    {{ include "krateo-portal-rollup.select.error" (dict "cond" (include "krateo-portal-rollup.cond.back" .)) | nindent 4 }};
+  krateo_portal_usage_1m.mv.sql: |
+    CREATE MATERIALIZED VIEW IF NOT EXISTS krateo_portal_usage_1m_mv TO krateo_portal_usage_1m AS
+    {{ include "krateo-portal-rollup.select.usage" (dict "cond" (include "krateo-portal-rollup.cond.live" .)) | nindent 4 }};
+  krateo_portal_usage_1m.backfill.sql: |
+    INSERT INTO krateo_portal_usage_1m
+    {{ include "krateo-portal-rollup.select.usage" (dict "cond" (include "krateo-portal-rollup.cond.back" .)) | nindent 4 }};
+  krateo_portal_log_stream.mv.sql: |
+    CREATE MATERIALIZED VIEW IF NOT EXISTS krateo_portal_log_stream_mv TO krateo_portal_log_stream AS
+    {{ include "krateo-portal-rollup.select.stream" (dict "cond" (include "krateo-portal-rollup.cond.live" .)) | nindent 4 }};
+  krateo_portal_log_stream.backfill.sql: |
+    INSERT INTO krateo_portal_log_stream
+    {{ include "krateo-portal-rollup.select.stream" (dict "cond" (include "krateo-portal-rollup.cond.back" .)) | nindent 4 }};
+  krateo_portal_log_services.mv.sql: |
+    CREATE MATERIALIZED VIEW IF NOT EXISTS krateo_portal_log_services_mv TO krateo_portal_log_services AS
+    {{ include "krateo-portal-rollup.select.services" (dict "cond" (include "krateo-portal-rollup.cond.live" .)) | nindent 4 }};
+  krateo_portal_log_services.backfill.sql: |
+    INSERT INTO krateo_portal_log_services
+    {{ include "krateo-portal-rollup.select.services" (dict "cond" (include "krateo-portal-rollup.cond.back" .)) | nindent 4 }};
+  krateo_portal_hist_1m.mv.sql: |
+    CREATE MATERIALIZED VIEW IF NOT EXISTS krateo_portal_hist_1m_mv TO krateo_portal_hist_1m AS
+    {{ include "krateo-portal-rollup.select.hist" (dict "cond" (include "krateo-portal-rollup.cond.live" .)) | nindent 4 }};
+  krateo_portal_hist_1m.backfill.sql: |
+    INSERT INTO krateo_portal_hist_1m
+    {{ include "krateo-portal-rollup.select.hist" (dict "cond" (include "krateo-portal-rollup.cond.back" .)) | nindent 4 }};
+
+  apply.sh: |
+    #!/bin/sh
+    # Owns the schema: there is no Helm hook. Every run re-asserts the tables, creates a view that is
+    # missing, applies a changed TTL, and runs the one-time backfill of each rollup.
+    #
+    # Per rollup (table T, view T_mv, state row T in krateo_portal_rollup_state):
+    #   1. view missing: pick a CUTOVER, the next minute boundary at least cutoverAheadSeconds ahead,
+    #      create the view so that it takes only rows whose event time is at or after it, and write the
+    #      state (cutover, not backfilled). Every such row is inserted after the view exists, so the
+    #      view misses none; none before it is taken, so the backfill below can take them all.
+    #   2. not backfilled and lagSeconds past the cutover: delete the table's rows before the cutover
+    #      (a failed earlier attempt, never a live row: the view takes nothing before it), copy the
+    #      source's last backfill.days days up to the cutover, and mark the state backfilled. The copy
+    #      is one statement per table; a Job killed in the middle leaves the state unmarked, and the
+    #      next run starts with the delete.
+    # A view that was dropped is created again with a new cutover and backfilled again from the
+    # sources: the table then holds nothing from before the new cutover but what the backfill wrote.
+    set -eu
+    CHQ() { clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --user "$CH_USER" --password "$CH_PASSWORD" --database "$CH_DB" --history_file=/dev/null "$@"; }
+    has() { CHQ -q "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name = '$1'"; }
+
+    AHEAD={{ .Values.backfill.cutoverAheadSeconds }}
+    LAG={{ .Values.backfill.lagSeconds }}
+    DAYS={{ .Values.backfill.days }}
+    WANT={{ .Values.rollup.ttlDays }}
+    FAIL=0
+
+    for t in otel_logs otel_metrics_gauge otel_metrics_histogram; do
+      n=$(has "$t")
+      if [ "$n" != "1" ]; then
+        echo "source table $t does not exist yet: the collector's clickhouse exporter creates it on start; retrying next run" >&2
+        exit 1
+      fi
+    done
+
+    CHQ --multiquery < /scripts/tables.sql
+
+    # T:TIMECOL, the column the table's TTL and its backfill cut on.
+    for spec in krateo_portal_error_1m:minute krateo_portal_usage_1m:minute krateo_portal_hist_1m:minute krateo_portal_log_stream:TimestampTime krateo_portal_log_services:last_seen; do
+      T=${spec%%:*}; COL=${spec##*:}
+
+      # CREATE IF NOT EXISTS leaves an existing table's TTL alone, so a changed ttlDays lands here.
+      HAVE=$(CHQ -q "SELECT extract(engine_full, 'TTL $COL [+] (?:toIntervalDay[(]|INTERVAL )([0-9]+)') FROM system.tables WHERE database = currentDatabase() AND name = '$T'")
+      if [ "$HAVE" != "$WANT" ]; then
+        if CHQ -q "ALTER TABLE $T MODIFY TTL $COL + toIntervalDay($WANT)"; then
+          echo "$T: ttl changed: $HAVE -> $WANT days"
+        else
+          echo "$T: ttl not changed: the table keeps $HAVE days, rollup.ttlDays says $WANT. This user needs ALTER TTL on it" >&2
+          FAIL=1
+        fi
+      fi
+
+      HAS_MV=$(has "${T}_mv")
+      if [ "$HAS_MV" = "0" ]; then
+        CUT=$(CHQ -q "SELECT toUnixTimestamp(toStartOfMinute(now() + toIntervalSecond($AHEAD))) + 60")
+        # The state first: a Job that dies between the two leaves a state without a view, which the
+        # next run replaces; the other order would leave a view without a state.
+        CHQ -q "INSERT INTO krateo_portal_rollup_state VALUES ('$T', toDateTime($CUT), toDateTime(0), toUnixTimestamp64Micro(now64(6)))"
+        sed "s/@CUTOVER@/$CUT/g" "/scripts/$T.mv.sql" | CHQ --multiquery
+        echo "$T: view created, cutover $CUT"
+      fi
+
+      ST=$(CHQ -q "SELECT concat(toString(toUnixTimestamp(cutover)), ' ', toString(toUnixTimestamp(backfilled_at))) FROM krateo_portal_rollup_state FINAL WHERE rollup = '$T'")
+      if [ -z "$ST" ]; then
+        echo "$T: the view exists but krateo_portal_rollup_state has no row for it: drop ${T}_mv and the next run recreates it" >&2
+        FAIL=1; continue
+      fi
+      CUT=${ST%% *}; DONE=${ST##* }
+      if [ "$DONE" = "0" ]; then
+        NOW=$(CHQ -q "SELECT toUnixTimestamp(now())")
+        if [ "$NOW" -lt $((CUT + LAG)) ]; then
+          echo "$T: backfill waits until $((CUT + LAG)) (now $NOW)"
+          continue
+        fi
+        CHQ -q "ALTER TABLE $T DELETE WHERE $COL < toDateTime($CUT) SETTINGS mutations_sync = 2"
+        sed "s/@CUTOVER@/$CUT/g; s/@DAYS@/$DAYS/g" "/scripts/$T.backfill.sql" | CHQ --multiquery
+        CHQ -q "INSERT INTO krateo_portal_rollup_state VALUES ('$T', toDateTime($CUT), now(), toUnixTimestamp64Micro(now64(6)))"
+        echo "$T: backfilled $DAYS days up to $CUT"
+      fi
+    done
+    exit $FAIL

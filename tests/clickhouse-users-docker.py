@@ -83,6 +83,11 @@ OTEL_TABLES = ["otel_logs", "otel_traces", "otel_traces_trace_id_ts", "otel_metr
                "otel_metrics_summary", "krateo_audit"]
 
 
+# krateo-portal-rollup's five rollup tables (0.1.78); snowplow_reader reads them, portal_rollup owns them.
+PORTAL_ROLLUPS = ["krateo_portal_error_1m", "krateo_portal_usage_1m", "krateo_portal_hist_1m", "krateo_portal_log_stream",
+                  "krateo_portal_log_services"]
+
+
 def d(*tables, privs="SELECT"):
     return {f"default.{t}": privs for t in tables}
 
@@ -93,7 +98,7 @@ USERS = {
     "sse_proxy": ("CLICKHOUSE_USER_SSE_PROXY_SHA256", "clickhouse-sse-proxy-credentials",
                   "portal_reader", d("otel_logs", "krateo_audit")),
     "snowplow_reader": ("CLICKHOUSE_USER_SNOWPLOW_READER_SHA256", "clickhouse-snowplow-reader-credentials",
-                        "portal_reader_snowplow", d(*TELEMETRY6, "krateo_slo_daily")),
+                        "portal_reader_snowplow", d(*TELEMETRY6, "krateo_slo_daily", *PORTAL_ROLLUPS)),
     "analyst": ("CLICKHOUSE_USER_ANALYST_SHA256", "clickhouse-analyst-credentials", "analyst",
                 {**d("otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
                      "otel_metrics_exponential_histogram", "otel_metrics_summary", "krateo_audit"),
@@ -120,6 +125,11 @@ USERS = {
                    {**d("otel_metrics_sum", "otel_metrics_histogram"),
                     "default.krateo_slo_daily": "SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL",
                     "default.krateo_slo_daily_mv": "CREATE VIEW"}),
+    "portal_rollup": ("CLICKHOUSE_USER_PORTAL_ROLLUP_SHA256", "clickhouse-portal-rollup-credentials", "default",
+                      {**d("otel_logs", "otel_metrics_gauge", "otel_metrics_histogram"),
+                       **d(*PORTAL_ROLLUPS, privs="SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL"),
+                       "default.krateo_portal_rollup_state": "SELECT, INSERT, CREATE TABLE",
+                       **{f"default.{t}_mv": "CREATE VIEW" for t in PORTAL_ROLLUPS}}),
     "usage_collector": ("CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256", "clickhouse-usage-collector-credentials",
                         "default", {"cmp.health_records": "INSERT, CREATE TABLE"}),
     # docs/clickhouse-disk-full.md's operator: frees space in the five telemetry tables, nothing else.

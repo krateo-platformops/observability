@@ -131,7 +131,7 @@ top-level `global` propagates into clickstack and all its subcharts
 - **Portal reader users** (`0.1.41`): `sse_proxy` (profile `portal_reader`, SELECT on
   `otel_logs` and `krateo_audit`) and `snowplow_reader` (profile `portal_reader_snowplow`, SELECT
   on `otel_logs`, `otel_traces`, `otel_metrics_gauge`, `otel_metrics_sum`,
-  `otel_metrics_histogram`, `krateo_audit` and, from `0.1.57`, `krateo_slo_daily`), under
+  `otel_metrics_histogram`, `krateo_audit` and, from `0.1.57`, `krateo_slo_daily`; from `0.1.78` also the five `krateo_portal_*` rollup tables of krateo-portal-rollup, see [portal-rollups](portal-rollups.md)), under
   `clickstack.clickhouse.cluster.spec.settings.extraUsersConfig`. Both profiles set `readonly: 2` and
   cancel-on-close, with constraints so a query can't raise the limits: `portal_reader` 8 s, 2 threads,
   16 at a time; `portal_reader_snowplow` 15 s, 4 threads, 16 at a time (8 s, 2 and 8 up to `0.1.56`).
@@ -155,6 +155,7 @@ top-level `global` propagates into clickstack and all its subcharts
   | `otel_writer` (the collectors) | `default` | SELECT, INSERT, CREATE TABLE on the eight `otel_*` tables (with `otel_traces_trace_id_ts`) and `krateo_audit`; CREATE VIEW on `otel_traces_trace_id_ts_mv`. Nothing on `krateo_audit_worm`/`_seal` |
   | `hyperdx` (HyperDX UI and alerts) | `hyperdx`: readonly=2, 60 s | SELECT on the six tables `mcp_reader` reads, and on `system.data_skipping_indices` |
   | `slo_rollup` (krateo-slo-rollup, off by default) | `default` | SELECT on `otel_metrics_sum/histogram`; SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL on `krateo_slo_daily`; CREATE VIEW on `krateo_slo_daily_mv` |
+  | `portal_rollup` (krateo-portal-rollup, `0.1.78`, off by default) | `default` | SELECT on `otel_logs`, `otel_metrics_gauge`, `otel_metrics_histogram`; SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL on each of the five `krateo_portal_*` rollup tables (see [portal-rollups](portal-rollups.md)); SELECT, INSERT, CREATE TABLE on `krateo_portal_rollup_state`; CREATE VIEW on each `<table>_mv` |
 
   `otel_writer` needs SELECT on `otel_traces` and `krateo_audit`: the two materialized views have no
   definer and push with the inserter's rights, so without it the source row commits and the view's
