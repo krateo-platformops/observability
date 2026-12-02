@@ -813,6 +813,23 @@ defaultAlerts:
       thresholdType: above
       interval: 15m
       description: "Many requests are being refused for missing permissions. For snowplow this counts denied USER requests only (work_origin customer), not its own background work: warm-up and refresh are denied by its per-identity re-check for identities that legitimately lack access, which is steady state."
+    # Snowplow's OWN credential refused (0.1.76). Snowplow 1.12.91 writes err.deny_by inside the structured err
+    # object of every 401/403 line: "snowplow" is its by-design per-identity re-check denying an identity that lacks
+    # access (never alert-worthy), "apiserver" is a real refusal by the Kubernetes API. work_origin is a closed set
+    # and only `customer` is a user's request; customer denials are sre-rbac-denied-burst's. So deny_by apiserver on
+    # any other origin means snowplow's service account was refused on background work: a missing RBAC grant or a
+    # stale service-account token. Needs snowplow 1.12.91 (krateo.io/requires-snowplow); before it no line has
+    # deny_by and the rule counts 0. The lines carry no error text, only msg_sha256, and the runbook prints none.
+    - name: sre-snowplow-credential-refused
+      tier: extended
+      signal: containerLogs
+      displayName: Snowplow's own credential was refused
+      where: "ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (401, 403) AND JSONExtractString(Body, 'err', 'deny_by') = 'apiserver' AND JSONExtractString(Body, 'work_origin') != 'customer'"
+      threshold: 0
+      thresholdType: above
+      interval: 15m
+      description: "The Kubernetes API refused snowplow's own service account (401 or 403) on background work (any work_origin other than customer; a user's denied request is sre-rbac-denied-burst's). Snowplow marks the lines err.deny_by apiserver; its own by-design per-identity denials are deny_by snowplow and never count. Usually a missing RBAC grant on snowplow's ClusterRole or a stale service-account token. The owner is snowplow. Needs snowplow 1.12.91."
+      runbook: "1. Name the work and the status, without any error text (the lines carry only msg_sha256): SELECT JSONExtractString(Body, 'work_origin') AS work_origin, JSONExtractInt(Body, 'err', 'status') AS status, JSONExtractString(Body, 'restaction_namespace') AS restaction_namespace, JSONExtractString(Body, 'restaction_name') AS restaction_name, JSONExtractString(Body, 'path') AS path, count() AS lines FROM otel_logs WHERE ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (401, 403) AND JSONExtractString(Body, 'err', 'deny_by') = 'apiserver' AND JSONExtractString(Body, 'work_origin') != 'customer' AND Timestamp > now() - INTERVAL 15 MINUTE GROUP BY work_origin, status, restaction_namespace, restaction_name, path ORDER BY lines DESC. 2. Status 403: the API refused snowplow's service account, so a grant is missing; read the ClusterRole bound to the snowplow ServiceAccount for the resource named by restaction_namespace and restaction_name. Status 401: the token is stale or rejected; restart the snowplow Deployment and check that the ServiceAccount still exists. 3. The owner is snowplow; do not widen RBAC from this alert alone."
     # The last arm of the where reads snowplow's error shape: its log lines carry an apiserver Status as the
     # OBJECT `err` {status, reason, msg_sha256, service_accounts} and never the Status text, so the text arms
     # cannot see them. Snowplow's own faults stay strings and the text arms still match them. Needs a

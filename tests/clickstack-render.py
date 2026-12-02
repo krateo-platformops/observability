@@ -33,19 +33,19 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.74), release 0.1.75's full claim. The Alert it touches is
-     extended tier, so at the DEFAULT values NOTHING differs (the two renders are identical document for document,
-     Secrets by key set). With the extended tier, exactly: the Alert sre-rbac-denied-burst changes in three leaves,
-     .spec.where (its snowplow arm gains JSONExtractString(Body, 'work_origin') = 'customer'; every other term is
-     unchanged), .spec.displayName and .spec.description (it counts denied USER requests); NOTHING is added or removed,
-     and the Alert count is unchanged. No Secret key gained or lost, every workload, Secret and database spec (the
-     KeeperCluster, ClickHouseCluster and MongoDBCommunity) identical, no Metric, dashboard or other Alert change.
-     Controls: an extra change in a workload and in MongoDB (at both the extended and the default values), another leaf
-     of the Alert, a where with another term or another origin value, the old where, displayName or description
-     kept, a different displayName, a description without the new wording, an added Alert, a removed Alert, a where
-     change in a third Alert, a changed tile query, a planted object, a changed default Alert, two identical renders,
+  6. With --old: against the previous release's render (0.1.75), release 0.1.76's full claim. Chart.yaml's annotations
+     (the snowplow floor, the two reason texts) appear in NO rendered object (no template reads .Chart.Annotations, and
+     no rendered document holds an annotation key or value); a control shows the two Chart.yaml files do differ in them.
+     The one new Alert is extended tier, so at the DEFAULT values NOTHING differs (the two renders are identical
+     document for document, Secrets by key set). With the extended tier, exactly ONE object is added, the Alert
+     sre-snowplow-credential-refused (above 0 in 15m), and nothing else changes or is removed; the extended Alert count
+     goes 42 -> 43 and the default count stays 36. No Secret key gained or lost, every workload, Secret and database spec
+     (the KeeperCluster, ClickHouseCluster and MongoDBCommunity) identical, no Metric, dashboard or other Alert change.
+     Controls: an extra change in a workload and in MongoDB (at both the extended and the default values), the new Alert
+     missing, a second Alert added, a removed Alert, a where change in an existing Alert (two), a changed tile query,
+     a planted object, the new Alert leaking into the default render, a changed default Alert, two identical renders,
      and containerLogs=false (the 8 core container-log Alerts removed; with the extended tier 10).
-     This is release 0.1.75's own claim: the step that runs it names the old commit.
+     This is release 0.1.76's own claim: the step that runs it names the old commit.
 """
 import argparse
 import json
@@ -234,7 +234,7 @@ def main():
           "control: setting the key to true is seen as true by this check")
 
     if a.old:
-        print(f"\n== 6. against the previous release, 0.1.74 ({a.old})")
+        print(f"\n== 6. against the previous release, 0.1.75 ({a.old})")
         old_chart = pathlib.Path(a.old)
         rc, old_docs, err = helm_template(old_chart)
         if not check(rc == 0, "the previous release renders" + ("" if rc == 0 else f": {err[:300]}")):
@@ -279,51 +279,25 @@ def main():
                 return out
             return {} if old_node == new_node else {path: (old_node, new_node)}
 
-        # 0.1.75's full claim. The Alert is extended tier, so at the DEFAULT values nothing differs. With the extended
-        # tier: the Alert sre-rbac-denied-burst changes in three leaves, its `where` (the snowplow arm gains
-        # work_origin = 'customer', every other term unchanged), its displayName and its description, and NOTHING is
-        # added or removed. Workload, Secret and database specs are identical. Nothing else changes.
-        RBAC = "sre-rbac-denied-burst"
-        WANT_NAME = "Users are being denied access"
-        OLD_ARM = ("(ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' "
-                   "AND JSONExtractInt(Body, 'err', 'status') = 403)")
-        NEW_ARM = ("(ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' "
-                   "AND JSONExtractInt(Body, 'err', 'status') = 403 AND JSONExtractString(Body, 'work_origin') = 'customer')")
-        DESC_NEEDLES = ("USER", "work_origin")
-        LEAVES = (".spec.where", ".spec.displayName", ".spec.description")
+        # 0.1.76's full claim. The one new Alert is extended tier, so at the DEFAULT values nothing differs; the Chart.yaml
+        # annotations (the snowplow floor, the two reasons) render into no object. With the extended tier exactly ONE Alert
+        # is added, sre-snowplow-credential-refused, and nothing else changes or is removed. Workload, Secret and
+        # database specs are identical.
+        NEW = "sre-snowplow-credential-refused"
 
-        def is_rbac(k):
-            return k[0] == "Alert" and k[2] == RBAC
+        def is_new(k):
+            return k[0] == "Alert" and k[2] == NEW
 
         def unexpected(o_docs, n_docs):
-            """Every difference other than the one Alert's where, displayName and description changing as claimed, and
-            the one new Alert. [] when the two renders differ by exactly that. Secrets only by their key set."""
+            """Every difference other than the one new Alert being added. [] when the two renders differ by exactly
+            that. Secrets only by their key set."""
             ch, gone, new, sec = compare(o_docs, n_docs)
             problems = [f"object removed: {k[0]}/{k[2]}" for k in gone]
-            problems += [f"object added: {k[0]}/{k[2]}" for k in new]
+            problems += [f"object added: {k[0]}/{k[2]}" for k in new if not is_new(k)]
             problems += [f"Secret {k[2]} gained or lost a key (or is new or gone)" for k in sec]
-            problems += [f"{k[0]}/{k[2]} changes (only the where, displayName and description of {RBAC} may)" for k in ch if not is_rbac(k)]
-            alerts = [k for k in ch if is_rbac(k)]
-            if not alerts:
-                problems.append(f"Alert/{RBAC} does not change")
-            for k in alerts:
-                got = changes(o_docs, n_docs, k)
-                for path in sorted(got):
-                    if path not in LEAVES:
-                        problems.append(f"Alert/{RBAC} {path}: got {json.dumps(got.get(path))[:200]}, want no change")
-                for path in LEAVES:
-                    if path not in got:
-                        problems.append(f"Alert/{RBAC} {path} does not change")
-                if ".spec.displayName" in got and got[".spec.displayName"][1] != WANT_NAME:
-                    problems.append(f"Alert/{RBAC} displayName is not the new wording: {json.dumps(got['.spec.displayName'][1])[:200]}")
-                if ".spec.where" in got:
-                    ow, nw = got[".spec.where"]
-                    if not (isinstance(ow, str) and ow.count(OLD_ARM) == 1 and nw == ow.replace(OLD_ARM, NEW_ARM)):
-                        problems.append(f"Alert/{RBAC} where is not the old where with the work_origin term added to the snowplow arm: {json.dumps(nw)[:200]}")
-                if ".spec.description" in got:
-                    nd = str(got[".spec.description"][1])
-                    if not all(n in nd for n in DESC_NEEDLES):
-                        problems.append(f"Alert/{RBAC} description lacks the new wording ({', '.join(DESC_NEEDLES)}): {nd[:200]}")
+            problems += [f"{k[0]}/{k[2]} changes (nothing may change)" for k in ch]
+            if not any(is_new(k) for k in new):
+                problems.append(f"Alert/{NEW} is not added")
             return problems
 
         def changes(o_docs, n_docs, key):
@@ -332,22 +306,50 @@ def main():
             return leaves(named(o), named(n))
 
         names = lambda ks: [f"{k[0]}/{k[2]}" for k in ks]
-        # At the default values nothing differs: both Alerts are extended tier.
+        # Chart.yaml annotations render into no object: no template reads .Chart.Annotations, and no rendered document
+        # holds an annotation key or reason text. Control: the two Chart.yaml files do differ in them.
+        def chart_annotations(path):
+            return (yaml.safe_load((pathlib.Path(path) / "Chart.yaml").read_text()).get("annotations") or {})
+        old_an, new_an = chart_annotations(old_chart), chart_annotations(chart)
+        print(f"     Chart.yaml annotations, old: {sorted(old_an)}  new: {sorted(new_an)}")
+        check(old_an != new_an and old_an.get("krateo.io/requires-snowplow") == ">= 1.12.88"
+              and new_an.get("krateo.io/requires-snowplow") == ">= 1.12.91",
+              "control: the two Chart.yaml files differ in their annotations (the snowplow floor rises from 1.12.88 to 1.12.91)")
+        check(set(new_an) - set(old_an) == {"krateo.io/requires-snowplow-reason", "krateo.io/requires-alert-provider-reason"},
+              "the new Chart.yaml adds exactly krateo.io/requires-snowplow-reason and krateo.io/requires-alert-provider-reason")
+        for floor in ("snowplow", "alert-provider"):
+            check(f"krateo.io/requires-{floor}" in new_an and f"krateo.io/requires-{floor}-reason" in new_an,
+                  f"the {floor} reason sits next to its floor (never a lone -reason)")
+        rendered = json.dumps(ext_docs, sort_keys=True)
+        check("requires-snowplow" not in rendered and "requires-alert-provider" not in rendered
+              and not any(v in rendered for k, v in new_an.items() if k.startswith("krateo.io/requires-")),
+              "no rendered object (extended tier, every kind) holds a requires-* annotation key or value (floor or reason)")
+        tpl = "".join(f.read_text() for f in (chart / "templates").rglob("*") if f.is_file())
+        check(".Chart.Annotations" not in tpl, "no template reads .Chart.Annotations")
+        check(".Chart.Annotations" in ".Chart.Annotations.x", "control: the template check sees a read of .Chart.Annotations")
+        check("krateo.io/requires-snowplow" in json.dumps({"annotations": new_an}) and "krateo.io/requires-snowplow" not in rendered,
+              "control: this check sees the annotation text when it is there (in Chart.yaml) and not in the render")
         changed, gone, new, sec = compare(old_docs, docs)
         print(f"     default values, changed (Secrets compared by key only): {names(changed)}  added: {names(new)}  removed: {names(gone)}")
         check(not changed and not gone and not new and not sec,
-              f"at the default values NOTHING differs from 0.1.74: no object changed, removed or added, no Secret key change "
+              f"at the default values NOTHING differs from 0.1.75: no object changed, removed or added, no Secret key change "
               f"(changed {names(changed)}, removed {names(gone)}, added {names(new)}, Secrets {[k[2] for k in sec]})")
         check([d for d in old_docs if d["kind"] != "Secret"] == [d for d in docs if d["kind"] != "Secret"],
               "at the default values the two renders are identical document for document (Secrets, which hold generated values, by key set above)")
         changed, gone, new, sec = compare(old_ext, ext_docs)
         print(f"     extended tier on, changed: {names(changed)}  removed: {names(gone)}  added: {names(new)}")
-        check(names(changed) == [f"Alert/{RBAC}"] and not gone and not new and not sec,
-              f"extended: only Alert/{RBAC} changed, nothing added or removed, no Secret key change ({names(changed)}, added {names(new)})")
-        check(len([d for d in old_ext if d["kind"] == "Alert"]) == len([d for d in ext_docs if d["kind"] == "Alert"]),
-              "extended: the Alert count is unchanged")
+        check(names(new) == [f"Alert/{NEW}"] and not changed and not gone and not sec,
+              f"extended: exactly one object is added, Alert/{NEW}, and nothing else changes, is removed or loses a Secret key (changed {names(changed)}, added {names(new)})")
+        o_n = len([d for d in old_ext if d["kind"] == "Alert"])
+        n_n = len([d for d in ext_docs if d["kind"] == "Alert"])
+        check(n_n == o_n + 1 == 43, f"extended: the Alert count is {o_n} -> {n_n} (43)")
+        check(len([d for d in docs if d["kind"] == "Alert"]) == len([d for d in old_docs if d["kind"] == "Alert"]) == 36,
+              "default: the Alert count is unchanged (36, the core tier)")
+        added = by_key(ext_docs)[next(k for k in by_key(ext_docs) if is_new(k))]
+        check(added["spec"].get("threshold") == 0 and added["spec"].get("thresholdType") == "above" and added["spec"].get("interval") == "15m",
+              "the added Alert is above 0 in 15m")
         probs = unexpected(old_ext, ext_docs)
-        check(not probs, f"extended: {RBAC} changes in .spec.where (work_origin = 'customer' added to the snowplow arm), .spec.displayName and .spec.description only, to the new wording; nothing else")
+        check(not probs, f"extended: the renders differ by the one added Alert and nothing else")
         for line in probs[:10]:
             print(f"       {line}")
         for kind in ("KeeperCluster", "ClickHouseCluster", "MongoDBCommunity"):
@@ -371,48 +373,26 @@ def main():
                 c_changed, _, _, _ = compare(old_docs, c_def)
                 check(len(c_changed) == 1 and want.split(" changes")[0] == names(c_changed)[0],
                       f"control: {label} is seen at the default values, so the default-values claim can fail ({names(c_changed)})")
-        ak = next(k for k in by_key(ext_docs) if is_rbac(k))
-        for label, leaf, value, want in (
-                ("another leaf of the Alert (its threshold)", "threshold", 7, f"Alert/{RBAC} .spec.threshold"),
-                ("a where with more than the arm changed (another term added)", "where", None, f"Alert/{RBAC} where is not the old where")):
-            tampered = json.loads(json.dumps(ext_docs))
-            by_key(tampered)[ak]["spec"][leaf] = value if value is not None else by_key(tampered)[ak]["spec"]["where"] + " AND 1 = 1"
-            t = unexpected(old_ext, tampered)
-            check(len(t) == 1 and want in t[0] and ("want no change" in t[0] or leaf == "where"), f"control: {label} is reported, and it alone ({[p[:110] for p in t]})")
-        # The old text kept, or a different new text, is reported.
-        for label, leaf, value, want in (
-                ("the old displayName kept", "displayName", by_key(old_ext)[ak]["spec"]["displayName"], ".spec.displayName does not change"),
-                ("the old where kept (the arm not changed)", "where", by_key(old_ext)[ak]["spec"]["where"], ".spec.where does not change"),
-                ("the old description kept", "description", by_key(old_ext)[ak]["spec"]["description"], ".spec.description does not change"),
-                ("a different displayName", "displayName", "Something else", "displayName is not the new wording"),
-                ("a description without the new wording", "description", "Requests are being refused.", "description lacks the new wording")):
-            tampered = json.loads(json.dumps(ext_docs))
-            by_key(tampered)[ak]["spec"][leaf] = value
-            t = unexpected(old_ext, tampered)
-            check(len(t) == 1 and want in t[0], f"control: {label} is reported, and it alone ({[p[:110] for p in t]})")
-        # The where with the origin term on a different arm, or a different origin value, is reported.
+        # The new Alert missing, a second Alert added, one removed, a changed Alert, are reported, alone.
+        nk = next(k for k in by_key(ext_docs) if is_new(k))
+        t = unexpected(old_ext, [d for d in ext_docs if not (d["kind"] == "Alert" and d["metadata"]["name"] == NEW)])
+        check(t == [f"Alert/{NEW} is not added"], f"control: the new Alert missing is reported, alone ({[p[:110] for p in t]})")
         tampered = json.loads(json.dumps(ext_docs))
-        by_key(tampered)[ak]["spec"]["where"] = by_key(tampered)[ak]["spec"]["where"].replace("= 'customer'", "!= 'refresher'")
-        t = unexpected(old_ext, tampered)
-        check(len(t) == 1 and "where is not the old where" in t[0], f"control: the origin term with another value is reported, alone ({[p[:110] for p in t]})")
-        # An added Alert (a copy of an existing one under a new name) is reported, alone.
-        tampered = json.loads(json.dumps(ext_docs))
-        extra = json.loads(json.dumps(by_key(tampered)[ak]))
+        extra = json.loads(json.dumps(by_key(tampered)[nk]))
         extra["metadata"]["name"] = "sre-planted-second-alert"
         tampered.append(extra)
         t = unexpected(old_ext, tampered)
-        check(t == ["object added: Alert/sre-planted-second-alert"], f"control: an added Alert is reported, alone ({[p[:110] for p in t]})")
-        # An Alert removed is reported, alone.
+        check(t == ["object added: Alert/sre-planted-second-alert"], f"control: a second added Alert is reported, alone ({[p[:110] for p in t]})")
         t = unexpected(old_ext, [d for d in ext_docs if not (d["kind"] == "Alert" and d["metadata"]["name"] == "sre-app-panic")])
         check(t == ["object removed: Alert/sre-app-panic"], f"control: a removed Alert is reported, alone ({[p[:110] for p in t]})")
-        # The same where change in a THIRD Alert is reported, alone.
-        tampered = json.loads(json.dumps(ext_docs))
-        third = [k for k in by_key(tampered) if k[0] == "Alert" and k[2] != RBAC and k[2].startswith("sre-")
-                 and k in by_key(old_ext) and "where" in by_key(tampered)[k]["spec"]][0]
-        by_key(tampered)[third]["spec"]["where"] += " AND 1 = 1"
-        t = unexpected(old_ext, tampered)
-        check(len(t) == 1 and f"Alert/{third[2]} changes" in t[0],
-              f"control: a where change in another Alert ({third[2]}) is reported, and it alone ({[p[:110] for p in t]})")
+        # A where change in an existing Alert (the previous release's sre-rbac-denied-burst, say) is reported, alone.
+        for third_name in ("sre-rbac-denied-burst", "sre-app-panic"):
+            tampered = json.loads(json.dumps(ext_docs))
+            third = next(k for k in by_key(tampered) if k[0] == "Alert" and k[2] == third_name)
+            by_key(tampered)[third]["spec"]["where"] += " AND 1 = 1"
+            t = unexpected(old_ext, tampered)
+            check(len(t) == 1 and f"Alert/{third_name} changes" in t[0],
+                  f"control: a where change in an existing Alert ({third_name}) is reported, and it alone ({[p[:110] for p in t]})")
         # A changed tile query in the SLO dashboard is reported, alone.
         tampered = json.loads(json.dumps(ext_docs))
         cm = by_key(tampered)[("ConfigMap", "krateo-dashboards", "krateo-slo-dashboard")]
@@ -427,14 +407,18 @@ def main():
         d_changed, d_gone, d_new, d_sec = compare(old_docs, planted)
         check(names(d_new) == ["ConfigMap/planted"] and not d_changed and not d_gone,
               "control: an object added to the default render is seen as added, alone")
+        leaked = json.loads(json.dumps(docs)) + [json.loads(json.dumps(added))]
+        d_changed, d_gone, d_new, d_sec = compare(old_docs, leaked)
+        check(names(d_new) == [f"Alert/{NEW}"] and not d_changed and not d_gone,
+              "control: the new Alert leaking into the default render is seen as added, alone, so 'nothing differs' can fail")
         leaked = [json.loads(json.dumps(d)) for d in docs]
         lk = next(d for d in leaked if d["kind"] == "Alert" and d["metadata"]["name"] == "sre-app-panic")
         lk["spec"]["where"] += " AND 1 = 1"
         d_changed, d_gone, d_new, d_sec = compare(old_docs, leaked)
         check(names(d_changed) == ["Alert/sre-app-panic"] and not d_new and not d_gone,
               "control: a changed default Alert is seen as changed, alone, so 'nothing differs' can fail")
-        check(unexpected(old_ext, old_ext) == [f"Alert/{RBAC} does not change"],
-              "control: two identical extended renders are reported as the changed Alert not changing")
+        check(unexpected(old_ext, old_ext) == [f"Alert/{NEW} is not added"],
+              "control: two identical extended renders are reported as the new Alert not added")
         # Negative control for the comparator: with the flag false the new render drops Alerts, which must show as removed.
         rc, off_docs, err = helm_template(chart, "defaultAlerts.containerLogs=false")
         if check(rc == 0, "control: containerLogs=false renders" + ("" if rc == 0 else f": {err[:300]}")):
@@ -447,7 +431,7 @@ def main():
         rc, off_ext, err = helm_template(chart, "defaultAlerts.extended=true", "defaultAlerts.containerLogs=false")
         if check(rc == 0, "control: containerLogs=false with the extended tier renders" + ("" if rc == 0 else f": {err[:300]}")):
             c_changed, c_gone, c_new, c_sec = compare(old_ext, off_ext)
-            check(sorted(k[2] for k in c_gone) == sorted(core8 + [RBAC, "sre-upstream-timeouts"]) and not c_new and not c_changed,
+            check(sorted(k[2] for k in c_gone) == sorted(core8 + ["sre-rbac-denied-burst", "sre-upstream-timeouts"]) and not c_new and not c_changed,
                   f"control: with the extended tier and containerLogs=false the comparison reports exactly the 10 container-log Alerts removed ({names(c_gone)}; added {names(c_new)})")
 
     print(f"\n{len(failures)} failure(s)")
