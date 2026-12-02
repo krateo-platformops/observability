@@ -50,7 +50,7 @@ data:
         minute DateTime,
         m      LowCardinality(String),
         ns     LowCardinality(String),
-        pod    String,
+        pod    LowCardinality(String),
         sum_v  SimpleAggregateFunction(sum, Float64),
         n      SimpleAggregateFunction(sum, UInt64)
     )
@@ -95,9 +95,9 @@ data:
     (
         minute    DateTime,
         metric    LowCardinality(String),
-        sid       String,
-        gvr       String,
-        pgvr      String,
+        sid       LowCardinality(String),
+        gvr       LowCardinality(String),
+        pgvr      LowCardinality(String),
         st        DateTime64(9),
         min_sum   SimpleAggregateFunction(min, Float64),
         max_sum   SimpleAggregateFunction(max, Float64),

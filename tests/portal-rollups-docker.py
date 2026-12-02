@@ -249,11 +249,13 @@ def gen_gauge(rng, t0, nows, base=True):
         half = t0 - 3 * 86400
         return (ns, pod + ("-a" if ts < half else "-b"))
 
-    grid = list(range(t0 - 7 * 86400 - 6 * 3600, t0, 300)) if base else []
     dense = set()
     for now in nows:
         for ts in range(now - 8 * 3600, now + 600, 60):
             dense.add(ts - ts % 60)
+    # at most two samples per pod and minute (the grid skips the dense minutes, a late batch adds one): a pod's
+    # minute average is then a dyadic number, and no summing order can move a rounded result
+    grid = [ts for ts in range(t0 - 7 * 86400 - 6 * 3600, t0, 300) if ts not in dense] if base else []
     for ts in grid:
         for i, (ns, pod) in enumerate(pods):
             n2, p2 = pod_at(ns, pod, ts, i)
@@ -265,8 +267,8 @@ def gen_gauge(rng, t0, nows, base=True):
                 continue  # a pod missing a minute
             n2, p2 = pod_at(ns, pod, ts, i)
             for metric in ("cpu", "mem"):
-                sample(ts, n2, p2, metric, rng.randrange(0, 20))
-                if rng.random() < 0.15:
+                sample(ts, n2, p2, metric, rng.randrange(0, 20) if base else rng.randrange(21, 29))
+                if base and rng.random() < 0.15:
                     sample(ts, n2, p2, metric, rng.randrange(30, 59))  # a second scrape round in the minute
     # bucket-boundary rows for every range of every now
     for now in nows:
@@ -423,8 +425,10 @@ def compare_all(ch, st, nows, db, label, tag_prefix=""):
                         if o and (stage != "tot" or o[0]["total"] != "0"):
                             BULK["nonempty"][(label, stage, rname)] = BULK["nonempty"].get((label, stage, rname), 0) + 1
                         if not same:
-                            print("   original:", json.dumps(o)[:500])
-                            print("   rollup  :", json.dumps(n)[:500])
+                            first = next((i for i, (x, y) in enumerate(zip(o, n)) if x != y), min(len(o), len(n)))
+                            print(f"   first difference at row {first} of {len(o)} / {len(n)}:")
+                            print("   original:", json.dumps(o[first:first + 2])[:400])
+                            print("   rollup  :", json.dumps(n[first:first + 2])[:400])
     return total
 
 
