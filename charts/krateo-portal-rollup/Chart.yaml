@@ -12,7 +12,11 @@ type: application
 # the sources' last 8 days cut by event time at a per-view cutover, and the apply CronJob that owns
 # them. Runs as krateo-observability's `portal_rollup` user (0.1.78). The portal's RESTActions are
 # not changed by this chart: docs/portal-rollups.md has the statements that read the tables.
-version: 0.1.0
+# 0.1.1: Chart.yaml annotations only, no template or values change, so the render equals 0.1.0's apart
+# from the chart version label. krateo.io/requires-krateo-observability ">= 0.1.78" and its -reason are
+# added as a pair, for the installer's floors check to enforce install order: below 0.1.78 the ClickHouse
+# user portal_rollup and the Secret clickhouse-portal-rollup-credentials do not exist.
+version: 0.1.1
 keywords:
   - portal
   - rollup
@@ -20,3 +24,6 @@ keywords:
   - observability
 sources:
   - https://github.com/krateo-platformops/observability
+annotations:
+  krateo.io/requires-krateo-observability: ">= 0.1.78"
+  krateo.io/requires-krateo-observability-reason: "Below 0.1.78 krateo-observability does not create the ClickHouse user portal_rollup or the Secret clickhouse-portal-rollup-credentials, so the apply CronJob cannot log in and no rollup table is created or backfilled; the portal widgets keep reading the raw tables. Nothing is pruned."

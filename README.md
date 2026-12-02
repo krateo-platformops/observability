@@ -32,6 +32,8 @@ helm install krateo-sse-proxy oci://ghcr.io/krateo-platformops/charts/krateo-sse
   --version 0.1.6 --namespace krateo-system
 ```
 
+`krateo-portal-rollup` (optional, 0.1.1) needs `krateo-observability` >= 0.1.78, declared in its `Chart.yaml` annotations for the installer's floors check.
+
 Details and the composition path: [docs/usage.md](docs/usage.md).
 
 ## Configure
