@@ -482,7 +482,15 @@ type: application
 # so at the default values no object differs from 0.1.75; with the extended tier exactly one Alert is added,
 # sre-snowplow-credential-refused, and nothing else changes. Extended Alerts 42 -> 43, core stays 36.
 # tests/clickstack-render.py --old holds this release against 0.1.75.
-version: 0.1.76
+# 0.1.77: the SLI series statements gain columns for the portal (ops/slo-alert/sli-span-metrics.sql, copied into
+# files/): the five latency series add p95_lower_ms (the lower edge of the histogram bucket that holds the p95; p95_ms
+# stays its upper edge) and samples (the call count in the slot), the two failure-share series add failed and total
+# (the counts behind the share). Every marker and every existing column is unchanged and the new ones come after them.
+# HyperDX draws EVERY numeric result column of a SQL line tile as a series (app 2.46.0), so the dashboard's seven tiles
+# are wrapped, in _slo-dashboard.tpl, as SELECT <their own columns> FROM (<the statement>) ORDER BY ts: they select
+# what they selected before and draw what they drew. The one rendered object that differs from 0.1.76 is the dashboard
+# ConfigMap, and in it only the query text of those seven tiles; every other object renders identically. tests/clickstack-render.py --old holds this release against 0.1.76.
+version: 0.1.77
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

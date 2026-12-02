@@ -33,19 +33,19 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.75), release 0.1.76's full claim. Chart.yaml's annotations
-     (the snowplow floor, the two reason texts) appear in NO rendered object (no template reads .Chart.Annotations, and
-     no rendered document holds an annotation key or value); a control shows the two Chart.yaml files do differ in them.
-     The one new Alert is extended tier, so at the DEFAULT values NOTHING differs (the two renders are identical
-     document for document, Secrets by key set). With the extended tier, exactly ONE object is added, the Alert
-     sre-snowplow-credential-refused (above 0 in 15m), and nothing else changes or is removed; the extended Alert count
-     goes 42 -> 43 and the default count stays 36. No Secret key gained or lost, every workload, Secret and database spec
-     (the KeeperCluster, ClickHouseCluster and MongoDBCommunity) identical, no Metric, dashboard or other Alert change.
-     Controls: an extra change in a workload and in MongoDB (at both the extended and the default values), the new Alert
-     missing, a second Alert added, a removed Alert, a where change in an existing Alert (two), a changed tile query,
-     a planted object, the new Alert leaking into the default render, a changed default Alert, two identical renders,
-     and containerLogs=false (the 8 core container-log Alerts removed; with the extended tier 10).
-     This is release 0.1.76's own claim: the step that runs it names the old commit.
+  6. With --old: against the previous release's render (0.1.76), release 0.1.77's full claim. Chart.yaml differs only in
+     `version`. The ONLY rendered object that differs, at the default values and with the extended tier, is the ConfigMap
+     krateo-slo-dashboard, and in it only the sqlTemplate of seven tiles (the five p95 latency tiles and the two failure
+     shares): each is now `SELECT <its columns> FROM (<its old statement with the new columns added>) ORDER BY ts`, so the
+     tile still selects exactly ts + p95_ms or ts + failure_share (HyperDX draws every numeric column of a SQL line tile as
+     a series). Take the wrapper and the added columns away and the old query is left, character for character. Every
+     other tile, title, position and filter, every other object, every workload, Secret (by key set) and database spec is
+     identical; the Alert counts are 36 and 43 as before.
+     Controls: an extra change in a workload and in MongoDB (both tiers), a wrapped tile left unwrapped, a wrapper that
+     selects an extra column, a changed statement inside a wrapper, a changed query in a tile outside the seven, a changed
+     title, a moved tile, a removed tile, a changed display type, two identical renders (tiles "not wrapped"), a changed
+     Alert (two), a removed Alert, a planted object, and a changed default Alert next to the dashboard change.
+     This is release 0.1.77's own claim: the step that runs it names the old commit.
 """
 import argparse
 import json
@@ -234,7 +234,7 @@ def main():
           "control: setting the key to true is seen as true by this check")
 
     if a.old:
-        print(f"\n== 6. against the previous release, 0.1.75 ({a.old})")
+        print(f"\n== 6. against the previous release, 0.1.76 ({a.old})")
         old_chart = pathlib.Path(a.old)
         rc, old_docs, err = helm_template(old_chart)
         if not check(rc == 0, "the previous release renders" + ("" if rc == 0 else f": {err[:300]}")):
@@ -258,181 +258,169 @@ def main():
                 + sorted(k for k in n if k[0] == "Secret" and k not in o)
             return changed, gone, new, sec
 
-        def named(node):
-            """A list of objects that all carry a `name` becomes a dict by name, so a leaf's path does not depend
-            on the order of containers or env entries."""
-            if isinstance(node, dict):
-                return {k: named(v) for k, v in node.items()}
-            if isinstance(node, list) and node and all(isinstance(x, dict) and "name" in x for x in node):
-                return {x["name"]: named(x) for x in node}
-            if isinstance(node, list):
-                return [named(x) for x in node]
-            return node
+        # 0.1.77's full claim. The SLO statements gain columns (p95_lower_ms and samples on the five latency series,
+        # failed and total on the two failure shares) for the portal, and the dashboard tiles of those seven series are
+        # wrapped so they select only the columns they had: HyperDX draws every numeric column of a SQL line tile as a
+        # series. So the ONLY rendered object that differs is the dashboard ConfigMap, and in it only the sqlTemplate of
+        # those seven tiles, each now `SELECT <its columns> FROM (<its old statement + the new columns>) ORDER BY ts`.
+        # Everything else (every other object, tile, title, position, filter) is identical.
+        DASH = ("ConfigMap", "krateo-dashboards", "krateo-slo-dashboard")
+        WRAPPED = {"page-load-p95": "ts, p95_ms", "composition-open-p95": "ts, p95_ms", "form-submit-p95": "ts, p95_ms",
+                   "page-publish-p95": "ts, p95_ms", "api-p95": "ts, p95_ms",
+                   "api-failure-share": "ts, failure_share", "widget-fetch-failure-share": "ts, failure_share"}
+        ADDED = (",\n           if(i95 <= 1, 0, b[i95 - 1]) AS p95_lower_ms,\n           n AS samples",
+                 ",\n       sumIf(Value, Attributes['krateo.sli.error'] = 'true') AS failed,\n       sum(Value) AS total")
+        LATENCY_HEAD = ("SELECT ts, p95_ms, p95_lower_ms, samples\n", "SELECT ts, p95_ms\n")
 
-        def leaves(old_node, new_node, path=""):
-            """{path: (old, new)} for every point where the two differ; an object present on one side only is ONE
-            entry (its whole value)."""
-            if isinstance(old_node, dict) and isinstance(new_node, dict):
-                out = {}
-                for k in sorted(set(old_node) | set(new_node)):
-                    out.update(leaves(old_node.get(k), new_node.get(k), f"{path}.{k}"))
-                return out
-            return {} if old_node == new_node else {path: (old_node, new_node)}
+        def dashboard(docs_):
+            cm = by_key(docs_)[DASH]
+            (v,) = cm["data"].values()
+            return json.loads(v)
 
-        # 0.1.76's full claim. The one new Alert is extended tier, so at the DEFAULT values nothing differs; the Chart.yaml
-        # annotations (the snowplow floor, the two reasons) render into no object. With the extended tier exactly ONE Alert
-        # is added, sre-snowplow-credential-refused, and nothing else changes or is removed. Workload, Secret and
-        # database specs are identical.
-        NEW = "sre-snowplow-credential-refused"
+        def unwrap(sql, cols):
+            """The statement a wrapped tile holds, with the added columns taken out again; None if it is not wrapped."""
+            head, tail = f"SELECT {cols}\nFROM (\n", "\n)\nORDER BY ts"
+            if not (sql.startswith(head) and sql.endswith(tail)):
+                return None
+            inner = sql[len(head):-len(tail)]
+            for frag in ADDED:
+                inner = inner.replace(frag, "")
+            return inner.replace(*LATENCY_HEAD) if "p95_ms" in cols else inner
 
-        def is_new(k):
-            return k[0] == "Alert" and k[2] == NEW
+        def tile_problems(o_dash, n_dash):
+            out = []
+            strip = lambda d: {**d, "tiles": [{**t, "config": {k: v for k, v in t["config"].items() if k != "sqlTemplate"}} for t in d["tiles"]]}
+            if strip(o_dash) != strip(n_dash):
+                out.append("the dashboard differs in something other than a tile's sqlTemplate")
+            o_t, n_t = {t["id"]: t for t in o_dash["tiles"]}, {t["id"]: t for t in n_dash["tiles"]}
+            for tid in sorted(set(o_t) & set(n_t)):
+                o_sql, n_sql = o_t[tid]["config"]["sqlTemplate"], n_t[tid]["config"]["sqlTemplate"]
+                if tid in WRAPPED:
+                    if unwrap(n_sql, WRAPPED[tid]) is None:
+                        out.append(f"tile {tid} is not wrapped to select only {WRAPPED[tid]}")
+                    elif unwrap(n_sql, WRAPPED[tid]) != o_sql:
+                        out.append(f"tile {tid} differs from the old one by more than the wrapper and the added columns")
+                elif o_sql != n_sql:
+                    out.append(f"tile {tid} (not one of the seven) changes its sqlTemplate")
+            return out
 
         def unexpected(o_docs, n_docs):
-            """Every difference other than the one new Alert being added. [] when the two renders differ by exactly
-            that. Secrets only by their key set."""
+            """Every difference other than the dashboard ConfigMap's seven wrapped tiles. [] when the two renders differ by
+            exactly that. Secrets only by their key set."""
             ch, gone, new, sec = compare(o_docs, n_docs)
             problems = [f"object removed: {k[0]}/{k[2]}" for k in gone]
-            problems += [f"object added: {k[0]}/{k[2]}" for k in new if not is_new(k)]
+            problems += [f"object added: {k[0]}/{k[2]}" for k in new]
             problems += [f"Secret {k[2]} gained or lost a key (or is new or gone)" for k in sec]
-            problems += [f"{k[0]}/{k[2]} changes (nothing may change)" for k in ch]
-            if not any(is_new(k) for k in new):
-                problems.append(f"Alert/{NEW} is not added")
+            problems += [f"{k[0]}/{k[2]} changes (nothing may change)" for k in ch if k != DASH]
+            if DASH not in ch:
+                problems.append("the dashboard ConfigMap does not change (the seven tiles are not wrapped)")
+            else:
+                problems += tile_problems(dashboard(o_docs), dashboard(n_docs))
             return problems
 
-        def changes(o_docs, n_docs, key):
-            """The leaf changes of one object (a Deployment by its pod spec, the CRs by their spec)."""
-            o, n = by_key(o_docs)[key], by_key(n_docs)[key]
-            return leaves(named(o), named(n))
-
         names = lambda ks: [f"{k[0]}/{k[2]}" for k in ks]
-        # Chart.yaml annotations render into no object: no template reads .Chart.Annotations, and no rendered document
-        # holds an annotation key or reason text. Control: the two Chart.yaml files do differ in them.
-        def chart_annotations(path):
-            return (yaml.safe_load((pathlib.Path(path) / "Chart.yaml").read_text()).get("annotations") or {})
-        old_an, new_an = chart_annotations(old_chart), chart_annotations(chart)
-        print(f"     Chart.yaml annotations, old: {sorted(old_an)}  new: {sorted(new_an)}")
-        check(old_an != new_an and old_an.get("krateo.io/requires-snowplow") == ">= 1.12.88"
-              and new_an.get("krateo.io/requires-snowplow") == ">= 1.12.91",
-              "control: the two Chart.yaml files differ in their annotations (the snowplow floor rises from 1.12.88 to 1.12.91)")
-        check(set(new_an) - set(old_an) == {"krateo.io/requires-snowplow-reason", "krateo.io/requires-alert-provider-reason"},
-              "the new Chart.yaml adds exactly krateo.io/requires-snowplow-reason and krateo.io/requires-alert-provider-reason")
-        for floor in ("snowplow", "alert-provider"):
-            check(f"krateo.io/requires-{floor}" in new_an and f"krateo.io/requires-{floor}-reason" in new_an,
-                  f"the {floor} reason sits next to its floor (never a lone -reason)")
-        rendered = json.dumps(ext_docs, sort_keys=True)
-        check("requires-snowplow" not in rendered and "requires-alert-provider" not in rendered
-              and not any(v in rendered for k, v in new_an.items() if k.startswith("krateo.io/requires-")),
-              "no rendered object (extended tier, every kind) holds a requires-* annotation key or value (floor or reason)")
-        tpl = "".join(f.read_text() for f in (chart / "templates").rglob("*") if f.is_file())
-        check(".Chart.Annotations" not in tpl, "no template reads .Chart.Annotations")
-        check(".Chart.Annotations" in ".Chart.Annotations.x", "control: the template check sees a read of .Chart.Annotations")
-        check("krateo.io/requires-snowplow" in json.dumps({"annotations": new_an}) and "krateo.io/requires-snowplow" not in rendered,
-              "control: this check sees the annotation text when it is there (in Chart.yaml) and not in the render")
-        changed, gone, new, sec = compare(old_docs, docs)
-        print(f"     default values, changed (Secrets compared by key only): {names(changed)}  added: {names(new)}  removed: {names(gone)}")
-        check(not changed and not gone and not new and not sec,
-              f"at the default values NOTHING differs from 0.1.75: no object changed, removed or added, no Secret key change "
-              f"(changed {names(changed)}, removed {names(gone)}, added {names(new)}, Secrets {[k[2] for k in sec]})")
-        check([d for d in old_docs if d["kind"] != "Secret"] == [d for d in docs if d["kind"] != "Secret"],
-              "at the default values the two renders are identical document for document (Secrets, which hold generated values, by key set above)")
-        changed, gone, new, sec = compare(old_ext, ext_docs)
-        print(f"     extended tier on, changed: {names(changed)}  removed: {names(gone)}  added: {names(new)}")
-        check(names(new) == [f"Alert/{NEW}"] and not changed and not gone and not sec,
-              f"extended: exactly one object is added, Alert/{NEW}, and nothing else changes, is removed or loses a Secret key (changed {names(changed)}, added {names(new)})")
-        o_n = len([d for d in old_ext if d["kind"] == "Alert"])
-        n_n = len([d for d in ext_docs if d["kind"] == "Alert"])
-        check(n_n == o_n + 1 == 43, f"extended: the Alert count is {o_n} -> {n_n} (43)")
-        check(len([d for d in docs if d["kind"] == "Alert"]) == len([d for d in old_docs if d["kind"] == "Alert"]) == 36,
-              "default: the Alert count is unchanged (36, the core tier)")
-        added = by_key(ext_docs)[next(k for k in by_key(ext_docs) if is_new(k))]
-        check(added["spec"].get("threshold") == 0 and added["spec"].get("thresholdType") == "above" and added["spec"].get("interval") == "15m",
-              "the added Alert is above 0 in 15m")
-        probs = unexpected(old_ext, ext_docs)
-        check(not probs, f"extended: the renders differ by the one added Alert and nothing else")
-        for line in probs[:10]:
-            print(f"       {line}")
-        for kind in ("KeeperCluster", "ClickHouseCluster", "MongoDBCommunity"):
-            check(spec(old_ext, kind) == spec(ext_docs, kind), f"extended: the {kind} spec is identical to the previous release's")
-            check(spec(old_docs, kind) == spec(docs, kind), f"default: the {kind} spec is identical to the previous release's")
+        key_of = lambda d: (d["kind"], d["metadata"].get("namespace", ""), d["metadata"]["name"])
+        # Chart.yaml: only `version` differs in what helm reads (annotations included), and no template reads it.
+        o_chart = yaml.safe_load((old_chart / "Chart.yaml").read_text())
+        n_chart = yaml.safe_load((chart / "Chart.yaml").read_text())
+        check(o_chart["version"] == "0.1.76" and n_chart["version"] == "0.1.77", f"the versions are 0.1.76 -> 0.1.77 ({o_chart['version']} -> {n_chart['version']})")
+        rest = lambda c: {k: v for k, v in c.items() if k != "version"}
+        check(rest(o_chart) == rest(n_chart), "Chart.yaml differs only in `version` (annotations, dependencies, appVersion identical)")
+        check(rest(o_chart) != {**rest(n_chart), "appVersion": "x"}, "control: this Chart.yaml comparison sees a changed field")
+        # What the claim names, in the two renders.
+        o_dash, n_dash = dashboard(old_docs), dashboard(docs)
+        changed_ids = sorted(t["id"] for t, u in zip(n_dash["tiles"], o_dash["tiles"]) if t["config"]["sqlTemplate"] != u["config"]["sqlTemplate"])
+        check(changed_ids == sorted(WRAPPED), f"exactly the seven tiles change their sqlTemplate ({changed_ids})")
+        check(all(unwrap(t["config"]["sqlTemplate"], WRAPPED[t["id"]]) == u["config"]["sqlTemplate"]
+                  for t, u in zip(n_dash["tiles"], o_dash["tiles"]) if t["id"] in WRAPPED),
+              "each of the seven is the wrapper around its old statement plus the added columns: take the wrapper and the added columns away and the old query is left, character for character")
+        check(all(t["config"]["sqlTemplate"].startswith(f"SELECT {WRAPPED[t['id']]}\nFROM (\n") for t in n_dash["tiles"] if t["id"] in WRAPPED),
+              "each of the seven tiles selects only its pre-change columns (ts, p95_ms | ts, failure_share)")
+        check(tile_problems(o_dash, n_dash) == [], f"no tile, title, position, filter or other field of the dashboard differs ({tile_problems(o_dash, n_dash)})")
+        for tier, o_d, n_d in (("default", old_docs, docs), ("extended", old_ext, ext_docs)):
+            changed, gone, new, sec = compare(o_d, n_d)
+            print(f"     {tier} values, changed (Secrets compared by key only): {names(changed)}  added: {names(new)}  removed: {names(gone)}")
+            check(changed == [DASH] and not gone and not new and not sec,
+                  f"{tier}: the only object that differs is the dashboard ConfigMap; none added or removed, no Secret key change "
+                  f"(changed {names(changed)}, removed {names(gone)}, added {names(new)}, Secrets {[k[2] for k in sec]})")
+            check([d for d in o_d if d["kind"] != "Secret" and key_of(d) != DASH] == [d for d in n_d if d["kind"] != "Secret" and key_of(d) != DASH],
+                  f"{tier}: every other document is identical, document for document")
+            check(unexpected(o_d, n_d) == [], f"{tier}: the renders differ by the dashboard's seven wrapped tiles and nothing else")
+            for kind in ("KeeperCluster", "ClickHouseCluster", "MongoDBCommunity"):
+                check(spec(o_d, kind) == spec(n_d, kind), f"{tier}: the {kind} spec is identical to the previous release's")
+        o_n, n_n = (len([d for d in x if d["kind"] == "Alert"]) for x in (old_ext, ext_docs))
+        check(o_n == n_n == 43 and len([d for d in docs if d["kind"] == "Alert"]) == len([d for d in old_docs if d["kind"] == "Alert"]) == 36,
+              f"the Alert counts are unchanged (extended {o_n} -> {n_n} = 43, default 36)")
         for kind in ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "Secret"):
             o = sorted((d["metadata"]["name"], json.dumps(d.get("spec"), sort_keys=True)) for d in old_ext if d["kind"] == kind)
             n = sorted((d["metadata"]["name"], json.dumps(d.get("spec"), sort_keys=True)) for d in ext_docs if d["kind"] == kind)
             check(o == n, f"extended: every {kind} spec is identical to the previous release's ({len(n)} objects)")
+
         # Negative controls: a change the claim does not name is reported, alone.
         for label, sets, want in (
                 ("an extra change in the Deployment (the watcher's memory request)",
                  ["clickstack.hyperdx.dashboards.resources.requests.memory=80Mi"], "Deployment/krateo-clickstack changes"),
                 ("an extra change in MongoDB (members 3)", ["clickstack.mongodb.spec.members=3"], "MongoDBCommunity/krateo-clickstack-mongodb changes")):
-            rc, c_docs, err = helm_template(chart, "defaultAlerts.extended=true", *sets)
-            if check(rc == 0, f"control: {label} renders" + ("" if rc == 0 else f": {err[:300]}")):
-                c_probs = unexpected(old_ext, c_docs)
-                check(len(c_probs) == 1 and want in c_probs[0], f"control: {label} is reported, and it alone ({[p[:110] for p in c_probs]})")
-            rc, c_def, err = helm_template(chart, *sets)
-            if check(rc == 0, f"control: {label} renders at the default values" + ("" if rc == 0 else f": {err[:300]}")):
-                c_changed, _, _, _ = compare(old_docs, c_def)
-                check(len(c_changed) == 1 and want.split(" changes")[0] == names(c_changed)[0],
-                      f"control: {label} is seen at the default values, so the default-values claim can fail ({names(c_changed)})")
-        # The new Alert missing, a second Alert added, one removed, a changed Alert, are reported, alone.
-        nk = next(k for k in by_key(ext_docs) if is_new(k))
-        t = unexpected(old_ext, [d for d in ext_docs if not (d["kind"] == "Alert" and d["metadata"]["name"] == NEW)])
-        check(t == [f"Alert/{NEW} is not added"], f"control: the new Alert missing is reported, alone ({[p[:110] for p in t]})")
-        tampered = json.loads(json.dumps(ext_docs))
-        extra = json.loads(json.dumps(by_key(tampered)[nk]))
-        extra["metadata"]["name"] = "sre-planted-second-alert"
-        tampered.append(extra)
-        t = unexpected(old_ext, tampered)
-        check(t == ["object added: Alert/sre-planted-second-alert"], f"control: a second added Alert is reported, alone ({[p[:110] for p in t]})")
-        t = unexpected(old_ext, [d for d in ext_docs if not (d["kind"] == "Alert" and d["metadata"]["name"] == "sre-app-panic")])
-        check(t == ["object removed: Alert/sre-app-panic"], f"control: a removed Alert is reported, alone ({[p[:110] for p in t]})")
-        # A where change in an existing Alert (the previous release's sre-rbac-denied-burst, say) is reported, alone.
+            for tier, o_d, tier_set in (("extended", old_ext, ["defaultAlerts.extended=true"]), ("default", old_docs, [])):
+                rc, c_docs, err = helm_template(chart, *tier_set, *sets)
+                if check(rc == 0, f"control: {label} renders at the {tier} values" + ("" if rc == 0 else f": {err[:300]}")):
+                    c_probs = unexpected(o_d, c_docs)
+                    check(len(c_probs) == 1 and want in c_probs[0], f"control: {label} is reported at the {tier} values, and it alone ({[p[:110] for p in c_probs]})")
+
+        def tamper(fn):
+            t = json.loads(json.dumps(ext_docs))
+            cm = by_key(t)[DASH]
+            for k, v in cm["data"].items():
+                d = json.loads(v)
+                fn(d)
+                cm["data"][k] = json.dumps(d)
+            return t
+
+        def tile(d, tid):
+            return next(x for x in d["tiles"] if x["id"] == tid)
+
+        def edit_sql(tid, fn):
+            def go(d):
+                c = tile(d, tid)["config"]
+                c["sqlTemplate"] = fn(c["sqlTemplate"])
+            return tamper(go)
+
+        def one(label, docs_, needle):
+            t = unexpected(old_ext, docs_)
+            check(len(t) == 1 and needle in t[0], f"control: {label} is reported, and it alone ({[p[:110] for p in t]})")
+
+        one("a wrapped tile left unwrapped (api-p95 reads every column again)",
+            edit_sql("api-p95", lambda s: s.split("\n", 2)[2].rsplit("\n)\nORDER BY ts", 1)[0]), "tile api-p95 is not wrapped")
+        one("a wrapper that selects an extra column (ts, p95_ms, samples)",
+            edit_sql("page-load-p95", lambda s: s.replace("SELECT ts, p95_ms\n", "SELECT ts, p95_ms, samples\n", 1)), "tile page-load-p95 is not wrapped")
+        one("a changed statement inside a wrapper", edit_sql("form-submit-p95", lambda s: s.replace("0.95", "0.99")),
+            "tile form-submit-p95 differs from the old one by more than")
+        one("a changed query in a tile that is not one of the seven (sli-spans-by-name)",
+            edit_sql("sli-spans-by-name", lambda s: s + " "), "tile sli-spans-by-name (not one of the seven)")
+        one("a changed tile title", tamper(lambda d: tile(d, "api-p95")["config"].update(name="renamed")), "something other than a tile's sqlTemplate")
+        one("a moved tile", tamper(lambda d: tile(d, "api-p95").update(x=1)), "something other than a tile's sqlTemplate")
+        one("a removed tile", tamper(lambda d: d["tiles"].pop()), "something other than a tile's sqlTemplate")
+        one("a changed display type", tamper(lambda d: tile(d, "api-p95")["config"].update(displayType="stacked_bar")), "something other than a tile's sqlTemplate")
+        # An unchanged dashboard (the previous release's twice) is reported: the claim that the seven are wrapped can fail.
+        t = unexpected(old_ext, old_ext)
+        check(t == ["the dashboard ConfigMap does not change (the seven tiles are not wrapped)"], f"control: two identical renders are reported as the tiles not wrapped ({[p[:110] for p in t]})")
+        # Any other object changed, planted or removed is reported, alone.
         for third_name in ("sre-rbac-denied-burst", "sre-app-panic"):
             tampered = json.loads(json.dumps(ext_docs))
             third = next(k for k in by_key(tampered) if k[0] == "Alert" and k[2] == third_name)
             by_key(tampered)[third]["spec"]["where"] += " AND 1 = 1"
-            t = unexpected(old_ext, tampered)
-            check(len(t) == 1 and f"Alert/{third_name} changes" in t[0],
-                  f"control: a where change in an existing Alert ({third_name}) is reported, and it alone ({[p[:110] for p in t]})")
-        # A changed tile query in the SLO dashboard is reported, alone.
-        tampered = json.loads(json.dumps(ext_docs))
-        cm = by_key(tampered)[("ConfigMap", "krateo-dashboards", "krateo-slo-dashboard")]
-        for k, v in cm["data"].items():
-            dash = json.loads(v)
-            dash["tiles"][0]["config"]["sqlTemplate"] += " "
-            cm["data"][k] = json.dumps(dash)
-        t = unexpected(old_ext, tampered)
-        check(len(t) == 1 and "ConfigMap/krateo-slo-dashboard changes" in t[0], f"control: a changed tile query is reported, and it alone ({[p[:110] for p in t]})")
-        # An object planted in the default render, and the new Alert leaking into the default tier, are seen as added.
-        planted = json.loads(json.dumps(docs)) + [{"kind": "ConfigMap", "metadata": {"name": "planted", "namespace": "x"}}]
-        d_changed, d_gone, d_new, d_sec = compare(old_docs, planted)
-        check(names(d_new) == ["ConfigMap/planted"] and not d_changed and not d_gone,
-              "control: an object added to the default render is seen as added, alone")
-        leaked = json.loads(json.dumps(docs)) + [json.loads(json.dumps(added))]
-        d_changed, d_gone, d_new, d_sec = compare(old_docs, leaked)
-        check(names(d_new) == [f"Alert/{NEW}"] and not d_changed and not d_gone,
-              "control: the new Alert leaking into the default render is seen as added, alone, so 'nothing differs' can fail")
+            one(f"a where change in an existing Alert ({third_name})", tampered, f"Alert/{third_name} changes")
+        one("a removed Alert", [d for d in ext_docs if not (d["kind"] == "Alert" and d["metadata"]["name"] == "sre-app-panic")], "object removed: Alert/sre-app-panic")
+        one("a planted object", json.loads(json.dumps(ext_docs)) + [{"kind": "ConfigMap", "metadata": {"name": "planted", "namespace": "x"}}], "object added: ConfigMap/planted")
+        # The default render compared with itself differs nowhere, and with a changed Alert it does: "only the dashboard" can fail.
+        d_changed, d_gone, d_new, d_sec = compare(old_docs, old_docs)
+        check(not d_changed and not d_gone and not d_new and not d_sec, "control: two identical default renders show no difference at all")
         leaked = [json.loads(json.dumps(d)) for d in docs]
         lk = next(d for d in leaked if d["kind"] == "Alert" and d["metadata"]["name"] == "sre-app-panic")
         lk["spec"]["where"] += " AND 1 = 1"
         d_changed, d_gone, d_new, d_sec = compare(old_docs, leaked)
-        check(names(d_changed) == ["Alert/sre-app-panic"] and not d_new and not d_gone,
-              "control: a changed default Alert is seen as changed, alone, so 'nothing differs' can fail")
-        check(unexpected(old_ext, old_ext) == [f"Alert/{NEW} is not added"],
-              "control: two identical extended renders are reported as the new Alert not added")
-        # Negative control for the comparator: with the flag false the new render drops Alerts, which must show as removed.
-        rc, off_docs, err = helm_template(chart, "defaultAlerts.containerLogs=false")
-        if check(rc == 0, "control: containerLogs=false renders" + ("" if rc == 0 else f": {err[:300]}")):
-            c_changed, c_gone, c_new, c_sec = compare(old_docs, off_docs)
-            core8 = ["sre-alert-provider-stalled", "sre-app-out-of-memory", "sre-app-panic", "sre-certificate-expiry-warning",
-                     "sre-incident-checks-unknown", "sre-krateo-composition-reconcile-error", "sre-rest-controller-vendor-5xx",
-                     "sre-rest-controller-vendor-5xx-persistent"]
-            check(sorted(k[2] for k in c_gone) == sorted(core8) and all(k[0] == "Alert" for k in c_gone) and not c_new,
-                  f"control: with containerLogs=false the comparison reports exactly the 8 core container-log Alerts removed ({names(c_gone)})")
-        rc, off_ext, err = helm_template(chart, "defaultAlerts.extended=true", "defaultAlerts.containerLogs=false")
-        if check(rc == 0, "control: containerLogs=false with the extended tier renders" + ("" if rc == 0 else f": {err[:300]}")):
-            c_changed, c_gone, c_new, c_sec = compare(old_ext, off_ext)
-            check(sorted(k[2] for k in c_gone) == sorted(core8 + ["sre-rbac-denied-burst", "sre-upstream-timeouts"]) and not c_new and not c_changed,
-                  f"control: with the extended tier and containerLogs=false the comparison reports exactly the 10 container-log Alerts removed ({names(c_gone)}; added {names(c_new)})")
+        check(sorted(names(d_changed)) == sorted(names([DASH]) + ["Alert/sre-app-panic"]) and not d_new and not d_gone,
+              f"control: a changed default Alert is seen next to the dashboard change, so 'only the dashboard' can fail ({names(d_changed)})")
 
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0

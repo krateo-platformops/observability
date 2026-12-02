@@ -3,11 +3,11 @@
 # the dashboard provisioner stays refused by this chart's guard, and the wait-for-mongodb-auth init
 # container runs the app image, the dashboard provisioner renders in its one confined form and every
 # other form is refused. On pull requests it also renders the previous release (krateo-observability
-# 0.1.75, tag 3.1.140, commit e955e1b8ee10) and holds the render to exactly release 0.1.76's full claim: Chart.yaml's
-# annotations appear in no rendered object; at the default values NOTHING differs (the new Alert is extended tier); with
-# the extended tier exactly one Alert is added, sre-snowplow-credential-refused, and nothing else changes. No object is
-# removed, no Secret key gained or lost, every workload, Secret and database spec identical, with
-# negative controls that see an extra change. That last step is release 0.1.76's own
+# 0.1.76, tag 3.1.141, commit 5eccaf9e7d90) and holds the render to exactly release 0.1.77's full claim: Chart.yaml
+# differs only in its version; the one rendered object that differs, at the default values and with the extended tier,
+# is the dashboard ConfigMap, and in it only the query of seven tiles, now wrapped to select the columns they had. No
+# object is added or removed, no Secret key gained or lost, every workload, Secret and database spec identical, with
+# negative controls that see an extra change. That last step is release 0.1.77's own
 # claim, and it is not gated by release: a later release must move the baseline to its predecessor and
 # rewrite the expectation, or delete the step.
 #
@@ -58,11 +58,11 @@ jobs:
         run: pip install --quiet pyyaml
       - name: The chart's renders
         run: python3 tests/clickstack-render.py charts/krateo-observability
-      - name: Against krateo-observability 0.1.75 (release 0.1.76 only)
+      - name: Against krateo-observability 0.1.76 (release 0.1.77 only)
         if: github.event_name == 'pull_request'
         run: |
           mkdir -p "$RUNNER_TEMP/old"
-          git archive e955e1b8ee105a52e5642fc0a402123d23aa3731 charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
+          git archive 5eccaf9e7d901cc5bab2186535fbf43ffac1ae4b charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
           # the archive 0.1.72's Chart.lock pins is copied in from this checkout or the test fixtures; if neither has it this fails, nothing is fetched
           python3 tests/vendored.py seed-old "$RUNNER_TEMP/old/charts/krateo-observability" charts/krateo-observability
           python3 tests/clickstack-render.py charts/krateo-observability --old "$RUNNER_TEMP/old/charts/krateo-observability"
