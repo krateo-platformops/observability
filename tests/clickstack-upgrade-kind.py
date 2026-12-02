@@ -2,7 +2,7 @@
 """krateo-observability upgraded in place on kind: an older chart installed, data written, the new
 chart upgraded over it, and the data and wiring checked again. Written for 0.1.48 (clickstack 3.2.0,
 HyperDX 2.35.0) -> 0.1.49 (clickstack 3.5.0, HyperDX 2.39.1, dashboard provisioner left OFF), and
-now run for five old charts, each with the changes its release implies (--expect-change NAME, below):
+now run for six old charts (0.1.45 first: usage-collector, ops-users, default-user, single-logger, mongo-memory), each with the changes its release implies (--expect-change NAME, below):
 0.1.48 (--old-tag 2.35.0, none named: report only), 0.1.64 (--old-tag 2.39.1: default-user, single-logger,
 mongo-memory), 0.1.68 (--old-tag 2.46.0: single-logger, mongo-memory), 0.1.69 (--old-tag 2.46.0:
 single-logger, mongo-memory) and 0.1.72 (--old-tag 2.46.0: mongo-cache-default) -> the checkout (clickstack 3.8.0, HyperDX 2.46.0, dashboard provisioner on,
@@ -64,6 +64,14 @@ After the upgrade it checks:
        single-logger ClickHouse (0.1.70): settings.logger is set (information, 100M, 5, plus the CRD's own
                      defaults jsonLogs false and logToFile true) where the old one had none, and
                      settings.extraConfig.logger (the same three values) is gone;
+       usage-collector
+                     ClickHouse (0.1.47, from 0.1.45-0.1.46): the env variable CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256 and the
+                     user usage_collector are added, analyst's one GRANT gains cmp.health_records and showback.usage_records,
+                     extraConfig.startup_scripts is added (CREATE DATABASE IF NOT EXISTS cmp). The old release has no `cmp`
+                     database (checked before the upgrade) and the new variable rolls ClickHouse once;
+       ops-users     ClickHouse (0.1.57-0.1.64, from a release before them): users chops, chlog-writer and exec_reader (and the
+                     two password variables), profiles.exec_reader, portal_reader_snowplow's limits (same keys, new values),
+                     snowplow_reader's GRANT gains default.krateo_slo_daily;
        mongo-memory  MongoDB (from a release before 0.1.70): statefulSet.spec.template gains exactly the mongod
                      container with requests.memory 512Mi and limits.memory 1Gi; additionalMongodConfig has no
                      cacheSizeGB before or after. One pod roll, so one disruption.
@@ -330,7 +338,8 @@ def ch_snapshot(kube):
     snap = {"grants": {}, "data": {}}
     snap["users"] = ch(kube, "SELECT name FROM system.users ORDER BY name").split()
     for u in sorted(set(USERS) | set(snap["users"])):
-        snap["grants"][u] = ch(kube, f"SHOW GRANTS FOR `{u}`")
+        # A user an older chart did not declare has no grants (SHOW GRANTS for it is an error).
+        snap["grants"][u] = ch(kube, f"SHOW GRANTS FOR `{u}`") if u in snap["users"] else ""
     snap["cmp"] = ch(kube, "SELECT name, engine FROM system.databases WHERE name = 'cmp'").strip()
     for t in ("otel_logs", "otel_traces", "krateo_audit"):
         snap["data"][t] = ch(kube, f"SELECT count(), sum(cityHash64(*)) FROM default.{t}").strip()
@@ -683,13 +692,15 @@ def _strip_default_user(old, new):
     new_env = (new.get("containerTemplate") or {}).get("env") or []
     old_names = [e.get("name") for e in old_env]
     added = [e for e in new_env if e.get("name") not in old_names]
-    if [e.get("name") for e in added] != [DEFAULT_USER_ENV]:
-        problems.append(f"containerTemplate.env gained {[e.get('name') for e in added]}, want exactly [{DEFAULT_USER_ENV!r}]")
+    # Other named changes add their own env entries and users (an old chart before 0.1.47 gains several); whatever is
+    # not claimed by a named change is caught by the final comparison, so only this change's own are required here.
+    if DEFAULT_USER_ENV not in [e.get("name") for e in added]:
+        problems.append(f"containerTemplate.env gained {[e.get('name') for e in added]}, want {DEFAULT_USER_ENV!r} among them")
     old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
     new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
     gained = sorted(set(new_users) - set(old_users))
-    if gained != ["default"]:
-        problems.append(f"settings.extraUsersConfig.users gained {gained}, want exactly ['default']")
+    if "default" not in gained:
+        problems.append(f"settings.extraUsersConfig.users gained {gained}, want 'default' among them")
     if not problems:
         new["containerTemplate"]["env"] = [e for e in new_env if e.get("name") != DEFAULT_USER_ENV]
         del new["settings"]["extraUsersConfig"]["users"]["default"]
@@ -754,8 +765,105 @@ def _strip_mongo_cache_default(old, new):
     return problems
 
 
+USAGE_COLLECTOR_ENV = "CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256"
+CMP_STARTUP = {"throw_on_error": False, "scripts": [{"query": "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic"}]}
+ANALYST_CMP_GRANTS = ", SELECT ON cmp.health_records, SELECT ON showback.usage_records"
+SNOWPLOW_SLO_GRANT = ", SELECT ON default.krateo_slo_daily"
+OPS_USERS = ["chlog-writer", "chops", "exec_reader"]
+OPS_ENVS = ["CLICKHOUSE_USER_CHLOG_WRITER_SHA256", "CLICKHOUSE_USER_CHOPS_SHA256"]
+
+
+def _shape(v):
+    """The key structure of a value, leaves collapsed: two profiles with the same shape differ only in leaf values."""
+    return {k: _shape(x) for k, x in v.items()} if isinstance(v, dict) else None
+
+
+def _strip_env(old, new, names, problems):
+    """Remove the env entries `names` from `new`, which must have gained them (and the old must not have had them)."""
+    old_names = [e.get("name") for e in (old.get("containerTemplate") or {}).get("env") or []]
+    new_env = (new.get("containerTemplate") or {}).get("env") or []
+    for n in names:
+        if n in old_names:
+            problems.append(f"the old containerTemplate.env already has {n}")
+        if n not in [e.get("name") for e in new_env]:
+            problems.append(f"containerTemplate.env did not gain {n}")
+    if not problems:
+        new["containerTemplate"]["env"] = [e for e in new_env if e.get("name") not in names]
+
+
+def _strip_users(old, new, names, problems):
+    old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    for n in names:
+        if n in old_users:
+            problems.append(f"the old settings.extraUsersConfig.users already has {n}")
+        if n not in new_users:
+            problems.append(f"settings.extraUsersConfig.users did not gain {n}")
+    if not problems:
+        for n in names:
+            del new_users[n]
+
+
+def _appended_grants(old, new, user, suffix, problems):
+    """`user` differs between old and new in its grants only, and the one GRANT statement is the old one plus `suffix`."""
+    old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    o, n = old_users.get(user), new_users.get(user)
+    if o is None or n is None:
+        problems.append(f"user {user} missing (old {o is not None}, new {n is not None})")
+        return
+    og, ng = o.get("grants") or [], n.get("grants") or []
+    if len(og) != 1 or len(ng) != 1 or ng[0].get("query") != og[0].get("query", "") + suffix:
+        problems.append(f"{user}.grants is {json.dumps(ng)[:200]}, want the old statement plus {suffix!r}")
+        return
+    if {k: v for k, v in o.items() if k != "grants"} != {k: v for k, v in n.items() if k != "grants"}:
+        problems.append(f"{user} differs beyond its grants")
+        return
+    n["grants"] = og
+
+
+def _strip_usage_collector(old, new):
+    """0.1.47 (from 0.1.45-0.1.46). ClickHouse gains the usage_collector user and its password variable, analyst reads
+    cmp.health_records and showback.usage_records, and extraConfig.startup_scripts creates the `cmp` database. The new
+    variable alone rolls ClickHouse once."""
+    problems = []
+    _strip_env(old, new, [USAGE_COLLECTOR_ENV], problems)
+    _strip_users(old, new, ["usage_collector"], problems)
+    _appended_grants(old, new, "analyst", ANALYST_CMP_GRANTS, problems)
+    old_ex, new_ex = (old.get("settings") or {}).get("extraConfig") or {}, (new.get("settings") or {}).get("extraConfig") or {}
+    if "startup_scripts" in old_ex:
+        problems.append("the old extraConfig already has startup_scripts")
+    if new_ex.get("startup_scripts") != CMP_STARTUP:
+        problems.append(f"extraConfig.startup_scripts is {json.dumps(new_ex.get('startup_scripts'))[:200]}, want only the cmp CREATE DATABASE")
+    if not problems:
+        del new_ex["startup_scripts"]
+    return problems
+
+
+def _strip_ops_users(old, new):
+    """0.1.57-0.1.64 (from before 0.1.48). Users chops, chlog-writer (env variables for both) and the passwordless
+    exec_reader with its profile; portal_reader_snowplow's profile limits change value (same keys); snowplow_reader reads
+    default.krateo_slo_daily as well."""
+    problems = []
+    _strip_env(old, new, OPS_ENVS, problems)
+    _strip_users(old, new, OPS_USERS, problems)
+    _appended_grants(old, new, "snowplow_reader", SNOWPLOW_SLO_GRANT, problems)
+    old_pr = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("profiles") or {}
+    new_pr = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("profiles") or {}
+    if "exec_reader" in old_pr or "exec_reader" not in new_pr:
+        problems.append("profiles.exec_reader must be absent before and present after")
+    if "portal_reader_snowplow" not in old_pr or _shape(old_pr.get("portal_reader_snowplow")) != _shape(new_pr.get("portal_reader_snowplow")):
+        problems.append("profiles.portal_reader_snowplow must exist on both sides with the same keys (only values change)")
+    if not problems:
+        del new_pr["exec_reader"]
+        new_pr["portal_reader_snowplow"] = old_pr["portal_reader_snowplow"]
+    return problems
+
+
 # The allow-list of intended changes: name -> (the CR it touches, the function that checks and strips it).
 CHANGES = {
+    "usage-collector": ("clickhouse", _strip_usage_collector),
+    "ops-users": ("clickhouse", _strip_ops_users),
     "default-user": ("clickhouse", _strip_default_user),
     "single-logger": ("clickhouse", _strip_single_logger),
     "mongo-memory": ("mongodb", _strip_mongo_memory),
@@ -803,6 +911,29 @@ def self_test():
             n["statefulSet"]["spec"]["template"] = {"spec": {"containers": [copy.deepcopy(MONGOD_CONTAINER)]}}
         fn(n)
         return n
+    # A 0.1.45-shaped ClickHouse spec, and the one after the 0.1.47 and ops-user changes (default-user and logger apart).
+    ch45_old = copy.deepcopy(ch_old)
+    ch45_old["settings"]["extraUsersConfig"]["users"].update({
+        "analyst": {"grants": [{"query": "GRANT SELECT ON default.otel_logs"}], "profile": "p"},
+        "snowplow_reader": {"grants": [{"query": "GRANT SELECT ON default.krateo_audit"}], "profile": "p"}})
+    ch45_old["settings"]["extraUsersConfig"]["profiles"] = {"portal_reader_snowplow": {"max_threads": 2, "constraints": {"t": {"max": 2}}}}
+
+    def ch45_new(fn=lambda n: None, uc=True, ops=True):
+        n = copy.deepcopy(ch45_old)
+        us, ex = n["settings"]["extraUsersConfig"]["users"], n["settings"]["extraConfig"]
+        if uc:
+            n["containerTemplate"]["env"].append({"name": USAGE_COLLECTOR_ENV, "valueFrom": {}})
+            us["usage_collector"] = {"grants": [{"query": "GRANT INSERT, CREATE TABLE ON cmp.health_records"}]}
+            us["analyst"]["grants"][0]["query"] += ANALYST_CMP_GRANTS
+            ex["startup_scripts"] = copy.deepcopy(CMP_STARTUP)
+        if ops:
+            n["containerTemplate"]["env"] += [{"name": e, "valueFrom": {}} for e in OPS_ENVS]
+            us.update({u: {"grants": [{"query": "GRANT x"}]} for u in OPS_USERS})
+            us["snowplow_reader"]["grants"][0]["query"] += SNOWPLOW_SLO_GRANT
+            n["settings"]["extraUsersConfig"]["profiles"]["exec_reader"] = {"max_threads": 1}
+            n["settings"]["extraUsersConfig"]["profiles"]["portal_reader_snowplow"] = {"max_threads": 4, "constraints": {"t": {"max": 4}}}
+        fn(n)
+        return n
     # A release from 0.1.70-0.1.72: the explicit cache size and the mongod container's resources.
     mg_172 = mg_new()
     mg_172["additionalMongodConfig"][CACHE_KEY] = 0.25
@@ -840,6 +971,7 @@ def self_test():
         bad += not got_ok
         print(f"{'ok  ' if got_ok else 'FAIL'} {name}")
     DU, SL, MM, MCD = ["default-user"], ["single-logger"], ["mongo-memory"], ["mongo-cache-default"]
+    UC, OU = ["usage-collector"], ["ops-users"]
     cases = [
         # (name, cr, old, new, changes named, should be accepted)
         ("default-user: exactly the two intended changes", "clickhouse", ch_old, ch_new(logger=False), DU, True),
@@ -883,6 +1015,36 @@ def self_test():
         ("mongo-cache-default: applied to a spec that never had the cache size", "mongodb", mg_new(), mg_new(), MCD, False),
         ("mongo-cache-default: not named", "mongodb", mg_172, mg_new(), [], False),
         ("mongo-cache-default: named alone, a ClickHouse logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MCD, False),
+        ("usage-collector: exactly its changes", "clickhouse", ch45_old, ch45_new(ops=False), UC, True),
+        ("usage-collector: alone, the ops users are beyond it", "clickhouse", ch45_old, ch45_new(), UC, False),
+        ("usage-collector: another user as well", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}}), ops=False), UC, False),
+        ("usage-collector: another env variable as well", "clickhouse", ch45_old, ch45_new(lambda n: n["containerTemplate"]["env"].append({"name": "B", "value": "2"}), ops=False), UC, False),
+        ("usage-collector: analyst's grant widened beyond the two tables", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["analyst"]["grants"][0].update({"query": "GRANT SELECT ON *.*"}), ops=False), UC, False),
+        ("usage-collector: analyst's profile changed as well", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["analyst"].update({"profile": "q"}), ops=False), UC, False),
+        ("usage-collector: another startup script", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"].append({"query": "DROP DATABASE x"}), ops=False), UC, False),
+        ("usage-collector: startup scripts throw on error", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraConfig"]["startup_scripts"].update({"throw_on_error": True}), ops=False), UC, False),
+        ("usage-collector: the old spec already has the user", "clickhouse", ch45_new(ops=False), ch45_new(ops=False), UC, False),
+        ("usage-collector: named, no change", "clickhouse", ch45_old, ch45_old, UC, False),
+        ("usage-collector: not named", "clickhouse", ch45_old, ch45_new(ops=False), [], False),
+        ("ops-users: exactly its changes", "clickhouse", ch45_old, ch45_new(uc=False), OU, True),
+        ("ops-users: alone, usage_collector is beyond it", "clickhouse", ch45_old, ch45_new(), OU, False),
+        ("ops-users: both together, with default-user and single-logger", "clickhouse", ch45_old,
+         (lambda n: (n["containerTemplate"]["env"].append({"name": DEFAULT_USER_ENV, "valueFrom": {}}),
+                     n["settings"]["extraUsersConfig"]["users"].update({"default": {}}),
+                     n["settings"].update({"logger": {**LOGGER, **LOGGER_CRD_DEFAULTS}}), n["settings"]["extraConfig"].pop("logger"), n)[-1])(ch45_new()),
+         DU + SL + UC + OU, True),
+        ("ops-users: the same with only default-user and single-logger named", "clickhouse", ch45_old,
+         (lambda n: (n["containerTemplate"]["env"].append({"name": DEFAULT_USER_ENV, "valueFrom": {}}),
+                     n["settings"]["extraUsersConfig"]["users"].update({"default": {}}),
+                     n["settings"].update({"logger": {**LOGGER, **LOGGER_CRD_DEFAULTS}}), n["settings"]["extraConfig"].pop("logger"), n)[-1])(ch45_new()),
+         DU + SL, False),
+        ("ops-users: a fourth new user", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}}), uc=False), OU, False),
+        ("ops-users: a missing one (no chops)", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraUsersConfig"]["users"].pop("chops"), uc=False), OU, False),
+        ("ops-users: snowplow_reader's grant widened beyond krateo_slo_daily", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["snowplow_reader"]["grants"][0].update({"query": "GRANT SELECT ON *.*"}), uc=False), OU, False),
+        ("ops-users: portal_reader_snowplow gains a key", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraUsersConfig"]["profiles"]["portal_reader_snowplow"].update({"x": 1}), uc=False), OU, False),
+        ("ops-users: another profile as well", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraUsersConfig"]["profiles"].update({"other": {}}), uc=False), OU, False),
+        ("ops-users: an unrelated field changed", "clickhouse", ch45_old, ch45_new(lambda n: n.update({"replicas": 2}), uc=False), OU, False),
+        ("ops-users: not named", "clickhouse", ch45_old, ch45_new(uc=False), [], False),
         ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),
@@ -1011,8 +1173,13 @@ def main():
                  "SELECT now64(9) - toIntervalSecond(number), 'audit', 'event ' || toString(number) FROM numbers(1000)")
         before = ch_snapshot(kube)
         pw_before = {u: user_secret(kube, u) for u in before["users"]}
-        check(before["cmp"] == "cmp\tAtomic", f"before: database cmp exists ({before['cmp'] or 'missing'})")
-        check(all(before["grants"][u] for u in USERS), f"before: SHOW GRANTS answers for all {len(USERS)} users")
+        if "usage-collector" in a.expect_change:  # an old chart before 0.1.47: no cmp database, no usage_collector user
+            check(before["cmp"] == "" and "usage_collector" not in before["users"],
+                  f"before: no database cmp and no user usage_collector, as before 0.1.47 ({before['cmp'] or 'no cmp'})")
+        else:
+            check(before["cmp"] == "cmp\tAtomic", f"before: database cmp exists ({before['cmp'] or 'missing'})")
+        have = [u for u in USERS if not ("usage-collector" in a.expect_change and u == "usage_collector")]
+        check(all(before["grants"][u] for u in have), f"before: SHOW GRANTS answers for all {len(have)} users")
         uids_before = pod_uids(kube)
         specs_before = cr_specs(kube)
         hx_template_before = kube.json("get", "deploy", "krateo-clickstack")["spec"]["template"]
