@@ -279,7 +279,9 @@ SLOs" through it (observability#243).
   variable is needed. Each tile's query is the statement under its marker in
   `files/sli-span-metrics.sql`, the chart's copy of `ops/slo-alert/sli-span-metrics.sql` (a CI check holds
   them byte-equal; change the canonical file and copy it), with only comments, the final `;` and the
-  window/bucket parameters changed.
+  window/bucket parameters changed. Since 0.1.77 the five p95 tiles and the two failure-share tiles are also wrapped
+  as `SELECT <their own columns> FROM (<statement>) ORDER BY ts` (`cols` in the tile list), because the statements
+  gained columns for the portal and HyperDX draws every numeric column of a SQL line tile as a series.
 - **How HyperDX treats it.** Upserted by name every minute (`$set` of tiles, tags, filters, saved filter
   values): a UI edit to it is reverted, and a default time range cannot be shipped. It is never deleted: a
   removed ConfigMap leaves the dashboard, and a renamed one makes a second. A same-named dashboard made
