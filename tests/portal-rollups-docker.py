@@ -341,6 +341,40 @@ def source_ddl(root, dt64):
     return [s for s in out if s.strip()]
 
 
+def scale_data(ch, db):
+    """Production-shaped volumes, generated server-side: about 1.5M log lines in the last 24 hours (125k errors in 97
+    distinct problems over 23 services, 125k warnings), 300 pods x 2 metrics x 1440 minutes of gauge samples with
+    12-key resource attributes, and 160 histogram series x 1440 minutes. Not exact copies of 057, whose raw sizes are
+    in the stage map; what matters is the ratio between the raw rows a stage parses and the rollup rows it reads."""
+    ch.q("""INSERT INTO otel_logs (Timestamp, ServiceName, Body, ResourceAttributes)
+        SELECT now64(9) - toIntervalSecond(number % 86400) - toIntervalMicrosecond(number % 1000000),
+               concat('svc', toString(number % 23)),
+               concat('{"level":"', multiIf(number % 12 = 0, 'error', number % 12 = 1, 'warn', 'info'),
+                      '","msg":"problem number ', toString(intDiv(number, 12) % 97), ' ', repeat('m', 20 + intDiv(number, 12) % 40),
+                      '","pod":"pod-', toString(number % 300), '","detail":"', repeat('d', 120), '"}'),
+               map('k8s.namespace.name', concat('ns', toString(number % 30)), 'k8s.pod.name', concat('pod-', toString(number % 300)),
+                   'k8s.node.name', 'node-1', 'k8s.container.name', 'c', 'service.name', 'x', 'cloud.region', 'r', 'host.name', 'h')
+        FROM numbers(1500000)""", db=db)
+    ch.q("""INSERT INTO otel_metrics_gauge (ResourceAttributes, ServiceName, MetricName, TimeUnix, StartTimeUnix, Value)
+        SELECT map('k8s.namespace.name', concat('ns', toString(p % 30)), 'k8s.pod.name', concat('pod-', toString(p)),
+                   'k8s.node.name', concat('node-', toString(p % 10)), 'k8s.pod.uid', concat('uid-', toString(p)),
+                   'k8s.cluster.name', 'c', 'cloud.region', 'r', 'cloud.provider', 'p', 'host.name', 'h',
+                   'os.type', 'linux', 'k8s.namespace.uid', 'u', 'service.name', 'kubelet', 'k8s.kind', 'pod'),
+               'kubelet', if(number % 2 = 0, 'k8s.pod.cpu.usage', 'k8s.pod.memory.working_set'),
+               toStartOfMinute(now()) - toIntervalMinute(intDiv(number, 600)) + toIntervalSecond(20), now() - toIntervalDay(2),
+               if(number % 2 = 0, (p + 1) * 0.125, (p + 1) * 16777216.)
+        FROM (SELECT number, intDiv(number, 2) % 300 AS p FROM numbers(864000))""", db=db)
+    ch.q("""INSERT INTO otel_metrics_histogram (ResourceAttributes, ServiceName, MetricName, Attributes, StartTimeUnix, TimeUnix, Count, Sum, AggregationTemporality)
+        SELECT map('service.instance.id', concat('cdc-', toString(s % 8)), 'krateo.io/composition-gvr', concat('g', toString(s % 5), '.example/v1/things'),
+                   'k8s.namespace.name', 'krateo-system', 'k8s.pod.name', concat('cdc-pod-', toString(s % 8)), 'service.name', 'cdc'),
+               'cdc', arrayElement(['unstructured_runtime.reconcile.queue.wait.duration_seconds', 'unstructured_runtime.reconcile.get.duration_seconds',
+                                    'composition_rbac_generation_duration_seconds', 'composition_rbac_apply_duration_seconds'], k + 1),
+               map('krateo.composition.gvr', concat('pool', toString(s % 3))),
+               toStartOfDay(now()) - toIntervalHour(3), toStartOfMinute(now()) - toIntervalMinute(m) + toIntervalSecond(7),
+               toUInt64((1440 - m) * (k + 1) * (s + 1)), (1440 - m) * (k + 1) * (s + 1) * 0.25, 2
+        FROM (SELECT number % 4 AS k, intDiv(number, 4) % 40 AS s, intDiv(number, 160) AS m FROM numbers(230400))""", db=db)
+
+
 def grants_from_values(root):
     v = yaml.safe_load((root / "charts/krateo-observability/values.yaml").read_text())
     users = v["clickstack"]["clickhouse"]["cluster"]["spec"]["settings"]["extraUsersConfig"]["users"]
@@ -388,12 +422,14 @@ def ties_equal(orig, new, full):
     return True
 
 
-def compare_all(ch, st, nows, db, label, tag_prefix=""):
+def compare_all(ch, st, nows, db, label, only=None):
     """Every stage, every range, every now: original text against the docs' replacement."""
     total = 0
     for now_name, now in nows.items():
         for stage in ("digest", "tot", "usage", "stream", "phases"):
             for rname, rv in RANGES[stage]:
+                if only and rname not in only:
+                    continue
                 cases = [dict()]
                 if stage == "stream":
                     cases = [dict(svc="", lim=40), dict(svc="", lim=1000), dict(svc="", lim=7),
@@ -410,8 +446,9 @@ def compare_all(ch, st, nows, db, label, tag_prefix=""):
                     f["svc_cond"] = "" if not sv else " AND " + NEW_SVC.format(svc=sv)
                     n_sql = st[stage].replace("{iv}", iv).replace("{bk}", bk or "").replace("{lim}", str(f["lim"])) \
                         .replace("{svc_cond}", f["svc_cond"])
-                    o = result(ch, o_sql, now, db=db, tag=f"orig|{stage}|{rname}")
-                    n = result(ch, n_sql, now, db=db, tag=f"new|{stage}|{rname}")
+                    scoped = "-svc" if sv else ""  # a service-scoped tail reads far less: kept apart in the read-size table
+                    o = result(ch, o_sql, now, db=db, tag=f"orig|{stage}{scoped}|{rname}")
+                    n = result(ch, n_sql, now, db=db, tag=f"new|{stage}{scoped}|{rname}")
                     name = f"{label} {stage} {rname} now={now_name}" + (f" svc={sv or '*'} lim={f['lim']}" if stage == "stream" else "")
                     total += 1
                     if stage == "digest":
@@ -458,9 +495,10 @@ def main():
         subprocess.run(["docker", "cp", str(work / "scripts"), f"{name}:/scripts"], check=True, capture_output=True)
 
         dbs = {"dtime": False, "dt64": True}
+        SCALE = "scale"
         for u in ("w", "portal_rollup", "snowplow_reader"):
             ch.q(f"CREATE USER {u} IDENTIFIED WITH plaintext_password BY '{PW}'")
-        for db, dt64 in dbs.items():
+        for db, dt64 in {**dbs, SCALE: False}.items():
             ch.q(f"CREATE DATABASE {db}")
             for ddl in source_ddl(root, dt64):
                 ch.run(ddl, db=db)
@@ -497,11 +535,14 @@ def main():
             ch.rows("otel_logs", old_logs, db=db)
             ch.rows("otel_metrics_gauge", old_gauge, db=db)
             ch.rows("otel_metrics_histogram", old_hist, db=db)
-        outs = {db: apply(db) for db in dbs}
+        scale_data(ch, SCALE)
+        print("scale rows:", ch.q("SELECT (SELECT count() FROM otel_logs), (SELECT count() FROM otel_metrics_gauge), (SELECT count() FROM otel_metrics_histogram)", db=SCALE))
+        outs = {db: apply(db) for db in [*dbs, SCALE]}
         for db, (rc, out) in outs.items():
             check(rc == 0, f"first apply.sh succeeds in {db}")
             check(out.count("view created") == 5 and "backfill waits" in out, f"{db}: five views created, backfill waits for the cutover")
         cut = {db: {r.split("\t")[0]: int(r.split("\t")[1]) for r in ch.q("SELECT rollup, toUnixTimestamp(cutover) FROM krateo_portal_rollup_state FINAL", db=db).splitlines()} for db in dbs}
+        cut[SCALE] = {r.split("\t")[0]: int(r.split("\t")[1]) for r in ch.q("SELECT rollup, toUnixTimestamp(cutover) FROM krateo_portal_rollup_state FINAL", db=SCALE).splitlines()}
         C = max(max(v.values()) for v in cut.values())
         check(len({c for v in cut.values() for c in v.values()}) <= 2 and all(c % 60 == 0 for v in cut.values() for c in v.values()),
               f"cutovers are minute boundaries ({sorted({c for v in cut.values() for c in v.values()})})")
@@ -545,7 +586,7 @@ def main():
         # a live row that lands after the cutover has passed, then the backfill
         for db in dbs:
             ch.rows("otel_logs", [log_row(C + 2, 8, "seam", jbody("error", "seam C+2 after"))], user="w", pw=PW, db=db)
-        outs = {db: apply(db) for db in dbs}
+        outs = {db: apply(db) for db in [*dbs, SCALE]}
         for db, (rc, out) in outs.items():
             check(rc == 0 and out.count("backfilled") == 5, f"second apply.sh backfills the five rollups in {db} ({out.strip()[-160:]!r})")
 
@@ -566,6 +607,23 @@ def main():
                   f"{db}: each error row at the cutover seam (C-30, C-1, C, C+1, C+30 and one after the backfill's wait) is in the rollup exactly once ({got})")
             n_stream = int(ch.q("SELECT count() FROM krateo_portal_log_stream WHERE ServiceName = 'seam'", db=db))
             check(n_stream == 8, f"{db}: and the seam's error and warn rows (8 with the late one) are in the stream table once ({n_stream})")
+
+        # --- production-shaped volumes: the same equality, and what each stage reads ------------------------------
+        scale_now = int(ch.q("SELECT toUnixTimestamp(now())", db=SCALE)) + 30
+        n_scale = compare_all(ch, st, {"scale": scale_now}, SCALE, "scale", only=("1h", "24h"))
+        print(f"{n_scale} stage runs compared at scale")
+        ch.q("SYSTEM FLUSH LOGS")
+        rows = ch.q("SELECT log_comment, round(avg(read_bytes)), round(avg(read_rows)) FROM system.query_log WHERE type = 'QueryFinish' "
+                    "AND current_database = 'scale' AND log_comment LIKE '%|24h' GROUP BY log_comment ORDER BY log_comment")
+        got = {}
+        for line in rows.splitlines():
+            c, b, r = line.split("\t")
+            got[c] = (int(b), int(r))
+        print("scale, 24h window: bytes and rows read per call, original vs rollup")
+        for stage in ("digest", "tot", "usage", "stream", "phases"):
+            (ob, orow), (nb, nrow) = got[f"orig|{stage}|24h"], got[f"new|{stage}|24h"]
+            print(f"  {stage:7s} original {ob/1e6:9.2f} MB {orow:>9d} rows   rollup {nb/1e6:8.2f} MB {nrow:>8d} rows   {ob / max(nb, 1):6.1f}x less")
+            check(nb * 4 < ob, f"scale {stage}: the rollup statement reads at least 4x fewer bytes than the original ({ob} -> {nb})")
 
         # --- idempotent: another run changes nothing ---------------------------------------------
         def digest_state(db):
