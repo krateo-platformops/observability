@@ -1371,15 +1371,19 @@ def main():
             except SystemExit:
                 dump("the dashboard never appeared")
                 raise
-            created_before = kube.kn("logs", name, "-c", "app").stdout.count("Created provisioned dashboard for CMP performance SLOs")
+            def created_lines():
+                # pino logs {"name":"CMP performance SLOs","msg":"Created provisioned dashboard"}
+                return sum(1 for l in kube.kn("logs", name, "-c", "app").stdout.splitlines()
+                           if "Created provisioned dashboard" in l and "CMP performance SLOs" in l)
+
+            created_before = created_lines()
             print(f"     the dashboard exists; this pod has logged Created {created_before} time(s) so far")
             for d in slo_dashboards():
                 st, _ = hxp.v2("DELETE", f"/dashboards/{d['id']}", key=key)
                 check(st in (200, 204), f"deleted the provisioned dashboard {d['id']} (HTTP {st})")
             try:
                 wait("this pod's provisioner to create the deleted dashboard again",
-                     lambda: kube.kn("logs", name, "-c", "app").stdout.count(
-                         "Created provisioned dashboard for CMP performance SLOs") > created_before and slo_dashboards(),
+                     lambda: created_lines() > created_before and slo_dashboards(),
                      timeout=150, every=5)
             except SystemExit:
                 dump("the provisioner did not re-create the dashboard")
@@ -1388,8 +1392,7 @@ def main():
             hxp.close()
         time.sleep(90)
         log = kube.kn("logs", name, "-c", "app").stdout
-        check("Created provisioned dashboard" in log and "CMP performance SLOs" in log,
-              "the provisioner logged Created provisioned dashboard for CMP performance SLOs")
+        check(created_lines() >= 1, "the provisioner logged Created provisioned dashboard for CMP performance SLOs")
         check("Skipping invalid dashboard file" not in log, "and skipped no dashboard file as invalid")
         ps = kube.kn("exec", name, "-c", "app", "--", "sh", "-c", "ps -eo args 2>/dev/null || ps").stdout
         check("provision-dashboards" in ps, "the provision-dashboards process runs")
