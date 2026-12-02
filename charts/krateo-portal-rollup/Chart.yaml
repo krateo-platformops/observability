@@ -9,7 +9,7 @@ type: application
 # chart's own ConfigMap and run on the upstream ClickHouse client image, so the chart version IS the
 # logic version.
 # 0.1.0: first release. Five rollup tables and their insert-triggered views, a one-time backfill of
-# the sources' last 7 days cut by event time at a per-view cutover, and the apply CronJob that owns
+# the sources' last 8 days cut by event time at a per-view cutover, and the apply CronJob that owns
 # them. Runs as krateo-observability's `portal_rollup` user (0.1.78). The portal's RESTActions are
 # not changed by this chart: docs/portal-rollups.md has the statements that read the tables.
 version: 0.1.0

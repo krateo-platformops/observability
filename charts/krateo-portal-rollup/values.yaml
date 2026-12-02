@@ -26,13 +26,14 @@ rollup:
   ttlDays: 8
 
 # An insert-triggered view only sees rows inserted after it exists, so the last `days` days of the
-# source tables are copied in once. The seam is cut by EVENT TIME, not by insert time: each view is
+# source tables are copied in once (their whole retention). The seam is cut by EVENT TIME, not by insert time: each view is
 # created with a cutover (a minute boundary shortly ahead) and only takes rows at or after it; the
 # backfill takes the rows before it and runs once, `lagSeconds` after it, when the rows with an
 # event time before the cutover have landed. See "Backfill" in the README.
 backfill:
-  # The sources keep 7 days.
-  days: 7
+  # The sources keep 7 days and drop whole day partitions, so they hold up to 8; the portal's 7-day usage
+  # chart also starts up to 6 hours before the 7 days, on a bucket boundary. 8 covers all of it.
+  days: 8
   # Collector batching and retries: rows older than this are not expected to still be arriving.
   lagSeconds: 300
   # The cutover is the next minute boundary at least this many seconds ahead of the run that

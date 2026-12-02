@@ -42,7 +42,7 @@ the docs page).
 ## Backfill
 
 An insert-triggered view sees only rows inserted after it exists, so the last `backfill.days`
-days of the sources are copied once. The seam is cut by **event time**:
+days (8: the sources keep 7 and drop whole day partitions) of the sources are copied once. The seam is cut by **event time**:
 
 1. The first run that finds a view missing picks a cutover (the next minute boundary at least
    `backfill.cutoverAheadSeconds` ahead), records it in `krateo_portal_rollup_state`, and creates the

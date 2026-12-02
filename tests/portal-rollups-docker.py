@@ -209,7 +209,7 @@ def gen_logs(rng, t0, span_days=7, scale=1):
     inst = [t0 - 1800 * j - 11 for j in range(0, 7 * 48 - 2)]
     for g in range(60):
         for j, ts in enumerate(inst):
-            rows.append(log_row(ts, 100 + j, "tiefam", jbody("error", f"tie-{g:02d}")))
+            rows.append(log_row(ts, 100 + j + 7919 * g, "tiefam", jbody("error", f"tie-{g:02d}")))
     return rows
 
 
@@ -223,8 +223,9 @@ def edge_logs(now, rng):
         for k, off in enumerate([-61, -1, 0, 1, 2, m0 - edge - 1, m0 - edge, m0 + 59 - edge, m0 + 60 - edge, m0 + 61 - edge]):
             ts = edge + off
             for lvl in ("error", "warn"):
-                rows.append(log_row(ts, 7000 + k, "installer", jbody(lvl, f"edge {iv} {off} {lvl}")))
-                rows.append(log_row(ts, 7500 + k, "edgesvc", jbody(lvl, f"edge {iv} {off}")))
+                lv = 0 if lvl == "error" else 1
+                rows.append(log_row(ts, 7000 + 2 * k + lv, "installer", jbody(lvl, f"edge {iv} {off} {lvl}")))
+                rows.append(log_row(ts, 7500 + 2 * k + lv, "edgesvc", jbody(lvl, f"edge {iv} {off}")))
     return rows
 
 
@@ -297,7 +298,7 @@ def gen_hist(rng, t0, nows, base=True):
             # series 1 runs from before the 7d window to a restart 2d ago; series 2 starts at the restart
             restart = t0 - 2 * 86400 - si * 777
             st1, st2 = t0 - 9 * 86400, restart
-            for st, lo, hi in ((st1, t0 - 8 * 86400, restart), (st2, restart, t0 + 900)):
+            for st, lo, hi in ((st1, t0 - 8 * 86400, restart), (st2, restart, t0)):
                 tot, cnt = 0.0, 0
                 for ts in range(max(lo, t0 - 8 * 86400) // 60 * 60, hi, 420 + 60 * ((mi + si) % 3)):
                     inc = rng.randrange(0, 8)

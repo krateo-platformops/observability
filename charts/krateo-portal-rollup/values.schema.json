@@ -223,8 +223,8 @@
         "days": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 7,
-          "description": "Days of the source tables copied in once per install. The sources keep 7."
+          "maximum": 8,
+          "description": "Days of the source tables copied in once per install. The sources keep 7 and, dropping whole day partitions, hold up to 8."
         },
         "lagSeconds": {
           "type": "integer",

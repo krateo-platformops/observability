@@ -1,5 +1,5 @@
 ---
-type: Reference
+type: Configuration
 title: Portal rollups — the statements that replace the heavy portal stages
 description: For each heavy observability-page stage, the table that replaces its scan, the statement that reads it, and the grant. Installed by krateo-portal-rollup.
 resource: oci://ghcr.io/krateo-platformops/charts/krateo-portal-rollup
