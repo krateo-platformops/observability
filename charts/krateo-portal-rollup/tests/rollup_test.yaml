@@ -17,7 +17,7 @@ tests:
           pattern: CREATE TABLE IF NOT EXISTS krateo_portal_hist_1m[\s\S]*?TTL minute \+ toIntervalDay\(8\)
       - matchRegex:
           path: data["tables.sql"]
-          pattern: CREATE TABLE IF NOT EXISTS krateo_portal_log_stream[\s\S]*?ORDER BY \(ServiceName, Timestamp\)[\s\S]*?TTL TimestampTime \+ toIntervalDay\(8\)
+          pattern: CREATE TABLE IF NOT EXISTS krateo_portal_log_stream[\s\S]*?ORDER BY \(TimestampTime, Timestamp\)[\s\S]*?TTL TimestampTime \+ toIntervalDay\(8\)
       - matchRegex:
           path: data["tables.sql"]
           pattern: CREATE TABLE IF NOT EXISTS krateo_portal_log_services[\s\S]*?TTL last_seen \+ toIntervalDay\(8\)
@@ -80,6 +80,15 @@ tests:
       - matchRegex:
           path: data["krateo_portal_usage_1m.backfill.sql"]
           pattern: minute,\s+multiIf\(MetricName = 'k8s\.pod\.cpu\.usage', 'cpu', 'mem'\) AS m,\s+ResourceAttributes\['k8s\.namespace\.name'\] AS ns,\s+ResourceAttributes\['k8s\.pod\.name'\] AS pod
+  - it: the log stream table also carries the digest's grouping message, cut to 160 like the error rollup's
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["tables.sql"]
+          pattern: msg160\s+String
+      - matchRegex:
+          path: data["krateo_portal_log_stream.mv.sql"]
+          pattern: nullIf\(Body, ''\), 'unlabeled error'\), 1, 160\) AS msg160
   - it: keeps the error filters and the metric lists of the stages it replaces
     template: configmap-scripts.yaml
     asserts:

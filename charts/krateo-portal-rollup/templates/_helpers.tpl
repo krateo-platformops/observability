@@ -82,7 +82,8 @@ SELECT
     TimestampTime,
     ServiceName,
     upper(JSONExtractString(Body, 'level')) AS lvl,
-    substring(JSONExtractString(Body, 'msg'), 1, 120) AS msg
+    substring(JSONExtractString(Body, 'msg'), 1, 120) AS msg,
+    substring(coalesce(nullIf(JSONExtractString(Body, 'msg'), ''), nullIf(Body, ''), 'unlabeled error'), 1, 160) AS msg160
 FROM otel_logs
 WHERE (lower(JSONExtractString(Body, 'level')) = 'error'
        OR (lower(JSONExtractString(Body, 'level')) = 'warn' AND ServiceName != 'snowplow'))

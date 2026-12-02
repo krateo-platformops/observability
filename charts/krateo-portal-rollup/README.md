@@ -21,7 +21,7 @@ Tables (all in `clickhouse.database`, TTL `rollup.ttlDays` = 8 days), each with 
 | `krateo_portal_error_1m` | AggregatingMergeTree | error lines of `otel_logs` | per minute, service, message cut to 160 chars |
 | `krateo_portal_usage_1m` | AggregatingMergeTree | `otel_metrics_gauge`, the two pod metrics | per minute, metric, namespace, pod |
 | `krateo_portal_hist_1m` | AggregatingMergeTree | `otel_metrics_histogram`, the four reconcile phases | per minute and series: min and max of Sum and Count |
-| `krateo_portal_log_stream` | MergeTree, ORDER BY (ServiceName, Timestamp) | error and non-snowplow warn lines | raw rows, only the columns the stage selects |
+| `krateo_portal_log_stream` | MergeTree, ORDER BY (TimestampTime, Timestamp) | error and non-snowplow warn lines | raw rows, only the columns the stage selects, and the digest's grouping message |
 | `krateo_portal_log_services` | AggregatingMergeTree | every `otel_logs` row | one row per service |
 
 and `krateo_portal_rollup_state`, which holds each rollup's cutover and whether its backfill ran.

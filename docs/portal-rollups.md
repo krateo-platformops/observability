@@ -39,16 +39,19 @@ Every window is rolling and ends at `now()`: `TimestampTime > now() - INTERVAL i
 are per minute, so a window that starts mid-minute cuts a minute in two, and the rollup alone would
 answer for the whole minute. Where that matters (`digest`, `tot`, `phases`) the statement takes the
 whole minutes **after** the one holding the edge from the rollup, and the rows of the edge minute,
-those later than the edge and earlier than the minute's end, from the source table: at most 60
-seconds of rows, found by the source's primary key. The two parts do not overlap and leave no gap,
-so the answer is exact. `usage` needs none: its window already starts on a bucket boundary, which
+those later than the edge and earlier than the minute's end, from raw rows: for `digest` and `tot`
+from `krateo_portal_log_stream` (time-sorted, the edge minute is a granule; it also holds the
+digest's grouping message as `msg160`), for `phases` from `otel_metrics_histogram` (about an hour of
+the four phase metrics, the source's primary key being by hour). At most 60 seconds of rows. The two
+parts do not overlap and leave no gap, so the answer is exact. `usage` needs none: its window already starts on a bucket boundary, which
 is a minute boundary. `stream` copies raw rows with their `TimestampTime`, so its window is exact
 too.
 
 If a window up to 59 seconds wider than asked is acceptable, drop the second arm of the `UNION ALL`
 and read `minute >= toStartOfMinute(now() - INTERVAL {iv})` from the rollup alone (a single table, no
-source read). The difference from the original is then exactly the rows with a `TimestampTime`
-between the start of the edge minute and the edge; the test asserts that for `tot`.
+raw read; for `phases` it saves the hour of histogram rows). The difference from the original is then
+exactly the rows with a `TimestampTime` between the start of the edge minute and the edge; the test
+asserts that for `tot`.
 
 ## Placeholders
 
@@ -76,11 +79,9 @@ FROM (
     WHERE minute >= toStartOfMinute(now() - INTERVAL {iv}) + INTERVAL 1 MINUTE
     GROUP BY service, msg
     UNION ALL
-    SELECT ServiceName AS service,
-           substring(coalesce(nullIf(JSONExtractString(Body,'msg'),''), nullIf(Body,''), 'unlabeled error'),1,160) AS msg,
-           count() AS n, max(Timestamp) AS last
-    FROM otel_logs
-    WHERE lower(JSONExtractString(Body,'level'))='error'
+    SELECT ServiceName AS service, msg160 AS msg, count() AS n, max(Timestamp) AS last
+    FROM krateo_portal_log_stream
+    WHERE lvl = 'ERROR'
       AND TimestampTime > now() - INTERVAL {iv}
       AND TimestampTime < toStartOfMinute(now() - INTERVAL {iv}) + INTERVAL 1 MINUTE
     GROUP BY service, msg
@@ -103,11 +104,9 @@ FROM (
     WHERE minute >= toStartOfMinute(now() - INTERVAL {iv}) + INTERVAL 1 MINUTE
     GROUP BY service, msg
     UNION ALL
-    SELECT ServiceName AS service,
-           substring(coalesce(nullIf(JSONExtractString(Body,'msg'),''), nullIf(Body,''), 'unlabeled error'),1,160) AS msg,
-           count() AS n
-    FROM otel_logs
-    WHERE lower(JSONExtractString(Body,'level'))='error'
+    SELECT ServiceName AS service, msg160 AS msg, count() AS n
+    FROM krateo_portal_log_stream
+    WHERE lvl = 'ERROR'
       AND TimestampTime > now() - INTERVAL {iv}
       AND TimestampTime < toStartOfMinute(now() - INTERVAL {iv}) + INTERVAL 1 MINUTE
     GROUP BY service, msg
@@ -154,9 +153,14 @@ Grants: `SELECT` on `krateo_portal_usage_1m`.
 
 `stream` (same columns: `ts`, `svc`, `lvl`, `msg`). The table holds only the lines the stage can
 return (errors, and warnings that are not snowplow's), already cut and upper-cased, sorted by
-`(ServiceName, Timestamp)`. The existing sort key of `otel_logs` does not serve this stage: it is
+`(TimestampTime, Timestamp)`. The existing sort key of `otel_logs` does not serve this stage: it is
 `(ServiceName, TimestampTime, Timestamp)`, there is no time-first order, and the stage filters on a
-JSON field of `Body` that no index covers, so "the newest N" parses every row of the window.
+JSON field of `Body` that no index covers, so "the newest N" parses every row of the window. Sorted
+time-first, the newest N, scoped to a service or not, is read from the end of the table and stops at
+N. (Sorted by service first, the newest N of one service is as short a read, but the unscoped tail,
+and the one minute the digest reads at its window edge, are a granule per service.) The ORDER BY
+names both columns: `TimestampTime` is `toDateTime(Timestamp)`, the exporter's default, so the order
+is the original's `Timestamp DESC`, and it is the key's.
 
 The service resolver of the original reads `otel_logs` for every service that ever logged; it
 reads `krateo_portal_log_services` instead (every service seen in the last `rollup.ttlDays` days,
@@ -172,7 +176,7 @@ AND ServiceName IN (SELECT ServiceName FROM krateo_portal_log_services WHERE Ser
 SELECT formatDateTime(Timestamp,'%Y-%m-%dT%H:%i:%SZ') AS ts, ServiceName AS svc, lvl, msg
 FROM krateo_portal_log_stream
 WHERE TimestampTime > now() - INTERVAL {iv} {svc_cond}
-ORDER BY Timestamp DESC
+ORDER BY TimestampTime DESC, Timestamp DESC
 LIMIT {lim}
 FORMAT JSON
 ```

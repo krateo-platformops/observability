@@ -62,18 +62,24 @@ data:
 
     -- obs-log-stream, stage stream: the error and non-snowplow warn lines, only the columns the stage
     -- selects (the message already cut to 120 characters, the level upper-cased). Raw rows, not an
-    -- aggregate. Sorted by service then time: "the newest N of one service" is a short range read.
+    -- aggregate. msg160 is the error digest's grouping message (the same expression as
+    -- krateo_portal_error_1m.msg): the digest reads the one minute at its window edge from here, not from
+    -- otel_logs. Sorted by time first: "the newest N", scoped to a service or not, reads from the end of
+    -- the table and stops at N, and the minute at a window edge is one granule. (By service first, the
+    -- newest N of a service is as short a read, but the unscoped tail and the edge minute are a granule
+    -- per service.) TimestampTime is toDateTime(Timestamp), the exporter's default.
     CREATE TABLE IF NOT EXISTS krateo_portal_log_stream
     (
         Timestamp     DateTime64(9) CODEC(Delta(8), ZSTD(1)),
         TimestampTime DateTime CODEC(Delta(4), ZSTD(1)),
         ServiceName   LowCardinality(String),
         lvl           LowCardinality(String),
-        msg           String CODEC(ZSTD(1))
+        msg           String CODEC(ZSTD(1)),
+        msg160        String CODEC(ZSTD(1))
     )
     ENGINE = MergeTree
     PARTITION BY toDate(TimestampTime)
-    ORDER BY (ServiceName, Timestamp)
+    ORDER BY (TimestampTime, Timestamp)
     TTL TimestampTime + toIntervalDay({{ .Values.rollup.ttlDays }})
     SETTINGS ttl_only_drop_parts = 1;
 
