@@ -490,7 +490,20 @@ type: application
 # are wrapped, in _slo-dashboard.tpl, as SELECT <their own columns> FROM (<the statement>) ORDER BY ts: they select
 # what they selected before and draw what they drew. The one rendered object that differs from 0.1.76 is the dashboard
 # ConfigMap, and in it only the query text of those seven tiles; every other object renders identically. tests/clickstack-render.py --old holds this release against 0.1.76.
-version: 0.1.77
+# 0.1.78: ClickHouse user `portal_rollup` for the new krateo-portal-rollup chart, and SELECT for snowplow_reader on the
+# five rollup tables that chart creates (krateo_portal_error_1m, _usage_1m, _hist_1m, _log_stream, _log_services),
+# which replace the scans of the four heaviest observability-page stages (docs/portal-rollups.md). The chart is off
+# until the installer pins it; until then the user exists and the grants name tables that do not. portal_rollup:
+# SELECT on otel_logs, otel_metrics_gauge and otel_metrics_histogram; SELECT, INSERT, CREATE TABLE, ALTER DELETE and
+# ALTER TTL on each rollup table; SELECT, INSERT, CREATE TABLE on krateo_portal_rollup_state; CREATE VIEW on the five
+# views; one grants statement, per table. The collectors' writer gains nothing: a view without a definer reads with the
+# inserter's SELECT, which otel_writer has. What renders differently from 0.1.77: a new Secret
+# clickhouse-portal-rollup-credentials (username, password, password_sha256_hex); the ClickHouseCluster spec gains the
+# container env variable CLICKHOUSE_USER_PORTAL_ROLLUP_SHA256, the user portal_rollup in the users config, and five
+# SELECT grants on snowplow_reader's single statement. That env variable changes the pod template, so ClickHouse rolls
+# once (as 0.1.47 did for usage_collector). Every other object, and the KeeperCluster and MongoDB specs, are identical;
+# tests/clickstack-render.py --old holds that against 0.1.77.
+version: 0.1.78
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

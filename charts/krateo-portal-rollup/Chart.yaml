@@ -1,0 +1,22 @@
+apiVersion: v2
+name: krateo-portal-rollup
+description: >-
+  Per-minute ClickHouse rollups (error digest, pod usage, slim log stream, log services, reconcile
+  histogram extremes) fed on insert by materialized views, for the portal's observability page.
+  Replaces re-parsing a day or a week of otel_logs and otel_metrics_* on every portal call.
+type: application
+# No appVersion: this chart ships no first-party image. The DDL and the apply logic live in the
+# chart's own ConfigMap and run on the upstream ClickHouse client image, so the chart version IS the
+# logic version.
+# 0.1.0: first release. Five rollup tables and their insert-triggered views, a one-time backfill of
+# the sources' last 7 days cut by event time at a per-view cutover, and the apply CronJob that owns
+# them. Runs as krateo-observability's `portal_rollup` user (0.1.78). The portal's RESTActions are
+# not changed by this chart: docs/portal-rollups.md has the statements that read the tables.
+version: 0.1.0
+keywords:
+  - portal
+  - rollup
+  - clickhouse
+  - observability
+sources:
+  - https://github.com/krateo-platformops/observability

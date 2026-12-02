@@ -1,0 +1,12 @@
+krateo-portal-rollup {{ .Chart.Version }} installed as {{ include "krateo-portal-rollup.fullname" . }}.
+
+The rollups appear on the first apply run ({{ .Values.apply.schedule }}), not at install, in {{ .Values.clickhouse.database }}:
+  krateo_portal_error_1m, krateo_portal_usage_1m, krateo_portal_hist_1m, krateo_portal_log_stream,
+  krateo_portal_log_services (TTL {{ .Values.rollup.ttlDays }} days), each with a view <table>_mv, and krateo_portal_rollup_state.
+
+Each view takes rows from its cutover on; the rows before it are copied from the sources about
+{{ .Values.backfill.lagSeconds }}s after the cutover. Until then a table is short of its last few minutes. The apply Job log says
+"backfilled" per table when that is done.
+
+Until the collector has created otel_logs, otel_metrics_gauge and otel_metrics_histogram the apply Job fails with a clear message and the next run retries.
+The portal's statements: docs/portal-rollups.md.

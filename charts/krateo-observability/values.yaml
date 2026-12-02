@@ -999,6 +999,12 @@ clickstack:
                 secretKeyRef:
                   name: clickhouse-slo-rollup-credentials
                   key: password_sha256_hex
+            # krateo-portal-rollup's user (0.1.78). A new variable, so 0.1.78 ROLLS ClickHouse once.
+            - name: CLICKHOUSE_USER_PORTAL_ROLLUP_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-portal-rollup-credentials
+                  key: password_sha256_hex
             # the CMP team's cmp-usage-collector (0.1.47). A new variable, so 0.1.47 ROLLS
             # ClickHouse once.
             - name: CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256
@@ -1286,7 +1292,9 @@ clickstack:
                   - query: "GRANT SELECT ON default.otel_logs, SELECT ON default.krateo_audit"
               # snowplow_reader: the tables read by the RESTAction stages that use
               # endpointRef clickhouse-endpoint (41 stages in 35 RESTActions on krateo-057), and
-              # krateo_slo_daily, which the SLO widgets read where krateo-slo-rollup is installed. The
+              # krateo_slo_daily, which the SLO widgets read where krateo-slo-rollup is installed, and
+              # (0.1.78) the five krateo_portal_* rollups of krateo-portal-rollup that replace the scans
+              # of the four heaviest stages (docs/portal-rollups.md). Not krateo_portal_rollup_state. The
               # portal logs in with Secret clickhouse-portal-endpoint.
               snowplow_reader:
                 password_sha256_hex:
@@ -1297,7 +1305,10 @@ clickstack:
                       GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces,
                       SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum,
                       SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit,
-                      SELECT ON default.krateo_slo_daily
+                      SELECT ON default.krateo_slo_daily,
+                      SELECT ON default.krateo_portal_error_1m, SELECT ON default.krateo_portal_usage_1m,
+                      SELECT ON default.krateo_portal_hist_1m, SELECT ON default.krateo_portal_log_stream,
+                      SELECT ON default.krateo_portal_log_services
               # analyst: every telemetry table, krateo_audit, and two CMP contract tables, for ops
               # reading per-tenant health and usage: cmp.health_records (cmp-usage-collector's health
               # rows) and showback.usage_records (showback's usage). Nothing else in cmp or showback,
@@ -1410,6 +1421,31 @@ clickstack:
                       GRANT SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram,
                       SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL ON default.krateo_slo_daily,
                       CREATE VIEW ON default.krateo_slo_daily_mv
+              # portal_rollup: krateo-portal-rollup (0.1.78), off by default like slo_rollup. SELECT on the
+              # three sources the rollup views read. On each of its five rollup tables: SELECT, INSERT (the
+              # backfill), CREATE TABLE (every run's CREATE ... IF NOT EXISTS checks it), ALTER DELETE (the
+              # backfill clears the rows before its cutover first) and ALTER TTL (a changed rollup.ttlDays);
+              # on its state table SELECT, INSERT, CREATE TABLE; CREATE VIEW on each view. The collectors'
+              # writer needs nothing new: a view without a definer reads its source with the inserter's
+              # rights (SELECT on the sources, which it has) and writes its target without a check on the
+              # inserter. No DROP, no TRUNCATE, nothing on krateo_audit or the WORM tables.
+              portal_rollup:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_PORTAL_ROLLUP_SHA256
+                profile: default
+                grants:
+                  - query: >-
+                      GRANT SELECT ON default.otel_logs, SELECT ON default.otel_metrics_gauge,
+                      SELECT ON default.otel_metrics_histogram,
+                      SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_error_1m,
+                      SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_usage_1m,
+                      SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_hist_1m,
+                      SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_log_stream,
+                      SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_log_services,
+                      SELECT, INSERT, CREATE TABLE ON default.krateo_portal_rollup_state,
+                      CREATE VIEW ON default.krateo_portal_error_1m_mv, CREATE VIEW ON default.krateo_portal_usage_1m_mv,
+                      CREATE VIEW ON default.krateo_portal_hist_1m_mv, CREATE VIEW ON default.krateo_portal_log_stream_mv,
+                      CREATE VIEW ON default.krateo_portal_log_services_mv
               # usage_collector: the CMP team's cmp-usage-collector, writing service health rows
               # (0.1.47, Diego 2026-11-16). It runs CREATE TABLE IF NOT EXISTS cmp.health_records
               # itself and then INSERTs, so it gets those two privileges on that one table. No

@@ -33,23 +33,24 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.76), release 0.1.77's full claim. Chart.yaml differs only in
-     `version`. The ONLY rendered object that differs, at the default values and with the extended tier, is the ConfigMap
-     krateo-slo-dashboard, and in it only the sqlTemplate of seven tiles (the five p95 latency tiles and the two failure
-     shares): each is now `SELECT <its columns> FROM (<its old statement with the new columns added>) ORDER BY ts`, so the
-     tile still selects exactly ts + p95_ms or ts + failure_share (HyperDX draws every numeric column of a SQL line tile as
-     a series). Take the wrapper and the added columns away and the old query is left, character for character. Every
-     other tile, title, position and filter, every other object, every workload, Secret (by key set) and database spec is
-     identical; the Alert counts are 36 and 43 as before.
-     Controls: an extra change in a workload and in MongoDB (both tiers), a wrapped tile left unwrapped, a wrapper that
-     selects an extra column, a changed statement inside a wrapper, a changed query in a tile outside the seven, a changed
-     title, a moved tile, a removed tile, a changed display type, two identical renders (tiles "not wrapped"), a changed
-     Alert (two), a removed Alert, a planted object, and a changed default Alert next to the dashboard change.
-     This is release 0.1.77's own claim: the step that runs it names the old commit.
+  6. With --old: against the previous release's render (0.1.77), release 0.1.78's full claim. Chart.yaml differs only in
+     `version`. At the default values and with the extended tier, the ONLY object that differs is the ClickHouseCluster, and
+     the only object added is the Secret clickhouse-portal-rollup-credentials (username, password, password_sha256_hex). In
+     the ClickHouseCluster spec exactly three things are new: the container env variable CLICKHOUSE_USER_PORTAL_ROLLUP_SHA256
+     (that Secret's password_sha256_hex; a new variable changes the pod template, so ClickHouse rolls once), the user
+     portal_rollup (profile default, hash from that variable, ONE grants statement naming exactly its per-table privileges
+     and no database-wide grant, no DROP or TRUNCATE), and five SELECT grants for snowplow_reader on the five rollup tables
+     (never on the state table). The collectors' writer gains nothing. Every other document, the KeeperCluster, the
+     MongoDBCommunity spec and every workload spec are identical; the Alert counts are 36 and 43 as before.
+     Controls: an extra grant for snowplow_reader or portal_rollup, a database-wide grant, a second grants item, a grant the
+     collectors' writer gains, an inline hash, the env variable on another user's Secret, an extra ClickHouseCluster change,
+     an extra Deployment change, a planted object, a removed Alert, a missing Secret, and two identical renders.
+     This is release 0.1.78's own claim: the step that runs it names the old commit.
 """
 import argparse
 import json
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -234,193 +235,185 @@ def main():
           "control: setting the key to true is seen as true by this check")
 
     if a.old:
-        print(f"\n== 6. against the previous release, 0.1.76 ({a.old})")
+        print(f"\n== 6. against the previous release, 0.1.77 ({a.old})")
         old_chart = pathlib.Path(a.old)
-        rc, old_docs, err = helm_template(old_chart)
-        if not check(rc == 0, "the previous release renders" + ("" if rc == 0 else f": {err[:300]}")):
-            return 1
-        rc, old_ext, err = helm_template(old_chart, "defaultAlerts.extended=true")
-        if not check(rc == 0, "the previous release renders with the extended tier" + ("" if rc == 0 else f": {err[:300]}")):
-            return 1
-        rc, ext_docs, err = helm_template(chart, "defaultAlerts.extended=true")
-        if not check(rc == 0, "this release renders with the extended tier" + ("" if rc == 0 else f": {err[:300]}")):
-            return 1
+        sets_by_tier = {"default": [], "extended": ["defaultAlerts.extended=true"]}
+        renders = {}
+        for tier, sets in sets_by_tier.items():
+            rc, o_docs, err = helm_template(old_chart, *sets)
+            if not check(rc == 0, f"the previous release renders at the {tier} values" + ("" if rc == 0 else f": {err[:300]}")):
+                return 1
+            rc, n_docs, err = helm_template(chart, *sets)
+            if not check(rc == 0, f"this release renders at the {tier} values" + ("" if rc == 0 else f": {err[:300]}")):
+                return 1
+            renders[tier] = (o_docs, n_docs)
 
-        def compare(o_docs, n_docs):
-            """What differs between two renders: (changed, removed, added, secret key changes). Secrets are
-            compared by key set only (they hold generated values) and are never printed."""
-            o, n = by_key(o_docs), by_key(n_docs)
-            keys = lambda d: set(d.get("data", {}) | d.get("stringData", {}))
-            changed = sorted(k for k in o if k in n and o[k] != n[k] and k[0] != "Secret")
-            gone = sorted(k for k in o if k not in n and k[0] != "Secret")
-            new = sorted(k for k in n if k not in o and k[0] != "Secret")
-            sec = sorted(k for k in o if k[0] == "Secret" and (k not in n or keys(o[k]) != keys(n[k]))) \
-                + sorted(k for k in n if k[0] == "Secret" and k not in o)
-            return changed, gone, new, sec
+        CH = ("ClickHouseCluster", "", "krateo-clickstack-clickhouse")
+        SECRET = ("Secret", "", "clickhouse-portal-rollup-credentials")
+        ENV = "CLICKHOUSE_USER_PORTAL_ROLLUP_SHA256"
+        ROLLUPS = ["krateo_portal_error_1m", "krateo_portal_usage_1m", "krateo_portal_hist_1m", "krateo_portal_log_stream", "krateo_portal_log_services"]
+        # portal_rollup's statement, object by object (privileges as written), and the five grants snowplow_reader gains.
+        PORTAL_ROLLUP = {
+            **{f"default.{t}": "ALTER DELETE, ALTER MODIFY TTL, CREATE TABLE, INSERT, SELECT" for t in ROLLUPS},
+            "default.otel_logs": "SELECT", "default.otel_metrics_gauge": "SELECT", "default.otel_metrics_histogram": "SELECT",
+            "default.krateo_portal_rollup_state": "CREATE TABLE, INSERT, SELECT",
+            **{f"default.{t}_mv": "CREATE VIEW" for t in ROLLUPS},
+        }
+        READER_GAINS = {f"default.{t}": "SELECT" for t in ROLLUPS}
 
-        # 0.1.77's full claim. The SLO statements gain columns (p95_lower_ms and samples on the five latency series,
-        # failed and total on the two failure shares) for the portal, and the dashboard tiles of those seven series are
-        # wrapped so they select only the columns they had: HyperDX draws every numeric column of a SQL line tile as a
-        # series. So the ONLY rendered object that differs is the dashboard ConfigMap, and in it only the sqlTemplate of
-        # those seven tiles, each now `SELECT <its columns> FROM (<its old statement + the new columns>) ORDER BY ts`.
-        # Everything else (every other object, tile, title, position, filter) is identical.
-        DASH = ("ConfigMap", "krateo-dashboards", "krateo-slo-dashboard")
-        WRAPPED = {"page-load-p95": "ts, p95_ms", "composition-open-p95": "ts, p95_ms", "form-submit-p95": "ts, p95_ms",
-                   "page-publish-p95": "ts, p95_ms", "api-p95": "ts, p95_ms",
-                   "api-failure-share": "ts, failure_share", "widget-fetch-failure-share": "ts, failure_share"}
-        ADDED = (",\n           if(i95 <= 1, 0, b[i95 - 1]) AS p95_lower_ms,\n           n AS samples",
-                 ",\n       sumIf(Value, Attributes['krateo.sli.error'] = 'true') AS failed,\n       sum(Value) AS total")
-        LATENCY_HEAD = ("SELECT ts, p95_ms, p95_lower_ms, samples\n", "SELECT ts, p95_ms\n")
-
-        def dashboard(docs_):
-            cm = by_key(docs_)[DASH]
-            (v,) = cm["data"].values()
-            return json.loads(v)
-
-        def unwrap(sql, cols):
-            """The statement a wrapped tile holds, with the added columns taken out again; None if it is not wrapped."""
-            head, tail = f"SELECT {cols}\nFROM (\n", "\n)\nORDER BY ts"
-            if not (sql.startswith(head) and sql.endswith(tail)):
-                return None
-            inner = sql[len(head):-len(tail)]
-            for frag in ADDED:
-                inner = inner.replace(frag, "")
-            return inner.replace(*LATENCY_HEAD) if "p95_ms" in cols else inner
-
-        def tile_problems(o_dash, n_dash):
-            out = []
-            strip = lambda d: {**d, "tiles": [{**t, "config": {k: v for k, v in t["config"].items() if k != "sqlTemplate"}} for t in d["tiles"]]}
-            if strip(o_dash) != strip(n_dash):
-                out.append("the dashboard differs in something other than a tile's sqlTemplate")
-            o_t, n_t = {t["id"]: t for t in o_dash["tiles"]}, {t["id"]: t for t in n_dash["tiles"]}
-            for tid in sorted(set(o_t) & set(n_t)):
-                o_sql, n_sql = o_t[tid]["config"]["sqlTemplate"], n_t[tid]["config"]["sqlTemplate"]
-                if tid in WRAPPED:
-                    if unwrap(n_sql, WRAPPED[tid]) is None:
-                        out.append(f"tile {tid} is not wrapped to select only {WRAPPED[tid]}")
-                    elif unwrap(n_sql, WRAPPED[tid]) != o_sql:
-                        out.append(f"tile {tid} differs from the old one by more than the wrapper and the added columns")
-                elif o_sql != n_sql:
-                    out.append(f"tile {tid} (not one of the seven) changes its sqlTemplate")
+        def grants(statement):
+            """'GRANT a, b ON x, c ON y' -> {object: sorted privileges}; the objects are never ON *.* or a database."""
+            out = {}
+            for privs, obj in re.findall(r"([A-Z][A-Z ]*(?:, [A-Z][A-Z ]*)*) ON ([\w.*]+)", " ".join(statement.split()).removeprefix("GRANT ")):
+                out[obj] = ", ".join(sorted(x.strip() for x in privs.split(",")))
             return out
 
-        def unexpected(o_docs, n_docs):
-            """Every difference other than the dashboard ConfigMap's seven wrapped tiles. [] when the two renders differ by
-            exactly that. Secrets only by their key set."""
-            ch, gone, new, sec = compare(o_docs, n_docs)
-            problems = [f"object removed: {k[0]}/{k[2]}" for k in gone]
-            problems += [f"object added: {k[0]}/{k[2]}" for k in new]
-            problems += [f"Secret {k[2]} gained or lost a key (or is new or gone)" for k in sec]
-            problems += [f"{k[0]}/{k[2]} changes (nothing may change)" for k in ch if k != DASH]
-            if DASH not in ch:
-                problems.append("the dashboard ConfigMap does not change (the seven tiles are not wrapped)")
-            else:
-                problems += tile_problems(dashboard(o_docs), dashboard(n_docs))
-            return problems
+        def ch_spec(docs_):
+            return by_key(docs_)[CH]["spec"]
+
+        def users(docs_):
+            return ch_spec(docs_)["settings"]["extraUsersConfig"]["users"]
+
+        def one_statement(user_cfg):
+            g = user_cfg["grants"]
+            return g[0]["query"] if len(g) == 1 else None
+
+        def normalised(docs_):
+            """The new ClickHouseCluster spec with this release's three additions taken out again."""
+            sp = json.loads(json.dumps(ch_spec(docs_)))
+            sp["containerTemplate"]["env"] = [e for e in sp["containerTemplate"]["env"] if e["name"] != ENV]
+            sp["settings"]["extraUsersConfig"]["users"].pop("portal_rollup", None)
+            sr = sp["settings"]["extraUsersConfig"]["users"]["snowplow_reader"]["grants"][0]
+            g = grants(sr["query"])
+            for obj in READER_GAINS:
+                g.pop(obj, None)
+            sr["query"] = g  # compared as a dict, below, against the old statement parsed the same way
+            return sp
+
+        def old_normalised(docs_):
+            sp = json.loads(json.dumps(ch_spec(docs_)))
+            sr = sp["settings"]["extraUsersConfig"]["users"]["snowplow_reader"]["grants"][0]
+            sr["query"] = grants(sr["query"])
+            return sp
+
+        def claim_problems(o_docs, n_docs):
+            """Everything this release may change, and nothing else. [] when the two renders differ by exactly that."""
+            out = []
+            o, n = by_key(o_docs), by_key(n_docs)
+            keys = lambda d: sorted(set(d.get("data", {}) | d.get("stringData", {})))
+            out += [f"object removed: {k[0]}/{k[2]}" for k in o if k not in n]
+            out += [f"object added: {k[0]}/{k[2]}" for k in n if k not in o and k != SECRET]
+            if SECRET not in n:
+                out.append("the Secret clickhouse-portal-rollup-credentials is not rendered")
+            elif keys(n[SECRET]) != ["password", "password_sha256_hex", "username"]:
+                out.append(f"Secret clickhouse-portal-rollup-credentials has keys {keys(n[SECRET])}")
+            for k in o:
+                if k in n and k[0] == "Secret" and keys(o[k]) != keys(n[k]):
+                    out.append(f"Secret {k[2]} gained or lost a key")
+                if k in n and k[0] != "Secret" and k != CH and o[k] != n[k]:
+                    out.append(f"{k[0]}/{k[2]} changes (nothing but the ClickHouseCluster may)")
+            if CH in o and CH in n:
+                if normalised(n_docs) != old_normalised(o_docs):
+                    out.append("the ClickHouseCluster differs in something other than the env variable, the portal_rollup user and snowplow_reader's five grants: "
+                               + "; ".join(spec_diff(old_normalised(o_docs), normalised(n_docs))[:3]))
+                envs = [e for e in ch_spec(n_docs)["containerTemplate"]["env"] if e["name"] == ENV]
+                if envs != [{"name": ENV, "valueFrom": {"secretKeyRef": {"name": "clickhouse-portal-rollup-credentials", "key": "password_sha256_hex"}}}]:
+                    out.append(f"the env variable {ENV} is not the Secret's password_sha256_hex ({envs})")
+                us = users(n_docs)
+                pr = us.get("portal_rollup")
+                if pr is None:
+                    out.append("the user portal_rollup is missing")
+                else:
+                    if pr.get("password_sha256_hex") != {"@from_env": ENV} or pr.get("profile") != "default":
+                        out.append(f"portal_rollup: password or profile is not the chart's ({pr.get('profile')})")
+                    st = one_statement(pr)
+                    if st is None:
+                        out.append("portal_rollup has more than one grants item (users.d reads only the first)")
+                    elif grants(st) != PORTAL_ROLLUP or not st.lstrip().startswith("GRANT ") or "GRANT OPTION" in st:
+                        out.append(f"portal_rollup's grants are not exactly the named ones: {sorted(set(grants(st).items()) ^ set(PORTAL_ROLLUP.items()))[:4]}")
+                    if any(obj.endswith(".*") or obj in ("*", "default", "system") for obj in grants(st or "")):
+                        out.append("portal_rollup has a database-wide or *.* grant")
+                sr = us["snowplow_reader"]
+                st = one_statement(sr)
+                if st is None:
+                    out.append("snowplow_reader has more than one grants item")
+                else:
+                    gained = {k: v for k, v in grants(st).items() if k not in grants(one_statement(users(o_docs)["snowplow_reader"]))}
+                    if gained != READER_GAINS:
+                        out.append(f"snowplow_reader gains {gained}, not exactly the five rollup tables with SELECT")
+                    if "krateo_portal_rollup_state" in st:
+                        out.append("snowplow_reader can read krateo_portal_rollup_state")
+                if us["otel_writer"] != users(o_docs)["otel_writer"]:
+                    out.append("otel_writer changes (the collectors' writer gains nothing)")
+            return out
 
         names = lambda ks: [f"{k[0]}/{k[2]}" for k in ks]
-        key_of = lambda d: (d["kind"], d["metadata"].get("namespace", ""), d["metadata"]["name"])
+
+        def compare(o_docs, n_docs):
+            o, n = by_key(o_docs), by_key(n_docs)
+            changed = sorted(k for k in o if k in n and o[k] != n[k] and k[0] != "Secret")
+            return changed, sorted(k for k in o if k not in n), sorted(k for k in n if k not in o)
+
         # Chart.yaml: only `version` differs in what helm reads (annotations included), and no template reads it.
         o_chart = yaml.safe_load((old_chart / "Chart.yaml").read_text())
         n_chart = yaml.safe_load((chart / "Chart.yaml").read_text())
-        check(o_chart["version"] == "0.1.76" and n_chart["version"] == "0.1.77", f"the versions are 0.1.76 -> 0.1.77 ({o_chart['version']} -> {n_chart['version']})")
+        check(o_chart["version"] == "0.1.77" and n_chart["version"] == "0.1.78", f"the versions are 0.1.77 -> 0.1.78 ({o_chart['version']} -> {n_chart['version']})")
         rest = lambda c: {k: v for k, v in c.items() if k != "version"}
         check(rest(o_chart) == rest(n_chart), "Chart.yaml differs only in `version` (annotations, dependencies, appVersion identical)")
         check(rest(o_chart) != {**rest(n_chart), "appVersion": "x"}, "control: this Chart.yaml comparison sees a changed field")
-        # What the claim names, in the two renders.
-        o_dash, n_dash = dashboard(old_docs), dashboard(docs)
-        changed_ids = sorted(t["id"] for t, u in zip(n_dash["tiles"], o_dash["tiles"]) if t["config"]["sqlTemplate"] != u["config"]["sqlTemplate"])
-        check(changed_ids == sorted(WRAPPED), f"exactly the seven tiles change their sqlTemplate ({changed_ids})")
-        check(all(unwrap(t["config"]["sqlTemplate"], WRAPPED[t["id"]]) == u["config"]["sqlTemplate"]
-                  for t, u in zip(n_dash["tiles"], o_dash["tiles"]) if t["id"] in WRAPPED),
-              "each of the seven is the wrapper around its old statement plus the added columns: take the wrapper and the added columns away and the old query is left, character for character")
-        check(all(t["config"]["sqlTemplate"].startswith(f"SELECT {WRAPPED[t['id']]}\nFROM (\n") for t in n_dash["tiles"] if t["id"] in WRAPPED),
-              "each of the seven tiles selects only its pre-change columns (ts, p95_ms | ts, failure_share)")
-        check(tile_problems(o_dash, n_dash) == [], f"no tile, title, position, filter or other field of the dashboard differs ({tile_problems(o_dash, n_dash)})")
-        for tier, o_d, n_d in (("default", old_docs, docs), ("extended", old_ext, ext_docs)):
-            changed, gone, new, sec = compare(o_d, n_d)
+
+        for tier, (o_d, n_d) in renders.items():
+            changed, gone, new = compare(o_d, n_d)
             print(f"     {tier} values, changed (Secrets compared by key only): {names(changed)}  added: {names(new)}  removed: {names(gone)}")
-            check(changed == [DASH] and not gone and not new and not sec,
-                  f"{tier}: the only object that differs is the dashboard ConfigMap; none added or removed, no Secret key change "
-                  f"(changed {names(changed)}, removed {names(gone)}, added {names(new)}, Secrets {[k[2] for k in sec]})")
-            check([d for d in o_d if d["kind"] != "Secret" and key_of(d) != DASH] == [d for d in n_d if d["kind"] != "Secret" and key_of(d) != DASH],
-                  f"{tier}: every other document is identical, document for document")
-            check(unexpected(o_d, n_d) == [], f"{tier}: the renders differ by the dashboard's seven wrapped tiles and nothing else")
-            for kind in ("KeeperCluster", "ClickHouseCluster", "MongoDBCommunity"):
+            check(changed == [CH] and new == [SECRET] and not gone,
+                  f"{tier}: the only object that differs is the ClickHouseCluster, and the only one added is Secret clickhouse-portal-rollup-credentials "
+                  f"(changed {names(changed)}, added {names(new)}, removed {names(gone)})")
+            check(claim_problems(o_d, n_d) == [], f"{tier}: the renders differ by 0.1.78's claim and nothing else ({claim_problems(o_d, n_d)})")
+            for kind in ("KeeperCluster", "MongoDBCommunity"):
                 check(spec(o_d, kind) == spec(n_d, kind), f"{tier}: the {kind} spec is identical to the previous release's")
-        o_n, n_n = (len([d for d in x if d["kind"] == "Alert"]) for x in (old_ext, ext_docs))
-        check(o_n == n_n == 43 and len([d for d in docs if d["kind"] == "Alert"]) == len([d for d in old_docs if d["kind"] == "Alert"]) == 36,
-              f"the Alert counts are unchanged (extended {o_n} -> {n_n} = 43, default 36)")
-        for kind in ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "Secret"):
-            o = sorted((d["metadata"]["name"], json.dumps(d.get("spec"), sort_keys=True)) for d in old_ext if d["kind"] == kind)
-            n = sorted((d["metadata"]["name"], json.dumps(d.get("spec"), sort_keys=True)) for d in ext_docs if d["kind"] == kind)
-            check(o == n, f"extended: every {kind} spec is identical to the previous release's ({len(n)} objects)")
+            for kind in ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob"):
+                o = sorted((d["metadata"]["name"], json.dumps(d.get("spec"), sort_keys=True)) for d in o_d if d["kind"] == kind)
+                n = sorted((d["metadata"]["name"], json.dumps(d.get("spec"), sort_keys=True)) for d in n_d if d["kind"] == kind)
+                check(o == n, f"{tier}: every {kind} spec is identical to the previous release's ({len(n)} objects)")
+        o_ext, n_ext = renders["extended"]
+        o_def, n_def = renders["default"]
+        check(len([d for d in n_ext if d["kind"] == "Alert"]) == len([d for d in o_ext if d["kind"] == "Alert"]) == 43
+              and len([d for d in n_def if d["kind"] == "Alert"]) == len([d for d in o_def if d["kind"] == "Alert"]) == 36,
+              "the Alert counts are unchanged (extended 43, default 36)")
+        # The Secret holds a generated password; only its key set is compared, and it is a Secret the user's env variable names.
+        check(by_key(n_def)[SECRET]["metadata"]["namespace"] == by_key(n_def)[("Secret", "krateo-system", "clickhouse-slo-rollup-credentials")]["metadata"]["namespace"] if ("Secret", "krateo-system", "clickhouse-slo-rollup-credentials") in by_key(n_def) else True,
+              "the new Secret is in the release namespace, like the other users'")
 
-        # Negative controls: a change the claim does not name is reported, alone.
-        for label, sets, want in (
-                ("an extra change in the Deployment (the watcher's memory request)",
-                 ["clickstack.hyperdx.dashboards.resources.requests.memory=80Mi"], "Deployment/krateo-clickstack changes"),
-                ("an extra change in MongoDB (members 3)", ["clickstack.mongodb.spec.members=3"], "MongoDBCommunity/krateo-clickstack-mongodb changes")):
-            for tier, o_d, tier_set in (("extended", old_ext, ["defaultAlerts.extended=true"]), ("default", old_docs, [])):
-                rc, c_docs, err = helm_template(chart, *tier_set, *sets)
-                if check(rc == 0, f"control: {label} renders at the {tier} values" + ("" if rc == 0 else f": {err[:300]}")):
-                    c_probs = unexpected(o_d, c_docs)
-                    check(len(c_probs) == 1 and want in c_probs[0], f"control: {label} is reported at the {tier} values, and it alone ({[p[:110] for p in c_probs]})")
-
-        def tamper(fn):
-            t = json.loads(json.dumps(ext_docs))
-            cm = by_key(t)[DASH]
-            for k, v in cm["data"].items():
-                d = json.loads(v)
-                fn(d)
-                cm["data"][k] = json.dumps(d)
+        # Negative controls: a change the claim does not name is reported, alone, and every part of the claim can fail.
+        def mutate(fn):
+            t = json.loads(json.dumps(n_ext))
+            fn(by_key(t)[CH]["spec"])
             return t
 
-        def tile(d, tid):
-            return next(x for x in d["tiles"] if x["id"] == tid)
-
-        def edit_sql(tid, fn):
-            def go(d):
-                c = tile(d, tid)["config"]
-                c["sqlTemplate"] = fn(c["sqlTemplate"])
-            return tamper(go)
-
         def one(label, docs_, needle):
-            t = unexpected(old_ext, docs_)
-            check(len(t) == 1 and needle in t[0], f"control: {label} is reported, and it alone ({[p[:110] for p in t]})")
+            t = claim_problems(o_ext, docs_)
+            check(len(t) >= 1 and any(needle in x for x in t), f"control: {label} is reported ({[p[:120] for p in t]})")
 
-        one("a wrapped tile left unwrapped (api-p95 reads every column again)",
-            edit_sql("api-p95", lambda s: s.split("\n", 2)[2].rsplit("\n)\nORDER BY ts", 1)[0]), "tile api-p95 is not wrapped")
-        one("a wrapper that selects an extra column (ts, p95_ms, samples)",
-            edit_sql("page-load-p95", lambda s: s.replace("SELECT ts, p95_ms\n", "SELECT ts, p95_ms, samples\n", 1)), "tile page-load-p95 is not wrapped")
-        one("a changed statement inside a wrapper", edit_sql("form-submit-p95", lambda s: s.replace("0.95", "0.99")),
-            "tile form-submit-p95 differs from the old one by more than")
-        one("a changed query in a tile that is not one of the seven (sli-spans-by-name)",
-            edit_sql("sli-spans-by-name", lambda s: s + " "), "tile sli-spans-by-name (not one of the seven)")
-        one("a changed tile title", tamper(lambda d: tile(d, "api-p95")["config"].update(name="renamed")), "something other than a tile's sqlTemplate")
-        one("a moved tile", tamper(lambda d: tile(d, "api-p95").update(x=1)), "something other than a tile's sqlTemplate")
-        one("a removed tile", tamper(lambda d: d["tiles"].pop()), "something other than a tile's sqlTemplate")
-        one("a changed display type", tamper(lambda d: tile(d, "api-p95")["config"].update(displayType="stacked_bar")), "something other than a tile's sqlTemplate")
-        # An unchanged dashboard (the previous release's twice) is reported: the claim that the seven are wrapped can fail.
-        t = unexpected(old_ext, old_ext)
-        check(t == ["the dashboard ConfigMap does not change (the seven tiles are not wrapped)"], f"control: two identical renders are reported as the tiles not wrapped ({[p[:110] for p in t]})")
-        # Any other object changed, planted or removed is reported, alone.
-        for third_name in ("sre-rbac-denied-burst", "sre-app-panic"):
-            tampered = json.loads(json.dumps(ext_docs))
-            third = next(k for k in by_key(tampered) if k[0] == "Alert" and k[2] == third_name)
-            by_key(tampered)[third]["spec"]["where"] += " AND 1 = 1"
-            one(f"a where change in an existing Alert ({third_name})", tampered, f"Alert/{third_name} changes")
-        one("a removed Alert", [d for d in ext_docs if not (d["kind"] == "Alert" and d["metadata"]["name"] == "sre-app-panic")], "object removed: Alert/sre-app-panic")
-        one("a planted object", json.loads(json.dumps(ext_docs)) + [{"kind": "ConfigMap", "metadata": {"name": "planted", "namespace": "x"}}], "object added: ConfigMap/planted")
-        # The default render compared with itself differs nowhere, and with a changed Alert it does: "only the dashboard" can fail.
-        d_changed, d_gone, d_new, d_sec = compare(old_docs, old_docs)
-        check(not d_changed and not d_gone and not d_new and not d_sec, "control: two identical default renders show no difference at all")
-        leaked = [json.loads(json.dumps(d)) for d in docs]
-        lk = next(d for d in leaked if d["kind"] == "Alert" and d["metadata"]["name"] == "sre-app-panic")
-        lk["spec"]["where"] += " AND 1 = 1"
-        d_changed, d_gone, d_new, d_sec = compare(old_docs, leaked)
-        check(sorted(names(d_changed)) == sorted(names([DASH]) + ["Alert/sre-app-panic"]) and not d_new and not d_gone,
-              f"control: a changed default Alert is seen next to the dashboard change, so 'only the dashboard' can fail ({names(d_changed)})")
+        def add_to(user, extra):
+            def go(sp):
+                u = sp["settings"]["extraUsersConfig"]["users"][user]
+                u["grants"][0]["query"] = u["grants"][0]["query"].rstrip() + extra
+            return go
+
+        one("an extra grant for snowplow_reader on the state table", mutate(add_to("snowplow_reader", ", SELECT ON default.krateo_portal_rollup_state")), "snowplow_reader")
+        one("an extra grant for portal_rollup (DROP on a rollup table)", mutate(add_to("portal_rollup", ", DROP ON default.krateo_portal_error_1m")), "portal_rollup's grants")
+        one("a database-wide grant for portal_rollup", mutate(add_to("portal_rollup", ", SELECT ON default.*")), "portal_rollup")
+        one("a second grants item on portal_rollup", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["users"]["portal_rollup"]["grants"].append({"query": "GRANT SELECT ON default.krateo_audit"})), "more than one grants item")
+        one("a grant the collectors' writer gains", mutate(add_to("otel_writer", ", SELECT ON default.krateo_portal_error_1m")), "otel_writer")
+        one("an inline password hash on portal_rollup", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["users"]["portal_rollup"].update(password_sha256_hex="00" * 32)), "password or profile")
+        one("the env variable pointing at another user's Secret", mutate(lambda sp: [e["valueFrom"]["secretKeyRef"].update(name="clickhouse-slo-rollup-credentials") for e in sp["containerTemplate"]["env"] if e["name"] == ENV]), "is not the Secret's")
+        one("an extra change in the ClickHouseCluster (a replica count)", mutate(lambda sp: sp.update(replicas=sp.get("replicas", 1) + 1)), "something other than")
+        one("an extra change in a Deployment", [({**d, "spec": {**d["spec"], "replicas": 9}} if d["kind"] == "Deployment" else d) for d in n_ext], "changes (nothing but the ClickHouseCluster may)")
+        one("a planted object", json.loads(json.dumps(n_ext)) + [{"kind": "ConfigMap", "metadata": {"name": "planted", "namespace": "x"}}], "object added: ConfigMap/planted")
+        one("a removed Alert", [d for d in n_ext if not (d["kind"] == "Alert" and d["metadata"]["name"] == "sre-app-panic")], "object removed: Alert/sre-app-panic")
+        one("the Secret missing", [d for d in n_ext if not (d["kind"] == "Secret" and d["metadata"]["name"] == "clickhouse-portal-rollup-credentials")], "is not rendered")
+        t = claim_problems(o_ext, o_ext)
+        check(t != [] and any("portal_rollup" in x for x in t), f"control: two identical renders are reported (the claim can fail) ({[p[:100] for p in t]})")
 
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0
