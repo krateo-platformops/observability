@@ -1,29 +1,33 @@
 #!/usr/bin/env python3
 """One alert per cause: sre-krateo-composition-reconcile-error leaves out the CompositionDefinition
-controller's "Reconciler error" lines for a definition whose Ready is failed-class, and counts all else.
+controller's "Reconciler error" lines that core-provider logged as refused, and counts all else.
 
 core-provider requeues a CompositionDefinition it refused for a failed Ready reason with error backoff,
 about 1.4 lines a minute per definition, so one failing definition opened this alert and
-sre-krateo-definition-not-ready. The where leaves out a line whose controllerKind is CompositionDefinition
-and whose (namespace, name) has, at its latest k8s-objects pull in 35 minutes, a Ready (status, reason)
-in the failed list (hack/check-cd-ready-reasons.py holds that list to core-provider's registry).
+sre-krateo-definition-not-ready. From core-provider 2.13.146 each such reconcile also logs ONE Info line,
+`definition refused` (verdict failed, reconcileID = the value on controller-runtime's "Reconciler error"
+line of that reconcile; contract docs/internals/engine-log-lines.md). The where leaves out a
+CompositionDefinition-controller error line whose reconcileID is on such a refusal line in the last 20
+minutes. 0.1.64 joined the definition to its latest 5-minute pull instead, which missed the entry case:
+this file runs that old clause on the same rows to show it.
 
-Rows are shaped as read from krateo-057 on 2026-11-29: ServiceName `installer`, JSON Body with msg
-"Reconciler error", controllerKind, namespace, name and err; the pulls as tests/definition-alerts-docker.py
-writes them. Each case is its own table state, dated from now(). The reconcile-error alert FIRES when
-its where counts at least its threshold (3, `above`) rows in the last 15 minutes.
+Rows are shaped as read from krateo-057 on 2026-11-29 for the error line (ServiceName `installer`, JSON Body
+with msg "Reconciler error", controllerKind, namespace, name, err) and as the contract documents for the
+refusal line (no live line was available to read; the observe-only case is the 2.13.153 row of the contract). reconcileID is a top-level Body key on both. Each
+case is its own table state, dated from now(). The alert FIRES when its where counts at least its threshold
+(3, `above`) rows in the last 15 minutes. MIN is the number of error lines per case.
 
 Every case that expects silence first shows, with the exclusion cut out of the where, that the same rows
-DO count at least the threshold: zero rows cannot pass (MIN is the number of lines inserted).
+DO count at least the threshold: zero rows cannot pass.
 
-  fires-not          a failed-class Ready (each of the six at 2.13.136) on the definition: reconcile-error
-                     silent, definition-not-ready fires, on the same rows
-  one definition     failed definition's lines beside another definition's lines: only the other's counted
-  negative controls  a composition controller's line (same namespace and name as a failed definition, and a
-                     plain one), a CompositionDefinition failing with Creating, Deleting, NotObserved,
-                     Available, or a pair the registry does not list, one with no pull, one whose pulls
-                     are older than 35 minutes, one in another namespace, and one that has recovered (its
-                     latest pull healthy): all still fire reconcile-error
+  excluded           a CD error line with a refusal line of the same reconcileID, for each of the six failed
+                     reasons core-provider 2.13.153 logs, the observe-only CreateWithheldByPolicy among them, and in the live shape (long err); with the refusal and the
+                     error in the same minute and NO definitions pull at all (the entry case the old join
+                     missed: the old clause counts it, the new one does not)
+  counted            a refusal line of a DIFFERENT reconcileID; no refusal line (converging or transient
+                     error); a composition controller's line even with a matching reconcileID; a refusal that
+                     is not verdict failed, from another service, or older than 20 minutes; empty reconcileIDs
+  mixed              refused and transient errors together: only the transient ones are counted
 
 Run: python3 tests/reconcile-error-dedup-docker.py [repo-root]
 Exit 0 = every expectation held, 1 = at least one did not.
@@ -42,28 +46,59 @@ spec.loader.exec_module(da)
 RECONCILE = "sre-krateo-composition-reconcile-error"
 CUT = " AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionDefinition' AND "
 MIN = 5      # "Reconciler error" lines per case, over the alert's threshold of 3
+# The exclusion of 0.1.64 to 0.1.67 (a join on the latest 5-minute definitions pull), kept to show it counts
+# the entry case. Its failed list is the registry's at 2.13.136.
+OLD_JOIN = (" AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionDefinition' AND (JSONExtractString(Body, 'namespace'), "
+            "JSONExtractString(Body, 'name')) IN (SELECT ns, nm FROM (SELECT JSONExtractString(Body, 'metadata', 'namespace') AS ns, "
+            "JSONExtractString(Body, 'metadata', 'name') AS nm, argMax(arrayFirst(c -> JSONExtractString(c, 'type') = 'Ready', "
+            "JSONExtractArrayRaw(Body, 'status', 'conditions')), Timestamp) AS r FROM otel_logs WHERE "
+            "ResourceAttributes['telemetry.source'] = 'k8s-objects' AND LogAttributes['k8s.resource.name'] = 'compositiondefinitions' "
+            "AND Timestamp >= now() - INTERVAL 35 MINUTE GROUP BY ns, nm) WHERE (JSONExtractString(r, 'status'), "
+            "JSONExtractString(r, 'reason')) IN (('False', 'Unavailable'), ('False', 'RemoteChartUnreachable'), "
+            "('False', 'SchemaDefaultContradiction'), ('False', 'ValuesSchemaMissing'), ('False', 'DerivedNameTooLong'), "
+            "('False', 'CreateWithheldByPolicy'))))")
+FAILED_LOGGED = ("Unavailable", "RemoteChartUnreachable", "SchemaDefaultContradiction", "ValuesSchemaMissing", "DerivedNameTooLong",
+                 "CreateWithheldByPolicy")
 
 
-def line(ts, name, kind="CompositionDefinition", ns=da.NS, service="installer", err="observe failed: x"):
+def ts_str(ts):
+    return ts.strftime("%Y-%m-%d %H:%M:%S.%f")
+
+
+def line(ts, name, kind="CompositionDefinition", ns=da.NS, service="installer", err="observe failed: x", rid=""):
     """One core-provider "Reconciler error" line, as the collector writes it."""
     body = {"level": "ERROR", "msg": "Reconciler error", "service": "core-provider", "controllerKind": kind,
-            "namespace": ns, "name": name, "err": err}
-    return {"Timestamp": ts.strftime("%Y-%m-%d %H:%M:%S.%f"), "ServiceName": service, "SeverityText": "ERROR",
+            "namespace": ns, "name": name, "err": err, "reconcileID": rid}
+    return {"Timestamp": ts_str(ts), "ServiceName": service, "SeverityText": "ERROR",
             "Body": json.dumps(body), "ResourceAttributes": {}, "LogAttributes": {}}
 
 
-def lines(now, name, n=MIN, **kw):
-    return [line(now - dt.timedelta(seconds=20 + 40 * k), name, **kw) for k in range(n)]
+def refused(ts, name, rid, reason="ValuesSchemaMissing", verdict="failed", ns=da.NS, service="installer"):
+    """One `definition refused` line, as docs/internals/engine-log-lines.md documents it."""
+    body = {"level": "INFO", "msg": "definition refused", "service": "core-provider", "controller": "compositiondefinition",
+            "reason": reason, "verdict": verdict, "namespace": ns, "name": name, "reconcileID": rid, "generation": 1}
+    return {"Timestamp": ts_str(ts), "ServiceName": service, "SeverityText": "INFO",
+            "Body": json.dumps(body), "ResourceAttributes": {}, "LogAttributes": {}}
+
+
+def lines(now, name, n=MIN, tag="r", **kw):
+    """n error lines, one reconcileID each (<tag>-<k>)."""
+    return [line(now - dt.timedelta(seconds=20 + 40 * k), name, rid=f"{tag}-{k}", **kw) for k in range(n)]
+
+
+def refusals(now, name, n=MIN, tag="r", skip=(), **kw):
+    """The refusal lines of lines(now, name, n, tag): one second before each error line."""
+    return [refused(now - dt.timedelta(seconds=21 + 40 * k), name, f"{tag}-{k}", **kw) for k in range(n) if k not in skip]
 
 
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     alerts = da.render(root)
-    spec_r, spec_n = alerts.get(RECONCILE), alerts.get(da.NOT_READY)
-    da.check(spec_r is not None and spec_n is not None, f"{RECONCILE} and {da.NOT_READY} render")
-    if spec_r is None or spec_n is None:
+    spec_r = alerts.get(RECONCILE)
+    da.check(spec_r is not None, f"{RECONCILE} renders")
+    if spec_r is None:
         sys.exit(1)
-    where, nr = spec_r["where"], spec_n["where"]
+    where = spec_r["where"]
     thr = spec_r["threshold"]
     da.check(thr == 3 and spec_r["thresholdType"] == "above" and spec_r["interval"] == "15m",
              f"{RECONCILE}: threshold {thr} above 15m, as before")
@@ -79,65 +114,75 @@ def main():
             end = i + 1
             break
     old = where[:start - len(" AND ")] + where[end:]
-    da.check("controllerKind" not in old and "Reconciler error" in old, "the where without the exclusion is the old alert")
+    old_join = old + OLD_JOIN
+    da.check("controllerKind" not in old and "Reconciler error" in old, "the where without the exclusion is the alert before any exclusion")
     with da.DB(root) as db:
         now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
-        fresh = da.pulls(now, 10)          # 3 pulls, the latest 2.5 minutes ago
 
-        def case(rows, label, fires, nr_fires=None, n_lines=MIN, controls=True):
+        def case(rows, label, fires, n_lines=MIN):
             db.load(rows)
             base_n, n = db.count(old), db.count(where)
-            da.check(base_n >= thr, f"{label}: the old where counts {base_n} rows (a dated MIN of {n_lines} lines, at least {thr})")
+            da.check(base_n >= thr, f"{label}: without the exclusion the where counts {base_n} rows (a dated MIN of {n_lines} lines, at least {thr})")
             da.check((n >= thr) == fires, f"{label}: {n} rows, {'fires' if n >= thr else 'does not fire'}"
                      + ("" if (n >= thr) == fires else f", want {'fires' if fires else 'silent'}"))
-            if nr_fires is not None:
-                m = db.count(nr)
-                da.check((m >= 1) == nr_fires, f"{label}: definition-not-ready {m} rows, {'fires' if m else 'silent'}"
-                         + ("" if (m >= 1) == nr_fires else f", want {'fires' if nr_fires else 'silent'}"))
             return n
 
-        def pulled(name, status, reason, ts=fresh, ns=da.NS):
-            return [da.row(t, name, da.ready(status, reason)) for t in ts] if ns == da.NS else \
-                   [dict(da.row(t, name, da.ready(status, reason)), Body=json.dumps({"metadata": {"name": name, "namespace": ns, "generation": 1},
-                                                                                    "status": {"conditions": da.ready(status, reason), "observedGeneration": 1}})) for t in ts]
-
-        # fires-not: the six failed reasons
-        for r in da.FAILED_AT_2_13_136:
-            case(lines(now, "b3-smoke-a") + pulled("b3-smoke-a", "False", r), f"failed Ready {r}: reconcile-error", False, nr_fires=True)
-        # the live shape, ValuesSchemaMissing, with the long err text
+        # excluded: each failed reason core-provider logs
+        for r in FAILED_LOGGED:
+            case(lines(now, "b3-smoke-a") + refusals(now, "b3-smoke-a", reason=r), f"refused for {r}", False)
+        # the 2.13.153 observe-only line, in the exact shape of docs/internals/engine-log-lines.md at that tag
+        # (msg, keys and values as for any refusal; reason CreateWithheldByPolicy, verdict failed), and the
+        # illustrative provider-runtime error text it pairs with (the join does not read it). Excluded by the reconcileID join, with no text match.
+        obs_err = "cannot create: management policy is observe-only and the external resource does not exist"
+        case([line(now - dt.timedelta(seconds=20 + 40 * k), "obs-def", err=obs_err, rid=f"o-{k}") for k in range(MIN)]
+             + [refused(now - dt.timedelta(seconds=21 + 40 * k), "obs-def", f"o-{k}", reason="CreateWithheldByPolicy") for k in range(MIN)],
+             "an observe-only CreateWithheldByPolicy reconcile with its refusal line", False)
+        # control: the same window also holds errors that were not refused. They still fire, and only they are counted.
+        db.load([line(now - dt.timedelta(seconds=20 + 40 * k), "obs-def", err=obs_err, rid=f"o-{k}") for k in range(MIN)]
+                + [refused(now - dt.timedelta(seconds=21 + 40 * k), "obs-def", f"o-{k}", reason="CreateWithheldByPolicy") for k in range(MIN)]
+                + lines(now, "transient-def", tag="t"))
+        n, names = db.count(where), ch_names(db, where)
+        da.check(n == MIN and n >= thr and names == ["transient-def"],
+                 f"observe-only refusals beside non-refused errors: {n} rows counted, names {names}, still fires")
+        # the live shape of the error line, long err text
         long_err = ("observe failed: chart https://example.invalid/ (x) 3.14.0 has no values.schema.json at its root; "
                     "core-provider needs one to type the composition CRD: file does not exist")
-        case([line(now - dt.timedelta(seconds=20 + 40 * k), "b3-smoke-a", err=long_err) for k in range(MIN)] + pulled("b3-smoke-a", "False", "ValuesSchemaMissing"),
-             "the live line (ValuesSchemaMissing, long err)", False, nr_fires=True)
-        # one definition's failed lines beside another's
-        mixed = lines(now, "failing") + lines(now, "other") + pulled("failing", "False", "ValuesSchemaMissing") + pulled("other", "False", "Creating")
-        db.load(mixed)
-        n_all, n = db.count(old), db.count(where)
+        case([line(now - dt.timedelta(seconds=20 + 40 * k), "b3-smoke-a", err=long_err, rid=f"r-{k}") for k in range(MIN)]
+             + refusals(now, "b3-smoke-a"), "the live line (long err) with its refusal", False)
+        # the entry case: refusal and error in the same minute, before any definitions pull exists
+        same_min = now.replace(second=30, microsecond=0)
+        if same_min > now:
+            same_min -= dt.timedelta(minutes=1)
+        entry = [line(same_min - dt.timedelta(milliseconds=100 * k), "fresh-def", rid=f"e-{k}") for k in range(MIN)] \
+            + [refused(same_min - dt.timedelta(milliseconds=100 * k + 50), "fresh-def", f"e-{k}") for k in range(MIN)]
+        db.load(entry)
+        n_old, n_new = db.count(old_join), db.count(where)
+        da.check(n_old >= thr and n_new == 0,
+                 f"the entry case (refusal and error in the same minute, no pull): the 0.1.64 join counts {n_old} rows, the reconcileID exclusion {n_new}")
+        # partial: only some reconciles refused: the others are counted
+        db.load(lines(now, "d") + refusals(now, "d", skip=(0, 1)))
+        n = db.count(where)
+        da.check(n == 2, f"two of {MIN} error lines without a refusal are counted: {n}")
+        # one definition's refused lines beside another's transient errors
+        db.load(lines(now, "failing", tag="f") + refusals(now, "failing", tag="f") + lines(now, "other", tag="o"))
         names = ch_names(db, where)
+        n_all, n = db.count(old), db.count(where)
         da.check(n_all == 2 * MIN and n == MIN and names == ["other"],
-                 f"a failed and a Creating definition together: {n_all} lines before, {n} after, counted names {names}")
+                 f"refused and transient errors together: {n_all} lines before, {n} after, counted names {names}")
 
-        # negative controls: all still fire
-        case(lines(now, "b3-smoke-a", kind="Composition", service="some-composition-controller") + pulled("b3-smoke-a", "False", "ValuesSchemaMissing"),
-             "a composition controller's line, same namespace and name as a failed definition", True, nr_fires=True)
-        case(lines(now, "comp-1", kind="Composition", service="some-composition-controller"), "a composition controller's line, no definition", True)
-        case(lines(now, "b3-smoke-a", kind="CompositionDefinition", service="some-other-controller") + pulled("b3-smoke-a", "False", "ValuesSchemaMissing"),
-             "a CompositionDefinition-kind line by another controller still names the failed definition: left out too", False, nr_fires=True)
-        for status, r in (("False", "Creating"), ("False", "Deleting"), ("Unknown", "NotObserved"), ("True", "Available"),
-                          ("True", "ScaledToZero"), ("False", "SomeReasonAddedIn2_14"), ("Unknown", "SomeReasonAddedIn2_14"),
-                          ("Unknown", "ValuesSchemaMissing"), ("True", "Unavailable")):
-            case(lines(now, "plain-def") + pulled("plain-def", status, r), f"a definition with Ready={status} {r} (not a failed pair)", True)
-        case(lines(now, "plain-def"), "a definition with no pull at all", True)
-        case(lines(now, "plain-def") + pulled("plain-def", "False", "ValuesSchemaMissing", ts=[now - dt.timedelta(minutes=40 + 5 * k) for k in range(3)]),
-             "a definition whose failed pulls are all older than 35 minutes", True)
-        case(lines(now, "plain-def") + pulled("plain-def", "False", "ValuesSchemaMissing", ns="other-ns"), "a failed definition of the same name in another namespace", True)
-        case(lines(now, "plain-def", ns="other-ns") + pulled("plain-def", "False", "ValuesSchemaMissing"), "a line for the same name in another namespace", True)
-        recovered = pulled("plain-def", "False", "ValuesSchemaMissing", ts=[now - dt.timedelta(minutes=12.5), now - dt.timedelta(minutes=7.5)]) \
-            + pulled("plain-def", "True", "Available", ts=[now - dt.timedelta(minutes=2.5)])
-        case(lines(now, "plain-def") + recovered, "a definition failed earlier whose latest pull is Ready=True", True)
-        failing_now = pulled("plain-def", "True", "Available", ts=[now - dt.timedelta(minutes=12.5), now - dt.timedelta(minutes=7.5)]) \
-            + pulled("plain-def", "False", "ValuesSchemaMissing", ts=[now - dt.timedelta(minutes=2.5)])
-        case(lines(now, "plain-def") + failing_now, "a definition healthy earlier whose latest pull is failed", False, nr_fires=True)
+        # counted
+        case(lines(now, "d", tag="r") + refusals(now, "d", tag="other"),
+             "a refusal line of a different reconcileID", True)
+        case(lines(now, "d"), "no refusal line (a converging or transient error)", True)
+        case(lines(now, "d", kind="Composition", service="some-composition-controller") + refusals(now, "d"),
+             "a composition controller's line, even with a matching reconcileID", True)
+        case(lines(now, "d") + refusals(now, "d", verdict="converging"), "a refusal line whose verdict is not failed", True)
+        case(lines(now, "d") + refusals(now, "d", service="some-other-service"), "a refusal line from another service", True)
+        old_ref = [refused(now - dt.timedelta(minutes=21 + k), "d", f"r-{k}") for k in range(MIN)]
+        case(lines(now, "d") + old_ref, "refusal lines older than 20 minutes", True)
+        case([line(now - dt.timedelta(seconds=20 + 40 * k), "d", rid="") for k in range(MIN)]
+             + [refused(now - dt.timedelta(seconds=21 + 40 * k), "d", "") for k in range(MIN)],
+             "empty reconcileIDs never match", True)
         # the other exclusions of the alert are unchanged
         case(lines(now, "plain-def") + [line(now - dt.timedelta(seconds=5), "x", err="context canceled", kind="Composition")] * 3,
              "controller-runtime's own retries are still not counted, the rest are", True)

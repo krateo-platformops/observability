@@ -1,5 +1,5 @@
-# The core-provider release whose reason table the alerts read (docs/cd-ready-reasons.json at this
-# tag). hack/check-cd-ready-reasons.py holds the reason list of sre-krateo-definition-not-ready in
+# The core-provider release whose reason table (docs/cd-ready-reasons.json) and log-line contract
+# (docs/internals/engine-log-lines.md) the alerts read, both at this tag. hack/check-cd-ready-reasons.py holds the reason list of sre-krateo-definition-not-ready in
 # charts/krateo-observability/values.yaml to that table, and nothing else in this repository names a
 # core-provider version, so this is the one place to move it.
 #
@@ -7,4 +7,8 @@
 # converging, 3 healthy, 1 unevaluated. To move it: change the tag, run the check, and if it names a
 # reason, add that reason to the alert's list in the same pull request (or, for a failed one, leave it
 # out of the list: the check says which).
-tag: 2.13.136
+# Moved 2026-11-29 to 2.13.146: the release that logs `definition refused` (docs/internals/engine-log-lines.md),
+# which sre-krateo-composition-reconcile-error reads. The reason table is unchanged from 2.13.136 (12 Ready rows).
+tag: 2.13.153
+# Moved 2026-12-01 to 2.13.153: the release whose `definition refused` line also covers the observe-only
+# `CreateWithheldByPolicy` error (same message and keys). The reason table is unchanged (12 Ready rows).
