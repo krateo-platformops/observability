@@ -102,7 +102,7 @@ private ranges and therefore also to the gateway: that rule is the platform's to
 
 ## The child collector's side
 
-`otel-collector-daemonset` 0.1.44 has an optional `opentelemetry-collector.config.krateoGateway`
+`otel-collector-daemonset` 0.1.45 has an optional `opentelemetry-collector.config.krateoGateway`
 (`endpoint`, `runId`, `insecure`, `forwardOnly`). With `endpoint` empty (the default) nothing changes. With it set, the config gains an
 `otlp/gateway` exporter and a `metrics/gateway` pipeline (otlp in, memory limiter, a `resource/sandbox-run-id`
 processor that **upserts** `krateo.sandbox.run_id` when `runId` is set, batch, out): metrics only, and the child's own
@@ -113,7 +113,7 @@ A `runId` without an `endpoint` fails the render.
 
 The platform's sandbox runner installs release `sandbox-collector` of `otel-collector-daemonset` in the run namespace
 `bp-sbx-<runId>` on the host cluster itself, with `opentelemetry-collector.fullnameOverride: sandbox-collector`
-(`tests/fixtures/collector-sandbox-values.yaml`: the child gateway fixture plus that key and `forwardOnly`; without the
+(`tests/fixtures/collector-sandbox-values.yaml`: the child gateway fixture plus that key, `priorityClassName: ""` and `forwardOnly`; without the
 key the subchart names the Service `<release>-opentelemetry-collector`). The Service is therefore `sandbox-collector` (4317, 4318) and the
 pod carries `app.kubernetes.io/name=opentelemetry-collector` and `app.kubernetes.io/instance=sandbox-collector`, which
 is what the third NetworkPolicy peer selects. The sandboxed adapter's endpoint is
@@ -122,6 +122,11 @@ only when the adapter has not set them; a gRPC exporter uses `:4317`. The collec
 `krateoGateway.endpoint` and `runId` set, so a row arrives with `krateo.tenant`, `krateo.sandbox.run_id` and
 `krateo.blueprint`, each from the run namespace (annotation `krateo.io/tenant-username`, label
 `krateo.io/sandbox-run-id`, annotation `krateo.io/blueprint`).
+
+**Required runner value: `opentelemetry-collector.priorityClassName: ""`.** Since otel-collector-daemonset 0.1.44 the chart
+defaults that value to the node agent's PriorityClass `krateo-node-agent`, which exists only in daemonset mode; any
+`mode: deployment` install (this collector, a vcluster child) must set it to the empty string or the render fails
+naming it. `tests/fixtures/collector-sandbox-values.yaml` sets it.
 
 **The sandbox collector is forward-only: it writes to no ClickHouse.** The runner sets
 `opentelemetry-collector.config.krateoGateway.forwardOnly: true` (with `endpoint` and `runId`; the fixture has all three).

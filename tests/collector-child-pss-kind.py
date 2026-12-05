@@ -108,7 +108,7 @@ spec:
 
 
 def ch(q):
-    return kc("exec", "deploy/ch", "--", "sh", "-c", 'clickhouse-client -u otel_writer --password "$CLICKHOUSE_PASSWORD" -q "$1"', "x", q).strip()
+    return kc("exec", "deploy/ch", "--", "sh", "-c", 'clickhouse-client -u otel_writer --password="$CLICKHOUSE_PASSWORD" -q "$1"', "x", q).strip()
 
 
 def collector_pods():

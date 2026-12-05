@@ -1,4 +1,4 @@
-# The child collector with the gateway forwarding on (otel-collector-daemonset 0.1.44): exactly
+# The child collector with the gateway forwarding on (otel-collector-daemonset 0.1.45): exactly
 # tests/fixtures/collector-child-values.yaml plus opentelemetry-collector.config.krateoGateway. That file
 # is the default child and stays as it is; this one is the variant the sandbox provisioner configures. Read by
 # tests/collector-gateway-render.py and the end-to-end test .github/workflows/check-otel-gateway-e2e.yaml
@@ -7,6 +7,7 @@
 # namespace). runId: what the sandbox provisioner sets per run; the test's value matches the namespace label.
 opentelemetry-collector:
   mode: deployment
+  priorityClassName: ""   # no PriorityClass exists outside the node-agent mode (otel-collector-daemonset 0.1.44); the render fails without it
   presets:
     logsCollection: {enabled: false}
     hostMetrics: {enabled: false}
