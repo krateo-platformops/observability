@@ -103,7 +103,7 @@ private ranges and therefore also to the gateway: that rule is the platform's to
 ## The child collector's side
 
 `otel-collector-daemonset` 0.1.44 has an optional `opentelemetry-collector.config.krateoGateway`
-(`endpoint`, `runId`, `insecure`). With `endpoint` empty (the default) nothing changes. With it set, the config gains an
+(`endpoint`, `runId`, `insecure`, `forwardOnly`). With `endpoint` empty (the default) nothing changes. With it set, the config gains an
 `otlp/gateway` exporter and a `metrics/gateway` pipeline (otlp in, memory limiter, a `resource/sandbox-run-id`
 processor that **upserts** `krateo.sandbox.run_id` when `runId` is set, batch, out): metrics only, and the child's own
 `metrics` pipeline is untouched. `tests/fixtures/collector-child-gateway-values.yaml` is the variant the sandbox provisioner sets.
@@ -113,8 +113,8 @@ A `runId` without an `endpoint` fails the render.
 
 The platform's sandbox runner installs release `sandbox-collector` of `otel-collector-daemonset` in the run namespace
 `bp-sbx-<runId>` on the host cluster itself, with `opentelemetry-collector.fullnameOverride: sandbox-collector`
-(`tests/fixtures/collector-sandbox-values.yaml`: the child gateway fixture plus that one key; without it the subchart
-names the Service `<release>-opentelemetry-collector`). The Service is therefore `sandbox-collector` (4317, 4318) and the
+(`tests/fixtures/collector-sandbox-values.yaml`: the child gateway fixture plus that key and `forwardOnly`; without the
+key the subchart names the Service `<release>-opentelemetry-collector`). The Service is therefore `sandbox-collector` (4317, 4318) and the
 pod carries `app.kubernetes.io/name=opentelemetry-collector` and `app.kubernetes.io/instance=sandbox-collector`, which
 is what the third NetworkPolicy peer selects. The sandboxed adapter's endpoint is
 `OTEL_EXPORTER_OTLP_ENDPOINT=http://sandbox-collector:4318` with `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`, injected
@@ -122,6 +122,18 @@ only when the adapter has not set them; a gRPC exporter uses `:4317`. The collec
 `krateoGateway.endpoint` and `runId` set, so a row arrives with `krateo.tenant`, `krateo.sandbox.run_id` and
 `krateo.blueprint`, each from the run namespace (annotation `krateo.io/tenant-username`, label
 `krateo.io/sandbox-run-id`, annotation `krateo.io/blueprint`).
+
+**The sandbox collector is forward-only: it writes to no ClickHouse.** The runner sets
+`opentelemetry-collector.config.krateoGateway.forwardOnly: true` (with `endpoint` and `runId`; the fixture has all three).
+The rendered config then has the `otlp/gateway` exporter and nothing else: no `clickhouse*` exporter (so nothing that
+needs the host ClickHouse's credentials), one `metrics` pipeline (otlp, memory limiter, run id, batch, `otlp/gateway`)
+and no logs, traces or audit pipeline, because the gateway takes metrics only and logs or traces sent to the collector
+are dropped. The `logsCollection`, `hostMetrics` and `kubeletMetrics` presets must be off, `extraEnvs` must be `[]` (the
+default ones read the Secret `otel-clickhouse-credentials`, which a run namespace does not have, and the pod would not
+start; the render refuses them), and `forwardOnly` without an
+`endpoint` fails the render. Without the flag (the vcluster child shape above) the collector keeps writing its own logs
+and metrics to the child's ClickHouse and adds the `metrics/gateway` pipeline. A runner that installs the chart without
+the flag gets a collector that dials the host ClickHouse with the default credentials and crashes.
 
 ## What CI proves
 

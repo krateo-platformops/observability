@@ -602,36 +602,18 @@ def main():
               "CONTROL for the forged tenant: no row anywhere in otel_metrics_gauge has krateo.tenant=forged")
 
         # 13: the same-cluster shape. The platform's sandbox runner installs release `sandbox-collector` of
-        # otel-collector-daemonset in the run namespace itself, no vcluster. Its own ClickHouse exporters are pointed at a
-        # stand-in in that namespace (the default endpoint names the host's ClickHouse, which this test reads), so the
-        # only way a row of this emitter reaches the host table is the gateway.
+        # otel-collector-daemonset in the run namespace itself, no vcluster, with exactly the values in
+        # tests/fixtures/collector-sandbox-values.yaml (plus nothing here but the release name and namespace). It is
+        # forward-only (krateoGateway.forwardOnly): no ClickHouse exporter at all, so there is nothing for it to
+        # authenticate to, and the only way a row of this emitter reaches the host table is the gateway.
         info("same-cluster sandbox collector in bp-sbx-r1")
-        sb_ns, sb_ch = SBX["ns"], SBX["ch"]
-        sb_objs = [o for o in clickhouse_objects(sb_ns, {"password_sha256_hex": "0" * 64, "profile": "default"}, {"name": "unused", "key": "k"},
-                                                 {"k": "v"}, yaml, name=sb_ch) if o["kind"] in ("Service", "Deployment")]
-        sb_dep = next(o for o in sb_objs if o["kind"] == "Deployment")
-        sb_dep["spec"]["template"]["spec"]["containers"][0]["env"] = [
-            {"name": "CLICKHOUSE_USER", "value": "otel_writer"}, {"name": "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "value": "1"},
-            {"name": "CLICKHOUSE_PASSWORD", "value": "child"}]
-        sb_dep["spec"]["template"]["spec"]["containers"][0].pop("volumeMounts", None)
-        sb_dep["spec"]["template"]["spec"].pop("volumes", None)
-        for o in sb_objs + [
-                {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "otel-clickhouse-credentials", "namespace": sb_ns},
-                 "stringData": {"username": "otel_writer", "password": "child"}},
-                # the collector's trace load balancer resolves this name at start (the host has no tail sampler here)
-                {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "otel-collector-tailsampling-opentelemetry-collector", "namespace": SYS},
-                 "spec": {"clusterIP": "None", "selector": {"app": "ch"}, "ports": [{"port": 4317}]}}]:
-            apply(o)
-        kh("rollout", "status", f"deploy/{sb_ch}", "--timeout=240s", ns=sb_ns)
-        sb_ep = f"tcp://krateo-clickstack-clickhouse-clickhouse-headless.{sb_ns}.svc:9000"
+        sb_ns = SBX["ns"]
         helm("install", SBX["release"], str(root / "charts/otel-collector-daemonset"), ns=sb_ns,
-             *["-f", str(root / "tests/fixtures/collector-sandbox-values.yaml"),
-               "--set", f"opentelemetry-collector.config.exporters.clickhouse.endpoint={sb_ep}",
-               "--set", f"opentelemetry-collector.config.exporters.clickhouse/audit.endpoint={sb_ep}",
-               # the metrics pipelines write through clickhouse/metrics (collector chart 0.1.45): left at its default it dials the
-               # HOST's ClickHouse as otel_writer, which has no such user, and the collector crash-loops on "Authentication failed"
-               "--set", f"opentelemetry-collector.config.exporters.clickhouse/metrics.endpoint={sb_ep}",
-               "--wait", "--timeout", "300s"])
+             *["-f", str(root / "tests/fixtures/collector-sandbox-values.yaml"), "--wait", "--timeout", "300s"])
+        sb_cm = kh("get", "configmap", "-l", "app.kubernetes.io/instance=sandbox-collector", "-o", "json", ns=sb_ns, check_=False)
+        sb_cfg = "".join(c.get("data", {}).get("relay", "") for c in json.loads(sb_cm.stdout)["items"]) if sb_cm.returncode == 0 else ""
+        check(bool(sb_cfg) and "clickhouse" not in sb_cfg.lower() and "otlp/gateway" in sb_cfg,
+              "the sandbox collector's installed config names no ClickHouse exporter and forwards to otlp/gateway")
         sb_svc = kh("get", "svc", "sandbox-collector", "-o", "json", ns=sb_ns, check_=False)
         sb_pods = json.loads(kh("get", "pods", "-l", "app.kubernetes.io/instance=sandbox-collector", "-o", "json", ns=sb_ns).stdout)["items"]
         check(sb_svc.returncode == 0 and sorted(p["port"] for p in json.loads(sb_svc.stdout)["spec"]["ports"]) == [4317, 4318]

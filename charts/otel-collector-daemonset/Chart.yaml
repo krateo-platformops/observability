@@ -313,6 +313,12 @@ type: application
 # memory_limiter, resource/sandbox-run-id, batch -> otlp/gateway); runId, when set, is UPSERTED as
 # krateo.sandbox.run_id on what is forwarded, never on the child's own rows. Logs and traces are not
 # forwarded. runId without endpoint fails the render. tests/collector-gateway-render.py.
+# Also in 0.1.44: krateoGateway.forwardOnly (default false, no change to any render without it), for the per-run
+# sandbox collector, which must never write to a ClickHouse. true = the config keeps only the otlp/gateway exporter
+# and one `metrics` pipeline (otlp -> memory_limiter, run id, batch -> otlp/gateway); no clickhouse* exporter and no
+# logs, traces or audit pipeline (the gateway takes metrics only). Needs the endpoint, and the logsCollection,
+# hostMetrics and kubeletMetrics presets off and extraEnvs without the CH_USERNAME / CH_PASSWORD Secret reads (the
+# sandbox fixture sets extraEnvs: []), or the render fails.
 # 0.1.45: every METRICS pipeline writes through a second, named clickhouse exporter, clickhouse/metrics, whose
 # connection carries materialized_views_ignore_errors=1 (connection_params), so a metric insert no longer fails
 # when a materialized view on a metric table breaks (the billing views of krateo-observability 0.1.80). The logs,

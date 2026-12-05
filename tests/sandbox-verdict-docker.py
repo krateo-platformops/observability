@@ -169,6 +169,9 @@ def self_test():
     t("literal of two tuples", lit([("a.b", "count", "gauge"), ("c", "1", "counter")]) == "[('a.b','count','gauge'),('c','1','counter')]")
     t("literal escapes a quote and a backslash", lit([("a'b", "x\\y", "gauge")]) == "[('a\\'b','x\\\\y','gauge')]")
     t("literal of nothing is []", lit([]) == "[]")
+    t("a password that starts with a dash is one --password= argument, not an option of its own",
+      "--password=-abc_" in client_argv("c", "u", "-abc_", (), "SELECT 1") and "-abc_" not in client_argv("c", "u", "-abc_", (), "SELECT 1")
+      and client_argv("c", "u", "", (), "SELECT 1").count("--password=") == 1)
     tb, r = row("otel_metrics_sum", "run1", "s", "n", "1", "counter", dt.datetime(2026, 11, 30, 12, 0, 0))
     t("a sum row is cumulative-by-default only when asked, monotonic, with the run key",
       tb == "otel_metrics_sum" and r["AggregationTemporality"] == 2 and r["IsMonotonic"] is True
@@ -251,7 +254,7 @@ class Server:
         self.name, self.port, self.pws = name, port, pws
 
     def cli(self, sql, user="default", pw="", stdin=None, settings=()):
-        cmd = ["docker", "exec", "-i", self.name, "clickhouse-client", "--user", user, "--password", pw, *settings, "-q", sql]
+        cmd = client_argv(self.name, user, pw, settings, sql)
         p = subprocess.run(cmd, input=stdin, capture_output=True, text=True)
         m = re.search(r"Code: (\d+)", p.stderr)
         return (True, p.stdout.strip()) if p.returncode == 0 else (False, m.group(1) if m else p.stderr[:200])
@@ -313,6 +316,13 @@ def verdict_case(srv, validator, name, run, rows, declared, deadline, want, reas
     if health_want is not None:
         check(got["health"] == health_want, f"{name}: health = {health_want} (got {got['health']})")
     return got
+
+
+def client_argv(container, user, pw, settings, sql):
+    """The clickhouse-client command. The password goes as --password=<pw>, one argument: the passwords are
+    secrets.token_urlsafe(24), which starts with '-' one time in 64, and `--password -abc` makes the client read
+    -abc as an option (error 552, UNRECOGNIZED_ARGUMENTS), which failed one user's check at random."""
+    return ["docker", "exec", "-i", container, "clickhouse-client", "--user", user, f"--password={pw}", *settings, "-q", sql]
 
 
 def start(root, chc):
@@ -670,7 +680,7 @@ def check_scope(srv, NOW, T):
                       ("a self-join", "SELECT count() FROM default.otel_metrics_histogram a, default.otel_metrics_histogram b WHERE a.MetricName = b.MetricName AND a.MetricName = 'http.server.duration'")):
         got = srv.cli(sql, u, k)
         check(got[0] is False or got[1] in (as_sbx[1], "0"), f"{u}: {what} does not get around the filter ({got})")
-    for other in ("snowplow_reader", "analyst", "mcp_reader", "hyperdx"):
+    for other in ("snowplow_reader", "analyst", "mcp_reader", "hyperdx", "portal_rollup", "slo_rollup"):
         got = srv.cli("SELECT count() FROM default.otel_metrics_histogram", other, srv.pws[other])
         check(got == total, f"{other}: the row filter is not its own: sees all {total[1]} histogram rows (got {got})")
     for t in ("otel_metrics_gauge", "otel_metrics_sum"):
