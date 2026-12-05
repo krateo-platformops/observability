@@ -49,7 +49,7 @@ PID = os.getpid()
 NET, CH_NAME, FAKE_NAME = f"llm-writer-net-{PID}", f"llm-writer-ch-{PID}", f"llm-writer-fake-{PID}"
 FAKE_ALIAS = "showback-fake"
 
-DDL_GRANT = "GRANT CREATE VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes) ON default.otel_logs"
+DDL_GRANT = "GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes, TraceId, SpanId) ON default.otel_logs"
 failures = []
 
 
@@ -94,14 +94,17 @@ OLD = "2026-12-05 "                      # the day of every row below, UTC
 W = lambda hm, s=10: f"{OLD}{hm}:{s:02d}.000000000"  # noqa: E731
 
 
-def line(when, owner, cost, service="krateo-agent-gateway"):
+def line(when, owner, cost, service="krateo-agent-gateway", tid="", sid="", tokens=None):
     la = {}
+    if tokens:
+        la.update(tokens)
     if owner is not None:
         la["owner"] = owner
     if cost is not None:
         la["cost_usd"] = cost
     la["tenant"] = "ignored-by-the-writer"
-    return {"Timestamp": when, "ServiceName": service, "SeverityText": "INFO", "Body": "request", "LogAttributes": la}
+    return {"Timestamp": when, "ServiceName": service, "SeverityText": "INFO", "Body": "request", "LogAttributes": la,
+            "TraceId": tid, "SpanId": sid}
 
 
 ROWS = [
@@ -112,8 +115,20 @@ ROWS = [
     # window 09:55: alice 0.25, and three priced lines whose cost is not usable
     line(W("09:56"), "alice", "0.25"), line(W("09:57"), "alice", "abc"), line(W("09:58"), "alice", "-1"),
     line(W("09:59"), "alice", "nan"),
+    # window 09:55 also: two priced-at-zero lines (a model outside the cost catalog), one with an owner, one without;
+    # a 0 is unpriced: never posted, counted as unpriced
+    line(W("09:59", 20), "alice", "0", tokens={"tokens_in": "12"}), line(W("09:59", 30), "", "0.0", tokens={"gen_ai.usage.input_tokens": "5"}),
+    # a model line with no cost at all and tokens: the view lets it through, the job counts it as unpriced
+    line(W("09:59", 35), "alice", None, tokens={"tokens_in": "7"}),
+    # a refusal (403): cost "0", no tokens. Not a model call: not posted, not warned, counted in the summary
+    line(W("09:59", 40), "alice", "0"), line(W("09:59", 45), "alice", "0", tokens={"tokens_in": "0"}),
     # window 09:50: an owner with a quote and a non-ASCII character
     line(W("09:52"), 'o"wner é', "0.5"),
+    # window 09:40: one call exported twice (same TraceId and SpanId, an OTLP retry) counts once; two id-less lines with
+    # the same cost both count; a line with a TraceId and no SpanId is not merged with its twin either
+    line(W("09:41"), "dave", "0.4", tid="t1", sid="s1"), line(W("09:41", 5), "dave", "0.4", tid="t1", sid="s1"),
+    line(W("09:42"), "dave", "0.01"), line(W("09:42"), "dave", "0.01"),
+    line(W("09:43"), "dave", "0.03", tid="t2"), line(W("09:43"), "dave", "0.03", tid="t2"),
     # window 09:35, the oldest of the six
     line(W("09:36"), "bob", "2.0"),
     # not in any record: before the 6 windows, the open window, another service, unpriced, an empty cost
@@ -141,9 +156,9 @@ def body(recs):
 
 
 T = ts(2026, 12, 5, 9, 35)
-EXPECT = [rec("bob", T, 2), rec('o"wner é', T + 900, 0.5), rec("alice", T + 1200, 0.25),
+EXPECT = [rec("bob", T, 2), rec("dave", T + 300, 0.48), rec('o"wner é', T + 900, 0.5), rec("alice", T + 1200, 0.25),
           rec("alice", T + 1500, 0.35), rec("bob", T + 1500, 1.5)]
-EXPECT_NEXT = [rec('o"wner é', T + 900, 0.5), rec("alice", T + 1200, 0.25), rec("alice", T + 1500, 0.35),
+EXPECT_NEXT = [rec("dave", T + 300, 0.48), rec('o"wner é', T + 900, 0.5), rec("alice", T + 1200, 0.25), rec("alice", T + 1500, 0.35),
                rec("bob", T + 1500, 1.5), rec("alice", T + 1800, 5)]
 
 
@@ -319,7 +334,7 @@ def main():
         for f in ("otel_traces.sql", "krateo_audit.sql"):  # real tables, so a refusal below is ACCESS_DENIED and not UNKNOWN_TABLE
             check(ch(port, (ROOT / "tests/fixtures" / f).read_text())[0], f"[ch] (setup) default.{f[:-4]}")
         payload = "\n".join(json.dumps(r) for r in ROWS)
-        check(ch(port, "INSERT INTO default.otel_logs (Timestamp, ServiceName, SeverityText, Body, LogAttributes) FORMAT JSONEachRow\n"
+        check(ch(port, "INSERT INTO default.otel_logs (Timestamp, ServiceName, SeverityText, Body, LogAttributes, TraceId, SpanId) FORMAT JSONEachRow\n"
                  + payload)[0], f"[ch] (setup) {len(ROWS)} gateway lines inserted")
 
         all_users = {**{u: k for u, k in pws.items() if u != "default"}, "default": "",
@@ -340,17 +355,32 @@ def main():
 
         # No ClickHouse restart: the next scheduled pass's initContainer builds the view, and the writer then posts.
         rc, logs, err = run_ddl()
-        check(rc == 0 and [l.get("msg") for l in logs] == ["view ready"], f"INIT once otel_logs exists: the view is created, exit 0 ({rc}, {[l.get('msg') for l in logs]})")
+        check(rc == 0 and [l.get("msg") for l in logs] == ["view ready"], f"INIT once otel_logs exists: the view is created, exit 0 ({rc}, {[l.get('msg') for l in logs]} {[l.get('error') for l in logs]})")
         rc, logs, err = run_ddl()
-        check(rc == 0, "INIT again: IF NOT EXISTS, exit 0")
+        check(rc == 0, "INIT again: CREATE OR REPLACE with the same definition, exit 0")
         check(ch(port, "EXISTS TABLE llm_usage.gateway_cost") == (True, "1"), "[ch] the view exists, with no ClickHouse restart")
         ok, show = ch(port, "SHOW CREATE VIEW llm_usage.gateway_cost")
         flat = " ".join(show.replace("\\n", " ").split())
         check(ok and "DEFINER = llm_usage_ddl SQL SECURITY DEFINER" in flat and "DEFINER = default" not in flat,
               "[ch] the view is DEFINER = llm_usage_ddl SQL SECURITY DEFINER (not default)")
         print("     " + flat[:420])
-        check(ok and "TimestampTime" in flat and "owner" in flat and "cost_usd" in flat and "Body" not in flat.split("AS SELECT")[-1].split("FROM")[0],
-              "[ch] the view selects TimestampTime, owner, cost_usd and nothing else")
+        check(ok and "TimestampTime" in flat and "owner" in flat and "cost_usd" in flat and "input_tokens" in flat and "TraceId" in flat and "SpanId" in flat and "Body" not in flat.split("AS SELECT")[-1].split("FROM")[0],
+              "[ch] the view selects TimestampTime, owner, cost_usd, input_tokens, TraceId, SpanId and nothing else")
+
+        # An upgrade from writer 0.1.0: the view has its old three-column shape. The new initContainer replaces it by itself
+        # (CREATE OR REPLACE VIEW, which needs DROP VIEW on llm_usage.*), and the writer's grant on the view still holds.
+        old_view = ("CREATE OR REPLACE VIEW llm_usage.gateway_cost DEFINER = CURRENT_USER SQL SECURITY DEFINER AS "
+                    "SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['cost_usd'] AS cost_usd FROM default.otel_logs "
+                    "WHERE ServiceName = 'krateo-agent-gateway' AND LogAttributes['cost_usd'] != '' SETTINGS optimize_functions_to_subcolumns = 0")
+        check(ch(port, old_view, "llm_usage_ddl", pws["llm_usage_ddl"])[0], "[ch] (setup) the view in its chart 0.1.0 shape, three columns")
+        ok, show_old = ch(port, "SHOW CREATE VIEW llm_usage.gateway_cost")
+        check(ok and "TraceId" not in show_old and "input_tokens" not in show_old, "[ch] the 0.1.0 view has no TraceId, SpanId or input_tokens")
+        rc, logs, err = run_ddl()
+        ok, show_new = ch(port, "SHOW CREATE VIEW llm_usage.gateway_cost")
+        check(rc == 0 and [l.get("msg") for l in logs] == ["view ready"] and ok and "TraceId" in show_new and "SpanId" in show_new and "input_tokens" in show_new,
+              f"upgrade from 0.1.0: the initContainer replaces the old view by itself, exit 0, now exposing TraceId, SpanId, input_tokens ({rc}, {[l.get('error') for l in logs]})")
+        check(ch(port, "SELECT count() FROM llm_usage.gateway_cost", "llm_usage_writer", pws["llm_usage_writer"])[0],
+              "[ch] after the replace llm_usage_writer still reads the view (its grant is on the name)")
 
         s1 = snapshot()
         check(s1 == s0, f"[ch] every pre-existing user's otel_logs row count AND SHOW GRANTS are unchanged by the view and the two new users ({len(s0)} users)")
@@ -361,27 +391,41 @@ def main():
         # The DDL user: its grants are EXACTLY the one statement, and it can do nothing else.
         d, dk = "llm_usage_ddl", pws["llm_usage_ddl"]
         ok, out = ch(port, "SHOW GRANTS", d, dk)
-        check(ok and sorted(out.splitlines()) == sorted(["GRANT CREATE VIEW ON llm_usage.* TO llm_usage_ddl",
-                                                         "GRANT SELECT(LogAttributes, ServiceName, TimestampTime) ON default.otel_logs TO llm_usage_ddl"]),
-              f"[ch] llm_usage_ddl: SHOW GRANTS is exactly CREATE VIEW on llm_usage.* and SELECT on three columns of otel_logs ({out.splitlines()})")
-        for g, want in (("CREATE VIEW ON llm_usage.*", "1"), ("SELECT(TimestampTime) ON default.otel_logs", "1"),
+        check(ok and sorted(out.splitlines()) == sorted(["GRANT CREATE VIEW, DROP VIEW ON llm_usage.* TO llm_usage_ddl",
+                                                         "GRANT SELECT(LogAttributes, ServiceName, SpanId, TimestampTime, TraceId) ON default.otel_logs TO llm_usage_ddl"]),
+              f"[ch] llm_usage_ddl: SHOW GRANTS is exactly CREATE VIEW and DROP VIEW on llm_usage.* and SELECT on five columns of otel_logs ({out.splitlines()})")
+        for g, want in (("CREATE VIEW ON llm_usage.*", "1"), ("DROP VIEW ON llm_usage.*", "1"), ("DROP VIEW ON default.*", "0"), ("DROP TABLE ON llm_usage.*", "0"), ("DROP TABLE ON default.*", "0"), ("SELECT(TimestampTime) ON default.otel_logs", "1"),
                         ("SELECT(LogAttributes) ON default.otel_logs", "1"), ("SELECT(ServiceName) ON default.otel_logs", "1"),
-                        ("SELECT(Body) ON default.otel_logs", "0"), ("SELECT(TraceId) ON default.otel_logs", "0"),
+                        ("SELECT(Body) ON default.otel_logs", "0"), ("SELECT(TraceId) ON default.otel_logs", "1"), ("SELECT(SpanId) ON default.otel_logs", "1"),
+                        ("SELECT(ResourceAttributes) ON default.otel_logs", "0"),
                         ("SELECT ON default.otel_logs", "0"), ("SELECT ON default.otel_traces", "0"), ("CREATE VIEW ON default.*", "0"),
-                        ("CREATE TABLE ON llm_usage.*", "0"), ("CREATE DATABASE ON *.*", "0"), ("DROP VIEW ON llm_usage.*", "0"),
+                        ("CREATE TABLE ON llm_usage.*", "0"), ("CREATE DATABASE ON *.*", "0"),
                         ("INSERT ON default.otel_logs", "0"), ("SELECT ON system.query_log", "0"), ("SELECT ON default.krateo_audit", "0")):
             check(ch(port, f"CHECK GRANT {g}", d, dk) == (True, want), f"[ch] llm_usage_ddl: CHECK GRANT {g} = {want}")
         for sql, what in (("SELECT Body FROM default.otel_logs LIMIT 1", "reading Body"), ("CREATE VIEW default.v AS SELECT TimestampTime FROM default.otel_logs", "a view outside llm_usage"),
                           ("CREATE VIEW llm_usage.v2 AS SELECT Body FROM default.otel_logs", "a view reading a column it has no grant on"),
-                          ("CREATE DATABASE other", "CREATE DATABASE"), ("DROP VIEW llm_usage.gateway_cost", "DROP VIEW"),
+                          ("CREATE DATABASE other", "CREATE DATABASE"), ("DROP DATABASE llm_usage", "DROP DATABASE"),
                           ("CREATE VIEW llm_usage.v3 DEFINER = default SQL SECURITY DEFINER AS SELECT TimestampTime FROM default.otel_logs", "a view defined as `default`")):
             got = ch(port, sql, d, dk)
             check(got[0] is False and got[1] in ("497", "164"), f"[ch] llm_usage_ddl refused ({got[1]}): {what}")
+        # The one security property of DROP VIEW on llm_usage.*: it reaches nothing outside llm_usage. The targets are REAL
+        # objects (a view the admin creates, and the existing otel_logs table), so a refusal is ACCESS_DENIED (497), never
+        # UNKNOWN_TABLE (60), and each still exists, with its rows, afterwards.
+        check(ch(port, "CREATE VIEW default.dedup_probe_v AS SELECT TimestampTime FROM default.otel_logs")[0], "[ch] (setup) a real view outside llm_usage, default.dedup_probe_v")
+        for sql, what in (("DROP VIEW default.dedup_probe_v", "DROP VIEW on a real view outside llm_usage"),
+                          ("DROP TABLE default.dedup_probe_v", "DROP TABLE on that view"),
+                          ("DROP TABLE default.otel_logs", "DROP TABLE on a real table outside llm_usage")):
+            check(ch(port, sql, d, dk) == (False, "497"), f"[ch] llm_usage_ddl: {what} is refused with 497 ACCESS_DENIED")
+        check(ch(port, "EXISTS TABLE default.dedup_probe_v") == (True, "1") and ch(port, "EXISTS TABLE default.otel_logs") == (True, "1")
+              and ch(port, "SELECT count() FROM default.otel_logs") == (True, str(len(ROWS))),
+              "[ch] and the view and otel_logs still exist, otel_logs with all its rows")
+        check(ch(port, "DROP VIEW default.dedup_probe_v")[0], "[ch] (cleanup) the probe view")
         check(ch(port, "EXISTS TABLE llm_usage.v2") == (True, "0") and ch(port, "EXISTS TABLE llm_usage.v3") == (True, "0"), "[ch] and nothing was created by them")
         u, k = "llm_usage_writer", pws["llm_usage_writer"]
         check(ch(port, "SHOW GRANTS", u, k) == (True, "GRANT SELECT ON llm_usage.gateway_cost TO llm_usage_writer"),
               "[ch] llm_usage_writer: SHOW GRANTS is exactly one line, SELECT on llm_usage.gateway_cost")
-        priced = [r for r in ROWS if r["ServiceName"] == "krateo-agent-gateway" and r["LogAttributes"].get("cost_usd")]
+        priced = [r for r in ROWS if r["ServiceName"] == "krateo-agent-gateway"
+                  and any(r["LogAttributes"].get(k) for k in ("cost_usd", "tokens_in", "gen_ai.usage.input_tokens"))]
         check(ch(port, "SELECT count() FROM llm_usage.gateway_cost", u, k) == (True, str(len(priced))),
               f"[ch] llm_usage_writer reads the view: {len(priced)} priced gateway lines of {len(ROWS)} rows")
         check(ch(port, "SELECT count() FROM llm_usage.gateway_cost WHERE owner = 'alice'", u, k)[0], "[ch] and filters it")
@@ -410,7 +454,7 @@ def main():
         reqs = requests_seen()
         check(rc == 0 and len(reqs) == 1, f"pass 1: exit 0, one POST (exit {rc}, {len(reqs)} requests)")
         r0 = reqs[0] if reqs else {}
-        check(r0.get("body") == body(EXPECT), "pass 1: the body is exactly the 5 expected records, one array, in this order")
+        check(r0.get("body") == body(EXPECT), "pass 1: the body is exactly the 6 expected records, one array, in this order")
         if r0.get("body") != body(EXPECT):
             g, w = str(r0.get("body")), body(EXPECT)
             i = next((i for i, (a, b) in enumerate(zip(g, w)) if a != b), min(len(g), len(w)))
@@ -438,9 +482,27 @@ def main():
         bad = [l for l in logs if l.get("msg") == "unusable cost"]
         check(len(bad) == 1 and bad[0].get("window_start") == iso(T + 1200) and bad[0].get("lines") == 3,
               f"pass 1: the 3 unusable costs of 09:55 are counted and logged ({bad})")
+        zero = [l for l in logs if l.get("msg") == "unpriced"]
+        check(len(zero) == 1 and zero[0].get("window_start") == iso(T + 1200) and zero[0].get("lines") == 3 and zero[0].get("level") == "warn"
+              and zero[0].get("reason") == "cost_usd 0 means the model was not priced",
+              f"pass 1: the 3 token-bearing 0-or-absent-cost lines of 09:55 are warned as unpriced, not as unusable, and not in a record; the 2 refusals (0, no tokens) are not warned ({zero})")
+        dups = [l for l in logs if l.get("msg") == "duplicate lines"]
+        check(len(dups) == 1 and dups[0].get("window_start") == iso(T + 300) and dups[0].get("lines") == 1 and dups[0].get("level") == "warn"
+              and dups[0].get("reason") == "same TraceId and SpanId",
+              f"pass 1: the one repeated (TraceId, SpanId) of 09:40 is posted once and logged as 1 duplicate line; the id-less pair and the SpanId-less pair both count (dave 0.48) ({dups})")
         done = [l for l in logs if l.get("msg") == "posted"]
-        check(len(done) == 1 and done[0].get("records") == 5 and done[0].get("unattributable_lines") == 2 and done[0].get("http_status") == 202,
-              f"pass 1: 'posted' says 5 records, 2 unattributable lines, 202 ({done})")
+        # Expected counts, derived from the fixture lines in the 6 windows 09:35-10:05 (23 lines in range; the 2 of
+        # 10:05, the older ones, another service and the empty-cost rows are not in the view or the range):
+        #   records 6: bob 09:35, dave 09:40, o"wner 09:50, alice 09:55, alice 10:00, bob 10:00.
+        #   unattributable 2: the two 10:00 lines with an empty or missing owner and a usable cost (0.7, 0.3).
+        #   unpriced 3 (09:55): alice cost "0" + tokens_in 12; owner-less cost "0.0" + gen_ai.usage.input_tokens 5;
+        #                       alice with no cost + tokens_in 7.
+        #   not_model_call 2 (09:55): alice cost "0" with no tokens; alice cost "0" with tokens_in "0" (not > 0).
+        #   unusable 3 (09:55): "abc", "-1", "nan".
+        #   duplicates 1 (09:40): the second line of the pair with TraceId t1 and SpanId s1; the two id-less 0.01 lines
+        #                         and the two lines with TraceId t2 and no SpanId are not merged.
+        check(len(done) == 1 and done[0].get("unpriced_lines") == 3 and done[0].get("not_model_call_lines") == 2 and done[0].get("unusable_cost_lines") == 3 and done[0].get("duplicate_lines") == 1 and done[0].get("lines") == 23 and done[0].get("records") == 6 and done[0].get("unattributable_lines") == 2 and done[0].get("http_status") == 202,
+              f"pass 1: 'posted' says 6 records, 2 unattributable lines, 202 ({done})")
 
         rc, logs, err = run_writer()
         reqs2 = requests_seen()
@@ -511,9 +573,9 @@ def main():
         def ledger():
             return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{fake_port}/ledger", timeout=5).read())
         before = ledger()
-        check(len(before) == 6 and len({r["windowStart"] + r["tenant"] for r in before.values()}) == 6,
+        check(len(before) == 7 and len({r["windowStart"] + r["tenant"] for r in before.values()}) == 7,
               f"the ledger holds one record per (owner, window) over all passes so far, none twice ({len(before)})")
-        check(ch(port, "INSERT INTO default.otel_logs (Timestamp, ServiceName, SeverityText, Body, LogAttributes) FORMAT JSONEachRow\n"
+        check(ch(port, "INSERT INTO default.otel_logs (Timestamp, ServiceName, SeverityText, Body, LogAttributes, TraceId, SpanId) FORMAT JSONEachRow\n"
                  + json.dumps(line(W("10:03", 30), "alice", "1.0")))[0], "[ch] (setup) a late line for alice in 10:00")
         set_scenario(validate=True)
         rc, logs, err = run_writer()

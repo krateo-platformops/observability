@@ -567,7 +567,11 @@ type: application
 # WORM trail). The host collectors' METRICS exporter alone sends the same setting for its own connection
 # (otel-collector-daemonset 0.1.47 and otel-collector-deployment 0.3.26, connection_params). Rendered against 0.1.83
 # (tests/clickstack-render.py section 6): that user, Secret, env entry, profile and six startup scripts, nothing else; tests/billing-views-docker.py runs the views, the exclusions and the broken-target cases on 26.10.3.7.
-version: 0.1.85
+# 0.1.86: the ClickHouse user llm_usage_ddl may also read the columns TraceId and SpanId of otel_logs and DROP VIEW in llm_usage (its one
+# grant statement is now CREATE VIEW, DROP VIEW ON llm_usage.* and SELECT(TimestampTime, ServiceName, LogAttributes, TraceId, SpanId)), so krateo-llm-usage-writer 0.1.1 (whose initContainer runs CREATE OR REPLACE VIEW, which needs DROP VIEW) can expose the
+# call identity in its view and count each gateway call once, whatever an at-least-once OTLP export retry re-delivers. Nothing
+# else changes: the ClickHouseCluster spec differs in that one query string (ClickHouse rolls once, like any users.d change).
+version: 0.1.86
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

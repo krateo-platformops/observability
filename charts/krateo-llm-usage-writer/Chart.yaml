@@ -16,7 +16,21 @@ type: application
 # they are counted per window in a structured log line. The token is a projected ServiceAccount token
 # (audience showback, 3600 s) read from its file on every request. 401/403 and other 4xx stop the run
 # (exit non-zero); 5xx, 408, 429 and connection errors are retried with bounded backoff, then exit non-zero.
-version: 0.1.0
+# 0.1.1: a cost_usd of 0 is UNPRICED, not a free call. The gateway prices a model outside its cost catalog at 0 with
+# no error, so 0 and an absent cost both mean "not priced". The usable-cost test is now a finite number > 0 (was >= 0), so
+# a 0-cost line is never posted as a 0 USD record; lines of exactly 0 are counted per window and logged as "unpriced"
+# (reason "cost_usd 0 means the model was not priced"), and the "posted" and "nothing to send" lines carry unpriced_lines.
+# "unusable cost" stays for text, negative and non-finite values. "Unpriced" needs MODEL TOKENS (tokens_in, the chart's
+# access-log field, or gen_ai.usage.input_tokens, > 0) with a cost of 0 or none: a refusal (403) also carries cost "0" but
+# no tokens, a true zero, so it is not posted, not warned, and counted as not_model_call_lines in the summary. The view now
+# also exposes input_tokens and lets a line through when it has a cost OR tokens (both attributes live in LogAttributes, so
+# llm_usage_ddl's column grant already covers them).
+# The writer also counts each gateway call once, keyed by (TraceId, SpanId): the view gains those two columns, and rows with
+# the same non-empty pair count once per read range, so an at-least-once OTLP export retry never bills a call twice (a row
+# with an empty TraceId or SpanId is never merged). Duplicates are logged per window as "duplicate lines" (reason "same
+# TraceId and SpanId") and totalled as duplicate_lines. The initContainer now runs CREATE OR REPLACE VIEW, so a 0.1.0 view is replaced
+# by the next pass with no manual step (llm_usage_ddl gains DROP VIEW on llm_usage.* only). Needs krateo-observability >= 0.1.86 (llm_usage_ddl may read TraceId and SpanId).
+version: 0.1.1
 keywords:
   - llm
   - usage
@@ -26,5 +40,5 @@ keywords:
 sources:
   - https://github.com/krateo-platformops/observability
 annotations:
-  krateo.io/requires-krateo-observability: ">= 0.1.83"
-  krateo.io/requires-krateo-observability-reason: "Below 0.1.83 krateo-observability does not create the ClickHouse users llm_usage_writer and llm_usage_ddl, their Secrets or the llm_usage database, so the CronJob cannot log in and has nowhere to create its view."
+  krateo.io/requires-krateo-observability: ">= 0.1.86"
+  krateo.io/requires-krateo-observability-reason: "Below 0.1.86 the ClickHouse user llm_usage_ddl (created in 0.1.83) cannot read the columns TraceId and SpanId of otel_logs, so the view the CronJob needs cannot be created."

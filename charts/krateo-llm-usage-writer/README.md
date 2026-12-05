@@ -15,7 +15,7 @@ ClickHouse access and what is and is not in the ledger are in
 
 The pod mounts a projected token (audience `showback`, 3600 s) at `/var/run/secrets/showback/token`; the
 script reads it again for every request. It runs on the ClickHouse client image, like
-`krateo-portal-rollup`, and needs `krateo-observability` >= 0.1.83 (the users `llm_usage_writer` and `llm_usage_ddl`, their Secrets and the `llm_usage` database; declared in `Chart.yaml`). An initContainer creates the view as `llm_usage_ddl`.
+`krateo-portal-rollup`, and needs `krateo-observability` >= 0.1.86 (the users `llm_usage_writer` and `llm_usage_ddl`, their Secrets and the `llm_usage` database, and `llm_usage_ddl`'s read of `TraceId` and `SpanId`; declared in `Chart.yaml`). An initContainer creates the view as `llm_usage_ddl`.
 
 ## Values
 
@@ -33,3 +33,18 @@ script reads it again for every request. It runs on the ClickHouse client image,
 
 `helm unittest charts/krateo-llm-usage-writer` runs the render and schema tests;
 `python3 tests/llm-usage-writer-docker.py .` runs the script against a real ClickHouse and a fake showback.
+
+## Unpriced lines
+
+A line with model tokens (`tokens_in` or `gen_ai.usage.input_tokens` > 0) and a `cost_usd` of 0 or none means the model was
+not priced (a model outside the gateway's cost catalog prices at 0 with no error); it is not a free call. The view lets a
+line through when it has a cost or tokens, so the job sees both forms. It counts them per window, logs a `warn` line
+`unpriced` (reason "cost_usd 0 means the model was not priced") and never posts them. A 0 cost with no tokens is a request
+refused before any model (a 403): not a model call, not posted, not warned, counted as `not_model_call_lines` in the
+summary. A cost that is text, negative or not finite is logged apart as `unusable cost`.
+
+## One call, one count
+
+The view also exposes `TraceId` and `SpanId`. Rows with the same non-empty pair count once (an at-least-once OTLP
+export retry cannot bill a call twice); a row with an empty `TraceId` or `SpanId` is never merged with another. Dropped
+duplicates are logged per window as `duplicate lines` (reason "same TraceId and SpanId").

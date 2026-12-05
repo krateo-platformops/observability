@@ -212,14 +212,14 @@ tests:
             name: showback-token
             mountPath: /var/run/secrets/showback
             readOnly: true
-  - it: the DDL script creates a definer-security view as CURRENT_USER, over three columns, and logs a missing otel_logs
+  - it: the DDL script creates a definer-security view as CURRENT_USER, over five columns, and logs a missing otel_logs
     set:
       enabled: true
     template: configmap-scripts.yaml
     asserts:
       - matchRegex:
           path: data["ddl.sh"]
-          pattern: 'CREATE VIEW IF NOT EXISTS \$CH_VIEW DEFINER = CURRENT_USER SQL SECURITY DEFINER AS'
+          pattern: 'CREATE OR REPLACE VIEW \$CH_VIEW DEFINER = CURRENT_USER SQL SECURITY DEFINER AS'
       - notMatchRegex:
           path: data["ddl.sh"]
           pattern: 'DEFINER = default'
@@ -248,6 +248,60 @@ tests:
       - notMatchRegex:
           path: data["run.sh"]
           pattern: 'recordId|record_id'
+  - it: the script treats a cost of 0 as unpriced, counts and logs it apart from unusable, and never posts it
+    set:
+      enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: "V='c IS NOT NULL AND isFinite\\(c\\) AND c > 0'"
+      - notMatchRegex:
+          path: data["run.sh"]
+          pattern: 'c >= 0'
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'log warn "unpriced" .*cost_usd 0 means the model was not priced'
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'log warn "unusable cost"'
+      - matchRegex:
+          path: data["ddl.sh"]
+          pattern: "LogAttributes\\['cost_usd'\\] != ''"
+  - it: the script splits a 0 or absent cost by model tokens - unpriced with tokens (warn), not a model call without (no warn)
+    set:
+      enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'ZERO="NOT d AND tk AND \$Z"'
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'NOTMODEL="NOT d AND NOT tk AND \$Z"'
+      - notMatchRegex:
+          path: data["run.sh"]
+          pattern: 'log warn "not a model call"'
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'not_model_call_lines'
+  - it: the script reads TraceId and SpanId, takes one row per non-empty pair, never merges id-less rows, and logs the duplicates
+    set:
+      enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["ddl.sh"]
+          pattern: "AS input_tokens,\\s+TraceId, SpanId"
+      - matchRegex:
+          path: data["ddl.sh"]
+          pattern: "LogAttributes\\['tokens_in'\\] != '' OR LogAttributes\\['gen_ai.usage.input_tokens'\\] != ''"
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: "TraceId != '' AND SpanId != '' AND row_number\\(\\) OVER \\(PARTITION BY TraceId, SpanId"
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'log warn "duplicate lines" .*same TraceId and SpanId'
   - it: refuses enabled without a showback.url
     set:
       enabled: true

@@ -61,8 +61,8 @@ jobs:
           set -euo pipefail
           helm unittest charts/krateo-llm-usage-writer | tee "$RUNNER_TEMP/unittest.out"
           # Floor on the number of cases, so a suite that quietly loses its tests cannot pass.
-          # Measured 2026-12-05: 21 cases; raise it when cases are added.
-          MIN_CASES=21
+          # Measured 2026-12-05: 24 cases; raise it when cases are added.
+          MIN_CASES=24
           line="$(grep -E '^Tests:' "$RUNNER_TEMP/unittest.out" || true)"
           [ -n "$line" ] || { echo "no 'Tests:' summary line in helm unittest's output"; exit 1; }
           passed="$(sed -E 's/^Tests:[[:space:]]+([0-9]+) passed.*/\1/' <<<"$line")"
