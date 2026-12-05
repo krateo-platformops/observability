@@ -221,13 +221,21 @@ def main():
 
         seq = [0]
 
+        def put(path, text, mode=0o666):
+            """Replace a file the fake (root in its container) may have created: unlink first, the directory is ours."""
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            path.write_text(text)
+            os.chmod(path, mode)
+
         def set_scenario(**kw):
-            (state / "scenario.json").write_text(json.dumps(kw))
-            (state / "requests.jsonl").write_text("")
+            put(state / "scenario.json", json.dumps(kw))
+            put(state / "requests.jsonl", "")
 
         def set_token(v):
-            (tok / "token").write_text(v + "\n")
-            os.chmod(tok / "token", 0o644)
+            put(tok / "token", v + "\n", 0o644)
 
         def requests_seen():
             txt = (state / "requests.jsonl").read_text()
@@ -426,7 +434,7 @@ def main():
         rc, logs, err = run_writer(SHOWBACK_URL="http://127.0.0.1:9", RETRY_ATTEMPTS="2")
         check(rc == 1 and time.time() - t0 < 60 and [l.get("http_status") for l in logs if l.get("msg") == "retrying"] == [0],
               f"showback unreachable: one retry, exit 1, no hang ({time.time() - t0:.0f}s)")
-        (tok / "token").unlink()
+        (tok / "token").unlink()  # the directory is ours, the file may be the fake's
         rc, logs, err = run_writer(RETRY_ATTEMPTS="2")
         check(rc == 1 and not requests_seen() and any(l.get("msg") == "retries exhausted" for l in logs),
               "no token file: retryable, nothing is sent, exit 1")
