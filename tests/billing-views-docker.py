@@ -18,7 +18,7 @@ What it holds (docs/billing-views.md is the contract):
          showback.usage_records with the right fields, tenant, window and tags; cumulative, non-monotonic and
          kind-mismatched rows, other metrics and rows without a tenant never do;
        - NEGATIVE CONTROLS: a row with a non-empty krateo.sandbox.run_id never lands, and neither does a row whose
-         host namespace is svc-sbx-*, in the usage and the health view, each beside a production twin that does;
+         host namespace is bp-sbx-*, in the usage and the health view, each beside a production twin that does;
        - idempotence: the same source row inserted twice has one record_id and collapses to one record after
          OPTIMIZE FINAL (the later insert wins); rows that differ only by a dimension, a resource or a time do not;
        - health rows land in cmp.health_records with the status as an Enum8 and the latest status per component by
@@ -70,18 +70,18 @@ DOC = "docs/billing-views.md"
 # The target tables' own DDL, as their owners write it (showback ddl/001_usage_records.sql with {{database}} = showback;
 # cmp-usage-collector internal/health/clickhouse.go TableDDL). The startup scripts must create exactly these.
 SHOWBACK_DDL = ("CREATE TABLE IF NOT EXISTS showback.usage_records ( record_id String, org LowCardinality(String),"
-                " tenant LowCardinality(String), service LowCardinality(String), resource_id String,"
+                " tenant LowCardinality(String), blueprint LowCardinality(String), resource_id String,"
                 " metric LowCardinality(String), quantity Float64, unit LowCardinality(String),"
                 " window_start DateTime64(3, 'UTC'), window_end DateTime64(3, 'UTC'),"
                 " tags Map(LowCardinality(String), String), source LowCardinality(String) DEFAULT 'adapter',"
-                " ingested_at DateTime64(3, 'UTC') DEFAULT now64(3) ) ENGINE = ReplacingMergeTree(ingested_at)"
+                " ingested_at DateTime64(3, 'UTC') DEFAULT now64(3)) ENGINE = ReplacingMergeTree(ingested_at)"
                 " PARTITION BY toYYYYMM(window_start)"
-                " ORDER BY (org, tenant, service, metric, resource_id, window_start, record_id)")
+                " ORDER BY (org, tenant, blueprint, metric, resource_id, window_start, record_id)")
 HEALTH_DDL = ("CREATE TABLE IF NOT EXISTS cmp.health_records ( record_id String, org LowCardinality(String),"
-              " tenant LowCardinality(String), service LowCardinality(String), component LowCardinality(String),"
+              " tenant LowCardinality(String), blueprint LowCardinality(String), component LowCardinality(String),"
               " status Enum8('OK' = 1, 'Warning' = 2, 'Critical' = 3, 'Unknown' = 4), reason String,"
-              " checked_at DateTime64(3, 'UTC') DEFAULT now64(3) ) ENGINE = ReplacingMergeTree(checked_at)"
-              " PARTITION BY toYYYYMM(checked_at) ORDER BY (org, tenant, service, component, record_id)")
+              " checked_at DateTime64(3, 'UTC') DEFAULT now64(3)) ENGINE = ReplacingMergeTree(checked_at)"
+              " PARTITION BY toYYYYMM(checked_at) ORDER BY (org, tenant, blueprint, component, record_id)")
 # The diagnostic the docs give for production rows the views cannot attribute (no krateo.tenant).
 DIAGNOSTIC = ("SELECT count() FROM default.otel_metrics_gauge WHERE startsWith(MetricName, 'krateo.usage.') "
               "AND ResourceAttributes['krateo.sandbox.run_id'] = '' AND ResourceAttributes['krateo.tenant'] = ''")
@@ -151,7 +151,7 @@ def self_test(sv):
       r["ResourceAttributes"]["krateo.tenant"] == "t1" and r["ResourceAttributes"]["krateo.sandbox.run_id"] == ""
       and r["Attributes"]["krateo.usage.dim.region"] == "eu" and r["MetricName"] == "krateo.usage.n")
     t("a run-tagged row carries the run id", prow(sv, "otel_metrics_gauge", "s", "n", "1", "gauge", T, run="run-1")[1]["ResourceAttributes"]["krateo.sandbox.run_id"] == "run-1")
-    t("a sandbox namespace row carries the namespace", prow(sv, "otel_metrics_gauge", "s", "n", "1", "gauge", T, ns="svc-sbx-x")[1]["ResourceAttributes"]["k8s.namespace.name"] == "svc-sbx-x")
+    t("a sandbox namespace row carries the namespace", prow(sv, "otel_metrics_gauge", "s", "n", "1", "gauge", T, ns="bp-sbx-x")[1]["ResourceAttributes"]["k8s.namespace.name"] == "bp-sbx-x")
     t("a row without a tenant has none", "krateo.tenant" not in prow(sv, "otel_metrics_gauge", "s", "n", "1", "gauge", T, tenant="")[1]["ResourceAttributes"])
     t("a delta counter row is monotonic delta", prow(sv, "otel_metrics_sum", "s", "n", "1", "counter", T)[1]["AggregationTemporality"] == 1)
     th, h = prow_health(sv, "s", "c", "OK", T, reason="up")
@@ -203,7 +203,7 @@ def check_render(root, docs):
               f"{v}: runs only when default.{src} exists (the condition)")
         check(f"FROM default.{src}\n" in text, f"{v}: reads default.{src}")
         check("ResourceAttributes['krateo.sandbox.run_id'] = ''" in text, f"{v}: excludes every row with a run id")
-        check("ResourceAttributes['k8s.namespace.name'] NOT LIKE 'svc-sbx-%'" in text, f"{v}: excludes the sandbox host namespaces")
+        check("ResourceAttributes['k8s.namespace.name'] NOT LIKE 'bp-sbx-%'" in text, f"{v}: excludes the sandbox host namespaces")
         check("ResourceAttributes['krateo.tenant'] != ''" in text, f"{v}: excludes rows without a tenant")
     tbl = {n: next(x for x in q if f"EXISTS {n} " in x) for k, n in names if k == "TABLE"}
     norm = lambda x: re.sub(r"\s+", " ", x).strip()
@@ -311,7 +311,7 @@ def start(chc, scripts):
 
 def usage(srv, where):
     """The usage_records rows matching `where`, as tab-separated lines."""
-    return srv.s(f"SELECT org, tenant, service, resource_id, metric, quantity, unit, toString(window_start), toString(window_end), "
+    return srv.s(f"SELECT org, tenant, blueprint, resource_id, metric, quantity, unit, toString(window_start), toString(window_end), "
                  f"toString(tags), source, length(record_id) FROM showback.usage_records WHERE {where} ORDER BY metric, resource_id, window_end FORMAT TSVRaw")
 
 
@@ -364,7 +364,7 @@ def run_checks(srv, sv, scripts):
             prow(sv, SUM, "svc-a", "requests.total", "1", "counter", T, 5, interval="60")]
     r1 = srv.plant(rows[:2], "otel_writer") + srv.plant(rows[2:], "gateway-writer")
     check(all(ok for ok, _ in r1), f"production rows insert as otel_writer (gauge, capacity) and gateway-writer (counter) ({r1})")
-    got = usage(srv, "service = 'svc-a'").split("\n")
+    got = usage(srv, "blueprint = 'svc-a'").split("\n")
     want = [f"default\tt1\tsvc-a\tr1\tinstances.count\t3\tcount\t{ts(T - dt.timedelta(seconds=300))}\t{ts(T)}\t{{'region':'eu','tier':'gold'}}\totel\t32",
             f"default\tt1\tsvc-a\tr1\trequests.total\t5\t1\t{ts(T - dt.timedelta(seconds=60))}\t{ts(T)}\t{{}}\totel\t32",
             f"acme\tt1\tsvc-a\tvol-1\tstorage.bytes\t1024\tBy\t{ts(T - dt.timedelta(seconds=300))}\t{ts(T)}\t{{}}\totel\t32"]
@@ -374,9 +374,9 @@ def run_checks(srv, sv, scripts):
     neg = [  # (metric, why, rows)
         ("n.run", "a run-tagged gauge (krateo.sandbox.run_id set)", prow(sv, GAUGE, "svc-a", "n.run", "count", "gauge", T, 1, run="run-9")),
         ("n.runsum", "a run-tagged delta counter", prow(sv, SUM, "svc-a", "n.runsum", "1", "counter", T, 1, run="run-9")),
-        ("n.ns", "a gauge from a svc-sbx-* namespace without a run id (the second belt)", prow(sv, GAUGE, "svc-a", "n.ns", "count", "gauge", T, 1, ns="svc-sbx-abc")),
-        ("n.nsum", "a delta counter from a svc-sbx-* namespace", prow(sv, SUM, "svc-a", "n.nsum", "1", "counter", T, 1, ns="svc-sbx-abc")),
-        ("n.both", "a gauge with a run id AND a sandbox namespace", prow(sv, GAUGE, "svc-a", "n.both", "count", "gauge", T, 1, run="run-9", ns="svc-sbx-abc")),
+        ("n.ns", "a gauge from a bp-sbx-* namespace without a run id (the second belt)", prow(sv, GAUGE, "svc-a", "n.ns", "count", "gauge", T, 1, ns="bp-sbx-abc")),
+        ("n.nsum", "a delta counter from a bp-sbx-* namespace", prow(sv, SUM, "svc-a", "n.nsum", "1", "counter", T, 1, ns="bp-sbx-abc")),
+        ("n.both", "a gauge with a run id AND a sandbox namespace", prow(sv, GAUGE, "svc-a", "n.both", "count", "gauge", T, 1, run="run-9", ns="bp-sbx-abc")),
         ("n.notenant", "a gauge without a tenant", prow(sv, GAUGE, "svc-a", "n.notenant", "count", "gauge", T, 1, tenant="")),
         ("n.cumulative", "a CUMULATIVE sum", prow(sv, SUM, "svc-a", "n.cumulative", "1", "counter", T, 1, temporality=2)),
         ("n.nonmono", "a non-monotonic delta sum", prow(sv, SUM, "svc-a", "n.nonmono", "1", "counter", T, 1, monotonic=False)),
@@ -421,7 +421,7 @@ def run_checks(srv, sv, scripts):
                 prow(sv, GAUGE, "svc-a", "sep.metric", "count", "gauge", T + dt.timedelta(seconds=300), 1, rid="x1", dims={"k": "a"}),
                 prow(sv, GAUGE, "svc-b", "sep.metric", "count", "gauge", T, 1, rid="x1", dims={"k": "a"}),
                 prow(sv, GAUGE, "svc-a", "sep.metric", "count", "gauge", T, 1, rid="x1", dims={"k": "a"}, tenant="t2")]
-    check(all(ok for ok, _ in srv.plant(distinct)), "six points that differ by a dimension, resource, time, service or tenant")
+    check(all(ok for ok, _ in srv.plant(distinct)), "six points that differ by a dimension, resource, time, blueprint or tenant")
     srv.cli("OPTIMIZE TABLE showback.usage_records FINAL")
     check(n(srv, "SELECT count(), uniqExact(record_id) FROM showback.usage_records WHERE metric = 'sep.metric'") == "6\t6",
           "after OPTIMIZE FINAL: SIX records with six record_ids (a different series or time never collapses)")
@@ -441,24 +441,24 @@ def run_checks(srv, sv, scripts):
              prow_health(sv, "svc-h", "weird", "Bogus", HA),
              prow_health(sv, "svc-h", "ignored", "OK", HA, value=0.0),
              prow_health(sv, "svc-h", "n.run", "OK", HA, run="run-9"),
-             prow_health(sv, "svc-h", "n.ns", "OK", HA, ns="svc-sbx-abc"),
+             prow_health(sv, "svc-h", "n.ns", "OK", HA, ns="bp-sbx-abc"),
              prow_health(sv, "svc-h", "n.notenant", "OK", HA, tenant=""),
              prow_health(sv, "svc-h", "twin", "OK", HA)]
     check(all(ok for ok, _ in srv.plant(hrows, "otel_writer")), "health rows insert as otel_writer")
     check(all(ok for ok, _ in srv.plant([prow_health(sv, "svc-g", "_service", "Warning", HA)], "gateway-writer")), "a health row inserts as gateway-writer")
-    got = srv.s("SELECT component, status, reason, toString(checked_at), org, tenant FROM cmp.health_records WHERE service = 'svc-h' ORDER BY component, checked_at")
+    got = srv.s("SELECT component, status, reason, toString(checked_at), org, tenant FROM cmp.health_records WHERE blueprint = 'svc-h' ORDER BY component, checked_at")
     want = "\n".join(["_service\tOK\t\t" + ts(HA) + "\tdefault\tt1", "_service\tOK\t\t" + ts(HA + dt.timedelta(seconds=30)) + "\tdefault\tt1",
                       "_service\tCritical\tdb down\t" + ts(HB) + "\tdefault\tt1",
                       "api\tWarning\tslow\t" + ts(HA) + "\tdefault\tt1", "twin\tOK\t\t" + ts(HA) + "\tdefault\tt1",
                       "weird\tUnknown\t\t" + ts(HA) + "\tdefault\tt1"])
     check(got == want, f"health_records holds the history, the missing component as _service, Bogus as Unknown\n       got  {got.splitlines()}\n       want {want.splitlines()}")
-    for c, why in (("n.run", "a run-tagged health row"), ("n.ns", "a health row from a svc-sbx-* namespace"),
+    for c, why in (("n.run", "a run-tagged health row"), ("n.ns", "a health row from a bp-sbx-* namespace"),
                    ("n.notenant", "a health row without a tenant"), ("ignored", "a value-0 health row")):
         check(n(srv, f"SELECT count() FROM cmp.health_records WHERE component = '{c}'") == "0", f"NEVER lands: {why}")
     check(srv.s("SELECT status, reason FROM (SELECT argMax(status, checked_at) AS status, argMax(reason, checked_at) AS reason "
-                "FROM cmp.health_records WHERE service = 'svc-h' AND component = '_service')") == "Critical\tdb down",
+                "FROM cmp.health_records WHERE blueprint = 'svc-h' AND component = '_service')") == "Critical\tdb down",
           "the latest status per component by argMax(status, checked_at) is Critical")
-    check(srv.s("SELECT count() FROM cmp.health_records WHERE service = 'svc-g'") == "1", "the gateway-writer's health row landed")
+    check(srv.s("SELECT count() FROM cmp.health_records WHERE blueprint = 'svc-g'") == "1", "the gateway-writer's health row landed")
     hd = prow_health(sv, "svc-h", "dup", "OK", HA)
     srv.plant([hd])
     srv.plant([hd])
@@ -572,14 +572,14 @@ def run_checks(srv, sv, scripts):
     for sql, what in refused:
         r = srv.cli(sql, DEFINER)
         check(r[0] is False and r[1] in ("497", "164"), f"{DEFINER}: refused ({r[1]}): {what}")
-    row = '{"record_id":"direct","org":"o","tenant":"t","service":"s","resource_id":"r","metric":"direct.metric","quantity":1,"unit":"u","window_start":"2026-11-30 00:00:00","window_end":"2026-11-30 01:00:00"}'
+    row = '{"record_id":"direct","org":"o","tenant":"t","blueprint":"s","resource_id":"r","metric":"direct.metric","quantity":1,"unit":"u","window_start":"2026-11-30 00:00:00","window_end":"2026-11-30 01:00:00"}'
     check(srv.cli("INSERT INTO showback.usage_records FORMAT JSONEachRow", DEFINER, row + "\n")[0], f"(control) {DEFINER} may INSERT into showback.usage_records")
     for u in ("otel_writer", "gateway-writer"):
         r = srv.cli("INSERT INTO showback.usage_records FORMAT JSONEachRow", u, row + "\n")
         check(r[0] is False and r[1] == "497", f"{u}: cannot write usage_records itself ({r[1]}): the views' rights are the definer's")
         r = srv.cli("SELECT count() FROM showback.usage_records", u)
         check(r[0] is False and r[1] == "497", f"{u}: cannot read usage_records ({r[1]})")
-    r = srv.cli("INSERT INTO cmp.health_records FORMAT JSONEachRow", "otel_writer", '{"record_id":"x","org":"o","tenant":"t","service":"s","component":"c","status":"OK","reason":""}\n')
+    r = srv.cli("INSERT INTO cmp.health_records FORMAT JSONEachRow", "otel_writer", '{"record_id":"x","org":"o","tenant":"t","blueprint":"s","component":"c","status":"OK","reason":""}\n')
     check(r[0] is False and r[1] == "497", f"otel_writer: cannot write health_records itself ({r[1]})")
 
     print("\n== billing-mv-definer is only a DEFINER: localhost only, and the views still write")
@@ -597,7 +597,7 @@ def run_checks(srv, sv, scripts):
     check(r == (False, "516"), f"a network login as {DEFINER} with the right password is refused (516) ({r})")
     t_new = T + dt.timedelta(minutes=5)
     srv.plant([prow(sv, GAUGE, "svc-net", "net.check", "count", "gauge", t_new, 7)], "otel_writer", settings=MV_OFF)
-    check(srv.s("SELECT count() FROM showback.usage_records WHERE service = 'svc-net' AND metric = 'net.check'") == "1",
+    check(srv.s("SELECT count() FROM showback.usage_records WHERE blueprint = 'svc-net' AND metric = 'net.check'") == "1",
           f"the views still write usage_records with {DEFINER} limited to localhost")
 
 

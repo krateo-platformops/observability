@@ -28,7 +28,7 @@ jobs:
   # so it cannot vanish from a commit's runs the way the path-filtered checks do.
   lint-docs:
     if: ${{ inputs.ref == '' }}
-    uses: krateo-platformops/.github/.github/workflows/lint-docs.yaml@705b79c738b9ccb78b5070abfe344d3b18850e44 # 2.2.0
+    uses: krateo-platformops/.github/.github/workflows/lint-docs.yaml@5da099340d33853b376b04f97f31dc27730fac41 # 3.5.1
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -56,6 +56,12 @@ jobs:
           python3 hack/check-pinned-installs.py --self-test
           python3 hack/check-pinned-installs.py
 
+      # A schema `default` becomes the CRD default: it must equal values.yaml (core-provider's SchemaDefaultsMatchValues).
+      - name: Schema defaults equal values.yaml
+        run: |
+          python3 hack/check-schema-defaults.py --self-test
+          python3 hack/check-schema-defaults.py
+
       - name: Install Helm
         uses: azure/setup-helm@v5
         with:
@@ -64,8 +70,8 @@ jobs:
       - name: Lint, validate schema, render
         run: |
           set -euo pipefail
-          # measured 2026-11-28: 9 chart(s) (clickhouse-operator, krateo-audit-worm, krateo-observability, krateo-slo-rollup, krateo-sse-proxy, mongodb-operator, otel-collector-daemonset, otel-collector-deployment, otel-collector-tailsampling); lower only when a chart is deliberately removed
-          MIN_CHARTS=9
+          # measured 2026-12-02: 10 chart(s) (clickhouse-operator, krateo-audit-worm, krateo-observability, krateo-portal-rollup, krateo-slo-rollup, krateo-sse-proxy, mongodb-operator, otel-collector-daemonset, otel-collector-deployment, otel-collector-tailsampling); lower only when a chart is deliberately removed
+          MIN_CHARTS=10
           # All first-class charts (chart/, crd-chart/, charts/*). Vendored dependency
           # charts live at depth >=4 (e.g. charts/x/charts/dep), so -maxdepth 3 excludes them.
           mapfile -t dirs < <(find . -maxdepth 3 -name Chart.yaml -printf '%h\n' | sort -u)

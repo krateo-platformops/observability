@@ -1,7 +1,7 @@
 # The billing materialized views (tests/billing-views-docker.py, docs/billing-views.md): the views this checkout's
 # startup scripts create, on the ClickHouse the platform runs (26.10.3.7), with the rendered users and rows inserted
 # as otel_writer and gateway-writer. Production usage and health rows land with the right fields; a row with a
-# krateo.sandbox.run_id, a row from a svc-sbx-* namespace and a row without a tenant never do (each beside a
+# krateo.sandbox.run_id, a row from a bp-sbx-* namespace and a row without a tenant never do (each beside a
 # production twin that does); the same source row twice is one record after OPTIMIZE FINAL; ingestion survives a
 # dropped, renamed or incompatible target for METRIC inserts only (gateway-writer, and otel_writer with the per-connection
 # materialized_views_ignore_errors, with controls that fail without it); an audit view's source insert still fails while its

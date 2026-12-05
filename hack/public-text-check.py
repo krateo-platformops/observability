@@ -69,6 +69,7 @@ ALLOWABLE = [
 STANDARD = {
     "CVE": "a public vulnerability id (CVE-2026-1234)",
     "CWE": "a public weakness class id",
+    "KSV": "a Trivy Kubernetes misconfiguration check id (KSV-0001), named in .trivyignore.yaml",
     "RFC": "an IETF standard number (RFC-7231)",
     "ISO": "an ISO standard number (ISO-8601)",
     "IEC": "an IEC standard number",

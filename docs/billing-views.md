@@ -4,7 +4,7 @@ title: observability — the billing views
 description: The three ClickHouse materialized views that copy production usage and health rows from the host OTel metric tables into showback.usage_records and cmp.health_records — sources, exclusions, idempotence, the definer, ingestion safety, no backfill, changing a view.
 resource: oci://ghcr.io/krateo-platformops/charts/krateo-observability
 tags: [billing, showback, clickhouse, materialized-view, usage, health]
-timestamp: 2026-11-30T00:00:00Z
+timestamp: 2026-12-05T00:00:00Z
 ---
 
 # Billing views
@@ -25,8 +25,8 @@ logged and the server starts anyway), in this order, every statement `CREATE ...
 |---|---|---|
 | 1 | database `cmp` | already created by 0.1.47 |
 | 2 | database `showback` | Atomic |
-| 3 | `showback.usage_records` | `ReplacingMergeTree(ingested_at)`, the DDL of the showback component (`ddl/001_usage_records.sql`), byte for byte |
-| 4 | `cmp.health_records` | `ReplacingMergeTree(checked_at)`, the DDL of cmp-usage-collector (`TableDDL`), byte for byte |
+| 3 | `showback.usage_records` | `ReplacingMergeTree(ingested_at)`, the DDL of the showback component (`ddl/001_usage_records.sql`, column `blueprint`), byte for byte |
+| 4 | `cmp.health_records` | `ReplacingMergeTree(checked_at)`, the DDL of cmp-usage-collector (`TableDDL`, column `blueprint`), byte for byte |
 | 5 | view `showback.mv_otel_usage_gauge` | gauge and capacity usage, from `default.otel_metrics_gauge` |
 | 6 | view `showback.mv_otel_usage_sum` | delta, monotonic counters, from `default.otel_metrics_sum` |
 | 7 | view `cmp.mv_otel_health` | `krateo.service.health.status`, from `default.otel_metrics_gauge` |
@@ -49,7 +49,7 @@ views are created on the start that takes this chart version.
 |---|---|
 | `org` | `ResourceAttributes['krateo.org']`, else `default` |
 | `tenant` | `ResourceAttributes['krateo.tenant']`, stamped by the host gateway |
-| `service` | `ServiceName` |
+| `blueprint` | `ResourceAttributes['krateo.blueprint']`, stamped by the host gateway from the sender's namespace (not the sender's `service.name`) |
 | `resource_id` | `Attributes['krateo.resource.id']` |
 | `metric`, `unit` | `MetricName` without `krateo.usage.`, `MetricUnit` |
 | `quantity` | `Value` |
@@ -67,14 +67,14 @@ as kind mismatches before a service reaches production). Histograms are not bill
 `krateo.health.component`, else `_service`; `status` is `krateo.health.status` as the table's Enum8 (an
 unrecognised value is stored as `Unknown`, not lost); `reason` is `krateo.health.reason`; `checked_at` is
 `TimeUnix`. Every status a component reports is kept, so read the current one as
-`argMax(status, checked_at) ... GROUP BY org, tenant, service, component`.
+`argMax(status, checked_at) ... GROUP BY org, tenant, blueprint, component`.
 
 ## What never reaches billing
 
 A row is excluded from all three views when ANY of these holds:
 
 - `ResourceAttributes['krateo.sandbox.run_id']` is non-empty: sandbox rows are never billed;
-- `ResourceAttributes['k8s.namespace.name']` matches `svc-sbx-%`: the second belt, for a sandbox row that lost its
+- `ResourceAttributes['k8s.namespace.name']` matches `bp-sbx-%`: the second belt, for a sandbox row that lost its
   run id;
 - `ResourceAttributes['krateo.tenant']` is empty: a row with no tenant cannot be attributed.
 
@@ -91,11 +91,11 @@ Run it again with `otel_metrics_sum`. Anything above zero is a sender that bypas
 
 ## Idempotence
 
-`record_id` is `hex(sipHash128(org, tenant, service, resource_id, metric, window_end, tags))` for usage and
-`hex(sipHash128(org, tenant, service, component, checked_at))` for health, so the same source row inserted twice
+`record_id` is `hex(sipHash128(org, tenant, blueprint, resource_id, metric, window_end, tags))` for usage and
+`hex(sipHash128(org, tenant, blueprint, component, checked_at))` for health, so the same source row inserted twice
 (a re-delivery, a collector retry) has the same `record_id`, and `ReplacingMergeTree` collapses the copies at merge
 time, keeping the latest insert (`ingested_at`, `checked_at`). A re-delivery with a corrected value therefore
-replaces the earlier one. Points that differ in a dimension, resource, service, tenant or time have different ids.
+replaces the earlier one. Points that differ in a dimension, resource, blueprint, tenant or time have different ids.
 Until a merge runs there can be duplicates: read with `FINAL` or aggregate by `record_id`, as showback does.
 
 ## The definer
@@ -144,11 +144,12 @@ is back. It also proves the audit side: an INSERT into the source table of an au
 A failure of a billing view is only logged on the metric path. Alert on view errors in `system.text_log` rather than on
 insert failures.
 
-## Shadow rule: rating excludes `source = 'otel'` until cutover
+## Pricing rule: billing is priced only from `source = 'adapter'`
 
-The views write rows with `source = 'otel'` beside the existing path's `source = 'adapter'`. Until the cutover,
-rating must **exclude `source = 'otel'`**, so nothing is rated twice. That rule belongs to the rating view's owner
-(showback); this chart provides the views only and changes no rating.
+The views write rows with `source = 'otel'` beside the existing path's `source = 'adapter'`. Billing is priced only
+from rows with `source = 'adapter'`; rows with `source = 'otel'` are showback only (they are shown, never rated), so
+nothing is rated twice. That rule belongs to the rating view's owner (showback); this chart provides the views only
+and changes no rating.
 
 ## No backfill
 
@@ -173,5 +174,5 @@ their rows.
 with the rendered users and startup scripts: the first start without the metric tables, the views after the
 tables exist, no backfill, the fields of every kind of row, the exclusions with their controls, idempotence after
 `OPTIMIZE ... FINAL`, health with latest-status semantics, ingestion with a broken metric target (and the audit side staying strict), and the definer's
-exact grants, its localhost-only networks and its refusals. `tests/clickstack-render.py` holds the render against 0.1.70 to exactly these
+exact grants, its localhost-only networks and its refusals. `tests/clickstack-render.py` holds the render against 0.1.78 to exactly these
 additions, and the kind upgrade suite names the change `billing-views`.

@@ -12,8 +12,11 @@ Topology (every pin is in the PINS block below, with where it comes from):
     the collector's own create_schema on a SEPARATE admin path (a one-shot collector as admin, never the gateway);
     the gateway (this checkout's otel-collector-gateway) as Service krateo-otel-gateway;
   * host namespaces, labelled the way the platform's contract says:
-      sbx-1        annotation krateo.io/tenant-username=t1, labels krateo.io/tenant=true and krateo.io/sandbox-run-id=r1
-                   (a vcluster child `sb` runs here: the real path)
+      bp-sbx-r1    annotations krateo.io/tenant-username=t1 and krateo.io/blueprint=bp-a, labels krateo.io/tenant=true and
+                   krateo.io/sandbox-run-id=r1 (a vcluster child `sb` runs here: the real path; the same-cluster
+                   per-run collector, release `sandbox-collector`, runs here too, with no vcluster)
+      bp-sbx-nobp  label krateo.io/sandbox-run-id=r3 and tenant-username t5, NO blueprint annotation (data dropped)
+      bp-sbx-emptybp  label krateo.io/sandbox-run-id=r4, tenant-username t6, blueprint annotation set to "" (data dropped)
       ten-fallback label krateo.io/tenant=true and krateo.io/tenant-user=t2 (no annotation)
       ten-both     annotation tenant-username=t3 and label tenant-user=t4 (the annotation must win)
       ten-none     label krateo.io/tenant=true only (resolvable, but no tenant: data dropped)
@@ -28,6 +31,7 @@ Topology (every pin is in the PINS block below, with where it comes from):
 Checks (each a PASS, FAIL or SKIP line; a SKIP names its reason and is counted separately, never as a pass):
    1. rows appear in otel_metrics_gauge and otel_metrics_sum with ServiceName, krateo.tenant=t1 and krateo.sandbox.run_id=r1
    2. a forged krateo.tenant, krateo.org and k8s.namespace.name set by the emitter are replaced, never stored
+      (and the blueprint: rows from the child carry krateo.blueprint=bp-a, stamped from the namespace annotation)
    3. the datapoint and resource attribute allow-lists: an unlisted key never lands; the gateway's helper keys never land
    4. a foreign run id (r2) from the sandbox namespace is DROPPED; a matching one (r1) passes (control)
    5. a run id from a namespace with no run id label is DROPPED
@@ -39,6 +43,16 @@ Checks (each a PASS, FAIL or SKIP line; a SKIP names its reason and is counted s
   10. flush on shutdown: the emitter pod has exited (Succeeded) and its rows arrive
   11. flood: a burst does not restart or OOM-kill the gateway, and it still ingests after; memory_limiter engagement reported
   12. insert-only: the gateway-writer login the gateway uses cannot SELECT or CREATE (and the gateway made no table)
+  13. the same-cluster shape: release `sandbox-collector` of otel-collector-daemonset installed directly in the host
+      namespace bp-sbx-r1 (tests/fixtures/collector-sandbox-values.yaml, Service `sandbox-collector`, an emitter dials
+      sandbox-collector:4318 over http/protobuf) forwards to the gateway: its rows carry krateo.tenant=t1,
+      krateo.sandbox.run_id=r1 and krateo.blueprint=bp-a, all from the namespace
+  14. a sender-set krateo.blueprint is overwritten in a sandbox namespace and deleted in a non-sandbox one (production
+      rows carry no krateo.blueprint, whoever sends one)
+  15. a sandbox namespace without the blueprint annotation, or with an empty one: data dropped
+  16. the NetworkPolicy admits the same-cluster sandbox collector (name opentelemetry-collector, instance
+      sandbox-collector, in a namespace with the run-id label) and still refuses any other pod in a sandbox namespace and
+      the same labels outside one (SKIP with a reason if the CNI does not enforce, as in 8)
 Each "zero rows" check is paired with a positive control sent in the same run that must arrive, so zero cannot be
 read from a path that is down. The query helper is itself checked against a planted row.
 
@@ -78,10 +92,16 @@ PINS = {
 CLUSTER = "gwe2e-" + uuid.uuid4().hex[:6]
 SYS = "krateo-system"
 GATEWAY_SVC = "krateo-otel-gateway"
-CHILD = {"name": "sb", "ns": "sbx-1", "port": 18445}
+CHILD = {"name": "sb", "ns": "bp-sbx-r1", "port": 18445}
+SBX = {"release": "sandbox-collector", "ns": "bp-sbx-r1", "ch": "ch-sbx"}  # the per-run collector, same cluster, no vcluster
+SANDBOX_LABELS = {"app.kubernetes.io/name": "opentelemetry-collector", "app.kubernetes.io/instance": "sandbox-collector"}
 NAMESPACES = {
     # name: (labels, annotations)
-    "sbx-1": ({"krateo.io/tenant": "true", "krateo.io/sandbox-run-id": "r1"}, {"krateo.io/tenant-username": "t1"}),
+    "bp-sbx-r1": ({"krateo.io/tenant": "true", "krateo.io/sandbox-run-id": "r1"},
+                  {"krateo.io/tenant-username": "t1", "krateo.io/blueprint": "bp-a"}),
+    "bp-sbx-nobp": ({"krateo.io/tenant": "true", "krateo.io/sandbox-run-id": "r3"}, {"krateo.io/tenant-username": "t5"}),
+    "bp-sbx-emptybp": ({"krateo.io/tenant": "true", "krateo.io/sandbox-run-id": "r4"},
+                       {"krateo.io/tenant-username": "t6", "krateo.io/blueprint": ""}),
     "ten-fallback": ({"krateo.io/tenant": "true", "krateo.io/tenant-user": "t2"}, {}),
     "ten-both": ({"krateo.io/tenant": "true", "krateo.io/tenant-user": "t4"}, {"krateo.io/tenant-username": "t3"}),
     "ten-none": ({"krateo.io/tenant": "true"}, {}),
@@ -90,10 +110,10 @@ NAMESPACES = {
 CHILD_LABELS = {"app.kubernetes.io/instance": "otel-collector-daemonset", "vcluster.loft.sh/managed-by": "e2e-synthetic"}
 # The allow-lists the gateway documents (values.yaml); the test holds the stored rows to them.
 RESOURCE_ALLOWED = re.compile(r"^(service\.(name|namespace|version|instance\.id)|telemetry\.sdk\.[a-z.]+|krateo\.sandbox\.run_id|"
-                              r"krateo\.usage\.interval|krateo\.tenant|k8s\.namespace\.name)$")
+                              r"krateo\.usage\.interval|krateo\.tenant|krateo\.blueprint|k8s\.namespace\.name)$")
 DATAPOINT_ALLOWED = re.compile(r"^(krateo\.usage\.kind|krateo\.resource\.id|krateo\.usage\.dim\.[a-z0-9_.]+|"
                                r"krateo\.health\.(component|status|reason))$")
-MIN_CHECKS = 34  # PASS lines with the NetworkPolicy checks skipped (40 when they run): a section that silently stops checking fails here
+MIN_CHECKS = 46  # PASS lines with the NetworkPolicy checks skipped (58 when they run): a section that silently stops checking fails here
 PASSES, FAILS, SKIPS = [], [], []
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="gw-e2e-"))
 KC = str(WORK / "kubeconfig")
@@ -162,12 +182,14 @@ def wait(fn, what, timeout=180, every=3):
 
 # --- pure helpers (checked by --self-test) -----------------------------------------------------------------------
 
-def telemetrygen_args(endpoint, service, metric_type="Gauge", count=3, resource=None, datapoint=None, workers=1, rate=None):
+def telemetrygen_args(endpoint, service, metric_type="Gauge", count=3, resource=None, datapoint=None, workers=1, rate=None, http=False):
     """The telemetrygen metrics command line. Attributes are key="value" strings, as telemetrygen wants them."""
     a = ["metrics", "--otlp-insecure", "--otlp-endpoint", endpoint, "--service", service, "--metric-type", metric_type,
          "--metrics", str(count), "--workers", str(workers)]
     if rate is not None:
         a += ["--rate", str(rate)]
+    if http:  # OTLP/HTTP (http/protobuf), the adapter's protocol: the endpoint is host:port and the path is /v1/metrics
+        a += ["--otlp-http"]
     for k, v in sorted((resource or {}).items()):
         a += ["--otlp-attributes", f'{k}="{v}"']
     for k, v in sorted((datapoint or {}).items()):
@@ -205,6 +227,7 @@ def self_test():
       a[:8] == ["metrics", "--otlp-insecure", "--otlp-endpoint", "gw:4317", "--service", "svc", "--metric-type", "Sum"]
       and '--otlp-attributes' in a and 'krateo.tenant="forged"' in a and 'krateo.usage.kind="gauge"' in a)
     t("a rate is added only when asked", "--rate" not in a and "--rate" in telemetrygen_args("e", "s", rate=5))
+    t("OTLP/HTTP is added only when asked", "--otlp-http" not in a and "--otlp-http" in telemetrygen_args("e", "s", http=True))
     p = pod_yaml("p", "ns", "img", ["x"], {"k": "v"})
     t("pod manifest is a restart-never Pod with the labels", p["spec"]["restartPolicy"] == "Never" and p["metadata"]["labels"] == {"k": "v"})
     t("parse_map reads a ClickHouse map", parse_map("{'a':'b','krateo.tenant':'t1'}") == {"a": "b", "krateo.tenant": "t1"})
@@ -213,7 +236,8 @@ def self_test():
     t("resource allow-list accepts the platform keys", all(RESOURCE_ALLOWED.match(k) for k in (
         "service.name", "krateo.tenant", "krateo.sandbox.run_id", "krateo.usage.interval", "k8s.namespace.name", "telemetry.sdk.language")))
     t("resource allow-list refuses helpers and strangers", not any(RESOURCE_ALLOWED.match(k) for k in (
-        "krateo.gw.ns_run_id", "krateo.org", "k8s.pod.name", "extra.attr", "service.name.x")))
+        "krateo.gw.ns_run_id", "krateo.gw.ns_blueprint", "krateo.org", "k8s.pod.name", "extra.attr", "service.name.x")))
+    t("resource allow-list accepts the platform-stamped blueprint", bool(RESOURCE_ALLOWED.match("krateo.blueprint")))
     t("datapoint allow-list accepts design 1.1 keys", all(DATAPOINT_ALLOWED.match(k) for k in (
         "krateo.usage.kind", "krateo.resource.id", "krateo.usage.dim.region", "krateo.health.status")))
     t("datapoint allow-list refuses others", not any(DATAPOINT_ALLOWED.match(k) for k in ("evil.attr", "krateo.tenant", "krateo.usage.dim.")))
@@ -306,11 +330,11 @@ def rows(table, service, since=None):
 
 
 def emit(name, ns, service, endpoint, metric_type="Gauge", resource=None, datapoint=None, labels=None, kube=None, count_=3,
-         workers=1, rate=None, wait_done=True, timeout=240):
+         workers=1, rate=None, wait_done=True, timeout=240, http=False):
     """Run a telemetrygen pod to completion. Returns the unix time it was created, or None on failure."""
     kube = kube or kh
     t0 = time.time()
-    apply(pod_yaml(name, ns, PINS["telemetrygen"], telemetrygen_args(endpoint, service, metric_type, count_, resource, datapoint, workers, rate), labels), kube)
+    apply(pod_yaml(name, ns, PINS["telemetrygen"], telemetrygen_args(endpoint, service, metric_type, count_, resource, datapoint, workers, rate, http), labels), kube)
     if not wait_done:
         return t0
     ok = wait(lambda: kube("get", "pod", name, "-o", "jsonpath={.status.phase}", ns=ns).stdout in ("Succeeded", "Failed") and
@@ -466,7 +490,7 @@ def main():
         # --- the NetworkPolicy -----------------------------------------------------------------------------------------
         enforced = np_enforced()
         # --- the real path: a vcluster child -----------------------------------------------------------------------------
-        info("vcluster child in sbx-1")
+        info("vcluster child in bp-sbx-r1")
         vals = WORK / "vcluster.yaml"
         vals.write_text(VCLUSTER_VALUES)
         helm("upgrade", "--install", CHILD["name"], "vcluster", "--repo", "https://charts.loft.sh", "--version", PINS["vcluster"],
@@ -525,8 +549,10 @@ def main():
         check(bool(rs) and not any("forged" in v for r in rs for v in r[0].values()),
               "the forged krateo.tenant never appears in a stored row (replaced by t1)")
         check(bool(rs) and all("krateo.org" not in r[0] for r in rs), "the forged krateo.org is deleted")
-        check(bool(rs) and all(r[0].get("k8s.namespace.name") == "sbx-1" for r in rs),
-              "k8s.namespace.name is the host namespace the connection resolved to (sbx-1), not the sender's 'victim-ns'")
+        check(bool(rs) and all(r[0].get("krateo.blueprint") == "bp-a" for r in rs),
+              "krateo.blueprint=bp-a on every row from the child: stamped from the namespace annotation krateo.io/blueprint")
+        check(bool(rs) and all(r[0].get("k8s.namespace.name") == "bp-sbx-r1" for r in rs),
+              "k8s.namespace.name is the host namespace the connection resolved to (bp-sbx-r1), not the sender's 'victim-ns'")
         check(bool(rs) and all(RESOURCE_ALLOWED.match(k) for r in rs for k in r[0]),
               f"resource attribute keys are inside the allow-list ({sorted({k for r in rs for k in r[0]})})")
         check(bool(rs) and "extra.attr" not in {k for r in rs for k in r[0]} and not any(k.startswith("krateo.gw.") for r in rs for k in r[0]),
@@ -537,20 +563,68 @@ def main():
         check(chq("SELECT count() FROM default.otel_metrics_gauge WHERE ResourceAttributes['krateo.tenant'] = 'forged'")[1] == "0",
               "CONTROL for the forged tenant: no row anywhere in otel_metrics_gauge has krateo.tenant=forged")
 
+        # 13: the same-cluster shape. The platform's sandbox runner installs release `sandbox-collector` of
+        # otel-collector-daemonset in the run namespace itself, no vcluster. Its own ClickHouse exporters are pointed at a
+        # stand-in in that namespace (the default endpoint names the host's ClickHouse, which this test reads), so the
+        # only way a row of this emitter reaches the host table is the gateway.
+        info("same-cluster sandbox collector in bp-sbx-r1")
+        sb_ns, sb_ch = SBX["ns"], SBX["ch"]
+        sb_objs = [o for o in clickhouse_objects(sb_ns, {"password_sha256_hex": "0" * 64, "profile": "default"}, {"name": "unused", "key": "k"},
+                                                 {"k": "v"}, yaml, name=sb_ch) if o["kind"] in ("Service", "Deployment")]
+        sb_dep = next(o for o in sb_objs if o["kind"] == "Deployment")
+        sb_dep["spec"]["template"]["spec"]["containers"][0]["env"] = [
+            {"name": "CLICKHOUSE_USER", "value": "otel_writer"}, {"name": "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "value": "1"},
+            {"name": "CLICKHOUSE_PASSWORD", "value": "child"}]
+        sb_dep["spec"]["template"]["spec"]["containers"][0].pop("volumeMounts", None)
+        sb_dep["spec"]["template"]["spec"].pop("volumes", None)
+        for o in sb_objs + [
+                {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "otel-clickhouse-credentials", "namespace": sb_ns},
+                 "stringData": {"username": "otel_writer", "password": "child"}},
+                # the collector's trace load balancer resolves this name at start (the host has no tail sampler here)
+                {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "otel-collector-tailsampling-opentelemetry-collector", "namespace": SYS},
+                 "spec": {"clusterIP": "None", "selector": {"app": "ch"}, "ports": [{"port": 4317}]}}]:
+            apply(o)
+        kh("rollout", "status", f"deploy/{sb_ch}", "--timeout=240s", ns=sb_ns)
+        sb_ep = f"tcp://krateo-clickstack-clickhouse-clickhouse-headless.{sb_ns}.svc:9000"
+        helm("install", SBX["release"], str(root / "charts/otel-collector-daemonset"), ns=sb_ns,
+             *["-f", str(root / "tests/fixtures/collector-sandbox-values.yaml"),
+               "--set", f"opentelemetry-collector.config.exporters.clickhouse.endpoint={sb_ep}",
+               "--set", f"opentelemetry-collector.config.exporters.clickhouse/audit.endpoint={sb_ep}",
+               "--wait", "--timeout", "300s"])
+        sb_svc = kh("get", "svc", "sandbox-collector", "-o", "json", ns=sb_ns, check_=False)
+        sb_pods = json.loads(kh("get", "pods", "-l", "app.kubernetes.io/instance=sandbox-collector", "-o", "json", ns=sb_ns).stdout)["items"]
+        check(sb_svc.returncode == 0 and sorted(p["port"] for p in json.loads(sb_svc.stdout)["spec"]["ports"]) == [4317, 4318]
+              and len(sb_pods) == 1 and all(sb_pods[0]["metadata"]["labels"].get(k) == v for k, v in SANDBOX_LABELS.items()),
+              "release sandbox-collector in bp-sbx-r1: Service `sandbox-collector` (4317, 4318) and a pod labelled name opentelemetry-collector, instance sandbox-collector")
+        # the adapter's endpoint and protocol: http://sandbox-collector:4318, http/protobuf
+        sb_t0 = emit("e2e-sbx-gauge", sb_ns, "e2e-sbx", "sandbox-collector:4318", "Gauge", http=True,
+                     datapoint={"krateo.usage.kind": "gauge", "krateo.resource.id": "sbx-1"})
+        check(sb_t0 is not None, "an emitter in bp-sbx-r1 sent http/protobuf to sandbox-collector:4318 and exited Succeeded")
+        sb_arrived = wait_rows("otel_metrics_gauge", "e2e-sbx", 1, 150)
+        check(bool(sb_arrived), "rows from the same-cluster sandbox collector appear in the host otel_metrics_gauge (collector -> gateway -> ClickHouse)")
+        sb_rs = rows("otel_metrics_gauge", "e2e-sbx") or []
+        check(bool(sb_rs) and all(r[0].get("krateo.tenant") == "t1" and r[0].get("krateo.sandbox.run_id") == "r1"
+                                  and r[0].get("krateo.blueprint") == "bp-a" for r in sb_rs),
+              f"every row has krateo.tenant=t1, krateo.sandbox.run_id=r1 and krateo.blueprint=bp-a, all from the namespace ({len(sb_rs)} rows)")
+
         # 4-7: the synthetic senders, each with a positive control in the same wave
         syn = lambda name, ns, svc, **kw: emit(name, ns, svc, gw_ep, labels=CHILD_LABELS, **kw)
         waves = [
-            ("e2e-ok-r1", "sbx-1", {"krateo.sandbox.run_id": "r1"}),         # control: matching run id passes (t1, r1)
-            ("e2e-foreign-r2", "sbx-1", {"krateo.sandbox.run_id": "r2"}),    # foreign run id: dropped
+            ("e2e-ok-r1", "bp-sbx-r1", {"krateo.sandbox.run_id": "r1"}),         # control: matching run id passes (t1, r1)
+            ("e2e-foreign-r2", "bp-sbx-r1", {"krateo.sandbox.run_id": "r2"}),    # foreign run id: dropped
             ("e2e-run-no-label", "ten-fallback", {"krateo.sandbox.run_id": "r1"}),  # run id, namespace has no label: dropped
             ("e2e-fallback", "ten-fallback", {}),                            # tenant-user label only: t2
             ("e2e-both", "ten-both", {}),                                    # annotation t3 wins over label t4
             ("e2e-none", "ten-none", {}),                                    # no tenant at all: dropped
-            ("e2e-prod-t1", "sbx-1", {}),                                    # no run id and a tenant: production, passes
+            ("e2e-prod-t1", "bp-sbx-r1", {}),                                    # no run id and a tenant: production, passes
+            ("e2e-bp-forged-sbx", "bp-sbx-r1", {"krateo.blueprint": "forged-bp"}),      # sender-set blueprint, sandbox namespace: overwritten
+            ("e2e-bp-forged-prod", "ten-fallback", {"krateo.blueprint": "forged-bp"}),  # sender-set blueprint, no run-id label: deleted
+            ("e2e-bp-missing", "bp-sbx-nobp", {"krateo.sandbox.run_id": "r3"}),         # sandbox namespace, no blueprint annotation: dropped
+            ("e2e-bp-empty", "bp-sbx-emptybp", {"krateo.sandbox.run_id": "r4"}),        # sandbox namespace, empty annotation: dropped
         ]
         for svc, ns, res in waves:
             syn(f"syn-{svc}", ns, svc, resource=res, datapoint={"krateo.usage.kind": "gauge", "krateo.resource.id": "x"})
-        for svc in ("e2e-ok-r1", "e2e-fallback", "e2e-both", "e2e-prod-t1"):
+        for svc in ("e2e-ok-r1", "e2e-fallback", "e2e-both", "e2e-prod-t1", "e2e-bp-forged-sbx", "e2e-bp-forged-prod"):
             wait_rows("otel_metrics_gauge", svc, 1, 150)
         settle()
         g = lambda svc: rows("otel_metrics_gauge", svc) or []
@@ -566,13 +640,37 @@ def main():
         check(len(g("e2e-prod-t1")) > 0 and all(r[0].get("krateo.tenant") == "t1" and "krateo.sandbox.run_id" not in r[0] for r in g("e2e-prod-t1")),
               "a resource with no run id and a tenant is production telemetry: it passes, with no run id added")
 
-        # 8: the NetworkPolicy
+        # 14, 15: the blueprint. Every drop below is paired with the controls above that arrived in the same wave.
+        check(len(g("e2e-bp-forged-sbx")) > 0 and all(r[0].get("krateo.blueprint") == "bp-a" for r in g("e2e-bp-forged-sbx")),
+              "a sender-set krateo.blueprint (forged-bp) in a sandbox namespace is OVERWRITTEN by the namespace annotation (bp-a)")
+        check(len(g("e2e-bp-forged-prod")) > 0 and all(r[0].get("krateo.tenant") == "t2" and "krateo.blueprint" not in r[0] for r in g("e2e-bp-forged-prod")),
+              "a sender-set krateo.blueprint in a namespace without the run-id label is DELETED: the rows arrive (t2) with no krateo.blueprint")
+        check(chq("SELECT count() FROM default.otel_metrics_gauge WHERE ResourceAttributes['krateo.blueprint'] = 'forged-bp'")[1] == "0",
+              "CONTROL for the forged blueprint: no row anywhere in otel_metrics_gauge has krateo.blueprint=forged-bp")
+        check(all("krateo.blueprint" not in r[0] for svc in ("e2e-fallback", "e2e-both") for r in g(svc)) and len(g("e2e-fallback")) > 0 and len(g("e2e-both")) > 0,
+              "rows from namespaces without the run-id label carry no krateo.blueprint (production rows are not stamped)")
+        check(len(g("e2e-prod-t1")) > 0 and all(r[0].get("krateo.blueprint") == "bp-a" for r in g("e2e-prod-t1")),
+              "a sandbox namespace is stamped even when the sender sets no run id (bp-sbx-r1 carries the label)")
+        check(len(g("e2e-bp-missing")) == 0, "a sandbox namespace WITHOUT the blueprint annotation: DROPPED, zero rows (its run id r3 matches, so only the blueprint rule drops it)")
+        check(len(g("e2e-bp-empty")) == 0, "a sandbox namespace with an EMPTY blueprint annotation: DROPPED, zero rows")
+
+        # 8, 16: the NetworkPolicy
         if enforced is True:
-            check(tcp_open("sbx-1", "np-child-ok", CHILD_LABELS) is True, "CONTROL: a pod with the child labels in a child namespace reaches the gateway")
+            check(tcp_open(SBX["ns"], "np-sbx-collector", SANDBOX_LABELS) is True,
+                  "CONTROL: a pod labelled name opentelemetry-collector and instance sandbox-collector in a sandbox namespace reaches the gateway (the same-cluster peer)")
+            check(tcp_open(SBX["ns"], "np-sbx-other", {"app": "x"}) is False, "a pod in a sandbox namespace that is not the collector (other labels) is REFUSED")
+            check(tcp_open(SBX["ns"], "np-sbx-name-only", {"app.kubernetes.io/name": "opentelemetry-collector"}) is False,
+                  "a pod with the name label but not instance sandbox-collector, in a sandbox namespace, is REFUSED")
+            check(tcp_open(SBX["ns"], "np-sbx-inst-only", {"app.kubernetes.io/instance": "sandbox-collector"}) is False,
+                  "a pod with instance sandbox-collector but not the name label, in a sandbox namespace, is REFUSED")
+            check(tcp_open("ten-none", "np-sbx-no-runid-ns", SANDBOX_LABELS) is False,
+                  "the collector's labels in a namespace with only the tenant=true marker (no run-id label) are REFUSED")
+            check(tcp_open("outsider", "np-sbx-outsider", SANDBOX_LABELS) is False, "the collector's labels in an unlabelled namespace are REFUSED")
+            check(tcp_open("bp-sbx-r1", "np-child-ok", CHILD_LABELS) is True, "CONTROL: a pod with the child labels in a child namespace reaches the gateway")
             check(tcp_open("ten-none", "np-child-ok2", CHILD_LABELS) is True, "CONTROL: the same in a namespace with only the tenant=true marker")
             check(tcp_open("outsider", "np-out", CHILD_LABELS) is False, "a pod WITH the child labels in a namespace that is not a child namespace is REFUSED")
-            check(tcp_open("sbx-1", "np-nolabels", {"app": "x"}) is False, "a pod in a child namespace WITHOUT the child labels is REFUSED")
-            check(tcp_open("sbx-1", "np-nomanaged", {"app.kubernetes.io/instance": "otel-collector-daemonset"}) is False,
+            check(tcp_open("bp-sbx-r1", "np-nolabels", {"app": "x"}) is False, "a pod in a child namespace WITHOUT the child labels is REFUSED")
+            check(tcp_open("bp-sbx-r1", "np-nomanaged", {"app.kubernetes.io/instance": "otel-collector-daemonset"}) is False,
                   "a pod with the instance label but no vcluster.loft.sh/managed-by is REFUSED")
             svc_out = "e2e-outsider"
             emit("syn-outsider", "outsider", svc_out, gw_ep, labels=CHILD_LABELS, wait_done=False)
@@ -587,7 +685,7 @@ def main():
         restarts0 = sum(c["restartCount"] for c in gw_pod()[0]["status"]["containerStatuses"])
         uid0 = gw_pod()[0]["metadata"]["uid"]
         for i in range(3):
-            emit(f"flood-{i}", "sbx-1", f"e2e-flood-{i}", gw_ep, labels=CHILD_LABELS, count_=400000, workers=4, wait_done=False,
+            emit(f"flood-{i}", "bp-sbx-r1", f"e2e-flood-{i}", gw_ep, labels=CHILD_LABELS, count_=400000, workers=4, wait_done=False,
                  resource={"krateo.sandbox.run_id": "r1"}, datapoint={"krateo.usage.kind": "gauge", "krateo.resource.id": f"f{i}"})
         time.sleep(120)
         pods = gw_pod()
@@ -598,8 +696,8 @@ def main():
         check(len(pods) == 1 and pods[0]["metadata"]["uid"] == uid0 and st.get("restartCount", 99) == restarts0 and not (st.get("lastState") or {}).get("terminated"),
               f"the flood did not restart or OOM-kill the gateway (restarts {st.get('restartCount')}, memory_limiter log lines {refused})")
         for i in range(3):
-            kh("delete", "pod", f"flood-{i}", "--wait=false", ns="sbx-1", check_=False)
-        after = emit("after-flood", "sbx-1", "e2e-after-flood", gw_ep, labels=CHILD_LABELS, resource={"krateo.sandbox.run_id": "r1"})
+            kh("delete", "pod", f"flood-{i}", "--wait=false", ns="bp-sbx-r1", check_=False)
+        after = emit("after-flood", "bp-sbx-r1", "e2e-after-flood", gw_ep, labels=CHILD_LABELS, resource={"krateo.sandbox.run_id": "r1"})
         check(after is not None and bool(wait_rows("otel_metrics_gauge", "e2e-after-flood", 1, 240)), "after the flood the gateway still ingests (a fresh sender's rows arrive)")
 
         # 12: insert-only

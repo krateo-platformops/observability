@@ -41,8 +41,9 @@
    restarted: next to a stand-in for the operator's own no_password `default` (without `@replace`
    the server does not start: the control), OPEN answers an empty password from anywhere and refuses
    another; CLOSED refuses everything from another address, even the right password, and answers
-   the right password (and no other) over 127.0.0.1 and ::1; rewriting users.d flips it both ways
-   while uptime keeps counting.
+   the right password (and no other) over 127.0.0.1 and ::1; a rename inside a mounted users.d (what the kubelet's symlink swap does)
+   flips it both ways while uptime keeps counting; a failed uptime query or a restart is a failure, and
+   a red run prints the server's error log.
    Passwords are generated here and never printed.
 
 Run: python3 tests/clickhouse-users-docker.py [repo-root]   (--render-only skips step 2)
@@ -82,6 +83,11 @@ OTEL_TABLES = ["otel_logs", "otel_traces", "otel_traces_trace_id_ts", "otel_metr
                "otel_metrics_summary", "krateo_audit"]
 
 
+# krateo-portal-rollup's five rollup tables (0.1.78); snowplow_reader reads them, portal_rollup owns them.
+PORTAL_ROLLUPS = ["krateo_portal_error_1m", "krateo_portal_usage_1m", "krateo_portal_hist_1m", "krateo_portal_log_stream",
+                  "krateo_portal_log_services"]
+
+
 def d(*tables, privs="SELECT"):
     return {f"default.{t}": privs for t in tables}
 
@@ -92,7 +98,7 @@ USERS = {
     "sse_proxy": ("CLICKHOUSE_USER_SSE_PROXY_SHA256", "clickhouse-sse-proxy-credentials",
                   "portal_reader", d("otel_logs", "krateo_audit")),
     "snowplow_reader": ("CLICKHOUSE_USER_SNOWPLOW_READER_SHA256", "clickhouse-snowplow-reader-credentials",
-                        "portal_reader_snowplow", d(*TELEMETRY6, "krateo_slo_daily")),
+                        "portal_reader_snowplow", d(*TELEMETRY6, "krateo_slo_daily", *PORTAL_ROLLUPS)),
     "analyst": ("CLICKHOUSE_USER_ANALYST_SHA256", "clickhouse-analyst-credentials", "analyst",
                 {**d("otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
                      "otel_metrics_exponential_histogram", "otel_metrics_summary", "krateo_audit"),
@@ -119,6 +125,11 @@ USERS = {
                    {**d("otel_metrics_sum", "otel_metrics_histogram"),
                     "default.krateo_slo_daily": "SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL",
                     "default.krateo_slo_daily_mv": "CREATE VIEW"}),
+    "portal_rollup": ("CLICKHOUSE_USER_PORTAL_ROLLUP_SHA256", "clickhouse-portal-rollup-credentials", "default",
+                      {**d("otel_logs", "otel_metrics_gauge", "otel_metrics_histogram"),
+                       **d(*PORTAL_ROLLUPS, privs="SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL"),
+                       "default.krateo_portal_rollup_state": "SELECT, INSERT, CREATE TABLE",
+                       **{f"default.{t}_mv": "CREATE VIEW" for t in PORTAL_ROLLUPS}}),
     "usage_collector": ("CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256", "clickhouse-usage-collector-credentials",
                         "default", {"cmp.health_records": "INSERT, CREATE TABLE"}),
     # docs/clickhouse-disk-full.md's operator: frees space in the five telemetry tables, nothing else.
@@ -129,38 +140,38 @@ USERS = {
     # The tenant log shipper's user (otel-collector-daemonset tenantShipper): one INSERT, one table.
     "chlog-writer": ("CLICKHOUSE_USER_CHLOG_WRITER_SHA256", "chlog-writer", "default",
                      {"default.otel_logs": "INSERT"}),
-    # otel-collector-gateway's user (0.1.72): INSERT on the three metric tables its pipeline writes.
+    # otel-collector-gateway's user (0.1.79): INSERT on the three metric tables its pipeline writes.
     "gateway-writer": ("CLICKHOUSE_USER_GATEWAY_WRITER_SHA256", "gateway-writer", "ingest",
                        d("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram", privs="INSERT")),
-    # GET /sandbox-verdict's user (0.1.72): SELECT on the three metric tables the verdict reads, a row filter on
+    # GET /sandbox-verdict's user (0.1.79): SELECT on the three metric tables the verdict reads, a row filter on
     # the histogram one (tests/sandbox-verdict-docker.py proves the handler, the filter and the limits).
     "sandbox-reader": ("CLICKHOUSE_USER_SANDBOX_READER_SHA256", "sandbox-reader", "sandbox_reader",
                        d("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram")),
-    # The billing views' DEFINER (0.1.72): SELECT on the two source tables, INSERT on the two targets
+    # The billing views' DEFINER (0.1.79): SELECT on the two source tables, INSERT on the two targets
     # (tests/billing-views-docker.py proves the views, the exclusions and the limits of this grant).
     "billing-mv-definer": ("CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256", "billing-mv-definer", "default",
                            {**d("otel_metrics_gauge", "otel_metrics_sum"),
                             "showback.usage_records": "INSERT", "cmp.health_records": "INSERT"}),
 }
 # The platform creates `cmp` (extraConfig.startup_scripts); usage_collector never can. The billing views'
-# scripts follow it (0.1.72); tests/billing-views-docker.py holds their DDL.
+# scripts follow it (0.1.79); tests/billing-views-docker.py holds their DDL.
 CMP_SCRIPT = {"query": "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic"}
 # cmp-usage-collector's own DDL (internal/health/clickhouse.go TableDDL), for cmp.health_records.
 HEALTH_DDL = ("CREATE TABLE IF NOT EXISTS cmp.health_records ( record_id String, org LowCardinality(String),"
-              " tenant LowCardinality(String), service LowCardinality(String), component LowCardinality(String),"
+              " tenant LowCardinality(String), blueprint LowCardinality(String), component LowCardinality(String),"
               " status Enum8('OK' = 1, 'Warning' = 2, 'Critical' = 3, 'Unknown' = 4), reason String,"
               " checked_at DateTime64(3, 'UTC') DEFAULT now64(3)) ENGINE = ReplacingMergeTree(checked_at)"
-              " PARTITION BY toYYYYMM(checked_at) ORDER BY (org, tenant, service, component, record_id)")
+              " PARTITION BY toYYYYMM(checked_at) ORDER BY (org, tenant, blueprint, component, record_id)")
 # showback's own DDL (krateo-platformops/showback ddl/001_usage_records.sql at dd56c3b, {{database}} =
 # showback). The showback component creates `showback` and this table; the platform does not.
 SHOWBACK_DDL = ("CREATE TABLE IF NOT EXISTS showback.usage_records ( record_id String, org LowCardinality(String),"
-                " tenant LowCardinality(String), service LowCardinality(String), resource_id String,"
+                " tenant LowCardinality(String), blueprint LowCardinality(String), resource_id String,"
                 " metric LowCardinality(String), quantity Float64, unit LowCardinality(String),"
                 " window_start DateTime64(3, 'UTC'), window_end DateTime64(3, 'UTC'),"
                 " tags Map(LowCardinality(String), String), source LowCardinality(String) DEFAULT 'adapter',"
                 " ingested_at DateTime64(3, 'UTC') DEFAULT now64(3)) ENGINE = ReplacingMergeTree(ingested_at)"
                 " PARTITION BY toYYYYMM(window_start)"
-                " ORDER BY (org, tenant, service, metric, resource_id, window_start, record_id)")
+                " ORDER BY (org, tenant, blueprint, metric, resource_id, window_start, record_id)")
 # `default`'s future hash: a Secret and an env variable, no users.default entry yet.
 DEFAULT_PW = ("CLICKHOUSE_USER_DEFAULT_SHA256", "clickhouse-default-password")
 # Single system tables a user may read, per user; never system.* wholesale.
@@ -198,7 +209,7 @@ PROFILES = {
     "hyperdx": caps(60),
     "audit_readonly": {"readonly": 2},
     "exec_reader": caps(30, 4, 8, 4 * GiB, ro=0, cancel=False),
-    # gateway-writer's profile (0.1.72): `default` plus one setting. otel_writer stays on `default`: it also feeds
+    # gateway-writer's profile (0.1.79): `default` plus one setting. otel_writer stays on `default`: it also feeds
     # the audit and trace views, whose failure must fail the insert.
     "ingest": {"profile": "default", "materialized_views_ignore_errors": 1},
     "sandbox_reader": {
@@ -520,7 +531,7 @@ def check_usage_collector(port, name, k):
           f"[ch] {u}: SHOW GRANTS is exactly 'GRANT INSERT, CREATE TABLE ON cmp.health_records TO usage_collector'")
     check(ch(port, HEALTH_DDL, u, k)[0], f"[ch] {u}: CREATE TABLE IF NOT EXISTS cmp.health_records (the collector's DDL)")
     check(ch(port, HEALTH_DDL, u, k)[0], f"[ch] {u}: the same CREATE TABLE IF NOT EXISTS again, on the existing table")
-    row = '{"record_id":"r1","org":"o","tenant":"t","service":"s","component":"c","status":"OK","reason":""}'
+    row = '{"record_id":"r1","org":"o","tenant":"t","blueprint":"s","component":"c","status":"OK","reason":""}'
     check(ch(port, "INSERT INTO cmp.health_records FORMAT JSONEachRow\n" + row, u, k)[0],
           f"[ch] {u}: INSERT INTO cmp.health_records")
     check(ch(port, "INSERT INTO health_records FORMAT JSONEachRow\n" + row, u, k, database="cmp")[0],
@@ -656,7 +667,7 @@ def server_errors(lines):
 
 def check_analyst_contract(port, name, k):
     """analyst's grants on cmp.health_records and showback.usage_records: they load, then read the real tables and
-    nothing else in cmp or showback. Since 0.1.72 the platform's startup scripts create `showback`, usage_records
+    nothing else in cmp or showback. Since 0.1.79 the platform's startup scripts create `showback`, usage_records
     and health_records (IF NOT EXISTS, their owners' DDL), so both exist before the first client; the grants were
     first proven (0.1.48) against a database that did not exist, and tests/billing-views-docker.py holds the new
     startup."""
@@ -688,7 +699,7 @@ def check_analyst_contract(port, name, k):
                 "CREATE TABLE cmp.other (x UInt8) ENGINE = MergeTree ORDER BY x",
                 "CREATE TABLE showback.other (x UInt8) ENGINE = MergeTree ORDER BY x",
                 "INSERT INTO cmp.other VALUES (1)", "INSERT INTO showback.other VALUES (1)",
-                "INSERT INTO showback.usage_records (record_id, org, tenant, service, resource_id, metric, quantity,"
+                "INSERT INTO showback.usage_records (record_id, org, tenant, blueprint, resource_id, metric, quantity,"
                 " unit, window_start, window_end) VALUES ('u1', 'o', 't', 's', 'r', 'cpu', 1.5, 'core_h',"
                 " '2026-11-16 00:00:00', '2026-11-16 01:00:00')"):
         check(ch(port, sql)[0], f"[ch] (setup, as default) {sql[:70]}")
@@ -711,8 +722,8 @@ def check_analyst_contract(port, name, k):
                       for p in ("INSERT", "ALTER", "ALTER DELETE", "ALTER UPDATE", "DROP TABLE", "TRUNCATE",
                                 "OPTIMIZE", "CREATE TABLE")):
         check(ch(port, f"CHECK GRANT {g}", u, k) == (True, "1" if allowed else "0"), f"[ch] {u}: CHECK GRANT {g} = {int(allowed)}")
-    row = {"cmp.health_records": '{"record_id":"x","org":"o","tenant":"t","service":"s","component":"c","status":"OK","reason":""}',
-           "showback.usage_records": '{"record_id":"x","org":"o","tenant":"t","service":"s","resource_id":"r","metric":"m",'
+    row = {"cmp.health_records": '{"record_id":"x","org":"o","tenant":"t","blueprint":"s","component":"c","status":"OK","reason":""}',
+           "showback.usage_records": '{"record_id":"x","org":"o","tenant":"t","blueprint":"s","resource_id":"r","metric":"m",'
                                      '"quantity":1,"unit":"u","window_start":"2026-11-16 00:00:00","window_end":"2026-11-16 01:00:00"}'}
     refused = [(sql, what) for t in ("cmp.health_records", "showback.usage_records") for sql, what in (
         (f"INSERT INTO {t} FORMAT JSONEachRow\n{row[t]}", f"INSERT into {t}"),
@@ -804,33 +815,54 @@ def check_exec_reader(port, name):
 def check_default_flip(open_users, closed_users):
     """`default` in both positions on ONE server that is never restarted. A stand-in for the operator's
     own `default` (no_password, any host) sits in users.d beside the chart's, as it does in the pod."""
+    failures_before = len(failures)
     pw = secrets.token_urlsafe(24)
     work = tempfile.mkdtemp(prefix="ch-default-")
     os.chmod(work, 0o700)
-    operator, usersd, envfile = (os.path.join(work, n) for n in ("00-operator.yaml", "99-extra-users-config.yaml", "env"))
+    # The whole users.d directory is mounted, not two files: a single-file bind mount pins the inode, so
+    # only an in-place rewrite (truncate, then write) could reach the server, and ClickHouse may read the
+    # half-written file. The kubelet swaps a symlink under a mounted directory, atomically; this does the
+    # same with a rename inside the directory.
+    udir = os.path.join(work, "users.d")
+    os.mkdir(udir, 0o755)
+    operator, usersd, envfile = (os.path.join(udir, "00-operator.yaml"), os.path.join(udir, "99-extra-users-config.yaml"),
+                                 os.path.join(work, "env"))
+    usersd_tmp = usersd + ".tmp"  # not *.yaml: the server does not read it
     with open(operator, "w") as f:
         yaml.safe_dump({"users": {"default": {"no_password": True, "networks": {"ip": "::/0"}, "profile": "default", "quota": "default"}}}, f)
     os.chmod(operator, 0o644)
 
     def write(users):
-        with open(usersd, "w") as f:  # in place: the bind mount follows the inode
+        with open(usersd_tmp, "w") as f:
             yaml.safe_dump({"users": {"default": users["default"]}}, f, sort_keys=True)
+        os.chmod(usersd_tmp, 0o644)
+        os.replace(usersd_tmp, usersd)  # atomic: the server sees the old file or the whole new one
     write(open_users)
-    os.chmod(usersd, 0o644)
     fd = os.open(envfile, os.O_WRONLY | os.O_CREAT, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(f"{DEFAULT_PW[0]}={hashlib.sha256(pw.encode()).hexdigest()}\n{DEFAULT_OPEN_VAR}={hashlib.sha256(b'').hexdigest()}\nCLICKHOUSE_SKIP_USER_SETUP=1\n")
     port = free_port()
     name = f"ch-default-test-{port}"
     run = ["docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{port}:8123", "--env-file", envfile,
-           "-v", f"{operator}:/etc/clickhouse-server/users.d/00-operator.yaml:ro",
-           "-v", f"{usersd}:/etc/clickhouse-server/users.d/99-extra-users-config.yaml:ro", IMAGE]
+           "-v", f"{udir}:/etc/clickhouse-server/users.d:ro", IMAGE]
 
     def inside(sql, *flags, password=None):
         pwf = ["--password", password] if password is not None else []
         p = subprocess.run(["docker", "exec", name, "clickhouse-client", *pwf, *flags, "-q", sql], capture_output=True, text=True)
         m = re.search(r"Code: (\d+)", p.stderr)
         return (True, p.stdout.strip()) if p.returncode == 0 else (False, m.group(1) if m else p.stderr[:120])
+
+    def uptime(*flags, password=None):
+        """uptime() in seconds, or None when the query failed: inside() returns an error CODE as its
+        second item then, and int() of that is not an uptime (the 0 -> 516 -> 5 of a failed run)."""
+        ok, out = inside("SELECT uptime()", *flags, password=password)
+        return int(out) if ok and out.isdigit() else None
+
+    def closed_effective():
+        # the CLOSED state, seen from both sides: the network is refused AND the right password answers
+        # inside. A half-applied reload satisfies one of these, never both.
+        return (ch(port, "SELECT 1")[0] is False
+                and inside("SELECT currentUser()", "--user", "default", "--host", "127.0.0.1", password=pw) == (True, "default"))
 
     def settle(pred):
         for _ in range(40):  # ClickHouse reloads users.d on its own; no restart, no SYSTEM RELOAD
@@ -844,6 +876,7 @@ def check_default_flip(open_users, closed_users):
         bad = {"users": {"default": {k: v for k, v in open_users["default"].items() if k != "@replace"}}}
         with open(usersd, "w") as f:
             yaml.safe_dump(bad, f, sort_keys=True)
+        os.chmod(usersd, 0o644)
         subprocess.run(run, check=True, capture_output=True)
         time.sleep(8)
         st = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", name], capture_output=True, text=True).stdout.strip()
@@ -854,7 +887,7 @@ def check_default_flip(open_users, closed_users):
         if not wait_ready(port):
             return check(False, "[default] ClickHouse answered")
         started = subprocess.run(["docker", "inspect", "-f", "{{.State.StartedAt}}", name], capture_output=True, text=True).stdout.strip()
-        up0 = int(inside("SELECT uptime()", "--user", "default")[1])
+        up0 = uptime("--user", "default")
         # OPEN
         check(ch(port, "SELECT currentUser()") == (True, "default"), "[default] OPEN: an empty password is answered over the network")
         ok, code = ch(port, "SELECT 1", "default", "x")
@@ -866,7 +899,7 @@ def check_default_flip(open_users, closed_users):
         check(p.returncode == 0, "[default] OPEN: another container (another address) is answered, as today")
         # FLIP to CLOSED: users.d rewritten in place.
         write(closed_users)
-        check(settle(lambda: ch(port, "SELECT 1")[0] is False), "[default] the flip to CLOSED took effect without a restart")
+        check(settle(closed_effective), "[default] the flip to CLOSED took effect without a restart")
         ok, code = ch(port, "SELECT 1", "default", "")
         check(not ok, f"[default] CLOSED: an empty password is refused over the network ({code})")
         ok, code = ch(port, "SELECT 1", "default", pw)
@@ -885,18 +918,26 @@ def check_default_flip(open_users, closed_users):
               "[default] CLOSED: no grant has grant_option")
         check(inside("CREATE TABLE default.dflt (x UInt8) ENGINE = Memory", "--user", "default", password=pw)[0]
               and inside("DROP TABLE default.dflt", "--user", "default", password=pw)[0], "[default] CLOSED: ALL still creates and drops a table")
-        up1 = int(inside("SELECT uptime()", "--user", "default", password=pw)[1])
+        up1 = uptime("--user", "default", password=pw)
         # FLIP BACK
         write(open_users)
         check(settle(lambda: ch(port, "SELECT 1") == (True, "1")), "[default] the flip back to OPEN took effect without a restart")
-        up2 = int(inside("SELECT uptime()", "--user", "default")[1])
+        up2 = uptime("--user", "default")
         started2 = subprocess.run(["docker", "inspect", "-f", "{{.State.StartedAt}}", name], capture_output=True, text=True).stdout.strip()
-        check(started == started2 and up0 <= up1 <= up2, f"[default] two flips, no restart: same StartedAt, uptime {up0} -> {up1} -> {up2}")
+        check(None not in (up0, up1, up2) and started == started2 and up0 <= up1 <= up2,
+              f"[default] two flips, no restart: same StartedAt, uptime {up0} -> {up1} -> {up2} (None = the query failed)")
     finally:
+        if len(failures) > failures_before:  # the evidence a red run needs: what the server itself said
+            log = server_log(name)
+            print(f"--- [default] server error log ({'unreadable' if log is None else f'{len(log)} lines'}), last 60:")
+            print("\n".join((log or [])[-60:]))
+            print("--- [default] docker logs, last 30:")
+            print("\n".join(subprocess.run(["docker", "logs", "--tail", "30", name], capture_output=True, text=True).stderr.splitlines()))
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
-        for p_ in (operator, usersd, envfile):
+        for p_ in (operator, usersd, usersd_tmp, envfile):
             if os.path.exists(p_):
                 os.unlink(p_)
+        os.rmdir(udir)
         os.rmdir(work)
 
 

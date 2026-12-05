@@ -131,7 +131,7 @@ top-level `global` propagates into clickstack and all its subcharts
 - **Portal reader users** (`0.1.41`): `sse_proxy` (profile `portal_reader`, SELECT on
   `otel_logs` and `krateo_audit`) and `snowplow_reader` (profile `portal_reader_snowplow`, SELECT
   on `otel_logs`, `otel_traces`, `otel_metrics_gauge`, `otel_metrics_sum`,
-  `otel_metrics_histogram`, `krateo_audit` and, from `0.1.57`, `krateo_slo_daily`), under
+  `otel_metrics_histogram`, `krateo_audit` and, from `0.1.57`, `krateo_slo_daily`; from `0.1.78` also the five `krateo_portal_*` rollup tables of krateo-portal-rollup, see [portal-rollups](portal-rollups.md)), under
   `clickstack.clickhouse.cluster.spec.settings.extraUsersConfig`. Both profiles set `readonly: 2` and
   cancel-on-close, with constraints so a query can't raise the limits: `portal_reader` 8 s, 2 threads,
   16 at a time; `portal_reader_snowplow` 15 s, 4 threads, 16 at a time (8 s, 2 and 8 up to `0.1.56`).
@@ -155,6 +155,7 @@ top-level `global` propagates into clickstack and all its subcharts
   | `otel_writer` (the collectors) | `default` | SELECT, INSERT, CREATE TABLE on the eight `otel_*` tables (with `otel_traces_trace_id_ts`) and `krateo_audit`; CREATE VIEW on `otel_traces_trace_id_ts_mv`. Nothing on `krateo_audit_worm`/`_seal` |
   | `hyperdx` (HyperDX UI and alerts) | `hyperdx`: readonly=2, 60 s | SELECT on the six tables `mcp_reader` reads, and on `system.data_skipping_indices` |
   | `slo_rollup` (krateo-slo-rollup, off by default) | `default` | SELECT on `otel_metrics_sum/histogram`; SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL on `krateo_slo_daily`; CREATE VIEW on `krateo_slo_daily_mv` |
+  | `portal_rollup` (krateo-portal-rollup, `0.1.78`, off by default) | `default` | SELECT on `otel_logs`, `otel_metrics_gauge`, `otel_metrics_histogram`; SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL on each of the five `krateo_portal_*` rollup tables (see [portal-rollups](portal-rollups.md)); SELECT, INSERT, CREATE TABLE on `krateo_portal_rollup_state`; CREATE VIEW on each `<table>_mv` |
 
   `otel_writer` needs SELECT on `otel_traces` and `krateo_audit`: the two materialized views have no
   definer and push with the inserter's rights, so without it the source row commits and the view's
@@ -171,20 +172,20 @@ top-level `global` propagates into clickstack and all its subcharts
   `settings.extraConfig.startup_scripts`: `CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic`, run
   by the server on every start before its client ports open. Nothing here is meant to be overridden:
   the user, Secret and database names are fixed.
-- **`gateway-writer`, the host OTLP gateway's user** (`0.1.72`): profile `default`, ONE grant statement,
+- **`gateway-writer`, the host OTLP gateway's user** (`0.1.79`): profile `default`, ONE grant statement,
   `GRANT INSERT ON default.otel_metrics_gauge, INSERT ON default.otel_metrics_sum, INSERT ON default.otel_metrics_histogram`.
   It is the credential of `otel-collector-gateway` ([gateway.md](gateway.md)): no SELECT, no CREATE (the gateway runs
   with `create_schema: false`), nothing on logs, traces, `krateo_audit` or the exponential-histogram and summary
   tables. Secret `gateway-writer` (same keys as the others), read by `CLICKHOUSE_USER_GATEWAY_WRITER_SHA256` alone.
-  A new `containerTemplate.env` variable: taking `0.1.72` restarts ClickHouse once.
-- **`sandbox-reader`, the sandbox verdict handler's user** (`0.1.72`): profile `sandbox_reader` (readonly 2, 10 s, 2 threads,
+  A new `containerTemplate.env` variable: taking `0.1.79` restarts ClickHouse once.
+- **`sandbox-reader`, the sandbox verdict handler's user** (`0.1.79`): profile `sandbox_reader` (readonly 2, 10 s, 2 threads,
   20 million rows and 2 GiB read, 512 MiB, 8 concurrent queries, constraints that refuse a raise), ONE grant statement,
   `GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram`,
   and a row filter (`databases`) that shows it only the `krateo.usage.` rows of the histogram table. Secret `sandbox-reader`
   (same keys as the others), read by `CLICKHOUSE_USER_SANDBOX_READER_SHA256` alone, and Secret `clickhouse-sandbox-endpoint`
   (`server-url`, `username`, `password`) for the KOG resource generated from `files/sandbox-verdict.openapi.yaml`.
   It is the only user of `GET /sandbox-verdict` ([sandbox-verdict.md](sandbox-verdict.md)), the `http_handlers` rule next to `/events`.
-- **`billing-mv-definer`, the billing views' definer** (`0.1.72`): profile `default`, ONE grant statement,
+- **`billing-mv-definer`, the billing views' definer** (`0.1.79`): profile `default`, ONE grant statement,
   `GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, INSERT ON showback.usage_records, INSERT ON cmp.health_records`.
   The three materialized views in [billing-views.md](billing-views.md) run as it. Secret `billing-mv-definer` (same keys as the others),
   read by `CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256` alone. `networks` limits it to `::1` and `127.0.0.1` (two `ip` items): it is only a
@@ -300,7 +301,9 @@ SLOs" through it (observability#243).
   variable is needed. Each tile's query is the statement under its marker in
   `files/sli-span-metrics.sql`, the chart's copy of `ops/slo-alert/sli-span-metrics.sql` (a CI check holds
   them byte-equal; change the canonical file and copy it), with only comments, the final `;` and the
-  window/bucket parameters changed.
+  window/bucket parameters changed. Since 0.1.77 the five p95 tiles and the two failure-share tiles are also wrapped
+  as `SELECT <their own columns> FROM (<statement>) ORDER BY ts` (`cols` in the tile list), because the statements
+  gained columns for the portal and HyperDX draws every numeric column of a SQL line tile as a series.
 - **How HyperDX treats it.** Upserted by name every minute (`$set` of tiles, tags, filters, saved filter
   values): a UI edit to it is reverted, and a default time range cannot be shipped. It is never deleted: a
   removed ConfigMap leaves the dashboard, and a renamed one makes a second. A same-named dashboard made
@@ -389,10 +392,12 @@ doesn't.
   `krateo.io/composition-id`).
 - `clickstack.mongodb.spec` memory (0.1.70): the `mongod` container (merged by name into the operator's
   StatefulSet through `spec.statefulSet.spec.template.spec.containers`) has requests `memory 512Mi` and
-  limits `memory 1Gi`, no cpu; `mongodb-agent` is not listed. `additionalMongodConfig` has
-  `storage.wiredTiger.engineConfig.cacheSizeGB: 0.25` next to `journalCompressor: zlib`, so the WiredTiger
-  cache stays at its 256 MB floor and the extra limit is headroom. Before, the operator's 500M default
-  applied and, on krateo-057 over 7 days, mongod's working set peaked at 477 MiB (average 452 MiB), at the limit.
+  limits `memory 1Gi`, no cpu; `mongodb-agent` is not listed. `additionalMongodConfig` has only
+  `storage.wiredTiger.engineConfig.journalCompressor: zlib`: 0.1.70-0.1.72 also stated `cacheSizeGB: 0.25`,
+  removed in 0.1.73 so that an upgrade disrupts MongoDB once (a changed mongod config restarts mongod in place,
+  changed resources replace the pod; together they were two disruptions). mongod's default cache under the
+  1Gi limit is the same 256 MB (`max(50% of (RAM - 1 GB), 256 MB)`, RAM being the cgroup limit). Before 0.1.70, the
+  operator's 500M default applied and, on krateo-057 over 7 days, mongod's working set peaked at 477 MiB (average 452 MiB), at the limit.
 - `clickstack.mongodb`: `enabled: true`, plus a StatefulSet PVC
   retention policy (`whenDeleted: Delete`) passed through `spec.statefulSet.spec` so MongoDB
   PVCs are reaped on teardown. The ClickHouse/Keeper orphaned-PVC reaper is **not** a chart

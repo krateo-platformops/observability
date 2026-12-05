@@ -138,6 +138,12 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
+  check-certificate-expiry-alert:
+    needs: resolve
+    uses: ./.github/workflows/check-certificate-expiry-alert.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
   check-chart-tags:
     needs: resolve
     uses: ./.github/workflows/check-chart-tags.yaml
@@ -237,6 +243,12 @@ jobs:
   check-otlp-log-routing:
     needs: resolve
     uses: ./.github/workflows/check-otlp-log-routing.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-portal-rollups:
+    needs: resolve
+    uses: ./.github/workflows/check-portal-rollups.yaml
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
@@ -357,6 +369,7 @@ jobs:
       - check-billing-views
       - check-browser-resource
       - check-budget-ddl
+      - check-certificate-expiry-alert
       - check-chart-tags
       - check-clickhouse-image-pin
       - check-clickhouse-users
@@ -374,6 +387,7 @@ jobs:
       - check-hyperdx-mongo-credential
       - check-otel-gateway-e2e
       - check-otlp-log-routing
+      - check-portal-rollups
       - check-public-text
       - check-retracted-versions
       - check-run-to-completion-readiness

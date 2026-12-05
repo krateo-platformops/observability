@@ -418,33 +418,119 @@ type: application
 # short to draw its plot (legend only). Every x and w doubled, rows 8 high (the last, a DIAGNOSTIC tile,
 # 6), y recomputed, reading order and pairing kept. Queries unchanged. The provisioner rewrites the
 # dashboard on its minute tick, so the new layout needs no manual step.
-# 0.1.72 also: the INSERT-only ClickHouse user gateway-writer for the new chart
+# 0.1.72: sre-clickhouse-disk-headroom no longer fires on a window with no data (description,
+# comments and docs/alerts.md; the rule's spec is unchanged: max, below, 3221225472, 15m). HyperDX reads an
+# empty window as 0, so a plain `below` fired as CRITICAL on every new child cluster until the first scrape.
+# NEEDS alert-provider 0.2.90, which pushes a metric `below` rule as its shortfall; with an older one the
+# alert still fires on the empty window, so the chart declares krateo.io/requires-alert-provider
+# ">= 0.2.90". Same for sre-container-not-ready, the only other `below` metric rule: it needs no change.
+# 0.1.73: two extended alerts read snowplow's new error-log shape. Snowplow now writes the key `err` on every
+# line that carries an error: an OBJECT {status, reason, msg_sha256, service_accounts} for an apiserver Status
+# (the Status text is no longer logged), a scrubbed string for its own faults. sre-rbac-denied-burst gains
+# the arm snowplow AND err is an object AND err.status = 403; sre-upstream-timeouts the same with err.status
+# IN (504, 429). The existing text match is unchanged and still sees other services and snowplow's string
+# errors. The arms need snowplow 1.12.88's `err` shape; on an older snowplow they match nothing, so the
+# chart declares krateo.io/requires-snowplow ">= 1.12.88".
+# 0.1.73: sre-certificate-expiry-warning no longer fires on cert-manager renewing its own webhook serving
+# certificate. That Info line ("Certificate needs renewal", pkg/server/tls/dynamic_source.go, reason
+# certificateAboutToExpire) is the renewal working; the rule's where now excludes that one message from that one
+# file. cert-manager's Error lines and every other service's expiry text still count. Only the rule's where changes.
+# 0.1.73: MongoDB is disrupted at most once per upgrade; clusters on 0.1.70-0.1.72 take one in-place mongod restart
+# when adopting 0.1.73 (the cache returns to the default 256 MB floor, the same size). 0.1.70 added
+# additionalMongodConfig storage.wiredTiger.engineConfig.cacheSizeGB: 0.25 next to the mongod container's
+# resources (512Mi request, 1Gi limit), so an upgrade across 0.1.70 disrupted MongoDB twice: the operator's
+# automation agent restarts mongod IN PLACE for a changed mongod config, then the StatefulSet replaces the pod
+# about 40 s later for the changed resources. The cacheSizeGB line is gone, so a change to the resources is
+# one pod roll and a change to the mongod config is one in-place restart. mongod 5.0.32 sizes the default cache
+# as max(50% of (RAM - 1 GB), 256 MB) with RAM the container's cgroup limit, so under the 1Gi limit it is
+# 256 MB (268435456 bytes), which tests/clickstack-upgrade-kind.py reads from db.serverStatus() after the
+# install and after the upgrade. The kind test also counts in-place restarts as disruptions and runs from a
+# release before 0.1.70 (one pod roll) and from 0.1.72 (one in-place restart).
+# 0.1.74: sre-krateo-composition-reconcile-error is split, and a check is added.
+# (1) The alert said "composition reconcile errors", but over 7 days its log arm (controller-runtime "Reconciler
+# error" lines) matched only core-provider's CompositionDefinition controller, external-secrets and git-provider;
+# composition dynamic controllers never emit that literal. Its other arm (reason CannotObserveExternalResource)
+# never matched: the clause requires telemetry.source = '' and all 930 such rows in 7 days are 'k8s-events'. The
+# arm is removed (displayName "controller reconcile errors", exclusions unchanged) and a new core Alert,
+# sre-krateo-composition-observe-failure (k8s-events, above 3 in 15m, no groupBy: a log alert cannot have one),
+# counts those events. Default Alerts 35 -> 36. tests/clickstack-render.py --old holds this release against
+# 0.1.73: that Alert's where, displayName and description, and the one new Alert, nothing else.
+# (2) hack/check-schema-defaults.py (run by lint.yaml) fails when a `default` in a chart's values.schema.json
+# differs from values.yaml, the class core-provider reports as SchemaDefaultsMatchValues=False. This chart's
+# values.schema.json carries no `default` at all, so the schema is unchanged.
+# 0.1.75: sre-rbac-denied-burst counts denied USER requests. Measured on krateo-057 over 7 days, the rule's snowplow
+# arm counted 407 lines and none came from a user's request: snowplow stamps work_origin at each driver's root and only
+# `customer` is a real request; the other origins are its own warm-up and refresh, whose 403s are its per-identity
+# re-check denying an identity that legitimately lacks access (by design, steady state, whether or not the line says
+# sa_dial, which records the endpoint the call went through and not who refused). The snowplow arm gains
+# JSONExtractString(Body, 'work_origin') = 'customer'; threshold, interval, tier and signal are unchanged, and the
+# displayName and description say it counts denied users. sre-upstream-timeouts is unchanged: it reads status 504
+# or 429 and has no origin assumption. The Alert is extended tier, so the default render is identical to 0.1.74's;
+# with the extended tier exactly that Alert's where, displayName and description change and nothing is added.
+# tests/clickstack-render.py --old holds this release against 0.1.74.
+# 0.1.76: the new extended-tier Alert sre-snowplow-credential-refused (containerLogs, any occurrence in 15m) counts
+# snowplow's OWN credential refused on background work. Snowplow 1.12.91 writes err.deny_by inside the structured
+# err object of every 401/403 line: "snowplow" is its by-design per-identity re-check denying an identity that lacks
+# access (never alert-worthy), "apiserver" is a real refusal by the Kubernetes API. work_origin is a closed set and
+# only `customer` is a user's request (those denials are sre-rbac-denied-burst's), so deny_by apiserver on any other
+# origin is a missing RBAC grant or a stale service-account token. The runbook groups by work_origin, err.status and
+# the line's restaction_namespace, restaction_name and path and prints no error text (lines carry only msg_sha256).
+# Annotations: krateo.io/requires-snowplow rises from ">= 1.12.88" to ">= 1.12.91", and krateo.io/requires-snowplow-reason
+# and krateo.io/requires-alert-provider-reason are added, each with its floor in this same change (installer's floors
+# gate prints them verbatim when a pin violates a floor; a lone -reason is read as a floor on a component named
+# "snowplow-reason"). Chart.yaml annotations render into no Kubernetes object (no template reads .Chart.Annotations),
+# so at the default values no object differs from 0.1.75; with the extended tier exactly one Alert is added,
+# sre-snowplow-credential-refused, and nothing else changes. Extended Alerts 42 -> 43, core stays 36.
+# tests/clickstack-render.py --old holds this release against 0.1.75.
+# 0.1.77: the SLI series statements gain columns for the portal (ops/slo-alert/sli-span-metrics.sql, copied into
+# files/): the five latency series add p95_lower_ms (the lower edge of the histogram bucket that holds the p95; p95_ms
+# stays its upper edge) and samples (the call count in the slot), the two failure-share series add failed and total
+# (the counts behind the share). Every marker and every existing column is unchanged and the new ones come after them.
+# HyperDX draws EVERY numeric result column of a SQL line tile as a series (app 2.46.0), so the dashboard's seven tiles
+# are wrapped, in _slo-dashboard.tpl, as SELECT <their own columns> FROM (<the statement>) ORDER BY ts: they select
+# what they selected before and draw what they drew. The one rendered object that differs from 0.1.76 is the dashboard
+# ConfigMap, and in it only the query text of those seven tiles; every other object renders identically. tests/clickstack-render.py --old holds this release against 0.1.76.
+# 0.1.78: ClickHouse user `portal_rollup` for the new krateo-portal-rollup chart, and SELECT for snowplow_reader on the
+# five rollup tables that chart creates (krateo_portal_error_1m, _usage_1m, _hist_1m, _log_stream, _log_services),
+# which replace the scans of the four heaviest observability-page stages (docs/portal-rollups.md). The chart is off
+# until the installer pins it; until then the user exists and the grants name tables that do not. portal_rollup:
+# SELECT on otel_logs, otel_metrics_gauge and otel_metrics_histogram; SELECT, INSERT, CREATE TABLE, ALTER DELETE and
+# ALTER TTL on each rollup table; SELECT, INSERT, CREATE TABLE on krateo_portal_rollup_state; CREATE VIEW on the five
+# views; one grants statement, per table. The collectors' writer gains nothing: a view without a definer reads with the
+# inserter's SELECT, which otel_writer has. What renders differently from 0.1.77: a new Secret
+# clickhouse-portal-rollup-credentials (username, password, password_sha256_hex); the ClickHouseCluster spec gains the
+# container env variable CLICKHOUSE_USER_PORTAL_ROLLUP_SHA256, the user portal_rollup in the users config, and five
+# SELECT grants on snowplow_reader's single statement. That env variable changes the pod template, so ClickHouse rolls
+# once (as 0.1.47 did for usage_collector). Every other object, and the KeeperCluster and MongoDB specs, are identical;
+# tests/clickstack-render.py --old holds that against 0.1.77.
+# 0.1.79: the INSERT-only ClickHouse user gateway-writer for the new chart
 # otel-collector-gateway. One grants item, one statement: INSERT ON default.otel_metrics_gauge,
 # otel_metrics_sum and otel_metrics_histogram, nothing else (same shape as chlog-writer). Its Secret is
 # named gateway-writer (username, password, password_sha256_hex; generated once and kept, as the others),
 # read by the new containerTemplate.env variable CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 through @from_env.
-# Rendered against 0.1.71 at the default values: exactly the new Secret, that env entry and that user, and
+# Rendered against 0.1.78 at the default values and with the extended tier: exactly the new Secret, that env entry and that user, and
 # nothing else (tests/clickstack-render.py section 6). A new env variable changes the ClickHouse pod
 # template, so on upgrade ClickHouse restarts ONCE; HyperDX, MongoDB and Keeper do not.
-# 0.1.72 also carries the sandbox verdict (same release, same restart): the SELECT-only ClickHouse user sandbox-reader
+# 0.1.79 also carries the sandbox verdict (same release, same restart): the SELECT-only ClickHouse user sandbox-reader
 # (ONE grants item over otel_metrics_gauge, otel_metrics_sum and otel_metrics_histogram; a users.d row filter that shows it
 # only the krateo.usage.* rows of the histogram table, for this user alone; the profile sandbox_reader written out in
 # full: readonly 2, 10 s, 2 threads, 20M rows and 2 GiB read, 512 MiB, 8 concurrent queries, constraints), its Secrets
 # sandbox-reader (username, password, password_sha256_hex) and clickhouse-sandbox-endpoint (server-url, username, password,
 # the login KOG's ServiceTestVerdict resource reads), the env variable CLICKHOUSE_USER_SANDBOX_READER_SHA256, and ONE new
 # http_handlers rule right after /events: GET /sandbox-verdict, a predefined_query_handler with typed parameters
-# (param_run_id, param_service, param_declared, param_deadline) that always answers ONE JSON row, verdict pass | fail |
+# (param_run_id, param_blueprint, param_declared, param_deadline; the rows are matched on the run id and on the resource attribute
+# krateo.blueprint the gateway stamps from the sandbox namespace, not on ServiceName) that always answers ONE JSON row, verdict pass | fail |
 # pending | invalid_request, decided at the deadline (always pending before it; a counter that stopped
 # before the last interval fails with counter_stopped). files/sandbox-verdict.sql is the statement (values.yaml carries it byte for byte) and
 # files/sandbox-verdict.openapi.yaml its OpenAPI 3 document; docs/sandbox-verdict.md is the contract. Rendered against
-# 0.1.70 at the default values (tests/clickstack-render.py section 6): the two users, the profile, the three Secrets, the two
+# 0.1.78 at the default values (tests/clickstack-render.py section 6): the two users, the profile, the three Secrets, the two
 # env entries and that one rule, nothing else; tests/sandbox-verdict-docker.py calls the handler on ClickHouse 26.10.3.7.
-# 0.1.72 also carries the billing views (same release, same restart; docs/billing-views.md): three ClickHouse materialized
+# 0.1.79 also carries the billing views (same release, same restart; docs/billing-views.md): three ClickHouse materialized
 # views copy production usage (otel_metrics_gauge and delta monotonic otel_metrics_sum rows named krateo.usage.*) into
 # showback.usage_records and krateo.service.health.status into cmp.health_records, as they are inserted, with no backfill. The
 # platform's startup scripts create, in order and all IF NOT EXISTS, the database showback, the two target tables (their
 # owners' DDL, ReplacingMergeTree) and the views, each view gated on its source table existing. Rows with a
-# krateo.sandbox.run_id, from a svc-sbx-* host namespace, or without a krateo.tenant never reach billing; record_id is
+# krateo.sandbox.run_id, from a bp-sbx-* host namespace, or without a krateo.tenant never reach billing; record_id is
 # hex(sipHash128(...)) of the natural key, so a re-delivered row collapses at merge. The views are DEFINER = billing-mv-definer
 # SQL SECURITY DEFINER; that user (Secret billing-mv-definer, env CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256, ONE grants item)
 # holds SELECT on the two source tables and INSERT on the two targets only, and `networks` limits it to ::1 and 127.0.0.1
@@ -452,9 +538,9 @@ type: application
 # (`default` plus materialized_views_ignore_errors = 1), so a failing view never stops its metric inserts. otel_writer does NOT:
 # it also feeds the audit and trace views, whose failure must fail the insert so the collector retries (no silent gap in the
 # WORM trail). The host collectors' METRICS exporter alone sends the same setting for its own connection
-# (otel-collector-daemonset 0.1.45 and otel-collector-deployment 0.3.26, connection_params). Rendered against 0.1.70
+# (otel-collector-daemonset 0.1.45 and otel-collector-deployment 0.3.26, connection_params). Rendered against 0.1.78
 # (tests/clickstack-render.py section 6): that user, Secret, env entry, profile and six startup scripts, nothing else; tests/billing-views-docker.py runs the views, the exclusions and the broken-target cases on 26.10.3.7.
-version: 0.1.72
+version: 0.1.79
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack
@@ -472,6 +558,10 @@ keywords:
 annotations:
   krateo.io/category: observability
   krateo.io/maturity: beta
+  krateo.io/requires-alert-provider: ">= 0.2.90"
+  krateo.io/requires-alert-provider-reason: "Below 0.2.90 alert-provider evaluates below-threshold alerts on empty windows as firing, so sre-clickhouse-disk-headroom and sre-container-not-ready open false incidents when no data arrives. Nothing is pruned."
+  krateo.io/requires-snowplow: ">= 1.12.91"
+  krateo.io/requires-snowplow-reason: "Below 1.12.91 snowplow logs no err.deny_by, so sre-snowplow-credential-refused silently counts 0. Below 1.12.88 there is no structured err object at all, so the snowplow arms of sre-rbac-denied-burst and sre-upstream-timeouts also count 0. Missed alerts, not errors; nothing is pruned."
   krateoSupportedVersion: ">= 2.5.1"
 sources:
   - https://github.com/krateo-platformops/observability

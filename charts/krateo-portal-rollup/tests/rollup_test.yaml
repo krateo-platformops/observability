@@ -1,0 +1,153 @@
+suite: portal rollup DDL and apply script
+templates:
+  - configmap-scripts.yaml
+  - cronjob-apply.yaml
+tests:
+  - it: has the five rollup tables, each with a TTL on its own time column
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["tables.sql"]
+          pattern: CREATE TABLE IF NOT EXISTS krateo_portal_error_1m[\s\S]*?ENGINE = AggregatingMergeTree[\s\S]*?TTL minute \+ toIntervalDay\(8\)
+      - matchRegex:
+          path: data["tables.sql"]
+          pattern: CREATE TABLE IF NOT EXISTS krateo_portal_usage_1m[\s\S]*?ORDER BY \(minute, m, ns, pod\)[\s\S]*?TTL minute \+ toIntervalDay\(8\)
+      - matchRegex:
+          path: data["tables.sql"]
+          pattern: CREATE TABLE IF NOT EXISTS krateo_portal_hist_1m[\s\S]*?TTL minute \+ toIntervalDay\(8\)
+      - matchRegex:
+          path: data["tables.sql"]
+          pattern: CREATE TABLE IF NOT EXISTS krateo_portal_log_stream[\s\S]*?ORDER BY \(TimestampTime, Timestamp\)[\s\S]*?TTL TimestampTime \+ toIntervalDay\(8\)
+      - matchRegex:
+          path: data["tables.sql"]
+          pattern: CREATE TABLE IF NOT EXISTS krateo_portal_log_services[\s\S]*?TTL last_seen \+ toIntervalDay\(8\)
+  - it: stamps rollup.ttlDays into every table and into the apply step
+    template: configmap-scripts.yaml
+    set:
+      rollup.ttlDays: 12
+    asserts:
+      - matchRegex:
+          path: data["tables.sql"]
+          pattern: TTL minute \+ toIntervalDay\(12\)
+      - matchRegex:
+          path: data["tables.sql"]
+          pattern: TTL last_seen \+ toIntervalDay\(12\)
+      - matchRegex:
+          path: data["apply.sh"]
+          pattern: WANT=12
+  - it: every view is insert-triggered, writes its own table and takes only rows from the cutover on
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["krateo_portal_error_1m.mv.sql"]
+          pattern: CREATE MATERIALIZED VIEW IF NOT EXISTS krateo_portal_error_1m_mv TO krateo_portal_error_1m AS[\s\S]*TimestampTime >= toDateTime\(@CUTOVER@\)
+      - matchRegex:
+          path: data["krateo_portal_usage_1m.mv.sql"]
+          pattern: TO krateo_portal_usage_1m AS[\s\S]*TimeUnix >= toDateTime\(@CUTOVER@\)
+      - matchRegex:
+          path: data["krateo_portal_hist_1m.mv.sql"]
+          pattern: TO krateo_portal_hist_1m AS[\s\S]*TimeUnix >= toDateTime\(@CUTOVER@\)
+      - matchRegex:
+          path: data["krateo_portal_log_stream.mv.sql"]
+          pattern: TO krateo_portal_log_stream AS[\s\S]*TimestampTime >= toDateTime\(@CUTOVER@\)
+      - matchRegex:
+          path: data["krateo_portal_log_services.mv.sql"]
+          pattern: TO krateo_portal_log_services AS[\s\S]*TimestampTime >= toDateTime\(@CUTOVER@\)
+      - notMatchRegex:
+          path: data["krateo_portal_error_1m.mv.sql"]
+          pattern: REFRESH
+  - it: every backfill takes the rows BEFORE the cutover, inside the window, so the two never overlap
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["krateo_portal_error_1m.backfill.sql"]
+          pattern: INSERT INTO krateo_portal_error_1m[\s\S]*TimestampTime >= toStartOfMinute\(now\(\) - toIntervalDay\(@DAYS@\)\) AND TimestampTime < toDateTime\(@CUTOVER@\)
+      - matchRegex:
+          path: data["krateo_portal_usage_1m.backfill.sql"]
+          pattern: TimeUnix < toDateTime\(@CUTOVER@\)
+      - matchRegex:
+          path: data["krateo_portal_hist_1m.backfill.sql"]
+          pattern: TimeUnix < toDateTime\(@CUTOVER@\)
+      - matchRegex:
+          path: data["krateo_portal_log_stream.backfill.sql"]
+          pattern: TimestampTime < toDateTime\(@CUTOVER@\)
+      - matchRegex:
+          path: data["krateo_portal_log_services.backfill.sql"]
+          pattern: TimestampTime < toDateTime\(@CUTOVER@\)
+  - it: the view and its backfill select the same columns in the table's order
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["krateo_portal_usage_1m.backfill.sql"]
+          pattern: minute,\s+multiIf\(MetricName = 'k8s\.pod\.cpu\.usage', 'cpu', 'mem'\) AS m,\s+ResourceAttributes\['k8s\.namespace\.name'\] AS ns,\s+ResourceAttributes\['k8s\.pod\.name'\] AS pod
+  - it: the log stream table also carries the digest's grouping message, cut to 160 like the error rollup's
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["tables.sql"]
+          pattern: msg160\s+String
+      - matchRegex:
+          path: data["krateo_portal_log_stream.mv.sql"]
+          pattern: nullIf\(Body, ''\), 'unlabeled error'\), 1, 160\) AS msg160
+  - it: keeps the error filters and the metric lists of the stages it replaces
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["krateo_portal_error_1m.mv.sql"]
+          pattern: lower\(JSONExtractString\(Body, 'level'\)\) = 'error'
+      - matchRegex:
+          path: data["krateo_portal_log_stream.mv.sql"]
+          pattern: lower\(JSONExtractString\(Body, 'level'\)\) = 'warn' AND ServiceName != 'snowplow'
+      - matchRegex:
+          path: data["krateo_portal_hist_1m.mv.sql"]
+          pattern: composition_rbac_apply_duration_seconds
+  - it: sets the cutover ahead and the backfill lag from values
+    template: configmap-scripts.yaml
+    set:
+      backfill.cutoverAheadSeconds: 90
+      backfill.lagSeconds: 600
+      backfill.days: 5
+    asserts:
+      - matchRegex:
+          path: data["apply.sh"]
+          pattern: AHEAD=90
+      - matchRegex:
+          path: data["apply.sh"]
+          pattern: LAG=600
+      - matchRegex:
+          path: data["apply.sh"]
+          pattern: DAYS=5
+  - it: reads the credentials from the portal_rollup Secret and inlines none
+    template: cronjob-apply.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: CH_USER
+            valueFrom:
+              secretKeyRef:
+                name: clickhouse-portal-rollup-credentials
+                key: username
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: CH_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: clickhouse-portal-rollup-credentials
+                key: password
+  - it: runs the apply script from the scripts ConfigMap on the pinned client image, hardened
+    template: cronjob-apply.yaml
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].command
+          value: [sh, /scripts/apply.sh]
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].image
+          pattern: ^clickhouse/clickhouse-server:26\.8-alpine@sha256:[0-9a-f]{64}$
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.concurrencyPolicy
+          value: Forbid
