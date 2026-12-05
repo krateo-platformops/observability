@@ -15,6 +15,10 @@
      namespace bp-sbx-r1): the Service is named sandbox-collector (4317 and 4318), the pod carries the labels the gateway's
      NetworkPolicy peer selects (name opentelemetry-collector, instance sandbox-collector), and it forwards to the gateway
      with the run id. Control: the same release without the fixture's fullnameOverride names its Service differently.
+  8. forward-only (krateoGateway.forwardOnly, the sandbox fixture): no exporter whose name starts with clickhouse, only
+     otlp/gateway exported to, one pipeline `metrics` exporting only to it, no logs or traces pipeline; refused without an
+     endpoint and with a log/host/kubelet preset on. Negative control: without the flag the clickhouse exporters and the
+     logs pipelines are present, and the vcluster child shape (gateway fixture) still has its clickhouse exporters.
 Controls: the checks above are run against a render where the exporter IS present, so a check that cannot
 fail is seen (check 1's predicate finds the exporter in the gateway fixture).
 
@@ -138,12 +142,37 @@ def main():
               f"the pod labels are name opentelemetry-collector and instance sandbox-collector ({lab})")
         c_sbx = relay(r_sbx)
         exp_s, pipes_s, proc_s = gateway_bits(c_sbx)
-        check(exp_s is not None and list(pipes_s) == ["metrics/gateway"] and proc_s is not None
+        check(exp_s is not None and list(pipes_s) == ["metrics"] and proc_s is not None
               and proc_s["attributes"][0]["value"] == "r1", "it forwards to the gateway, one metrics pipeline, run id r1")
     r_nof = sbx_render("-f", gw)
     names_nof = sorted(d["metadata"]["name"] for d in yaml.safe_load_all(r_nof.stdout) if d and d["kind"] == "Service") if r_nof.returncode == 0 else []
     check("sandbox-collector" not in names_nof and "sandbox-collector-opentelemetry-collector" in names_nof,
           f"control: without the fullnameOverride the Service is not sandbox-collector ({names_nof})")
+
+    print("== 8. forward-only: no ClickHouse exporter at all")
+    if r_sbx.returncode == 0:
+        exps = list(c_sbx["exporters"])
+        pl = c_sbx["service"]["pipelines"]
+        check(exps == ["otlp/gateway"] and not [e for e in exps if e.startswith("clickhouse")],
+              f"no exporter whose name starts with clickhouse ({exps})")
+        check(list(pl) == ["metrics"] and pl["metrics"]["exporters"] == ["otlp/gateway"] and pl["metrics"]["receivers"] == ["otlp"],
+              f"one pipeline, metrics, otlp in and only otlp/gateway out ({pl})")
+        check(not [n for n in pl if n.split("/")[0] in ("logs", "traces")], "no logs or traces pipeline")
+        check(not any(e.startswith("clickhouse") for p_ in pl.values() for e in p_["exporters"]), "no pipeline names a clickhouse exporter")
+        check("clickhouse" not in yaml.safe_dump(c_sbx).lower().replace("otel-collector", ""), "the word clickhouse is nowhere in the collector config")
+    r_off = sbx_render("-f", gw, "--set", "opentelemetry-collector.fullnameOverride=sandbox-collector")
+    c_off = relay(r_off) if r_off.returncode == 0 else None
+    check(c_off is not None and "clickhouse" in c_off["exporters"] and "clickhouse/audit" in c_off["exporters"]
+          and any(n.startswith("logs") for n in c_off["service"]["pipelines"]),
+          "control: without forwardOnly the clickhouse exporters and the logs pipelines are present")
+    check(c_off is not None and gateway_bits(c_off)[1].keys() == {"metrics/gateway"} and "metrics" in c_off["service"]["pipelines"],
+          "control: the child shape keeps its own metrics pipeline next to metrics/gateway")
+    r_fo_noep = render(root, "-f", child, "--set", "opentelemetry-collector.config.krateoGateway.forwardOnly=true")
+    check(r_fo_noep.returncode != 0 and "forwardOnly is set but krateoGateway.endpoint is empty" in r_fo_noep.stderr,
+          "forwardOnly without an endpoint fails the render")
+    r_fo_preset = sbx_render(*sbx, "--set", "opentelemetry-collector.presets.logsCollection.enabled=true")
+    check(r_fo_preset.returncode != 0 and "forwardOnly" in r_fo_preset.stderr and "logsCollection" in r_fo_preset.stderr,
+          "forwardOnly with logsCollection on fails the render naming the preset")
 
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0
