@@ -628,6 +628,9 @@ def main():
              *["-f", str(root / "tests/fixtures/collector-sandbox-values.yaml"),
                "--set", f"opentelemetry-collector.config.exporters.clickhouse.endpoint={sb_ep}",
                "--set", f"opentelemetry-collector.config.exporters.clickhouse/audit.endpoint={sb_ep}",
+               # the metrics pipelines write through clickhouse/metrics (collector chart 0.1.45): left at its default it dials the
+               # HOST's ClickHouse as otel_writer, which has no such user, and the collector crash-loops on "Authentication failed"
+               "--set", f"opentelemetry-collector.config.exporters.clickhouse/metrics.endpoint={sb_ep}",
                "--wait", "--timeout", "300s"])
         sb_svc = kh("get", "svc", "sandbox-collector", "-o", "json", ns=sb_ns, check_=False)
         sb_pods = json.loads(kh("get", "pods", "-l", "app.kubernetes.io/instance=sandbox-collector", "-o", "json", ns=sb_ns).stdout)["items"]
