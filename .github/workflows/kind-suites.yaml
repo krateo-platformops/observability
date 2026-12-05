@@ -143,9 +143,12 @@ jobs:
     #   0.1.72 (HyperDX 2.46.0, 0c99c23): carries the 0.1.70 resources AND the explicit cache size, so the only
     #     MongoDB change is the cache size going: mongo-cache-default, ONE in-place mongod restart (counted:
     #     the Tracker counts restartCount increments), no pod roll. Keeper: 0 disruptions.
-    #   0.1.78 (HyperDX 2.46.0, abb0d7f): the release just before this one, which changes only an Alert: no
-    #     change named, so --expect-no-restart: nothing restarts and every CR spec is identical (HyperDX's pod
-    #     template is identical too, so it does not roll).
+    #   0.1.78 (HyperDX 2.46.0, abb0d7f): carries every ClickHouse change up to 0.1.78 (the portal_rollup user too). Since
+    #     0.1.83 the only difference is llm-usage-writer, so that is the one change named: ClickHouse restarts once, the
+    #     CR specs differ by exactly it, MongoDB and Keeper stay (it was --expect-no-restart until 0.1.83).
+    # Every old chart also gets llm-usage-writer (0.1.83, named first: the startup list is checked whole by usage-collector):
+    # ClickHouse gains the users llm_usage_writer and llm_usage_ddl, their two password variables (the pod rolls once) and the
+    # llm_usage database in extraConfig.startup_scripts. 0.1.78's entry, which had no ClickHouse change, now expects that one roll.
     # Every old chart before 0.1.78 also gets portal-rollup (named first, before ops-users): ClickHouse gains the portal_rollup
     # user, its password variable (the pod rolls once) and five SELECTs on snowplow_reader's statement.
     # Every entry also reads mongod's WiredTiger cache from the server after the install and after the upgrade
@@ -156,25 +159,25 @@ jobs:
         include:
           - old: f1a75c5e3f9b17ad435117c98db940d4a8ef19ef
             old-tag: "2.35.0"
-            flags: "--expect-change portal-rollup --expect-change usage-collector --expect-change ops-users --expect-change default-user --expect-change single-logger --expect-change mongo-memory"
+            flags: "--expect-change llm-usage-writer --expect-change portal-rollup --expect-change usage-collector --expect-change ops-users --expect-change default-user --expect-change single-logger --expect-change mongo-memory"
           - old: 0516cd2ef10fba2c97ccbf9e192922b4aaf7297b
             old-tag: "2.35.0"
             flags: ""
           - old: d41ee9ddcafcc082a014558659afa0ab434372ed
             old-tag: "2.39.1"
-            flags: "--expect-change portal-rollup --expect-change default-user --expect-change single-logger --expect-change mongo-memory"
+            flags: "--expect-change llm-usage-writer --expect-change portal-rollup --expect-change default-user --expect-change single-logger --expect-change mongo-memory"
           - old: 7f9537a1ba03a877c40acdb1571a1784ddd6c715
             old-tag: "2.46.0"
-            flags: "--expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory"
+            flags: "--expect-change llm-usage-writer --expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory"
           - old: e7b1e1a9c5d0218606725e8ce7c6e6f578ccb462
             old-tag: "2.46.0"
-            flags: "--expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory"
+            flags: "--expect-change llm-usage-writer --expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory"
           - old: 0c99c23abc87d53600b556ffdec930e8a3c77ebb
             old-tag: "2.46.0"
-            flags: "--expect-change portal-rollup --expect-change mongo-cache-default"
+            flags: "--expect-change llm-usage-writer --expect-change portal-rollup --expect-change mongo-cache-default"
           - old: abb0d7f6d1cfc4f63ca20ef7cf74eeb062ad17f7
             old-tag: "2.46.0"
-            flags: "--expect-no-restart"
+            flags: "--expect-change llm-usage-writer"
     steps:
       - uses: actions/checkout@v7
         with:

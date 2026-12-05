@@ -514,7 +514,16 @@ type: application
 # counted error; no text fallback is needed. sre-kubernetes-warning-burst (extended tier) also leaves out the
 # Warning reasons DeleteNotDeclared and KeptExistenceUnanswerable (a CR deleted with its external resource
 # deliberately kept). Alert change and two annotations; no template, image or value-path change.
-version: 0.1.79
+# 0.1.83: ClickHouse users llm_usage_writer and llm_usage_ddl (Secrets clickhouse-llm-usage-writer-credentials and
+# clickhouse-llm-usage-ddl-credentials) and the database llm_usage, for krateo-llm-usage-writer, which turns the agentgateway's
+# priced access-log lines into per-owner usage records in showback. llm_usage_writer has ONE grant, SELECT on the view
+# llm_usage.gateway_cost, and no grant on otel_logs. The view is created by the writer chart's initContainer as llm_usage_ddl
+# (ONE grant: CREATE VIEW on llm_usage.* and SELECT on three columns of otel_logs), as DEFINER = CURRENT_USER SQL SECURITY
+# DEFINER: nothing depends on `default` or on ClickHouse's start order. It exposes only TimestampTime, owner and cost_usd of
+# the ServiceName krateo-agent-gateway lines that carry a cost_usd. No other user's grants change and no row policy is added.
+# Two new containerTemplate.env variables and one new startup script (CREATE DATABASE llm_usage), so ClickHouse ROLLS once.
+# The users, Secrets and database exist whether or not krateo-llm-usage-writer is installed; nothing uses them until it is.
+version: 0.1.83
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack
