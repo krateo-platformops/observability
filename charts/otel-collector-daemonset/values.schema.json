@@ -639,9 +639,9 @@
         },
         "value": {
           "type": "integer",
-          "minimum": 0,
-          "maximum": 1000000000,
-          "description": "At most 1000000000: larger values are reserved for the system classes."
+          "minimum": 1,
+          "maximum": 999999999,
+          "description": "At most 999999999, one below GKE's gmp-critical (1000000000), so Google's managed-Prometheus agents always rank above the node agent; values above 1000000000 are reserved for the system classes anyway. At least 1, so the agent outranks the priority-0 default."
         }
       }
     },

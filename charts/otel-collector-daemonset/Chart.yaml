@@ -316,7 +316,16 @@ type: application
 # is created (no node agent) and the Deployment's pods would be refused if they named one, so a child must set
 # opentelemetry-collector.priorityClassName to "" (tests/fixtures/collector-child-values.yaml does); the render
 # fails naming it otherwise. The tenant shipper (hostAgent off) is unchanged. Rolling the DaemonSet once.
-version: 0.1.44
+# 0.1.45: the node agent's PriorityClass value is 999999999, one below GKE's gmp-critical (1000000000), which
+# 0.1.44's 1000000000 tied with; Google's managed-Prometheus agents now always rank above ours. DO NOT PIN
+# 0.1.44. priorityClass.value is limited by the schema to 1..999999999 (1000000000 and 0 are refused). The
+# class keeps PreemptLowerPriority, so on a full node the scheduler still evicts a lower-priority pod (a
+# priority-0 tenant workload included) to seat the agent; the agent's cpu request (100m) bounds how much.
+# Documented in docs/configuration.md and the chart notes, with the ownership rule: the PriorityClass is
+# cluster-scoped and owned by the release that created it, so a second daemonset-mode release or a class made
+# by someone else fails create: true; set create: false and name the existing class. A value change on the
+# existing object (update in place); the DaemonSet does not roll.
+version: 0.1.45
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector
