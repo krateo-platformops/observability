@@ -404,11 +404,22 @@ def main():
             check(ch(port, f"CHECK GRANT {g}", d, dk) == (True, want), f"[ch] llm_usage_ddl: CHECK GRANT {g} = {want}")
         for sql, what in (("SELECT Body FROM default.otel_logs LIMIT 1", "reading Body"), ("CREATE VIEW default.v AS SELECT TimestampTime FROM default.otel_logs", "a view outside llm_usage"),
                           ("CREATE VIEW llm_usage.v2 AS SELECT Body FROM default.otel_logs", "a view reading a column it has no grant on"),
-                          ("CREATE DATABASE other", "CREATE DATABASE"), ("DROP TABLE default.otel_logs", "DROP TABLE outside llm_usage"),
-                          ("DROP DATABASE llm_usage", "DROP DATABASE"),
+                          ("CREATE DATABASE other", "CREATE DATABASE"), ("DROP DATABASE llm_usage", "DROP DATABASE"),
                           ("CREATE VIEW llm_usage.v3 DEFINER = default SQL SECURITY DEFINER AS SELECT TimestampTime FROM default.otel_logs", "a view defined as `default`")):
             got = ch(port, sql, d, dk)
             check(got[0] is False and got[1] in ("497", "164"), f"[ch] llm_usage_ddl refused ({got[1]}): {what}")
+        # The one security property of DROP VIEW on llm_usage.*: it reaches nothing outside llm_usage. The targets are REAL
+        # objects (a view the admin creates, and the existing otel_logs table), so a refusal is ACCESS_DENIED (497), never
+        # UNKNOWN_TABLE (60), and each still exists, with its rows, afterwards.
+        check(ch(port, "CREATE VIEW default.dedup_probe_v AS SELECT TimestampTime FROM default.otel_logs")[0], "[ch] (setup) a real view outside llm_usage, default.dedup_probe_v")
+        for sql, what in (("DROP VIEW default.dedup_probe_v", "DROP VIEW on a real view outside llm_usage"),
+                          ("DROP TABLE default.dedup_probe_v", "DROP TABLE on that view"),
+                          ("DROP TABLE default.otel_logs", "DROP TABLE on a real table outside llm_usage")):
+            check(ch(port, sql, d, dk) == (False, "497"), f"[ch] llm_usage_ddl: {what} is refused with 497 ACCESS_DENIED")
+        check(ch(port, "EXISTS TABLE default.dedup_probe_v") == (True, "1") and ch(port, "EXISTS TABLE default.otel_logs") == (True, "1")
+              and ch(port, "SELECT count() FROM default.otel_logs") == (True, str(len(ROWS))),
+              "[ch] and the view and otel_logs still exist, otel_logs with all its rows")
+        check(ch(port, "DROP VIEW default.dedup_probe_v")[0], "[ch] (cleanup) the probe view")
         check(ch(port, "EXISTS TABLE llm_usage.v2") == (True, "0") and ch(port, "EXISTS TABLE llm_usage.v3") == (True, "0"), "[ch] and nothing was created by them")
         u, k = "llm_usage_writer", pws["llm_usage_writer"]
         check(ch(port, "SHOW GRANTS", u, k) == (True, "GRANT SELECT ON llm_usage.gateway_cost TO llm_usage_writer"),
@@ -480,7 +491,17 @@ def main():
               and dups[0].get("reason") == "same TraceId and SpanId",
               f"pass 1: the one repeated (TraceId, SpanId) of 09:40 is posted once and logged as 1 duplicate line; the id-less pair and the SpanId-less pair both count (dave 0.48) ({dups})")
         done = [l for l in logs if l.get("msg") == "posted"]
-        check(len(done) == 1 and done[0].get("unpriced_lines") == 3 and done[0].get("not_model_call_lines") == 2 and done[0].get("duplicate_lines") == 1 and done[0].get("records") == 6 and done[0].get("unattributable_lines") == 2 and done[0].get("http_status") == 202,
+        # Expected counts, derived from the fixture lines in the 6 windows 09:35-10:05 (23 lines in range; the 2 of
+        # 10:05, the older ones, another service and the empty-cost rows are not in the view or the range):
+        #   records 6: bob 09:35, dave 09:40, o"wner 09:50, alice 09:55, alice 10:00, bob 10:00.
+        #   unattributable 2: the two 10:00 lines with an empty or missing owner and a usable cost (0.7, 0.3).
+        #   unpriced 3 (09:55): alice cost "0" + tokens_in 12; owner-less cost "0.0" + gen_ai.usage.input_tokens 5;
+        #                       alice with no cost + tokens_in 7.
+        #   not_model_call 2 (09:55): alice cost "0" with no tokens; alice cost "0" with tokens_in "0" (not > 0).
+        #   unusable 3 (09:55): "abc", "-1", "nan".
+        #   duplicates 1 (09:40): the second line of the pair with TraceId t1 and SpanId s1; the two id-less 0.01 lines
+        #                         and the two lines with TraceId t2 and no SpanId are not merged.
+        check(len(done) == 1 and done[0].get("unpriced_lines") == 3 and done[0].get("not_model_call_lines") == 2 and done[0].get("unusable_cost_lines") == 3 and done[0].get("duplicate_lines") == 1 and done[0].get("lines") == 23 and done[0].get("records") == 6 and done[0].get("unattributable_lines") == 2 and done[0].get("http_status") == 202,
               f"pass 1: 'posted' says 6 records, 2 unattributable lines, 202 ({done})")
 
         rc, logs, err = run_writer()
