@@ -1022,6 +1022,32 @@ opentelemetry-collector:
           initial_interval: 5s
           max_interval: 30s
           max_elapsed_time: 300s
+      # METRICS ONLY, a named instance of the exporter above with ONE extra setting on its connection:
+      # materialized_views_ignore_errors=1 (connection_params, which the exporter adds to the DSN as ClickHouse
+      # settings). A metric insert must not fail because a materialized view hanging off a metric table broke
+      # (the billing views of krateo-observability, whose targets belong to other components); the source row is
+      # stored and the view's failure is logged. Logs and traces (and the audit exporter) use the `clickhouse`
+      # exporters WITHOUT the setting on purpose: a broken audit or trace view must fail its insert so the
+      # collector retries, never a silent gap in the WORM trail. The user is the same (otel_writer), whose
+      # profile does not carry the setting, so scoping it to this instance is the only place it exists.
+      clickhouse/metrics:
+        endpoint: "tcp://krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc:9000"
+        username: "${env:CH_USERNAME}"
+        password: "${env:CH_PASSWORD}"
+        database: default
+        metrics_table_name: otel_metrics
+        create_schema: true
+        # The same RETENTION as `clickhouse` above, for the metric tables this instance creates (the exporter
+        # creates only its own signal's tables at start): DO NOT REMOVE, see the 2026-07 incident there.
+        ttl: 168h
+        timeout: 10s
+        connection_params:
+          materialized_views_ignore_errors: "1"
+        retry_on_failure:
+          enabled: true
+          initial_interval: 5s
+          max_interval: 30s
+          max_elapsed_time: 300s
       # A SECOND, NAMED instance for the Krateo audit record, so audit gets its OWN table and its
       # OWN retention instead of inheriting the 168h above, which is shared with every pod log on
       # the cluster. A 7-day audit trail that LOOKS like a working one is worse than none
@@ -1256,7 +1282,7 @@ opentelemetry-collector:
         metrics/gateway-audit-excluded:
           receivers: [count/gateway-audit-excluded]
           processors: [memory_limiter, batch]
-          exporters: [clickhouse]
+          exporters: [clickhouse/metrics]
         # The hops the gateway refused before verifying the caller, counted (count/gateway-refused-hop)
         # and otherwise discarded here, like the excluded ones: the record is in otel_logs through
         # logs/gateway. No k8sattributes, no identity: transform/gateway-refused-hop keeps three bounded
@@ -1268,7 +1294,7 @@ opentelemetry-collector:
         metrics/gateway-refused-hop:
           receivers: [count/gateway-refused-hop]
           processors: [memory_limiter, batch]
-          exporters: [clickhouse]
+          exporters: [clickhouse/metrics]
         # Issue #112, bug #2: wire OTLP metrics -> ClickHouse. The reconcile RED suite
         # (unstructured_runtime.reconcile.*) + the kagent GenAI token metrics arrive as OTLP on the
         # node-local agent's otlp receiver (same one the traces pipeline below uses); without it in
@@ -1276,7 +1302,7 @@ opentelemetry-collector:
         metrics:
           receivers: [hostmetrics, kubeletstats, otlp]
           processors: [memory_limiter, filter/pvc-volumes, k8sattributes, batch]
-          exporters: [clickhouse]
+          exporters: [clickhouse/metrics]
         # Issue #112, bug #1: wire OTLP traces -> ClickHouse. Apps/agents send OTLP spans to the
         # node-local agent (status.hostIP:4317 grpc / :4318 http, from chart-default otlp receiver);
         # previously the traces pipeline exported to debug only (chart default) so nothing landed
@@ -1309,21 +1335,21 @@ opentelemetry-collector:
         metrics/slo:
           receivers: [span_metrics]
           processors: [memory_limiter, batch]
-          exporters: [clickhouse]
+          exporters: [clickhouse/metrics]
         # The gateways' scraped Prometheus metrics (installer#406). Their own pipeline so the scrape
         # can't change the `metrics` pipeline, and no k8sattributes: the scrape's connection is the
         # collector itself, and the receiver already names the namespace and pod from discovery.
         metrics/agentgateway:
           receivers: [prometheus/agentgateway]
           processors: [memory_limiter, batch]
-          exporters: [clickhouse]
+          exporters: [clickhouse/metrics]
         # The ClickHouse disk-headroom metrics (0.1.39), see prometheus/clickhouse above. Its own
         # pipeline, like the gateways', so it cannot change the `metrics` pipeline, and no
         # k8sattributes: the receiver names the namespace and pod from discovery.
         metrics/clickhouse:
           receivers: [prometheus/clickhouse]
           processors: [memory_limiter, batch]
-          exporters: [clickhouse]
+          exporters: [clickhouse/metrics]
 
   extraEnvs:
     - name: CH_USERNAME

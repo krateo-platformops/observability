@@ -120,6 +120,12 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
+  check-billing-views:
+    needs: resolve
+    uses: ./.github/workflows/check-billing-views.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
   check-browser-resource:
     needs: resolve
     uses: ./.github/workflows/check-browser-resource.yaml
@@ -360,6 +366,7 @@ jobs:
       - check-audit-collector
       - check-audit-reconcile-join
       - check-audit-verify
+      - check-billing-views
       - check-browser-resource
       - check-budget-ddl
       - check-certificate-expiry-alert

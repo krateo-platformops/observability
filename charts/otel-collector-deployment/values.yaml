@@ -447,6 +447,32 @@ opentelemetry-collector:
           initial_interval: 5s
           max_interval: 30s
           max_elapsed_time: 300s
+      # METRICS ONLY, a named instance of the exporter above with ONE extra setting on its connection:
+      # materialized_views_ignore_errors=1 (connection_params, which the exporter adds to the DSN as ClickHouse
+      # settings). A metric insert must not fail because a materialized view hanging off a metric table broke
+      # (the billing views of krateo-observability, whose targets belong to other components); the source row is
+      # stored and the view's failure is logged. Logs and traces (and the audit exporter) use the `clickhouse`
+      # exporters WITHOUT the setting on purpose: a broken audit or trace view must fail its insert so the
+      # collector retries, never a silent gap in the WORM trail. The user is the same (otel_writer), whose
+      # profile does not carry the setting, so scoping it to this instance is the only place it exists.
+      clickhouse/metrics:
+        endpoint: "tcp://krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc:9000"
+        username: "${env:CH_USERNAME}"
+        password: "${env:CH_PASSWORD}"
+        database: default
+        metrics_table_name: otel_metrics
+        create_schema: true
+        # The same RETENTION as `clickhouse` above, for the metric tables this instance creates (the exporter
+        # creates only its own signal's tables at start): DO NOT REMOVE, see the 2026-07 incident there.
+        ttl: 168h
+        timeout: 10s
+        connection_params:
+          materialized_views_ignore_errors: "1"
+        retry_on_failure:
+          enabled: true
+          initial_interval: 5s
+          max_interval: 30s
+          max_elapsed_time: 300s
 
     service:
       pipelines:
@@ -474,7 +500,7 @@ opentelemetry-collector:
         metrics:
           receivers: [k8s_cluster]
           processors: [memory_limiter, k8sattributes/run-to-completion, filter/run-to-completion-readiness, transform/drop-tmp-component, batch]
-          exporters: [clickhouse]
+          exporters: [clickhouse/metrics]
         # No traces pipeline: upstream's default one is left out (templates/_collector-config.tpl).
 
   extraEnvs:

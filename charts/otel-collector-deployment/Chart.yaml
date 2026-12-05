@@ -127,7 +127,11 @@ type: application
 # its 'k8s-events' tag are unchanged. No image change (1.0.10 has the k8sobjects pull mode, resource
 # and transform). NOTE: the receiver refuses to start when the resource is not in API discovery, so a
 # cluster without core-provider's CRD crash-loops this collector until the CRD is served.
-version: 0.3.25
+# 0.3.26: the metrics pipeline writes through a second, named clickhouse exporter, clickhouse/metrics, whose
+# connection carries materialized_views_ignore_errors=1 (connection_params), so a metric insert no longer fails
+# when a materialized view on a metric table breaks (the billing views of krateo-observability 0.1.80). The logs
+# pipelines keep the clickhouse exporter without it. Same user, endpoint and retention.
+version: 0.3.26
 appVersion: "1.0.10"
 dependencies:
   - name: opentelemetry-collector

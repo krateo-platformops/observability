@@ -1059,6 +1059,13 @@ clickstack:
                 secretKeyRef:
                   name: sandbox-reader
                   key: password_sha256_hex
+            # billing-mv-definer, the user the billing materialized views run as (0.1.80, the same release and the
+            # same restart). A new variable.
+            - name: CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: billing-mv-definer
+                  key: password_sha256_hex
             # `default`'s two hashes (see global.clickhouseDefaultUser). Both are ALWAYS on the pod, so
             # flipping the switch changes only users.default in extraUsersConfig (a hot reload, no
             # restart). CLOSED: the generated password's hash. OPEN: the hash of the empty string,
@@ -1248,6 +1255,20 @@ clickstack:
                     max: 536870912
                   max_concurrent_queries_for_user:
                     const: true
+              # ingest: the profile of gateway-writer (the host OTLP gateway), 0.1.80. It is `default` plus ONE
+              # setting, materialized_views_ignore_errors = 1: when a materialized view hanging off a table it
+              # inserts into fails (the billing views of docs/billing-views.md, whose targets belong to other
+              # components), the INSERT into the source table still succeeds and the failure is logged.
+              # `profile: default` is inheritance, which is safe here because nothing is overridden (the note at
+              # portal_reader_snowplow is about overriding an inherited value). The setting is the INSERTING
+              # user's, so it covers every view on every table that user inserts into: that is why only
+              # gateway-writer, which writes the three metric tables and nothing else, runs under it. otel_writer
+              # also feeds the audit and trace views, whose failure must fail the insert so the collector retries
+              # (no silent gap in the WORM trail), so it stays on `default`; the host collectors' METRIC exporter
+              # alone sets the same value for its own connection (charts/otel-collector-*).
+              ingest:
+                profile: default
+                materialized_views_ignore_errors: 1
               # exec_reader: reads inside the ClickHouse pod (the user of that name below). readonly is
               # 0 so that `clickhouse-client --readonly=1` is accepted; the grants are SELECT only.
               exec_reader:
@@ -1565,7 +1586,7 @@ clickstack:
               gateway-writer:
                 password_sha256_hex:
                   "@from_env": CLICKHOUSE_USER_GATEWAY_WRITER_SHA256
-                profile: default
+                profile: ingest
                 grants:
                   - query: >-
                       GRANT INSERT ON default.otel_metrics_gauge, INSERT ON default.otel_metrics_sum,
@@ -1590,6 +1611,28 @@ clickstack:
                   default:
                     otel_metrics_histogram:
                       filter: "startsWith(MetricName, 'krateo.usage.')"
+              # billing-mv-definer: the DEFINER of the billing materialized views (0.1.80, docs/billing-views.md). The
+              # views copy production usage and health rows from the two source metric tables into showback.usage_records
+              # and cmp.health_records, and run with THIS user's rights, never the inserter's, so otel_writer and
+              # gateway-writer need nothing on showback or cmp. Exactly what a DEFINER view needs and no more: SELECT on the
+              # two source tables it reads, INSERT on the two targets. No CREATE, no ALTER, no DROP, no SELECT on the
+              # targets, nothing on logs, traces, krateo_audit or the histogram table. ONE grants item, ONE statement
+              # (users.d applies only the first). Profile default: INSERT needs readonly=0. It never logs in:
+              # ClickHouse uses it only as SQL SECURITY DEFINER, so `networks` allows localhost only (two ip
+              # items, as the closed `default` below: an IPv4 client is matched as ::ffff:127.0.0.1, which
+              # `::1` does not cover). A network login as it is refused; the views still write.
+              billing-mv-definer:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256
+                networks:
+                  ip:
+                    - "::1"
+                    - "127.0.0.1"
+                profile: default
+                grants:
+                  - query: >-
+                      GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum,
+                      INSERT ON showback.usage_records, INSERT ON cmp.health_records
               # exec_reader: people and sessions reading with `kubectl exec <pod> -- clickhouse-client
               # --user exec_reader` (Diego, 2026-11-24). No password, and only from inside the pod: it
               # takes the place of `default` there before `default` gets a password. Whoever may exec
@@ -1662,6 +1705,97 @@ clickstack:
               throw_on_error: false
               scripts:
                 - query: "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic"
+                # BILLING VIEWS (0.1.80, docs/billing-views.md). Order matters: the databases and the two target tables
+                # first (IF NOT EXISTS, the DDL of their owners byte for byte), then the views. A view needs its source
+                # table, which the node collectors' exporter creates, so each view's `condition` is 1 only when that
+                # table exists: on a first install the script is skipped (not failed) and the view appears at the next
+                # server start. CREATE ... IF NOT EXISTS never alters a view: see "Changing a view" in the docs.
+                - query: "CREATE DATABASE IF NOT EXISTS showback ENGINE = Atomic"
+                - query: >-
+                    CREATE TABLE IF NOT EXISTS showback.usage_records ( record_id String, org LowCardinality(String),
+                    tenant LowCardinality(String), blueprint LowCardinality(String), resource_id String,
+                    metric LowCardinality(String), quantity Float64, unit LowCardinality(String),
+                    window_start DateTime64(3, 'UTC'), window_end DateTime64(3, 'UTC'),
+                    tags Map(LowCardinality(String), String), source LowCardinality(String) DEFAULT 'adapter',
+                    ingested_at DateTime64(3, 'UTC') DEFAULT now64(3)) ENGINE = ReplacingMergeTree(ingested_at)
+                    PARTITION BY toYYYYMM(window_start)
+                    ORDER BY (org, tenant, blueprint, metric, resource_id, window_start, record_id)
+                - query: >-
+                    CREATE TABLE IF NOT EXISTS cmp.health_records ( record_id String, org LowCardinality(String),
+                    tenant LowCardinality(String), blueprint LowCardinality(String), component LowCardinality(String),
+                    status Enum8('OK' = 1, 'Warning' = 2, 'Critical' = 3, 'Unknown' = 4), reason String,
+                    checked_at DateTime64(3, 'UTC') DEFAULT now64(3)) ENGINE = ReplacingMergeTree(checked_at)
+                    PARTITION BY toYYYYMM(checked_at) ORDER BY (org, tenant, blueprint, component, record_id)
+                - query: |
+                    CREATE MATERIALIZED VIEW IF NOT EXISTS showback.mv_otel_usage_gauge TO showback.usage_records
+                    DEFINER = `billing-mv-definer` SQL SECURITY DEFINER AS
+                    SELECT
+                      hex(sipHash128(org, tenant, blueprint, resource_id, metric, toString(window_end), toString(tags))) AS record_id,
+                      coalesce(nullIf(ResourceAttributes['krateo.org'], ''), 'default') AS org,
+                      ResourceAttributes['krateo.tenant'] AS tenant,
+                      ResourceAttributes['krateo.blueprint'] AS blueprint,
+                      Attributes['krateo.resource.id'] AS resource_id,
+                      substring(MetricName, 14) AS metric,
+                      Value AS quantity,
+                      MetricUnit AS unit,
+                      window_end - toIntervalSecond(toUInt32OrZero(ResourceAttributes['krateo.usage.interval'])) AS window_start,
+                      toDateTime64(TimeUnix, 3, 'UTC') AS window_end,
+                      mapFromArrays(
+                        arrayMap(k -> substring(k, 18), arraySort(arrayFilter(k -> startsWith(k, 'krateo.usage.dim.'), mapKeys(Attributes)))),
+                        arrayMap(k -> Attributes[k], arraySort(arrayFilter(k -> startsWith(k, 'krateo.usage.dim.'), mapKeys(Attributes))))) AS tags,
+                      'otel' AS source
+                    FROM default.otel_metrics_gauge
+                    WHERE startsWith(MetricName, 'krateo.usage.')
+                    AND Attributes['krateo.usage.kind'] IN ('gauge', 'capacity')
+                    AND ResourceAttributes['krateo.sandbox.run_id'] = ''
+                    AND ResourceAttributes['k8s.namespace.name'] NOT LIKE 'bp-sbx-%'
+                    AND ResourceAttributes['krateo.tenant'] != ''
+                  condition: "SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = 'otel_metrics_gauge'"
+                - query: |
+                    CREATE MATERIALIZED VIEW IF NOT EXISTS showback.mv_otel_usage_sum TO showback.usage_records
+                    DEFINER = `billing-mv-definer` SQL SECURITY DEFINER AS
+                    SELECT
+                      hex(sipHash128(org, tenant, blueprint, resource_id, metric, toString(window_end), toString(tags))) AS record_id,
+                      coalesce(nullIf(ResourceAttributes['krateo.org'], ''), 'default') AS org,
+                      ResourceAttributes['krateo.tenant'] AS tenant,
+                      ResourceAttributes['krateo.blueprint'] AS blueprint,
+                      Attributes['krateo.resource.id'] AS resource_id,
+                      substring(MetricName, 14) AS metric,
+                      Value AS quantity,
+                      MetricUnit AS unit,
+                      window_end - toIntervalSecond(toUInt32OrZero(ResourceAttributes['krateo.usage.interval'])) AS window_start,
+                      toDateTime64(TimeUnix, 3, 'UTC') AS window_end,
+                      mapFromArrays(
+                        arrayMap(k -> substring(k, 18), arraySort(arrayFilter(k -> startsWith(k, 'krateo.usage.dim.'), mapKeys(Attributes)))),
+                        arrayMap(k -> Attributes[k], arraySort(arrayFilter(k -> startsWith(k, 'krateo.usage.dim.'), mapKeys(Attributes))))) AS tags,
+                      'otel' AS source
+                    FROM default.otel_metrics_sum
+                    WHERE startsWith(MetricName, 'krateo.usage.')
+                    AND AggregationTemporality = 1 AND IsMonotonic AND Attributes['krateo.usage.kind'] = 'counter'
+                    AND ResourceAttributes['krateo.sandbox.run_id'] = ''
+                    AND ResourceAttributes['k8s.namespace.name'] NOT LIKE 'bp-sbx-%'
+                    AND ResourceAttributes['krateo.tenant'] != ''
+                  condition: "SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = 'otel_metrics_sum'"
+                - query: |
+                    CREATE MATERIALIZED VIEW IF NOT EXISTS cmp.mv_otel_health TO cmp.health_records
+                    DEFINER = `billing-mv-definer` SQL SECURITY DEFINER AS
+                    SELECT
+                      hex(sipHash128(org, tenant, blueprint, component, toString(checked_at))) AS record_id,
+                      coalesce(nullIf(ResourceAttributes['krateo.org'], ''), 'default') AS org,
+                      ResourceAttributes['krateo.tenant'] AS tenant,
+                      ResourceAttributes['krateo.blueprint'] AS blueprint,
+                      coalesce(nullIf(Attributes['krateo.health.component'], ''), '_service') AS component,
+                      CAST(if(Attributes['krateo.health.status'] IN ('OK', 'Warning', 'Critical', 'Unknown'),
+                              Attributes['krateo.health.status'], 'Unknown'),
+                           'Enum8(\'OK\' = 1, \'Warning\' = 2, \'Critical\' = 3, \'Unknown\' = 4)') AS status,
+                      Attributes['krateo.health.reason'] AS reason,
+                      toDateTime64(TimeUnix, 3, 'UTC') AS checked_at
+                    FROM default.otel_metrics_gauge
+                    WHERE MetricName = 'krateo.service.health.status' AND Value = 1
+                    AND ResourceAttributes['krateo.sandbox.run_id'] = ''
+                    AND ResourceAttributes['k8s.namespace.name'] NOT LIKE 'bp-sbx-%'
+                    AND ResourceAttributes['krateo.tenant'] != ''
+                  condition: "SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = 'otel_metrics_gauge'"
             # SYSTEM-LOG RETENTION — DO NOT REMOVE (see the dataVolumeClaimSpec comment
             # above: with no <ttl> the system.* log tables grow unbounded and were
             # ~3.6GiB of the 10Gi disk when the bench filled up and inserts died with

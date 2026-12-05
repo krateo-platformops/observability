@@ -16,6 +16,7 @@ docs/examples.md: index of the runnable examples
 docs/release.md: how a release ships — one plain-semver tag publishes all six charts at their pinned versions
 docs/gateway.md: the host OTLP gateway for child clusters — trust boundary, namespace-label and Service contracts, NetworkPolicy, child-collector forwarding
 docs/sandbox-verdict.md: GET /sandbox-verdict — the ClickHouse HTTP handler that judges a sandbox run: parameters, verdict set, reasons, the sandbox-reader user and its limits
+docs/billing-views.md: the billing materialized views — production usage and health rows from otel_metrics_* into showback.usage_records and cmp.health_records: exclusions, idempotence, the billing-mv-definer user, ignore-errors, no backfill
 docs/log.md: curated history — incidents, renames, load-bearing version bumps
 examples/observability-composition/README.md: deploy the ClickStack wrapper as a Krateo composition
 examples/observability-composition/composition.yaml: the KrateoObservability CR — kubectl apply -f
