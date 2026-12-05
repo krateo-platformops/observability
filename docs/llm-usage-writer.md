@@ -23,8 +23,19 @@ used, both arrive as strings in `LogAttributes`:
 | `cost_usd` | the request's cost, priced only when the gateway's model catalog is on; a line without it is not priced and is not read |
 | `owner` | the API key's owner, the tenant user; added by the gateway policies next to the existing `tenant` field with the expression `has(apiKey.owner) ? apiKey.owner : ""` |
 
-A cost is usable when `toFloat64OrNull` gives a finite number that is not negative. Anything else (text,
-`nan`, a negative) is counted as `unusable cost` in the log and never summed.
+A cost is usable when `toFloat64OrNull` gives a finite number greater than 0. A cost of 0 or none on a line that has model
+tokens (`tokens_in`, the chart's own access-log field, or `gen_ai.usage.input_tokens`, greater than 0) means the model was
+not priced (the gateway prices a model outside its cost catalog at 0 with no error), never a free call: it is counted per
+window as `unpriced` in the log (a `warn` line, reason "cost_usd 0 means the model was not priced") and never posted. A 0
+or no cost on a line WITHOUT tokens is not a model call (a request refused before any model, such as a 403, carries
+`cost_usd` "0" as a true zero): it is not posted and not warned, and is counted as `not_model_call_lines` in the summary.
+Anything else (text, `nan`, a negative) is counted as `unusable cost` and never summed. The view lets a line through when it
+has a `cost_usd` or a token attribute, so an unpriced line with no cost at all is visible to the job.
+
+Each gateway call counts once. The view exposes `TraceId` and `SpanId`, and rows with the same non-empty pair count once per
+read range (the earliest), so an at-least-once OTLP export retry cannot bill a call twice; a row with an empty `TraceId` or
+`SpanId` is never merged with another. Dropped rows are logged per window as `duplicate lines` (reason "same TraceId and
+SpanId") and totalled as `duplicate_lines` in `posted`. The initContainer runs `CREATE OR REPLACE VIEW` (the DDL user holds `DROP VIEW` on `llm_usage.*` and nowhere else), so a view made by chart 0.1.0 is replaced by the next pass with no manual step.
 
 One record per (owner, 5-minute window), all of a pass in one JSON array:
 
@@ -77,16 +88,18 @@ only the first item; the test checks `SHOW GRANTS` of both):
 | user | profile | grant |
 |---|---|---|
 | `llm_usage_writer` (reads the view, posts) | read-only `batch_reader` | `GRANT SELECT ON llm_usage.gateway_cost` |
-| `llm_usage_ddl` (creates the view, nothing else) | `default` | `GRANT CREATE VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes) ON default.otel_logs` |
+| `llm_usage_ddl` (creates the view, nothing else) | `default` | `GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes, TraceId, SpanId) ON default.otel_logs` |
 
 The writer has no grant on `otel_logs`. The CronJob's pod runs an initContainer, `ensure-view`, as `llm_usage_ddl` (its
 Secret is mounted in that container alone; the main container has the reader's only):
 
 ```sql
-CREATE VIEW IF NOT EXISTS llm_usage.gateway_cost DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
-SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['cost_usd'] AS cost_usd
+CREATE OR REPLACE VIEW llm_usage.gateway_cost DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
+SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['cost_usd'] AS cost_usd,
+       if(LogAttributes['tokens_in'] != '', LogAttributes['tokens_in'], LogAttributes['gen_ai.usage.input_tokens']) AS input_tokens,
+       TraceId, SpanId
 FROM default.otel_logs
-WHERE ServiceName = 'krateo-agent-gateway' AND LogAttributes['cost_usd'] != ''
+WHERE ServiceName = 'krateo-agent-gateway' AND (LogAttributes['cost_usd'] != '' OR LogAttributes['tokens_in'] != '' OR LogAttributes['gen_ai.usage.input_tokens'] != '')
 SETTINGS optimize_functions_to_subcolumns = 0
 ```
 
@@ -111,7 +124,7 @@ hashes of the two users) and one startup script (the database).
 - **Spend before the writer** is not there: the writer sends the last 30 minutes on every pass and never
   backfills. `otel_logs` keeps 7 days, so a one-off backfill of that period is possible with `lookbackWindows`
   raised for one run (up to 288, a day), but nothing older than the table's retention exists to read.
-- Lines without `owner` (above), and lines the gateway could not price (no `cost_usd`).
+- Lines without `owner` (above), and lines the gateway did not price (0 or no `cost_usd` with model tokens): logged as `unpriced`, never posted.
 - A line that arrives later than `lookbackWindows` windows after its window is not corrected.
 - Anything the collectors dropped before it reached `otel_logs`.
 

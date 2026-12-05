@@ -10,8 +10,9 @@ data:
   ddl.sh: |
     #!/bin/sh
     # The initContainer: create the view the writer reads, as the DDL user (CREATE VIEW on the llm_usage database and
-    # SELECT on three columns of otel_logs, nothing else). IF NOT EXISTS: a view that is there is kept, so a pass that
-    # finds it does nothing. The view is DEFINER = CURRENT_USER SQL SECURITY DEFINER: the reader needs no grant on
+    # SELECT on five columns of otel_logs, nothing else). CREATE OR REPLACE: every pass writes the same
+    # definition, so a view from chart 0.1.0 (three columns) is replaced by the next pass and a current one is unchanged. This
+    # needs DROP VIEW on llm_usage.* (granted to this user, and only there). The view is DEFINER = CURRENT_USER SQL SECURITY DEFINER: the reader needs no grant on
     # otel_logs, and the definer is this dedicated user. optimize_functions_to_subcolumns = 0: without it ClickHouse reads
     # LogAttributes['owner'] as a subcolumn, which a column-level SELECT grant does not cover (ACCESS_DENIED).
     # Exit 0: the view exists. Exit 4: it could not be created, logged as one JSON line; when otel_logs does not exist
@@ -28,10 +29,13 @@ data:
     S() { printf '"%s":"%s"' "$1" "$(js "$2")"; }
     ERR=/work/ddl.err   # /work is an emptyDir: the root filesystem is read-only
     clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --user "$CH_USER" --password="$CH_PASSWORD" --history_file=/dev/null -q "
-      CREATE VIEW IF NOT EXISTS $CH_VIEW DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
-      SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['cost_usd'] AS cost_usd
+      CREATE OR REPLACE VIEW $CH_VIEW DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
+      SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['cost_usd'] AS cost_usd,
+             if(LogAttributes['tokens_in'] != '', LogAttributes['tokens_in'], LogAttributes['gen_ai.usage.input_tokens']) AS input_tokens,
+             TraceId, SpanId
       FROM default.otel_logs
-      WHERE ServiceName = '$GATEWAY_SERVICE' AND LogAttributes['cost_usd'] != ''
+      WHERE ServiceName = '$GATEWAY_SERVICE'
+        AND (LogAttributes['cost_usd'] != '' OR LogAttributes['tokens_in'] != '' OR LogAttributes['gen_ai.usage.input_tokens'] != '')
       SETTINGS optimize_functions_to_subcolumns = 0" 2> "$ERR"
     RC=$?
     if [ $RC -eq 0 ]; then
@@ -86,10 +90,22 @@ data:
     log info "pass start" "$(S window_start "$(iso $START)")" "$(N windows "$LOOKBACK_WINDOWS")" "$(S window_end "$(iso $END)")"
 
     mkdir -p /work || exit 4
-    # The one place a cost is read: priced and usable means a finite number, not negative. Anything else is
-    # counted as unusable and never summed.
-    OK='c IS NOT NULL AND isFinite(c) AND c >= 0'
-    SRC="SELECT intDiv(toUnixTimestamp(TimestampTime), $W) * $W AS w, owner, toFloat64OrNull(cost_usd) AS c
+    # The one place a cost is read: priced and usable means a finite number greater than 0. A cost of exactly 0 is
+    # UNPRICED (a model outside the gateway's cost catalog prices at 0 with no error), never a free call: it is
+    # counted as unpriced and never posted. Anything else that is not usable (text, negative, nan, inf) is counted as
+    # unusable. Neither is ever summed.
+    V='c IS NOT NULL AND isFinite(c) AND c > 0'
+    OK="NOT d AND $V"
+    # Z: the cost is 0 or absent. With model tokens that is UNPRICED (a model call the catalog did not price); without
+    # tokens it is not a model call at all (a refusal before any model: its 0 is a true zero), counted apart, no warn.
+    Z='(e OR (c IS NOT NULL AND c = 0))'
+    ZERO="NOT d AND tk AND $Z"
+    NOTMODEL="NOT d AND NOT tk AND $Z"
+    # One call is one row: a line with a non-empty TraceId and SpanId counts once per (TraceId, SpanId) in the read range
+    # (the earliest; d marks the others), so an at-least-once OTLP export retry never bills a call twice. A line with an
+    # empty TraceId or SpanId is never merged with another: each counts on its own. d lines are counted as duplicates.
+    SRC="SELECT intDiv(toUnixTimestamp(TimestampTime), $W) * $W AS w, owner, toFloat64OrNull(cost_usd) AS c, cost_usd = '' AS e, coalesce(toFloat64OrNull(input_tokens), 0) > 0 AS tk,
+                TraceId != '' AND SpanId != '' AND row_number() OVER (PARTITION BY TraceId, SpanId ORDER BY TimestampTime) > 1 AS d
          FROM $CH_VIEW WHERE TimestampTime >= toDateTime({start:UInt32}) AND TimestampTime < toDateTime({end:UInt32})"
     # Values reach the query as typed parameters, never as text.
     CHP() {
@@ -114,31 +130,39 @@ data:
       exit 4
     fi
 
-    # Per window: what is NOT posted. Lines without an owner (unattributable) and priced lines whose cost is not usable.
+    # Per window: what is NOT posted. Duplicate lines (same TraceId and SpanId), Lines without an owner (unattributable), lines whose cost is 0 or absent with model
+    # tokens (unpriced), lines with a 0 or no cost and no tokens (not a model call: counted, not warned) and lines whose cost
+    # is not usable.
     CHP --format TSV -q "
       SELECT formatDateTime(toDateTime(w, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC'),
-             countIf(owner = '' AND $OK), round(sumIf(c, owner = '' AND $OK), 12), countIf(NOT ($OK)), count()
+             countIf(owner = '' AND $OK), round(sumIf(c, owner = '' AND $OK), 12), countIf($ZERO), countIf($NOTMODEL), countIf(NOT d AND NOT ($V) AND NOT $Z), countIf(d), count()
       FROM ($SRC) GROUP BY w ORDER BY w" > /work/counts.tsv 2> /work/ch.err
     RC=$?
     if [ $RC -ne 0 ]; then
       log error "clickhouse query failed" "$(N exit_code $RC)" "$(S error "$(head -c 300 /work/ch.err)")"
       exit 4
     fi
-    UNATTR=0; UNUSABLE=0; LINES=0
-    while IFS="$(printf '\t')" read -r ws un cost bad all; do
+    UNATTR=0; UNPRICED=0; NOMODEL=0; UNUSABLE=0; DUPS=0; LINES=0
+    while IFS="$(printf '\t')" read -r ws un cost zero nomodel bad dup all; do
       [ -n "$ws" ] || continue
-      UNATTR=$(( UNATTR + un )); UNUSABLE=$(( UNUSABLE + bad )); LINES=$(( LINES + all ))
+      UNATTR=$(( UNATTR + un )); UNPRICED=$(( UNPRICED + zero )); NOMODEL=$(( NOMODEL + nomodel )); UNUSABLE=$(( UNUSABLE + bad )); DUPS=$(( DUPS + dup )); LINES=$(( LINES + all ))
       if [ "$un" -gt 0 ]; then
         log warn "unattributable" "$(S window_start "$ws")" "$(N lines "$un")" "$(N cost_usd "$cost")" "$(S reason "priced lines without an owner are not posted")"
       fi
+      if [ "$dup" -gt 0 ]; then
+        log warn "duplicate lines" "$(S window_start "$ws")" "$(N lines "$dup")" "$(S reason "same TraceId and SpanId")"
+      fi
+      if [ "$zero" -gt 0 ]; then
+        log warn "unpriced" "$(S window_start "$ws")" "$(N lines "$zero")" "$(S reason "cost_usd 0 means the model was not priced")" "$(S detail "the line has model tokens and a cost of 0 or none")"
+      fi
       if [ "$bad" -gt 0 ]; then
-        log warn "unusable cost" "$(S window_start "$ws")" "$(N lines "$bad")" "$(S reason "cost_usd is not a finite number >= 0")"
+        log warn "unusable cost" "$(S window_start "$ws")" "$(N lines "$bad")" "$(S reason "cost_usd is not a finite number > 0")"
       fi
     done < /work/counts.tsv
 
     RECORDS=$(wc -l < /work/records.jsonl | tr -d ' ')
     if [ "$RECORDS" -eq 0 ]; then
-      log info "nothing to send" "$(N lines "$LINES")" "$(N unattributable_lines "$UNATTR")" "$(N unusable_cost_lines "$UNUSABLE")"
+      log info "nothing to send" "$(N lines "$LINES")" "$(N unattributable_lines "$UNATTR")" "$(N unpriced_lines "$UNPRICED")" "$(N not_model_call_lines "$NOMODEL")" "$(N unusable_cost_lines "$UNUSABLE")" "$(N duplicate_lines "$DUPS")"
       exit 0
     fi
     { printf '['; paste -sd, /work/records.jsonl | tr -d '\n'; printf ']'; } > /work/body.json
@@ -165,7 +189,7 @@ data:
       case $CODE in
         2??)
           log info "posted" "$(N records "$RECORDS")" "$(N http_status "$CODE")" "$(N lines "$LINES")" \
-            "$(N unattributable_lines "$UNATTR")" "$(N unusable_cost_lines "$UNUSABLE")" "$(N attempts "$ATTEMPT")" \
+            "$(N unattributable_lines "$UNATTR")" "$(N unpriced_lines "$UNPRICED")" "$(N not_model_call_lines "$NOMODEL")" "$(N unusable_cost_lines "$UNUSABLE")" "$(N duplicate_lines "$DUPS")" "$(N attempts "$ATTEMPT")" \
             "$(S window_start "$(iso $START)")" "$(S window_end "$(iso $END)")"
           exit 0 ;;
         401|403)
