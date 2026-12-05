@@ -503,12 +503,23 @@ type: application
 # SELECT grants on snowplow_reader's single statement. That env variable changes the pod template, so ClickHouse rolls
 # once (as 0.1.47 did for usage_collector). Every other object, and the KeeperCluster and MongoDB specs, are identical;
 # tests/clickstack-render.py --old holds that against 0.1.77.
+# 0.1.79: sre-krateo-composition-reconcile-error leaves out a CompositionDefinition controller "Reconciler
+# error" line when a `definition refused` line (core-provider) has the same reconcileID, in place of the join on
+# the 5-minute definitions pull (which could fire before the first pull). Field paths confirmed on krateo-057 with
+# core-provider 2.13.160: 49 refusal lines in 7 days, each matching one error line by reconcileID. ORDER: the alert
+# is right only with core-provider >= 2.13.153, so the chart declares krateo.io/requires-core-provider
+# ">= 2.13.153" and its -reason (installer's check-chart-requires-floors reads them). The floor is 2.13.153 and
+# not 2.13.146 because that release also logs `definition refused` (reason CreateWithheldByPolicy, verdict
+# failed) for the observe-only CreateWithheldByPolicy error, which 2.13.146 to 2.13.152 leave to the alert as a
+# counted error; no text fallback is needed. sre-kubernetes-warning-burst (extended tier) also leaves out the
+# Warning reasons DeleteNotDeclared and KeptExistenceUnanswerable (a CR deleted with its external resource
+# deliberately kept). Alert change and two annotations; no template, image or value-path change.
 # 0.1.80: the INSERT-only ClickHouse user gateway-writer for the new chart
 # otel-collector-gateway. One grants item, one statement: INSERT ON default.otel_metrics_gauge,
 # otel_metrics_sum and otel_metrics_histogram, nothing else (same shape as chlog-writer). Its Secret is
 # named gateway-writer (username, password, password_sha256_hex; generated once and kept, as the others),
 # read by the new containerTemplate.env variable CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 through @from_env.
-# Rendered against 0.1.78 at the default values and with the extended tier: exactly the new Secret, that env entry and that user, and
+# Rendered against 0.1.79 at the default values and with the extended tier: exactly the new Secret, that env entry and that user, and
 # nothing else (tests/clickstack-render.py section 6). A new env variable changes the ClickHouse pod
 # template, so on upgrade ClickHouse restarts ONCE; HyperDX, MongoDB and Keeper do not.
 version: 0.1.80
@@ -531,6 +542,8 @@ annotations:
   krateo.io/maturity: beta
   krateo.io/requires-alert-provider: ">= 0.2.90"
   krateo.io/requires-alert-provider-reason: "Below 0.2.90 alert-provider evaluates below-threshold alerts on empty windows as firing, so sre-clickhouse-disk-headroom and sre-container-not-ready open false incidents when no data arrives. Nothing is pruned."
+  krateo.io/requires-core-provider: ">= 2.13.153"
+  krateo.io/requires-core-provider-reason: "Below 2.13.153 core-provider logs no `definition refused` line for the observe-only CreateWithheldByPolicy error (and none at all below 2.13.146), so sre-krateo-composition-reconcile-error counts those refused reconciles and duplicates sre-krateo-definition-not-ready. Duplicate alerts, not errors; nothing is pruned."
   krateo.io/requires-snowplow: ">= 1.12.91"
   krateo.io/requires-snowplow-reason: "Below 1.12.91 snowplow logs no err.deny_by, so sre-snowplow-credential-refused silently counts 0. Below 1.12.88 there is no structured err object at all, so the snowplow arms of sre-rbac-denied-burst and sre-upstream-timeouts also count 0. Missed alerts, not errors; nothing is pruned."
   krateoSupportedVersion: ">= 2.5.1"

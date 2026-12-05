@@ -402,30 +402,43 @@ defaultAlerts:
     # were conflicts it re-queues too. What still fires is real: a CompositionDefinition stuck
     # waiting for its compositions to delete, 10 windows in those 4 days.
     #
-    # ONE ALERT PER CAUSE (0.1.64). core-provider requeues a CompositionDefinition it refused for a
-    # failed-class Ready reason with error backoff, by design (schemacontradiction.go returns
-    # reconciler.ReadyAssessed(err): the runtime writes Synced=False/ReconcileError with the same text),
-    # about 1.4 "Reconciler error" lines a minute per definition, so one such definition opened this
-    # alert AND sre-krateo-definition-not-ready (krateo-057, 2026-11-29, b3-smoke-*). The last clause
-    # leaves out a line of the CompositionDefinition controller (controllerKind, structured, not
-    # prose) whose definition's LATEST pull (35 minutes back, one per 5) has a Ready (status, reason)
-    # in the failed list: definition-not-ready owns those. The line carries the definition's namespace
-    # and name but not the reason, so the reason is read from that pull, not from the message text.
-    # Counted as before: every other controller's line (compositions, other providers), and a definition
-    # with a Ready that is not failed-class (converging, healthy, or a pair the registry does not list),
-    # or with no pull at all. The failed list is core-provider's registry at the pinned tag
-    # (docs/cd-ready-reasons.json, verdict failed); hack/check-cd-ready-reasons.py holds it to the
-    # registry, so a failed reason added there fails CI until it is here. The subquery names the table
+    # ONE ALERT PER CAUSE (0.1.64, made atomic in 0.1.71). core-provider requeues a CompositionDefinition it
+    # refused for a failed-verdict Ready reason with error backoff, by design (the runtime writes
+    # Synced=False/ReconcileError with the same text), about 1.4 "Reconciler error" lines a minute per
+    # definition, so one such definition opened this alert AND sre-krateo-definition-not-ready (krateo-057,
+    # 2026-11-29, b3-smoke-*). 0.1.64 told those lines apart by joining the definition to its latest Ready
+    # in the 5-minute k8s-objects pull, which has an entry gap: the alert could fire before the first pull
+    # showed the failure. From core-provider 2.13.146 the engine logs ONE Info line per refused reconcile,
+    # `definition refused` (keys reason, verdict, namespace, name, reconcileID, generation; contract:
+    # core-provider docs/internals/engine-log-lines.md), and its reconcileID is the SAME value as on
+    # controller-runtime's "Reconciler error" line of that reconcile. So the last clause leaves out a line
+    # of the CompositionDefinition controller (controllerKind, structured, not prose) whose reconcileID
+    # also appears on a `definition refused` line with verdict `failed` (ServiceName `installer`, as
+    # core-provider logs on krateo-057) in the last 20 minutes: the alert's 15 plus 5 for the refusal being
+    # logged just before the error. No pull is involved, so there is no gap. An empty reconcileID never
+    # matches (a reconcile not from controller-runtime has none). Counted as before: every other
+    # controller's line, and a definition error with no refusal line (a converging or transient error).
+    # core-provider 2.13.153 also logs that line (reason CreateWithheldByPolicy, verdict failed, same message
+    # and keys) for provider-runtime's observe-only CreateWithheldByPolicy error, so that reason is excluded by
+    # the same join and no text match stands in for it. What no refusal line covers, and so is counted: any
+    # error that is not a refusal. The one failed-verdict reason with a writer other than core-provider
+    # (CreateWithheldByPolicy at provider-runtime reconciler.go:1666) returns nil and logs no error line.
+    # ORDER: this is right only where core-provider >= 2.13.153 runs; against an older one no refusal
+    # line exists (2.13.146 to 2.13.152: none for the observe-only reason, a counted error) and the
+    # duplicate returns. Chart.yaml declares krateo.io/requires-core-provider
+    # ">= 2.13.153", which installer's check-chart-requires-floors holds at pin time. The msg and key
+    # names are held to the contract at the tag pinned in hack/core-provider-pin.yaml by
+    # hack/check-cd-ready-reasons.py, so a renamed key fails CI. The subquery names the table
     # unqualified (`otel_logs`), as the stuck alert's does.
     - name: sre-krateo-composition-reconcile-error
       tier: core
       signal: containerLogs
       displayName: Krateo — controller reconcile errors
-      where: positionCaseInsensitive(Body, 'Reconciler error') > 0 AND ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND positionCaseInsensitive(concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), 'context canceled') = 0 AND positionCaseInsensitive(concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), 'the object has been modified') = 0 AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionDefinition' AND (JSONExtractString(Body, 'namespace'), JSONExtractString(Body, 'name')) IN (SELECT ns, nm FROM (SELECT JSONExtractString(Body, 'metadata', 'namespace') AS ns, JSONExtractString(Body, 'metadata', 'name') AS nm, argMax(arrayFirst(c -> JSONExtractString(c, 'type') = 'Ready', JSONExtractArrayRaw(Body, 'status', 'conditions')), Timestamp) AS r FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = 'k8s-objects' AND LogAttributes['k8s.resource.name'] = 'compositiondefinitions' AND Timestamp >= now() - INTERVAL 35 MINUTE GROUP BY ns, nm) WHERE (JSONExtractString(r, 'status'), JSONExtractString(r, 'reason')) IN (('False', 'Unavailable'), ('False', 'RemoteChartUnreachable'), ('False', 'SchemaDefaultContradiction'), ('False', 'ValuesSchemaMissing'), ('False', 'DerivedNameTooLong'), ('False', 'CreateWithheldByPolicy'))))
+      where: positionCaseInsensitive(Body, 'Reconciler error') > 0 AND ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND positionCaseInsensitive(concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), 'context canceled') = 0 AND positionCaseInsensitive(concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), 'the object has been modified') = 0 AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionDefinition' AND JSONExtractString(Body, 'reconcileID') != '' AND JSONExtractString(Body, 'reconcileID') IN (SELECT JSONExtractString(Body, 'reconcileID') FROM otel_logs WHERE ServiceName = 'installer' AND JSONExtractString(Body, 'msg') = 'definition refused' AND JSONExtractString(Body, 'verdict') = 'failed' AND Timestamp >= now() - INTERVAL 20 MINUTE))
       threshold: 3
       thresholdType: above
       interval: 15m
-      description: 'Krateo controllers are failing to reconcile, even if their resources still show Ready. Counts controller-runtime "Reconciler error" lines of the CompositionDefinition controller and other controller-runtime operators. A CompositionDefinition whose Ready reason is a failed one is sre-krateo-definition-not-ready''s, not counted here. A composition that cannot be observed is sre-krateo-composition-observe-failure''s.'
+      description: 'Krateo controllers are failing to reconcile, even if their resources still show Ready. Counts controller-runtime "Reconciler error" lines of the CompositionDefinition controller and other controller-runtime operators. A CompositionDefinition reconcile that core-provider logged as refused (`definition refused`, same reconcileID) is sre-krateo-definition-not-ready''s, not counted here. Needs core-provider 2.13.153 or later. A composition that cannot be observed is sre-krateo-composition-observe-failure''s.'
     # Composition observe failures: the Kubernetes Event a composition's controller records when it cannot
     # observe the external resource. Until 0.1.74 this was an OR-arm of sre-krateo-composition-reconcile-error,
     # which also required telemetry.source = '' (container logs), so it never matched: all 930 such rows in
@@ -860,10 +873,16 @@ defaultAlerts:
       thresholdType: above
       interval: 15m
       description: Krateo providers are failing to manage their external resources far more often than usual.
+    # DeleteNotDeclared and KeptExistenceUnanswerable are left out by exact reason. They are Warnings that
+    # rest-dynamic-controller (oasgen-provider 1.8.0, declared verbs) and unstructured-runtime
+    # (releaseUnanswerableOnDelete) emit when a CR is deleted and the external resource is deliberately
+    # KEPT and the finalizer released: correct and intentional, nothing for on-call to act on, yet a bulk
+    # composition cleanup (17 PullRequest children per BuilderPublish) would read as a warning burst.
+    # The events stay visible in the portal's per-composition events view, whose /events handler is not filtered.
     - name: sre-kubernetes-warning-burst
       tier: extended
       displayName: Kubernetes warning events elevated
-      where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'type') = 'Warning'
+      where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'type') = 'Warning' AND JSONExtractString(Body, 'object', 'reason') NOT IN ('DeleteNotDeclared', 'KeptExistenceUnanswerable')
       threshold: 100
       thresholdType: above
       interval: 15m

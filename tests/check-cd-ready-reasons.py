@@ -13,9 +13,11 @@ and against variants of it, offline:
   an extra CONVERGING pair, an extra UNEVALUATED pair -> exit 1 each, naming it
   a converging pair the table dropped                 -> exit 1 (the alert lists one that is gone)
   a FAILED pair that is True, or now converging       -> exit 1
-  an extra FAILED pair                                -> exit 1, naming it (the reconcile-error exclusion lacks it)
-  the reconcile-error exclusion lacking a failed pair,
-  listing a non-failed one, or absent                 -> exit 1, naming it
+  an extra FAILED pair                                -> exit 0 (definition-not-ready fires on it; the
+                                                         reconcile-error exclusion is by reconcileID, not by reason)
+  the reconcile-error exclusion absent, reading a
+  renamed msg or key, a verdict the contract lacks,
+  or a contract that cannot be read                   -> exit 1, naming it
   the same reason under another status               -> told apart (the pairs, not the reasons)
   fewer Ready rows than the floor, and none           -> exit 1 (a comparison over nothing)
   a verdict the gate does not know                    -> exit 1
@@ -35,6 +37,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 GATE = ROOT / "hack" / "check-cd-ready-reasons.py"
+CONTRACT = ROOT / "tests/fixtures/engine-log-lines-2.13.153.md"
 BASE = json.loads((ROOT / "tests/fixtures/cd-ready-reasons-2.13.136-ready-rows.json").read_text())
 FAILS = 0
 
@@ -52,7 +55,8 @@ def with_values(mutate, table=None):
 
 
 def run(*args):
-    r = subprocess.run([sys.executable, str(GATE), "--root", str(ROOT), *args], capture_output=True, text=True)
+    extra = [] if "--contract" in args or "--url" in args else ["--contract", str(CONTRACT)]
+    r = subprocess.run([sys.executable, str(GATE), "--root", str(ROOT), *extra, *args], capture_output=True, text=True)
     return r.returncode, r.stdout + r.stderr
 
 
@@ -125,9 +129,8 @@ check("a failed reason that became converging is refused and named", rc == 1 and
 rc, out = with_table(variant(add("converging", "Creating", status="Unknown")))
 check("Creating under another status is a different pair, refused", rc == 1 and "Unknown" in out and "Creating" in out, out)
 rc, out = with_table(variant(add("failed", "SomethingNewBroke", status="False")))
-check("an extra failed reason is refused by the reconcile-error list only (definition-not-ready fires on it already)",
-      rc == 1 and "SomethingNewBroke" in out and "missing from sre-krateo-composition-reconcile-error" in out
-      and "missing from the alert's list" not in out, out)
+check("an extra failed reason passes: definition-not-ready fires on it, and the reconcile-error exclusion does not list reasons",
+      rc == 0, out)
 rc, out = with_table(variant(lambda rows: rows.remove(next(r for r in rows if r["reason"] == "ScaledToZero"))))
 check("one Ready row fewer than the floor is refused", rc == 1 and "fewer than" in out, out)
 # The bounds of sre-krateo-definition-converging-too-long.
@@ -151,10 +154,7 @@ def drop_status_clause(v):
 
 rc, out = with_values(drop_status_clause)
 check("a where without the status != 'True' clause is refused", rc == 1 and "status" in out, out)
-# The failed list of sre-krateo-composition-reconcile-error.
-rc, out = with_table(variant(add("failed", "SomethingNewBroke", status="False")))
-check("an extra failed reason the reconcile-error exclusion lacks is refused and named",
-      rc == 1 and "SomethingNewBroke" in out and "both alerts would fire" in out, out)
+# The refusal exclusion of sre-krateo-composition-reconcile-error, held to the log-line contract.
 
 
 def reconcile(fn):
@@ -164,13 +164,38 @@ def reconcile(fn):
     return mutate
 
 
-rc, out = with_values(reconcile(lambda w: w.replace(", ('False', 'DerivedNameTooLong')", "")))
-check("a failed reason dropped from the exclusion is refused and named", rc == 1 and "DerivedNameTooLong" in out, out)
-rc, out = with_values(reconcile(lambda w: w.replace("('False', 'CreateWithheldByPolicy'))))", "('False', 'CreateWithheldByPolicy'), ('False', 'Creating'))))")))
-check("a converging reason in the exclusion is refused and named (it would hide a reconcile error)",
-      rc == 1 and "Creating" in out and "would be hidden" in out, out)
+def contract_text(fn):
+    return fn(CONTRACT.read_text())
+
+
+def with_contract(text):
+    with tempfile.TemporaryDirectory() as d:
+        c, t = pathlib.Path(d) / "c.md", pathlib.Path(d) / "t.json"
+        c.write_text(text)
+        t.write_text(json.dumps(BASE))
+        return run("--table", str(t), "--contract", str(c))
+
+
+rc, out = with_contract(CONTRACT.read_text())
+check("the saved 2.13.153 contract passes", rc == 0 and "refusal exclusion reads the contract" in out, out)
+rc, out = with_values(reconcile(lambda w: w.replace("= 'definition refused'", "= 'definition rejected'")))
+check("a renamed msg in the alert is refused and named", rc == 1 and "definition rejected" in out, out)
+rc, out = with_values(reconcile(lambda w: w.replace("JSONExtractString(Body, 'reconcileID') FROM otel_logs", "JSONExtractString(Body, 'reconcile_id') FROM otel_logs")))
+check("a key the contract lacks, in the subquery, is refused and named", rc == 1 and "reconcile_id" in out, out)
+rc, out = with_values(reconcile(lambda w: w.replace("'verdict') = 'failed'", "'verdict') = 'refused'")))
+check("a verdict literal the contract does not carry is refused", rc == 1 and "refused" in out, out)
+rc, out = with_contract(contract_text(lambda t: t.replace("`definition refused` |", "`definition declined` |", 1)))
+check("a contract whose msg was renamed fails the alert, naming both", rc == 1 and "definition declined" in out and "definition refused" in out, out)
+rc, out = with_contract(contract_text(lambda t: t.replace("| `reconcileID` |", "| `reconcile_id` |", 1)))
+check("a contract whose key was renamed is refused", rc == 1 and "reconcileID" in out, out)
+rc, out = with_contract(contract_text(lambda t: t.replace("`CreateWithheldByPolicy` error", "other error")))
+check("a contract that does not cover the observe-only CreateWithheldByPolicy error is refused", rc == 1 and "observe-only" in out, out)
+rc, out = with_contract("# nothing here\n")
+check("a contract that cannot be read is refused", rc == 1 and "cannot read it" in out, out)
 rc, out = with_values(reconcile(lambda w: w.replace("AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionDefinition' AND ", "AND (")))
 check("a where with no CompositionDefinition exclusion is refused", rc == 1 and "exclusion" in out, out)
+rc, out = with_values(reconcile(lambda w: w.replace("AND JSONExtractString(Body, 'reconcileID') != '' AND JSONExtractString(Body, 'reconcileID') IN", "AND JSONExtractString(Body, 'name') IN")))
+check("an exclusion that does not read the error line's reconcileID is refused", rc == 1 and "reconcileID" in out, out)
 rc, out = with_table({"reasons": []})
 check("an empty table is refused", rc == 1 and "0 Ready rows" in out, out)
 rc, out = with_table(variant(add("mystery", "Odd", status="False")))

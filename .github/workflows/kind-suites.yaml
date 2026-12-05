@@ -121,7 +121,7 @@ jobs:
   clickstack-upgrade:
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    # Six old charts, one job each, each with the intended changes its release implies, named with
+    # Seven old charts, one job each, each with the intended changes its release implies, named with
     # --expect-change (tests/clickstack-upgrade-kind.py, the CHANGES allow-list): the CR a change touches
     # must restart exactly once and its spec must be the old one plus exactly those changes; every other CR
     # must not restart and must be identical; Keeper never has a change.
@@ -143,6 +143,9 @@ jobs:
     #   0.1.72 (HyperDX 2.46.0, 0c99c23): carries the 0.1.70 resources AND the explicit cache size, so the only
     #     MongoDB change is the cache size going: mongo-cache-default, ONE in-place mongod restart (counted:
     #     the Tracker counts restartCount increments), no pod roll. Keeper: 0 disruptions.
+    #   0.1.78 (abb0d7f) and 0.1.79 (3c6f875), HyperDX 2.46.0: the two releases just before this one, which changed only an
+    #     Alert: gateway-writer is the only change named, so ClickHouse restarts once (the new env variable), HyperDX's
+    #     pod template is identical and it does not roll.
     # Every old chart before 0.1.78 also gets portal-rollup (named first, before ops-users): ClickHouse gains the portal_rollup
     # user, its password variable (the pod rolls once) and five SELECTs on snowplow_reader's statement.
     # Every old chart before 0.1.80 also gets gateway-writer: ClickHouse gains the gateway-writer user (INSERT on the three metric
@@ -171,6 +174,12 @@ jobs:
           - old: 0c99c23abc87d53600b556ffdec930e8a3c77ebb
             old-tag: "2.46.0"
             flags: "--expect-change portal-rollup --expect-change mongo-cache-default --expect-change gateway-writer"
+          - old: abb0d7f6d1cfc4f63ca20ef7cf74eeb062ad17f7
+            old-tag: "2.46.0"
+            flags: "--expect-change gateway-writer"
+          - old: 3c6f8755910c332a26ceea23a59a577ba4f10577
+            old-tag: "2.46.0"
+            flags: "--expect-change gateway-writer"
     steps:
       - uses: actions/checkout@v7
         with:
