@@ -15,7 +15,7 @@ A sandbox run emits usage metrics and a health metric through the child collecto
 reads those rows and answers **one JSON object**: whether the run emitted what its service contract declared,
 and whether the service said it was healthy. It is a ClickHouse `predefined_query_handler`
 (`clickstack.clickhouse.cluster.spec.settings.extraConfig.http_handlers`, next to `/events`; the catch-all
-`/` rule stays last), shipped in krateo-observability `0.1.72`, so the SQL exists once, in this chart.
+`/` rule stays last), shipped in krateo-observability `0.1.79`, so the SQL exists once, in this chart.
 
 - The statement: `charts/krateo-observability/files/sandbox-verdict.sql`. `values.yaml` carries it byte for
   byte (a subchart's values cannot read a file); `tests/clickstack-render.py` and
