@@ -7,7 +7,7 @@
 # namespace). runId: what the sandbox provisioner sets per run; the test's value matches the namespace label.
 opentelemetry-collector:
   mode: deployment
-  priorityClassName: ""   # no PriorityClass exists outside the node-agent mode (otel-collector-daemonset 0.1.44); the render fails without it
+  priorityClassName: ""   # no PriorityClass exists outside the node-agent mode (otel-collector-daemonset 0.1.45); the render fails without it
   presets:
     logsCollection: {enabled: false}
     hostMetrics: {enabled: false}

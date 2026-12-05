@@ -7,7 +7,7 @@
 # (tests/otel-gateway-e2e.py). runId matches the run namespace's label krateo.io/sandbox-run-id.
 opentelemetry-collector:
   mode: deployment
-  priorityClassName: ""   # no PriorityClass exists outside the node-agent mode (otel-collector-daemonset 0.1.44); the render fails without it
+  priorityClassName: ""   # no PriorityClass exists outside the node-agent mode (otel-collector-daemonset 0.1.45); the render fails without it
   fullnameOverride: sandbox-collector
   presets:
     logsCollection: {enabled: false}

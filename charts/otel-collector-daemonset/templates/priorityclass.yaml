@@ -1,8 +1,8 @@
 {{- /* The node agent's PriorityClass. Rendered with the host agent in daemonset mode only: child mode
        (mode: deployment) has no node agent, and the tenant shipper's releases (hostAgent off, one per
-       child) must not each create the same cluster-scoped object. 1000000000 is the highest value a
-       user-defined class may have (system-cluster-critical, 2000000000, and system-node-critical are
-       above it and stay the system's). preemptionPolicy PreemptLowerPriority is what lets the
+       child) must not each create the same cluster-scoped object. The value is one below GKE's
+       gmp-critical (1000000000), so Google's managed-Prometheus agents rank above the node agent;
+       system-cluster-critical (2000000000) and system-node-critical are above both. preemptionPolicy PreemptLowerPriority is what lets the
        scheduler evict a normal pod to seat the agent on a full node. */ -}}
 {{- include "otel-collector-daemonset.guards" . -}}
 {{- $sub := index .Values "opentelemetry-collector" }}
