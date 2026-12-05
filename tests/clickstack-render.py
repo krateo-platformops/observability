@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.71: default Alert and Metric labels; 0.1.84: gateway-writer).
+"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.71: default Alert and Metric labels; 0.1.85: gateway-writer).
 
 Run: python3 tests/clickstack-render.py [CHART_DIR] [--old OLD_CHART_DIR]
      CHART_DIR defaults to charts/krateo-observability. Needs helm and PyYAML, and the chart's
@@ -33,7 +33,7 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.83), release 0.1.84's full claim. Chart.yaml differs only in
+  6. With --old: against the previous release's render (0.1.83), release 0.1.85's full claim. Chart.yaml differs only in
      `version`. At the default values and with the extended tier, the ONLY object that differs is the ClickHouseCluster, and
      the only object added is the Secret gateway-writer (username, password, password_sha256_hex). In the ClickHouseCluster
      spec exactly two things are new: the container env variable CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (that Secret's
@@ -44,7 +44,7 @@ What it holds:
      Controls: an extra grant for gateway-writer, a database-wide grant, a second grants item, a grant the collectors'
      writer gains, an inline hash, another profile, the env variable on another user's Secret, an extra ClickHouseCluster
      change, an extra Deployment change, a planted object, a removed Alert, a missing Secret, and two identical renders.
-     This is release 0.1.84's own claim: the step that runs it names the old commit.
+     This is release 0.1.85's own claim: the step that runs it names the old commit.
 """
 import argparse
 import json
@@ -331,7 +331,7 @@ def main():
         # Chart.yaml: only `version` differs in what helm reads (annotations included), and no template reads it.
         o_chart = yaml.safe_load((old_chart / "Chart.yaml").read_text())
         n_chart = yaml.safe_load((chart / "Chart.yaml").read_text())
-        check(o_chart["version"] == "0.1.83" and n_chart["version"] == "0.1.84", f"the versions are 0.1.83 -> 0.1.84 ({o_chart['version']} -> {n_chart['version']})")
+        check(o_chart["version"] == "0.1.83" and n_chart["version"] == "0.1.85", f"the versions are 0.1.83 -> 0.1.85 ({o_chart['version']} -> {n_chart['version']})")
         rest = lambda c: {k: v for k, v in c.items() if k != "version"}
         check(rest(o_chart) == rest(n_chart), "Chart.yaml differs only in `version` (annotations, dependencies, appVersion identical)")
         check(rest(o_chart) != {**rest(n_chart), "appVersion": "x"}, "control: this Chart.yaml comparison sees a changed field")
@@ -342,7 +342,7 @@ def main():
             check(changed == [CH] and new == [SECRET] and not gone,
                   f"{tier}: the only object that differs is the ClickHouseCluster, and the only one added is Secret gateway-writer "
                   f"(changed {names(changed)}, added {names(new)}, removed {names(gone)})")
-            check(claim_problems(o_d, n_d) == [], f"{tier}: the renders differ by 0.1.84's claim and nothing else ({claim_problems(o_d, n_d)})")
+            check(claim_problems(o_d, n_d) == [], f"{tier}: the renders differ by 0.1.85's claim and nothing else ({claim_problems(o_d, n_d)})")
             for kind in ("KeeperCluster", "MongoDBCommunity"):
                 check(spec(o_d, kind) == spec(n_d, kind), f"{tier}: the {kind} spec is identical to the previous release's")
             for kind in ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob"):

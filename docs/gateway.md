@@ -33,7 +33,7 @@ so that tenant traffic cannot starve the platform's own telemetry: its own resou
   (`config.processors.k8sattributes.extract`).
 - **Run id**: the namespace label `krateo.io/sandbox-run-id`, stamped by the platform's run-request policy on sandbox
   namespaces only. Tenant namespaces never carry it, so they cannot report run rows.
-- **ClickHouse login**: Secret `gateway-writer` (keys `username`, `password`), rendered by krateo-observability 0.1.84
+- **ClickHouse login**: Secret `gateway-writer` (keys `username`, `password`), rendered by krateo-observability 0.1.85
   with the user `gateway-writer`: ONE grants item, `INSERT` on the three metric tables, nothing else. The login
   stays out of the ConfigMap: the pod's environment assembles `CH_ENDPOINT` (`tcp://user:password@host:9000`) from the
   Secret, and the collector config holds only `endpoint: ${env:CH_ENDPOINT}`. A password with URL-reserved characters

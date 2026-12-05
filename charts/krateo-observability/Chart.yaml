@@ -523,7 +523,7 @@ type: application
 # the ServiceName krateo-agent-gateway lines that carry a cost_usd. No other user's grants change and no row policy is added.
 # Two new containerTemplate.env variables and one new startup script (CREATE DATABASE llm_usage), so ClickHouse ROLLS once.
 # The users, Secrets and database exist whether or not krateo-llm-usage-writer is installed; nothing uses them until it is.
-# 0.1.84: the INSERT-only ClickHouse user gateway-writer for the new chart
+# 0.1.85: the INSERT-only ClickHouse user gateway-writer for the new chart
 # otel-collector-gateway. One grants item, one statement: INSERT ON default.otel_metrics_gauge,
 # otel_metrics_sum and otel_metrics_histogram, nothing else (same shape as chlog-writer). Its Secret is
 # named gateway-writer (username, password, password_sha256_hex; generated once and kept, as the others),
@@ -531,7 +531,7 @@ type: application
 # Rendered against 0.1.83 at the default values and with the extended tier: exactly the new Secret, that env entry and that user, and
 # nothing else (tests/clickstack-render.py section 6). A new env variable changes the ClickHouse pod
 # template, so on upgrade ClickHouse restarts ONCE; HyperDX, MongoDB and Keeper do not.
-version: 0.1.84
+version: 0.1.85
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack
