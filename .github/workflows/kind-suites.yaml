@@ -145,7 +145,7 @@ jobs:
     #     the Tracker counts restartCount increments), no pod roll. Keeper: 0 disruptions.
     # Every old chart before 0.1.78 also gets portal-rollup (named first, before ops-users): ClickHouse gains the portal_rollup
     # user, its password variable (the pod rolls once) and five SELECTs on snowplow_reader's statement.
-    # Every old chart before 0.1.79 also gets gateway-writer: ClickHouse gains the gateway-writer user (INSERT on the three metric
+    # Every old chart before 0.1.80 also gets gateway-writer: ClickHouse gains the gateway-writer user (INSERT on the three metric
     # tables) and its password variable, so it rolls once; no other CR changes because of it.
     # Every entry also reads mongod's WiredTiger cache from the server after the install and after the upgrade
     # (256 MiB, the default under the memory limit).

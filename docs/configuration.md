@@ -172,12 +172,12 @@ top-level `global` propagates into clickstack and all its subcharts
   `settings.extraConfig.startup_scripts`: `CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic`, run
   by the server on every start before its client ports open. Nothing here is meant to be overridden:
   the user, Secret and database names are fixed.
-- **`gateway-writer`, the host OTLP gateway's user** (`0.1.79`): profile `default`, ONE grant statement,
+- **`gateway-writer`, the host OTLP gateway's user** (`0.1.80`): profile `default`, ONE grant statement,
   `GRANT INSERT ON default.otel_metrics_gauge, INSERT ON default.otel_metrics_sum, INSERT ON default.otel_metrics_histogram`.
   It is the credential of `otel-collector-gateway` ([gateway.md](gateway.md)): no SELECT, no CREATE (the gateway runs
   with `create_schema: false`), nothing on logs, traces, `krateo_audit` or the exponential-histogram and summary
   tables. Secret `gateway-writer` (same keys as the others), read by `CLICKHOUSE_USER_GATEWAY_WRITER_SHA256` alone.
-  A new `containerTemplate.env` variable: taking `0.1.79` restarts ClickHouse once.
+  A new `containerTemplate.env` variable: taking `0.1.80` restarts ClickHouse once.
 - **`chlog-writer`, the tenant log shipper's user** (`0.1.63`): profile `default`, ONE grant statement,
   `GRANT INSERT ON default.otel_logs`. It is the credential of otel-collector-daemonset's `tenantShipper`
   preset, which inserts a child's own pod logs into the child's ClickHouse: no SELECT, no CREATE (the

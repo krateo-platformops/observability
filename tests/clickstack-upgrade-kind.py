@@ -73,7 +73,7 @@ After the upgrade it checks:
                      portal_rollup are added, and snowplow_reader's one GRANT gains SELECT on the five krateo_portal_* rollup tables
                      (at its end: name this BEFORE ops-users). The new variable rolls ClickHouse once;
        gateway-writer
-                     ClickHouse (0.1.79, from any older release): the env variable CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (Secret
+                     ClickHouse (0.1.80, from any older release): the env variable CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (Secret
                      gateway-writer) and the user gateway-writer are added: profile default, ONE grants item, INSERT on
                      otel_metrics_gauge, otel_metrics_sum and otel_metrics_histogram, nothing more. The new variable rolls ClickHouse once;
        ops-users     ClickHouse (0.1.57-0.1.64, from a release before them): users chops, chlog-writer and exec_reader (and the
@@ -878,7 +878,7 @@ GATEWAY_WRITER_GRANT = ("GRANT INSERT ON default.otel_metrics_gauge, INSERT ON d
 
 
 def _strip_gateway_writer(old, new):
-    """0.1.79 (from any older release). ClickHouse gains the gateway-writer user and its password variable (Secret
+    """0.1.80 (from any older release). ClickHouse gains the gateway-writer user and its password variable (Secret
     gateway-writer, key password_sha256_hex): the @from_env hash, profile default, ONE grants item holding INSERT on the
     three metric tables, nothing more. No other user changes. The new variable rolls ClickHouse once."""
     problems = []
@@ -1286,7 +1286,7 @@ def main():
             check(before["cmp"] == "cmp\tAtomic", f"before: database cmp exists ({before['cmp'] or 'missing'})")
         have = [u for u in USERS if not ("usage-collector" in a.expect_change and u == "usage_collector")
                 and not (u in ("portal_rollup", "gateway-writer") and u not in before["users"] and not a.expect_no_restart)]
-        # portal_rollup (0.1.78) and gateway-writer (0.1.79) are absent from every older release; the report-only run (no flags) has no allow-list to name it in
+        # portal_rollup (0.1.78) and gateway-writer (0.1.80) are absent from every older release; the report-only run (no flags) has no allow-list to name it in
         check(all(before["grants"][u] for u in have), f"before: SHOW GRANTS answers for all {len(have)} users")
         uids_before = pod_uids(kube)
         specs_before = cr_specs(kube)
