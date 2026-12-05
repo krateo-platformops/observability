@@ -503,7 +503,7 @@ type: application
 # SELECT grants on snowplow_reader's single statement. That env variable changes the pod template, so ClickHouse rolls
 # once (as 0.1.47 did for usage_collector). Every other object, and the KeeperCluster and MongoDB specs, are identical;
 # tests/clickstack-render.py --old holds that against 0.1.77.
-# 0.1.79: the INSERT-only ClickHouse user gateway-writer for the new chart
+# 0.1.80: the INSERT-only ClickHouse user gateway-writer for the new chart
 # otel-collector-gateway. One grants item, one statement: INSERT ON default.otel_metrics_gauge,
 # otel_metrics_sum and otel_metrics_histogram, nothing else (same shape as chlog-writer). Its Secret is
 # named gateway-writer (username, password, password_sha256_hex; generated once and kept, as the others),
@@ -511,7 +511,8 @@ type: application
 # Rendered against 0.1.78 at the default values and with the extended tier: exactly the new Secret, that env entry and that user, and
 # nothing else (tests/clickstack-render.py section 6). A new env variable changes the ClickHouse pod
 # template, so on upgrade ClickHouse restarts ONCE; HyperDX, MongoDB and Keeper do not.
-# 0.1.79 also carries the sandbox verdict (same release, same restart): the SELECT-only ClickHouse user sandbox-reader
+<<<<<<< HEAD
+# 0.1.80 also carries the sandbox verdict (same release, same restart): the SELECT-only ClickHouse user sandbox-reader
 # (ONE grants item over otel_metrics_gauge, otel_metrics_sum and otel_metrics_histogram; a users.d row filter that shows it
 # only the krateo.usage.* rows of the histogram table, for this user alone; the profile sandbox_reader written out in
 # full: readonly 2, 10 s, 2 threads, 20M rows and 2 GiB read, 512 MiB, 8 concurrent queries, constraints), its Secrets
@@ -525,7 +526,10 @@ type: application
 # files/sandbox-verdict.openapi.yaml its OpenAPI 3 document; docs/sandbox-verdict.md is the contract. Rendered against
 # 0.1.78 at the default values (tests/clickstack-render.py section 6): the two users, the profile, the three Secrets, the two
 # env entries and that one rule, nothing else; tests/sandbox-verdict-docker.py calls the handler on ClickHouse 26.10.3.7.
-version: 0.1.79
+version: 0.1.80
+=======
+version: 0.1.80
+>>>>>>> origin/feat/s10-otel-gateway
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

@@ -73,11 +73,11 @@ After the upgrade it checks:
                      portal_rollup are added, and snowplow_reader's one GRANT gains SELECT on the five krateo_portal_* rollup tables
                      (at its end: name this BEFORE ops-users). The new variable rolls ClickHouse once;
        gateway-writer
-                     ClickHouse (0.1.79, from any older release): the env variable CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (Secret
+                     ClickHouse (0.1.80, from any older release): the env variable CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (Secret
                      gateway-writer) and the user gateway-writer are added: profile default, ONE grants item, INSERT on
                      otel_metrics_gauge, otel_metrics_sum and otel_metrics_histogram, nothing more. The new variable rolls ClickHouse once;
        sandbox-verdict
-                     ClickHouse (0.1.79, from any older release): the env variable CLICKHOUSE_USER_SANDBOX_READER_SHA256, the user
+                     ClickHouse (0.1.80, from any older release): the env variable CLICKHOUSE_USER_SANDBOX_READER_SHA256, the user
                      sandbox-reader (profile sandbox_reader, ONE SELECT statement on the three metric tables, a row filter on the
                      histogram table), the profile sandbox_reader, and ONE http_handlers rule, GET /sandbox-verdict, right after
                      /events, whose query is the chart's files/sandbox-verdict.sql. Rides the gateway-writer restart: name both;
@@ -883,7 +883,7 @@ GATEWAY_WRITER_GRANT = ("GRANT INSERT ON default.otel_metrics_gauge, INSERT ON d
 
 
 def _strip_gateway_writer(old, new):
-    """0.1.79 (from any older release). ClickHouse gains the gateway-writer user and its password variable (Secret
+    """0.1.80 (from any older release). ClickHouse gains the gateway-writer user and its password variable (Secret
     gateway-writer, key password_sha256_hex): the @from_env hash, profile default, ONE grants item holding INSERT on the
     three metric tables, nothing more. No other user changes. The new variable rolls ClickHouse once."""
     problems = []
@@ -923,7 +923,7 @@ SANDBOX_QUERY = None  # files/sandbox-verdict.sql of the chart under test (main 
 
 
 def _strip_sandbox_verdict(old, new):
-    """0.1.79 (the sandbox verdict, from any older release). containerTemplate.env gains CLICKHOUSE_USER_SANDBOX_READER_SHA256
+    """0.1.80 (the sandbox verdict, from any older release). containerTemplate.env gains CLICKHOUSE_USER_SANDBOX_READER_SHA256
     (Secret sandbox-reader, key password_sha256_hex); extraUsersConfig.users gains sandbox-reader (@from_env hash, profile
     sandbox_reader, ONE grants item: SELECT on the three metric tables, and the row filter on the histogram table);
     extraUsersConfig.profiles gains sandbox_reader; extraConfig.http_handlers.rule gains exactly ONE rule, right after the
@@ -1429,8 +1429,13 @@ def main():
         else:
             check(before["cmp"] == "cmp\tAtomic", f"before: database cmp exists ({before['cmp'] or 'missing'})")
         have = [u for u in USERS if not ("usage-collector" in a.expect_change and u == "usage_collector")
+<<<<<<< HEAD
                 and not (u in ("portal_rollup", "gateway-writer", "sandbox-reader") and u not in before["users"] and not a.expect_no_restart)]
-        # portal_rollup (0.1.78) and gateway-writer (0.1.79) are absent from every older release; the report-only run (no flags) has no allow-list to name it in
+        # portal_rollup (0.1.78) and gateway-writer (0.1.80) are absent from every older release; the report-only run (no flags) has no allow-list to name it in
+=======
+                and not (u in ("portal_rollup", "gateway-writer") and u not in before["users"] and not a.expect_no_restart)]
+        # portal_rollup (0.1.78) and gateway-writer (0.1.80) are absent from every older release; the report-only run (no flags) has no allow-list to name it in
+>>>>>>> origin/feat/s10-otel-gateway
         check(all(before["grants"][u] for u in have), f"before: SHOW GRANTS answers for all {len(have)} users")
         uids_before = pod_uids(kube)
         specs_before = cr_specs(kube)

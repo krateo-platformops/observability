@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.71: default Alert and Metric labels; 0.1.79: gateway-writer, sandbox-reader and GET /sandbox-verdict).
+<<<<<<< HEAD
+"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.71: default Alert and Metric labels; 0.1.80: gateway-writer, sandbox-reader and GET /sandbox-verdict).
+=======
+"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.71: default Alert and Metric labels; 0.1.80: gateway-writer).
+>>>>>>> origin/feat/s10-otel-gateway
 
 Run: python3 tests/clickstack-render.py [CHART_DIR] [--old OLD_CHART_DIR]
      CHART_DIR defaults to charts/krateo-observability. Needs helm and PyYAML, and the chart's
@@ -33,7 +37,7 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.78), release 0.1.79's full claim. Chart.yaml differs only in
+  6. With --old: against the previous release's render (0.1.78), release 0.1.80's full claim. Chart.yaml differs only in
      `version`. At the default values and with the extended tier, the ONLY object that differs is the ClickHouseCluster, and
      the only objects added are the Secrets gateway-writer and sandbox-reader (username, password, password_sha256_hex) and
      clickhouse-sandbox-endpoint (server-url, username, password). In the ClickHouseCluster spec exactly these are new: the
@@ -45,12 +49,19 @@ What it holds:
      sandbox_reader, written out in full; and ONE http_handlers rule, GET /sandbox-verdict, right after /events, whose query is
      files/sandbox-verdict.sql byte for byte. No other user changes. Every other document, the KeeperCluster, the
      MongoDBCommunity spec and every workload spec are identical; the Alert counts are 36 and 43 as before.
+<<<<<<< HEAD
      Controls: an extra grant for either user, a database-wide grant, a second grants item, a grant the collectors' writer
      gains, an inline hash, another profile, a looser profile limit, another row filter, the env variable on another user's
      Secret, the rule in the wrong place, a changed handler query, the rule gone, a second new rule, an extra
      ClickHouseCluster change, an extra Deployment change, a planted object, a removed Alert, each Secret missing, and two
      identical renders.
-     This is release 0.1.79's own claim: the step that runs it names the old commit.
+     This is release 0.1.80's own claim: the step that runs it names the old commit.
+=======
+     Controls: an extra grant for gateway-writer, a database-wide grant, a second grants item, a grant the collectors'
+     writer gains, an inline hash, another profile, the env variable on another user's Secret, an extra ClickHouseCluster
+     change, an extra Deployment change, a planted object, a removed Alert, a missing Secret, and two identical renders.
+     This is release 0.1.80's own claim: the step that runs it names the old commit.
+>>>>>>> origin/feat/s10-otel-gateway
 """
 import argparse
 import json
@@ -386,7 +397,7 @@ def main():
         # Chart.yaml: only `version` differs in what helm reads (annotations included), and no template reads it.
         o_chart = yaml.safe_load((old_chart / "Chart.yaml").read_text())
         n_chart = yaml.safe_load((chart / "Chart.yaml").read_text())
-        check(o_chart["version"] == "0.1.78" and n_chart["version"] == "0.1.79", f"the versions are 0.1.78 -> 0.1.79 ({o_chart['version']} -> {n_chart['version']})")
+        check(o_chart["version"] == "0.1.78" and n_chart["version"] == "0.1.80", f"the versions are 0.1.78 -> 0.1.80 ({o_chart['version']} -> {n_chart['version']})")
         rest = lambda c: {k: v for k, v in c.items() if k != "version"}
         check(rest(o_chart) == rest(n_chart), "Chart.yaml differs only in `version` (annotations, dependencies, appVersion identical)")
         check(rest(o_chart) != {**rest(n_chart), "appVersion": "x"}, "control: this Chart.yaml comparison sees a changed field")
@@ -397,7 +408,7 @@ def main():
             check(changed == [CH] and new == sorted(NEW_KEYS) and not gone,
                   f"{tier}: the only object that differs is the ClickHouseCluster, and the only ones added are the Secrets {sorted(NEW_SECRETS)} "
                   f"(changed {names(changed)}, added {names(new)}, removed {names(gone)})")
-            check(claim_problems(o_d, n_d) == [], f"{tier}: the renders differ by 0.1.79's claim and nothing else ({claim_problems(o_d, n_d)})")
+            check(claim_problems(o_d, n_d) == [], f"{tier}: the renders differ by 0.1.80's claim and nothing else ({claim_problems(o_d, n_d)})")
             for kind in ("KeeperCluster", "MongoDBCommunity"):
                 check(spec(o_d, kind) == spec(n_d, kind), f"{tier}: the {kind} spec is identical to the previous release's")
             for kind in ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob"):

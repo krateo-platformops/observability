@@ -1026,14 +1026,14 @@ clickstack:
                 secretKeyRef:
                   name: chlog-writer
                   key: password_sha256_hex
-            # gateway-writer, the otel-collector-gateway's INSERT-only user (0.1.79). A new variable, so
-            # 0.1.79 ROLLS ClickHouse once on every instance.
+            # gateway-writer, the otel-collector-gateway's INSERT-only user (0.1.80). A new variable, so
+            # 0.1.80 ROLLS ClickHouse once on every instance.
             - name: CLICKHOUSE_USER_GATEWAY_WRITER_SHA256
               valueFrom:
                 secretKeyRef:
                   name: gateway-writer
                   key: password_sha256_hex
-            # sandbox-reader, the sandbox verdict handler's user (0.1.79, the same release and the same restart as
+            # sandbox-reader, the sandbox verdict handler's user (0.1.80, the same release and the same restart as
             # gateway-writer). A new variable.
             - name: CLICKHOUSE_USER_SANDBOX_READER_SHA256
               valueFrom:
@@ -1197,7 +1197,7 @@ clickstack:
                     max: 4
                   max_concurrent_queries_for_user:
                     const: true
-              # sandbox_reader: the one user of GET /sandbox-verdict (0.1.79), written out in full for the same reason
+              # sandbox_reader: the one user of GET /sandbox-verdict (0.1.80), written out in full for the same reason
               # as portal_reader_snowplow (inheritance does not work here). The handler's statement reads one
               # run's rows of one service in a 24 h 5 min window of three metric tables, by the tables' sort key
               # (ServiceName first) and daily partitions, and measured on a kind ClickHouse it reads a few
@@ -1537,7 +1537,7 @@ clickstack:
                 profile: default
                 grants:
                   - query: "GRANT INSERT ON default.otel_logs"
-              # gateway-writer: otel-collector-gateway (0.1.79), the host-side OTLP gateway that takes the
+              # gateway-writer: otel-collector-gateway (0.1.80), the host-side OTLP gateway that takes the
               # sandbox and tenant child clusters' metrics. It inserts into the three metric tables the
               # gateway's pipeline can write (gauge, sum, histogram) and nothing else: no SELECT, no
               # CREATE (the gateway runs with create_schema false; the node collectors' exporters made the
@@ -1551,7 +1551,7 @@ clickstack:
                   - query: >-
                       GRANT INSERT ON default.otel_metrics_gauge, INSERT ON default.otel_metrics_sum,
                       INSERT ON default.otel_metrics_histogram
-              # sandbox-reader: GET /sandbox-verdict (0.1.79), the handler that judges a sandbox run from the
+              # sandbox-reader: GET /sandbox-verdict (0.1.80), the handler that judges a sandbox run from the
               # telemetry rows the gateway stored. SELECT on the three metric tables the verdict reads and nothing
               # else (no logs, traces, krateo_audit, cmp, showback, no system table). ONE grants item, ONE
               # statement (users.d applies only the first). It reads otel_metrics_histogram only to see a histogram
