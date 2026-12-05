@@ -904,6 +904,9 @@ def _strip_gateway_writer(old, new):
             problems.append(f"users.gateway-writer has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants'})}")
     _strip_env(old, new, [GATEWAY_WRITER_ENV], problems)
     _strip_users(old, new, ["gateway-writer"], problems)
+    return problems
+
+
 LLM_USAGE_ENVS = ["CLICKHOUSE_USER_LLM_USAGE_WRITER_SHA256", "CLICKHOUSE_USER_LLM_USAGE_DDL_SHA256"]
 LLM_USAGE_USERS = ["llm_usage_writer", "llm_usage_ddl"]
 LLM_USAGE_STARTUP = [{"query": "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic"}]
