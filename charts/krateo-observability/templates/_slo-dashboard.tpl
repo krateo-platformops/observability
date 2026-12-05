@@ -6,19 +6,23 @@
   the row's 8: HyperDX packs tiles upward, so a shorter one would pull the tile under it out of its pairing. `kind` is the marker the tile's statement carries in
   files/sli-span-metrics.sql: SERIES for an SLI tile, DIAGNOSTIC for one that is not (the two RUM-ingest
   counters, and the abandoned share, which is read from SAMPLED traces and is not an SLI). Titles are
-  verbatim from 057.
+  verbatim from 057. `cols`, on the tiles whose statement returns more than the tile draws, is the
+  tile's own column list: HyperDX draws EVERY numeric column of a SQL line tile as a series (app 2.46.0,
+  RawSqlChartInstructions / inferValueColumns in ChartUtils.tsx), so the statement's later columns
+  (p95_lower_ms, samples, failed, total: for the portal) are cut off by a wrapper, and the tile draws
+  what it drew before they existed.
 */ -}}
 {{- define "krateo-observability.sloTileList" -}}
-- {id: page-load-p95, kind: SERIES, "x": 0, "y": 0, "w": 16, "h": 8, title: "Page load p95 (ms) — krateo.page.load (target 2 s)"}
+- {id: page-load-p95, kind: SERIES, cols: "ts, p95_ms", "x": 0, "y": 0, "w": 16, "h": 8, title: "Page load p95 (ms) — krateo.page.load (target 2 s)"}
 - {id: rum-attributes-dropped, kind: DIAGNOSTIC, "x": 16, "y": 0, "w": 8, "h": 8, title: "RUM attributes dropped by snowplow"}
-- {id: composition-open-p95, kind: SERIES, "x": 0, "y": 8, "w": 8, "h": 8, title: "Composition open p95 (ms) (target 2 s)"}
-- {id: form-submit-p95, kind: SERIES, "x": 8, "y": 8, "w": 8, "h": 8, title: "Form submit p95 (ms) (target 2 s)"}
+- {id: composition-open-p95, kind: SERIES, cols: "ts, p95_ms", "x": 0, "y": 8, "w": 8, "h": 8, title: "Composition open p95 (ms) (target 2 s)"}
+- {id: form-submit-p95, kind: SERIES, cols: "ts, p95_ms", "x": 8, "y": 8, "w": 8, "h": 8, title: "Form submit p95 (ms) (target 2 s)"}
 - {id: rum-spans-dropped-name, kind: DIAGNOSTIC, "x": 16, "y": 8, "w": 8, "h": 8, title: "RUM spans dropped for their NAME (a naming mistake if > 0)"}
-- {id: page-publish-p95, kind: SERIES, "x": 0, "y": 16, "w": 8, "h": 8, title: "Page publish p95 (ms) (target 2 s)"}
-- {id: widget-fetch-failure-share, kind: SERIES, "x": 8, "y": 16, "w": 8, "h": 8, title: "Widget fetch failure share (5xx or no response; 4xx is not a failure)"}
+- {id: page-publish-p95, kind: SERIES, cols: "ts, p95_ms", "x": 0, "y": 16, "w": 8, "h": 8, title: "Page publish p95 (ms) (target 2 s)"}
+- {id: widget-fetch-failure-share, kind: SERIES, cols: "ts, failure_share", "x": 8, "y": 16, "w": 8, "h": 8, title: "Widget fetch failure share (5xx or no response; 4xx is not a failure)"}
 - {id: widget-fetch-4xx, kind: SERIES, "x": 16, "y": 16, "w": 8, "h": 8, title: "Widget fetch 4xx (shown, not counted as failures)"}
-- {id: api-p95, kind: SERIES, "x": 0, "y": 24, "w": 12, "h": 8, title: "snowplow p95 (ms), all routes — Server spans (target 500 ms)"}
-- {id: api-failure-share, kind: SERIES, "x": 12, "y": 24, "w": 12, "h": 8, title: "snowplow failure share (5xx or no response)"}
+- {id: api-p95, kind: SERIES, cols: "ts, p95_ms", "x": 0, "y": 24, "w": 12, "h": 8, title: "snowplow p95 (ms), all routes — Server spans (target 500 ms)"}
+- {id: api-failure-share, kind: SERIES, cols: "ts, failure_share", "x": 12, "y": 24, "w": 12, "h": 8, title: "snowplow failure share (5xx or no response)"}
 - {id: sli-spans-by-name, kind: SERIES, "x": 0, "y": 32, "w": 12, "h": 8, title: "SLI spans counted, by span name (the traffic behind every SLI)"}
 - {id: abandoned-share, kind: DIAGNOSTIC, "x": 12, "y": 32, "w": 12, "h": 6, title: "Abandoned share per action, from SAMPLED traces (a sudden fall with steady traffic = the flag broke)"}
 {{- end -}}
@@ -26,10 +30,11 @@
 {{- /*
   One tile's query, from the statement under its marker in files/sli-span-metrics.sql (a copy of
   ops/slo-alert/sli-span-metrics.sql). Takes the lines that are not comments, drops blank lines and the
-  final `;`, and changes nothing else but the three parameters: HyperDX supplies the window and the
+  final `;`, and changes nothing else but the three parameters (and, for a tile with `cols`, a wrapper
+  `SELECT <cols> FROM (<statement>) ORDER BY ts`, so the tile reads only its own columns): HyperDX supplies the window and the
   bucket as {startDateMilliseconds:Int64}, {endDateMilliseconds:Int64} and {intervalSeconds:Int64}.
   tests/slo-dashboard-sql-docker.py does the same in Python and holds the two equal.
-  Call with (dict "id" <tile id> "kind" <marker kind> "Files" $.Files).
+  Call with (dict "id" <tile id> "kind" <marker kind> "cols" <tile columns or ""> "Files" $.Files).
 */ -}}
 {{- define "krateo-observability.sloTileSQL" -}}
 {{- $found := "" -}}
@@ -48,6 +53,9 @@
 {{- $body = replace "{start:DateTime64(9)}" "fromUnixTimestamp64Milli({startDateMilliseconds:Int64})" $body -}}
 {{- $body = replace "{end:DateTime64(9)}" "fromUnixTimestamp64Milli({endDateMilliseconds:Int64})" $body -}}
 {{- $body = replace "{step:UInt32}" "{intervalSeconds:Int64}" $body -}}
+{{- if $.cols -}}
+{{- $body = printf "SELECT %s\nFROM (\n%s\n)\nORDER BY ts" $.cols $body -}}
+{{- end -}}
 {{- $body -}}
 {{- end -}}
 
@@ -60,7 +68,7 @@
 {{- define "krateo-observability.sloDashboardJSON" -}}
 {{- $tiles := list -}}
 {{- range $t := (include "krateo-observability.sloTileList" . | fromYamlArray) -}}
-{{- $sql := include "krateo-observability.sloTileSQL" (dict "id" $t.id "kind" $t.kind "Files" $.Files) -}}
+{{- $sql := include "krateo-observability.sloTileSQL" (dict "id" $t.id "kind" $t.kind "cols" ($t.cols | default "") "Files" $.Files) -}}
 {{- $cfg := dict "configType" "sql" "name" $t.title "displayType" "line" "connection" "$conn" "sqlTemplate" $sql -}}
 {{- $tiles = append $tiles (dict "id" $t.id "x" $t.x "y" $t.y "w" $t.w "h" $t.h "config" $cfg) -}}
 {{- end -}}

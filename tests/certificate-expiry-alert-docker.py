@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""sre-certificate-expiry-warning: the rendered Alert, and its where run in ClickHouse over cert-manager's and other services' lines.
+
+The rule warns about a certificate that is expiring or untrusted. On krateo-057 it went ALERT on one line,
+cert-manager renewing its own webhook serving certificate (pkg/server/tls/dynamic_source.go, Info level):
+
+  I1201 13:01:04.001603 1 dynamic_source.go:147] "Certificate needs renewal" logger="cert-manager" reason="certificateAboutToExpire"
+
+That is the renewal working, not a certificate that is not being renewed. The rule excludes that one message
+from that one file; everything else still counts.
+
+1. Render. The Alert in the core tier, above 1 over 1h, a plain count of log rows, and a where that carries the
+   exclusion and the filelog source predicate.
+
+2. Run. A throwaway ClickHouse of the version krateo-057 runs, otel_logs from 057's own DDL
+   (tests/fixtures/otel_logs.sql), rows shaped like the filelog receiver's (klog text in Body, the Deployment as
+   ServiceName). Each case is one row; the test counts the rows the RENDERED where matches.
+
+   must NOT count   the routine line above, from the webhook and from the controller pod
+   must count       a cert-manager failure line from the same file (Error level, the message cert-manager's source
+                    writes at that call, with an expiry error as synthetic text), an Error line from the
+                    certificates controllers about an expiring certificate (synthetic), another service's JSON
+                    expiry warning, an x509 verification failure
+   controls         an unrelated cert-manager Info line and the routine line under another telemetry.source do
+                    not count; without the exclusion the routine line DOES count (the test sees the bug it fixes);
+                    the same message text from another file or from another service still counts (the exclusion is
+                    the one message of the one file)
+
+Run: python3 tests/certificate-expiry-alert-docker.py [repo-root]
+Exit 0 = every expectation held, 1 = at least one did not.
+"""
+import datetime as dt
+import json
+import pathlib
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+import yaml
+from vendored import require as require_vendored
+
+IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on krateo-057 (since 2026-11-11)
+DDL = "tests/fixtures/otel_logs.sql"
+CHART = "charts/krateo-observability"
+NAME = "sre-certificate-expiry-warning"
+NS = "krateo-system"
+EXCLUSION = ("NOT (positionCaseInsensitive(Body, 'dynamic_source.go') > 0 "
+             "AND positionCaseInsensitive(Body, '\"Certificate needs renewal\"') > 0) AND ")
+WANT = {"threshold": 1, "thresholdType": "above", "interval": "1h"}
+FAILS = 0
+
+ROUTINE = ('I1201 13:01:04.001603       1 dynamic_source.go:147] "Certificate needs renewal" '
+           'logger="cert-manager" reason="certificateAboutToExpire"')
+# (case id, ServiceName, Body, telemetry.source, must count)
+CASES = [
+    ("routine-webhook", "cert-manager-webhook", ROUTINE, "", False),
+    ("routine-controller", "cert-manager", ROUTINE, "", False),
+    ("fail-dynamic-source", "cert-manager-webhook",
+     'E1201 13:02:10.120000       1 dynamic_source.go:223] "Failed to generate serving certificate, retrying..." '
+     'logger="cert-manager" err="certificate expired at 2026-12-01T12:00:00Z and the CA could not sign a new one" interval="1s"', "", True),
+    ("fail-certificates-controller", "cert-manager",
+     'E1201 13:03:00.500000       1 controller.go:167] "re-queuing item due to error processing" '
+     'logger="cert-manager.certificates-issuing" err="renewal failed: certificate krateo-system/web expires in 2d and issuer is not ready"', "", True),
+    ("other-service-json", "payments-api",
+     json.dumps({"level": "warn", "msg": "TLS certificate expires in 3 days", "service": "payments-api"}), "", True),
+    ("other-service-x509", "orders-api",
+     json.dumps({"level": "error", "msg": "upstream call failed: x509: certificate signed by unknown authority"}), "", True),
+    ("same-message-other-file", "cert-manager-webhook",
+     'I1201 13:01:04.001603       1 other_source.go:10] "Certificate needs renewal" logger="cert-manager" reason="certificateAboutToExpire"', "", True),
+    ("same-message-other-service", "payments-api",
+     json.dumps({"level": "info", "msg": "\"Certificate needs renewal\" reason=certificateAboutToExpire"}), "", True),
+    ("control-unrelated-info", "cert-manager-webhook",
+     'I1201 13:01:05.000000       1 dynamic_source.go:292] "Updated cert-manager TLS certificate" logger="cert-manager" DNSNames=["cert-manager-webhook"]', "", False),
+    ("control-other-source", "cert-manager-webhook", ROUTINE, "k8s-events", False),
+]
+
+
+def check(ok, msg):
+    global FAILS
+    print(f"{'ok  ' if ok else 'FAIL'} {msg}")
+    FAILS += not ok
+
+
+def render(root):
+    chart = root / CHART
+    require_vendored(str(chart))
+    out = subprocess.run(["helm", "template", "x", str(chart), "-n", NS],
+                         check=True, capture_output=True, text=True).stdout
+    docs = [d for d in yaml.safe_load_all(out) if d and d.get("kind") == "Alert" and d["metadata"]["name"] == NAME]
+    check(len(docs) == 1, f"{NAME} renders once with the default values ({len(docs)}): the core tier")
+    if not docs:
+        return None
+    spec = docs[0]["spec"]
+    for k, want in WANT.items():
+        check(spec.get(k) == want, f"{NAME}: spec.{k} = {spec.get(k)!r}" + ("" if spec.get(k) == want else f", want {want!r}"))
+    check(not any(k in spec for k in ("groupBy", "metricRef", "aggregation", "value", "source", "consecutiveWindows")),
+          f"{NAME}: a plain count of log rows")
+    where = spec.get("where", "")
+    check("ResourceAttributes['telemetry.source'] = ''" in where, f"{NAME}: the where reads the filelog source")
+    check(EXCLUSION in where, f"{NAME}: the where excludes cert-manager's dynamic_source.go \"Certificate needs renewal\" line")
+    return spec
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def ch(port, sql, data=None):
+    url = f"http://127.0.0.1:{port}/?" + urllib.parse.urlencode({"query": sql, "session_timezone": "UTC"})
+    req = urllib.request.Request(url, data=data.encode() if data is not None else None, method="POST")
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return r.read().decode()
+
+
+def load_cases(port):
+    ts = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=5)
+    rows = []
+    for i, (cid, service, body, source, _) in enumerate(CASES):
+        rows.append({"Timestamp": (ts + dt.timedelta(seconds=i)).strftime("%Y-%m-%d %H:%M:%S.%f"), "ServiceName": service,
+                     "Body": body, "SeverityText": "",
+                     "ResourceAttributes": {"k8s.namespace.name": "cert-manager" if "cert-manager" in service else NS,
+                                            "k8s.deployment.name": service, "service.name": service,
+                                            "telemetry.source": source},
+                     "LogAttributes": {"case": cid}})
+    ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow", "\n".join(json.dumps(r) for r in rows))
+
+
+def counts(port, where):
+    out = ch(port, f"SELECT LogAttributes['case'], count() FROM otel_logs WHERE ({where}) GROUP BY 1 FORMAT TSV")
+    return {k: int(n) for k, n in (l.split("\t") for l in out.split("\n") if l)}
+
+
+def replay(root, spec):
+    ddl = re.sub(r"\nTTL [^\n]*", "", (root / DDL).read_text())
+    where = spec["where"]
+    port = free_port()
+    name = f"cert-expiry-alert-test-{port}"
+    subprocess.run(["docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{port}:8123",
+                    "-e", "CLICKHOUSE_SKIP_USER_SETUP=1", IMAGE], check=True, capture_output=True)
+    try:
+        for _ in range(90):
+            try:
+                if ch(port, "SELECT 1").strip() == "1":
+                    break
+            except Exception:
+                time.sleep(1)
+        else:
+            check(False, "ClickHouse never answered")
+            return
+        ch(port, ddl)
+        load_cases(port)
+        check(counts(port, "1") == {c[0]: 1 for c in CASES}, f"{len(CASES)} synthetic rows loaded, one per case")
+        got = counts(port, where)
+        for cid, _, _, _, must in CASES:
+            n = got.get(cid, 0)
+            check((n > 0) == must, f"{cid}: {'counts' if n else 'does not count'} ({n} row), "
+                                   f"{'must count' if must else 'must NOT count'}")
+        loose = counts(port, where.replace(EXCLUSION, ""))
+        check(loose.get("routine-webhook", 0) == 1 and loose.get("routine-controller", 0) == 1,
+              "control: without the exclusion the routine line counts (this test sees the false firing)")
+        check(loose.get("control-unrelated-info", 0) == 0 and loose.get("control-other-source", 0) == 0,
+              "control: without the exclusion the unrelated line and the other-source row still do not count")
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+
+
+def main():
+    root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+    spec = render(root)
+    if spec:
+        replay(root, spec)
+    print(f"\n{FAILS} failure(s)")
+    sys.exit(1 if FAILS else 0)
+
+
+if __name__ == "__main__":
+    main()

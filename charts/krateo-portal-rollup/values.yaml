@@ -1,0 +1,81 @@
+# krateo-portal-rollup: per-minute rollups of otel_logs, otel_metrics_gauge and otel_metrics_histogram
+# for the portal's observability page, fed on insert by materialized views, so a portal call reads a
+# few MB instead of re-parsing a day of rows. See docs/portal-rollups.md for each portal stage, the
+# statement that replaces it and the table it reads.
+
+# ClickHouse connection (native protocol). Credentials are read from a Secret, never inlined.
+clickhouse:
+  host: krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc
+  port: 9000
+  # The database the collector's clickhouse exporter writes. The rollup tables are created here too.
+  database: default
+  # krateo-observability's `portal_rollup` user, which exists for this chart: SELECT on the three
+  # source tables; SELECT, INSERT, CREATE TABLE, ALTER DELETE and ALTER TTL on its own tables;
+  # CREATE VIEW on their views; nothing else. Not the collector's writer. krateo-observability creates
+  # the Secret with the user, in its namespace; it must exist before the first CronJob run.
+  # Only username and password are read (the Secret's password_sha256_hex is the server's).
+  credentialsSecret:
+    name: clickhouse-portal-rollup-credentials
+    usernameKey: username
+    passwordKey: password
+
+rollup:
+  # Days a rollup row is kept. The portal reads at most 7 days, and its usage chart starts up to
+  # 6 hours before that, on a bucket boundary: 8 is the least that holds every window. Applied by
+  # the apply Job, also to tables that exist.
+  ttlDays: 8
+
+# An insert-triggered view only sees rows inserted after it exists, so the last `days` days of the
+# source tables are copied in once (their whole retention). The seam is cut by EVENT TIME, not by insert time: each view is
+# created with a cutover (a minute boundary shortly ahead) and only takes rows at or after it; the
+# backfill takes the rows before it and runs once, `lagSeconds` after it, when the rows with an
+# event time before the cutover have landed. See "Backfill" in the README.
+backfill:
+  # The sources keep 7 days and drop whole day partitions, so they hold up to 8; the portal's 7-day usage
+  # chart also starts up to 6 hours before the 7 days, on a bucket boundary. 8 covers all of it.
+  days: 8
+  # Collector batching and retries: rows older than this are not expected to still be arriving.
+  lagSeconds: 300
+  # The cutover is the next minute boundary at least this many seconds ahead of the run that
+  # creates the views, so every row at or after it is inserted after the views exist.
+  cutoverAheadSeconds: 120
+
+image:
+  repository: clickhouse/clickhouse-server
+  # The client matches the server the platform runs (krateo-slo-rollup's pin, the same digest).
+  tag: "26.8-alpine@sha256:f5443f9ffa48f0154cdd50cab39fed732201762574a27f04f1f564bbba81832d"
+  pullPolicy: IfNotPresent
+
+# The apply CronJob: creates what is missing, applies a changed TTL, and runs the one-time backfill.
+# It computes nothing on the insert path: the views do.
+apply:
+  schedule: "*/15 * * * *"
+
+# A failed run should surface as the workload being unhealthy, not vanish silently.
+concurrencyPolicy: Forbid
+# The backfill reads the sources' 7 days once (server-side, in a few statements); the client waits.
+activeDeadlineSeconds: 3600
+successfulJobsHistoryLimit: 1
+failedJobsHistoryLimit: 3
+
+resources:
+  limits:
+    cpu: 200m
+    memory: 256Mi
+  requests:
+    cpu: 20m
+    memory: 64Mi
+
+# Hardened by default (same as krateo-slo-rollup).
+podSecurityContext:
+  runAsNonRoot: true
+containerSecurityContext:
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 65534
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+
+nameOverride: ""
+fullnameOverride: ""

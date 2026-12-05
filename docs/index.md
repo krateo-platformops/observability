@@ -41,6 +41,9 @@ repos `krateo-platformops/otel-collector` and `krateo-platformops/sse-proxy`.
 - [clickhouse-disk-full](./clickhouse-disk-full.md) — runbook for #80: a log flood fills the
   ClickHouse volume and TTL cannot reclaim at zero free. Says which steps work with the shipped
   credentials and which need an ops principal first.
+- [portal-rollups](./portal-rollups.md) — the five per-minute rollups (krateo-portal-rollup) that replace
+  the scans of the four heaviest observability-page stages: per stage, the statement, the table and
+  the grant.
 - [llms.txt](./llms.txt) — the version-pinned agent index of this bundle.
 
 ## Deep corpus (code-adjacent, kept in place)
