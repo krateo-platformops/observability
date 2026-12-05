@@ -240,7 +240,7 @@ class Server:
         self.name, self.pws = name, pws
 
     def cli(self, sql, user="default", stdin=None, settings=()):
-        cmd = ["docker", "exec", "-i", self.name, "clickhouse-client", "--user", user, "--password", self.pws[user], *settings, "-q", sql]
+        cmd = ["docker", "exec", "-i", self.name, "clickhouse-client", "--user", user, f"--password={self.pws[user]}", *settings, "-q", sql]
         p = subprocess.run(cmd, input=stdin, capture_output=True, text=True)
         m = re.search(r"Code: (\d+)", p.stderr)
         return (True, p.stdout.strip()) if p.returncode == 0 else (False, m.group(1) if m else p.stderr[:300])
@@ -588,7 +588,7 @@ def run_checks(srv, sv, scripts):
 
     def from_other_container(user):
         p = subprocess.run(["docker", "run", "--rm", "--entrypoint", "clickhouse-client", IMAGE, "--host", ip, "--user", user,
-                            "--password", srv.pws[user], "-q", "SELECT currentUser()"], capture_output=True, text=True)
+                            f"--password={srv.pws[user]}", "-q", "SELECT currentUser()"], capture_output=True, text=True)
         m = re.search(r"Code: (\d+)", p.stderr)
         return (True, p.stdout.strip()) if p.returncode == 0 else (False, m.group(1) if m else p.stderr[:200])
     check(bool(ip) and from_other_container("otel_writer") == (True, "otel_writer"),

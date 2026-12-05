@@ -505,7 +505,7 @@ def ch(port, sql, user="default", key="", database=None, net=False):
     """One statement over HTTP from the host. A localhost-only user (and net=False) logs in INSIDE the container instead,
     with clickhouse-client over 127.0.0.1; net=True forces the network path (to prove it is refused)."""
     if user in LOCAL_ONLY and CONTAINER[0] and not net:
-        cmd = ["docker", "exec", CONTAINER[0], "clickhouse-client", "--host", "127.0.0.1", "--user", user, "--password", key]
+        cmd = ["docker", "exec", CONTAINER[0], "clickhouse-client", "--host", "127.0.0.1", "--user", user, f"--password={key}"]
         if database:
             cmd += ["--database", database]
         p = subprocess.run(cmd + ["-q", sql], capture_output=True, text=True)
@@ -1040,7 +1040,7 @@ def check_clickhouse(euc, startup_scripts):
               "[ch] billing-mv-definer: the right password over the network is refused")
         ip = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name], capture_output=True, text=True).stdout.strip()
         p = subprocess.run(["docker", "run", "--rm", "--entrypoint", "clickhouse-client", IMAGE, "--host", ip, "--user", "billing-mv-definer",
-                            "--password", dk, "-q", "SELECT 1"], capture_output=True, text=True)
+                            f"--password={dk}", "-q", "SELECT 1"], capture_output=True, text=True)
         got = (re.search(r"Code: (\d+)", p.stderr) or [None, p.stderr[:80]])[1] if p.returncode else ""
         check(bool(ip) and got == "516", f"[ch] billing-mv-definer: refused from another container with the right password ({got or 'answered'})")
         # The per-query settings each client sends, under its profile.
