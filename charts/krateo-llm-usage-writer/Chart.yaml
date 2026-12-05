@@ -1,0 +1,29 @@
+apiVersion: v2
+name: krateo-llm-usage-writer
+description: >-
+  Turns the agentgateway's priced LLM access-log lines (ClickHouse otel_logs) into per-owner, 5-minute usage
+  records in showback, the billing ledger that a credit cap reads. Off by default.
+type: application
+# No appVersion: this chart ships no first-party image. The script lives in the chart's own ConfigMap and
+# runs on the upstream ClickHouse client image (clickhouse-client for the read, busybox wget for the POST),
+# so the chart version IS the logic version, like krateo-portal-rollup.
+# 0.1.0: first release. A CronJob every 5 minutes (Forbid) reads the view llm_usage.gateway_cost, which
+# krateo-observability 0.1.83 creates, as the ClickHouse user llm_usage_writer (ONE grant, SELECT on that
+# view; no grant on otel_logs), and posts one record per (owner, 5-minute window) of the last 6 complete
+# windows to showback's POST /v1/usage, source gateway, metric llm_cost_usd, unit USD, with no recordId
+# (showback derives it, so a re-sent window replaces its record). Lines without an owner are never posted;
+# they are counted per window in a structured log line. The token is a projected ServiceAccount token
+# (audience showback, 3600 s) read from its file on every request. 401/403 and other 4xx stop the run
+# (exit non-zero); 5xx, 408, 429 and connection errors are retried with bounded backoff, then exit non-zero.
+version: 0.1.0
+keywords:
+  - llm
+  - usage
+  - showback
+  - billing
+  - observability
+sources:
+  - https://github.com/krateo-platformops/observability
+annotations:
+  krateo.io/requires-krateo-observability: ">= 0.1.83"
+  krateo.io/requires-krateo-observability-reason: "Below 0.1.83 krateo-observability does not create the ClickHouse user llm_usage_writer, the Secret clickhouse-llm-usage-writer-credentials or the view llm_usage.gateway_cost, so the CronJob cannot log in and has nothing to read."

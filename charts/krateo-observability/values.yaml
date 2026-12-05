@@ -1024,6 +1024,12 @@ clickstack:
                 secretKeyRef:
                   name: clickhouse-portal-rollup-credentials
                   key: password_sha256_hex
+            # krateo-llm-usage-writer's user (0.1.83). A new variable, so 0.1.83 ROLLS ClickHouse once.
+            - name: CLICKHOUSE_USER_LLM_USAGE_WRITER_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-llm-usage-writer-credentials
+                  key: password_sha256_hex
             # the CMP team's cmp-usage-collector (0.1.47). A new variable, so 0.1.47 ROLLS
             # ClickHouse once.
             - name: CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256
@@ -1465,6 +1471,17 @@ clickstack:
                       CREATE VIEW ON default.krateo_portal_error_1m_mv, CREATE VIEW ON default.krateo_portal_usage_1m_mv,
                       CREATE VIEW ON default.krateo_portal_hist_1m_mv, CREATE VIEW ON default.krateo_portal_log_stream_mv,
                       CREATE VIEW ON default.krateo_portal_log_services_mv
+              # llm_usage_writer: krateo-llm-usage-writer (0.1.83), off by default. It reads the gateway's priced
+              # access-log lines for the usage ledger and nothing else: ONE grant, SELECT on the view
+              # llm_usage.gateway_cost (startup_scripts below), which exposes three columns of those lines and
+              # runs as its definer. No SELECT on otel_logs, no INSERT, no CREATE. The profile is the read-only
+              # batch one (readonly 2, 60 s, 2 threads, 2 concurrent queries).
+              llm_usage_writer:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_LLM_USAGE_WRITER_SHA256
+                profile: batch_reader
+                grants:
+                  - query: "GRANT SELECT ON llm_usage.gateway_cost"
               # usage_collector: the CMP team's cmp-usage-collector, writing service health rows
               # (0.1.47, Diego 2026-11-16). It runs CREATE TABLE IF NOT EXISTS cmp.health_records
               # itself and then INSERTs, so it gets those two privileges on that one table. No
@@ -1578,10 +1595,26 @@ clickstack:
             # throw_on_error false: a failed script is logged and the server starts anyway; ClickHouse
             # serving telemetry matters more than `cmp`. The operator restarts ClickHouse when
             # extraConfig changes, and 0.1.47's new environment variable rolls it anyway.
+            #
+            # THE `llm_usage` DATABASE AND ITS VIEW (0.1.83), for llm_usage_writer. The view is the only way the
+            # writer reaches otel_logs: three columns (TimestampTime, owner, cost_usd) of the gateway's priced
+            # lines. It is created WITH `SQL SECURITY DEFINER` as `default`, so the reader needs no grant on
+            # otel_logs, and in its own Atomic database like `cmp`, for the same reason (no Keeper at startup).
+            # A view needs its source to exist when it is created, and the collectors create otel_logs: the
+            # script has a `condition`, so on a server that has no otel_logs yet it is skipped without an
+            # error, and the view appears at the first server start after the table does (the roll of the
+            # release that adds this, on any running install). Nothing here drops or alters anything.
             startup_scripts:
               throw_on_error: false
               scripts:
                 - query: "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic"
+                - query: "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic"
+                - condition: "SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = 'otel_logs'"
+                  query: >-
+                    CREATE VIEW IF NOT EXISTS llm_usage.gateway_cost DEFINER = default SQL SECURITY DEFINER AS
+                    SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['cost_usd'] AS cost_usd
+                    FROM default.otel_logs
+                    WHERE ServiceName = 'krateo-agent-gateway' AND LogAttributes['cost_usd'] != ''
             # SYSTEM-LOG RETENTION — DO NOT REMOVE (see the dataVolumeClaimSpec comment
             # above: with no <ttl> the system.* log tables grow unbounded and were
             # ~3.6GiB of the 10Gi disk when the bench filled up and inserts died with

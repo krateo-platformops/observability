@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "krateo-llm-usage-writer values",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "global": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Values the Krateo installer injects into every component chart (composition identity, imageRegistry). Accepted and unused here; declared so the closed root still validates.",
+      "properties": {
+        "imageRegistry": {
+          "type": "string",
+          "description": "Optional registry host override (injected; unused here)."
+        }
+      }
+    },
+    "enabled": {
+      "type": "boolean",
+      "description": "Off by default: nothing is rendered until it is true. When true, showback.url is required."
+    },
+    "clickhouse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host", "port", "credentialsSecret", "view"],
+      "properties": {
+        "host": { "type": "string", "minLength": 1 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "view": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*\\.[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "<database>.<view>, the view the job reads."
+        },
+        "credentialsSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "usernameKey", "passwordKey"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "usernameKey": { "type": "string", "minLength": 1 },
+            "passwordKey": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "showback": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "showback's base URL; the job posts to <url>/v1/usage. Required (non-empty, http or https, no trailing slash) when enabled."
+        },
+        "org": { "type": "string", "minLength": 1 },
+        "audience": { "type": "string", "minLength": 1 },
+        "tokenExpirationSeconds": {
+          "type": "integer",
+          "minimum": 600,
+          "description": "Projected token lifetime. The kubelet refuses less than 600."
+        }
+      }
+    },
+    "record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "metric", "unit"],
+      "properties": {
+        "source": { "type": "string", "minLength": 1 },
+        "blueprint": { "type": "string" },
+        "metric": { "type": "string", "minLength": 1 },
+        "unit": { "type": "string", "minLength": 1 }
+      }
+    },
+    "schedule": { "type": "string", "minLength": 1 },
+    "lookbackWindows": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 288,
+      "description": "Complete 5-minute windows sent on every pass (6 = 30 minutes; 288 = a day)."
+    },
+    "retry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["attempts", "initialBackoffSeconds", "maxBackoffSeconds"],
+      "properties": {
+        "attempts": { "type": "integer", "minimum": 1, "maximum": 10 },
+        "initialBackoffSeconds": { "type": "integer", "minimum": 1 },
+        "maxBackoffSeconds": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "requestTimeoutSeconds": { "type": "integer", "minimum": 1 },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "tag"],
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string", "minLength": 1 },
+        "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "serviceAccount": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 }
+      }
+    },
+    "concurrencyPolicy": { "type": "string", "enum": ["Forbid", "Allow", "Replace"] },
+    "activeDeadlineSeconds": { "type": "integer", "minimum": 1 },
+    "successfulJobsHistoryLimit": { "type": "integer", "minimum": 0 },
+    "failedJobsHistoryLimit": { "type": "integer", "minimum": 0 },
+    "resources": { "type": "object" },
+    "podSecurityContext": { "type": "object" },
+    "containerSecurityContext": { "type": "object" },
+    "nameOverride": { "type": "string" }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "enabled": { "const": true } },
+        "required": ["enabled"]
+      },
+      "then": {
+        "required": ["showback"],
+        "properties": {
+          "showback": {
+            "required": ["url", "org", "audience"],
+            "properties": {
+              "url": {
+                "type": "string",
+                "pattern": "^https?://[^\\s/]+(/[^\\s]*[^\\s/])?$",
+                "description": "Required when enabled: http(s)://host[:port][/path], no trailing slash."
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

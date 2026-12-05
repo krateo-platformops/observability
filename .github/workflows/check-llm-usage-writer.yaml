@@ -1,0 +1,90 @@
+# krateo-llm-usage-writer (charts/krateo-llm-usage-writer): its helm-unittest suite (render and schema), and the end-to-end
+# test in Docker (tests/llm-usage-writer-docker.py): the chart's real script, as the CronJob runs it (the chart's client
+# image, uid 65534, read-only root), against a ClickHouse 26.10.3.7 loaded with krateo-observability's rendered users and
+# startup scripts, and a fake showback (tests/fixtures/fake-showback.py). It holds the contract: exact bodies, sums per
+# owner per window, owner-less lines counted and not posted, the last 6 windows re-sent, the token read again for every
+# request, 401/403 not retried, 503 retried, the writer user able to read the view and unable to read otel_logs, and
+# every other user's otel_logs row count and grants unchanged. Docker only, no cluster; about 3 minutes.
+#
+# It is a separate workflow on purpose. lint.yaml is the org-wide canonical chart-repo lint,
+# identical across every krateo-* chart repo.
+
+name: check-llm-usage-writer
+
+on:
+  pull_request:
+    paths:
+      - "charts/krateo-llm-usage-writer/**"
+      - "charts/krateo-observability/**"
+      - "docs/llm-usage-writer.md"
+      - "tests/llm-usage-writer-docker.py"
+      - "tests/clickhouse-users-docker.py"
+      - "tests/fixtures/fake-showback.py"
+      - "tests/fixtures/otel_logs.sql"
+      - "tests/vendored.py"
+      - ".github/workflows/check-llm-usage-writer.yaml"
+      - ".github/actions/install-helm-unittest/**"
+  push:
+    branches: [main]
+    paths:
+      - "charts/krateo-llm-usage-writer/**"
+      - "charts/krateo-observability/**"
+      - "docs/llm-usage-writer.md"
+      - "tests/llm-usage-writer-docker.py"
+      - "tests/fixtures/fake-showback.py"
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install helm-unittest
+        uses: ./.github/actions/install-helm-unittest
+      - name: helm unittest
+        run: |
+          set -euo pipefail
+          helm unittest charts/krateo-llm-usage-writer | tee "$RUNNER_TEMP/unittest.out"
+          # Floor on the number of cases, so a suite that quietly loses its tests cannot pass.
+          # Measured 2026-12-05: 17 cases; raise it when cases are added.
+          MIN_CASES=17
+          line="$(grep -E '^Tests:' "$RUNNER_TEMP/unittest.out" || true)"
+          [ -n "$line" ] || { echo "no 'Tests:' summary line in helm unittest's output"; exit 1; }
+          passed="$(sed -E 's/^Tests:[[:space:]]+([0-9]+) passed.*/\1/' <<<"$line")"
+          total="$(sed -E 's/.* ([0-9]+) total.*/\1/' <<<"$line")"
+          [[ "$passed" =~ ^[0-9]+$ && "$total" =~ ^[0-9]+$ ]] || { echo "could not parse: $line"; exit 1; }
+          [ "$passed" -eq "$total" ] || { echo "$passed of $total cases passed"; exit 1; }
+          [ "$total" -ge "$MIN_CASES" ] || { echo "only $total cases ran, expected at least $MIN_CASES"; exit 1; }
+
+  writer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - run: pip install pyyaml
+      - name: The script against ClickHouse and a fake showback
+        run: python3 tests/llm-usage-writer-docker.py .

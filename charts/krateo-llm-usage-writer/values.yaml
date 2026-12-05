@@ -1,0 +1,84 @@
+# krateo-llm-usage-writer: per-owner LLM cost from the agentgateway's access log into showback, every 5 minutes.
+# See docs/llm-usage-writer.md for the contract, the identity and what is and is not in the ledger.
+
+# Off by default. Nothing is rendered until it is turned on.
+enabled: false
+
+# ClickHouse connection (native protocol). Credentials are read from a Secret, never inlined.
+clickhouse:
+  host: krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc
+  port: 9000
+  # krateo-observability's `llm_usage_writer` user (0.1.83): ONE grant, SELECT on `view`. It can not read
+  # otel_logs. The Secret is created with the user, in krateo-observability's namespace.
+  credentialsSecret:
+    name: clickhouse-llm-usage-writer-credentials
+    usernameKey: username
+    passwordKey: password
+  # The view the job reads: the gateway's priced lines, three columns (TimestampTime, owner, cost_usd).
+  view: llm_usage.gateway_cost
+
+showback:
+  # The ingest endpoint is <url>/v1/usage. Required when enabled.
+  url: http://showback.krateo-system.svc:8080
+  # showback's `org` field, required by showback (it refuses a record without one). cmp-usage-collector sends "default".
+  org: default
+  # The audience of the projected ServiceAccount token showback's TokenReview checks.
+  audience: showback
+  tokenExpirationSeconds: 3600
+
+# The record. showback derives the id from (source, tenant, blueprint, metric, window), so none is sent.
+record:
+  source: gateway
+  blueprint: ""
+  metric: llm_cost_usd
+  unit: USD
+
+# Every pass sends the last `lookbackWindows` COMPLETE 5-minute windows (end = now floored to 5 minutes), so a
+# line that arrives late corrects its window through showback's replace semantics.
+schedule: "*/5 * * * *"
+lookbackWindows: 6
+
+# A retryable failure (5xx, 408, 429, connection error, unreadable token) is tried again with a doubling delay,
+# capped, up to `attempts` tries in all; then the run exits non-zero. 401, 403 and other 4xx never retry.
+retry:
+  attempts: 5
+  initialBackoffSeconds: 2
+  maxBackoffSeconds: 30
+requestTimeoutSeconds: 20
+
+image:
+  repository: clickhouse/clickhouse-server
+  # The client matches the server the platform runs (krateo-portal-rollup's pin, the same digest).
+  tag: "26.8-alpine@sha256:f5443f9ffa48f0154cdd50cab39fed732201762574a27f04f1f564bbba81832d"
+  pullPolicy: IfNotPresent
+
+serviceAccount:
+  name: krateo-llm-usage-writer
+
+# A failed run should surface as the workload being unhealthy, not vanish silently.
+concurrencyPolicy: Forbid
+# A pass is one query and one POST; it is cut off well before the next one starts.
+activeDeadlineSeconds: 240
+successfulJobsHistoryLimit: 1
+failedJobsHistoryLimit: 3
+
+resources:
+  limits:
+    cpu: 200m
+    memory: 256Mi
+  requests:
+    cpu: 20m
+    memory: 64Mi
+
+# Hardened by default (same as krateo-portal-rollup).
+podSecurityContext:
+  runAsNonRoot: true
+containerSecurityContext:
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 65534
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+
+nameOverride: ""

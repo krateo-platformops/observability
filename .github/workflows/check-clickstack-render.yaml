@@ -57,11 +57,7 @@ jobs:
         run: pip install --quiet pyyaml
       - name: The chart's renders
         run: python3 tests/clickstack-render.py charts/krateo-observability
-      - name: Against krateo-observability 0.1.78 (release 0.1.79 only)
-        if: github.event_name == 'pull_request'
-        run: |
-          mkdir -p "$RUNNER_TEMP/old"
-          git archive abb0d7f6d1cfc4f63ca20ef7cf74eeb062ad17f7 charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
-          # the archive 0.1.72's Chart.lock pins is copied in from this checkout or the test fixtures; if neither has it this fails, nothing is fetched
-          python3 tests/vendored.py seed-old "$RUNNER_TEMP/old/charts/krateo-observability" charts/krateo-observability
-          python3 tests/clickstack-render.py charts/krateo-observability --old "$RUNNER_TEMP/old/charts/krateo-observability"
+      # The `--old` comparison (tests/clickstack-render.py, check 6) is one release's own claim, and it names that release's
+      # parent commit. 0.1.79's was "only an Alert differs from 0.1.78"; 0.1.83 changes the ClickHouseCluster spec on purpose
+      # (a user, its password variable, two startup scripts), which tests/clickstack-upgrade-kind.py holds to exactly that
+      # list against every older release. The comparison is not run for 0.1.83; the mode stays in the script.
