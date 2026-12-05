@@ -55,29 +55,29 @@ trap 'rm -f "$SQL_FILE"' EXIT
   echo "CREATE DATABASE IF NOT EXISTS $DB;"
 
   # Stub rollups — schemas copied from the showback engine DDL
-  # (006_showback_daily.sql / 008_showback_daily_by_tag.sql).
+  # (008_showback_daily.sql / 010_showback_daily_by_tag.sql).
   cat <<EOF
 CREATE TABLE $DB.showback_daily
 (
-    day      Date,
-    org      LowCardinality(String),
-    tenant   LowCardinality(String),
-    service  LowCardinality(String),
-    metric   LowCardinality(String),
-    currency LowCardinality(String),
-    quantity Float64,
-    cost     Float64
+    day       Date,
+    org       LowCardinality(String),
+    tenant    LowCardinality(String),
+    blueprint LowCardinality(String),
+    metric    LowCardinality(String),
+    currency  LowCardinality(String),
+    quantity  Float64,
+    cost      Float64
 )
-ENGINE = SummingMergeTree((quantity, cost))
+ENGINE = MergeTree
 PARTITION BY toYYYYMM(day)
-ORDER BY (org, tenant, service, metric, currency, day);
+ORDER BY (org, tenant, blueprint, metric, currency, day);
 
 CREATE TABLE $DB.showback_daily_by_tag
 (
     day       Date,
     org       LowCardinality(String),
     tenant    LowCardinality(String),
-    service   LowCardinality(String),
+    blueprint LowCardinality(String),
     metric    LowCardinality(String),
     currency  LowCardinality(String),
     tag_key   LowCardinality(String),
@@ -85,9 +85,9 @@ CREATE TABLE $DB.showback_daily_by_tag
     quantity  Float64,
     cost      Float64
 )
-ENGINE = SummingMergeTree((quantity, cost))
+ENGINE = MergeTree
 PARTITION BY toYYYYMM(day)
-ORDER BY (org, tenant, service, metric, currency, tag_key, tag_value, day);
+ORDER BY (org, tenant, blueprint, metric, currency, tag_key, tag_value, day);
 EOF
 
   # The DDL under test, rendered exactly like the showback engine renders it.
@@ -100,13 +100,13 @@ EOF
 -- Budgets. b2-warn is inserted twice with the same scope + budget_id:
 -- the second (newer updated_at) row must win via ReplacingMergeTree FINAL.
 INSERT INTO $DB.budgets
-    (budget_id, org, tenant, service, tag_key, tag_value, period, amount, currency, warn_ratio, enabled, updated_at)
+    (budget_id, org, tenant, blueprint, tag_key, tag_value, period, amount, currency, warn_ratio, enabled, updated_at)
 VALUES
     ('b1-ok',      'acme', '', 'svc-a', '',     '',      'monthly', 1000, 'EUR', 0.8, 1, '2026-01-01 00:00:00.000'),
     ('b2-warn',    'acme', '', 'svc-b', '',     '',      'monthly',   10, 'EUR', 0.8, 1, '2026-01-01 00:00:00.000');
 
 INSERT INTO $DB.budgets
-    (budget_id, org, tenant, service, tag_key, tag_value, period, amount, currency, warn_ratio, enabled, updated_at)
+    (budget_id, org, tenant, blueprint, tag_key, tag_value, period, amount, currency, warn_ratio, enabled, updated_at)
 VALUES
     ('b2-warn',    'acme', '', 'svc-b', '',     '',      'monthly',  100, 'EUR', 0.8, 1, '2026-01-02 00:00:00.000'),
     ('b3-breach',  'acme', '', 'svc-c', '',     '',      'monthly',  100, 'EUR', 0.8, 1, '2026-01-01 00:00:00.000'),
@@ -119,7 +119,7 @@ VALUES
 -- Spend. Rows dated 2020-01-01 are outside every current window; the
 -- yesterday() row must be excluded from the daily budget b5 only.
 INSERT INTO $DB.showback_daily
-    (day, org, tenant, service, metric, currency, quantity, cost)
+    (day, org, tenant, blueprint, metric, currency, quantity, cost)
 VALUES
     (today(),      'acme', 't1', 'svc-a', 'cpu', 'EUR', 1, 100),
     (today(),      'acme', 't1', 'svc-b', 'cpu', 'EUR', 1,  85),
@@ -131,7 +131,7 @@ VALUES
     (today(),      'acme', 't1', 'svc-f', 'cpu', 'EUR', 1, 500);
 
 INSERT INTO $DB.showback_daily_by_tag
-    (day, org, tenant, service, metric, currency, tag_key, tag_value, quantity, cost)
+    (day, org, tenant, blueprint, metric, currency, tag_key, tag_value, quantity, cost)
 VALUES
     (today(), 'acme', 't1', 'svc-x', 'cpu', 'EUR', 'team', 'alpha', 1,  60),
     (today(), 'acme', 't1', 'svc-x', 'cpu', 'EUR', 'team', 'beta',  1, 999);
