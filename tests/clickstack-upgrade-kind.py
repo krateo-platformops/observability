@@ -1076,7 +1076,7 @@ def _strip_billing_views(old, new):
     # after the six: peel it off both sides (when llm-usage-writer is named, it was stripped from the new side before).
     llm_tail = []
     if old_sc[-len(LLM_USAGE_STARTUP):] == LLM_USAGE_STARTUP and new_sc[-len(LLM_USAGE_STARTUP):] == LLM_USAGE_STARTUP:
-        llm_tail = copy.deepcopy(LLM_USAGE_STARTUP)
+        llm_tail = [dict(x) for x in LLM_USAGE_STARTUP]
         old_sc, new_sc = old_sc[:-len(LLM_USAGE_STARTUP)], new_sc[:-len(LLM_USAGE_STARTUP)]
     head, tail = new_sc[:-n_b] if len(new_sc) >= n_b else None, new_sc[-n_b:] if len(new_sc) >= n_b else new_sc
     got = [re.match(r"CREATE (.+?) IF NOT EXISTS (\S+)", x.get("query", "")) for x in tail]
