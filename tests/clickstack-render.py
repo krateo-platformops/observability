@@ -284,6 +284,9 @@ def main():
         ex = want["settings"].setdefault("extraConfig", {}).setdefault("startup_scripts", {"throw_on_error": False, "scripts": []})
         ex["scripts"] = ex["scripts"] + [{"query": "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic"}]
         got_spec = spec(docs, "ClickHouseCluster")
+        # the position of an env entry is not behaviour: compare the lists by name
+        for sp in (want, got_spec):
+            sp["containerTemplate"]["env"] = sorted(sp["containerTemplate"]["env"], key=lambda e: e["name"])
         check(got_spec == want, "the ClickHouseCluster spec is the previous one plus exactly that" + ("" if got_spec == want else f": {spec_diff(want, got_spec)[:4]}"))
         # Negative control: the comparator sees a change. With the flag false the new render drops Alerts,
         # which must show as removed; a comparator that read this as no difference would pass anything.
