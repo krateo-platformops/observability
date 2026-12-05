@@ -1026,8 +1026,8 @@ clickstack:
                 secretKeyRef:
                   name: chlog-writer
                   key: password_sha256_hex
-            # gateway-writer, the otel-collector-gateway's INSERT-only user (0.1.72). A new variable, so
-            # 0.1.72 ROLLS ClickHouse once on every instance.
+            # gateway-writer, the otel-collector-gateway's INSERT-only user (0.1.79). A new variable, so
+            # 0.1.79 ROLLS ClickHouse once on every instance.
             - name: CLICKHOUSE_USER_GATEWAY_WRITER_SHA256
               valueFrom:
                 secretKeyRef:
@@ -1498,7 +1498,7 @@ clickstack:
                 profile: default
                 grants:
                   - query: "GRANT INSERT ON default.otel_logs"
-              # gateway-writer: otel-collector-gateway (0.1.72), the host-side OTLP gateway that takes the
+              # gateway-writer: otel-collector-gateway (0.1.79), the host-side OTLP gateway that takes the
               # sandbox and tenant child clusters' metrics. It inserts into the three metric tables the
               # gateway's pipeline can write (gauge, sum, histogram) and nothing else: no SELECT, no
               # CREATE (the gateway runs with create_schema false; the node collectors' exporters made the
