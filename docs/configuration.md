@@ -182,6 +182,21 @@ top-level `global` propagates into clickstack and all its subcharts
   with `create_schema: false`), nothing on logs, traces, `krateo_audit` or the exponential-histogram and summary
   tables. Secret `gateway-writer` (same keys as the others), read by `CLICKHOUSE_USER_GATEWAY_WRITER_SHA256` alone.
   A new `containerTemplate.env` variable: taking `0.1.85` restarts ClickHouse once.
+- **`sandbox-reader`, the sandbox verdict handler's user** (`0.1.85`): profile `sandbox_reader` (readonly 2, 10 s, 2 threads,
+  20 million rows and 2 GiB read, 512 MiB, 8 concurrent queries, constraints that refuse a raise), ONE grant statement,
+  `GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram`,
+  and a row filter (`databases`) that shows it only the `krateo.usage.` rows of the histogram table. Secret `sandbox-reader`
+  (same keys as the others), read by `CLICKHOUSE_USER_SANDBOX_READER_SHA256` alone, and Secret `clickhouse-sandbox-endpoint`
+  (`server-url`, `username`, `password`) for the KOG resource generated from `files/sandbox-verdict.openapi.yaml`.
+  It is the only user of `GET /sandbox-verdict` ([sandbox-verdict.md](sandbox-verdict.md)), the `http_handlers` rule next to `/events`.
+- **`billing-mv-definer`, the billing views' definer** (`0.1.85`): profile `default`, ONE grant statement,
+  `GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, INSERT ON showback.usage_records, INSERT ON cmp.health_records`.
+  The three materialized views in [billing-views.md](billing-views.md) run as it. Secret `billing-mv-definer` (same keys as the others),
+  read by `CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256` alone. `networks` limits it to `::1` and `127.0.0.1` (two `ip` items): it is only a
+  DEFINER and never logs in. `gateway-writer` runs under the new profile `ingest`
+  (`default` plus `materialized_views_ignore_errors = 1`); `otel_writer` stays on `default` and the host collectors' metrics exporter sets the
+  same value on its own connection (see [billing-views.md](billing-views.md)). The startup scripts also create the database `showback` and the two target tables
+  `IF NOT EXISTS`, ahead of the views.
 - **`chlog-writer`, the tenant log shipper's user** (`0.1.63`): profile `default`, ONE grant statement,
   `GRANT INSERT ON default.otel_logs`. It is the credential of otel-collector-daemonset's `tenantShipper`
   preset, which inserts a child's own pod logs into the child's ClickHouse: no SELECT, no CREATE (the

@@ -339,7 +339,13 @@ type: application
 # logs, traces or audit pipeline (the gateway takes metrics only). Needs the endpoint, and the logsCollection,
 # hostMetrics and kubeletMetrics presets off and extraEnvs without the CH_USERNAME / CH_PASSWORD Secret reads (the
 # sandbox fixture sets extraEnvs: []), or the render fails.
-version: 0.1.46
+# 0.1.47: every METRICS pipeline writes through a second, named clickhouse exporter, clickhouse/metrics, whose
+# connection carries materialized_views_ignore_errors=1 (connection_params), so a metric insert no longer fails
+# when a materialized view on a metric table breaks (the billing views of krateo-observability 0.1.85). The logs,
+# traces and audit exporters are unchanged and do NOT carry it: a broken audit or trace view must still fail its
+# insert so the collector retries. Same user, same endpoint and retention; the metric tables are created by
+# clickhouse/metrics. Nothing else in the config changes.
+version: 0.1.47
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector

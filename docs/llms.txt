@@ -15,6 +15,8 @@ docs/api.md: generated composition types, operator CRDs the wrappers install, HT
 docs/examples.md: index of the runnable examples
 docs/release.md: how a release ships — one plain-semver tag publishes all six charts at their pinned versions
 docs/gateway.md: the host OTLP gateway for child clusters — trust boundary, namespace-label and Service contracts, NetworkPolicy, child-collector forwarding
+docs/sandbox-verdict.md: GET /sandbox-verdict — the ClickHouse HTTP handler that judges a sandbox run: parameters, verdict set, reasons, the sandbox-reader user and its limits
+docs/billing-views.md: the billing materialized views — production usage and health rows from otel_metrics_* into showback.usage_records and cmp.health_records: exclusions, idempotence, the billing-mv-definer user, ignore-errors, no backfill
 docs/log.md: curated history — incidents, renames, load-bearing version bumps
 examples/observability-composition/README.md: deploy the ClickStack wrapper as a Krateo composition
 examples/observability-composition/composition.yaml: the KrateoObservability CR — kubectl apply -f
@@ -31,6 +33,8 @@ charts/clickhouse-operator/values.yaml: operator wrapper — webhook + cert-mana
 charts/mongodb-operator/values.yaml: operator wrapper — empty passthrough over community-operator 0.13.0 (operator: {})
 charts/krateo-observability/values.yaml: the ClickStack wrapper surface + the /events handler + retention TTLs
 charts/otel-collector-deployment/values.yaml: cluster-level collector (events + cluster metrics, compositionresolver)
+charts/krateo-observability/files/sandbox-verdict.sql: the verdict statement served at GET /sandbox-verdict (typed parameters, always one row)
+charts/krateo-observability/files/sandbox-verdict.openapi.yaml: the OpenAPI 3 document of GET /sandbox-verdict (KOG generates a CRD from it)
 charts/otel-collector-gateway/values.yaml: the host OTLP gateway for child clusters (metrics only; tenant stamped from the source namespace)
 charts/otel-collector-daemonset/values.yaml: node-level collector (logs, host/kubelet metrics, OTLP ingest)
 charts/krateo-sse-proxy/values.yaml: the portal-bell SSE proxy (single replica by design)

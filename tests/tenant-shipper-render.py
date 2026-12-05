@@ -176,6 +176,27 @@ def base_chart(root, tmp):
     return Chart(dest / CHART)
 
 
+def without_metrics_exporter(text):
+    """The render as objects, minus the ONE intended difference of 0.1.47 against a base that predates it: the metrics
+    pipelines' own exporter instance clickhouse/metrics (the pipelines go back to `clickhouse`, the instance is dropped) and
+    the config checksum that changes with it. Nothing else is touched, so any other difference still shows."""
+    out = []
+    for d in yaml.safe_load_all(text):
+        if not d:
+            continue
+        if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
+            relay = yaml.safe_load(d["data"]["relay"])
+            relay["exporters"].pop("clickhouse/metrics", None)
+            for p in relay["service"]["pipelines"].values():
+                p["exporters"] = ["clickhouse" if e == "clickhouse/metrics" else e for e in p["exporters"]]
+            d["data"]["relay"] = relay
+        ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
+        if ann:
+            ann.pop("checksum/config", None)
+        out.append(d)
+    return out
+
+
 # The render changes this revision INTENDS against its base, declared here and nowhere else. Each entry
 # is the exact multiset of lines the diff may ADD (INTENDED_REMOVED: REMOVE) for that render; nothing else may
 # differ, so any other drift still fails. An entry is the declaration of one change, not a switch: once the base
@@ -197,6 +218,11 @@ def test_identity(root, new, tmp):
         lines = len(a.stdout.splitlines())
         rendered = a.returncode == 0 and b.returncode == 0
         al, bl = a.stdout.replace(str(base.path), "X").splitlines(), b.stdout.replace(str(new.path), "X").splitlines()
+        if rendered and "clickhouse/metrics" not in a.stdout and "clickhouse/metrics" in b.stdout:
+            # The base predates the metrics exporter instance (0.1.47, this revision's own intended change): both
+            # renders are compared with exactly that undone, so any other difference still shows.
+            al = yaml.safe_dump_all(without_metrics_exporter(a.stdout.replace(str(base.path), "X")), sort_keys=True).splitlines()
+            bl = yaml.safe_dump_all(without_metrics_exporter(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()
         diff = [l for l in difflib.unified_diff(al, bl, lineterm="", n=0) if not l.startswith(("---", "+++", "@@"))] if rendered else []
         # diff lines are "+text" / "-text"; the file headers were dropped above, so a real added "---" is "+---".
         added, removed = [l[1:] for l in diff if l[0] == "+"], [l[1:] for l in diff if l[0] == "-"]

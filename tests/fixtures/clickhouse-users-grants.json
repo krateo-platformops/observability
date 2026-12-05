@@ -20,6 +20,11 @@
         "query": "GRANT SELECT ON default.krateo_audit, SELECT ON default.krateo_audit_worm, SELECT ON default.krateo_audit_seal, SHOW TABLES ON default.krateo_audit_worm_mv"
       }
     ],
+    "billing-mv-definer": [
+      {
+        "query": "GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, INSERT ON showback.usage_records, INSERT ON cmp.health_records"
+      }
+    ],
     "chlog-writer": [
       {
         "query": "GRANT INSERT ON default.otel_logs"
@@ -85,6 +90,11 @@
         "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_histogram, SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_error_1m, SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_usage_1m, SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_hist_1m, SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_log_stream, SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_log_services, SELECT, INSERT, CREATE TABLE ON default.krateo_portal_rollup_state, CREATE VIEW ON default.krateo_portal_error_1m_mv, CREATE VIEW ON default.krateo_portal_usage_1m_mv, CREATE VIEW ON default.krateo_portal_hist_1m_mv, CREATE VIEW ON default.krateo_portal_log_stream_mv, CREATE VIEW ON default.krateo_portal_log_services_mv"
       }
     ],
+    "sandbox-reader": [
+      {
+        "query": "GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram"
+      }
+    ],
     "showback_app": [
       {
         "query": "GRANT CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, SELECT, INSERT, OPTIMIZE, ALTER MODIFY TTL, dictGet, SYSTEM VIEWS ON showback.*, SYSTEM RELOAD DICTIONARY ON *.*"
@@ -140,6 +150,12 @@
       "GRANT SELECT ON default.krateo_audit_seal TO audit_verifier",
       "GRANT SELECT ON default.krateo_audit_worm TO audit_verifier",
       "GRANT SHOW TABLES ON default.krateo_audit_worm_mv TO audit_verifier"
+    ],
+    "billing-mv-definer": [
+      "GRANT INSERT ON cmp.health_records TO `billing-mv-definer`",
+      "GRANT SELECT ON default.otel_metrics_gauge TO `billing-mv-definer`",
+      "GRANT SELECT ON default.otel_metrics_sum TO `billing-mv-definer`",
+      "GRANT INSERT ON showback.usage_records TO `billing-mv-definer`"
     ],
     "chlog-writer": [
       "GRANT INSERT ON default.otel_logs TO `chlog-writer`"
@@ -219,6 +235,11 @@
       "GRANT SELECT ON default.otel_logs TO portal_rollup",
       "GRANT SELECT ON default.otel_metrics_gauge TO portal_rollup",
       "GRANT SELECT ON default.otel_metrics_histogram TO portal_rollup"
+    ],
+    "sandbox-reader": [
+      "GRANT SELECT ON default.otel_metrics_gauge TO `sandbox-reader`",
+      "GRANT SELECT ON default.otel_metrics_histogram TO `sandbox-reader`",
+      "GRANT SELECT ON default.otel_metrics_sum TO `sandbox-reader`"
     ],
     "showback_app": [
       "GRANT SYSTEM RELOAD DICTIONARY ON *.* TO showback_app",

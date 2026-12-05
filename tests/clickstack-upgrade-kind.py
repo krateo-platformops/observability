@@ -83,6 +83,11 @@ After the upgrade it checks:
                      users llm_usage_writer and llm_usage_ddl are added, and extraConfig.startup_scripts gains, after what it held,
                      CREATE DATABASE llm_usage. Name it BEFORE usage-collector: it touches
                      the END of the startup list, which usage-collector then checks whole. The new variables roll ClickHouse once;
+       sandbox-verdict
+                     ClickHouse (0.1.85, from any older release): the env variable CLICKHOUSE_USER_SANDBOX_READER_SHA256, the user
+                     sandbox-reader (profile sandbox_reader, ONE SELECT statement on the three metric tables, a row filter on the
+                     histogram table), the profile sandbox_reader, and ONE http_handlers rule, GET /sandbox-verdict, right after
+                     /events, whose query is the chart's files/sandbox-verdict.sql. Rides the gateway-writer restart: name both;
        ops-users     ClickHouse (0.1.57-0.1.64, from a release before them): users chops, chlog-writer and exec_reader (and the
                      two password variables), profiles.exec_reader, portal_reader_snowplow's limits (same keys, new values),
                      snowplow_reader's GRANT gains default.krateo_slo_daily;
@@ -144,7 +149,7 @@ SA = "krateo-clickstack"
 NEW_TAG = "2.46.0"  # clickstack 3.8.0's app version
 USERS = ["default", "app", "otelcollector", "sse_proxy", "snowplow_reader", "analyst", "mcp_reader",
          "nightly_reader", "audit_sealer", "audit_verifier", "otel_writer", "hyperdx", "slo_rollup",
-         "portal_rollup", "gateway-writer", "usage_collector", "llm_usage_writer", "llm_usage_ddl", "showback_app"]
+         "portal_rollup", "gateway-writer", "sandbox-reader", "usage_collector", "llm_usage_writer", "llm_usage_ddl", "showback_app"]
 OPERATOR_USERS = {"operator"}  # created by the ClickHouse operator, not by this chart
 OTEL_LOGS_DDL = """CREATE TABLE IF NOT EXISTS default.otel_logs (
     Timestamp DateTime64(9) CODEC(Delta(8), ZSTD(1)),
@@ -886,7 +891,8 @@ GATEWAY_WRITER_GRANT = ("GRANT INSERT ON default.otel_metrics_gauge, INSERT ON d
 
 def _strip_gateway_writer(old, new):
     """0.1.85 (from any older release). ClickHouse gains the gateway-writer user and its password variable (Secret
-    gateway-writer, key password_sha256_hex): the @from_env hash, profile default, ONE grants item holding INSERT on the
+    gateway-writer, key password_sha256_hex): the @from_env hash, profile ingest (the profile the billing views add, `default`
+    plus materialized_views_ignore_errors, defined by that change), ONE grants item holding INSERT on the
     three metric tables, nothing more. No other user changes. The new variable rolls ClickHouse once."""
     problems = []
     new_env = (new.get("containerTemplate") or {}).get("env") or []
@@ -898,7 +904,7 @@ def _strip_gateway_writer(old, new):
     users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
     u = users.get("gateway-writer")
     if u is not None:
-        if u.get("password_sha256_hex") != {"@from_env": GATEWAY_WRITER_ENV} or u.get("profile") != "default":
+        if u.get("password_sha256_hex") != {"@from_env": GATEWAY_WRITER_ENV} or u.get("profile") != "ingest":
             problems.append(f"users.gateway-writer password/profile is {json.dumps({k: u.get(k) for k in ('password_sha256_hex', 'profile')})}")
         if u.get("grants") != [{"query": GATEWAY_WRITER_GRANT}]:
             problems.append(f"users.gateway-writer.grants is {json.dumps(u.get('grants'))[:200]}, want one item: {GATEWAY_WRITER_GRANT}")
@@ -935,6 +941,166 @@ def _strip_llm_usage_writer(old, new):
             new_ex["startup_scripts"]["scripts"] = scripts
         else:
             del new_ex["startup_scripts"]
+    return problems
+
+
+SANDBOX_ENV = "CLICKHOUSE_USER_SANDBOX_READER_SHA256"
+SANDBOX_GRANT = ("GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, "
+                 "SELECT ON default.otel_metrics_histogram")
+SANDBOX_FILTER = {"default": {"otel_metrics_histogram": {"filter": "startsWith(MetricName, 'krateo.usage.')"}}}
+_GiB = 1024 ** 3
+SANDBOX_PROFILE = {"readonly": 2, "cancel_http_readonly_queries_on_client_close": 1, "max_execution_time": 10, "max_threads": 2,
+                   "max_rows_to_read": 20000000, "max_bytes_to_read": 2 * _GiB, "max_memory_usage": _GiB // 2,
+                   "max_concurrent_queries_for_user": 8,
+                   "constraints": {"max_execution_time": {"max": 10}, "max_threads": {"max": 2}, "max_rows_to_read": {"max": 20000000},
+                                   "max_bytes_to_read": {"max": 2 * _GiB}, "max_memory_usage": {"max": _GiB // 2},
+                                   "max_concurrent_queries_for_user": {"const": True}}}
+SANDBOX_HEADERS = {"Content-Type": "application/json; charset=UTF-8"}
+SANDBOX_QUERY = None  # files/sandbox-verdict.sql of the chart under test (main sets it); None skips the byte comparison
+
+
+def _strip_sandbox_verdict(old, new):
+    """0.1.85 (the sandbox verdict, from any older release). containerTemplate.env gains CLICKHOUSE_USER_SANDBOX_READER_SHA256
+    (Secret sandbox-reader, key password_sha256_hex); extraUsersConfig.users gains sandbox-reader (@from_env hash, profile
+    sandbox_reader, ONE grants item: SELECT on the three metric tables, and the row filter on the histogram table);
+    extraUsersConfig.profiles gains sandbox_reader; extraConfig.http_handlers.rule gains exactly ONE rule, right after the
+    first (/events): GET /sandbox-verdict, a predefined_query_handler whose query is the chart's files/sandbox-verdict.sql.
+    The rest of the rules keep their order, the catch-all `/` last. It rides the same ClickHouse restart as gateway-writer."""
+    problems = []
+    new_env = (new.get("containerTemplate") or {}).get("env") or []
+    for e in new_env:
+        ref = ((e.get("valueFrom") or {}).get("secretKeyRef") or {})
+        if e.get("name") == SANDBOX_ENV and (ref.get("name"), ref.get("key")) != ("sandbox-reader", "password_sha256_hex"):
+            problems.append(f"{SANDBOX_ENV} reads {ref.get('name')}/{ref.get('key')}, want sandbox-reader/password_sha256_hex")
+    _strip_env(old, new, [SANDBOX_ENV], problems)
+    ost, nst = old.get("settings") or {}, new.get("settings") or {}
+    old_users = (ost.get("extraUsersConfig") or {}).get("users") or {}
+    new_users = (nst.get("extraUsersConfig") or {}).get("users") or {}
+    u = new_users.get("sandbox-reader")
+    if u is None or "sandbox-reader" in old_users:
+        problems.append("settings.extraUsersConfig.users must gain sandbox-reader")
+    else:
+        if u.get("password_sha256_hex") != {"@from_env": SANDBOX_ENV} or u.get("profile") != "sandbox_reader":
+            problems.append(f"users.sandbox-reader password/profile is {json.dumps({k: u.get(k) for k in ('password_sha256_hex', 'profile')})}")
+        if u.get("grants") != [{"query": SANDBOX_GRANT}]:
+            problems.append(f"users.sandbox-reader.grants is {json.dumps(u.get('grants'))[:200]}, want one item: {SANDBOX_GRANT}")
+        if u.get("databases") != SANDBOX_FILTER:
+            problems.append(f"users.sandbox-reader.databases is {json.dumps(u.get('databases'))[:200]}, want the krateo.usage. row filter on the histogram table")
+        if set(u) - {"password_sha256_hex", "profile", "grants", "databases"}:
+            problems.append(f"users.sandbox-reader has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants', 'databases'})}")
+    old_prof = (ost.get("extraUsersConfig") or {}).get("profiles") or {}
+    new_prof = (nst.get("extraUsersConfig") or {}).get("profiles") or {}
+    if "sandbox_reader" in old_prof or "sandbox_reader" not in new_prof:
+        problems.append("settings.extraUsersConfig.profiles must gain sandbox_reader")
+    elif new_prof["sandbox_reader"] != SANDBOX_PROFILE:
+        problems.append(f"profiles.sandbox_reader is {json.dumps(new_prof['sandbox_reader'])[:300]}, want the profile with its limits and constraints")
+    old_rules = ((ost.get("extraConfig") or {}).get("http_handlers") or {}).get("rule") or []
+    new_rules = ((nst.get("extraConfig") or {}).get("http_handlers") or {}).get("rule") or []
+    rule_ok = len(new_rules) == len(old_rules) + 1 and len(old_rules) > 0 and new_rules[:1] == old_rules[:1] and new_rules[2:] == old_rules[1:]
+    if not rule_ok:
+        problems.append(f"http_handlers.rule is {[r.get('url') for r in new_rules]}, want {[r.get('url') for r in old_rules[:1]]} + ['/sandbox-verdict'] + "
+                        f"{[r.get('url') for r in old_rules[1:]]}: the old rules unchanged, in order, plus one")
+    else:
+        r = new_rules[1]
+        h = r.get("handler") or {}
+        if r.get("url") != "/sandbox-verdict" or r.get("methods") != "GET" or set(r) != {"url", "methods", "handler"}:
+            problems.append(f"the new rule is {json.dumps({k: v for k, v in r.items() if k != 'handler'})}, want GET /sandbox-verdict")
+        if h.get("type") != "predefined_query_handler" or set(h) != {"type", "query", "http_response_headers"} or h.get("http_response_headers") != SANDBOX_HEADERS:
+            problems.append(f"the new rule's handler is {json.dumps({k: v for k, v in h.items() if k != 'query'})}, want a predefined_query_handler with the JSON Content-Type header")
+        q = h.get("query")
+        if not isinstance(q, str) or "{deadline:DateTime('UTC')}" not in q or not q.rstrip().endswith("FORMAT JSONEachRow"):
+            problems.append("the new rule's query is not the verdict statement (no typed deadline placeholder, or not ending in FORMAT JSONEachRow)")
+        elif SANDBOX_QUERY is not None and q != SANDBOX_QUERY:
+            problems.append("the new rule's query differs from the chart's files/sandbox-verdict.sql")
+    if not problems:
+        new["containerTemplate"]["env"] = [e for e in new_env if e.get("name") != SANDBOX_ENV]
+        del new_users["sandbox-reader"]
+        del new_prof["sandbox_reader"]
+        del new["settings"]["extraConfig"]["http_handlers"]["rule"][1]
+    return problems
+
+
+BILLING_ENV = "CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256"
+BILLING_GRANT = ("GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, "
+                 "INSERT ON showback.usage_records, INSERT ON cmp.health_records")
+INGEST_PROFILE = {"profile": "default", "materialized_views_ignore_errors": 1}
+BILLING_OBJECTS = ["DATABASE showback", "TABLE showback.usage_records", "TABLE cmp.health_records",
+                   "MATERIALIZED VIEW showback.mv_otel_usage_gauge", "MATERIALIZED VIEW showback.mv_otel_usage_sum",
+                   "MATERIALIZED VIEW cmp.mv_otel_health"]
+
+
+def _strip_billing_views(old, new):
+    """0.1.85 (the billing views, from any older release). containerTemplate.env gains CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256
+    (Secret billing-mv-definer, key password_sha256_hex); extraUsersConfig.users gains billing-mv-definer (@from_env hash,
+    profile default, networks ::1 and 127.0.0.1 as two ip items, ONE grants item: SELECT on the two source metric tables,
+    INSERT on the two targets); extraUsersConfig.profiles gains ingest (`default` plus materialized_views_ignore_errors 1),
+    which only gateway-writer runs under (checked by its own change); otel_writer keeps its profile (it also feeds the audit
+    and trace views, whose failure must fail the insert); extraConfig.startup_scripts.scripts keeps the old list and gains
+    exactly six CREATE ... IF NOT EXISTS after it: the showback database, the two target tables and the three views (each view
+    DEFINER = billing-mv-definer SQL SECURITY DEFINER, gated by a condition, excluding run-tagged, sandbox-namespace
+    (bp-sbx-*) and tenant-less rows). The statements' text is held by tests/billing-views-docker.py."""
+    import re
+    problems = []
+    new_env = (new.get("containerTemplate") or {}).get("env") or []
+    for e in new_env:
+        ref = ((e.get("valueFrom") or {}).get("secretKeyRef") or {})
+        if e.get("name") == BILLING_ENV and (ref.get("name"), ref.get("key")) != ("billing-mv-definer", "password_sha256_hex"):
+            problems.append(f"{BILLING_ENV} reads {ref.get('name')}/{ref.get('key')}, want billing-mv-definer/password_sha256_hex")
+    _strip_env(old, new, [BILLING_ENV], problems)
+    ost, nst = old.get("settings") or {}, new.get("settings") or {}
+    old_users = (ost.get("extraUsersConfig") or {}).get("users") or {}
+    new_users = (nst.get("extraUsersConfig") or {}).get("users") or {}
+    u = new_users.get("billing-mv-definer")
+    if u is None or "billing-mv-definer" in old_users:
+        problems.append("settings.extraUsersConfig.users must gain billing-mv-definer")
+    else:
+        if u.get("password_sha256_hex") != {"@from_env": BILLING_ENV} or u.get("profile") != "default":
+            problems.append(f"users.billing-mv-definer password/profile is {json.dumps({k: u.get(k) for k in ('password_sha256_hex', 'profile')})}")
+        if u.get("grants") != [{"query": BILLING_GRANT}]:
+            problems.append(f"users.billing-mv-definer.grants is {json.dumps(u.get('grants'))[:200]}, want one item: {BILLING_GRANT}")
+        if u.get("networks") != {"ip": ["::1", "127.0.0.1"]}:
+            problems.append(f"users.billing-mv-definer.networks is {json.dumps(u.get('networks'))}, want {{\"ip\": [\"::1\", \"127.0.0.1\"]}} (it never logs in)")
+        if set(u) - {"password_sha256_hex", "profile", "grants", "networks"}:
+            problems.append(f"users.billing-mv-definer has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants', 'networks'})}")
+    old_prof = (ost.get("extraUsersConfig") or {}).get("profiles") or {}
+    new_prof = (nst.get("extraUsersConfig") or {}).get("profiles") or {}
+    if "ingest" in old_prof or "ingest" not in new_prof:
+        problems.append("settings.extraUsersConfig.profiles must gain ingest")
+    elif new_prof["ingest"] != INGEST_PROFILE:
+        problems.append(f"profiles.ingest is {json.dumps(new_prof['ingest'])[:200]}, want {json.dumps(INGEST_PROFILE)}")
+    old_sc = ((ost.get("extraConfig") or {}).get("startup_scripts") or {}).get("scripts") or []
+    new_sc = ((nst.get("extraConfig") or {}).get("startup_scripts") or {}).get("scripts") or []
+    # The six come last. Before them: the old list, or (an old release with no startup_scripts at all, before 0.1.47) the one
+    # script the usage-collector change adds, which that change strips next (name billing-views BEFORE usage-collector).
+    n_b = len(BILLING_OBJECTS)
+    has_old = "startup_scripts" in (ost.get("extraConfig") or {})
+    # An old release from 0.1.83 on already ends with the llm_usage database script, and the new list keeps it LAST,
+    # after the six: peel it off both sides (when llm-usage-writer is named, it was stripped from the new side before).
+    llm_tail = []
+    if old_sc[-len(LLM_USAGE_STARTUP):] == LLM_USAGE_STARTUP and new_sc[-len(LLM_USAGE_STARTUP):] == LLM_USAGE_STARTUP:
+        llm_tail = [dict(x) for x in LLM_USAGE_STARTUP]
+        old_sc, new_sc = old_sc[:-len(LLM_USAGE_STARTUP)], new_sc[:-len(LLM_USAGE_STARTUP)]
+    head, tail = new_sc[:-n_b] if len(new_sc) >= n_b else None, new_sc[-n_b:] if len(new_sc) >= n_b else new_sc
+    got = [re.match(r"CREATE (.+?) IF NOT EXISTS (\S+)", x.get("query", "")) for x in tail]
+    got = [f"{m.group(1)} {m.group(2)}" if m else "?" for m in got]
+    if head != (old_sc if has_old else CMP_STARTUP["scripts"]) or got != BILLING_OBJECTS:
+        problems.append(f"startup_scripts.scripts is {len(new_sc)} scripts ending in {got}, want the old list "
+                        f"({len(old_sc)} scripts{'' if has_old else ', or the cmp database script when the old spec has none'}) unchanged plus {BILLING_OBJECTS}")
+    else:
+        for x in tail:
+            q = x.get("query", "")
+            if "MATERIALIZED VIEW" in q and not ("DEFINER = `billing-mv-definer` SQL SECURITY DEFINER" in q and x.get("condition", "").startswith("SELECT count() = 1 FROM system.tables")
+                                                  and "ResourceAttributes['krateo.sandbox.run_id'] = ''" in q and "NOT LIKE 'bp-sbx-%'" in q
+                                                  and "ResourceAttributes['krateo.tenant'] != ''" in q):
+                problems.append(f"the view script {q.split()[5] if len(q.split()) > 5 else '?'} lacks its DEFINER, condition or exclusions")
+            if "MATERIALIZED VIEW" not in q and set(x) != {"query"}:
+                problems.append(f"a non-view script carries keys {sorted(set(x))}, want only query")
+        if (nst.get("extraConfig") or {}).get("startup_scripts", {}).get("throw_on_error") is not False:
+            problems.append("startup_scripts.throw_on_error is not false")
+    if not problems:
+        del new_users["billing-mv-definer"]
+        del new_prof["ingest"]
+        new["settings"]["extraConfig"]["startup_scripts"]["scripts"] = head + llm_tail
     return problems
 
 
@@ -977,6 +1143,8 @@ CHANGES = {
     "llm-usage-writer": ("clickhouse", _strip_llm_usage_writer),
     "portal-rollup": ("clickhouse", _strip_portal_rollup),
     "gateway-writer": ("clickhouse", _strip_gateway_writer),
+    "sandbox-verdict": ("clickhouse", _strip_sandbox_verdict),
+    "billing-views": ("clickhouse", _strip_billing_views),
     "usage-collector": ("clickhouse", _strip_usage_collector),
     "ops-users": ("clickhouse", _strip_ops_users),
     "default-user": ("clickhouse", _strip_default_user),
@@ -1065,11 +1233,76 @@ def self_test():
         n["containerTemplate"]["env"].append({"name": GATEWAY_WRITER_ENV, "valueFrom": {"secretKeyRef": {
             "name": "gateway-writer", "key": "password_sha256_hex"}}})
         n["settings"]["extraUsersConfig"]["users"]["gateway-writer"] = {
-            "password_sha256_hex": {"@from_env": GATEWAY_WRITER_ENV}, "profile": "default",
+            "password_sha256_hex": {"@from_env": GATEWAY_WRITER_ENV}, "profile": "ingest",
             "grants": [{"query": GATEWAY_WRITER_GRANT}]}
         fn(n)
         return n
     gw_users = lambda n: n["settings"]["extraUsersConfig"]["users"]["gateway-writer"]
+    SB = ["sandbox-verdict"]
+    global SANDBOX_QUERY
+    SANDBOX_QUERY = "WITH {deadline:DateTime('UTC')} AS dl SELECT 1 FORMAT JSONEachRow\n"
+    ch45_old["settings"]["extraConfig"]["http_handlers"] = {"rule": [
+        {"url": "/events", "methods": "GET", "handler": {"type": "predefined_query_handler", "query": "SELECT 2"}},
+        {"url": "/ping", "handler": {"type": "static"}},
+        {"url": "/", "methods": "GET,POST", "handler": {"type": "dynamic_query_handler"}}]}
+
+    def with_sandbox(n, fn=lambda n: None, env=True, user=True, profile=True, rule=True):
+        n = copy.deepcopy(n)
+        if env:
+            n["containerTemplate"]["env"].append({"name": SANDBOX_ENV, "valueFrom": {"secretKeyRef": {
+                "name": "sandbox-reader", "key": "password_sha256_hex"}}})
+        if user:
+            n["settings"]["extraUsersConfig"]["users"]["sandbox-reader"] = {
+                "password_sha256_hex": {"@from_env": SANDBOX_ENV}, "profile": "sandbox_reader",
+                "grants": [{"query": SANDBOX_GRANT}], "databases": copy.deepcopy(SANDBOX_FILTER)}
+        if profile:
+            n["settings"]["extraUsersConfig"]["profiles"]["sandbox_reader"] = copy.deepcopy(SANDBOX_PROFILE)
+        if rule:
+            n["settings"]["extraConfig"]["http_handlers"]["rule"].insert(1, {
+                "url": "/sandbox-verdict", "methods": "GET",
+                "handler": {"type": "predefined_query_handler", "http_response_headers": dict(SANDBOX_HEADERS), "query": SANDBOX_QUERY}})
+        fn(n)
+        return n
+    rules = lambda n: n["settings"]["extraConfig"]["http_handlers"]["rule"]
+    sbu = lambda n: n["settings"]["extraUsersConfig"]["users"]["sandbox-reader"]
+    base_ = ch45_new(uc=False, ops=False)
+    BL = ["billing-views"]
+    # A release with the cmp database script (0.1.47 on), and one without startup_scripts at all (0.1.45).
+    chb_old = copy.deepcopy(ch45_old)
+    chb_old["settings"]["extraConfig"]["startup_scripts"] = copy.deepcopy(CMP_STARTUP)
+
+    def bl_scripts():
+        view = lambda name, src: {"query": f"CREATE MATERIALIZED VIEW IF NOT EXISTS {name} TO t DEFINER = `billing-mv-definer` SQL SECURITY DEFINER AS SELECT 1 FROM default.{src} "
+                                            "WHERE ResourceAttributes['krateo.sandbox.run_id'] = '' AND ResourceAttributes['k8s.namespace.name'] NOT LIKE 'bp-sbx-%' "
+                                            "AND ResourceAttributes['krateo.tenant'] != ''",
+                                  "condition": f"SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = '{src}'"}
+        return [{"query": "CREATE DATABASE IF NOT EXISTS showback ENGINE = Atomic"},
+                {"query": "CREATE TABLE IF NOT EXISTS showback.usage_records (x UInt8) ENGINE = MergeTree ORDER BY x"},
+                {"query": "CREATE TABLE IF NOT EXISTS cmp.health_records (x UInt8) ENGINE = MergeTree ORDER BY x"},
+                view("showback.mv_otel_usage_gauge", "otel_metrics_gauge"), view("showback.mv_otel_usage_sum", "otel_metrics_sum"),
+                view("cmp.mv_otel_health", "otel_metrics_gauge")]
+
+    def bl_apply(n, env=True, user=True, profile=True, scripts=True):
+        if env:
+            n["containerTemplate"]["env"].append({"name": BILLING_ENV, "valueFrom": {"secretKeyRef": {
+                "name": "billing-mv-definer", "key": "password_sha256_hex"}}})
+        if user:
+            n["settings"]["extraUsersConfig"]["users"]["billing-mv-definer"] = {
+                "password_sha256_hex": {"@from_env": BILLING_ENV}, "networks": {"ip": ["::1", "127.0.0.1"]}, "profile": "default",
+                "grants": [{"query": BILLING_GRANT}]}
+        if profile:
+            n["settings"]["extraUsersConfig"]["profiles"]["ingest"] = copy.deepcopy(INGEST_PROFILE)
+        if scripts:
+            n["settings"]["extraConfig"].setdefault("startup_scripts", copy.deepcopy(CMP_STARTUP))["scripts"].extend(bl_scripts())
+        return n
+
+    def bl_new(fn=lambda n: None, base=None, **kw):
+        n = bl_apply(copy.deepcopy(base or chb_old), **kw)
+        fn(n)
+        return n
+    blu = lambda n: n["settings"]["extraUsersConfig"]["users"]["billing-mv-definer"]
+    scr = lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"]
+    all_three = lambda fn=lambda n: None: bl_new(fn, base=with_sandbox(with_gateway(chb_old)))
     LU = ["llm-usage-writer"]
 
     def with_llm(n, fn=lambda n: None):
@@ -1080,7 +1313,7 @@ def self_test():
         sc["scripts"] = sc["scripts"] + copy.deepcopy(LLM_USAGE_STARTUP)
         fn(n)
         return n
-    SB = ["showback-user"]
+    SBK = ["showback-user"]
 
     def with_sb(n, fn=lambda n: None):
         n = copy.deepcopy(n)
@@ -1221,6 +1454,83 @@ def self_test():
         ("gateway-writer: an unrelated field changed", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False), lambda n: n.update({"replicas": 2})), GW, False),
         ("gateway-writer: not named", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False)), [], False),
         ("gateway-writer: named, no change", "clickhouse", ch45_old, ch45_old, GW, False),
+        ("sandbox-verdict: exactly its four changes", "clickhouse", ch45_old, with_sandbox(base_), SB, True),
+        ("sandbox-verdict: together with gateway-writer", "clickhouse", ch45_old, with_sandbox(with_gateway(base_)), GW + SB, True),
+        ("sandbox-verdict: both present, only gateway-writer named", "clickhouse", ch45_old, with_sandbox(with_gateway(base_)), GW, False),
+        ("sandbox-verdict: both present, only sandbox-verdict named", "clickhouse", ch45_old, with_sandbox(with_gateway(base_)), SB, False),
+        ("sandbox-verdict: with portal-rollup and gateway-writer", "clickhouse", ch45_old, with_sandbox(with_gateway(with_portal(base_))), PR + GW + SB, True),
+        ("sandbox-verdict: the rule at the end", "clickhouse", ch45_old, with_sandbox(base_, lambda n: rules(n).append(rules(n).pop(1))), SB, False),
+        ("sandbox-verdict: the rule first", "clickhouse", ch45_old, with_sandbox(base_, lambda n: rules(n).insert(0, rules(n).pop(1))), SB, False),
+        ("sandbox-verdict: the query differs from the chart's file", "clickhouse", ch45_old, with_sandbox(base_, lambda n: rules(n)[1]["handler"].update({"query": SANDBOX_QUERY + " "})), SB, False),
+        ("sandbox-verdict: another URL", "clickhouse", ch45_old, with_sandbox(base_, lambda n: rules(n)[1].update({"url": "/sandbox-verdict2"})), SB, False),
+        ("sandbox-verdict: POST allowed too", "clickhouse", ch45_old, with_sandbox(base_, lambda n: rules(n)[1].update({"methods": "GET,POST"})), SB, False),
+        ("sandbox-verdict: a dynamic handler", "clickhouse", ch45_old, with_sandbox(base_, lambda n: rules(n)[1]["handler"].update({"type": "dynamic_query_handler"})), SB, False),
+        ("sandbox-verdict: an existing rule changed", "clickhouse", ch45_old, with_sandbox(base_, lambda n: rules(n)[0]["handler"].update({"query": "SELECT 3"})), SB, False),
+        ("sandbox-verdict: a second new rule", "clickhouse", ch45_old, with_sandbox(base_, lambda n: rules(n).insert(2, {"url": "/x", "handler": {"type": "static"}})), SB, False),
+        ("sandbox-verdict: an old rule removed", "clickhouse", ch45_old, with_sandbox(base_, lambda n: rules(n).pop(2)), SB, False),
+        ("sandbox-verdict: the user without its row filter", "clickhouse", ch45_old, with_sandbox(base_, lambda n: sbu(n).pop("databases")), SB, False),
+        ("sandbox-verdict: a different row filter", "clickhouse", ch45_old, with_sandbox(base_, lambda n: sbu(n)["databases"]["default"]["otel_metrics_histogram"].update({"filter": "1"})), SB, False),
+        ("sandbox-verdict: a second grants item", "clickhouse", ch45_old, with_sandbox(base_, lambda n: sbu(n)["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), SB, False),
+        ("sandbox-verdict: a broader grant (otel_logs added)", "clickhouse", ch45_old, with_sandbox(base_, lambda n: sbu(n)["grants"][0].update({"query": SANDBOX_GRANT + ", SELECT ON default.otel_logs"})), SB, False),
+        ("sandbox-verdict: another profile", "clickhouse", ch45_old, with_sandbox(base_, lambda n: sbu(n).update({"profile": "analyst"})), SB, False),
+        ("sandbox-verdict: an inline hash instead of @from_env", "clickhouse", ch45_old, with_sandbox(base_, lambda n: sbu(n).update({"password_sha256_hex": "abc"})), SB, False),
+        ("sandbox-verdict: the env entry reads another Secret", "clickhouse", ch45_old, with_sandbox(base_, lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "gateway-writer"})), SB, False),
+        ("sandbox-verdict: a looser profile (max_execution_time 60)", "clickhouse", ch45_old, with_sandbox(base_, lambda n: n["settings"]["extraUsersConfig"]["profiles"]["sandbox_reader"].update({"max_execution_time": 60})), SB, False),
+        ("sandbox-verdict: a profile without its constraints", "clickhouse", ch45_old, with_sandbox(base_, lambda n: n["settings"]["extraUsersConfig"]["profiles"]["sandbox_reader"].pop("constraints")), SB, False),
+        ("sandbox-verdict: an extra user as well", "clickhouse", ch45_old, with_sandbox(base_, lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), SB, False),
+        ("sandbox-verdict: an unrelated field changed", "clickhouse", ch45_old, with_sandbox(base_, lambda n: n.update({"replicas": 2})), SB, False),
+        ("sandbox-verdict: no profile", "clickhouse", ch45_old, with_sandbox(base_, profile=False), SB, False),
+        ("sandbox-verdict: no user", "clickhouse", ch45_old, with_sandbox(base_, user=False), SB, False),
+        ("sandbox-verdict: no env entry", "clickhouse", ch45_old, with_sandbox(base_, env=False), SB, False),
+        ("sandbox-verdict: the rule only", "clickhouse", ch45_old, with_sandbox(base_, env=False, user=False, profile=False), SB, False),
+        ("sandbox-verdict: present but not named", "clickhouse", ch45_old, with_sandbox(base_), [], False),
+        ("sandbox-verdict: named, no change", "clickhouse", ch45_old, ch45_old, SB, False),
+        ("billing-views: exactly its changes", "clickhouse", chb_old, bl_new(), BL, True),
+        ("billing-views: from 0.1.83, whose startup list ends with the llm_usage database: it stays last", "clickhouse",
+         (lambda o: (o["settings"]["extraConfig"]["startup_scripts"]["scripts"].extend(copy.deepcopy(LLM_USAGE_STARTUP)), o)[1])(copy.deepcopy(chb_old)),
+         (lambda n: (n["settings"]["extraConfig"]["startup_scripts"]["scripts"].extend(copy.deepcopy(LLM_USAGE_STARTUP)), n)[1])(bl_new()), BL, True),
+        ("billing-views: with gateway-writer and sandbox-verdict, all three named", "clickhouse", chb_old, all_three(), GW + SB + BL, True),
+        ("billing-views: all three present, billing-views not named", "clickhouse", chb_old, all_three(), GW + SB, False),
+        ("billing-views: all three present, only billing-views named", "clickhouse", chb_old, all_three(), BL, False),
+        ("billing-views: all three present, gateway-writer not named", "clickhouse", chb_old, all_three(), SB + BL, False),
+        ("billing-views: from an old spec with no startup_scripts, named before usage-collector", "clickhouse", ch45_old,
+         bl_new(base=ch45_new(ops=False)), BL + UC, True),
+        ("billing-views: from an old spec with no startup_scripts, usage-collector named first", "clickhouse", ch45_old,
+         bl_new(base=ch45_new(ops=False)), UC + BL, False),
+        ("billing-views: from an old spec with no startup_scripts, usage-collector not named", "clickhouse", ch45_old, bl_new(base=ch45_new(ops=False)), BL, False),
+        ("billing-views: a broader grant (the histogram table)", "clickhouse", chb_old, bl_new(lambda n: blu(n)["grants"][0].update({"query": BILLING_GRANT + ", SELECT ON default.otel_metrics_histogram"})), BL, False),
+        ("billing-views: SELECT on a target as well", "clickhouse", chb_old, bl_new(lambda n: blu(n)["grants"][0].update({"query": BILLING_GRANT + ", SELECT ON showback.usage_records"})), BL, False),
+        ("billing-views: a second grants item", "clickhouse", chb_old, bl_new(lambda n: blu(n)["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), BL, False),
+        ("billing-views: another profile on the definer", "clickhouse", chb_old, bl_new(lambda n: blu(n).update({"profile": "ingest"})), BL, False),
+        ("billing-views: an inline hash instead of @from_env", "clickhouse", chb_old, bl_new(lambda n: blu(n).update({"password_sha256_hex": "abc"})), BL, False),
+        ("billing-views: the env entry reads another Secret", "clickhouse", chb_old, bl_new(lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "gateway-writer"})), BL, False),
+        ("billing-views: the ingest profile without the setting", "clickhouse", chb_old, bl_new(lambda n: n["settings"]["extraUsersConfig"]["profiles"]["ingest"].update({"materialized_views_ignore_errors": 0})), BL, False),
+        ("billing-views: the ingest profile with another setting", "clickhouse", chb_old, bl_new(lambda n: n["settings"]["extraUsersConfig"]["profiles"]["ingest"].update({"max_threads": 1})), BL, False),
+        ("billing-views: otel_writer moved onto ingest (its audit and trace views would stop failing its inserts)", "clickhouse", chb_old,
+         bl_new(lambda n: n["settings"]["extraUsersConfig"]["users"].update({"otel_writer": {"profile": "ingest"}})), BL, False),
+        ("billing-views: the definer without its localhost-only networks", "clickhouse", chb_old, bl_new(lambda n: blu(n).pop("networks")), BL, False),
+        ("billing-views: the definer open to every address", "clickhouse", chb_old, bl_new(lambda n: blu(n).update({"networks": {"ip": "::/0"}})), BL, False),
+        ("billing-views: the definer with one ip item only", "clickhouse", chb_old, bl_new(lambda n: blu(n).update({"networks": {"ip": ["::1"]}})), BL, False),
+        ("billing-views: a view without its DEFINER", "clickhouse", chb_old, bl_new(lambda n: scr(n)[5].update({"query": scr(n)[5]["query"].replace("SQL SECURITY DEFINER", "SQL SECURITY INVOKER")})), BL, False),
+        ("billing-views: a view without its condition", "clickhouse", chb_old, bl_new(lambda n: scr(n)[5].pop("condition")), BL, False),
+        ("billing-views: a view without the sandbox-namespace exclusion", "clickhouse", chb_old, bl_new(lambda n: scr(n)[6].update({"query": scr(n)[6]["query"].replace("NOT LIKE 'bp-sbx-%'", "NOT LIKE 'x%'")})), BL, False),
+        ("billing-views: a view still excluding the old svc-sbx- namespaces", "clickhouse", chb_old, bl_new(lambda n: scr(n)[6].update({"query": scr(n)[6]["query"].replace("bp-sbx-", "svc-sbx-")})), BL, False),
+        ("billing-views: a view without the run-id exclusion", "clickhouse", chb_old, bl_new(lambda n: scr(n)[5].update({"query": scr(n)[5]["query"].replace("run_id'] = ''", "run_id'] != 'x'")})), BL, False),
+        ("billing-views: a view before its target table", "clickhouse", chb_old, bl_new(lambda n: scr(n).insert(2, scr(n).pop(5))), BL, False),
+        ("billing-views: a seventh new script", "clickhouse", chb_old, bl_new(lambda n: scr(n).append({"query": "DROP TABLE IF EXISTS showback.usage_records"})), BL, False),
+        ("billing-views: a script missing", "clickhouse", chb_old, bl_new(lambda n: scr(n).pop()), BL, False),
+        ("billing-views: the old script changed", "clickhouse", chb_old, bl_new(lambda n: scr(n)[0].update({"query": "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Replicated"})), BL, False),
+        ("billing-views: throw_on_error true", "clickhouse", chb_old, bl_new(lambda n: n["settings"]["extraConfig"]["startup_scripts"].update({"throw_on_error": True})), BL, False),
+        ("billing-views: no scripts", "clickhouse", chb_old, bl_new(scripts=False), BL, False),
+        ("billing-views: no user", "clickhouse", chb_old, bl_new(user=False), BL, False),
+        ("billing-views: no env entry", "clickhouse", chb_old, bl_new(env=False), BL, False),
+        ("billing-views: no profile", "clickhouse", chb_old, bl_new(profile=False), BL, False),
+        ("billing-views: an extra user as well", "clickhouse", chb_old, bl_new(lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), BL, False),
+        ("billing-views: an extra profile as well", "clickhouse", chb_old, bl_new(lambda n: n["settings"]["extraUsersConfig"]["profiles"].update({"evil": {}})), BL, False),
+        ("billing-views: an unrelated field changed", "clickhouse", chb_old, bl_new(lambda n: n.update({"replicas": 2})), BL, False),
+        ("billing-views: present but not named", "clickhouse", chb_old, bl_new(), [], False),
+        ("billing-views: named, no change", "clickhouse", chb_old, chb_old, BL, False),
+        ("gateway-writer: on the default profile instead of ingest", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False), lambda n: gw_users(n).update({"profile": "default"})), GW, False),
         ("llm-usage-writer: exactly its changes, after the cmp startup script", "clickhouse", ch47, with_llm(ch47), LU, True),
         ("llm-usage-writer: from a release before 0.1.47, named with usage-collector", "clickhouse", ch45_old, with_llm(ch47), LU + UC, True),
         ("llm-usage-writer: named after usage-collector is refused (name it first: its startup list is checked whole)", "clickhouse", ch45_old, with_llm(ch47), UC + LU, False),
@@ -1232,15 +1542,15 @@ def self_test():
         ("llm-usage-writer: only one of its two users", "clickhouse", ch47, with_llm(ch47, lambda n: n["settings"]["extraUsersConfig"]["users"].pop("llm_usage_ddl")), LU, False),
         ("llm-usage-writer: another user as well", "clickhouse", ch47, with_llm(ch47, lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), LU, False),
         ("llm-usage-writer: an unrelated field changed", "clickhouse", ch47, with_llm(ch47, lambda n: n.update({"replicas": 2})), LU, False),
-        ("showback-user: exactly its changes", "clickhouse", ch47, with_sb(ch47), SB, True),
-        ("showback-user: beside llm-usage-writer", "clickhouse", ch47, with_sb(with_llm(ch47)), SB + LU, True),
+        ("showback-user: exactly its changes", "clickhouse", ch47, with_sb(ch47), SBK, True),
+        ("showback-user: beside llm-usage-writer", "clickhouse", ch47, with_sb(with_llm(ch47)), SBK + LU, True),
         ("showback-user: not named", "clickhouse", ch47, with_sb(ch47), [], False),
-        ("showback-user: named, no change", "clickhouse", ch47, ch47, SB, False),
-        ("showback-user: the old spec already has it", "clickhouse", with_sb(ch47), with_sb(ch47), SB, False),
-        ("showback-user: the variable is missing", "clickhouse", ch47, with_sb(ch47, lambda n: n["containerTemplate"]["env"].pop()), SB, False),
-        ("showback-user: another user as well", "clickhouse", ch47, with_sb(ch47, lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), SB, False),
-        ("showback-user: a startup script as well", "clickhouse", ch47, with_sb(ch47, lambda n: n["settings"].setdefault("extraConfig", {}).update({"startup_scripts": {"scripts": [{"query": "SELECT 1"}]}})), SB, False),
-        ("showback-user: an unrelated field changed", "clickhouse", ch47, with_sb(ch47, lambda n: n.update({"replicas": 2})), SB, False),
+        ("showback-user: named, no change", "clickhouse", ch47, ch47, SBK, False),
+        ("showback-user: the old spec already has it", "clickhouse", with_sb(ch47), with_sb(ch47), SBK, False),
+        ("showback-user: the variable is missing", "clickhouse", ch47, with_sb(ch47, lambda n: n["containerTemplate"]["env"].pop()), SBK, False),
+        ("showback-user: another user as well", "clickhouse", ch47, with_sb(ch47, lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), SBK, False),
+        ("showback-user: a startup script as well", "clickhouse", ch47, with_sb(ch47, lambda n: n["settings"].setdefault("extraConfig", {}).update({"startup_scripts": {"scripts": [{"query": "SELECT 1"}]}})), SBK, False),
+        ("showback-user: an unrelated field changed", "clickhouse", ch47, with_sb(ch47, lambda n: n.update({"replicas": 2})), SBK, False),
         ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),
@@ -1318,6 +1628,9 @@ def main():
         ap.error("--expect-change names a change twice")
     root = pathlib.Path(a.root)
     old, new = pathlib.Path(a.old), pathlib.Path(a.new or root / "charts" / "krateo-observability")
+    global SANDBOX_QUERY
+    if "sandbox-verdict" in a.expect_change:
+        SANDBOX_QUERY = (new / "files" / "sandbox-verdict.sql").read_text()  # the live rule's query must be this file, byte for byte
     tmp = pathlib.Path(tempfile.mkdtemp())
     kubeconfig = tmp / "kubeconfig"
     values = ["--set", "defaultAlerts.enabled=false"]
@@ -1377,8 +1690,8 @@ def main():
         have = [u for u in USERS if not ("usage-collector" in a.expect_change and u == "usage_collector")
                 and not (u == "portal_rollup" and "portal_rollup" not in before["users"] and not a.expect_no_restart)
                 and not (u in LLM_USAGE_USERS + SHOWBACK_USERS and u not in before["users"] and not a.expect_no_restart)
-                and not (u == "gateway-writer" and "gateway-writer" not in before["users"] and not a.expect_no_restart)]
-        # portal_rollup (0.1.78), llm_usage_* (0.1.83), showback_app (0.1.84) and gateway-writer (0.1.85) are absent from every older release; the report-only run (no flags) has no allow-list to name it in
+                and not (u in ("gateway-writer", "sandbox-reader") and u not in before["users"] and not a.expect_no_restart)]
+        # portal_rollup (0.1.78), llm_usage_* (0.1.83), showback_app (0.1.84), gateway-writer and sandbox-reader (0.1.85) are absent from every older release; the report-only run (no flags) has no allow-list to name it in
         check(all(before["grants"][u] for u in have), f"before: SHOW GRANTS answers for all {len(have)} users")
         uids_before = pod_uids(kube)
         specs_before = cr_specs(kube)

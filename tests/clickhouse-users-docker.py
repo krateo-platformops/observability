@@ -25,8 +25,8 @@
      variable at a user's Secret;
    - showback_app (0.1.84): one statement, SHOW GRANTS exactly it, and in docker it creates database showback, a table,
      a dictionary and works in them and is refused everything else (check_showback_app);
-   - extraConfig.startup_scripts holds exactly CREATE DATABASE cmp and CREATE DATABASE llm_usage (the view is
-     created by krateo-llm-usage-writer's initContainer);
+   - extraConfig.startup_scripts starts with CREATE DATABASE IF NOT EXISTS cmp, ends with CREATE DATABASE llm_usage (the view in it is
+     created by krateo-llm-usage-writer's initContainer), and every script is a CREATE ... IF NOT EXISTS;
    - every user's rendered `grants` (the chart's, and upstream's app and otelcollector) is
      byte-identical to tests/fixtures/clickhouse-users-grants.json, so a change to one user's grants
      shows up in that file's diff and nobody else's moves with it.
@@ -159,14 +159,23 @@ USERS = {
     "chlog-writer": ("CLICKHOUSE_USER_CHLOG_WRITER_SHA256", "chlog-writer", "default",
                      {"default.otel_logs": "INSERT"}),
     # otel-collector-gateway's user (0.1.85): INSERT on the three metric tables its pipeline writes.
-    "gateway-writer": ("CLICKHOUSE_USER_GATEWAY_WRITER_SHA256", "gateway-writer", "default",
+    "gateway-writer": ("CLICKHOUSE_USER_GATEWAY_WRITER_SHA256", "gateway-writer", "ingest",
                        d("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram", privs="INSERT")),
+    # GET /sandbox-verdict's user (0.1.85): SELECT on the three metric tables the verdict reads, a row filter on
+    # the histogram one (tests/sandbox-verdict-docker.py proves the handler, the filter and the limits).
+    "sandbox-reader": ("CLICKHOUSE_USER_SANDBOX_READER_SHA256", "sandbox-reader", "sandbox_reader",
+                       d("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram")),
+    # The billing views' DEFINER (0.1.85): SELECT on the two source tables, INSERT on the two targets
+    # (tests/billing-views-docker.py proves the views, the exclusions and the limits of this grant).
+    "billing-mv-definer": ("CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256", "billing-mv-definer", "default",
+                           {**d("otel_metrics_gauge", "otel_metrics_sum"),
+                            "showback.usage_records": "INSERT", "cmp.health_records": "INSERT"}),
 }
-# The platform creates `cmp` (extraConfig.startup_scripts); usage_collector never can.
-# 0.1.83 adds the llm_usage database; the view in it is created by krateo-llm-usage-writer's initContainer, not here.
-STARTUP_SCRIPTS = {"throw_on_error": False,
-                   "scripts": [{"query": "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic"},
-                               {"query": "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic"}]}
+# The platform creates `cmp` (extraConfig.startup_scripts); usage_collector never can. The billing views'
+# scripts follow it (0.1.85); tests/billing-views-docker.py holds their DDL.
+# 0.1.83 adds the llm_usage database LAST; the view in it is created by krateo-llm-usage-writer's initContainer, not here.
+CMP_SCRIPT = {"query": "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic"}
+LLM_USAGE_SCRIPT = {"query": "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic"}
 # cmp-usage-collector's own DDL (internal/health/clickhouse.go TableDDL), for cmp.health_records.
 HEALTH_DDL = ("CREATE TABLE IF NOT EXISTS cmp.health_records ( record_id String, org LowCardinality(String),"
               " tenant LowCardinality(String), blueprint LowCardinality(String), component LowCardinality(String),"
@@ -224,6 +233,17 @@ PROFILES = {
     "hyperdx": caps(60),
     "audit_readonly": {"readonly": 2},
     "exec_reader": caps(30, 4, 8, 4 * GiB, ro=0, cancel=False),
+    # gateway-writer's profile (0.1.85): `default` plus one setting. otel_writer stays on `default`: it also feeds
+    # the audit and trace views, whose failure must fail the insert.
+    "ingest": {"profile": "default", "materialized_views_ignore_errors": 1},
+    "sandbox_reader": {
+        "readonly": 2, "cancel_http_readonly_queries_on_client_close": 1, "max_execution_time": 10, "max_threads": 2,
+        "max_rows_to_read": 20000000, "max_bytes_to_read": 2 * GiB, "max_memory_usage": 512 * 1024 ** 2,
+        "max_concurrent_queries_for_user": 8,
+        "constraints": {"max_execution_time": {"max": 10}, "max_threads": {"max": 2},
+                        "max_rows_to_read": {"max": 20000000}, "max_bytes_to_read": {"max": 2 * GiB},
+                        "max_memory_usage": {"max": 512 * 1024 ** 2},
+                        "max_concurrent_queries_for_user": {"const": True}}},
 }
 
 # A componentValues-shaped overlay: an extra user an installer adds, which must deep-merge with
@@ -273,6 +293,16 @@ def check_render(root, docs):
     check((ep.get("username"), ep.get("password")) == (own["username"], own["password"]), "clickhouse-portal-endpoint carries snowplow_reader's own login")
     check(base64.b64decode(ep.get("server-url", "")).decode() == "http://krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc:8123",
           "clickhouse-portal-endpoint points at the ClickHouse headless Service")
+    # The sandbox verdict's login for KOG's *Configuration: the same three keys, sandbox-reader's own login.
+    sep, sown = secrets_.get("clickhouse-sandbox-endpoint", {}).get("data", {}), secrets_["sandbox-reader"]["data"]
+    check(set(sep) == {"server-url", "username", "password"}, "clickhouse-sandbox-endpoint has server-url, username, password and nothing else")
+    check((sep.get("username"), sep.get("password")) == (sown["username"], sown["password"]), "clickhouse-sandbox-endpoint carries sandbox-reader's own login")
+    check(base64.b64decode(sep.get("server-url", "")).decode() == base64.b64decode(ep.get("server-url", "")).decode(),
+          "clickhouse-sandbox-endpoint points at the same ClickHouse headless Service as the portal's")
+    # The row filter: the one `databases` entry in the chart's users, on this user and this table.
+    check(users.get("sandbox-reader", {}).get("databases") == {"default": {"otel_metrics_histogram": {"filter": "startsWith(MetricName, 'krateo.usage.')"}}},
+          "sandbox-reader: a row filter on default.otel_metrics_histogram for MetricName starting krateo.usage.")
+    check([u for u, v in users.items() if "databases" in v] == ["sandbox-reader"], "no other user carries a `databases` row filter")
     chc_text = json.dumps(chc)
 
     for prof, want in PROFILES.items():
@@ -327,8 +357,11 @@ def check_render(root, docs):
               f"Secret {sec}: neither password nor hash appears in the ClickHouseCluster CR")
 
     # Nothing about default, app, otelcollector or the clients changes.
-    check(spec["settings"].get("extraConfig", {}).get("startup_scripts") == STARTUP_SCRIPTS,
-          "extraConfig.startup_scripts is exactly the cmp and llm_usage databases")
+    ss = spec["settings"].get("extraConfig", {}).get("startup_scripts") or {}
+    check(ss.get("throw_on_error") is False and (ss.get("scripts") or [None])[0] == CMP_SCRIPT and (ss.get("scripts") or [None])[-1] == LLM_USAGE_SCRIPT,
+          "extraConfig.startup_scripts: throw_on_error false, and CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic first and llm_usage last")
+    check(all(re.match(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS ", x["query"]) for x in ss.get("scripts", [])),
+          "every startup script is a CREATE ... IF NOT EXISTS (nothing drops or alters)")
     check(all("CREATE DATABASE" not in (u.get("grants") or [{}])[0].get("query", "").upper()
               for n_, u in users.items() if u.get("grants") and n_ != "showback_app"),
           "no user but showback_app is granted CREATE DATABASE")
@@ -339,6 +372,13 @@ def check_render(root, docs):
                                        "grants": [{"query": "GRANT SELECT ON default.*, SELECT ON system.*, SHOW ACCESS ON *.*"}]},
           "exec_reader: no password, localhost only, SELECT and SHOW ACCESS")
     check([u for u, v in users.items() if "no_password" in v] == ["exec_reader"], "no other user is passwordless in the chart")
+    # billing-mv-definer is only ever a SQL SECURITY DEFINER, never a login: localhost only, two ip items.
+    check(users.get("billing-mv-definer", {}).get("networks") == {"ip": ["::1", "127.0.0.1"]},
+          "billing-mv-definer: networks are ::1 and 127.0.0.1 (two ip items), nothing else")
+    check(sorted(u for u, v in users.items() if "networks" in v) == ["billing-mv-definer", "default", "exec_reader"],
+          "only default, exec_reader and billing-mv-definer carry a `networks` limit")
+    check(sorted(u for u, v in users.items() if v.get("profile") == "ingest") == ["gateway-writer"],
+          "only gateway-writer runs under the ingest profile; otel_writer stays on default (audit and trace views stay strict)")
     check("default" in users and "no_password" not in users["default"], "users.default is the chart's switch, never no_password")
     check("defaultUserPassword" not in spec["settings"], "no settings.defaultUserPassword")
     check({"app", "otelcollector"} <= set(users) and all("password" in users[u] for u in ("app", "otelcollector")),
@@ -469,7 +509,20 @@ def free_port():
         return s.getsockname()[1]
 
 
-def ch(port, sql, user="default", key="", database=None):
+LOCAL_ONLY = {"billing-mv-definer"}  # users whose `networks` is localhost: a login from the host through the port is refused
+CONTAINER = [None]
+
+
+def ch(port, sql, user="default", key="", database=None, net=False):
+    """One statement over HTTP from the host. A localhost-only user (and net=False) logs in INSIDE the container instead,
+    with clickhouse-client over 127.0.0.1; net=True forces the network path (to prove it is refused)."""
+    if user in LOCAL_ONLY and CONTAINER[0] and not net:
+        cmd = ["docker", "exec", CONTAINER[0], "clickhouse-client", "--host", "127.0.0.1", "--user", user, f"--password={key}"]
+        if database:
+            cmd += ["--database", database]
+        p = subprocess.run(cmd + ["-q", sql], capture_output=True, text=True)
+        m = re.search(r"Code: (\d+)", p.stderr)
+        return (True, p.stdout.strip()) if p.returncode == 0 else (False, m.group(1) if m else p.stderr[:120])
     headers = {"X-ClickHouse-User": user, "X-ClickHouse-Key": key}
     if database:
         headers["X-ClickHouse-Database"] = database
@@ -653,12 +706,20 @@ def server_errors(lines):
 
 
 def check_analyst_contract(port, name, k):
-    """analyst's grants on cmp.health_records and showback.usage_records: they load while `showback`
-    does not exist, then read the real tables and nothing else in cmp or showback."""
+    """analyst's grants on cmp.health_records and showback.usage_records: they load, then read the real tables and
+    nothing else in cmp or showback. Since 0.1.85 the platform's startup scripts create `showback`, usage_records
+    and health_records (IF NOT EXISTS, their owners' DDL), so both exist before the first client; the grants were
+    first proven (0.1.48) against a database that did not exist, and tests/billing-views-docker.py holds the new
+    startup."""
     u = "analyst"
     new = {"GRANT SELECT ON cmp.health_records TO analyst", "GRANT SELECT ON showback.usage_records TO analyst"}
-    check(ch(port, "SELECT count() FROM system.databases WHERE name = 'showback'") == (True, "0"),
-          "[ch] (setup) no database showback: the grant meets a database that does not exist")
+    check(ch(port, "SELECT engine FROM system.databases WHERE name = 'showback'") == (True, "Atomic"),
+          "[ch] (setup) database showback exists (Atomic), created by the startup scripts before the first client")
+    # The metric tables so far are one-column stand-ins of the earlier checks; a billing view over one would fail
+    # at the restart below. A cluster has them only once its collectors made them (the views' `condition`).
+    for t in ("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
+              "otel_metrics_exponential_histogram", "otel_metrics_summary"):
+        check(ch(port, f"DROP TABLE IF EXISTS default.{t}")[0], f"[ch] (setup) the stand-in default.{t} is dropped")
     log = server_log(name)
     # The instrument first: usage_collector's refused queries above are in this log, so it is the
     # file the server writes to and it can be read.
@@ -669,9 +730,9 @@ def check_analyst_contract(port, name, k):
         check(not [l for l in log if "showback" in l],
               "[ch] the error log does not mention showback before analyst queries it")
     ok, out = ch(port, "SHOW GRANTS", u, k)
-    check(ok and new <= set(out.splitlines()), f"[ch] {u}: SHOW GRANTS holds both new grants while showback is missing")
-    check(ch(port, "SELECT count() FROM showback.usage_records", u, k) == (False, "81"),
-          f"[ch] {u}: SELECT on showback.usage_records before it exists is UNKNOWN_DATABASE (81), not a grant error")
+    check(ok and new <= set(out.splitlines()), f"[ch] {u}: SHOW GRANTS holds both new grants")
+    check(ch(port, "SELECT count() FROM showback.usage_records", u, k) == (True, "0"),
+          f"[ch] {u}: SELECT on showback.usage_records answers 0 rows from the table the startup scripts made")
     # As the admin, the way the components do it: showback's database and table, cmp's (already
     # there from usage_collector), and one table beside each that analyst must not read.
     for sql in ("CREATE DATABASE IF NOT EXISTS showback ENGINE = Atomic", SHOWBACK_DDL, HEALTH_DDL,
@@ -720,17 +781,17 @@ def check_analyst_contract(port, name, k):
         check(got[0] is False and got[1] in ("497", "164"), f"[ch] {u}: refused ({got[1]}): {what}")
     for t in ("cmp.health_records", "showback.usage_records", "cmp.other", "showback.other"):
         check(ch(port, f"EXISTS TABLE {t}") == (True, "1"), f"[ch] (as default) {t} still exists")
-    # Restart with showback present: the same grants, and no error.
+    # Restart: the same grants, and no error.
     seen_lines = len(server_log(name) or [])
     subprocess.run(["docker", "restart", name], check=True, capture_output=True)
-    if not check(wait_ready(port), "[ch] ClickHouse answered after a restart with showback present"):
+    if not check(wait_ready(port), "[ch] ClickHouse answered after a restart"):
         return
     log = server_log(name)
     if check(log is not None and len(log) >= seen_lines > 0, "[ch] the server error log survives the restart, readable"):
         errs = server_errors(log[seen_lines:])
-        check(not errs, f"[ch] no server <Error> after the restart with showback present ({errs[:3]})")
+        check(not errs, f"[ch] no server <Error> after the restart ({errs[:3]})")
     ok, out2 = ch(port, "SHOW GRANTS", u, k)
-    check(ok and out2 == out, f"[ch] {u}: SHOW GRANTS after the restart is byte-identical to before showback existed")
+    check(ok and out2 == out, f"[ch] {u}: SHOW GRANTS after the restart is byte-identical to before the restart")
     check(ch(port, "SELECT count() FROM showback.usage_records", u, k) == ch(port, "SELECT count() FROM showback.usage_records"),
           f"[ch] {u}: reads showback.usage_records after the restart")
 
@@ -1048,6 +1109,7 @@ def check_clickhouse(euc, startup_scripts):
                     "-v", f"{usersd}:/etc/clickhouse-server/users.d/99-extra-users-config.yaml:ro",
                     "-v", f"{configd}:/etc/clickhouse-server/config.d/99-extra-config.yaml:ro", IMAGE],
                    check=True, capture_output=True)
+    CONTAINER[0] = name
     try:
         if not wait_ready(port):
             return check(False, "ClickHouse answered")
@@ -1085,6 +1147,15 @@ def check_clickhouse(euc, startup_scripts):
             check(ch(port, f"CHECK GRANT {g}", "chops", k) == (True, "1" if allowed else "0"),
                   f"[ch] chops: CHECK GRANT {g} = {int(allowed)} (docs/clickhouse-disk-full.md)")
         check_exec_reader(port, name)
+        # billing-mv-definer: a login only ever happens inside the pod; over the network it is refused (516, AUTHENTICATION_FAILED).
+        dk = pws["billing-mv-definer"]
+        check(ch(port, "SELECT 1", "billing-mv-definer", dk, net=True) == (False, "516"),
+              "[ch] billing-mv-definer: the right password over the network is refused")
+        ip = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name], capture_output=True, text=True).stdout.strip()
+        p = subprocess.run(["docker", "run", "--rm", "--entrypoint", "clickhouse-client", IMAGE, "--host", ip, "--user", "billing-mv-definer",
+                            f"--password={dk}", "-q", "SELECT 1"], capture_output=True, text=True)
+        got = (re.search(r"Code: (\d+)", p.stderr) or [None, p.stderr[:80]])[1] if p.returncode else ""
+        check(bool(ip) and got == "516", f"[ch] billing-mv-definer: refused from another container with the right password ({got or 'answered'})")
         # The per-query settings each client sends, under its profile.
         probes = [
             ("sse_proxy", "SELECT 1 SETTINGS readonly=2, cancel_http_readonly_queries_on_client_close=1, max_execution_time=8", True),
