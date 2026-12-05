@@ -243,7 +243,7 @@ def chq(child, q, user="admin", password=None, ns=None):
     """clickhouse-client in the child's ClickHouse pod. Returns (rc, stdout, stderr)."""
     ns = ns or child["ns"]
     if user == "admin":
-        script = 'clickhouse-client -u admin --password "$CLICKHOUSE_PASSWORD" -q "$1"'
+        script = 'clickhouse-client -u admin --password="$CLICKHOUSE_PASSWORD" -q "$1"'
         r = kh("exec", "deploy/ch", "--", "sh", "-c", script, "x", q, ns=ns, check_=False)
     else:
         r = kh("exec", "deploy/ch", "--", "clickhouse-client", "-u", user, f"--password={password}", "-q", q, ns=ns, check_=False)

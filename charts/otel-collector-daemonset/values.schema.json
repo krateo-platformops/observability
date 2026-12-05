@@ -28,6 +28,10 @@
             "statefulset"
           ]
         },
+        "priorityClassName": {
+          "type": "string",
+          "description": "The pods' PriorityClass. The chart's default is priorityClass.name; empty in child mode."
+        },
         "image": {
           "type": "object",
           "additionalProperties": true,
@@ -643,6 +647,26 @@
       "type": "string",
       "pattern": "^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)?$",
       "description": "Namespace of every namespaced object this chart renders. Empty: the release namespace. Optional."
+    },
+    "priorityClass": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The PriorityClass the node agent runs at (templates/priorityclass.yaml). Created with the host agent in daemonset mode; opentelemetry-collector.priorityClassName names it.",
+      "properties": {
+        "create": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$"
+        },
+        "value": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000000,
+          "description": "At most 1000000000: larger values are reserved for the system classes."
+        }
+      }
     },
     "hostAgent": {
       "type": "object",

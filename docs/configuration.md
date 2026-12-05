@@ -156,6 +156,8 @@ top-level `global` propagates into clickstack and all its subcharts
   | `hyperdx` (HyperDX UI and alerts) | `hyperdx`: readonly=2, 60 s | SELECT on the six tables `mcp_reader` reads, and on `system.data_skipping_indices` |
   | `slo_rollup` (krateo-slo-rollup, off by default) | `default` | SELECT on `otel_metrics_sum/histogram`; SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL on `krateo_slo_daily`; CREATE VIEW on `krateo_slo_daily_mv` |
   | `portal_rollup` (krateo-portal-rollup, `0.1.78`, off by default) | `default` | SELECT on `otel_logs`, `otel_metrics_gauge`, `otel_metrics_histogram`; SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL on each of the five `krateo_portal_*` rollup tables (see [portal-rollups](portal-rollups.md)); SELECT, INSERT, CREATE TABLE on `krateo_portal_rollup_state`; CREATE VIEW on each `<table>_mv` |
+  | `llm_usage_writer` (krateo-llm-usage-writer, `0.1.83`, off by default) | `batch_reader`: readonly=2, 60 s, 2 threads, 2 at a time | ONE grant: SELECT on the view `llm_usage.gateway_cost` (three columns of the gateway's priced lines); nothing on `otel_logs`. See [llm-usage-writer](llm-usage-writer.md) |
+  | `llm_usage_ddl` (the view's definer, `0.1.83`) | `default` | ONE statement: CREATE VIEW on `llm_usage.*` and SELECT on the columns `TimestampTime`, `ServiceName`, `LogAttributes` of `otel_logs`; the writer chart's initContainer creates the view as it |
 
   `otel_writer` needs SELECT on `otel_traces` and `krateo_audit`: the two materialized views have no
   definer and push with the inserter's rights, so without it the source row commits and the view's
@@ -170,15 +172,16 @@ top-level `global` propagates into clickstack and all its subcharts
   `clickhouse-usage-collector-credentials`, read by `CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256` alone
   (the render fails if another variable reads it). The platform creates `cmp`, through
   `settings.extraConfig.startup_scripts`: `CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic`, run
-  by the server on every start before its client ports open. Nothing here is meant to be overridden:
+  by the server on every start before its client ports open (from `0.1.83` the same list also creates the
+  `llm_usage` database, see [llm-usage-writer](llm-usage-writer.md)). Nothing here is meant to be overridden:
   the user, Secret and database names are fixed.
-- **`gateway-writer`, the host OTLP gateway's user** (`0.1.80`): profile `default`, ONE grant statement,
+- **`gateway-writer`, the host OTLP gateway's user** (`0.1.84`): profile `default`, ONE grant statement,
   `GRANT INSERT ON default.otel_metrics_gauge, INSERT ON default.otel_metrics_sum, INSERT ON default.otel_metrics_histogram`.
   It is the credential of `otel-collector-gateway` ([gateway.md](gateway.md)): no SELECT, no CREATE (the gateway runs
   with `create_schema: false`), nothing on logs, traces, `krateo_audit` or the exponential-histogram and summary
   tables. Secret `gateway-writer` (same keys as the others), read by `CLICKHOUSE_USER_GATEWAY_WRITER_SHA256` alone.
-  A new `containerTemplate.env` variable: taking `0.1.80` restarts ClickHouse once.
-- **`sandbox-reader`, the sandbox verdict handler's user** (`0.1.80`): profile `sandbox_reader` (readonly 2, 10 s, 2 threads,
+  A new `containerTemplate.env` variable: taking `0.1.84` restarts ClickHouse once.
+- **`sandbox-reader`, the sandbox verdict handler's user** (`0.1.84`): profile `sandbox_reader` (readonly 2, 10 s, 2 threads,
   20 million rows and 2 GiB read, 512 MiB, 8 concurrent queries, constraints that refuse a raise), ONE grant statement,
   `GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram`,
   and a row filter (`databases`) that shows it only the `krateo.usage.` rows of the histogram table. Secret `sandbox-reader`
@@ -469,6 +472,16 @@ All under `opentelemetry-collector:` (the upstream dep):
 Wraps the same upstream chart in `daemonset` mode, stock
 `otel/opentelemetry-collector-contrib` image (`command.name: otelcol-contrib`):
 
+- **Priority** (0.1.44): the agent runs at the PriorityClass `krateo-node-agent`
+  (`priorityClass.{create,name,value}`; value 1000000000, `PreemptLowerPriority`, not the default class),
+  which the chart creates with the host agent and the subchart's `priorityClassName` names. A node agent
+  must land on every node: with no class, a node whose free cpu is below the agent's 100m request left the
+  pod Pending (`Insufficient cpu ... No preemption victims found`) and that node collected nothing. Now the
+  scheduler preempts an ordinary pod. Our own class and not `system-node-critical` because GKE restricts the
+  system classes to namespaces with a ResourceQuota that allows them (kube-system). One class per cluster;
+  with `create: false` the named class must exist. **Child mode** (`mode: deployment`) runs no node agent,
+  creates no class, and needs `opentelemetry-collector.priorityClassName: ""` (the render fails otherwise).
+  The tenant shipper, the Deployment-mode collectors and the audit collector are unchanged.
 - **Headless Service** (`service.enabled: true`, `clusterIP: None`) — a stable in-cluster
   DNS name for the node-local OTLP receiver
   (`<release>-opentelemetry-collector.<ns>.svc:4317` grpc / `:4318` http; under the

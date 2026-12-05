@@ -21,6 +21,7 @@ on:
       - "charts/krateo-observability/values.yaml"
       - "tests/collector-child-render.py"
       - "tests/collector-gateway-render.py"
+      - "tests/collector-priority-render.py"
       - "tests/vendored.py"
       - "tests/collector-child-validate-docker.py"
       - "tests/collector-child-pss-kind.py"
@@ -37,6 +38,7 @@ on:
       - "charts/krateo-observability/values.yaml"
       - "tests/collector-child-render.py"
       - "tests/collector-gateway-render.py"
+      - "tests/collector-priority-render.py"
       - "tests/vendored.py"
       - "tests/collector-child-validate-docker.py"
       - "tests/collector-child-pss-kind.py"
@@ -75,11 +77,14 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Render the child, refuse a deployment with a host preset on, keep the daemonset as it was
         run: python3 tests/collector-child-render.py .
-      # 0.1.44: the optional forwarding of metrics to the host gateway: off by default (the render is
+      # 0.1.46: the optional forwarding of metrics to the host gateway: off by default (the render is
       # unchanged), one metrics/gateway pipeline and an otlp/gateway exporter when the endpoint is set,
       # the run id processor only when a run id is.
       - name: Gateway forwarding is off by default and metrics-only when on
         run: python3 tests/collector-gateway-render.py .
+      - name: The node agent runs at its own PriorityClass; child mode creates none
+        if: ${{ !cancelled() }}
+        run: python3 tests/collector-priority-render.py .
       - name: The child config passes the pinned image's validate
         if: ${{ !cancelled() }}
         run: python3 tests/collector-child-validate-docker.py .

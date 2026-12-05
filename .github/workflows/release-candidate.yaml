@@ -234,6 +234,12 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
+  check-llm-usage-writer:
+    needs: resolve
+    uses: ./.github/workflows/check-llm-usage-writer.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
   check-otlp-log-routing:
     needs: resolve
     uses: ./.github/workflows/check-otlp-log-routing.yaml
@@ -379,6 +385,7 @@ jobs:
       - check-helm4-render
       - check-hyperdx-mongo-credential
       - check-otel-gateway-e2e
+      - check-llm-usage-writer
       - check-otlp-log-routing
       - check-portal-rollups
       - check-public-text

@@ -46,6 +46,9 @@ repos `krateo-platformops/otel-collector` and `krateo-platformops/sse-proxy`.
 - [portal-rollups](./portal-rollups.md) — the five per-minute rollups (krateo-portal-rollup) that replace
   the scans of the four heaviest observability-page stages: per stage, the statement, the table and
   the grant.
+- [llm-usage-writer](./llm-usage-writer.md) — krateo-llm-usage-writer: the gateway's priced requests as per-owner
+  5-minute usage records in showback; the contract, the identity, the read-only ClickHouse view, what is not in
+  the ledger.
 - [llms.txt](./llms.txt) — the version-pinned agent index of this bundle.
 
 ## Deep corpus (code-adjacent, kept in place)

@@ -1024,6 +1024,17 @@ clickstack:
                 secretKeyRef:
                   name: clickhouse-portal-rollup-credentials
                   key: password_sha256_hex
+            # krateo-llm-usage-writer's two users (0.1.83): the reader and the one that creates its view. Two new variables, so 0.1.83 ROLLS ClickHouse once.
+            - name: CLICKHOUSE_USER_LLM_USAGE_WRITER_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-llm-usage-writer-credentials
+                  key: password_sha256_hex
+            - name: CLICKHOUSE_USER_LLM_USAGE_DDL_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-llm-usage-ddl-credentials
+                  key: password_sha256_hex
             # the CMP team's cmp-usage-collector (0.1.47). A new variable, so 0.1.47 ROLLS
             # ClickHouse once.
             - name: CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256
@@ -1045,14 +1056,14 @@ clickstack:
                 secretKeyRef:
                   name: chlog-writer
                   key: password_sha256_hex
-            # gateway-writer, the otel-collector-gateway's INSERT-only user (0.1.80). A new variable, so
-            # 0.1.80 ROLLS ClickHouse once on every instance.
+            # gateway-writer, the otel-collector-gateway's INSERT-only user (0.1.84). A new variable, so
+            # 0.1.84 ROLLS ClickHouse once on every instance.
             - name: CLICKHOUSE_USER_GATEWAY_WRITER_SHA256
               valueFrom:
                 secretKeyRef:
                   name: gateway-writer
                   key: password_sha256_hex
-            # sandbox-reader, the sandbox verdict handler's user (0.1.80, the same release and the same restart as
+            # sandbox-reader, the sandbox verdict handler's user (0.1.84, the same release and the same restart as
             # gateway-writer). A new variable.
             - name: CLICKHOUSE_USER_SANDBOX_READER_SHA256
               valueFrom:
@@ -1216,7 +1227,7 @@ clickstack:
                     max: 4
                   max_concurrent_queries_for_user:
                     const: true
-              # sandbox_reader: the one user of GET /sandbox-verdict (0.1.80), written out in full for the same reason
+              # sandbox_reader: the one user of GET /sandbox-verdict (0.1.84), written out in full for the same reason
               # as portal_reader_snowplow (inheritance does not work here). The handler's statement reads one
               # run's rows of one service in a 24 h 5 min window of three metric tables, by the tables' sort key
               # (ServiceName first) and daily partitions, and measured on a kind ClickHouse it reads a few
@@ -1511,6 +1522,28 @@ clickstack:
                       CREATE VIEW ON default.krateo_portal_error_1m_mv, CREATE VIEW ON default.krateo_portal_usage_1m_mv,
                       CREATE VIEW ON default.krateo_portal_hist_1m_mv, CREATE VIEW ON default.krateo_portal_log_stream_mv,
                       CREATE VIEW ON default.krateo_portal_log_services_mv
+              # llm_usage_writer: krateo-llm-usage-writer (0.1.83), off by default. It reads the gateway's priced
+              # access-log lines for the usage ledger and nothing else: ONE grant, SELECT on the view
+              # llm_usage.gateway_cost, which exposes three columns of those lines and reads with its definer's rights.
+              # No SELECT on otel_logs, no INSERT, no CREATE. The profile is the read-only batch one (readonly 2,
+              # 60 s, 2 threads, 2 concurrent queries).
+              llm_usage_writer:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_LLM_USAGE_WRITER_SHA256
+                profile: batch_reader
+                grants:
+                  - query: "GRANT SELECT ON llm_usage.gateway_cost"
+              # llm_usage_ddl: the DEFINER of that view (0.1.83), and the only user that creates it: the initContainer
+              # of krateo-llm-usage-writer's CronJob runs CREATE VIEW IF NOT EXISTS as it, with this user's Secret
+              # mounted in that container alone. ONE grant statement: CREATE VIEW in the llm_usage database and SELECT on
+              # three COLUMNS of otel_logs, the ones the view reads, so a view that reads another column is refused. The
+              # view is `DEFINER = CURRENT_USER SQL SECURITY DEFINER`: the definer is this user, not `default`.
+              llm_usage_ddl:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_LLM_USAGE_DDL_SHA256
+                profile: default
+                grants:
+                  - query: "GRANT CREATE VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes) ON default.otel_logs"
               # usage_collector: the CMP team's cmp-usage-collector, writing service health rows
               # (0.1.47, Diego 2026-11-16). It runs CREATE TABLE IF NOT EXISTS cmp.health_records
               # itself and then INSERTs, so it gets those two privileges on that one table. No
@@ -1556,7 +1589,7 @@ clickstack:
                 profile: default
                 grants:
                   - query: "GRANT INSERT ON default.otel_logs"
-              # gateway-writer: otel-collector-gateway (0.1.80), the host-side OTLP gateway that takes the
+              # gateway-writer: otel-collector-gateway (0.1.84), the host-side OTLP gateway that takes the
               # sandbox and tenant child clusters' metrics. It inserts into the three metric tables the
               # gateway's pipeline can write (gauge, sum, histogram) and nothing else: no SELECT, no
               # CREATE (the gateway runs with create_schema false; the node collectors' exporters made the
@@ -1570,7 +1603,7 @@ clickstack:
                   - query: >-
                       GRANT INSERT ON default.otel_metrics_gauge, INSERT ON default.otel_metrics_sum,
                       INSERT ON default.otel_metrics_histogram
-              # sandbox-reader: GET /sandbox-verdict (0.1.80), the handler that judges a sandbox run from the
+              # sandbox-reader: GET /sandbox-verdict (0.1.84), the handler that judges a sandbox run from the
               # telemetry rows the gateway stored. SELECT on the three metric tables the verdict reads and nothing
               # else (no logs, traces, krateo_audit, cmp, showback, no system table). ONE grants item, ONE
               # statement (users.d applies only the first). It reads otel_metrics_histogram only to see a histogram
@@ -1658,10 +1691,16 @@ clickstack:
             # throw_on_error false: a failed script is logged and the server starts anyway; ClickHouse
             # serving telemetry matters more than `cmp`. The operator restarts ClickHouse when
             # extraConfig changes, and 0.1.47's new environment variable rolls it anyway.
+            #
+            # THE `llm_usage` DATABASE (0.1.83), where krateo-llm-usage-writer's view lives, created by llm_usage_ddl (the
+            # CronJob's initContainer), which has CREATE VIEW on it and no CREATE DATABASE. Atomic, like `cmp`. The view
+            # is NOT created here: it needs otel_logs, which the collectors create, so a startup script would depend on
+            # the order of ClickHouse's start and the collectors' first write.
             startup_scripts:
               throw_on_error: false
               scripts:
                 - query: "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic"
+                - query: "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic"
             # SYSTEM-LOG RETENTION — DO NOT REMOVE (see the dataVolumeClaimSpec comment
             # above: with no <ttl> the system.* log tables grow unbounded and were
             # ~3.6GiB of the 10Gi disk when the bench filled up and inserts died with

@@ -50,6 +50,16 @@
         "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit, SELECT ON system.data_skipping_indices"
       }
     ],
+    "llm_usage_ddl": [
+      {
+        "query": "GRANT CREATE VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes) ON default.otel_logs"
+      }
+    ],
+    "llm_usage_writer": [
+      {
+        "query": "GRANT SELECT ON llm_usage.gateway_cost"
+      }
+    ],
     "mcp_reader": [
       {
         "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit"
@@ -160,6 +170,13 @@
       "GRANT SELECT ON default.otel_metrics_sum TO hyperdx",
       "GRANT SELECT ON default.otel_traces TO hyperdx",
       "GRANT SELECT ON system.data_skipping_indices TO hyperdx"
+    ],
+    "llm_usage_ddl": [
+      "GRANT SELECT(LogAttributes, ServiceName, TimestampTime) ON default.otel_logs TO llm_usage_ddl",
+      "GRANT CREATE VIEW ON llm_usage.* TO llm_usage_ddl"
+    ],
+    "llm_usage_writer": [
+      "GRANT SELECT ON llm_usage.gateway_cost TO llm_usage_writer"
     ],
     "mcp_reader": [
       "GRANT SELECT ON default.krateo_audit TO mcp_reader",

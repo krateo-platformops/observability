@@ -1,0 +1,22 @@
+{{- /* The node agent's PriorityClass. Rendered with the host agent in daemonset mode only: child mode
+       (mode: deployment) has no node agent, and the tenant shipper's releases (hostAgent off, one per
+       child) must not each create the same cluster-scoped object. 1000000000 is the highest value a
+       user-defined class may have (system-cluster-critical, 2000000000, and system-node-critical are
+       above it and stay the system's). preemptionPolicy PreemptLowerPriority is what lets the
+       scheduler evict a normal pod to seat the agent on a full node. */ -}}
+{{- include "otel-collector-daemonset.guards" . -}}
+{{- $sub := index .Values "opentelemetry-collector" }}
+{{- if and .Values.hostAgent.enabled .Values.priorityClass.create (ne $sub.mode "deployment") }}
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: {{ .Values.priorityClass.name }}
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+value: {{ int64 .Values.priorityClass.value }}
+globalDefault: false
+preemptionPolicy: PreemptLowerPriority
+description: "Krateo node agents (the OpenTelemetry collector DaemonSet): above ordinary workloads so a full node preempts one to seat the agent; below the system classes."
+{{- end }}

@@ -6,6 +6,7 @@
 # with defaultAlerts.containerLogs: false (0.1.69); that is not a collector value and is not set here.
 opentelemetry-collector:
   mode: deployment
+  priorityClassName: ""   # no PriorityClass exists in child mode (0.1.44)
   presets:
     logsCollection: {enabled: false}
     hostMetrics: {enabled: false}

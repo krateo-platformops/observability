@@ -1,0 +1,9 @@
+krateo-llm-usage-writer {{ .Chart.Version }} installed as {{ include "krateo-llm-usage-writer.fullname" . }}.
+{{ if .Values.enabled }}
+Every pass ({{ .Values.schedule }}) reads {{ .Values.clickhouse.view }} and posts the last {{ .Values.lookbackWindows }} complete 5-minute windows
+to {{ .Values.showback.url }}/v1/usage as ServiceAccount {{ .Values.serviceAccount.name }} (token audience {{ .Values.showback.audience }}).
+showback must list that ServiceAccount as a writer for source "{{ .Values.record.source }}".
+Lines without an owner are not posted; each pass logs how many it saw, per window (msg "unattributable").
+{{- else }}
+enabled is false: nothing is rendered. Set enabled=true and showback.url to turn it on.
+{{- end }}

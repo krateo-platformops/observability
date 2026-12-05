@@ -57,7 +57,7 @@ opentelemetry-collector:
       - apiGroups: [""]
         resources: [pods, namespaces]
         verbs: [get, list, watch]
-  # The ClickHouse login: the INSERT-only user gateway-writer (krateo-observability 0.1.80), Secret
+  # The ClickHouse login: the INSERT-only user gateway-writer (krateo-observability 0.1.84), Secret
   # gateway-writer with keys username and password. Change the Secret name here if you keep it elsewhere.
   # The login never enters the ConfigMap, not even as an ${env:} reference to a password key: the exporter
   # reads its credentials from the userinfo of its endpoint, and the endpoint is built HERE, in the pod's

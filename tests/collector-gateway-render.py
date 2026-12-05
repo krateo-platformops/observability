@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""otel-collector-daemonset's optional forwarding to the host gateway (0.1.44), by `helm template` only.
+"""otel-collector-daemonset's optional forwarding to the host gateway (0.1.46), by `helm template` only.
 
   1. default values, and the default child fixture: no otlp/gateway exporter, no metrics/gateway pipeline,
      no resource/sandbox-run-id processor, no `krateoGateway` key left in the collector config;
