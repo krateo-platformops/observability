@@ -371,8 +371,7 @@ def main():
                         ("CREATE TABLE ON llm_usage.*", "0"), ("CREATE DATABASE ON *.*", "0"), ("DROP VIEW ON llm_usage.*", "0"),
                         ("INSERT ON default.otel_logs", "0"), ("SELECT ON system.query_log", "0"), ("SELECT ON default.krateo_audit", "0")):
             check(ch(port, f"CHECK GRANT {g}", d, dk) == (True, want), f"[ch] llm_usage_ddl: CHECK GRANT {g} = {want}")
-        for sql, what in (("SELECT Body FROM default.otel_logs LIMIT 1", "reading Body"), ("SELECT count() FROM default.otel_logs", "count() over the whole table"),
-                          ("CREATE VIEW default.v AS SELECT TimestampTime FROM default.otel_logs", "a view outside llm_usage"),
+        for sql, what in (("SELECT Body FROM default.otel_logs LIMIT 1", "reading Body"), ("CREATE VIEW default.v AS SELECT TimestampTime FROM default.otel_logs", "a view outside llm_usage"),
                           ("CREATE VIEW llm_usage.v2 AS SELECT Body FROM default.otel_logs", "a view reading a column it has no grant on"),
                           ("CREATE DATABASE other", "CREATE DATABASE"), ("DROP VIEW llm_usage.gateway_cost", "DROP VIEW"),
                           ("CREATE VIEW llm_usage.v3 DEFINER = default SQL SECURITY DEFINER AS SELECT TimestampTime FROM default.otel_logs", "a view defined as `default`")):

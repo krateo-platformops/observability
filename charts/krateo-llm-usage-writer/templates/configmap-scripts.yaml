@@ -12,7 +12,8 @@ data:
     # The initContainer: create the view the writer reads, as the DDL user (CREATE VIEW on the llm_usage database and
     # SELECT on three columns of otel_logs, nothing else). IF NOT EXISTS: a view that is there is kept, so a pass that
     # finds it does nothing. The view is DEFINER = CURRENT_USER SQL SECURITY DEFINER: the reader needs no grant on
-    # otel_logs, and the definer is this dedicated user.
+    # otel_logs, and the definer is this dedicated user. optimize_functions_to_subcolumns = 0: without it ClickHouse reads
+    # LogAttributes['owner'] as a subcolumn, which a column-level SELECT grant does not cover (ACCESS_DENIED).
     # Exit 0: the view exists. Exit 4: it could not be created, logged as one JSON line; when otel_logs does not exist
     # yet (the collectors create it) that is the message, and the next scheduled pass tries again.
     set -u
@@ -30,7 +31,8 @@ data:
       CREATE VIEW IF NOT EXISTS $CH_VIEW DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
       SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['cost_usd'] AS cost_usd
       FROM default.otel_logs
-      WHERE ServiceName = '$GATEWAY_SERVICE' AND LogAttributes['cost_usd'] != ''" 2> "$ERR"
+      WHERE ServiceName = '$GATEWAY_SERVICE' AND LogAttributes['cost_usd'] != ''
+      SETTINGS optimize_functions_to_subcolumns = 0" 2> "$ERR"
     RC=$?
     if [ $RC -eq 0 ]; then
       log info "view ready" "$(S view "$CH_VIEW")"

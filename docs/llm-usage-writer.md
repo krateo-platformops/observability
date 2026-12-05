@@ -87,7 +87,10 @@ CREATE VIEW IF NOT EXISTS llm_usage.gateway_cost DEFINER = CURRENT_USER SQL SECU
 SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['cost_usd'] AS cost_usd
 FROM default.otel_logs
 WHERE ServiceName = 'krateo-agent-gateway' AND LogAttributes['cost_usd'] != ''
+SETTINGS optimize_functions_to_subcolumns = 0
 ```
+
+The setting is needed: with it on, ClickHouse reads `LogAttributes['owner']` as a subcolumn, which the column-level grant on `LogAttributes` does not cover.
 
 so the writer sees three columns of the gateway's priced lines and nothing else; the view reads with its definer's rights,
 and the definer is the dedicated `llm_usage_ddl`, not `default`. The `llm_usage` database is created at ClickHouse start
