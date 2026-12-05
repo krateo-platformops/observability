@@ -35,6 +35,12 @@ repos `krateo-platformops/otel-collector` and `krateo-platformops/sse-proxy`.
   SSE, HyperDX API), and the upstream CRs the data layer deploys but does not own.
 - [examples](./examples.md) — the runnable examples under `examples/`.
 - [release](./release.md) — how a release ships (semver tag → all first-class charts to GHCR).
+- [gateway](./gateway.md) — the host OTLP gateway for child clusters: what it trusts and drops, the
+  namespace-label and Service contracts (`krateo-otel-gateway.krateo-system`, 4317/4318), the NetworkPolicy.
+- [sandbox-verdict](./sandbox-verdict.md) — `GET /sandbox-verdict`, the ClickHouse HTTP handler that judges a
+  sandbox run: parameters, the verdict set and reasons, the `sandbox-reader` user and its limits, the OpenAPI document.
+- [billing-views](./billing-views.md) — the three ClickHouse materialized views that copy production usage and health rows
+  into `showback.usage_records` and `cmp.health_records`: sources, exclusions, idempotence, the definer, ingestion safety, no backfill.
 - [log](./log.md) — curated history (incidents, renames, version-bump lessons).
 - [clickhouse-disk-full](./clickhouse-disk-full.md) — runbook for #80: a log flood fills the
   ClickHouse volume and TTL cannot reclaim at zero free. Says which steps work with the shipped

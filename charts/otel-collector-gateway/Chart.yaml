@@ -1,0 +1,43 @@
+apiVersion: v2
+name: otel-collector-gateway
+description: >-
+  The host-side OTLP gateway for sandbox and tenant child clusters. A child cluster's collector
+  forwards its metrics here; the gateway works out which host namespace the connection came from,
+  stamps the tenant from that namespace, drops everything it cannot attribute, and inserts the rest
+  into the host ClickHouse's otel_metrics_* tables as an INSERT-only user. Metrics only. Wraps the
+  upstream opentelemetry-collector chart.
+type: application
+# 0.1.0: first release. A dedicated Deployment, so tenant traffic cannot starve the platform's
+# own telemetry. Service krateo-otel-gateway (4317 gRPC, 4318 HTTP) in the release namespace. TRUST
+# BOUNDARY: the sender is untrusted. Identity is the connection's source IP (k8sattributes), resolved
+# to a host pod and its NAMESPACE; the tenant comes from that namespace's annotation
+# krateo.io/tenant-username, else its label krateo.io/tenant-user. Sender-set krateo.tenant,
+# krateo.org and k8s.* are deleted before anything is stamped; krateo.sandbox.run_id is kept only if
+# it equals the namespace's krateo.io/sandbox-run-id label, otherwise the data is dropped; a
+# connection that resolves to no namespace, or a namespace with no tenant, is dropped. On a sandbox namespace (one with the
+# label krateo.io/sandbox-run-id) krateo.blueprint is stamped from the annotation krateo.io/blueprint and a namespace without
+# it is dropped; other namespaces stamp nothing, and a sender-set krateo.blueprint is deleted for every sender. Resource and
+# datapoint attributes are cut to an allow-list. Ingress is limited to child collector pods, and to the same-cluster
+# per-run collector (release sandbox-collector in a sandbox namespace), by a NetworkPolicy (hygiene: the identity rule above is the authority). Nothing sends here until a
+# child collector sets otel-collector-daemonset's config.krateoGateway.endpoint (0.1.46) and the host Service is
+# replicated into the child. Needs a ClickHouse user with INSERT on the three otel_metrics tables:
+# krateo-observability 0.1.85's gateway-writer, Secret gateway-writer. See docs/gateway.md.
+version: 0.1.0
+# The collector this chart renders: keep equal to the other collector charts' appVersion.
+appVersion: "0.158.0"
+dependencies:
+  - name: opentelemetry-collector
+    version: 0.170.0
+    repository: https://open-telemetry.github.io/opentelemetry-helm-charts
+home: https://krateo.io
+icon: https://raw.githubusercontent.com/krateo-platformops/.github/main/brand/logo.svg
+keywords:
+  - krateo
+  - platformops
+  - opentelemetry
+  - observability
+  - gateway
+sources:
+  - https://github.com/krateo-platformops/observability
+annotations:
+  krateo.io/display-name: OTel Gateway

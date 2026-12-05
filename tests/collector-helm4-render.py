@@ -44,6 +44,7 @@ Run: python3 tests/collector-helm4-render.py <repo-root> <helm3-binary> <helm4-b
 Each chart's subchart is vendored under charts/<chart>/charts/ (nothing is downloaded).
 Exit 0 = every check passed, 1 = at least one did not.
 """
+import copy
 import hashlib
 import json
 import pathlib
@@ -77,6 +78,13 @@ CHARTS = {
         ("receivers", "otlp", "protocols", "http"): "upstream default; the tier takes OTLP/gRPC only",
         ("service", "pipelines", "logs"): "upstream default pipeline",
         ("service", "pipelines", "metrics"): "upstream default pipeline",
+    }),
+    "otel-collector-gateway": ("Deployment", {
+        ("receivers", "jaeger"): "upstream default receiver",
+        ("receivers", "zipkin"): "upstream default receiver",
+        ("receivers", "prometheus"): "upstream default self-scrape",
+        ("service", "pipelines", "logs"): "upstream default pipeline; the gateway takes metrics only",
+        ("service", "pipelines", "traces"): "upstream default pipeline; the gateway takes metrics only",
     }),
     "otel-collector-daemonset": ("DaemonSet", {
         ("receivers", "jaeger"): "upstream default receiver; no pipeline runs it, its ports are closed",
@@ -118,6 +126,8 @@ NAMED_DEFAULTS = [
      ["opentelemetry-collector.config.service.pipelines.traces.receivers={otlp}",
       "opentelemetry-collector.config.service.pipelines.traces.exporters={clickhouse}"]),
     ("otel-collector-tailsampling", "zipkin",
+     ["opentelemetry-collector.config.service.pipelines.traces.receivers={otlp,zipkin}"]),
+    ("otel-collector-gateway", "zipkin",
      ["opentelemetry-collector.config.service.pipelines.traces.receivers={otlp,zipkin}"]),
 ]
 
@@ -316,6 +326,61 @@ def check_declared_used(tag, relay):
           f"(not enabled {sorted(ext_declared - ext_named)}; not declared {sorted(ext_named - ext_declared)})")
 
 
+# The two wrappers that write METRICS to ClickHouse as otel_writer through a dedicated exporter instance whose connection
+# carries materialized_views_ignore_errors=1 (connection_params). It must be on that instance only: an audit or trace view
+# that breaks has to fail its insert, so the logs, traces and audit exporters never carry it.
+IGNORE_ERRORS_CHARTS = ("otel-collector-daemonset", "otel-collector-deployment")
+IGNORE_ERRORS = "materialized_views_ignore_errors"
+METRICS_EXPORTER = "clickhouse/metrics"
+
+
+def ignore_errors_problems(relay, chart):
+    """What is wrong with where the setting sits in one rendered collector config ([] when it is right)."""
+    out = []
+    exporters = relay.get("exporters") or {}
+    carriers = sorted(n for n, e in exporters.items() if IGNORE_ERRORS in json.dumps(e))
+    if chart in IGNORE_ERRORS_CHARTS:
+        if carriers != [METRICS_EXPORTER]:
+            out.append(f"the exporters that carry {IGNORE_ERRORS} are {carriers}, want exactly [{METRICS_EXPORTER!r}]")
+        elif (exporters[METRICS_EXPORTER].get("connection_params") or {}).get(IGNORE_ERRORS) not in ("1", 1, True):
+            out.append(f"{METRICS_EXPORTER}.connection_params.{IGNORE_ERRORS} is not 1")
+        for name, pipe in (relay.get("service", {}).get("pipelines") or {}).items():
+            ch = [e for e in pipe.get("exporters") or [] if e == "clickhouse" or e.startswith("clickhouse/")]
+            if name.split("/")[0] == "metrics" and ch != [] and ch != [METRICS_EXPORTER]:
+                out.append(f"metrics pipeline {name} writes through {ch}, want only {METRICS_EXPORTER}")
+            if name.split("/")[0] != "metrics" and METRICS_EXPORTER in ch:
+                out.append(f"pipeline {name} is not a metrics pipeline but uses {METRICS_EXPORTER}")
+    elif carriers:
+        out.append(f"{carriers} carry {IGNORE_ERRORS}, which only the metrics exporter of {IGNORE_ERRORS_CHARTS} may")
+    return out
+
+
+def check_ignore_errors_scope(tag, relay, chart):
+    problems = ignore_errors_problems(relay, chart)
+    check(not problems, f"{tag}: {IGNORE_ERRORS} is on the metrics exporter only ({'; '.join(problems) or 'ok'})")
+
+
+def ignore_errors_controls(relay):
+    """Planted faults the scope check must catch, on a copy of a real rendered config of a wrapper."""
+    chart = IGNORE_ERRORS_CHARTS[0]
+    check(ignore_errors_problems(relay, chart) == [], f"control: the unmodified {chart} config is accepted")
+    bad = copy.deepcopy(relay)
+    bad["exporters"]["clickhouse"]["connection_params"] = {IGNORE_ERRORS: "1"}
+    check(ignore_errors_problems(bad, chart) != [], "control: the setting on the `clickhouse` (logs and traces) exporter is refused")
+    bad = copy.deepcopy(relay)
+    bad["exporters"]["clickhouse/audit"]["endpoint"] += "?materialized_views_ignore_errors=1"
+    check(ignore_errors_problems(bad, chart) != [], "control: the setting in the audit exporter's endpoint is refused")
+    bad = copy.deepcopy(relay)
+    bad["service"]["pipelines"]["logs"]["exporters"] = [METRICS_EXPORTER]
+    check(ignore_errors_problems(bad, chart) != [], "control: a logs pipeline on the metrics exporter is refused")
+    bad = copy.deepcopy(relay)
+    bad["service"]["pipelines"]["metrics"]["exporters"] = ["clickhouse"]
+    check(ignore_errors_problems(bad, chart) != [], "control: a metrics pipeline left on the plain exporter is refused")
+    bad = copy.deepcopy(relay)
+    del bad["exporters"][METRICS_EXPORTER]["connection_params"]
+    check(ignore_errors_problems(bad, chart) != [], "control: the metrics exporter without the setting is refused")
+
+
 def checksum(docs, kind):
     wl = workload(docs, kind)
     return ((wl or {}).get("spec", {}).get("template", {}).get("metadata", {}).get("annotations") or {}).get("checksum/config")
@@ -351,6 +416,9 @@ def main():
                 if relay is not None:
                     check_ports(f"{tag}, {v}", relay, docs, kind)
                     check_declared_used(f"{tag}, {v}", relay)
+                    check_ignore_errors_scope(f"{tag}, {v}", relay, chart)
+                    if chart == IGNORE_ERRORS_CHARTS[0] and name == chart and label == "defaults" and v == v3:
+                        ignore_errors_controls(relay)
                 if forbidden:
                     before = checksum(docs, kind)
                     changed, err = render(helm, root, chart, [*args, "--set", CHANGE])

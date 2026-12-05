@@ -1,0 +1,61 @@
+# GET /sandbox-verdict (tests/sandbox-verdict-docker.py): the handler this checkout renders, on the ClickHouse the
+# platform runs (26.10.3.7), called as sandbox-reader over HTTP with planted rows. Every verdict branch with an
+# explicit expected verdict and reason list (pass, pending, fail, declared_missing, unit_mismatch, kind_mismatch,
+# undeclared_metric, health_missing, health_not_ok, counter gaps, invalid_request, a malformed parameter as an HTTP
+# error), exactly one row each time and valid against files/sandbox-verdict.openapi.yaml; runs and services
+# isolated; sandbox-reader's grant scope, the row filter that shows it only krateo.usage.* histogram rows, and the
+# sandbox_reader profile's limits.
+#
+# The two Python libraries are pinned (jsonschema 4.23.0, openapi-spec-validator 0.7.1). A separate workflow, like
+# check-clickhouse-users: lint.yaml is the org-wide canonical chart lint.
+
+name: check-sandbox-verdict
+
+on:
+  pull_request:
+    paths:
+      - "charts/krateo-observability/**"
+      - "tests/sandbox-verdict-docker.py"
+      - "tests/vendored.py"
+      - "tests/fixtures/otel_logs.sql"
+      - "tests/fixtures/otel_traces.sql"
+      - "tests/fixtures/krateo_audit.sql"
+      - ".github/workflows/check-sandbox-verdict.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "charts/krateo-observability/**"
+      - "tests/sandbox-verdict-docker.py"
+      - "tests/vendored.py"
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  verdict:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install the pinned Python libraries
+        run: pip install --quiet pyyaml jsonschema==4.23.0 openapi-spec-validator==0.7.1
+      - name: The test's own helpers
+        run: python3 -I tests/sandbox-verdict-docker.py --self-test
+      - name: The handler on ClickHouse 26.10.3.7
+        run: python3 tests/sandbox-verdict-docker.py .

@@ -65,6 +65,10 @@ upstream rendered the ConfigMap.
 */}}
 {{- define "otel-collector-daemonset.collectorConfig" -}}
 {{- $ctx := deepCopy . }}
+{{- /* config.krateoGateway is this chart's own key, not a collector setting: read it, and take it out of
+       the copy upstream builds the config from. */}}
+{{- $gw := $ctx.Values.config.krateoGateway | default dict }}
+{{- $_ := unset $ctx.Values.config "krateoGateway" }}
 {{- $drops := include "otel-collector-daemonset.upstreamDefaultsNotRun" . | fromYamlArray }}
 {{- /* Pipelines first, so a receiver named only by a default pipeline left out here counts as
        unused; then receivers and extensions. */}}
@@ -100,13 +104,97 @@ upstream rendered the ConfigMap.
   {{- end }}
 {{- end }}
 {{- end }}
-{{- if eq $ctx.Values.mode "daemonset" }}
-{{- include "opentelemetry-collector.daemonsetConfig" $ctx }}
-{{- else if eq $ctx.Values.mode "deployment" }}
-{{- include "otel-collector-daemonset.childConfig" $ctx }}
-{{- else }}
-{{- include "opentelemetry-collector.deploymentConfig" $ctx }}
+{{- if $gw.forwardOnly }}
+{{- if not $gw.endpoint }}
+{{- fail "opentelemetry-collector.config.krateoGateway.forwardOnly is set but krateoGateway.endpoint is empty: a forward-only collector has nowhere to send. Set the endpoint, or clear forwardOnly." }}
 {{- end }}
+{{- $presets := $ctx.Values.presets | default dict }}
+{{- $on := list }}
+{{- range $p := list "logsCollection" "hostMetrics" "kubeletMetrics" }}
+  {{- if (index $presets $p | default dict).enabled }}{{ $on = append $on $p }}{{ end }}
+{{- end }}
+{{- if $on }}
+{{- fail (printf "opentelemetry-collector.config.krateoGateway.forwardOnly is set and presets %s are enabled: they feed logs or read the node, and a forward-only collector keeps only a metrics pipeline to the gateway. Set opentelemetry-collector.presets.<name>.enabled to false." (join ", " $on)) }}
+{{- end }}
+{{- range $e := ($ctx.Values.extraEnvs | default list) }}
+{{- if has ($e.name | default "") (list "CH_USERNAME" "CH_PASSWORD") }}
+{{- fail (printf "opentelemetry-collector.config.krateoGateway.forwardOnly is set and extraEnvs still carries %s, which reads a Secret (otel-clickhouse-credentials) a sandbox run namespace does not have, and a forward-only collector writes to no ClickHouse. Set opentelemetry-collector.extraEnvs to []." $e.name) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $base := "" }}
+{{- if eq $ctx.Values.mode "daemonset" }}
+{{- $base = include "opentelemetry-collector.daemonsetConfig" $ctx }}
+{{- else if eq $ctx.Values.mode "deployment" }}
+{{- $base = include "otel-collector-daemonset.childConfig" $ctx }}
+{{- else }}
+{{- $base = include "opentelemetry-collector.deploymentConfig" $ctx }}
+{{- end }}
+{{- if and (not $gw.endpoint) $gw.runId }}
+{{- fail "opentelemetry-collector.config.krateoGateway.runId is set but krateoGateway.endpoint is empty: the run id is stamped only on what is forwarded to the gateway. Set the endpoint, or clear the run id." }}
+{{- end }}
+{{- if $gw.endpoint }}
+{{- include "otel-collector-daemonset.withGateway" (dict "config" $base "gw" $gw) }}
+{{- else }}
+{{- $base }}
+{{- end }}
+{{- end }}
+
+{{/*
+FORWARDING TO THE HOST GATEWAY (0.1.46), only while config.krateoGateway.endpoint is set (default empty:
+nothing here is rendered, and the ConfigMap is byte for byte what 0.1.43 rendered). Takes the finished
+config and adds, for METRICS ONLY:
+  - exporter otlp/gateway: OTLP/gRPC to the host's otel-collector-gateway (a replicated Service,
+    krateo-otel-gateway.krateo-system.svc:4317), plaintext (in-cluster), with a bounded queue and retry;
+  - processor resource/sandbox-run-id, only when krateoGateway.runId is set: UPSERTS the resource attribute
+    krateo.sandbox.run_id, so what the adapter sent never decides it (the sandbox provisioner sets the value);
+  - pipeline metrics/gateway: the otlp receiver -> memory_limiter, the run id processor, batch ->
+    otlp/gateway. A pipeline of its own, so the child's own `metrics` pipeline (its ClickHouse rows,
+    k8sattributes) is unchanged and the run id lands only on what leaves the cluster. Logs and traces
+    are never forwarded.
+FORWARD-ONLY (krateoGateway.forwardOnly: true, needs the endpoint): the per-run sandbox collector. It writes to NO
+ClickHouse: the config keeps the otlp/gateway exporter only and one pipeline, metrics (otlp -> memory_limiter,
+run id, batch -> otlp/gateway); no logs, traces or audit pipeline, no clickhouse* exporter (so none that needs the
+host's credentials), and the presets that feed logs or read the node fail the render.
+The gateway, not this collector, is the trust boundary: it deletes a sender-set krateo.tenant and
+checks the run id against the namespace it came from (docs/gateway.md).
+*/}}
+{{- define "otel-collector-daemonset.withGateway" -}}
+{{- $cfg := .config | fromYaml }}
+{{- if hasKey $cfg "Error" }}{{ fail (printf "krateoGateway: the collector config does not parse: %s" $cfg.Error) }}{{ end }}
+{{- $gw := .gw }}
+{{- $insecure := true }}
+{{- if hasKey $gw "insecure" }}{{ $insecure = $gw.insecure }}{{ end }}
+{{- $exporters := $cfg.exporters | default dict }}
+{{- $_ := set $exporters "otlp/gateway" (dict
+      "endpoint" $gw.endpoint
+      "tls" (dict "insecure" $insecure)
+      "timeout" "10s"
+      "retry_on_failure" (dict "enabled" true "initial_interval" "5s" "max_interval" "30s" "max_elapsed_time" "300s")
+      "sending_queue" (dict "enabled" true "queue_size" 1000)) }}
+{{- if $gw.forwardOnly }}
+{{- /* FORWARD-ONLY: nothing else is exported. Every exporter but otlp/gateway goes (all clickhouse*). */}}
+{{- $exporters = dict "otlp/gateway" (index $exporters "otlp/gateway") }}
+{{- end }}
+{{- $_ := set $cfg "exporters" $exporters }}
+{{- $processors := $cfg.processors | default dict }}
+{{- $list := list "memory_limiter" }}
+{{- if $gw.runId }}
+{{- $_ := set $processors "resource/sandbox-run-id" (dict "attributes" (list (dict "key" "krateo.sandbox.run_id" "value" (toString $gw.runId) "action" "upsert"))) }}
+{{- $list = append $list "resource/sandbox-run-id" }}
+{{- end }}
+{{- $list = append $list "batch" }}
+{{- $_ := set $cfg "processors" $processors }}
+{{- $pipelines := $cfg.service.pipelines | default dict }}
+{{- if $gw.forwardOnly }}
+{{- /* One pipeline, named metrics: otlp in, otlp/gateway out. No logs, traces or audit pipeline, and none
+       of the default pipelines (they all name a clickhouse exporter). */}}
+{{- $_ := set $cfg "receivers" (dict "otlp" (index ($cfg.receivers | default dict) "otlp")) }}
+{{- $_ := set $cfg.service "pipelines" (dict "metrics" (dict "receivers" (list "otlp") "processors" $list "exporters" (list "otlp/gateway"))) }}
+{{- else }}
+{{- $_ := set $pipelines "metrics/gateway" (dict "receivers" (list "otlp") "processors" $list "exporters" (list "otlp/gateway")) }}
+{{- end }}
+{{- toYaml $cfg }}
 {{- end }}
 
 {{/*

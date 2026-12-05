@@ -120,6 +120,12 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
+  check-billing-views:
+    needs: resolve
+    uses: ./.github/workflows/check-billing-views.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
   check-browser-resource:
     needs: resolve
     uses: ./.github/workflows/check-browser-resource.yaml
@@ -228,6 +234,12 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
+  check-otel-gateway-e2e:
+    needs: resolve
+    uses: ./.github/workflows/check-otel-gateway-e2e.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
   check-llm-usage-writer:
     needs: resolve
     uses: ./.github/workflows/check-llm-usage-writer.yaml
@@ -261,6 +273,12 @@ jobs:
   check-run-to-completion-readiness:
     needs: resolve
     uses: ./.github/workflows/check-run-to-completion-readiness.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-sandbox-verdict:
+    needs: resolve
+    uses: ./.github/workflows/check-sandbox-verdict.yaml
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
@@ -354,6 +372,7 @@ jobs:
       - check-audit-collector
       - check-audit-reconcile-join
       - check-audit-verify
+      - check-billing-views
       - check-browser-resource
       - check-budget-ddl
       - check-certificate-expiry-alert
@@ -372,12 +391,14 @@ jobs:
       - check-gateway-refused-hop
       - check-helm4-render
       - check-hyperdx-mongo-credential
+      - check-otel-gateway-e2e
       - check-llm-usage-writer
       - check-otlp-log-routing
       - check-portal-rollups
       - check-public-text
       - check-retracted-versions
       - check-run-to-completion-readiness
+      - check-sandbox-verdict
       - check-sli-span-metrics
       - check-slo-dashboard
       - check-slo-defaults

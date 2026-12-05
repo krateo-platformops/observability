@@ -325,7 +325,27 @@ type: application
 # cluster-scoped and owned by the release that created it, so a second daemonset-mode release or a class made
 # by someone else fails create: true; set create: false and name the existing class. A value change on the
 # existing object (update in place); the DaemonSet does not roll.
-version: 0.1.45
+# 0.1.46: optional forwarding of METRICS to the host's otel-collector-gateway. New value
+# opentelemetry-collector.config.krateoGateway {endpoint, runId, insecure}: with endpoint empty (the
+# default) nothing changes, and the rendered ConfigMap is byte for byte 0.1.45's, so no pod rolls. With
+# the endpoint set (a child cluster: krateo-otel-gateway.krateo-system.svc:4317, the host Service the platform
+# replicates into it) the config gains an otlp/gateway exporter and a metrics/gateway pipeline (otlp ->
+# memory_limiter, resource/sandbox-run-id, batch -> otlp/gateway); runId, when set, is UPSERTED as
+# krateo.sandbox.run_id on what is forwarded, never on the child's own rows. Logs and traces are not
+# forwarded. runId without endpoint fails the render. tests/collector-gateway-render.py.
+# Also in 0.1.46: krateoGateway.forwardOnly (default false, no change to any render without it), for the per-run
+# sandbox collector, which must never write to a ClickHouse. true = the config keeps only the otlp/gateway exporter
+# and one `metrics` pipeline (otlp -> memory_limiter, run id, batch -> otlp/gateway); no clickhouse* exporter and no
+# logs, traces or audit pipeline (the gateway takes metrics only). Needs the endpoint, and the logsCollection,
+# hostMetrics and kubeletMetrics presets off and extraEnvs without the CH_USERNAME / CH_PASSWORD Secret reads (the
+# sandbox fixture sets extraEnvs: []), or the render fails.
+# 0.1.47: every METRICS pipeline writes through a second, named clickhouse exporter, clickhouse/metrics, whose
+# connection carries materialized_views_ignore_errors=1 (connection_params), so a metric insert no longer fails
+# when a materialized view on a metric table breaks (the billing views of krateo-observability 0.1.85). The logs,
+# traces and audit exporters are unchanged and do NOT carry it: a broken audit or trace view must still fail its
+# insert so the collector retries. Same user, same endpoint and retention; the metric tables are created by
+# clickhouse/metrics. Nothing else in the config changes.
+version: 0.1.47
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector
