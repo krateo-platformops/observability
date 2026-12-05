@@ -18,7 +18,7 @@ WITH spend AS
       AND b.tag_key = ''
       AND d.org = b.org
       AND (b.tenant  = '' OR d.tenant  = b.tenant)
-      AND (b.service = '' OR d.service = b.service)
+      AND (b.blueprint = '' OR d.blueprint = b.blueprint)
       AND d.currency = b.currency
       AND d.day >= if(b.period = 'daily', today(), toStartOfMonth(today()))
     GROUP BY b.budget_id
@@ -37,7 +37,7 @@ WITH spend AS
       AND d.tag_key = b.tag_key
       AND (b.tag_value = '' OR d.tag_value = b.tag_value)
       AND (b.tenant    = '' OR d.tenant   = b.tenant)
-      AND (b.service   = '' OR d.service  = b.service)
+      AND (b.blueprint = '' OR d.blueprint = b.blueprint)
       AND d.currency = b.currency
       AND d.day >= if(b.period = 'daily', today(), toStartOfMonth(today()))
     GROUP BY b.budget_id
@@ -46,7 +46,7 @@ SELECT
     b.budget_id,
     b.org,
     b.tenant,
-    b.service,
+    b.blueprint,
     b.tag_key,
     b.tag_value,
     b.period,

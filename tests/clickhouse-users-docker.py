@@ -149,20 +149,20 @@ STARTUP_SCRIPTS = {"throw_on_error": False,
                    "scripts": [{"query": "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic"}]}
 # cmp-usage-collector's own DDL (internal/health/clickhouse.go TableDDL), for cmp.health_records.
 HEALTH_DDL = ("CREATE TABLE IF NOT EXISTS cmp.health_records ( record_id String, org LowCardinality(String),"
-              " tenant LowCardinality(String), service LowCardinality(String), component LowCardinality(String),"
+              " tenant LowCardinality(String), blueprint LowCardinality(String), component LowCardinality(String),"
               " status Enum8('OK' = 1, 'Warning' = 2, 'Critical' = 3, 'Unknown' = 4), reason String,"
               " checked_at DateTime64(3, 'UTC') DEFAULT now64(3)) ENGINE = ReplacingMergeTree(checked_at)"
-              " PARTITION BY toYYYYMM(checked_at) ORDER BY (org, tenant, service, component, record_id)")
+              " PARTITION BY toYYYYMM(checked_at) ORDER BY (org, tenant, blueprint, component, record_id)")
 # showback's own DDL (krateo-platformops/showback ddl/001_usage_records.sql at dd56c3b, {{database}} =
 # showback). The showback component creates `showback` and this table; the platform does not.
 SHOWBACK_DDL = ("CREATE TABLE IF NOT EXISTS showback.usage_records ( record_id String, org LowCardinality(String),"
-                " tenant LowCardinality(String), service LowCardinality(String), resource_id String,"
+                " tenant LowCardinality(String), blueprint LowCardinality(String), resource_id String,"
                 " metric LowCardinality(String), quantity Float64, unit LowCardinality(String),"
                 " window_start DateTime64(3, 'UTC'), window_end DateTime64(3, 'UTC'),"
                 " tags Map(LowCardinality(String), String), source LowCardinality(String) DEFAULT 'adapter',"
                 " ingested_at DateTime64(3, 'UTC') DEFAULT now64(3)) ENGINE = ReplacingMergeTree(ingested_at)"
                 " PARTITION BY toYYYYMM(window_start)"
-                " ORDER BY (org, tenant, service, metric, resource_id, window_start, record_id)")
+                " ORDER BY (org, tenant, blueprint, metric, resource_id, window_start, record_id)")
 # `default`'s future hash: a Secret and an env variable, no users.default entry yet.
 DEFAULT_PW = ("CLICKHOUSE_USER_DEFAULT_SHA256", "clickhouse-default-password")
 # Single system tables a user may read, per user; never system.* wholesale.
@@ -478,7 +478,7 @@ def check_usage_collector(port, name, k):
           f"[ch] {u}: SHOW GRANTS is exactly 'GRANT INSERT, CREATE TABLE ON cmp.health_records TO usage_collector'")
     check(ch(port, HEALTH_DDL, u, k)[0], f"[ch] {u}: CREATE TABLE IF NOT EXISTS cmp.health_records (the collector's DDL)")
     check(ch(port, HEALTH_DDL, u, k)[0], f"[ch] {u}: the same CREATE TABLE IF NOT EXISTS again, on the existing table")
-    row = '{"record_id":"r1","org":"o","tenant":"t","service":"s","component":"c","status":"OK","reason":""}'
+    row = '{"record_id":"r1","org":"o","tenant":"t","blueprint":"s","component":"c","status":"OK","reason":""}'
     check(ch(port, "INSERT INTO cmp.health_records FORMAT JSONEachRow\n" + row, u, k)[0],
           f"[ch] {u}: INSERT INTO cmp.health_records")
     check(ch(port, "INSERT INTO health_records FORMAT JSONEachRow\n" + row, u, k, database="cmp")[0],
@@ -638,7 +638,7 @@ def check_analyst_contract(port, name, k):
                 "CREATE TABLE cmp.other (x UInt8) ENGINE = MergeTree ORDER BY x",
                 "CREATE TABLE showback.other (x UInt8) ENGINE = MergeTree ORDER BY x",
                 "INSERT INTO cmp.other VALUES (1)", "INSERT INTO showback.other VALUES (1)",
-                "INSERT INTO showback.usage_records (record_id, org, tenant, service, resource_id, metric, quantity,"
+                "INSERT INTO showback.usage_records (record_id, org, tenant, blueprint, resource_id, metric, quantity,"
                 " unit, window_start, window_end) VALUES ('u1', 'o', 't', 's', 'r', 'cpu', 1.5, 'core_h',"
                 " '2026-11-16 00:00:00', '2026-11-16 01:00:00')"):
         check(ch(port, sql)[0], f"[ch] (setup, as default) {sql[:70]}")
@@ -661,8 +661,8 @@ def check_analyst_contract(port, name, k):
                       for p in ("INSERT", "ALTER", "ALTER DELETE", "ALTER UPDATE", "DROP TABLE", "TRUNCATE",
                                 "OPTIMIZE", "CREATE TABLE")):
         check(ch(port, f"CHECK GRANT {g}", u, k) == (True, "1" if allowed else "0"), f"[ch] {u}: CHECK GRANT {g} = {int(allowed)}")
-    row = {"cmp.health_records": '{"record_id":"x","org":"o","tenant":"t","service":"s","component":"c","status":"OK","reason":""}',
-           "showback.usage_records": '{"record_id":"x","org":"o","tenant":"t","service":"s","resource_id":"r","metric":"m",'
+    row = {"cmp.health_records": '{"record_id":"x","org":"o","tenant":"t","blueprint":"s","component":"c","status":"OK","reason":""}',
+           "showback.usage_records": '{"record_id":"x","org":"o","tenant":"t","blueprint":"s","resource_id":"r","metric":"m",'
                                      '"quantity":1,"unit":"u","window_start":"2026-11-16 00:00:00","window_end":"2026-11-16 01:00:00"}'}
     refused = [(sql, what) for t in ("cmp.health_records", "showback.usage_records") for sql, what in (
         (f"INSERT INTO {t} FORMAT JSONEachRow\n{row[t]}", f"INSERT into {t}"),
