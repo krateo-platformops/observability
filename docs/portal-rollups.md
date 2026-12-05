@@ -79,11 +79,14 @@ FROM (
     WHERE minute >= toStartOfMinute(now() - INTERVAL {iv}) + INTERVAL 1 MINUTE
     GROUP BY service, msg
     UNION ALL
-    SELECT ServiceName AS service, msg160 AS msg, count() AS n, max(Timestamp) AS last
-    FROM krateo_portal_log_stream
-    WHERE lvl = 'ERROR'
-      AND TimestampTime > now() - INTERVAL {iv}
-      AND TimestampTime < toStartOfMinute(now() - INTERVAL {iv}) + INTERVAL 1 MINUTE
+    SELECT service, msg, count() AS n, max(ts) AS last
+    FROM (
+        SELECT ServiceName AS service, msg160 AS msg, Timestamp AS ts
+        FROM krateo_portal_log_stream
+        WHERE lvl = 'ERROR'
+          AND TimestampTime > now() - INTERVAL {iv}
+          AND TimestampTime < toStartOfMinute(now() - INTERVAL {iv}) + INTERVAL 1 MINUTE
+    )
     GROUP BY service, msg
 )
 GROUP BY service, msg
@@ -104,11 +107,14 @@ FROM (
     WHERE minute >= toStartOfMinute(now() - INTERVAL {iv}) + INTERVAL 1 MINUTE
     GROUP BY service, msg
     UNION ALL
-    SELECT ServiceName AS service, msg160 AS msg, count() AS n
-    FROM krateo_portal_log_stream
-    WHERE lvl = 'ERROR'
-      AND TimestampTime > now() - INTERVAL {iv}
-      AND TimestampTime < toStartOfMinute(now() - INTERVAL {iv}) + INTERVAL 1 MINUTE
+    SELECT service, msg, count() AS n
+    FROM (
+        SELECT ServiceName AS service, msg160 AS msg
+        FROM krateo_portal_log_stream
+        WHERE lvl = 'ERROR'
+          AND TimestampTime > now() - INTERVAL {iv}
+          AND TimestampTime < toStartOfMinute(now() - INTERVAL {iv}) + INTERVAL 1 MINUTE
+    )
     GROUP BY service, msg
 )
 FORMAT JSON
@@ -128,9 +134,9 @@ bucket boundary, so no source read is needed.
 
 <!-- stage: usage -->
 ```sql
-SELECT toUnixTimestamp(t) AS ts, round(avgIf(v, m='cpu'), 2) AS cpu_cores, round(avgIf(v, m='mem')/1073741824, 2) AS mem_gib
+SELECT toUnixTimestamp(t) AS ts, round(avgIf(vt, m='cpu'), 2) AS cpu_cores, round(avgIf(vt, m='mem')/1073741824, 2) AS mem_gib
 FROM (
-    SELECT t, s, m, sum(v) AS v
+    SELECT t, s, m, sum(v) AS vt
     FROM (
         SELECT toStartOfInterval(minute, INTERVAL {bk}) AS t, minute AS s, ns, pod, m, sum(sum_v) / sum(n) AS v
         FROM krateo_portal_usage_1m
