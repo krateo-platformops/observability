@@ -105,6 +105,10 @@ opentelemetry-collector:
     create: false
     existingName: '{{ include "otel-collector-gateway.configMapName" . }}'
   enableConfigChecksumAnnotation: false
+  # FIXED POD LABEL (a contract, docs/gateway.md): a run namespace's NetworkPolicy egress rule selects the gateway by it,
+  # because the release name is not a contract. It is a pod label only: the Service selector stays name + instance.
+  podLabels:
+    app.kubernetes.io/component: krateo-otel-gateway
   podAnnotations:
     checksum/config: '{{ include "otel-collector-gateway.configMap" . | sha256sum }}'
   config:

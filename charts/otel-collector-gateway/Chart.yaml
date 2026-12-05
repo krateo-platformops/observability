@@ -22,7 +22,10 @@ type: application
 # child collector sets otel-collector-daemonset's config.krateoGateway.endpoint (0.1.46) and the host Service is
 # replicated into the child. Needs a ClickHouse user with INSERT on the three otel_metrics tables:
 # krateo-observability 0.1.85's gateway-writer, Secret gateway-writer. See docs/gateway.md.
-version: 0.1.0
+# 0.1.1: the collector pods carry the fixed label app.kubernetes.io/component: krateo-otel-gateway (podLabels), so a run
+# namespace's NetworkPolicy egress rule can select the gateway without knowing the release name. A contract: it changes
+# only with a major version. The Service selector is unchanged. No other change.
+version: 0.1.1
 # The collector this chart renders: keep equal to the other collector charts' appVersion.
 appVersion: "0.158.0"
 dependencies:

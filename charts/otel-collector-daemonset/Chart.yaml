@@ -345,7 +345,14 @@ type: application
 # traces and audit exporters are unchanged and do NOT carry it: a broken audit or trace view must still fail its
 # insert so the collector retries. Same user, same endpoint and retention; the metric tables are created by
 # clickhouse/metrics. Nothing else in the config changes.
-version: 0.1.47
+# 0.1.48: forwardOnly renders no cluster-scoped object. The per-run sandbox collector used the upstream
+# presets.kubernetesAttributes (on by default) and clusterRole.create, which render a ClusterRole and a
+# ClusterRoleBinding named after the release; the forward-only pipeline uses no k8sattributes, same-named cluster objects
+# collide across concurrent runs, and a namespace delete leaves them behind. A parent chart cannot change a subchart's
+# values, so the render FAILS when forwardOnly is set and either value is true, naming both to set to false
+# (opentelemetry-collector.presets.kubernetesAttributes.enabled and opentelemetry-collector.clusterRole.create).
+# tests/fixtures/collector-sandbox-values.yaml sets both. A forwardOnly install that left one on now fails to render.
+version: 0.1.48
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector

@@ -172,6 +172,13 @@ def main():
     svc = next(d for d in docs if d["kind"] == "Service")
     check(svc["metadata"]["name"] == "krateo-otel-gateway" and svc["metadata"]["namespace"] == "krateo-system"
           and sorted(p["port"] for p in svc["spec"]["ports"]) == [4317, 4318], "Service krateo-otel-gateway, krateo-system, 4317 and 4318")
+    pod_labels = dep["spec"]["template"]["metadata"]["labels"]
+    check(pod_labels.get("app.kubernetes.io/component") == "krateo-otel-gateway",
+          f"the pod template carries the fixed label app.kubernetes.io/component=krateo-otel-gateway ({pod_labels.get('app.kubernetes.io/component')!r})")
+    sel = svc["spec"]["selector"]
+    check(sel == {"app.kubernetes.io/name": "opentelemetry-collector", "app.kubernetes.io/instance": "gw", "component": "standalone-collector"},
+          f"the Service selector is unchanged: name, instance and component=standalone-collector, not the new label ({sel})")
+    check(dep["spec"]["selector"]["matchLabels"] == sel, "the Deployment selector equals the Service selector (the label is not in it)")
     role = next(d for d in docs if d["kind"] == "ClusterRole")
     check(rules_ok(role), "the ClusterRole is get/list/watch on pods and namespaces only")
     bad = copy.deepcopy(role)

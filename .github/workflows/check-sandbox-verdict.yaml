@@ -16,6 +16,9 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/sandbox-verdict-docker.py"
+      - "tests/sandbox-verdict-fixture-docker.py"
+      - "tests/fixtures/sandbox-verdict-clickhouse/**"
+      - "hack/gen-sandbox-verdict-fixture.py"
       - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
       - "tests/fixtures/otel_traces.sql"
@@ -26,6 +29,9 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/sandbox-verdict-docker.py"
+      - "tests/sandbox-verdict-fixture-docker.py"
+      - "tests/fixtures/sandbox-verdict-clickhouse/**"
+      - "hack/gen-sandbox-verdict-fixture.py"
       - "tests/vendored.py"
   workflow_dispatch:
   workflow_call:
@@ -59,3 +65,9 @@ jobs:
         run: python3 -I tests/sandbox-verdict-docker.py --self-test
       - name: The handler on ClickHouse 26.10.3.7
         run: python3 tests/sandbox-verdict-docker.py .
+      - name: The consumer fixture matches the chart's render
+        if: ${{ !cancelled() }}
+        run: python3 hack/gen-sandbox-verdict-fixture.py --check .
+      - name: The consumer fixture answers /sandbox-verdict as sandbox-reader
+        if: ${{ !cancelled() }}
+        run: python3 tests/sandbox-verdict-fixture-docker.py .
