@@ -9,7 +9,7 @@ Checked:
   1. The default render, the render with auditCollector on and the child-mode render are byte for
      byte the render of the base revision (BASE_REF, default origin/main): nothing the preset adds
      reaches an existing install. The one exception is a change this revision declares (INTENDED_ADDED:
-     the exact lines it may add, nothing removed). Skipped, loudly, when the base IS this revision (a push to main).
+     the exact lines it may add and remove). Skipped, loudly, when the base IS this revision (a push to main).
   2. namespaceOverride reaches EVERY namespaced object, found by walking the render and not by a list
      of names, so a template added later cannot be forgotten: with the shipper on (exactly the three
      objects, nothing cluster-scoped), and with the node agent on, auditCollector on and both
@@ -176,30 +176,13 @@ def base_chart(root, tmp):
     return Chart(dest / CHART)
 
 
-# The render changes this revision INTENDS against its base, declared here and nowhere else. Each entry
-# is the exact multiset of lines the diff may ADD for that render; nothing may be removed and nothing else
-# may be added, so any other drift still fails. An entry is the declaration of one change (otel-collector-
-# daemonset 0.1.44, the node agent's PriorityClass), not a switch: once the base has the change, the diff is
-# empty, the identity holds again, and the entry is dead text to delete. A render with no entry (child
+# The base (origin/main) already has 0.1.44's PriorityClass at 1000000000; 0.1.45 moves it to 999999999, one
+# below GKE's gmp-critical. So the diff is exactly one line replaced, in the two renders that include the
+# host agent. An entry is the declaration of one change, not a switch: once the base has the change, the diff is
+# empty, the identity holds again, and the entries are dead text to delete. A render with no entry (child
 # mode, whose values set priorityClassName "") stays strictly identical.
-PRIORITY_CLASS_ADDED = [
-    "---",
-    "# Source: otel-collector-daemonset/templates/priorityclass.yaml",
-    "apiVersion: scheduling.k8s.io/v1",
-    "kind: PriorityClass",
-    "metadata:",
-    "  name: krateo-node-agent",
-    "  labels:",
-    "    app.kubernetes.io/name: otel-collector-daemonset",
-    "    app.kubernetes.io/instance: ds",
-    "    app.kubernetes.io/managed-by: Helm",
-    "value: 1000000000",
-    "globalDefault: false",
-    "preemptionPolicy: PreemptLowerPriority",
-    'description: "Krateo node agents (the OpenTelemetry collector DaemonSet): above ordinary workloads so a full node preempts one to seat the agent; below the system classes."',
-    '      priorityClassName: "krateo-node-agent"',
-]
-INTENDED_ADDED = {"default values": PRIORITY_CLASS_ADDED, "auditCollector on": PRIORITY_CLASS_ADDED}
+INTENDED_ADDED = {"default values": ["value: 999999999"], "auditCollector on": ["value: 999999999"]}
+INTENDED_REMOVED = {"default values": ["value: 1000000000"], "auditCollector on": ["value: 1000000000"]}
 
 
 def test_identity(root, new, tmp):
@@ -219,16 +202,17 @@ def test_identity(root, new, tmp):
         added, removed = [l[1:] for l in diff if l[0] == "+"], [l[1:] for l in diff if l[0] == "-"]
         expected = INTENDED_ADDED.get(label, [])
         identical = rendered and not diff
-        declared = rendered and not removed and sorted(added) == sorted(expected) and bool(expected)
+        expected_removed = INTENDED_REMOVED.get(label, [])
+        declared = rendered and sorted(removed) == sorted(expected_removed) and sorted(added) == sorted(expected) and bool(expected)
         if identical:
             check(lines > 100, f"{label}: the render is byte for byte the base revision's ({lines} lines; base rc={a.returncode}, new rc={b.returncode})")
         else:
-            check(declared and lines > 100, f"{label}: the render is the base revision's plus exactly the {len(expected)} declared added lines, nothing removed "
+            check(declared and lines > 100, f"{label}: the render is the base revision's with exactly the {len(expected)} declared added and {len(expected_removed)} declared removed lines "
                   f"({lines} base lines; added {len(added)}, removed {len(removed)}; base rc={a.returncode}, new rc={b.returncode})")
         if not (identical or declared) and rendered:
             for l in diff[:30]:
                 print("      " + l)
-            print(f"      unexpected added: {[l for l in added if l not in expected][:5]}; declared but missing: {[l for l in expected if l not in added][:5]}")
+            print(f"      unexpected added: {[l for l in added if l not in expected][:5]}; declared but missing: {[l for l in expected if l not in added][:5]}; removed: {removed[:5]}")
         if not rendered:
             print(f"      base: {a.stderr.strip()[:200]} / new: {b.stderr.strip()[:200]}")
 
