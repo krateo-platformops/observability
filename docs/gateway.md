@@ -128,7 +128,9 @@ only when the adapter has not set them; a gRPC exporter uses `:4317`. The collec
 The rendered config then has the `otlp/gateway` exporter and nothing else: no `clickhouse*` exporter (so nothing that
 needs the host ClickHouse's credentials), one `metrics` pipeline (otlp, memory limiter, run id, batch, `otlp/gateway`)
 and no logs, traces or audit pipeline, because the gateway takes metrics only and logs or traces sent to the collector
-are dropped. The `logsCollection`, `hostMetrics` and `kubeletMetrics` presets must be off, and `forwardOnly` without an
+are dropped. The `logsCollection`, `hostMetrics` and `kubeletMetrics` presets must be off, `extraEnvs` must be `[]` (the
+default ones read the Secret `otel-clickhouse-credentials`, which a run namespace does not have, and the pod would not
+start; the render refuses them), and `forwardOnly` without an
 `endpoint` fails the render. Without the flag (the vcluster child shape above) the collector keeps writing its own logs
 and metrics to the child's ClickHouse and adds the `metrics/gateway` pipeline. A runner that installs the chart without
 the flag gets a collector that dials the host ClickHouse with the default credentials and crashes.
