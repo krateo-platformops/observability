@@ -13,7 +13,11 @@ opentelemetry-collector:
     logsCollection: {enabled: false}
     hostMetrics: {enabled: false}
     kubeletMetrics: {enabled: false}
+    # forward-only uses no k8sattributes: no ClusterRole or ClusterRoleBinding named after the release (cluster-scoped
+    # objects collide across concurrent runs and outlive the run namespace); the render fails if either is left on
+    kubernetesAttributes: {enabled: false}
   clusterRole:
+    create: false
     rules: []
   # no ClickHouse credentials: forward-only, so nothing reads the Secret otel-clickhouse-credentials (a run namespace has none)
   extraEnvs: []

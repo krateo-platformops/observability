@@ -183,6 +183,30 @@ def main():
         check("CH_USERNAME" not in envs and "CH_PASSWORD" not in envs and "otel-clickhouse-credentials" not in r_sbx.stdout,
               f"the sandbox Deployment reads no ClickHouse Secret ({envs})")
 
+    print("== 9. forward-only renders no cluster-scoped object")
+    if r_sbx.returncode == 0:
+        objs = [d for d in yaml.safe_load_all(r_sbx.stdout) if d]
+        kinds = sorted(d["kind"] for d in objs)
+        cluster_kinds = {"ClusterRole", "ClusterRoleBinding", "PriorityClass", "Namespace", "CustomResourceDefinition",
+                         "StorageClass", "PersistentVolume", "IngressClass", "MutatingWebhookConfiguration", "ValidatingWebhookConfiguration"}
+        check(not [k for k in kinds if k in cluster_kinds], f"the sandbox fixture renders no cluster-scoped kind ({kinds})")
+        check(all(d["metadata"].get("namespace") == "bp-sbx-r1" for d in objs),
+              "every rendered object is namespaced, in the run namespace bp-sbx-r1: "
+              f"{[d['kind'] + '/' + d['metadata']['name'] for d in objs if d['metadata'].get('namespace') != 'bp-sbx-r1']} are not")
+    for val, other in (("presets.kubernetesAttributes.enabled", "clusterRole.create"), ("clusterRole.create", "presets.kubernetesAttributes.enabled")):
+        r_cl = sbx_render(*sbx, "--set", f"opentelemetry-collector.{val}=true")
+        err = r_cl.stderr
+        check(r_cl.returncode != 0 and "forwardOnly is set" in err and f"opentelemetry-collector.{val} is true" in err
+              and "opentelemetry-collector.presets.kubernetesAttributes.enabled to false" in err
+              and "opentelemetry-collector.clusterRole.create to false" in err,
+              f"forwardOnly with {val} left on fails the render and names both values to set to false")
+    r_cl = sbx_render(*sbx, "--set", "opentelemetry-collector.clusterRole.create=true", "--set", "opentelemetry-collector.presets.kubernetesAttributes.enabled=true")
+    check(r_cl.returncode != 0 and "presets.kubernetesAttributes.enabled and opentelemetry-collector.clusterRole.create is true" in r_cl.stderr,
+          "both left on: the message names both")
+    r_noforward = sbx_render("-f", gw, "--set", "opentelemetry-collector.fullnameOverride=sandbox-collector")
+    check(r_noforward.returncode == 0 and "kind: ClusterRole" in r_noforward.stdout,
+          "control: without forwardOnly the child shape still renders its ClusterRole (the guard is forward-only's)")
+
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0
 

@@ -21,6 +21,11 @@ so that tenant traffic cannot starve the platform's own telemetry: its own resou
   The name is fixed (`fullnameOverride`). the platform replicates it into each child (vcluster
   `networking.replicateServices.fromHost`) under the same name and namespace, so a child collector dials
   `krateo-otel-gateway.krateo-system.svc:4317`.
+- **Pod label** `app.kubernetes.io/component: krateo-otel-gateway` (otel-collector-gateway 0.1.1), fixed, on the
+  collector pods (`podLabels`, so it is on the pod template). A run namespace's NetworkPolicy egress rule selects the
+  gateway by it (with a namespaceSelector for the release namespace), because the release name is not a contract. It
+  will not change without a major version. The Service selector is unchanged (`app.kubernetes.io/name` and
+  `app.kubernetes.io/instance` and `component: standalone-collector`), so the label adds no selection to the Service.
 - **Tenant**: the host **namespace** the connection comes from carries it. The annotation `krateo.io/tenant-username`
   (always set; the source of truth) is read first, then the label `krateo.io/tenant-user` (set only for short plain
   usernames). The label `krateo.io/tenant` is a boolean marker (`"true"`) on host namespaces and is **not** read for the
@@ -113,7 +118,7 @@ A `runId` without an `endpoint` fails the render.
 
 The platform's sandbox runner installs release `sandbox-collector` of `otel-collector-daemonset` in the run namespace
 `bp-sbx-<runId>` on the host cluster itself, with `opentelemetry-collector.fullnameOverride: sandbox-collector`
-(`tests/fixtures/collector-sandbox-values.yaml`: the child gateway fixture plus that key, `priorityClassName: ""` and `forwardOnly`; without the
+(`tests/fixtures/collector-sandbox-values.yaml`: the child gateway fixture plus that key, `priorityClassName: ""`, `forwardOnly` and the two cluster-RBAC values below; without the
 key the subchart names the Service `<release>-opentelemetry-collector`). The Service is therefore `sandbox-collector` (4317, 4318) and the
 pod carries `app.kubernetes.io/name=opentelemetry-collector` and `app.kubernetes.io/instance=sandbox-collector`, which
 is what the third NetworkPolicy peer selects. The sandboxed adapter's endpoint is
@@ -127,6 +132,12 @@ only when the adapter has not set them; a gRPC exporter uses `:4317`. The collec
 defaults that value to the node agent's PriorityClass `krateo-node-agent`, which exists only in daemonset mode; any
 `mode: deployment` install (this collector, a vcluster child) must set it to the empty string or the render fails
 naming it. `tests/fixtures/collector-sandbox-values.yaml` sets it.
+
+**Required runner values, since otel-collector-daemonset 0.1.48: `opentelemetry-collector.presets.kubernetesAttributes.enabled: false`
+and `opentelemetry-collector.clusterRole.create: false`.** The upstream chart renders a ClusterRole and a ClusterRoleBinding named after
+the release from either one. The forward-only pipeline uses no k8sattributes, same-named cluster objects collide across concurrent runs, and
+deleting the run namespace leaves them behind. A parent chart cannot change a subchart's values, so with `forwardOnly: true` and either
+value on the render fails, naming both values to set to false. The sandbox fixture sets both, and its render holds only namespaced objects.
 
 **The sandbox collector is forward-only: it writes to no ClickHouse.** The runner sets
 `opentelemetry-collector.config.krateoGateway.forwardOnly: true` (with `endpoint` and `runId`; the fixture has all three).

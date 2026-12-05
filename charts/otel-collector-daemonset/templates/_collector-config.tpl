@@ -121,6 +121,12 @@ upstream rendered the ConfigMap.
 {{- fail (printf "opentelemetry-collector.config.krateoGateway.forwardOnly is set and extraEnvs still carries %s, which reads a Secret (otel-clickhouse-credentials) a sandbox run namespace does not have, and a forward-only collector writes to no ClickHouse. Set opentelemetry-collector.extraEnvs to []." $e.name) }}
 {{- end }}
 {{- end }}
+{{- $cluster := list }}
+{{- if (($presets).kubernetesAttributes | default dict).enabled }}{{ $cluster = append $cluster "presets.kubernetesAttributes.enabled" }}{{ end }}
+{{- if ($ctx.Values.clusterRole | default dict).create }}{{ $cluster = append $cluster "clusterRole.create" }}{{ end }}
+{{- if $cluster }}
+{{- fail (printf "opentelemetry-collector.config.krateoGateway.forwardOnly is set and opentelemetry-collector.%s is true: that renders a ClusterRole and ClusterRoleBinding named after the release, which a forward-only collector does not need (its pipeline uses no k8sattributes), which collide across concurrent runs and which a namespace delete leaves behind. Set opentelemetry-collector.presets.kubernetesAttributes.enabled to false and opentelemetry-collector.clusterRole.create to false." (join " and opentelemetry-collector." $cluster)) }}
+{{- end }}
 {{- end }}
 {{- $base := "" }}
 {{- if eq $ctx.Values.mode "daemonset" }}
