@@ -2,10 +2,10 @@
 """krateo-observability upgraded in place on kind: an older chart installed, data written, the new
 chart upgraded over it, and the data and wiring checked again. Written for 0.1.48 (clickstack 3.2.0,
 HyperDX 2.35.0) -> 0.1.49 (clickstack 3.5.0, HyperDX 2.39.1, dashboard provisioner left OFF), and
-now run for six old charts (0.1.45 first: usage-collector, ops-users, default-user, single-logger, mongo-memory), each with the changes its release implies (--expect-change NAME, below):
+now run for seven old charts (0.1.45 first: usage-collector, ops-users, default-user, single-logger, mongo-memory), each with the changes its release implies (--expect-change NAME, below):
 0.1.48 (--old-tag 2.35.0, none named: report only), 0.1.64 (--old-tag 2.39.1: default-user, single-logger,
 mongo-memory), 0.1.68 (--old-tag 2.46.0: single-logger, mongo-memory), 0.1.69 (--old-tag 2.46.0:
-single-logger, mongo-memory) and 0.1.72 (--old-tag 2.46.0: mongo-cache-default) -> the checkout (clickstack 3.8.0, HyperDX 2.46.0, dashboard provisioner on,
+single-logger, mongo-memory), 0.1.72 (--old-tag 2.46.0: mongo-cache-default) and 0.1.78 (--old-tag 2.46.0: none, --expect-no-restart) -> the checkout (clickstack 3.8.0, HyperDX 2.46.0, dashboard provisioner on,
 PromQL off).
 
 The whole stack runs as the platform runs it: this repo's clickhouse-operator and mongodb-operator

@@ -33,7 +33,7 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.78), release 0.1.80's full claim. Chart.yaml differs only in
+  6. With --old: against the previous release's render (0.1.79), release 0.1.80's full claim. Chart.yaml differs only in
      `version`. At the default values and with the extended tier, the ONLY object that differs is the ClickHouseCluster, and
      the only objects added are the Secrets gateway-writer, sandbox-reader and billing-mv-definer (username, password,
      password_sha256_hex) and clickhouse-sandbox-endpoint (server-url, username, password). In the ClickHouseCluster spec exactly these are new: the
@@ -245,7 +245,7 @@ def main():
           "control: setting the key to true is seen as true by this check")
 
     if a.old:
-        print(f"\n== 6. against the previous release, 0.1.78 ({a.old})")
+        print(f"\n== 6. against the previous release, 0.1.79 ({a.old})")
         old_chart = pathlib.Path(a.old)
         sets_by_tier = {"default": [], "extended": ["defaultAlerts.extended=true"]}
         renders = {}
@@ -434,7 +434,7 @@ def main():
         # Chart.yaml: only `version` differs in what helm reads (annotations included), and no template reads it.
         o_chart = yaml.safe_load((old_chart / "Chart.yaml").read_text())
         n_chart = yaml.safe_load((chart / "Chart.yaml").read_text())
-        check(o_chart["version"] == "0.1.78" and n_chart["version"] == "0.1.80", f"the versions are 0.1.78 -> 0.1.80 ({o_chart['version']} -> {n_chart['version']})")
+        check(o_chart["version"] == "0.1.79" and n_chart["version"] == "0.1.80", f"the versions are 0.1.79 -> 0.1.80 ({o_chart['version']} -> {n_chart['version']})")
         rest = lambda c: {k: v for k, v in c.items() if k != "version"}
         check(rest(o_chart) == rest(n_chart), "Chart.yaml differs only in `version` (annotations, dependencies, appVersion identical)")
         check(rest(o_chart) != {**rest(n_chart), "appVersion": "x"}, "control: this Chart.yaml comparison sees a changed field")

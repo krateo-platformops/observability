@@ -174,5 +174,5 @@ their rows.
 with the rendered users and startup scripts: the first start without the metric tables, the views after the
 tables exist, no backfill, the fields of every kind of row, the exclusions with their controls, idempotence after
 `OPTIMIZE ... FINAL`, health with latest-status semantics, ingestion with a broken metric target (and the audit side staying strict), and the definer's
-exact grants, its localhost-only networks and its refusals. `tests/clickstack-render.py` holds the render against 0.1.78 to exactly these
+exact grants, its localhost-only networks and its refusals. `tests/clickstack-render.py` holds the render against 0.1.79 to exactly these
 additions, and the kind upgrade suite names the change `billing-views`.
