@@ -72,6 +72,8 @@ After the upgrade it checks:
        portal-rollup ClickHouse (0.1.78, from any older release): the env variable CLICKHOUSE_USER_PORTAL_ROLLUP_SHA256 and the user
                      portal_rollup are added, and snowplow_reader's one GRANT gains SELECT on the five krateo_portal_* rollup tables
                      (at its end: name this BEFORE ops-users). The new variable rolls ClickHouse once;
+       showback-user ClickHouse (0.1.84, from any older release): the env variable CLICKHOUSE_USER_SHOWBACK_APP_SHA256 and the user
+                     showback_app are added, nothing else. The new variable rolls ClickHouse once;
        llm-usage-writer
                      ClickHouse (0.1.83, from any older release): the two env variables CLICKHOUSE_USER_LLM_USAGE_{WRITER,DDL}_SHA256 and the
                      users llm_usage_writer and llm_usage_ddl are added, and extraConfig.startup_scripts gains, after what it held,
@@ -138,7 +140,7 @@ SA = "krateo-clickstack"
 NEW_TAG = "2.46.0"  # clickstack 3.8.0's app version
 USERS = ["default", "app", "otelcollector", "sse_proxy", "snowplow_reader", "analyst", "mcp_reader",
          "nightly_reader", "audit_sealer", "audit_verifier", "otel_writer", "hyperdx", "slo_rollup",
-         "portal_rollup", "usage_collector", "llm_usage_writer", "llm_usage_ddl"]
+         "portal_rollup", "usage_collector", "llm_usage_writer", "llm_usage_ddl", "showback_app"]
 OPERATOR_USERS = {"operator"}  # created by the ClickHouse operator, not by this chart
 OTEL_LOGS_DDL = """CREATE TABLE IF NOT EXISTS default.otel_logs (
     Timestamp DateTime64(9) CODEC(Delta(8), ZSTD(1)),
@@ -902,6 +904,19 @@ def _strip_llm_usage_writer(old, new):
     return problems
 
 
+SHOWBACK_ENVS = ["CLICKHOUSE_USER_SHOWBACK_APP_SHA256"]
+SHOWBACK_USERS = ["showback_app"]
+
+
+def _strip_showback_user(old, new):
+    """0.1.84 (from any older release). ClickHouse gains the user showback_app and its password variable, nothing else (no
+    startup script: the showback service creates its own database). The new variable rolls ClickHouse once."""
+    problems = []
+    _strip_env(old, new, SHOWBACK_ENVS, problems)
+    _strip_users(old, new, SHOWBACK_USERS, problems)
+    return problems
+
+
 def _strip_ops_users(old, new):
     """0.1.57-0.1.64 (from before 0.1.48). Users chops, chlog-writer (env variables for both) and the passwordless
     exec_reader with its profile; portal_reader_snowplow's profile limits change value (same keys); snowplow_reader reads
@@ -924,6 +939,7 @@ def _strip_ops_users(old, new):
 
 # The allow-list of intended changes: name -> (the CR it touches, the function that checks and strips it).
 CHANGES = {
+    "showback-user": ("clickhouse", _strip_showback_user),
     "llm-usage-writer": ("clickhouse", _strip_llm_usage_writer),
     "portal-rollup": ("clickhouse", _strip_portal_rollup),
     "usage-collector": ("clickhouse", _strip_usage_collector),
@@ -1015,6 +1031,14 @@ def self_test():
         n["settings"]["extraUsersConfig"]["users"].update({u: {"grants": [{"query": "GRANT x"}]} for u in LLM_USAGE_USERS})
         sc = n["settings"].setdefault("extraConfig", {}).setdefault("startup_scripts", {"throw_on_error": False, "scripts": []})
         sc["scripts"] = sc["scripts"] + copy.deepcopy(LLM_USAGE_STARTUP)
+        fn(n)
+        return n
+    SB = ["showback-user"]
+
+    def with_sb(n, fn=lambda n: None):
+        n = copy.deepcopy(n)
+        n["containerTemplate"]["env"] += [{"name": e, "valueFrom": {}} for e in SHOWBACK_ENVS]
+        n["settings"]["extraUsersConfig"]["users"].update({u: {"grants": [{"query": "GRANT x"}]} for u in SHOWBACK_USERS})
         fn(n)
         return n
     ch47 = ch45_new(uc=True, ops=False)
@@ -1149,6 +1173,15 @@ def self_test():
         ("llm-usage-writer: only one of its two users", "clickhouse", ch47, with_llm(ch47, lambda n: n["settings"]["extraUsersConfig"]["users"].pop("llm_usage_ddl")), LU, False),
         ("llm-usage-writer: another user as well", "clickhouse", ch47, with_llm(ch47, lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), LU, False),
         ("llm-usage-writer: an unrelated field changed", "clickhouse", ch47, with_llm(ch47, lambda n: n.update({"replicas": 2})), LU, False),
+        ("showback-user: exactly its changes", "clickhouse", ch47, with_sb(ch47), SB, True),
+        ("showback-user: beside llm-usage-writer", "clickhouse", ch47, with_sb(with_llm(ch47)), SB + LU, True),
+        ("showback-user: not named", "clickhouse", ch47, with_sb(ch47), [], False),
+        ("showback-user: named, no change", "clickhouse", ch47, ch47, SB, False),
+        ("showback-user: the old spec already has it", "clickhouse", with_sb(ch47), with_sb(ch47), SB, False),
+        ("showback-user: the variable is missing", "clickhouse", ch47, with_sb(ch47, lambda n: n["containerTemplate"]["env"].pop()), SB, False),
+        ("showback-user: another user as well", "clickhouse", ch47, with_sb(ch47, lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), SB, False),
+        ("showback-user: a startup script as well", "clickhouse", ch47, with_sb(ch47, lambda n: n["settings"].setdefault("extraConfig", {}).update({"startup_scripts": {"scripts": [{"query": "SELECT 1"}]}})), SB, False),
+        ("showback-user: an unrelated field changed", "clickhouse", ch47, with_sb(ch47, lambda n: n.update({"replicas": 2})), SB, False),
         ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),
@@ -1284,7 +1317,7 @@ def main():
             check(before["cmp"] == "cmp\tAtomic", f"before: database cmp exists ({before['cmp'] or 'missing'})")
         have = [u for u in USERS if not ("usage-collector" in a.expect_change and u == "usage_collector")
                 and not (u == "portal_rollup" and "portal_rollup" not in before["users"] and not a.expect_no_restart)
-                and not (u in LLM_USAGE_USERS and u not in before["users"] and not a.expect_no_restart)]
+                and not (u in LLM_USAGE_USERS + SHOWBACK_USERS and u not in before["users"] and not a.expect_no_restart)]
         # portal_rollup (0.1.78) is absent from every older release; the report-only run (no flags) has no allow-list to name it in
         check(all(before["grants"][u] for u in have), f"before: SHOW GRANTS answers for all {len(have)} users")
         uids_before = pod_uids(kube)
