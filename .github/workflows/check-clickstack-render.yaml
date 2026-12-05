@@ -3,15 +3,15 @@
 # the dashboard provisioner stays refused by this chart's guard, and the wait-for-mongodb-auth init
 # container runs the app image, the dashboard provisioner renders in its one confined form and every
 # other form is refused. On pull requests it also renders the previous release (krateo-observability
-# 0.1.71, commit 1b05154) and holds the default render to exactly release 0.1.72's changes: the SLO dashboard
-# ConfigMap's tile geometry (x, y, w, h) and nothing else in it; the ClickHouse user gateway-writer (one
-# containerTemplate.env entry and one extraUsersConfig user in the ClickHouseCluster) and its new Secret with
-# exactly three keys; and the sandbox verdict (the user sandbox-reader, its profile and env entry, ONE new
-# http_handlers rule after /events, and the Secrets sandbox-reader and clickhouse-sandbox-endpoint); no other
-# object or Secret key changed, KeeperCluster identical, with negative controls that see an extra change, a
-# changed value and a changed tile query. That last step is release 0.1.72's own claim, and it is not gated by
-# release: a later release must move the baseline to its predecessor and rewrite the expectation, or delete
-# the step.
+# 0.1.78, commit abb0d7f6d1cfc4f63ca20ef7cf74eeb062ad17f7) and holds the render to exactly release 0.1.79's full claim:
+# Chart.yaml differs only in its version; at the default values and with the extended tier the only object that differs is
+# the ClickHouseCluster and the only ones added are the Secrets gateway-writer, sandbox-reader and clickhouse-sandbox-endpoint; in the
+# ClickHouseCluster spec exactly these are new: the env variables CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 and
+# CLICKHOUSE_USER_SANDBOX_READER_SHA256, the user gateway-writer (one INSERT-only grants statement on the three metric
+# tables), the user sandbox-reader (SELECT on them, a row filter on the histogram table), its profile sandbox_reader and
+# ONE http_handlers rule, GET /sandbox-verdict, right after /events; with negative controls that see an extra change. That last step is release 0.1.79's own
+# claim, and it is not gated by release: a later release must move the baseline to its predecessor and
+# rewrite the expectation, or delete the step.
 #
 # A separate workflow, like check-clickhouse-image-pin: lint.yaml is the org-wide canonical chart lint.
 
@@ -60,11 +60,11 @@ jobs:
         run: pip install --quiet pyyaml
       - name: The chart's renders
         run: python3 tests/clickstack-render.py charts/krateo-observability
-      - name: Against krateo-observability 0.1.71 (release 0.1.72 only)
+      - name: Against krateo-observability 0.1.78 (release 0.1.79 only)
         if: github.event_name == 'pull_request'
         run: |
           mkdir -p "$RUNNER_TEMP/old"
-          git archive 1b05154305c482c7f5f2f1ebbab243e52c2b9d05 charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
-          # the archive 0.1.71's Chart.lock pins is copied in from this checkout or the test fixtures; if neither has it this fails, nothing is fetched
+          git archive abb0d7f6d1cfc4f63ca20ef7cf74eeb062ad17f7 charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
+          # the archive 0.1.72's Chart.lock pins is copied in from this checkout or the test fixtures; if neither has it this fails, nothing is fetched
           python3 tests/vendored.py seed-old "$RUNNER_TEMP/old/charts/krateo-observability" charts/krateo-observability
           python3 tests/clickstack-render.py charts/krateo-observability --old "$RUNNER_TEMP/old/charts/krateo-observability"

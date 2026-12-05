@@ -2,11 +2,10 @@
 """krateo-observability upgraded in place on kind: an older chart installed, data written, the new
 chart upgraded over it, and the data and wiring checked again. Written for 0.1.48 (clickstack 3.2.0,
 HyperDX 2.35.0) -> 0.1.49 (clickstack 3.5.0, HyperDX 2.39.1, dashboard provisioner left OFF), and
-now run for five old charts, each with the changes its release implies (--expect-change NAME, below):
+now run for six old charts (0.1.45 first: usage-collector, ops-users, default-user, single-logger, mongo-memory), each with the changes its release implies (--expect-change NAME, below):
 0.1.48 (--old-tag 2.35.0, none named: report only), 0.1.64 (--old-tag 2.39.1: default-user, single-logger,
-mongo-memory, gateway-writer, sandbox-verdict), 0.1.68 (--old-tag 2.46.0: single-logger, mongo-memory, gateway-writer, sandbox-verdict),
-0.1.69 (--old-tag 2.46.0: single-logger, mongo-memory, gateway-writer, sandbox-verdict) and 0.1.70 (--old-tag 2.46.0:
-gateway-writer, sandbox-verdict; 0.1.72 adds the ClickHouse users gateway-writer and sandbox-reader and the /sandbox-verdict HTTP rule, which restart ClickHouse once) -> the checkout (clickstack 3.8.0, HyperDX 2.46.0, dashboard provisioner on,
+mongo-memory), 0.1.68 (--old-tag 2.46.0: single-logger, mongo-memory), 0.1.69 (--old-tag 2.46.0:
+single-logger, mongo-memory) and 0.1.72 (--old-tag 2.46.0: mongo-cache-default) -> the checkout (clickstack 3.8.0, HyperDX 2.46.0, dashboard provisioner on,
 PromQL off).
 
 The whole stack runs as the platform runs it: this repo's clickhouse-operator and mongodb-operator
@@ -55,7 +54,9 @@ After the upgrade it checks:
      none of them restarted, and the ClickHouseCluster, KeeperCluster and MongoDBCommunity specs are
      identical before and after; with --expect-change NAME (repeatable; excludes --expect-no-restart) the
      named intended changes are an explicit allow-list (CHANGES below): each says which CR it touches and
-     exactly what it adds, removes or sets. A CR with a named change must be restarted exactly once and
+     exactly what it adds, removes or sets. A CR with a named change must be disrupted exactly once (a Tracker polls
+     the pods every 3 s during the upgrade and counts UID changes plus restartCount increments, so an in-place
+     mongod restart before a replacement counts as two; the sequence is printed) and
      Ready again, and its spec must equal the old one with those changes applied and NOTHING else (any other
      difference fails); a CR with none must not restart and must be identical; Keeper never has one.
        default-user  ClickHouse (0.1.68): containerTemplate.env gains exactly CLICKHOUSE_USER_DEFAULT_SHA256_OPEN
@@ -63,8 +64,36 @@ After the upgrade it checks:
        single-logger ClickHouse (0.1.70): settings.logger is set (information, 100M, 5, plus the CRD's own
                      defaults jsonLogs false and logToFile true) where the old one had none, and
                      settings.extraConfig.logger (the same three values) is gone;
-       mongo-memory  MongoDB (0.1.70): additionalMongodConfig gains cacheSizeGB 0.25, and statefulSet.spec.template
-                     gains exactly the mongod container with requests.memory 512Mi and limits.memory 1Gi.
+       usage-collector
+                     ClickHouse (0.1.47, from 0.1.45-0.1.46): the env variable CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256 and the
+                     user usage_collector are added, analyst's one GRANT gains cmp.health_records and showback.usage_records,
+                     extraConfig.startup_scripts is added (CREATE DATABASE IF NOT EXISTS cmp). The old release has no `cmp`
+                     database (checked before the upgrade) and the new variable rolls ClickHouse once;
+       portal-rollup ClickHouse (0.1.78, from any older release): the env variable CLICKHOUSE_USER_PORTAL_ROLLUP_SHA256 and the user
+                     portal_rollup are added, and snowplow_reader's one GRANT gains SELECT on the five krateo_portal_* rollup tables
+                     (at its end: name this BEFORE ops-users). The new variable rolls ClickHouse once;
+       gateway-writer
+                     ClickHouse (0.1.79, from any older release): the env variable CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (Secret
+                     gateway-writer) and the user gateway-writer are added: profile default, ONE grants item, INSERT on
+                     otel_metrics_gauge, otel_metrics_sum and otel_metrics_histogram, nothing more. The new variable rolls ClickHouse once;
+       sandbox-verdict
+                     ClickHouse (0.1.79, from any older release): the env variable CLICKHOUSE_USER_SANDBOX_READER_SHA256, the user
+                     sandbox-reader (profile sandbox_reader, ONE SELECT statement on the three metric tables, a row filter on the
+                     histogram table), the profile sandbox_reader, and ONE http_handlers rule, GET /sandbox-verdict, right after
+                     /events, whose query is the chart's files/sandbox-verdict.sql. Rides the gateway-writer restart: name both;
+       ops-users     ClickHouse (0.1.57-0.1.64, from a release before them): users chops, chlog-writer and exec_reader (and the
+                     two password variables), profiles.exec_reader, portal_reader_snowplow's limits (same keys, new values),
+                     snowplow_reader's GRANT gains default.krateo_slo_daily;
+       mongo-memory  MongoDB (from a release before 0.1.70): statefulSet.spec.template gains exactly the mongod
+                     container with requests.memory 512Mi and limits.memory 1Gi; additionalMongodConfig has no
+                     cacheSizeGB before or after. One pod roll, so one disruption.
+       mongo-cache-default
+                     MongoDB (from 0.1.70-0.1.72): additionalMongodConfig loses cacheSizeGB 0.25, nothing else
+                     changes. One in-place mongod restart, so one disruption.
+     After the install and after the upgrade the test also reads mongod's WiredTiger cache from the running server
+     (db.serverStatus().wiredTiger.cache["maximum bytes configured"], through the HyperDX app container's own mongodb
+     driver, outside the capped mongod container) and asserts it is 256 MiB, 268435456 bytes, the default under the
+     1Gi limit (and under the old 500M limit): max(50% of (RAM - 1 GB), 256 MB), RAM the cgroup limit.
      HyperDX rolls iff its pod template changed (check 1; the watcher's memory limit). `--self-test` runs the
      spec comparison against planted controls without kind;
   8. PromQL is off: clickstack-config says ENABLE_PROMQL false, the ClickHouseCluster spec holds no
@@ -98,6 +127,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 
@@ -112,7 +142,7 @@ SA = "krateo-clickstack"
 NEW_TAG = "2.46.0"  # clickstack 3.8.0's app version
 USERS = ["default", "app", "otelcollector", "sse_proxy", "snowplow_reader", "analyst", "mcp_reader",
          "nightly_reader", "audit_sealer", "audit_verifier", "otel_writer", "hyperdx", "slo_rollup",
-         "usage_collector"]
+         "portal_rollup", "gateway-writer", "sandbox-reader", "usage_collector"]
 OPERATOR_USERS = {"operator"}  # created by the ClickHouse operator, not by this chart
 OTEL_LOGS_DDL = """CREATE TABLE IF NOT EXISTS default.otel_logs (
     Timestamp DateTime64(9) CODEC(Delta(8), ZSTD(1)),
@@ -320,7 +350,8 @@ def ch_snapshot(kube):
     snap = {"grants": {}, "data": {}}
     snap["users"] = ch(kube, "SELECT name FROM system.users ORDER BY name").split()
     for u in sorted(set(USERS) | set(snap["users"])):
-        snap["grants"][u] = ch(kube, f"SHOW GRANTS FOR `{u}`")
+        # A user an older chart did not declare has no grants (SHOW GRANTS for it is an error).
+        snap["grants"][u] = ch(kube, f"SHOW GRANTS FOR `{u}`") if u in snap["users"] else ""
     snap["cmp"] = ch(kube, "SELECT name, engine FROM system.databases WHERE name = 'cmp'").strip()
     for t in ("otel_logs", "otel_traces", "krateo_audit"):
         snap["data"][t] = ch(kube, f"SELECT count(), sum(cityHash64(*)) FROM default.{t}").strip()
@@ -398,6 +429,105 @@ def pod_uids(kube):
                 restarts = sum(c.get("restartCount", 0) for c in p["status"].get("containerStatuses", []))
                 out[name] = (p["metadata"]["uid"], restarts)
     return out
+
+
+def workload_of(name):
+    """The watched workload a pod name belongs to (None: not watched). HyperDX's pod is found by label, not name."""
+    for prefix, w in (("krateo-clickstack-clickhouse", "clickhouse"), ("krateo-clickstack-keeper", "keeper"),
+                      ("krateo-clickstack-mongodb", "mongodb")):
+        if name.startswith(prefix):
+            return w
+    return None
+
+
+def pod_state(p):
+    """(uid, per-container restartCounts, Ready) of a pod: what one poll sees of it."""
+    rs = tuple(sorted((c["name"], c.get("restartCount", 0)) for c in p["status"].get("containerStatuses", [])))
+    ready = any(c["type"] == "Ready" and c["status"] == "True" for c in p["status"].get("conditions", []))
+    return (p["metadata"]["uid"], rs, ready)
+
+
+def count_disruptions(states):
+    """Disruptions in a sequence of (uid, restartCounts, ready) states of one workload's pod: every UID change
+    (the pod was replaced) plus every restartCount increment on a container of a pod that kept its UID (an
+    in-place restart) or that a replacement pod's containers have gone through since it started. A replacement
+    starts its counts at 0 and does not count again for that; only increments above the previous state do."""
+    n = 0
+    for (u0, r0, _), (u1, r1, _) in zip(states, states[1:]):
+        if u1 != u0:
+            n += 1
+            n += sum(v for _, v in r1)  # a new pod that has already restarted: each restart is a disruption
+        else:
+            old = dict(r0)
+            n += sum(max(0, v - old.get(k, 0)) for k, v in r1)
+    return n
+
+
+def sequence_text(states):
+    return " -> ".join(f"{u[:8]}(restarts {','.join(f'{k}={v}' for k, v in r) or '-'}{'' if ready else ', not Ready'})" for u, r, ready in states)
+
+
+class Tracker:
+    """Polls the watched pods every few seconds from a thread and keeps, per workload, every distinct state
+    (uid, restartCounts, Ready) it passed through, so a restart in place that came before a replacement is seen
+    (comparing pod UIDs before and after cannot see it)."""
+
+    def __init__(self, kube, every=3):
+        self.kube, self.every = kube, every
+        self.seq = {}      # workload -> [(uid, restarts, ready)]
+        self.at = {}       # workload -> [seconds since start of each state]
+        self.last_change = time.time()
+        self.t0 = time.time()
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._loop, daemon=True)
+
+    def poll(self):
+        pods = self.kube.json("get", "pods")["items"]
+        seen = {}
+        for p in pods:
+            if not is_server_pod(p):
+                continue
+            w = workload_of(p["metadata"]["name"])
+            if w is None and (p["metadata"].get("labels") or {}).get("app") == "krateo-clickstack":
+                w = "hyperdx"
+            if w is None:
+                continue
+            # A Deployment rolls with old and new pod side by side: the newest pod is the one that stays.
+            if w not in seen or p["metadata"]["creationTimestamp"] > seen[w]["metadata"]["creationTimestamp"]:
+                seen[w] = p
+        for w, p in seen.items():
+            st = pod_state(p)
+            seq = self.seq.setdefault(w, [])
+            if not seq or seq[-1] != st:
+                seq.append(st)
+                self.at.setdefault(w, []).append(round(time.time() - self.t0))
+                self.last_change = time.time()
+
+    def _loop(self):
+        while not self._stop.is_set():
+            try:
+                self.poll()
+            except Exception:  # noqa: BLE001 -- the API server may blip during the roll; poll again
+                pass
+            self._stop.wait(self.every)
+
+    def start(self):
+        self.poll()
+        self._t.start()
+
+    def stop(self):
+        self._stop.set()
+        self._t.join(timeout=30)
+
+    def disruptions(self, w):
+        return count_disruptions(self.seq.get(w, []))
+
+    def all_ready(self):
+        return bool(self.seq) and all(s[-1][2] for s in self.seq.values())
+
+    def report(self, w):
+        seq, at = self.seq.get(w, []), self.at.get(w, [])
+        return "; ".join(f"t+{t}s {sequence_text([s])}" for t, s in zip(at, seq))
 
 
 RECEIVER_SCRIPT = r"""
@@ -480,6 +610,46 @@ LOGGER = {"level": "information", "size": "100M", "count": 5}
 LOGGER_CRD_DEFAULTS = {"jsonLogs": False, "logToFile": True}
 MONGOD_CONTAINER = {"name": "mongod", "resources": {"requests": {"memory": "512Mi"}, "limits": {"memory": "1Gi"}}}
 CACHE_KEY = "storage.wiredTiger.engineConfig.cacheSizeGB"
+# max(50% of (RAM - 1 GB), 256 MB) with RAM = the container's 1Gi cgroup limit (or the old 500M): the 256 MB floor.
+WT_CACHE_BYTES = 256 * 1024 * 1024
+WT_CACHE_TOLERANCE = 1024 * 1024
+# No single quote anywhere in it: it travels inside sh -c '...'.
+CACHE_SCRIPT = (
+    'const { MongoClient } = require("mongodb");'
+    "(async () => {"
+    ' const c = new MongoClient(process.env.MONGO_URI, { serverSelectionTimeoutMS: 15000 });'
+    ' try { await c.connect();'
+    '  const s = await c.db("admin").command({ serverStatus: 1 });'
+    '  console.log("CACHE_BYTES=" + s.wiredTiger.cache["maximum bytes configured"]);'
+    ' } finally { await c.close().catch(() => {}); }'
+    '})().catch((e) => { console.log("ERR " + (e.codeName || e.name)); process.exit(1); });')
+assert "'" not in CACHE_SCRIPT
+
+
+def parse_cache_bytes(text):
+    """The number in a `CACHE_BYTES=<n>` line of the probe's output, or None."""
+    m = re.search(r"(?m)^CACHE_BYTES=(\d+)\s*$", text or "")
+    return int(m.group(1)) if m else None
+
+
+def cache_problems(value):
+    """Why a measured 'maximum bytes configured' is not the 256 MiB default; [] when it is (within 1 MiB)."""
+    if value is None:
+        return ["no CACHE_BYTES value read from the server"]
+    if abs(value - WT_CACHE_BYTES) > WT_CACHE_TOLERANCE:
+        return [f"maximum bytes configured is {value}, want {WT_CACHE_BYTES} (256 MiB) within {WT_CACHE_TOLERANCE}"]
+    return []
+
+
+def mongod_cache_bytes(kube):
+    """mongod's WiredTiger cache size as the running server reports it, read with the app container's mongodb driver
+    and the hyperdx user's MONGO_URI (it holds clusterMonitor on admin). Not a mongosh in the mongod container: that
+    one is capped and a client there can OOM-kill mongod."""
+    pod = hyperdx_pod(kube)[0]["metadata"]["name"]
+    r = kube.kn("exec", pod, "-c", "app", "--", "sh", "-c", f"cd /app && node -e '{CACHE_SCRIPT}'", check_=False)
+    if r.returncode != 0:
+        raise RuntimeError(f"cache probe failed: {(r.stdout + r.stderr).strip()[-300:]}")
+    return parse_cache_bytes(r.stdout)
 
 
 def logger_problems(spec):
@@ -533,65 +703,211 @@ def _strip_default_user(old, new):
     old_env = (old.get("containerTemplate") or {}).get("env") or []
     new_env = (new.get("containerTemplate") or {}).get("env") or []
     old_names = [e.get("name") for e in old_env]
-    added = [e for e in new_env if e.get("name") not in old_names and (e.get("name") == DEFAULT_USER_ENV or e.get("name") not in KNOWN_ENV)]
-    if [e.get("name") for e in added] != [DEFAULT_USER_ENV]:
-        problems.append(f"containerTemplate.env gained {[e.get('name') for e in added]}, want exactly [{DEFAULT_USER_ENV!r}]")
+    added = [e for e in new_env if e.get("name") not in old_names]
+    # Other named changes add their own env entries and users (an old chart before 0.1.47 gains several); whatever is
+    # not claimed by a named change is caught by the final comparison, so only this change's own are required here.
+    if DEFAULT_USER_ENV not in [e.get("name") for e in added]:
+        problems.append(f"containerTemplate.env gained {[e.get('name') for e in added]}, want {DEFAULT_USER_ENV!r} among them")
     old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
     new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
-    gained = sorted(u for u in set(new_users) - set(old_users) if u == "default" or u not in KNOWN_USERS)
-    if gained != ["default"]:
-        problems.append(f"settings.extraUsersConfig.users gained {gained}, want exactly ['default']")
+    gained = sorted(set(new_users) - set(old_users))
+    if "default" not in gained:
+        problems.append(f"settings.extraUsersConfig.users gained {gained}, want 'default' among them")
     if not problems:
         new["containerTemplate"]["env"] = [e for e in new_env if e.get("name") != DEFAULT_USER_ENV]
         del new["settings"]["extraUsersConfig"]["users"]["default"]
     return problems
 
 
-GATEWAY_ENV = "CLICKHOUSE_USER_GATEWAY_WRITER_SHA256"
-GATEWAY_GRANT = ("GRANT INSERT ON default.otel_metrics_gauge, INSERT ON default.otel_metrics_sum, "
-                 "INSERT ON default.otel_metrics_histogram")
+def _strip_single_logger(old, new):
+    """0.1.70. settings.logger set where there was none; settings.extraConfig.logger (LOGGER) gone."""
+    problems = []
+    old_st, new_st = old.get("settings") or {}, new.get("settings") or {}
+    if "logger" in old_st:
+        problems.append(f"the old spec already has settings.logger ({old_st['logger']}); not a release that sets it")
+    problems += [p for p in logger_problems(new) if "extraConfig" not in p]
+    if (old_st.get("extraConfig") or {}).get("logger") != LOGGER:
+        problems.append(f"the old settings.extraConfig.logger is {(old_st.get('extraConfig') or {}).get('logger')}, want {LOGGER}")
+    if "logger" in (new_st.get("extraConfig") or {}):
+        problems.append("settings.extraConfig.logger is still there: a second logger definition")
+    if not problems:
+        del new["settings"]["logger"]
+        new["settings"]["extraConfig"]["logger"] = old["settings"]["extraConfig"]["logger"]
+    return problems
+
+
+def _strip_mongo_memory(old, new):
+    """0.1.70 (an upgrade from a release before it). statefulSet.spec.template gains the mongod container; the
+    explicit cache size is NOT there before or after (0.1.73 dropped it), so additionalMongodConfig is untouched."""
+    problems = []
+    old_cfg, new_cfg = old.get("additionalMongodConfig") or {}, new.get("additionalMongodConfig") or {}
+    if CACHE_KEY in old_cfg:
+        problems.append(f"the old additionalMongodConfig already has {CACHE_KEY} (use mongo-cache-default)")
+    if CACHE_KEY in new_cfg:
+        problems.append(f"additionalMongodConfig has {CACHE_KEY} ({new_cfg.get(CACHE_KEY)!r}): a mongod config change "
+                        f"restarts mongod in place before the pod roll, two disruptions")
+    old_sts = (old.get("statefulSet") or {}).get("spec") or {}
+    new_sts = (new.get("statefulSet") or {}).get("spec") or {}
+    if "template" in old_sts:
+        problems.append("the old statefulSet.spec already has a template")
+    if new_sts.get("template") != {"spec": {"containers": [MONGOD_CONTAINER]}}:
+        problems.append(f"statefulSet.spec.template is {json.dumps(new_sts.get('template'))[:200]}, want exactly the mongod "
+                        f"container with requests.memory 512Mi and limits.memory 1Gi")
+    if not problems:
+        del new["statefulSet"]["spec"]["template"]
+    return problems
+
+
+def _strip_mongo_cache_default(old, new):
+    """0.1.73 (an upgrade from 0.1.70-0.1.72). additionalMongodConfig loses cacheSizeGB 0.25 and nothing else, and the
+    StatefulSet's template (the resources) is the same on both sides: one in-place mongod restart, no pod roll."""
+    problems = []
+    old_cfg, new_cfg = old.get("additionalMongodConfig") or {}, new.get("additionalMongodConfig") or {}
+    if old_cfg.get(CACHE_KEY) != 0.25:
+        problems.append(f"the old additionalMongodConfig {CACHE_KEY} is {old_cfg.get(CACHE_KEY)!r}, want 0.25")
+    if CACHE_KEY in new_cfg:
+        problems.append(f"additionalMongodConfig still has {CACHE_KEY} ({new_cfg.get(CACHE_KEY)!r})")
+    old_tpl = ((old.get("statefulSet") or {}).get("spec") or {}).get("template")
+    new_tpl = ((new.get("statefulSet") or {}).get("spec") or {}).get("template")
+    if old_tpl != {"spec": {"containers": [MONGOD_CONTAINER]}} or new_tpl != old_tpl:
+        problems.append(f"statefulSet.spec.template must be the mongod container's resources on both sides "
+                        f"(old {json.dumps(old_tpl)[:120]}, new {json.dumps(new_tpl)[:120]})")
+    if not problems:
+        new["additionalMongodConfig"][CACHE_KEY] = old_cfg[CACHE_KEY]
+    return problems
+
+
+USAGE_COLLECTOR_ENV = "CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256"
+CMP_STARTUP = {"throw_on_error": False, "scripts": [{"query": "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic"}]}
+ANALYST_CMP_GRANTS = ", SELECT ON cmp.health_records, SELECT ON showback.usage_records"
+SNOWPLOW_SLO_GRANT = ", SELECT ON default.krateo_slo_daily"
+OPS_USERS = ["chlog-writer", "chops", "exec_reader"]
+OPS_ENVS = ["CLICKHOUSE_USER_CHLOG_WRITER_SHA256", "CLICKHOUSE_USER_CHOPS_SHA256"]
+
+
+def _shape(v):
+    """The key structure of a value, leaves collapsed: two profiles with the same shape differ only in leaf values."""
+    return {k: _shape(x) for k, x in v.items()} if isinstance(v, dict) else None
+
+
+def _strip_env(old, new, names, problems):
+    """Remove the env entries `names` from `new`, which must have gained them (and the old must not have had them)."""
+    old_names = [e.get("name") for e in (old.get("containerTemplate") or {}).get("env") or []]
+    new_env = (new.get("containerTemplate") or {}).get("env") or []
+    for n in names:
+        if n in old_names:
+            problems.append(f"the old containerTemplate.env already has {n}")
+        if n not in [e.get("name") for e in new_env]:
+            problems.append(f"containerTemplate.env did not gain {n}")
+    if not problems:
+        new["containerTemplate"]["env"] = [e for e in new_env if e.get("name") not in names]
+
+
+def _strip_users(old, new, names, problems):
+    old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    for n in names:
+        if n in old_users:
+            problems.append(f"the old settings.extraUsersConfig.users already has {n}")
+        if n not in new_users:
+            problems.append(f"settings.extraUsersConfig.users did not gain {n}")
+    if not problems:
+        for n in names:
+            del new_users[n]
+
+
+def _appended_grants(old, new, user, suffix, problems):
+    """`user` differs between old and new in its grants only, and the one GRANT statement is the old one plus `suffix`."""
+    old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    o, n = old_users.get(user), new_users.get(user)
+    if o is None or n is None:
+        problems.append(f"user {user} missing (old {o is not None}, new {n is not None})")
+        return
+    og, ng = o.get("grants") or [], n.get("grants") or []
+    if len(og) != 1 or len(ng) != 1 or ng[0].get("query") != og[0].get("query", "") + suffix:
+        problems.append(f"{user}.grants is {json.dumps(ng)[:200]}, want the old statement plus {suffix!r}")
+        return
+    if {k: v for k, v in o.items() if k != "grants"} != {k: v for k, v in n.items() if k != "grants"}:
+        problems.append(f"{user} differs beyond its grants")
+        return
+    n["grants"] = og
+
+
+def _strip_usage_collector(old, new):
+    """0.1.47 (from 0.1.45-0.1.46). ClickHouse gains the usage_collector user and its password variable, analyst reads
+    cmp.health_records and showback.usage_records, and extraConfig.startup_scripts creates the `cmp` database. The new
+    variable alone rolls ClickHouse once."""
+    problems = []
+    _strip_env(old, new, [USAGE_COLLECTOR_ENV], problems)
+    _strip_users(old, new, ["usage_collector"], problems)
+    _appended_grants(old, new, "analyst", ANALYST_CMP_GRANTS, problems)
+    old_ex, new_ex = (old.get("settings") or {}).get("extraConfig") or {}, (new.get("settings") or {}).get("extraConfig") or {}
+    if "startup_scripts" in old_ex:
+        problems.append("the old extraConfig already has startup_scripts")
+    if new_ex.get("startup_scripts") != CMP_STARTUP:
+        problems.append(f"extraConfig.startup_scripts is {json.dumps(new_ex.get('startup_scripts'))[:200]}, want only the cmp CREATE DATABASE")
+    if not problems:
+        del new_ex["startup_scripts"]
+    return problems
+
+
+PORTAL_ROLLUP_ENV = "CLICKHOUSE_USER_PORTAL_ROLLUP_SHA256"
+PORTAL_ROLLUP_READS = "".join(f", SELECT ON default.krateo_portal_{t}" for t in ("error_1m", "usage_1m", "hist_1m", "log_stream", "log_services"))
+
+
+def _strip_portal_rollup(old, new):
+    """0.1.78 (from any older release). ClickHouse gains the portal_rollup user and its password variable, and snowplow_reader's
+    one GRANT gains SELECT on the five krateo_portal_* rollup tables, at the END of the statement: name this change BEFORE
+    ops-users, whose own suffix (krateo_slo_daily) sits before it. The new variable rolls ClickHouse once."""
+    problems = []
+    _strip_env(old, new, [PORTAL_ROLLUP_ENV], problems)
+    _strip_users(old, new, ["portal_rollup"], problems)
+    users = lambda x: ((x.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    og = (users(old).get("snowplow_reader") or {}).get("grants") or []
+    ng = (users(new).get("snowplow_reader") or {}).get("grants") or []
+    if len(og) != 1 or len(ng) != 1:
+        problems.append("snowplow_reader must have one GRANT statement on both sides")
+    elif "krateo_portal" in og[0].get("query", ""):
+        problems.append("the old snowplow_reader statement already reads krateo_portal_* tables")
+    elif not ng[0].get("query", "").endswith(PORTAL_ROLLUP_READS):
+        problems.append(f"snowplow_reader.grants does not end with the five rollup SELECTs: {json.dumps(ng)[:200]}")
+    elif not problems:
+        ng[0]["query"] = ng[0]["query"][:-len(PORTAL_ROLLUP_READS)]
+    return problems
+
+
+GATEWAY_WRITER_ENV = "CLICKHOUSE_USER_GATEWAY_WRITER_SHA256"
+GATEWAY_WRITER_GRANT = ("GRANT INSERT ON default.otel_metrics_gauge, INSERT ON default.otel_metrics_sum, "
+                        "INSERT ON default.otel_metrics_histogram")
 
 
 def _strip_gateway_writer(old, new):
-    """0.1.72. containerTemplate.env gains CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (Secret gateway-writer,
-    key password_sha256_hex) and extraUsersConfig.users gains gateway-writer: the @from_env hash, profile
-    default, ONE grants item holding INSERT on the three metric tables, nothing more."""
+    """0.1.79 (from any older release). ClickHouse gains the gateway-writer user and its password variable (Secret
+    gateway-writer, key password_sha256_hex): the @from_env hash, profile default, ONE grants item holding INSERT on the
+    three metric tables, nothing more. No other user changes. The new variable rolls ClickHouse once."""
     problems = []
-    old_env = (old.get("containerTemplate") or {}).get("env") or []
     new_env = (new.get("containerTemplate") or {}).get("env") or []
-    old_names = [e.get("name") for e in old_env]
-    added = [e for e in new_env if e.get("name") not in old_names and (e.get("name") == GATEWAY_ENV or e.get("name") not in KNOWN_ENV)]
-    if [e.get("name") for e in added] != [GATEWAY_ENV]:
-        problems.append(f"containerTemplate.env gained {[e.get('name') for e in added]}, want exactly [{GATEWAY_ENV!r}]")
-    else:
-        ref = ((added[0].get("valueFrom") or {}).get("secretKeyRef") or {})
-        if (ref.get("name"), ref.get("key")) != ("gateway-writer", "password_sha256_hex"):
-            problems.append(f"{GATEWAY_ENV} reads {ref.get('name')}/{ref.get('key')}, want gateway-writer/password_sha256_hex")
-    old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
-    new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
-    gained = sorted(u for u in set(new_users) - set(old_users) if u == "gateway-writer" or u not in KNOWN_USERS)
-    if gained != ["gateway-writer"]:
-        problems.append(f"settings.extraUsersConfig.users gained {gained}, want exactly ['gateway-writer']")
-    else:
-        u = new_users["gateway-writer"]
-        if u.get("password_sha256_hex") != {"@from_env": GATEWAY_ENV} or u.get("profile") != "default":
+    added = [e for e in new_env if e.get("name") == GATEWAY_WRITER_ENV]
+    if added:
+        ref = (added[0].get("valueFrom") or {}).get("secretKeyRef") or {}
+        if (ref.get("name"), ref.get("key")) != ("gateway-writer", "password_sha256_hex") and ref:
+            problems.append(f"{GATEWAY_WRITER_ENV} reads {ref.get('name')}/{ref.get('key')}, want gateway-writer/password_sha256_hex")
+    users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    u = users.get("gateway-writer")
+    if u is not None:
+        if u.get("password_sha256_hex") != {"@from_env": GATEWAY_WRITER_ENV} or u.get("profile") != "default":
             problems.append(f"users.gateway-writer password/profile is {json.dumps({k: u.get(k) for k in ('password_sha256_hex', 'profile')})}")
-        if u.get("grants") != [{"query": GATEWAY_GRANT}]:
-            problems.append(f"users.gateway-writer.grants is {json.dumps(u.get('grants'))[:200]}, want one item: {GATEWAY_GRANT}")
+        if u.get("grants") != [{"query": GATEWAY_WRITER_GRANT}]:
+            problems.append(f"users.gateway-writer.grants is {json.dumps(u.get('grants'))[:200]}, want one item: {GATEWAY_WRITER_GRANT}")
         if set(u) - {"password_sha256_hex", "profile", "grants"}:
             problems.append(f"users.gateway-writer has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants'})}")
-    if not problems:
-        new["containerTemplate"]["env"] = [e for e in new_env if e.get("name") != GATEWAY_ENV]
-        del new["settings"]["extraUsersConfig"]["users"]["gateway-writer"]
+    _strip_env(old, new, [GATEWAY_WRITER_ENV], problems)
+    _strip_users(old, new, ["gateway-writer"], problems)
     return problems
 
 
 SANDBOX_ENV = "CLICKHOUSE_USER_SANDBOX_READER_SHA256"
-# What the user-adding changes (default-user, gateway-writer, sandbox-verdict) add to env and users. Each change checks that IT is the
-# only one of these it finds missing from the old spec by ignoring the others': whichever of them is named is stripped by its own
-# function; whichever is present but not named stays in what is left, and the final comparison names it as beyond the intended changes.
-KNOWN_ENV = {DEFAULT_USER_ENV, GATEWAY_ENV, SANDBOX_ENV}
-KNOWN_USERS = {"default", "gateway-writer", "sandbox-reader"}
 SANDBOX_GRANT = ("GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, "
                  "SELECT ON default.otel_metrics_histogram")
 SANDBOX_FILTER = {"default": {"otel_metrics_histogram": {"filter": "startsWith(MetricName, 'krateo.usage.')"}}}
@@ -607,32 +923,26 @@ SANDBOX_QUERY = None  # files/sandbox-verdict.sql of the chart under test (main 
 
 
 def _strip_sandbox_verdict(old, new):
-    """0.1.72 (the sandbox verdict). containerTemplate.env gains CLICKHOUSE_USER_SANDBOX_READER_SHA256 (Secret
-    sandbox-reader, key password_sha256_hex); extraUsersConfig.users gains sandbox-reader (@from_env hash, profile
+    """0.1.79 (the sandbox verdict, from any older release). containerTemplate.env gains CLICKHOUSE_USER_SANDBOX_READER_SHA256
+    (Secret sandbox-reader, key password_sha256_hex); extraUsersConfig.users gains sandbox-reader (@from_env hash, profile
     sandbox_reader, ONE grants item: SELECT on the three metric tables, and the row filter on the histogram table);
-    extraUsersConfig.profiles gains sandbox_reader; extraConfig.http_handlers.rule gains exactly ONE rule, right after
-    the first (/events): GET /sandbox-verdict, a predefined_query_handler whose query is the chart's
-    files/sandbox-verdict.sql. The rest of the rules keep their order, the catch-all `/` last. It rides the same
-    ClickHouse restart as gateway-writer."""
+    extraUsersConfig.profiles gains sandbox_reader; extraConfig.http_handlers.rule gains exactly ONE rule, right after the
+    first (/events): GET /sandbox-verdict, a predefined_query_handler whose query is the chart's files/sandbox-verdict.sql.
+    The rest of the rules keep their order, the catch-all `/` last. It rides the same ClickHouse restart as gateway-writer."""
     problems = []
-    old_env = (old.get("containerTemplate") or {}).get("env") or []
     new_env = (new.get("containerTemplate") or {}).get("env") or []
-    old_names = [e.get("name") for e in old_env]
-    added = [e for e in new_env if e.get("name") not in old_names and (e.get("name") == SANDBOX_ENV or e.get("name") not in KNOWN_ENV)]
-    if [e.get("name") for e in added] != [SANDBOX_ENV]:
-        problems.append(f"containerTemplate.env gained {[e.get('name') for e in added]}, want exactly [{SANDBOX_ENV!r}]")
-    else:
-        ref = ((added[0].get("valueFrom") or {}).get("secretKeyRef") or {})
-        if (ref.get("name"), ref.get("key")) != ("sandbox-reader", "password_sha256_hex"):
+    for e in new_env:
+        ref = ((e.get("valueFrom") or {}).get("secretKeyRef") or {})
+        if e.get("name") == SANDBOX_ENV and (ref.get("name"), ref.get("key")) != ("sandbox-reader", "password_sha256_hex"):
             problems.append(f"{SANDBOX_ENV} reads {ref.get('name')}/{ref.get('key')}, want sandbox-reader/password_sha256_hex")
+    _strip_env(old, new, [SANDBOX_ENV], problems)
     ost, nst = old.get("settings") or {}, new.get("settings") or {}
     old_users = (ost.get("extraUsersConfig") or {}).get("users") or {}
     new_users = (nst.get("extraUsersConfig") or {}).get("users") or {}
-    gained = sorted(u for u in set(new_users) - set(old_users) if u == "sandbox-reader" or u not in KNOWN_USERS)
-    if gained != ["sandbox-reader"]:
-        problems.append(f"settings.extraUsersConfig.users gained {gained}, want exactly ['sandbox-reader']")
+    u = new_users.get("sandbox-reader")
+    if u is None or "sandbox-reader" in old_users:
+        problems.append("settings.extraUsersConfig.users must gain sandbox-reader")
     else:
-        u = new_users["sandbox-reader"]
         if u.get("password_sha256_hex") != {"@from_env": SANDBOX_ENV} or u.get("profile") != "sandbox_reader":
             problems.append(f"users.sandbox-reader password/profile is {json.dumps({k: u.get(k) for k in ('password_sha256_hex', 'profile')})}")
         if u.get("grants") != [{"query": SANDBOX_GRANT}]:
@@ -643,9 +953,8 @@ def _strip_sandbox_verdict(old, new):
             problems.append(f"users.sandbox-reader has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants', 'databases'})}")
     old_prof = (ost.get("extraUsersConfig") or {}).get("profiles") or {}
     new_prof = (nst.get("extraUsersConfig") or {}).get("profiles") or {}
-    gained_p = sorted(set(new_prof) - set(old_prof))
-    if gained_p != ["sandbox_reader"]:
-        problems.append(f"settings.extraUsersConfig.profiles gained {gained_p}, want exactly ['sandbox_reader']")
+    if "sandbox_reader" in old_prof or "sandbox_reader" not in new_prof:
+        problems.append("settings.extraUsersConfig.profiles must gain sandbox_reader")
     elif new_prof["sandbox_reader"] != SANDBOX_PROFILE:
         problems.append(f"profiles.sandbox_reader is {json.dumps(new_prof['sandbox_reader'])[:300]}, want the profile with its limits and constraints")
     old_rules = ((ost.get("extraConfig") or {}).get("http_handlers") or {}).get("rule") or []
@@ -668,57 +977,43 @@ def _strip_sandbox_verdict(old, new):
             problems.append("the new rule's query differs from the chart's files/sandbox-verdict.sql")
     if not problems:
         new["containerTemplate"]["env"] = [e for e in new_env if e.get("name") != SANDBOX_ENV]
-        del new["settings"]["extraUsersConfig"]["users"]["sandbox-reader"]
-        del new["settings"]["extraUsersConfig"]["profiles"]["sandbox_reader"]
+        del new_users["sandbox-reader"]
+        del new_prof["sandbox_reader"]
         del new["settings"]["extraConfig"]["http_handlers"]["rule"][1]
     return problems
 
 
-def _strip_single_logger(old, new):
-    """0.1.70. settings.logger set where there was none; settings.extraConfig.logger (LOGGER) gone."""
+def _strip_ops_users(old, new):
+    """0.1.57-0.1.64 (from before 0.1.48). Users chops, chlog-writer (env variables for both) and the passwordless
+    exec_reader with its profile; portal_reader_snowplow's profile limits change value (same keys); snowplow_reader reads
+    default.krateo_slo_daily as well."""
     problems = []
-    old_st, new_st = old.get("settings") or {}, new.get("settings") or {}
-    if "logger" in old_st:
-        problems.append(f"the old spec already has settings.logger ({old_st['logger']}); not a release that sets it")
-    problems += [p for p in logger_problems(new) if "extraConfig" not in p]
-    if (old_st.get("extraConfig") or {}).get("logger") != LOGGER:
-        problems.append(f"the old settings.extraConfig.logger is {(old_st.get('extraConfig') or {}).get('logger')}, want {LOGGER}")
-    if "logger" in (new_st.get("extraConfig") or {}):
-        problems.append("settings.extraConfig.logger is still there: a second logger definition")
+    _strip_env(old, new, OPS_ENVS, problems)
+    _strip_users(old, new, OPS_USERS, problems)
+    _appended_grants(old, new, "snowplow_reader", SNOWPLOW_SLO_GRANT, problems)
+    old_pr = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("profiles") or {}
+    new_pr = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("profiles") or {}
+    if "exec_reader" in old_pr or "exec_reader" not in new_pr:
+        problems.append("profiles.exec_reader must be absent before and present after")
+    if "portal_reader_snowplow" not in old_pr or _shape(old_pr.get("portal_reader_snowplow")) != _shape(new_pr.get("portal_reader_snowplow")):
+        problems.append("profiles.portal_reader_snowplow must exist on both sides with the same keys (only values change)")
     if not problems:
-        del new["settings"]["logger"]
-        new["settings"]["extraConfig"]["logger"] = old["settings"]["extraConfig"]["logger"]
-    return problems
-
-
-def _strip_mongo_memory(old, new):
-    """0.1.70. additionalMongodConfig gains cacheSizeGB 0.25; statefulSet.spec.template gains the mongod container."""
-    problems = []
-    old_cfg, new_cfg = old.get("additionalMongodConfig") or {}, new.get("additionalMongodConfig") or {}
-    if CACHE_KEY in old_cfg:
-        problems.append(f"the old additionalMongodConfig already has {CACHE_KEY}")
-    if new_cfg.get(CACHE_KEY) != 0.25:
-        problems.append(f"additionalMongodConfig {CACHE_KEY} is {new_cfg.get(CACHE_KEY)!r}, want 0.25")
-    old_sts = (old.get("statefulSet") or {}).get("spec") or {}
-    new_sts = (new.get("statefulSet") or {}).get("spec") or {}
-    if "template" in old_sts:
-        problems.append("the old statefulSet.spec already has a template")
-    if new_sts.get("template") != {"spec": {"containers": [MONGOD_CONTAINER]}}:
-        problems.append(f"statefulSet.spec.template is {json.dumps(new_sts.get('template'))[:200]}, want exactly the mongod "
-                        f"container with requests.memory 512Mi and limits.memory 1Gi")
-    if not problems:
-        del new["additionalMongodConfig"][CACHE_KEY]
-        del new["statefulSet"]["spec"]["template"]
+        del new_pr["exec_reader"]
+        new_pr["portal_reader_snowplow"] = old_pr["portal_reader_snowplow"]
     return problems
 
 
 # The allow-list of intended changes: name -> (the CR it touches, the function that checks and strips it).
 CHANGES = {
-    "default-user": ("clickhouse", _strip_default_user),
+    "portal-rollup": ("clickhouse", _strip_portal_rollup),
     "gateway-writer": ("clickhouse", _strip_gateway_writer),
     "sandbox-verdict": ("clickhouse", _strip_sandbox_verdict),
+    "usage-collector": ("clickhouse", _strip_usage_collector),
+    "ops-users": ("clickhouse", _strip_ops_users),
+    "default-user": ("clickhouse", _strip_default_user),
     "single-logger": ("clickhouse", _strip_single_logger),
     "mongo-memory": ("mongodb", _strip_mongo_memory),
+    "mongo-cache-default": ("mongodb", _strip_mongo_cache_default),
 }
 
 
@@ -739,14 +1034,8 @@ def change_problems(cr, old, new, names):
 def self_test():
     """Planted controls for the spec comparison (change_problems, logger_problems); no cluster needed."""
     import copy
-    global SANDBOX_QUERY
-    SANDBOX_QUERY = "WITH {deadline:DateTime('UTC')} AS dl SELECT 1 FORMAT JSONEachRow\n"
     ch_old = {"containerTemplate": {"image": "x", "env": [{"name": "A", "value": "1"}]},
-              "settings": {"extraUsersConfig": {"users": {"app": {"p": 1}}, "profiles": {"portal_reader": {"readonly": 2}}},
-                           "extraConfig": {"logger": dict(LOGGER), "keep": 1,
-                                           "http_handlers": {"rule": [{"url": "/events", "methods": "GET", "handler": {"type": "predefined_query_handler", "query": "SELECT 2"}},
-                                                                      {"url": "/ping", "handler": {"type": "static"}},
-                                                                      {"url": "/", "methods": "GET,POST", "handler": {"type": "dynamic_query_handler"}}]}}},
+              "settings": {"extraUsersConfig": {"users": {"app": {"p": 1}}}, "extraConfig": {"logger": dict(LOGGER), "keep": 1}},
               "replicas": 1}
     mg_old = {"members": 1, "additionalMongodConfig": {"storage.wiredTiger.engineConfig.journalCompressor": "zlib"},
               "statefulSet": {"spec": {"persistentVolumeClaimRetentionPolicy": {"whenDeleted": "Delete"}}}}
@@ -765,10 +1054,84 @@ def self_test():
     def mg_new(fn=lambda n: None, memory=True):
         n = copy.deepcopy(mg_old)
         if memory:
-            n["additionalMongodConfig"][CACHE_KEY] = 0.25
             n["statefulSet"]["spec"]["template"] = {"spec": {"containers": [copy.deepcopy(MONGOD_CONTAINER)]}}
         fn(n)
         return n
+    # A 0.1.45-shaped ClickHouse spec, and the one after the 0.1.47 and ops-user changes (default-user and logger apart).
+    ch45_old = copy.deepcopy(ch_old)
+    ch45_old["settings"]["extraUsersConfig"]["users"].update({
+        "analyst": {"grants": [{"query": "GRANT SELECT ON default.otel_logs"}], "profile": "p"},
+        "snowplow_reader": {"grants": [{"query": "GRANT SELECT ON default.krateo_audit"}], "profile": "p"}})
+    ch45_old["settings"]["extraUsersConfig"]["profiles"] = {"portal_reader_snowplow": {"max_threads": 2, "constraints": {"t": {"max": 2}}}}
+
+    def ch45_new(fn=lambda n: None, uc=True, ops=True):
+        n = copy.deepcopy(ch45_old)
+        us, ex = n["settings"]["extraUsersConfig"]["users"], n["settings"]["extraConfig"]
+        if uc:
+            n["containerTemplate"]["env"].append({"name": USAGE_COLLECTOR_ENV, "valueFrom": {}})
+            us["usage_collector"] = {"grants": [{"query": "GRANT INSERT, CREATE TABLE ON cmp.health_records"}]}
+            us["analyst"]["grants"][0]["query"] += ANALYST_CMP_GRANTS
+            ex["startup_scripts"] = copy.deepcopy(CMP_STARTUP)
+        if ops:
+            n["containerTemplate"]["env"] += [{"name": e, "valueFrom": {}} for e in OPS_ENVS]
+            us.update({u: {"grants": [{"query": "GRANT x"}]} for u in OPS_USERS})
+            us["snowplow_reader"]["grants"][0]["query"] += SNOWPLOW_SLO_GRANT
+            n["settings"]["extraUsersConfig"]["profiles"]["exec_reader"] = {"max_threads": 1}
+            n["settings"]["extraUsersConfig"]["profiles"]["portal_reader_snowplow"] = {"max_threads": 4, "constraints": {"t": {"max": 4}}}
+        fn(n)
+        return n
+    PR = ["portal-rollup"]
+
+    def with_portal(n, fn=lambda n: None):
+        n = copy.deepcopy(n)
+        n["containerTemplate"]["env"].append({"name": PORTAL_ROLLUP_ENV, "valueFrom": {}})
+        n["settings"]["extraUsersConfig"]["users"]["portal_rollup"] = {"grants": [{"query": "GRANT SELECT ON default.otel_logs"}]}
+        n["settings"]["extraUsersConfig"]["users"]["snowplow_reader"]["grants"][0]["query"] += PORTAL_ROLLUP_READS
+        fn(n)
+        return n
+    GW = ["gateway-writer"]
+
+    def with_gateway(n, fn=lambda n: None):
+        n = copy.deepcopy(n)
+        n["containerTemplate"]["env"].append({"name": GATEWAY_WRITER_ENV, "valueFrom": {"secretKeyRef": {
+            "name": "gateway-writer", "key": "password_sha256_hex"}}})
+        n["settings"]["extraUsersConfig"]["users"]["gateway-writer"] = {
+            "password_sha256_hex": {"@from_env": GATEWAY_WRITER_ENV}, "profile": "default",
+            "grants": [{"query": GATEWAY_WRITER_GRANT}]}
+        fn(n)
+        return n
+    gw_users = lambda n: n["settings"]["extraUsersConfig"]["users"]["gateway-writer"]
+    SB = ["sandbox-verdict"]
+    global SANDBOX_QUERY
+    SANDBOX_QUERY = "WITH {deadline:DateTime('UTC')} AS dl SELECT 1 FORMAT JSONEachRow\n"
+    ch45_old["settings"]["extraConfig"]["http_handlers"] = {"rule": [
+        {"url": "/events", "methods": "GET", "handler": {"type": "predefined_query_handler", "query": "SELECT 2"}},
+        {"url": "/ping", "handler": {"type": "static"}},
+        {"url": "/", "methods": "GET,POST", "handler": {"type": "dynamic_query_handler"}}]}
+
+    def with_sandbox(n, fn=lambda n: None, env=True, user=True, profile=True, rule=True):
+        n = copy.deepcopy(n)
+        if env:
+            n["containerTemplate"]["env"].append({"name": SANDBOX_ENV, "valueFrom": {"secretKeyRef": {
+                "name": "sandbox-reader", "key": "password_sha256_hex"}}})
+        if user:
+            n["settings"]["extraUsersConfig"]["users"]["sandbox-reader"] = {
+                "password_sha256_hex": {"@from_env": SANDBOX_ENV}, "profile": "sandbox_reader",
+                "grants": [{"query": SANDBOX_GRANT}], "databases": copy.deepcopy(SANDBOX_FILTER)}
+        if profile:
+            n["settings"]["extraUsersConfig"]["profiles"]["sandbox_reader"] = copy.deepcopy(SANDBOX_PROFILE)
+        if rule:
+            n["settings"]["extraConfig"]["http_handlers"]["rule"].insert(1, {
+                "url": "/sandbox-verdict", "methods": "GET",
+                "handler": {"type": "predefined_query_handler", "http_response_headers": dict(SANDBOX_HEADERS), "query": SANDBOX_QUERY}})
+        fn(n)
+        return n
+    rules = lambda n: n["settings"]["extraConfig"]["http_handlers"]["rule"]
+    sbu = lambda n: n["settings"]["extraUsersConfig"]["users"]["sandbox-reader"]
+    base_ = ch45_new(uc=False, ops=False)
+    # A release from 0.1.70-0.1.72: the explicit cache size and the mongod container's resources.
+    mg_172 = mg_new()
+    mg_172["additionalMongodConfig"][CACHE_KEY] = 0.25
     bad = 0
 
     def cfg(n_loggers=1, **over):
@@ -790,48 +1153,20 @@ def self_test():
         ok = got_ok
         print(f"{'ok  ' if ok else 'FAIL'} {name}")
         bad += not ok
-    GW = ["gateway-writer"]
-
-    def gw_new(fn=lambda n: None, env=True, user=True):
-        n = copy.deepcopy(ch_old)
-        if env:
-            n["containerTemplate"]["env"].append({"name": GATEWAY_ENV, "valueFrom": {"secretKeyRef": {
-                "name": "gateway-writer", "key": "password_sha256_hex"}}})
-        if user:
-            n["settings"]["extraUsersConfig"]["users"]["gateway-writer"] = {
-                "password_sha256_hex": {"@from_env": GATEWAY_ENV}, "profile": "default",
-                "grants": [{"query": GATEWAY_GRANT}]}
-        fn(n)
-        return n
-    SB = ["sandbox-verdict"]
-
-    def sb_rule():
-        return {"url": "/sandbox-verdict", "methods": "GET",
-                "handler": {"type": "predefined_query_handler", "http_response_headers": dict(SANDBOX_HEADERS), "query": SANDBOX_QUERY}}
-
-    def sb_new(fn=lambda n: None, env=True, user=True, profile=True, rule=True):
-        n = copy.deepcopy(ch_old)
-        if env:
-            n["containerTemplate"]["env"].append({"name": SANDBOX_ENV, "valueFrom": {"secretKeyRef": {
-                "name": "sandbox-reader", "key": "password_sha256_hex"}}})
-        if user:
-            n["settings"]["extraUsersConfig"]["users"]["sandbox-reader"] = {
-                "password_sha256_hex": {"@from_env": SANDBOX_ENV}, "profile": "sandbox_reader",
-                "grants": [{"query": SANDBOX_GRANT}], "databases": copy.deepcopy(SANDBOX_FILTER)}
-        if profile:
-            n["settings"]["extraUsersConfig"]["profiles"]["sandbox_reader"] = copy.deepcopy(SANDBOX_PROFILE)
-        if rule:
-            n["settings"]["extraConfig"]["http_handlers"]["rule"].insert(1, sb_rule())
-        fn(n)
-        return n
-    rules = lambda n: n["settings"]["extraConfig"]["http_handlers"]["rule"]
-    both = lambda: gw_new(lambda n: (n["containerTemplate"]["env"].append({"name": SANDBOX_ENV, "valueFrom": {"secretKeyRef": {"name": "sandbox-reader", "key": "password_sha256_hex"}}}),
-                                     n["settings"]["extraUsersConfig"]["users"].update({"sandbox-reader": {"password_sha256_hex": {"@from_env": SANDBOX_ENV}, "profile": "sandbox_reader",
-                                                                                                              "grants": [{"query": SANDBOX_GRANT}], "databases": copy.deepcopy(SANDBOX_FILTER)}}),
-                                     n["settings"]["extraUsersConfig"]["profiles"].update({"sandbox_reader": copy.deepcopy(SANDBOX_PROFILE)}),
-                                     rules(n).insert(1, sb_rule())))
-    sbu = lambda n: n["settings"]["extraUsersConfig"]["users"]["sandbox-reader"]
-    DU, SL, MM = ["default-user"], ["single-logger"], ["mongo-memory"]
+    for name, got_ok in (
+            ("cache: parse reads CACHE_BYTES=268435456", parse_cache_bytes("noise\nCACHE_BYTES=268435456\n") == 268435456),
+            ("cache: parse of an error line is None", parse_cache_bytes("ERR Unauthorized\n") is None),
+            ("cache: parse of a mid-line match is None", parse_cache_bytes("x CACHE_BYTES=1") is None),
+            ("cache: 268435456 passes", not cache_problems(268435456)),
+            ("cache: within 1 MiB passes", not cache_problems(268435456 + 1024 * 1024)),
+            ("cache: 0.25 GB written as 250 MB (262144000) fails", bool(cache_problems(262144000))),
+            ("cache: 512 MiB (a 2Gi limit's default) fails", bool(cache_problems(536870912))),
+            ("cache: 0.5 GB fails", bool(cache_problems(536870912 // 2 + 1024 * 1024 * 2))),
+            ("cache: nothing read fails", bool(cache_problems(None)))):
+        bad += not got_ok
+        print(f"{'ok  ' if got_ok else 'FAIL'} {name}")
+    DU, SL, MM, MCD = ["default-user"], ["single-logger"], ["mongo-memory"], ["mongo-cache-default"]
+    UC, OU = ["usage-collector"], ["ops-users"]
     cases = [
         # (name, cr, old, new, changes named, should be accepted)
         ("default-user: exactly the two intended changes", "clickhouse", ch_old, ch_new(logger=False), DU, True),
@@ -855,8 +1190,9 @@ def self_test():
         ("single-logger: logger set but the old one stays out of the list (nothing named)", "clickhouse", ch_old, ch_new(user=False), [], False),
         ("single-logger: named, but no logger change", "clickhouse", ch_old, ch_old, SL, False),
         ("single-logger: default-user changes present but not named", "clickhouse", ch_old, ch_new(), SL, False),
-        ("mongo-memory: exactly the two intended changes", "mongodb", mg_old, mg_new(), MM, True),
-        ("mongo-memory: cacheSizeGB 0.5", "mongodb", mg_old, mg_new(lambda n: n["additionalMongodConfig"].update({CACHE_KEY: 0.5})), MM, False),
+        ("mongo-memory: exactly the template gains the mongod container", "mongodb", mg_old, mg_new(), MM, True),
+        ("mongo-memory: the cache size added as well (two disruptions)", "mongodb", mg_old, mg_new(lambda n: n["additionalMongodConfig"].update({CACHE_KEY: 0.25})), MM, False),
+        ("mongo-memory: the old spec already has the cache size", "mongodb", mg_172, mg_new(lambda n: n["additionalMongodConfig"].update({CACHE_KEY: 0.25})), MM, False),
         ("mongo-memory: limit 2Gi", "mongodb", mg_old, mg_new(lambda n: n["statefulSet"]["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"].update({"memory": "2Gi"})), MM, False),
         ("mongo-memory: a cpu limit as well", "mongodb", mg_old, mg_new(lambda n: n["statefulSet"]["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"].update({"cpu": "1"})), MM, False),
         ("mongo-memory: the agent container as well", "mongodb", mg_old, mg_new(lambda n: n["statefulSet"]["spec"]["template"]["spec"]["containers"].append({"name": "mongodb-agent"})), MM, False),
@@ -864,64 +1200,98 @@ def self_test():
         ("mongo-memory: members changed", "mongodb", mg_old, mg_new(lambda n: n.update({"members": 3})), MM, False),
         ("mongo-memory: not named", "mongodb", mg_old, mg_new(), [], False),
         ("mongo-memory: no change, none named", "mongodb", mg_old, mg_old, [], True),
-        # planted controls for gateway-writer: the exact change passes, every deviation is refused
-        ("gateway-writer: exactly the two intended changes", "clickhouse", ch_old, gw_new(), GW, True),
-        ("default-user and gateway-writer together (0.1.64 gains both)", "clickhouse", ch_old,
-         gw_new(lambda n: (n["containerTemplate"]["env"].append({"name": DEFAULT_USER_ENV, "valueFrom": {"secretKeyRef": {}}}),
-                           n["settings"]["extraUsersConfig"]["users"].update({"default": {"password": {"@from_env": DEFAULT_USER_ENV}}}))),
-         DU + GW, True),
-        ("default-user and gateway-writer together: a third user is refused", "clickhouse", ch_old,
-         gw_new(lambda n: (n["containerTemplate"]["env"].append({"name": DEFAULT_USER_ENV, "valueFrom": {"secretKeyRef": {}}}),
-                           n["settings"]["extraUsersConfig"]["users"].update({"default": {"password": {"@from_env": DEFAULT_USER_ENV}}, "evil": {}}))),
-         DU + GW, False),
-        ("default-user and gateway-writer named, only default-user present", "clickhouse", ch_old, ch_new(logger=False), DU + GW, False),
-        ("gateway-writer: together with single-logger", "clickhouse", ch_old, gw_new(lambda n: (n["settings"].update({"logger": {**LOGGER, **LOGGER_CRD_DEFAULTS}}), n["settings"]["extraConfig"].pop("logger"))), GW + SL, True),
-        ("gateway-writer: a second grants item", "clickhouse", ch_old, gw_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["gateway-writer"]["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), GW, False),
-        ("gateway-writer: a broader grant (SELECT added)", "clickhouse", ch_old, gw_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["gateway-writer"]["grants"][0].update({"query": GATEWAY_GRANT + ", SELECT ON default.otel_metrics_sum"})), GW, False),
-        ("gateway-writer: another profile", "clickhouse", ch_old, gw_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["gateway-writer"].update({"profile": "analyst"})), GW, False),
-        ("gateway-writer: an inline hash instead of @from_env", "clickhouse", ch_old, gw_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["gateway-writer"].update({"password_sha256_hex": "abc"})), GW, False),
-        ("gateway-writer: the env entry reads another Secret", "clickhouse", ch_old, gw_new(lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "chlog-writer"})), GW, False),
-        ("gateway-writer: the env entry only", "clickhouse", ch_old, gw_new(user=False), GW, False),
-        ("gateway-writer: the user only", "clickhouse", ch_old, gw_new(env=False), GW, False),
-        ("gateway-writer: an extra user as well", "clickhouse", ch_old, gw_new(lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), GW, False),
-        ("gateway-writer: an unrelated field changed", "clickhouse", ch_old, gw_new(lambda n: n.update({"replicas": 2})), GW, False),
-        ("gateway-writer: present but not named", "clickhouse", ch_old, gw_new(), [], False),
-        ("gateway-writer: named, no change", "clickhouse", ch_old, ch_old, GW, False),
-        # planted controls for sandbox-verdict: the exact change passes, every deviation is refused
-        ("sandbox-verdict: exactly the four intended changes", "clickhouse", ch_old, sb_new(), SB, True),
-        ("sandbox-verdict: together with gateway-writer", "clickhouse", ch_old, both(), GW + SB, True),
-        ("sandbox-verdict: both present, only gateway-writer named", "clickhouse", ch_old, both(), GW, False),
-        ("sandbox-verdict: both present, only sandbox-verdict named", "clickhouse", ch_old, both(), SB, False),
-        ("sandbox-verdict: together with default-user", "clickhouse", ch_old, sb_new(lambda n: (n["containerTemplate"]["env"].append({"name": DEFAULT_USER_ENV, "valueFrom": {"secretKeyRef": {}}}),
-                                                                                                n["settings"]["extraUsersConfig"]["users"].update({"default": {"password": {"@from_env": DEFAULT_USER_ENV}}}))), DU + SB, True),
-        ("sandbox-verdict: the rule at the end", "clickhouse", ch_old, sb_new(lambda n: rules(n).append(rules(n).pop(1))), SB, False),
-        ("sandbox-verdict: the rule first", "clickhouse", ch_old, sb_new(lambda n: rules(n).insert(0, rules(n).pop(1))), SB, False),
-        ("sandbox-verdict: the query differs from the chart's file", "clickhouse", ch_old, sb_new(lambda n: rules(n)[1]["handler"].update({"query": SANDBOX_QUERY + " "})), SB, False),
-        ("sandbox-verdict: another URL", "clickhouse", ch_old, sb_new(lambda n: rules(n)[1].update({"url": "/sandbox-verdict2"})), SB, False),
-        ("sandbox-verdict: POST allowed too", "clickhouse", ch_old, sb_new(lambda n: rules(n)[1].update({"methods": "GET,POST"})), SB, False),
-        ("sandbox-verdict: a dynamic handler", "clickhouse", ch_old, sb_new(lambda n: rules(n)[1]["handler"].update({"type": "dynamic_query_handler"})), SB, False),
-        ("sandbox-verdict: an existing rule changed", "clickhouse", ch_old, sb_new(lambda n: rules(n)[0]["handler"].update({"query": "SELECT 3"})), SB, False),
-        ("sandbox-verdict: a second new rule", "clickhouse", ch_old, sb_new(lambda n: rules(n).insert(2, {"url": "/x", "handler": {"type": "static"}})), SB, False),
-        ("sandbox-verdict: an old rule removed", "clickhouse", ch_old, sb_new(lambda n: rules(n).pop(2)), SB, False),
-        ("sandbox-verdict: the rule only", "clickhouse", ch_old, sb_new(env=False, user=False, profile=False), SB, False),
-        ("sandbox-verdict: the user without its row filter", "clickhouse", ch_old, sb_new(lambda n: sbu(n).pop("databases")), SB, False),
-        ("sandbox-verdict: a different row filter", "clickhouse", ch_old, sb_new(lambda n: sbu(n)["databases"]["default"]["otel_metrics_histogram"].update({"filter": "1"})), SB, False),
-        ("sandbox-verdict: a row filter on another table", "clickhouse", ch_old, sb_new(lambda n: sbu(n)["databases"]["default"].update({"otel_logs": {"filter": "1"}})), SB, False),
-        ("sandbox-verdict: a second grants item", "clickhouse", ch_old, sb_new(lambda n: sbu(n)["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), SB, False),
-        ("sandbox-verdict: a broader grant (otel_logs added)", "clickhouse", ch_old, sb_new(lambda n: sbu(n)["grants"][0].update({"query": SANDBOX_GRANT + ", SELECT ON default.otel_logs"})), SB, False),
-        ("sandbox-verdict: another profile", "clickhouse", ch_old, sb_new(lambda n: sbu(n).update({"profile": "analyst"})), SB, False),
-        ("sandbox-verdict: an inline hash instead of @from_env", "clickhouse", ch_old, sb_new(lambda n: sbu(n).update({"password_sha256_hex": "abc"})), SB, False),
-        ("sandbox-verdict: the env entry reads another Secret", "clickhouse", ch_old, sb_new(lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "gateway-writer"})), SB, False),
-        ("sandbox-verdict: a looser profile (max_execution_time 60)", "clickhouse", ch_old, sb_new(lambda n: n["settings"]["extraUsersConfig"]["profiles"]["sandbox_reader"].update({"max_execution_time": 60})), SB, False),
-        ("sandbox-verdict: a profile without its constraints", "clickhouse", ch_old, sb_new(lambda n: n["settings"]["extraUsersConfig"]["profiles"]["sandbox_reader"].pop("constraints")), SB, False),
-        ("sandbox-verdict: an extra profile", "clickhouse", ch_old, sb_new(lambda n: n["settings"]["extraUsersConfig"]["profiles"].update({"evil": {}})), SB, False),
-        ("sandbox-verdict: an extra user as well", "clickhouse", ch_old, sb_new(lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), SB, False),
-        ("sandbox-verdict: an unrelated field changed", "clickhouse", ch_old, sb_new(lambda n: n.update({"replicas": 2})), SB, False),
-        ("sandbox-verdict: no profile", "clickhouse", ch_old, sb_new(profile=False), SB, False),
-        ("sandbox-verdict: no user", "clickhouse", ch_old, sb_new(user=False), SB, False),
-        ("sandbox-verdict: no env entry", "clickhouse", ch_old, sb_new(env=False), SB, False),
-        ("sandbox-verdict: present but not named", "clickhouse", ch_old, sb_new(), [], False),
-        ("sandbox-verdict: named, no change", "clickhouse", ch_old, ch_old, SB, False),
+        ("mongo-cache-default: exactly the cache size removed", "mongodb", mg_172, mg_new(), MCD, True),
+        ("mongo-cache-default: cache size still 0.25", "mongodb", mg_172, mg_172, MCD, False),
+        ("mongo-cache-default: cache size changed to 0.5 instead of removed", "mongodb", mg_172, mg_new(lambda n: n["additionalMongodConfig"].update({CACHE_KEY: 0.5})), MCD, False),
+        ("mongo-cache-default: the resources changed as well (a pod roll, two disruptions)", "mongodb", mg_172, mg_new(lambda n: n["statefulSet"]["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"].update({"memory": "2Gi"})), MCD, False),
+        ("mongo-cache-default: the resources removed as well", "mongodb", mg_172, mg_new(memory=False), MCD, False),
+        ("mongo-cache-default: journalCompressor changed as well", "mongodb", mg_172, mg_new(lambda n: n["additionalMongodConfig"].update({"storage.wiredTiger.engineConfig.journalCompressor": "snappy"})), MCD, False),
+        ("mongo-cache-default: members changed as well", "mongodb", mg_172, mg_new(lambda n: n.update({"members": 3})), MCD, False),
+        ("mongo-cache-default: applied to a spec that never had the cache size", "mongodb", mg_new(), mg_new(), MCD, False),
+        ("mongo-cache-default: not named", "mongodb", mg_172, mg_new(), [], False),
+        ("mongo-cache-default: named alone, a ClickHouse logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MCD, False),
+        ("usage-collector: exactly its changes", "clickhouse", ch45_old, ch45_new(ops=False), UC, True),
+        ("usage-collector: alone, the ops users are beyond it", "clickhouse", ch45_old, ch45_new(), UC, False),
+        ("usage-collector: another user as well", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}}), ops=False), UC, False),
+        ("usage-collector: another env variable as well", "clickhouse", ch45_old, ch45_new(lambda n: n["containerTemplate"]["env"].append({"name": "B", "value": "2"}), ops=False), UC, False),
+        ("usage-collector: analyst's grant widened beyond the two tables", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["analyst"]["grants"][0].update({"query": "GRANT SELECT ON *.*"}), ops=False), UC, False),
+        ("usage-collector: analyst's profile changed as well", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["analyst"].update({"profile": "q"}), ops=False), UC, False),
+        ("usage-collector: another startup script", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"].append({"query": "DROP DATABASE x"}), ops=False), UC, False),
+        ("usage-collector: startup scripts throw on error", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraConfig"]["startup_scripts"].update({"throw_on_error": True}), ops=False), UC, False),
+        ("usage-collector: the old spec already has the user", "clickhouse", ch45_new(ops=False), ch45_new(ops=False), UC, False),
+        ("usage-collector: named, no change", "clickhouse", ch45_old, ch45_old, UC, False),
+        ("usage-collector: not named", "clickhouse", ch45_old, ch45_new(ops=False), [], False),
+        ("ops-users: exactly its changes", "clickhouse", ch45_old, ch45_new(uc=False), OU, True),
+        ("ops-users: alone, usage_collector is beyond it", "clickhouse", ch45_old, ch45_new(), OU, False),
+        ("ops-users: both together, with default-user and single-logger", "clickhouse", ch45_old,
+         (lambda n: (n["containerTemplate"]["env"].append({"name": DEFAULT_USER_ENV, "valueFrom": {}}),
+                     n["settings"]["extraUsersConfig"]["users"].update({"default": {}}),
+                     n["settings"].update({"logger": {**LOGGER, **LOGGER_CRD_DEFAULTS}}), n["settings"]["extraConfig"].pop("logger"), n)[-1])(ch45_new()),
+         DU + SL + UC + OU, True),
+        ("ops-users: the same with only default-user and single-logger named", "clickhouse", ch45_old,
+         (lambda n: (n["containerTemplate"]["env"].append({"name": DEFAULT_USER_ENV, "valueFrom": {}}),
+                     n["settings"]["extraUsersConfig"]["users"].update({"default": {}}),
+                     n["settings"].update({"logger": {**LOGGER, **LOGGER_CRD_DEFAULTS}}), n["settings"]["extraConfig"].pop("logger"), n)[-1])(ch45_new()),
+         DU + SL, False),
+        ("ops-users: a fourth new user", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}}), uc=False), OU, False),
+        ("ops-users: a missing one (no chops)", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraUsersConfig"]["users"].pop("chops"), uc=False), OU, False),
+        ("ops-users: snowplow_reader's grant widened beyond krateo_slo_daily", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraUsersConfig"]["users"]["snowplow_reader"]["grants"][0].update({"query": "GRANT SELECT ON *.*"}), uc=False), OU, False),
+        ("ops-users: portal_reader_snowplow gains a key", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraUsersConfig"]["profiles"]["portal_reader_snowplow"].update({"x": 1}), uc=False), OU, False),
+        ("ops-users: another profile as well", "clickhouse", ch45_old, ch45_new(lambda n: n["settings"]["extraUsersConfig"]["profiles"].update({"other": {}}), uc=False), OU, False),
+        ("ops-users: an unrelated field changed", "clickhouse", ch45_old, ch45_new(lambda n: n.update({"replicas": 2}), uc=False), OU, False),
+        ("ops-users: not named", "clickhouse", ch45_old, ch45_new(uc=False), [], False),
+        ("portal-rollup: exactly its changes", "clickhouse", ch45_old, with_portal(ch45_new(uc=False, ops=False)), PR, True),
+        ("portal-rollup: with usage-collector and ops-users (named first, before ops-users)", "clickhouse", ch45_old, with_portal(ch45_new()), PR + UC + OU, True),
+        ("portal-rollup: named after ops-users is refused (its suffix sits last)", "clickhouse", ch45_old, with_portal(ch45_new()), UC + OU + PR, False),
+        ("portal-rollup: not named", "clickhouse", ch45_old, with_portal(ch45_new(uc=False, ops=False)), [], False),
+        ("portal-rollup: named, no change", "clickhouse", ch45_old, ch45_old, PR, False),
+        ("portal-rollup: snowplow_reader reads one table more", "clickhouse", ch45_old, with_portal(ch45_new(uc=False, ops=False), lambda n: n["settings"]["extraUsersConfig"]["users"]["snowplow_reader"]["grants"][0].update({"query": n["settings"]["extraUsersConfig"]["users"]["snowplow_reader"]["grants"][0]["query"] + ", SELECT ON default.krateo_portal_rollup_state"})), PR, False),
+        ("portal-rollup: another user as well", "clickhouse", ch45_old, with_portal(ch45_new(uc=False, ops=False), lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), PR, False),
+        ("portal-rollup: an unrelated field changed", "clickhouse", ch45_old, with_portal(ch45_new(uc=False, ops=False), lambda n: n.update({"replicas": 2})), PR, False),
+        ("portal-rollup: the old spec already has the user", "clickhouse", with_portal(ch45_new(uc=False, ops=False)), with_portal(ch45_new(uc=False, ops=False)), PR, False),
+        ("gateway-writer: exactly its changes", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False)), GW, True),
+        ("gateway-writer: with portal-rollup", "clickhouse", ch45_old, with_gateway(with_portal(ch45_new(uc=False, ops=False))), PR + GW, True),
+        ("gateway-writer: a second grants item", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False), lambda n: gw_users(n)["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), GW, False),
+        ("gateway-writer: a broader grant", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False), lambda n: gw_users(n)["grants"][0].update({"query": GATEWAY_WRITER_GRANT + ", SELECT ON default.otel_metrics_sum"})), GW, False),
+        ("gateway-writer: another profile", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False), lambda n: gw_users(n).update({"profile": "analyst"})), GW, False),
+        ("gateway-writer: an inline hash instead of @from_env", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False), lambda n: gw_users(n).update({"password_sha256_hex": "abc"})), GW, False),
+        ("gateway-writer: the env entry reads another Secret", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False), lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "chlog-writer"})), GW, False),
+        ("gateway-writer: the env entry only", "clickhouse", ch45_old, (lambda n: (n["settings"]["extraUsersConfig"]["users"].pop("gateway-writer"), n)[1])(with_gateway(ch45_new(uc=False, ops=False))), GW, False),
+        ("gateway-writer: another user as well", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False), lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), GW, False),
+        ("gateway-writer: an unrelated field changed", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False), lambda n: n.update({"replicas": 2})), GW, False),
+        ("gateway-writer: not named", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False)), [], False),
+        ("gateway-writer: named, no change", "clickhouse", ch45_old, ch45_old, GW, False),
+        ("sandbox-verdict: exactly its four changes", "clickhouse", ch45_old, with_sandbox(base_), SB, True),
+        ("sandbox-verdict: together with gateway-writer", "clickhouse", ch45_old, with_sandbox(with_gateway(base_)), GW + SB, True),
+        ("sandbox-verdict: both present, only gateway-writer named", "clickhouse", ch45_old, with_sandbox(with_gateway(base_)), GW, False),
+        ("sandbox-verdict: both present, only sandbox-verdict named", "clickhouse", ch45_old, with_sandbox(with_gateway(base_)), SB, False),
+        ("sandbox-verdict: with portal-rollup and gateway-writer", "clickhouse", ch45_old, with_sandbox(with_gateway(with_portal(base_))), PR + GW + SB, True),
+        ("sandbox-verdict: the rule at the end", "clickhouse", ch45_old, with_sandbox(base_, lambda n: rules(n).append(rules(n).pop(1))), SB, False),
+        ("sandbox-verdict: the rule first", "clickhouse", ch45_old, with_sandbox(base_, lambda n: rules(n).insert(0, rules(n).pop(1))), SB, False),
+        ("sandbox-verdict: the query differs from the chart's file", "clickhouse", ch45_old, with_sandbox(base_, lambda n: rules(n)[1]["handler"].update({"query": SANDBOX_QUERY + " "})), SB, False),
+        ("sandbox-verdict: another URL", "clickhouse", ch45_old, with_sandbox(base_, lambda n: rules(n)[1].update({"url": "/sandbox-verdict2"})), SB, False),
+        ("sandbox-verdict: POST allowed too", "clickhouse", ch45_old, with_sandbox(base_, lambda n: rules(n)[1].update({"methods": "GET,POST"})), SB, False),
+        ("sandbox-verdict: a dynamic handler", "clickhouse", ch45_old, with_sandbox(base_, lambda n: rules(n)[1]["handler"].update({"type": "dynamic_query_handler"})), SB, False),
+        ("sandbox-verdict: an existing rule changed", "clickhouse", ch45_old, with_sandbox(base_, lambda n: rules(n)[0]["handler"].update({"query": "SELECT 3"})), SB, False),
+        ("sandbox-verdict: a second new rule", "clickhouse", ch45_old, with_sandbox(base_, lambda n: rules(n).insert(2, {"url": "/x", "handler": {"type": "static"}})), SB, False),
+        ("sandbox-verdict: an old rule removed", "clickhouse", ch45_old, with_sandbox(base_, lambda n: rules(n).pop(2)), SB, False),
+        ("sandbox-verdict: the user without its row filter", "clickhouse", ch45_old, with_sandbox(base_, lambda n: sbu(n).pop("databases")), SB, False),
+        ("sandbox-verdict: a different row filter", "clickhouse", ch45_old, with_sandbox(base_, lambda n: sbu(n)["databases"]["default"]["otel_metrics_histogram"].update({"filter": "1"})), SB, False),
+        ("sandbox-verdict: a second grants item", "clickhouse", ch45_old, with_sandbox(base_, lambda n: sbu(n)["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), SB, False),
+        ("sandbox-verdict: a broader grant (otel_logs added)", "clickhouse", ch45_old, with_sandbox(base_, lambda n: sbu(n)["grants"][0].update({"query": SANDBOX_GRANT + ", SELECT ON default.otel_logs"})), SB, False),
+        ("sandbox-verdict: another profile", "clickhouse", ch45_old, with_sandbox(base_, lambda n: sbu(n).update({"profile": "analyst"})), SB, False),
+        ("sandbox-verdict: an inline hash instead of @from_env", "clickhouse", ch45_old, with_sandbox(base_, lambda n: sbu(n).update({"password_sha256_hex": "abc"})), SB, False),
+        ("sandbox-verdict: the env entry reads another Secret", "clickhouse", ch45_old, with_sandbox(base_, lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "gateway-writer"})), SB, False),
+        ("sandbox-verdict: a looser profile (max_execution_time 60)", "clickhouse", ch45_old, with_sandbox(base_, lambda n: n["settings"]["extraUsersConfig"]["profiles"]["sandbox_reader"].update({"max_execution_time": 60})), SB, False),
+        ("sandbox-verdict: a profile without its constraints", "clickhouse", ch45_old, with_sandbox(base_, lambda n: n["settings"]["extraUsersConfig"]["profiles"]["sandbox_reader"].pop("constraints")), SB, False),
+        ("sandbox-verdict: an extra user as well", "clickhouse", ch45_old, with_sandbox(base_, lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), SB, False),
+        ("sandbox-verdict: an unrelated field changed", "clickhouse", ch45_old, with_sandbox(base_, lambda n: n.update({"replicas": 2})), SB, False),
+        ("sandbox-verdict: no profile", "clickhouse", ch45_old, with_sandbox(base_, profile=False), SB, False),
+        ("sandbox-verdict: no user", "clickhouse", ch45_old, with_sandbox(base_, user=False), SB, False),
+        ("sandbox-verdict: no env entry", "clickhouse", ch45_old, with_sandbox(base_, env=False), SB, False),
+        ("sandbox-verdict: the rule only", "clickhouse", ch45_old, with_sandbox(base_, env=False, user=False, profile=False), SB, False),
+        ("sandbox-verdict: present but not named", "clickhouse", ch45_old, with_sandbox(base_), [], False),
+        ("sandbox-verdict: named, no change", "clickhouse", ch45_old, ch45_old, SB, False),
         ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),
@@ -931,6 +1301,20 @@ def self_test():
                          ("logger_problems: both definitions fail", bool(logger_problems(ch_new(lambda n: n["settings"]["extraConfig"].update({"logger": dict(LOGGER)}), user=False))))):
         bad += not got_ok
         print(f"{'ok  ' if got_ok else 'FAIL'} {name}")
+    POD_A, RESTARTED_ONCE = ("uid-a", (("mongod", 1),), True), ("uid-a", (("mongod", 2),), True)
+    RESTARTED_NOT_READY, REPLACED = ("uid-a", (("mongod", 2),), False), ("uid-b", (("mongod", 0),), False)
+    REPLACED_READY = ("uid-b", (("mongod", 0),), True)
+    for name, states, want in (
+            ("count_disruptions: no change is 0", [POD_A, POD_A], 0),
+            ("count_disruptions: one replacement is 1", [POD_A, REPLACED, REPLACED_READY], 1),
+            ("count_disruptions: one in-place restart is 1", [POD_A, RESTARTED_ONCE], 1),
+            ("count_disruptions: readiness flapping on the same pod is 0", [RESTARTED_ONCE, RESTARTED_NOT_READY, RESTARTED_ONCE], 0),
+            ("count_disruptions: in-place restart then replacement is 2 (UID-only comparison sees 1)", [POD_A, RESTARTED_ONCE, RESTARTED_NOT_READY, REPLACED, REPLACED_READY], 2),
+            ("count_disruptions: a replacement that restarts once is 2", [POD_A, REPLACED, ("uid-b", (("mongod", 1),), True)], 2)):
+        got = count_disruptions(states)
+        ok = got == want
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}: {got}")
     job_pod = {"metadata": {"name": "x-version-probe-abc", "ownerReferences": [{"kind": "Job"}]}}
     sts_pod = {"metadata": {"name": "x-0", "ownerReferences": [{"kind": "StatefulSet"}]}}
     bare_pod = {"metadata": {"name": "y"}}
@@ -1016,6 +1400,9 @@ def main():
         old_hx = hyperdx_pod(kube)
         check(len(old_hx) == 1 and old_hx[0]["spec"]["containers"][0]["image"].endswith(":" + a.old_tag),
               f"old chart: one HyperDX pod on {a.old_tag}")
+        cache_before = wait("mongod reports its WiredTiger cache (old chart)", lambda: mongod_cache_bytes(kube), timeout=300, every=10)
+        cp = cache_problems(cache_before)
+        check(not cp, f"old chart: mongod's WiredTiger cache is {cache_before} bytes, the 256 MiB default ({'; '.join(cp) or 'ok'})")
         sa_before = old_hx[0]["spec"].get("serviceAccountName")
         can_before = can_i(kube, sa_before)
         print(f"     before: HyperDX runs as ServiceAccount {sa_before}; can-i {can_before}")
@@ -1036,8 +1423,15 @@ def main():
                  "SELECT now64(9) - toIntervalSecond(number), 'audit', 'event ' || toString(number) FROM numbers(1000)")
         before = ch_snapshot(kube)
         pw_before = {u: user_secret(kube, u) for u in before["users"]}
-        check(before["cmp"] == "cmp\tAtomic", f"before: database cmp exists ({before['cmp'] or 'missing'})")
-        check(all(before["grants"][u] for u in USERS), f"before: SHOW GRANTS answers for all {len(USERS)} users")
+        if "usage-collector" in a.expect_change:  # an old chart before 0.1.47: no cmp database, no usage_collector user
+            check(before["cmp"] == "" and "usage_collector" not in before["users"],
+                  f"before: no database cmp and no user usage_collector, as before 0.1.47 ({before['cmp'] or 'no cmp'})")
+        else:
+            check(before["cmp"] == "cmp\tAtomic", f"before: database cmp exists ({before['cmp'] or 'missing'})")
+        have = [u for u in USERS if not ("usage-collector" in a.expect_change and u == "usage_collector")
+                and not (u in ("portal_rollup", "gateway-writer", "sandbox-reader") and u not in before["users"] and not a.expect_no_restart)]
+        # portal_rollup (0.1.78) and gateway-writer (0.1.79) are absent from every older release; the report-only run (no flags) has no allow-list to name it in
+        check(all(before["grants"][u] for u in have), f"before: SHOW GRANTS answers for all {len(have)} users")
         uids_before = pod_uids(kube)
         specs_before = cr_specs(kube)
         hx_template_before = kube.json("get", "deploy", "krateo-clickstack")["spec"]["template"]
@@ -1074,6 +1468,8 @@ def main():
         hx = None
 
         step(f"upgrade to the new chart ({new})")
+        tracker = Tracker(kube)
+        tracker.start()
         r = kube.helm("upgrade", REL, str(new), "-n", NS, *values, "--timeout", "15m", check_=False)
         check(r.returncode == 0, "helm upgrade succeeds" + ("" if r.returncode == 0 else f": {r.stderr.strip()[-400:]}"))
         time.sleep(10)
@@ -1086,10 +1482,24 @@ def main():
                 wait(f"{n} restarted by the upgrade and Ready again",
                      lambda n=n, uid=uid, rs=rs: (lambda now: bool(now) and (now[0] != uid or now[1] != rs) and pod_ready(kube, n))(pod_uids(kube).get(n)),
                      timeout=900)
+        # Ready again is not the end: an in-place restart can come before a replacement (or after). Keep polling until
+        # every named workload has had its expected disruptions, all are Ready and nothing has moved for a quiet period.
+        want_disruptions = {"clickhouse": 0, "keeper": 0, "mongodb": 0}
+        for w in want_disruptions:
+            want_disruptions[w] = 1 if any(CHANGES[c][0] == w for c in a.expect_change) else 0
+        wait("every watched pod Ready with its expected disruptions and no movement for 60 s",
+             lambda: tracker.all_ready() and time.time() - tracker.last_change >= 60
+             and all(tracker.disruptions(w) >= e for w, e in want_disruptions.items()), timeout=900, every=5)
+        tracker.stop()
+        for w in ("hyperdx", "clickhouse", "keeper", "mongodb"):
+            print(f"     {w}: {tracker.disruptions(w)} disruption(s); {tracker.report(w)}")
         pods = wait("one HyperDX pod", lambda: (lambda p: p if len(p) == 1 else None)(hyperdx_pod(kube)), timeout=300)
         p = pods[0]
         name = p["metadata"]["name"]
         wait("HyperDX Ready", lambda: pod_ready(kube, name), timeout=600)
+        cache_after = wait("mongod reports its WiredTiger cache (new chart)", lambda: mongod_cache_bytes(kube), timeout=300, every=10)
+        cp = cache_problems(cache_after)
+        check(not cp, f"new chart: mongod's WiredTiger cache is {cache_after} bytes, the 256 MiB default ({'; '.join(cp) or 'ok'})")
         p = kube.json("get", "pod", name)
         cs = {c["name"]: c for c in p["spec"]["containers"]}
 
@@ -1133,14 +1543,59 @@ def main():
             "apiVersion": "v1", "kind": "ConfigMap",
             "metadata": {"name": "e2e-dashboard", "namespace": NS, "labels": {"hyperdx.io/dashboard": "true"}},
             "data": {"e2e-provisioned.json": json.dumps({"name": "e2e-provisioned", "tiles": [], "tags": ["e2e"]})}}))
-        # The sidecar syncs first, then the provisioner's minute tick writes the dashboard; then a further
-        # minute and a half so a ConfigMap it was going to read would have been.
-        wait("the provisioner to write the dashboard",
-             lambda: "Created provisioned dashboard" in kube.kn("logs", name, "-c", "app").stdout, timeout=420, every=10)
+        # The real condition is the dashboard in HyperDX, not a log line in THIS pod: the old release
+        # (0.1.67 on) ran the same provisioner, and the team is registered seconds before the upgrade, so
+        # the old pod, still serving while the new one starts (about two minutes), can create the dashboard
+        # in a tick of its own, and the new pod then has nothing to "Create". (Run 46986599979 waited
+        # 420 s for a "Created" line that this pod was never going to log.) So: wait for the dashboard to
+        # exist (bound: watcher sync + one minute tick + slack, with the pod already Ready); delete it; and
+        # require THIS pod to create it again, within one tick + the same slack. That proves this pod's
+        # watcher and provisioner whoever created it first.
+        def dump(why):
+            print(f"     {why}: diagnostics")
+            for c in ("app", "dashboard-watcher"):
+                r = kube.kn("logs", name, "-c", c, check_=False)
+                lines = (r.stdout or r.stderr).splitlines()
+                print(f"     {c} log, {len(lines)} lines, last 60:")
+                for l in lines[-60:]:
+                    print(f"       | {l[:300]}")
+            print(f"     pod {name} started {p['status'].get('startTime')}, now {time.strftime('%H:%M:%S', time.gmtime())}Z")
+
+        hxp = HyperDX(kube, email, password)
+        try:
+            hxp.register_or_login(register=False)
+
+            def slo_dashboards():
+                st, ds = hxp.v2("GET", "/dashboards", key=key)
+                return [d for d in ds if d["name"] == "CMP performance SLOs"] if st == 200 else False
+
+            try:
+                wait("the dashboard CMP performance SLOs to exist in HyperDX", slo_dashboards, timeout=240, every=10)
+            except SystemExit:
+                dump("the dashboard never appeared")
+                raise
+            def created_lines():
+                # pino logs {"name":"CMP performance SLOs","msg":"Created provisioned dashboard"}
+                return sum(1 for l in kube.kn("logs", name, "-c", "app").stdout.splitlines()
+                           if "Created provisioned dashboard" in l and "CMP performance SLOs" in l)
+
+            created_before = created_lines()
+            print(f"     the dashboard exists; this pod has logged Created {created_before} time(s) so far")
+            for d in slo_dashboards():
+                st, _ = hxp.v2("DELETE", f"/dashboards/{d['id']}", key=key)
+                check(st in (200, 204), f"deleted the provisioned dashboard {d['id']} (HTTP {st})")
+            try:
+                wait("this pod's provisioner to create the deleted dashboard again",
+                     lambda: created_lines() > created_before and slo_dashboards(),
+                     timeout=150, every=5)
+            except SystemExit:
+                dump("the provisioner did not re-create the dashboard")
+                raise
+        finally:
+            hxp.close()
         time.sleep(90)
         log = kube.kn("logs", name, "-c", "app").stdout
-        check("Created provisioned dashboard" in log and "CMP performance SLOs" in log,
-              "the provisioner logged Created provisioned dashboard for CMP performance SLOs")
+        check(created_lines() >= 1, "the provisioner logged Created provisioned dashboard for CMP performance SLOs")
         check("Skipping invalid dashboard file" not in log, "and skipped no dashboard file as invalid")
         ps = kube.kn("exec", name, "-c", "app", "--", "sh", "-c", "ps -eo args 2>/dev/null || ps").stdout
         check("provision-dashboards" in ps, "the provision-dashboards process runs")
@@ -1304,11 +1759,15 @@ def main():
                 named = [c for c in a.expect_change if CHANGES[c][0] == cr_key]
                 if named:
                     # A StatefulSet roll replaces the pod (new UID); an in-place restart raises restartCount. Once, not more.
-                    check(moved and (now[0] != uid or now[1] == rs + 1),
-                          f"{n}: restarted exactly once by the upgrade ({', '.join(named)})")
+                    check(moved, f"{n}: restarted by the upgrade ({', '.join(named)})")
+                    d = tracker.disruptions(cr_key)
+                    check(d == 1, f"{n}: disrupted exactly once by the upgrade ({', '.join(named)}): {d} observed "
+                                  f"(UID changes plus restartCount increments); sequence: {tracker.report(cr_key)}")
                     check(pod_ready(kube, n), f"{n}: Ready again")
                 else:
-                    check(bool(now) and not moved, f"{n}: not restarted by the upgrade")
+                    check(bool(now) and not moved and tracker.disruptions(cr_key) == 0,
+                          f"{n}: not restarted by the upgrade ({tracker.disruptions(cr_key)} disruption(s) observed; "
+                          f"sequence: {tracker.report(cr_key)})")
             for k in sorted(specs_before):
                 probs = change_problems(k, specs_before[k], specs_after[k], a.expect_change)
                 named = [c for c in a.expect_change if CHANGES[c][0] == k]

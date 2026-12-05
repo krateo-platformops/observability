@@ -17,7 +17,7 @@ expression or absent cannot be resolved: it is skipped and printed with its file
 
 Exit 1 if any reference is unresolvable.
 """
-import base64, json, os, re, sys, urllib.error, urllib.request
+import base64, json, os, re, sys, time, urllib.error, urllib.request
 
 import yaml
 
@@ -52,14 +52,33 @@ def is_placeholder_ref(host, path):
 
 def ghcr_token(repo):
     url = "https://%s/token?scope=repository:%s:pull" % ("ghcr.io", repo)
-    try:
-        with urllib.request.urlopen(url, timeout=TIMEOUT) as r:
-            return json.load(r).get("token", "")
-    except Exception:
-        return ""
+    for delay in (0, 3, 8):  # a token endpoint that errors once is not a missing package
+        time.sleep(delay)
+        try:
+            with urllib.request.urlopen(url, timeout=TIMEOUT) as r:
+                return json.load(r).get("token", "")
+        except Exception:
+            pass
+    return ""
 
 
 def registry_get(host, repo, ref):
+    """registry_get_once, retried when the answer says the NETWORK failed, not the registry.
+
+    Status 0 (no HTTP response at all: reset, timeout, DNS) and 429/5xx are the registry or the
+    runner's path to it having a bad moment; 401 and 404 are answers about the reference and are
+    never retried, so a missing or private package still fails on the first try.
+    """
+    st = 0
+    for delay in (0, 3, 8):
+        time.sleep(delay)
+        st = registry_get_once(host, repo, ref)
+        if not (st == 0 or st == 429 or st >= 500):
+            return st
+    return st
+
+
+def registry_get_once(host, repo, ref):
     """HEAD-ish GET of a manifest, ANONYMOUSLY. Returns HTTP status.
 
     401 counts as a failure and that is deliberate: the child's kubelet and core-provider

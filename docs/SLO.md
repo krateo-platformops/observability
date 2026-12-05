@@ -239,9 +239,19 @@ signal.
   span metrics, two diagnostics over snowplow's RUM-ingest counters, and the abandoned share per action,
   which reads SAMPLED traces (`otel_traces`) and is not an SLI. Every tile's query is the statement under its marker in
   [`sli-span-metrics.sql`](../ops/slo-alert/sli-span-metrics.sql) (below its `DASHBOARD SERIES` line), with
-  only the window and bucket parameters swapped for HyperDX's, so a number changes in that file and
-  nowhere else. The dashboard on krateo-057 that was made through the API before this
+  only the window and bucket parameters swapped for HyperDX's (and, for the five p95 tiles and the two
+  failure shares, a wrapper `SELECT <the tile's own columns> FROM (...) ORDER BY ts`: see the series
+  columns below), so a number changes in that file and nowhere else. The dashboard on krateo-057 that was made through the API before this
   (`6af31a07…`) is separate: the provisioned one coexists with it, by name, until it is deleted.
+- **Series columns for the portal (0.1.77).** The series statements return more than the dashboard draws. A
+  latency series is `ts, p95_ms, p95_lower_ms, samples`: `p95_ms` is the upper edge of the histogram bucket holding
+  the p95 (NULL for the overflow bucket), `p95_lower_ms` the lower edge of that same bucket (0 for the first
+  bucket, the last bound for the overflow bucket), `samples` the call count of the slot (the `n` the percentile ranks
+  against; one row per bucket layout when a slot holds two). A failure-share series is
+  `ts, failure_share, failed, total`: the failed calls and all calls whose ratio is the share; a slot with no calls
+  has no row. The earlier columns, their names, order and values are unchanged, and the new ones come after them.
+  HyperDX draws every numeric column of a SQL line tile as a series (app 2.46.0), so the chart wraps those seven
+  tiles to select `ts` and the one value column they always had: the dashboard renders as before.
 - **Portal SLOs tab** on `/observability`, being designed by frontend.
 
 Both must read [`ops/slo-alert/sli-span-metrics.sql`](../ops/slo-alert/sli-span-metrics.sql)

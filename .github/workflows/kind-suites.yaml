@@ -5,7 +5,7 @@
 #
 #   audit-worm-e2e    charts/krateo-audit-worm/tests/e2e-kind.sh
 #   slo-rollup-e2e    charts/krateo-slo-rollup/tests/e2e-kind.sh
-#   clickstack-upgrade tests/clickstack-upgrade-kind.py (creates its own kind cluster; four old charts)
+#   clickstack-upgrade tests/clickstack-upgrade-kind.py (creates its own kind cluster; five old charts)
 #   slo-dashboard      tests/slo-dashboard-kind.py (creates its own kind cluster): the dashboard provisioner
 #                      upserts the chart's dashboard, a decoy ConfigMap is not read, invalid JSON is reported
 #   tenant shipper     tests/tenant-shipper-kind.py, in check-tenant-shipper-kind.yaml (weekly, by hand, and on
@@ -121,43 +121,57 @@ jobs:
   clickstack-upgrade:
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    # Five old charts, one job each, each with the intended changes its release implies, named with
+    # Six old charts, one job each, each with the intended changes its release implies, named with
     # --expect-change (tests/clickstack-upgrade-kind.py, the CHANGES allow-list): the CR a change touches
     # must restart exactly once and its spec must be the old one plus exactly those changes; every other CR
     # must not restart and must be identical; Keeper never has a change.
+    #   0.1.45 (f1a75c5e3f9b, the release the demo cluster runs; clickstack 3.2.0, HyperDX 2.35.0): everything 0.1.47 and 0.1.57-0.1.64
+    #     changed in ClickHouse: usage-collector (the usage_collector user, the cmp database), ops-users
+    #     (chops, chlog-writer, exec_reader), default-user, single-logger; MongoDB: mongo-memory. HyperDX rolls (its Secret and
+    #     the watcher changed). Keeper stays. The old release has no cmp database and the suite asserts that before upgrading.
     #   0.1.48 (the release the suite was written from; HyperDX 2.35.0): no flags, so the ClickHouse
     #     pod may or may not roll and the report says which (only the end state is asserted: one logger).
     #   0.1.64 (the release before clickstack 3.8.0; HyperDX 2.39.1): default-user (0.1.68's switch adds the
     #     CLICKHOUSE_USER_DEFAULT_SHA256_OPEN env entry and the `default` user on purpose), single-logger and
-    #     mongo-memory (0.1.70). ClickHouse restarts once, MongoDB once, Keeper not at all.
+    #     mongo-memory (the mongod container's resources, 0.1.70). ClickHouse restarts once, MongoDB once (the
+    #     pod roll for the resources; the explicit cache size is gone, so there is no in-place restart before
+    #     it), Keeper not at all.
     #   0.1.68 (HyperDX 2.46.0): already carries the default user, so single-logger and mongo-memory only.
-    #   0.1.69 (HyperDX 2.46.0, e7b1e1a): the same two changes: ClickHouse (the one logger) and MongoDB
-    #     (cacheSizeGB, the mongod container's memory) restart once each, HyperDX rolls once (the
-    #     dashboard-watcher's memory limit), Keeper stays.
-    #   0.1.70 (HyperDX 2.46.0, d9e9e9d): the release before 0.1.71 (default Alert and Metric labels only, no
-    #     workload) and 0.1.72, so the changes to the ClickHouse CR are 0.1.72's:
-    #     gateway-writer (the ClickHouse user and its env entry) and sandbox-verdict (the sandbox-reader user, its
-    #     env entry and profile, and the /sandbox-verdict HTTP rule) roll ClickHouse once together; HyperDX, MongoDB
-    #     and Keeper stay. Every other entry gains the same change with its own.
+    #   0.1.69 (HyperDX 2.46.0, e7b1e1a): the release just before this one, the same two changes: ClickHouse
+    #     (the one logger) and MongoDB (the mongod container's memory) restart once each, HyperDX
+    #     rolls once (the dashboard-watcher's memory limit), Keeper stays.
+    #   0.1.72 (HyperDX 2.46.0, 0c99c23): carries the 0.1.70 resources AND the explicit cache size, so the only
+    #     MongoDB change is the cache size going: mongo-cache-default, ONE in-place mongod restart (counted:
+    #     the Tracker counts restartCount increments), no pod roll. Keeper: 0 disruptions.
+    # Every old chart before 0.1.78 also gets portal-rollup (named first, before ops-users): ClickHouse gains the portal_rollup
+    # user, its password variable (the pod rolls once) and five SELECTs on snowplow_reader's statement.
+    # Every old chart before 0.1.79 also gets gateway-writer and sandbox-verdict: ClickHouse gains the gateway-writer user (INSERT on the
+    # three metric tables), the sandbox-reader user, its profile and the /sandbox-verdict HTTP rule, and their password variables, so it
+    # rolls once for all of them; no other CR changes because of it.
+    # Every entry also reads mongod's WiredTiger cache from the server after the install and after the upgrade
+    # (256 MiB, the default under the memory limit).
     strategy:
       fail-fast: false
       matrix:
         include:
+          - old: f1a75c5e3f9b17ad435117c98db940d4a8ef19ef
+            old-tag: "2.35.0"
+            flags: "--expect-change portal-rollup --expect-change usage-collector --expect-change ops-users --expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
           - old: 0516cd2ef10fba2c97ccbf9e192922b4aaf7297b
             old-tag: "2.35.0"
             flags: ""
           - old: d41ee9ddcafcc082a014558659afa0ab434372ed
             old-tag: "2.39.1"
-            flags: "--expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
+            flags: "--expect-change portal-rollup --expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
           - old: 7f9537a1ba03a877c40acdb1571a1784ddd6c715
             old-tag: "2.46.0"
-            flags: "--expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
+            flags: "--expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
           - old: e7b1e1a9c5d0218606725e8ce7c6e6f578ccb462
             old-tag: "2.46.0"
-            flags: "--expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
-          - old: d9e9e9d934dce4c7fe18cecf98e220773644e59c
+            flags: "--expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
+          - old: 0c99c23abc87d53600b556ffdec930e8a3c77ebb
             old-tag: "2.46.0"
-            flags: "--expect-change gateway-writer --expect-change sandbox-verdict"
+            flags: "--expect-change portal-rollup --expect-change mongo-cache-default --expect-change gateway-writer --expect-change sandbox-verdict"
     steps:
       - uses: actions/checkout@v7
         with:

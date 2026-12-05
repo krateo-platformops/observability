@@ -1,0 +1,86 @@
+# krateo-portal-rollup (charts/krateo-portal-rollup): its helm-unittest suite, and the end-to-end test
+# in a throwaway ClickHouse of the version krateo-057 runs (tests/portal-rollups-docker.py). The
+# second one runs the chart's real apply.sh as the portal_rollup user with the grants krateo-observability
+# ships for it, inserts as a user with the collectors' grants, and holds each replacement statement of
+# docs/portal-rollups.md to the original portal stage's result, for every range and several now().
+# Docker only, no cluster; about 6 minutes (the cutover waits for a minute boundary, twice).
+#
+# It is a separate workflow on purpose. lint.yaml is the org-wide canonical chart-repo lint,
+# identical across every krateo-* chart repo.
+
+name: check-portal-rollups
+
+on:
+  pull_request:
+    paths:
+      - "charts/krateo-portal-rollup/**"
+      - "docs/portal-rollups.md"
+      - "tests/portal-rollups-docker.py"
+      - "tests/fixtures/otel_logs.sql"
+      - "charts/krateo-slo-rollup/tests/otel-metrics-tables.sql"
+      - "charts/krateo-observability/values.yaml"
+      - ".github/workflows/check-portal-rollups.yaml"
+      - ".github/actions/install-helm-unittest/**"
+  push:
+    branches: [main]
+    paths:
+      - "charts/krateo-portal-rollup/**"
+      - "docs/portal-rollups.md"
+      - "tests/portal-rollups-docker.py"
+      - "charts/krateo-observability/values.yaml"
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install helm-unittest
+        uses: ./.github/actions/install-helm-unittest
+      - name: helm unittest
+        run: |
+          set -euo pipefail
+          helm unittest charts/krateo-portal-rollup | tee "$RUNNER_TEMP/unittest.out"
+          # Floor on the number of cases, so a suite that quietly loses its tests cannot pass.
+          # Measured 2026-12-02: 10 cases; raise it when cases are added.
+          MIN_CASES=10
+          line="$(grep -E '^Tests:' "$RUNNER_TEMP/unittest.out" || true)"
+          [ -n "$line" ] || { echo "no 'Tests:' summary line in helm unittest's output"; exit 1; }
+          passed="$(sed -E 's/^Tests:[[:space:]]+([0-9]+) passed.*/\1/' <<<"$line")"
+          total="$(sed -E 's/.* ([0-9]+) total.*/\1/' <<<"$line")"
+          [[ "$passed" =~ ^[0-9]+$ && "$total" =~ ^[0-9]+$ ]] || { echo "could not parse: $line"; exit 1; }
+          [ "$passed" -eq "$total" ] || { echo "$passed of $total cases passed"; exit 1; }
+          [ "$total" -ge "$MIN_CASES" ] || { echo "only $total cases ran, expected at least $MIN_CASES"; exit 1; }
+
+  rollups:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - run: pip install pyyaml
+      - name: Original stages against the rollups, on fixture rows
+        run: python3 tests/portal-rollups-docker.py .

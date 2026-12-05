@@ -1,0 +1,86 @@
+# Trivy exceptions, read by the org security workflow (passed as `trivyignores`).
+#
+# tests/fixtures/old-subcharts/ holds OLD upstream chart archives (clickstack
+# 3.2.0 and 3.5.0). They are the "before" side of the kind upgrade tests and
+# are never shipped or deployed, so their misconfiguration findings cannot be
+# acted on and only bury the findings that can. Exactly that directory is
+# excluded.
+#
+# Do NOT widen this to charts/*/charts/*.tgz: those vendored archives are
+# packaged inside our charts and ship, so their findings are real.
+#
+# Only misconfiguration ids that appear in those archives are listed, so a new
+# kind of finding there is still reported rather than silently covered.
+misconfigurations:
+  - id: KSV-0001
+    paths:
+      - "tests/fixtures/old-subcharts/**"
+    statement: Old upstream chart archive used only as the upgrade-test baseline; never shipped or deployed.
+  - id: KSV-0003
+    paths:
+      - "tests/fixtures/old-subcharts/**"
+    statement: Old upstream chart archive used only as the upgrade-test baseline; never shipped or deployed.
+  - id: KSV-0004
+    paths:
+      - "tests/fixtures/old-subcharts/**"
+    statement: Old upstream chart archive used only as the upgrade-test baseline; never shipped or deployed.
+  - id: KSV-0011
+    paths:
+      - "tests/fixtures/old-subcharts/**"
+    statement: Old upstream chart archive used only as the upgrade-test baseline; never shipped or deployed.
+  - id: KSV-0012
+    paths:
+      - "tests/fixtures/old-subcharts/**"
+    statement: Old upstream chart archive used only as the upgrade-test baseline; never shipped or deployed.
+  - id: KSV-0014
+    paths:
+      - "tests/fixtures/old-subcharts/**"
+    statement: Old upstream chart archive used only as the upgrade-test baseline; never shipped or deployed.
+  - id: KSV-0015
+    paths:
+      - "tests/fixtures/old-subcharts/**"
+    statement: Old upstream chart archive used only as the upgrade-test baseline; never shipped or deployed.
+  - id: KSV-0016
+    paths:
+      - "tests/fixtures/old-subcharts/**"
+    statement: Old upstream chart archive used only as the upgrade-test baseline; never shipped or deployed.
+  - id: KSV-0018
+    paths:
+      - "tests/fixtures/old-subcharts/**"
+    statement: Old upstream chart archive used only as the upgrade-test baseline; never shipped or deployed.
+  - id: KSV-0020
+    paths:
+      - "tests/fixtures/old-subcharts/**"
+    statement: Old upstream chart archive used only as the upgrade-test baseline; never shipped or deployed.
+  - id: KSV-0021
+    paths:
+      - "tests/fixtures/old-subcharts/**"
+    statement: Old upstream chart archive used only as the upgrade-test baseline; never shipped or deployed.
+  - id: KSV-0030
+    paths:
+      - "tests/fixtures/old-subcharts/**"
+    statement: Old upstream chart archive used only as the upgrade-test baseline; never shipped or deployed.
+  - id: KSV-01010
+    paths:
+      - "tests/fixtures/old-subcharts/**"
+    statement: Old upstream chart archive used only as the upgrade-test baseline; never shipped or deployed.
+  - id: KSV-0104
+    paths:
+      - "tests/fixtures/old-subcharts/**"
+    statement: Old upstream chart archive used only as the upgrade-test baseline; never shipped or deployed.
+  - id: KSV-0106
+    paths:
+      - "tests/fixtures/old-subcharts/**"
+    statement: Old upstream chart archive used only as the upgrade-test baseline; never shipped or deployed.
+  - id: KSV-0110
+    paths:
+      - "tests/fixtures/old-subcharts/**"
+    statement: Old upstream chart archive used only as the upgrade-test baseline; never shipped or deployed.
+  - id: KSV-0118
+    paths:
+      - "tests/fixtures/old-subcharts/**"
+    statement: Old upstream chart archive used only as the upgrade-test baseline; never shipped or deployed.
+  - id: KSV-0125
+    paths:
+      - "tests/fixtures/old-subcharts/**"
+    statement: Old upstream chart archive used only as the upgrade-test baseline; never shipped or deployed.

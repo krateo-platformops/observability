@@ -226,7 +226,8 @@ ORDER BY interaction;
 -- Markers: a line `-- === SERIES tile=<id> ===` (an SLI tile) or `-- === DIAGNOSTIC tile=<id> ===`
 -- (a tile that is not an SLI) starts a tile's statement; it runs to the next `-- === ` line. The
 -- chart takes the lines that are not comments, drops the final `;`, and swaps the three parameters
--- for HyperDX's own (see charts/krateo-observability/templates/_slo-dashboard.tpl); nothing else
+-- for HyperDX's own (see charts/krateo-observability/templates/_slo-dashboard.tpl); a tile that lists
+-- its columns there is also wrapped in `SELECT <those columns> FROM (...) ORDER BY ts`; nothing else
 -- is changed. So a tile statement has no trailing comment on a code line.
 --
 -- Differences from the statements above, each by the shape a line chart needs:
@@ -235,6 +236,26 @@ ORDER BY interaction;
 --   * a bucket that holds two histogram layouts (the 2026-11-11 change, 0.1.26) returns one row per
 --     layout, as the statements above do; after the 7-day retention only one layout is left;
 --   * a bucket with no calls returns no row, not zero.
+--
+-- Columns of the failure-share and p95 series, in this order: the first ones are the tile's own and
+-- never change; a column is only ever ADDED after them.
+--   latency series        ts, p95_ms, p95_lower_ms, samples
+--     p95_ms        the UPPER edge of the bucket that holds rank 0.95*n (the file's p95_upper_ms);
+--                   NULL for the overflow bucket (the file says inf)
+--     p95_lower_ms  the LOWER edge of that SAME bucket (the file's p95_lower_ms): the bound before it,
+--                   0 when it is the first bucket; for the overflow bucket it is the last bound, so
+--                   the p95 is above p95_lower_ms and p95_ms is NULL. The p95 lies in
+--                   (p95_lower_ms, p95_ms]. Same row, same i95: the two cannot disagree.
+--     samples       n, the histogram's call count in the slot (arraySum of the summed BucketCounts,
+--                   the n the percentile ranks against). A slot that holds two bucket layouts returns
+--                   one row per layout, each with the n of its own layout.
+--   failure-share series  ts, failure_share, failed, total
+--     failed        sum(Value) of the calls with krateo.sli.error = 'true' (the share's numerator)
+--     total         sum(Value) of all the calls in the slot (its denominator): failure_share is
+--                   failed / total; a slot with no calls has no row (HAVING total > 0)
+-- The dashboard tiles (_slo-dashboard.tpl) select only ts and the value column(s) they had before
+-- these were added: HyperDX draws EVERY numeric result column of a SQL line tile as a series, so a
+-- tile that read the new columns would draw them.
 
 -- === SERIES tile=page-load-p95 ===
 -- Page load p95 (ms): SLI 3, krateo.page.load. Target 2000 ms.
@@ -249,11 +270,13 @@ WITH
           AND TimeUnix >= {start:DateTime64(9)} AND TimeUnix < {end:DateTime64(9)}
         GROUP BY ts, ExplicitBounds
     )
-SELECT ts, p95_ms
+SELECT ts, p95_ms, p95_lower_ms, samples
 FROM (
     SELECT ts, b, arraySum(bc) AS n,
            arrayFirstIndex(x -> x >= 0.95 * n, arrayCumSum(bc)) AS i95,
-           if(i95 > length(b), NULL, b[i95]) AS p95_ms
+           if(i95 > length(b), NULL, b[i95]) AS p95_ms,
+           if(i95 <= 1, 0, b[i95 - 1]) AS p95_lower_ms,
+           n AS samples
     FROM agg
     WHERE n > 0
 )
@@ -272,11 +295,13 @@ WITH
           AND TimeUnix >= {start:DateTime64(9)} AND TimeUnix < {end:DateTime64(9)}
         GROUP BY ts, ExplicitBounds
     )
-SELECT ts, p95_ms
+SELECT ts, p95_ms, p95_lower_ms, samples
 FROM (
     SELECT ts, b, arraySum(bc) AS n,
            arrayFirstIndex(x -> x >= 0.95 * n, arrayCumSum(bc)) AS i95,
-           if(i95 > length(b), NULL, b[i95]) AS p95_ms
+           if(i95 > length(b), NULL, b[i95]) AS p95_ms,
+           if(i95 <= 1, 0, b[i95 - 1]) AS p95_lower_ms,
+           n AS samples
     FROM agg
     WHERE n > 0
 )
@@ -295,11 +320,13 @@ WITH
           AND TimeUnix >= {start:DateTime64(9)} AND TimeUnix < {end:DateTime64(9)}
         GROUP BY ts, ExplicitBounds
     )
-SELECT ts, p95_ms
+SELECT ts, p95_ms, p95_lower_ms, samples
 FROM (
     SELECT ts, b, arraySum(bc) AS n,
            arrayFirstIndex(x -> x >= 0.95 * n, arrayCumSum(bc)) AS i95,
-           if(i95 > length(b), NULL, b[i95]) AS p95_ms
+           if(i95 > length(b), NULL, b[i95]) AS p95_ms,
+           if(i95 <= 1, 0, b[i95 - 1]) AS p95_lower_ms,
+           n AS samples
     FROM agg
     WHERE n > 0
 )
@@ -318,11 +345,13 @@ WITH
           AND TimeUnix >= {start:DateTime64(9)} AND TimeUnix < {end:DateTime64(9)}
         GROUP BY ts, ExplicitBounds
     )
-SELECT ts, p95_ms
+SELECT ts, p95_ms, p95_lower_ms, samples
 FROM (
     SELECT ts, b, arraySum(bc) AS n,
            arrayFirstIndex(x -> x >= 0.95 * n, arrayCumSum(bc)) AS i95,
-           if(i95 > length(b), NULL, b[i95]) AS p95_ms
+           if(i95 > length(b), NULL, b[i95]) AS p95_ms,
+           if(i95 <= 1, 0, b[i95 - 1]) AS p95_lower_ms,
+           n AS samples
     FROM agg
     WHERE n > 0
 )
@@ -340,11 +369,13 @@ WITH
           AND TimeUnix >= {start:DateTime64(9)} AND TimeUnix < {end:DateTime64(9)}
         GROUP BY ts, ExplicitBounds
     )
-SELECT ts, p95_ms
+SELECT ts, p95_ms, p95_lower_ms, samples
 FROM (
     SELECT ts, b, arraySum(bc) AS n,
            arrayFirstIndex(x -> x >= 0.95 * n, arrayCumSum(bc)) AS i95,
-           if(i95 > length(b), NULL, b[i95]) AS p95_ms
+           if(i95 > length(b), NULL, b[i95]) AS p95_ms,
+           if(i95 <= 1, 0, b[i95 - 1]) AS p95_lower_ms,
+           n AS samples
     FROM agg
     WHERE n > 0
 )
@@ -353,7 +384,9 @@ ORDER BY ts;
 -- === SERIES tile=api-failure-share ===
 -- snowplow failure share (5xx or no response): SLI 1, 1 - availability, so sli_errors / calls.
 SELECT toDateTime(toStartOfInterval(TimeUnix, INTERVAL {step:UInt32} SECOND)) AS ts,
-       sumIf(Value, Attributes['krateo.sli.error'] = 'true') / sum(Value) AS failure_share
+       sumIf(Value, Attributes['krateo.sli.error'] = 'true') / sum(Value) AS failure_share,
+       sumIf(Value, Attributes['krateo.sli.error'] = 'true') AS failed,
+       sum(Value) AS total
 FROM otel_metrics_sum
 WHERE MetricName = 'traces.span.metrics.calls'
   AND ServiceName = 'snowplow'
@@ -365,7 +398,9 @@ ORDER BY ts;
 -- === SERIES tile=widget-fetch-failure-share ===
 -- Widget fetch failure share (5xx or no response; 4xx is not a failure): SLI 4.
 SELECT toDateTime(toStartOfInterval(TimeUnix, INTERVAL {step:UInt32} SECOND)) AS ts,
-       sumIf(Value, Attributes['krateo.sli.error'] = 'true') / sum(Value) AS failure_share
+       sumIf(Value, Attributes['krateo.sli.error'] = 'true') / sum(Value) AS failure_share,
+       sumIf(Value, Attributes['krateo.sli.error'] = 'true') AS failed,
+       sum(Value) AS total
 FROM otel_metrics_sum
 WHERE MetricName = 'traces.span.metrics.calls'
   AND ServiceName = 'krateo-frontend'

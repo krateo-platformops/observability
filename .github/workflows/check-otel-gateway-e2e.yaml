@@ -3,9 +3,12 @@
 # checkout's krateo-observability renders it, the gateway (charts/otel-collector-gateway), and a vcluster child
 # whose collector (charts/otel-collector-daemonset with tests/fixtures/collector-child-gateway-values.yaml)
 # forwards metrics to the host Service krateo-otel-gateway. Asserted: the tenant and run id of the rows, a forged
-# tenant replaced, a foreign run id dropped, an unattributable namespace dropped, the NetworkPolicy refusing
-# non-child pods (explicit SKIP with a reason when the CNI does not enforce), latency reported (under 120 s),
-# flush on shutdown, a flood that does not restart the gateway, and INSERT-only.
+# tenant replaced, a foreign run id dropped, an unattributable namespace dropped, the blueprint stamped from the
+# namespace annotation on a sandbox namespace (a sender-set one overwritten there and deleted elsewhere, a sandbox
+# namespace without the annotation dropped), the same-cluster per-run collector (release sandbox-collector in the run
+# namespace, no vcluster) forwarding to the gateway, the NetworkPolicy refusing non-child pods and admitting only that
+# collector in a sandbox namespace (explicit SKIP with a reason when the CNI does not enforce), latency reported
+# (under 120 s), flush on shutdown, a flood that does not restart the gateway, and INSERT-only.
 #
 # What it does NOT prove: that the platform's vcluster replication, its tenant-isolation policy and its namespace
 # stamping match this stand-in; the test applies the labels and the replicateServices rule itself.
@@ -28,6 +31,7 @@ on:
       - "tests/vendored.py"
       - ".github/actions/install-kind/**"
       - "tests/fixtures/collector-child-gateway-values.yaml"
+      - "tests/fixtures/collector-sandbox-values.yaml"
       - ".github/workflows/check-otel-gateway-e2e.yaml"
   schedule:
     - cron: "47 4 * * 2" # Tuesdays 04:47 UTC
