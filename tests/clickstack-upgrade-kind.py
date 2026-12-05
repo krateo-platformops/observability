@@ -72,6 +72,10 @@ After the upgrade it checks:
        portal-rollup ClickHouse (0.1.78, from any older release): the env variable CLICKHOUSE_USER_PORTAL_ROLLUP_SHA256 and the user
                      portal_rollup are added, and snowplow_reader's one GRANT gains SELECT on the five krateo_portal_* rollup tables
                      (at its end: name this BEFORE ops-users). The new variable rolls ClickHouse once;
+       gateway-writer
+                     ClickHouse (0.1.80, from any older release): the env variable CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (Secret
+                     gateway-writer) and the user gateway-writer are added: profile default, ONE grants item, INSERT on
+                     otel_metrics_gauge, otel_metrics_sum and otel_metrics_histogram, nothing more. The new variable rolls ClickHouse once;
        ops-users     ClickHouse (0.1.57-0.1.64, from a release before them): users chops, chlog-writer and exec_reader (and the
                      two password variables), profiles.exec_reader, portal_reader_snowplow's limits (same keys, new values),
                      snowplow_reader's GRANT gains default.krateo_slo_daily;
@@ -133,7 +137,7 @@ SA = "krateo-clickstack"
 NEW_TAG = "2.46.0"  # clickstack 3.8.0's app version
 USERS = ["default", "app", "otelcollector", "sse_proxy", "snowplow_reader", "analyst", "mcp_reader",
          "nightly_reader", "audit_sealer", "audit_verifier", "otel_writer", "hyperdx", "slo_rollup",
-         "portal_rollup", "usage_collector"]
+         "portal_rollup", "gateway-writer", "usage_collector"]
 OPERATOR_USERS = {"operator"}  # created by the ClickHouse operator, not by this chart
 OTEL_LOGS_DDL = """CREATE TABLE IF NOT EXISTS default.otel_logs (
     Timestamp DateTime64(9) CODEC(Delta(8), ZSTD(1)),
@@ -868,6 +872,36 @@ def _strip_portal_rollup(old, new):
     return problems
 
 
+GATEWAY_WRITER_ENV = "CLICKHOUSE_USER_GATEWAY_WRITER_SHA256"
+GATEWAY_WRITER_GRANT = ("GRANT INSERT ON default.otel_metrics_gauge, INSERT ON default.otel_metrics_sum, "
+                        "INSERT ON default.otel_metrics_histogram")
+
+
+def _strip_gateway_writer(old, new):
+    """0.1.80 (from any older release). ClickHouse gains the gateway-writer user and its password variable (Secret
+    gateway-writer, key password_sha256_hex): the @from_env hash, profile default, ONE grants item holding INSERT on the
+    three metric tables, nothing more. No other user changes. The new variable rolls ClickHouse once."""
+    problems = []
+    new_env = (new.get("containerTemplate") or {}).get("env") or []
+    added = [e for e in new_env if e.get("name") == GATEWAY_WRITER_ENV]
+    if added:
+        ref = (added[0].get("valueFrom") or {}).get("secretKeyRef") or {}
+        if (ref.get("name"), ref.get("key")) != ("gateway-writer", "password_sha256_hex") and ref:
+            problems.append(f"{GATEWAY_WRITER_ENV} reads {ref.get('name')}/{ref.get('key')}, want gateway-writer/password_sha256_hex")
+    users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    u = users.get("gateway-writer")
+    if u is not None:
+        if u.get("password_sha256_hex") != {"@from_env": GATEWAY_WRITER_ENV} or u.get("profile") != "default":
+            problems.append(f"users.gateway-writer password/profile is {json.dumps({k: u.get(k) for k in ('password_sha256_hex', 'profile')})}")
+        if u.get("grants") != [{"query": GATEWAY_WRITER_GRANT}]:
+            problems.append(f"users.gateway-writer.grants is {json.dumps(u.get('grants'))[:200]}, want one item: {GATEWAY_WRITER_GRANT}")
+        if set(u) - {"password_sha256_hex", "profile", "grants"}:
+            problems.append(f"users.gateway-writer has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants'})}")
+    _strip_env(old, new, [GATEWAY_WRITER_ENV], problems)
+    _strip_users(old, new, ["gateway-writer"], problems)
+    return problems
+
+
 def _strip_ops_users(old, new):
     """0.1.57-0.1.64 (from before 0.1.48). Users chops, chlog-writer (env variables for both) and the passwordless
     exec_reader with its profile; portal_reader_snowplow's profile limits change value (same keys); snowplow_reader reads
@@ -891,6 +925,7 @@ def _strip_ops_users(old, new):
 # The allow-list of intended changes: name -> (the CR it touches, the function that checks and strips it).
 CHANGES = {
     "portal-rollup": ("clickhouse", _strip_portal_rollup),
+    "gateway-writer": ("clickhouse", _strip_gateway_writer),
     "usage-collector": ("clickhouse", _strip_usage_collector),
     "ops-users": ("clickhouse", _strip_ops_users),
     "default-user": ("clickhouse", _strip_default_user),
@@ -972,6 +1007,18 @@ def self_test():
         n["settings"]["extraUsersConfig"]["users"]["snowplow_reader"]["grants"][0]["query"] += PORTAL_ROLLUP_READS
         fn(n)
         return n
+    GW = ["gateway-writer"]
+
+    def with_gateway(n, fn=lambda n: None):
+        n = copy.deepcopy(n)
+        n["containerTemplate"]["env"].append({"name": GATEWAY_WRITER_ENV, "valueFrom": {"secretKeyRef": {
+            "name": "gateway-writer", "key": "password_sha256_hex"}}})
+        n["settings"]["extraUsersConfig"]["users"]["gateway-writer"] = {
+            "password_sha256_hex": {"@from_env": GATEWAY_WRITER_ENV}, "profile": "default",
+            "grants": [{"query": GATEWAY_WRITER_GRANT}]}
+        fn(n)
+        return n
+    gw_users = lambda n: n["settings"]["extraUsersConfig"]["users"]["gateway-writer"]
     # A release from 0.1.70-0.1.72: the explicit cache size and the mongod container's resources.
     mg_172 = mg_new()
     mg_172["additionalMongodConfig"][CACHE_KEY] = 0.25
@@ -1092,6 +1139,18 @@ def self_test():
         ("portal-rollup: another user as well", "clickhouse", ch45_old, with_portal(ch45_new(uc=False, ops=False), lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), PR, False),
         ("portal-rollup: an unrelated field changed", "clickhouse", ch45_old, with_portal(ch45_new(uc=False, ops=False), lambda n: n.update({"replicas": 2})), PR, False),
         ("portal-rollup: the old spec already has the user", "clickhouse", with_portal(ch45_new(uc=False, ops=False)), with_portal(ch45_new(uc=False, ops=False)), PR, False),
+        ("gateway-writer: exactly its changes", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False)), GW, True),
+        ("gateway-writer: with portal-rollup", "clickhouse", ch45_old, with_gateway(with_portal(ch45_new(uc=False, ops=False))), PR + GW, True),
+        ("gateway-writer: a second grants item", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False), lambda n: gw_users(n)["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), GW, False),
+        ("gateway-writer: a broader grant", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False), lambda n: gw_users(n)["grants"][0].update({"query": GATEWAY_WRITER_GRANT + ", SELECT ON default.otel_metrics_sum"})), GW, False),
+        ("gateway-writer: another profile", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False), lambda n: gw_users(n).update({"profile": "analyst"})), GW, False),
+        ("gateway-writer: an inline hash instead of @from_env", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False), lambda n: gw_users(n).update({"password_sha256_hex": "abc"})), GW, False),
+        ("gateway-writer: the env entry reads another Secret", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False), lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "chlog-writer"})), GW, False),
+        ("gateway-writer: the env entry only", "clickhouse", ch45_old, (lambda n: (n["settings"]["extraUsersConfig"]["users"].pop("gateway-writer"), n)[1])(with_gateway(ch45_new(uc=False, ops=False))), GW, False),
+        ("gateway-writer: another user as well", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False), lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), GW, False),
+        ("gateway-writer: an unrelated field changed", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False), lambda n: n.update({"replicas": 2})), GW, False),
+        ("gateway-writer: not named", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False)), [], False),
+        ("gateway-writer: named, no change", "clickhouse", ch45_old, ch45_old, GW, False),
         ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),
@@ -1226,8 +1285,8 @@ def main():
         else:
             check(before["cmp"] == "cmp\tAtomic", f"before: database cmp exists ({before['cmp'] or 'missing'})")
         have = [u for u in USERS if not ("usage-collector" in a.expect_change and u == "usage_collector")
-                and not (u == "portal_rollup" and "portal_rollup" not in before["users"] and not a.expect_no_restart)]
-        # portal_rollup (0.1.78) is absent from every older release; the report-only run (no flags) has no allow-list to name it in
+                and not (u in ("portal_rollup", "gateway-writer") and u not in before["users"] and not a.expect_no_restart)]
+        # portal_rollup (0.1.78) and gateway-writer (0.1.80) are absent from every older release; the report-only run (no flags) has no allow-list to name it in
         check(all(before["grants"][u] for u in have), f"before: SHOW GRANTS answers for all {len(have)} users")
         uids_before = pod_uids(kube)
         specs_before = cr_specs(kube)

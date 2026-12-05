@@ -168,6 +168,29 @@ opentelemetry-collector:
       enabled: false
 
   config:
+    # FORWARDING METRICS TO THE HOST GATEWAY (0.1.44). This chart's own key, not a collector setting:
+    # templates/_collector-config.tpl reads it and removes it before the collector config is built.
+    # EMPTY endpoint = off, and the render is exactly what it was without this key. Set it in a child
+    # cluster to the host gateway's Service as the platform replicates it into the child
+    # (krateo-otel-gateway.krateo-system.svc:4317, chart otel-collector-gateway) and the config gains
+    # an `otlp/gateway` exporter and a `metrics/gateway` pipeline (otlp receiver -> memory_limiter,
+    # run id processor, batch -> exporter): metrics only, never logs or traces; the child's own
+    # `metrics` pipeline is unchanged.
+    krateoGateway:
+      endpoint: ""
+      # krateo.sandbox.run_id to UPSERT on everything forwarded (the sandbox provisioner sets it per run).
+      # Empty = no processor and nothing stamped. Setting it without an endpoint fails the render.
+      # The gateway keeps the attribute only if it equals the host namespace's
+      # krateo.io/sandbox-run-id label, and drops the data otherwise.
+      runId: ""
+      # Plaintext OTLP/gRPC: the hop is inside the cluster network and the gateway's identity is
+      # the source address, not a certificate.
+      insecure: true
+      # FORWARD-ONLY (0.1.44): for the per-run sandbox collector, which must never write to a ClickHouse. true =
+      # the config has no clickhouse* exporter, one `metrics` pipeline (otlp -> otlp/gateway) and no logs or
+      # traces pipeline; the gateway takes metrics only. Needs endpoint; the log, host and node presets must be
+      # off. false (default) = the child shape: its own ClickHouse writes plus the gateway pipeline.
+      forwardOnly: false
     # Receivers that listen: otlp only (upstream's default, deep-merged in), on ports otlp and
     # otlp-http above. A receiver added here that listens needs its port enabled there.
     receivers:

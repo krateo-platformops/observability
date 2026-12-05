@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.71: default Alert and Metric labels).
+"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.71: default Alert and Metric labels; 0.1.80: gateway-writer).
 
 Run: python3 tests/clickstack-render.py [CHART_DIR] [--old OLD_CHART_DIR]
      CHART_DIR defaults to charts/krateo-observability. Needs helm and PyYAML, and the chart's
@@ -33,13 +33,18 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.78), at the default values the KeeperCluster,
-     MongoDBCommunity and ClickHouseCluster specs are IDENTICAL, no object is added or removed, no
-     workload (HyperDX's Deployment included) changes, no Secret gains or loses a key (Secrets are never
-     printed; only their names), and the one object that differs is the Alert CR
-     sre-krateo-composition-reconcile-error. Control: with defaultAlerts.containerLogs=false the same
-     comparison reports exactly the core container-log Alerts removed. This is release 0.1.79's own
-     claim: the step that runs it names the old commit.
+  6. With --old: against the previous release's render (0.1.79), release 0.1.80's full claim. Chart.yaml differs only in
+     `version`. At the default values and with the extended tier, the ONLY object that differs is the ClickHouseCluster, and
+     the only object added is the Secret gateway-writer (username, password, password_sha256_hex). In the ClickHouseCluster
+     spec exactly two things are new: the container env variable CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (that Secret's
+     password_sha256_hex; a new variable changes the pod template, so ClickHouse rolls once) and the user gateway-writer
+     (profile default, hash from that variable, ONE grants statement: INSERT on otel_metrics_gauge, otel_metrics_sum and
+     otel_metrics_histogram and nothing else). No other user changes. Every other document, the KeeperCluster, the
+     MongoDBCommunity spec and every workload spec are identical; the Alert counts are 36 and 43 as before.
+     Controls: an extra grant for gateway-writer, a database-wide grant, a second grants item, a grant the collectors'
+     writer gains, an inline hash, another profile, the env variable on another user's Secret, an extra ClickHouseCluster
+     change, an extra Deployment change, a planted object, a removed Alert, a missing Secret, and two identical renders.
+     This is release 0.1.80's own claim: the step that runs it names the old commit.
 """
 import argparse
 import json
@@ -51,9 +56,6 @@ import sys
 import yaml
 
 APP_TAG = "2.46.0"
-CONTAINER_LOG_ALERTS = ["sre-alert-provider-stalled", "sre-app-out-of-memory", "sre-app-panic", "sre-certificate-expiry-warning",
-                        "sre-incident-checks-unknown", "sre-krateo-composition-reconcile-error", "sre-rest-controller-vendor-5xx",
-                        "sre-rest-controller-vendor-5xx-persistent"]
 failures = []
 
 
@@ -232,41 +234,157 @@ def main():
           "control: setting the key to true is seen as true by this check")
 
     if a.old:
-        print(f"\n== 6. against the previous release, 0.1.78 ({a.old})")
-        rc, old_docs, err = helm_template(pathlib.Path(a.old))
-        if not check(rc == 0, "the previous release renders" + ("" if rc == 0 else f": {err[:300]}")):
-            return 1
+        print(f"\n== 6. against the previous release, 0.1.79 ({a.old})")
+        old_chart = pathlib.Path(a.old)
+        sets_by_tier = {"default": [], "extended": ["defaultAlerts.extended=true"]}
+        renders = {}
+        for tier, sets in sets_by_tier.items():
+            rc, o_docs, err = helm_template(old_chart, *sets)
+            if not check(rc == 0, f"the previous release renders at the {tier} values" + ("" if rc == 0 else f": {err[:300]}")):
+                return 1
+            rc, n_docs, err = helm_template(chart, *sets)
+            if not check(rc == 0, f"this release renders at the {tier} values" + ("" if rc == 0 else f": {err[:300]}")):
+                return 1
+            renders[tier] = (o_docs, n_docs)
+
+        CH = ("ClickHouseCluster", "", "krateo-clickstack-clickhouse")
+        SECRET = ("Secret", "", "gateway-writer")
+        ENV = "CLICKHOUSE_USER_GATEWAY_WRITER_SHA256"
+        # gateway-writer's one statement, object by object (privileges as written).
+        GATEWAY_WRITER = {f"default.{t}": "INSERT" for t in ("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram")}
+
+        def grants(statement):
+            """'GRANT a, b ON x, c ON y' -> {object: sorted privileges}; the objects are never ON *.* or a database."""
+            out = {}
+            for privs, obj in re.findall(r"([A-Z][A-Z ]*(?:, [A-Z][A-Z ]*)*) ON ([\w.*]+)", " ".join(statement.split()).removeprefix("GRANT ")):
+                out[obj] = ", ".join(sorted(x.strip() for x in privs.split(",")))
+            return out
+
+        def ch_spec(docs_):
+            return by_key(docs_)[CH]["spec"]
+
+        def users(docs_):
+            return ch_spec(docs_)["settings"]["extraUsersConfig"]["users"]
+
+        def one_statement(user_cfg):
+            g = user_cfg["grants"]
+            return g[0]["query"] if len(g) == 1 else None
+
+        def normalised(docs_):
+            """The new ClickHouseCluster spec with this release's two additions taken out again."""
+            sp = json.loads(json.dumps(ch_spec(docs_)))
+            sp["containerTemplate"]["env"] = [e for e in sp["containerTemplate"]["env"] if e["name"] != ENV]
+            sp["settings"]["extraUsersConfig"]["users"].pop("gateway-writer", None)
+            return sp
+
+        def claim_problems(o_docs, n_docs):
+            """Everything this release may change, and nothing else. [] when the two renders differ by exactly that."""
+            out = []
+            o, n = by_key(o_docs), by_key(n_docs)
+            keys = lambda d: sorted(set(d.get("data", {}) | d.get("stringData", {})))
+            out += [f"object removed: {k[0]}/{k[2]}" for k in o if k not in n]
+            out += [f"object added: {k[0]}/{k[2]}" for k in n if k not in o and k != SECRET]
+            if SECRET not in n:
+                out.append("the Secret gateway-writer is not rendered")
+            elif keys(n[SECRET]) != ["password", "password_sha256_hex", "username"]:
+                out.append(f"Secret gateway-writer has keys {keys(n[SECRET])}")
+            for k in o:
+                if k in n and k[0] == "Secret" and keys(o[k]) != keys(n[k]):
+                    out.append(f"Secret {k[2]} gained or lost a key")
+                if k in n and k[0] != "Secret" and k != CH and o[k] != n[k]:
+                    out.append(f"{k[0]}/{k[2]} changes (nothing but the ClickHouseCluster may)")
+            if CH in o and CH in n:
+                if normalised(n_docs) != json.loads(json.dumps(ch_spec(o_docs))):
+                    out.append("the ClickHouseCluster differs in something other than the env variable and the gateway-writer user: "
+                               + "; ".join(spec_diff(ch_spec(o_docs), normalised(n_docs))[:3]))
+                envs = [e for e in ch_spec(n_docs)["containerTemplate"]["env"] if e["name"] == ENV]
+                if envs != [{"name": ENV, "valueFrom": {"secretKeyRef": {"name": "gateway-writer", "key": "password_sha256_hex"}}}]:
+                    out.append(f"the env variable {ENV} is not the Secret's password_sha256_hex ({envs})")
+                us = users(n_docs)
+                gw = us.get("gateway-writer")
+                if gw is None:
+                    out.append("the user gateway-writer is missing")
+                else:
+                    if gw.get("password_sha256_hex") != {"@from_env": ENV} or gw.get("profile") != "default":
+                        out.append(f"gateway-writer: password or profile is not the chart's ({gw.get('profile')})")
+                    if set(gw) - {"password_sha256_hex", "profile", "grants"}:
+                        out.append(f"gateway-writer has other keys: {sorted(set(gw) - {'password_sha256_hex', 'profile', 'grants'})}")
+                    st = one_statement(gw)
+                    if st is None:
+                        out.append("gateway-writer has more than one grants item (users.d reads only the first)")
+                    elif grants(st) != GATEWAY_WRITER or not st.lstrip().startswith("GRANT ") or "GRANT OPTION" in st:
+                        out.append(f"gateway-writer's grants are not exactly the named ones: {sorted(set(grants(st).items()) ^ set(GATEWAY_WRITER.items()))[:4]}")
+                    if any(obj.endswith(".*") or obj in ("*", "default", "system") for obj in grants(st or "")):
+                        out.append("gateway-writer has a database-wide or *.* grant")
+                for u in us:
+                    if u != "gateway-writer" and us[u] != users(o_docs).get(u):
+                        out.append(f"user {u} changes (nothing but gateway-writer may)")
+            return out
+
+        names = lambda ks: [f"{k[0]}/{k[2]}" for k in ks]
 
         def compare(o_docs, n_docs):
-            """What differs between two renders: (changed, removed, added, secret key changes). Secrets are
-            compared by key set only (they hold generated values) and are never printed."""
             o, n = by_key(o_docs), by_key(n_docs)
-            gone = sorted(k for k in o if k not in n)
-            new = sorted(k for k in n if k not in o)
-            changed = sorted(k for k in o if k in n and k[0] != "Secret" and o[k] != n[k])
-            sec = sorted(k for k in o if k in n and k[0] == "Secret" and sorted((o[k].get("data") or {}) | (o[k].get("stringData") or {})) != sorted((n[k].get("data") or {}) | (n[k].get("stringData") or {}))) \
-                + sorted(k for k in n if k[0] == "Secret" and k not in o)
-            return changed, gone, new, sec
+            changed = sorted(k for k in o if k in n and o[k] != n[k] and k[0] != "Secret")
+            return changed, sorted(k for k in o if k not in n), sorted(k for k in n if k not in o)
 
-        # 0.1.79 changes one Alert's query and nothing else at the default values.
-        changed, gone, new, sec = compare(old_docs, docs)
-        names = lambda ks: [f"{k[0]}/{k[2]}" for k in ks]
-        print(f"     changed (Secrets compared by key only): {names(changed)}  removed: {names(gone)}  added: {names(new)}")
-        check(not gone and not new, f"no object removed, none added ({names(gone + new)})")
-        check(names(changed) == ["Alert/sre-krateo-composition-reconcile-error"],
-              f"the only object that differs is the Alert sre-krateo-composition-reconcile-error ({names(changed)})")
-        workloads = [k for k in changed if k[0] in ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob")]
-        check(workloads == [], f"no workload changes, HyperDX's Deployment included ({names(workloads)})")
-        check(not sec, f"no Secret gains or loses a key ({[k[2] for k in sec]})")
-        for kind in ("KeeperCluster", "MongoDBCommunity", "ClickHouseCluster"):
-            check(spec(old_docs, kind) == spec(docs, kind), f"the {kind} spec is identical to the previous release's")
-        # Negative control: the comparator sees a change. With the flag false the new render drops Alerts,
-        # which must show as removed; a comparator that read this as no difference would pass anything.
-        rc, off_docs, err = helm_template(chart, "defaultAlerts.containerLogs=false")
-        if check(rc == 0, "control: containerLogs=false renders" + ("" if rc == 0 else f": {err[:300]}")):
-            c_changed, c_gone, c_new, c_sec = compare(old_docs, off_docs)
-            check(sorted(k[2] for k in c_gone) == sorted(CONTAINER_LOG_ALERTS) and all(k[0] == "Alert" for k in c_gone) and not c_new and not c_changed,
-                  f"control: with containerLogs=false the comparison reports exactly the {len(CONTAINER_LOG_ALERTS)} core container-log Alerts removed ({names(c_gone)})")
+        # Chart.yaml: only `version` differs in what helm reads (annotations included), and no template reads it.
+        o_chart = yaml.safe_load((old_chart / "Chart.yaml").read_text())
+        n_chart = yaml.safe_load((chart / "Chart.yaml").read_text())
+        check(o_chart["version"] == "0.1.79" and n_chart["version"] == "0.1.80", f"the versions are 0.1.79 -> 0.1.80 ({o_chart['version']} -> {n_chart['version']})")
+        rest = lambda c: {k: v for k, v in c.items() if k != "version"}
+        check(rest(o_chart) == rest(n_chart), "Chart.yaml differs only in `version` (annotations, dependencies, appVersion identical)")
+        check(rest(o_chart) != {**rest(n_chart), "appVersion": "x"}, "control: this Chart.yaml comparison sees a changed field")
+
+        for tier, (o_d, n_d) in renders.items():
+            changed, gone, new = compare(o_d, n_d)
+            print(f"     {tier} values, changed (Secrets compared by key only): {names(changed)}  added: {names(new)}  removed: {names(gone)}")
+            check(changed == [CH] and new == [SECRET] and not gone,
+                  f"{tier}: the only object that differs is the ClickHouseCluster, and the only one added is Secret gateway-writer "
+                  f"(changed {names(changed)}, added {names(new)}, removed {names(gone)})")
+            check(claim_problems(o_d, n_d) == [], f"{tier}: the renders differ by 0.1.80's claim and nothing else ({claim_problems(o_d, n_d)})")
+            for kind in ("KeeperCluster", "MongoDBCommunity"):
+                check(spec(o_d, kind) == spec(n_d, kind), f"{tier}: the {kind} spec is identical to the previous release's")
+            for kind in ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob"):
+                o = sorted((d["metadata"]["name"], json.dumps(d.get("spec"), sort_keys=True)) for d in o_d if d["kind"] == kind)
+                n = sorted((d["metadata"]["name"], json.dumps(d.get("spec"), sort_keys=True)) for d in n_d if d["kind"] == kind)
+                check(o == n, f"{tier}: every {kind} spec is identical to the previous release's ({len(n)} objects)")
+        o_ext, n_ext = renders["extended"]
+        o_def, n_def = renders["default"]
+        check(len([d for d in n_ext if d["kind"] == "Alert"]) == len([d for d in o_ext if d["kind"] == "Alert"]) == 43
+              and len([d for d in n_def if d["kind"] == "Alert"]) == len([d for d in o_def if d["kind"] == "Alert"]) == 36,
+              "the Alert counts are unchanged (extended 43, default 36)")
+
+        # Negative controls: a change the claim does not name is reported, alone, and every part of the claim can fail.
+        def mutate(fn):
+            t = json.loads(json.dumps(n_ext))
+            fn(by_key(t)[CH]["spec"])
+            return t
+
+        def one(label, docs_, needle):
+            t = claim_problems(o_ext, docs_)
+            check(len(t) >= 1 and any(needle in x for x in t), f"control: {label} is reported ({[p[:120] for p in t]})")
+
+        def add_to(user, extra):
+            def go(sp):
+                u = sp["settings"]["extraUsersConfig"]["users"][user]
+                u["grants"][0]["query"] = u["grants"][0]["query"].rstrip() + extra
+            return go
+
+        one("an extra grant for gateway-writer (SELECT on a metric table)", mutate(add_to("gateway-writer", ", SELECT ON default.otel_metrics_gauge")), "gateway-writer's grants")
+        one("an extra grant for gateway-writer (CREATE TABLE on the database)", mutate(add_to("gateway-writer", ", CREATE TABLE ON default.*")), "gateway-writer")
+        one("a second grants item on gateway-writer", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["users"]["gateway-writer"]["grants"].append({"query": "GRANT SELECT ON default.krateo_audit"})), "more than one grants item")
+        one("a grant the collectors' writer gains", mutate(add_to("otel_writer", ", SELECT ON default.krateo_audit")), "otel_writer")
+        one("an inline password hash on gateway-writer", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["users"]["gateway-writer"].update(password_sha256_hex="00" * 32)), "password or profile")
+        one("another profile on gateway-writer", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["users"]["gateway-writer"].update(profile="analyst")), "password or profile")
+        one("the env variable pointing at another user's Secret", mutate(lambda sp: [e["valueFrom"]["secretKeyRef"].update(name="clickhouse-slo-rollup-credentials") for e in sp["containerTemplate"]["env"] if e["name"] == ENV]), "is not the Secret's")
+        one("an extra change in the ClickHouseCluster (a replica count)", mutate(lambda sp: sp.update(replicas=sp.get("replicas", 1) + 1)), "something other than")
+        one("an extra change in a Deployment", [({**d, "spec": {**d["spec"], "replicas": 9}} if d["kind"] == "Deployment" else d) for d in n_ext], "changes (nothing but the ClickHouseCluster may)")
+        one("a planted object", json.loads(json.dumps(n_ext)) + [{"kind": "ConfigMap", "metadata": {"name": "planted", "namespace": "x"}}], "object added: ConfigMap/planted")
+        one("a removed Alert", [d for d in n_ext if not (d["kind"] == "Alert" and d["metadata"]["name"] == "sre-app-panic")], "object removed: Alert/sre-app-panic")
+        one("the Secret missing", [d for d in n_ext if not (d["kind"] == "Secret" and d["metadata"]["name"] == "gateway-writer")], "is not rendered")
+        t = claim_problems(o_ext, o_ext)
+        check(t != [] and any("gateway-writer" in x for x in t), f"control: two identical renders are reported (the claim can fail) ({[p[:100] for p in t]})")
 
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0

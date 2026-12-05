@@ -1,0 +1,24 @@
+# The per-run collector the platform's sandbox runner installs on the SAME cluster, with no vcluster: release
+# `sandbox-collector` of otel-collector-daemonset in the run namespace bp-sbx-<runId>, forwarding to the host
+# gateway, forward-only (krateoGateway.forwardOnly: no ClickHouse exporter, metrics pipeline into otlp/gateway only). tests/fixtures/collector-child-gateway-values.yaml plus the one thing that makes the contract:
+# fullnameOverride, so the Service is `sandbox-collector` (without it the subchart names it
+# <release>-opentelemetry-collector). The adapter dials http://sandbox-collector:4318 (gRPC: :4317).
+# Read by tests/collector-gateway-render.py and the end-to-end test .github/workflows/check-otel-gateway-e2e.yaml
+# (tests/otel-gateway-e2e.py). runId matches the run namespace's label krateo.io/sandbox-run-id.
+opentelemetry-collector:
+  mode: deployment
+  fullnameOverride: sandbox-collector
+  presets:
+    logsCollection: {enabled: false}
+    hostMetrics: {enabled: false}
+    kubeletMetrics: {enabled: false}
+  clusterRole:
+    rules: []
+  # no ClickHouse credentials: forward-only, so nothing reads the Secret otel-clickhouse-credentials (a run namespace has none)
+  extraEnvs: []
+  config:
+    krateoGateway:
+      endpoint: krateo-otel-gateway.krateo-system.svc:4317
+      runId: r1
+      # forward-only: the sandbox collector writes to no ClickHouse (docs/gateway.md)
+      forwardOnly: true

@@ -305,7 +305,21 @@ type: application
 # render fails naming tenantShipper.name. The keys are declared in values.yaml (empty while off); the schema
 # is closed, with a pattern and maxLength, no default and no if/then. The checkpoint directory stays
 # /var/lib/otelcol-tenant/<global.compositionId>. 0.1.42 was not enabled anywhere.
-version: 0.1.43
+# 0.1.44: optional forwarding of METRICS to the host's otel-collector-gateway. New value
+# opentelemetry-collector.config.krateoGateway {endpoint, runId, insecure}: with endpoint empty (the
+# default) nothing changes, and the rendered ConfigMap is byte for byte 0.1.43's, so no pod rolls. With
+# the endpoint set (a child cluster: krateo-otel-gateway.krateo-system.svc:4317, the host Service the platform
+# replicates into it) the config gains an otlp/gateway exporter and a metrics/gateway pipeline (otlp ->
+# memory_limiter, resource/sandbox-run-id, batch -> otlp/gateway); runId, when set, is UPSERTED as
+# krateo.sandbox.run_id on what is forwarded, never on the child's own rows. Logs and traces are not
+# forwarded. runId without endpoint fails the render. tests/collector-gateway-render.py.
+# Also in 0.1.44: krateoGateway.forwardOnly (default false, no change to any render without it), for the per-run
+# sandbox collector, which must never write to a ClickHouse. true = the config keeps only the otlp/gateway exporter
+# and one `metrics` pipeline (otlp -> memory_limiter, run id, batch -> otlp/gateway); no clickhouse* exporter and no
+# logs, traces or audit pipeline (the gateway takes metrics only). Needs the endpoint, and the logsCollection,
+# hostMetrics and kubeletMetrics presets off and extraEnvs without the CH_USERNAME / CH_PASSWORD Secret reads (the
+# sandbox fixture sets extraEnvs: []), or the render fails.
+version: 0.1.44
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector

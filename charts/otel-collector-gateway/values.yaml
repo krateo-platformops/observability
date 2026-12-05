@@ -1,0 +1,323 @@
+# otel-collector-gateway: the host-side OTLP gateway for sandbox and tenant child clusters.
+# Full description, contracts and the list of what is trusted and dropped: docs/gateway.md.
+#
+# CONTRACTS (the platform team builds on these; changing one is a breaking change):
+#   Service   krateo-otel-gateway in the release namespace (krateo-system): 4317 OTLP/gRPC, 4318 OTLP/HTTP.
+#             the platform replicates it into each child (vcluster replicateServices.fromHost) under the same name
+#             and namespace, so a child collector dials krateo-otel-gateway.krateo-system.svc:4317.
+#   Tenant    the host NAMESPACE the connection comes from carries the tenant: the annotation
+#             krateo.io/tenant-username (always set, the source of truth), else the label
+#             krateo.io/tenant-user (set only for short plain usernames). Neither: the data is dropped.
+#             NOT the label krateo.io/tenant, which is a boolean marker ("true") on host namespaces.
+#   Blueprint the namespace ANNOTATION krateo.io/blueprint, read only on a sandbox namespace (one with the run-id
+#             label below); stamped as krateo.blueprint. A sandbox namespace without it: the data is dropped.
+#             Other namespaces stamp nothing, and a sender-set krateo.blueprint is deleted for every sender.
+#   Run id    the namespace LABEL krateo.io/sandbox-run-id (stamped by the platform's run-request policy on sandbox
+#             namespaces only). A resource's krateo.sandbox.run_id survives only if it equals it.
+#
+# SENDERS ARE NOT TRUSTED. The only identity is the connection's source IP, resolved by k8sattributes to
+# a host pod and its namespace. A tenant is cluster-admin inside its child and can forge anything it
+# sends or labels in the child, but it can only ever resolve to its OWN host namespace.
+opentelemetry-collector:
+  mode: deployment
+  # Keep the upstream chart's legacy component names, as the sibling charts do.
+  rewriteDeprecatedComponentNames: false
+  # The Deployment, ConfigMap, ServiceAccount and Service all get this exact name. The Service name is a
+  # contract (above), so it is fixed here and not derived from the release name.
+  fullnameOverride: krateo-otel-gateway
+  replicaCount: 1
+  image:
+    repository: otel/opentelemetry-collector-contrib
+  command:
+    name: otelcol-contrib
+  service:
+    enabled: true
+    type: ClusterIP
+  ports:
+    otlp:
+      enabled: true
+    otlp-http:
+      enabled: true
+    jaeger-compact:
+      enabled: false
+    jaeger-thrift:
+      enabled: false
+    jaeger-grpc:
+      enabled: false
+    zipkin:
+      enabled: false
+  presets:
+    # Off on purpose: the preset's ClusterRole also reads replicasets and (by mode) nodes. The rules
+    # below are exactly pods and namespaces, which is all this config needs.
+    kubernetesAttributes:
+      enabled: false
+  clusterRole:
+    create: true
+    rules:
+      - apiGroups: [""]
+        resources: [pods, namespaces]
+        verbs: [get, list, watch]
+  # The ClickHouse login: the INSERT-only user gateway-writer (krateo-observability 0.1.80), Secret
+  # gateway-writer with keys username and password. Change the Secret name here if you keep it elsewhere.
+  # The login never enters the ConfigMap, not even as an ${env:} reference to a password key: the exporter
+  # reads its credentials from the userinfo of its endpoint, and the endpoint is built HERE, in the pod's
+  # environment, from the two Secret values (Kubernetes expands $(NAME) from entries listed ABOVE it, so
+  # keep CH_ENDPOINT after the two). The ConfigMap carries `endpoint: ${env:CH_ENDPOINT}` only.
+  # A password with URL-reserved characters (: / @ ? # %) must be percent-encoded in its Secret; the
+  # generated one is alphanumeric. To point at another ClickHouse, change the host in CH_ENDPOINT.
+  extraEnvs:
+    - name: CH_USERNAME
+      valueFrom:
+        secretKeyRef:
+          name: gateway-writer
+          key: username
+    - name: CH_PASSWORD
+      valueFrom:
+        secretKeyRef:
+          name: gateway-writer
+          key: password
+    - name: CH_ENDPOINT
+      value: "tcp://$(CH_USERNAME):$(CH_PASSWORD)@krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc:9000"
+  # THIS GATEWAY'S OWN RESOURCES: it shares nothing with the platform's collectors, so a tenant flood
+  # can exhaust only this pod. memory_limiter below sits at 80% of the memory limit (spike 25%) and
+  # refuses data (the sender's exporter retries, then drops) before the kernel kills the pod.
+  resources:
+    limits:
+      cpu: "1"
+      memory: 1Gi
+    requests:
+      cpu: 100m
+      memory: 256Mi
+  # HEALTH PORT 13133 (upstream's health_check extension). The probes are made by the kubelet from the
+  # node, which the NetworkPolicy of this chart does not restrict on the CNIs the platform runs
+  # (Calico, Cilium and the cloud CNIs admit the node's own traffic to a local pod); the policy
+  # (templates/networkpolicy.yaml) therefore opens only 4317 and 4318. Where a CNI does block the node,
+  # add a rule for 13133 under networkPolicy.extraIngress.
+  livenessProbe:
+    timeoutSeconds: 5
+    failureThreshold: 6
+  readinessProbe:
+    timeoutSeconds: 5
+    failureThreshold: 3
+  # THIS CHART RENDERS THE COLLECTOR'S CONFIGMAP (templates/configmap.yaml), as otel-collector-tailsampling
+  # does, and upstream mounts it. See templates/_collector-config.tpl for why.
+  configMap:
+    create: false
+    existingName: '{{ include "otel-collector-gateway.configMapName" . }}'
+  enableConfigChecksumAnnotation: false
+  podAnnotations:
+    checksum/config: '{{ include "otel-collector-gateway.configMap" . | sha256sum }}'
+  config:
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: ${env:MY_POD_IP}:4317
+          http:
+            endpoint: ${env:MY_POD_IP}:4318
+    processors:
+      memory_limiter:
+        check_interval: 5s
+        limit_percentage: 80
+        spike_limit_percentage: 25
+
+      # 1. UNTRUST. Everything the platform decides is removed from what the sender wrote, BEFORE
+      # k8sattributes runs (k8sattributes does not overwrite an attribute that is already there, so a
+      # sender-set k8s.namespace.name would otherwise survive and defeat the unresolved-pod rule).
+      #   krateo.tenant, krateo.org   stamped by the platform only (design 1.1)
+      #   krateo.blueprint            stamped from the namespace's annotation, on sandbox namespaces only (below)
+      #   k8s.*                       belongs to k8sattributes
+      #   krateo.gw.*                 this gateway's own helper attributes (below)
+      # krateo.sandbox.run_id is NOT deleted here: it is compared with the namespace's label further down.
+      transform/untrust:
+        error_mode: ignore
+        metric_statements:
+          - context: resource
+            statements:
+              - 'delete_key(attributes, "krateo.tenant")'
+              - 'delete_key(attributes, "krateo.org")'
+              - 'delete_key(attributes, "krateo.blueprint")'
+              - 'delete_matching_keys(attributes, "^k8s\\.")'
+              - 'delete_matching_keys(attributes, "^krateo\\.gw\\.")'
+
+      # 2. ATTRIBUTE FROM THE CONNECTION. The sender's source IP is resolved to a host pod; its namespace,
+      # and the namespace's annotations and labels, are read from the Kubernetes API. The four keys are
+      # values: change them here if the namespace contract changes (docs/gateway.md). The tag names
+      # (krateo.gw.*) are internal and are used by the statements below.
+      k8sattributes:
+        auth_type: serviceAccount
+        passthrough: false
+        # Do not process data before the pod and namespace caches are filled: a start-up race would
+        # otherwise drop (as unattributed) whatever arrives in the first seconds.
+        wait_for_metadata: true
+        wait_for_metadata_timeout: 30s
+        pod_association:
+          - sources:
+              - from: connection
+        extract:
+          metadata:
+            - k8s.namespace.name
+          annotations:
+            - tag_name: krateo.gw.tenant_username
+              key: krateo.io/tenant-username
+              from: namespace
+            - tag_name: krateo.gw.ns_blueprint
+              key: krateo.io/blueprint
+              from: namespace
+          labels:
+            - tag_name: krateo.gw.tenant_user
+              key: krateo.io/tenant-user
+              from: namespace
+            - tag_name: krateo.gw.ns_run_id
+              key: krateo.io/sandbox-run-id
+              from: namespace
+
+      # 3. STAMP THE TENANT AND THE BLUEPRINT. The tenant: the label first, then the annotation over it, so the
+      # annotation (the source of truth) wins when both exist. An empty string is the same as absent.
+      # The blueprint: only when the sender's namespace carries the label krateo.io/sandbox-run-id (a sandbox
+      # namespace), krateo.blueprint is set from the namespace's annotation krateo.io/blueprint. A namespace
+      # without that label stamps nothing: production rows carry no krateo.blueprint (decided).
+      transform/tenant:
+        error_mode: ignore
+        metric_statements:
+          - context: resource
+            statements:
+              - 'set(attributes["krateo.tenant"], attributes["krateo.gw.tenant_user"]) where attributes["krateo.gw.tenant_user"] != nil and attributes["krateo.gw.tenant_user"] != ""'
+              - 'set(attributes["krateo.tenant"], attributes["krateo.gw.tenant_username"]) where attributes["krateo.gw.tenant_username"] != nil and attributes["krateo.gw.tenant_username"] != ""'
+              - 'set(attributes["krateo.blueprint"], attributes["krateo.gw.ns_blueprint"]) where attributes["krateo.gw.ns_run_id"] != nil and attributes["krateo.gw.ns_blueprint"] != nil and attributes["krateo.gw.ns_blueprint"] != ""'
+
+      # 4. DROP what cannot be attributed. A metric is dropped (never inserted) when:
+      #   - its source pod did not resolve (no k8s.namespace.name),
+      #   - its namespace gave no tenant,
+      #   - it carries krateo.sandbox.run_id and that is not the namespace's krateo.io/sandbox-run-id label
+      #     (a foreign run id, or a run id from a namespace that has no such label),
+      #   - its namespace is a sandbox namespace (it has the label krateo.io/sandbox-run-id) and carries no
+      #     annotation krateo.io/blueprint, or an empty one,
+      #   - it is not a gauge, sum or histogram: gateway-writer has no INSERT on the other tables.
+      # A resource with NO run id and a tenant is production telemetry and passes. error_mode propagate:
+      # a condition that cannot be evaluated refuses the batch and never lets it through.
+      filter/drop-unattributed:
+        error_mode: propagate
+        metrics:
+          metric:
+            - 'resource.attributes["k8s.namespace.name"] == nil'
+            - 'resource.attributes["krateo.tenant"] == nil'
+            - 'resource.attributes["krateo.sandbox.run_id"] != nil and resource.attributes["krateo.sandbox.run_id"] != resource.attributes["krateo.gw.ns_run_id"]'
+            - 'resource.attributes["krateo.gw.ns_run_id"] != nil and (resource.attributes["krateo.gw.ns_blueprint"] == nil or resource.attributes["krateo.gw.ns_blueprint"] == "")'
+            - 'type == METRIC_DATA_TYPE_EXPONENTIAL_HISTOGRAM or type == METRIC_DATA_TYPE_SUMMARY or type == METRIC_DATA_TYPE_NONE'
+
+      # 5. CARDINALITY GUARD: attribute ALLOW-LISTS. Anything not listed is deleted, at the resource and at
+      # the datapoint. This also removes the krateo.gw.* helpers and the namespace-label values, which
+      # must not land in ClickHouse (the explicit delete is kept for the reader).
+      #   Resource keys kept: service.name, service.namespace, service.version, service.instance.id,
+      #     telemetry.sdk.* (standard), krateo.sandbox.run_id, krateo.usage.interval, krateo.tenant
+      #     and krateo.blueprint (platform-stamped), k8s.namespace.name (platform-resolved host namespace, not the sender's).
+      #   Datapoint keys kept (design 1.1): krateo.usage.kind, krateo.resource.id, krateo.usage.dim.*,
+      #     krateo.health.component, krateo.health.status, krateo.health.reason.
+      # Not capped: the NUMBER of distinct krateo.resource.id or krateo.usage.dim.* values a tenant sends.
+      # memory_limiter and batch bound the damage to this pod; a per-tenant series cap is a follow-up.
+      transform/allowlist:
+        error_mode: ignore
+        metric_statements:
+          - context: resource
+            statements:
+              - 'delete_matching_keys(attributes, "^krateo\\.gw\\.")'
+              - 'keep_matching_keys(attributes, "^(service\\.(name|namespace|version|instance\\.id)|telemetry\\.sdk\\.[a-z.]+|krateo\\.sandbox\\.run_id|krateo\\.usage\\.interval|krateo\\.tenant|krateo\\.blueprint|k8s\\.namespace\\.name)$")'
+          - context: datapoint
+            statements:
+              - 'keep_matching_keys(attributes, "^(krateo\\.usage\\.kind|krateo\\.resource\\.id|krateo\\.usage\\.dim\\.[a-z0-9_.]+|krateo\\.health\\.(component|status|reason))$")'
+
+      # Per-gateway batching: bigger batches than the node collectors (many small senders), and a short
+      # timeout so latency stays in the seconds. Memory is bounded by memory_limiter, not by this.
+      batch:
+        send_batch_size: 5000
+        send_batch_max_size: 10000
+        timeout: 5s
+    exporters:
+      clickhouse:
+        # The same Service the other collectors write to (the ClickHouse headless Service the
+        # krateo-observability chart's ClickHouseCluster creates), with the gateway-writer login in
+        # the endpoint's userinfo. CH_ENDPOINT is assembled in the pod from Secret gateway-writer
+        # (extraEnvs above), so no username or password key exists in this ConfigMap: the exporter
+        # takes the credentials from the endpoint when username is not set (clickhouseexporter v0.158.0, buildDSN).
+        endpoint: "${env:CH_ENDPOINT}"
+        database: default
+        metrics_table_name: otel_metrics
+        # NEVER create tables here: gateway-writer has INSERT only. The tables come from the node
+        # collectors' exporters (otel-collector-daemonset, create_schema true), so a fresh install has
+        # them as soon as that chart's metrics exporter has started.
+        create_schema: false
+        timeout: 10s
+        retry_on_failure:
+          enabled: true
+          initial_interval: 5s
+          max_interval: 30s
+          max_elapsed_time: 120s
+        # A bounded queue: a ClickHouse outage or a flood fills this and no more.
+        sending_queue:
+          enabled: true
+          num_consumers: 4
+          queue_size: 1000
+    service:
+      # Metrics only. The logs and traces pipelines upstream ships are left out
+      # (templates/_collector-config.tpl); a logs or traces export to this gateway has no consumer and
+      # is refused.
+      pipelines:
+        metrics:
+          receivers: [otlp]
+          processors:
+            - memory_limiter
+            - transform/untrust
+            - k8sattributes
+            - transform/tenant
+            - filter/drop-unattributed
+            - transform/allowlist
+            - batch
+          exporters: [clickhouse]
+
+# Ingress to the gateway's OTLP ports, by NetworkPolicy. HYGIENE, NOT THE TRUST BOUNDARY: identity is
+# the source IP resolved above, which a tenant cannot forge. The policy keeps other pods (a tenant's
+# workload in its own namespace, the platform's pods) from sending at all, so they cannot even add load.
+# A peer is a podSelector AND a namespaceSelector; the peers are ORed. The defaults are the platform's contract:
+#   pods: app.kubernetes.io/instance=otel-collector-daemonset (select on INSTANCE, not name: the child
+#     also runs an otel-collector-deployment with the same name label) AND the label
+#     vcluster.loft.sh/managed-by present (vcluster stamps it on every pod it syncs to the host);
+#   namespaces: krateo.io/tenant=true (tenant namespaces) OR krateo.io/sandbox-run-id present (sandbox
+#     namespaces, admitted even if they lack the tenant marker).
+#   same-cluster sandbox collector: pods app.kubernetes.io/name=opentelemetry-collector AND
+#     app.kubernetes.io/instance=sandbox-collector (the release the platform's sandbox runner installs of
+#     otel-collector-daemonset in the run namespace bp-sbx-<runId>, no vcluster) in a namespace with
+#     krateo.io/sandbox-run-id present. Another pod in a sandbox namespace is refused.
+# Set enabled: false only on a cluster whose CNI does not enforce NetworkPolicy anyway.
+networkPolicy:
+  enabled: true
+  peers:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/instance: otel-collector-daemonset
+        matchExpressions:
+          - key: vcluster.loft.sh/managed-by
+            operator: Exists
+      namespaceSelector:
+        matchLabels:
+          krateo.io/tenant: "true"
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/instance: otel-collector-daemonset
+        matchExpressions:
+          - key: vcluster.loft.sh/managed-by
+            operator: Exists
+      namespaceSelector:
+        matchExpressions:
+          - key: krateo.io/sandbox-run-id
+            operator: Exists
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: opentelemetry-collector
+          app.kubernetes.io/instance: sandbox-collector
+      namespaceSelector:
+        matchExpressions:
+          - key: krateo.io/sandbox-run-id
+            operator: Exists
+  # Further ingress rules, as written in a NetworkPolicy (for example the health port, see above).
+  extraIngress: []

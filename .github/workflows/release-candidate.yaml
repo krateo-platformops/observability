@@ -228,6 +228,12 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
+  check-otel-gateway-e2e:
+    needs: resolve
+    uses: ./.github/workflows/check-otel-gateway-e2e.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
   check-otlp-log-routing:
     needs: resolve
     uses: ./.github/workflows/check-otlp-log-routing.yaml
@@ -366,6 +372,7 @@ jobs:
       - check-gateway-refused-hop
       - check-helm4-render
       - check-hyperdx-mongo-credential
+      - check-otel-gateway-e2e
       - check-otlp-log-routing
       - check-portal-rollups
       - check-public-text

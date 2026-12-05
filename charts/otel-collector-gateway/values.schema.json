@@ -1,0 +1,42 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "otel-collector-gateway values",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "global": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Global values shared across charts."
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Ingress to the gateway's OTLP ports. Hygiene: identity is the source IP resolved by k8sattributes.",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "peers": {
+          "type": "array",
+          "description": "NetworkPolicyPeers (podSelector and namespaceSelector together); ORed.",
+          "items": {"type": "object", "additionalProperties": true}
+        },
+        "extraIngress": {
+          "type": "array",
+          "items": {"type": "object", "additionalProperties": true}
+        }
+      }
+    },
+    "opentelemetry-collector": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Values forwarded to the upstream opentelemetry-collector subchart. The trust boundary lives under config.processors (transform/untrust, k8sattributes, transform/tenant, filter/drop-unattributed, transform/allowlist).",
+      "properties": {
+        "mode": {"type": "string", "enum": ["deployment"]},
+        "fullnameOverride": {"type": "string", "minLength": 1},
+        "replicaCount": {"type": "integer", "minimum": 0},
+        "resources": {"type": "object", "additionalProperties": true},
+        "config": {"type": "object", "additionalProperties": true}
+      }
+    }
+  }
+}

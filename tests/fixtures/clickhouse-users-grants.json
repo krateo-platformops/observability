@@ -40,6 +40,11 @@
         "query": "GRANT SELECT ON default.*, SELECT ON system.*, SHOW ACCESS ON *.*"
       }
     ],
+    "gateway-writer": [
+      {
+        "query": "GRANT INSERT ON default.otel_metrics_gauge, INSERT ON default.otel_metrics_sum, INSERT ON default.otel_metrics_histogram"
+      }
+    ],
     "hyperdx": [
       {
         "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit, SELECT ON system.data_skipping_indices"
@@ -136,6 +141,11 @@
     ],
     "default": [
       "GRANT ALL ON *.* TO default WITH GRANT OPTION"
+    ],
+    "gateway-writer": [
+      "GRANT INSERT ON default.otel_metrics_gauge TO `gateway-writer`",
+      "GRANT INSERT ON default.otel_metrics_histogram TO `gateway-writer`",
+      "GRANT INSERT ON default.otel_metrics_sum TO `gateway-writer`"
     ],
     "hyperdx": [
       "GRANT SELECT ON default.krateo_audit TO hyperdx",

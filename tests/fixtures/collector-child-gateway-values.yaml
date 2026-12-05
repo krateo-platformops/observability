@@ -1,0 +1,19 @@
+# The child collector with the gateway forwarding on (otel-collector-daemonset 0.1.44): exactly
+# tests/fixtures/collector-child-values.yaml plus opentelemetry-collector.config.krateoGateway. That file
+# is the default child and stays as it is; this one is the variant the sandbox provisioner configures. Read by
+# tests/collector-gateway-render.py and the end-to-end test .github/workflows/check-otel-gateway-e2e.yaml
+# (tests/otel-gateway-e2e.py).
+# endpoint: the host's krateo-otel-gateway Service as the platform replicates it into a child (same name and
+# namespace). runId: what the sandbox provisioner sets per run; the test's value matches the namespace label.
+opentelemetry-collector:
+  mode: deployment
+  presets:
+    logsCollection: {enabled: false}
+    hostMetrics: {enabled: false}
+    kubeletMetrics: {enabled: false}
+  clusterRole:
+    rules: []
+  config:
+    krateoGateway:
+      endpoint: krateo-otel-gateway.krateo-system.svc:4317
+      runId: r1
