@@ -105,6 +105,9 @@ upstream rendered the ConfigMap.
 {{- end }}
 {{- end }}
 {{- if $gw.forwardOnly }}
+{{- if not $gw.endpoint }}
+{{- fail "opentelemetry-collector.config.krateoGateway.forwardOnly is set but krateoGateway.endpoint is empty: a forward-only collector has nowhere to send. Set the endpoint, or clear forwardOnly." }}
+{{- end }}
 {{- $presets := $ctx.Values.presets | default dict }}
 {{- $on := list }}
 {{- range $p := list "logsCollection" "hostMetrics" "kubeletMetrics" }}
@@ -112,6 +115,11 @@ upstream rendered the ConfigMap.
 {{- end }}
 {{- if $on }}
 {{- fail (printf "opentelemetry-collector.config.krateoGateway.forwardOnly is set and presets %s are enabled: they feed logs or read the node, and a forward-only collector keeps only a metrics pipeline to the gateway. Set opentelemetry-collector.presets.<name>.enabled to false." (join ", " $on)) }}
+{{- end }}
+{{- range $e := ($ctx.Values.extraEnvs | default list) }}
+{{- if has ($e.name | default "") (list "CH_USERNAME" "CH_PASSWORD") }}
+{{- fail (printf "opentelemetry-collector.config.krateoGateway.forwardOnly is set and extraEnvs still carries %s, which reads a Secret (otel-clickhouse-credentials) a sandbox run namespace does not have, and a forward-only collector writes to no ClickHouse. Set opentelemetry-collector.extraEnvs to []." $e.name) }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- $base := "" }}
@@ -124,9 +132,6 @@ upstream rendered the ConfigMap.
 {{- end }}
 {{- if and (not $gw.endpoint) $gw.runId }}
 {{- fail "opentelemetry-collector.config.krateoGateway.runId is set but krateoGateway.endpoint is empty: the run id is stamped only on what is forwarded to the gateway. Set the endpoint, or clear the run id." }}
-{{- end }}
-{{- if and $gw.forwardOnly (not $gw.endpoint) }}
-{{- fail "opentelemetry-collector.config.krateoGateway.forwardOnly is set but krateoGateway.endpoint is empty: a forward-only collector has nowhere to send. Set the endpoint, or clear forwardOnly." }}
 {{- end }}
 {{- if $gw.endpoint }}
 {{- include "otel-collector-daemonset.withGateway" (dict "config" $base "gw" $gw) }}

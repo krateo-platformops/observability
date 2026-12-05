@@ -317,7 +317,8 @@ type: application
 # sandbox collector, which must never write to a ClickHouse. true = the config keeps only the otlp/gateway exporter
 # and one `metrics` pipeline (otlp -> memory_limiter, run id, batch -> otlp/gateway); no clickhouse* exporter and no
 # logs, traces or audit pipeline (the gateway takes metrics only). Needs the endpoint, and the logsCollection,
-# hostMetrics and kubeletMetrics presets off, or the render fails.
+# hostMetrics and kubeletMetrics presets off and extraEnvs without the CH_USERNAME / CH_PASSWORD Secret reads (the
+# sandbox fixture sets extraEnvs: []), or the render fails.
 version: 0.1.44
 appVersion: "0.158.0"
 dependencies:

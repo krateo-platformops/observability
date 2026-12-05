@@ -174,6 +174,15 @@ def main():
     check(r_fo_preset.returncode != 0 and "forwardOnly" in r_fo_preset.stderr and "logsCollection" in r_fo_preset.stderr,
           "forwardOnly with logsCollection on fails the render naming the preset")
 
+    r_env = sbx_render(*sbx, "--set-json", 'opentelemetry-collector.extraEnvs=[{"name":"CH_USERNAME","valueFrom":{"secretKeyRef":{"name":"otel-clickhouse-credentials","key":"username"}}}]')
+    check(r_env.returncode != 0 and "extraEnvs" in r_env.stderr and "CH_USERNAME" in r_env.stderr,
+          "forwardOnly with a ClickHouse credential in extraEnvs fails the render")
+    if r_sbx.returncode == 0:
+        dep_s = next(d for d in yaml.safe_load_all(r_sbx.stdout) if d and d["kind"] == "Deployment")
+        envs = [e["name"] for c in dep_s["spec"]["template"]["spec"]["containers"] for e in c.get("env", [])]
+        check("CH_USERNAME" not in envs and "CH_PASSWORD" not in envs and "otel-clickhouse-credentials" not in r_sbx.stdout,
+              f"the sandbox Deployment reads no ClickHouse Secret ({envs})")
+
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0
 
