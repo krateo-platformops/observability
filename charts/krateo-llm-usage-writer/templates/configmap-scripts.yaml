@@ -1,0 +1,188 @@
+{{- if .Values.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "krateo-llm-usage-writer.fullname" . }}-scripts
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-llm-usage-writer.labels" . | nindent 4 }}
+data:
+  ddl.sh: |
+    #!/bin/sh
+    # The initContainer: create the view the writer reads, as the DDL user (CREATE VIEW on the llm_usage database and
+    # SELECT on three columns of otel_logs, nothing else). IF NOT EXISTS: a view that is there is kept, so a pass that
+    # finds it does nothing. The view is DEFINER = CURRENT_USER SQL SECURITY DEFINER: the reader needs no grant on
+    # otel_logs, and the definer is this dedicated user. optimize_functions_to_subcolumns = 0: without it ClickHouse reads
+    # LogAttributes['owner'] as a subcolumn, which a column-level SELECT grant does not cover (ACCESS_DENIED).
+    # Exit 0: the view exists. Exit 4: it could not be created, logged as one JSON line; when otel_logs does not exist
+    # yet (the collectors create it) that is the message, and the next scheduled pass tries again.
+    set -u
+    js() { printf '%s' "$1" | tr -d '\000-\037"\\' | cut -c1-300; }
+    log() {
+      _l=$1; _m=$2; shift 2
+      _x=""
+      for _kv in "$@"; do _x="$_x,$_kv"; done
+      printf '{"time":"%s","level":"%s","msg":"%s","component":"krateo-llm-usage-writer"%s}\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$_l" "$(js "$_m")" "$_x"
+    }
+    S() { printf '"%s":"%s"' "$1" "$(js "$2")"; }
+    ERR=/work/ddl.err   # /work is an emptyDir: the root filesystem is read-only
+    clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --user "$CH_USER" --password="$CH_PASSWORD" --history_file=/dev/null -q "
+      CREATE VIEW IF NOT EXISTS $CH_VIEW DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
+      SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['cost_usd'] AS cost_usd
+      FROM default.otel_logs
+      WHERE ServiceName = '$GATEWAY_SERVICE' AND LogAttributes['cost_usd'] != ''
+      SETTINGS optimize_functions_to_subcolumns = 0" 2> "$ERR"
+    RC=$?
+    if [ $RC -eq 0 ]; then
+      log info "view ready" "$(S view "$CH_VIEW")"
+      exit 0
+    fi
+    if grep -q 'UNKNOWN_TABLE\|Unknown table\|UNKNOWN_DATABASE' "$ERR"; then
+      log error "otel_logs does not exist yet: the collectors create it; the view is created on a later pass" "$(S view "$CH_VIEW")" "$(S table default.otel_logs)"
+    else
+      log error "creating the view failed" "$(S view "$CH_VIEW")" "$(S error "$(head -c 300 "$ERR")")"
+    fi
+    exit 4
+  run.sh: |
+    #!/bin/sh
+    # One pass: read the last LOOKBACK_WINDOWS complete 5-minute windows of the gateway's priced lines from the
+    # view, and POST one record per (owner, window) to showback in ONE batch. Re-sending a window replaces its
+    # record (showback derives the id from source, tenant, blueprint, metric and window), so a late line corrects it.
+    # Lines without an owner are never posted: they are counted per window and logged as "unattributable".
+    #
+    # Exit codes: 0 done (nothing to send counts); 1 retries exhausted (5xx, 408, 429, no answer, unreadable
+    # token); 2 showback refused the token (401, 403): permanent, not retried; 3 showback refused the batch
+    # (another 4xx): permanent, not retried; 4 ClickHouse failed or the view is missing.
+    # LLM_USAGE_NOW (epoch seconds) is a test hook; nothing in the chart sets it.
+    set -u
+
+    W=300   # the window, seconds; the CronJob's schedule is its twin
+    TOKEN_FILE=${TOKEN_FILE:-/var/run/secrets/showback/token}
+    URL=${SHOWBACK_URL%/}
+
+    # One JSON object per line on stdout, the shape the platform's other jobs log (time, level, msg), so a line
+    # is a log row in ClickStack with its fields under Body. Values are numbers or sanitised strings.
+    js() { printf '%s' "$1" | tr -d '\000-\037"\\' | cut -c1-300; }
+    log() {
+      _l=$1; _m=$2; shift 2
+      _x=""
+      for _kv in "$@"; do _x="$_x,$_kv"; done
+      printf '{"time":"%s","level":"%s","msg":"%s","component":"krateo-llm-usage-writer"%s}\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$_l" "$(js "$_m")" "$_x"
+    }
+    S() { printf '"%s":"%s"' "$1" "$(js "$2")"; }   # a string field
+    N() { printf '"%s":%s' "$1" "$2"; }               # a number field
+    iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
+
+    CHQ() {
+      clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --user "$CH_USER" --password="$CH_PASSWORD" \
+        --history_file=/dev/null "$@"
+    }
+
+    NOW=${LLM_USAGE_NOW:-$(date -u +%s)}
+    END=$(( NOW / W * W ))
+    START=$(( END - LOOKBACK_WINDOWS * W ))
+    log info "pass start" "$(S window_start "$(iso $START)")" "$(N windows "$LOOKBACK_WINDOWS")" "$(S window_end "$(iso $END)")"
+
+    mkdir -p /work || exit 4
+    # The one place a cost is read: priced and usable means a finite number, not negative. Anything else is
+    # counted as unusable and never summed.
+    OK='c IS NOT NULL AND isFinite(c) AND c >= 0'
+    SRC="SELECT intDiv(toUnixTimestamp(TimestampTime), $W) * $W AS w, owner, toFloat64OrNull(cost_usd) AS c
+         FROM $CH_VIEW WHERE TimestampTime >= toDateTime({start:UInt32}) AND TimestampTime < toDateTime({end:UInt32})"
+    # Values reach the query as typed parameters, never as text.
+    CHP() {
+      CHQ --param_start="$START" --param_end="$END" --param_org="$SHOWBACK_ORG" --param_blueprint="$REC_BLUEPRINT" \
+        --param_metric="$REC_METRIC" --param_unit="$REC_UNIT" --param_source="$REC_SOURCE" "$@"
+    }
+
+    CHP --format JSONEachRow -q "
+      SELECT {org:String} AS org, owner AS tenant, {blueprint:String} AS blueprint, {metric:String} AS metric,
+             round(sum(c), 12) AS quantity, {unit:String} AS unit,
+             formatDateTime(toDateTime(w, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS windowStart,
+             formatDateTime(toDateTime(w + $W, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS windowEnd,
+             {source:String} AS source
+      FROM ($SRC) WHERE owner != '' AND $OK GROUP BY w, owner ORDER BY w, owner" > /work/records.jsonl 2> /work/ch.err
+    RC=$?
+    if [ $RC -ne 0 ]; then
+      if grep -q 'UNKNOWN_TABLE\|Unknown table\|UNKNOWN_DATABASE' /work/ch.err; then
+        log error "view missing" "$(S view "$CH_VIEW")" "$(S hint "the initContainer creates it as llm_usage_ddl; krateo-observability >= 0.1.83 provides the user")"
+      else
+        log error "clickhouse query failed" "$(N exit_code $RC)" "$(S error "$(head -c 300 /work/ch.err)")"
+      fi
+      exit 4
+    fi
+
+    # Per window: what is NOT posted. Lines without an owner (unattributable) and priced lines whose cost is not usable.
+    CHP --format TSV -q "
+      SELECT formatDateTime(toDateTime(w, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC'),
+             countIf(owner = '' AND $OK), round(sumIf(c, owner = '' AND $OK), 12), countIf(NOT ($OK)), count()
+      FROM ($SRC) GROUP BY w ORDER BY w" > /work/counts.tsv 2> /work/ch.err
+    RC=$?
+    if [ $RC -ne 0 ]; then
+      log error "clickhouse query failed" "$(N exit_code $RC)" "$(S error "$(head -c 300 /work/ch.err)")"
+      exit 4
+    fi
+    UNATTR=0; UNUSABLE=0; LINES=0
+    while IFS="$(printf '\t')" read -r ws un cost bad all; do
+      [ -n "$ws" ] || continue
+      UNATTR=$(( UNATTR + un )); UNUSABLE=$(( UNUSABLE + bad )); LINES=$(( LINES + all ))
+      if [ "$un" -gt 0 ]; then
+        log warn "unattributable" "$(S window_start "$ws")" "$(N lines "$un")" "$(N cost_usd "$cost")" "$(S reason "priced lines without an owner are not posted")"
+      fi
+      if [ "$bad" -gt 0 ]; then
+        log warn "unusable cost" "$(S window_start "$ws")" "$(N lines "$bad")" "$(S reason "cost_usd is not a finite number >= 0")"
+      fi
+    done < /work/counts.tsv
+
+    RECORDS=$(wc -l < /work/records.jsonl | tr -d ' ')
+    if [ "$RECORDS" -eq 0 ]; then
+      log info "nothing to send" "$(N lines "$LINES")" "$(N unattributable_lines "$UNATTR")" "$(N unusable_cost_lines "$UNUSABLE")"
+      exit 0
+    fi
+    { printf '['; paste -sd, /work/records.jsonl | tr -d '\n'; printf ']'; } > /work/body.json
+
+    # One request. Sets CODE: the HTTP status, or 0 when there was no answer (or no token to send). The token is
+    # read from its file here, every time: the kubelet rotates it in place. It is never logged.
+    post_once() {
+      TOKEN=$(cat "$TOKEN_FILE" 2>/dev/null | tr -d ' \r\n\t')
+      if [ -z "$TOKEN" ]; then CODE=0; DETAIL="token file missing or empty"; return; fi
+      : > /work/resp
+      wget -S -q -T "$REQUEST_TIMEOUT" -O /work/resp \
+        --header "Authorization: Bearer $TOKEN" --header "Content-Type: application/json" \
+        --post-file /work/body.json "$URL/v1/usage" > /work/hdr 2>&1
+      _rc=$?
+      CODE=$(awk '{ for (i = 1; i < NF; i++) if ($i ~ /^HTTP\/[0-9.]+$/ && $(i+1) ~ /^[0-9][0-9][0-9]$/) c = $(i+1) } END { print c + 0 }' /work/hdr)
+      if [ "$CODE" -eq 0 ] && [ $_rc -eq 0 ]; then CODE=200; fi
+      DETAIL=$(head -c 200 /work/resp 2>/dev/null)
+      TOKEN=""
+    }
+
+    ATTEMPT=1; DELAY=$RETRY_INITIAL_BACKOFF
+    while :; do
+      post_once
+      case $CODE in
+        2??)
+          log info "posted" "$(N records "$RECORDS")" "$(N http_status "$CODE")" "$(N lines "$LINES")" \
+            "$(N unattributable_lines "$UNATTR")" "$(N unusable_cost_lines "$UNUSABLE")" "$(N attempts "$ATTEMPT")" \
+            "$(S window_start "$(iso $START)")" "$(S window_end "$(iso $END)")"
+          exit 0 ;;
+        401|403)
+          log error "showback refused the service account token: permanent, not retried" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
+          exit 2 ;;
+        0|408|429|5??) ;;
+        *)
+          log error "showback refused the batch: permanent, not retried" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
+          exit 3 ;;
+      esac
+      if [ "$ATTEMPT" -ge "$RETRY_ATTEMPTS" ]; then
+        log error "retries exhausted" "$(N http_status "$CODE")" "$(N attempts "$ATTEMPT")" "$(S response "$DETAIL")"
+        exit 1
+      fi
+      log warn "retrying" "$(N http_status "$CODE")" "$(N attempt "$ATTEMPT")" "$(N next_delay_seconds "$DELAY")" "$(S response "$DETAIL")"
+      sleep "$DELAY"
+      DELAY=$(( DELAY * 2 )); [ "$DELAY" -gt "$RETRY_MAX_BACKOFF" ] && DELAY=$RETRY_MAX_BACKOFF
+      ATTEMPT=$(( ATTEMPT + 1 ))
+    done
+{{- end }}

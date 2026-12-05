@@ -1,0 +1,92 @@
+{{- if .Values.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "krateo-llm-usage-writer.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-llm-usage-writer.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.schedule | quote }}
+  concurrencyPolicy: {{ .Values.concurrencyPolicy }}
+  successfulJobsHistoryLimit: {{ .Values.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: {{ .Values.activeDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            app: {{ include "krateo-llm-usage-writer.fullname" . }}
+            {{- include "krateo-llm-usage-writer.labels" . | nindent 12 }}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: {{ .Values.serviceAccount.name }}
+          automountServiceAccountToken: false
+          {{- with .Values.podSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          # Creates the view the writer reads, as the DDL user, before the writer starts. If otel_logs does not exist yet
+          # it logs that and fails; the Job fails, and the next scheduled pass tries again. The DDL user's Secret is
+          # read here and nowhere else in the pod.
+          initContainers:
+            - name: ensure-view
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: [sh, /scripts/ddl.sh]
+              env:
+                {{- include "krateo-llm-usage-writer.ddlEnv" . | nindent 16 }}
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: work
+                  mountPath: /work
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+          containers:
+            - name: writer
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: [sh, /scripts/run.sh]
+              env:
+                {{- include "krateo-llm-usage-writer.env" . | nindent 16 }}
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: showback-token
+                  mountPath: /var/run/secrets/showback
+                  readOnly: true
+                - name: work
+                  mountPath: /work
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+          volumes:
+            - name: scripts
+              configMap:
+                name: {{ include "krateo-llm-usage-writer.fullname" . }}-scripts
+                defaultMode: 0555
+            # The token showback checks. The kubelet rewrites the file before it expires; the script reads it
+            # again for every request, never once at start.
+            - name: showback-token
+              projected:
+                sources:
+                  - serviceAccountToken:
+                      audience: {{ .Values.showback.audience | quote }}
+                      expirationSeconds: {{ .Values.showback.tokenExpirationSeconds }}
+                      path: token
+            - name: work
+              emptyDir:
+                sizeLimit: 16Mi
+{{- end }}

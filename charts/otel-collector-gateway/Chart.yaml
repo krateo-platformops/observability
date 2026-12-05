@@ -21,7 +21,7 @@ type: application
 # per-run collector (release sandbox-collector in a sandbox namespace), by a NetworkPolicy (hygiene: the identity rule above is the authority). Nothing sends here until a
 # child collector sets otel-collector-daemonset's config.krateoGateway.endpoint (0.1.46) and the host Service is
 # replicated into the child. Needs a ClickHouse user with INSERT on the three otel_metrics tables:
-# krateo-observability 0.1.80's gateway-writer, Secret gateway-writer. See docs/gateway.md.
+# krateo-observability 0.1.84's gateway-writer, Secret gateway-writer. See docs/gateway.md.
 version: 0.1.0
 # The collector this chart renders: keep equal to the other collector charts' appVersion.
 appVersion: "0.158.0"

@@ -19,12 +19,34 @@ def parse_grant(stmt):
     body = body[len("GRANT "):]
     out = {}
     for m in re.finditer(r"\s*(.+?)\s+ON\s+([\w.*]+)\s*(?:,|$)", body):
-        out.setdefault(m.group(2), set()).update(p.strip() for p in m.group(1).split(","))
+        out.setdefault(m.group(2), set()).update(p.strip() for p in _split_privs(m.group(1)))
     return out
 
 
+def _split_privs(s):
+    """Split on commas outside parentheses: a column grant is `SELECT(a, b)`."""
+    out, depth, cur = [], 0, ""
+    for ch in s:
+        depth += (ch == "(") - (ch == ")")
+        if ch == "," and depth == 0:
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    return out + [cur]
+
+
+def _norm_priv(p):
+    """`SELECT(b, a)` -> `SELECT(a, b)`: the column list is a set, whatever order it is written or printed in."""
+    p = p.strip().replace("ALTER MODIFY TTL", "ALTER TTL")
+    if "(" in p and p.endswith(")"):
+        head, cols = p[:-1].split("(", 1)
+        p = f"{head.strip()}({', '.join(sorted(c.strip() for c in cols.split(',')))})"
+    return p
+
+
 def privset(s):
-    return {p.strip().replace("ALTER MODIFY TTL", "ALTER TTL") for p in s.split(",")}
+    return {_norm_priv(p) for p in _split_privs(s)}
 
 
 def fixture(root):
