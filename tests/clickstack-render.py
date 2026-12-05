@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.71: default Alert and Metric labels; 0.1.80: gateway-writer).
+"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.71: default Alert and Metric labels; 0.1.80: gateway-writer, sandbox-reader and GET /sandbox-verdict).
 
 Run: python3 tests/clickstack-render.py [CHART_DIR] [--old OLD_CHART_DIR]
      CHART_DIR defaults to charts/krateo-observability. Needs helm and PyYAML, and the chart's
@@ -35,15 +35,21 @@ What it holds:
      API's telemetry. Control: setting the key to "true" is seen as true.
   6. With --old: against the previous release's render (0.1.79), release 0.1.80's full claim. Chart.yaml differs only in
      `version`. At the default values and with the extended tier, the ONLY object that differs is the ClickHouseCluster, and
-     the only object added is the Secret gateway-writer (username, password, password_sha256_hex). In the ClickHouseCluster
-     spec exactly two things are new: the container env variable CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (that Secret's
-     password_sha256_hex; a new variable changes the pod template, so ClickHouse rolls once) and the user gateway-writer
-     (profile default, hash from that variable, ONE grants statement: INSERT on otel_metrics_gauge, otel_metrics_sum and
-     otel_metrics_histogram and nothing else). No other user changes. Every other document, the KeeperCluster, the
+     the only objects added are the Secrets gateway-writer and sandbox-reader (username, password, password_sha256_hex) and
+     clickhouse-sandbox-endpoint (server-url, username, password). In the ClickHouseCluster spec exactly these are new: the
+     container env variables CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 and CLICKHOUSE_USER_SANDBOX_READER_SHA256 (each the
+     Secret's password_sha256_hex; new variables change the pod template, so ClickHouse rolls once); the user gateway-writer
+     (profile default, hash from its variable, ONE grants statement: INSERT on otel_metrics_gauge, otel_metrics_sum and
+     otel_metrics_histogram and nothing else); the user sandbox-reader (profile sandbox_reader, ONE grants statement: SELECT on
+     the same three tables, and the row filter on the histogram table that shows it only krateo.usage.* rows); the profile
+     sandbox_reader, written out in full; and ONE http_handlers rule, GET /sandbox-verdict, right after /events, whose query is
+     files/sandbox-verdict.sql byte for byte. No other user changes. Every other document, the KeeperCluster, the
      MongoDBCommunity spec and every workload spec are identical; the Alert counts are 36 and 43 as before.
-     Controls: an extra grant for gateway-writer, a database-wide grant, a second grants item, a grant the collectors'
-     writer gains, an inline hash, another profile, the env variable on another user's Secret, an extra ClickHouseCluster
-     change, an extra Deployment change, a planted object, a removed Alert, a missing Secret, and two identical renders.
+     Controls: an extra grant for either user, a database-wide grant, a second grants item, a grant the collectors' writer
+     gains, an inline hash, another profile, a looser profile limit, another row filter, the env variable on another user's
+     Secret, the rule in the wrong place, a changed handler query, the rule gone, a second new rule, an extra
+     ClickHouseCluster change, an extra Deployment change, a planted object, a removed Alert, each Secret missing, and two
+     identical renders.
      This is release 0.1.80's own claim: the step that runs it names the old commit.
 """
 import argparse
@@ -249,7 +255,26 @@ def main():
 
         CH = ("ClickHouseCluster", "", "krateo-clickstack-clickhouse")
         SECRET = ("Secret", "", "gateway-writer")
+        # Every Secret this release adds, by name, and the keys each must carry (never their values).
+        NEW_SECRETS = {"gateway-writer": ["password", "password_sha256_hex", "username"],
+                       "sandbox-reader": ["password", "password_sha256_hex", "username"],
+                       "clickhouse-sandbox-endpoint": ["password", "server-url", "username"]}
+        NEW_KEYS = {("Secret", "", n) for n in NEW_SECRETS}
         ENV = "CLICKHOUSE_USER_GATEWAY_WRITER_SHA256"
+        SB_ENV = "CLICKHOUSE_USER_SANDBOX_READER_SHA256"
+        SB_GRANT = {f"default.otel_metrics_{t}": "SELECT" for t in ("gauge", "sum", "histogram")}
+        SB_FILTER = {"default": {"otel_metrics_histogram": {"filter": "startsWith(MetricName, 'krateo.usage.')"}}}
+        GiB = 1024 ** 3
+        SB_PROFILE = {"readonly": 2, "cancel_http_readonly_queries_on_client_close": 1, "max_execution_time": 10, "max_threads": 2,
+                      "max_rows_to_read": 20000000, "max_bytes_to_read": 2 * GiB, "max_memory_usage": GiB // 2,
+                      "max_concurrent_queries_for_user": 8,
+                      "constraints": {"max_execution_time": {"max": 10}, "max_threads": {"max": 2},
+                                      "max_rows_to_read": {"max": 20000000}, "max_bytes_to_read": {"max": 2 * GiB},
+                                      "max_memory_usage": {"max": GiB // 2}, "max_concurrent_queries_for_user": {"const": True}}}
+        SQL = (chart / "files" / "sandbox-verdict.sql").read_text()
+        SB_RULE = {"url": "/sandbox-verdict", "methods": "GET",
+                   "handler": {"type": "predefined_query_handler", "query": SQL,
+                               "http_response_headers": {"Content-Type": "application/json; charset=UTF-8"}}}
         # gateway-writer's one statement, object by object (privileges as written).
         GATEWAY_WRITER = {f"default.{t}": "INSERT" for t in ("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram")}
 
@@ -273,8 +298,12 @@ def main():
         def normalised(docs_):
             """The new ClickHouseCluster spec with this release's two additions taken out again."""
             sp = json.loads(json.dumps(ch_spec(docs_)))
-            sp["containerTemplate"]["env"] = [e for e in sp["containerTemplate"]["env"] if e["name"] != ENV]
+            sp["containerTemplate"]["env"] = [e for e in sp["containerTemplate"]["env"] if e["name"] not in (ENV, SB_ENV)]
             sp["settings"]["extraUsersConfig"]["users"].pop("gateway-writer", None)
+            sp["settings"]["extraUsersConfig"]["users"].pop("sandbox-reader", None)
+            sp["settings"]["extraUsersConfig"]["profiles"].pop("sandbox_reader", None)
+            rules = sp["settings"]["extraConfig"]["http_handlers"]["rule"]
+            sp["settings"]["extraConfig"]["http_handlers"]["rule"] = [r_ for r_ in rules if r_.get("url") != "/sandbox-verdict"]
             return sp
 
         def claim_problems(o_docs, n_docs):
@@ -283,11 +312,12 @@ def main():
             o, n = by_key(o_docs), by_key(n_docs)
             keys = lambda d: sorted(set(d.get("data", {}) | d.get("stringData", {})))
             out += [f"object removed: {k[0]}/{k[2]}" for k in o if k not in n]
-            out += [f"object added: {k[0]}/{k[2]}" for k in n if k not in o and k != SECRET]
-            if SECRET not in n:
-                out.append("the Secret gateway-writer is not rendered")
-            elif keys(n[SECRET]) != ["password", "password_sha256_hex", "username"]:
-                out.append(f"Secret gateway-writer has keys {keys(n[SECRET])}")
+            out += [f"object added: {k[0]}/{k[2]}" for k in n if k not in o and k not in NEW_KEYS]
+            for sk, want_keys in zip(sorted(NEW_KEYS), [NEW_SECRETS[k_[2]] for k_ in sorted(NEW_KEYS)]):
+                if sk not in n:
+                    out.append(f"the Secret {sk[2]} is not rendered")
+                elif keys(n[sk]) != want_keys:
+                    out.append(f"Secret {sk[2]} has keys {keys(n[sk])}")
             for k in o:
                 if k in n and k[0] == "Secret" and keys(o[k]) != keys(n[k]):
                     out.append(f"Secret {k[2]} gained or lost a key")
@@ -317,8 +347,33 @@ def main():
                     if any(obj.endswith(".*") or obj in ("*", "default", "system") for obj in grants(st or "")):
                         out.append("gateway-writer has a database-wide or *.* grant")
                 for u in us:
-                    if u != "gateway-writer" and us[u] != users(o_docs).get(u):
-                        out.append(f"user {u} changes (nothing but gateway-writer may)")
+                    if u not in ("gateway-writer", "sandbox-reader") and us[u] != users(o_docs).get(u):
+                        out.append(f"user {u} changes (nothing but gateway-writer and sandbox-reader may)")
+                # The sandbox verdict: the env variable, the user, the profile and ONE rule right after /events.
+                sb_envs = [e for e in ch_spec(n_docs)["containerTemplate"]["env"] if e["name"] == SB_ENV]
+                if sb_envs != [{"name": SB_ENV, "valueFrom": {"secretKeyRef": {"name": "sandbox-reader", "key": "password_sha256_hex"}}}]:
+                    out.append(f"the env variable {SB_ENV} is not the Secret sandbox-reader's password_sha256_hex ({sb_envs})")
+                sb = us.get("sandbox-reader")
+                if sb is None:
+                    out.append("the user sandbox-reader is missing")
+                else:
+                    if sb.get("password_sha256_hex") != {"@from_env": SB_ENV} or sb.get("profile") != "sandbox_reader":
+                        out.append(f"sandbox-reader: password or profile is not the chart's ({sb.get('profile')})")
+                    st = one_statement(sb)
+                    if st is None:
+                        out.append("sandbox-reader has more than one grants item (users.d reads only the first)")
+                    elif grants(st) != SB_GRANT or not st.lstrip().startswith("GRANT ") or "GRANT OPTION" in st:
+                        out.append(f"sandbox-reader's grants are not exactly the three metric tables with SELECT: {sorted(set(grants(st).items()) ^ set(SB_GRANT.items()))[:4]}")
+                    if sb.get("databases") != SB_FILTER:
+                        out.append("sandbox-reader's row filter is not the krateo.usage. filter on the histogram table")
+                    if set(sb) - {"password_sha256_hex", "profile", "grants", "databases"}:
+                        out.append(f"sandbox-reader has other keys: {sorted(set(sb) - {'password_sha256_hex', 'profile', 'grants', 'databases'})}")
+                if users(n_docs) and ch_spec(n_docs)["settings"]["extraUsersConfig"]["profiles"].get("sandbox_reader") != SB_PROFILE:
+                    out.append("profiles.sandbox_reader is not the profile with its limits and constraints")
+                o_rules = ch_spec(o_docs)["settings"]["extraConfig"]["http_handlers"]["rule"]
+                n_rules = ch_spec(n_docs)["settings"]["extraConfig"]["http_handlers"]["rule"]
+                if n_rules != o_rules[:1] + [SB_RULE] + o_rules[1:]:
+                    out.append(f"http_handlers.rule is {[r_.get('url') for r_ in n_rules]}: not the old rules plus exactly GET /sandbox-verdict right after /events, with the query of files/sandbox-verdict.sql")
             return out
 
         names = lambda ks: [f"{k[0]}/{k[2]}" for k in ks]
@@ -339,8 +394,8 @@ def main():
         for tier, (o_d, n_d) in renders.items():
             changed, gone, new = compare(o_d, n_d)
             print(f"     {tier} values, changed (Secrets compared by key only): {names(changed)}  added: {names(new)}  removed: {names(gone)}")
-            check(changed == [CH] and new == [SECRET] and not gone,
-                  f"{tier}: the only object that differs is the ClickHouseCluster, and the only one added is Secret gateway-writer "
+            check(changed == [CH] and new == sorted(NEW_KEYS) and not gone,
+                  f"{tier}: the only object that differs is the ClickHouseCluster, and the only ones added are the Secrets {sorted(NEW_SECRETS)} "
                   f"(changed {names(changed)}, added {names(new)}, removed {names(gone)})")
             check(claim_problems(o_d, n_d) == [], f"{tier}: the renders differ by 0.1.80's claim and nothing else ({claim_problems(o_d, n_d)})")
             for kind in ("KeeperCluster", "MongoDBCommunity"):
@@ -382,7 +437,19 @@ def main():
         one("an extra change in a Deployment", [({**d, "spec": {**d["spec"], "replicas": 9}} if d["kind"] == "Deployment" else d) for d in n_ext], "changes (nothing but the ClickHouseCluster may)")
         one("a planted object", json.loads(json.dumps(n_ext)) + [{"kind": "ConfigMap", "metadata": {"name": "planted", "namespace": "x"}}], "object added: ConfigMap/planted")
         one("a removed Alert", [d for d in n_ext if not (d["kind"] == "Alert" and d["metadata"]["name"] == "sre-app-panic")], "object removed: Alert/sre-app-panic")
-        one("the Secret missing", [d for d in n_ext if not (d["kind"] == "Secret" and d["metadata"]["name"] == "gateway-writer")], "is not rendered")
+        one("the Secret gateway-writer missing", [d for d in n_ext if not (d["kind"] == "Secret" and d["metadata"]["name"] == "gateway-writer")], "is not rendered")
+        one("the Secret sandbox-reader missing", [d for d in n_ext if not (d["kind"] == "Secret" and d["metadata"]["name"] == "sandbox-reader")], "is not rendered")
+        one("the Secret clickhouse-sandbox-endpoint missing", [d for d in n_ext if not (d["kind"] == "Secret" and d["metadata"]["name"] == "clickhouse-sandbox-endpoint")], "is not rendered")
+        one("another profile on sandbox-reader", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["users"]["sandbox-reader"].update(profile="analyst")), "sandbox-reader: password or profile")
+        one("an extra grant for sandbox-reader (otel_logs)", mutate(add_to("sandbox-reader", ", SELECT ON default.otel_logs")), "sandbox-reader's grants")
+        one("a second grants item on sandbox-reader", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["users"]["sandbox-reader"]["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), "more than one grants item")
+        one("another row filter on sandbox-reader", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["users"]["sandbox-reader"]["databases"]["default"]["otel_metrics_histogram"].update(filter="1")), "row filter")
+        one("a looser limit in the sandbox_reader profile", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["profiles"]["sandbox_reader"].update(max_execution_time=60)), "profiles.sandbox_reader")
+        one("the env variable of sandbox-reader on another Secret", mutate(lambda sp: [e["valueFrom"]["secretKeyRef"].update(name="gateway-writer") for e in sp["containerTemplate"]["env"] if e["name"] == SB_ENV]), "sandbox-reader's password_sha256_hex")
+        one("the handler rule after /ping instead of next to /events", mutate(lambda sp: sp["settings"]["extraConfig"]["http_handlers"]["rule"].insert(2, sp["settings"]["extraConfig"]["http_handlers"]["rule"].pop(1))), "http_handlers.rule")
+        one("the handler query one character different", mutate(lambda sp: sp["settings"]["extraConfig"]["http_handlers"]["rule"][1]["handler"].update(query=SQL + " ")), "http_handlers.rule")
+        one("the handler rule gone", mutate(lambda sp: sp["settings"]["extraConfig"]["http_handlers"]["rule"].pop(1)), "http_handlers.rule")
+        one("a second new rule", mutate(lambda sp: sp["settings"]["extraConfig"]["http_handlers"]["rule"].insert(2, {"url": "/x", "handler": {"type": "static"}})), "http_handlers.rule")
         t = claim_problems(o_ext, o_ext)
         check(t != [] and any("gateway-writer" in x for x in t), f"control: two identical renders are reported (the claim can fail) ({[p[:100] for p in t]})")
 

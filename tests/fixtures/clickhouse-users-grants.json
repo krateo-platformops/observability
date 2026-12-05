@@ -75,6 +75,11 @@
         "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_histogram, SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_error_1m, SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_usage_1m, SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_hist_1m, SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_log_stream, SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_log_services, SELECT, INSERT, CREATE TABLE ON default.krateo_portal_rollup_state, CREATE VIEW ON default.krateo_portal_error_1m_mv, CREATE VIEW ON default.krateo_portal_usage_1m_mv, CREATE VIEW ON default.krateo_portal_hist_1m_mv, CREATE VIEW ON default.krateo_portal_log_stream_mv, CREATE VIEW ON default.krateo_portal_log_services_mv"
       }
     ],
+    "sandbox-reader": [
+      {
+        "query": "GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram"
+      }
+    ],
     "slo_rollup": [
       {
         "query": "GRANT SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL ON default.krateo_slo_daily, CREATE VIEW ON default.krateo_slo_daily_mv"
@@ -197,6 +202,11 @@
       "GRANT SELECT ON default.otel_logs TO portal_rollup",
       "GRANT SELECT ON default.otel_metrics_gauge TO portal_rollup",
       "GRANT SELECT ON default.otel_metrics_histogram TO portal_rollup"
+    ],
+    "sandbox-reader": [
+      "GRANT SELECT ON default.otel_metrics_gauge TO `sandbox-reader`",
+      "GRANT SELECT ON default.otel_metrics_histogram TO `sandbox-reader`",
+      "GRANT SELECT ON default.otel_metrics_sum TO `sandbox-reader`"
     ],
     "slo_rollup": [
       "GRANT SELECT, INSERT, ALTER TTL, CREATE TABLE ON default.krateo_slo_daily TO slo_rollup",

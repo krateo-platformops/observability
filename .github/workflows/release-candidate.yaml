@@ -264,6 +264,12 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
+  check-sandbox-verdict:
+    needs: resolve
+    uses: ./.github/workflows/check-sandbox-verdict.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
   check-sli-span-metrics:
     needs: resolve
     uses: ./.github/workflows/check-sli-span-metrics.yaml
@@ -378,6 +384,7 @@ jobs:
       - check-public-text
       - check-retracted-versions
       - check-run-to-completion-readiness
+      - check-sandbox-verdict
       - check-sli-span-metrics
       - check-slo-dashboard
       - check-slo-defaults
