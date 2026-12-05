@@ -847,7 +847,7 @@ def check_default_flip(open_users, closed_users):
            "-v", f"{udir}:/etc/clickhouse-server/users.d:ro", IMAGE]
 
     def inside(sql, *flags, password=None):
-        pwf = ["--password", password] if password is not None else []
+        pwf = [f"--password={password}"] if password is not None else []  # one argument: token_urlsafe starts with "-" one time in 64, and `--password -abc` is an option (error 552)
         p = subprocess.run(["docker", "exec", name, "clickhouse-client", *pwf, *flags, "-q", sql], capture_output=True, text=True)
         m = re.search(r"Code: (\d+)", p.stderr)
         return (True, p.stdout.strip()) if p.returncode == 0 else (False, m.group(1) if m else p.stderr[:120])
@@ -904,7 +904,7 @@ def check_default_flip(open_users, closed_users):
         check(not ok, f"[default] CLOSED: an empty password is refused over the network ({code})")
         ok, code = ch(port, "SELECT 1", "default", pw)
         check(not ok, f"[default] CLOSED: even the right password is refused over the network, which is not localhost ({code})")
-        p = subprocess.run(["docker", "run", "--rm", "--entrypoint", "clickhouse-client", IMAGE, "--host", ip, "--user", "default", "--password", pw, "-q", "SELECT 1"], capture_output=True, text=True)
+        p = subprocess.run(["docker", "run", "--rm", "--entrypoint", "clickhouse-client", IMAGE, "--host", ip, "--user", "default", f"--password={pw}", "-q", "SELECT 1"], capture_output=True, text=True)
         check(p.returncode != 0, "[default] CLOSED: another container with the right password is refused")
         for host in ("127.0.0.1", "::1"):
             check(inside("SELECT currentUser()", "--user", "default", "--host", host, password=pw) == (True, "default"), f"[default] CLOSED: the right password over {host} logs in")
