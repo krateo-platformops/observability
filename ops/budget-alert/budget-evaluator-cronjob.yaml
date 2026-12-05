@@ -91,7 +91,7 @@ spec:
                           'krateo.budget.id',          budget_id,
                           'krateo.budget.org',         org,
                           'krateo.budget.tenant',      tenant,
-                          'krateo.budget.service',     service,
+                          'krateo.budget.blueprint',   blueprint,
                           'krateo.budget.tag_key',     tag_key,
                           'krateo.budget.tag_value',   tag_value,
                           'krateo.budget.period',      period,
