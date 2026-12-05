@@ -228,8 +228,8 @@
         },
         "lagSeconds": {
           "type": "integer",
-          "minimum": 0,
-          "description": "How long after the cutover the backfill waits, so rows with an event time before the cutover that are still being inserted have landed."
+          "minimum": 60,
+          "description": "How long after the cutover the backfill waits, so rows with an event time before the cutover that are still being inserted have landed. At least 60: the cutover is a minute boundary, the rows just before it are stamped within that minute and are inserted after it by the collectors' batching, and a run that starts at the boundary would otherwise backfill before they land and lose them."
         },
         "cutoverAheadSeconds": {
           "type": "integer",

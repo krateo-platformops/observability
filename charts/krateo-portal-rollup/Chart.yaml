@@ -16,7 +16,11 @@ type: application
 # from the chart version label. krateo.io/requires-krateo-observability ">= 0.1.78" and its -reason are
 # added as a pair, for the installer's floors check to enforce install order: below 0.1.78 the ClickHouse
 # user portal_rollup and the Secret clickhouse-portal-rollup-credentials do not exist.
-version: 0.1.1
+# 0.1.2: backfill.lagSeconds has a minimum of 60 in values.schema.json (it was 0). With a lag of 0 the run that
+# creates a view and crosses its own cutover (a minute boundary) backfills at once, and the rows with an event time
+# before the cutover that land after it are in neither the backfill nor the view. The default (300) is unchanged, so
+# no install that renders today changes; only an override below 60 is now refused.
+version: 0.1.2
 keywords:
   - portal
   - rollup

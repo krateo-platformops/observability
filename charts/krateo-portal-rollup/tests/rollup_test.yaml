@@ -117,6 +117,21 @@ tests:
       - matchRegex:
           path: data["apply.sh"]
           pattern: DAYS=5
+  - it: refuses a backfill lag below 60 seconds
+    template: configmap-scripts.yaml
+    set:
+      backfill.lagSeconds: 59
+    asserts:
+      - failedTemplate:
+          errorPattern: lagSeconds
+  - it: accepts a backfill lag of 60 seconds
+    template: configmap-scripts.yaml
+    set:
+      backfill.lagSeconds: 60
+    asserts:
+      - matchRegex:
+          path: data["apply.sh"]
+          pattern: LAG=60
   - it: reads the credentials from the portal_rollup Secret and inlines none
     template: cronjob-apply.yaml
     asserts:

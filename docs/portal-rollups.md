@@ -256,7 +256,7 @@ platform (the audit mirror, the trace-id index) behaves.
 ## Switching
 
 The apply Job logs `<table>: backfilled N days up to <unix>` per table once its backfill is done
-(about `backfill.lagSeconds`, 5 minutes, after the cutover that the log line `view created, cutover
+(about `backfill.lagSeconds`, 5 minutes (the chart refuses less than 60 seconds: rows stamped just before the cutover are inserted after it, and an earlier backfill would lose them), after the cutover that the log line `view created, cutover
 <unix>` names, on the first run after install, and the schedule is every 15 minutes). Until then a
 table is missing the minutes between its cutover and its backfill, and an older state is also
 inside the sources' retention only. Read `krateo_portal_rollup_state` as an administrator to check:
