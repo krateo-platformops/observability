@@ -20,6 +20,11 @@
         "query": "GRANT SELECT ON default.krateo_audit, SELECT ON default.krateo_audit_worm, SELECT ON default.krateo_audit_seal, SHOW TABLES ON default.krateo_audit_worm_mv"
       }
     ],
+    "billing-mv-definer": [
+      {
+        "query": "GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, INSERT ON showback.usage_records, INSERT ON cmp.health_records"
+      }
+    ],
     "chlog-writer": [
       {
         "query": "GRANT INSERT ON default.otel_logs"
@@ -145,6 +150,12 @@
       "GRANT SELECT ON default.krateo_audit_seal TO audit_verifier",
       "GRANT SELECT ON default.krateo_audit_worm TO audit_verifier",
       "GRANT SHOW TABLES ON default.krateo_audit_worm_mv TO audit_verifier"
+    ],
+    "billing-mv-definer": [
+      "GRANT INSERT ON cmp.health_records TO `billing-mv-definer`",
+      "GRANT SELECT ON default.otel_metrics_gauge TO `billing-mv-definer`",
+      "GRANT SELECT ON default.otel_metrics_sum TO `billing-mv-definer`",
+      "GRANT INSERT ON showback.usage_records TO `billing-mv-definer`"
     ],
     "chlog-writer": [
       "GRANT INSERT ON default.otel_logs TO `chlog-writer`"

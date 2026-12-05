@@ -1,0 +1,61 @@
+# The billing materialized views (tests/billing-views-docker.py, docs/billing-views.md): the views this checkout's
+# startup scripts create, on the ClickHouse the platform runs (26.10.3.7), with the rendered users and rows inserted
+# as otel_writer and gateway-writer. Production usage and health rows land with the right fields; a row with a
+# krateo.sandbox.run_id, a row from a bp-sbx-* namespace and a row without a tenant never do (each beside a
+# production twin that does); the same source row twice is one record after OPTIMIZE FINAL; ingestion survives a
+# dropped, renamed or incompatible target for METRIC inserts only (gateway-writer, and otel_writer with the per-connection
+# materialized_views_ignore_errors, with controls that fail without it); an audit view's source insert still fails while its
+# target is broken; billing-mv-definer holds exactly its four grants, logs in from localhost only, and the views are SQL
+# SECURITY DEFINER; no backfill.
+#
+# A separate workflow, like check-sandbox-verdict: lint.yaml is the org-wide canonical chart lint.
+
+name: check-billing-views
+
+on:
+  pull_request:
+    paths:
+      - "charts/krateo-observability/**"
+      - "tests/billing-views-docker.py"
+      - "tests/vendored.py"
+      - "tests/sandbox-verdict-docker.py"
+      - "docs/billing-views.md"
+      - ".github/workflows/check-billing-views.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "charts/krateo-observability/**"
+      - "tests/billing-views-docker.py"
+      - "tests/vendored.py"
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  views:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: The test's own helpers
+        run: python3 -I tests/billing-views-docker.py --self-test
+      - name: The views on ClickHouse 26.10.3.7
+        run: python3 tests/billing-views-docker.py .

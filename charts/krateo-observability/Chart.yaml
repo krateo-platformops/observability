@@ -552,6 +552,21 @@ type: application
 # files/sandbox-verdict.openapi.yaml its OpenAPI 3 document; docs/sandbox-verdict.md is the contract. Rendered against
 # 0.1.83 at the default values (tests/clickstack-render.py section 6): the two users, the profile, the three Secrets, the two
 # env entries and that one rule, nothing else; tests/sandbox-verdict-docker.py calls the handler on ClickHouse 26.10.3.7.
+# 0.1.85 also carries the billing views (same release, same restart; docs/billing-views.md): three ClickHouse materialized
+# views copy production usage (otel_metrics_gauge and delta monotonic otel_metrics_sum rows named krateo.usage.*) into
+# showback.usage_records and krateo.service.health.status into cmp.health_records, as they are inserted, with no backfill. The
+# platform's startup scripts create, in order and all IF NOT EXISTS, the database showback, the two target tables (their
+# owners' DDL, ReplacingMergeTree) and the views, each view gated on its source table existing. Rows with a
+# krateo.sandbox.run_id, from a bp-sbx-* host namespace, or without a krateo.tenant never reach billing; record_id is
+# hex(sipHash128(...)) of the natural key, so a re-delivered row collapses at merge. The views are DEFINER = billing-mv-definer
+# SQL SECURITY DEFINER; that user (Secret billing-mv-definer, env CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256, ONE grants item)
+# holds SELECT on the two source tables and INSERT on the two targets only, and `networks` limits it to ::1 and 127.0.0.1
+# (it is only ever a SQL SECURITY DEFINER, it never logs in). gateway-writer (metrics only) runs under the new profile ingest
+# (`default` plus materialized_views_ignore_errors = 1), so a failing view never stops its metric inserts. otel_writer does NOT:
+# it also feeds the audit and trace views, whose failure must fail the insert so the collector retries (no silent gap in the
+# WORM trail). The host collectors' METRICS exporter alone sends the same setting for its own connection
+# (otel-collector-daemonset 0.1.47 and otel-collector-deployment 0.3.26, connection_params). Rendered against 0.1.83
+# (tests/clickstack-render.py section 6): that user, Secret, env entry, profile and six startup scripts, nothing else; tests/billing-views-docker.py runs the views, the exclusions and the broken-target cases on 26.10.3.7.
 version: 0.1.85
 appVersion: "3.8.0"
 dependencies:

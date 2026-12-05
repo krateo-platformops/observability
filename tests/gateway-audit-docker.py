@@ -83,7 +83,7 @@ def test_config(relay):
     for p in pipes.values():
         p["processors"] = [x for x in p.get("processors", []) if x != "k8sattributes"]
         p["receivers"] = ["otlp" if r == "otlp" else r for r in p["receivers"]]
-        p["exporters"] = [{"clickhouse/audit": "file/audit", "clickhouse": "file/metrics"}.get(e, e) for e in p["exporters"]]
+        p["exporters"] = [{"clickhouse/audit": "file/audit", "clickhouse": "file/metrics", "clickhouse/metrics": "file/metrics"}.get(e, e) for e in p["exporters"]]
     return {
         "receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}},
         "processors": {k: v for k, v in relay["processors"].items() if k in used_proc},
