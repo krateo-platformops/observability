@@ -172,20 +172,20 @@ top-level `global` propagates into clickstack and all its subcharts
   `settings.extraConfig.startup_scripts`: `CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic`, run
   by the server on every start before its client ports open. Nothing here is meant to be overridden:
   the user, Secret and database names are fixed.
-- **`gateway-writer`, the host OTLP gateway's user** (`0.1.79`): profile `default`, ONE grant statement,
+- **`gateway-writer`, the host OTLP gateway's user** (`0.1.80`): profile `default`, ONE grant statement,
   `GRANT INSERT ON default.otel_metrics_gauge, INSERT ON default.otel_metrics_sum, INSERT ON default.otel_metrics_histogram`.
   It is the credential of `otel-collector-gateway` ([gateway.md](gateway.md)): no SELECT, no CREATE (the gateway runs
   with `create_schema: false`), nothing on logs, traces, `krateo_audit` or the exponential-histogram and summary
   tables. Secret `gateway-writer` (same keys as the others), read by `CLICKHOUSE_USER_GATEWAY_WRITER_SHA256` alone.
-  A new `containerTemplate.env` variable: taking `0.1.79` restarts ClickHouse once.
-- **`sandbox-reader`, the sandbox verdict handler's user** (`0.1.79`): profile `sandbox_reader` (readonly 2, 10 s, 2 threads,
+  A new `containerTemplate.env` variable: taking `0.1.80` restarts ClickHouse once.
+- **`sandbox-reader`, the sandbox verdict handler's user** (`0.1.80`): profile `sandbox_reader` (readonly 2, 10 s, 2 threads,
   20 million rows and 2 GiB read, 512 MiB, 8 concurrent queries, constraints that refuse a raise), ONE grant statement,
   `GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram`,
   and a row filter (`databases`) that shows it only the `krateo.usage.` rows of the histogram table. Secret `sandbox-reader`
   (same keys as the others), read by `CLICKHOUSE_USER_SANDBOX_READER_SHA256` alone, and Secret `clickhouse-sandbox-endpoint`
   (`server-url`, `username`, `password`) for the KOG resource generated from `files/sandbox-verdict.openapi.yaml`.
   It is the only user of `GET /sandbox-verdict` ([sandbox-verdict.md](sandbox-verdict.md)), the `http_handlers` rule next to `/events`.
-- **`billing-mv-definer`, the billing views' definer** (`0.1.79`): profile `default`, ONE grant statement,
+- **`billing-mv-definer`, the billing views' definer** (`0.1.80`): profile `default`, ONE grant statement,
   `GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, INSERT ON showback.usage_records, INSERT ON cmp.health_records`.
   The three materialized views in [billing-views.md](billing-views.md) run as it. Secret `billing-mv-definer` (same keys as the others),
   read by `CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256` alone. `networks` limits it to `::1` and `127.0.0.1` (two `ip` items): it is only a

@@ -315,7 +315,7 @@ type: application
 # forwarded. runId without endpoint fails the render. tests/collector-gateway-render.py.
 # 0.1.45: every METRICS pipeline writes through a second, named clickhouse exporter, clickhouse/metrics, whose
 # connection carries materialized_views_ignore_errors=1 (connection_params), so a metric insert no longer fails
-# when a materialized view on a metric table breaks (the billing views of krateo-observability 0.1.79). The logs,
+# when a materialized view on a metric table breaks (the billing views of krateo-observability 0.1.80). The logs,
 # traces and audit exporters are unchanged and do NOT carry it: a broken audit or trace view must still fail its
 # insert so the collector retries. Same user, same endpoint and retention; the metric tables are created by
 # clickhouse/metrics. Nothing else in the config changes.

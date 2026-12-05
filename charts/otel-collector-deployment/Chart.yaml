@@ -129,7 +129,7 @@ type: application
 # cluster without core-provider's CRD crash-loops this collector until the CRD is served.
 # 0.3.26: the metrics pipeline writes through a second, named clickhouse exporter, clickhouse/metrics, whose
 # connection carries materialized_views_ignore_errors=1 (connection_params), so a metric insert no longer fails
-# when a materialized view on a metric table breaks (the billing views of krateo-observability 0.1.79). The logs
+# when a materialized view on a metric table breaks (the billing views of krateo-observability 0.1.80). The logs
 # pipelines keep the clickhouse exporter without it. Same user, endpoint and retention.
 version: 0.3.26
 appVersion: "1.0.10"
