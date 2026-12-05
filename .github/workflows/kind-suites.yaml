@@ -143,13 +143,18 @@ jobs:
     #   0.1.72 (HyperDX 2.46.0, 0c99c23): carries the 0.1.70 resources AND the explicit cache size, so the only
     #     MongoDB change is the cache size going: mongo-cache-default, ONE in-place mongod restart (counted:
     #     the Tracker counts restartCount increments), no pod roll. Keeper: 0 disruptions.
-    #   0.1.78 (abb0d7f) and 0.1.79 (3c6f875), HyperDX 2.46.0: the two releases just before this one, which changed only an
-    #     Alert: gateway-writer is the only change named, so ClickHouse restarts once (the new env variable), HyperDX's
-    #     pod template is identical and it does not roll.
+    #   0.1.78 (HyperDX 2.46.0, abb0d7f): carries every ClickHouse change up to 0.1.78 (the portal_rollup user too). Since
+    #     0.1.83 the differences are llm-usage-writer and (0.1.84) gateway-writer, so those are named: ClickHouse restarts once, the
+    #     CR specs differ by exactly it, MongoDB and Keeper stay (it was --expect-no-restart until 0.1.83).
+    # Every old chart also gets llm-usage-writer (0.1.83, named first: the startup list is checked whole by usage-collector):
+    # ClickHouse gains the users llm_usage_writer and llm_usage_ddl, their two password variables (the pod rolls once) and the
+    # llm_usage database in extraConfig.startup_scripts. 0.1.78's entry, which had no ClickHouse change, now expects that one roll.
+    # 0.1.83 (34fbcfd, HyperDX 2.46.0) is the release just before this one: gateway-writer is the only change, so ClickHouse restarts
+    #   once (the new env variable) and HyperDX's pod template is identical.
     # Every old chart before 0.1.78 also gets portal-rollup (named first, before ops-users): ClickHouse gains the portal_rollup
     # user, its password variable (the pod rolls once) and five SELECTs on snowplow_reader's statement.
-    # Every old chart before 0.1.80 also gets gateway-writer and sandbox-verdict: ClickHouse gains the gateway-writer user (INSERT on the
-    # three metric tables), the sandbox-reader user, its profile and the /sandbox-verdict HTTP rule, and their password variables, so it
+    # Every old chart before 0.1.84 also gets gateway-writer and sandbox-verdict: ClickHouse gains the gateway-writer user (INSERT on the three metric
+    # tables), the sandbox-reader user, its profile and the /sandbox-verdict HTTP rule, and their password variables, so it
     # rolls once for all of them; no other CR changes because of it.
     # Every entry also reads mongod's WiredTiger cache from the server after the install and after the upgrade
     # (256 MiB, the default under the memory limit).
@@ -159,26 +164,26 @@ jobs:
         include:
           - old: f1a75c5e3f9b17ad435117c98db940d4a8ef19ef
             old-tag: "2.35.0"
-            flags: "--expect-change portal-rollup --expect-change billing-views --expect-change usage-collector --expect-change ops-users --expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
+            flags: "--expect-change llm-usage-writer --expect-change portal-rollup --expect-change billing-views --expect-change usage-collector --expect-change ops-users --expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
           - old: 0516cd2ef10fba2c97ccbf9e192922b4aaf7297b
             old-tag: "2.35.0"
             flags: ""
           - old: d41ee9ddcafcc082a014558659afa0ab434372ed
             old-tag: "2.39.1"
-            flags: "--expect-change portal-rollup --expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
+            flags: "--expect-change llm-usage-writer --expect-change portal-rollup --expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
           - old: 7f9537a1ba03a877c40acdb1571a1784ddd6c715
             old-tag: "2.46.0"
-            flags: "--expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
+            flags: "--expect-change llm-usage-writer --expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
           - old: e7b1e1a9c5d0218606725e8ce7c6e6f578ccb462
             old-tag: "2.46.0"
-            flags: "--expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
+            flags: "--expect-change llm-usage-writer --expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
           - old: 0c99c23abc87d53600b556ffdec930e8a3c77ebb
             old-tag: "2.46.0"
-            flags: "--expect-change portal-rollup --expect-change mongo-cache-default --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
+            flags: "--expect-change llm-usage-writer --expect-change portal-rollup --expect-change mongo-cache-default --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
           - old: abb0d7f6d1cfc4f63ca20ef7cf74eeb062ad17f7
             old-tag: "2.46.0"
-            flags: "--expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
-          - old: 3c6f8755910c332a26ceea23a59a577ba4f10577
+            flags: "--expect-change llm-usage-writer --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
+          - old: 34fbcfdea4cb6cb5233d7cc16b1865343e3c79a6
             old-tag: "2.46.0"
             flags: "--expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
     steps:

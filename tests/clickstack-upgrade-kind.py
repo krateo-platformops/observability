@@ -73,11 +73,16 @@ After the upgrade it checks:
                      portal_rollup are added, and snowplow_reader's one GRANT gains SELECT on the five krateo_portal_* rollup tables
                      (at its end: name this BEFORE ops-users). The new variable rolls ClickHouse once;
        gateway-writer
-                     ClickHouse (0.1.80, from any older release): the env variable CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (Secret
+                     ClickHouse (0.1.84, from any older release): the env variable CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (Secret
                      gateway-writer) and the user gateway-writer are added: profile default, ONE grants item, INSERT on
                      otel_metrics_gauge, otel_metrics_sum and otel_metrics_histogram, nothing more. The new variable rolls ClickHouse once;
+       llm-usage-writer
+                     ClickHouse (0.1.83, from any older release): the two env variables CLICKHOUSE_USER_LLM_USAGE_{WRITER,DDL}_SHA256 and the
+                     users llm_usage_writer and llm_usage_ddl are added, and extraConfig.startup_scripts gains, after what it held,
+                     CREATE DATABASE llm_usage. Name it BEFORE usage-collector: it touches
+                     the END of the startup list, which usage-collector then checks whole. The new variables roll ClickHouse once;
        sandbox-verdict
-                     ClickHouse (0.1.80, from any older release): the env variable CLICKHOUSE_USER_SANDBOX_READER_SHA256, the user
+                     ClickHouse (0.1.84, from any older release): the env variable CLICKHOUSE_USER_SANDBOX_READER_SHA256, the user
                      sandbox-reader (profile sandbox_reader, ONE SELECT statement on the three metric tables, a row filter on the
                      histogram table), the profile sandbox_reader, and ONE http_handlers rule, GET /sandbox-verdict, right after
                      /events, whose query is the chart's files/sandbox-verdict.sql. Rides the gateway-writer restart: name both;
@@ -142,7 +147,7 @@ SA = "krateo-clickstack"
 NEW_TAG = "2.46.0"  # clickstack 3.8.0's app version
 USERS = ["default", "app", "otelcollector", "sse_proxy", "snowplow_reader", "analyst", "mcp_reader",
          "nightly_reader", "audit_sealer", "audit_verifier", "otel_writer", "hyperdx", "slo_rollup",
-         "portal_rollup", "gateway-writer", "sandbox-reader", "usage_collector"]
+         "portal_rollup", "gateway-writer", "sandbox-reader", "usage_collector", "llm_usage_writer", "llm_usage_ddl"]
 OPERATOR_USERS = {"operator"}  # created by the ClickHouse operator, not by this chart
 OTEL_LOGS_DDL = """CREATE TABLE IF NOT EXISTS default.otel_logs (
     Timestamp DateTime64(9) CODEC(Delta(8), ZSTD(1)),
@@ -369,7 +374,7 @@ def user_secret(kube, user):
 def login_as(kube, user, password):
     """`SELECT currentUser()` as the user, over the pod's own clickhouse-client; password via env, not argv."""
     r = kube.kn("exec", CH_POD, "-c", "clickhouse-server", "--", "sh", "-c",
-                f'clickhouse-client --user {user} --password "$0" -q "SELECT currentUser()"', password, check_=False)
+                f'clickhouse-client --user {user} --password="$0" -q "SELECT currentUser()"', password, check_=False)
     return r.returncode == 0 and r.stdout.strip() == user
 
 
@@ -883,7 +888,7 @@ GATEWAY_WRITER_GRANT = ("GRANT INSERT ON default.otel_metrics_gauge, INSERT ON d
 
 
 def _strip_gateway_writer(old, new):
-    """0.1.80 (from any older release). ClickHouse gains the gateway-writer user and its password variable (Secret
+    """0.1.84 (from any older release). ClickHouse gains the gateway-writer user and its password variable (Secret
     gateway-writer, key password_sha256_hex): the @from_env hash, profile ingest (the profile the billing views add, `default`
     plus materialized_views_ignore_errors, defined by that change), ONE grants item holding INSERT on the
     three metric tables, nothing more. No other user changes. The new variable rolls ClickHouse once."""
@@ -905,6 +910,32 @@ def _strip_gateway_writer(old, new):
             problems.append(f"users.gateway-writer has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants'})}")
     _strip_env(old, new, [GATEWAY_WRITER_ENV], problems)
     _strip_users(old, new, ["gateway-writer"], problems)
+LLM_USAGE_ENVS = ["CLICKHOUSE_USER_LLM_USAGE_WRITER_SHA256", "CLICKHOUSE_USER_LLM_USAGE_DDL_SHA256"]
+LLM_USAGE_USERS = ["llm_usage_writer", "llm_usage_ddl"]
+LLM_USAGE_STARTUP = [{"query": "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic"}]
+
+
+def _strip_llm_usage_writer(old, new):
+    """0.1.83 (from any older release). ClickHouse gains the users llm_usage_writer and llm_usage_ddl and their two password
+    variables, and extraConfig.startup_scripts.scripts gains the llm_usage database at its END (after the cmp one, which an
+    older release may not have either: name usage-collector as well, AFTER this one). The view is not created by ClickHouse.
+    The new variables roll ClickHouse once."""
+    problems = []
+    _strip_env(old, new, LLM_USAGE_ENVS, problems)
+    _strip_users(old, new, LLM_USAGE_USERS, problems)
+    new_ex = (new.get("settings") or {}).get("extraConfig") or {}
+    old_ex = (old.get("settings") or {}).get("extraConfig") or {}
+    scripts = list((new_ex.get("startup_scripts") or {}).get("scripts") or [])
+    if "llm_usage" in json.dumps(old_ex.get("startup_scripts") or {}):
+        problems.append("the old extraConfig.startup_scripts already names llm_usage")
+    if scripts[-len(LLM_USAGE_STARTUP):] != LLM_USAGE_STARTUP:
+        problems.append(f"extraConfig.startup_scripts does not END with the llm_usage database: {json.dumps(scripts)[:300]}")
+    elif not problems:
+        scripts = scripts[:-len(LLM_USAGE_STARTUP)]
+        if scripts:
+            new_ex["startup_scripts"]["scripts"] = scripts
+        else:
+            del new_ex["startup_scripts"]
     return problems
 
 
@@ -924,7 +955,7 @@ SANDBOX_QUERY = None  # files/sandbox-verdict.sql of the chart under test (main 
 
 
 def _strip_sandbox_verdict(old, new):
-    """0.1.80 (the sandbox verdict, from any older release). containerTemplate.env gains CLICKHOUSE_USER_SANDBOX_READER_SHA256
+    """0.1.84 (the sandbox verdict, from any older release). containerTemplate.env gains CLICKHOUSE_USER_SANDBOX_READER_SHA256
     (Secret sandbox-reader, key password_sha256_hex); extraUsersConfig.users gains sandbox-reader (@from_env hash, profile
     sandbox_reader, ONE grants item: SELECT on the three metric tables, and the row filter on the histogram table);
     extraUsersConfig.profiles gains sandbox_reader; extraConfig.http_handlers.rule gains exactly ONE rule, right after the
@@ -994,7 +1025,7 @@ BILLING_OBJECTS = ["DATABASE showback", "TABLE showback.usage_records", "TABLE c
 
 
 def _strip_billing_views(old, new):
-    """0.1.80 (the billing views, from any older release). containerTemplate.env gains CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256
+    """0.1.84 (the billing views, from any older release). containerTemplate.env gains CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256
     (Secret billing-mv-definer, key password_sha256_hex); extraUsersConfig.users gains billing-mv-definer (@from_env hash,
     profile default, networks ::1 and 127.0.0.1 as two ip items, ONE grants item: SELECT on the two source metric tables,
     INSERT on the two targets); extraUsersConfig.profiles gains ingest (`default` plus materialized_views_ignore_errors 1),
@@ -1084,6 +1115,7 @@ def _strip_ops_users(old, new):
 
 # The allow-list of intended changes: name -> (the CR it touches, the function that checks and strips it).
 CHANGES = {
+    "llm-usage-writer": ("clickhouse", _strip_llm_usage_writer),
     "portal-rollup": ("clickhouse", _strip_portal_rollup),
     "gateway-writer": ("clickhouse", _strip_gateway_writer),
     "sandbox-verdict": ("clickhouse", _strip_sandbox_verdict),
@@ -1246,6 +1278,17 @@ def self_test():
     blu = lambda n: n["settings"]["extraUsersConfig"]["users"]["billing-mv-definer"]
     scr = lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"]
     all_three = lambda fn=lambda n: None: bl_new(fn, base=with_sandbox(with_gateway(chb_old)))
+    LU = ["llm-usage-writer"]
+
+    def with_llm(n, fn=lambda n: None):
+        n = copy.deepcopy(n)
+        n["containerTemplate"]["env"] += [{"name": e, "valueFrom": {}} for e in LLM_USAGE_ENVS]
+        n["settings"]["extraUsersConfig"]["users"].update({u: {"grants": [{"query": "GRANT x"}]} for u in LLM_USAGE_USERS})
+        sc = n["settings"].setdefault("extraConfig", {}).setdefault("startup_scripts", {"throw_on_error": False, "scripts": []})
+        sc["scripts"] = sc["scripts"] + copy.deepcopy(LLM_USAGE_STARTUP)
+        fn(n)
+        return n
+    ch47 = ch45_new(uc=True, ops=False)
     # A release from 0.1.70-0.1.72: the explicit cache size and the mongod container's resources.
     mg_172 = mg_new()
     mg_172["additionalMongodConfig"][CACHE_KEY] = 0.25
@@ -1452,6 +1495,17 @@ def self_test():
         ("billing-views: present but not named", "clickhouse", chb_old, bl_new(), [], False),
         ("billing-views: named, no change", "clickhouse", chb_old, chb_old, BL, False),
         ("gateway-writer: on the default profile instead of ingest", "clickhouse", ch45_old, with_gateway(ch45_new(uc=False, ops=False), lambda n: gw_users(n).update({"profile": "default"})), GW, False),
+        ("llm-usage-writer: exactly its changes, after the cmp startup script", "clickhouse", ch47, with_llm(ch47), LU, True),
+        ("llm-usage-writer: from a release before 0.1.47, named with usage-collector", "clickhouse", ch45_old, with_llm(ch47), LU + UC, True),
+        ("llm-usage-writer: named after usage-collector is refused (name it first: its startup list is checked whole)", "clickhouse", ch45_old, with_llm(ch47), UC + LU, False),
+        ("llm-usage-writer: not named", "clickhouse", ch47, with_llm(ch47), [], False),
+        ("llm-usage-writer: named, no change", "clickhouse", ch47, ch47, LU, False),
+        ("llm-usage-writer: the old spec already has it", "clickhouse", with_llm(ch47), with_llm(ch47), LU, False),
+        ("llm-usage-writer: another startup script after it", "clickhouse", ch47, with_llm(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"].append({"query": "SELECT 1"})), LU, False),
+        ("llm-usage-writer: the database script changed", "clickhouse", ch47, with_llm(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"][-1].update({"query": "CREATE DATABASE x"})), LU, False),
+        ("llm-usage-writer: only one of its two users", "clickhouse", ch47, with_llm(ch47, lambda n: n["settings"]["extraUsersConfig"]["users"].pop("llm_usage_ddl")), LU, False),
+        ("llm-usage-writer: another user as well", "clickhouse", ch47, with_llm(ch47, lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), LU, False),
+        ("llm-usage-writer: an unrelated field changed", "clickhouse", ch47, with_llm(ch47, lambda n: n.update({"replicas": 2})), LU, False),
         ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),
@@ -1589,8 +1643,10 @@ def main():
         else:
             check(before["cmp"] == "cmp\tAtomic", f"before: database cmp exists ({before['cmp'] or 'missing'})")
         have = [u for u in USERS if not ("usage-collector" in a.expect_change and u == "usage_collector")
-                and not (u in ("portal_rollup", "gateway-writer", "sandbox-reader") and u not in before["users"] and not a.expect_no_restart)]
-        # portal_rollup (0.1.78) and gateway-writer (0.1.80) are absent from every older release; the report-only run (no flags) has no allow-list to name it in
+                and not (u == "portal_rollup" and "portal_rollup" not in before["users"] and not a.expect_no_restart)
+                and not (u in LLM_USAGE_USERS and u not in before["users"] and not a.expect_no_restart)
+                and not (u in ("gateway-writer", "sandbox-reader") and u not in before["users"] and not a.expect_no_restart)]
+        # portal_rollup (0.1.78), llm_usage_* (0.1.83), gateway-writer and sandbox-reader (0.1.84) are absent from every older release; the report-only run (no flags) has no allow-list to name it in
         check(all(before["grants"][u] for u in have), f"before: SHOW GRANTS answers for all {len(have)} users")
         uids_before = pod_uids(kube)
         specs_before = cr_specs(kube)
@@ -1881,6 +1937,8 @@ def main():
         for u in kept:
             check(login_as(kube, u, pw_before[u]), f"{u}: logs in after the upgrade with the password it had before")
         check(after["cmp"] == "cmp\tAtomic", "database cmp present")
+        # 0.1.83: the startup script creates the llm_usage database (the view is created later, by the writer chart's initContainer).
+        check(ch(kube, "SELECT engine FROM system.databases WHERE name = 'llm_usage'").strip() == "Atomic", "database llm_usage exists (Atomic)")
         for t in ("otel_logs", "otel_traces", "krateo_audit"):
             check(after["data"][t] == before["data"][t], f"{t}: count and content hash unchanged ({after['data'][t]})")
         uids_after = pod_uids(kube)

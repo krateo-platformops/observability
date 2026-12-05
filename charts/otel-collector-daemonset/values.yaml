@@ -68,8 +68,26 @@ auditCollector:
       cpu: 50m
       memory: 128Mi
 
+# THE NODE AGENT'S PRIORITY (templates/priorityclass.yaml). A node agent has to land on every node, so
+# it runs above ordinary workloads: when a node is full, the scheduler preempts a normal pod to place it
+# (without a class, the agent stays Pending with "Insufficient cpu ... No preemption victims found", and
+# that node collects no logs and no host metrics). This chart creates the class and the subchart's
+# priorityClassName below names it. Our own class and not system-node-critical: GKE admits the system
+# classes only in namespaces that hold a ResourceQuota for them (kube-system), and a value this size is
+# the most a user-defined class may carry (1000000000). One class per cluster: with create false, the
+# class named by opentelemetry-collector.priorityClassName must already exist. Child mode (mode:
+# deployment) has no node agent and must set opentelemetry-collector.priorityClassName to "" (the
+# render fails otherwise), because no class is created there.
+priorityClass:
+  create: true
+  name: krateo-node-agent
+  value: 1000000000
+
 opentelemetry-collector:
   mode: daemonset
+
+  # The DaemonSet's pods run at priorityClass.name's priority; see priorityClass above.
+  priorityClassName: krateo-node-agent
 
   # Keep the config on the CANONICAL component names (`k8sattributes`, `filelog`, ...) rather than the
   # `k8s_attributes`/`file_log` form the chart rewrites to by default since ~0.162.x. The daemonset runs
@@ -168,7 +186,7 @@ opentelemetry-collector:
       enabled: false
 
   config:
-    # FORWARDING METRICS TO THE HOST GATEWAY (0.1.44). This chart's own key, not a collector setting:
+    # FORWARDING METRICS TO THE HOST GATEWAY (0.1.46). This chart's own key, not a collector setting:
     # templates/_collector-config.tpl reads it and removes it before the collector config is built.
     # EMPTY endpoint = off, and the render is exactly what it was without this key. Set it in a child
     # cluster to the host gateway's Service as the platform replicates it into the child
@@ -186,7 +204,7 @@ opentelemetry-collector:
       # Plaintext OTLP/gRPC: the hop is inside the cluster network and the gateway's identity is
       # the source address, not a certificate.
       insecure: true
-      # FORWARD-ONLY (0.1.44): for the per-run sandbox collector, which must never write to a ClickHouse. true =
+      # FORWARD-ONLY (0.1.46): for the per-run sandbox collector, which must never write to a ClickHouse. true =
       # the config has no clickhouse* exporter, one `metrics` pipeline (otlp -> otlp/gateway) and no logs or
       # traces pipeline; the gateway takes metrics only. Needs endpoint; the log, host and node presets must be
       # off. false (default) = the child shape: its own ClickHouse writes plus the gateway pipeline.

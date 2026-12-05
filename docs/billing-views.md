@@ -19,7 +19,7 @@ chart. This page is the contract; `tests/billing-views-docker.py` proves it on t
 ## What is created, and when
 
 `settings.extraConfig.startup_scripts` of the ClickHouse cluster (`throw_on_error: false`, so a failed script is
-logged and the server starts anyway), in this order, every statement `CREATE ... IF NOT EXISTS`:
+logged and the server starts anyway), in this order, every statement `CREATE ... IF NOT EXISTS` (the `llm_usage` database that 0.1.83 added stays the last script, after the six below):
 
 | # | Object | What |
 |---|---|---|
@@ -131,7 +131,7 @@ metric inserts ONLY, because it belongs to the inserting session and covers ever
   collectors' **metrics** exporter alone carries the setting, as a dedicated exporter instance `clickhouse/metrics`
   whose `connection_params` is `materialized_views_ignore_errors: "1"` (the exporter adds `connection_params` to the DSN,
   and the ClickHouse client takes an unknown DSN key as a setting of the connection). Every metrics pipeline of
-  otel-collector-daemonset (0.1.45) and otel-collector-deployment (0.3.26) writes through it; logs, traces and the
+  otel-collector-daemonset (0.1.47) and otel-collector-deployment (0.3.26) writes through it; logs, traces and the
   audit exporter keep the plain exporters. The collectors' render tests hold that the setting is on that exporter only.
 
 The test breaks a metric view's target three ways (dropped, renamed, replaced by an incompatible table) and asserts

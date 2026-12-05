@@ -381,17 +381,67 @@ def grants_from_values(root):
     return {u: users[u]["grants"] for u in ("portal_rollup", "snowplow_reader", "otel_writer")}
 
 
-def render_scripts(root, dest):
+# The backfill waits this long past the cutover (the chart refuses less than 60): the late rows the test inserts after the
+# first runs (event time before the cutover) land before it. 0 here made the first run backfill at once when it crossed
+# the minute boundary, and those rows were then in neither the backfill nor the view.
+LAG = 60
+
+
+def render_scripts(root, dest, lag=None, ahead=0):
     r = subprocess.run(["helm", "template", "t", str(root / "charts/krateo-portal-rollup"),
-                        "--set", "backfill.lagSeconds=0", "--set", "backfill.cutoverAheadSeconds=0"],
+                        "--set", f"backfill.lagSeconds={LAG if lag is None else lag}", "--set", "backfill.cutoverAheadSeconds=0"],
                        capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(r.stderr)
     for d in yaml.safe_load_all(r.stdout):
         if d and d["kind"] == "ConfigMap":
             for k, val in d["data"].items():
-                (dest / k).write_text(val)
+                # A negative ahead is not allowed by the schema (and never wanted): the straddle case sets it in the
+                # rendered script, to make "the run that creates the view starts at the cutover" the rule, not a chance.
+                (dest / k).write_text(val.replace("AHEAD=0\n", f"AHEAD={ahead}\n") if k == "apply.sh" else val)
     return dest
+
+
+def straddle(ch, grants, work, root):
+    """The run that creates a view can cross its own cutover (a minute boundary): started in the last
+    milliseconds of a minute, the cutover it picks is the next boundary and has passed by the time the run reads the
+    state. Rows with an event time before the cutover that land after that must still end up in the rollup, so the
+    backfill may not run in that same run: it waits lagSeconds past the cutover. Here every run is such a run (the
+    rendered script picks a cutover up to a minute in the past), instead of one in a few dozen CI runs."""
+    db = "straddle"
+    ch.q(f"CREATE DATABASE {db}")
+    for ddl in source_ddl(root, False):
+        ch.run(ddl, db=db)
+    for user, key in (("w", "otel_writer"), ("portal_rollup", "portal_rollup")):
+        ch.q(grants[key][0]["query"].replace("default.", f"{db}.").rstrip() + f" TO {user}")
+    (work / "straddle-scripts").mkdir()
+    render_scripts(root, work / "straddle-scripts", ahead=-60)
+    subprocess.run(["docker", "cp", str(work / "straddle-scripts"), f"{ch.name}:/scripts-straddle"], check=True, capture_output=True)
+
+    def run():
+        r = subprocess.run(["docker", "exec", "-e", "CH_HOST=127.0.0.1", "-e", "CH_PORT=9000", "-e", f"CH_DB={db}",
+                            "-e", "CH_USER=portal_rollup", "-e", f"CH_PASSWORD={PW}", ch.name, "sh", "/scripts-straddle/apply.sh"],
+                           capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    now = int(ch.q("SELECT toUnixTimestamp(now())"))
+    ch.rows("otel_logs", [log_row(now - 3600, 1, "old", jbody("error", "old row"))], user="w", pw=PW, db=db)
+    rc, out = run()
+    check(rc == 0 and out.count("view created") == 5, f"straddle: first run creates the five views ({out.strip()[-200:]!r})")
+    cuts = {int(c) for c in ch.q("SELECT toUnixTimestamp(cutover) FROM krateo_portal_rollup_state FINAL", db=db).splitlines()}
+    cut = max(cuts)
+    check(cut <= int(ch.q("SELECT toUnixTimestamp(now())")), f"straddle: the cutover {cut} has passed when the first run reads the state")
+    check(out.count("backfilled") == 0 and out.count("backfill waits") == 5,
+          f"straddle: the run that created the views does not backfill, the cutover having passed ({out.strip()[-200:]!r})")
+    # the late row: event time before the cutover, inserted after the views exist and after the cutover has passed
+    ch.rows("otel_logs", [log_row(cut - 5, 2, "late", jbody("error", "late row")), log_row(cut + 5, 3, "live", jbody("error", "live row"))],
+            user="w", pw=PW, db=db)
+    while int(ch.q("SELECT toUnixTimestamp(now())")) < cut + LAG + 1:
+        time.sleep(2)
+    rc, out = run()
+    check(rc == 0 and out.count("backfilled") == 5, f"straddle: the later run backfills the five ({out.strip()[-160:]!r})")
+    got = {r.split("\t")[0]: int(r.split("\t")[1]) for r in ch.q("SELECT service, sum(occurrences) FROM krateo_portal_error_1m GROUP BY service", db=db).splitlines()}
+    check(got == {"old": 1, "late": 1, "live": 1}, f"straddle: the old, late (before the cutover, after the views) and live rows are each in the rollup once ({got})")
 
 
 def with_now(sql, now):
@@ -506,6 +556,10 @@ def main():
                 assert len(grants[key]) == 1, f"{key}: users.d reads only the first grants item"
                 ch.q(grants[key][0]["query"].replace("default.", f"{db}.").replace("GRANT ", "GRANT ", 1).rstrip() + f" TO {user}")
 
+        straddle(ch, grants, work, root)
+        if len(sys.argv) > 2 and sys.argv[2] == "straddle":
+            return 1 if fails else 0
+
         t0 = int(ch.q("SELECT toUnixTimestamp(now())"))
         t0 -= t0 % 60
         # now() values for the comparisons: not minute aligned, minute aligned, hour aligned, and well in the past
@@ -542,6 +596,7 @@ def main():
         for db, (rc, out) in outs.items():
             check(rc == 0, f"first apply.sh succeeds in {db}")
             check(out.count("view created") == 5 and "backfill waits" in out, f"{db}: five views created, backfill waits for the cutover")
+            check(out.count("backfilled") == 0 and out.count("backfill waits") == 5, f"{db}: no rollup is backfilled by the run that created its view ({out.strip()[-200:]!r})")
         cut = {db: {r.split("\t")[0]: int(r.split("\t")[1]) for r in ch.q("SELECT rollup, toUnixTimestamp(cutover) FROM krateo_portal_rollup_state FINAL", db=db).splitlines()} for db in dbs}
         cut[SCALE] = {r.split("\t")[0]: int(r.split("\t")[1]) for r in ch.q("SELECT rollup, toUnixTimestamp(cutover) FROM krateo_portal_rollup_state FINAL", db=SCALE).splitlines()}
         C = max(max(v.values()) for v in cut.values())
@@ -581,7 +636,7 @@ def main():
             for i in range(0, len(h), 4000):
                 ch.rows("otel_metrics_histogram", h[i:i + 4000], user="w", pw=PW, db=db)
         print(f"waiting for the cutover {C} ...")
-        while int(ch.q("SELECT toUnixTimestamp(now())")) < C + 1:
+        while int(ch.q("SELECT toUnixTimestamp(now())")) < C + LAG + 1:
             time.sleep(2)
         nows["late"] = C + 400
         # a live row that lands after the cutover has passed, then the backfill
@@ -660,7 +715,7 @@ def main():
         CUT2 = int(ch.q("SELECT toUnixTimestamp(cutover) FROM krateo_portal_rollup_state FINAL WHERE rollup = 'krateo_portal_error_1m'", db=db))
         check(CUT2 > C, f"with a new cutover ({CUT2})")
         ch.rows("otel_logs", [log_row(CUT2 + 5, 10, "dropped", jbody("error", "after the new cutover"))], user="w", pw=PW, db=db)
-        while int(ch.q("SELECT toUnixTimestamp(now())")) < CUT2 + 1:
+        while int(ch.q("SELECT toUnixTimestamp(now())")) < CUT2 + LAG + 1:
             time.sleep(2)
         rc, out = apply(db)
         check(rc == 0 and "krateo_portal_error_1m: backfilled" in out, "and backfilled again")

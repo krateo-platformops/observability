@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.71: default Alert and Metric labels; 0.1.80: gateway-writer, sandbox-reader and GET /sandbox-verdict).
+"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.71: default Alert and Metric labels; 0.1.84: gateway-writer, sandbox-reader and GET /sandbox-verdict).
 
 Run: python3 tests/clickstack-render.py [CHART_DIR] [--old OLD_CHART_DIR]
      CHART_DIR defaults to charts/krateo-observability. Needs helm and PyYAML, and the chart's
@@ -33,7 +33,7 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.79), release 0.1.80's full claim. Chart.yaml differs only in
+  6. With --old: against the previous release's render (0.1.83), release 0.1.84's full claim. Chart.yaml differs only in
      `version`. At the default values and with the extended tier, the ONLY object that differs is the ClickHouseCluster, and
      the only objects added are the Secrets gateway-writer, sandbox-reader and billing-mv-definer (username, password,
      password_sha256_hex) and clickhouse-sandbox-endpoint (server-url, username, password). In the ClickHouseCluster spec exactly these are new: the
@@ -55,7 +55,7 @@ What it holds:
      Secret, the rule in the wrong place, a changed handler query, the rule gone, a second new rule, an extra
      ClickHouseCluster change, an extra Deployment change, a planted object, a removed Alert, each Secret missing, and two
      identical renders.
-     This is release 0.1.80's own claim: the step that runs it names the old commit.
+     This is release 0.1.84's own claim: the step that runs it names the old commit.
 """
 import argparse
 import json
@@ -245,7 +245,7 @@ def main():
           "control: setting the key to true is seen as true by this check")
 
     if a.old:
-        print(f"\n== 6. against the previous release, 0.1.79 ({a.old})")
+        print(f"\n== 6. against the previous release, 0.1.83 ({a.old})")
         old_chart = pathlib.Path(a.old)
         sets_by_tier = {"default": [], "extended": ["defaultAlerts.extended=true"]}
         renders = {}
@@ -274,6 +274,7 @@ def main():
         INGEST = {"profile": "default", "materialized_views_ignore_errors": 1}
         # The startup scripts: the old list, then exactly these six CREATE ... IF NOT EXISTS, in this order (their text is
         # held by tests/billing-views-docker.py).
+        LLM_SCRIPT = {"query": "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic"}
         WANT_OBJS = ["DATABASE showback", "TABLE showback.usage_records", "TABLE cmp.health_records",
                      "MATERIALIZED VIEW showback.mv_otel_usage_gauge", "MATERIALIZED VIEW showback.mv_otel_usage_sum",
                      "MATERIALIZED VIEW cmp.mv_otel_health"]
@@ -319,7 +320,9 @@ def main():
             sp["settings"]["extraUsersConfig"]["users"].pop("billing-mv-definer", None)
             sp["settings"]["extraUsersConfig"]["profiles"].pop("ingest", None)
             scr = sp["settings"]["extraConfig"]["startup_scripts"]["scripts"]
-            sp["settings"]["extraConfig"]["startup_scripts"]["scripts"] = scr[:len(scr) - len(WANT_OBJS)]
+            tail = scr[-1:] if scr and scr[-1] == LLM_SCRIPT else []  # the llm_usage database (0.1.83) stays LAST, after the billing scripts
+            body = scr[:len(scr) - len(tail)]
+            sp["settings"]["extraConfig"]["startup_scripts"]["scripts"] = body[:len(body) - len(WANT_OBJS)] + tail
             sp["settings"]["extraUsersConfig"]["profiles"].pop("sandbox_reader", None)
             rules = sp["settings"]["extraConfig"]["http_handlers"]["rule"]
             sp["settings"]["extraConfig"]["http_handlers"]["rule"] = [r_ for r_ in rules if r_.get("url") != "/sandbox-verdict"]
@@ -412,9 +415,13 @@ def main():
                     out.append("otel_writer runs under the ingest profile (its audit and trace views must fail its inserts)")
                 o_scr = ch_spec(o_docs)["settings"]["extraConfig"]["startup_scripts"]["scripts"]
                 n_scr = ch_spec(n_docs)["settings"]["extraConfig"]["startup_scripts"]["scripts"]
-                got_objs = [re.match(r"CREATE (.+?) IF NOT EXISTS (\S+)", x["query"]) for x in n_scr[len(o_scr):]]
+                # The previous release ends with the llm_usage database script (0.1.83); the billing scripts go in before it.
+                o_tail = o_scr[-1:] if o_scr and o_scr[-1] == LLM_SCRIPT else []
+                o_core = o_scr[:len(o_scr) - len(o_tail)]
+                n_core = n_scr[:len(n_scr) - len(o_tail)]
+                got_objs = [re.match(r"CREATE (.+?) IF NOT EXISTS (\S+)", x["query"]) for x in n_core[len(o_core):]]
                 got_objs = [f"{m_.group(1)} {m_.group(2)}" if m_ else "?" for m_ in got_objs]
-                if n_scr[:len(o_scr)] != o_scr or got_objs != WANT_OBJS:
+                if n_core[:len(o_core)] != o_core or n_scr[len(n_core):] != o_tail or got_objs != WANT_OBJS:
                     out.append(f"startup_scripts are not the old list plus exactly {WANT_OBJS} ({got_objs})")
                 if users(n_docs) and ch_spec(n_docs)["settings"]["extraUsersConfig"]["profiles"].get("sandbox_reader") != SB_PROFILE:
                     out.append("profiles.sandbox_reader is not the profile with its limits and constraints")
@@ -434,7 +441,7 @@ def main():
         # Chart.yaml: only `version` differs in what helm reads (annotations included), and no template reads it.
         o_chart = yaml.safe_load((old_chart / "Chart.yaml").read_text())
         n_chart = yaml.safe_load((chart / "Chart.yaml").read_text())
-        check(o_chart["version"] == "0.1.79" and n_chart["version"] == "0.1.80", f"the versions are 0.1.79 -> 0.1.80 ({o_chart['version']} -> {n_chart['version']})")
+        check(o_chart["version"] == "0.1.83" and n_chart["version"] == "0.1.84", f"the versions are 0.1.83 -> 0.1.84 ({o_chart['version']} -> {n_chart['version']})")
         rest = lambda c: {k: v for k, v in c.items() if k != "version"}
         check(rest(o_chart) == rest(n_chart), "Chart.yaml differs only in `version` (annotations, dependencies, appVersion identical)")
         check(rest(o_chart) != {**rest(n_chart), "appVersion": "x"}, "control: this Chart.yaml comparison sees a changed field")
@@ -445,7 +452,7 @@ def main():
             check(changed == [CH] and new == sorted(NEW_KEYS) and not gone,
                   f"{tier}: the only object that differs is the ClickHouseCluster, and the only ones added are the Secrets {sorted(NEW_SECRETS)} "
                   f"(changed {names(changed)}, added {names(new)}, removed {names(gone)})")
-            check(claim_problems(o_d, n_d) == [], f"{tier}: the renders differ by 0.1.80's claim and nothing else ({claim_problems(o_d, n_d)})")
+            check(claim_problems(o_d, n_d) == [], f"{tier}: the renders differ by 0.1.84's claim and nothing else ({claim_problems(o_d, n_d)})")
             for kind in ("KeeperCluster", "MongoDBCommunity"):
                 check(spec(o_d, kind) == spec(n_d, kind), f"{tier}: the {kind} spec is identical to the previous release's")
             for kind in ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob"):
@@ -506,7 +513,7 @@ def main():
         one("the ingest profile with another setting", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["profiles"]["ingest"].update(max_threads=1)), "profiles.ingest")
         one("the ingest profile without the setting that matters", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["profiles"]["ingest"].update(materialized_views_ignore_errors=0)), "profiles.ingest")
         one("otel_writer moved onto the ingest profile", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["users"]["otel_writer"].update(profile="ingest")), "otel_writer")
-        one("a billing view script gone", mutate(lambda sp: sp["settings"]["extraConfig"]["startup_scripts"]["scripts"].pop()), "startup_scripts")
+        one("a billing view script gone", mutate(lambda sp: sp["settings"]["extraConfig"]["startup_scripts"]["scripts"].pop(-2)), "startup_scripts")
         one("the first startup script changed", mutate(lambda sp: sp["settings"]["extraConfig"]["startup_scripts"]["scripts"][0].update(query="SELECT 1")), "startup_scripts")
         t = claim_problems(o_ext, o_ext)
         check(t != [] and any("gateway-writer" in x for x in t), f"control: two identical renders are reported (the claim can fail) ({[p[:100] for p in t]})")

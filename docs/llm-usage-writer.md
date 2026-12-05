@@ -1,0 +1,124 @@
+---
+type: Configuration
+title: LLM usage writer — the gateway's priced requests as per-owner usage records in showback
+description: Contract, identity, ClickHouse access and limits of krateo-llm-usage-writer, which turns the agentgateway's priced access-log lines into 5-minute usage records per owner in the billing ledger.
+resource: oci://ghcr.io/krateo-platformops/charts/krateo-llm-usage-writer
+tags: [llm, usage, showback, billing, clickhouse, agentgateway]
+timestamp: 2026-12-05T00:00:00Z
+---
+
+# LLM usage writer
+
+`krateo-llm-usage-writer` reads the agentgateway's access-log lines that carry a price and writes one usage
+record per owner and 5-minute window to showback (`POST /v1/usage`), the billing ledger a credit cap reads.
+It is off by default (`enabled: false`), needs `krateo-observability` >= 0.1.83 and targets showback >= 0.4.0.
+
+## Contract
+
+Source: `default.otel_logs`, the lines with `ServiceName = 'krateo-agent-gateway'`. Two access-log fields are
+used, both arrive as strings in `LogAttributes`:
+
+| field | meaning |
+|---|---|
+| `cost_usd` | the request's cost, priced only when the gateway's model catalog is on; a line without it is not priced and is not read |
+| `owner` | the API key's owner, the tenant user; added by the gateway policies next to the existing `tenant` field with the expression `has(apiKey.owner) ? apiKey.owner : ""` |
+
+A cost is usable when `toFloat64OrNull` gives a finite number that is not negative. Anything else (text,
+`nan`, a negative) is counted as `unusable cost` in the log and never summed.
+
+One record per (owner, 5-minute window), all of a pass in one JSON array:
+
+```json
+[{"org":"default","tenant":"alice","blueprint":"_gateway","metric":"llm_cost_usd","quantity":0.35,"unit":"USD","windowStart":"2026-12-05T10:00:00Z","windowEnd":"2026-12-05T10:05:00Z","source":"gateway"}]
+```
+
+- `tenant` is the owner value; `quantity` is the sum of `cost_usd` over the owner's usable lines in the window
+  (rounded to 12 decimals); windows are 5-minute UTC boundaries.
+- There is **no `recordId`**: showback >= 0.4.0 derives it from (source, org, tenant, blueprint, resourceId, metric,
+  windowStart), so sending a window again replaces its record. Under 0.3.0 the derived id leaves the source out.
+- `blueprint` is `_gateway` (`record.blueprint`, never empty: showback refuses an empty one and reserves names that start
+  with `_`; `_platform` and `_unattributed` are taken). `org` is `showback.org`, default `default`, the platform install's org.
+- The field names are showback's (`internal/store/types.go`, which rejects a field it does not know).
+
+Schedule: every 5 minutes, `concurrencyPolicy: Forbid`. Every pass sends the last `lookbackWindows` (6) COMPLETE
+windows, the newest ending at now floored to 5 minutes, so a line that arrives late corrects its window.
+
+## Owner-less lines
+
+A priced line whose `owner` is empty or missing is never posted. Each pass counts them per window and logs one
+JSON line per window with any, `{"level":"warn","msg":"unattributable","window_start":…,"lines":N,"cost_usd":X}`,
+and the totals in the final `posted` line (`unattributable_lines`). The Pod's stdout is collected like any other
+Pod's, so the lines are searchable in ClickStack by `Body.msg`. Their cost is in no ledger row: until the gateway
+policies emit `owner`, every priced line is unattributable.
+
+## Identity and errors
+
+Namespace `krateo-system`, ServiceAccount `krateo-llm-usage-writer`, whose default token is not mounted. The
+Pod holds one projected token, audience `showback`, `expirationSeconds: 3600`, at
+`/var/run/secrets/showback/token`, and the script reads the file again for **every request** (the kubelet
+rewrites it before it expires). showback must list the ServiceAccount as a writer for source `gateway`.
+
+| answer | what the run does | exit |
+|---|---|---|
+| 2xx | done | 0 |
+| 401, 403 | permanent: logged, not retried | 2 |
+| any other 4xx except 408 and 429 | permanent: logged, not retried | 3 |
+| 5xx, 408, 429, no answer, unreadable token | retried with a doubling delay (2 s, capped at 30 s), 5 tries | 1 when they run out |
+| ClickHouse error, or the view is missing | logged | 4 |
+
+A failed Job is the signal: nothing here swallows an error. No credential is ever logged.
+
+## ClickHouse access
+
+Two ClickHouse users, both created by `krateo-observability` like the others (Secrets `clickhouse-llm-usage-writer-credentials`
+and `clickhouse-llm-usage-ddl-credentials`, keys `username` and `password`), each with ONE grant statement (users.d reads
+only the first item; the test checks `SHOW GRANTS` of both):
+
+| user | profile | grant |
+|---|---|---|
+| `llm_usage_writer` (reads the view, posts) | read-only `batch_reader` | `GRANT SELECT ON llm_usage.gateway_cost` |
+| `llm_usage_ddl` (creates the view, nothing else) | `default` | `GRANT CREATE VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes) ON default.otel_logs` |
+
+The writer has no grant on `otel_logs`. The CronJob's pod runs an initContainer, `ensure-view`, as `llm_usage_ddl` (its
+Secret is mounted in that container alone; the main container has the reader's only):
+
+```sql
+CREATE VIEW IF NOT EXISTS llm_usage.gateway_cost DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
+SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['cost_usd'] AS cost_usd
+FROM default.otel_logs
+WHERE ServiceName = 'krateo-agent-gateway' AND LogAttributes['cost_usd'] != ''
+SETTINGS optimize_functions_to_subcolumns = 0
+```
+
+The setting is needed: with it on, ClickHouse reads `LogAttributes['owner']` as a subcolumn, which the column-level grant on `LogAttributes` does not cover.
+
+so the writer sees three columns of the gateway's priced lines and nothing else; the view reads with its definer's rights,
+and the definer is the dedicated `llm_usage_ddl`, not `default`. The `llm_usage` database is created at ClickHouse start
+(`extraConfig.startup_scripts`, like `cmp`); the view is not, so nothing depends on ClickHouse's start order. While
+`otel_logs` does not exist yet (the collectors create it), `ensure-view` logs `otel_logs does not exist yet` as one JSON
+line and exits non-zero; the Job fails and the next scheduled pass tries again. A view that exists is kept as it is: the
+DDL user can not drop it, so a changed `gateway.serviceName` needs the view dropped by an operator.
+
+No row policy is added and no other user's grants or view of `otel_logs` change: `tests/llm-usage-writer-docker.py`
+takes every pre-existing user's `count()` of `otel_logs` and `SHOW GRANTS` before and after the view exists and holds
+them equal, and checks both new users are refused (`ACCESS_DENIED`) on everything but their grant.
+
+`krateo-observability` 0.1.83 still rolls ClickHouse once: it adds two `containerTemplate.env` variables (the password
+hashes of the two users) and one startup script (the database).
+
+## What is not in the ledger
+
+- **Spend before the writer** is not there: the writer sends the last 30 minutes on every pass and never
+  backfills. `otel_logs` keeps 7 days, so a one-off backfill of that period is possible with `lookbackWindows`
+  raised for one run (up to 288, a day), but nothing older than the table's retention exists to read.
+- Lines without `owner` (above), and lines the gateway could not price (no `cost_usd`).
+- A line that arrives later than `lookbackWindows` windows after its window is not corrected.
+- Anything the collectors dropped before it reached `otel_logs`.
+
+## Tests
+
+`helm unittest charts/krateo-llm-usage-writer` (render and schema: disabled by default, the ServiceAccount, the
+projected token volume and the CronJob when enabled, `showback.url` required when enabled) and
+`python3 tests/llm-usage-writer-docker.py .` (Docker: ClickHouse 26.10.3.7 with the rendered users, the chart's
+own script and client image, and a fake showback that refuses what showback 0.3.0 refuses). Both run in
+`.github/workflows/check-llm-usage-writer.yaml`.

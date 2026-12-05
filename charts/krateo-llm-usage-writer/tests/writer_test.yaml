@@ -1,0 +1,309 @@
+suite: llm usage writer render and schema
+templates:
+  - serviceaccount.yaml
+  - configmap-scripts.yaml
+  - cronjob.yaml
+tests:
+  - it: renders nothing by default (enabled is false)
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: serviceaccount.yaml
+      - hasDocuments:
+          count: 0
+        template: configmap-scripts.yaml
+      - hasDocuments:
+          count: 0
+        template: cronjob.yaml
+  - it: renders nothing when disabled, whatever showback.url holds
+    set:
+      enabled: false
+      showback.url: ""
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: cronjob.yaml
+  - it: enabled renders the ServiceAccount krateo-llm-usage-writer without the default token
+    set:
+      enabled: true
+    template: serviceaccount.yaml
+    asserts:
+      - isKind:
+          of: ServiceAccount
+      - equal:
+          path: metadata.name
+          value: krateo-llm-usage-writer
+      - equal:
+          path: automountServiceAccountToken
+          value: false
+  - it: enabled renders the CronJob every 5 minutes, Forbid, as that ServiceAccount
+    set:
+      enabled: true
+    template: cronjob.yaml
+    asserts:
+      - isKind:
+          of: CronJob
+      - equal:
+          path: spec.schedule
+          value: "*/5 * * * *"
+      - equal:
+          path: spec.concurrencyPolicy
+          value: Forbid
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.serviceAccountName
+          value: krateo-llm-usage-writer
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.restartPolicy
+          value: Never
+      - equal:
+          path: spec.jobTemplate.spec.backoffLimit
+          value: 0
+  - it: mounts a projected token with audience showback, 3600 s, at the path the script reads
+    set:
+      enabled: true
+    template: cronjob.yaml
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.volumes[1]
+          value:
+            name: showback-token
+            projected:
+              sources:
+                - serviceAccountToken:
+                    audience: showback
+                    expirationSeconds: 3600
+                    path: token
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].volumeMounts
+          content:
+            name: showback-token
+            mountPath: /var/run/secrets/showback
+            readOnly: true
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: TOKEN_FILE
+            value: /var/run/secrets/showback/token
+  - it: reads the ClickHouse login from the llm_usage_writer Secret and the view from values
+    set:
+      enabled: true
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: CH_USER
+            valueFrom:
+              secretKeyRef:
+                name: clickhouse-llm-usage-writer-credentials
+                key: username
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: CH_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: clickhouse-llm-usage-writer-credentials
+                key: password
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: CH_VIEW
+            value: llm_usage.gateway_cost
+  - it: carries the contract's record fields and 6 windows, from values
+    set:
+      enabled: true
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: SHOWBACK_URL, value: "http://showback.krateo-system.svc:8080"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: REC_SOURCE, value: gateway}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: REC_BLUEPRINT, value: "_gateway"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: REC_METRIC, value: llm_cost_usd}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: REC_UNIT, value: USD}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: LOOKBACK_WINDOWS, value: "6"}
+  - it: values change the url, the windows and the schedule
+    set:
+      enabled: true
+      showback.url: https://showback.example.org:9443
+      lookbackWindows: 12
+      schedule: "*/10 * * * *"
+    template: cronjob.yaml
+    asserts:
+      - equal:
+          path: spec.schedule
+          value: "*/10 * * * *"
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: SHOWBACK_URL, value: "https://showback.example.org:9443"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: LOOKBACK_WINDOWS, value: "12"}
+  - it: is hardened and has resources
+    set:
+      enabled: true
+    template: cronjob.yaml
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation
+          value: false
+      - isNotNull:
+          path: spec.jobTemplate.spec.template.spec.containers[0].resources.limits.memory
+  - it: an initContainer creates the view as the DDL user, whose Secret is in that container alone
+    set:
+      enabled: true
+    template: cronjob.yaml
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].name
+          value: ensure-view
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].command
+          value: [sh, /scripts/ddl.sh]
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content:
+            name: CH_USER
+            valueFrom:
+              secretKeyRef:
+                name: clickhouse-llm-usage-ddl-credentials
+                key: username
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content:
+            name: CH_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: clickhouse-llm-usage-ddl-credentials
+                key: password
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: CH_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: clickhouse-llm-usage-ddl-credentials
+                key: password
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content:
+            name: CH_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: clickhouse-llm-usage-writer-credentials
+                key: password
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].volumeMounts
+          content:
+            name: showback-token
+            mountPath: /var/run/secrets/showback
+            readOnly: true
+  - it: the DDL script creates a definer-security view as CURRENT_USER, over three columns, and logs a missing otel_logs
+    set:
+      enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["ddl.sh"]
+          pattern: 'CREATE VIEW IF NOT EXISTS \$CH_VIEW DEFINER = CURRENT_USER SQL SECURITY DEFINER AS'
+      - notMatchRegex:
+          path: data["ddl.sh"]
+          pattern: 'DEFINER = default'
+      - matchRegex:
+          path: data["ddl.sh"]
+          pattern: 'otel_logs does not exist yet'
+  - it: the script reads the token file inside the request function, every time, and never logs it
+    set:
+      enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'post_once\(\) \{\n\s+TOKEN=\$\(cat "\$TOKEN_FILE"'
+      - notMatchRegex:
+          path: data["run.sh"]
+          pattern: 'log [a-z]+ .*\$TOKEN'
+  - it: the script never posts an owner-less line, and sends no record id
+    set:
+      enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: "WHERE owner != '' AND"
+      - notMatchRegex:
+          path: data["run.sh"]
+          pattern: 'recordId|record_id'
+  - it: refuses enabled without a showback.url
+    set:
+      enabled: true
+      showback.url: ""
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "showback"
+  - it: refuses enabled with a url that is not http(s)
+    set:
+      enabled: true
+      showback.url: "showback.krateo-system.svc:8080"
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "showback"
+  - it: refuses enabled with a trailing slash in the url
+    set:
+      enabled: true
+      showback.url: "http://showback.krateo-system.svc:8080/"
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "showback"
+  - it: refuses an empty blueprint
+    set:
+      record.blueprint: ""
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "blueprint"
+  - it: refuses a gateway service name that is not a name
+    set:
+      gateway.serviceName: "x' OR 1"
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "serviceName"
+  - it: refuses zero lookback windows
+    set:
+      lookbackWindows: 0
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "lookbackWindows"
+  - it: refuses a token lifetime under 600 seconds
+    set:
+      showback.tokenExpirationSeconds: 300
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "tokenExpirationSeconds"
+  - it: refuses an unknown key
+    set:
+      surprise: 1
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "surprise"

@@ -23,7 +23,8 @@
    - each user's variable reads its own Secret and no other variable reads it;
    - the render fails if an override of containerTemplate.env drops an entry, or points another
      variable at a user's Secret;
-   - extraConfig.startup_scripts starts with CREATE DATABASE IF NOT EXISTS cmp, and every script is a CREATE ... IF NOT EXISTS;
+   - extraConfig.startup_scripts starts with CREATE DATABASE IF NOT EXISTS cmp, ends with CREATE DATABASE llm_usage (the view in it is
+     created by krateo-llm-usage-writer's initContainer), and every script is a CREATE ... IF NOT EXISTS;
    - every user's rendered `grants` (the chart's, and upstream's app and otelcollector) is
      byte-identical to tests/fixtures/clickhouse-users-grants.json, so a change to one user's grants
      shows up in that file's diff and nobody else's moves with it.
@@ -65,6 +66,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import datetime
 import urllib.error
 import urllib.request
 
@@ -130,6 +132,14 @@ USERS = {
                        **d(*PORTAL_ROLLUPS, privs="SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL"),
                        "default.krateo_portal_rollup_state": "SELECT, INSERT, CREATE TABLE",
                        **{f"default.{t}_mv": "CREATE VIEW" for t in PORTAL_ROLLUPS}}),
+    # krateo-llm-usage-writer (0.1.83): ONE grant, on a view that exposes three columns of the gateway's priced
+    # lines. Nothing on otel_logs. tests/llm-usage-writer-docker.py proves the view and the refusals.
+    "llm_usage_writer": ("CLICKHOUSE_USER_LLM_USAGE_WRITER_SHA256", "clickhouse-llm-usage-writer-credentials", "batch_reader",
+                         {"llm_usage.gateway_cost": "SELECT"}),
+    # The view's definer, and the only user that creates it (the writer chart's initContainer): CREATE VIEW in llm_usage and
+    # SELECT on three columns of otel_logs. One statement.
+    "llm_usage_ddl": ("CLICKHOUSE_USER_LLM_USAGE_DDL_SHA256", "clickhouse-llm-usage-ddl-credentials", "default",
+                      {"llm_usage.*": "CREATE VIEW", "default.otel_logs": "SELECT(TimestampTime, ServiceName, LogAttributes)"}),
     "usage_collector": ("CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256", "clickhouse-usage-collector-credentials",
                         "default", {"cmp.health_records": "INSERT, CREATE TABLE"}),
     # docs/clickhouse-disk-full.md's operator: frees space in the five telemetry tables, nothing else.
@@ -140,22 +150,24 @@ USERS = {
     # The tenant log shipper's user (otel-collector-daemonset tenantShipper): one INSERT, one table.
     "chlog-writer": ("CLICKHOUSE_USER_CHLOG_WRITER_SHA256", "chlog-writer", "default",
                      {"default.otel_logs": "INSERT"}),
-    # otel-collector-gateway's user (0.1.80): INSERT on the three metric tables its pipeline writes.
+    # otel-collector-gateway's user (0.1.84): INSERT on the three metric tables its pipeline writes.
     "gateway-writer": ("CLICKHOUSE_USER_GATEWAY_WRITER_SHA256", "gateway-writer", "ingest",
                        d("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram", privs="INSERT")),
-    # GET /sandbox-verdict's user (0.1.80): SELECT on the three metric tables the verdict reads, a row filter on
+    # GET /sandbox-verdict's user (0.1.84): SELECT on the three metric tables the verdict reads, a row filter on
     # the histogram one (tests/sandbox-verdict-docker.py proves the handler, the filter and the limits).
     "sandbox-reader": ("CLICKHOUSE_USER_SANDBOX_READER_SHA256", "sandbox-reader", "sandbox_reader",
                        d("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram")),
-    # The billing views' DEFINER (0.1.80): SELECT on the two source tables, INSERT on the two targets
+    # The billing views' DEFINER (0.1.84): SELECT on the two source tables, INSERT on the two targets
     # (tests/billing-views-docker.py proves the views, the exclusions and the limits of this grant).
     "billing-mv-definer": ("CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256", "billing-mv-definer", "default",
                            {**d("otel_metrics_gauge", "otel_metrics_sum"),
                             "showback.usage_records": "INSERT", "cmp.health_records": "INSERT"}),
 }
 # The platform creates `cmp` (extraConfig.startup_scripts); usage_collector never can. The billing views'
-# scripts follow it (0.1.80); tests/billing-views-docker.py holds their DDL.
+# scripts follow it (0.1.84); tests/billing-views-docker.py holds their DDL.
+# 0.1.83 adds the llm_usage database LAST; the view in it is created by krateo-llm-usage-writer's initContainer, not here.
 CMP_SCRIPT = {"query": "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic"}
+LLM_USAGE_SCRIPT = {"query": "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic"}
 # cmp-usage-collector's own DDL (internal/health/clickhouse.go TableDDL), for cmp.health_records.
 HEALTH_DDL = ("CREATE TABLE IF NOT EXISTS cmp.health_records ( record_id String, org LowCardinality(String),"
               " tenant LowCardinality(String), blueprint LowCardinality(String), component LowCardinality(String),"
@@ -175,6 +187,8 @@ SHOWBACK_DDL = ("CREATE TABLE IF NOT EXISTS showback.usage_records ( record_id S
 # `default`'s future hash: a Secret and an env variable, no users.default entry yet.
 DEFAULT_PW = ("CLICKHOUSE_USER_DEFAULT_SHA256", "clickhouse-default-password")
 # Single system tables a user may read, per user; never system.* wholesale.
+# The one wildcard grant a chart user may hold: CREATE VIEW in the database that exists for it alone.
+WILDCARD_ALLOWED = {"llm_usage_ddl": {"llm_usage.*"}}
 SYSTEM_GRANTS_ALLOWED = {"hyperdx": {"system.data_skipping_indices"},
                          "chops": {"system.disks", "system.parts", "system.tables"}}
 
@@ -209,7 +223,7 @@ PROFILES = {
     "hyperdx": caps(60),
     "audit_readonly": {"readonly": 2},
     "exec_reader": caps(30, 4, 8, 4 * GiB, ro=0, cancel=False),
-    # gateway-writer's profile (0.1.80): `default` plus one setting. otel_writer stays on `default`: it also feeds
+    # gateway-writer's profile (0.1.84): `default` plus one setting. otel_writer stays on `default`: it also feeds
     # the audit and trace views, whose failure must fail the insert.
     "ingest": {"profile": "default", "materialized_views_ignore_errors": 1},
     "sandbox_reader": {
@@ -295,9 +309,10 @@ def check_render(root, docs):
         check(one, f"{user}: exactly one grants item, one GRANT statement")
         stmt = g[0]["query"] if g else ""
         got = parse_grant(stmt) or {}
-        check(got == {o: {x.strip() for x in p.split(",")} for o, p in objects.items()},
+        check({o: privset(", ".join(p)) for o, p in got.items()} == {o: privset(p) for o, p in objects.items()},
               f"{user}: grants exactly {sorted(objects)}")
-        bad = [o for o in got if o.endswith(".*") or o == "*" or (o.startswith("system.") and o not in SYSTEM_GRANTS_ALLOWED.get(user, set()))]
+        bad = [o for o in got if (o.endswith(".*") and o not in WILDCARD_ALLOWED.get(user, set())) or o == "*"
+               or (o.startswith("system.") and o not in SYSTEM_GRANTS_ALLOWED.get(user, set()))]
         check(not bad, f"{user}: nothing on *.*, default.* or system.* wholesale ({bad or 'none'})")
         check("GRANT OPTION" not in stmt.upper(), f"{user}: no WITH GRANT OPTION")
         audit_bad = [(o, p) for o, ps in got.items() if o.startswith("default.krateo_audit")
@@ -333,8 +348,8 @@ def check_render(root, docs):
 
     # Nothing about default, app, otelcollector or the clients changes.
     ss = spec["settings"].get("extraConfig", {}).get("startup_scripts") or {}
-    check(ss.get("throw_on_error") is False and (ss.get("scripts") or [None])[0] == CMP_SCRIPT,
-          "extraConfig.startup_scripts: throw_on_error false, and CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic first")
+    check(ss.get("throw_on_error") is False and (ss.get("scripts") or [None])[0] == CMP_SCRIPT and (ss.get("scripts") or [None])[-1] == LLM_USAGE_SCRIPT,
+          "extraConfig.startup_scripts: throw_on_error false, and CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic first and llm_usage last")
     check(all(re.match(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS ", x["query"]) for x in ss.get("scripts", [])),
           "every startup script is a CREATE ... IF NOT EXISTS (nothing drops or alters)")
     check(all("CREATE DATABASE" not in (u.get("grants") or [{}])[0].get("query", "").upper()
@@ -470,6 +485,12 @@ def check_guard(root):
 
 # --- step 2: ClickHouse ---------------------------------------------------------------------------
 
+def dash_pw():
+    """A generated password that starts with "-": token_urlsafe does that one time in 64, so the tests
+    make it every time, and a client that gets `--password <pw>` as two arguments fails here, not one run in 64."""
+    return "-" + secrets.token_urlsafe(23)
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -579,12 +600,19 @@ def check_chlog_writer(port, k):
     ok, out = ch(port, "SHOW GRANTS", u, k)
     check((ok, out) == (True, "GRANT INSERT ON default.otel_logs TO `chlog-writer`"),
           f"[ch] {u}: SHOW GRANTS is exactly 'GRANT INSERT ON default.otel_logs TO `chlog-writer`'")
-    row = ('{"Timestamp":"2026-11-28 10:00:00.000000000","Body":"hello","ServiceName":"svc",'
+    # otel_logs has TTL TimestampTime + 7 days and ttl_only_drop_parts: a fixed date in the row is a clock
+    # that runs out (2026-11-28 expired on 2026-12-05 and the part was dropped under the count). The row is
+    # an hour old, so it is always inside the TTL.
+    ts = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S.000000000")
+    row = ('{"Timestamp":"' + ts + '","Body":"hello","ServiceName":"svc",'
            '"ResourceAttributes":{"k8s.pod.name":"p"}}')
     check(ch(port, "INSERT INTO default.otel_logs FORMAT JSONEachRow\n" + row, u, k)[0],
           f"[ch] {u}: INSERT INTO default.otel_logs works")
     check(ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow\n" + row, u, k, database="default")[0],
           f"[ch] {u}: INSERT with database=default (the exporter's unqualified form)")
+    # A TTL merge, forced now instead of whenever the background scheduler runs: a row the TTL would
+    # drop is gone before the count, on every run, not on the runs the scheduler is early.
+    check(ch(port, "OPTIMIZE TABLE default.otel_logs FINAL")[0], "[ch] (as default) the TTL merge ran")
     check(ch(port, "SELECT count() FROM default.otel_logs") == (True, "2"), "[ch] (as default) the two rows landed")
     refused = [
         ("SELECT count() FROM default.otel_logs", "SELECT on otel_logs"),
@@ -667,7 +695,7 @@ def server_errors(lines):
 
 def check_analyst_contract(port, name, k):
     """analyst's grants on cmp.health_records and showback.usage_records: they load, then read the real tables and
-    nothing else in cmp or showback. Since 0.1.80 the platform's startup scripts create `showback`, usage_records
+    nothing else in cmp or showback. Since 0.1.84 the platform's startup scripts create `showback`, usage_records
     and health_records (IF NOT EXISTS, their owners' DDL), so both exist before the first client; the grants were
     first proven (0.1.48) against a database that did not exist, and tests/billing-views-docker.py holds the new
     startup."""
@@ -816,7 +844,7 @@ def check_default_flip(open_users, closed_users):
     """`default` in both positions on ONE server that is never restarted. A stand-in for the operator's
     own `default` (no_password, any host) sits in users.d beside the chart's, as it does in the pod."""
     failures_before = len(failures)
-    pw = secrets.token_urlsafe(24)
+    pw = dash_pw()
     work = tempfile.mkdtemp(prefix="ch-default-")
     os.chmod(work, 0o700)
     # The whole users.d directory is mounted, not two files: a single-file bind mount pins the inode, so
@@ -847,7 +875,7 @@ def check_default_flip(open_users, closed_users):
            "-v", f"{udir}:/etc/clickhouse-server/users.d:ro", IMAGE]
 
     def inside(sql, *flags, password=None):
-        pwf = [f"--password={password}"] if password is not None else []  # one argument: token_urlsafe starts with "-" one time in 64, and `--password -abc` is an option (error 552)
+        pwf = [f"--password={password}"] if password is not None else []
         p = subprocess.run(["docker", "exec", name, "clickhouse-client", *pwf, *flags, "-q", sql], capture_output=True, text=True)
         m = re.search(r"Code: (\d+)", p.stderr)
         return (True, p.stdout.strip()) if p.returncode == 0 else (False, m.group(1) if m else p.stderr[:120])
@@ -942,8 +970,8 @@ def check_default_flip(open_users, closed_users):
 
 
 def check_clickhouse(euc, startup_scripts):
-    pws = {u: secrets.token_urlsafe(24) for u in USERS}
-    pws["default"] = secrets.token_urlsafe(24)  # only CLOSED reads it; this server is OPEN
+    pws = {u: dash_pw() for u in USERS}
+    pws["default"] = dash_pw()  # only CLOSED reads it; this server is OPEN
     work = tempfile.mkdtemp(prefix="ch-users-")
     os.chmod(work, 0o700)
     usersd, envfile = os.path.join(work, "99-extra-users-config.yaml"), os.path.join(work, "env")

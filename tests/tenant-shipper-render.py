@@ -8,7 +8,8 @@ no image); tests/tenant-shipper-docker.py runs the rendered config in the pinned
 Checked:
   1. The default render, the render with auditCollector on and the child-mode render are byte for
      byte the render of the base revision (BASE_REF, default origin/main): nothing the preset adds
-     reaches an existing install. Skipped, loudly, when the base IS this revision (a push to main).
+     reaches an existing install. The one exception is a change this revision declares (INTENDED_ADDED:
+     the exact lines it may add, nothing removed). Skipped, loudly, when the base IS this revision (a push to main).
   2. namespaceOverride reaches EVERY namespaced object, found by walking the render and not by a list
      of names, so a template added later cannot be forgotten: with the shipper on (exactly the three
      objects, nothing cluster-scoped), and with the node agent on, auditCollector on and both
@@ -176,7 +177,7 @@ def base_chart(root, tmp):
 
 
 def without_metrics_exporter(text):
-    """The render as objects, minus the ONE intended difference of 0.1.45 against a base that predates it: the metrics
+    """The render as objects, minus the ONE intended difference of 0.1.47 against a base that predates it: the metrics
     pipelines' own exporter instance clickhouse/metrics (the pipelines go back to `clickhouse`, the instance is dropped) and
     the config checksum that changes with it. Nothing else is touched, so any other difference still shows."""
     out = []
@@ -196,7 +197,16 @@ def without_metrics_exporter(text):
     return out
 
 
+# The render changes this revision INTENDS against its base, declared here and nowhere else. Each entry
+# is the exact multiset of lines the diff may ADD for that render; nothing may be removed and nothing else
+# may be added, so any other drift still fails. An entry is the declaration of one change, not a switch:
+# once the base has the change, the diff is empty, the identity holds again, and the entry is dead text to
+# delete. Empty now: the base carries the node agent's PriorityClass (0.1.44) and this revision adds nothing.
+INTENDED_ADDED = {}
+
+
 def test_identity(root, new, tmp):
+    import difflib
     base = base_chart(root, tmp)
     if base is None:
         return
@@ -204,18 +214,31 @@ def test_identity(root, new, tmp):
                                  ("auditCollector on", {"auditCollector": {"enabled": True}}, ()),
                                  ("child mode", None, (root / CHILD,))):
         a, b = base.render(values, files=files), new.render(values, files=files)
-        ta, tb = a.stdout.replace(str(base.path), "X"), b.stdout.replace(str(new.path), "X")
-        ok = a.returncode == 0 and b.returncode == 0 and ta == tb
-        if not ok and a.returncode == 0 and b.returncode == 0 and "clickhouse/metrics" not in ta and "clickhouse/metrics" in tb:
-            # The base predates the metrics exporter instance (0.1.45): equal once exactly that is undone.
-            ok = without_metrics_exporter(ta) == without_metrics_exporter(tb)
         lines = len(a.stdout.splitlines())
-        check(ok and lines > 100, f"{label}: the render is byte for byte the base revision's ({lines} lines; "
-              f"base rc={a.returncode}, new rc={b.returncode})")
-        if not ok and a.returncode == 0 and b.returncode == 0:
-            import difflib
-            for l in list(difflib.unified_diff(a.stdout.splitlines(), b.stdout.splitlines(), lineterm="", n=0))[:20]:
+        rendered = a.returncode == 0 and b.returncode == 0
+        al, bl = a.stdout.replace(str(base.path), "X").splitlines(), b.stdout.replace(str(new.path), "X").splitlines()
+        if rendered and "clickhouse/metrics" not in a.stdout and "clickhouse/metrics" in b.stdout:
+            # The base predates the metrics exporter instance (0.1.47, this revision's own intended change): both
+            # renders are compared with exactly that undone, so any other difference still shows.
+            al = yaml.safe_dump_all(without_metrics_exporter(a.stdout.replace(str(base.path), "X")), sort_keys=True).splitlines()
+            bl = yaml.safe_dump_all(without_metrics_exporter(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()
+        diff = [l for l in difflib.unified_diff(al, bl, lineterm="", n=0) if not l.startswith(("---", "+++", "@@"))] if rendered else []
+        # diff lines are "+text" / "-text"; the file headers were dropped above, so a real added "---" is "+---".
+        added, removed = [l[1:] for l in diff if l[0] == "+"], [l[1:] for l in diff if l[0] == "-"]
+        expected = INTENDED_ADDED.get(label, [])
+        identical = rendered and not diff
+        declared = rendered and not removed and sorted(added) == sorted(expected) and bool(expected)
+        if identical:
+            check(lines > 100, f"{label}: the render is byte for byte the base revision's ({lines} lines; base rc={a.returncode}, new rc={b.returncode})")
+        else:
+            check(declared and lines > 100, f"{label}: the render is the base revision's plus exactly the {len(expected)} declared added lines, nothing removed "
+                  f"({lines} base lines; added {len(added)}, removed {len(removed)}; base rc={a.returncode}, new rc={b.returncode})")
+        if not (identical or declared) and rendered:
+            for l in diff[:30]:
                 print("      " + l)
+            print(f"      unexpected added: {[l for l in added if l not in expected][:5]}; declared but missing: {[l for l in expected if l not in added][:5]}")
+        if not rendered:
+            print(f"      base: {a.stderr.strip()[:200]} / new: {b.stderr.strip()[:200]}")
 
 
 # --- 2: namespaceOverride -------------------------------------------------------------------------
