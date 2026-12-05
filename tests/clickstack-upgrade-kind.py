@@ -73,7 +73,7 @@ After the upgrade it checks:
                      portal_rollup are added, and snowplow_reader's one GRANT gains SELECT on the five krateo_portal_* rollup tables
                      (at its end: name this BEFORE ops-users). The new variable rolls ClickHouse once;
        gateway-writer
-                     ClickHouse (0.1.84, from any older release): the env variable CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (Secret
+                     ClickHouse (0.1.85, from any older release): the env variable CLICKHOUSE_USER_GATEWAY_WRITER_SHA256 (Secret
                      gateway-writer) and the user gateway-writer are added: profile default, ONE grants item, INSERT on
                      otel_metrics_gauge, otel_metrics_sum and otel_metrics_histogram, nothing more. The new variable rolls ClickHouse once;
        llm-usage-writer
@@ -82,7 +82,7 @@ After the upgrade it checks:
                      CREATE DATABASE llm_usage. Name it BEFORE usage-collector: it touches
                      the END of the startup list, which usage-collector then checks whole. The new variables roll ClickHouse once;
        sandbox-verdict
-                     ClickHouse (0.1.84, from any older release): the env variable CLICKHOUSE_USER_SANDBOX_READER_SHA256, the user
+                     ClickHouse (0.1.85, from any older release): the env variable CLICKHOUSE_USER_SANDBOX_READER_SHA256, the user
                      sandbox-reader (profile sandbox_reader, ONE SELECT statement on the three metric tables, a row filter on the
                      histogram table), the profile sandbox_reader, and ONE http_handlers rule, GET /sandbox-verdict, right after
                      /events, whose query is the chart's files/sandbox-verdict.sql. Rides the gateway-writer restart: name both;
@@ -888,7 +888,7 @@ GATEWAY_WRITER_GRANT = ("GRANT INSERT ON default.otel_metrics_gauge, INSERT ON d
 
 
 def _strip_gateway_writer(old, new):
-    """0.1.84 (from any older release). ClickHouse gains the gateway-writer user and its password variable (Secret
+    """0.1.85 (from any older release). ClickHouse gains the gateway-writer user and its password variable (Secret
     gateway-writer, key password_sha256_hex): the @from_env hash, profile ingest (the profile the billing views add, `default`
     plus materialized_views_ignore_errors, defined by that change), ONE grants item holding INSERT on the
     three metric tables, nothing more. No other user changes. The new variable rolls ClickHouse once."""
@@ -955,7 +955,7 @@ SANDBOX_QUERY = None  # files/sandbox-verdict.sql of the chart under test (main 
 
 
 def _strip_sandbox_verdict(old, new):
-    """0.1.84 (the sandbox verdict, from any older release). containerTemplate.env gains CLICKHOUSE_USER_SANDBOX_READER_SHA256
+    """0.1.85 (the sandbox verdict, from any older release). containerTemplate.env gains CLICKHOUSE_USER_SANDBOX_READER_SHA256
     (Secret sandbox-reader, key password_sha256_hex); extraUsersConfig.users gains sandbox-reader (@from_env hash, profile
     sandbox_reader, ONE grants item: SELECT on the three metric tables, and the row filter on the histogram table);
     extraUsersConfig.profiles gains sandbox_reader; extraConfig.http_handlers.rule gains exactly ONE rule, right after the
@@ -1025,7 +1025,7 @@ BILLING_OBJECTS = ["DATABASE showback", "TABLE showback.usage_records", "TABLE c
 
 
 def _strip_billing_views(old, new):
-    """0.1.84 (the billing views, from any older release). containerTemplate.env gains CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256
+    """0.1.85 (the billing views, from any older release). containerTemplate.env gains CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256
     (Secret billing-mv-definer, key password_sha256_hex); extraUsersConfig.users gains billing-mv-definer (@from_env hash,
     profile default, networks ::1 and 127.0.0.1 as two ip items, ONE grants item: SELECT on the two source metric tables,
     INSERT on the two targets); extraUsersConfig.profiles gains ingest (`default` plus materialized_views_ignore_errors 1),
@@ -1646,7 +1646,7 @@ def main():
                 and not (u == "portal_rollup" and "portal_rollup" not in before["users"] and not a.expect_no_restart)
                 and not (u in LLM_USAGE_USERS and u not in before["users"] and not a.expect_no_restart)
                 and not (u in ("gateway-writer", "sandbox-reader") and u not in before["users"] and not a.expect_no_restart)]
-        # portal_rollup (0.1.78), llm_usage_* (0.1.83), gateway-writer and sandbox-reader (0.1.84) are absent from every older release; the report-only run (no flags) has no allow-list to name it in
+        # portal_rollup (0.1.78), llm_usage_* (0.1.83), gateway-writer and sandbox-reader (0.1.85) are absent from every older release; the report-only run (no flags) has no allow-list to name it in
         check(all(before["grants"][u] for u in have), f"before: SHOW GRANTS answers for all {len(have)} users")
         uids_before = pod_uids(kube)
         specs_before = cr_specs(kube)

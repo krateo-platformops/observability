@@ -1056,21 +1056,21 @@ clickstack:
                 secretKeyRef:
                   name: chlog-writer
                   key: password_sha256_hex
-            # gateway-writer, the otel-collector-gateway's INSERT-only user (0.1.84). A new variable, so
-            # 0.1.84 ROLLS ClickHouse once on every instance.
+            # gateway-writer, the otel-collector-gateway's INSERT-only user (0.1.85). A new variable, so
+            # 0.1.85 ROLLS ClickHouse once on every instance.
             - name: CLICKHOUSE_USER_GATEWAY_WRITER_SHA256
               valueFrom:
                 secretKeyRef:
                   name: gateway-writer
                   key: password_sha256_hex
-            # sandbox-reader, the sandbox verdict handler's user (0.1.84, the same release and the same restart as
+            # sandbox-reader, the sandbox verdict handler's user (0.1.85, the same release and the same restart as
             # gateway-writer). A new variable.
             - name: CLICKHOUSE_USER_SANDBOX_READER_SHA256
               valueFrom:
                 secretKeyRef:
                   name: sandbox-reader
                   key: password_sha256_hex
-            # billing-mv-definer, the user the billing materialized views run as (0.1.84, the same release and the
+            # billing-mv-definer, the user the billing materialized views run as (0.1.85, the same release and the
             # same restart). A new variable.
             - name: CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256
               valueFrom:
@@ -1234,7 +1234,7 @@ clickstack:
                     max: 4
                   max_concurrent_queries_for_user:
                     const: true
-              # sandbox_reader: the one user of GET /sandbox-verdict (0.1.84), written out in full for the same reason
+              # sandbox_reader: the one user of GET /sandbox-verdict (0.1.85), written out in full for the same reason
               # as portal_reader_snowplow (inheritance does not work here). The handler's statement reads one
               # run's rows of one service in a 24 h 5 min window of three metric tables, by the tables' sort key
               # (ServiceName first) and daily partitions, and measured on a kind ClickHouse it reads a few
@@ -1266,7 +1266,7 @@ clickstack:
                     max: 536870912
                   max_concurrent_queries_for_user:
                     const: true
-              # ingest: the profile of gateway-writer (the host OTLP gateway), 0.1.84. It is `default` plus ONE
+              # ingest: the profile of gateway-writer (the host OTLP gateway), 0.1.85. It is `default` plus ONE
               # setting, materialized_views_ignore_errors = 1: when a materialized view hanging off a table it
               # inserts into fails (the billing views of docs/billing-views.md, whose targets belong to other
               # components), the INSERT into the source table still succeeds and the failure is logged.
@@ -1610,7 +1610,7 @@ clickstack:
                 profile: default
                 grants:
                   - query: "GRANT INSERT ON default.otel_logs"
-              # gateway-writer: otel-collector-gateway (0.1.84), the host-side OTLP gateway that takes the
+              # gateway-writer: otel-collector-gateway (0.1.85), the host-side OTLP gateway that takes the
               # sandbox and tenant child clusters' metrics. It inserts into the three metric tables the
               # gateway's pipeline can write (gauge, sum, histogram) and nothing else: no SELECT, no
               # CREATE (the gateway runs with create_schema false; the node collectors' exporters made the
@@ -1624,7 +1624,7 @@ clickstack:
                   - query: >-
                       GRANT INSERT ON default.otel_metrics_gauge, INSERT ON default.otel_metrics_sum,
                       INSERT ON default.otel_metrics_histogram
-              # sandbox-reader: GET /sandbox-verdict (0.1.84), the handler that judges a sandbox run from the
+              # sandbox-reader: GET /sandbox-verdict (0.1.85), the handler that judges a sandbox run from the
               # telemetry rows the gateway stored. SELECT on the three metric tables the verdict reads and nothing
               # else (no logs, traces, krateo_audit, cmp, showback, no system table). ONE grants item, ONE
               # statement (users.d applies only the first). It reads otel_metrics_histogram only to see a histogram
@@ -1644,7 +1644,7 @@ clickstack:
                   default:
                     otel_metrics_histogram:
                       filter: "startsWith(MetricName, 'krateo.usage.')"
-              # billing-mv-definer: the DEFINER of the billing materialized views (0.1.84, docs/billing-views.md). The
+              # billing-mv-definer: the DEFINER of the billing materialized views (0.1.85, docs/billing-views.md). The
               # views copy production usage and health rows from the two source metric tables into showback.usage_records
               # and cmp.health_records, and run with THIS user's rights, never the inserter's, so otel_writer and
               # gateway-writer need nothing on showback or cmp. Exactly what a DEFINER view needs and no more: SELECT on the
@@ -1743,7 +1743,7 @@ clickstack:
               throw_on_error: false
               scripts:
                 - query: "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic"
-                # BILLING VIEWS (0.1.84, docs/billing-views.md). Order matters: the databases and the two target tables
+                # BILLING VIEWS (0.1.85, docs/billing-views.md). Order matters: the databases and the two target tables
                 # first (IF NOT EXISTS, the DDL of their owners byte for byte), then the views. A view needs its source
                 # table, which the node collectors' exporter creates, so each view's `condition` is 1 only when that
                 # table exists: on a first install the script is skipped (not failed) and the view appears at the next

@@ -150,21 +150,21 @@ USERS = {
     # The tenant log shipper's user (otel-collector-daemonset tenantShipper): one INSERT, one table.
     "chlog-writer": ("CLICKHOUSE_USER_CHLOG_WRITER_SHA256", "chlog-writer", "default",
                      {"default.otel_logs": "INSERT"}),
-    # otel-collector-gateway's user (0.1.84): INSERT on the three metric tables its pipeline writes.
+    # otel-collector-gateway's user (0.1.85): INSERT on the three metric tables its pipeline writes.
     "gateway-writer": ("CLICKHOUSE_USER_GATEWAY_WRITER_SHA256", "gateway-writer", "ingest",
                        d("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram", privs="INSERT")),
-    # GET /sandbox-verdict's user (0.1.84): SELECT on the three metric tables the verdict reads, a row filter on
+    # GET /sandbox-verdict's user (0.1.85): SELECT on the three metric tables the verdict reads, a row filter on
     # the histogram one (tests/sandbox-verdict-docker.py proves the handler, the filter and the limits).
     "sandbox-reader": ("CLICKHOUSE_USER_SANDBOX_READER_SHA256", "sandbox-reader", "sandbox_reader",
                        d("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram")),
-    # The billing views' DEFINER (0.1.84): SELECT on the two source tables, INSERT on the two targets
+    # The billing views' DEFINER (0.1.85): SELECT on the two source tables, INSERT on the two targets
     # (tests/billing-views-docker.py proves the views, the exclusions and the limits of this grant).
     "billing-mv-definer": ("CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256", "billing-mv-definer", "default",
                            {**d("otel_metrics_gauge", "otel_metrics_sum"),
                             "showback.usage_records": "INSERT", "cmp.health_records": "INSERT"}),
 }
 # The platform creates `cmp` (extraConfig.startup_scripts); usage_collector never can. The billing views'
-# scripts follow it (0.1.84); tests/billing-views-docker.py holds their DDL.
+# scripts follow it (0.1.85); tests/billing-views-docker.py holds their DDL.
 # 0.1.83 adds the llm_usage database LAST; the view in it is created by krateo-llm-usage-writer's initContainer, not here.
 CMP_SCRIPT = {"query": "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic"}
 LLM_USAGE_SCRIPT = {"query": "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic"}
@@ -223,7 +223,7 @@ PROFILES = {
     "hyperdx": caps(60),
     "audit_readonly": {"readonly": 2},
     "exec_reader": caps(30, 4, 8, 4 * GiB, ro=0, cancel=False),
-    # gateway-writer's profile (0.1.84): `default` plus one setting. otel_writer stays on `default`: it also feeds
+    # gateway-writer's profile (0.1.85): `default` plus one setting. otel_writer stays on `default`: it also feeds
     # the audit and trace views, whose failure must fail the insert.
     "ingest": {"profile": "default", "materialized_views_ignore_errors": 1},
     "sandbox_reader": {
@@ -695,7 +695,7 @@ def server_errors(lines):
 
 def check_analyst_contract(port, name, k):
     """analyst's grants on cmp.health_records and showback.usage_records: they load, then read the real tables and
-    nothing else in cmp or showback. Since 0.1.84 the platform's startup scripts create `showback`, usage_records
+    nothing else in cmp or showback. Since 0.1.85 the platform's startup scripts create `showback`, usage_records
     and health_records (IF NOT EXISTS, their owners' DDL), so both exist before the first client; the grants were
     first proven (0.1.48) against a database that did not exist, and tests/billing-views-docker.py holds the new
     startup."""
