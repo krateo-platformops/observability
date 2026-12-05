@@ -493,6 +493,10 @@
                 "insecure": {
                   "type": "boolean",
                   "description": "Plaintext gRPC (default true)."
+                },
+                "forwardOnly": {
+                  "type": "boolean",
+                  "description": "The per-run sandbox collector: no ClickHouse exporter, one metrics pipeline into otlp/gateway, no logs or traces pipeline. Needs endpoint (the render fails without it)."
                 }
               }
             }
