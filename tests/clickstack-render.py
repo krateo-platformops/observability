@@ -33,13 +33,15 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.78), at the default values the KeeperCluster,
-     MongoDBCommunity and ClickHouseCluster specs are IDENTICAL, no object is added or removed, no
-     workload (HyperDX's Deployment included) changes, no Secret gains or loses a key (Secrets are never
-     printed; only their names), and the one object that differs is the Alert CR
-     sre-krateo-composition-reconcile-error. Control: with defaultAlerts.containerLogs=false the same
-     comparison reports exactly the core container-log Alerts removed. This is release 0.1.79's own
-     claim: the step that runs it names the old commit.
+  6. With --old: against the previous release's render (0.1.79), at the default values the KeeperCluster and
+     MongoDBCommunity specs are IDENTICAL, no object is removed, the only objects added are the two Secrets of
+     krateo-llm-usage-writer's ClickHouse users, no workload changes, no existing Secret gains or loses a key
+     (Secrets are never printed; only their names), the one object that differs is the ClickHouseCluster, and its
+     spec equals the OLD spec plus exactly 0.1.83's intended change (two password variables, users llm_usage_writer
+     and llm_usage_ddl with their one grant each, the startup script that creates the llm_usage database): the
+     expected edit is applied to the old spec and the new one must equal the result, so any other drift fails.
+     Control: with defaultAlerts.containerLogs=false the same comparison reports exactly the core container-log
+     Alerts removed. This is release 0.1.83's own claim: the step that runs it names the old commit.
 """
 import argparse
 import json
@@ -54,6 +56,11 @@ APP_TAG = "2.46.0"
 CONTAINER_LOG_ALERTS = ["sre-alert-provider-stalled", "sre-app-out-of-memory", "sre-app-panic", "sre-certificate-expiry-warning",
                         "sre-incident-checks-unknown", "sre-krateo-composition-reconcile-error", "sre-rest-controller-vendor-5xx",
                         "sre-rest-controller-vendor-5xx-persistent"]
+LLM_SECRETS = ["clickhouse-llm-usage-ddl-credentials", "clickhouse-llm-usage-writer-credentials"]
+LLM_ENV = [("CLICKHOUSE_USER_LLM_USAGE_WRITER_SHA256", "clickhouse-llm-usage-writer-credentials"),
+           ("CLICKHOUSE_USER_LLM_USAGE_DDL_SHA256", "clickhouse-llm-usage-ddl-credentials")]
+LLM_USERS = {"llm_usage_writer": "GRANT SELECT ON llm_usage.gateway_cost",
+             "llm_usage_ddl": "GRANT CREATE VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes) ON default.otel_logs"}
 failures = []
 
 
@@ -232,7 +239,7 @@ def main():
           "control: setting the key to true is seen as true by this check")
 
     if a.old:
-        print(f"\n== 6. against the previous release, 0.1.78 ({a.old})")
+        print(f"\n== 6. against the previous release, 0.1.79 ({a.old})")
         rc, old_docs, err = helm_template(pathlib.Path(a.old))
         if not check(rc == 0, "the previous release renders" + ("" if rc == 0 else f": {err[:300]}")):
             return 1
@@ -248,25 +255,43 @@ def main():
                 + sorted(k for k in n if k[0] == "Secret" and k not in o)
             return changed, gone, new, sec
 
-        # 0.1.79 changes one Alert's query and nothing else at the default values.
+        # 0.1.83's own intended change, and nothing else, at the default values: the ClickHouseCluster spec gains the two
+        # users of krateo-llm-usage-writer (llm_usage_writer, llm_usage_ddl), their two password variables and the startup
+        # script that creates the llm_usage database; two Secrets (one per user, the usual keys) are added. The expected
+        # edit is applied to the OLD spec, and the NEW spec must equal the result: any other drift, in any key, fails.
         changed, gone, new, sec = compare(old_docs, docs)
         names = lambda ks: [f"{k[0]}/{k[2]}" for k in ks]
         print(f"     changed (Secrets compared by key only): {names(changed)}  removed: {names(gone)}  added: {names(new)}")
-        check(not gone and not new, f"no object removed, none added ({names(gone + new)})")
-        check(names(changed) == ["Alert/sre-krateo-composition-reconcile-error"],
-              f"the only object that differs is the Alert sre-krateo-composition-reconcile-error ({names(changed)})")
+        check(not gone, f"no object removed ({names(gone)})")
+        check(sorted(k[2] for k in new) == sorted(LLM_SECRETS) and all(k[0] == "Secret" for k in new),
+              f"the only objects added are the two Secrets {LLM_SECRETS} ({names(new)})")
+        check([k[0] for k in changed] == ["ClickHouseCluster"], f"the only object that differs is the ClickHouseCluster ({names(changed)})")
         workloads = [k for k in changed if k[0] in ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob")]
         check(workloads == [], f"no workload changes, HyperDX's Deployment included ({names(workloads)})")
-        check(not sec, f"no Secret gains or loses a key ({[k[2] for k in sec]})")
-        for kind in ("KeeperCluster", "MongoDBCommunity", "ClickHouseCluster"):
+        check(sorted(k[2] for k in sec) == sorted(LLM_SECRETS), f"no existing Secret gains or loses a key ({[k[2] for k in sec]})")
+        for kind in ("KeeperCluster", "MongoDBCommunity"):
             check(spec(old_docs, kind) == spec(docs, kind), f"the {kind} spec is identical to the previous release's")
+        import copy
+        want = copy.deepcopy(spec(old_docs, "ClickHouseCluster"))
+        want["containerTemplate"]["env"] += [
+            {"name": var, "valueFrom": {"secretKeyRef": {"name": sec_name, "key": "password_sha256_hex"}}} for var, sec_name in LLM_ENV]
+        wu = want["settings"]["extraUsersConfig"]["users"]
+        got_users = spec(docs, "ClickHouseCluster")["settings"]["extraUsersConfig"]["users"]
+        check(sorted(set(got_users) - set(wu)) == ["llm_usage_ddl", "llm_usage_writer"], "the users added are exactly llm_usage_ddl and llm_usage_writer")
+        for u, grant in LLM_USERS.items():
+            check((got_users.get(u) or {}).get("grants") == [{"query": grant}], f"{u}: ONE grants item, exactly {grant!r}")
+            wu[u] = got_users.get(u)  # its other keys (hash variable, profile) are checked by tests/clickhouse-users-docker.py
+        ex = want["settings"].setdefault("extraConfig", {}).setdefault("startup_scripts", {"throw_on_error": False, "scripts": []})
+        ex["scripts"] = ex["scripts"] + [{"query": "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic"}]
+        got_spec = spec(docs, "ClickHouseCluster")
+        check(got_spec == want, "the ClickHouseCluster spec is the previous one plus exactly that" + ("" if got_spec == want else f": {spec_diff(want, got_spec)[:4]}"))
         # Negative control: the comparator sees a change. With the flag false the new render drops Alerts,
         # which must show as removed; a comparator that read this as no difference would pass anything.
         rc, off_docs, err = helm_template(chart, "defaultAlerts.containerLogs=false")
         if check(rc == 0, "control: containerLogs=false renders" + ("" if rc == 0 else f": {err[:300]}")):
             c_changed, c_gone, c_new, c_sec = compare(old_docs, off_docs)
-            check(sorted(k[2] for k in c_gone) == sorted(CONTAINER_LOG_ALERTS) and all(k[0] == "Alert" for k in c_gone) and not c_new and not c_changed,
-                  f"control: with containerLogs=false the comparison reports exactly the {len(CONTAINER_LOG_ALERTS)} core container-log Alerts removed ({names(c_gone)})")
+            check(sorted(k[2] for k in c_gone) == sorted(CONTAINER_LOG_ALERTS) and all(k[0] == "Alert" for k in c_gone) and sorted(k[2] for k in c_new) == sorted(LLM_SECRETS) and [k[0] for k in c_changed] == ["ClickHouseCluster"],
+                  f"control: with containerLogs=false the comparison reports exactly the {len(CONTAINER_LOG_ALERTS)} core container-log Alerts removed, besides 0.1.83's own change ({names(c_gone)})")
 
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0

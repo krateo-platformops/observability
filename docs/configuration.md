@@ -156,7 +156,8 @@ top-level `global` propagates into clickstack and all its subcharts
   | `hyperdx` (HyperDX UI and alerts) | `hyperdx`: readonly=2, 60 s | SELECT on the six tables `mcp_reader` reads, and on `system.data_skipping_indices` |
   | `slo_rollup` (krateo-slo-rollup, off by default) | `default` | SELECT on `otel_metrics_sum/histogram`; SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL on `krateo_slo_daily`; CREATE VIEW on `krateo_slo_daily_mv` |
   | `portal_rollup` (krateo-portal-rollup, `0.1.78`, off by default) | `default` | SELECT on `otel_logs`, `otel_metrics_gauge`, `otel_metrics_histogram`; SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL on each of the five `krateo_portal_*` rollup tables (see [portal-rollups](portal-rollups.md)); SELECT, INSERT, CREATE TABLE on `krateo_portal_rollup_state`; CREATE VIEW on each `<table>_mv` |
-  | `llm_usage_writer` (krateo-llm-usage-writer, `0.1.83`, off by default) | `batch_reader`: readonly=2, 60 s, 2 threads, 2 at a time | ONE grant: SELECT on the view `llm_usage.gateway_cost` (three columns of the gateway's priced lines, `SQL SECURITY DEFINER`, created by `startup_scripts`); nothing on `otel_logs`. See [llm-usage-writer](llm-usage-writer.md) |
+  | `llm_usage_writer` (krateo-llm-usage-writer, `0.1.83`, off by default) | `batch_reader`: readonly=2, 60 s, 2 threads, 2 at a time | ONE grant: SELECT on the view `llm_usage.gateway_cost` (three columns of the gateway's priced lines); nothing on `otel_logs`. See [llm-usage-writer](llm-usage-writer.md) |
+  | `llm_usage_ddl` (the view's definer, `0.1.83`) | `default` | ONE statement: CREATE VIEW on `llm_usage.*` and SELECT on the columns `TimestampTime`, `ServiceName`, `LogAttributes` of `otel_logs`; the writer chart's initContainer creates the view as it |
 
   `otel_writer` needs SELECT on `otel_traces` and `krateo_audit`: the two materialized views have no
   definer and push with the inserter's rights, so without it the source row commits and the view's
@@ -172,7 +173,7 @@ top-level `global` propagates into clickstack and all its subcharts
   (the render fails if another variable reads it). The platform creates `cmp`, through
   `settings.extraConfig.startup_scripts`: `CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic`, run
   by the server on every start before its client ports open (from `0.1.83` the same list also creates the
-  `llm_usage` database and its view, see [llm-usage-writer](llm-usage-writer.md)). Nothing here is meant to be overridden:
+  `llm_usage` database, see [llm-usage-writer](llm-usage-writer.md)). Nothing here is meant to be overridden:
   the user, Secret and database names are fixed.
 - **`chlog-writer`, the tenant log shipper's user** (`0.1.63`): profile `default`, ONE grant statement,
   `GRANT INSERT ON default.otel_logs`. It is the credential of otel-collector-daemonset's `tenantShipper`

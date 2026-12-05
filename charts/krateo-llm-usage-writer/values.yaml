@@ -9,27 +9,43 @@ clickhouse:
   host: krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc
   port: 9000
   # krateo-observability's `llm_usage_writer` user (0.1.83): ONE grant, SELECT on `view`. It can not read
-  # otel_logs. The Secret is created with the user, in krateo-observability's namespace.
+  # otel_logs. The Secret is created with the user, in krateo-observability's namespace. Mounted in the main
+  # container only.
   credentialsSecret:
     name: clickhouse-llm-usage-writer-credentials
+    usernameKey: username
+    passwordKey: password
+  # krateo-observability's `llm_usage_ddl` user (0.1.83): the view's DEFINER, with CREATE VIEW on llm_usage.* and
+  # SELECT on three columns of otel_logs. The initContainer creates the view as it; its Secret is mounted in that
+  # container only, never in the one that talks to showback.
+  ddlCredentialsSecret:
+    name: clickhouse-llm-usage-ddl-credentials
     usernameKey: username
     passwordKey: password
   # The view the job reads: the gateway's priced lines, three columns (TimestampTime, owner, cost_usd).
   view: llm_usage.gateway_cost
 
+# The access-log lines the view exposes: the gateway's ServiceName in otel_logs. Used when the view is created; an
+# existing view is kept as it is (the DDL user can not drop it).
+gateway:
+  serviceName: krateo-agent-gateway
+
 showback:
+  # Target: showback >= 0.4.0, which derives the record id from (source, org, tenant, blueprint, resourceId, metric,
+  # windowStart), so a window sent again replaces its record. The job sends no recordId.
   # The ingest endpoint is <url>/v1/usage. Required when enabled.
   url: http://showback.krateo-system.svc:8080
-  # showback's `org` field, required by showback (it refuses a record without one). cmp-usage-collector sends "default".
+  # showback's `org` field, required by showback: the platform install's org.
   org: default
   # The audience of the projected ServiceAccount token showback's TokenReview checks.
   audience: showback
   tokenExpirationSeconds: 3600
 
-# The record. showback derives the id from (source, tenant, blueprint, metric, window), so none is sent.
+# The record. showback derives the id (see above), so none is sent. showback reserves blueprint names that start
+# with `_` (`_platform` and `_unattributed` are taken); `_gateway` is this job's. Never an empty blueprint.
 record:
   source: gateway
-  blueprint: ""
+  blueprint: _gateway
   metric: llm_cost_usd
   unit: USD
 

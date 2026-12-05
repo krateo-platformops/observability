@@ -3,6 +3,18 @@
   "title": "krateo-llm-usage-writer values",
   "type": "object",
   "additionalProperties": false,
+  "$defs": {
+    "secretRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "usernameKey", "passwordKey"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "usernameKey": { "type": "string", "minLength": 1 },
+        "passwordKey": { "type": "string", "minLength": 1 }
+      }
+    }
+  },
   "properties": {
     "global": {
       "type": "object",
@@ -22,7 +34,7 @@
     "clickhouse": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["host", "port", "credentialsSecret", "view"],
+      "required": ["host", "port", "credentialsSecret", "ddlCredentialsSecret", "view"],
       "properties": {
         "host": { "type": "string", "minLength": 1 },
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
@@ -31,16 +43,15 @@
           "pattern": "^[A-Za-z_][A-Za-z0-9_]*\\.[A-Za-z_][A-Za-z0-9_]*$",
           "description": "<database>.<view>, the view the job reads."
         },
-        "credentialsSecret": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["name", "usernameKey", "passwordKey"],
-          "properties": {
-            "name": { "type": "string", "minLength": 1 },
-            "usernameKey": { "type": "string", "minLength": 1 },
-            "passwordKey": { "type": "string", "minLength": 1 }
-          }
-        }
+        "credentialsSecret": { "$ref": "#/$defs/secretRef" },
+        "ddlCredentialsSecret": { "$ref": "#/$defs/secretRef" }
+      }
+    },
+    "gateway": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "serviceName": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$", "description": "The gateway's ServiceName in otel_logs; it is written into the view's DDL, so only name characters." }
       }
     },
     "showback": {
@@ -63,10 +74,10 @@
     "record": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["source", "metric", "unit"],
+      "required": ["source", "blueprint", "metric", "unit"],
       "properties": {
         "source": { "type": "string", "minLength": 1 },
-        "blueprint": { "type": "string" },
+        "blueprint": { "type": "string", "minLength": 1, "description": "Never empty: showback refuses an empty blueprint, and reserves names starting with `_`." },
         "metric": { "type": "string", "minLength": 1 },
         "unit": { "type": "string", "minLength": 1 }
       }

@@ -73,10 +73,10 @@ After the upgrade it checks:
                      portal_rollup are added, and snowplow_reader's one GRANT gains SELECT on the five krateo_portal_* rollup tables
                      (at its end: name this BEFORE ops-users). The new variable rolls ClickHouse once;
        llm-usage-writer
-                     ClickHouse (0.1.83, from any older release): the env variable CLICKHOUSE_USER_LLM_USAGE_WRITER_SHA256 and the user
-                     llm_usage_writer are added, and extraConfig.startup_scripts gains, after what it held, CREATE DATABASE llm_usage and
-                     the view llm_usage.gateway_cost (behind a condition on otel_logs). Name it BEFORE usage-collector: it touches
-                     the END of the startup list, which usage-collector then checks whole. The new variable rolls ClickHouse once;
+                     ClickHouse (0.1.83, from any older release): the two env variables CLICKHOUSE_USER_LLM_USAGE_{WRITER,DDL}_SHA256 and the
+                     users llm_usage_writer and llm_usage_ddl are added, and extraConfig.startup_scripts gains, after what it held,
+                     CREATE DATABASE llm_usage. Name it BEFORE usage-collector: it touches
+                     the END of the startup list, which usage-collector then checks whole. The new variables roll ClickHouse once;
        ops-users     ClickHouse (0.1.57-0.1.64, from a release before them): users chops, chlog-writer and exec_reader (and the
                      two password variables), profiles.exec_reader, portal_reader_snowplow's limits (same keys, new values),
                      snowplow_reader's GRANT gains default.krateo_slo_daily;
@@ -138,7 +138,7 @@ SA = "krateo-clickstack"
 NEW_TAG = "2.46.0"  # clickstack 3.8.0's app version
 USERS = ["default", "app", "otelcollector", "sse_proxy", "snowplow_reader", "analyst", "mcp_reader",
          "nightly_reader", "audit_sealer", "audit_verifier", "otel_writer", "hyperdx", "slo_rollup",
-         "portal_rollup", "usage_collector", "llm_usage_writer"]
+         "portal_rollup", "usage_collector", "llm_usage_writer", "llm_usage_ddl"]
 OPERATOR_USERS = {"operator"}  # created by the ClickHouse operator, not by this chart
 OTEL_LOGS_DDL = """CREATE TABLE IF NOT EXISTS default.otel_logs (
     Timestamp DateTime64(9) CODEC(Delta(8), ZSTD(1)),
@@ -873,29 +873,26 @@ def _strip_portal_rollup(old, new):
     return problems
 
 
-LLM_USAGE_WRITER_ENV = "CLICKHOUSE_USER_LLM_USAGE_WRITER_SHA256"
-LLM_USAGE_STARTUP = [
-    {"query": "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic"},
-    {"condition": "SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = 'otel_logs'",
-     "query": "CREATE VIEW IF NOT EXISTS llm_usage.gateway_cost DEFINER = default SQL SECURITY DEFINER AS "
-              "SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['cost_usd'] AS cost_usd "
-              "FROM default.otel_logs WHERE ServiceName = 'krateo-agent-gateway' AND LogAttributes['cost_usd'] != ''"}]
+LLM_USAGE_ENVS = ["CLICKHOUSE_USER_LLM_USAGE_WRITER_SHA256", "CLICKHOUSE_USER_LLM_USAGE_DDL_SHA256"]
+LLM_USAGE_USERS = ["llm_usage_writer", "llm_usage_ddl"]
+LLM_USAGE_STARTUP = [{"query": "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic"}]
 
 
 def _strip_llm_usage_writer(old, new):
-    """0.1.83 (from any older release). ClickHouse gains the llm_usage_writer user and its password variable, and
-    extraConfig.startup_scripts.scripts gains the llm_usage database and the view at its END (after the cmp one, which an
-    older release may not have either: name usage-collector as well, AFTER this one). The new variable rolls ClickHouse once."""
+    """0.1.83 (from any older release). ClickHouse gains the users llm_usage_writer and llm_usage_ddl and their two password
+    variables, and extraConfig.startup_scripts.scripts gains the llm_usage database at its END (after the cmp one, which an
+    older release may not have either: name usage-collector as well, AFTER this one). The view is not created by ClickHouse.
+    The new variables roll ClickHouse once."""
     problems = []
-    _strip_env(old, new, [LLM_USAGE_WRITER_ENV], problems)
-    _strip_users(old, new, ["llm_usage_writer"], problems)
+    _strip_env(old, new, LLM_USAGE_ENVS, problems)
+    _strip_users(old, new, LLM_USAGE_USERS, problems)
     new_ex = (new.get("settings") or {}).get("extraConfig") or {}
     old_ex = (old.get("settings") or {}).get("extraConfig") or {}
     scripts = list((new_ex.get("startup_scripts") or {}).get("scripts") or [])
     if "llm_usage" in json.dumps(old_ex.get("startup_scripts") or {}):
         problems.append("the old extraConfig.startup_scripts already names llm_usage")
     if scripts[-len(LLM_USAGE_STARTUP):] != LLM_USAGE_STARTUP:
-        problems.append(f"extraConfig.startup_scripts does not END with the llm_usage database and the view: {json.dumps(scripts)[:300]}")
+        problems.append(f"extraConfig.startup_scripts does not END with the llm_usage database: {json.dumps(scripts)[:300]}")
     elif not problems:
         scripts = scripts[:-len(LLM_USAGE_STARTUP)]
         if scripts:
@@ -1014,8 +1011,8 @@ def self_test():
 
     def with_llm(n, fn=lambda n: None):
         n = copy.deepcopy(n)
-        n["containerTemplate"]["env"].append({"name": LLM_USAGE_WRITER_ENV, "valueFrom": {}})
-        n["settings"]["extraUsersConfig"]["users"]["llm_usage_writer"] = {"grants": [{"query": "GRANT SELECT ON llm_usage.gateway_cost"}]}
+        n["containerTemplate"]["env"] += [{"name": e, "valueFrom": {}} for e in LLM_USAGE_ENVS]
+        n["settings"]["extraUsersConfig"]["users"].update({u: {"grants": [{"query": "GRANT x"}]} for u in LLM_USAGE_USERS})
         sc = n["settings"].setdefault("extraConfig", {}).setdefault("startup_scripts", {"throw_on_error": False, "scripts": []})
         sc["scripts"] = sc["scripts"] + copy.deepcopy(LLM_USAGE_STARTUP)
         fn(n)
@@ -1148,7 +1145,8 @@ def self_test():
         ("llm-usage-writer: named, no change", "clickhouse", ch47, ch47, LU, False),
         ("llm-usage-writer: the old spec already has it", "clickhouse", with_llm(ch47), with_llm(ch47), LU, False),
         ("llm-usage-writer: another startup script after it", "clickhouse", ch47, with_llm(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"].append({"query": "SELECT 1"})), LU, False),
-        ("llm-usage-writer: the view's query changed", "clickhouse", ch47, with_llm(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"][-1].update({"query": "CREATE VIEW x AS SELECT 1"})), LU, False),
+        ("llm-usage-writer: the database script changed", "clickhouse", ch47, with_llm(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"][-1].update({"query": "CREATE DATABASE x"})), LU, False),
+        ("llm-usage-writer: only one of its two users", "clickhouse", ch47, with_llm(ch47, lambda n: n["settings"]["extraUsersConfig"]["users"].pop("llm_usage_ddl")), LU, False),
         ("llm-usage-writer: another user as well", "clickhouse", ch47, with_llm(ch47, lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), LU, False),
         ("llm-usage-writer: an unrelated field changed", "clickhouse", ch47, with_llm(ch47, lambda n: n.update({"replicas": 2})), LU, False),
         ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
@@ -1286,7 +1284,7 @@ def main():
             check(before["cmp"] == "cmp\tAtomic", f"before: database cmp exists ({before['cmp'] or 'missing'})")
         have = [u for u in USERS if not ("usage-collector" in a.expect_change and u == "usage_collector")
                 and not (u == "portal_rollup" and "portal_rollup" not in before["users"] and not a.expect_no_restart)
-                and not (u == "llm_usage_writer" and "llm_usage_writer" not in before["users"] and not a.expect_no_restart)]
+                and not (u in LLM_USAGE_USERS and u not in before["users"] and not a.expect_no_restart)]
         # portal_rollup (0.1.78) is absent from every older release; the report-only run (no flags) has no allow-list to name it in
         check(all(before["grants"][u] for u in have), f"before: SHOW GRANTS answers for all {len(have)} users")
         uids_before = pod_uids(kube)
@@ -1578,10 +1576,8 @@ def main():
         for u in kept:
             check(login_as(kube, u, pw_before[u]), f"{u}: logs in after the upgrade with the password it had before")
         check(after["cmp"] == "cmp\tAtomic", "database cmp present")
-        # 0.1.83: the roll runs the view's startup script on a server that has otel_logs (seeded above), so the view exists,
-        # as SQL SECURITY DEFINER.
-        vw = ch(kube, "SELECT create_table_query FROM system.tables WHERE database = 'llm_usage' AND name = 'gateway_cost'")
-        check("SQL SECURITY DEFINER" in vw and "krateo-agent-gateway" in vw, "view llm_usage.gateway_cost exists, SQL SECURITY DEFINER")
+        # 0.1.83: the startup script creates the llm_usage database (the view is created later, by the writer chart's initContainer).
+        check(ch(kube, "SELECT engine FROM system.databases WHERE name = 'llm_usage'").strip() == "Atomic", "database llm_usage exists (Atomic)")
         for t in ("otel_logs", "otel_traces", "krateo_audit"):
             check(after["data"][t] == before["data"][t], f"{t}: count and content hash unchanged ({after['data'][t]})")
         uids_after = pod_uids(kube)

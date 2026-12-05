@@ -11,7 +11,7 @@ timestamp: 2026-12-05T00:00:00Z
 
 `krateo-llm-usage-writer` reads the agentgateway's access-log lines that carry a price and writes one usage
 record per owner and 5-minute window to showback (`POST /v1/usage`), the billing ledger a credit cap reads.
-It is off by default (`enabled: false`) and needs `krateo-observability` >= 0.1.83.
+It is off by default (`enabled: false`), needs `krateo-observability` >= 0.1.83 and targets showback >= 0.4.0.
 
 ## Contract
 
@@ -29,15 +29,16 @@ A cost is usable when `toFloat64OrNull` gives a finite number that is not negati
 One record per (owner, 5-minute window), all of a pass in one JSON array:
 
 ```json
-[{"org":"default","tenant":"alice","blueprint":"","metric":"llm_cost_usd","quantity":0.35,"unit":"USD","windowStart":"2026-12-05T10:00:00Z","windowEnd":"2026-12-05T10:05:00Z","source":"gateway"}]
+[{"org":"default","tenant":"alice","blueprint":"_gateway","metric":"llm_cost_usd","quantity":0.35,"unit":"USD","windowStart":"2026-12-05T10:00:00Z","windowEnd":"2026-12-05T10:05:00Z","source":"gateway"}]
 ```
 
 - `tenant` is the owner value; `quantity` is the sum of `cost_usd` over the owner's usable lines in the window
   (rounded to 12 decimals); windows are 5-minute UTC boundaries.
-- There is **no `recordId`**: showback derives it, so sending a window again replaces its record.
-- The field names are showback's (`internal/store/types.go` at 0.3.0, which rejects a field it does not know).
-  `org` is a required showback field the agreed contract does not name; it is `showback.org`, default `default`
-  (what `cmp-usage-collector` sends).
+- There is **no `recordId`**: showback >= 0.4.0 derives it from (source, org, tenant, blueprint, resourceId, metric,
+  windowStart), so sending a window again replaces its record. Under 0.3.0 the derived id leaves the source out.
+- `blueprint` is `_gateway` (`record.blueprint`, never empty: showback refuses an empty one and reserves names that start
+  with `_`; `_platform` and `_unattributed` are taken). `org` is `showback.org`, default `default`, the platform install's org.
+- The field names are showback's (`internal/store/types.go`, which rejects a field it does not know).
 
 Schedule: every 5 minutes, `concurrencyPolicy: Forbid`. Every pass sends the last `lookbackWindows` (6) COMPLETE
 windows, the newest ending at now floored to 5 minutes, so a line that arrives late corrects its window.
@@ -69,35 +70,38 @@ A failed Job is the signal: nothing here swallows an error. No credential is eve
 
 ## ClickHouse access
 
-The writer logs in as ClickHouse user `llm_usage_writer` (Secret `clickhouse-llm-usage-writer-credentials`,
-keys `username` and `password`, created by `krateo-observability` like the other users). Its profile is the
-read-only `batch_reader` and it has **one** grant:
+Two ClickHouse users, both created by `krateo-observability` like the others (Secrets `clickhouse-llm-usage-writer-credentials`
+and `clickhouse-llm-usage-ddl-credentials`, keys `username` and `password`), each with ONE grant statement (users.d reads
+only the first item; the test checks `SHOW GRANTS` of both):
 
-```
-GRANT SELECT ON llm_usage.gateway_cost
-```
+| user | profile | grant |
+|---|---|---|
+| `llm_usage_writer` (reads the view, posts) | read-only `batch_reader` | `GRANT SELECT ON llm_usage.gateway_cost` |
+| `llm_usage_ddl` (creates the view, nothing else) | `default` | `GRANT CREATE VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes) ON default.otel_logs` |
 
-It has no grant on `otel_logs`. The view is created at ClickHouse start by `extraConfig.startup_scripts`:
+The writer has no grant on `otel_logs`. The CronJob's pod runs an initContainer, `ensure-view`, as `llm_usage_ddl` (its
+Secret is mounted in that container alone; the main container has the reader's only):
 
 ```sql
-CREATE VIEW IF NOT EXISTS llm_usage.gateway_cost DEFINER = default SQL SECURITY DEFINER AS
+CREATE VIEW IF NOT EXISTS llm_usage.gateway_cost DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
 SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['cost_usd'] AS cost_usd
 FROM default.otel_logs
 WHERE ServiceName = 'krateo-agent-gateway' AND LogAttributes['cost_usd'] != ''
 ```
 
-so the user sees three columns of the gateway's priced lines and nothing else; the view reads with its
-definer's rights. No row policy is added and no other user's grants or view of `otel_logs` change:
-`tests/llm-usage-writer-docker.py` takes every pre-existing user's `count()` of `otel_logs` and `SHOW GRANTS`
-before and after the view exists and holds them equal, and checks the writer is refused (`ACCESS_DENIED`) on
-`otel_logs` and on a column the view does not expose.
+so the writer sees three columns of the gateway's priced lines and nothing else; the view reads with its definer's rights,
+and the definer is the dedicated `llm_usage_ddl`, not `default`. The `llm_usage` database is created at ClickHouse start
+(`extraConfig.startup_scripts`, like `cmp`); the view is not, so nothing depends on ClickHouse's start order. While
+`otel_logs` does not exist yet (the collectors create it), `ensure-view` logs `otel_logs does not exist yet` as one JSON
+line and exits non-zero; the Job fails and the next scheduled pass tries again. A view that exists is kept as it is: the
+DDL user can not drop it, so a changed `gateway.serviceName` needs the view dropped by an operator.
 
-users.d reads only the FIRST item of `grants`, so the user has exactly one statement; the test checks `SHOW GRANTS`.
+No row policy is added and no other user's grants or view of `otel_logs` change: `tests/llm-usage-writer-docker.py`
+takes every pre-existing user's `count()` of `otel_logs` and `SHOW GRANTS` before and after the view exists and holds
+them equal, and checks both new users are refused (`ACCESS_DENIED`) on everything but their grant.
 
-The startup script has a `condition`: a view needs its source table, which the collectors create, so on a
-server with no `otel_logs` yet the script is skipped without an error and the view appears at the first
-ClickHouse start after the table exists (the roll that installs `krateo-observability` 0.1.83 on a running
-install). Until then the writer logs `view missing` and exits 4.
+`krateo-observability` 0.1.83 still rolls ClickHouse once: it adds two `containerTemplate.env` variables (the password
+hashes of the two users) and one startup script (the database).
 
 ## What is not in the ledger
 

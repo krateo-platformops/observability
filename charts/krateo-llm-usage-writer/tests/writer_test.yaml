@@ -123,7 +123,7 @@ tests:
           content: {name: REC_SOURCE, value: gateway}
       - contains:
           path: spec.jobTemplate.spec.template.spec.containers[0].env
-          content: {name: REC_BLUEPRINT, value: ""}
+          content: {name: REC_BLUEPRINT, value: "_gateway"}
       - contains:
           path: spec.jobTemplate.spec.template.spec.containers[0].env
           content: {name: REC_METRIC, value: llm_cost_usd}
@@ -163,6 +163,69 @@ tests:
           value: false
       - isNotNull:
           path: spec.jobTemplate.spec.template.spec.containers[0].resources.limits.memory
+  - it: an initContainer creates the view as the DDL user, whose Secret is in that container alone
+    set:
+      enabled: true
+    template: cronjob.yaml
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].name
+          value: ensure-view
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].command
+          value: [sh, /scripts/ddl.sh]
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content:
+            name: CH_USER
+            valueFrom:
+              secretKeyRef:
+                name: clickhouse-llm-usage-ddl-credentials
+                key: username
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content:
+            name: CH_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: clickhouse-llm-usage-ddl-credentials
+                key: password
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: CH_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: clickhouse-llm-usage-ddl-credentials
+                key: password
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content:
+            name: CH_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: clickhouse-llm-usage-writer-credentials
+                key: password
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].volumeMounts
+          content:
+            name: showback-token
+            mountPath: /var/run/secrets/showback
+            readOnly: true
+  - it: the DDL script creates a definer-security view as CURRENT_USER, over three columns, and logs a missing otel_logs
+    set:
+      enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["ddl.sh"]
+          pattern: 'CREATE VIEW IF NOT EXISTS \$CH_VIEW DEFINER = CURRENT_USER SQL SECURITY DEFINER AS'
+      - notMatchRegex:
+          path: data["ddl.sh"]
+          pattern: 'DEFINER = default'
+      - matchRegex:
+          path: data["ddl.sh"]
+          pattern: 'otel_logs does not exist yet'
   - it: the script reads the token file inside the request function, every time, and never logs it
     set:
       enabled: true
@@ -209,6 +272,20 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "showback"
+  - it: refuses an empty blueprint
+    set:
+      record.blueprint: ""
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "blueprint"
+  - it: refuses a gateway service name that is not a name
+    set:
+      gateway.serviceName: "x' OR 1"
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "serviceName"
   - it: refuses zero lookback windows
     set:
       lookbackWindows: 0

@@ -7,6 +7,41 @@ metadata:
   labels:
     {{- include "krateo-llm-usage-writer.labels" . | nindent 4 }}
 data:
+  ddl.sh: |
+    #!/bin/sh
+    # The initContainer: create the view the writer reads, as the DDL user (CREATE VIEW on the llm_usage database and
+    # SELECT on three columns of otel_logs, nothing else). IF NOT EXISTS: a view that is there is kept, so a pass that
+    # finds it does nothing. The view is DEFINER = CURRENT_USER SQL SECURITY DEFINER: the reader needs no grant on
+    # otel_logs, and the definer is this dedicated user.
+    # Exit 0: the view exists. Exit 4: it could not be created, logged as one JSON line; when otel_logs does not exist
+    # yet (the collectors create it) that is the message, and the next scheduled pass tries again.
+    set -u
+    js() { printf '%s' "$1" | tr -d '\000-\037"\\' | cut -c1-300; }
+    log() {
+      _l=$1; _m=$2; shift 2
+      _x=""
+      for _kv in "$@"; do _x="$_x,$_kv"; done
+      printf '{"time":"%s","level":"%s","msg":"%s","component":"krateo-llm-usage-writer"%s}\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$_l" "$(js "$_m")" "$_x"
+    }
+    S() { printf '"%s":"%s"' "$1" "$(js "$2")"; }
+    ERR=/work/ddl.err   # /work is an emptyDir: the root filesystem is read-only
+    clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --user "$CH_USER" --password="$CH_PASSWORD" --history_file=/dev/null -q "
+      CREATE VIEW IF NOT EXISTS $CH_VIEW DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
+      SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['cost_usd'] AS cost_usd
+      FROM default.otel_logs
+      WHERE ServiceName = '$GATEWAY_SERVICE' AND LogAttributes['cost_usd'] != ''" 2> "$ERR"
+    RC=$?
+    if [ $RC -eq 0 ]; then
+      log info "view ready" "$(S view "$CH_VIEW")"
+      exit 0
+    fi
+    if grep -q 'UNKNOWN_TABLE\|Unknown table\|UNKNOWN_DATABASE' "$ERR"; then
+      log error "otel_logs does not exist yet: the collectors create it; the view is created on a later pass" "$(S view "$CH_VIEW")" "$(S table default.otel_logs)"
+    else
+      log error "creating the view failed" "$(S view "$CH_VIEW")" "$(S error "$(head -c 300 "$ERR")")"
+    fi
+    exit 4
   run.sh: |
     #!/bin/sh
     # One pass: read the last LOOKBACK_WINDOWS complete 5-minute windows of the gateway's priced lines from the
@@ -39,7 +74,7 @@ data:
     iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
 
     CHQ() {
-      clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --user "$CH_USER" --password "$CH_PASSWORD" \
+      clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --user "$CH_USER" --password="$CH_PASSWORD" \
         --history_file=/dev/null "$@"
     }
 
@@ -70,7 +105,7 @@ data:
     RC=$?
     if [ $RC -ne 0 ]; then
       if grep -q 'UNKNOWN_TABLE\|Unknown table\|UNKNOWN_DATABASE' /work/ch.err; then
-        log error "view missing" "$(S view "$CH_VIEW")" "$(S hint "krateo-observability >= 0.1.83 creates it at a ClickHouse start after otel_logs exists")"
+        log error "view missing" "$(S view "$CH_VIEW")" "$(S hint "the initContainer creates it as llm_usage_ddl; krateo-observability >= 0.1.83 provides the user")"
       else
         log error "clickhouse query failed" "$(N exit_code $RC)" "$(S error "$(head -c 300 /work/ch.err)")"
       fi

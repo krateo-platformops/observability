@@ -19,7 +19,34 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- end -}}
 
-{{/* The job's whole configuration, as environment. The script reads nothing else. Credentials from the Secret. */}}
+{{/* ClickHouse login from a Secret reference: the main container gets the reader, the initContainer the DDL user. */}}
+{{- define "krateo-llm-usage-writer.chLogin" -}}
+- name: CH_USER
+  valueFrom:
+    secretKeyRef:
+      name: {{ .name | quote }}
+      key: {{ .usernameKey | quote }}
+- name: CH_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ .name | quote }}
+      key: {{ .passwordKey | quote }}
+{{- end -}}
+
+{{/* The initContainer's whole configuration: the DDL user, the view, the gateway's ServiceName. */}}
+{{- define "krateo-llm-usage-writer.ddlEnv" -}}
+- name: CH_HOST
+  value: {{ .Values.clickhouse.host | quote }}
+- name: CH_PORT
+  value: {{ .Values.clickhouse.port | quote }}
+- name: CH_VIEW
+  value: {{ .Values.clickhouse.view | quote }}
+- name: GATEWAY_SERVICE
+  value: {{ .Values.gateway.serviceName | quote }}
+{{ include "krateo-llm-usage-writer.chLogin" .Values.clickhouse.ddlCredentialsSecret }}
+{{- end -}}
+
+{{/* The main container's whole configuration. The script reads nothing else. The reader's credentials only. */}}
 {{- define "krateo-llm-usage-writer.env" -}}
 - name: CH_HOST
   value: {{ .Values.clickhouse.host | quote }}
@@ -27,16 +54,7 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
   value: {{ .Values.clickhouse.port | quote }}
 - name: CH_VIEW
   value: {{ .Values.clickhouse.view | quote }}
-- name: CH_USER
-  valueFrom:
-    secretKeyRef:
-      name: {{ .Values.clickhouse.credentialsSecret.name | quote }}
-      key: {{ .Values.clickhouse.credentialsSecret.usernameKey | quote }}
-- name: CH_PASSWORD
-  valueFrom:
-    secretKeyRef:
-      name: {{ .Values.clickhouse.credentialsSecret.name | quote }}
-      key: {{ .Values.clickhouse.credentialsSecret.passwordKey | quote }}
+{{ include "krateo-llm-usage-writer.chLogin" .Values.clickhouse.credentialsSecret }}
 - name: SHOWBACK_URL
   value: {{ .Values.showback.url | quote }}
 - name: SHOWBACK_ORG

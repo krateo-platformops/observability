@@ -23,8 +23,8 @@
    - each user's variable reads its own Secret and no other variable reads it;
    - the render fails if an override of containerTemplate.env drops an entry, or points another
      variable at a user's Secret;
-   - extraConfig.startup_scripts holds exactly CREATE DATABASE cmp, CREATE DATABASE llm_usage and the view
-     llm_usage.gateway_cost (behind a condition on otel_logs);
+   - extraConfig.startup_scripts holds exactly CREATE DATABASE cmp and CREATE DATABASE llm_usage (the view is
+     created by krateo-llm-usage-writer's initContainer);
    - every user's rendered `grants` (the chart's, and upstream's app and otelcollector) is
      byte-identical to tests/fixtures/clickhouse-users-grants.json, so a change to one user's grants
      shows up in that file's diff and nobody else's moves with it.
@@ -135,6 +135,10 @@ USERS = {
     # lines. Nothing on otel_logs. tests/llm-usage-writer-docker.py proves the view and the refusals.
     "llm_usage_writer": ("CLICKHOUSE_USER_LLM_USAGE_WRITER_SHA256", "clickhouse-llm-usage-writer-credentials", "batch_reader",
                          {"llm_usage.gateway_cost": "SELECT"}),
+    # The view's definer, and the only user that creates it (the writer chart's initContainer): CREATE VIEW in llm_usage and
+    # SELECT on three columns of otel_logs. One statement.
+    "llm_usage_ddl": ("CLICKHOUSE_USER_LLM_USAGE_DDL_SHA256", "clickhouse-llm-usage-ddl-credentials", "default",
+                      {"llm_usage.*": "CREATE VIEW", "default.otel_logs": "SELECT(TimestampTime, ServiceName, LogAttributes)"}),
     "usage_collector": ("CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256", "clickhouse-usage-collector-credentials",
                         "default", {"cmp.health_records": "INSERT, CREATE TABLE"}),
     # docs/clickhouse-disk-full.md's operator: frees space in the five telemetry tables, nothing else.
@@ -147,14 +151,10 @@ USERS = {
                      {"default.otel_logs": "INSERT"}),
 }
 # The platform creates `cmp` (extraConfig.startup_scripts); usage_collector never can.
-# 0.1.83 adds llm_usage and the view over otel_logs for llm_usage_writer; the view waits for the table (condition).
+# 0.1.83 adds the llm_usage database; the view in it is created by krateo-llm-usage-writer's initContainer, not here.
 STARTUP_SCRIPTS = {"throw_on_error": False,
                    "scripts": [{"query": "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic"},
-                               {"query": "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic"},
-                               {"condition": "SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = 'otel_logs'",
-                                "query": "CREATE VIEW IF NOT EXISTS llm_usage.gateway_cost DEFINER = default SQL SECURITY DEFINER AS "
-                                         "SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['cost_usd'] AS cost_usd "
-                                         "FROM default.otel_logs WHERE ServiceName = 'krateo-agent-gateway' AND LogAttributes['cost_usd'] != ''"}]}
+                               {"query": "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic"}]}
 # cmp-usage-collector's own DDL (internal/health/clickhouse.go TableDDL), for cmp.health_records.
 HEALTH_DDL = ("CREATE TABLE IF NOT EXISTS cmp.health_records ( record_id String, org LowCardinality(String),"
               " tenant LowCardinality(String), blueprint LowCardinality(String), component LowCardinality(String),"
@@ -174,6 +174,8 @@ SHOWBACK_DDL = ("CREATE TABLE IF NOT EXISTS showback.usage_records ( record_id S
 # `default`'s future hash: a Secret and an env variable, no users.default entry yet.
 DEFAULT_PW = ("CLICKHOUSE_USER_DEFAULT_SHA256", "clickhouse-default-password")
 # Single system tables a user may read, per user; never system.* wholesale.
+# The one wildcard grant a chart user may hold: CREATE VIEW in the database that exists for it alone.
+WILDCARD_ALLOWED = {"llm_usage_ddl": {"llm_usage.*"}}
 SYSTEM_GRANTS_ALLOWED = {"hyperdx": {"system.data_skipping_indices"},
                          "chops": {"system.disks", "system.parts", "system.tables"}}
 
@@ -273,9 +275,10 @@ def check_render(root, docs):
         check(one, f"{user}: exactly one grants item, one GRANT statement")
         stmt = g[0]["query"] if g else ""
         got = parse_grant(stmt) or {}
-        check(got == {o: {x.strip() for x in p.split(",")} for o, p in objects.items()},
+        check({o: privset(", ".join(p)) for o, p in got.items()} == {o: privset(p) for o, p in objects.items()},
               f"{user}: grants exactly {sorted(objects)}")
-        bad = [o for o in got if o.endswith(".*") or o == "*" or (o.startswith("system.") and o not in SYSTEM_GRANTS_ALLOWED.get(user, set()))]
+        bad = [o for o in got if (o.endswith(".*") and o not in WILDCARD_ALLOWED.get(user, set())) or o == "*"
+               or (o.startswith("system.") and o not in SYSTEM_GRANTS_ALLOWED.get(user, set()))]
         check(not bad, f"{user}: nothing on *.*, default.* or system.* wholesale ({bad or 'none'})")
         check("GRANT OPTION" not in stmt.upper(), f"{user}: no WITH GRANT OPTION")
         audit_bad = [(o, p) for o, ps in got.items() if o.startswith("default.krateo_audit")
@@ -311,7 +314,7 @@ def check_render(root, docs):
 
     # Nothing about default, app, otelcollector or the clients changes.
     check(spec["settings"].get("extraConfig", {}).get("startup_scripts") == STARTUP_SCRIPTS,
-          "extraConfig.startup_scripts is exactly the cmp and llm_usage databases and the llm_usage.gateway_cost view")
+          "extraConfig.startup_scripts is exactly the cmp and llm_usage databases")
     check(all("CREATE DATABASE" not in (u.get("grants") or [{}])[0].get("query", "").upper()
               for u in users.values() if u.get("grants")),
           "no user is granted CREATE DATABASE")
@@ -479,9 +482,7 @@ def check_usage_collector(port, name, k):
     check(ch(port, "SELECT value FROM system.metrics WHERE metric = 'StartupScriptsExecutionState'") == (True, "1"),
           "[ch] StartupScriptsExecutionState = 1 (Success)")
     # A real table usage_collector must not reach, so a refusal is ACCESS_DENIED, not UNKNOWN_TABLE.
-    # The three columns llm_usage.gateway_cost reads: at the restarts below the view's condition is met.
-    check(ch(port, "CREATE TABLE default.otel_logs (Body String, TimestampTime DateTime, ServiceName LowCardinality(String),"
-                   " LogAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY tuple()")[0],
+    check(ch(port, "CREATE TABLE default.otel_logs (Body String) ENGINE = MergeTree ORDER BY tuple()")[0],
           "[ch] (setup) default.otel_logs exists")
     ok, out = ch(port, "SHOW GRANTS", u, k)
     check((ok, out) == (True, "GRANT INSERT, CREATE TABLE ON cmp.health_records TO usage_collector"),

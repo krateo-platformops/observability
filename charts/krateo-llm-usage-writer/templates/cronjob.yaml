@@ -28,6 +28,28 @@ spec:
           securityContext:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          # Creates the view the writer reads, as the DDL user, before the writer starts. If otel_logs does not exist yet
+          # it logs that and fails; the Job fails, and the next scheduled pass tries again. The DDL user's Secret is
+          # read here and nowhere else in the pod.
+          initContainers:
+            - name: ensure-view
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: [sh, /scripts/ddl.sh]
+              env:
+                {{- include "krateo-llm-usage-writer.ddlEnv" . | nindent 16 }}
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: work
+                  mountPath: /work
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
           containers:
             - name: writer
               image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"

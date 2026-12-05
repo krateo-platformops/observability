@@ -2,19 +2,21 @@
 """A stand-in for showback's POST /v1/usage, for tests/llm-usage-writer-docker.py. Standard library only: it
 runs in a bare python image.
 
-What it copies from krateo-platformops/showback at 0.3.0 (778a4385, internal/handlers/handlers.go and
-internal/store/types.go):
+What it copies from krateo-platformops/showback (0.3.0, 778a4385, internal/handlers/handlers.go and
+internal/store/types.go; the record id as showback >= 0.4.0 derives it, which includes the source):
   - the body is one JSON object or an array of them, and a field showback's UsageRecord does not declare is a 400;
   - Authorization: Bearer <token> is required (401), and the token must be the one in /tok/token at that moment,
     so a client that kept an old token is refused the way a real TokenReview would refuse an expired one;
   - with "validate" on, UsageRecord.Validate: org, tenant, blueprint and metric are required, windowEnd must be after
-    windowStart, quantity must be >= 0. (0.3.0 refuses an empty blueprint; the agreed record has one.)
+    windowStart, quantity must be >= 0. (An empty blueprint is refused, so the record sends `_gateway`.)
+  - a ledger (GET /ledger): every accepted record is stored under its derived id, so a window sent again replaces its record.
 What it adds for the test:
   - /state/scenario.json {"statuses": [...], "validate": bool, "rotate": bool}: the next requests answer these
     statuses in order (202 once the list is empty); with "rotate" the token file is replaced after every request
     that was authorized, the way the kubelet rewrites a projected token;
   - /state/requests.jsonl: one line per request, with the raw body.
 """
+import hashlib
 import json
 import os
 import sys
@@ -24,6 +26,17 @@ TOK, STATE = "/tok/token", "/state"
 FIELDS = {"recordId", "org", "tenant", "blueprint", "resourceId", "metric", "quantity", "unit", "windowStart", "windowEnd",
           "tags", "source"}
 N = [0]
+LEDGER = {}  # id -> record: a record with an id already there REPLACES it (showback's ReplacingMergeTree)
+
+
+def record_id(r):
+    """showback >= 0.4.0: sha256 over (source, org, tenant, blueprint, resourceId, metric, windowStart), NUL-separated."""
+    h = hashlib.sha256()
+    for p in (r.get("source") or "adapter", r.get("org", ""), r.get("tenant", ""), r.get("blueprint", ""), r.get("resourceId", ""),
+              r.get("metric", ""), r.get("windowStart", "")):
+        h.update(p.encode())
+        h.update(b"\0")
+    return h.hexdigest()[:32]
 
 
 def scenario():
@@ -62,6 +75,8 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(b)
 
     def do_GET(self):
+        if self.path == "/ledger":
+            return self.reply(200, LEDGER)
         self.reply(200 if self.path == "/healthz" else 404, {})
 
     def do_POST(self):
@@ -118,6 +133,8 @@ class H(BaseHTTPRequestHandler):
                     return 400, {"error": f"record {i}: windowEnd must be after windowStart"}
                 if not isinstance(r.get("quantity"), (int, float)) or r["quantity"] < 0:
                     return 400, {"error": f"record {i}: quantity must be >= 0"}
+        for r in recs:
+            LEDGER[r.get("recordId") or record_id(r)] = r
         return 202, {"ingested": len(recs)}
 
 

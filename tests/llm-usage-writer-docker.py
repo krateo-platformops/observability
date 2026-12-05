@@ -6,11 +6,13 @@ charts/krateo-observability's users.d YAML and startup_scripts. Run in Docker: C
 runs) with those users, the chart's own client image (clickhouse-client and busybox wget, as the CronJob runs it, as
 uid 65534 on a read-only root) and tests/fixtures/fake-showback.py, which refuses what showback 0.3.0 refuses.
 
-  1. ClickHouse access. Before otel_logs exists the view is skipped without an error and the writer says the view is
-     missing (exit 4). With otel_logs and rows in it, every user's row count on otel_logs, and their SHOW GRANTS, are
-     taken; the server restarts (what creates the view); they are taken again and must be identical. The view is
-     created WITH `SQL SECURITY DEFINER`; llm_usage_writer's SHOW GRANTS is exactly one line, SELECT on the view; it
-     reads the view, cannot read otel_logs (497), nor a column the view does not expose, nor write.
+  1. ClickHouse access. With no otel_logs the chart's initContainer script (ddl.sh) logs one structured error and exits
+     4, creates nothing, and the writer says the view is missing (exit 4). Once otel_logs exists, with rows in it, every
+     user's row count on otel_logs and their SHOW GRANTS are taken; the next init creates the view (no ClickHouse
+     restart); they are taken again and must be identical. The view is `DEFINER = llm_usage_ddl SQL SECURITY DEFINER`.
+     llm_usage_ddl's SHOW GRANTS is exactly CREATE VIEW on llm_usage.* and SELECT on three columns of otel_logs, and it
+     is refused everything else; llm_usage_writer's SHOW GRANTS is exactly one line, SELECT on the view; it reads the
+     view, cannot read otel_logs (497), nor a column the view does not expose, nor write.
   2. The records. One batch, exact body, one record per (owner, window), sums per owner per window, a quote and a
      non-ASCII character in an owner, no record id; lines of another service, unpriced lines, an unusable cost
      (text, negative, nan), the open window and the windows older than 6 are not in any record; owner-less lines are
@@ -47,6 +49,7 @@ PID = os.getpid()
 NET, CH_NAME, FAKE_NAME = f"llm-writer-net-{PID}", f"llm-writer-ch-{PID}", f"llm-writer-fake-{PID}"
 FAKE_ALIAS = "showback-fake"
 
+DDL_GRANT = "GRANT CREATE VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes) ON default.otel_logs"
 failures = []
 
 
@@ -123,7 +126,7 @@ LONELY_NOW = ts(2026, 12, 1, 10, 7, 30)
 ROWS += [line("2026-12-01 10:01:10.000000000", "", "0.4"), line("2026-12-01 10:02:10.000000000", None, "0.6")]
 
 
-def rec(tenant, ws, qty, blueprint="", org="default"):
+def rec(tenant, ws, qty, blueprint="_gateway", org="default"):
     return {"org": org, "tenant": tenant, "blueprint": blueprint, "metric": "llm_cost_usd", "quantity": qty, "unit": "USD",
             "windowStart": iso(ws), "windowEnd": iso(ws + 300), "source": "gateway"}
 
@@ -148,8 +151,10 @@ def main():
     chart_docs = helm(WRITER, "--set", "enabled=true")
     cm = next(d for d in chart_docs if d["kind"] == "ConfigMap")
     cj = next(d for d in chart_docs if d["kind"] == "CronJob")
-    container = cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]
+    podspec = cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+    container, init = podspec["containers"][0], podspec["initContainers"][0]
     image = container["image"]
+    ddl_env = {e["name"]: e["value"] for e in init["env"] if "value" in e}
     base_env = {e["name"]: e["value"] for e in container["env"] if "value" in e}
     obs = helm("charts/krateo-observability")
     chc = next(d for d in obs if d["kind"] == "ClickHouseCluster")
@@ -157,6 +162,8 @@ def main():
     startup = chc["spec"]["settings"]["extraConfig"]["startup_scripts"]
     check("llm_usage_writer" in euc["users"] and len(euc["users"]["llm_usage_writer"]["grants"]) == 1,
           "krateo-observability renders user llm_usage_writer with exactly one grants item")
+    check("llm_usage_ddl" in euc["users"] and euc["users"]["llm_usage_ddl"]["grants"] == [{"query": DDL_GRANT}],
+          "krateo-observability renders user llm_usage_ddl with exactly one grants item, the one statement")
     check(base_env["CH_VIEW"] == "llm_usage.gateway_cost" and "llm_usage.gateway_cost" in euc["users"]["llm_usage_writer"]["grants"][0]["query"],
           "the writer chart reads the view the user is granted")
 
@@ -169,6 +176,9 @@ def main():
     script = cfg / "run.sh"
     script.write_text(cm["data"]["run.sh"])
     os.chmod(script, 0o755)
+    ddl_script = cfg / "ddl.sh"
+    ddl_script.write_text(cm["data"]["ddl.sh"])
+    os.chmod(ddl_script, 0o755)
     pws = {u: secrets.token_urlsafe(24) for u in chusers.USERS}
     pws["default"] = secrets.token_urlsafe(24)
     usersd, configd, envfile = cfg / "users.yaml", cfg / "config.yaml", cfg / "env"
@@ -189,6 +199,11 @@ def main():
         f.write("CH_USER=llm_usage_writer\n")
         f.write(f"CH_PASSWORD={pws['llm_usage_writer']}\n")
     os.chmod(wenv, 0o644)  # read by docker, not by the container's user; a throwaway value
+    denv = cfg / "ddl.env"
+    fd = os.open(denv, os.O_WRONLY | os.O_CREAT, 0o644)
+    with os.fdopen(fd, "w") as f:
+        f.write("CH_USER=llm_usage_ddl\n")
+        f.write(f"CH_PASSWORD={pws['llm_usage_ddl']}\n")
 
     port = free_port()
     fake_port = free_port()
@@ -241,6 +256,23 @@ def main():
             txt = (state / "requests.jsonl").read_text()
             return [json.loads(l) for l in txt.splitlines() if l.strip()]
 
+        def run_ddl():
+            """The initContainer: the chart's ddl.sh, the DDL user's credentials only, no showback token, read-only root."""
+            seq[0] += 1
+            cmd = ["docker", "run", "--rm", "--name", f"llm-writer-ddl-{PID}-{seq[0]}", "--network", NET, "--user", "65534",
+                   "--read-only", "--tmpfs", "/work:rw,mode=1777", "--env-file", str(denv),
+                   "-v", f"{ddl_script}:/scripts/ddl.sh:ro", "-e", "CH_HOST=llm-ch", "-e", "CH_PORT=9000"]
+            for k in ("CH_VIEW", "GATEWAY_SERVICE"):
+                cmd += ["-e", f"{k}={ddl_env[k]}"]
+            r = subprocess.run(cmd + [image, "sh", "/scripts/ddl.sh"], capture_output=True, text=True, timeout=180)
+            logs = []
+            for l in r.stdout.splitlines():
+                try:
+                    logs.append(json.loads(l))
+                except ValueError:
+                    logs.append({"unparsed": l})
+            return r.returncode, logs, r.stderr
+
         def run_writer(now=NOW, **env):
             seq[0] += 1
             name = f"llm-writer-run-{PID}-{seq[0]}"
@@ -264,12 +296,18 @@ def main():
 
         # ----------------------------------------------------------------------- 1. ClickHouse access --
         check(ch(port, "SELECT value FROM system.metrics WHERE metric = 'StartupScriptsExecutionState'") == (True, "1"),
-              "[ch] startup scripts succeeded on a server with no otel_logs (the view's condition skipped it)")
+              "[ch] startup scripts succeeded on a server with no otel_logs")
         check(ch(port, "SELECT engine FROM system.databases WHERE name = 'llm_usage'") == (True, "Atomic"),
               "[ch] database llm_usage exists (Atomic)")
-        check(ch(port, "EXISTS TABLE llm_usage.gateway_cost") == (True, "0"), "[ch] no view yet: otel_logs does not exist")
+        check(ch(port, "EXISTS TABLE llm_usage.gateway_cost") == (True, "0"), "[ch] no view yet: nothing at ClickHouse start creates it")
         check(not chusers.server_errors(chusers.server_log(CH_NAME) or ["unreadable"]),
-              "[ch] no server <Error> at that start (the skipped view is not an error)")
+              "[ch] no server <Error> at that start")
+        # The initContainer with no otel_logs: it logs that, as JSON, and fails; the view does not exist; the writer would not run.
+        rc, logs, err = run_ddl()
+        check(rc == 4 and len(logs) == 1 and logs[0].get("level") == "error" and "otel_logs does not exist yet" in logs[0].get("msg", "")
+              and not logs[0].get("unparsed"),
+              f"INIT with no otel_logs: one structured error line 'otel_logs does not exist yet', exit 4 ({rc}, {[l.get('msg') for l in logs]})")
+        check(ch(port, "EXISTS TABLE llm_usage.gateway_cost") == (True, "0"), "[ch] the failed init created nothing")
         set_token("tok-1")
         set_scenario()
         rc, logs, err = run_writer()
@@ -286,7 +324,7 @@ def main():
 
         all_users = {**{u: k for u, k in pws.items() if u != "default"}, "default": "",
                      **{u: euc["users"][u]["password"] for u in ("app", "otelcollector")}}
-        pre = {u: u for u in all_users if u != "llm_usage_writer"}
+        pre = {u: u for u in all_users if u not in ("llm_usage_writer", "llm_usage_ddl")}
 
         def snapshot():
             return {u: (ch(port, "SELECT count() FROM default.otel_logs", u, all_users[u]),
@@ -300,25 +338,47 @@ def main():
         check(ch(port, "SELECT count() FROM default.otel_logs", "llm_usage_writer", pws["llm_usage_writer"]) == (False, "497"),
               "[ch] before the restart, llm_usage_writer cannot count otel_logs (497)")
 
-        subprocess.run(["docker", "restart", CH_NAME], check=True, capture_output=True)
-        check(wait_ready(port), "[ch] ClickHouse answered after the restart that creates the view")
-        check(ch(port, "SELECT value FROM system.metrics WHERE metric = 'StartupScriptsExecutionState'") == (True, "1"),
-              "[ch] startup scripts succeeded with otel_logs present")
-        check(not chusers.server_errors(chusers.server_log(CH_NAME) or ["unreadable"]), "[ch] no server <Error> at that start")
-        check(ch(port, "EXISTS TABLE llm_usage.gateway_cost") == (True, "1"), "[ch] the view exists after the restart")
+        # No ClickHouse restart: the next scheduled pass's initContainer builds the view, and the writer then posts.
+        rc, logs, err = run_ddl()
+        check(rc == 0 and [l.get("msg") for l in logs] == ["view ready"], f"INIT once otel_logs exists: the view is created, exit 0 ({rc}, {[l.get('msg') for l in logs]})")
+        rc, logs, err = run_ddl()
+        check(rc == 0, "INIT again: IF NOT EXISTS, exit 0")
+        check(ch(port, "EXISTS TABLE llm_usage.gateway_cost") == (True, "1"), "[ch] the view exists, with no ClickHouse restart")
         ok, show = ch(port, "SHOW CREATE VIEW llm_usage.gateway_cost")
         flat = " ".join(show.replace("\\n", " ").split())
-        check(ok and "DEFINER = default SQL SECURITY DEFINER" in flat, "[ch] the view is DEFINER = default SQL SECURITY DEFINER")
+        check(ok and "DEFINER = llm_usage_ddl SQL SECURITY DEFINER" in flat and "DEFINER = default" not in flat,
+              "[ch] the view is DEFINER = llm_usage_ddl SQL SECURITY DEFINER (not default)")
         print("     " + flat[:420])
         check(ok and "TimestampTime" in flat and "owner" in flat and "cost_usd" in flat and "Body" not in flat.split("AS SELECT")[-1].split("FROM")[0],
               "[ch] the view selects TimestampTime, owner, cost_usd and nothing else")
 
         s1 = snapshot()
-        check(s1 == s0, f"[ch] every pre-existing user's otel_logs row count AND SHOW GRANTS are unchanged by the view and the new user ({len(s0)} users)")
+        check(s1 == s0, f"[ch] every pre-existing user's otel_logs row count AND SHOW GRANTS are unchanged by the view and the two new users ({len(s0)} users)")
         for u in sorted(s0):
             if s1[u] != s0[u]:
                 print(f"     {u}: before {s0[u]} after {s1[u]}")
 
+        # The DDL user: its grants are EXACTLY the one statement, and it can do nothing else.
+        d, dk = "llm_usage_ddl", pws["llm_usage_ddl"]
+        ok, out = ch(port, "SHOW GRANTS", d, dk)
+        check(ok and sorted(out.splitlines()) == sorted(["GRANT CREATE VIEW ON llm_usage.* TO llm_usage_ddl",
+                                                         "GRANT SELECT(LogAttributes, ServiceName, TimestampTime) ON default.otel_logs TO llm_usage_ddl"]),
+              f"[ch] llm_usage_ddl: SHOW GRANTS is exactly CREATE VIEW on llm_usage.* and SELECT on three columns of otel_logs ({out.splitlines()})")
+        for g, want in (("CREATE VIEW ON llm_usage.*", "1"), ("SELECT(TimestampTime) ON default.otel_logs", "1"),
+                        ("SELECT(LogAttributes) ON default.otel_logs", "1"), ("SELECT(ServiceName) ON default.otel_logs", "1"),
+                        ("SELECT(Body) ON default.otel_logs", "0"), ("SELECT(TraceId) ON default.otel_logs", "0"),
+                        ("SELECT ON default.otel_logs", "0"), ("SELECT ON default.otel_traces", "0"), ("CREATE VIEW ON default.*", "0"),
+                        ("CREATE TABLE ON llm_usage.*", "0"), ("CREATE DATABASE ON *.*", "0"), ("DROP VIEW ON llm_usage.*", "0"),
+                        ("INSERT ON default.otel_logs", "0"), ("SELECT ON system.query_log", "0"), ("SELECT ON default.krateo_audit", "0")):
+            check(ch(port, f"CHECK GRANT {g}", d, dk) == (True, want), f"[ch] llm_usage_ddl: CHECK GRANT {g} = {want}")
+        for sql, what in (("SELECT Body FROM default.otel_logs LIMIT 1", "reading Body"), ("SELECT count() FROM default.otel_logs", "count() over the whole table"),
+                          ("CREATE VIEW default.v AS SELECT TimestampTime FROM default.otel_logs", "a view outside llm_usage"),
+                          ("CREATE VIEW llm_usage.v2 AS SELECT Body FROM default.otel_logs", "a view reading a column it has no grant on"),
+                          ("CREATE DATABASE other", "CREATE DATABASE"), ("DROP VIEW llm_usage.gateway_cost", "DROP VIEW"),
+                          ("CREATE VIEW llm_usage.v3 DEFINER = default SQL SECURITY DEFINER AS SELECT TimestampTime FROM default.otel_logs", "a view defined as `default`")):
+            got = ch(port, sql, d, dk)
+            check(got[0] is False and got[1] in ("497", "164"), f"[ch] llm_usage_ddl refused ({got[1]}): {what}")
+        check(ch(port, "EXISTS TABLE llm_usage.v2") == (True, "0") and ch(port, "EXISTS TABLE llm_usage.v3") == (True, "0"), "[ch] and nothing was created by them")
         u, k = "llm_usage_writer", pws["llm_usage_writer"]
         check(ch(port, "SHOW GRANTS", u, k) == (True, "GRANT SELECT ON llm_usage.gateway_cost TO llm_usage_writer"),
               "[ch] llm_usage_writer: SHOW GRANTS is exactly one line, SELECT on llm_usage.gateway_cost")
@@ -366,8 +426,8 @@ def main():
         by = {(r["tenant"], r["windowStart"]): r["quantity"] for r in parsed}
         check(by.get(("alice", iso(T + 1500))) == 0.35 and by.get(("bob", iso(T + 1500))) == 1.5 and by.get(("alice", iso(T + 1200))) == 0.25,
               "pass 1: sums per owner per window (alice 0.1+0.2+0.05 = 0.35, bob 1.5, alice's 09:55 line 0.25 without the three unusable ones)")
-        check(all(r["blueprint"] == "" and r["source"] == "gateway" and r["metric"] == "llm_cost_usd" and r["unit"] == "USD" for r in parsed),
-              "pass 1: source gateway, blueprint '', metric llm_cost_usd, unit USD")
+        check(all(r["blueprint"] == "_gateway" and r["source"] == "gateway" and r["metric"] == "llm_cost_usd" and r["unit"] == "USD" for r in parsed),
+              "pass 1: source gateway, blueprint _gateway, metric llm_cost_usd, unit USD")
         check(all(r["windowStart"] != "" and r["windowEnd"] > r["windowStart"] for r in parsed)
               and all(int(r["windowStart"][14:16]) % 5 == 0 and r["windowStart"].endswith(":00Z") for r in parsed),
               "pass 1: windows are 5-minute UTC boundaries")
@@ -439,16 +499,35 @@ def main():
         check(rc == 1 and not requests_seen() and any(l.get("msg") == "retries exhausted" for l in logs),
               "no token file: retryable, nothing is sent, exit 1")
         set_token("tok-300")
+        # As showback >= 0.4.0 validates (a non-empty blueprint and org), with the chart's defaults: accepted.
         set_scenario(validate=True)
         rc, logs, err = run_writer()
-        rq = requests_seen()
-        check(rc == 3 and [r["status"] for r in rq] == [400] and json.loads(rq[0]["body"])[0]["blueprint"] == "",
-              "OPEN QUESTION, as the fake models showback 0.3.0: Validate refuses the agreed blueprint '' (400, not retried, exit 3)")
+        check(rc == 0 and [r["status"] for r in requests_seen()] == [202], "with the chart's defaults the fake's validation accepts the batch")
+        # An empty blueprint is refused by showback; the chart's schema never lets the job send one.
         set_scenario(validate=True)
-        rc, logs, err = run_writer(REC_BLUEPRINT="llm-gateway")
-        reqs = requests_seen()
-        check(rc == 0 and reqs and all(r["blueprint"] == "llm-gateway" for r in json.loads(reqs[-1]["body"])),
-              "with record.blueprint set, the same batch passes 0.3.0's validation")
+        rc, logs, err = run_writer(REC_BLUEPRINT="")
+        rq = requests_seen()
+        check(rc == 3 and [r["status"] for r in rq] == [400], "an empty blueprint is a 400, not retried, exit 3 (the schema refuses it before it can be sent)")
+        # The ledger: a window sent again REPLACES its record (the id includes the source), and a late line corrects it.
+        def ledger():
+            return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{fake_port}/ledger", timeout=5).read())
+        before = ledger()
+        check(len(before) == 6 and len({r["windowStart"] + r["tenant"] for r in before.values()}) == 6,
+              f"the ledger holds one record per (owner, window) over all passes so far, none twice ({len(before)})")
+        check(ch(port, "INSERT INTO default.otel_logs (Timestamp, ServiceName, SeverityText, Body, LogAttributes) FORMAT JSONEachRow\n"
+                 + json.dumps(line(W("10:03", 30), "alice", "1.0")))[0], "[ch] (setup) a late line for alice in 10:00")
+        set_scenario(validate=True)
+        rc, logs, err = run_writer()
+        after = ledger()
+        mine = {i: r for i, r in after.items() if r["tenant"] == "alice" and r["windowStart"] == iso(T + 1500)}
+        check(rc == 0 and len(after) == len(before) and len(mine) == 1 and next(iter(mine.values()))["quantity"] == 1.35,
+              f"a late line corrects its window: same ids, alice 10:00 is now 1.35, nothing added ({len(before)} -> {len(after)})")
+        # The id includes the source: the same window under another source is a different record, not a replacement.
+        other = {**next(iter(mine.values())), "source": "other"}
+        req = urllib.request.Request(f"http://127.0.0.1:{fake_port}/v1/usage", data=json.dumps([other]).encode(), method="POST",
+                                     headers={"Authorization": "Bearer " + (tok / "token").read_text().strip(), "Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=5)
+        check(len(ledger()) == len(after) + 1, "the same window under another source is its own record (the id includes the source)")
     finally:
         for kind, name in reversed(started):
             if kind == "ctr":
