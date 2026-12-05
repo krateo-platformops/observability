@@ -34,14 +34,14 @@ What it holds:
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
   6. With --old: against the previous release's render (0.1.79), at the default values the KeeperCluster and
-     MongoDBCommunity specs are IDENTICAL, no object is removed, the only objects added are the two Secrets of
-     krateo-llm-usage-writer's ClickHouse users, no workload changes, no existing Secret gains or loses a key
+     MongoDBCommunity specs are IDENTICAL, no object is removed, the only objects added are the three Secrets of
+     krateo-llm-usage-writer's two ClickHouse users (0.1.83) and the showback service's (0.1.84), no workload changes, no existing Secret gains or loses a key
      (Secrets are never printed; only their names), the one object that differs is the ClickHouseCluster, and its
-     spec equals the OLD spec plus exactly 0.1.83's intended change (two password variables, users llm_usage_writer
-     and llm_usage_ddl with their one grant each, the startup script that creates the llm_usage database): the
+     spec equals the OLD spec plus exactly 0.1.83's and 0.1.84's intended change (three password variables, users llm_usage_writer,
+     llm_usage_ddl and showback_app with their one grant each, the startup script that creates the llm_usage database): the
      expected edit is applied to the old spec and the new one must equal the result, so any other drift fails.
      Control: with defaultAlerts.containerLogs=false the same comparison reports exactly the core container-log
-     Alerts removed. This is release 0.1.83's own claim: the step that runs it names the old commit.
+     Alerts removed. This is releases 0.1.83's and 0.1.84's own claim (0.1.83 was never published): the step that runs it names the old commit.
 """
 import argparse
 import json
@@ -56,9 +56,13 @@ APP_TAG = "2.46.0"
 CONTAINER_LOG_ALERTS = ["sre-alert-provider-stalled", "sre-app-out-of-memory", "sre-app-panic", "sre-certificate-expiry-warning",
                         "sre-incident-checks-unknown", "sre-krateo-composition-reconcile-error", "sre-rest-controller-vendor-5xx",
                         "sre-rest-controller-vendor-5xx-persistent"]
-LLM_SECRETS = ["clickhouse-llm-usage-ddl-credentials", "clickhouse-llm-usage-writer-credentials"]
+LLM_SECRETS = ["clickhouse-llm-usage-ddl-credentials", "clickhouse-llm-usage-writer-credentials", "clickhouse-showback-credentials"]  # 0.1.83's two and 0.1.84's one
 LLM_ENV = [("CLICKHOUSE_USER_LLM_USAGE_WRITER_SHA256", "clickhouse-llm-usage-writer-credentials"),
            ("CLICKHOUSE_USER_LLM_USAGE_DDL_SHA256", "clickhouse-llm-usage-ddl-credentials")]
+SHOWBACK_SECRET = "clickhouse-showback-credentials"
+SHOWBACK_ENV = ("CLICKHOUSE_USER_SHOWBACK_APP_SHA256", SHOWBACK_SECRET)
+SHOWBACK_GRANT = ("GRANT CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, SELECT, INSERT, OPTIMIZE, "
+                  "ALTER MODIFY TTL, dictGet, SYSTEM VIEWS ON showback.*, SYSTEM RELOAD DICTIONARY ON *.*")
 LLM_USERS = {"llm_usage_writer": "GRANT SELECT ON llm_usage.gateway_cost",
              "llm_usage_ddl": "GRANT CREATE VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes) ON default.otel_logs"}
 failures = []
@@ -255,16 +259,16 @@ def main():
                 + sorted(k for k in n if k[0] == "Secret" and k not in o)
             return changed, gone, new, sec
 
-        # 0.1.83's own intended change, and nothing else, at the default values: the ClickHouseCluster spec gains the two
-        # users of krateo-llm-usage-writer (llm_usage_writer, llm_usage_ddl), their two password variables and the startup
-        # script that creates the llm_usage database; two Secrets (one per user, the usual keys) are added. The expected
+        # 0.1.83's and 0.1.84's own intended change, and nothing else, at the default values: the ClickHouseCluster spec gains the two
+        # users of krateo-llm-usage-writer (llm_usage_writer, llm_usage_ddl) and the showback service's showback_app, their three
+        # password variables and the startup script that creates the llm_usage database; three Secrets (one per user, the usual keys) are added. The expected
         # edit is applied to the OLD spec, and the NEW spec must equal the result: any other drift, in any key, fails.
         changed, gone, new, sec = compare(old_docs, docs)
         names = lambda ks: [f"{k[0]}/{k[2]}" for k in ks]
         print(f"     changed (Secrets compared by key only): {names(changed)}  removed: {names(gone)}  added: {names(new)}")
         check(not gone, f"no object removed ({names(gone)})")
         check(sorted(k[2] for k in new) == sorted(LLM_SECRETS) and all(k[0] == "Secret" for k in new),
-              f"the only objects added are the two Secrets {LLM_SECRETS} ({names(new)})")
+              f"the only objects added are the three Secrets {LLM_SECRETS} ({names(new)})")
         check([k[0] for k in changed] == ["ClickHouseCluster"], f"the only object that differs is the ClickHouseCluster ({names(changed)})")
         workloads = [k for k in changed if k[0] in ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob")]
         check(workloads == [], f"no workload changes, HyperDX's Deployment included ({names(workloads)})")
@@ -274,11 +278,11 @@ def main():
         import copy
         want = copy.deepcopy(spec(old_docs, "ClickHouseCluster"))
         want["containerTemplate"]["env"] += [
-            {"name": var, "valueFrom": {"secretKeyRef": {"name": sec_name, "key": "password_sha256_hex"}}} for var, sec_name in LLM_ENV]
+            {"name": var, "valueFrom": {"secretKeyRef": {"name": sec_name, "key": "password_sha256_hex"}}} for var, sec_name in LLM_ENV + [SHOWBACK_ENV]]
         wu = want["settings"]["extraUsersConfig"]["users"]
         got_users = spec(docs, "ClickHouseCluster")["settings"]["extraUsersConfig"]["users"]
-        check(sorted(set(got_users) - set(wu)) == ["llm_usage_ddl", "llm_usage_writer"], "the users added are exactly llm_usage_ddl and llm_usage_writer")
-        for u, grant in LLM_USERS.items():
+        check(sorted(set(got_users) - set(wu)) == ["llm_usage_ddl", "llm_usage_writer", "showback_app"], "the users added are exactly llm_usage_ddl, llm_usage_writer and showback_app")
+        for u, grant in {**LLM_USERS, "showback_app": SHOWBACK_GRANT}.items():
             check((got_users.get(u) or {}).get("grants") == [{"query": grant}], f"{u}: ONE grants item, exactly {grant!r}")
             wu[u] = got_users.get(u)  # its other keys (hash variable, profile) are checked by tests/clickhouse-users-docker.py
         ex = want["settings"].setdefault("extraConfig", {}).setdefault("startup_scripts", {"throw_on_error": False, "scripts": []})
@@ -294,7 +298,7 @@ def main():
         if check(rc == 0, "control: containerLogs=false renders" + ("" if rc == 0 else f": {err[:300]}")):
             c_changed, c_gone, c_new, c_sec = compare(old_docs, off_docs)
             check(sorted(k[2] for k in c_gone) == sorted(CONTAINER_LOG_ALERTS) and all(k[0] == "Alert" for k in c_gone) and sorted(k[2] for k in c_new) == sorted(LLM_SECRETS) and [k[0] for k in c_changed] == ["ClickHouseCluster"],
-                  f"control: with containerLogs=false the comparison reports exactly the {len(CONTAINER_LOG_ALERTS)} core container-log Alerts removed, besides 0.1.83's own change ({names(c_gone)})")
+                  f"control: with containerLogs=false the comparison reports exactly the {len(CONTAINER_LOG_ALERTS)} core container-log Alerts removed, besides 0.1.83's and 0.1.84's own change ({names(c_gone)})")
 
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0

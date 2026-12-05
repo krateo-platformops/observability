@@ -23,6 +23,8 @@
    - each user's variable reads its own Secret and no other variable reads it;
    - the render fails if an override of containerTemplate.env drops an entry, or points another
      variable at a user's Secret;
+   - showback_app (0.1.84): one statement, SHOW GRANTS exactly it, and in docker it creates database showback, a table,
+     a dictionary and works in them and is refused everything else (check_showback_app);
    - extraConfig.startup_scripts holds exactly CREATE DATABASE cmp and CREATE DATABASE llm_usage (the view is
      created by krateo-llm-usage-writer's initContainer);
    - every user's rendered `grants` (the chart's, and upstream's app and otelcollector) is
@@ -140,6 +142,12 @@ USERS = {
     # SELECT on three columns of otel_logs. One statement.
     "llm_usage_ddl": ("CLICKHOUSE_USER_LLM_USAGE_DDL_SHA256", "clickhouse-llm-usage-ddl-credentials", "default",
                       {"llm_usage.*": "CREATE VIEW", "default.otel_logs": "SELECT(TimestampTime, ServiceName, LogAttributes)"}),
+    # The showback service's own user (0.1.84), in place of `default`. One statement; SYSTEM RELOAD DICTIONARY is ON *.* because
+    # ClickHouse refuses it on a database (INVALID_GRANT, proven in check_showback_app). check_showback_app proves what it can do.
+    "showback_app": ("CLICKHOUSE_USER_SHOWBACK_APP_SHA256", "clickhouse-showback-credentials", "default",
+                     {"showback.*": "CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, SELECT, INSERT, OPTIMIZE,"
+                                    " ALTER MODIFY TTL, dictGet, SYSTEM VIEWS",
+                      "*.*": "SYSTEM RELOAD DICTIONARY"}),
     "usage_collector": ("CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256", "clickhouse-usage-collector-credentials",
                         "default", {"cmp.health_records": "INSERT, CREATE TABLE"}),
     # docs/clickhouse-disk-full.md's operator: frees space in the five telemetry tables, nothing else.
@@ -172,11 +180,13 @@ SHOWBACK_DDL = ("CREATE TABLE IF NOT EXISTS showback.usage_records ( record_id S
                 " ingested_at DateTime64(3, 'UTC') DEFAULT now64(3)) ENGINE = ReplacingMergeTree(ingested_at)"
                 " PARTITION BY toYYYYMM(window_start)"
                 " ORDER BY (org, tenant, blueprint, metric, resource_id, window_start, record_id)")
+SHOWBACK_GRANT = ("GRANT CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, SELECT, INSERT, OPTIMIZE,"
+                  " ALTER MODIFY TTL, dictGet, SYSTEM VIEWS ON showback.*, SYSTEM RELOAD DICTIONARY ON *.*")
 # `default`'s future hash: a Secret and an env variable, no users.default entry yet.
 DEFAULT_PW = ("CLICKHOUSE_USER_DEFAULT_SHA256", "clickhouse-default-password")
 # Single system tables a user may read, per user; never system.* wholesale.
 # The one wildcard grant a chart user may hold: CREATE VIEW in the database that exists for it alone.
-WILDCARD_ALLOWED = {"llm_usage_ddl": {"llm_usage.*"}}
+WILDCARD_ALLOWED = {"llm_usage_ddl": {"llm_usage.*"}, "showback_app": {"showback.*", "*.*"}}
 SYSTEM_GRANTS_ALLOWED = {"hyperdx": {"system.data_skipping_indices"},
                          "chops": {"system.disks", "system.parts", "system.tables"}}
 
@@ -317,8 +327,10 @@ def check_render(root, docs):
     check(spec["settings"].get("extraConfig", {}).get("startup_scripts") == STARTUP_SCRIPTS,
           "extraConfig.startup_scripts is exactly the cmp and llm_usage databases")
     check(all("CREATE DATABASE" not in (u.get("grants") or [{}])[0].get("query", "").upper()
-              for u in users.values() if u.get("grants")),
-          "no user is granted CREATE DATABASE")
+              for n_, u in users.items() if u.get("grants") and n_ != "showback_app"),
+          "no user but showback_app is granted CREATE DATABASE")
+    check(((users.get("showback_app") or {}).get("grants") or [{}])[0].get("query") == SHOWBACK_GRANT,
+          "showback_app: the one grants item is exactly the statement the showback team proved minimal")
     # exec_reader has no password, so its network limit is its only door: pinned whole.
     check(users.get("exec_reader") == {"no_password": True, "networks": {"ip": ["127.0.0.1", "::1"]}, "profile": "exec_reader",
                                        "grants": [{"query": "GRANT SELECT ON default.*, SELECT ON system.*, SHOW ACCESS ON *.*"}]},
@@ -678,6 +690,106 @@ def check_analyst_contract(port, name, k):
           f"[ch] {u}: reads showback.usage_records after the restart")
 
 
+def check_showback_app(port, k):
+    """showback_app (0.1.84) against a server where `showback` does not exist yet: it creates the database and everything in it,
+    and is refused everything else. Runs after check_analyst_contract, which leaves showback behind; this drops it first (as
+    the admin) and again at the end."""
+    u = "showback_app"
+    check(ch(port, "DROP DATABASE IF EXISTS showback SYNC")[0], "[ch] (setup) showback is dropped, so showback_app creates it")
+    # What the other tables are, so a refusal is ACCESS_DENIED and never UNKNOWN_TABLE.
+    check(ch(port, "SELECT count() FROM system.tables WHERE database = 'default' AND name IN ('otel_logs', 'krateo_audit')") == (True, "2"),
+          "[ch] (setup) default.otel_logs and default.krateo_audit exist")
+    check(ch(port, "CREATE TABLE llm_usage.t (x UInt8) ENGINE = MergeTree ORDER BY x")[0], "[ch] (setup) llm_usage.t (llm_usage is the startup script's database)")
+    check(ch(port, "CREATE DICTIONARY default.other_dct (x UInt8) PRIMARY KEY x SOURCE(CLICKHOUSE(TABLE 't' DB 'llm_usage')) LAYOUT(FLAT()) LIFETIME(0)")[0],
+          "[ch] (setup) default.other_dct, a dictionary outside showback")
+    ok, out = ch(port, "SHOW GRANTS", u, k)
+    lines = sorted(out.splitlines()) if ok else [out]
+    want = sorted(["GRANT CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, SELECT, INSERT, OPTIMIZE,"
+                   " ALTER TTL, dictGet, SYSTEM VIEWS ON showback.* TO showback_app",
+                   "GRANT SYSTEM RELOAD DICTIONARY ON *.* TO showback_app"])
+    norm = lambda ls: sorted(re.sub(r"^GRANT (.+?) ON ", lambda m: "GRANT " + ", ".join(sorted(privset(m.group(1)))) + " ON ", l) for l in ls)
+    check(ok and norm(lines) == norm(want),
+          f"[ch] {u}: SHOW GRANTS is exactly the one statement (showback.* privileges, and SYSTEM RELOAD DICTIONARY ON *.*) ({len(lines)} lines)")
+    # Scoping the reload to the database is refused by this server version: why the statement carries ON *.*.
+    check(ch(port, "CREATE USER IF NOT EXISTS scope_probe NOT IDENTIFIED")[0], "[ch] (setup) a probe user")
+    check(ch(port, "GRANT SYSTEM RELOAD DICTIONARY ON showback.* TO scope_probe") == (False, "509"),
+          "[ch] SYSTEM RELOAD DICTIONARY ON showback.* is refused by this server (509 INVALID_GRANT): the privilege is global-only")
+    check(ch(port, "DROP USER IF EXISTS scope_probe")[0], "[ch] (setup) the probe user is dropped")
+    # What it can do.
+    steps = [
+        ("CREATE DATABASE showback", "CREATE DATABASE showback"),
+        ("CREATE TABLE showback.t (k UInt64, v String, d DateTime DEFAULT now()) ENGINE = MergeTree ORDER BY k", "CREATE TABLE"),
+        ("INSERT INTO showback.t (k, v) VALUES (1, 'a'), (2, 'b')", "INSERT"),
+        ("SELECT count() FROM showback.t", "SELECT"),
+        ("OPTIMIZE TABLE showback.t FINAL", "OPTIMIZE"),
+        ("ALTER TABLE showback.t MODIFY TTL d + INTERVAL 30 DAY", "ALTER MODIFY TTL"),
+        ("CREATE DICTIONARY showback.dct (k UInt64, v String) PRIMARY KEY k"
+         " SOURCE(CLICKHOUSE(TABLE 't' DB 'showback')) LAYOUT(FLAT()) LIFETIME(0)", "CREATE DICTIONARY"),
+        ("SELECT dictGet('showback.dct', 'v', toUInt64(1))", "dictGet"),
+        ("SYSTEM RELOAD DICTIONARY showback.dct", "SYSTEM RELOAD DICTIONARY"),
+        ("CREATE TABLE showback.t2 (x UInt8) ENGINE = MergeTree ORDER BY x", "a second table"),
+        ("DROP TABLE showback.t2", "DROP TABLE"),
+    ]
+    for sql, what in steps:
+        got = ch(port, sql, u, k)
+        check(got[0], f"[ch] {u}: {what} works in showback" + ("" if got[0] else f" (error {got[1]})"))
+    check(ch(port, "SELECT dictGet('showback.dct', 'v', toUInt64(1))", u, k) == (True, "a"), f"[ch] {u}: dictGet reads the dictionary's value")
+    check(ch(port, "INSERT INTO showback.t (k, v) VALUES (3, 'c')")[0] and ch(port, "SYSTEM RELOAD DICTIONARY showback.dct", u, k)[0]
+          and ch(port, "SELECT dictGet('showback.dct', 'v', toUInt64(3))", u, k) == (True, "c"),
+          f"[ch] {u}: a reload picks up a new row")
+    check(ch(port, "DROP DICTIONARY showback.dct", u, k)[0], f"[ch] {u}: DROP DICTIONARY works in showback")
+    # What it cannot.
+    refused = [
+        ("SELECT count() FROM default.otel_logs", "SELECT on default.otel_logs"),
+        ("SELECT count() FROM default.krateo_audit", "SELECT on krateo_audit"),
+        ("INSERT INTO default.krateo_audit (Body) VALUES ('x')", "INSERT into krateo_audit"),
+        ("ALTER TABLE default.krateo_audit DELETE WHERE 1", "ALTER DELETE on krateo_audit"),
+        ("DROP TABLE default.krateo_audit", "DROP krateo_audit"),
+        ("SELECT count() FROM llm_usage.t", "SELECT in llm_usage"),
+        ("CREATE TABLE llm_usage.x (x UInt8) ENGINE = MergeTree ORDER BY x", "CREATE TABLE in llm_usage"),
+        ("CREATE VIEW llm_usage.v AS SELECT 1", "CREATE VIEW in llm_usage"),
+        ("CREATE TABLE default.showback_x (x UInt8) ENGINE = MergeTree ORDER BY x", "CREATE TABLE in default"),
+        ("CREATE TABLE cmp.x (x UInt8) ENGINE = MergeTree ORDER BY x", "CREATE TABLE in cmp"),
+        ("DROP TABLE default.otel_logs", "DROP TABLE outside showback"),
+        ("DROP TABLE llm_usage.t", "DROP TABLE in llm_usage"),
+        ("DROP DICTIONARY default.other_dct", "DROP DICTIONARY outside showback"),
+        ("DROP DATABASE showback", "DROP DATABASE"),
+        ("DROP DATABASE llm_usage", "DROP DATABASE llm_usage"),
+        ("SELECT * FROM system.query_log LIMIT 1", "SELECT on system.query_log"),
+        ("SELECT * FROM system.users LIMIT 1", "SELECT on system.users"),
+        ("SELECT * FROM system.processes LIMIT 1", "SELECT on system.processes"),
+        ("SYSTEM FLUSH LOGS", "SYSTEM FLUSH LOGS"),
+        ("SYSTEM RELOAD CONFIG", "SYSTEM RELOAD CONFIG"),
+        ("TRUNCATE TABLE default.otel_logs", "TRUNCATE otel_logs"),
+        ("CREATE USER x NOT IDENTIFIED", "CREATE USER"),
+        ("GRANT SELECT ON default.otel_logs TO showback_app", "granting itself more"),
+        ("SHOW GRANTS FOR default", "SHOW GRANTS FOR default"),
+    ]
+    for sql, what in refused:
+        got = ch(port, sql, u, k)
+        check(got[0] is False and got[1] in ("497", "164"), f"[ch] {u}: refused ({got[1]}): {what}")
+    check(ch(port, "SELECT count() FROM default.krateo_audit") == (True, "0"), "[ch] (as default) krateo_audit is still empty")
+    # system.tables answers every user, filtered to what that user may see: no table of default.* or llm_usage.*.
+    check(ch(port, "SELECT count() FROM system.tables WHERE database IN ('default', 'llm_usage', 'cmp')", u, k) == (True, "0"),
+          f"[ch] {u}: system.tables shows none of the default, llm_usage or cmp tables")
+    check(ch(port, "SELECT groupArray(name) FROM (SELECT name FROM system.tables WHERE database = 'showback' ORDER BY name)", u, k) == (True, "['t']"),
+          f"[ch] {u}: system.tables shows its own showback table")
+    check(ch(port, "EXISTS TABLE default.otel_logs") == (True, "1") and ch(port, "EXISTS TABLE llm_usage.t") == (True, "1")
+          and ch(port, "EXISTS DATABASE llm_usage") == (True, "1") and ch(port, "EXISTS DATABASE showback") == (True, "1"),
+          "[ch] (as default) the refused statements dropped nothing")
+    for g, allowed in (("SELECT ON default.otel_logs", False), ("SELECT ON default.krateo_audit", False), ("INSERT ON default.krateo_audit", False),
+                       ("SELECT ON llm_usage.gateway_cost", False), ("CREATE TABLE ON llm_usage.*", False), ("CREATE TABLE ON default.*", False),
+                       ("DROP TABLE ON default.*", False), ("SELECT ON system.query_log", False),
+                       ("CREATE DATABASE ON *.*", False), ("DROP DATABASE ON showback.*", False), ("ALTER DELETE ON showback.*", False),
+                       ("SELECT ON showback.t", True), ("CREATE TABLE ON showback.t", True), ("SYSTEM RELOAD DICTIONARY ON *.*", True)):
+        check(ch(port, f"CHECK GRANT {g}", u, k) == (True, "1" if allowed else "0"), f"[ch] {u}: CHECK GRANT {g} = {int(allowed)}")
+    check(ch(port, "SELECT 1", u, "wrong")[0] is False, f"[ch] {u}: a wrong password is refused")
+    # Leave the server as check_analyst_contract found it.
+    check(ch(port, "DROP DICTIONARY IF EXISTS default.other_dct")[0], "[ch] (cleanup) default.other_dct is dropped")
+    check(ch(port, "DROP DATABASE IF EXISTS showback SYNC")[0] and ch(port, "DROP TABLE IF EXISTS llm_usage.t SYNC")[0],
+          "[ch] (cleanup) the database and table this check made are dropped")
+
+
 def show_grants_all(port, pws):
     """SHOW GRANTS as each user, byte for byte, into seen; and compared with the fixture."""
     for user, k in sorted(pws.items()):
@@ -897,6 +1009,7 @@ def check_clickhouse(euc, startup_scripts):
         check_usage_collector(port, name, pws["usage_collector"])
         check_chlog_writer(port, pws["chlog-writer"])
         check_analyst_contract(port, name, pws["analyst"])
+        check_showback_app(port, pws["showback_app"])
         # upstream's app and otelcollector log in with the password in the rendered config.
         show_grants_all(port, {**{u: k for u, k in pws.items() if u != "default"}, "default": "",
                                **{u: euc["users"][u]["password"] for u in ("app", "otelcollector")}})

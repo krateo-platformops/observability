@@ -57,7 +57,7 @@ jobs:
         run: pip install --quiet pyyaml
       - name: The chart's renders
         run: python3 tests/clickstack-render.py charts/krateo-observability
-      - name: Against krateo-observability 0.1.79 (release 0.1.83 only)
+      - name: Against krateo-observability 0.1.79 (releases 0.1.83 and 0.1.84 only)
         if: github.event_name == 'pull_request'
         run: |
           mkdir -p "$RUNNER_TEMP/old"

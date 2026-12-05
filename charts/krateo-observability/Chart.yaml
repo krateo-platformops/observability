@@ -523,7 +523,14 @@ type: application
 # the ServiceName krateo-agent-gateway lines that carry a cost_usd. No other user's grants change and no row policy is added.
 # Two new containerTemplate.env variables and one new startup script (CREATE DATABASE llm_usage), so ClickHouse ROLLS once.
 # The users, Secrets and database exist whether or not krateo-llm-usage-writer is installed; nothing uses them until it is.
-version: 0.1.83
+# 0.1.84: ClickHouse user showback_app (Secret clickhouse-showback-credentials, keys username, password, password_sha256_hex),
+# the showback service's own login, so it stops using `default`. ONE grant statement, limited to the showback database: CREATE
+# DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, SELECT, INSERT, OPTIMIZE, ALTER MODIFY TTL, dictGet and
+# SYSTEM VIEWS on showback.*, and SYSTEM RELOAD DICTIONARY, which is ON *.* because ClickHouse 26.10 refuses it on a
+# database (INVALID_GRANT), so it cannot be scoped to showback.*. Nothing on default.otel_logs, krateo_audit, llm_usage or
+# system tables. No other user's grants change. It adds a user and its password variable (containerTemplate.env), so ClickHouse ROLLS
+# once. The user and Secret exist whether or not showback is pointed at them; nothing uses them until it is.
+version: 0.1.84
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack
