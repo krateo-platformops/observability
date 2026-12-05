@@ -1072,6 +1072,12 @@ def _strip_billing_views(old, new):
     # script the usage-collector change adds, which that change strips next (name billing-views BEFORE usage-collector).
     n_b = len(BILLING_OBJECTS)
     has_old = "startup_scripts" in (ost.get("extraConfig") or {})
+    # An old release from 0.1.83 on already ends with the llm_usage database script, and the new list keeps it LAST,
+    # after the six: peel it off both sides (when llm-usage-writer is named, it was stripped from the new side before).
+    llm_tail = []
+    if old_sc[-len(LLM_USAGE_STARTUP):] == LLM_USAGE_STARTUP and new_sc[-len(LLM_USAGE_STARTUP):] == LLM_USAGE_STARTUP:
+        llm_tail = copy.deepcopy(LLM_USAGE_STARTUP)
+        old_sc, new_sc = old_sc[:-len(LLM_USAGE_STARTUP)], new_sc[:-len(LLM_USAGE_STARTUP)]
     head, tail = new_sc[:-n_b] if len(new_sc) >= n_b else None, new_sc[-n_b:] if len(new_sc) >= n_b else new_sc
     got = [re.match(r"CREATE (.+?) IF NOT EXISTS (\S+)", x.get("query", "")) for x in tail]
     got = [f"{m.group(1)} {m.group(2)}" if m else "?" for m in got]
@@ -1092,7 +1098,7 @@ def _strip_billing_views(old, new):
     if not problems:
         del new_users["billing-mv-definer"]
         del new_prof["ingest"]
-        new["settings"]["extraConfig"]["startup_scripts"]["scripts"] = head
+        new["settings"]["extraConfig"]["startup_scripts"]["scripts"] = head + llm_tail
     return problems
 
 
@@ -1456,6 +1462,9 @@ def self_test():
         ("sandbox-verdict: present but not named", "clickhouse", ch45_old, with_sandbox(base_), [], False),
         ("sandbox-verdict: named, no change", "clickhouse", ch45_old, ch45_old, SB, False),
         ("billing-views: exactly its changes", "clickhouse", chb_old, bl_new(), BL, True),
+        ("billing-views: from 0.1.83, whose startup list ends with the llm_usage database: it stays last", "clickhouse",
+         (lambda o: (o["settings"]["extraConfig"]["startup_scripts"]["scripts"].extend(copy.deepcopy(LLM_USAGE_STARTUP)), o)[1])(copy.deepcopy(chb_old)),
+         (lambda n: (n["settings"]["extraConfig"]["startup_scripts"]["scripts"].extend(copy.deepcopy(LLM_USAGE_STARTUP)), n)[1])(bl_new()), BL, True),
         ("billing-views: with gateway-writer and sandbox-verdict, all three named", "clickhouse", chb_old, all_three(), GW + SB + BL, True),
         ("billing-views: all three present, billing-views not named", "clickhouse", chb_old, all_three(), GW + SB, False),
         ("billing-views: all three present, only billing-views named", "clickhouse", chb_old, all_three(), BL, False),
