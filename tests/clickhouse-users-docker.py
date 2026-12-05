@@ -65,6 +65,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import datetime
 import urllib.error
 import urllib.request
 
@@ -427,6 +428,12 @@ def check_guard(root):
 
 # --- step 2: ClickHouse ---------------------------------------------------------------------------
 
+def dash_pw():
+    """A generated password that starts with "-": token_urlsafe does that one time in 64, so the tests
+    make it every time, and a client that gets `--password <pw>` as two arguments fails here, not one run in 64."""
+    return "-" + secrets.token_urlsafe(23)
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -523,12 +530,19 @@ def check_chlog_writer(port, k):
     ok, out = ch(port, "SHOW GRANTS", u, k)
     check((ok, out) == (True, "GRANT INSERT ON default.otel_logs TO `chlog-writer`"),
           f"[ch] {u}: SHOW GRANTS is exactly 'GRANT INSERT ON default.otel_logs TO `chlog-writer`'")
-    row = ('{"Timestamp":"2026-11-28 10:00:00.000000000","Body":"hello","ServiceName":"svc",'
+    # otel_logs has TTL TimestampTime + 7 days and ttl_only_drop_parts: a fixed date in the row is a clock
+    # that runs out (2026-11-28 expired on 2026-12-05 and the part was dropped under the count). The row is
+    # an hour old, so it is always inside the TTL.
+    ts = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S.000000000")
+    row = ('{"Timestamp":"' + ts + '","Body":"hello","ServiceName":"svc",'
            '"ResourceAttributes":{"k8s.pod.name":"p"}}')
     check(ch(port, "INSERT INTO default.otel_logs FORMAT JSONEachRow\n" + row, u, k)[0],
           f"[ch] {u}: INSERT INTO default.otel_logs works")
     check(ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow\n" + row, u, k, database="default")[0],
           f"[ch] {u}: INSERT with database=default (the exporter's unqualified form)")
+    # A TTL merge, forced now instead of whenever the background scheduler runs: a row the TTL would
+    # drop is gone before the count, on every run, not on the runs the scheduler is early.
+    check(ch(port, "OPTIMIZE TABLE default.otel_logs FINAL")[0], "[ch] (as default) the TTL merge ran")
     check(ch(port, "SELECT count() FROM default.otel_logs") == (True, "2"), "[ch] (as default) the two rows landed")
     refused = [
         ("SELECT count() FROM default.otel_logs", "SELECT on otel_logs"),
@@ -710,7 +724,7 @@ def check_default_flip(open_users, closed_users):
     """`default` in both positions on ONE server that is never restarted. A stand-in for the operator's
     own `default` (no_password, any host) sits in users.d beside the chart's, as it does in the pod."""
     failures_before = len(failures)
-    pw = secrets.token_urlsafe(24)
+    pw = dash_pw()
     work = tempfile.mkdtemp(prefix="ch-default-")
     os.chmod(work, 0o700)
     # The whole users.d directory is mounted, not two files: a single-file bind mount pins the inode, so
@@ -741,7 +755,7 @@ def check_default_flip(open_users, closed_users):
            "-v", f"{udir}:/etc/clickhouse-server/users.d:ro", IMAGE]
 
     def inside(sql, *flags, password=None):
-        pwf = ["--password", password] if password is not None else []
+        pwf = [f"--password={password}"] if password is not None else []
         p = subprocess.run(["docker", "exec", name, "clickhouse-client", *pwf, *flags, "-q", sql], capture_output=True, text=True)
         m = re.search(r"Code: (\d+)", p.stderr)
         return (True, p.stdout.strip()) if p.returncode == 0 else (False, m.group(1) if m else p.stderr[:120])
@@ -798,7 +812,7 @@ def check_default_flip(open_users, closed_users):
         check(not ok, f"[default] CLOSED: an empty password is refused over the network ({code})")
         ok, code = ch(port, "SELECT 1", "default", pw)
         check(not ok, f"[default] CLOSED: even the right password is refused over the network, which is not localhost ({code})")
-        p = subprocess.run(["docker", "run", "--rm", "--entrypoint", "clickhouse-client", IMAGE, "--host", ip, "--user", "default", "--password", pw, "-q", "SELECT 1"], capture_output=True, text=True)
+        p = subprocess.run(["docker", "run", "--rm", "--entrypoint", "clickhouse-client", IMAGE, "--host", ip, "--user", "default", f"--password={pw}", "-q", "SELECT 1"], capture_output=True, text=True)
         check(p.returncode != 0, "[default] CLOSED: another container with the right password is refused")
         for host in ("127.0.0.1", "::1"):
             check(inside("SELECT currentUser()", "--user", "default", "--host", host, password=pw) == (True, "default"), f"[default] CLOSED: the right password over {host} logs in")
@@ -836,8 +850,8 @@ def check_default_flip(open_users, closed_users):
 
 
 def check_clickhouse(euc, startup_scripts):
-    pws = {u: secrets.token_urlsafe(24) for u in USERS}
-    pws["default"] = secrets.token_urlsafe(24)  # only CLOSED reads it; this server is OPEN
+    pws = {u: dash_pw() for u in USERS}
+    pws["default"] = dash_pw()  # only CLOSED reads it; this server is OPEN
     work = tempfile.mkdtemp(prefix="ch-users-")
     os.chmod(work, 0o700)
     usersd, envfile = os.path.join(work, "99-extra-users-config.yaml"), os.path.join(work, "env")

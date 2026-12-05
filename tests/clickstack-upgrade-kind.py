@@ -360,7 +360,7 @@ def user_secret(kube, user):
 def login_as(kube, user, password):
     """`SELECT currentUser()` as the user, over the pod's own clickhouse-client; password via env, not argv."""
     r = kube.kn("exec", CH_POD, "-c", "clickhouse-server", "--", "sh", "-c",
-                f'clickhouse-client --user {user} --password "$0" -q "SELECT currentUser()"', password, check_=False)
+                f'clickhouse-client --user {user} --password="$0" -q "SELECT currentUser()"', password, check_=False)
     return r.returncode == 0 and r.stdout.strip() == user
 
 
