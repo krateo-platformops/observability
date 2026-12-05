@@ -47,7 +47,7 @@ A budget row selects a scope with empty-string wildcards:
 | Column | `''` means |
 |--------|------------|
 | `tenant` | whole Org |
-| `service` | all services |
+| `blueprint` | all blueprints |
 | `tag_key` | not tag-scoped (uses `showback_daily`) |
 | `tag_value` | any value of `tag_key` (uses `showback_daily_by_tag`) |
 
@@ -58,6 +58,39 @@ breach at `1.0`.
 > Budget **definitions** (actual amounts, scopes) are configuration and are
 > seeded by the consuming assembly — this repo ships only the mechanism with
 > no budget rows.
+
+A `budgets` table created before the `service` to `blueprint` rename has `service` in its
+sorting key, so it cannot be renamed in place and must be rebuilt. Create the new table, copy
+the rows, swap, drop the old one (replace `showback` with your database; run it by hand, once;
+`budget_status` is re-created by `ddl/002_budget_status.sql` afterwards):
+
+```sql
+CREATE TABLE showback.budgets_new
+(
+    budget_id  String,
+    org        LowCardinality(String),
+    tenant     LowCardinality(String) DEFAULT '',
+    blueprint  LowCardinality(String) DEFAULT '',
+    tag_key    LowCardinality(String) DEFAULT '',
+    tag_value  String                 DEFAULT '',
+    period     LowCardinality(String) DEFAULT 'monthly',
+    amount     Float64,
+    currency   LowCardinality(String),
+    warn_ratio Float64 DEFAULT 0.8,
+    enabled    UInt8   DEFAULT 1,
+    updated_at DateTime64(3, 'UTC')
+)
+ENGINE = ReplacingMergeTree(updated_at)
+ORDER BY (org, tenant, blueprint, tag_key, tag_value, budget_id);
+
+INSERT INTO showback.budgets_new
+SELECT budget_id, org, tenant, service AS blueprint, tag_key, tag_value, period, amount,
+       currency, warn_ratio, enabled, updated_at
+FROM showback.budgets;
+
+EXCHANGE TABLES showback.budgets AND showback.budgets_new;
+DROP TABLE showback.budgets_new;  -- now holds the old table
+```
 
 ## Setup
 
