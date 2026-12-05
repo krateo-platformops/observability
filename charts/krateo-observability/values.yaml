@@ -1035,6 +1035,12 @@ clickstack:
                 secretKeyRef:
                   name: clickhouse-llm-usage-ddl-credentials
                   key: password_sha256_hex
+            # the showback service's own user (0.1.84), which used `default` until then. A new variable, so 0.1.84 ROLLS ClickHouse once.
+            - name: CLICKHOUSE_USER_SHOWBACK_APP_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-showback-credentials
+                  key: password_sha256_hex
             # the CMP team's cmp-usage-collector (0.1.47). A new variable, so 0.1.47 ROLLS
             # ClickHouse once.
             - name: CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256
@@ -1544,6 +1550,19 @@ clickstack:
                 profile: default
                 grants:
                   - query: "GRANT CREATE VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes) ON default.otel_logs"
+              # showback_app: the showback service's own user (0.1.84), so it stops using `default`. ONE grant
+              # statement. Everything is on the showback database (showback.*) except SYSTEM RELOAD DICTIONARY, which
+              # is ON *.* because ClickHouse accepts it only globally (a grant ON showback.* is refused with
+              # INVALID_GRANT, "cannot be granted on the database level", on 26.10.3.7; tests/clickhouse-users-docker.py
+              # holds the statement and the refusals). It can create the showback database, its tables and
+              # dictionaries and read and write them; nothing on default.*, krateo_audit, llm_usage or system.*
+              # beyond what SYSTEM VIEWS implies. Its Secret is clickhouse-showback-credentials.
+              showback_app:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_SHOWBACK_APP_SHA256
+                profile: default
+                grants:
+                  - query: "GRANT CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, SELECT, INSERT, OPTIMIZE, ALTER MODIFY TTL, dictGet, SYSTEM VIEWS ON showback.*, SYSTEM RELOAD DICTIONARY ON *.*"
               # usage_collector: the CMP team's cmp-usage-collector, writing service health rows
               # (0.1.47, Diego 2026-11-16). It runs CREATE TABLE IF NOT EXISTS cmp.health_records
               # itself and then INSERTs, so it gets those two privileges on that one table. No

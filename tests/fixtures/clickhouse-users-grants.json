@@ -90,6 +90,11 @@
         "query": "GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram"
       }
     ],
+    "showback_app": [
+      {
+        "query": "GRANT CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, SELECT, INSERT, OPTIMIZE, ALTER MODIFY TTL, dictGet, SYSTEM VIEWS ON showback.*, SYSTEM RELOAD DICTIONARY ON *.*"
+      }
+    ],
     "slo_rollup": [
       {
         "query": "GRANT SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL ON default.krateo_slo_daily, CREATE VIEW ON default.krateo_slo_daily_mv"
@@ -224,6 +229,10 @@
       "GRANT SELECT ON default.otel_metrics_gauge TO `sandbox-reader`",
       "GRANT SELECT ON default.otel_metrics_histogram TO `sandbox-reader`",
       "GRANT SELECT ON default.otel_metrics_sum TO `sandbox-reader`"
+    ],
+    "showback_app": [
+      "GRANT SYSTEM RELOAD DICTIONARY ON *.* TO showback_app",
+      "GRANT SELECT, INSERT, ALTER TTL, CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, OPTIMIZE, SYSTEM VIEWS, dictGet ON showback.* TO showback_app"
     ],
     "slo_rollup": [
       "GRANT SELECT, INSERT, ALTER TTL, CREATE TABLE ON default.krateo_slo_daily TO slo_rollup",

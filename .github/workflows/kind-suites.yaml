@@ -144,12 +144,14 @@ jobs:
     #     MongoDB change is the cache size going: mongo-cache-default, ONE in-place mongod restart (counted:
     #     the Tracker counts restartCount increments), no pod roll. Keeper: 0 disruptions.
     #   0.1.78 (HyperDX 2.46.0, abb0d7f): carries every ClickHouse change up to 0.1.78 (the portal_rollup user too). Since
-    #     0.1.83 the differences are llm-usage-writer and (0.1.85) gateway-writer, so those are named: ClickHouse restarts once, the
+    #     0.1.83 the differences are llm-usage-writer, (0.1.84) showback-user and (0.1.85) gateway-writer, so those are named: ClickHouse restarts once, the
     #     CR specs differ by exactly it, MongoDB and Keeper stay (it was --expect-no-restart until 0.1.83).
+    # Every old chart with --expect-change flags also gets showback-user (0.1.84): ClickHouse gains the user showback_app and its password
+    # variable (the pod rolls once), nothing else.
     # Every old chart also gets llm-usage-writer (0.1.83, named first: the startup list is checked whole by usage-collector):
     # ClickHouse gains the users llm_usage_writer and llm_usage_ddl, their two password variables (the pod rolls once) and the
     # llm_usage database in extraConfig.startup_scripts. 0.1.78's entry, which had no ClickHouse change, now expects that one roll.
-    # 0.1.83 (34fbcfd, HyperDX 2.46.0) is the release just before this one: gateway-writer is the only change, so ClickHouse restarts
+    # 0.1.84 (dcf55ad, HyperDX 2.46.0) is the release just before this one: gateway-writer is the only change, so ClickHouse restarts
     #   once (the new env variable) and HyperDX's pod template is identical.
     # Every old chart before 0.1.78 also gets portal-rollup (named first, before ops-users): ClickHouse gains the portal_rollup
     # user, its password variable (the pod rolls once) and five SELECTs on snowplow_reader's statement.
@@ -164,26 +166,29 @@ jobs:
         include:
           - old: f1a75c5e3f9b17ad435117c98db940d4a8ef19ef
             old-tag: "2.35.0"
-            flags: "--expect-change llm-usage-writer --expect-change portal-rollup --expect-change usage-collector --expect-change ops-users --expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
+            flags: "--expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change usage-collector --expect-change ops-users --expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
           - old: 0516cd2ef10fba2c97ccbf9e192922b4aaf7297b
             old-tag: "2.35.0"
             flags: ""
           - old: d41ee9ddcafcc082a014558659afa0ab434372ed
             old-tag: "2.39.1"
-            flags: "--expect-change llm-usage-writer --expect-change portal-rollup --expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
+            flags: "--expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
           - old: 7f9537a1ba03a877c40acdb1571a1784ddd6c715
             old-tag: "2.46.0"
-            flags: "--expect-change llm-usage-writer --expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
+            flags: "--expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
           - old: e7b1e1a9c5d0218606725e8ce7c6e6f578ccb462
             old-tag: "2.46.0"
-            flags: "--expect-change llm-usage-writer --expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
+            flags: "--expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
           - old: 0c99c23abc87d53600b556ffdec930e8a3c77ebb
             old-tag: "2.46.0"
-            flags: "--expect-change llm-usage-writer --expect-change portal-rollup --expect-change mongo-cache-default --expect-change gateway-writer --expect-change sandbox-verdict"
+            flags: "--expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change mongo-cache-default --expect-change gateway-writer --expect-change sandbox-verdict"
           - old: abb0d7f6d1cfc4f63ca20ef7cf74eeb062ad17f7
             old-tag: "2.46.0"
-            flags: "--expect-change llm-usage-writer --expect-change gateway-writer --expect-change sandbox-verdict"
+            flags: "--expect-change showback-user --expect-change llm-usage-writer --expect-change gateway-writer --expect-change sandbox-verdict"
           - old: 34fbcfdea4cb6cb5233d7cc16b1865343e3c79a6
+            old-tag: "2.46.0"
+            flags: "--expect-change showback-user --expect-change gateway-writer --expect-change sandbox-verdict"
+          - old: dcf55ad9029529e920071153057e78fcbd8b09a8
             old-tag: "2.46.0"
             flags: "--expect-change gateway-writer --expect-change sandbox-verdict"
     steps:
