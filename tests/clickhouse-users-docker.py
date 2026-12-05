@@ -150,10 +150,10 @@ USERS = {
     # The tenant log shipper's user (otel-collector-daemonset tenantShipper): one INSERT, one table.
     "chlog-writer": ("CLICKHOUSE_USER_CHLOG_WRITER_SHA256", "chlog-writer", "default",
                      {"default.otel_logs": "INSERT"}),
-    # otel-collector-gateway's user (0.1.84): INSERT on the three metric tables its pipeline writes.
+    # otel-collector-gateway's user (0.1.85): INSERT on the three metric tables its pipeline writes.
     "gateway-writer": ("CLICKHOUSE_USER_GATEWAY_WRITER_SHA256", "gateway-writer", "default",
                        d("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram", privs="INSERT")),
-    # GET /sandbox-verdict's user (0.1.84): SELECT on the three metric tables the verdict reads, a row filter on
+    # GET /sandbox-verdict's user (0.1.85): SELECT on the three metric tables the verdict reads, a row filter on
     # the histogram one (tests/sandbox-verdict-docker.py proves the handler, the filter and the limits).
     "sandbox-reader": ("CLICKHOUSE_USER_SANDBOX_READER_SHA256", "sandbox-reader", "sandbox_reader",
                        d("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram")),

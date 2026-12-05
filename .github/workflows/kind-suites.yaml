@@ -144,7 +144,7 @@ jobs:
     #     MongoDB change is the cache size going: mongo-cache-default, ONE in-place mongod restart (counted:
     #     the Tracker counts restartCount increments), no pod roll. Keeper: 0 disruptions.
     #   0.1.78 (HyperDX 2.46.0, abb0d7f): carries every ClickHouse change up to 0.1.78 (the portal_rollup user too). Since
-    #     0.1.83 the differences are llm-usage-writer and (0.1.84) gateway-writer, so those are named: ClickHouse restarts once, the
+    #     0.1.83 the differences are llm-usage-writer and (0.1.85) gateway-writer, so those are named: ClickHouse restarts once, the
     #     CR specs differ by exactly it, MongoDB and Keeper stay (it was --expect-no-restart until 0.1.83).
     # Every old chart also gets llm-usage-writer (0.1.83, named first: the startup list is checked whole by usage-collector):
     # ClickHouse gains the users llm_usage_writer and llm_usage_ddl, their two password variables (the pod rolls once) and the
@@ -153,7 +153,7 @@ jobs:
     #   once (the new env variable) and HyperDX's pod template is identical.
     # Every old chart before 0.1.78 also gets portal-rollup (named first, before ops-users): ClickHouse gains the portal_rollup
     # user, its password variable (the pod rolls once) and five SELECTs on snowplow_reader's statement.
-    # Every old chart before 0.1.84 also gets gateway-writer and sandbox-verdict: ClickHouse gains the gateway-writer user (INSERT on the three metric
+    # Every old chart before 0.1.85 also gets gateway-writer and sandbox-verdict: ClickHouse gains the gateway-writer user (INSERT on the three metric
     # tables), the sandbox-reader user, its profile and the /sandbox-verdict HTTP rule, and their password variables, so it
     # rolls once for all of them; no other CR changes because of it.
     # Every entry also reads mongod's WiredTiger cache from the server after the install and after the upgrade

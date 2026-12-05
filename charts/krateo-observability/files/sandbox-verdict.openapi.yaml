@@ -4,7 +4,7 @@ info:
   version: 1.0.0
   description: |
     The verdict of one sandbox run, judged by ClickHouse from the telemetry rows the host OTLP gateway stored
-    (krateo-observability 0.1.84; docs/sandbox-verdict.md). One GET, typed parameters only, ONE JSON object back
+    (krateo-observability 0.1.85; docs/sandbox-verdict.md). One GET, typed parameters only, ONE JSON object back
     every time: a run with no rows yet is `pending`, never an empty answer.
 
     The parameter names are the ones ClickHouse's HTTP interface takes for a typed query parameter: `param_<name>`
