@@ -1429,13 +1429,8 @@ def main():
         else:
             check(before["cmp"] == "cmp\tAtomic", f"before: database cmp exists ({before['cmp'] or 'missing'})")
         have = [u for u in USERS if not ("usage-collector" in a.expect_change and u == "usage_collector")
-<<<<<<< HEAD
                 and not (u in ("portal_rollup", "gateway-writer", "sandbox-reader") and u not in before["users"] and not a.expect_no_restart)]
         # portal_rollup (0.1.78) and gateway-writer (0.1.80) are absent from every older release; the report-only run (no flags) has no allow-list to name it in
-=======
-                and not (u in ("portal_rollup", "gateway-writer") and u not in before["users"] and not a.expect_no_restart)]
-        # portal_rollup (0.1.78) and gateway-writer (0.1.80) are absent from every older release; the report-only run (no flags) has no allow-list to name it in
->>>>>>> origin/feat/s10-otel-gateway
         check(all(before["grants"][u] for u in have), f"before: SHOW GRANTS answers for all {len(have)} users")
         uids_before = pod_uids(kube)
         specs_before = cr_specs(kube)

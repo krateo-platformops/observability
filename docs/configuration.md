@@ -177,7 +177,6 @@ top-level `global` propagates into clickstack and all its subcharts
   It is the credential of `otel-collector-gateway` ([gateway.md](gateway.md)): no SELECT, no CREATE (the gateway runs
   with `create_schema: false`), nothing on logs, traces, `krateo_audit` or the exponential-histogram and summary
   tables. Secret `gateway-writer` (same keys as the others), read by `CLICKHOUSE_USER_GATEWAY_WRITER_SHA256` alone.
-<<<<<<< HEAD
   A new `containerTemplate.env` variable: taking `0.1.80` restarts ClickHouse once.
 - **`sandbox-reader`, the sandbox verdict handler's user** (`0.1.80`): profile `sandbox_reader` (readonly 2, 10 s, 2 threads,
   20 million rows and 2 GiB read, 512 MiB, 8 concurrent queries, constraints that refuse a raise), ONE grant statement,
@@ -186,9 +185,6 @@ top-level `global` propagates into clickstack and all its subcharts
   (same keys as the others), read by `CLICKHOUSE_USER_SANDBOX_READER_SHA256` alone, and Secret `clickhouse-sandbox-endpoint`
   (`server-url`, `username`, `password`) for the KOG resource generated from `files/sandbox-verdict.openapi.yaml`.
   It is the only user of `GET /sandbox-verdict` ([sandbox-verdict.md](sandbox-verdict.md)), the `http_handlers` rule next to `/events`.
-=======
-  A new `containerTemplate.env` variable: taking `0.1.80` restarts ClickHouse once.
->>>>>>> origin/feat/s10-otel-gateway
 - **`chlog-writer`, the tenant log shipper's user** (`0.1.63`): profile `default`, ONE grant statement,
   `GRANT INSERT ON default.otel_logs`. It is the credential of otel-collector-daemonset's `tenantShipper`
   preset, which inserts a child's own pod logs into the child's ClickHouse: no SELECT, no CREATE (the

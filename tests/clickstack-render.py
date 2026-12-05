@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-<<<<<<< HEAD
 """Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.71: default Alert and Metric labels; 0.1.80: gateway-writer, sandbox-reader and GET /sandbox-verdict).
-=======
-"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.71: default Alert and Metric labels; 0.1.80: gateway-writer).
->>>>>>> origin/feat/s10-otel-gateway
 
 Run: python3 tests/clickstack-render.py [CHART_DIR] [--old OLD_CHART_DIR]
      CHART_DIR defaults to charts/krateo-observability. Needs helm and PyYAML, and the chart's
@@ -49,19 +45,12 @@ What it holds:
      sandbox_reader, written out in full; and ONE http_handlers rule, GET /sandbox-verdict, right after /events, whose query is
      files/sandbox-verdict.sql byte for byte. No other user changes. Every other document, the KeeperCluster, the
      MongoDBCommunity spec and every workload spec are identical; the Alert counts are 36 and 43 as before.
-<<<<<<< HEAD
      Controls: an extra grant for either user, a database-wide grant, a second grants item, a grant the collectors' writer
      gains, an inline hash, another profile, a looser profile limit, another row filter, the env variable on another user's
      Secret, the rule in the wrong place, a changed handler query, the rule gone, a second new rule, an extra
      ClickHouseCluster change, an extra Deployment change, a planted object, a removed Alert, each Secret missing, and two
      identical renders.
      This is release 0.1.80's own claim: the step that runs it names the old commit.
-=======
-     Controls: an extra grant for gateway-writer, a database-wide grant, a second grants item, a grant the collectors'
-     writer gains, an inline hash, another profile, the env variable on another user's Secret, an extra ClickHouseCluster
-     change, an extra Deployment change, a planted object, a removed Alert, a missing Secret, and two identical renders.
-     This is release 0.1.80's own claim: the step that runs it names the old commit.
->>>>>>> origin/feat/s10-otel-gateway
 """
 import argparse
 import json
