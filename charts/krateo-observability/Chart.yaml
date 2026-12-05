@@ -518,7 +518,8 @@ type: application
 # sandbox-reader (username, password, password_sha256_hex) and clickhouse-sandbox-endpoint (server-url, username, password,
 # the login KOG's ServiceTestVerdict resource reads), the env variable CLICKHOUSE_USER_SANDBOX_READER_SHA256, and ONE new
 # http_handlers rule right after /events: GET /sandbox-verdict, a predefined_query_handler with typed parameters
-# (param_run_id, param_blueprint, param_declared, param_deadline) that always answers ONE JSON row, verdict pass | fail |
+# (param_run_id, param_blueprint, param_declared, param_deadline; the rows are matched on the run id and on the resource attribute
+# krateo.blueprint the gateway stamps from the sandbox namespace, not on ServiceName) that always answers ONE JSON row, verdict pass | fail |
 # pending | invalid_request, decided at the deadline (always pending before it; a counter that stopped
 # before the last interval fails with counter_stopped). files/sandbox-verdict.sql is the statement (values.yaml carries it byte for byte) and
 # files/sandbox-verdict.openapi.yaml its OpenAPI 3 document; docs/sandbox-verdict.md is the contract. Rendered against

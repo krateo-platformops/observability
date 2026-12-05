@@ -12,7 +12,7 @@ timestamp: 2026-11-30T00:00:00Z
 A sandbox run emits usage metrics and a health metric through the child collector and the host
 [OTLP gateway](gateway.md), which stores them in `otel_metrics_gauge`, `otel_metrics_sum` and
 `otel_metrics_histogram` with the run key in the resource attribute `krateo.sandbox.run_id`. This handler
-reads those rows and answers **one JSON object**: whether the run emitted what its service contract declared,
+reads those rows and answers **one JSON object**: whether the run emitted what its blueprint's contract declared,
 and whether the service said it was healthy. It is a ClickHouse `predefined_query_handler`
 (`clickstack.clickhouse.cluster.spec.settings.extraConfig.http_handlers`, next to `/events`; the catch-all
 `/` rule stays last), shipped in krateo-observability `0.1.79`, so the SQL exists once, in this chart.
@@ -28,14 +28,14 @@ and whether the service said it was healthy. It is a ClickHouse `predefined_quer
 ## The call
 
 ```
-GET /sandbox-verdict?param_run_id=<run>&param_service=<service>&param_declared=<literal>&param_deadline=<UTC>
+GET /sandbox-verdict?param_run_id=<run>&param_blueprint=<blueprint>&param_declared=<literal>&param_deadline=<UTC>
 Authorization: Basic <sandbox-reader:password>
 ```
 
 | Parameter | ClickHouse type | Meaning |
 |---|---|---|
 | `param_run_id` | `String` | the run key; not empty |
-| `param_service` | `String` | `service.name` of the rows (column `ServiceName`); not empty |
+| `param_blueprint` | `String` | the blueprint of the rows (resource attribute `krateo.blueprint`, stamped by the host gateway from the sandbox namespace's annotation `krateo.io/blueprint`); not empty |
 | `param_declared` | `Array(Tuple(String, String, String))` | `[(name,unit,kind),...]`, 1 to 200 entries; `kind` is the contract's kind: `gauge`, `capacity` or `counter` |
 | `param_deadline` | `DateTime('UTC')` | `YYYY-MM-DD hh:mm:ss`, UTC, within 24 hours of the server's clock |
 
@@ -48,7 +48,7 @@ The answer is `application/json`, exactly one line (ClickHouse's `JSONEachRow`, 
 statement is a top-level aggregate with no `FROM`, so no input, however empty, gives zero rows):
 
 ```json
-{"verdict":"pending","reasons":[{"metric":"requests.total","reason":"declared_missing"}],"observed_metrics":2,"health":{"components":1,"not_ok":[]},"evaluated_at":"2026-12-01T09:12:03Z","deadline":"2026-12-01T09:30:00Z","run_id":"run-7f3a","service":"openstack"}
+{"verdict":"pending","reasons":[{"metric":"requests.total","reason":"declared_missing"}],"observed_metrics":2,"health":{"components":1,"not_ok":[]},"evaluated_at":"2026-12-01T09:12:03Z","deadline":"2026-12-01T09:30:00Z","run_id":"run-7f3a","blueprint":"openstack"}
 ```
 
 | Field | Type | Meaning |
@@ -58,11 +58,11 @@ statement is a top-level aggregate with no `FROM`, so no input, however empty, g
 | `observed_metrics` | integer | distinct `krateo.usage.*` metric names the run emitted, in any of the three tables |
 | `health` | `{components, not_ok}` | components with a value-1 health row, and the ones whose latest status is not `OK` |
 | `evaluated_at`, `deadline` | string, UTC `YYYY-MM-DDThh:mm:ssZ` | the server's clock when it answered; the deadline as parsed |
-| `run_id`, `service` | string | echoed |
+| `run_id`, `blueprint` | string | echoed |
 
 ## The verdict
 
-1. **Input first, inside the SQL.** `run_id` and `service` not empty; `declared` between 1 and 200 entries;
+1. **Input first, inside the SQL.** `run_id` and `blueprint` not empty; `declared` between 1 and 200 entries;
    every kind in `gauge | capacity | counter`; the deadline within 24 hours of `now()`. Any violation is
    `invalid_request` with the reasons below, **never a pass**, and an invalid request reads no table.
 2. Otherwise **the verdict is decided at the deadline, over the whole window**: while `now() < deadline` it is
@@ -82,7 +82,7 @@ statement is a top-level aggregate with no `FROM`, so no input, however empty, g
 | `counter_stopped` | the declared counter | a series of it whose last point is older than `reference - 1.5 x interval`, `reference` being the deadline (an adapter that died mid-run) |
 | `health_missing` | empty | no value-1 `krateo.service.health.status` row in the window |
 | `health_not_ok` | the component | the latest value-1 row of that component says anything but `OK` |
-| `run_id_empty`, `service_empty`, `declared_size_out_of_range`, `deadline_out_of_range` | empty | invalid input (only with `invalid_request`) |
+| `run_id_empty`, `blueprint_empty`, `declared_size_out_of_range`, `deadline_out_of_range` | empty | invalid input (only with `invalid_request`) |
 | `kind_invalid` | the declared name | a declared kind outside the three (only with `invalid_request`) |
 
 **Kind mapping (contract v1).** A declared `gauge` or `capacity` is observed in `otel_metrics_gauge`; a declared
@@ -109,9 +109,9 @@ it is healthy only when `krateo.health.status` is exactly `OK` (the vocabulary i
 anything else is not OK). An older `OK` under a newer `Critical` is `Critical`, and the reverse is `OK`. The unit
 is not compared.
 
-**Scope.** Rows of this run (`ResourceAttributes['krateo.sandbox.run_id']`), this service (`ServiceName`) and this
+**Scope.** Rows of this run (`ResourceAttributes['krateo.sandbox.run_id']`), this blueprint (`ResourceAttributes['krateo.blueprint']`, whatever `ServiceName` the rows carry) and this
 time window only: `TimeUnix` from `deadline - 24 hours` to `deadline + 5 minutes`. Another run's rows, another
-service's rows (the same run id included), rows older or later than the window never change the answer.
+blueprint's rows (the same run id included), rows with no `krateo.blueprint`, rows older or later than the window never change the answer.
 
 ## The user, and what it costs
 
@@ -127,8 +127,8 @@ Its profile `sandbox_reader`, written out in full: `readonly 2`, `max_execution_
 bound is an HTTP error, not a verdict.
 
 Each call scans five slices at most: the usage rows of the gauge, sum and histogram tables, the sum table again for the
-counters' gaps, and the health rows of the gauge table. Each is bound by the tables' sort key (`ServiceName` first), the
-daily partitions of a 24 hour and 5 minute window and the run id, and the profile's row and byte limits cap whatever the
+counters' gaps, and the health rows of the gauge table. Each is bound by the daily partitions of a 24 hour and 5 minute window, the table's sort
+key on the metric name (`krateo.usage.*`) and the run id and blueprint filters, and the profile's row and byte limits cap whatever the
 index lets through. This is a bound, not a measurement: a statement over a limit is an HTTP error, which a poller reads as not ready. The
 caller is expected to poll (the KOG resync is 3 minutes) and the end-to-end latency of the rows is 10 to 60 seconds,
 so the deadline should leave room: `3 x health.interval + 2 minutes` after the run starts is the suggested default.
@@ -139,7 +139,7 @@ so the deadline should leave room: `3 x health.interval + 2 minutes` after the r
 checkout's rendered users and HTTP handlers, creates the three tables with the ClickHouse exporter's DDL, plants
 rows and calls the real handler over HTTP as `sandbox-reader` with basic authentication. One case per branch with an
 explicit expected verdict and reason list: `pending` while every criterion is met and the deadline is ahead, `pass` from the deadline; `pending` and `fail` with zero rows; every reason; both orders of
-older and newer health rows; counter gaps and jitter; `counter_stopped` with its boundary at 89 and 91 seconds before the deadline; the window's edges; another run's and another service's rows;
+older and newer health rows; counter gaps and jitter; `counter_stopped` with its boundary at 89 and 91 seconds before the deadline; the window's edges; another run's and another blueprint's rows, rows with no blueprint, and the same blueprint under another `service.name`;
 each `invalid_request`; the malformed and missing parameters as HTTP errors. Every answer is ONE row and is validated
 against the OpenAPI response schema (`jsonschema`, `openapi-spec-validator`, both pinned). It then asserts the grant
 scope, the row filter (and that other users see every histogram row), and the profile's limits and constraints.
@@ -151,7 +151,7 @@ exactly this user, profile, Secrets and one rule.
 ```
 curl -u sandbox-reader:$PW -G http://<clickhouse>:8123/sandbox-verdict \
   --data-urlencode "param_run_id=run-7f3a" \
-  --data-urlencode "param_service=openstack" \
+  --data-urlencode "param_blueprint=openstack" \
   --data-urlencode "param_declared=[('instances.count','count','gauge'),('requests.total','1','counter')]" \
   --data-urlencode "param_deadline=2026-12-01 09:30:00"
 ```

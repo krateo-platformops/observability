@@ -18,9 +18,9 @@ What it holds (docs/sandbox-verdict.md is the contract):
        kind_mismatch (a counter sent as a gauge, a cumulative sum, a wrong krateo.usage.kind attribute, a
        histogram under krateo.usage.*); undeclared_metric (also in a histogram); health_missing; health_not_ok
        (the latest value-1 row per component wins, either way round; a value-0 row is ignored); counter gaps
-       and a missing interval; rows outside the time window; another run's and another service's rows never
+       and a missing interval; rows outside the time window; another run's and another blueprint's rows (and rows with no krateo.blueprint) never
        affect the verdict; invalid_request (empty declared, 201 entries, a bad kind, a deadline too far, an
-       empty run id and service) and a malformed or missing parameter, which is an HTTP error and never a pass.
+       empty run id and blueprint) and a malformed or missing parameter, which is an HTTP error and never a pass.
   3. Grant scope and limits: sandbox-reader reads only the three metric tables, sees only krateo.usage.*
      histogram rows (the row filter), while other users see all of them; it cannot read any other table, write,
      create or alter; the profile's limits are in force and its constraints refuse a raise.
@@ -55,7 +55,8 @@ IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on krateo-0
 SQL_FILE = f"{CHART}/files/sandbox-verdict.sql"
 OAS_FILE = f"{CHART}/files/sandbox-verdict.openapi.yaml"
 USER = "sandbox-reader"
-SVC = "svc-a"
+SVC = "bp-a"  # the blueprint the planted rows carry (resource attribute krateo.blueprint)
+APP = "sandbox-adapter"  # the service.name they carry: not what the handler matches
 DEFAULT_OPEN_VAR = "CLICKHOUSE_USER_DEFAULT_SHA256_OPEN"
 
 failures = []
@@ -136,8 +137,11 @@ def lit(declared):
 def row(table, run, svc, name, unit, kind, ts, value=1.0, interval="60", attrs=None, res=None, metric=None,
         temporality=2, monotonic=True):
     """One planted row of the exporter's schema. `metric` overrides the full MetricName (default krateo.usage.<name>)."""
-    r = {"ResourceAttributes": {"krateo.sandbox.run_id": run, "service.name": svc, **({"krateo.usage.interval": interval} if interval else {}), **(res or {})},
-         "ServiceName": svc, "MetricName": metric or f"krateo.usage.{name}", "MetricUnit": unit,
+    # `svc` is the BLUEPRINT (resource attribute krateo.blueprint, which the host gateway stamps); the service name the rows
+    # carry is a fixed one that the handler does not read.
+    r = {"ResourceAttributes": {"krateo.sandbox.run_id": run, "krateo.blueprint": svc, "service.name": APP,
+                                **({"krateo.usage.interval": interval} if interval else {}), **(res or {})},
+         "ServiceName": APP, "MetricName": metric or f"krateo.usage.{name}", "MetricUnit": unit,
          "Attributes": {"krateo.usage.kind": kind, "krateo.resource.id": "r1", **(attrs or {})},
          "StartTimeUnix": ch_ts(ts), "TimeUnix": ch_ts(ts)}
     if table == "otel_metrics_histogram":
@@ -209,8 +213,8 @@ def check_render(root, docs):
     check(rules[-1] == {"url": "/", "methods": "GET,POST", "handler": {"type": "dynamic_query_handler", "query_param_name": "query"}},
           "the dynamic `/` rule is unchanged and last")
     params = sorted(set(re.findall(r"\{(\w+):", sql)))
-    check(params == ["deadline", "declared", "run_id", "service"], f"the statement takes exactly the four typed placeholders ({params})")
-    check(set(re.findall(r"\{(\w+):([^}]*)\}", sql)) == {("run_id", "String"), ("service", "String"),
+    check(params == ["blueprint", "deadline", "declared", "run_id"], f"the statement takes exactly the four typed placeholders ({params})")
+    check(set(re.findall(r"\{(\w+):([^}]*)\}", sql)) == {("run_id", "String"), ("blueprint", "String"),
                                                           ("declared", "Array(Tuple(String, String, String))"),
                                                           ("deadline", "DateTime('UTC')")},
           "their types: String, String, Array(Tuple(String, String, String)), DateTime('UTC')")
@@ -273,7 +277,7 @@ class Server:
 
 
 def qs(oas_params, run, svc, declared_literal, deadline):
-    vals = {"run_id": run, "service": svc, "declared": declared_literal, "deadline": deadline}
+    vals = {"run_id": run, "blueprint": svc, "declared": declared_literal, "deadline": deadline}
     return "&".join(f"{urllib.parse.quote('param_' + k)}={urllib.parse.quote(vals[k], safe='')}" for k in oas_params if k in vals)
 
 
@@ -292,7 +296,7 @@ def verdict_case(srv, validator, name, run, rows, declared, deadline, want, reas
     """Plant `rows`, call the real handler as sandbox-reader, and assert ONE row, the verdict, the reasons (exactly, in the
     statement's order), the echoed fields and the OpenAPI response schema."""
     srv.plant(rows)
-    status, hdrs, body = srv.http("/sandbox-verdict?" + qs(("run_id", "service", "declared", "deadline"), run, svc,
+    status, hdrs, body = srv.http("/sandbox-verdict?" + qs(("run_id", "blueprint", "declared", "deadline"), run, svc,
                                                           declared_lit if declared_lit is not None else lit(declared), deadline.strftime("%Y-%m-%d %H:%M:%S")))
     got = one_row(body) if status == 200 else None
     if not check(status == 200 and got is not None, f"{name}: HTTP 200 with exactly ONE JSON row (status {status}, {len(body.splitlines())} line(s)) {'' if status == 200 else body[:200]}"):
@@ -302,8 +306,8 @@ def verdict_case(srv, validator, name, run, rows, declared, deadline, want, reas
     gr = [(x["metric"], x["reason"]) for x in got["reasons"]]
     check(got["verdict"] == want, f"{name}: verdict {want} (got {got['verdict']}; reasons {gr})")
     check(gr == sorted(reasons, key=lambda x: (x[1], x[0])), f"{name}: reasons are exactly {sorted(reasons, key=lambda x: (x[1], x[0]))} (got {gr})")
-    check(got["run_id"] == run and got["service"] == svc and got["deadline"] == deadline.strftime("%Y-%m-%dT%H:%M:%SZ"),
-          f"{name}: run_id, service and deadline are echoed")
+    check(got["run_id"] == run and got["blueprint"] == svc and got["deadline"] == deadline.strftime("%Y-%m-%dT%H:%M:%SZ"),
+          f"{name}: run_id, blueprint and deadline are echoed")
     if observed is not None:
         check(got["observed_metrics"] == observed, f"{name}: observed_metrics = {observed} (got {got['observed_metrics']})")
     if health_want is not None:
@@ -505,7 +509,7 @@ def run_checks(srv, oas, validator):
     vc("a stopped gauge is not a stopped counter: gauges are not required to repeat", r,
        good(r, drop=("instances.count",)) + [row(GAUGE, r, SVC, "instances.count", "count", "gauge", PAST - dt.timedelta(minutes=15), 3)],
        "pass", [], deadline=PAST)
-    print("\n== the window, and other runs and services")
+    print("\n== the window, and other runs and blueprints")
     r = rid()
     rows = good(r, drop=("storage.bytes",)) + [row(GAUGE, r, SVC, "storage.bytes", "By", "capacity", NOW - dt.timedelta(hours=30), 1)]
     vc("a row older than deadline - 24 h is not counted", r, rows, "fail", [("storage.bytes", "declared_missing")], deadline=PAST)
@@ -519,9 +523,21 @@ def run_checks(srv, oas, validator):
     r_c = rid()
     vc("isolation: run A conformant beside run B's bad rows", r_c, good(r_c), "pass", [], deadline=PAST)
     r = rid()
-    vc("isolation: the same run id under another service is another run", r, good(r, svc="svc-other"), "pending",
+    vc("isolation: the same run id under another blueprint is another run", r, good(r, svc="bp-other"), "pending",
        [("", "health_missing")] + [(d[0], "declared_missing") for d in D])
-    vc("isolation: that other service's own call passes", r, [], "pass", [], svc="svc-other", deadline=PAST)
+    vc("isolation: that other blueprint's own call passes", r, [], "pass", [], svc="bp-other", deadline=PAST)
+    r = rid()
+    no_bp = good(r)
+    for _t, _r in no_bp:
+        _r["ResourceAttributes"].pop("krateo.blueprint")
+    vc("rows of this run with NO krateo.blueprint are not counted for any blueprint", r, no_bp, "pending",
+       [("", "health_missing")] + [(d[0], "declared_missing") for d in D])
+    r = rid()
+    other_app = good(r)
+    for _t, _r in other_app:
+        _r["ServiceName"] = "another-app"
+        _r["ResourceAttributes"]["service.name"] = "another-app"
+    vc("the blueprint is matched, not ServiceName: the same blueprint under another service.name passes", r, other_app, "pass", [], deadline=PAST)
     r = rid()
     vc("a metric name with a quote in the declared literal is data, not SQL", r, [], "pending",
        [("", "health_missing"), ("a'b", "declared_missing")], declared=[("a'b", "1", "gauge")])
@@ -546,13 +562,13 @@ def run_checks(srv, oas, validator):
     vc("a deadline 23 h away is valid (and pending, not rejected)", r, good(r), "pending", [], deadline=NOW + dt.timedelta(hours=23))
     vc("invalid_request: an empty run id", "", good("x"), "invalid_request", [("", "run_id_empty")])
     r = rid()
-    vc("invalid_request: an empty service", r, good(r), "invalid_request", [("", "service_empty")], svc="")
+    vc("invalid_request: an empty blueprint", r, good(r), "invalid_request", [("", "blueprint_empty")], svc="")
     r = rid()
     vc("invalid_request: every violation is listed", "", [], "invalid_request",
-       [("", "declared_size_out_of_range"), ("", "deadline_out_of_range"), ("", "run_id_empty"), ("", "service_empty")],
+       [("", "declared_size_out_of_range"), ("", "deadline_out_of_range"), ("", "run_id_empty"), ("", "blueprint_empty")],
        declared=[], deadline=NOW + dt.timedelta(hours=30), svc="")
     dl = FUT.strftime("%Y-%m-%d %H:%M:%S")
-    base = dict(run_id="r", service=SVC, declared=lit(D), deadline=dl)
+    base = dict(run_id="r", blueprint=SVC, declared=lit(D), deadline=dl)
     for label, over in (("a malformed declared literal", {"declared": "[(broken"}),
                         ("a declared literal of pairs, not triples", {"declared": "[('a','b')]"}),
                         ("a declared literal that is not an array", {"declared": "('a','b','gauge')"}),
@@ -568,14 +584,14 @@ def run_checks(srv, oas, validator):
         check(status >= 400 and one_row(body) is None, f"a missing param_{k} is an HTTP error, not a verdict (HTTP {status})")
     status, hdrs, body = srv.http("/sandbox-verdict?" + "&".join(f"{k}={urllib.parse.quote(x, safe='')}" for k, x in base.items()))
     info(f"the plain names (run_id=..., without the param_ prefix) answer HTTP {status}: {body.strip()[:80]!r}")
-    status, hdrs, body = srv.http("/sandbox-verdict?" + qs(("run_id", "service", "declared", "deadline"), "x", SVC, lit(D), dl))
+    status, hdrs, body = srv.http("/sandbox-verdict?" + qs(("run_id", "blueprint", "declared", "deadline"), "x", SVC, lit(D), dl))
     ctype = {k.lower(): v for k, v in hdrs.items()}.get("content-type", "")
     check(status == 200 and ctype.lower().startswith("application/json"), f"the response's Content-Type is application/json ({ctype!r})")
     check(body.count("\n") == 1 and body.endswith("\n"), "the body is one line of JSONEachRow")
-    status, _, body = srv.http("/sandbox-verdict?" + qs(("run_id", "service", "declared", "deadline"), "x", SVC, lit(D), dl), method="POST", body=b"")
+    status, _, body = srv.http("/sandbox-verdict?" + qs(("run_id", "blueprint", "declared", "deadline"), "x", SVC, lit(D), dl), method="POST", body=b"")
     check(status >= 400, f"POST /sandbox-verdict is refused (HTTP {status})")
     print("\n== who may call it, and what the profile bounds")
-    q = "/sandbox-verdict?" + qs(("run_id", "service", "declared", "deadline"), "x", SVC, lit(D), dl)
+    q = "/sandbox-verdict?" + qs(("run_id", "blueprint", "declared", "deadline"), "x", SVC, lit(D), dl)
     check(srv.http(q, pw="wrong")[0] >= 400, "a wrong password is refused")
     check(srv.http(q, user="nightly_reader")[0] >= 400, "a user without the grants (nightly_reader) gets an error, not a verdict")
     check(srv.http(q + "&max_execution_time=30")[0] >= 400, "a URL setting that raises max_execution_time past the constraint is refused")

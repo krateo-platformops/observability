@@ -23,7 +23,7 @@ paths:
         - clickhouseBasic: []
       summary: The verdict of a sandbox run
       description: |
-        Reads this run's and service's rows of `otel_metrics_gauge`, `otel_metrics_sum` and `otel_metrics_histogram`
+        Reads this run's and blueprint's rows of `otel_metrics_gauge`, `otel_metrics_sum` and `otel_metrics_histogram`
         in the window [deadline - 24 hours, deadline + 5 minutes] and answers one object.
       parameters:
         - name: param_run_id
@@ -33,10 +33,10 @@ paths:
           schema:
             type: string
           example: run-7f3a
-        - name: param_service
+        - name: param_blueprint
           in: query
           required: true
-          description: The service name the rows carry (`service.name`, column ServiceName). Not empty.
+          description: The blueprint the rows carry, the resource attribute `krateo.blueprint` the host gateway stamps from the sandbox namespace's annotation. Not empty.
           schema:
             type: string
           example: openstack
@@ -76,7 +76,7 @@ paths:
                 evaluated_at: "2026-12-01T09:12:03Z"
                 deadline: "2026-12-01T09:30:00Z"
                 run_id: run-7f3a
-                service: openstack
+                blueprint: openstack
         "400":
           description: A parameter ClickHouse could not parse as its type, or a missing one. The body is ClickHouse's error text.
           content:
@@ -99,7 +99,7 @@ components:
     Verdict:
       type: object
       additionalProperties: false
-      required: [verdict, reasons, observed_metrics, health, evaluated_at, deadline, run_id, service]
+      required: [verdict, reasons, observed_metrics, health, evaluated_at, deadline, run_id, blueprint]
       properties:
         verdict:
           type: string
@@ -132,7 +132,7 @@ components:
                   - health_missing
                   - health_not_ok
                   - run_id_empty
-                  - service_empty
+                  - blueprint_empty
                   - declared_size_out_of_range
                   - kind_invalid
                   - deadline_out_of_range
@@ -164,5 +164,5 @@ components:
           description: The deadline as parsed, UTC.
         run_id:
           type: string
-        service:
+        blueprint:
           type: string
