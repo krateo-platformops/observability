@@ -10,7 +10,11 @@
   3. the run id processor upserts krateo.sandbox.run_id with the value, and is absent when runId is empty;
   4. runId without an endpoint fails the render (a run id nothing would carry);
   5. the daemonset (not child) render takes the same key and wires the same pipeline;
-  6. the gateway-off render is byte for byte the render without the key (the ConfigMap, so pods do not roll).
+  6. the gateway-off render is byte for byte the render without the key (the ConfigMap, so pods do not roll);
+  7. the per-run sandbox collector (tests/fixtures/collector-sandbox-values.yaml, release name sandbox-collector, run
+     namespace bp-sbx-r1): the Service is named sandbox-collector (4317 and 4318), the pod carries the labels the gateway's
+     NetworkPolicy peer selects (name opentelemetry-collector, instance sandbox-collector), and it forwards to the gateway
+     with the run id. Control: the same release without the fixture's fullnameOverride names its Service differently.
 Controls: the checks above are run against a render where the exporter IS present, so a check that cannot
 fail is seen (check 1's predicate finds the exporter in the gateway fixture).
 
@@ -112,6 +116,34 @@ def main():
     print("== 6. off = byte for byte")
     r_plain = render(root, "--set", "opentelemetry-collector.config.krateoGateway.endpoint=")
     check(r_plain.stdout == rd.stdout, "an explicit empty endpoint renders exactly the default")
+
+    print("== 7. the per-run sandbox collector: Service name and pod labels")
+    sbx = ["-f", str(root / "tests/fixtures/collector-sandbox-values.yaml")]
+
+    def sbx_render(*extra):
+        require_vendored(str(root / CHART))
+        return subprocess.run(["helm", "template", "sandbox-collector", str(root / CHART), "-n", "bp-sbx-r1", *extra],
+                              capture_output=True, text=True)
+    r_sbx = sbx_render(*sbx)
+    check(r_sbx.returncode == 0, "the sandbox fixture renders" + ("" if r_sbx.returncode == 0 else f": {r_sbx.stderr[-300:]}"))
+    if r_sbx.returncode == 0:
+        docs = [d for d in yaml.safe_load_all(r_sbx.stdout) if d]
+        svc = [d for d in docs if d["kind"] == "Service" and d["metadata"]["name"] == "sandbox-collector"]
+        check(len(svc) == 1 and svc[0]["metadata"]["namespace"] == "bp-sbx-r1"
+              and sorted(p["port"] for p in svc[0]["spec"]["ports"]) == [4317, 4318],
+              "Service sandbox-collector in bp-sbx-r1 with ports 4317 and 4318")
+        dep = next(d for d in docs if d["kind"] == "Deployment")
+        lab = dep["spec"]["template"]["metadata"]["labels"]
+        check(lab.get("app.kubernetes.io/name") == "opentelemetry-collector" and lab.get("app.kubernetes.io/instance") == "sandbox-collector",
+              f"the pod labels are name opentelemetry-collector and instance sandbox-collector ({lab})")
+        c_sbx = relay(r_sbx)
+        exp_s, pipes_s, proc_s = gateway_bits(c_sbx)
+        check(exp_s is not None and list(pipes_s) == ["metrics/gateway"] and proc_s is not None
+              and proc_s["attributes"][0]["value"] == "r1", "it forwards to the gateway, one metrics pipeline, run id r1")
+    r_nof = sbx_render("-f", gw)
+    names_nof = sorted(d["metadata"]["name"] for d in yaml.safe_load_all(r_nof.stdout) if d and d["kind"] == "Service") if r_nof.returncode == 0 else []
+    check("sandbox-collector" not in names_nof and "sandbox-collector-opentelemetry-collector" in names_nof,
+          f"control: without the fullnameOverride the Service is not sandbox-collector ({names_nof})")
 
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0

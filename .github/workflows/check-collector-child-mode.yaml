@@ -27,6 +27,7 @@ on:
       - "tests/clickhouse-disk-scrape-docker.py"
       - "tests/fixtures/collector-child-values.yaml"
       - "tests/fixtures/collector-child-gateway-values.yaml"
+      - "tests/fixtures/collector-sandbox-values.yaml"
       - ".github/workflows/check-collector-child-mode.yaml"
       - ".github/actions/install-kind/**"
   push:
@@ -42,6 +43,7 @@ on:
       - "tests/clickhouse-disk-scrape-docker.py"
       - "tests/fixtures/collector-child-values.yaml"
       - "tests/fixtures/collector-child-gateway-values.yaml"
+      - "tests/fixtures/collector-sandbox-values.yaml"
       - ".github/workflows/check-collector-child-mode.yaml"
       - ".github/actions/install-kind/**"
   workflow_dispatch:

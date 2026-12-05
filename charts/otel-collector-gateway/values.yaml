@@ -9,6 +9,9 @@
 #             krateo.io/tenant-username (always set, the source of truth), else the label
 #             krateo.io/tenant-user (set only for short plain usernames). Neither: the data is dropped.
 #             NOT the label krateo.io/tenant, which is a boolean marker ("true") on host namespaces.
+#   Blueprint the namespace ANNOTATION krateo.io/blueprint, read only on a sandbox namespace (one with the run-id
+#             label below); stamped as krateo.blueprint. A sandbox namespace without it: the data is dropped.
+#             Other namespaces stamp nothing, and a sender-set krateo.blueprint is deleted for every sender.
 #   Run id    the namespace LABEL krateo.io/sandbox-run-id (stamped by the platform's run-request policy on sandbox
 #             namespaces only). A resource's krateo.sandbox.run_id survives only if it equals it.
 #
@@ -54,7 +57,7 @@ opentelemetry-collector:
       - apiGroups: [""]
         resources: [pods, namespaces]
         verbs: [get, list, watch]
-  # The ClickHouse login: the INSERT-only user gateway-writer (krateo-observability 0.1.72), Secret
+  # The ClickHouse login: the INSERT-only user gateway-writer (krateo-observability 0.1.79), Secret
   # gateway-writer with keys username and password. Change the Secret name here if you keep it elsewhere.
   # The login never enters the ConfigMap, not even as an ${env:} reference to a password key: the exporter
   # reads its credentials from the userinfo of its endpoint, and the endpoint is built HERE, in the pod's
@@ -122,6 +125,7 @@ opentelemetry-collector:
       # k8sattributes runs (k8sattributes does not overwrite an attribute that is already there, so a
       # sender-set k8s.namespace.name would otherwise survive and defeat the unresolved-pod rule).
       #   krateo.tenant, krateo.org   stamped by the platform only (design 1.1)
+      #   krateo.blueprint            stamped from the namespace's annotation, on sandbox namespaces only (below)
       #   k8s.*                       belongs to k8sattributes
       #   krateo.gw.*                 this gateway's own helper attributes (below)
       # krateo.sandbox.run_id is NOT deleted here: it is compared with the namespace's label further down.
@@ -132,11 +136,12 @@ opentelemetry-collector:
             statements:
               - 'delete_key(attributes, "krateo.tenant")'
               - 'delete_key(attributes, "krateo.org")'
+              - 'delete_key(attributes, "krateo.blueprint")'
               - 'delete_matching_keys(attributes, "^k8s\\.")'
               - 'delete_matching_keys(attributes, "^krateo\\.gw\\.")'
 
       # 2. ATTRIBUTE FROM THE CONNECTION. The sender's source IP is resolved to a host pod; its namespace,
-      # and the namespace's annotation and labels, are read from the Kubernetes API. The three keys are
+      # and the namespace's annotations and labels, are read from the Kubernetes API. The four keys are
       # values: change them here if the namespace contract changes (docs/gateway.md). The tag names
       # (krateo.gw.*) are internal and are used by the statements below.
       k8sattributes:
@@ -156,6 +161,9 @@ opentelemetry-collector:
             - tag_name: krateo.gw.tenant_username
               key: krateo.io/tenant-username
               from: namespace
+            - tag_name: krateo.gw.ns_blueprint
+              key: krateo.io/blueprint
+              from: namespace
           labels:
             - tag_name: krateo.gw.tenant_user
               key: krateo.io/tenant-user
@@ -164,8 +172,11 @@ opentelemetry-collector:
               key: krateo.io/sandbox-run-id
               from: namespace
 
-      # 3. STAMP THE TENANT. The label first, then the annotation over it, so the annotation (the source
-      # of truth) wins when both exist. An empty string is the same as absent.
+      # 3. STAMP THE TENANT AND THE BLUEPRINT. The tenant: the label first, then the annotation over it, so the
+      # annotation (the source of truth) wins when both exist. An empty string is the same as absent.
+      # The blueprint: only when the sender's namespace carries the label krateo.io/sandbox-run-id (a sandbox
+      # namespace), krateo.blueprint is set from the namespace's annotation krateo.io/blueprint. A namespace
+      # without that label stamps nothing: production rows carry no krateo.blueprint (decided).
       transform/tenant:
         error_mode: ignore
         metric_statements:
@@ -173,12 +184,15 @@ opentelemetry-collector:
             statements:
               - 'set(attributes["krateo.tenant"], attributes["krateo.gw.tenant_user"]) where attributes["krateo.gw.tenant_user"] != nil and attributes["krateo.gw.tenant_user"] != ""'
               - 'set(attributes["krateo.tenant"], attributes["krateo.gw.tenant_username"]) where attributes["krateo.gw.tenant_username"] != nil and attributes["krateo.gw.tenant_username"] != ""'
+              - 'set(attributes["krateo.blueprint"], attributes["krateo.gw.ns_blueprint"]) where attributes["krateo.gw.ns_run_id"] != nil and attributes["krateo.gw.ns_blueprint"] != nil and attributes["krateo.gw.ns_blueprint"] != ""'
 
       # 4. DROP what cannot be attributed. A metric is dropped (never inserted) when:
       #   - its source pod did not resolve (no k8s.namespace.name),
       #   - its namespace gave no tenant,
       #   - it carries krateo.sandbox.run_id and that is not the namespace's krateo.io/sandbox-run-id label
       #     (a foreign run id, or a run id from a namespace that has no such label),
+      #   - its namespace is a sandbox namespace (it has the label krateo.io/sandbox-run-id) and carries no
+      #     annotation krateo.io/blueprint, or an empty one,
       #   - it is not a gauge, sum or histogram: gateway-writer has no INSERT on the other tables.
       # A resource with NO run id and a tenant is production telemetry and passes. error_mode propagate:
       # a condition that cannot be evaluated refuses the batch and never lets it through.
@@ -189,6 +203,7 @@ opentelemetry-collector:
             - 'resource.attributes["k8s.namespace.name"] == nil'
             - 'resource.attributes["krateo.tenant"] == nil'
             - 'resource.attributes["krateo.sandbox.run_id"] != nil and resource.attributes["krateo.sandbox.run_id"] != resource.attributes["krateo.gw.ns_run_id"]'
+            - 'resource.attributes["krateo.gw.ns_run_id"] != nil and (resource.attributes["krateo.gw.ns_blueprint"] == nil or resource.attributes["krateo.gw.ns_blueprint"] == "")'
             - 'type == METRIC_DATA_TYPE_EXPONENTIAL_HISTOGRAM or type == METRIC_DATA_TYPE_SUMMARY or type == METRIC_DATA_TYPE_NONE'
 
       # 5. CARDINALITY GUARD: attribute ALLOW-LISTS. Anything not listed is deleted, at the resource and at
@@ -196,7 +211,7 @@ opentelemetry-collector:
       # must not land in ClickHouse (the explicit delete is kept for the reader).
       #   Resource keys kept: service.name, service.namespace, service.version, service.instance.id,
       #     telemetry.sdk.* (standard), krateo.sandbox.run_id, krateo.usage.interval, krateo.tenant
-      #     (platform-stamped), k8s.namespace.name (platform-resolved host namespace, not the sender's).
+      #     and krateo.blueprint (platform-stamped), k8s.namespace.name (platform-resolved host namespace, not the sender's).
       #   Datapoint keys kept (design 1.1): krateo.usage.kind, krateo.resource.id, krateo.usage.dim.*,
       #     krateo.health.component, krateo.health.status, krateo.health.reason.
       # Not capped: the NUMBER of distinct krateo.resource.id or krateo.usage.dim.* values a tenant sends.
@@ -207,7 +222,7 @@ opentelemetry-collector:
           - context: resource
             statements:
               - 'delete_matching_keys(attributes, "^krateo\\.gw\\.")'
-              - 'keep_matching_keys(attributes, "^(service\\.(name|namespace|version|instance\\.id)|telemetry\\.sdk\\.[a-z.]+|krateo\\.sandbox\\.run_id|krateo\\.usage\\.interval|krateo\\.tenant|k8s\\.namespace\\.name)$")'
+              - 'keep_matching_keys(attributes, "^(service\\.(name|namespace|version|instance\\.id)|telemetry\\.sdk\\.[a-z.]+|krateo\\.sandbox\\.run_id|krateo\\.usage\\.interval|krateo\\.tenant|krateo\\.blueprint|k8s\\.namespace\\.name)$")'
           - context: datapoint
             statements:
               - 'keep_matching_keys(attributes, "^(krateo\\.usage\\.kind|krateo\\.resource\\.id|krateo\\.usage\\.dim\\.[a-z0-9_.]+|krateo\\.health\\.(component|status|reason))$")'
@@ -269,6 +284,10 @@ opentelemetry-collector:
 #     vcluster.loft.sh/managed-by present (vcluster stamps it on every pod it syncs to the host);
 #   namespaces: krateo.io/tenant=true (tenant namespaces) OR krateo.io/sandbox-run-id present (sandbox
 #     namespaces, admitted even if they lack the tenant marker).
+#   same-cluster sandbox collector: pods app.kubernetes.io/name=opentelemetry-collector AND
+#     app.kubernetes.io/instance=sandbox-collector (the release the platform's sandbox runner installs of
+#     otel-collector-daemonset in the run namespace bp-sbx-<runId>, no vcluster) in a namespace with
+#     krateo.io/sandbox-run-id present. Another pod in a sandbox namespace is refused.
 # Set enabled: false only on a cluster whose CNI does not enforce NetworkPolicy anyway.
 networkPolicy:
   enabled: true
@@ -288,6 +307,14 @@ networkPolicy:
         matchExpressions:
           - key: vcluster.loft.sh/managed-by
             operator: Exists
+      namespaceSelector:
+        matchExpressions:
+          - key: krateo.io/sandbox-run-id
+            operator: Exists
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: opentelemetry-collector
+          app.kubernetes.io/instance: sandbox-collector
       namespaceSelector:
         matchExpressions:
           - key: krateo.io/sandbox-run-id

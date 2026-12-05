@@ -6,14 +6,18 @@
      traces pipeline;
   2. processor ORDER: memory_limiter, transform/untrust, k8sattributes, transform/tenant, filter/drop-unattributed,
      transform/allowlist, batch. The untrust step before k8sattributes is the point: k8sattributes does not overwrite;
-  3. the untrust step deletes krateo.tenant, krateo.org, k8s.* and krateo.gw.*, and keeps krateo.sandbox.run_id;
-  4. k8sattributes: pod association by connection only; extracts the namespace, the annotation krateo.io/tenant-username
-     and the labels krateo.io/tenant-user and krateo.io/sandbox-run-id, all from the namespace; not krateo.io/tenant;
-  5. the tenant is set from the label, then from the annotation (so the annotation wins);
-  6. the drop conditions: unresolved namespace, no tenant, a run id that differs from the namespace's, unsupported types;
+  3. the untrust step deletes krateo.tenant, krateo.org, krateo.blueprint, k8s.* and krateo.gw.*, and keeps krateo.sandbox.run_id;
+  4. k8sattributes: pod association by connection only; extracts the namespace, the annotations krateo.io/tenant-username
+     and krateo.io/blueprint and the labels krateo.io/tenant-user and krateo.io/sandbox-run-id, all from the namespace; not krateo.io/tenant;
+  5. the tenant is set from the label, then from the annotation (so the annotation wins); krateo.blueprint is set from the
+     annotation only where the namespace carries the run-id label (the statement's guard is held, so a production namespace stamps nothing);
+  6. the drop conditions: unresolved namespace, no tenant, a run id that differs from the namespace's, a sandbox namespace
+     (run-id label) with no or an empty blueprint annotation, unsupported types;
   7. the allow-lists are the documented ones and delete the helper keys;
   8. Service krateo-otel-gateway with ports 4317 and 4318 in the release namespace; the ClusterRole is pods and namespaces,
-     get/list/watch, nothing else; the NetworkPolicy admits 4317 and 4318 from exactly the two default peers;
+     get/list/watch, nothing else; the NetworkPolicy admits 4317 and 4318 from exactly the three default peers: the two
+     vcluster child collector peers and the same-cluster sandbox collector (name opentelemetry-collector, instance
+     sandbox-collector, in a namespace with the run-id label);
   9. a changed label key in values reaches the config (the keys are values), and networkPolicy.enabled=false renders no policy.
 Controls: the order check fails on a pipeline with the two steps swapped (a mutation of the parsed config), and the
 cluster-role check fails on a rule that adds secrets.
@@ -130,22 +134,31 @@ def main():
     p[1], p[2] = p[2], p[1]
     check(not order_ok(mutated), "CONTROL: the order check fails when k8sattributes runs before the untrust step")
     untrust = "\n".join(cfg["processors"]["transform/untrust"]["metric_statements"][0]["statements"])
-    check(all(k in untrust for k in ('"krateo.tenant"', '"krateo.org"', '^k8s\\\\.', '^krateo\\\\.gw\\\\.')) and "run_id" not in untrust,
-          "untrust deletes krateo.tenant, krateo.org, k8s.* and krateo.gw.*, and leaves krateo.sandbox.run_id")
+    check(all(k in untrust for k in ('"krateo.tenant"', '"krateo.org"', '"krateo.blueprint"', '^k8s\\\\.', '^krateo\\\\.gw\\\\.')) and "run_id" not in untrust,
+          "untrust deletes krateo.tenant, krateo.org, krateo.blueprint, k8s.* and krateo.gw.*, and leaves krateo.sandbox.run_id")
     k8s = cfg["processors"]["k8sattributes"]
     check(k8s["pod_association"] == [{"sources": [{"from": "connection"}]}], "pod association is by connection only")
     ann = {(a["key"], a["from"]) for a in k8s["extract"]["annotations"]}
     lab = {(a["key"], a["from"]) for a in k8s["extract"]["labels"]}
-    check(ann == {("krateo.io/tenant-username", "namespace")}, f"annotation extracted from the namespace: {sorted(ann)}")
+    check(ann == {("krateo.io/tenant-username", "namespace"), ("krateo.io/blueprint", "namespace")}, f"annotation extracted from the namespace: {sorted(ann)}")
     check(lab == {("krateo.io/tenant-user", "namespace"), ("krateo.io/sandbox-run-id", "namespace")}, f"labels extracted from the namespace: {sorted(lab)}")
     check(k8s["extract"]["metadata"] == ["k8s.namespace.name"] and "krateo.io/tenant" not in {a["key"] for a in k8s["extract"]["labels"]},
           "extracts the namespace name, and never the boolean marker krateo.io/tenant")
     st = cfg["processors"]["transform/tenant"]["metric_statements"][0]["statements"]
-    check(len(st) == 2 and "tenant_user" in st[0] and "tenant_username" in st[1], "tenant: label first, annotation second (annotation wins)")
+    check(len(st) == 3 and "tenant_user" in st[0] and "tenant_username" in st[1], "tenant: label first, annotation second (annotation wins)")
+    check("krateo.blueprint" in st[2] and "ns_blueprint" in st[2] and 'attributes["krateo.gw.ns_run_id"] != nil' in st[2]
+          and 'attributes["krateo.gw.ns_blueprint"] != ""' in st[2],
+          "blueprint: set from the annotation only where the namespace has the run-id label, and not from an empty annotation")
+    check("krateo.blueprint" in st[2] and not any("krateo.blueprint" in x for x in st[:2]), "the blueprint statement is its own, after the two tenant ones")
+    k8s_ann = {a["key"]: a["tag_name"] for a in k8s["extract"]["annotations"]}
+    check(k8s_ann.get("krateo.io/blueprint") == "krateo.gw.ns_blueprint", "the blueprint annotation lands in the helper attribute the statement reads")
     drops = cfg["processors"]["filter/drop-unattributed"]["metrics"]["metric"]
     check(any('k8s.namespace.name"] == nil' in c for c in drops) and any('krateo.tenant"] == nil' in c for c in drops)
           and any("ns_run_id" in c and "run_id" in c for c in drops) and any("EXPONENTIAL_HISTOGRAM" in c for c in drops),
           "drops: unresolved namespace, no tenant, a run id that differs from the namespace's, exponential histogram and summary")
+    bp_drop = [c for c in drops if "ns_blueprint" in c]
+    check(len(bp_drop) == 1 and 'ns_run_id"] != nil' in bp_drop[0] and 'ns_blueprint"] == nil' in bp_drop[0] and 'ns_blueprint"] == ""' in bp_drop[0],
+          "drops: a sandbox namespace (run-id label) with no or an empty blueprint annotation")
     check(cfg["processors"]["filter/drop-unattributed"]["error_mode"] == "propagate", "the filter fails closed (error_mode propagate)")
     al = cfg["processors"]["transform/allowlist"]["metric_statements"]
     res = "\n".join(al[0]["statements"]).replace("\\", "")  # the regexes escape their dots
@@ -153,7 +166,7 @@ def main():
     check(al[0]["context"] == "resource" and al[1]["context"] == "datapoint" and "krateo.gw" in res and "keep_matching_keys" in res and "keep_matching_keys" in dp,
           "the allow-lists keep resource and datapoint keys and delete the helpers")
     check(all(k in dp for k in ("krateo.usage.kind", "krateo.resource.id", "krateo.usage.dim", "krateo.health")), "datapoint list is design 1.1's")
-    check(all(k in res for k in ("service", "krateo.sandbox.run_id", "krateo.usage.interval", "krateo.tenant")), "resource list holds the documented keys")
+    check(all(k in res for k in ("service", "krateo.sandbox.run_id", "krateo.usage.interval", "krateo.tenant", "krateo.blueprint")), "resource list holds the documented keys")
 
     print("== objects")
     svc = next(d for d in docs if d["kind"] == "Service")
@@ -166,12 +179,16 @@ def main():
     check(not rules_ok(bad), "CONTROL: the role check fails when a rule for secrets is added")
     np = next(d for d in docs if d["kind"] == "NetworkPolicy")
     peers = np["spec"]["ingress"][0]["from"]
-    check(np["spec"]["policyTypes"] == ["Ingress"] and [p["port"] for p in np["spec"]["ingress"][0]["ports"]] == [4317, 4318] and len(peers) == 2,
-          "NetworkPolicy: ingress only, 4317 and 4318, two peers")
-    pod = {p["podSelector"]["matchLabels"]["app.kubernetes.io/instance"] for p in peers}
-    exists = all(p["podSelector"]["matchExpressions"] == [{"key": "vcluster.loft.sh/managed-by", "operator": "Exists"}] for p in peers)
-    check(pod == {"otel-collector-daemonset"} and exists, "both peers select pods by instance otel-collector-daemonset AND vcluster.loft.sh/managed-by Exists")
-    ns = [p["namespaceSelector"] for p in peers]
+    check(np["spec"]["policyTypes"] == ["Ingress"] and [p["port"] for p in np["spec"]["ingress"][0]["ports"]] == [4317, 4318] and len(peers) == 3,
+          "NetworkPolicy: ingress only, 4317 and 4318, three peers")
+    vc, sbx = peers[:2], peers[2]
+    pod = {p["podSelector"]["matchLabels"]["app.kubernetes.io/instance"] for p in vc}
+    exists = all(p["podSelector"]["matchExpressions"] == [{"key": "vcluster.loft.sh/managed-by", "operator": "Exists"}] for p in vc)
+    check(pod == {"otel-collector-daemonset"} and exists, "the vcluster peers select pods by instance otel-collector-daemonset AND vcluster.loft.sh/managed-by Exists")
+    check(sbx == {"podSelector": {"matchLabels": {"app.kubernetes.io/name": "opentelemetry-collector", "app.kubernetes.io/instance": "sandbox-collector"}},
+                  "namespaceSelector": {"matchExpressions": [{"key": "krateo.io/sandbox-run-id", "operator": "Exists"}]}},
+          "the third peer: pods name opentelemetry-collector AND instance sandbox-collector, in a namespace with krateo.io/sandbox-run-id present")
+    ns = [p["namespaceSelector"] for p in vc]
     check({"matchLabels": {"krateo.io/tenant": "true"}} in ns and {"matchExpressions": [{"key": "krateo.io/sandbox-run-id", "operator": "Exists"}]} in ns,
           "namespaces: krateo.io/tenant=true OR krateo.io/sandbox-run-id present")
 
