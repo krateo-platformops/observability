@@ -77,7 +77,7 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Render the child, refuse a deployment with a host preset on, keep the daemonset as it was
         run: python3 tests/collector-child-render.py .
-      # 0.1.45: the optional forwarding of metrics to the host gateway: off by default (the render is
+      # 0.1.46: the optional forwarding of metrics to the host gateway: off by default (the render is
       # unchanged), one metrics/gateway pipeline and an otlp/gateway exporter when the endpoint is set,
       # the run id processor only when a run id is.
       - name: Gateway forwarding is off by default and metrics-only when on

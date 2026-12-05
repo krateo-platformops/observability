@@ -141,7 +141,7 @@ upstream rendered the ConfigMap.
 {{- end }}
 
 {{/*
-FORWARDING TO THE HOST GATEWAY (0.1.45), only while config.krateoGateway.endpoint is set (default empty:
+FORWARDING TO THE HOST GATEWAY (0.1.46), only while config.krateoGateway.endpoint is set (default empty:
 nothing here is rendered, and the ConfigMap is byte for byte what 0.1.43 rendered). Takes the finished
 config and adds, for METRICS ONLY:
   - exporter otlp/gateway: OTLP/gRPC to the host's otel-collector-gateway (a replicated Service,

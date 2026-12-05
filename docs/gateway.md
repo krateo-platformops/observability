@@ -102,7 +102,7 @@ private ranges and therefore also to the gateway: that rule is the platform's to
 
 ## The child collector's side
 
-`otel-collector-daemonset` 0.1.45 has an optional `opentelemetry-collector.config.krateoGateway`
+`otel-collector-daemonset` 0.1.46 has an optional `opentelemetry-collector.config.krateoGateway`
 (`endpoint`, `runId`, `insecure`, `forwardOnly`). With `endpoint` empty (the default) nothing changes. With it set, the config gains an
 `otlp/gateway` exporter and a `metrics/gateway` pipeline (otlp in, memory limiter, a `resource/sandbox-run-id`
 processor that **upserts** `krateo.sandbox.run_id` when `runId` is set, batch, out): metrics only, and the child's own

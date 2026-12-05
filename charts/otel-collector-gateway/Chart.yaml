@@ -19,7 +19,7 @@ type: application
 # it is dropped; other namespaces stamp nothing, and a sender-set krateo.blueprint is deleted for every sender. Resource and
 # datapoint attributes are cut to an allow-list. Ingress is limited to child collector pods, and to the same-cluster
 # per-run collector (release sandbox-collector in a sandbox namespace), by a NetworkPolicy (hygiene: the identity rule above is the authority). Nothing sends here until a
-# child collector sets otel-collector-daemonset's config.krateoGateway.endpoint (0.1.45) and the host Service is
+# child collector sets otel-collector-daemonset's config.krateoGateway.endpoint (0.1.46) and the host Service is
 # replicated into the child. Needs a ClickHouse user with INSERT on the three otel_metrics tables:
 # krateo-observability 0.1.80's gateway-writer, Secret gateway-writer. See docs/gateway.md.
 version: 0.1.0
