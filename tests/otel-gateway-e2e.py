@@ -152,10 +152,48 @@ def kc(*a, ns=None, **kw):
     return run("kubectl", "--kubeconfig", str(WORK / "child.kubeconfig"), *(["-n", ns] if ns else []), *a, **kw)
 
 
+def dump_ns(ns, kube=None, what=""):
+    """Print what explains a stuck or failed namespace: pods, events, policies and quotas, container logs. Best effort and
+    read-only: a diagnostic that fails prints that and moves on, so it never hides the error that called it."""
+    kube = kube or kh
+    out = lambda title, text, n=None: print(f"::group::DIAG {ns} {what}: {title}\n" + "\n".join(
+        (l[:220] for l in (text.splitlines()[-n:] if n else text.splitlines()))) + "\n::endgroup::", flush=True)
+
+    def q(*a, n=None, title=None):
+        try:
+            r = kube(*a, ns=ns, check_=False, timeout=60)
+            out(title or " ".join(a[:3]), r.stdout + (r.stderr if r.returncode else ""), n)
+        except Exception as e:  # noqa: BLE001
+            out(title or " ".join(a[:3]), f"(diagnostic failed: {e})")
+
+    q("get", "pods", "-o", "wide")
+    q("describe", "pods", n=300, title="describe pods (last 300 lines)")
+    q("get", "events", "--sort-by=.lastTimestamp", n=60, title="events (last 60)")
+    q("get", "networkpolicy,resourcequota,limitrange", "-o", "wide")
+    try:
+        pods = json.loads(kube("get", "pods", "-o", "json", ns=ns, check_=False, timeout=60).stdout)["items"]
+    except Exception as e:  # noqa: BLE001
+        out("pod list for logs", f"(diagnostic failed: {e})")
+        return
+    for pod in pods:
+        spec = pod["spec"]
+        for c in spec.get("initContainers", []) + spec["containers"]:
+            for prev in (False, True):
+                q("logs", pod["metadata"]["name"], "-c", c["name"], "--tail=80", *(["--previous"] if prev else []),
+                  title=f"logs {pod['metadata']['name']}/{c['name']}{' (previous)' if prev else ''} (last 80)")
+
+
 def helm(*a, ns=None, kubeconfig=None, **kw):
-    if kubeconfig:
-        return run("helm", "--kubeconfig", kubeconfig, *(["-n", ns] if ns else []), *a, **kw)
-    return run("helm", "--kubeconfig", KC, "--kube-context", f"kind-{CLUSTER}", *(["-n", ns] if ns else []), *a, **kw)
+    try:
+        if kubeconfig:
+            return run("helm", "--kubeconfig", kubeconfig, *(["-n", ns] if ns else []), *a, **kw)
+        return run("helm", "--kubeconfig", KC, "--kube-context", f"kind-{CLUSTER}", *(["-n", ns] if ns else []), *a, **kw)
+    except Exception as e:
+        # a failed --wait leaves the cluster to be deleted in main's finally: say why before it goes
+        if ns and "--wait" in a:
+            dump_ns(ns, kc if kubeconfig else kh, f"after failed helm {a[0]} {a[1] if len(a) > 1 else ''}")
+            e.dumped = True
+        raise
 
 
 def ensure_ns(name, kube=None):
@@ -709,6 +747,12 @@ def main():
         gw_logs = kh("logs", "-l", "app.kubernetes.io/instance=krateo-otel-gateway", "--tail=-1", ns=SYS, check_=False).stdout
         check("ACCESS_DENIED" not in gw_logs and "Not enough privileges" not in gw_logs,
               "the gateway log shows no refused statement (it only INSERTs)")
+    except BaseException as e:
+        # any other error that ends the run: the namespaces the stuck pods live in, before the cluster is deleted
+        if not getattr(e, "dumped", False):
+            for n in (SYS, SBX["ns"]):
+                dump_ns(n, kh, "after a failed run")
+        raise
     finally:
         if "--keep" not in sys.argv:
             for p in PROCS:
