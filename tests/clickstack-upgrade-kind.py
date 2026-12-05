@@ -1190,7 +1190,7 @@ def self_test():
         sc["scripts"] = sc["scripts"] + copy.deepcopy(LLM_USAGE_STARTUP)
         fn(n)
         return n
-    SB = ["showback-user"]
+    SBK = ["showback-user"]
 
     def with_sb(n, fn=lambda n: None):
         n = copy.deepcopy(n)
@@ -1373,15 +1373,15 @@ def self_test():
         ("llm-usage-writer: only one of its two users", "clickhouse", ch47, with_llm(ch47, lambda n: n["settings"]["extraUsersConfig"]["users"].pop("llm_usage_ddl")), LU, False),
         ("llm-usage-writer: another user as well", "clickhouse", ch47, with_llm(ch47, lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), LU, False),
         ("llm-usage-writer: an unrelated field changed", "clickhouse", ch47, with_llm(ch47, lambda n: n.update({"replicas": 2})), LU, False),
-        ("showback-user: exactly its changes", "clickhouse", ch47, with_sb(ch47), SB, True),
-        ("showback-user: beside llm-usage-writer", "clickhouse", ch47, with_sb(with_llm(ch47)), SB + LU, True),
+        ("showback-user: exactly its changes", "clickhouse", ch47, with_sb(ch47), SBK, True),
+        ("showback-user: beside llm-usage-writer", "clickhouse", ch47, with_sb(with_llm(ch47)), SBK + LU, True),
         ("showback-user: not named", "clickhouse", ch47, with_sb(ch47), [], False),
-        ("showback-user: named, no change", "clickhouse", ch47, ch47, SB, False),
-        ("showback-user: the old spec already has it", "clickhouse", with_sb(ch47), with_sb(ch47), SB, False),
-        ("showback-user: the variable is missing", "clickhouse", ch47, with_sb(ch47, lambda n: n["containerTemplate"]["env"].pop()), SB, False),
-        ("showback-user: another user as well", "clickhouse", ch47, with_sb(ch47, lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), SB, False),
-        ("showback-user: a startup script as well", "clickhouse", ch47, with_sb(ch47, lambda n: n["settings"].setdefault("extraConfig", {}).update({"startup_scripts": {"scripts": [{"query": "SELECT 1"}]}})), SB, False),
-        ("showback-user: an unrelated field changed", "clickhouse", ch47, with_sb(ch47, lambda n: n.update({"replicas": 2})), SB, False),
+        ("showback-user: named, no change", "clickhouse", ch47, ch47, SBK, False),
+        ("showback-user: the old spec already has it", "clickhouse", with_sb(ch47), with_sb(ch47), SBK, False),
+        ("showback-user: the variable is missing", "clickhouse", ch47, with_sb(ch47, lambda n: n["containerTemplate"]["env"].pop()), SBK, False),
+        ("showback-user: another user as well", "clickhouse", ch47, with_sb(ch47, lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), SBK, False),
+        ("showback-user: a startup script as well", "clickhouse", ch47, with_sb(ch47, lambda n: n["settings"].setdefault("extraConfig", {}).update({"startup_scripts": {"scripts": [{"query": "SELECT 1"}]}})), SBK, False),
+        ("showback-user: an unrelated field changed", "clickhouse", ch47, with_sb(ch47, lambda n: n.update({"replicas": 2})), SBK, False),
         ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),
