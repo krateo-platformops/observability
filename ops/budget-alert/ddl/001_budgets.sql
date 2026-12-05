@@ -1,5 +1,5 @@
 -- Budget definitions: a threshold on rated showback data, per scope.
--- Empty string = wildcard (tenant '' = whole org, service '' = all services,
+-- Empty string = wildcard (tenant '' = whole org, blueprint '' = all blueprints,
 -- tag_key '' = not tag-scoped, tag_value '' = any value of tag_key).
 -- ReplacingMergeTree on updated_at so a budget update supersedes older rows.
 --
@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS {{database}}.budgets
     budget_id  String,
     org        LowCardinality(String),
     tenant     LowCardinality(String) DEFAULT '',
-    service    LowCardinality(String) DEFAULT '',
+    blueprint  LowCardinality(String) DEFAULT '',
     tag_key    LowCardinality(String) DEFAULT '',
     tag_value  String                 DEFAULT '',
     period     LowCardinality(String) DEFAULT 'monthly',  -- 'monthly' | 'daily'
@@ -21,4 +21,4 @@ CREATE TABLE IF NOT EXISTS {{database}}.budgets
     updated_at DateTime64(3, 'UTC')
 )
 ENGINE = ReplacingMergeTree(updated_at)
-ORDER BY (org, tenant, service, tag_key, tag_value, budget_id)
+ORDER BY (org, tenant, blueprint, tag_key, tag_value, budget_id)
