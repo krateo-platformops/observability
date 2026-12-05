@@ -123,7 +123,7 @@ only when the adapter has not set them; a gRPC exporter uses `:4317`. The collec
 `krateo.blueprint`, each from the run namespace (annotation `krateo.io/tenant-username`, label
 `krateo.io/sandbox-run-id`, annotation `krateo.io/blueprint`).
 
-**Required runner value: `opentelemetry-collector.priorityClassName: ""`.** Since otel-collector-daemonset 0.1.44 the chart
+**Required runner value: `opentelemetry-collector.priorityClassName: ""`.** Since otel-collector-daemonset 0.1.45 (0.1.44 is retracted) the chart
 defaults that value to the node agent's PriorityClass `krateo-node-agent`, which exists only in daemonset mode; any
 `mode: deployment` install (this collector, a vcluster child) must set it to the empty string or the render fails
 naming it. `tests/fixtures/collector-sandbox-values.yaml` sets it.

@@ -4,9 +4,9 @@
 Without one, a node whose free cpu is below the agent's request left the DaemonSet pod Pending
 ("Insufficient cpu ... No preemption victims found") and that node collected nothing. Checked on
 `helm template` output (no cluster):
-  1. default render: a PriorityClass krateo-node-agent, value 1000000000, PreemptLowerPriority,
+  1. default render: a PriorityClass krateo-node-agent, value 999999999, PreemptLowerPriority,
      globalDefault false, and the DaemonSet's pod spec names it;
-  2. the value is at most 1000000000 (the user-defined ceiling) and the schema refuses more;
+  2. the value is 999999999 (one below GKE's gmp-critical) and the schema refuses 1000000000, more, and 0;
   3. priorityClass.create=false: no PriorityClass object, the DaemonSet still names the class;
      a renamed class is named by the PriorityClass and the DaemonSet together (two --set);
   4. child mode (tests/fixtures/collector-child-values.yaml): no PriorityClass, no pod spec with a
@@ -53,7 +53,7 @@ def main():
     check(len(pcs) == 1, f"default: one PriorityClass ({len(pcs)})")
     pc = pcs[0] if pcs else {}
     check(pc.get("metadata", {}).get("name") == "krateo-node-agent", "default: named krateo-node-agent")
-    check(pc.get("value") == 1000000000 and isinstance(pc.get("value"), int), f"default: value is the integer 1000000000 ({pc.get('value')!r})")
+    check(pc.get("value") == 999999999 and isinstance(pc.get("value"), int), f"default: value is the integer 999999999 ({pc.get('value')!r})")
     check(pc.get("preemptionPolicy") == "PreemptLowerPriority", "default: preemptionPolicy PreemptLowerPriority")
     check(pc.get("globalDefault") is False, "default: globalDefault false")
     check(pc.get("apiVersion") == "scheduling.k8s.io/v1", "default: apiVersion scheduling.k8s.io/v1")
@@ -62,8 +62,11 @@ def main():
     check(not [d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"].endswith("-audit")]
           and all(c is None for k, c in pod_classes(docs) if k == "Deployment"), "default: no Deployment carries a class")
 
-    r, _ = render(root, "--set", "priorityClass.value=2000000000")
-    check(r.returncode != 0, "a value above 1000000000 is refused by the schema")
+    for bad in ("2000000000", "1000000000", "0"):
+        r, _ = render(root, "--set", f"priorityClass.value={bad}")
+        check(r.returncode != 0 and "/priorityClass/value" in r.stderr, f"priorityClass.value={bad} is refused by the schema")
+    r, _ = render(root, "--set", "priorityClass.value=1")
+    check(r.returncode == 0, "priorityClass.value=1 is accepted")
 
     r, docs = render(root, "--set", "priorityClass.create=false")
     check(r.returncode == 0 and not [d for d in docs if d["kind"] == "PriorityClass"], "create=false: no PriorityClass object")

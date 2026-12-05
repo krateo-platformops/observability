@@ -9,7 +9,7 @@ Checked:
   1. The default render, the render with auditCollector on and the child-mode render are byte for
      byte the render of the base revision (BASE_REF, default origin/main): nothing the preset adds
      reaches an existing install. The one exception is a change this revision declares (INTENDED_ADDED:
-     the exact lines it may add, nothing removed). Skipped, loudly, when the base IS this revision (a push to main).
+     the exact lines it may add and remove). Skipped, loudly, when the base IS this revision (a push to main).
   2. namespaceOverride reaches EVERY namespaced object, found by walking the render and not by a list
      of names, so a template added later cannot be forgotten: with the shipper on (exactly the three
      objects, nothing cluster-scoped), and with the node agent on, auditCollector on and both
@@ -198,11 +198,12 @@ def without_metrics_exporter(text):
 
 
 # The render changes this revision INTENDS against its base, declared here and nowhere else. Each entry
-# is the exact multiset of lines the diff may ADD for that render; nothing may be removed and nothing else
-# may be added, so any other drift still fails. An entry is the declaration of one change, not a switch:
-# once the base has the change, the diff is empty, the identity holds again, and the entry is dead text to
-# delete. Empty now: the base carries the node agent's PriorityClass (0.1.44) and this revision adds nothing.
+# is the exact multiset of lines the diff may ADD (INTENDED_REMOVED: REMOVE) for that render; nothing else may
+# differ, so any other drift still fails. An entry is the declaration of one change, not a switch: once the base
+# has the change, the diff is empty, the identity holds again, and the entry is dead text to delete. Empty now:
+# the base carries the node agent's PriorityClass (0.1.45) and this revision adds nothing to these renders.
 INTENDED_ADDED = {}
+INTENDED_REMOVED = {}
 
 
 def test_identity(root, new, tmp):
@@ -227,16 +228,17 @@ def test_identity(root, new, tmp):
         added, removed = [l[1:] for l in diff if l[0] == "+"], [l[1:] for l in diff if l[0] == "-"]
         expected = INTENDED_ADDED.get(label, [])
         identical = rendered and not diff
-        declared = rendered and not removed and sorted(added) == sorted(expected) and bool(expected)
+        expected_removed = INTENDED_REMOVED.get(label, [])
+        declared = rendered and sorted(removed) == sorted(expected_removed) and sorted(added) == sorted(expected) and bool(expected)
         if identical:
             check(lines > 100, f"{label}: the render is byte for byte the base revision's ({lines} lines; base rc={a.returncode}, new rc={b.returncode})")
         else:
-            check(declared and lines > 100, f"{label}: the render is the base revision's plus exactly the {len(expected)} declared added lines, nothing removed "
+            check(declared and lines > 100, f"{label}: the render is the base revision's with exactly the {len(expected)} declared added and {len(expected_removed)} declared removed lines "
                   f"({lines} base lines; added {len(added)}, removed {len(removed)}; base rc={a.returncode}, new rc={b.returncode})")
         if not (identical or declared) and rendered:
             for l in diff[:30]:
                 print("      " + l)
-            print(f"      unexpected added: {[l for l in added if l not in expected][:5]}; declared but missing: {[l for l in expected if l not in added][:5]}")
+            print(f"      unexpected added: {[l for l in added if l not in expected][:5]}; declared but missing: {[l for l in expected if l not in added][:5]}; removed: {removed[:5]}")
         if not rendered:
             print(f"      base: {a.stderr.strip()[:200]} / new: {b.stderr.strip()[:200]}")
 

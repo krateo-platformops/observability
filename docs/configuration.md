@@ -480,16 +480,34 @@ All under `opentelemetry-collector:` (the upstream dep):
 Wraps the same upstream chart in `daemonset` mode, stock
 `otel/opentelemetry-collector-contrib` image (`command.name: otelcol-contrib`):
 
-- **Priority** (0.1.44): the agent runs at the PriorityClass `krateo-node-agent`
-  (`priorityClass.{create,name,value}`; value 1000000000, `PreemptLowerPriority`, not the default class),
+- **Priority** (0.1.44, value changed in 0.1.45): the agent runs at the PriorityClass `krateo-node-agent`
+  (`priorityClass.{create,name,value}`; value **999999999**, `PreemptLowerPriority`, not the default class),
   which the chart creates with the host agent and the subchart's `priorityClassName` names. A node agent
-  must land on every node: with no class, a node whose free cpu is below the agent's 100m request left the
-  pod Pending (`Insufficient cpu ... No preemption victims found`) and that node collected nothing. Now the
-  scheduler preempts an ordinary pod. Our own class and not `system-node-critical` because GKE restricts the
-  system classes to namespaces with a ResourceQuota that allows them (kube-system). One class per cluster;
-  with `create: false` the named class must exist. **Child mode** (`mode: deployment`) runs no node agent,
-  creates no class, and needs `opentelemetry-collector.priorityClassName: ""` (the render fails otherwise).
-  The tenant shipper, the Deployment-mode collectors and the audit collector are unchanged.
+  must land on every node: with no class, a node whose free cpu is below the agent's request left the
+  pod Pending (`Insufficient cpu ... No preemption victims found`) and that node collected nothing.
+  - **Eviction, accepted.** The class preempts: on a full node the scheduler evicts a lower-priority pod to
+    seat the agent. Almost everything is lower: measured on the demo cluster, 447 pods ran at priority 0,
+    tenant workloads included, so a priority-0 tenant pod can be evicted for the agent. The agent's CPU
+    request (`opentelemetry-collector.resources.requests.cpu`, 100m) bounds how much: the scheduler evicts
+    only as many pods as free that request.
+  - **Ordering.** system-node-critical 2000001000 > system-cluster-critical 2000000000 > GKE `gmp-critical`
+    1000000000 > `krateo-node-agent` 999999999 > ordinary pods (0). The value is one below `gmp-critical` so
+    Google's managed-Prometheus agents always rank above ours (0.1.44 used 1000000000 and tied with it; do not
+    pin 0.1.44). The schema accepts 1 to 999999999. Values above 1000000000 are reserved for system classes.
+    Not `system-node-critical` itself: GKE restricts the system classes to namespaces with a ResourceQuota that
+    allows them (kube-system).
+  - **Ownership.** A PriorityClass is cluster-scoped and Helm-owned by the release that creates it (the
+    `app.kubernetes.io/managed-by: Helm` label and the `meta.helm.sh/release-name` and
+    `meta.helm.sh/release-namespace` annotations). Helm refuses to install or upgrade over an existing object
+    whose label and annotations don't match the release ("invalid ownership metadata ... cannot be imported
+    into the current release", `pkg/action/validate.go` in helm/helm; the check has no scope exception, so it
+    covers cluster-scoped kinds). So a second release of this chart in daemonset mode on the same cluster, or
+    a class someone else created, makes `priorityClass.create: true` fail. Then set `priorityClass.create: false`
+    and point `priorityClass.name` and `opentelemetry-collector.priorityClassName` at the existing class (it
+    must exist before the DaemonSet pods are created).
+  - **Child mode** (`mode: deployment`) runs no node agent, creates no class, and needs
+    `opentelemetry-collector.priorityClassName: ""` (the render fails otherwise). The tenant shipper, the
+    Deployment-mode collectors and the audit collector are unchanged.
 - **Headless Service** (`service.enabled: true`, `clusterIP: None`) — a stable in-cluster
   DNS name for the node-local OTLP receiver
   (`<release>-opentelemetry-collector.<ns>.svc:4317` grpc / `:4318` http; under the
