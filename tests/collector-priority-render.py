@@ -64,7 +64,7 @@ def main():
 
     for bad in ("2000000000", "1000000000", "0"):
         r, _ = render(root, "--set", f"priorityClass.value={bad}")
-        check(r.returncode != 0 and "priorityClass.value" in r.stderr, f"priorityClass.value={bad} is refused by the schema")
+        check(r.returncode != 0 and "/priorityClass/value" in r.stderr, f"priorityClass.value={bad} is refused by the schema")
     r, _ = render(root, "--set", "priorityClass.value=1")
     check(r.returncode == 0, "priorityClass.value=1 is accepted")
 
