@@ -73,15 +73,23 @@ auditCollector:
 # (without a class, the agent stays Pending with "Insufficient cpu ... No preemption victims found", and
 # that node collects no logs and no host metrics). This chart creates the class and the subchart's
 # priorityClassName below names it. Our own class and not system-node-critical: GKE admits the system
-# classes only in namespaces that hold a ResourceQuota for them (kube-system), and a value this size is
-# the most a user-defined class may carry (1000000000). One class per cluster: with create false, the
-# class named by opentelemetry-collector.priorityClassName must already exist. Child mode (mode:
+# classes only in namespaces that hold a ResourceQuota for them (kube-system). 999999999 is one below
+# GKE's gmp-critical (1000000000), so Google's managed-Prometheus agents always rank above ours (the
+# schema allows no more); system-cluster-critical is 2000000000 and system-node-critical 2000001000.
+# THE TRADE: the class preempts, so on a full node the scheduler evicts lower-priority pods (any pod below
+# 999999999, ordinary workloads at priority 0 included) to seat the agent. The agent's CPU request
+# (opentelemetry-collector.resources.requests.cpu, 100m) bounds how much it evicts. The class is
+# cluster-scoped and Helm-owned by the release that creates it, so a second release in daemonset mode, or a
+# class someone else created, fails create: true with Helm's ownership error; set create false and point
+# name (and opentelemetry-collector.priorityClassName) at the existing class.
+# One class per cluster: with create false, the class named by opentelemetry-collector.priorityClassName
+# must already exist. Child mode (mode:
 # deployment) has no node agent and must set opentelemetry-collector.priorityClassName to "" (the
 # render fails otherwise), because no class is created there.
 priorityClass:
   create: true
   name: krateo-node-agent
-  value: 1000000000
+  value: 999999999
 
 opentelemetry-collector:
   mode: daemonset
