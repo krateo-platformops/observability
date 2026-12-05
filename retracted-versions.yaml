@@ -21,3 +21,12 @@ retracted:
       the Secret it mounted showed the wrong principal. 0.1.2 (#177) defaults to
       clickhouse-slo-rollup-credentials, and its e2e asserts the view's definer and every write are
       slo_rollup's. Never enabled on any cluster.
+  - version: 0.1.44
+    charts: [otel-collector-daemonset]
+    use: 0.1.45
+    reason: >-
+      Gives the node agent's PriorityClass the value 1000000000, which ties with GKE's gmp-critical.
+      On a full node Google's managed-Prometheus agent then cannot preempt ours and may stay Pending.
+      Nothing visibly failed: the agent and the class both came up, and only a node with no room made
+      the tie matter. 0.1.45 sets 999999999, one below gmp-critical, so Google's agent always ranks
+      above ours. Never pinned on any cluster.
