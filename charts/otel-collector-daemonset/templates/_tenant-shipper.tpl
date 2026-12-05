@@ -46,6 +46,14 @@ character, a missing value. These refuse the combinations.
 {{- else if not .Values.hostAgent.enabled }}
 {{- fail "hostAgent.enabled is false and tenantShipper.enabled is false: nothing would render. Enable one of them." }}
 {{- end }}
+{{- if .Values.hostAgent.enabled }}
+{{- $subPc := index .Values "opentelemetry-collector" }}
+{{- if and (eq $subPc.mode "deployment") (eq (default "" $subPc.priorityClassName) .Values.priorityClass.name) (not (eq .Values.priorityClass.create false)) }}
+{{- if not (or $subPc.presets.logsCollection.enabled $subPc.presets.hostMetrics.enabled $subPc.presets.kubeletMetrics.enabled) }}
+{{- fail (printf "opentelemetry-collector.mode is deployment (child mode) and opentelemetry-collector.priorityClassName is %q, the node agent's class. No PriorityClass is created in child mode, so the Deployment's pods would be refused. Set opentelemetry-collector.priorityClassName to \"\"." $subPc.priorityClassName) }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- if and .Values.hostAgent.enabled .Values.namespaceOverride }}
 {{- $sub := index .Values "opentelemetry-collector" }}
 {{- $subNs := default .Release.Namespace (default "" $sub.namespaceOverride) }}

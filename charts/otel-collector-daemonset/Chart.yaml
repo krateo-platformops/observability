@@ -305,7 +305,18 @@ type: application
 # render fails naming tenantShipper.name. The keys are declared in values.yaml (empty while off); the schema
 # is closed, with a pattern and maxLength, no default and no if/then. The checkpoint directory stays
 # /var/lib/otelcol-tenant/<global.compositionId>. 0.1.42 was not enabled anywhere.
-version: 0.1.43
+# 0.1.44: the node agent has a priority. On the demo cluster one node of eight stayed uncollected: the
+# DaemonSet pod asked for 100m cpu, had no priorityClassName, and the scheduler reported "Insufficient cpu ...
+# No preemption victims found", so that node shipped no logs and no host metrics, silently. The chart now
+# creates the PriorityClass krateo-node-agent (value 1000000000, the most a user-defined class may carry;
+# PreemptLowerPriority; not the global default) and sets opentelemetry-collector.priorityClassName to it, so
+# a full node preempts an ordinary pod to seat the agent. New values: priorityClass.{create,name,value} and
+# the default of opentelemetry-collector.priorityClassName (was ""). Not system-node-critical: GKE admits the
+# system classes only in namespaces with a ResourceQuota that allows them (kube-system). CHILD MODE: no class
+# is created (no node agent) and the Deployment's pods would be refused if they named one, so a child must set
+# opentelemetry-collector.priorityClassName to "" (tests/fixtures/collector-child-values.yaml does); the render
+# fails naming it otherwise. The tenant shipper (hostAgent off) is unchanged. Rolling the DaemonSet once.
+version: 0.1.44
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector
