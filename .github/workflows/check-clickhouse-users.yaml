@@ -14,6 +14,7 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/clickhouse-users-docker.py"
+      - "tests/vendored.py"
       - "tests/fixtures/clickhouse-users-grants.json"
       - ".github/workflows/check-clickhouse-users.yaml"
   push:
@@ -21,8 +22,15 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/clickhouse-users-docker.py"
+      - "tests/vendored.py"
       - "tests/fixtures/clickhouse-users-grants.json"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -32,6 +40,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -41,7 +51,5 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      - name: Add the dependency repository
-        run: helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
       - name: Render the users, then load them into ClickHouse 26.10.3.7
         run: python3 tests/clickhouse-users-docker.py .

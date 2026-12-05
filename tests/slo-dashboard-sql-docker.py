@@ -10,7 +10,13 @@ Holds, for the HyperDX dashboard "CMP performance SLOs" that charts/krateo-obser
      byte-equal to ops/slo-alert/sli-span-metrics.sql.
   3. Every tile's sqlTemplate in the rendered dashboard is the text of its statement in the file with
      nothing changed but the comments, the final `;` and the three parameters (the same rule
-     _slo-dashboard.tpl applies, re-done here in Python), and every SERIES/DIAGNOSTIC statement in
+     _slo-dashboard.tpl applies, re-done here in Python) -- and, for the seven tiles whose statement
+     returns more than the tile draws (five p95 series: ts, p95_ms; two failure shares: ts,
+     failure_share), that text wrapped as `SELECT <those columns> FROM (<statement>) ORDER BY ts`:
+     HyperDX 2.46.0 draws EVERY numeric column of a SQL line tile as a series (its own chart
+     instructions say "Each numeric column will be plotted as a separate series"; inferValueColumns
+     in ChartUtils.tsx), so the wrapper is what keeps the tiles drawing what they drew before the
+     statements gained columns for the portal. And every SERIES/DIAGNOSTIC statement in
      the file is a tile of the dashboard and the other way round; and the 12 tiles have the order, titles
      and layout of the dashboard on krateo-057 (x, y, w, h on 12 columns).
   4. Each RENDERED tile query (HyperDX's {startDateMilliseconds:Int64} etc.) runs on ClickHouse
@@ -19,6 +25,13 @@ Holds, for the HyperDX dashboard "CMP performance SLOs" that charts/krateo-obser
        * with one bucket for the whole window, the series returns the value the corresponding SLI
          statement above returns for the same window: p95_upper_ms (NULL where the statement says
          inf) for the five latency tiles, sli_errors / calls for the two failure shares;
+       * the RESULT COLUMNS of each of those seven tiles are exactly the pre-change ones (names and order),
+         while the statement itself, run unwrapped, returns the pre-change columns first (same values, row
+         for row) and then the portal's: p95_lower_ms and samples on the latency series, failed and total on
+         the failure shares, held to an independent Python computation per bucket and, for one bucket, to the
+         file's SLI statements (p95_lower_ms, n, sli_errors, calls). The fixtures hold a p95 in the first
+         bucket (lower edge 0), one in the overflow bucket, two layouts in one bucket and buckets with no
+         calls (no row); the test asserts each of them is there, so the checks cannot pass empty;
        * with 10-minute buckets it returns, bucket by bucket, what an independent Python computation
          of the definition gives, for every SLI tile including the two with no statement above
          (widget fetch 4xx, SLI spans by span name);
@@ -47,6 +60,8 @@ import time
 import yaml
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+sys.path.insert(0, str(ROOT / "tests"))
+from slo_grid import grid_problems  # noqa: E402
 spec = importlib.util.spec_from_file_location("sli", ROOT / "tests" / "sli-span-metrics-docker.py")
 sli = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sli)
@@ -60,22 +75,34 @@ ORIGINAL_SHA256 = "3c1425bf836e71087cf909c286294d8a1bea42580eacc91b0600a2fbea28f
 # Tile id -> the SLI statement of the file it is the time series of (None: no statement above).
 LATENCY = {"page-load-p95": "krateo.page.load", "composition-open-p95": "krateo.composition.open",
            "form-submit-p95": "krateo.form.submit", "page-publish-p95": "krateo.page.publish", "api-p95": None}
-# The dashboard on krateo-057, as frontend gave it: id -> (x, y, w, h, title), in order.
+# The dashboard on krateo-057 (frontend's order and pairing) on HyperDX's 24-column grid: id -> (x, y, w, h, title).
 LAYOUT = {
-    "page-load-p95": (0, 0, 8, 3, "Page load p95 (ms) — krateo.page.load (target 2 s)"),
-    "rum-attributes-dropped": (8, 0, 4, 3, "RUM attributes dropped by snowplow"),
-    "composition-open-p95": (0, 3, 4, 3, "Composition open p95 (ms) (target 2 s)"),
-    "form-submit-p95": (4, 3, 4, 3, "Form submit p95 (ms) (target 2 s)"),
-    "rum-spans-dropped-name": (8, 3, 4, 3, "RUM spans dropped for their NAME (a naming mistake if > 0)"),
-    "page-publish-p95": (0, 6, 4, 3, "Page publish p95 (ms) (target 2 s)"),
-    "widget-fetch-failure-share": (4, 6, 4, 3, "Widget fetch failure share (5xx or no response; 4xx is not a failure)"),
-    "widget-fetch-4xx": (8, 6, 4, 3, "Widget fetch 4xx (shown, not counted as failures)"),
-    "api-p95": (0, 9, 6, 3, "snowplow p95 (ms), all routes — Server spans (target 500 ms)"),
-    "api-failure-share": (6, 9, 6, 3, "snowplow failure share (5xx or no response)"),
-    "sli-spans-by-name": (0, 12, 6, 3, "SLI spans counted, by span name (the traffic behind every SLI)"),
-    "abandoned-share": (6, 12, 6, 3, "Abandoned share per action, from SAMPLED traces (a sudden fall with steady traffic = the flag broke)"),
+    "page-load-p95": (0, 0, 16, 8, "Page load p95 (ms) — krateo.page.load (target 2 s)"),
+    "rum-attributes-dropped": (16, 0, 8, 8, "RUM attributes dropped by snowplow"),
+    "composition-open-p95": (0, 8, 8, 8, "Composition open p95 (ms) (target 2 s)"),
+    "form-submit-p95": (8, 8, 8, 8, "Form submit p95 (ms) (target 2 s)"),
+    "rum-spans-dropped-name": (16, 8, 8, 8, "RUM spans dropped for their NAME (a naming mistake if > 0)"),
+    "page-publish-p95": (0, 16, 8, 8, "Page publish p95 (ms) (target 2 s)"),
+    "widget-fetch-failure-share": (8, 16, 8, 8, "Widget fetch failure share (5xx or no response; 4xx is not a failure)"),
+    "widget-fetch-4xx": (16, 16, 8, 8, "Widget fetch 4xx (shown, not counted as failures)"),
+    "api-p95": (0, 24, 12, 8, "snowplow p95 (ms), all routes — Server spans (target 500 ms)"),
+    "api-failure-share": (12, 24, 12, 8, "snowplow failure share (5xx or no response)"),
+    "sli-spans-by-name": (0, 32, 12, 8, "SLI spans counted, by span name (the traffic behind every SLI)"),
+    "abandoned-share": (12, 32, 12, 6, "Abandoned share per action, from SAMPLED traces (a sudden fall with steady traffic = the flag broke)"),
 }
 EXPECTED_TILES = list(LAYOUT)
+# The tiles whose statement returns more than the tile draws: id -> the columns the tile selected before the portal's were added.
+TILE_COLS = {"page-load-p95": ["ts", "p95_ms"], "composition-open-p95": ["ts", "p95_ms"], "form-submit-p95": ["ts", "p95_ms"],
+             "page-publish-p95": ["ts", "p95_ms"], "api-p95": ["ts", "p95_ms"],
+             "api-failure-share": ["ts", "failure_share"], "widget-fetch-failure-share": ["ts", "failure_share"]}
+# What the portal gets after them.
+EXTRA_COLS = {"p95_ms": ["p95_lower_ms", "samples"], "failure_share": ["failed", "total"]}
+
+
+def wrapped(sql, tid):
+    """The tile's query as the chart renders it: the statement, wrapped to select only the tile's own columns."""
+    return f"SELECT {', '.join(TILE_COLS[tid])}\nFROM (\n{sql}\n)\nORDER BY ts" if tid in TILE_COLS else sql
+
 SUBS = (("{start:DateTime64(9)}", "fromUnixTimestamp64Milli({startDateMilliseconds:Int64})"),
         ("{end:DateTime64(9)}", "fromUnixTimestamp64Milli({endDateMilliseconds:Int64})"),
         ("{step:UInt32}", "{intervalSeconds:Int64}"))
@@ -173,6 +200,32 @@ def ref_latency(hists, service, span, start, end, step):
                   key=lambda x: (x[0], -1 if x[1] is None else x[1]))
 
 
+def p95_edges(bc, bounds):
+    """(upper or None, lower, n) of the bucket that holds rank 0.95 * n: the same index as p95_upper."""
+    n = sum(bc)
+    run = 0
+    for i, x in enumerate(bc, 1):
+        run += x
+        if run >= fractions.Fraction(95, 100) * n:
+            return (None if i > len(bounds) else bounds[i - 1]), (0 if i <= 1 else bounds[i - 2]), n
+
+
+def ref_latency_full(hists, service, span, start, end, step):
+    """[(bucket, p95 upper or None, p95 lower, samples)] per (bucket, bounds layout): what the series' four columns should say."""
+    groups = {}
+    for h in hists:
+        t = secs(h["TimeUnix"])
+        a = h["Attributes"]
+        if (h["MetricName"] != "traces.span.metrics.duration" or h["ServiceName"] != service
+                or (span is not None and a.get("span.name") != span) or not start <= t < end):
+            continue
+        k = (bucket(t, step), tuple(h["ExplicitBounds"]))
+        cur = groups.get(k, [0] * len(h["BucketCounts"]))
+        groups[k] = [x + y for x, y in zip(cur, h["BucketCounts"])]
+    return sorted(((k[0],) + p95_edges(v, list(k[1])) for k, v in groups.items() if sum(v) > 0),
+                  key=lambda x: (x[0], -1 if x[1] is None else x[1], x[2], x[3]))
+
+
 def ref_sums(sums, service, span, start, end, step, what):
     """Per bucket: 'failure' = sli_errors / calls, '4xx' = 4xx calls, 'calls' = {span name: calls}."""
     groups = {}
@@ -191,6 +244,8 @@ def ref_sums(sums, service, span, start, end, step, what):
         g["names"][a["span.name"]] = g["names"].get(a["span.name"], 0) + r["Value"]
     if what == "failure":
         return sorted((b, fractions.Fraction(g["err"], g["calls"])) for b, g in groups.items() if g["calls"] > 0)
+    if what == "counts":
+        return sorted((b, g["err"], g["calls"]) for b, g in groups.items() if g["calls"] > 0)
     if what == "4xx":
         return sorted((b, c, v) for b, g in groups.items() for c, v in g["codes"].items())
     return sorted((b, n, v) for b, g in groups.items() for n, v in g["names"].items())
@@ -354,14 +409,16 @@ def main():
     check(list(tiles) == EXPECTED_TILES, f"the dashboard has the {len(EXPECTED_TILES)} defined tiles, in layout order ({list(tiles)})")
     check({tid: (t["x"], t["y"], t["w"], t["h"], t["config"]["name"]) for tid, t in tiles.items()} == LAYOUT,
           "every tile has the position, size and title of the dashboard on krateo-057")
+    check(grid_problems(dash["tiles"]) == [], f"the rendered grid is 24 columns, in bounds, no overlap ({grid_problems(dash['tiles'])})")
     check(("DIAGNOSTIC", "abandoned-share") in blocks, "tile 12 (abandoned share) is a DIAGNOSTIC statement: from sampled traces, not an SLI")
     check(sorted(k[1] for k in blocks) == sorted(tiles), "every SERIES/DIAGNOSTIC statement is a tile, and every tile has one")
     for tid, t in tiles.items():
         cfg = t["config"]
         kinds = [k for k in blocks if k[1] == tid]
-        want = hyperdx_form(blocks[kinds[0]]) if kinds else None
+        want = wrapped(hyperdx_form(blocks[kinds[0]]), tid) if kinds else None
         check(cfg["configType"] == "sql" and cfg["connection"] == "$conn" and cfg["displayType"] == "line" and cfg["sqlTemplate"] == want,
-              f"tile {tid}: raw SQL on connection $conn, sqlTemplate == the file's statement with only the parameters swapped")
+              f"tile {tid}: raw SQL on connection $conn, sqlTemplate == the file's statement with only the parameters swapped"
+              + (f", wrapped to select only {', '.join(TILE_COLS[tid])}" if tid in TILE_COLS else ", not wrapped"))
         check("{start:" not in cfg["sqlTemplate"] and "{end:" not in cfg["sqlTemplate"] and "{step:" not in cfg["sqlTemplate"]
               and "--" not in cfg["sqlTemplate"] and not cfg["sqlTemplate"].rstrip().endswith(";"),
               f"tile {tid}: no canonical parameter, no comment and no final ';' left")
@@ -412,6 +469,7 @@ def main():
                 sli.http(port, f"INSERT INTO {table} FORMAT JSONEachRow", "\n".join(json.dumps(x) for x in rows),
                          database=db, date_time_input_format="best_effort")
             print(f"--- {db}")
+            seen = {"first bucket": 0, "overflow": 0, "two layouts in one bucket": 0, "empty bucket": 0, "failure rows": 0}
             for cname, (start, end, csums, chists, _) in sli.CASES.items():
                 s0, e0 = secs(start), secs(end)
                 big = one_bucket_step(s0, e0)
@@ -459,6 +517,66 @@ def main():
                     want = [(b, float(v)) for b, v in ref_sums(csums, svc, span, s0, e0, step, "failure")]
                     check(len(have) == len(want) and all(a[0] == b[0] and math.isclose(a[1], b[1], rel_tol=1e-12) for a, b in zip(have, want)),
                           f"[{db}] {cname} / {tid}: 600 s buckets == the reference {want}, got {have}")
+                # the portal's columns: the tile draws only its own, the statement returns them all, from the same rows
+                for tid, span in LATENCY.items():
+                    svc = "snowplow" if span is None else "krateo-frontend"
+                    raw_sql = hyperdx_form(blocks[("SERIES", tid)])
+                    # one bucket: against the file's own SLI statement for the same window (p95_lower_ms and n of SLI 2 / 3)
+                    raw = tile_rows(name, db, raw_sql, s0, e0, big)
+                    rows = file_stmt("api_latency") if span is None else [r for r in file_stmt("ui_latency") if r["interaction"] == span]
+                    have = sorted((float(r["p95_lower_ms"]), int(r["samples"])) for r in raw)
+                    want = sorted((float(r["p95_lower_ms"]), int(r["n"])) for r in rows)
+                    check(have == want, f"[{db}] {cname} / {tid}: one bucket, (p95_lower_ms, samples) == the file's (p95_lower_ms, n) {want}, got {have}")
+                    for r in raw:
+                        check(list(r) == ["ts", "p95_ms", "p95_lower_ms", "samples"], f"[{db}] {cname} / {tid}: the statement's columns are ts, p95_ms, p95_lower_ms, samples, in that order ({list(r)})")
+                    # 600 s buckets: against the independent computation, and the tile's own columns against the statement's first two
+                    raw = tile_rows(name, db, raw_sql, s0, e0, step)
+                    tile = tile_rows(name, db, tiles[tid]["config"]["sqlTemplate"], s0, e0, step)
+                    order = lambda x: (x[0], -1 if x[1] is None else x[1], x[2], x[3])
+                    have = sorted(((secs(r["ts"]), None if r["p95_ms"] is None else float(r["p95_ms"]), float(r["p95_lower_ms"]), int(r["samples"])) for r in raw), key=order)
+                    want = [(fractions.Fraction(b), None if u is None else float(u), float(lo), int(n))
+                            for b, u, lo, n in ref_latency_full(chists, svc, span, s0, e0, step)]
+                    check(have == want, f"[{db}] {cname} / {tid}: 600 s buckets, (p95_ms, p95_lower_ms, samples) == the independent computation ({len(want)} rows)"
+                          + ("" if have == want else f"\n       got      {have}\n       expected {want}"))
+                    check(all(list(r) == TILE_COLS[tid] for r in tile) and
+                          sorted(((r["ts"], r["p95_ms"]) for r in tile), key=str) == sorted(((r["ts"], r["p95_ms"]) for r in raw), key=str),
+                          f"[{db}] {cname} / {tid}: the tile's result columns are exactly {TILE_COLS[tid]} (the pre-change ones), with the statement's values for them, row for row ({len(tile)} rows)")
+                    seen["first bucket"] += sum(1 for x in want if x[2] == 0 and x[1] is not None)
+                    seen["overflow"] += sum(1 for x in want if x[1] is None and x[2] > 0)
+                    seen["two layouts in one bucket"] += len(want) - len({x[0] for x in want})
+                    slots = {int(b) for b in range(bucket(s0, step), int(e0), step)}
+                    present = {int(x[0]) for x in want}
+                    seen["empty bucket"] += len(slots - present)
+                    check(not ({int(secs(r["ts"])) for r in raw} & (slots - present)), f"[{db}] {cname} / {tid}: a bucket with no calls returns no row")
+                for tid, svc, span in (("api-failure-share", ("snowplow",), None),
+                                       ("widget-fetch-failure-share", ("krateo-frontend",), "krateo.widget.fetch")):
+                    raw_sql = hyperdx_form(blocks[("SERIES", tid)])
+                    raw = tile_rows(name, db, raw_sql, s0, e0, big)
+                    if tid == "api-failure-share":
+                        row = next((r for r in file_stmt("availability") if r["sli_service"] == "snowplow"), None)
+                        want = [] if row is None else [(int(row["sli_errors"]), int(row["calls"]))]
+                    else:
+                        row = file_stmt("widget_fetch")
+                        want = [(int(row[0]["failed"]), int(row[0]["fetches"]))] if row and row[0]["failure_share"] is not None else []
+                    have = [(int(r["failed"]), int(r["total"])) for r in raw]
+                    check(have == want, f"[{db}] {cname} / {tid}: one bucket, (failed, total) == the file's (sli_errors, calls) / (failed, fetches) {want}, got {have}")
+                    for r in raw:
+                        check(list(r) == ["ts", "failure_share", "failed", "total"], f"[{db}] {cname} / {tid}: the statement's columns are ts, failure_share, failed, total, in that order ({list(r)})")
+                    raw = tile_rows(name, db, raw_sql, s0, e0, step)
+                    tile = tile_rows(name, db, tiles[tid]["config"]["sqlTemplate"], s0, e0, step)
+                    have = sorted((int(secs(r["ts"])), int(r["failed"]), int(r["total"])) for r in raw)
+                    want = ref_sums(csums, svc, span, s0, e0, step, "counts")
+                    check(have == want, f"[{db}] {cname} / {tid}: 600 s buckets, (failed, total) == the independent computation {want}, got {have}")
+                    check(all(math.isclose(float(r["failure_share"]), int(r["failed"]) / int(r["total"]), rel_tol=1e-12, abs_tol=1e-15) for r in raw),
+                          f"[{db}] {cname} / {tid}: failure_share == failed / total in every row")
+                    check(all(list(r) == TILE_COLS[tid] for r in tile) and
+                          sorted(((r["ts"], r["failure_share"]) for r in tile), key=str) == sorted(((r["ts"], r["failure_share"]) for r in raw), key=str),
+                          f"[{db}] {cname} / {tid}: the tile's result columns are exactly {TILE_COLS[tid]} (the pre-change ones), with the statement's values for them, row for row ({len(tile)} rows)")
+                    seen["failure rows"] += len(want)
+                    slots = {int(b) for b in range(bucket(s0, step), int(e0), step)}
+                    seen["empty bucket"] += len(slots - {b for b, _, _ in want})
+                    check(not ({int(secs(r["ts"])) for r in raw} & (slots - {b for b, _, _ in want})), f"[{db}] {cname} / {tid}: a bucket with no calls returns no row")
+
                 series = tile_rows(name, db, tiles["widget-fetch-4xx"]["config"]["sqlTemplate"], s0, e0, step)
                 have = sorted((int(secs(r["ts"])), r["status_code"], int(r["widget_fetch_4xx"])) for r in series)
                 want = ref_sums(csums, ("krateo-frontend",), "krateo.widget.fetch", s0, e0, step, "4xx")
@@ -469,6 +587,7 @@ def main():
                 check(have == want, f"[{db}] {cname} / sli-spans-by-name: 600 s buckets == the reference ({len(want)} rows)"
                       + ("" if have == want else f"\n       got {have}\n       expected {want}"))
 
+            check(all(seen.values()), f"[{db}] the fixtures reach every case the new columns are held on, so the checks cannot pass empty: {seen}")
             # the two diagnostics over cumulative counters
             s0, e0 = secs(sli.at(2)), secs(sli.at(2, 30))
             for tid, metric, outcome, col in (

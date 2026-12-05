@@ -65,6 +65,11 @@
         "query": "GRANT SELECT,INSERT,CREATE,SHOW ON default.*"
       }
     ],
+    "portal_rollup": [
+      {
+        "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_histogram, SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_error_1m, SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_usage_1m, SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_hist_1m, SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_log_stream, SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_log_services, SELECT, INSERT, CREATE TABLE ON default.krateo_portal_rollup_state, CREATE VIEW ON default.krateo_portal_error_1m_mv, CREATE VIEW ON default.krateo_portal_usage_1m_mv, CREATE VIEW ON default.krateo_portal_hist_1m_mv, CREATE VIEW ON default.krateo_portal_log_stream_mv, CREATE VIEW ON default.krateo_portal_log_services_mv"
+      }
+    ],
     "slo_rollup": [
       {
         "query": "GRANT SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL ON default.krateo_slo_daily, CREATE VIEW ON default.krateo_slo_daily_mv"
@@ -72,7 +77,7 @@
     ],
     "snowplow_reader": [
       {
-        "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit, SELECT ON default.krateo_slo_daily"
+        "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit, SELECT ON default.krateo_slo_daily, SELECT ON default.krateo_portal_error_1m, SELECT ON default.krateo_portal_usage_1m, SELECT ON default.krateo_portal_hist_1m, SELECT ON default.krateo_portal_log_stream, SELECT ON default.krateo_portal_log_services"
       }
     ],
     "sse_proxy": [
@@ -167,6 +172,22 @@
     "otelcollector": [
       "GRANT SHOW, SELECT, INSERT, CREATE DATABASE, CREATE TABLE, CREATE VIEW, CREATE DICTIONARY ON default.* TO otelcollector"
     ],
+    "portal_rollup": [
+      "GRANT SELECT, INSERT, ALTER DELETE, ALTER TTL, CREATE TABLE ON default.krateo_portal_error_1m TO portal_rollup",
+      "GRANT CREATE VIEW ON default.krateo_portal_error_1m_mv TO portal_rollup",
+      "GRANT SELECT, INSERT, ALTER DELETE, ALTER TTL, CREATE TABLE ON default.krateo_portal_hist_1m TO portal_rollup",
+      "GRANT CREATE VIEW ON default.krateo_portal_hist_1m_mv TO portal_rollup",
+      "GRANT SELECT, INSERT, ALTER DELETE, ALTER TTL, CREATE TABLE ON default.krateo_portal_log_services TO portal_rollup",
+      "GRANT CREATE VIEW ON default.krateo_portal_log_services_mv TO portal_rollup",
+      "GRANT SELECT, INSERT, ALTER DELETE, ALTER TTL, CREATE TABLE ON default.krateo_portal_log_stream TO portal_rollup",
+      "GRANT CREATE VIEW ON default.krateo_portal_log_stream_mv TO portal_rollup",
+      "GRANT SELECT, INSERT, CREATE TABLE ON default.krateo_portal_rollup_state TO portal_rollup",
+      "GRANT SELECT, INSERT, ALTER DELETE, ALTER TTL, CREATE TABLE ON default.krateo_portal_usage_1m TO portal_rollup",
+      "GRANT CREATE VIEW ON default.krateo_portal_usage_1m_mv TO portal_rollup",
+      "GRANT SELECT ON default.otel_logs TO portal_rollup",
+      "GRANT SELECT ON default.otel_metrics_gauge TO portal_rollup",
+      "GRANT SELECT ON default.otel_metrics_histogram TO portal_rollup"
+    ],
     "slo_rollup": [
       "GRANT SELECT, INSERT, ALTER TTL, CREATE TABLE ON default.krateo_slo_daily TO slo_rollup",
       "GRANT CREATE VIEW ON default.krateo_slo_daily_mv TO slo_rollup",
@@ -175,6 +196,11 @@
     ],
     "snowplow_reader": [
       "GRANT SELECT ON default.krateo_audit TO snowplow_reader",
+      "GRANT SELECT ON default.krateo_portal_error_1m TO snowplow_reader",
+      "GRANT SELECT ON default.krateo_portal_hist_1m TO snowplow_reader",
+      "GRANT SELECT ON default.krateo_portal_log_services TO snowplow_reader",
+      "GRANT SELECT ON default.krateo_portal_log_stream TO snowplow_reader",
+      "GRANT SELECT ON default.krateo_portal_usage_1m TO snowplow_reader",
       "GRANT SELECT ON default.krateo_slo_daily TO snowplow_reader",
       "GRANT SELECT ON default.otel_logs TO snowplow_reader",
       "GRANT SELECT ON default.otel_metrics_gauge TO snowplow_reader",

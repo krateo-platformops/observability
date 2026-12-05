@@ -14,11 +14,18 @@ on:
     paths:
       - "charts/krateo-slo-rollup/**"
       - ".github/workflows/check-slo-rollup.yaml"
+      - ".github/actions/install-helm-unittest/**"
   push:
     branches: [main]
     paths:
       - "charts/krateo-slo-rollup/**"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -28,13 +35,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - name: Install Helm
         uses: azure/setup-helm@v5
         with:
           version: v3.19.0
       - name: Install helm-unittest
-        # Required: the step fails rather than skips without it.
-        run: helm plugin install https://github.com/helm-unittest/helm-unittest --version 1.2.1
+        uses: ./.github/actions/install-helm-unittest
       - name: helm unittest
         run: |
           set -euo pipefail

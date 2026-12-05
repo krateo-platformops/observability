@@ -10,13 +10,21 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/disk-headroom-alert-docker.py"
+      - "tests/vendored.py"
       - ".github/workflows/check-disk-headroom-alert.yaml"
   push:
     branches: [main]
     paths:
       - "charts/krateo-observability/**"
       - "tests/disk-headroom-alert-docker.py"
+      - "tests/vendored.py"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -26,6 +34,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -35,7 +45,5 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      - name: Add the dependency repository
-        run: helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
       - name: The alert fires on a sustained low and not on a restart's zero
         run: python3 tests/disk-headroom-alert-docker.py .

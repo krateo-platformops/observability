@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Check that release-candidate.yaml runs every workflow in .github/workflows, or says why not.
+
+The check-* workflows are path-filtered on push, so a commit that changes only a test starts none of them.
+The release-candidate gate calls every one of them on the exact commit to be tagged. That is only a gate
+while nothing is left out, so this fails when:
+
+  1. a workflow file is neither called by release-candidate.yaml nor listed in EXCLUDED below with a reason;
+  2. an EXCLUDED entry names no file (stale), is also called (contradiction), or has an empty reason;
+  3. release-candidate.yaml calls a workflow that does not exist;
+  4. a called workflow has no `workflow_call` trigger with a string input `ref`;
+  5. a called workflow has an actions/checkout step that does not set `ref: ${{ inputs.ref || github.sha }}`
+     (the gate would test the default branch, not the candidate);
+  6. a called job is missing from the `gate` job's `needs`, or does not pass `ref` to the workflow it calls.
+
+Run:  python3 hack/check-release-candidate-coverage.py [repo-root] [--self-test]
+Needs PyYAML. Exit 0 = covered. --self-test plants each defect in a temporary tree; every one must be reported.
+"""
+import pathlib
+import shutil
+import sys
+import tempfile
+
+import yaml
+
+GATE = "release-candidate.yaml"
+WORKFLOWS = ".github/workflows"
+CHECKOUT_REF = "${{ inputs.ref || github.sha }}"
+
+# Workflows the gate does not call, and why. Adding a workflow here is a decision to leave it out of the gate.
+EXCLUDED = {
+    "release-oci.yaml": "publishes the charts; a gate must not publish",
+    "release-notes.yaml": "publishes the release body and CHANGELOG; a gate must not publish",
+    "security.yml": "org-wide shared scan: takes no ref (scans the triggering commit), needs the org's credentials, "
+                    "and has no path filter, so it is present on every push",
+    "check-vendored-upstream.yaml": "weekly provenance job that pulls every subchart from its upstream registry: "
+                                    "a check of external systems, not of this commit (check-vendored-subcharts is called)",
+}
+
+
+def load(path):
+    doc = yaml.safe_load(path.read_text())
+    if not isinstance(doc, dict):
+        raise ValueError(f"{path}: not a workflow mapping")
+    # PyYAML reads the key `on` as the boolean True.
+    doc["_on"] = doc.get("on", doc.get(True)) or {}
+    return doc
+
+
+def called_workflows(gate):
+    """job id -> (workflow file name, with-block) for every job that calls a local workflow."""
+    out = {}
+    for job_id, job in (gate.get("jobs") or {}).items():
+        uses = job.get("uses") if isinstance(job, dict) else None
+        if isinstance(uses, str) and uses.startswith("./.github/workflows/"):
+            out[job_id] = (uses.rsplit("/", 1)[1], job.get("with") or {})
+    return out
+
+
+def check(root):
+    """Return the list of problems; empty means covered."""
+    root = pathlib.Path(root)
+    wfdir = root / WORKFLOWS
+    problems = []
+    files = sorted(p.name for p in wfdir.iterdir() if p.suffix in (".yaml", ".yml"))
+    if GATE not in files:
+        return [f"{WORKFLOWS}/{GATE} does not exist"]
+    gate = load(wfdir / GATE)
+    calls = called_workflows(gate)
+    called = {name for name, _ in calls.values()}
+
+    for name in sorted(called - set(files)):
+        problems.append(f"{GATE} calls {name}, which does not exist")
+    for name, reason in EXCLUDED.items():
+        if name not in files:
+            problems.append(f"EXCLUDED lists {name}, which does not exist (stale entry)")
+        if name in called:
+            problems.append(f"{name} is both called by {GATE} and in EXCLUDED")
+        if not str(reason).strip():
+            problems.append(f"EXCLUDED entry {name} has no reason")
+    for name in files:
+        if name == GATE or name in called or name in EXCLUDED:
+            continue
+        problems.append(f"{name} is neither called by {GATE} nor in EXCLUDED: add a job that calls it "
+                        f"(with a workflow_call trigger and a checkout of inputs.ref), or list it in EXCLUDED with a reason")
+
+    needs = (gate.get("jobs", {}).get("gate") or {}).get("needs")
+    if not isinstance(needs, list):
+        problems.append(f"{GATE} has no `gate` job with a needs list")
+        needs = []
+    for job_id, (name, with_) in sorted(calls.items()):
+        if job_id not in needs:
+            problems.append(f"{GATE}: job {job_id} ({name}) is not in the gate job's needs")
+        if not str(with_.get("ref", "")).strip():
+            problems.append(f"{GATE}: job {job_id} ({name}) does not pass `ref`")
+        if name not in files:
+            continue
+        wf = load(wfdir / name)
+        on = wf["_on"]
+        wc = on.get("workflow_call") if isinstance(on, dict) else None
+        if not isinstance(wc, dict) or "ref" not in (wc.get("inputs") or {}):
+            problems.append(f"{name} is called but has no `workflow_call` trigger with an `inputs.ref`")
+        checkouts = 0
+        for jid, job in (wf.get("jobs") or {}).items():
+            for step in job.get("steps") or []:
+                if str(step.get("uses", "")).startswith("actions/checkout@"):
+                    checkouts += 1
+                    ref = (step.get("with") or {}).get("ref")
+                    if ref != CHECKOUT_REF:
+                        problems.append(f"{name}: job {jid} checks out {ref!r}, not `ref: {CHECKOUT_REF}`")
+        if checkouts == 0:
+            problems.append(f"{name} is called but has no actions/checkout step to pin (or it is not under a plain job)")
+    return problems
+
+
+# --- self-test: a tree in which everything passes, then one planted defect at a time ---
+
+def wf_text(call=True, ref=True, extra_on=""):
+    on = "on:\n  push:\n  workflow_dispatch:\n"
+    if call:
+        on += "  workflow_call:\n    inputs:\n      ref:\n        type: string\n        default: ''\n"
+    co = "      - uses: actions/checkout@v7\n"
+    if ref:
+        co += "        with:\n          ref: ${{ inputs.ref || github.sha }}\n"
+    return f"name: x\n{on}jobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n{co}      - run: true\n"
+
+
+def gate_text(jobs, needs=None, with_ref=True):
+    needs = jobs if needs is None else needs
+    out = "name: release-candidate\non:\n  workflow_dispatch:\njobs:\n"
+    for j in jobs:
+        out += f"  {j}:\n    uses: ./.github/workflows/{j}.yaml\n"
+        if with_ref:
+            out += "    with:\n      ref: abc\n"
+    out += "  gate:\n    needs:\n" + "".join(f"      - {n}\n" for n in needs)
+    out += "    runs-on: ubuntu-latest\n    steps:\n      - run: true\n"
+    return out
+
+
+def plant(root, files, gate):
+    d = pathlib.Path(root) / WORKFLOWS
+    d.mkdir(parents=True)
+    for name, text in files.items():
+        (d / name).write_text(text)
+    (d / GATE).write_text(gate)
+
+
+def self_test():
+    failures = []
+    saved = dict(EXCLUDED)
+
+    def run(label, files, gate, excluded, expect):
+        EXCLUDED.clear()
+        EXCLUDED.update(excluded)
+        tmp = tempfile.mkdtemp()
+        try:
+            plant(tmp, files, gate)
+            problems = check(tmp)
+        finally:
+            shutil.rmtree(tmp)
+        hit = any(expect in p for p in problems) if expect else not problems
+        print(f"{'ok  ' if hit else 'FAIL'} {label}" + ("" if hit else f": problems={problems}"))
+        if not hit:
+            failures.append(label)
+
+    good = {"a.yaml": wf_text(), "b.yaml": wf_text()}
+    try:
+        run("control: everything called, pinned and in needs passes", good, gate_text(["a", "b"]), {}, None)
+        run("a workflow neither called nor excluded fails",
+            {**good, "c.yaml": wf_text()}, gate_text(["a", "b"]), {}, "c.yaml is neither called")
+        run("the same workflow, listed with a reason, passes",
+            {**good, "c.yaml": wf_text()}, gate_text(["a", "b"]), {"c.yaml": "publishes"}, None)
+        run("an exclusion with no reason fails",
+            {**good, "c.yaml": wf_text()}, gate_text(["a", "b"]), {"c.yaml": " "}, "has no reason")
+        run("a stale exclusion fails", good, gate_text(["a", "b"]), {"gone.yaml": "r"}, "stale entry")
+        run("an exclusion that is also called fails", good, gate_text(["a", "b"]), {"b.yaml": "r"}, "both called")
+        run("a call to a missing workflow fails", good, gate_text(["a", "b", "ghost"]), {}, "ghost.yaml, which does not exist")
+        run("a called workflow without workflow_call fails",
+            {"a.yaml": wf_text(), "b.yaml": wf_text(call=False)}, gate_text(["a", "b"]), {}, "no `workflow_call` trigger")
+        run("a checkout that does not pin the ref fails",
+            {"a.yaml": wf_text(), "b.yaml": wf_text(ref=False)}, gate_text(["a", "b"]), {}, "checks out None")
+        run("a called job missing from the gate's needs fails",
+            good, gate_text(["a", "b"], needs=["a"]), {}, "is not in the gate job's needs")
+        run("a call that does not pass ref fails", good, gate_text(["a", "b"], with_ref=False), {}, "does not pass `ref`")
+        tmp = tempfile.mkdtemp()
+        (pathlib.Path(tmp) / WORKFLOWS).mkdir(parents=True)
+        (pathlib.Path(tmp) / WORKFLOWS / "a.yaml").write_text(wf_text())
+        EXCLUDED.clear()
+        ok = any("does not exist" in p for p in check(tmp))
+        shutil.rmtree(tmp)
+        print(f"{'ok  ' if ok else 'FAIL'} no release-candidate.yaml at all fails")
+        if not ok:
+            failures.append("no gate")
+    finally:
+        EXCLUDED.clear()
+        EXCLUDED.update(saved)
+    return failures
+
+
+def main(argv):
+    args = [a for a in argv if not a.startswith("--")]
+    if "--self-test" in argv:
+        failures = self_test()
+        if failures:
+            print(f"self-test: {len(failures)} control(s) did not behave: {failures}")
+            return 1
+        print("self-test: every planted defect was reported")
+        return 0
+    root = args[0] if args else str(pathlib.Path(__file__).resolve().parent.parent)
+    problems = check(root)
+    for p in problems:
+        print(f"::error::{p}")
+    files = [p for p in (pathlib.Path(root) / WORKFLOWS).iterdir() if p.suffix in (".yaml", ".yml")]
+    if problems:
+        print(f"{len(problems)} problem(s) in {len(files)} workflow file(s)")
+        return 1
+    gate = load(pathlib.Path(root) / WORKFLOWS / GATE)
+    print(f"ok: {len(files)} workflow file(s): {len(called_workflows(gate))} called by {GATE}, "
+          f"{len(EXCLUDED)} excluded with a reason, {GATE} itself")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -3,10 +3,10 @@
 # the dashboard provisioner stays refused by this chart's guard, and the wait-for-mongodb-auth init
 # container runs the app image, the dashboard provisioner renders in its one confined form and every
 # other form is refused. On pull requests it also renders the previous release (krateo-observability
-# 0.1.70, commit d9e9e9d) and holds the KeeperCluster, MongoDBCommunity and ClickHouseCluster specs
-# identical to it, no object added or removed, no workload changed, no Secret key gained or lost and only
-# the reconcile-error Alert different, with a negative control that sees the 8 core container-log Alerts go
-# when defaultAlerts.containerLogs is false. That last step is release 0.1.71's own claim, and it is not gated
+# 0.1.78, commit abb0d7f6d1cfc4f63ca20ef7cf74eeb062ad17f7) and holds the KeeperCluster, MongoDBCommunity and ClickHouseCluster
+# specs identical to it, no object added or removed, no workload changed, no Secret key gained or lost and only the
+# reconcile-error Alert different, with a negative control that sees the core container-log Alerts go when
+# defaultAlerts.containerLogs is false. That last step is release 0.1.79's own claim, and it is not gated
 # by release: a later release must move the baseline to its predecessor and rewrite the expectation, or
 # delete the step.
 #
@@ -19,13 +19,21 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/clickstack-render.py"
+      - "tests/vendored.py"
       - ".github/workflows/check-clickstack-render.yaml"
   push:
     branches: [main]
     paths:
       - "charts/krateo-observability/**"
       - "tests/clickstack-render.py"
+      - "tests/vendored.py"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -36,6 +44,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0 # the previous release is read from history
       - uses: actions/setup-python@v7
         with:
@@ -46,16 +55,13 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      - name: Add the dependency repository and build the chart
-        run: |
-          helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
-          helm dependency build charts/krateo-observability
       - name: The chart's renders
         run: python3 tests/clickstack-render.py charts/krateo-observability
-      - name: Against krateo-observability 0.1.70 (release 0.1.71 only)
+      - name: Against krateo-observability 0.1.78 (release 0.1.79 only)
         if: github.event_name == 'pull_request'
         run: |
           mkdir -p "$RUNNER_TEMP/old"
-          git archive d9e9e9d934dce4c7fe18cecf98e220773644e59c charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
-          helm dependency build "$RUNNER_TEMP/old/charts/krateo-observability"
+          git archive abb0d7f6d1cfc4f63ca20ef7cf74eeb062ad17f7 charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
+          # the archive 0.1.72's Chart.lock pins is copied in from this checkout or the test fixtures; if neither has it this fails, nothing is fetched
+          python3 tests/vendored.py seed-old "$RUNNER_TEMP/old/charts/krateo-observability" charts/krateo-observability
           python3 tests/clickstack-render.py charts/krateo-observability --old "$RUNNER_TEMP/old/charts/krateo-observability"

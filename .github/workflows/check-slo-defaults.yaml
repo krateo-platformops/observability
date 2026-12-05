@@ -17,6 +17,7 @@ on:
       - "tests/slo-defaults.py"
       - "tests/fixtures/slo-objects-render.yaml"
       - ".github/workflows/check-slo-defaults.yaml"
+      - ".github/actions/install-helm-unittest/**"
   push:
     branches: [main]
     paths:
@@ -24,6 +25,12 @@ on:
       - "tests/slo-defaults.py"
       - "tests/fixtures/slo-objects-render.yaml"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -33,6 +40,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -41,14 +50,9 @@ jobs:
         with:
           version: v3.19.0
       - name: Install helm-unittest
-        # Required: the step fails rather than skips without it.
-        run: helm plugin install https://github.com/helm-unittest/helm-unittest --version 1.2.1
+        uses: ./.github/actions/install-helm-unittest
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      - name: Build the chart's dependency
-        run: |
-          helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
-          helm dependency build charts/krateo-observability
       - name: Compare the rendered defaults with the generator's output
         run: python3 tests/slo-defaults.py .
       - name: helm unittest

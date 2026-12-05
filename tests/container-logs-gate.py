@@ -18,7 +18,7 @@ it when defaultAlerts.containerLogs is false. This holds:
   4. Generality. A rule added through a values override with the marker is dropped with the flag false and
      one without it is not: the gate reads the marker, not a list of names.
 
-Run: python3 tests/container-logs-gate.py [repo-root]     Needs helm (dependency built) and PyYAML.
+Run: python3 tests/container-logs-gate.py [repo-root]     Needs helm (the subchart is vendored) and PyYAML.
 """
 import json
 import pathlib
@@ -32,6 +32,7 @@ CONTAINER_LOG = {
     "sre-alert-provider-stalled", "sre-krateo-composition-reconcile-error", "sre-rest-controller-vendor-5xx",
     "sre-rest-controller-vendor-5xx-persistent", "sre-app-panic", "sre-app-out-of-memory",
     "sre-certificate-expiry-warning", "sre-incident-checks-unknown", "sre-rbac-denied-burst", "sre-upstream-timeouts",
+    "sre-snowplow-credential-refused",
 }
 FILELOG = "ResourceAttributes['telemetry.source'] = ''"
 failures = []

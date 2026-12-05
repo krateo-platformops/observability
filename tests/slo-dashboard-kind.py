@@ -37,6 +37,8 @@ import secrets
 import sys
 import tempfile
 import time
+from vendored import require as require_vendored
+from slo_grid import COLUMNS, grid_problems
 
 TESTS = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS))
@@ -76,9 +78,9 @@ def main():
     try:
         kube.k("create", "namespace", up.NS)
         for op in ("clickhouse-operator", "mongodb-operator"):
-            up.run("helm", "dependency", "build", str(root / "charts" / op))
+            require_vendored(str(root / "charts" / op))
             kube.helm("upgrade", "--install", op, str(root / "charts" / op), "-n", up.NS, "--wait", "--timeout", "10m")
-        up.run("helm", "dependency", "build", str(chart))
+        require_vendored(str(chart))
         kube.helm("upgrade", "--install", up.REL, str(chart), "-n", up.NS, "--set", "defaultAlerts.enabled=false",
                   "--timeout", "15m")
         up.wait_stack(kube)
@@ -109,6 +111,12 @@ def main():
         tiles = d["tiles"]
         check(len(tiles) == 12 and all(t["config"].get("configType") == "sql" and t["config"].get("connection") == "$conn" for t in tiles),
               f"12 tiles, all raw SQL on $conn ({len(tiles)})")
+        stored = {t["id"]: (t["x"], t["y"], t["w"], t["h"]) for t in tiles}
+        check(grid_problems(tiles) == [] and max(t["x"] + t["w"] for t in tiles) == COLUMNS,
+              f"as stored in HyperDX the tiles fill the {COLUMNS}-column grid, in bounds, no overlap ({grid_problems(tiles)})")
+        check(stored["page-load-p95"] == (0, 0, 16, 8) and stored["rum-attributes-dropped"] == (16, 0, 8, 8)
+              and stored["abandoned-share"] == (12, 32, 12, 6),
+              f"stored geometry is the chart's (page-load-p95 {stored['page-load-p95']}, abandoned-share {stored['abandoned-share']})")
         check([f["type"] for f in d.get("filters", [])] == ["CONNECTION"] and d["filters"][0].get("variableName") == "conn",
               "the CONNECTION filter conn")
         check(d.get("savedFilterValues") == [{"type": "variable", "name": "conn", "values": ["Local ClickHouse"]}],

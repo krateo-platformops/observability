@@ -1,7 +1,7 @@
 ---
 type: Configuration
 title: observability — the default alert set
-description: The 38 Alert CRs (32 core, 6 extended) and 4 Metric CRs the chart seeds, among them the SLO objects adopted from krateo-057 (0.1.52), the measured evidence behind every filter and threshold, and the three rules that decide whether an Alert can fire at all — `where` is ClickHouse SQL and not the Lucene the CRD advertises, severity needs `otel-collector-daemonset` ≥ 0.1.17 and JSON logs, and log alerts must exclude the observability stack or they diagnose themselves. Event alerts skip the DELETED copy of an expired Event.
+description: The 43 Alert CRs (36 core, 7 extended) and 4 Metric CRs the chart seeds, among them the SLO objects adopted from krateo-057 (0.1.52), the measured evidence behind every filter and threshold, and the three rules that decide whether an Alert can fire at all — `where` is ClickHouse SQL and not the Lucene the CRD advertises, severity needs `otel-collector-daemonset` ≥ 0.1.17 and JSON logs, and log alerts must exclude the observability stack or they diagnose themselves. Event alerts skip the DELETED copy of an expired Event.
 resource: oci://ghcr.io/krateo-platformops/charts/krateo-observability
 tags: [alerting, alerts, observability, clickhouse, hyperdx, sre, runbook]
 timestamp: 2026-09-18T00:00:00Z
@@ -122,6 +122,7 @@ about whether your cluster has that problem.
 | `sre-telemetry-pipeline-stalled` | core | all rows | below 100 | 15m | 58,302,075 |
 | `sre-alert-provider-stalled` | core | logs, krateo-alert-provider's "External resource is up to date" | below 5 | 15m | 331,491; per 15m window 462 to 495 (see below) |
 | `sre-krateo-composition-reconcile-error` | core | logs | above 2 | 15m | 59,811 |
+| `sre-krateo-composition-observe-failure` | core | events | above 3 | 15m | 930 events in 7 days (0.1.74) |
 | `sre-krateo-provider-connection-failure` | core | events | above 10 | 15m | 1,706 |
 | `sre-rest-controller-vendor-5xx` | core | logs, generated REST controllers' failed observes with a vendor 5xx | above 19 for 2 consecutive windows | 15m | 328 (1 firing run, the 2026-11-12 outage) |
 | `sre-rest-controller-vendor-5xx-persistent` | core | logs, the same rows | above 3 for 4 consecutive windows | 15m | 328 (1 firing run, the 2026-11-12 outage) |
@@ -135,14 +136,15 @@ about whether your cluster has that problem.
 | `cmp-slo-api-p95` | core | metric `traces.span.metrics.duration` (snowplow), p95 | above 500 ms | 1h | n/a (0.1.52, see below) |
 | `cmp-slo-api-error-ratio` | core | metric `traces.span.metrics.calls` (snowplow), share with `krateo.sli.error` = "true" | above 0.001 | 1h | n/a (0.1.52) |
 | `cmp-slo-metrics-overflow` | core | metric `traces.span.metrics.calls`, overflow rows | above 1 | 1h | n/a (0.1.52) |
-| `sre-rbac-denied-burst` | extended | logs | above 20 | 15m | 3,240 |
+| `sre-rbac-denied-burst` | extended | logs | above 20 | 15m | 3,240 text rows; the snowplow arm, 0 of 407 lines from a user (7 days, 0.1.75) |
 | `sre-upstream-timeouts` | extended | logs | above 50 | 15m | 1,217 |
+| `sre-snowplow-credential-refused` | extended | logs | above 0 | 15m | n/a (0.1.76, needs snowplow 1.12.91) |
 | `sre-volume-resize-issue` | extended | events | above 0 | 1h | 4 |
 | `sre-krateo-external-resource-failure` | extended | events | above 200 | 15m | 57,567 |
 | `sre-kubernetes-warning-burst` | extended | events | above 100 | 15m | 71,291 |
 | `sre-kubernetes-events-missing` | extended | events, any | below 1 | 30m | quietest 30 minutes: 718 (2026-11-24) |
 
-`sre-kubernetes-warning-burst` does not count the Warning reasons `DeleteNotDeclared` and `KeptExistenceUnanswerable` (exact names, chart 0.1.71). rest-dynamic-controller (oasgen-provider 1.8.0, declared verbs) and unstructured-runtime (`releaseUnanswerableOnDelete`) emit them when a CR is deleted and its external resource is deliberately kept: correct, nothing for on-call to act on, but a bulk composition cleanup would read as a burst. The events stay in the portal's per-composition events view, whose `/events` handler is not filtered. The 71,291 above was measured before the exclusion.
+`sre-kubernetes-warning-burst` does not count the Warning reasons `DeleteNotDeclared` and `KeptExistenceUnanswerable` (exact names, chart 0.1.79). rest-dynamic-controller (oasgen-provider 1.8.0, declared verbs) and unstructured-runtime (`releaseUnanswerableOnDelete`) emit them when a CR is deleted and its external resource is deliberately kept: correct, nothing for on-call to act on, but a bulk composition cleanup would read as a burst. The events stay in the portal's per-composition events view, whose `/events` handler is not filtered. The 71,291 above was measured before the exclusion.
 
 ### `sre-jwt-in-telemetry`: a zero that is not vacuous
 
@@ -193,15 +195,16 @@ without it. No Metric is dropped: none is read only by these rules. Pair `false`
 | rule | tier | class | why |
 |---|---|---|---|
 | `sre-alert-provider-stalled` | core | container-log | counts the `msg` lines of `krateo-alert-provider`'s stdout, `telemetry.source = ''`; `below` |
-| `sre-krateo-composition-reconcile-error` | core | container-log | "Reconciler error" lines of controllers' stdout, `telemetry.source = ''` (one OR-arm, the `CannotObserveExternalResource` reason, is also an event field, but the clause requires the filelog source) |
+| `sre-krateo-composition-reconcile-error` | core | container-log | "Reconciler error" lines of controller-runtime operators' stdout, `telemetry.source = ''` (measured over 7 days: core-provider's CompositionDefinition controller, external-secrets and git-provider; the composition dynamic controllers never emit that line). Until 0.1.73 an OR-arm for the `CannotObserveExternalResource` reason sat here and never matched (those rows are events); it is `sre-krateo-composition-observe-failure` since 0.1.74 |
 | `sre-rest-controller-vendor-5xx` | core | container-log | `rest-dynamic-controller`'s "Cannot observe external resource" stdout line, `telemetry.source = ''` |
 | `sre-rest-controller-vendor-5xx-persistent` | core | container-log | the same line, `telemetry.source = ''` |
 | `sre-app-panic` | core | container-log | panic and traceback text in any container's stdout, `telemetry.source = ''` |
 | `sre-app-out-of-memory` | core | container-log | out-of-memory text in any container's stdout, `telemetry.source = ''` |
-| `sre-certificate-expiry-warning` | core | container-log | TLS text in any container's stdout, `telemetry.source = ''` |
+| `sre-certificate-expiry-warning` | core | container-log | TLS text in any container's stdout, `telemetry.source = ''`; cert-manager's routine "Certificate needs renewal" line (`dynamic_source.go`, its own webhook certificate renewing) is excluded, its failure lines and other services' expiry text still count |
 | `sre-incident-checks-unknown` | core | container-log | `incident-provider`'s own `reason=ChecksUnknown` stdout line, whose fields filelog leaves in `Body`; no `telemetry.source` predicate, classified by its signal, so the guard cannot see it and the marker is set by hand |
-| `sre-rbac-denied-burst` | extended | container-log | permission-denied text in any container's stdout, `telemetry.source = ''` |
-| `sre-upstream-timeouts` | extended | container-log | timeout text in any container's stdout, `telemetry.source = ''` |
+| `sre-rbac-denied-burst` | extended | container-log | permission-denied text in any container's stdout, and snowplow's `err` object with status 403 from a user's request (`work_origin` `customer`, 0.1.75), `telemetry.source = ''` |
+| `sre-upstream-timeouts` | extended | container-log | timeout text in any container's stdout, and snowplow's `err` object with status 504 or 429 (0.1.73), `telemetry.source = ''` |
+| `sre-snowplow-credential-refused` | extended | container-log | snowplow's `err` object with status 401 or 403 and `err.deny_by` `apiserver` on a non-`customer` `work_origin` (0.1.76); no `telemetry.source` predicate |
 | `sre-telemetry-pipeline-stalled` | core | not | counts every log row of any source (k8s-objects and OTLP included), not container lines; `below 100` |
 | `sre-jwt-in-telemetry` | core | not | a redaction detector over every log row and attribute, whatever its source; it stays where logs exist |
 | the 15 core event rules (`sre-pod-crashloop` to `sre-loadbalancer-failure`, `sre-krateo-provider-connection-failure`) and the 4 extended event rules (`sre-volume-resize-issue`, `sre-krateo-external-resource-failure`, `sre-kubernetes-warning-burst`, `sre-kubernetes-events-missing`) | core, extended | not | `telemetry.source = 'k8s-events'`, written by the k8s-events collector, not read from a container |
@@ -209,7 +212,7 @@ without it. No Metric is dropped: none is read only by these rules. Pair `false`
 | `sre-jwt-in-traces`, `sre-credential-header-in-traces` | core | not | traces |
 | `sre-container-not-ready`, `sre-clickhouse-disk-headroom`, `cmp-slo-api-p95`, `cmp-slo-api-error-ratio`, `cmp-slo-metrics-overflow` | core | not | metrics |
 
-With `false` the default render drops 8 core rules (35 -> 27), and 10 with `extended` (41 -> 31).
+With `false` the default render drops 8 core rules (36 -> 28), and 11 with `extended` (43 -> 32).
 
 ## What a threshold means
 
@@ -319,16 +322,15 @@ unexercised rather than unavailable. `sre-clickhouse-disk-headroom` (0.1.30) is 
 alert: the minimum of `k8s.volume.available` on the ClickHouse claim, below 3 GiB. It needs
 `otel-collector-daemonset` 0.1.19 for `k8s.volume.*`, and `alert-provider` 0.2.61, whose `labels`
 match resource attributes. With an older `alert-provider` the claim filter matches no points, and a
-`below` alert fires on the empty window. See installer#393.
+`below` alert fired on the empty window (not from alert-provider 0.2.90, see below). See installer#393.
 
 **Source since 0.1.60.** It reads `ClickHouseAsyncMetrics_FilesystemMainPathAvailableBytes` instead,
 ClickHouse's own figure for the filesystem its data is on (Metric `clickhouse-disk-available`),
 scraped from its Prometheus port by `otel-collector-daemonset` 0.1.39 or later. The kubelet is no longer
 needed, so a cluster without kubelet access (a child) has the alert too. The threshold, interval and
 runbook are unchanged, and there is no claim label to pin. Two consequences: the collector must be
-rolled to 0.1.39 **before** this chart, or the metric does not exist yet and the alert fires on the
-empty window; and `below` also fires when ClickHouse stops answering its metrics port, which the
-kubelet's figure did not (the description says so, and step 1 of the runbook is to find out which).
+rolled to 0.1.39 **before** this chart (with alert-provider older than 0.2.90 the metric does not
+exist yet and the alert fires on the empty window; see "No data" below).
 
 **Sustained low, since 0.1.66.** The aggregation is `max`, not `min`. ClickHouse reports one sample
 of 0 when it restarts: on krateo-057 the metric read 0 at 21:12:30Z on 2026-11-29 (a pod roll) and at
@@ -340,6 +342,25 @@ out: a truly full disk reports about 0, and that is a sustained low. **Trade-off
 suddenly is seen up to one window (15 minutes) later, when the last sample above 3 GiB has left the
 window; a slow fill is detected at the same point as before. `tests/disk-headroom-alert-docker.py`
 holds both controls (one 0 among 7 GiB samples does not fire, a whole window below 3 GiB does).
+
+**No data, since 0.1.72.** A window with no points does not fire the alert. HyperDX has no no-data
+option: its alert checker reads a window with no rows as the value 0 and compares that with the
+threshold, so a plain `below 3 GiB` fired as CRITICAL on every new tenant child cluster, 8 to 10
+minutes after creation, until the first scrape arrived (cleared by about 15 minutes). Absent data is no
+evidence about the disk. alert-provider **0.2.90** pushes a metric `below` rule as its shortfall
+(`threshold - value`, fires above 0), which an empty window does not exceed, while a full disk, which
+reports about 0, still fires (the spec here is unchanged). With an older alert-provider the alert
+still fires on the empty window, so the chart declares `krateo.io/requires-alert-provider: ">= 0.2.90"`
+(the same annotation form as `krateo.io/requires-core-provider`; the installer's floors check reads it at
+pin time), and this chart cannot be pinned with an older alert-provider. Cost: ClickHouse not answering its metrics port no longer fires this
+alert by itself; a ClickHouse pod that is not Ready raises `sre-container-not-ready`.
+
+`below` rules over metrics, audited at 0.1.72: `sre-clickhouse-disk-headroom` and
+`sre-container-not-ready` (grouped, `k8s.container.ready`, below 1 for 5 consecutive windows) are the
+two, both core, none in the extended tier, and both are covered. The row-count `below` rules
+(`sre-telemetry-pipeline-stalled`, `sre-alert-provider-stalled`, `sre-kubernetes-events-missing`) count
+rows, where an empty window is a true 0 and the intended signal, so they are not turned around. No
+`above` rule is affected: an empty window reads 0, which is not above a positive threshold.
 
 `sre-jwt-in-telemetry` carries `observability.krateo.io/analysis: human` from 0.1.30: its incident
 goes to a person with no RCA, so no agent reads the leaked row.
@@ -390,16 +411,24 @@ the generator. displayName and description are the generator's text.
   `runbook` (0.1.40), so the chart's minimum doesn't move.
 - **otel-collector-daemonset 0.1.26**: the spanmetrics connector that emits both metrics, with the
   bucket bounds the descriptions name.
-- **`krateo.sli.error` stamped on the SLI spans by snowplow and the frontend.** Without it the error
-  ratio's numerator is empty and the alert reads 0.
+- **`krateo.sli.error`, computed in the collector, not stamped by snowplow or the frontend.**
+  otel-collector-daemonset's `transform/slo-error` processor, ahead of the spanmetrics connector, sets
+  `"true"` when `http.response.status_code >= 500`, or when there is no status code and the span status is
+  ERROR, otherwise `"false"`. Without it the error ratio's numerator is empty and the alert reads 0.
 
 They are core. They stay silent while the API meets its objectives, and on a cluster with no snowplow
 traffic: HyperDX evaluates an empty window as 0, and all three are `above`. They don't open incidents:
 alert-provider marks an alert on an aggregated value `OpensIncidents=False` (`AggregatedValue`).
 
-**Labels.** The chart's standard two, `app.kubernetes.io/managed-by: krateo-observability-defaults` and
-`app.kubernetes.io/part-of: krateo-observability`, like every other default. The extra label the
-hand-applied objects carry on 057 is not rendered: nothing selects on it.
+**Labels.** The chart's standard three, like every other default: `app.kubernetes.io/managed-by`, which is
+the release's own (`{{ .Release.Service }}`, so `Helm`), `app.kubernetes.io/part-of: krateo-observability`
+and `krateo.io/defaults-set: krateo-observability`. The last one is how to select the chart's default
+Alerts and Metrics: `kubectl get alerts,metrics -A -l krateo.io/defaults-set=krateo-observability`.
+Before 0.1.71 `managed-by` read `krateo-observability-defaults`; Helm 4's uninstall deletes only objects
+whose `managed-by` is exactly `Helm` (with the release's annotations), so the old value would have left
+every default Alert and Metric behind. The label stays on the objects: Helm's three-way merge removes a
+label the chart stops rendering, and Helm 4 rejects that too. The extra label the hand-applied objects
+carry on 057 is not rendered: nothing selects on it.
 
 ### Adoption on krateo-057
 
@@ -481,9 +510,9 @@ kubectl -n krateo-system annotate \
 ```
 
 `kubectl label` and `annotate` refuse to change a key that's already set to something else, which is
-what you want here; don't add `--overwrite`. The `managed-by=Helm` label is temporary: the chart
-renders `krateo-observability-defaults`, and the controller's next reconcile sets it, as on every other
-default alert.
+what you want here; don't add `--overwrite`. The `managed-by=Helm` label is what the chart renders too
+(from 0.1.71), so it stays; the composition-dynamic-controller re-applies the chart's render, and the
+label reads `Helm` throughout, as on every other default alert.
 
 **What the controller's reconcile changes on each live object on 057.** Compared on 2026-11-17
 against the chart's render (0.1.55, with 057's values):
@@ -498,8 +527,8 @@ against the chart's render (0.1.55, with 057's values):
 - **`where: ""`** on the three Alerts, the CRD's default, which the chart doesn't render, stays: an
   adoption deletes nothing it didn't last apply.
 - **labels added:** `app.kubernetes.io/part-of: krateo-observability`; `app.kubernetes.io/managed-by`
-  (`Helm` from the upgrade itself, then `krateo-observability-defaults` once the controller
-  reconciles); the controller's `krateo.io/composition-*` labels (`composition-id`,
+  (`Helm`, from the upgrade itself and from the chart's render alike), and
+  `krateo.io/defaults-set: krateo-observability`; the controller's `krateo.io/composition-*` labels (`composition-id`,
   `composition-installed-version`, and the rest, as on the 26 default alerts).
 - **annotations added:** `meta.helm.sh/release-name: krateo-observability`,
   `meta.helm.sh/release-namespace: krateo-system`, and the controller's `krateo.io/traceparent`.
@@ -596,7 +625,7 @@ core-provider logs both whenever it restarts. On krateo-057 they were every matc
 conflicts it re-queues too. 0.1.33 excludes both messages, in `err` or `error`. Over the same 4 days
 what still fires is a CompositionDefinition stuck waiting for its compositions to delete, in 10 windows.
 
-## `sre-krateo-composition-reconcile-error` and failed definitions (0.1.64, by reconcileID in 0.1.71)
+## `sre-krateo-composition-reconcile-error` and failed definitions (0.1.64, by reconcileID in 0.1.79)
 
 One failing CompositionDefinition used to open two incidents. core-provider requeues a definition it
 refused for a failed Ready reason (ValuesSchemaMissing, Unavailable, ...) with error backoff by design,
@@ -605,14 +634,14 @@ already fires on the same definition.
 
 0.1.64 left those lines out by joining the definition to its latest Ready in the 5-minute definitions
 pull. That had an entry gap: the alert could fire before the first pull showed the failure. Since
-0.1.71 the exclusion is atomic. core-provider 2.13.146 logs one Info line per refused reconcile,
+0.1.79 the exclusion is atomic. core-provider 2.13.146 logs one Info line per refused reconcile,
 `definition refused`, with `reason`, `verdict` (`failed`), `namespace`, `name`, `generation` and the
 `reconcileID` controller-runtime also puts on that reconcile's `Reconciler error` line (contract:
 core-provider `docs/internals/engine-log-lines.md`). A reconcile-error line for the CompositionDefinition
 controller (`controllerKind`) is left out when a `definition refused` line with verdict `failed` and the
 same `reconcileID` exists (ServiceName `installer`) in the last 20 minutes, the alert's 15 plus 5 for the
 refusal being logged just before the error. No pull is involved. The field paths follow the documented
-contract; no live line was read on krateo-057 when this was written.
+contract and are confirmed against live lines: on the production-like cluster with core-provider 2.13.160, the 49 `definition refused` lines of 7 days all carried the keys `controller`, `generation`, `level`, `msg`, `name`, `namespace`, `reason`, `reconcileID` and `verdict` (plus trace fields), all with reason `Unavailable` and verdict `failed`; the 49 `reconcileID`s were distinct and each matched exactly one `Reconciler error` line.
 
 The observe-only case is covered from 2.13.153. A definition that carries `krateo.io/management-policy`
 observe-only and whose resource is absent gets provider-runtime's `CreateWithheldByPolicy` error, which
@@ -851,3 +880,106 @@ minutes; for the few pulls between, neither counts it. Run in `tests/definition-
 119 and 10 does not, `NotObserved` since 16 fires and since 14 and 5 does not; the wrong status for a
 reason, a healthy or a failed reason, another source and an unparseable time do not; and `Creating`
 for 40 minutes is this alert's with equal generations and the stuck alert's with a lagging one.
+
+## `sre-rbac-denied-burst` and `sre-upstream-timeouts` read snowplow's `err` object (0.1.73)
+
+Both are extended-tier rules over container text. Snowplow no longer logs an apiserver Status's text: its
+failure lines carry the key `err`, an OBJECT `{status, reason, msg_sha256, service_accounts}` for a
+Status, and a scrubbed STRING for its own faults (dial, parse, context, page-budget timeout, refused
+destination). A refused request therefore no longer contains `is forbidden: user`, and a Status 504 or 429
+contains no timeout text, so the text match alone stopped seeing snowplow's.
+
+Each `where` gains one arm, ORed with the existing text match:
+
+| Alert | Added arm |
+|---|---|
+| `sre-rbac-denied-burst` | `ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') = 403` |
+| `sre-upstream-timeouts` | the same guard with `JSONExtractInt(Body, 'err', 'status') IN (504, 429)` |
+
+The text match stays: it still counts other services, and snowplow's own faults, which are strings
+(`"err":"context deadline exceeded"` matches the timeouts' text arm). A Status with another status (200,
+404, 401, 500), a line of another service with the same object, and a line with the object under an old
+key (`error`) match neither arm. `ServiceName` for a container line is the Deployment, `snowplow`, as for
+`sre-incident-checks-unknown` and `incident-provider`.
+
+These arms need snowplow 1.12.88 or later, whose log lines carry `err` this way; the chart declares the floor as the annotation
+`krateo.io/requires-snowplow: ">= 1.12.88"`, next to `krateo.io/requires-alert-provider: ">= 0.2.90"`. Before that release they
+match nothing and the alerts behave as in 0.1.72. Run in `tests/definition-alerts-docker.py` (case g), over
+snowplow's own sample line and the same group with other statuses.
+
+## `sre-rbac-denied-burst` counts denied users (0.1.75)
+
+Measured on krateo-057 over 7 days, the snowplow arm of `sre-rbac-denied-burst` (status 403) matched 407 lines and
+**0 came from a real user's request**. Snowplow stamps `work_origin` at each driver's root, a closed set: `unknown`,
+`customer`, `background`, `prewarm-path`, `refresher`, `cohort-seed`, `prewarm-engine-boot`, `prewarm-reseed` (added with
+snowplow 1.12.91) and one more stale-replace origin. Only `customer` is a user's request; the rest is snowplow's own warm-up, refresh and background work. The
+snowplow arm now requires `JSONExtractString(Body, 'work_origin') = 'customer'`; the threshold (above 20 in 15m),
+interval, tier and signal are unchanged, and the displayName and description say it counts denied users. The text arms
+for other services are unchanged.
+
+A background 403 is snowplow's per-identity re-check denying an identity that legitimately lacks access: by design,
+and steady state. That holds with or without `sa_dial` on the line. `sa_dial` records the endpoint the call went
+through (the background drivers always dial through snowplow's service-account endpoint), not who refused, and snowplow's
+service account has cluster-wide read, so it is not a signal of a missing grant. Nothing in this chart keys on `sa_dial`
+or on log level (repeats are logged at DEBUG). Snowplow 1.12.91 adds that field, `err.deny_by`, and 0.1.76 builds the
+"own credential refused" alert on it (next section).
+
+The Alert is extended tier, so the default render is identical to 0.1.74's. `sre-upstream-timeouts` (status 504 or
+429) is unchanged: it never read the origin, and a gateway timeout or throttle from any origin is a real upstream
+problem. Run in `tests/definition-alerts-docker.py` (case i) over real line shapes: customer 403s count in the rbac rule
+whatever `sa_dial` says; refresher, cohort-seed and the other background origins count in no rule with `sa_dial` absent,
+false or true; other statuses count in neither; and a control shows the 0.1.74 where counted the background rows.
+
+## `sre-snowplow-credential-refused` (0.1.76)
+
+Snowplow 1.12.91 writes `err.deny_by` inside the structured `err` object of every line that carries a 401 or 403 `err`.
+Two values exist:
+
+| `err.deny_by` | meaning | alert-worthy |
+|---|---|---|
+| `snowplow` | snowplow's own per-identity re-check denied an identity that legitimately lacks access: by design | never |
+| `apiserver` | the Kubernetes API refused the call | yes, on background work |
+
+`work_origin` is a closed set (`unknown`, `customer`, `background`, `prewarm-path`, `refresher`, `cohort-seed`,
+`prewarm-engine-boot`, `prewarm-reseed` and one more stale-replace origin) and only `customer` is a user's request; a
+user's denied request is `sre-rbac-denied-burst`'s. So an `apiserver` refusal on any other origin means snowplow's OWN
+credential was refused on background work: a missing RBAC grant, or a stale service-account token. The owner is snowplow.
+
+| Alert | where | threshold |
+|---|---|---|
+| `sre-snowplow-credential-refused` (extended, `containerLogs`) | `ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (401, 403) AND JSONExtractString(Body, 'err', 'deny_by') = 'apiserver' AND JSONExtractString(Body, 'work_origin') != 'customer'` | above 0 in 15m (any occurrence) |
+
+The runbook groups by `work_origin`, `err.status` and the line's `restaction_namespace`, `restaction_name` and `path`. It
+prints no error text: the lines carry only `msg_sha256`. A line without `deny_by` (snowplow before 1.12.91) is not
+counted, so on an older snowplow the rule silently counts 0; the chart declares `krateo.io/requires-snowplow: ">= 1.12.91"`
+and the reason text `krateo.io/requires-snowplow-reason` that installer's floors gate prints when a pin violates it.
+`krateo.io/requires-alert-provider-reason` does the same for the alert-provider floor. Each reason sits in the same change as
+its floor. Run in `tests/definition-alerts-docker.py` (case j) over real line shapes: `apiserver` 403 and 401 from
+`refresher`, `cohort-seed` and `prewarm-reseed` count; `deny_by` `snowplow`, a missing `deny_by`, `customer` with
+`apiserver` (which counts in the rbac rule instead; both are asserted) and other statuses do not.
+
+## `sre-krateo-composition-reconcile-error` is split in two (0.1.74)
+
+The rule was named and described as "composition reconcile errors". Measured over 7 days, its log arm
+(controller-runtime "Reconciler error" lines) matched only core-provider's CompositionDefinition controller (210 rows),
+external-secrets (8) and git-provider (5): the composition dynamic controllers never write that literal (it is not in
+unstructured-runtime at any version in use). Its second arm, the `CannotObserveExternalResource` reason, was meant to
+cover the composition side, but the clause also requires `telemetry.source = ''` (container logs), and all 930
+`CannotObserveExternalResource` rows in 7 days on krateo-057 carry `k8s-events`: **that arm never matched**.
+
+- `sre-krateo-composition-reconcile-error` keeps the "Reconciler error" arm and every exclusion unchanged; the
+  `CannotObserveExternalResource` arm is removed, and the displayName is "Krateo — controller reconcile errors"
+  (the CompositionDefinition controller and other controller-runtime operators), with no claim about compositions.
+  Its behaviour does not change, since the removed arm matched nothing.
+- `sre-krateo-composition-observe-failure` (core, new): `telemetry.source = 'k8s-events'`, type not `DELETED`, reason
+  `CannotObserveExternalResource`; more than 3 rows in 15m (the dead arm's numbers). It counts event rows, so it opens
+  incidents. Event alerts are not gated by `containerLogs` (that flag gates only rules with `signal: containerLogs`, the
+  filelog-source rules), so it renders on every install. It is one series: alert-provider refuses `groupBy` on a log
+  alert (CRD rule `!has(self.groupBy) || has(self.metricRef)`), so the stuck resource is named by the runbook's query,
+  which groups the event rows by the involved object's kind, namespace and name and prints no event message.
+
+Tested in `tests/definition-alerts-docker.py` (case h): events above the threshold count in the new rule and in no
+reconcile-error row; the same under `telemetry.source = ''`, type `DELETED` or another reason do not count; the
+"Reconciler error" arm counts exactly as before; and the 0.1.73 where counted no `k8s-events` row.
+
+Separately, the SLO prerequisites no longer say snowplow and the frontend stamp `krateo.sli.error`: the collector computes it (comment and docs only, nothing rendered changes).

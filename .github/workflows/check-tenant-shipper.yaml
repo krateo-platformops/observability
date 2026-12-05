@@ -21,6 +21,7 @@ on:
       - "charts/otel-collector-daemonset/**"
       - "tests/tenant-shipper-render.py"
       - "tests/tenant-shipper-docker.py"
+      - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
       - "tests/fixtures/collector-child-values.yaml"
       - ".github/workflows/check-tenant-shipper.yaml"
@@ -30,9 +31,16 @@ on:
       - "charts/otel-collector-daemonset/**"
       - "tests/tenant-shipper-render.py"
       - "tests/tenant-shipper-docker.py"
+      - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
       - "tests/fixtures/collector-child-values.yaml"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -43,6 +51,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.ref || github.sha }}
           # The identity check renders the base revision (origin/main) beside this one.
           fetch-depth: 0
       - uses: actions/setup-python@v7
@@ -54,10 +63,6 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      - name: Build the chart's dependency
-        run: |
-          helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
-          helm dependency build charts/otel-collector-daemonset
       - name: Render the shipper, the namespaces, the schema, the refusals, and the existing renders unchanged
         run: BASE_REF=origin/main python3 tests/tenant-shipper-render.py .
 
@@ -66,6 +71,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -75,9 +82,5 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      - name: Build the chart's dependency
-        run: |
-          helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
-          helm dependency build charts/otel-collector-daemonset
       - name: Run the rendered shipper in the pinned image, then against ClickHouse
         run: python3 tests/tenant-shipper-docker.py .

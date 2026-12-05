@@ -23,6 +23,7 @@ import tempfile
 import time
 
 import yaml
+from vendored import require as require_vendored
 
 CHART = "charts/otel-collector-daemonset"
 RECEIVER = "prometheus/agentgateway"
@@ -50,7 +51,7 @@ def docker(*args, check=True):
 
 
 def render(root):
-    subprocess.run(["helm", "dependency", "build", str(root / CHART)], check=True, capture_output=True)
+    require_vendored(str(root / CHART))
     out = subprocess.run(["helm", "template", "gate", str(root / CHART), "-n", "krateo-system"],
                          check=True, capture_output=True, text=True).stdout
     docs = [d for d in yaml.safe_load_all(out) if d]

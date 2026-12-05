@@ -211,7 +211,8 @@ defaultAlerts:
   # METRIC ALERTS: an entry with metricRef aggregates a Metric from defaultMetrics instead of
   # counting log rows. Its labels select points by attribute or resource attribute, which needs
   # alert-provider 0.2.61: an older one matches point attributes only, so a kubeletstats filter
-  # matches nothing, and a `below` alert then fires forever on the empty window.
+  # matches nothing, and a `below` alert then fired forever on the empty window (from alert-provider
+  # 0.2.90 a metric `below` alert stays OK on a window with no data: see sre-clickhouse-disk-headroom).
   # Still not covered: CPU and memory pressure, node capacity, certificate days remaining.
   #
   # COST: each firing alert starts a model-driven RCA and opens a TroubleshootingReport, one per
@@ -432,12 +433,27 @@ defaultAlerts:
     - name: sre-krateo-composition-reconcile-error
       tier: core
       signal: containerLogs
-      displayName: Krateo — composition reconcile errors
-      where: (positionCaseInsensitive(Body, 'Reconciler error') > 0 OR JSONExtractString(Body, 'object', 'reason') = 'CannotObserveExternalResource') AND ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND positionCaseInsensitive(concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), 'context canceled') = 0 AND positionCaseInsensitive(concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), 'the object has been modified') = 0 AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionDefinition' AND JSONExtractString(Body, 'reconcileID') != '' AND JSONExtractString(Body, 'reconcileID') IN (SELECT JSONExtractString(Body, 'reconcileID') FROM otel_logs WHERE ServiceName = 'installer' AND JSONExtractString(Body, 'msg') = 'definition refused' AND JSONExtractString(Body, 'verdict') = 'failed' AND Timestamp >= now() - INTERVAL 20 MINUTE))
+      displayName: Krateo — controller reconcile errors
+      where: positionCaseInsensitive(Body, 'Reconciler error') > 0 AND ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND positionCaseInsensitive(concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), 'context canceled') = 0 AND positionCaseInsensitive(concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), 'the object has been modified') = 0 AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionDefinition' AND JSONExtractString(Body, 'reconcileID') != '' AND JSONExtractString(Body, 'reconcileID') IN (SELECT JSONExtractString(Body, 'reconcileID') FROM otel_logs WHERE ServiceName = 'installer' AND JSONExtractString(Body, 'msg') = 'definition refused' AND JSONExtractString(Body, 'verdict') = 'failed' AND Timestamp >= now() - INTERVAL 20 MINUTE))
       threshold: 3
       thresholdType: above
       interval: 15m
-      description: Krateo compositions are failing to reconcile, even if they still show Ready. A CompositionDefinition reconcile that core-provider logged as refused (`definition refused`, same reconcileID) is sre-krateo-definition-not-ready's, not counted here. Needs core-provider 2.13.153 or later.
+      description: 'Krateo controllers are failing to reconcile, even if their resources still show Ready. Counts controller-runtime "Reconciler error" lines of the CompositionDefinition controller and other controller-runtime operators. A CompositionDefinition reconcile that core-provider logged as refused (`definition refused`, same reconcileID) is sre-krateo-definition-not-ready''s, not counted here. Needs core-provider 2.13.153 or later. A composition that cannot be observed is sre-krateo-composition-observe-failure''s.'
+    # Composition observe failures: the Kubernetes Event a composition's controller records when it cannot
+    # observe the external resource. Until 0.1.74 this was an OR-arm of sre-krateo-composition-reconcile-error,
+    # which also required telemetry.source = '' (container logs), so it never matched: all 930 such rows in
+    # 7 days on krateo-057 carried 'k8s-events'. It is its own alert, with the numbers the dead arm had. A log
+    # alert cannot groupBy (CRD rule `!has(self.groupBy) || has(self.metricRef)`), so it is one series; the
+    # stuck resource is named by the runbook's query over the event rows.
+    - name: sre-krateo-composition-observe-failure
+      tier: core
+      displayName: Krateo — composition cannot be observed
+      where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') = 'CannotObserveExternalResource'
+      threshold: 3
+      thresholdType: above
+      interval: 15m
+      description: A composition's controller cannot observe the external resource it manages, so the composition is not being reconciled even if it still shows Ready. The runbook names the composition.
+      runbook: "1. Name the stuck resource, without the message: SELECT JSONExtractString(Body, 'object', 'involvedObject', 'kind') AS kind, JSONExtractString(Body, 'object', 'involvedObject', 'namespace') AS namespace, JSONExtractString(Body, 'object', 'involvedObject', 'name') AS name, count() AS events FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') = 'CannotObserveExternalResource' AND Timestamp > now() - INTERVAL 15 MINUTE GROUP BY kind, namespace, name ORDER BY events DESC. 2. Read the composition: kubectl get KIND NAME -n NAMESPACE -o yaml, and take status.conditions (Ready and Synced, their reasons and messages). 3. Read the log of its composition controller (the dynamic controller Deployment for that composition kind, in the namespace of the composition definition) for that name. 4. If the composition's own conditions point at the provider, sre-krateo-provider-connection-failure may be firing too."
     - name: sre-krateo-provider-connection-failure
       tier: core
       displayName: Krateo — provider cannot reach its target
@@ -614,11 +630,17 @@ defaultAlerts:
       description: An application logged that it ran out of memory.
     # The drift exclusion: a composition controller's drift line lists changedObjects, and this
     # alert's own name holds both words it searches for, so it fired on its own update.
+    # The renewal exclusion: cert-manager renews its own webhook serving certificate in process and logs
+    # I... dynamic_source.go "Certificate needs renewal" reason="certificateAboutToExpire" at Info (pkg/server/tls/
+    # dynamic_source.go, the only place that message is written). That is the renewal working, and its reason holds
+    # "Expire", so it fired this rule on a routine renewal. Only that message from that file is excluded: the same
+    # file's Error lines ("Failed to generate serving certificate, retrying..."), the certificates controllers' lines
+    # and every other service's expiry text still count. A code search of cert-manager found no "Failed to renew" message to key on.
     - name: sre-certificate-expiry-warning
       tier: core
       signal: containerLogs
       displayName: Certificate expiry or TLS verification failure
-      where: 'ResourceAttributes[''telemetry.source''] = '''' AND JSONExtractString(Body, ''msg'') != ''Composition drift detected and self-healed'' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND ((positionCaseInsensitive(Body, ''certificate'') > 0 AND (positionCaseInsensitive(Body, ''expir'') > 0 OR positionCaseInsensitive(Body, ''has expired'') > 0)) OR positionCaseInsensitive(Body, ''x509: certificate'') > 0)'
+      where: 'ResourceAttributes[''telemetry.source''] = '''' AND JSONExtractString(Body, ''msg'') != ''Composition drift detected and self-healed'' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND NOT (positionCaseInsensitive(Body, ''dynamic_source.go'') > 0 AND positionCaseInsensitive(Body, ''"Certificate needs renewal"'') > 0) AND ((positionCaseInsensitive(Body, ''certificate'') > 0 AND (positionCaseInsensitive(Body, ''expir'') > 0 OR positionCaseInsensitive(Body, ''has expired'') > 0)) OR positionCaseInsensitive(Body, ''x509: certificate'') > 0)'
       threshold: 1
       thresholdType: above
       interval: 1h
@@ -709,11 +731,15 @@ defaultAlerts:
     # Prometheus port. Until 0.1.60 it was kubeletstats' k8s.volume.available on the claim, which
     # needs the node's kubelet and so did not exist in a child cluster. Same bytes (statfs of the
     # same filesystem), so the threshold did not move.
-    # `below` also fires if the metric stops, and now that includes ClickHouse itself not
-    # answering: the kubelet reported the volume with ClickHouse down, the scrape does not. The
-    # description says "less than 3 GiB free", which is then not the cause; step 1 of the runbook
-    # is to find out. Needs alert-provider 0.2.61, and the collector rolled FIRST: on an older
-    # collector the metric does not exist and this fires on the empty window.
+    # The kubelet reported the volume with ClickHouse down, the scrape does not: with ClickHouse not
+    # answering the metric has no points. Needs alert-provider 0.2.61, and the collector rolled FIRST.
+    # 0.1.72: a window with no points does not fire this alert. HyperDX has no no-data option and reads
+    # an empty window as 0, so a plain `below` fired as CRITICAL on every new tenant child cluster,
+    # 8 to 10 minutes after creation, until the first scrape arrived (about 15 minutes in). alert-provider
+    # 0.2.90 pushes a metric `below` rule as its shortfall (threshold minus value, above 0), which an empty
+    # window does not exceed; a disk that really is full still reports about 0 and fires. NEEDS alert-provider
+    # 0.2.90: an older one fires on the empty window as before. The cost is that ClickHouse not answering its
+    # metrics port is no longer this alert's to report (a wrongly empty scrape reads as no evidence).
     # 0.1.66: aggregation max, was min. A ClickHouse restart reports ONE sample of 0 (krateo-057,
     # 2026-11-29: 0 at 21:12:30Z and at 08:48:07Z, every other sample 7.3-7.5 GiB), and the min
     # over the 15m window made that single sample fire the alert on every roll. With max it fires
@@ -729,7 +755,7 @@ defaultAlerts:
       threshold: 3221225472
       thresholdType: below
       interval: 15m
-      description: "The telemetry database's disk has had less than 3 GiB free for the whole last 15 minutes (the highest reading in the window is below 3 GiB), or ClickHouse has stopped reporting it; a sudden fill is seen up to one window late, and one restart's zero reading does not fire it. Audit partitions must never be dropped to free space."
+      description: "The telemetry database's disk has had less than 3 GiB free for the whole last 15 minutes (the highest reading in the window is below 3 GiB); a window with no reading does not fire it, and a sudden fill is seen up to one window late, and one restart's zero reading does not fire it. Audit partitions must never be dropped to free space."
       runbook: "1. Confirm the disk is the problem. A Ready ClickHouse pod is not evidence of a healthy disk. The definitive symptom is Code: 243 or 'Not enough space' in the ClickHouse log (kubectl logs -n krateo-system -l clickhouse.altinity.com/chi=krateo-clickstack-clickhouse --tail=200). 2. Find and stop the source first, or the disk fills again within the hour: SELECT ServiceName, count() FROM default.otel_logs WHERE Timestamp > now() - INTERVAL 1 HOUR GROUP BY ServiceName ORDER BY 2 DESC LIMIT 10 (works with the shipped otelcollector credentials). Rule out your own diagnostic Jobs, whose output the collectors scrape back into otel_logs. 3. Make room. Expand the volume through the Installer CR, componentValues krateo-observability clickstack.clickhouse.cluster.spec.dataVolumeClaimSpec.resources.requests.storage, never by editing the PVC (the reconciler reverts it). Expansion is one-way; FileSystemResizePending clears when the pod restarts. Or, with an ops principal, drop the oldest partition of otel_logs or otel_traces. 4. NEVER drop a partition of krateo_audit, krateo_audit_seal or krateo_audit_worm: the audit trail is sealed, and removing rows is indistinguishable from tampering. If the audit tables filled the disk, escalate instead. Full runbook: docs/clickhouse-disk-full.md in krateo-platformops/observability."
     # THE SLO ALERTS (0.1.52), the CMP API objectives over the span metrics above, each judged on
     # the last hour. Their specs are the CMP team's SLO generator output, the objects proven on
@@ -740,7 +766,9 @@ defaultAlerts:
     # on a cluster without snowplow traffic (an empty window is 0, and every one is `above`).
     # Needs alert-provider 0.2.68 (spec.description; metricRef and p95 since 0.2.51, ratio since
     # 0.2.58), otel-collector-daemonset 0.1.26 (the span metrics, with the 2000 ms bucket bound) and
-    # krateo.sli.error stamped on the SLI spans by snowplow and the frontend.
+    # krateo.sli.error computed in the collector, not stamped by snowplow or the frontend: otel-collector-daemonset's
+    # transform/slo-error processor, ahead of the spanmetrics connector, sets "true" when http.response.status_code >= 500,
+    # or when there is no status code and the span status is ERROR, otherwise "false".
     - name: cmp-slo-api-p95
       tier: core
       displayName: API p95 latency above its objective
@@ -782,20 +810,49 @@ defaultAlerts:
       thresholdType: above
       interval: 1h
       description: "The spanmetrics connector folded SLI span combinations into its overflow row: more label combinations than its cap (2,000 per service per agent per flush), most likely from new http.route values. Those calls no longer carry service.name, http.route or krateo.sli.error, so the latency and error SLIs under-count without going NO DATA. Find the new routes in otel_traces and raise the cap or narrow the dimensions."
+    # The last arm of the where reads snowplow's error shape: its log lines carry an apiserver Status as the
+    # OBJECT `err` {status, reason, msg_sha256, service_accounts} and never the Status text, so the text arms
+    # cannot see them. Snowplow's own faults stay strings and the text arms still match them. Needs a
+    # snowplow release that writes `err` this way (1.12.88 or later, krateo.io/requires-snowplow); before it
+    # the arm matches nothing. From 0.1.75 the snowplow arm also requires work_origin = 'customer' (a real
+    # user's request): the other origins are snowplow's own background work, refused for identities that
+    # legitimately lack access.
     - name: sre-rbac-denied-burst
       tier: extended
       signal: containerLogs
-      displayName: Authorization failures elevated
-      where: 'ResourceAttributes[''telemetry.source''] = '''' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND (positionCaseInsensitive(Body, ''is forbidden: user'') > 0 OR positionCaseInsensitive(Body, ''permission denied'') > 0 OR position(Body, ''AccessDenied'') > 0)'
+      displayName: Users are being denied access
+      where: 'ResourceAttributes[''telemetry.source''] = '''' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND (positionCaseInsensitive(Body, ''is forbidden: user'') > 0 OR positionCaseInsensitive(Body, ''permission denied'') > 0 OR position(Body, ''AccessDenied'') > 0 OR (ServiceName = ''snowplow'' AND JSONType(Body, ''err'') = ''Object'' AND JSONExtractInt(Body, ''err'', ''status'') = 403 AND JSONExtractString(Body, ''work_origin'') = ''customer''))'
       threshold: 20
       thresholdType: above
       interval: 15m
-      description: Many requests are being refused for missing permissions.
+      description: "Many requests are being refused for missing permissions. For snowplow this counts denied USER requests only (work_origin customer), not its own background work: warm-up and refresh are denied by its per-identity re-check for identities that legitimately lack access, which is steady state."
+    # Snowplow's OWN credential refused (0.1.76). Snowplow 1.12.91 writes err.deny_by inside the structured err
+    # object of every 401/403 line: "snowplow" is its by-design per-identity re-check denying an identity that lacks
+    # access (never alert-worthy), "apiserver" is a real refusal by the Kubernetes API. work_origin is a closed set
+    # and only `customer` is a user's request; customer denials are sre-rbac-denied-burst's. So deny_by apiserver on
+    # any other origin means snowplow's service account was refused on background work: a missing RBAC grant or a
+    # stale service-account token. Needs snowplow 1.12.91 (krateo.io/requires-snowplow); before it no line has
+    # deny_by and the rule counts 0. The lines carry no error text, only msg_sha256, and the runbook prints none.
+    - name: sre-snowplow-credential-refused
+      tier: extended
+      signal: containerLogs
+      displayName: Snowplow's own credential was refused
+      where: "ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (401, 403) AND JSONExtractString(Body, 'err', 'deny_by') = 'apiserver' AND JSONExtractString(Body, 'work_origin') != 'customer'"
+      threshold: 0
+      thresholdType: above
+      interval: 15m
+      description: "The Kubernetes API refused snowplow's own service account (401 or 403) on background work (any work_origin other than customer; a user's denied request is sre-rbac-denied-burst's). Snowplow marks the lines err.deny_by apiserver; its own by-design per-identity denials are deny_by snowplow and never count. Usually a missing RBAC grant on snowplow's ClusterRole or a stale service-account token. The owner is snowplow. Needs snowplow 1.12.91."
+      runbook: "1. Name the work and the status, without any error text (the lines carry only msg_sha256): SELECT JSONExtractString(Body, 'work_origin') AS work_origin, JSONExtractInt(Body, 'err', 'status') AS status, JSONExtractString(Body, 'restaction_namespace') AS restaction_namespace, JSONExtractString(Body, 'restaction_name') AS restaction_name, JSONExtractString(Body, 'path') AS path, count() AS lines FROM otel_logs WHERE ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (401, 403) AND JSONExtractString(Body, 'err', 'deny_by') = 'apiserver' AND JSONExtractString(Body, 'work_origin') != 'customer' AND Timestamp > now() - INTERVAL 15 MINUTE GROUP BY work_origin, status, restaction_namespace, restaction_name, path ORDER BY lines DESC. 2. Status 403: the API refused snowplow's service account, so a grant is missing; read the ClusterRole bound to the snowplow ServiceAccount for the resource named by restaction_namespace and restaction_name. Status 401: the token is stale or rejected; restart the snowplow Deployment and check that the ServiceAccount still exists. 3. The owner is snowplow; do not widen RBAC from this alert alone."
+    # The last arm of the where reads snowplow's error shape: its log lines carry an apiserver Status as the
+    # OBJECT `err` {status, reason, msg_sha256, service_accounts} and never the Status text, so the text arms
+    # cannot see them. Snowplow's own faults stay strings and the text arms still match them. Needs a
+    # snowplow release that writes `err` this way (1.12.88 or later, krateo.io/requires-snowplow); before it
+    # the arm matches nothing.
     - name: sre-upstream-timeouts
       tier: extended
       signal: containerLogs
       displayName: Upstream timeouts elevated
-      where: ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND (position(Body, 'context deadline exceeded') > 0 OR positionCaseInsensitive(Body, 'i/o timeout') > 0 OR positionCaseInsensitive(Body, 'connection refused') > 0)
+      where: ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND (position(Body, 'context deadline exceeded') > 0 OR positionCaseInsensitive(Body, 'i/o timeout') > 0 OR positionCaseInsensitive(Body, 'connection refused') > 0 OR (ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (504, 429)))
       threshold: 50
       thresholdType: above
       interval: 15m
@@ -960,6 +1017,12 @@ clickstack:
               valueFrom:
                 secretKeyRef:
                   name: clickhouse-slo-rollup-credentials
+                  key: password_sha256_hex
+            # krateo-portal-rollup's user (0.1.78). A new variable, so 0.1.78 ROLLS ClickHouse once.
+            - name: CLICKHOUSE_USER_PORTAL_ROLLUP_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-portal-rollup-credentials
                   key: password_sha256_hex
             # the CMP team's cmp-usage-collector (0.1.47). A new variable, so 0.1.47 ROLLS
             # ClickHouse once.
@@ -1248,7 +1311,9 @@ clickstack:
                   - query: "GRANT SELECT ON default.otel_logs, SELECT ON default.krateo_audit"
               # snowplow_reader: the tables read by the RESTAction stages that use
               # endpointRef clickhouse-endpoint (41 stages in 35 RESTActions on krateo-057), and
-              # krateo_slo_daily, which the SLO widgets read where krateo-slo-rollup is installed. The
+              # krateo_slo_daily, which the SLO widgets read where krateo-slo-rollup is installed, and
+              # (0.1.78) the five krateo_portal_* rollups of krateo-portal-rollup that replace the scans
+              # of the four heaviest stages (docs/portal-rollups.md). Not krateo_portal_rollup_state. The
               # portal logs in with Secret clickhouse-portal-endpoint.
               snowplow_reader:
                 password_sha256_hex:
@@ -1259,7 +1324,10 @@ clickstack:
                       GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces,
                       SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum,
                       SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit,
-                      SELECT ON default.krateo_slo_daily
+                      SELECT ON default.krateo_slo_daily,
+                      SELECT ON default.krateo_portal_error_1m, SELECT ON default.krateo_portal_usage_1m,
+                      SELECT ON default.krateo_portal_hist_1m, SELECT ON default.krateo_portal_log_stream,
+                      SELECT ON default.krateo_portal_log_services
               # analyst: every telemetry table, krateo_audit, and two CMP contract tables, for ops
               # reading per-tenant health and usage: cmp.health_records (cmp-usage-collector's health
               # rows) and showback.usage_records (showback's usage). Nothing else in cmp or showback,
@@ -1372,6 +1440,31 @@ clickstack:
                       GRANT SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram,
                       SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL ON default.krateo_slo_daily,
                       CREATE VIEW ON default.krateo_slo_daily_mv
+              # portal_rollup: krateo-portal-rollup (0.1.78), off by default like slo_rollup. SELECT on the
+              # three sources the rollup views read. On each of its five rollup tables: SELECT, INSERT (the
+              # backfill), CREATE TABLE (every run's CREATE ... IF NOT EXISTS checks it), ALTER DELETE (the
+              # backfill clears the rows before its cutover first) and ALTER TTL (a changed rollup.ttlDays);
+              # on its state table SELECT, INSERT, CREATE TABLE; CREATE VIEW on each view. The collectors'
+              # writer needs nothing new: a view without a definer reads its source with the inserter's
+              # rights (SELECT on the sources, which it has) and writes its target without a check on the
+              # inserter. No DROP, no TRUNCATE, nothing on krateo_audit or the WORM tables.
+              portal_rollup:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_PORTAL_ROLLUP_SHA256
+                profile: default
+                grants:
+                  - query: >-
+                      GRANT SELECT ON default.otel_logs, SELECT ON default.otel_metrics_gauge,
+                      SELECT ON default.otel_metrics_histogram,
+                      SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_error_1m,
+                      SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_usage_1m,
+                      SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_hist_1m,
+                      SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_log_stream,
+                      SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL ON default.krateo_portal_log_services,
+                      SELECT, INSERT, CREATE TABLE ON default.krateo_portal_rollup_state,
+                      CREATE VIEW ON default.krateo_portal_error_1m_mv, CREATE VIEW ON default.krateo_portal_usage_1m_mv,
+                      CREATE VIEW ON default.krateo_portal_hist_1m_mv, CREATE VIEW ON default.krateo_portal_log_stream_mv,
+                      CREATE VIEW ON default.krateo_portal_log_services_mv
               # usage_collector: the CMP team's cmp-usage-collector, writing service health rows
               # (0.1.47, Diego 2026-11-16). It runs CREATE TABLE IF NOT EXISTS cmp.health_records
               # itself and then INSERTs, so it gets those two privileges on that one table. No
@@ -1790,22 +1883,30 @@ clickstack:
     # so we can set the GA StatefulSet PVC retention policy directly (unlike the ClickHouse operator,
     # which exposes no such field — hence the pvcReaper hook below for CH/Keeper).
     #
-    # MEMORY (0.1.70). The chart set no resources, so the operator's default applied: a 500M limit on the
-    # mongod container (477 MiB). Measured on krateo-057 over 7 days: mongod's working set max 477 MiB,
-    # average 452 MiB, i.e. AT the limit. WiredTiger's cache defaults to its 256 MB floor, and that plus
-    # mongod's own overhead (connections, index builds, the oplog and journal buffers) exceeded 500M.
-    #   - additionalMongodConfig storage.wiredTiger.engineConfig.cacheSizeGB: 0.25 states the cache
-    #     explicitly (the floor, 256 MB, as 0.25 GB), so it stays bounded and the extra limit below is real
-    #     headroom for everything that is not cache. journalCompressor stays as upstream has it.
+    # MEMORY (0.1.70, cache line dropped 0.1.73). The chart set no resources, so the operator's default
+    # applied: a 500M limit on the mongod container (477 MiB). Measured on krateo-057 over 7 days: mongod's
+    # working set max 477 MiB, average 452 MiB, i.e. AT the limit. WiredTiger's cache defaults to its 256 MB
+    # floor, and that plus mongod's own overhead (connections, index builds, the oplog and journal buffers)
+    # exceeded 500M.
     #   - the mongod container (MCK merges a container of spec.statefulSet.spec.template.spec.containers
     #     by NAME) gets requests.memory 512Mi and limits.memory 1Gi. No cpu is set (the operator does not
     #     require one). The mongodb-agent container is not listed, so it keeps the operator's own defaults.
-    # Both change the MongoDB pod's spec: it restarts once on the upgrade (a one-member replica set, so
-    # HyperDX waits for it; its init container waits for MongoDB to accept the credentials).
+    #   - NO cacheSizeGB. 0.1.70 to 0.1.72 stated storage.wiredTiger.engineConfig.cacheSizeGB: 0.25, which made
+    #     every upgrade across 0.1.70 disrupt MongoDB twice: the automation agent restarts mongod IN PLACE
+    #     for a changed mongod config, and about 40 s later the StatefulSet replaces the pod for the changed
+    #     resources. The default is the same size here: mongod (5.0.32, WiredTigerUtil::getCacheSizeMB) takes
+    #     max(50% of (RAM - 1 GB), 256 MB), and its RAM is the container's cgroup limit when that is lower
+    #     than the node's (ProcessInfo getMemorySizeLimit reads memory.max / memory.limit_in_bytes). With the
+    #     1Gi limit that is max(0, 256 MB) = 256 MB = 268435456 bytes, which tests/clickstack-upgrade-kind.py
+    #     reads from db.serverStatus() after the install and after the upgrade. Raising the limit to 1.5Gi or
+    #     more would raise the default cache with it (at 2Gi it is 512 MB); state a cache size again only
+    #     together with a limit change, which restarts mongod once either way. journalCompressor stays as
+    #     upstream has it.
+    # The resources change the MongoDB pod's spec: it restarts once on the upgrade (a one-member replica set,
+    # so HyperDX waits for it; its init container waits for MongoDB to accept the credentials).
     spec:
       additionalMongodConfig:
         storage.wiredTiger.engineConfig.journalCompressor: zlib
-        storage.wiredTiger.engineConfig.cacheSizeGB: 0.25
       statefulSet:
         spec:
           persistentVolumeClaimRetentionPolicy:

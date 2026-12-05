@@ -21,12 +21,27 @@ krateo-* package repos). One tag publishes **all six charts**, each at its own v
    `core-provider`/helm cache charts by version tag and never re-pull an unchanged version
    ([configuration → gotchas](./configuration.md)). Keep the `Chart.yaml` comment history
    (each bump documents why). For the operator wrappers, bump `appVersion` + the aliased
-   upstream dependency pin together when moving to a new upstream operator release (and
-   refresh the vendored `.tgz` with `helm dependency update`).
+   upstream dependency pin together when moving to a new upstream operator release, and
+   replace the vendored `.tgz` as described in [Bumping a subchart](#bumping-a-subchart).
 2. **Merge to `main`** with PR CI green: [`lint.yaml`](../.github/workflows/lint.yaml)
    (helm lint + schema well-formedness + render smoke per chart, and the docs-standard
    lint), plus the org security workflow.
-3. **Tag with plain semver — `X.Y.Z`, no `v` prefix.** The workflow triggers on
+3. **Qualify the commit, then tag it.** Dispatch
+   [`release-candidate.yaml`](../.github/workflows/release-candidate.yaml) on the candidate SHA
+   (`gh workflow run release-candidate.yaml --ref main -f ref=<sha>`; the default `ref` is `main`) and
+   **tag that SHA only if the run's `gate` job is green.** Do not read "every run on the SHA is green"
+   as the rule: most `check-*` workflows are path-filtered on push, so on a test-only or CI-only commit
+   they do not run at all and are absent rather than red (tag 3.1.136 sat on such a commit and published
+   chart changes whose own push runs had failed). The release-candidate run calls every test workflow
+   (lint, vendored subcharts, helm-unittest, render, docker and kind suites, preflight-refs) unfiltered on
+   that one SHA; a skipped, cancelled or failed job turns `gate` red. It excludes only what publishes
+   (`release-oci`, `release-notes`) or runs against external systems (`security`,
+   `check-vendored-upstream`); the table is in the workflow header and in
+   `hack/check-release-candidate-coverage.py`, which `lint.yaml` runs on every pull request so a new
+   check workflow cannot be left out. A green run on one SHA says nothing about another: re-dispatch if
+   `main` moved and you tag a different commit.
+
+   **Tag with plain semver — `X.Y.Z`, no `v` prefix.** The workflow triggers on
    `[0-9]+.[0-9]+.[0-9]+` only. Historically this repo's tags track the upstream
    clickstack line (`3.0.x`, `3.1.0`) — the tag value does not touch chart versions here
    (no placeholders), it only triggers the publish.
@@ -36,7 +51,7 @@ krateo-* package repos). One tag publishes **all six charts**, each at its own v
    `otel-collector-deployment`, `otel-collector-daemonset`, `krateo-sse-proxy`. Upstream
    dependencies (`clickstack`, `opentelemetry-collector`, the vendored `clickhouse-operator-helm`
    / `community-operator` `.tgz` under each operator chart's `charts/`) are
-   `helm dependency build`-vendored at package time and skipped by discovery.
+   vendored (committed under each chart's `charts/`, nothing is downloaded by CI) and skipped by discovery.
    Then the `chart-tags` job creates a lightweight tag `<chart>-<version>` at the released commit for every
    chart version that has none (`otel-collector-daemonset-0.1.38`), so a deployed chart version is a ref of
    this repository. It never moves a tag, and these names trigger no workflow. A chart whose version did not
@@ -59,3 +74,46 @@ Image versions are pinned inside values (`otel-collector:1.0.2`, `sse-proxy:1.1.
 from their own code repos (`krateo-platformops/otel-collector`,
 `krateo-platformops/sse-proxy`) — releasing a new image requires a chart values bump here
 plus a chart version bump.
+
+## Bumping a subchart
+
+Every Helm subchart a chart depends on (`clickstack`, `opentelemetry-collector`, `clickhouse-operator-helm`,
+`mongodb-kubernetes`) is **vendored**: the exact upstream archive is committed at
+`charts/<chart>/charts/<name>-<version>.tgz`, and CI jobs read it from the checkout. No job runs
+`helm dependency build`, `helm dependency update` or `helm repo add` for these: GitHub answered some of the
+~30 parallel release-asset downloads per push with errors, and a re-run was the only cure. `helm lint`,
+`helm template`, `helm package` and `helm install` read `charts/*.tgz` directly, so nothing else changes
+locally either (the loop in [usage](./usage.md#local-validation) has no `dependency build`).
+
+To move a subchart, one PR carries all of:
+
+1. the new archive at `charts/<chart>/charts/<name>-<version>.tgz` (get it once with
+   `helm pull <repo>/<name> --version <version>`; delete the old `.tgz`; `.gitignore` un-ignores exactly
+   `charts/*/charts/*.tgz`);
+2. `Chart.yaml`: the dependency `version`;
+3. `Chart.lock`: the same version (`helm dependency update charts/<chart>` writes it, or edit it by hand);
+4. `hack/vendored-subcharts.json`: `path`, `version` and the new `sha256` (`shasum -a 256 <file>`);
+5. the chart's own `version` bump, as for any behavioural change.
+
+[`check-vendored-subcharts.yaml`](../.github/workflows/check-vendored-subcharts.yaml) runs
+`hack/check-vendored-subcharts.py` on every PR and push, with no network: a missing or altered archive, a
+dependency with no archive, an archive nothing depends on, or a `Chart.lock` that disagrees with `Chart.yaml`
+fails it. [`check-vendored-upstream.yaml`](../.github/workflows/check-vendored-upstream.yaml) is the only place
+CI fetches a subchart: weekly and by hand, one job pulls each manifest entry from its upstream repository and
+fails if the `sha256` differs, which proves the committed bytes are upstream's. It never runs on a pull
+request, so run it with `workflow_dispatch` on the branch after a bump if you want that proof before merging.
+
+Suites that compare against an older commit (`clickstack-render.py --old`, the kind upgrade suite) extract a
+commit that has no archives. `python3 tests/vendored.py seed-old <old chart> <current chart>` copies in the
+archive that commit's `Chart.lock` pins: from the current chart's `charts/` when the version is the same,
+else from `tests/fixtures/old-subcharts/`; it fails with a message when neither has it, and never fetches.
+
+Those fixtures (clickstack 3.2.0 and 3.5.0, for the kind upgrade suite's older entries) are test files, not
+chart dependencies. They sit in the `fixtures` section of `hack/vendored-subcharts.json`, are held by
+`check-vendored-subcharts.py` (sha256, content, no unlisted file) and re-pulled weekly by
+`check-vendored-upstream.yaml`. To add an old-release test entry whose clickstack version has no archive, commit
+it there with its manifest entry; when an entry is retired, remove its fixture and manifest entry.
+
+The release itself runs the org-wide reusable workflow, which still tries `helm dependency build` once and,
+when that fails, packages "with what is vendored" (it warns and carries on), so a GitHub error there no longer
+changes or blocks a release.

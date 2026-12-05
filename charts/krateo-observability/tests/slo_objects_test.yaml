@@ -23,7 +23,8 @@ tests:
             name: slo-span-calls
             namespace: krateo-system
             labels:
-              app.kubernetes.io/managed-by: krateo-observability-defaults
+              app.kubernetes.io/managed-by: Helm
+              krateo.io/defaults-set: krateo-observability
               app.kubernetes.io/part-of: krateo-observability
       - equal:
           path: spec
@@ -62,7 +63,8 @@ tests:
             name: cmp-slo-api-p95
             namespace: krateo-system
             labels:
-              app.kubernetes.io/managed-by: krateo-observability-defaults
+              app.kubernetes.io/managed-by: Helm
+              krateo.io/defaults-set: krateo-observability
               app.kubernetes.io/part-of: krateo-observability
       - equal:
           path: spec
@@ -124,14 +126,40 @@ tests:
             thresholdType: above
             description: "The spanmetrics connector folded SLI span combinations into its overflow row: more label combinations than its cap (2,000 per service per agent per flush), most likely from new http.route values. Those calls no longer carry service.name, http.route or krateo.sli.error, so the latency and error SLIs under-count without going NO DATA. Find the new routes in otel_traces and raise the cap or narrow the dimensions."
 
-  - it: ships the five in the core tier (35 Alerts, 4 Metrics by default)
+  - it: ships the five in the core tier (36 Alerts, 4 Metrics by default)
     asserts:
       - hasDocuments:
-          count: 35
+          count: 36
         template: default-alerts.yaml
       - hasDocuments:
           count: 4
         template: default-metrics.yaml
+
+  - it: renders managed-by from the release service on every default Alert and Metric, with the defaults-set label (last document of each file; tests/slo-defaults.py checks every one)
+    set:
+      defaultAlerts:
+        extended: true
+    asserts:
+      - equal:
+          path: metadata.labels["app.kubernetes.io/managed-by"]
+          value: Helm
+        template: default-alerts.yaml
+        documentIndex: -1
+      - equal:
+          path: metadata.labels["krateo.io/defaults-set"]
+          value: krateo-observability
+        template: default-alerts.yaml
+        documentIndex: -1
+      - equal:
+          path: metadata.labels["app.kubernetes.io/managed-by"]
+          value: Helm
+        template: default-metrics.yaml
+        documentIndex: -1
+      - equal:
+          path: metadata.labels["krateo.io/defaults-set"]
+          value: krateo-observability
+        template: default-metrics.yaml
+        documentIndex: -1
 
   - it: keeps a large whole threshold an integer (no float exponent)
     template: default-alerts.yaml

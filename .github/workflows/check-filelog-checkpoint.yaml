@@ -10,13 +10,21 @@ on:
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/filelog-checkpoint-docker.py"
+      - "tests/vendored.py"
       - ".github/workflows/check-filelog-checkpoint.yaml"
   push:
     branches: [main]
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/filelog-checkpoint-docker.py"
+      - "tests/vendored.py"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -26,6 +34,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -35,7 +45,5 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      - name: Add the dependency repository
-        run: helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
       - name: Restart the agent under load and count the lines
         run: python3 tests/filelog-checkpoint-docker.py .

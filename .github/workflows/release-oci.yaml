@@ -28,15 +28,21 @@ jobs:
   release-oci:
     # Pinned by commit, never a branch: a moved ref would change what a tag publishes with no commit
     # here. Dependabot (.github/dependabot.yml) proposes upgrades; rehearse each with dry_run first.
-    uses: krateo-platformops/.github/.github/workflows/release-oci.yaml@705b79c738b9ccb78b5070abfe344d3b18850e44 # 2.2.0
+    uses: krateo-platformops/.github/.github/workflows/release-oci.yaml@5da099340d33853b376b04f97f31dc27730fac41 # 3.5.1
     permissions:
       contents: read
       packages: write
     with:
       chart_version: ${{ github.event.inputs.chart_version || '' }}
       app_version: ${{ github.event.inputs.app_version || '' }}
-      # A manual run is a rehearsal unless dry_run is unticked; a tag push always publishes.
+      # A manual run is a rehearsal unless dry_run is unticked; a tag push always publishes. Since 3.0.0 the
+      # input is the string auto|true|false and GitHub hands this boolean expression over as "true"/"false"
+      # (a tag push gives "false"); `auto` is not used because it could never publish from a dispatch.
+      # A dry run is proven by the `mode:` line in the reusable's job summary, not by the job's status.
       dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+      # The subcharts are vendored (charts/*/charts/*.tgz, hack/vendored-subcharts.json): package them as
+      # they are, run no `helm dependency build`, and fail if a Chart.lock entry has no archive.
+      vendored_dependencies: true
       # Required since release-oci 2.0.0: which krateo-blueprints index these charts go to. They are platform
       # components published to krateo-platformops' registry and installed by installer, not blueprints, pages
       # or operators, so they are deliberately not indexed.

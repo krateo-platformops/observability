@@ -9,6 +9,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -17,13 +23,44 @@ jobs:
   # Krateo Documentation Standard conformance (shared org workflow): the invariant
   # docs/ file set, frontmatter, link integrity, banned dead-org strings, examples
   # pairing.
+  # Skipped when release-candidate.yaml calls this workflow: the shared workflow checks out the triggering commit
+  # and takes no ref, so it could not test the candidate. It runs on every push and pull request (no path filter),
+  # so it cannot vanish from a commit's runs the way the path-filtered checks do.
   lint-docs:
-    uses: krateo-platformops/.github/.github/workflows/lint-docs.yaml@705b79c738b9ccb78b5070abfe344d3b18850e44 # 2.2.0
+    if: ${{ inputs.ref == '' }}
+    uses: krateo-platformops/.github/.github/workflows/lint-docs.yaml@5da099340d33853b376b04f97f31dc27730fac41 # 3.5.1
   lint:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      # release-candidate.yaml must call every workflow, or say why not (hack/check-release-candidate-coverage.py),
+      # so a new check cannot be left out of the gate that qualifies a commit for tagging.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Release-candidate gate covers every workflow
+        run: |
+          python3 hack/check-release-candidate-coverage.py --self-test
+          python3 hack/check-release-candidate-coverage.py
+
+      # kind and helm plugins come from pinned, sha256-verified downloads (.github/actions/install-*), never
+      # from helm/kind-action or a plugin install hook, which failed intermittently on their checksum fetch.
+      - name: No unpinned kind or helm-plugin install
+        run: |
+          python3 hack/check-pinned-installs.py --self-test
+          python3 hack/check-pinned-installs.py
+
+      # A schema `default` becomes the CRD default: it must equal values.yaml (core-provider's SchemaDefaultsMatchValues).
+      - name: Schema defaults equal values.yaml
+        run: |
+          python3 hack/check-schema-defaults.py --self-test
+          python3 hack/check-schema-defaults.py
 
       - name: Install Helm
         uses: azure/setup-helm@v5
@@ -33,8 +70,8 @@ jobs:
       - name: Lint, validate schema, render
         run: |
           set -euo pipefail
-          # measured 2026-11-28: 9 chart(s) (clickhouse-operator, krateo-audit-worm, krateo-observability, krateo-slo-rollup, krateo-sse-proxy, mongodb-operator, otel-collector-daemonset, otel-collector-deployment, otel-collector-tailsampling); lower only when a chart is deliberately removed
-          MIN_CHARTS=9
+          # measured 2026-12-02: 10 chart(s) (clickhouse-operator, krateo-audit-worm, krateo-observability, krateo-portal-rollup, krateo-slo-rollup, krateo-sse-proxy, mongodb-operator, otel-collector-daemonset, otel-collector-deployment, otel-collector-tailsampling); lower only when a chart is deliberately removed
+          MIN_CHARTS=10
           # All first-class charts (chart/, crd-chart/, charts/*). Vendored dependency
           # charts live at depth >=4 (e.g. charts/x/charts/dep), so -maxdepth 3 excludes them.
           mapfile -t dirs < <(find . -maxdepth 3 -name Chart.yaml -printf '%h\n' | sort -u)
@@ -49,9 +86,10 @@ jobs:
               python3 -c "import json; json.load(open('${dir}/values.schema.json'))" \
                 && echo "values.schema.json: valid JSON" || { echo "values.schema.json: INVALID"; fail=1; }
             fi
-            if grep -q '^dependencies:' "${dir}/Chart.yaml"; then
-              helm dependency build "${dir}" >/dev/null 2>&1 || helm dependency update "${dir}" >/dev/null 2>&1 \
-                || { echo "${dir}: chart dependencies could not be fetched"; fail=1; }
+            # Subcharts are vendored (hack/vendored-subcharts.json); nothing is downloaded. The exact
+            # check is check-vendored-subcharts.yaml; this one says why a lint below would fail.
+            if grep -q '^dependencies:' "${dir}/Chart.yaml" && ! ls "${dir}"/charts/*.tgz >/dev/null 2>&1; then
+              echo "::error::${dir}: declares dependencies but charts/ has no vendored archive"; fail=1
             fi
             helm lint "${dir}" || fail=1
             helm template smoke "${dir}" >/dev/null || fail=1

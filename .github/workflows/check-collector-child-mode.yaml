@@ -20,23 +20,33 @@ on:
       - "charts/otel-collector-daemonset/**"
       - "charts/krateo-observability/values.yaml"
       - "tests/collector-child-render.py"
+      - "tests/vendored.py"
       - "tests/collector-child-validate-docker.py"
       - "tests/collector-child-pss-kind.py"
       - "tests/clickhouse-disk-scrape-docker.py"
       - "tests/fixtures/collector-child-values.yaml"
       - ".github/workflows/check-collector-child-mode.yaml"
+      - ".github/actions/install-kind/**"
   push:
     branches: [main]
     paths:
       - "charts/otel-collector-daemonset/**"
       - "charts/krateo-observability/values.yaml"
       - "tests/collector-child-render.py"
+      - "tests/vendored.py"
       - "tests/collector-child-validate-docker.py"
       - "tests/collector-child-pss-kind.py"
       - "tests/clickhouse-disk-scrape-docker.py"
       - "tests/fixtures/collector-child-values.yaml"
       - ".github/workflows/check-collector-child-mode.yaml"
+      - ".github/actions/install-kind/**"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -46,6 +56,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -55,10 +67,6 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      - name: Build the chart's dependency
-        run: |
-          helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
-          helm dependency build charts/otel-collector-daemonset
       - name: Render the child, refuse a deployment with a host preset on, keep the daemonset as it was
         run: python3 tests/collector-child-render.py .
       - name: The child config passes the pinned image's validate
@@ -73,6 +81,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -83,12 +93,6 @@ jobs:
       - name: Install PyYAML
         run: pip install --quiet pyyaml
       - name: Install kind
-        uses: helm/kind-action@v1
-        with:
-          install_only: true
-      - name: Add the dependency repository and build it
-        run: |
-          helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
-          helm dependency build charts/otel-collector-daemonset
+        uses: ./.github/actions/install-kind
       - name: Install the child under enforced baseline, and the daemonset as the control
         run: python3 tests/collector-child-pss-kind.py .

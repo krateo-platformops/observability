@@ -10,15 +10,17 @@ sample fired it on every roll. It now aggregates the maximum.
 2. Run. A throwaway ClickHouse of the version krateo-057 runs, an otel_metrics_gauge with the columns
    a metric alert reads, samples dated from now() at the collector's 30s scrape. An alert FIRES when
    the rendered aggregation of the points in the last `interval` is below the threshold (`below`
-   also fires on an empty window, as docs/alerts.md says). This models alert-provider's documented
+   does NOT fire on an empty window since 0.1.72: alert-provider 0.2.90 pushes the rule as its
+   shortfall, which HyperDX's empty-window 0 does not exceed). This models alert-provider's documented
    evaluation; it does not run alert-provider.
 
    no fire   (a) one 0 among 7 GiB samples (the restart artefact), at the start, middle and end of
                  the window; two adjacent zeros
              (b) a disk that fell below 3 GiB for the last 5 of 15 minutes (sudden fill, not yet seen:
                  the stated trade-off)
+   no fire   (e) a window with no samples (a new child cluster, or ClickHouse not answering): no evidence
    fire      (c) every sample in the window below 3 GiB; the same ending in a 0; all samples 0 (full
-                 disk); a window with no samples (ClickHouse stopped answering)
+                 disk)
              (d) the sudden fill of (b), once the whole window is below 3 GiB
    controls  the same restart fixture under `min` FIRES (the fixture is the artefact, not a quiet
              series), and another metric's low samples do not fire this one
@@ -36,6 +38,7 @@ import urllib.parse
 import urllib.request
 
 import yaml
+from vendored import require as require_vendored
 
 IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on krateo-057 (since 2026-11-11)
 CHART = "charts/krateo-observability"
@@ -56,7 +59,7 @@ def check(ok, msg):
 
 def render(root):
     chart = root / CHART
-    subprocess.run(["helm", "dependency", "build", str(chart)], check=True, capture_output=True)
+    require_vendored(str(chart))
     out = subprocess.run(["helm", "template", "x", str(chart), "-n", "krateo-system"],
                          check=True, capture_output=True, text=True).stdout
     docs = [d for d in yaml.safe_load_all(out) if d]
@@ -132,7 +135,7 @@ class DB:
         out = ch(self.port, f"SELECT count(), {agg}(Value) FROM otel_metrics_gauge WHERE MetricName = '{FAMILY}' "
                             f"AND TimeUnix >= now64(9) - INTERVAL {interval_minutes} MINUTE FORMAT JSONCompact")
         n, v = json.loads(out)["data"][0]
-        return n == 0 or float(v) < threshold  # `below` also fires on an empty window
+        return n != 0 and float(v) < threshold  # an empty window is no evidence: it does not fire
 
 
 def main():
@@ -172,7 +175,7 @@ def main():
         fires("every sample at 2 GiB", series(minutes, lambda age: 2 * GIB), True)
         fires("every sample at 2 GiB, the last one 0", series(minutes, lambda age: 0.0 if age == SCRAPE else 2 * GIB), True)
         fires("every sample 0 (full disk)", series(minutes, lambda age: 0.0), True)
-        fires("no samples (ClickHouse stopped answering)", [], True)
+        fires("no samples (a new child cluster: the metric has not arrived)", [], False)
         # (d) the same fill once it covers the window
         fires("the fill, with the whole window below 3 GiB", series(minutes, fill_after(minutes + 1)), True)
         # controls

@@ -10,13 +10,23 @@ on:
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/audit-collector-kind.py"
+      - "tests/vendored.py"
       - ".github/workflows/check-audit-collector.yaml"
+      - ".github/actions/install-kind/**"
   push:
     branches: [main]
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/audit-collector-kind.py"
+      - "tests/vendored.py"
+      - ".github/actions/install-kind/**"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -26,6 +36,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -36,10 +48,6 @@ jobs:
       - name: Install PyYAML
         run: pip install --quiet pyyaml
       - name: Install kind
-        uses: helm/kind-action@v1
-        with:
-          install_only: true
-      - name: Add the dependency repository
-        run: helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
+        uses: ./.github/actions/install-kind
       - name: Roll and delete copies under load and count the records
         run: python3 tests/audit-collector-kind.py .

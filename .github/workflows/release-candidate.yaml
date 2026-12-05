@@ -1,0 +1,403 @@
+# The release-candidate gate: every chart-relevant test, run on the one commit that is about to be tagged.
+#
+# WHY THIS EXISTS. The check-* workflows are path-filtered on push, so a commit that changes only a test or
+# a workflow starts none of the chart tests: they do not fail, they are absent. A tag placed on such a commit
+# publishes chart changes from an earlier commit whose own runs may have failed, and "every run on the tag's
+# SHA is green" is true because there are almost no runs. This workflow removes that gap: it calls every
+# test workflow, unfiltered, on the exact SHA, and the `gate` job is green only if every one of them passed.
+#
+# TAG RULE (docs/release.md): dispatch this workflow on the candidate SHA, and tag that SHA only if the
+# run's `gate` job is green. A workflow_dispatch can only be started from a workflow already on the default
+# branch, so run it as `gh workflow run release-candidate.yaml --ref main -f ref=<sha>`.
+#
+# HOW THE COMMIT IS PINNED. `resolve` turns `ref` (a branch, tag or SHA; default main) into one SHA and
+# refuses a commit that is not on main. Every called workflow takes that SHA as its `ref` input and checks
+# it out (`ref: ${{ inputs.ref || github.sha }}`), so the tests run on the candidate even if main moves
+# while the run is in progress. Each called workflow keeps its own push, pull_request and dispatch triggers;
+# there `inputs.ref` is empty and the checkout is the triggering commit as before. The workflow DEFINITIONS
+# are read from the dispatched ref (a `uses: ./...` call), the charts, tests and scripts from the candidate.
+# Dispatch from main; `resolve` prints a notice when the two commits differ.
+#
+# WHAT IS CALLED. Every other workflow in .github/workflows, including lint, the vendored-subcharts check, the
+# helm-unittest and render checks, the docker and kind suites and preflight-refs.
+# hack/check-release-candidate-coverage.py (run by lint.yaml on every pull request) fails if a workflow is
+# neither called here nor listed in its EXCLUDED table, so a new check cannot be left out unnoticed.
+#
+# EXCLUDED, with the reason (the same table, machine-checked, is in the coverage script):
+#   release-oci.yaml           publishes the charts; a gate must not publish.
+#   release-notes.yaml         publishes the release body and CHANGELOG; a gate must not publish.
+#   security.yml               org-wide shared scan: takes no ref (it scans the triggering commit), needs the
+#                              org's credentials, and has no path filter, so it appears on every push.
+#   check-vendored-upstream.yaml  weekly provenance job that pulls every subchart from its upstream registry:
+#                              a check of external systems, not of this commit's bytes (the offline
+#                              check-vendored-subcharts, which IS called, holds the bytes).
+#
+# SKIPS. No job here is skipped by design: a skipped or cancelled job fails the gate. Steps inside a called
+# workflow that only make sense on a pull request (check-public-text's PR title, body and commit messages;
+# check-clickstack-render's comparison against one old release) stay skipped when called, and lint.yaml skips
+# its shared docs lint (it takes no ref); the called workflow's job still has to pass.
+#
+# Nothing here holds a credential, publishes, or writes: read-only contents permission.
+
+name: release-candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit to qualify for tagging: a SHA, branch or tag, resolved once. Default: main."
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-candidate-${{ inputs.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || 'main' }}
+          fetch-depth: 0
+      - name: Resolve the ref to one commit, on main
+        id: sha
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          git fetch --quiet origin main
+          if ! git merge-base --is-ancestor "${sha}" FETCH_HEAD; then
+            echo "::error::${sha} is not on main; a release is tagged on a main commit"
+            exit 1
+          fi
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "candidate: ${sha} (ref '${INPUT_REF}')"
+          if [ "${sha}" != "${GITHUB_SHA}" ]; then
+            echo "::notice::workflow definitions come from ${GITHUB_SHA}, the candidate is ${sha}; dispatch from main to test the definitions that will be merged"
+          fi
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+
+  check-agent-content-keys:
+    needs: resolve
+    uses: ./.github/workflows/check-agent-content-keys.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-agentgateway-scrape:
+    needs: resolve
+    uses: ./.github/workflows/check-agentgateway-scrape.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-alert-provider-stalled:
+    needs: resolve
+    uses: ./.github/workflows/check-alert-provider-stalled.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-audit-collector:
+    needs: resolve
+    uses: ./.github/workflows/check-audit-collector.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-audit-reconcile-join:
+    needs: resolve
+    uses: ./.github/workflows/check-audit-reconcile-join.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-audit-verify:
+    needs: resolve
+    uses: ./.github/workflows/check-audit-verify.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-browser-resource:
+    needs: resolve
+    uses: ./.github/workflows/check-browser-resource.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-budget-ddl:
+    needs: resolve
+    uses: ./.github/workflows/check-budget-ddl.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-certificate-expiry-alert:
+    needs: resolve
+    uses: ./.github/workflows/check-certificate-expiry-alert.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-chart-tags:
+    needs: resolve
+    uses: ./.github/workflows/check-chart-tags.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-clickhouse-image-pin:
+    needs: resolve
+    uses: ./.github/workflows/check-clickhouse-image-pin.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-clickhouse-users:
+    needs: resolve
+    uses: ./.github/workflows/check-clickhouse-users.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-clickstack-render:
+    needs: resolve
+    uses: ./.github/workflows/check-clickstack-render.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-collector-child-mode:
+    needs: resolve
+    uses: ./.github/workflows/check-collector-child-mode.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-collector-components:
+    needs: resolve
+    uses: ./.github/workflows/check-collector-components.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-container-logs-gate:
+    needs: resolve
+    uses: ./.github/workflows/check-container-logs-gate.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-credential-keys:
+    needs: resolve
+    uses: ./.github/workflows/check-credential-keys.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-definition-alerts:
+    needs: resolve
+    uses: ./.github/workflows/check-definition-alerts.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-disk-headroom-alert:
+    needs: resolve
+    uses: ./.github/workflows/check-disk-headroom-alert.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-filelog-checkpoint:
+    needs: resolve
+    uses: ./.github/workflows/check-filelog-checkpoint.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-gateway-audit:
+    needs: resolve
+    uses: ./.github/workflows/check-gateway-audit.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-gateway-refused-hop:
+    needs: resolve
+    uses: ./.github/workflows/check-gateway-refused-hop.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-helm4-render:
+    needs: resolve
+    uses: ./.github/workflows/check-helm4-render.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-hyperdx-mongo-credential:
+    needs: resolve
+    uses: ./.github/workflows/check-hyperdx-mongo-credential.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-otlp-log-routing:
+    needs: resolve
+    uses: ./.github/workflows/check-otlp-log-routing.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-portal-rollups:
+    needs: resolve
+    uses: ./.github/workflows/check-portal-rollups.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-public-text:
+    needs: resolve
+    uses: ./.github/workflows/check-public-text.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-retracted-versions:
+    needs: resolve
+    uses: ./.github/workflows/check-retracted-versions.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-run-to-completion-readiness:
+    needs: resolve
+    uses: ./.github/workflows/check-run-to-completion-readiness.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-sli-span-metrics:
+    needs: resolve
+    uses: ./.github/workflows/check-sli-span-metrics.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-slo-dashboard:
+    needs: resolve
+    uses: ./.github/workflows/check-slo-dashboard.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-slo-defaults:
+    needs: resolve
+    uses: ./.github/workflows/check-slo-defaults.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-slo-rollup:
+    needs: resolve
+    uses: ./.github/workflows/check-slo-rollup.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-sse-proxy-render:
+    needs: resolve
+    uses: ./.github/workflows/check-sse-proxy-render.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-tailsampling:
+    needs: resolve
+    uses: ./.github/workflows/check-tailsampling.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-tenant-shipper-kind:
+    needs: resolve
+    uses: ./.github/workflows/check-tenant-shipper-kind.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-tenant-shipper:
+    needs: resolve
+    uses: ./.github/workflows/check-tenant-shipper.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-vendor-5xx-alert:
+    needs: resolve
+    uses: ./.github/workflows/check-vendor-5xx-alert.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  check-vendored-subcharts:
+    needs: resolve
+    uses: ./.github/workflows/check-vendored-subcharts.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  kind-suites:
+    needs: resolve
+    uses: ./.github/workflows/kind-suites.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  lint:
+    needs: resolve
+    uses: ./.github/workflows/lint.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  preflight-refs:
+    needs: resolve
+    uses: ./.github/workflows/preflight-refs.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  # Green only if every called job succeeded. `if: always()` so a failed or skipped job turns this red
+  # instead of leaving it skipped; `needs.<job>.result` is success, failure, cancelled or skipped.
+  gate:
+    if: ${{ always() }}
+    needs:
+      - resolve
+      - check-agent-content-keys
+      - check-agentgateway-scrape
+      - check-alert-provider-stalled
+      - check-audit-collector
+      - check-audit-reconcile-join
+      - check-audit-verify
+      - check-browser-resource
+      - check-budget-ddl
+      - check-certificate-expiry-alert
+      - check-chart-tags
+      - check-clickhouse-image-pin
+      - check-clickhouse-users
+      - check-clickstack-render
+      - check-collector-child-mode
+      - check-collector-components
+      - check-container-logs-gate
+      - check-credential-keys
+      - check-definition-alerts
+      - check-disk-headroom-alert
+      - check-filelog-checkpoint
+      - check-gateway-audit
+      - check-gateway-refused-hop
+      - check-helm4-render
+      - check-hyperdx-mongo-credential
+      - check-otlp-log-routing
+      - check-portal-rollups
+      - check-public-text
+      - check-retracted-versions
+      - check-run-to-completion-readiness
+      - check-sli-span-metrics
+      - check-slo-dashboard
+      - check-slo-defaults
+      - check-slo-rollup
+      - check-sse-proxy-render
+      - check-tailsampling
+      - check-tenant-shipper-kind
+      - check-tenant-shipper
+      - check-vendor-5xx-alert
+      - check-vendored-subcharts
+      - kind-suites
+      - lint
+      - preflight-refs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS"])
+          bad = {k: v["result"] for k, v in needs.items() if v["result"] != "success"}
+          for k in sorted(needs):
+              print(f"{needs[k]['result']:10} {k}")
+          print(f"{len(needs)} job(s), {len(needs) - len(bad)} succeeded")
+          if len(needs) < 2 or bad:
+              print("::error::the release-candidate gate is red: " + (", ".join(f"{k}={v}" for k, v in sorted(bad.items())) or "no jobs counted"))
+              sys.exit(1)
+          PY

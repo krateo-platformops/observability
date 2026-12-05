@@ -32,6 +32,8 @@ helm install krateo-sse-proxy oci://ghcr.io/krateo-platformops/charts/krateo-sse
   --version 0.1.6 --namespace krateo-system
 ```
 
+`krateo-portal-rollup` (optional, 0.1.1) needs `krateo-observability` >= 0.1.78, declared in its `Chart.yaml` annotations for the installer's floors check.
+
 Details and the composition path: [docs/usage.md](docs/usage.md).
 
 ## Configure
@@ -62,8 +64,8 @@ See [docs/configuration.md](docs/configuration.md). Most used:
 ## Develop & release
 
 ```sh
-for d in charts/*/; do helm dependency build "$d"; helm lint "$d"; helm template smoke "$d" >/dev/null; done
+for d in charts/*/; do helm lint "$d"; helm template smoke "$d" >/dev/null; done
 ```
 
 Push a plain-semver tag (`X.Y.Z`, no `v`) — CI publishes every chart at its own
-literally-pinned `Chart.yaml` version. Runbook: [docs/release.md](docs/release.md).
+literally-pinned `Chart.yaml` version. The Helm subcharts are vendored under each chart's `charts/` and CI downloads none of them (bump procedure in the runbook). Runbook: [docs/release.md](docs/release.md).

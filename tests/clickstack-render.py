@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.69: containerLogs changes no default render; 0.1.70: memory limits and one logger).
+"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.71: default Alert and Metric labels).
 
 Run: python3 tests/clickstack-render.py [CHART_DIR] [--old OLD_CHART_DIR]
      CHART_DIR defaults to charts/krateo-observability. Needs helm and PyYAML, and the chart's
-     dependency built (helm dependency build). Exit 0 = every check passed.
+     the vendored subchart in charts/ (nothing is downloaded). Exit 0 = every check passed.
 
 What it holds:
   1. The default render succeeds, so none of the 1.x keys clickstack 3.6.0 refuses is set
@@ -33,23 +33,27 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.70), at the default values the KeeperCluster,
+  6. With --old: against the previous release's render (0.1.78), at the default values the KeeperCluster,
      MongoDBCommunity and ClickHouseCluster specs are IDENTICAL, no object is added or removed, no
      workload (HyperDX's Deployment included) changes, no Secret gains or loses a key (Secrets are never
      printed; only their names), and the one object that differs is the Alert CR
      sre-krateo-composition-reconcile-error. Control: with defaultAlerts.containerLogs=false the same
-     comparison reports exactly the 8 core container-log Alerts removed. This is release 0.1.71's own
+     comparison reports exactly the core container-log Alerts removed. This is release 0.1.79's own
      claim: the step that runs it names the old commit.
 """
 import argparse
 import json
 import pathlib
+import re
 import subprocess
 import sys
 
 import yaml
 
 APP_TAG = "2.46.0"
+CONTAINER_LOG_ALERTS = ["sre-alert-provider-stalled", "sre-app-out-of-memory", "sre-app-panic", "sre-certificate-expiry-warning",
+                        "sre-incident-checks-unknown", "sre-krateo-composition-reconcile-error", "sre-rest-controller-vendor-5xx",
+                        "sre-rest-controller-vendor-5xx-persistent"]
 failures = []
 
 
@@ -228,23 +232,23 @@ def main():
           "control: setting the key to true is seen as true by this check")
 
     if a.old:
-        print(f"\n== 6. against the previous release ({a.old})")
+        print(f"\n== 6. against the previous release, 0.1.78 ({a.old})")
         rc, old_docs, err = helm_template(pathlib.Path(a.old))
         if not check(rc == 0, "the previous release renders" + ("" if rc == 0 else f": {err[:300]}")):
             return 1
+
         def compare(o_docs, n_docs):
             """What differs between two renders: (changed, removed, added, secret key changes). Secrets are
             compared by key set only (they hold generated values) and are never printed."""
             o, n = by_key(o_docs), by_key(n_docs)
-            keys = lambda d: set(d.get("data", {}) | d.get("stringData", {}))
-            changed = sorted(k for k in o if k in n and o[k] != n[k] and k[0] != "Secret")
-            gone = sorted(k for k in o if k not in n and k[0] != "Secret")
-            new = sorted(k for k in n if k not in o and k[0] != "Secret")
-            sec = sorted(k for k in o if k[0] == "Secret" and (k not in n or keys(o[k]) != keys(n[k]))) \
+            gone = sorted(k for k in o if k not in n)
+            new = sorted(k for k in n if k not in o)
+            changed = sorted(k for k in o if k in n and k[0] != "Secret" and o[k] != n[k])
+            sec = sorted(k for k in o if k in n and k[0] == "Secret" and sorted((o[k].get("data") or {}) | (o[k].get("stringData") or {})) != sorted((n[k].get("data") or {}) | (n[k].get("stringData") or {}))) \
                 + sorted(k for k in n if k[0] == "Secret" and k not in o)
             return changed, gone, new, sec
 
-        # 0.1.71 changes one Alert's query and nothing else at the default values.
+        # 0.1.79 changes one Alert's query and nothing else at the default values.
         changed, gone, new, sec = compare(old_docs, docs)
         names = lambda ks: [f"{k[0]}/{k[2]}" for k in ks]
         print(f"     changed (Secrets compared by key only): {names(changed)}  removed: {names(gone)}  added: {names(new)}")
@@ -261,11 +265,8 @@ def main():
         rc, off_docs, err = helm_template(chart, "defaultAlerts.containerLogs=false")
         if check(rc == 0, "control: containerLogs=false renders" + ("" if rc == 0 else f": {err[:300]}")):
             c_changed, c_gone, c_new, c_sec = compare(old_docs, off_docs)
-            check(sorted(k[2] for k in c_gone) == sorted([
-                "sre-alert-provider-stalled", "sre-app-out-of-memory", "sre-app-panic", "sre-certificate-expiry-warning",
-                "sre-incident-checks-unknown", "sre-krateo-composition-reconcile-error", "sre-rest-controller-vendor-5xx",
-                "sre-rest-controller-vendor-5xx-persistent"]) and all(k[0] == "Alert" for k in c_gone) and not c_new and not c_changed,
-                f"control: with containerLogs=false the comparison reports exactly the 8 core container-log Alerts removed ({names(c_gone)})")
+            check(sorted(k[2] for k in c_gone) == sorted(CONTAINER_LOG_ALERTS) and all(k[0] == "Alert" for k in c_gone) and not c_new and not c_changed,
+                  f"control: with containerLogs=false the comparison reports exactly the {len(CONTAINER_LOG_ALERTS)} core container-log Alerts removed ({names(c_gone)})")
 
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0

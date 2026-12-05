@@ -1,11 +1,11 @@
-# The suites that need a kind cluster, run weekly and by hand (workflow_dispatch), not on pull
-# requests: each pulls ClickHouse (and for the upgrade suite MongoDB and HyperDX) images and takes
-# minutes. One job per suite. Nothing here holds a credential: kind clusters are created on the
+# The suites that need a kind cluster, run weekly, by hand (workflow_dispatch) and on pull requests that
+# change this file or what it runs (the paths below): each pulls ClickHouse (and for the upgrade suite
+# MongoDB and HyperDX) images and a full run takes about 12 minutes. One job per suite. Nothing here holds a credential: kind clusters are created on the
 # runner and deleted with it, and the workflow has read-only contents permission.
 #
 #   audit-worm-e2e    charts/krateo-audit-worm/tests/e2e-kind.sh
 #   slo-rollup-e2e    charts/krateo-slo-rollup/tests/e2e-kind.sh
-#   clickstack-upgrade tests/clickstack-upgrade-kind.py (creates its own kind cluster; four old charts)
+#   clickstack-upgrade tests/clickstack-upgrade-kind.py (creates its own kind cluster; five old charts)
 #   slo-dashboard      tests/slo-dashboard-kind.py (creates its own kind cluster): the dashboard provisioner
 #                      upserts the chart's dashboard, a decoy ConfigMap is not read, invalid JSON is reported
 #   tenant shipper     tests/tenant-shipper-kind.py, in check-tenant-shipper-kind.yaml (weekly, by hand, and on
@@ -17,9 +17,29 @@
 name: kind-suites
 
 on:
+  pull_request:
+    paths:
+      - ".github/workflows/kind-suites.yaml"
+      - ".github/actions/install-kind/**"
+      - "tests/vendored.py"
+      - "hack/vendored-subcharts.json"
+      - "tests/fixtures/old-subcharts/**"
+      - "tests/clickstack-upgrade-kind.py"
+      - "tests/slo-dashboard-kind.py"
+      - "tests/slo_grid.py"
+      - "tests/clickhouse_users_expected.py"
+      - "charts/krateo-audit-worm/tests/**"
+      - "charts/krateo-slo-rollup/tests/**"
+      - "ops/slo-alert/sli-span-metrics.sql"
   schedule:
     - cron: "17 4 * * 1" # Mondays 04:17 UTC
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -30,12 +50,21 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - name: Install Helm
         uses: azure/setup-helm@v5
         with:
           version: v3.19.0
+      - name: Install kind
+        uses: ./.github/actions/install-kind
       - name: Create a kind cluster
-        uses: helm/kind-action@v1
+        # What helm/kind-action did: cluster chart-testing, default config, node image v1.35.0 (kind
+        # v0.31.0's default), wait 60s; the kubeconfig goes to ~/.kube/config. kubectl is the runner's own.
+        run: |
+          kind create cluster --name chart-testing --wait 60s \
+            --image kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
+          kubectl version --client
       - name: Seal and verify against a real ClickHouse (clickhouse-server 24.8.14.39-alpine)
         env:
           KUBECONFIG: /home/runner/.kube/config
@@ -46,12 +75,21 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - name: Install Helm
         uses: azure/setup-helm@v5
         with:
           version: v3.19.0
+      - name: Install kind
+        uses: ./.github/actions/install-kind
       - name: Create a kind cluster
-        uses: helm/kind-action@v1
+        # What helm/kind-action did: cluster chart-testing, default config, node image v1.35.0 (kind
+        # v0.31.0's default), wait 60s; the kubeconfig goes to ~/.kube/config. kubectl is the runner's own.
+        run: |
+          kind create cluster --name chart-testing --wait 60s \
+            --image kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
+          kubectl version --client
       - name: Apply the rollup against a real ClickHouse (clickhouse-server 26.10.3.7)
         env:
           KUBECONFIG: /home/runner/.kube/config
@@ -62,6 +100,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -69,60 +109,76 @@ jobs:
         uses: azure/setup-helm@v5
         with:
           version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
       - name: The ClickHouse spec comparison refuses what it should (no cluster)
         run: python3 tests/clickstack-upgrade-kind.py --self-test
       - name: Install kind
-        uses: helm/kind-action@v1
-        with:
-          install_only: true
-      - name: Add the dependency repositories
-        run: |
-          helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
-          helm repo add mongodb https://mongodb.github.io/helm-charts
+        uses: ./.github/actions/install-kind
       - name: Install the chart on kind and check what the dashboard provisioner does
         run: python3 tests/slo-dashboard-kind.py
 
   clickstack-upgrade:
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    # Five old charts, one job each, each with the intended changes its release implies, named with
+    # Seven old charts, one job each, each with the intended changes its release implies, named with
     # --expect-change (tests/clickstack-upgrade-kind.py, the CHANGES allow-list): the CR a change touches
     # must restart exactly once and its spec must be the old one plus exactly those changes; every other CR
     # must not restart and must be identical; Keeper never has a change.
+    #   0.1.45 (f1a75c5e3f9b, the release the demo cluster runs; clickstack 3.2.0, HyperDX 2.35.0): everything 0.1.47 and 0.1.57-0.1.64
+    #     changed in ClickHouse: usage-collector (the usage_collector user, the cmp database), ops-users
+    #     (chops, chlog-writer, exec_reader), default-user, single-logger; MongoDB: mongo-memory. HyperDX rolls (its Secret and
+    #     the watcher changed). Keeper stays. The old release has no cmp database and the suite asserts that before upgrading.
     #   0.1.48 (the release the suite was written from; HyperDX 2.35.0): no flags, so the ClickHouse
     #     pod may or may not roll and the report says which (only the end state is asserted: one logger).
     #   0.1.64 (the release before clickstack 3.8.0; HyperDX 2.39.1): default-user (0.1.68's switch adds the
     #     CLICKHOUSE_USER_DEFAULT_SHA256_OPEN env entry and the `default` user on purpose), single-logger and
-    #     mongo-memory (0.1.70). ClickHouse restarts once, MongoDB once, Keeper not at all.
+    #     mongo-memory (the mongod container's resources, 0.1.70). ClickHouse restarts once, MongoDB once (the
+    #     pod roll for the resources; the explicit cache size is gone, so there is no in-place restart before
+    #     it), Keeper not at all.
     #   0.1.68 (HyperDX 2.46.0): already carries the default user, so single-logger and mongo-memory only.
-    #   0.1.69 (HyperDX 2.46.0, e7b1e1a): the same two changes: ClickHouse (the one logger) and MongoDB
-    #     (cacheSizeGB, the mongod container's memory) restart once each, HyperDX rolls once (the
-    #     dashboard-watcher's memory limit), Keeper stays.
-    #   0.1.70 (HyperDX 2.46.0, d9e9e9d): the release just before this one, which changes only an Alert: no
+    #   0.1.69 (HyperDX 2.46.0, e7b1e1a): the release just before this one, the same two changes: ClickHouse
+    #     (the one logger) and MongoDB (the mongod container's memory) restart once each, HyperDX
+    #     rolls once (the dashboard-watcher's memory limit), Keeper stays.
+    #   0.1.72 (HyperDX 2.46.0, 0c99c23): carries the 0.1.70 resources AND the explicit cache size, so the only
+    #     MongoDB change is the cache size going: mongo-cache-default, ONE in-place mongod restart (counted:
+    #     the Tracker counts restartCount increments), no pod roll. Keeper: 0 disruptions.
+    #   0.1.78 (HyperDX 2.46.0, abb0d7f): the release just before this one, which changes only an Alert: no
     #     change named, so --expect-no-restart: nothing restarts and every CR spec is identical (HyperDX's pod
     #     template is identical too, so it does not roll).
+    # Every old chart before 0.1.78 also gets portal-rollup (named first, before ops-users): ClickHouse gains the portal_rollup
+    # user, its password variable (the pod rolls once) and five SELECTs on snowplow_reader's statement.
+    # Every entry also reads mongod's WiredTiger cache from the server after the install and after the upgrade
+    # (256 MiB, the default under the memory limit).
     strategy:
       fail-fast: false
       matrix:
         include:
+          - old: f1a75c5e3f9b17ad435117c98db940d4a8ef19ef
+            old-tag: "2.35.0"
+            flags: "--expect-change portal-rollup --expect-change usage-collector --expect-change ops-users --expect-change default-user --expect-change single-logger --expect-change mongo-memory"
           - old: 0516cd2ef10fba2c97ccbf9e192922b4aaf7297b
             old-tag: "2.35.0"
             flags: ""
           - old: d41ee9ddcafcc082a014558659afa0ab434372ed
             old-tag: "2.39.1"
-            flags: "--expect-change default-user --expect-change single-logger --expect-change mongo-memory"
+            flags: "--expect-change portal-rollup --expect-change default-user --expect-change single-logger --expect-change mongo-memory"
           - old: 7f9537a1ba03a877c40acdb1571a1784ddd6c715
             old-tag: "2.46.0"
-            flags: "--expect-change single-logger --expect-change mongo-memory"
+            flags: "--expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory"
           - old: e7b1e1a9c5d0218606725e8ce7c6e6f578ccb462
             old-tag: "2.46.0"
-            flags: "--expect-change single-logger --expect-change mongo-memory"
-          - old: d9e9e9d934dce4c7fe18cecf98e220773644e59c
+            flags: "--expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory"
+          - old: 0c99c23abc87d53600b556ffdec930e8a3c77ebb
+            old-tag: "2.46.0"
+            flags: "--expect-change portal-rollup --expect-change mongo-cache-default"
+          - old: abb0d7f6d1cfc4f63ca20ef7cf74eeb062ad17f7
             old-tag: "2.46.0"
             flags: "--expect-no-restart"
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0 # the old chart is read from history
       - uses: actions/setup-python@v7
         with:
@@ -132,16 +188,15 @@ jobs:
         with:
           version: v3.19.0
       - name: Install kind
-        uses: helm/kind-action@v1
-        with:
-          install_only: true
-      - name: Add the dependency repositories
-        run: |
-          helm repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
-          helm repo add mongodb https://mongodb.github.io/helm-charts
+        uses: ./.github/actions/install-kind
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
       - name: Extract the old chart (${{ matrix.old }})
         run: |
           mkdir -p "$RUNNER_TEMP/old"
           git archive ${{ matrix.old }} charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
+          # The old commit has no archive: copy in the one its Chart.lock pins, from this checkout's charts/ or
+          # tests/fixtures/old-subcharts/. If neither has it this step fails and nothing is downloaded.
+          python3 tests/vendored.py seed-old "$RUNNER_TEMP/old/charts/krateo-observability" charts/krateo-observability
       - name: Upgrade the old chart to this checkout's on kind, with data in place
         run: python3 tests/clickstack-upgrade-kind.py --from "$RUNNER_TEMP/old/charts/krateo-observability" --old-tag ${{ matrix.old-tag }} ${{ matrix.flags }}

@@ -34,6 +34,7 @@ on:
       - "tests/helm4-render.py"
       - "tests/collector-helm4-render.py"
       - "tests/tenant-shipper-render.py"
+      - "tests/vendored.py"
       - "tests/fixtures/collector-child-values.yaml"
       - ".github/ci/injected-global.yaml"
       - ".github/workflows/check-helm4-render.yaml"
@@ -48,9 +49,16 @@ on:
       - "tests/helm4-render.py"
       - "tests/collector-helm4-render.py"
       - "tests/tenant-shipper-render.py"
+      - "tests/vendored.py"
       - "tests/fixtures/collector-child-values.yaml"
       - ".github/ci/injected-global.yaml"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -65,6 +73,8 @@ jobs:
       HELM4_SHA256: d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -83,24 +93,11 @@ jobs:
           done
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      - name: Build the chart's dependency
-        run: |
-          helm3="$RUNNER_TEMP/helm3/linux-amd64/helm"
-          "$helm3" repo add clickstack https://clickhouse.github.io/ClickStack-helm-charts
-          "$helm3" dependency build charts/krateo-observability
       - name: Render under both and compare
         run: >-
           python3 tests/helm4-render.py .
           "$RUNNER_TEMP/helm3/linux-amd64/helm"
           "$RUNNER_TEMP/helm4/linux-amd64/helm"
-      - name: Build the collector charts' dependency
-        if: ${{ !cancelled() }}
-        run: |
-          helm3="$RUNNER_TEMP/helm3/linux-amd64/helm"
-          "$helm3" repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
-          for chart in otel-collector-deployment otel-collector-tailsampling otel-collector-daemonset; do
-            "$helm3" dependency build "charts/$chart"
-          done
       - name: Render the collector charts under both and compare
         if: ${{ !cancelled() }}
         run: >-

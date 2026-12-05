@@ -2,7 +2,7 @@
 """The tenant shipper end to end: two vcluster children on kind, a shipper per child, from the charts.
 
 CI only (workflow check-tenant-shipper-kind). Nothing here runs a stand-alone collector: the shippers are
-otel-collector-daemonset 0.1.42, one release per child named as the platform names it (the first 37 characters of
+otel-collector-daemonset (SHIPPER_VERSION, held to the newest published by tests/tenant-shipper-pin.py), one release per child named as the platform names it (the first 37 characters of
 <owner>-<child>, a dash and ten hex digits: 48 characters for the longer one), installed in the release namespace
 krateo-tenant-logs, a `privileged` namespace, with the inputs the platform passes, reading the kind node's /var/log/pods.
 The chart is the published OCI artifact, or this checkout's chart when SHIPPER_CHART is set (a pull request that
@@ -68,7 +68,8 @@ import yaml
 
 CLUSTER = "tship-" + uuid.uuid4().hex[:6]
 OCI = "oci://ghcr.io/krateo-platformops/charts"
-SHIPPER_VERSION, OBS_VERSION, VCLUSTER_VERSION = "0.1.42", "0.1.63", "0.36.0"
+SHIPPER_VERSION, OBS_VERSION, VCLUSTER_VERSION = "0.1.43", "0.1.63", "0.36.0"
+# SHIPPER_VERSION is the newest published otel-collector-daemonset; tests/tenant-shipper-pin.py fails a pull request that leaves it behind.
 # The shipper chart: the published OCI artifact, or (SHIPPER_CHART=<dir>) this checkout's, which is what a pull request
 # that changes the chart runs against.
 SHIPPER_CHART = os.environ.get("SHIPPER_CHART", "")
