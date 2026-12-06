@@ -4,8 +4,8 @@
 # pull request also its title, body and commit messages. Id-shaped tokens that are really a
 # variable, a code or a name live in hack/public-text-allowlist.txt, each with its reason.
 #
-# A Dependabot pull request's title and body are not scanned (they quote upstream changelogs);
-# its files and paths are.
+# A Dependabot pull request's title and body are still scanned, but their findings are printed as
+# non-blocking warnings (they quote upstream changelogs we cannot edit); its files and paths fail as always.
 #
 # The same scan fails on a git conflict marker (a line starting with seven angle brackets and a
 # space) in any tracked file.
@@ -62,7 +62,7 @@ jobs:
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           set -euo pipefail
-          # Title and body go through --pr-text: the script skips them (and says so) when the
+          # Title and body go through --pr-text: the script only warns on them when the
           # author is dependabot[bot]. Commit messages and every tracked file are always checked.
           args=(--pr-author "$PR_AUTHOR")
           for f in "$RUNNER_TEMP"/public-text/*.txt; do

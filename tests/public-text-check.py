@@ -65,7 +65,7 @@ with tempfile.TemporaryDirectory() as d:
     check("marker: planted file in a temp repo fails with its line", rc == 1 and "FAIL b.md:2: git conflict marker" in buf.getvalue()
           and "a.md" not in buf.getvalue().replace("planted", ""), buf.getvalue().strip().splitlines()[-2])
 
-# 1d. Dependabot's pull request text is skipped, its files are not, and nobody else gets the skip.
+# 1d. Dependabot's pull request text only warns, its files still fail, and nobody else gets the skip.
 leak = "quoted upstream commit: " + "R" + "5" + " done\n"
 with tempfile.TemporaryDirectory() as d:
     subprocess.run(["git", "init", "-q", d], check=True)
@@ -81,13 +81,14 @@ with tempfile.TemporaryDirectory() as d:
         return rc, buf.getvalue()
 
     rc, out = run_pr("dependabot[bot]")
-    check("dependabot body with a code: passes and logs the skip", rc == 0 and "not scanned: the author is dependabot[bot]" in out, out.strip().splitlines()[-1])
+    check("dependabot body with a code: passes, with the WARN line printed",
+          rc == 0 and "WARN (dependabot text, not blocking) (text)" in out and "FAIL" not in out, out.strip().splitlines()[-1])
     rc, out = run_pr("someone")
     check("other author, same body: fails", rc == 1 and "FAIL (text)" in out)
     rc, out = run_pr("")
     check("no author, same body: fails", rc == 1)
     rc, out = run_pr("dependabot[bot]", "--text", str(body))
-    check("dependabot, same text under --text: still fails", rc == 1)
+    check("dependabot, same text under --text: still fails", rc == 1 and "FAIL (text)" in out)
     pathlib.Path(d, "a.md").write_text(leak)
     rc, out = run_pr("dependabot[bot]")
     check("dependabot, a changed file with a code: still fails", rc == 1 and "FAIL a.md:1" in out)

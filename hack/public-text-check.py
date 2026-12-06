@@ -15,10 +15,12 @@ Checked:
   - the content of every tracked file (binary files are skipped);
   - every tracked file's path;
   - each file named with --text (commit messages), as plain text;
-  - each file named with --pr-text (a PR title and body), as plain text, unless --pr-author is
-    `dependabot[bot]`: a Dependabot body quotes the upstream project's public changelog and
-    commit messages, which this repository does not control, so that text is skipped and a line
-    says so. Every tracked file and path is still checked in that case.
+  - each file named with --pr-text (a PR title and body), as plain text. When --pr-author is
+    `dependabot[bot]` the text is still scanned, but its findings print as `WARN (dependabot
+    text, not blocking)` and do not count toward the exit code: a Dependabot body quotes the
+    upstream project's public changelog and commit messages, which this repository cannot edit,
+    yet a real disclosure in it must stay visible so it is fixed at the source. Every tracked
+    file and path is checked and blocking in that case, as always.
 
 The id-shaped patterns also match real technical tokens. Two exemptions, both explicit:
   - STANDARD, in this file: token families that are always technical (a CVE or RFC number, a
@@ -155,11 +157,6 @@ def main(argv):
             pr_author = next(it)
         else:
             args.append(a)
-    if pr_texts and pr_author == DEPENDABOT:
-        print(f"public-text-check: pull request title and body not scanned: the author is {DEPENDABOT} "
-              "and its text quotes upstream changelogs; tracked files and paths are still checked")
-    else:
-        texts += pr_texts
     root = pathlib.Path(args[0] if args else ".").resolve()
     allow = load_allowlist(root)
     used, findings = set(), []
@@ -185,10 +182,21 @@ def main(argv):
     for key in sorted(set(allow) - used):
         findings.append(f"{ALLOWLIST}: stale entry, matches nothing: {key[0]} {key[1]}")
 
+    warnings = []
+    if pr_texts:
+        soft = pr_author == DEPENDABOT
+        if soft:
+            print(f"public-text-check: the author is {DEPENDABOT}: findings in the pull request title and body "
+                  "are warnings, not failures; tracked files and paths still fail")
+        for t in pr_texts:
+            scan(f"(text) {t}", pathlib.Path(t).read_text(), {}, used, warnings if soft else findings)
+
+    for line in warnings:
+        print(f"WARN (dependabot text, not blocking) {line}")
     for line in findings:
         print(f"FAIL {line}")
-    print(f"public-text-check: {len(files)} tracked files, {len(texts)} text inputs, "
-          f"{len(used)} allowlisted tokens, {len(findings)} findings")
+    print(f"public-text-check: {len(files)} tracked files, {len(texts) + len(pr_texts)} text inputs, "
+          f"{len(used)} allowlisted tokens, {len(findings)} findings, {len(warnings)} warnings")
     return 1 if findings else 0
 
 
