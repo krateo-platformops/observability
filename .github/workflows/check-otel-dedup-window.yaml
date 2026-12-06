@@ -1,0 +1,52 @@
+# The collector tables and their deduplication window (krateo-observability 0.1.87, tests/otel-dedup-window-docker.py), against
+# ClickHouse 26.10.3.7 and the real collector-contrib 0.158.0 exporter. The chart's startup scripts create the seven tables with the
+# window; SHOW CREATE TABLE of each must equal what the exporter makes plus exactly the setting (a collector bump that changes the
+# exporter's DDL fails here). Fresh install, upgrade over tables made without it, window 0, inserts landing through the collector, and
+# the regression: the same block inserted twice leaves one copy, a different block sharing a row is kept, krateo_audit is untouched.
+
+name: check-otel-dedup-window
+
+on:
+  pull_request:
+    paths:
+      - "charts/krateo-observability/**"
+      - "tests/otel-dedup-window-docker.py"
+      - "tests/clickhouse-users-docker.py"
+      - "tests/vendored.py"
+      - ".github/workflows/check-otel-dedup-window.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "charts/krateo-observability/**"
+      - "tests/otel-dedup-window-docker.py"
+      - "tests/clickhouse-users-docker.py"
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  dedup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: The job, the user and the regression, in Docker
+        run: python3 tests/otel-dedup-window-docker.py .

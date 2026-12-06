@@ -158,6 +158,10 @@ jobs:
     # Every old chart before 0.1.85 also gets gateway-writer and sandbox-verdict: ClickHouse gains the gateway-writer user (INSERT on the three metric
     # tables), the sandbox-reader user, its profile and the /sandbox-verdict HTTP rule, and their password variables, so it
     # rolls once for all of them; no other CR changes because of it.
+    # Every old chart with --expect-change flags also gets otel-dedup-window (0.1.87, named FIRST: the other startup-list classes check the rest of
+    # the list whole): extraConfig.startup_scripts gains fourteen entries right after the cmp database (CREATE TABLE and ALTER ... MODIFY SETTING
+    # with the dedup window for the seven collector tables). It is an extraConfig change, so the operator rolls ClickHouse once; the suite also
+    # reads the window from the upgraded server on those tables.
     # Every old chart from 0.1.83 to 0.1.85 (the ones with llm_usage_ddl, so without llm-usage-writer) also gets usage-ddl-grant (0.1.86): llm_usage_ddl's one
     # grants item changes to the new statement (DROP VIEW, TraceId, SpanId); it adds no variable and rides the gateway-writer restart.
     # Every entry also reads mongod's WiredTiger cache from the server after the install and after the upgrade
@@ -168,31 +172,31 @@ jobs:
         include:
           - old: f1a75c5e3f9b17ad435117c98db940d4a8ef19ef
             old-tag: "2.35.0"
-            flags: "--expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change billing-views --expect-change usage-collector --expect-change ops-users --expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
+            flags: "--expect-change otel-dedup-window --expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change billing-views --expect-change usage-collector --expect-change ops-users --expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict"
           - old: 0516cd2ef10fba2c97ccbf9e192922b4aaf7297b
             old-tag: "2.35.0"
             flags: ""
           - old: d41ee9ddcafcc082a014558659afa0ab434372ed
             old-tag: "2.39.1"
-            flags: "--expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
+            flags: "--expect-change otel-dedup-window --expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
           - old: 7f9537a1ba03a877c40acdb1571a1784ddd6c715
             old-tag: "2.46.0"
-            flags: "--expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
+            flags: "--expect-change otel-dedup-window --expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
           - old: e7b1e1a9c5d0218606725e8ce7c6e6f578ccb462
             old-tag: "2.46.0"
-            flags: "--expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
+            flags: "--expect-change otel-dedup-window --expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
           - old: 0c99c23abc87d53600b556ffdec930e8a3c77ebb
             old-tag: "2.46.0"
-            flags: "--expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change mongo-cache-default --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
+            flags: "--expect-change otel-dedup-window --expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change mongo-cache-default --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
           - old: abb0d7f6d1cfc4f63ca20ef7cf74eeb062ad17f7
             old-tag: "2.46.0"
-            flags: "--expect-change showback-user --expect-change llm-usage-writer --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
+            flags: "--expect-change otel-dedup-window --expect-change showback-user --expect-change llm-usage-writer --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views"
           - old: 34fbcfdea4cb6cb5233d7cc16b1865343e3c79a6
             old-tag: "2.46.0"
-            flags: "--expect-change showback-user --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change usage-ddl-grant"
+            flags: "--expect-change otel-dedup-window --expect-change showback-user --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change usage-ddl-grant"
           - old: dcf55ad9029529e920071153057e78fcbd8b09a8
             old-tag: "2.46.0"
-            flags: "--expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change usage-ddl-grant"
+            flags: "--expect-change otel-dedup-window --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change usage-ddl-grant"
     steps:
       - uses: actions/checkout@v7
         with:

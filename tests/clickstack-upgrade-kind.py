@@ -83,6 +83,16 @@ After the upgrade it checks:
                      users llm_usage_writer and llm_usage_ddl are added, and extraConfig.startup_scripts gains, after what it held,
                      CREATE DATABASE llm_usage. Name it BEFORE usage-collector: it touches
                      the END of the startup list, which usage-collector then checks whole. The new variables roll ClickHouse once;
+       otel-dedup-window
+                     ClickHouse (0.1.87, from any older release): extraConfig.startup_scripts gains FOURTEEN entries, in ONE contiguous block
+                     right after the cmp database script and before everything else the list held after it: for each of otel_logs, otel_traces and
+                     otel_metrics_{gauge,sum,histogram,exponential_histogram,summary}, a CREATE TABLE IF NOT EXISTS default.<t> carrying
+                     non_replicated_deduplication_window = 30000 in its SETTINGS, then ALTER TABLE default.<t> MODIFY SETTING of the same
+                     window, each with condition `SELECT 1`. Nothing else changes (no user, no variable). It is an extraConfig change: the
+                     operator rewrites config.d and rolls ClickHouse once, like the other startup_scripts changes, and the scripts run at
+                     that start, before the ports open. NAME IT FIRST (before billing-views, usage-collector and llm-usage-writer): those
+                     check the rest of the startup list whole, and this one takes its block out of it. The old release has no such table
+                     from the chart: its collectors made them without the setting, and the ALTER adds it;
        sandbox-verdict
                      ClickHouse (0.1.85, from any older release): the env variable CLICKHOUSE_USER_SANDBOX_READER_SHA256, the user
                      sandbox-reader (profile sandbox_reader, ONE SELECT statement on the three metric tables, a row filter on the
@@ -1124,6 +1134,51 @@ def _strip_showback_user(old, new):
     return problems
 
 
+DEDUP_TABLES = ["otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
+                "otel_metrics_exponential_histogram", "otel_metrics_summary"]
+DEDUP_WINDOW = "non_replicated_deduplication_window = 30000"
+
+
+def _strip_otel_dedup_window(old, new):
+    """0.1.87 (from any older release). extraConfig.startup_scripts gains, right after the first script (the cmp database), a block
+    of fourteen entries, a CREATE TABLE IF NOT EXISTS and an ALTER TABLE ... MODIFY SETTING for each of the seven collector tables,
+    all with the window 30000 and condition `SELECT 1`; nothing else changes. The block is removed from the new spec, so the other
+    classes see the list they expect."""
+    problems = []
+    ost, nst = old.get("settings") or {}, new.get("settings") or {}
+    old_sc = ((ost.get("extraConfig") or {}).get("startup_scripts") or {}).get("scripts") or []
+    new_ex = (nst.get("extraConfig") or {}).get("startup_scripts") or {}
+    new_sc = list(new_ex.get("scripts") or [])
+    if "non_replicated_deduplication_window" in json.dumps(old_sc):
+        problems.append("the old extraConfig.startup_scripts already carries the dedup window")
+        return problems
+    block = []
+    for t in DEDUP_TABLES:
+        block += [(f"CREATE TABLE IF NOT EXISTS", t), ("ALTER TABLE", t)]
+    start = next((i for i, x in enumerate(new_sc) if "non_replicated_deduplication_window" in x.get("query", "")), None)
+    if start is None:
+        problems.append("extraConfig.startup_scripts has no dedup script")
+        return problems
+    got = new_sc[start:start + len(block)]
+    for (verb, t), x in zip(block, got):
+        q = " ".join(x.get("query", "").split())
+        ok = (q.startswith(verb) and re.search(r"[`\"]?default[`\"]?\.[`\"]?" + t + r"[`\"]?[ (]", q) is not None and q.endswith(DEDUP_WINDOW)
+              and x.get("condition") == "SELECT 1" and set(x) == {"query", "condition"})
+        if not ok:
+            problems.append(f"startup script {verb} {t} is not as expected (window 30000, condition SELECT 1): {q[:80]}...{q[-70:]}")
+    if len(got) != len(block):
+        problems.append(f"the dedup block is {len(got)} scripts, want {len(block)}")
+    if start != (1 if new_sc and new_sc[0].get("query") == CMP_STARTUP["scripts"][0]["query"] else 0):
+        problems.append(f"the dedup block starts at script {start}, want right after the cmp database script")
+    if sum("non_replicated_deduplication_window" in x.get("query", "") for x in new_sc) != len(block):
+        problems.append("a dedup script outside the block")
+    if new_ex.get("throw_on_error") is not False:
+        problems.append("startup_scripts.throw_on_error is not false")
+    if not problems:
+        new["settings"]["extraConfig"]["startup_scripts"]["scripts"] = new_sc[:start] + new_sc[start + len(block):]
+    return problems
+
+
 USAGE_DDL_OLD_GRANT = "GRANT CREATE VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes) ON default.otel_logs"
 USAGE_DDL_NEW_GRANT = ("GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, "
                        "SELECT(TimestampTime, ServiceName, LogAttributes, TraceId, SpanId) ON default.otel_logs")
@@ -1173,6 +1228,7 @@ def _strip_ops_users(old, new):
 # The allow-list of intended changes: name -> (the CR it touches, the function that checks and strips it).
 CHANGES = {
     "showback-user": ("clickhouse", _strip_showback_user),
+    "otel-dedup-window": ("clickhouse", _strip_otel_dedup_window),
     "llm-usage-writer": ("clickhouse", _strip_llm_usage_writer),
     "portal-rollup": ("clickhouse", _strip_portal_rollup),
     "gateway-writer": ("clickhouse", _strip_gateway_writer),
@@ -1353,6 +1409,22 @@ def self_test():
         n = copy.deepcopy(n)
         n["containerTemplate"]["env"] += [{"name": e, "valueFrom": {}} for e in SHOWBACK_ENVS]
         n["settings"]["extraUsersConfig"]["users"].update({u: {"grants": [{"query": "GRANT x"}]} for u in SHOWBACK_USERS})
+        fn(n)
+        return n
+    OD = ["otel-dedup-window"]
+
+    def dedup_block(window=30000, cond="SELECT 1"):
+        out = []
+        for t in DEDUP_TABLES:
+            out.append({"query": f"CREATE TABLE IF NOT EXISTS `default`.`{t}` (\n    x UInt8\n) ENGINE = MergeTree()\nORDER BY x\nSETTINGS index_granularity = 8192, non_replicated_deduplication_window = {window}",
+                        "condition": cond})
+            out.append({"query": f"ALTER TABLE default.{t} MODIFY SETTING non_replicated_deduplication_window = {window}", "condition": cond})
+        return out
+
+    def with_od(n, fn=lambda n: None, at=1):
+        n = copy.deepcopy(n)
+        sc = n["settings"].setdefault("extraConfig", {}).setdefault("startup_scripts", {"throw_on_error": False, "scripts": []})["scripts"]
+        sc[at:at] = dedup_block()
         fn(n)
         return n
     ch47 = ch45_new(uc=True, ops=False)
@@ -1587,6 +1659,24 @@ def self_test():
         ("llm-usage-writer: an unrelated field changed", "clickhouse", ch47, with_llm(ch47, lambda n: n.update({"replicas": 2})), LU, False),
         ("showback-user: exactly its changes", "clickhouse", ch47, with_sb(ch47), SBK, True),
         ("showback-user: beside llm-usage-writer", "clickhouse", ch47, with_sb(with_llm(ch47)), SBK + LU, True),
+        ("otel-dedup-window: exactly its block, after the cmp script", "clickhouse", ch47, with_od(ch47), OD, True),
+        ("otel-dedup-window: beside llm-usage-writer", "clickhouse", ch47, with_od(with_llm(ch47)), OD + LU, True),
+        ("otel-dedup-window: beside billing-views, named first", "clickhouse", chb_old, with_od(bl_new()), OD + BL, True),
+        ("otel-dedup-window: named after billing-views is refused (name it first)", "clickhouse", chb_old, with_od(bl_new()), BL + OD, False),
+        ("otel-dedup-window: from a release before 0.1.47, named first", "clickhouse", ch45_old, with_od(ch47), OD + UC, True),
+        ("otel-dedup-window: named after usage-collector is refused (name it first)", "clickhouse", ch45_old, with_od(ch47), UC + OD, False),
+        ("otel-dedup-window: not named", "clickhouse", ch47, with_od(ch47), [], False),
+        ("otel-dedup-window: named, no change", "clickhouse", ch47, ch47, OD, False),
+        ("otel-dedup-window: the old spec already has it", "clickhouse", with_od(ch47), with_od(ch47), OD, False),
+        ("otel-dedup-window: a table missing from the block", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"].pop(2)), OD, False),
+        ("otel-dedup-window: another window", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"].__setitem__(slice(1, 15), dedup_block(window=5))), OD, False),
+        ("otel-dedup-window: a condition that is not SELECT 1", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"][3].update({"condition": "SELECT 0"})), OD, False),
+        ("otel-dedup-window: a krateo_audit script in the block", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"][4].update({"query": "ALTER TABLE default.krateo_audit MODIFY SETTING non_replicated_deduplication_window = 30000"})), OD, False),
+        ("otel-dedup-window: the block is not right after cmp", "clickhouse", ch47, with_od(ch47, lambda n: None, at=1) if False else with_od(with_llm(ch47), at=2), OD + LU, False),
+        ("otel-dedup-window: a user as well", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), OD, False),
+        ("otel-dedup-window: an unrelated startup script as well", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"].append({"query": "SELECT 1"})), OD, False),
+        ("otel-dedup-window: throw_on_error true", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"].update({"throw_on_error": True})), OD, False),
+        ("otel-dedup-window: an unrelated field changed", "clickhouse", ch47, with_od(ch47, lambda n: n.update({"replicas": 2})), OD, False),
         ("showback-user: not named", "clickhouse", ch47, with_sb(ch47), [], False),
         ("showback-user: named, no change", "clickhouse", ch47, ch47, SBK, False),
         ("showback-user: the old spec already has it", "clickhouse", with_sb(ch47), with_sb(ch47), SBK, False),
@@ -2040,6 +2130,14 @@ def main():
         check(after["cmp"] == "cmp\tAtomic", "database cmp present")
         # 0.1.83: the startup script creates the llm_usage database (the view is created later, by the writer chart's initContainer).
         check(ch(kube, "SELECT engine FROM system.databases WHERE name = 'llm_usage'").strip() == "Atomic", "database llm_usage exists (Atomic)")
+        # 0.1.87: the startup scripts give the seven collector tables the dedup window: the two the test made from the fixtures (ALTER) and the
+        # five metric and summary tables the scripts made. krateo_audit, made from its fixture, has none. Read from the real operator's server.
+        if "otel-dedup-window" in a.expect_change:
+            for t in DEDUP_TABLES:
+                eng = ch(kube, f"SELECT engine_full FROM system.tables WHERE database = 'default' AND name = '{t}'")
+                check(DEDUP_WINDOW in eng, f"default.{t} has the dedup window after the upgrade ({'yes' if DEDUP_WINDOW in eng else (eng.strip()[-100:] or 'no such table')})")
+            check("non_replicated_deduplication_window" not in ch(kube, "SELECT engine_full FROM system.tables WHERE database = 'default' AND name = 'krateo_audit'"),
+                  "default.krateo_audit has no dedup window")
         for t in ("otel_logs", "otel_traces", "krateo_audit"):
             check(after["data"][t] == before["data"][t], f"{t}: count and content hash unchanged ({after['data'][t]})")
         uids_after = pod_uids(kube)

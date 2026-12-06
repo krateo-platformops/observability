@@ -45,6 +45,7 @@ See [docs/configuration.md](docs/configuration.md). Most used:
 | Setting | Default | Effect |
 |---|---|---|
 | `hyperdxLoadBalancer.enabled` (wrapper) | `true` | The extra LoadBalancer Service exposing the HyperDX UI on `:3000`. |
+| `global.otelDedup.window` (wrapper) | `30000` | Insert blocks each collector-written table remembers, so ClickHouse drops a retried insert it already committed (sizing formula: [docs/configuration.md](docs/configuration.md)). `krateo_*` tables are untouched. |
 | `clickstack.clickhouse.cluster.spec.*` (wrapper) | 8Gi limit / 15Gi volume | The ONLY path upstream honours for ClickHouse resources/storage — top-level `clickhouse.*` keys are inert. |
 
 ## Examples

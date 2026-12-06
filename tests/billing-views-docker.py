@@ -184,7 +184,8 @@ def check_render(root, docs):
     users, profiles = euc["users"], euc["profiles"]
     ss = spec["settings"]["extraConfig"]["startup_scripts"]
     scripts = ss["scripts"]
-    q = [s["query"] for s in scripts]
+    # 0.1.87's fourteen dedup scripts (the collector tables and their ALTERs, tests/otel-dedup-window-docker.py) are not this test's subject.
+    q = [s["query"] for s in scripts if "non_replicated_deduplication_window" not in s["query"]]
     kind = [re.match(r"(CREATE (?:DATABASE|TABLE|MATERIALIZED VIEW)) IF NOT EXISTS ([\w.]+)", x) for x in q]
     check(all(kind), "every startup script is CREATE DATABASE | TABLE | MATERIALIZED VIEW ... IF NOT EXISTS")
     names = [(m.group(1).split()[-1], m.group(2)) for m in kind if m]
@@ -611,6 +612,11 @@ def main():
     docs = render(root)
     chc, scripts = check_render(root, docs)
     if "--render-only" not in argv:
+        # The first-start scenario below is a server on which the collectors have not made the metric tables yet. Since 0.1.87 the startup
+        # scripts make them (default window), so the views would exist at the first start; window 0 skips those scripts and gives the
+        # old first start. tests/otel-dedup-window-docker.py holds the default (tables, and the views, at the first start).
+        chc = next(x for x in render(root, "--set", "global.otelDedup.window=0") if x["kind"] == "ClickHouseCluster")
+        scripts = chc["spec"]["settings"]["extraConfig"]["startup_scripts"]["scripts"]
         srv, files = start(chc, scripts)
         try:
             run_checks(srv, sv, scripts)

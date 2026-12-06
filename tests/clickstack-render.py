@@ -33,11 +33,13 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.85), release 0.1.86's full claim: llm_usage_ddl's ONE grant
-     statement gains TraceId and SpanId, and nothing else differs (Chart.yaml: only `version`; only the ClickHouseCluster).
-     Controls: an extra column or a second grants item on llm_usage_ddl, the old grant kept, another user's grant changed, an
-     extra ClickHouseCluster change, an extra Deployment change, a planted object, a removed Alert, and two identical renders.
-     This is release 0.1.86's own claim: the step that runs it names the old commit.
+  6. With --old: against the previous release's render (0.1.86), release 0.1.87's full claim: the ClickHouseCluster's
+     extraConfig.startup_scripts gains FOURTEEN entries right after its first script (CREATE TABLE IF NOT EXISTS and ALTER ... MODIFY
+     SETTING with non_replicated_deduplication_window 30000 for the seven collector tables, condition SELECT 1, no krateo_* table), and
+     nothing else differs: no object added or removed, no other object changed, no user, no variable (Chart.yaml: only `version`).
+     Controls: krateo_audit in a script, another window, a script dropped, a script moved, a user added, another user's grant changed, an
+     extra ClickHouseCluster change, an extra Deployment change, a planted object, a removed Alert, and two identical renders. This is
+     release 0.1.87's own claim: the step that runs it names the old commit.
 """
 import argparse
 import json
@@ -49,6 +51,7 @@ import sys
 import yaml
 
 APP_TAG = "2.46.0"
+OLD_V, NEW_V = "0.1.86", "0.1.87"
 failures = []
 
 
@@ -227,7 +230,7 @@ def main():
           "control: setting the key to true is seen as true by this check")
 
     if a.old:
-        print(f"\n== 6. against the previous release, 0.1.85 ({a.old})")
+        print(f"\n== 6. against the previous release, {OLD_V} ({a.old})")
         old_chart = pathlib.Path(a.old)
         renders = {}
         for tier, sets in {"default": [], "extended": ["defaultAlerts.extended=true"]}.items():
@@ -240,14 +243,17 @@ def main():
             renders[tier] = (o_docs, n_docs)
 
         CH = ("ClickHouseCluster", "", "krateo-clickstack-clickhouse")
-        OLD_GRANT = "GRANT CREATE VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes) ON default.otel_logs"
-        NEW_GRANT = "GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes, TraceId, SpanId) ON default.otel_logs"
+        TABLES = ["otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
+                  "otel_metrics_exponential_histogram", "otel_metrics_summary"]
+        WIN = "non_replicated_deduplication_window = 30000"
 
         def ch_spec(docs_):
             return by_key(docs_)[CH]["spec"]
 
         def claim_problems(o_docs, n_docs):
-            """Release 0.1.86's whole claim: llm_usage_ddl's ONE grant statement gains TraceId and SpanId; nothing else differs."""
+            """Release NEW_V's whole claim: the ClickHouseCluster's extraConfig.startup_scripts gains, right after its first script, FOURTEEN
+            entries (CREATE TABLE IF NOT EXISTS and ALTER ... MODIFY SETTING with the window, for the seven collector tables, condition
+            SELECT 1), and nothing else differs: no object added or removed, no other object changed, no user, no variable."""
             out = []
             o, n = by_key(o_docs), by_key(n_docs)
             out += [f"object removed: {k[0]}/{k[2]}" for k in o if k not in n]
@@ -257,22 +263,28 @@ def main():
             out += [f"{k[0]}/{k[2]} changes (nothing but the ClickHouseCluster may)" for k in o if k in n and k != CH and k[0] != "Secret" and o[k] != n[k]]
             out += [f"Secret {k[2]} gained or lost a key" for k in o if k in n and k[0] == "Secret" and keys(o[k]) != keys(n[k])]
             if CH in o and CH in n:
-                us = ch_spec(n_docs)["settings"]["extraUsersConfig"]["users"]
-                g = us.get("llm_usage_ddl", {}).get("grants")
-                if g != [{"query": NEW_GRANT}]:
-                    out.append(f"llm_usage_ddl's grants are not the one new statement ({g})")
                 back = json.loads(json.dumps(ch_spec(n_docs)))
-                if "llm_usage_ddl" in back["settings"]["extraUsersConfig"]["users"]:
-                    back["settings"]["extraUsersConfig"]["users"]["llm_usage_ddl"]["grants"] = [{"query": OLD_GRANT}]
+                sc = back["settings"]["extraConfig"]["startup_scripts"]["scripts"]
+                dd = [i for i, x in enumerate(sc) if "non_replicated_deduplication_window" in x["query"]]
+                if dd != list(range(1, 15)):
+                    out.append(f"the dedup scripts are at {dd}, want 1..14 (right after the first script)")
+                else:
+                    want = [(v, t) for t in TABLES for v in ("CREATE TABLE IF NOT EXISTS", "ALTER TABLE")]
+                    for (verb, t), x in zip(want, sc[1:15]):
+                        q = " ".join(x["query"].split())
+                        if not (q.startswith(verb) and re.search(r"[`\"]?default[`\"]?\.[`\"]?" + t + r"[`\"]?[ (]", q) and q.endswith(WIN)
+                                and x.get("condition") == "SELECT 1" and set(x) == {"query", "condition"} and "krateo_" not in q):
+                            out.append(f"startup script {verb} {t} is not as claimed: {q[:60]}...{q[-60:]}")
+                    del sc[1:15]
                 if back != ch_spec(o_docs):
-                    out.append("the ClickHouseCluster differs in something other than llm_usage_ddl's grant: "
+                    out.append("the ClickHouseCluster differs in something other than the fourteen startup scripts: "
                                + "; ".join(spec_diff(ch_spec(o_docs), back)[:3]))
             return out
 
         names = lambda ks: [f"{k[0]}/{k[2]}" for k in ks]
         o_chart = yaml.safe_load((old_chart / "Chart.yaml").read_text())
         n_chart = yaml.safe_load((chart / "Chart.yaml").read_text())
-        check(o_chart["version"] == "0.1.85" and n_chart["version"] == "0.1.86", f"the versions are 0.1.85 -> 0.1.86 ({o_chart['version']} -> {n_chart['version']})")
+        check(o_chart["version"] == OLD_V and n_chart["version"] == NEW_V, f"the versions are {OLD_V} -> {NEW_V} ({o_chart['version']} -> {n_chart['version']})")
         rest = lambda c: {k: v for k, v in c.items() if k != "version"}
         check(rest(o_chart) == rest(n_chart), "Chart.yaml differs only in `version` (annotations, dependencies, appVersion identical)")
         check(rest(o_chart) != {**rest(n_chart), "appVersion": "x"}, "control: this Chart.yaml comparison sees a changed field")
@@ -280,7 +292,7 @@ def main():
             o, n = by_key(o_d), by_key(n_d)
             changed = sorted(k for k in o if k in n and o[k] != n[k] and k[0] != "Secret")
             check(changed == [CH] and sorted(o) == sorted(n), f"{tier}: the only object that differs is the ClickHouseCluster, none added or removed (changed {names(changed)})")
-            check(claim_problems(o_d, n_d) == [], f"{tier}: the renders differ by 0.1.86's claim and nothing else ({claim_problems(o_d, n_d)})")
+            check(claim_problems(o_d, n_d) == [], f"{tier}: the renders differ by {NEW_V}'s claim and nothing else ({claim_problems(o_d, n_d)})")
         o_ext, n_ext = renders["extended"]
 
         def mutate(fn):
@@ -292,17 +304,19 @@ def main():
             t = claim_problems(o_ext, docs_)
             check(len(t) >= 1 and any(needle in x for x in t), f"control: {label} is reported ({[p[:120] for p in t]})")
 
-        ddl = lambda sp: sp["settings"]["extraUsersConfig"]["users"]["llm_usage_ddl"]
-        one("an extra column in llm_usage_ddl's grant (Body)", mutate(lambda sp: ddl(sp)["grants"][0].update(query=NEW_GRANT.replace("SpanId)", "SpanId, Body)"))), "llm_usage_ddl's grants")
-        one("a second grants item on llm_usage_ddl", mutate(lambda sp: ddl(sp)["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), "llm_usage_ddl's grants")
-        one("the old grant kept", mutate(lambda sp: ddl(sp)["grants"][0].update(query=OLD_GRANT)), "llm_usage_ddl's grants")
+        scr = lambda sp: sp["settings"]["extraConfig"]["startup_scripts"]["scripts"]
+        one("krateo_audit in a dedup script", mutate(lambda sp: scr(sp)[4].update(query="ALTER TABLE default.krateo_audit MODIFY SETTING " + WIN)), "not as claimed")
+        one("another window in a script", mutate(lambda sp: scr(sp)[2].update(query=scr(sp)[2]["query"].replace("30000", "5"))), "not as claimed")
+        one("a dedup script dropped", mutate(lambda sp: scr(sp).pop(7)), "the dedup scripts are at")
+        one("a dedup script moved to the end", mutate(lambda sp: scr(sp).append(scr(sp).pop(3))), "the dedup scripts are at")
+        one("a user added", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), "something other than")
         one("another user's grant changed", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["users"]["otel_writer"]["grants"][0].update(query="GRANT SELECT ON default.krateo_audit")), "something other than")
         one("an extra change in the ClickHouseCluster (a replica count)", mutate(lambda sp: sp.update(replicas=sp.get("replicas", 1) + 1)), "something other than")
         one("an extra change in a Deployment", [({**d, "spec": {**d["spec"], "replicas": 9}} if d["kind"] == "Deployment" else d) for d in n_ext], "changes (nothing but the ClickHouseCluster may)")
         one("a planted object", json.loads(json.dumps(n_ext)) + [{"kind": "ConfigMap", "metadata": {"name": "planted", "namespace": "x"}}], "object added: ConfigMap/planted")
         one("a removed Alert", [d for d in n_ext if not (d["kind"] == "Alert" and d["metadata"]["name"] == "sre-app-panic")], "object removed: Alert/sre-app-panic")
         t = claim_problems(o_ext, o_ext)
-        check(t != [] and any("llm_usage_ddl" in x for x in t), f"control: two identical renders are reported (the claim can fail) ({[p[:100] for p in t]})")
+        check(t != [] and any("the dedup scripts are at" in x for x in t), f"control: two identical renders are reported (the claim can fail) ({[p[:100] for p in t]})")
 
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0

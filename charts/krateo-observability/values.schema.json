@@ -7,7 +7,22 @@
     "global": {
       "type": "object",
       "additionalProperties": true,
-      "description": "Global values propagated to clickstack and its subcharts. global.storageClassName is not read and clickstack 3.6.0 refuses it: set a volume's class in its volume claim spec."
+      "description": "Global values propagated to clickstack and its subcharts. global.storageClassName is not read and clickstack 3.6.0 refuses it: set a volume's class in its volume claim spec.",
+      "properties": {
+        "otelDedup": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Deduplication of a retried insert: MergeTree setting non_replicated_deduplication_window on the seven collector-written tables (values.yaml, global.otelDedup, has the sizing formula). window 0 skips it.",
+          "properties": {
+            "window": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10000000,
+              "description": "Insert blocks each table remembers: writers x (horizon / minimum flush interval) x 2. Default 30000 covers a cluster about twice krateo-057 (15000)."
+            }
+          }
+        }
+      }
     },
     "otelCredentials": {
       "type": "object",

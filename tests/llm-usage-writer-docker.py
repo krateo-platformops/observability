@@ -171,7 +171,9 @@ def main():
     image = container["image"]
     ddl_env = {e["name"]: e["value"] for e in init["env"] if "value" in e}
     base_env = {e["name"]: e["value"] for e in container["env"] if "value" in e}
-    obs = helm("charts/krateo-observability")
+    # Window 0: this test starts on a server with NO otel_logs (the collectors make it later). With the default window the startup scripts
+    # (0.1.87) make the collector tables at the first start; tests/otel-dedup-window-docker.py holds that.
+    obs = helm("charts/krateo-observability", "--set", "global.otelDedup.window=0")
     chc = next(d for d in obs if d["kind"] == "ClickHouseCluster")
     euc = chc["spec"]["settings"]["extraUsersConfig"]
     startup = chc["spec"]["settings"]["extraConfig"]["startup_scripts"]

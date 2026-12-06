@@ -230,6 +230,44 @@ top-level `global` propagates into clickstack and all its subcharts
   (`query_log`/`text_log`/`metric_log`/`part_log`/`asynchronous_metric_log`/`trace_log`) —
   retention-incident fix, do not remove (see Gotchas).
 
+### Retried inserts are dropped: `global.otelDedup` (`0.1.87`)
+
+A collector retries an insert whose reply it never saw. If ClickHouse had already committed it, the rows were stored twice. The MergeTree
+table setting `non_replicated_deduplication_window` makes a table remember the hash of its last N insert blocks and drop a block it has
+already stored. The chart sets it on the seven tables the collectors' ClickHouse exporters write in `default`: `otel_logs`, `otel_traces`,
+`otel_metrics_gauge`, `otel_metrics_sum`, `otel_metrics_histogram`, `otel_metrics_exponential_histogram`, `otel_metrics_summary`.
+`krateo_audit`, `krateo_audit_seal`, `krateo_audit_worm` and every other `krateo_*` table are not touched.
+
+**How.** `extraConfig.startup_scripts` (the place that already creates `cmp` and `llm_usage`) creates each of the seven tables with
+`CREATE TABLE IF NOT EXISTS`, the exporter v0.158.0's own DDL for our settings (ttl 168h, MergeTree, the text indexes it picks on
+ClickHouse 26.2 and later) with the setting added to its SETTINGS clause, and then runs `ALTER TABLE ... MODIFY SETTING` (idempotent) on it.
+The scripts run before the server opens its ports, so before any collector connects: a fresh install gets the tables with the window, and
+the exporter's `create_schema` (`CREATE ... IF NOT EXISTS`) is a no-op; an existing install keeps its table and gets the setting at its next
+ClickHouse start (the startup-script change restarts ClickHouse once). They come before the billing views, whose conditions need the metric
+tables. `tests/otel-dedup-window-docker.py` compares `SHOW CREATE TABLE` of the real exporter's tables with the scripts' and fails on any
+difference other than the setting, so a collector bump that changes the exporter's DDL is caught: regenerate the scripts from the new
+exporter's `internal/sqltemplates`.
+
+| Key | Default | Effect |
+|---|---|---|
+| `global.otelDedup.window` | `30000` | Insert blocks each table remembers. `0` skips every one of these scripts (their `condition` is 0): no table is created here and no setting touched; an applied setting stays. |
+
+**Sizing.** The window counts insert blocks, not seconds. It must cover every insert into one table within the exporter's retry horizon,
+`retry_on_failure.max_elapsed_time` (300 s in every collector chart):
+
+    window = writers x (horizon / minimum flush interval) x 2
+
+`writers` is the collector pods that insert into the table, `horizon` is 300 s, and `minimum flush interval` is the shortest gap between two
+inserts of one writer: 200 ms, the batch processor's default timeout (the tail sampler runs `batch: {}`; the other collectors set 5 s, which
+only lowers the real need). The 2 is headroom. krateo-057 runs 5 writers (3 daemonset agents, 1 deployment collector, 1 tail sampler, on 3
+nodes): `5 x (300 / 0.2) x 2 = 5 x 1500 x 2 = 15000`. The default, 30000, covers a cluster about twice that (10 writers). Re-do the sum when
+collectors are added or a collector's retry horizon or flush interval changes.
+
+**Cost, per table.** About 67 bytes per block hash in memory (measured): 30000 blocks is about 2 MB, seven tables about 14 MB. The table's
+deduplication log on disk is about 61 bytes per block (measured), about 2 MB per table, at most about twice that while ClickHouse rotates it.
+Data, TTL and parts are untouched. Only a byte-identical block (same rows, same order, one insert) is dropped; a different block that shares
+a row is stored whole.
+
 ### clickstack 3.8.0 (`0.1.65`)
 
 `0.1.65` moves the subchart 3.5.0 -> 3.8.0 (HyperDX 2.39.1 -> 2.46.0) and nothing else. Released alone

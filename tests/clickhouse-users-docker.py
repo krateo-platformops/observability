@@ -360,8 +360,9 @@ def check_render(root, docs):
     ss = spec["settings"].get("extraConfig", {}).get("startup_scripts") or {}
     check(ss.get("throw_on_error") is False and (ss.get("scripts") or [None])[0] == CMP_SCRIPT and (ss.get("scripts") or [None])[-1] == LLM_USAGE_SCRIPT,
           "extraConfig.startup_scripts: throw_on_error false, and CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic first and llm_usage last")
-    check(all(re.match(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS ", x["query"]) for x in ss.get("scripts", [])),
-          "every startup script is a CREATE ... IF NOT EXISTS (nothing drops or alters)")
+    check(all(re.match(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS |ALTER TABLE default\.otel_\w+ MODIFY SETTING non_replicated_deduplication_window = ", x["query"])
+              for x in ss.get("scripts", [])),
+          "every startup script is a CREATE ... IF NOT EXISTS, or the ALTER ... MODIFY SETTING of the dedup window on a collector table (nothing drops)")
     check(all("CREATE DATABASE" not in (u.get("grants") or [{}])[0].get("query", "").upper()
               for n_, u in users.items() if u.get("grants") and n_ != "showback_app"),
           "no user but showback_app is granted CREATE DATABASE")
@@ -600,6 +601,7 @@ def check_usage_collector(port, name, k):
 def check_chlog_writer(port, k):
     """chlog-writer on the real otel_logs DDL: INSERT works, and nothing else does."""
     u = "chlog-writer"
+    reset_collector_tables(port)  # the restart in the usage_collector check ran the startup scripts again
     root = pathlib.Path(__file__).resolve().parent / "fixtures"
     # Real tables beside otel_logs, so a refusal is ACCESS_DENIED and never UNKNOWN_TABLE. The
     # earlier usage_collector check left a one-column stand-in for otel_logs; replace it.
@@ -654,6 +656,7 @@ def check_gateway_writer(port, k):
     (otel_logs and krateo_audit from the earlier check) or stand-ins, so a refusal is ACCESS_DENIED and never
     UNKNOWN_TABLE."""
     u = "gateway-writer"
+    reset_collector_tables(port, only=("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram", "otel_metrics_exponential_histogram", "otel_metrics_summary"))
     for t in ("otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
               "otel_metrics_exponential_histogram", "otel_metrics_summary"):
         check(ch(port, f"CREATE TABLE IF NOT EXISTS default.{t} (x UInt8) ENGINE = MergeTree ORDER BY x")[0],
@@ -1081,6 +1084,18 @@ def check_default_flip(open_users, closed_users):
         os.rmdir(work)
 
 
+def reset_collector_tables(port, only=None):
+    """Since 0.1.87 the startup scripts create the seven collector tables (with the dedup window) and, because they exist, the three billing
+    views on the metric tables at the FIRST start. The access checks below were written for a server with none of that: they make their own
+    one-column stand-ins or fixture tables. Put the server back in that state: drop the views, then the tables. tests/otel-dedup-window-docker.py
+    holds the tables themselves; tests/billing-views-docker.py holds the views."""
+    for v in ("showback.mv_otel_usage_gauge", "showback.mv_otel_usage_sum", "cmp.mv_otel_health"):
+        ch(port, f"DROP VIEW IF EXISTS {v} SYNC")
+    for t in only or ("otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
+                      "otel_metrics_exponential_histogram", "otel_metrics_summary"):
+        ch(port, f"DROP TABLE IF EXISTS default.{t} SYNC")
+
+
 def check_clickhouse(euc, startup_scripts):
     pws = {u: dash_pw() for u in USERS}
     pws["default"] = dash_pw()  # only CLOSED reads it; this server is OPEN
@@ -1113,6 +1128,7 @@ def check_clickhouse(euc, startup_scripts):
     try:
         if not wait_ready(port):
             return check(False, "ClickHouse answered")
+        reset_collector_tables(port)
         check_usage_collector(port, name, pws["usage_collector"])
         check_chlog_writer(port, pws["chlog-writer"])
         check_gateway_writer(port, pws["gateway-writer"])
