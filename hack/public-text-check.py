@@ -14,7 +14,11 @@ angle brackets and a space (either direction). A bare line of equals signs is ne
 Checked:
   - the content of every tracked file (binary files are skipped);
   - every tracked file's path;
-  - each file named with --text (a PR title and body, commit messages), as plain text.
+  - each file named with --text (commit messages), as plain text;
+  - each file named with --pr-text (a PR title and body), as plain text, unless --pr-author is
+    `dependabot[bot]`: a Dependabot body quotes the upstream project's public changelog and
+    commit messages, which this repository does not control, so that text is skipped and a line
+    says so. Every tracked file and path is still checked in that case.
 
 The id-shaped patterns also match real technical tokens. Two exemptions, both explicit:
   - STANDARD, in this file: token families that are always technical (a CVE or RFC number, a
@@ -31,7 +35,7 @@ run time, so this repository never contains it. If the matcher finds nothing in 
 matcher is broken and a clean result on the real files would mean nothing: exit 2.
 tests/public-text-check.py proves the control fires when the matcher is stubbed out.
 
-Usage: public-text-check.py [ROOT] [--text FILE ...]
+Usage: public-text-check.py [ROOT] [--text FILE ...] [--pr-author LOGIN] [--pr-text FILE ...]
 Exit 1 on any finding, 2 if the planted control was not caught.
 """
 import pathlib
@@ -81,6 +85,7 @@ STANDARD = {
     "S3": "the object storage service and its API",
 }
 ALLOWLIST = "hack/public-text-allowlist.txt"
+DEPENDABOT = "dependabot[bot]"
 
 
 def load_allowlist(root):
@@ -139,13 +144,22 @@ def main(argv):
         print("public-text-check: the check found nothing in a planted leak: the matcher is broken")
         return 2
     print(f"public-text-check: planted control caught ({len(found)} findings in a known leak)")
-    texts, args = [], []
+    texts, pr_texts, pr_author, args = [], [], "", []
     it = iter(argv)
     for a in it:
         if a == "--text":
             texts.append(next(it))
+        elif a == "--pr-text":
+            pr_texts.append(next(it))
+        elif a == "--pr-author":
+            pr_author = next(it)
         else:
             args.append(a)
+    if pr_texts and pr_author == DEPENDABOT:
+        print(f"public-text-check: pull request title and body not scanned: the author is {DEPENDABOT} "
+              "and its text quotes upstream changelogs; tracked files and paths are still checked")
+    else:
+        texts += pr_texts
     root = pathlib.Path(args[0] if args else ".").resolve()
     allow = load_allowlist(root)
     used, findings = set(), []
