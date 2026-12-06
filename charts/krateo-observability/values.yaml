@@ -196,8 +196,9 @@ defaultAlerts:
   #     (core-provider composition.go). That the teardowns run one after another is unverified, and the
   #     controller runs 10 workers, so they may overlap. Nothing in this repository bounds it. A wedged
   #     finalizer is the case it is for. Revisit when a real deletion has been timed.
-  #   NotObserved (15 min; Unknown, clearance `next pass`): it clears on the next reconcile, which is
-  #     seconds, so 15 minutes is three pulls of the same condition.
+  #   NotObserved (15 min; Unknown, clearance `next pass`; converging in core-provider's table since
+  #     2.13.162, unevaluated before): it clears on the next reconcile, which is seconds, so 15 minutes
+  #     is three pulls of the same condition.
   definitionConvergenceBounds:
     Creating: {status: "False", minutes: 30}
     Deleting: {status: "False", minutes: 120}
@@ -530,16 +531,22 @@ defaultAlerts:
     # event alerts, which read 'k8s-events', read none of them.
     #
     # THE REASON SETS ARE (status, reason) PAIRS, as docs/cd-ready-reasons.json at core-provider
-    # 2.13.136 gives them: healthy True/{Available, ScaledToZero, UpdateWithheldByPolicy}, converging
-    # False/{Creating, Deleting} and unevaluated Unknown/NotObserved. The alert fires on a Ready whose
-    # status is not True and whose (status, reason) is NOT one of the converging or unevaluated pairs:
-    # the six failed reasons (Unavailable, RemoteChartUnreachable, SchemaDefaultContradiction,
-    # ValuesSchemaMissing, DerivedNameTooLong, CreateWithheldByPolicy, all clearance `indefinite`) and
+    # 2.13.162 gives them: healthy True/{Available, ScaledToZero, UpdateWithheldByPolicy}, converging
+    # False/{Creating, Deleting} and Unknown/NotObserved (converging since 2.13.162; it was
+    # `unevaluated` before, and the checker still reads both words the same way), and failed
+    # False/{Unavailable, ChartUnreadable, ScaledToZeroUndeclared, ControllerRolloutFailed,
+    # ControllerNotRunning, ServedVersionRefused, RemoteChartUnreachable, SchemaDefaultContradiction,
+    # ValuesSchemaMissing, DerivedNameTooLong, ChartDigestMismatch, ChartVersionMismatch,
+    # TeardownAwaitingDecision, CreateWithheldByPolicy}, all clearance `indefinite`. The alert fires on
+    # a Ready whose status is not True and whose (status, reason) is NOT one of the converging pairs:
+    # every failed reason above, including the five that 2.13.162 added (ChartUnreadable,
+    # ControllerNotRunning, ControllerRolloutFailed, ScaledToZeroUndeclared, ServedVersionRefused), and
     # any False or Unknown pair the table does not list, which is how a reason a later release adds
-    # fires. A Ready=True never fires, whatever its reason: an unknown True reason is not a failure.
-    # The converging and unevaluated pairs are the other alerts' (converging-too-long, below).
+    # fires. None of them is in an allow-list: a failed reason is caught by being absent from the
+    # converging pairs. A Ready=True never fires, whatever its reason: an unknown True reason is not
+    # a failure. The converging pairs are the other alerts' (converging-too-long, below).
     # hack/check-cd-ready-reasons.py holds the pairs to the table at the tag pinned in
-    # hack/core-provider-pin.yaml, so a pair added to the table as converging or unevaluated fails CI
+    # hack/core-provider-pin.yaml, so a pair added to the table as converging fails CI
     # until it is here.
     #
     # threshold 1: any row in the window. A normal rollout of a definition's controller is not

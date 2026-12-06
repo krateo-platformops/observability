@@ -661,7 +661,7 @@ A line with an empty `reconcileID` is never left out.
 refusal line exists (or none for the observe-only reason) and the duplicate returns. The chart declares
 `krateo.io/requires-core-provider: ">= 2.13.153"`, which installer's `check-chart-requires-floors` holds at pin time, so this chart cannot be
 pinned before core-provider. The message and key names are held to the contract at the tag in
-`hack/core-provider-pin.yaml` (2.13.153) by `hack/check-cd-ready-reasons.py`; a renamed key, or a contract
+`hack/core-provider-pin.yaml` (2.13.162) by `hack/check-cd-ready-reasons.py`; a renamed key, or a contract
 that no longer says the observe-only error logs the refusal line, fails CI. Tested in
 `tests/reconcile-error-dedup-docker.py`.
 

@@ -33,8 +33,7 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release (0.1.90), release 0.1.91's claim: the render is the previous one's (the krateo.io/images annotation and a
-     comment added, nothing rendered), the ClickHouseCluster identical, no object added or removed, no Secret key gained or lost (Secret
+  6. With --old: against the previous release (0.1.91), release 0.1.92's claim: the render is the previous one's (comment text only, nothing rendered), the ClickHouseCluster identical, no object added or removed, no Secret key gained or lost (Secret
      values are generated per render). Controls: a user added, a grant changed, a replica change, a Deployment change, a planted object, a
      removed Alert, a Secret moved to another namespace. The step that runs it names the old commit.
   7. sandboxVerdict.endpointSecret.namespace (0.1.88): the default renders clickhouse-sandbox-endpoint in the release namespace; a set
@@ -51,7 +50,7 @@ import sys
 import yaml
 
 APP_TAG = "2.46.0"
-OLD_V, NEW_V = "0.1.90", "0.1.91"
+OLD_V, NEW_V = "0.1.91", "0.1.92"
 CH_KEY = ("ClickHouseCluster", "", "krateo-clickstack-clickhouse")
 failures = []
 
@@ -263,8 +262,8 @@ def main():
         check(o_chart["version"] == OLD_V and n_chart["version"] == NEW_V, f"the versions are {OLD_V} -> {NEW_V} ({o_chart['version']} -> {n_chart['version']})")
         IMG = "krateo.io/images"
         rest = lambda c: {k: (v if k != "annotations" else {a: b for a, b in v.items() if a != IMG}) for k, v in c.items() if k != "version"}
-        check(rest(o_chart) == rest(n_chart), f"Chart.yaml differs only in `version` and the `{IMG}` annotation (other annotations, dependencies, appVersion identical)")
-        check(IMG not in o_chart["annotations"] and len(n_chart["annotations"][IMG].split()) == 2, f"the previous release declares no images, this one declares 2 (HyperDX and the sidecar)")
+        check(rest(o_chart) == rest(n_chart), f"Chart.yaml differs only in `version` (annotations, dependencies, appVersion identical)")
+        check(o_chart["annotations"].get(IMG) == n_chart["annotations"].get(IMG) and len(n_chart["annotations"][IMG].split()) == 2, f"both releases declare the same 2 images (HyperDX and the sidecar)")
         check(rest(o_chart) != {**rest(n_chart), "appVersion": "x"}, "control: this Chart.yaml comparison sees a changed field")
         for tier, (o_d, n_d) in renders.items():
             o, n = by_key(o_d), by_key(n_d)

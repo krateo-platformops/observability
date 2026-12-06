@@ -3,7 +3,7 @@
 # the dashboard provisioner stays refused by this chart's guard, and the wait-for-mongodb-auth init
 # container runs the app image, the dashboard provisioner renders in its one confined form and every
 # other form is refused. On pull requests it also renders the previous release (krateo-observability
-# 0.1.90, commit 6fbf62649898cbdf04652212b5fcd110b2282321) and holds the render to exactly release 0.1.91's claim:
+# 0.1.90, commit cc39ccd3903d11b70986d5e437924870b946ad61) and holds the render to exactly release 0.1.91's claim:
 # Chart.yaml differs only in its version and the krateo.io/images annotation; at the default and extended tiers no object is added or removed, no object
 # changes (the ClickHouseCluster included) and no Secret gains or loses a key; with negative controls
 # that see an extra change. That last step is release 0.1.91's own
@@ -57,11 +57,11 @@ jobs:
         run: pip install --quiet pyyaml
       - name: The chart's renders
         run: python3 tests/clickstack-render.py charts/krateo-observability
-      - name: Against krateo-observability 0.1.90 (release 0.1.91 only)
+      - name: Against krateo-observability 0.1.91 (release 0.1.92 only)
         if: github.event_name == 'pull_request'
         run: |
           mkdir -p "$RUNNER_TEMP/old"
-          git archive 6fbf62649898cbdf04652212b5fcd110b2282321 charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
+          git archive cc39ccd3903d11b70986d5e437924870b946ad61 charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
           # the archive 0.1.72's Chart.lock pins is copied in from this checkout or the test fixtures; if neither has it this fails, nothing is fetched
           python3 tests/vendored.py seed-old "$RUNNER_TEMP/old/charts/krateo-observability" charts/krateo-observability
           python3 tests/clickstack-render.py charts/krateo-observability --old "$RUNNER_TEMP/old/charts/krateo-observability"
