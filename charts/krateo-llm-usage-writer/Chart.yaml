@@ -33,7 +33,8 @@ type: application
 # 0.1.2: record.blueprint, record.metric and record.unit are fixed by the schema (const _gateway, llm_cost_usd, USD): showback's
 # price list matches them exactly and never rates a record with another value, so an override now fails the render instead of
 # silently leaving the ledger at 0. record.source is unchanged.
-version: 0.1.2
+# 0.1.3: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
+version: 0.1.3
 keywords:
   - llm
   - usage
@@ -43,5 +44,7 @@ keywords:
 sources:
   - https://github.com/krateo-platformops/observability
 annotations:
+  krateo.io/images: |
+    clickhouse/clickhouse-server:26.8-alpine
   krateo.io/requires-krateo-observability: ">= 0.1.86"
   krateo.io/requires-krateo-observability-reason: "Below 0.1.86 the ClickHouse user llm_usage_ddl (created in 0.1.83) cannot read the columns TraceId and SpanId of otel_logs, so the view the CronJob needs cannot be created."
