@@ -12,9 +12,8 @@ global: {}
 #   (1) a collector image built WITH the prometheus receiver,
 #   (2) restore the receiver config, and
 #   (3) add `prometheus` to the metrics pipeline.
-# `prometheusScrape.enabled` below is a MARKER only — it does NOT wire anything on its own
-# (a values-only wrapper around the upstream opentelemetry-collector chart cannot
-# conditionally omit a nested receiver key; the receiver is instead left out by default).
+# There is no values key for it: a values-only wrapper around the upstream opentelemetry-collector
+# chart cannot conditionally omit a nested receiver key, so the receiver is simply left out.
 #
 # TARGET COMPONENTS (OTLP-less today) that the bridge would scrape once enabled — they must
 # expose /metrics and carry prometheus.io/scrape|port|path annotations:
@@ -23,12 +22,6 @@ global: {}
 #   - controller-runtime controllers   -> :8080  /metrics (needs --metrics-bind-address)
 # (The engine reconcile-throughput suite already has an OTLP path via
 # provider-/unstructured-runtime; its Prometheus families are a legacy duplicate.)
-collector:
-  prometheusScrape:
-    # MARKER ONLY — does not enable the bridge by itself (see the note above and at
-    # config.receivers.prometheus). Enabling requires a prometheus-capable collector image.
-    enabled: false
-
 opentelemetry-collector:
   mode: deployment
 
@@ -182,7 +175,7 @@ opentelemetry-collector:
       # yields `unknown type: "prometheus"` and a CrashLoopBackOff on every default install.
       # (jaeger/zipkin are safe to declare-and-ignore only because they ARE compiled into
       # standard collector images; prometheus is not in this one — that was the wrong
-      # assumption behind the old prometheusScrape "gate".)
+      # assumption behind an earlier on/off flag for the bridge, which was removed.)
       #
       # To enable the Prometheus -> OTLP bridge you MUST:
       #   (1) run a collector image BUILT WITH the prometheus receiver

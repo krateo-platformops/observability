@@ -131,7 +131,10 @@ type: application
 # connection carries materialized_views_ignore_errors=1 (connection_params), so a metric insert no longer fails
 # when a materialized view on a metric table breaks (the billing views of krateo-observability 0.1.85). The logs
 # pipelines keep the clickhouse exporter without it. Same user, endpoint and retention.
-version: 0.3.26
+# 0.3.27: the dead values key collector.prometheusScrape (enabled: false) is removed from values.yaml and values.schema.json; no template read it, so the render
+# is byte-identical to 0.3.26's. The comments that pointed at it now say the Prometheus bridge has no values key. Because the schema forbids unknown top-level
+# keys, a values file that still sets collector.prometheusScrape now fails validation: delete it.
+version: 0.3.27
 appVersion: "1.0.10"
 dependencies:
   - name: opentelemetry-collector

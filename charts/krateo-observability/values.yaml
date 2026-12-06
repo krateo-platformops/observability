@@ -38,7 +38,7 @@ global:
   # HOW. extraConfig.startup_scripts (below) creates each of the seven tables (CREATE TABLE IF NOT EXISTS, the exporter's own DDL with the
   # setting added to its SETTINGS clause) and then runs ALTER TABLE ... MODIFY SETTING (idempotent) on it. The scripts run before the
   # server opens its ports, so before any collector connects: a FRESH install gets the tables with the window, and the exporter's own
-  # create_schema (CREATE ... IF NOT EXISTS) becomes a no-op; an EXISTING install (krateo-057) keeps its table and the ALTER adds the
+  # create_schema (CREATE ... IF NOT EXISTS) becomes a no-op; an EXISTING install keeps its table and the ALTER adds the
   # setting at the next ClickHouse start (an extraConfig change restarts it). It reaches the tables by `global` because the cluster spec
   # is rendered through tpl in the subchart's context, like clickhouseDefaultUser above.
   # The DDL is a copy of what exporter v0.158.0 renders (the collector charts' appVersion) for OUR exporter settings (tables otel_logs,
@@ -63,7 +63,7 @@ global:
   #   minimum flush interval  the shortest gap between two inserts of one writer: 200 ms, the batch processor's default timeout
   #                           (the tail sampler runs `batch: {}`); the other collectors set 5 s, which only makes the real need smaller
   #   2                       headroom
-  # krateo-057: 3 daemonset agents + 1 deployment collector + 1 tail sampler = 5 writers (3 nodes):
+  # A cluster with 3 daemonset agents + 1 deployment collector + 1 tail sampler = 5 writers (3 nodes) needs:
   #     5 x (300 s / 0.2 s) x 2 = 5 x 1500 x 2 = 15000
   # The default covers a cluster about twice that size (10 writers): 10 x 1500 x 2 = 30000. Re-do the sum when you add collectors or lower
   # a collector's retry horizon or flush interval; a window that is too small silently stops dropping the oldest retries.

@@ -3,10 +3,10 @@
 # the dashboard provisioner stays refused by this chart's guard, and the wait-for-mongodb-auth init
 # container runs the app image, the dashboard provisioner renders in its one confined form and every
 # other form is refused. On pull requests it also renders the previous release (krateo-observability
-# 0.1.88, commit c4d7e9f4adcaeb28a81d9396f4d112945f3b2ba2) and holds the render to exactly release 0.1.89's claim:
-# Chart.yaml differs only in its version; at the default and extended tiers no object is added or removed, the
-# ClickHouseCluster spec differs only by the otel_logs column (the otel-dedup-window class carries it) and no Secret gains or loses a key; with negative controls
-# that see an extra change. That last step is release 0.1.89's own
+# 0.1.89, commit bc35e3ab2b586b760707562b63f2cd0dea4eeda8) and holds the render to exactly release 0.1.90's claim:
+# Chart.yaml differs only in its version; at the default and extended tiers no object is added or removed, no object
+# changes (the ClickHouseCluster included) and no Secret gains or loses a key; with negative controls
+# that see an extra change. That last step is release 0.1.90's own
 # claim, and it is not gated by release: a later release must move the baseline to its predecessor and
 # rewrite the expectation, or delete the step.
 #
@@ -57,11 +57,11 @@ jobs:
         run: pip install --quiet pyyaml
       - name: The chart's renders
         run: python3 tests/clickstack-render.py charts/krateo-observability
-      - name: Against krateo-observability 0.1.88 (release 0.1.89 only)
+      - name: Against krateo-observability 0.1.89 (release 0.1.90 only)
         if: github.event_name == 'pull_request'
         run: |
           mkdir -p "$RUNNER_TEMP/old"
-          git archive c4d7e9f4adcaeb28a81d9396f4d112945f3b2ba2 charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
+          git archive bc35e3ab2b586b760707562b63f2cd0dea4eeda8 charts/krateo-observability | tar -x -C "$RUNNER_TEMP/old"
           # the archive 0.1.72's Chart.lock pins is copied in from this checkout or the test fixtures; if neither has it this fails, nothing is fetched
           python3 tests/vendored.py seed-old "$RUNNER_TEMP/old/charts/krateo-observability" charts/krateo-observability
           python3 tests/clickstack-render.py charts/krateo-observability --old "$RUNNER_TEMP/old/charts/krateo-observability"

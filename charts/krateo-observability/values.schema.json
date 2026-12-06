@@ -18,7 +18,7 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 10000000,
-              "description": "Insert blocks each table remembers: writers x (horizon / minimum flush interval) x 2. Default 30000 covers a cluster about twice krateo-057 (15000)."
+              "description": "Insert blocks each table remembers: writers x (horizon / minimum flush interval) x 2. Default 30000 covers about twice a cluster with five collector writers (15000)."
             }
           }
         }
