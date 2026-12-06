@@ -33,7 +33,7 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release (0.1.87), release 0.1.89's claim: the default render is the previous one's, the ClickHouseCluster
+  6. With --old: against the previous release (0.1.88), release 0.1.89's claim: the default render is the previous one's, the ClickHouseCluster
      spec differing only by the otel_logs column (the ADD COLUMN script, TimestampTime in the CREATE, no condition on it), no object added or removed, no Secret key gained or lost (Secret
      values are generated per render). Controls: a user added, a grant changed, a replica change, a Deployment change, a planted object, a
      removed Alert, a Secret moved to another namespace. The step that runs it names the old commit.
