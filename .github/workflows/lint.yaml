@@ -28,7 +28,7 @@ jobs:
   # so it cannot vanish from a commit's runs the way the path-filtered checks do.
   lint-docs:
     if: ${{ inputs.ref == '' }}
-    uses: krateo-platformops/.github/.github/workflows/lint-docs.yaml@070e0ccaded2ca2e573d4e246d4a4bf105dddd95 # 3.10.0
+    uses: krateo-platformops/.github/.github/workflows/lint-docs.yaml@8d4809ca6ac6cbd889ac7ffbd8a8ad6e375d8ed4 # 3.10.1
   lint:
     runs-on: ubuntu-latest
     steps:
