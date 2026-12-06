@@ -4,6 +4,9 @@
 # The test renders the chart and applies the operator's rule to both CRs, and checks that
 # krateo-audit-worm's ClickHouse client image has an exact tag too.
 #
+# It also holds the krateo.io/images annotation of every chart to what the chart renders
+# (tests/chart-images.py): the release's chart-images check verifies only the images a chart names there.
+#
 # A separate workflow, like check-tailsampling: lint.yaml is the org-wide canonical chart lint.
 
 name: check-clickhouse-image-pin
@@ -11,17 +14,17 @@ name: check-clickhouse-image-pin
 on:
   pull_request:
     paths:
-      - "charts/krateo-observability/**"
-      - "charts/krateo-audit-worm/**"
+      - "charts/**"
       - "tests/clickhouse-image-pin.py"
+      - "tests/chart-images.py"
       - "tests/vendored.py"
       - ".github/workflows/check-clickhouse-image-pin.yaml"
   push:
     branches: [main]
     paths:
-      - "charts/krateo-observability/**"
-      - "charts/krateo-audit-worm/**"
+      - "charts/**"
       - "tests/clickhouse-image-pin.py"
+      - "tests/chart-images.py"
       - "tests/vendored.py"
   workflow_dispatch:
   workflow_call:
@@ -52,3 +55,5 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Render both CRs and resolve their images the way the operator does
         run: python3 tests/clickhouse-image-pin.py .
+      - name: Every chart's krateo.io/images annotation matches its render
+        run: python3 tests/chart-images.py .

@@ -352,7 +352,8 @@ type: application
 # values, so the render FAILS when forwardOnly is set and either value is true, naming both to set to false
 # (opentelemetry-collector.presets.kubernetesAttributes.enabled and opentelemetry-collector.clusterRole.create).
 # tests/fixtures/collector-sandbox-values.yaml sets both. A forwardOnly install that left one on now fails to render.
-version: 0.1.48
+# 0.1.49: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
+version: 0.1.49
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector
@@ -369,3 +370,6 @@ keywords:
 sources:
   - https://github.com/krateo-platformops/observability
   - https://github.com/krateo-platformops/otel-collector
+annotations:
+  krateo.io/images: |
+    otel/opentelemetry-collector-contrib:0.158.0

@@ -25,7 +25,8 @@ type: application
 # 0.1.1: the collector pods carry the fixed label app.kubernetes.io/component: krateo-otel-gateway (podLabels), so a run
 # namespace's NetworkPolicy egress rule can select the gateway without knowing the release name. A contract: it changes
 # only with a major version. The Service selector is unchanged. No other change.
-version: 0.1.1
+# 0.1.2: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
+version: 0.1.2
 # The collector this chart renders: keep equal to the other collector charts' appVersion.
 appVersion: "0.158.0"
 dependencies:
@@ -43,4 +44,6 @@ keywords:
 sources:
   - https://github.com/krateo-platformops/observability
 annotations:
+  krateo.io/images: |
+    otel/opentelemetry-collector-contrib:0.158.0
   krateo.io/display-name: OTel Gateway
