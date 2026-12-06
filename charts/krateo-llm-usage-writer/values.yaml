@@ -41,8 +41,10 @@ showback:
   audience: showback
   tokenExpirationSeconds: 3600
 
-# The record. showback derives the id (see above), so none is sent. showback reserves blueprint names that start
-# with `_` (`_platform` and `_unattributed` are taken); `_gateway` is this job's. Never an empty blueprint.
+# The record. showback derives the id (see above), so none is sent. `blueprint`, `metric` and `unit` are FIXED (the schema
+# accepts only these values): showback rates a record against the price-list entry gateway-llm-v1, which matches blueprint
+# `_gateway`, metric `llm_cost_usd` and unit `USD` exactly, and a record with any other value is never rated (the ledger
+# reads 0 and the credit cap never acts), so an override fails the render. `source` may differ.
 record:
   source: gateway
   blueprint: _gateway

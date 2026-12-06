@@ -25,7 +25,7 @@ script reads it again for every request. It runs on the ClickHouse client image,
 | `showback.url` | `http://showback.krateo-system.svc:8080` | required when enabled, no trailing slash |
 | `showback.org` | `default` | the platform install's org |
 | `showback.audience`, `showback.tokenExpirationSeconds` | `showback`, `3600` | projected token |
-| `record.*` | `gateway`, blueprint `_gateway`, `llm_cost_usd`, `USD` | the record's fixed fields; target showback >= 0.4.0 |
+| `record.*` | `gateway`, blueprint `_gateway`, `llm_cost_usd`, `USD` | blueprint, metric and unit are fixed (the schema refuses any other value: showback's price list matches them exactly and never rates a different one); `source` may differ; target showback >= 0.4.0 |
 | `schedule` | `*/5 * * * *` | |
 | `lookbackWindows` | `6` | complete 5-minute windows re-sent on every pass |
 | `retry.*`, `requestTimeoutSeconds` | 5 tries, 2 s doubling to 30 s, 20 s | retryable failures only |
