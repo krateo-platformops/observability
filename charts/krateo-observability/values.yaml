@@ -49,6 +49,45 @@ otelCredentials:
   username: otelcollector
   password: otelcollectorpass
 
+# DEDUPLICATION OF A RETRIED INSERT (0.1.87). A collector retries an insert whose reply it never saw; if ClickHouse had committed it,
+# the rows were stored twice. The MergeTree table setting non_replicated_deduplication_window makes ClickHouse remember the hash of
+# the last N insert BLOCKS of a table and drop a block it has already stored. The CronJob otel-dedup-window sets it, with
+# ALTER TABLE ... MODIFY SETTING (idempotent), on the seven tables the collectors' ClickHouse exporters write in `default`:
+# otel_logs, otel_traces, otel_metrics_gauge, otel_metrics_sum, otel_metrics_histogram, otel_metrics_exponential_histogram and
+# otel_metrics_summary. NOT krateo_audit, krateo_audit_seal, krateo_audit_worm or any other krateo_* table.
+#
+# A CronJob, and not a startup script, because the exporters CREATE their tables when a collector starts, after ClickHouse's startup
+# scripts have run: on a fresh install a startup ALTER finds no table and misses it until the next ClickHouse start. The job finds the
+# tables whenever they exist (a fresh install, an upgrade over tables that have none, a table re-created later) and changes only what
+# differs, so the order of the two installs does not matter. A table created between two runs has no window for at most `schedule`.
+#
+# window: how many insert BLOCKS each table remembers. It counts blocks, not seconds, so it must cover every insert into ONE table
+# within the exporter's retry horizon, retry_on_failure.max_elapsed_time (300s in every collector chart here):
+#     window = writers x (horizon / minimum flush interval) x 2
+#   writers                 collector pods that insert into the table (every pod counted for every table, the worst case)
+#   horizon                 retry_on_failure.max_elapsed_time, 300 s
+#   minimum flush interval  the shortest gap between two inserts of one writer: 200 ms, the batch processor's default timeout
+#                           (the tail sampler runs `batch: {}`); the other collectors set 5 s, which only makes the real need smaller
+#   2                       headroom
+# krateo-057: 3 daemonset agents + 1 deployment collector + 1 tail sampler = 5 writers (3 nodes):
+#     5 x (300 s / 0.2 s) x 2 = 5 x 1500 x 2 = 15000
+# The default covers a cluster about twice that size (10 writers): 10 x 1500 x 2 = 30000. Re-do the sum when you add collectors or lower a
+# collector's retry horizon or flush interval; a window that is too small silently stops dropping the oldest retries.
+# Cost, per table: ClickHouse keeps one hash per block, measured at about 67 bytes each in memory, so 30000 blocks is about 2 MB of
+# memory (seven tables: about 14 MB). Its log on the table's disk is about 61 bytes per block (measured), so about 2 MB, at most about
+# twice that while ClickHouse rotates it. Nothing else changes: the data, its TTL and its parts are untouched, and a block never seen
+# before is stored as always. Only a byte-identical block is dropped: the same rows, in the same order, in the same insert.
+# 0 turns the job off (nothing is rendered). It does not remove a setting already applied: run the ALTER with 0 by hand for that.
+otelDedup:
+  window: 30000
+  # How often the job looks. Each run is one query and, only if a table differs, one ALTER per table.
+  schedule: "*/5 * * * *"
+  # clickhouse-client, from the server image the cluster runs.
+  image:
+    repository: clickhouse/clickhouse-server
+    tag: "26.10.3.7"
+    pullPolicy: IfNotPresent
+
 # HyperDX external access. The upstream chart only emits a ClusterIP Service
 # (krateo-clickstack-app); enabling this renders an ADDITIONAL LoadBalancer Service
 # for the HyperDX UI (no hardcoded IP — the cloud assigns one).
@@ -1035,6 +1074,12 @@ clickstack:
                 secretKeyRef:
                   name: clickhouse-llm-usage-ddl-credentials
                   key: password_sha256_hex
+            # the otel-dedup-window CronJob's user (0.1.87). A new variable, so 0.1.87 ROLLS ClickHouse once.
+            - name: CLICKHOUSE_USER_OTEL_DEDUP_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-otel-dedup-credentials
+                  key: password_sha256_hex
             # the showback service's own user (0.1.84), which used `default` until then. A new variable, so 0.1.84 ROLLS ClickHouse once.
             - name: CLICKHOUSE_USER_SHOWBACK_APP_SHA256
               valueFrom:
@@ -1571,6 +1616,21 @@ clickstack:
                 profile: default
                 grants:
                   - query: "GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes, TraceId, SpanId) ON default.otel_logs"
+              # otel_dedup (0.1.87): the user of the otel-dedup-window CronJob (otelDedup, below), which sets the MergeTree table setting
+              # non_replicated_deduplication_window on the seven tables the collectors' ClickHouse exporters write. ONE grant statement:
+              # ALTER MODIFY SETTING (ClickHouse spells it ALTER SETTINGS) on exactly those tables. No SELECT, no INSERT, no other ALTER, and
+              # nothing on krateo_audit or any other krateo_* table. Its Secret is mounted in that CronJob only.
+              otel_dedup:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_OTEL_DEDUP_SHA256
+                profile: default
+                grants:
+                  - query: >-
+                      GRANT ALTER MODIFY SETTING ON default.otel_logs, ALTER MODIFY SETTING ON default.otel_traces,
+                      ALTER MODIFY SETTING ON default.otel_metrics_gauge, ALTER MODIFY SETTING ON default.otel_metrics_sum,
+                      ALTER MODIFY SETTING ON default.otel_metrics_histogram,
+                      ALTER MODIFY SETTING ON default.otel_metrics_exponential_histogram,
+                      ALTER MODIFY SETTING ON default.otel_metrics_summary
               # showback_app: the showback service's own user (0.1.84), so it stops using `default`. ONE grant
               # statement. Everything is on the showback database (showback.*) except SYSTEM RELOAD DICTIONARY, which
               # is ON *.* because ClickHouse accepts it only globally (a grant ON showback.* is refused with

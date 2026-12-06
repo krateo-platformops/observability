@@ -1,0 +1,161 @@
+{{- /*
+  The otel-dedup-window CronJob (0.1.87): sets the MergeTree table setting non_replicated_deduplication_window
+  on the seven tables the collectors' ClickHouse exporters write in `default`, so ClickHouse drops an insert
+  a collector retried after the server had already committed it. See values.yaml, `otelDedup`, for the why,
+  the sizing formula and the cost.
+
+  Why a CronJob and not a ClickHouse startup script: the exporters CREATE their tables when a collector
+  starts, after ClickHouse's startup scripts have run, so on a fresh install a startup ALTER finds no table.
+  This job looks every `schedule`, finds the tables whenever they exist, and ALTERs only those whose
+  setting differs. It runs as the user otel_dedup, whose one grant is ALTER MODIFY SETTING on those seven
+  tables: nothing on krateo_audit or any other krateo_* table, no SELECT, no INSERT.
+
+  Off (nothing rendered) with otelDedup.window 0, or with ClickHouse itself off.
+*/}}
+{{- $w := int (default 0 .Values.otelDedup.window) }}
+{{- if and .Values.clickstack.clickhouse.enabled (gt $w 0) }}
+{{- $name := "otel-dedup-window" }}
+{{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" .Release.Name "app.kubernetes.io/part-of" "krateo-observability-stack" "app.kubernetes.io/managed-by" .Release.Service }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+# The job calls no Kubernetes API.
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-scripts
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+data:
+  run.sh: |
+    #!/bin/sh
+    # Set non_replicated_deduplication_window = $WINDOW on every listed table that exists in `default` and whose
+    # setting differs (a missing table is not an error: the collectors create it, a later run finds it).
+    # ALTER ... MODIFY SETTING is idempotent. Exit 0: every table that exists has the window. Exit 1: an ALTER or the
+    # query failed, logged as one JSON line; the next scheduled run tries again.
+    set -u
+    TABLES="otel_logs otel_traces otel_metrics_gauge otel_metrics_sum otel_metrics_histogram otel_metrics_exponential_histogram otel_metrics_summary"
+    js() { printf '%s' "$1" | tr -d '\000-\037"\\' | cut -c1-300; }
+    log() {
+      _l=$1; _m=$2; shift 2
+      _x=""
+      for _kv in "$@"; do _x="$_x,$_kv"; done
+      printf '{"time":"%s","level":"%s","msg":"%s","component":"otel-dedup-window"%s}\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$_l" "$(js "$_m")" "$_x"
+    }
+    S() { printf '"%s":"%s"' "$1" "$(js "$2")"; }
+    N() { printf '"%s":%s' "$1" "$2"; }
+    ERR=/work/err
+    q() { clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --user "$CH_USER" --password="$CH_PASSWORD" --history_file=/dev/null -q "$1" 2> "$ERR"; }
+    IN=""
+    for t in $TABLES; do IN="$IN${IN:+,}'$t'"; done
+    # the tables that exist, are plain MergeTree and do not have the window yet (a table with no setting reads as 0)
+    TODO=$(q "SELECT name FROM system.tables WHERE database = 'default' AND name IN ($IN) AND engine = 'MergeTree'
+              AND ifNull(toUInt64OrNull(extract(engine_full, 'non_replicated_deduplication_window = ([0-9]+)')), 0) != $WINDOW ORDER BY name")
+    if [ $? -ne 0 ]; then
+      log error "listing the tables failed" "$(S error "$(head -c 300 "$ERR")")"
+      exit 1
+    fi
+    # another engine (a Replicated one) has its own setting and is not touched; say so
+    OTHER=$(q "SELECT name || ' (' || engine || ')' FROM system.tables WHERE database = 'default' AND name IN ($IN) AND engine != 'MergeTree' ORDER BY name" | tr '\n' ' ')
+    if [ -n "$OTHER" ]; then
+      log warn "tables that are not plain MergeTree are left alone" "$(S tables "$OTHER")"
+    fi
+    RC=0
+    DONE=0
+    for t in $TODO; do
+      if q "ALTER TABLE default.$t MODIFY SETTING non_replicated_deduplication_window = $WINDOW"; then
+        DONE=$((DONE + 1))
+        log info "window set" "$(S table "default.$t")" "$(N window "$WINDOW")"
+      else
+        RC=1
+        log error "ALTER failed" "$(S table "default.$t")" "$(S error "$(head -c 300 "$ERR")")"
+      fi
+    done
+    [ $DONE -eq 0 ] && [ $RC -eq 0 ] && log info "nothing to change" "$(N window "$WINDOW")"
+    exit $RC
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+spec:
+  schedule: {{ .Values.otelDedup.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 240
+      template:
+        metadata:
+          labels:
+            {{- toYaml $labels | nindent 12 }}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: {{ $name }}
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+          containers:
+            - name: reconcile
+              image: "{{ .Values.otelDedup.image.repository }}:{{ .Values.otelDedup.image.tag }}"
+              imagePullPolicy: {{ .Values.otelDedup.image.pullPolicy }}
+              command: [sh, /scripts/run.sh]
+              env:
+                - name: CH_HOST
+                  value: "krateo-clickstack-clickhouse-clickhouse-headless.{{ .Release.Namespace }}.svc"
+                - name: CH_PORT
+                  value: "9000"
+                - name: WINDOW
+                  value: {{ $w | quote }}
+                - name: CH_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: clickhouse-otel-dedup-credentials
+                      key: username
+                - name: CH_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: clickhouse-otel-dedup-credentials
+                      key: password
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: work
+                  mountPath: /work
+              resources:
+                limits:
+                  cpu: 200m
+                  memory: 256Mi
+                requests:
+                  cpu: 20m
+                  memory: 64Mi
+              securityContext:
+                readOnlyRootFilesystem: true
+                runAsNonRoot: true
+                runAsUser: 65534
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: [ALL]
+          volumes:
+            - name: scripts
+              configMap:
+                name: {{ $name }}-scripts
+                defaultMode: 0555
+            - name: work
+              emptyDir:
+                sizeLimit: 16Mi
+{{- end }}

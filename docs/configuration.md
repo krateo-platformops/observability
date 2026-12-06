@@ -230,6 +230,42 @@ top-level `global` propagates into clickstack and all its subcharts
   (`query_log`/`text_log`/`metric_log`/`part_log`/`asynchronous_metric_log`/`trace_log`) —
   retention-incident fix, do not remove (see Gotchas).
 
+### Retried inserts are dropped: `otelDedup` (`0.1.87`)
+
+A collector retries an insert whose reply it never saw. If ClickHouse had already committed it, the rows were stored twice. The MergeTree
+table setting `non_replicated_deduplication_window` makes a table remember the hash of its last N insert blocks and drop a block it has
+already stored. The CronJob `otel-dedup-window` sets it (`ALTER TABLE ... MODIFY SETTING`, idempotent) on the seven tables the collectors'
+ClickHouse exporters write in `default`: `otel_logs`, `otel_traces`, `otel_metrics_gauge`, `otel_metrics_sum`, `otel_metrics_histogram`,
+`otel_metrics_exponential_histogram`, `otel_metrics_summary`. `krateo_audit` and every other `krateo_*` table are not touched.
+
+**Why a job.** The exporters create their tables (`create_schema: true`) when a collector starts, after ClickHouse's startup scripts have
+run. A startup `ALTER` finds no table on a fresh install and misses it until the next ClickHouse start. The job looks every `schedule`
+(5 minutes), alters only a table whose setting differs, and needs no particular order: a fresh install, an upgrade over existing tables, a
+table re-created later. A table created between two runs has no window for at most one `schedule`. It runs as the ClickHouse user
+`otel_dedup`, whose one grant is `ALTER MODIFY SETTING` on those seven tables.
+
+| Key | Default | Effect |
+|---|---|---|
+| `otelDedup.window` | `30000` | Insert blocks each table remembers. `0` renders nothing (an applied setting is not removed). |
+| `otelDedup.schedule` | `*/5 * * * *` | How often the job looks. |
+| `otelDedup.image.*` | `clickhouse/clickhouse-server:26.10.3.7` | The client image; keep it on the server's version. |
+
+**Sizing.** The window counts insert blocks, not seconds. It must cover every insert into one table within the exporter's retry horizon,
+`retry_on_failure.max_elapsed_time` (300 s in every collector chart):
+
+    window = writers x (horizon / minimum flush interval) x 2
+
+`writers` is the collector pods that insert into the table, `horizon` is 300 s, and `minimum flush interval` is the shortest gap between two
+inserts of one writer: 200 ms, the batch processor's default timeout (the tail sampler runs `batch: {}`; the other collectors set 5 s, which
+only lowers the real need). The 2 is headroom. krateo-057 runs 5 writers (3 daemonset agents, 1 deployment collector, 1 tail sampler, on 3
+nodes): `5 x (300 / 0.2) x 2 = 5 x 1500 x 2 = 15000`. The default, 30000, covers a cluster about twice that (10 writers). Re-do the sum when
+collectors are added or a collector's retry horizon or flush interval changes.
+
+**Cost, per table.** About 67 bytes per block hash in memory (measured): 30000 blocks is about 2 MB, seven tables about 14 MB. The table's
+deduplication log on disk is about 61 bytes per block (measured), about 2 MB per table, at most about twice that while ClickHouse rotates it.
+Data, TTL and parts are untouched. Only a byte-identical block (same rows, same order, one insert) is dropped; a different block that shares
+a row is stored whole.
+
 ### clickstack 3.8.0 (`0.1.65`)
 
 `0.1.65` moves the subchart 3.5.0 -> 3.8.0 (HyperDX 2.39.1 -> 2.46.0) and nothing else. Released alone

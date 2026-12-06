@@ -142,6 +142,11 @@ USERS = {
     # SELECT on five columns of otel_logs. One statement.
     "llm_usage_ddl": ("CLICKHOUSE_USER_LLM_USAGE_DDL_SHA256", "clickhouse-llm-usage-ddl-credentials", "default",
                       {"llm_usage.*": "CREATE VIEW, DROP VIEW", "default.otel_logs": "SELECT(TimestampTime, ServiceName, LogAttributes, TraceId, SpanId)"}),
+    # The otel-dedup-window CronJob's user (0.1.87): ALTER MODIFY SETTING on the seven tables the collectors' exporters write, nothing else.
+    # One statement. Nothing on krateo_audit or any other krateo_* table; tests/otel-dedup-window-docker.py proves what it can and cannot do.
+    "otel_dedup": ("CLICKHOUSE_USER_OTEL_DEDUP_SHA256", "clickhouse-otel-dedup-credentials", "default",
+                   d("otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
+                     "otel_metrics_exponential_histogram", "otel_metrics_summary", privs="ALTER MODIFY SETTING")),
     # The showback service's own user (0.1.84), in place of `default`. One statement; SYSTEM RELOAD DICTIONARY is ON *.* because
     # ClickHouse refuses it on a database (INVALID_GRANT, proven in check_showback_app). check_showback_app proves what it can do.
     "showback_app": ("CLICKHOUSE_USER_SHOWBACK_APP_SHA256", "clickhouse-showback-credentials", "default",

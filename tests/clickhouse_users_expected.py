@@ -38,7 +38,7 @@ def _split_privs(s):
 
 def _norm_priv(p):
     """`SELECT(b, a)` -> `SELECT(a, b)`: the column list is a set, whatever order it is written or printed in."""
-    p = p.strip().replace("ALTER MODIFY TTL", "ALTER TTL")
+    p = p.strip().replace("ALTER MODIFY TTL", "ALTER TTL").replace("ALTER MODIFY SETTING", "ALTER SETTINGS")
     if "(" in p and p.endswith(")"):
         head, cols = p[:-1].split("(", 1)
         p = f"{head.strip()}({', '.join(sorted(c.strip() for c in cols.split(',')))})"

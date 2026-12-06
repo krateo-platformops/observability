@@ -83,6 +83,9 @@ After the upgrade it checks:
                      users llm_usage_writer and llm_usage_ddl are added, and extraConfig.startup_scripts gains, after what it held,
                      CREATE DATABASE llm_usage. Name it BEFORE usage-collector: it touches
                      the END of the startup list, which usage-collector then checks whole. The new variables roll ClickHouse once;
+       otel-dedup    ClickHouse (0.1.87, from any older release): the env variable CLICKHOUSE_USER_OTEL_DEDUP_SHA256 and the user otel_dedup
+                     are added (profile default, ONE grants item: ALTER MODIFY SETTING on the seven collector-written tables), nothing
+                     else, no startup script (the otel-dedup-window CronJob sets the table setting). The new variable rolls ClickHouse once;
        sandbox-verdict
                      ClickHouse (0.1.85, from any older release): the env variable CLICKHOUSE_USER_SANDBOX_READER_SHA256, the user
                      sandbox-reader (profile sandbox_reader, ONE SELECT statement on the three metric tables, a row filter on the
@@ -149,7 +152,7 @@ SA = "krateo-clickstack"
 NEW_TAG = "2.46.0"  # clickstack 3.8.0's app version
 USERS = ["default", "app", "otelcollector", "sse_proxy", "snowplow_reader", "analyst", "mcp_reader",
          "nightly_reader", "audit_sealer", "audit_verifier", "otel_writer", "hyperdx", "slo_rollup",
-         "portal_rollup", "gateway-writer", "sandbox-reader", "usage_collector", "llm_usage_writer", "llm_usage_ddl", "showback_app"]
+         "portal_rollup", "gateway-writer", "sandbox-reader", "usage_collector", "llm_usage_writer", "llm_usage_ddl", "showback_app", "otel_dedup"]
 OPERATOR_USERS = {"operator"}  # created by the ClickHouse operator, not by this chart
 OTEL_LOGS_DDL = """CREATE TABLE IF NOT EXISTS default.otel_logs (
     Timestamp DateTime64(9) CODEC(Delta(8), ZSTD(1)),
@@ -1117,6 +1120,28 @@ def _strip_showback_user(old, new):
     return problems
 
 
+OTEL_DEDUP_ENVS = ["CLICKHOUSE_USER_OTEL_DEDUP_SHA256"]
+OTEL_DEDUP_USERS = ["otel_dedup"]
+OTEL_DEDUP_GRANT = ("GRANT ALTER MODIFY SETTING ON default.otel_logs, ALTER MODIFY SETTING ON default.otel_traces, "
+                    "ALTER MODIFY SETTING ON default.otel_metrics_gauge, ALTER MODIFY SETTING ON default.otel_metrics_sum, "
+                    "ALTER MODIFY SETTING ON default.otel_metrics_histogram, "
+                    "ALTER MODIFY SETTING ON default.otel_metrics_exponential_histogram, "
+                    "ALTER MODIFY SETTING ON default.otel_metrics_summary")
+
+
+def _strip_otel_dedup(old, new):
+    """0.1.87 (from any older release). ClickHouse gains the user otel_dedup (profile default, ONE grants item: ALTER MODIFY
+    SETTING on the seven collector-written tables, nothing on krateo_*) and its password variable, nothing else (no startup
+    script: the otel-dedup-window CronJob sets the table setting). The new variable rolls ClickHouse once."""
+    problems = []
+    u = (((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}).get("otel_dedup")
+    if u is not None and (u.get("grants") != [{"query": OTEL_DEDUP_GRANT}] or u.get("profile") != "default"):
+        problems.append(f"users.otel_dedup is {json.dumps(u)[:300]}, want profile default and the one grant: {OTEL_DEDUP_GRANT}")
+    _strip_env(old, new, OTEL_DEDUP_ENVS, problems)
+    _strip_users(old, new, OTEL_DEDUP_USERS, problems)
+    return problems
+
+
 def _strip_ops_users(old, new):
     """0.1.57-0.1.64 (from before 0.1.48). Users chops, chlog-writer (env variables for both) and the passwordless
     exec_reader with its profile; portal_reader_snowplow's profile limits change value (same keys); snowplow_reader reads
@@ -1140,6 +1165,7 @@ def _strip_ops_users(old, new):
 # The allow-list of intended changes: name -> (the CR it touches, the function that checks and strips it).
 CHANGES = {
     "showback-user": ("clickhouse", _strip_showback_user),
+    "otel-dedup": ("clickhouse", _strip_otel_dedup),
     "llm-usage-writer": ("clickhouse", _strip_llm_usage_writer),
     "portal-rollup": ("clickhouse", _strip_portal_rollup),
     "gateway-writer": ("clickhouse", _strip_gateway_writer),
@@ -1319,6 +1345,14 @@ def self_test():
         n = copy.deepcopy(n)
         n["containerTemplate"]["env"] += [{"name": e, "valueFrom": {}} for e in SHOWBACK_ENVS]
         n["settings"]["extraUsersConfig"]["users"].update({u: {"grants": [{"query": "GRANT x"}]} for u in SHOWBACK_USERS})
+        fn(n)
+        return n
+    OD = ["otel-dedup"]
+
+    def with_od(n, fn=lambda n: None):
+        n = copy.deepcopy(n)
+        n["containerTemplate"]["env"] += [{"name": e, "valueFrom": {}} for e in OTEL_DEDUP_ENVS]
+        n["settings"]["extraUsersConfig"]["users"].update({"otel_dedup": {"profile": "default", "grants": [{"query": OTEL_DEDUP_GRANT}]}})
         fn(n)
         return n
     ch47 = ch45_new(uc=True, ops=False)
@@ -1544,6 +1578,16 @@ def self_test():
         ("llm-usage-writer: an unrelated field changed", "clickhouse", ch47, with_llm(ch47, lambda n: n.update({"replicas": 2})), LU, False),
         ("showback-user: exactly its changes", "clickhouse", ch47, with_sb(ch47), SBK, True),
         ("showback-user: beside llm-usage-writer", "clickhouse", ch47, with_sb(with_llm(ch47)), SBK + LU, True),
+        ("otel-dedup: exactly its changes", "clickhouse", ch47, with_od(ch47), OD, True),
+        ("otel-dedup: beside showback-user", "clickhouse", ch47, with_od(with_sb(ch47)), OD + SBK, True),
+        ("otel-dedup: not named", "clickhouse", ch47, with_od(ch47), [], False),
+        ("otel-dedup: named, no change", "clickhouse", ch47, ch47, OD, False),
+        ("otel-dedup: the old spec already has it", "clickhouse", with_od(ch47), with_od(ch47), OD, False),
+        ("otel-dedup: the variable is missing", "clickhouse", ch47, with_od(ch47, lambda n: n["containerTemplate"]["env"].pop()), OD, False),
+        ("otel-dedup: the grant widened to krateo_audit", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"]["extraUsersConfig"]["users"]["otel_dedup"].update({"grants": [{"query": OTEL_DEDUP_GRANT + ", ALTER MODIFY SETTING ON default.krateo_audit"}]})), OD, False),
+        ("otel-dedup: another user as well", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), OD, False),
+        ("otel-dedup: a startup script as well", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"].setdefault("extraConfig", {}).update({"startup_scripts": {"scripts": [{"query": "SELECT 1"}]}})), OD, False),
+        ("otel-dedup: an unrelated field changed", "clickhouse", ch47, with_od(ch47, lambda n: n.update({"replicas": 2})), OD, False),
         ("showback-user: not named", "clickhouse", ch47, with_sb(ch47), [], False),
         ("showback-user: named, no change", "clickhouse", ch47, ch47, SBK, False),
         ("showback-user: the old spec already has it", "clickhouse", with_sb(ch47), with_sb(ch47), SBK, False),
@@ -1689,7 +1733,7 @@ def main():
             check(before["cmp"] == "cmp\tAtomic", f"before: database cmp exists ({before['cmp'] or 'missing'})")
         have = [u for u in USERS if not ("usage-collector" in a.expect_change and u == "usage_collector")
                 and not (u == "portal_rollup" and "portal_rollup" not in before["users"] and not a.expect_no_restart)
-                and not (u in LLM_USAGE_USERS + SHOWBACK_USERS and u not in before["users"] and not a.expect_no_restart)
+                and not (u in LLM_USAGE_USERS + SHOWBACK_USERS + OTEL_DEDUP_USERS and u not in before["users"] and not a.expect_no_restart)
                 and not (u in ("gateway-writer", "sandbox-reader") and u not in before["users"] and not a.expect_no_restart)]
         # portal_rollup (0.1.78), llm_usage_* (0.1.83), showback_app (0.1.84), gateway-writer and sandbox-reader (0.1.85) are absent from every older release; the report-only run (no flags) has no allow-list to name it in
         check(all(before["grants"][u] for u in have), f"before: SHOW GRANTS answers for all {len(have)} users")
