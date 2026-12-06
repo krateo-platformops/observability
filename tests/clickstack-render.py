@@ -33,13 +33,13 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.86), release 0.1.87's full claim: the ClickHouseCluster's
-     extraConfig.startup_scripts gains FOURTEEN entries right after its first script (CREATE TABLE IF NOT EXISTS and ALTER ... MODIFY
-     SETTING with non_replicated_deduplication_window 30000 for the seven collector tables, condition SELECT 1, no krateo_* table), and
-     nothing else differs: no object added or removed, no other object changed, no user, no variable (Chart.yaml: only `version`).
-     Controls: krateo_audit in a script, another window, a script dropped, a script moved, a user added, another user's grant changed, an
-     extra ClickHouseCluster change, an extra Deployment change, a planted object, a removed Alert, and two identical renders. This is
-     release 0.1.87's own claim: the step that runs it names the old commit.
+  6. With --old: against the previous release (0.1.87), release 0.1.88's claim: the default render is the same, the ClickHouseCluster
+     spec included (so the kind upgrade allow-list needs no new class), no object added or removed, no Secret key gained or lost (Secret
+     values are generated per render). Controls: a user added, a grant changed, a replica change, a Deployment change, a planted object, a
+     removed Alert, a Secret moved to another namespace. The step that runs it names the old commit.
+  7. sandboxVerdict.endpointSecret.namespace (0.1.88): the default renders clickhouse-sandbox-endpoint in the release namespace; a set
+     namespace renders exactly one copy there, with sandbox-reader's password from the same render, sandbox-reader and
+     clickhouse-portal-endpoint unchanged, no Namespace created; an invalid namespace fails the schema.
 """
 import argparse
 import json
@@ -51,7 +51,8 @@ import sys
 import yaml
 
 APP_TAG = "2.46.0"
-OLD_V, NEW_V = "0.1.86", "0.1.87"
+OLD_V, NEW_V = "0.1.87", "0.1.88"
+CH_KEY = ("ClickHouseCluster", "", "krateo-clickstack-clickhouse")
 failures = []
 
 
@@ -243,45 +244,20 @@ def main():
             renders[tier] = (o_docs, n_docs)
 
         CH = ("ClickHouseCluster", "", "krateo-clickstack-clickhouse")
-        TABLES = ["otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
-                  "otel_metrics_exponential_histogram", "otel_metrics_summary"]
-        WIN = "non_replicated_deduplication_window = 30000"
-
-        def ch_spec(docs_):
-            return by_key(docs_)[CH]["spec"]
 
         def claim_problems(o_docs, n_docs):
-            """Release NEW_V's whole claim: the ClickHouseCluster's extraConfig.startup_scripts gains, right after its first script, FOURTEEN
-            entries (CREATE TABLE IF NOT EXISTS and ALTER ... MODIFY SETTING with the window, for the seven collector tables, condition
-            SELECT 1), and nothing else differs: no object added or removed, no other object changed, no user, no variable."""
+            """Release NEW_V's whole claim, at the default values: the render is the previous release's. No object added or removed, no object
+            changed (the ClickHouseCluster spec included: sandboxVerdict.endpointSecret.namespace is not read by it), every Secret has the same
+            keys and the same namespace (a Secret's values are generated at every render, so only keys and place are compared)."""
             out = []
             o, n = by_key(o_docs), by_key(n_docs)
             out += [f"object removed: {k[0]}/{k[2]}" for k in o if k not in n]
             out += [f"object added: {k[0]}/{k[2]}" for k in n if k not in o]
             keys = lambda d: sorted(set(d.get("data", {}) | d.get("stringData", {})))
-            # a Secret's values are generated at every render: compare its keys only
-            out += [f"{k[0]}/{k[2]} changes (nothing but the ClickHouseCluster may)" for k in o if k in n and k != CH and k[0] != "Secret" and o[k] != n[k]]
+            out += [f"{k[0]}/{k[2]} changes (nothing may)" for k in o if k in n and k[0] != "Secret" and o[k] != n[k]]
             out += [f"Secret {k[2]} gained or lost a key" for k in o if k in n and k[0] == "Secret" and keys(o[k]) != keys(n[k])]
-            if CH in o and CH in n:
-                back = json.loads(json.dumps(ch_spec(n_docs)))
-                sc = back["settings"]["extraConfig"]["startup_scripts"]["scripts"]
-                dd = [i for i, x in enumerate(sc) if "non_replicated_deduplication_window" in x["query"]]
-                if dd != list(range(1, 15)):
-                    out.append(f"the dedup scripts are at {dd}, want 1..14 (right after the first script)")
-                else:
-                    want = [(v, t) for t in TABLES for v in ("CREATE TABLE IF NOT EXISTS", "ALTER TABLE")]
-                    for (verb, t), x in zip(want, sc[1:15]):
-                        q = " ".join(x["query"].split())
-                        if not (q.startswith(verb) and re.search(r"[`\"]?default[`\"]?\.[`\"]?" + t + r"[`\"]?[ (]", q) and q.endswith(WIN)
-                                and x.get("condition") == "SELECT 1" and set(x) == {"query", "condition"} and "krateo_" not in q):
-                            out.append(f"startup script {verb} {t} is not as claimed: {q[:60]}...{q[-60:]}")
-                    del sc[1:15]
-                if back != ch_spec(o_docs):
-                    out.append("the ClickHouseCluster differs in something other than the fourteen startup scripts: "
-                               + "; ".join(spec_diff(ch_spec(o_docs), back)[:3]))
             return out
 
-        names = lambda ks: [f"{k[0]}/{k[2]}" for k in ks]
         o_chart = yaml.safe_load((old_chart / "Chart.yaml").read_text())
         n_chart = yaml.safe_load((chart / "Chart.yaml").read_text())
         check(o_chart["version"] == OLD_V and n_chart["version"] == NEW_V, f"the versions are {OLD_V} -> {NEW_V} ({o_chart['version']} -> {n_chart['version']})")
@@ -290,9 +266,9 @@ def main():
         check(rest(o_chart) != {**rest(n_chart), "appVersion": "x"}, "control: this Chart.yaml comparison sees a changed field")
         for tier, (o_d, n_d) in renders.items():
             o, n = by_key(o_d), by_key(n_d)
-            changed = sorted(k for k in o if k in n and o[k] != n[k] and k[0] != "Secret")
-            check(changed == [CH] and sorted(o) == sorted(n), f"{tier}: the only object that differs is the ClickHouseCluster, none added or removed (changed {names(changed)})")
-            check(claim_problems(o_d, n_d) == [], f"{tier}: the renders differ by {NEW_V}'s claim and nothing else ({claim_problems(o_d, n_d)})")
+            check(sorted(o) == sorted(n), f"{tier}: the same objects, none added or removed (the Secret keys include namespace)")
+            check(by_key(o_d)[CH]["spec"] == by_key(n_d)[CH]["spec"], f"{tier}: the ClickHouseCluster spec is identical to {OLD_V}'s (no new upgrade class)")
+            check(claim_problems(o_d, n_d) == [], f"{tier}: the renders are the same by {NEW_V}'s claim ({claim_problems(o_d, n_d)})")
         o_ext, n_ext = renders["extended"]
 
         def mutate(fn):
@@ -304,19 +280,43 @@ def main():
             t = claim_problems(o_ext, docs_)
             check(len(t) >= 1 and any(needle in x for x in t), f"control: {label} is reported ({[p[:120] for p in t]})")
 
-        scr = lambda sp: sp["settings"]["extraConfig"]["startup_scripts"]["scripts"]
-        one("krateo_audit in a dedup script", mutate(lambda sp: scr(sp)[4].update(query="ALTER TABLE default.krateo_audit MODIFY SETTING " + WIN)), "not as claimed")
-        one("another window in a script", mutate(lambda sp: scr(sp)[2].update(query=scr(sp)[2]["query"].replace("30000", "5"))), "not as claimed")
-        one("a dedup script dropped", mutate(lambda sp: scr(sp).pop(7)), "the dedup scripts are at")
-        one("a dedup script moved to the end", mutate(lambda sp: scr(sp).append(scr(sp).pop(3))), "the dedup scripts are at")
-        one("a user added", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), "something other than")
-        one("another user's grant changed", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["users"]["otel_writer"]["grants"][0].update(query="GRANT SELECT ON default.krateo_audit")), "something other than")
-        one("an extra change in the ClickHouseCluster (a replica count)", mutate(lambda sp: sp.update(replicas=sp.get("replicas", 1) + 1)), "something other than")
-        one("an extra change in a Deployment", [({**d, "spec": {**d["spec"], "replicas": 9}} if d["kind"] == "Deployment" else d) for d in n_ext], "changes (nothing but the ClickHouseCluster may)")
+        one("a user added", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), "changes (nothing may)")
+        one("another user's grant changed", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["users"]["otel_writer"]["grants"][0].update(query="GRANT SELECT ON default.krateo_audit")), "changes (nothing may)")
+        one("an extra change in the ClickHouseCluster (a replica count)", mutate(lambda sp: sp.update(replicas=sp.get("replicas", 1) + 1)), "changes (nothing may)")
+        one("an extra change in a Deployment", [({**d, "spec": {**d["spec"], "replicas": 9}} if d["kind"] == "Deployment" else d) for d in n_ext], "changes (nothing may)")
         one("a planted object", json.loads(json.dumps(n_ext)) + [{"kind": "ConfigMap", "metadata": {"name": "planted", "namespace": "x"}}], "object added: ConfigMap/planted")
         one("a removed Alert", [d for d in n_ext if not (d["kind"] == "Alert" and d["metadata"]["name"] == "sre-app-panic")], "object removed: Alert/sre-app-panic")
-        t = claim_problems(o_ext, o_ext)
-        check(t != [] and any("the dedup scripts are at" in x for x in t), f"control: two identical renders are reported (the claim can fail) ({[p[:100] for p in t]})")
+        one("the sandbox endpoint Secret moved to another namespace", [({**d, "metadata": {**d["metadata"], "namespace": "elsewhere"}} if d["kind"] == "Secret" and d["metadata"]["name"] == "clickhouse-sandbox-endpoint" else d) for d in n_ext], "object added: Secret/clickhouse-sandbox-endpoint")
+
+    # 7. sandboxVerdict.endpointSecret.namespace (0.1.88)
+    print("\n== 7. the sandbox verdict endpoint Secret's namespace")
+    EP, RD = "clickhouse-sandbox-endpoint", "sandbox-reader"
+    NS = "krateo-sandbox-verdict"
+    secrets = lambda docs_, name: [d for d in docs_ if d["kind"] == "Secret" and d["metadata"]["name"] == name]
+    pw = lambda d: d["data"]["password"]
+    rc, d_docs, err = helm_template(chart)
+    check(rc == 0, "the default render succeeds" + ("" if rc == 0 else f": {err[:300]}"))
+    ep, rd = secrets(d_docs, EP), secrets(d_docs, RD)
+    check(len(ep) == 1 and ep[0]["metadata"].get("namespace", "krateo-system") == "krateo-system" and "namespace" not in ep[0]["metadata"],
+          "default: one clickhouse-sandbox-endpoint, with no metadata.namespace (the release namespace, as before)")
+    check(len(rd) == 1 and len(ep) == 1 and pw(ep[0]) == pw(rd[0]), "default: its password is sandbox-reader's in the same render")
+    rc, s_docs, err = helm_template(chart, f"sandboxVerdict.endpointSecret.namespace={NS}")
+    check(rc == 0, f"namespace={NS} renders" + ("" if rc == 0 else f": {err[:300]}"))
+    ep, rd = secrets(s_docs, EP), secrets(s_docs, RD)
+    check(len(ep) == 1 and ep[0]["metadata"].get("namespace") == NS, f"set: exactly one clickhouse-sandbox-endpoint, in {NS} ({[e['metadata'].get('namespace') for e in ep]})")
+    check(len(rd) == 1 and "namespace" not in rd[0]["metadata"], "set: Secret sandbox-reader stays in the release namespace (no metadata.namespace)")
+    check(len(ep) == 1 and len(rd) == 1 and pw(ep[0]) == pw(rd[0]), "set: the endpoint Secret's password is sandbox-reader's in the same render")
+    check(len(ep) == 1 and sorted(ep[0]["data"]) == ["password", "server-url", "username"], "set: the endpoint Secret has server-url, username, password")
+    check(len(rd) == 1 and sorted(rd[0]["data"]) == ["password", "password_sha256_hex", "username"], "set: sandbox-reader keeps username, password, password_sha256_hex")
+    check(len(secrets(s_docs, "clickhouse-portal-endpoint")) == 1 and "namespace" not in secrets(s_docs, "clickhouse-portal-endpoint")[0]["metadata"],
+          "set: clickhouse-portal-endpoint is unchanged (one copy, release namespace)")
+    check(not [d for d in s_docs if d["kind"] == "Namespace" and d["metadata"]["name"] == NS], f"set: the chart does not create Namespace {NS}")
+    check(by_key(d_docs)[CH_KEY]["spec"] == by_key(s_docs)[CH_KEY]["spec"], "set: the ClickHouseCluster spec is the same as at the default")
+    for bad in ("Bad_NS", "UPPER", "-lead", "trail-", "has.dot", "a" * 64):
+        rc, _, err = helm_template(chart, f"sandboxVerdict.endpointSecret.namespace={bad}")
+        check(rc != 0 and "sandboxVerdict/endpointSecret/namespace" in err, f"namespace={bad[:20]!r} fails the schema")
+    rc, _, err = helm_template(chart, "sandboxVerdict.endpointSecret.namespace=")
+    check(rc == 0, "an empty namespace is valid")
 
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0

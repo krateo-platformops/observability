@@ -59,6 +59,25 @@
         }
       }
     },
+    "sandboxVerdict": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The sandbox verdict's login Secret (clickhouse-sandbox-endpoint).",
+      "properties": {
+        "endpointSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "namespace": {
+              "type": "string",
+              "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
+              "maxLength": 63,
+              "description": "Namespace of Secret clickhouse-sandbox-endpoint. Empty: the release namespace. Set: the Secret is rendered only there; the namespace must already exist (the chart does not create it)."
+            }
+          }
+        }
+      }
+    },
     "sloDashboard": {
       "type": "object",
       "additionalProperties": false,
