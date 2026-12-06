@@ -581,7 +581,13 @@ type: application
 # clickhouse-sandbox-endpoint is rendered only in that namespace, for the platform's verdict Job, which runs in a namespace the
 # blueprint-sandbox chart owns. Secret sandbox-reader stays in the release namespace. This chart does not create the namespace: it must
 # exist first. Nothing else changes: the ClickHouseCluster spec, the users and the workloads are as in 0.1.87.
-version: 0.1.88
+# 0.1.89: otel_logs gets the column `TimestampTime DateTime DEFAULT toDateTime(Timestamp)` again. Exporter v0.158.0 creates otel_logs without it
+# (older exporters had it), and krateo-llm-usage-writer, krateo-portal-rollup and krateo-sse-proxy read it, so on a fresh install since 0.1.87
+# they broke. The otel_logs CREATE in extraConfig.startup_scripts carries the one column right after Timestamp (ORDER BY, PARTITION BY, TTL
+# and every other column unchanged), and a new script right after it, ALTER TABLE ... ADD COLUMN IF NOT EXISTS ... AFTER Timestamp, adds it
+# to a table a 0.1.87 or 0.1.88 fresh install made and is a no-op where it exists. Both run at global.otelDedup.window 0 too. Nothing else
+# changes: no user, no variable, no workload; ClickHouse restarts once (the startup scripts change, 15 entries after the cmp database).
+version: 0.1.89
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

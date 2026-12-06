@@ -45,8 +45,15 @@ global:
   # otel_traces and otel_metrics_*, ttl 168h, MergeTree, the text indexes the exporter picks on ClickHouse >= 26.2). tests/otel-dedup-window-docker.py
   # fails on any collector bump that changes that DDL: it compares SHOW CREATE TABLE of the real exporter's tables with these scripts', and
   # the only allowed difference is the setting. When it fails, regenerate the scripts from the new exporter's sqltemplates.
-  # 0 skips every one of those scripts (their `condition` is 0): no table is created here and no setting is touched (an applied
-  # setting stays; run the ALTER by hand with 0 to remove it).
+  # ONE DELIBERATE EXTRA COLUMN (0.1.89): otel_logs also has `TimestampTime DateTime DEFAULT toDateTime(Timestamp)` right after Timestamp,
+  # which exporter v0.158.0 no longer creates (older exporters did, with the same definition and no codec). Our readers select it
+  # (krateo-llm-usage-writer's view and job, krateo-portal-rollup's materialized views, krateo-sse-proxy), and every cluster whose otel_logs
+  # an older exporter made has it, so a fresh install without it broke them. ORDER BY, PARTITION BY and TTL stay the exporter's own (on
+  # Timestamp). An `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` right after the CREATE adds it to a table that lacks it (one a 0.1.87 or
+  # 0.1.88 fresh install made) and does nothing on one that has it. tests/otel-dedup-window-docker.py allows exactly this column and
+  # nothing else.
+  # 0 skips every one of those scripts (their `condition` is 0) EXCEPT the otel_logs CREATE and its ADD COLUMN, which always run: with 0 no
+  # other table is created here and no setting is touched (an applied setting stays; run the ALTER by hand with 0 to remove it).
   #
   # window: how many insert BLOCKS each table remembers. It counts blocks, not seconds, so it must cover every insert into ONE table
   # within the exporter's retry horizon, retry_on_failure.max_elapsed_time (300s in every collector chart here):
@@ -1823,6 +1830,7 @@ clickstack:
                 - query: |
                     CREATE TABLE IF NOT EXISTS `default`.`otel_logs` (
                         `Timestamp` DateTime64(9) COMMENT 'Event timestamp with nanosecond precision' CODEC(Delta(8), ZSTD(1)),
+                        `TimestampTime` DateTime DEFAULT toDateTime(Timestamp),
                         `TraceId` String COMMENT 'W3C trace identifier' CODEC(ZSTD(1)),
                         `SpanId` String COMMENT 'W3C span identifier' CODEC(ZSTD(1)),
                         `TraceFlags` UInt8 COMMENT 'W3C trace flags',
@@ -1861,7 +1869,9 @@ clickstack:
                     ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, Timestamp)
                     TTL toDateTime(Timestamp) + toIntervalDay(7)
                     SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1, non_replicated_deduplication_window = {{ int (dig "otelDedup" "window" 30000 .Values.global) }}
-                  condition: 'SELECT {{ if gt (int (dig "otelDedup" "window" 30000 .Values.global)) 0 }}1{{ else }}0{{ end }}'
+                # No condition on the otel_logs CREATE above and its ADD COLUMN below (0.1.89): they run at window 0 too, because the column is not
+                # about deduplication. The window is rendered into the CREATE as it is (0 is ClickHouse's own default, no deduplication).
+                - query: 'ALTER TABLE default.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime DateTime DEFAULT toDateTime(Timestamp) AFTER Timestamp'
                 - query: 'ALTER TABLE default.otel_logs MODIFY SETTING non_replicated_deduplication_window = {{ int (dig "otelDedup" "window" 30000 .Values.global) }}'
                   condition: 'SELECT {{ if gt (int (dig "otelDedup" "window" 30000 .Values.global)) 0 }}1{{ else }}0{{ end }}'
                 - query: |

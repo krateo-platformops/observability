@@ -185,7 +185,7 @@ def check_render(root, docs):
     ss = spec["settings"]["extraConfig"]["startup_scripts"]
     scripts = ss["scripts"]
     # 0.1.87's fourteen dedup scripts (the collector tables and their ALTERs, tests/otel-dedup-window-docker.py) are not this test's subject.
-    q = [s["query"] for s in scripts if "non_replicated_deduplication_window" not in s["query"]]
+    q = [s["query"] for s in scripts if "non_replicated_deduplication_window" not in s["query"] and "ADD COLUMN IF NOT EXISTS TimestampTime" not in s["query"]]
     kind = [re.match(r"(CREATE (?:DATABASE|TABLE|MATERIALIZED VIEW)) IF NOT EXISTS ([\w.]+)", x) for x in q]
     check(all(kind), "every startup script is CREATE DATABASE | TABLE | MATERIALIZED VIEW ... IF NOT EXISTS")
     names = [(m.group(1).split()[-1], m.group(2)) for m in kind if m]
@@ -339,7 +339,9 @@ def run_checks(srv, sv, scripts):
     for t in ("otel_metrics_gauge", "otel_metrics_sum"):
         check(srv.cli(sv.DDL[t])[0], f"(setup) default.{t} from the exporter's DDL")
     for t in ("otel_logs", "krateo_audit", "otel_metrics_histogram"):  # real tables beside, so a refusal is ACCESS_DENIED
-        ddl = sv.DDL.get(t) or f"CREATE TABLE default.{t} (x UInt8) ENGINE = MergeTree ORDER BY x"
+        if t == "otel_logs":  # window 0 still creates the real otel_logs at the first start (0.1.89); this test wants its stand-in, with Timestamp for the chart's ADD COLUMN
+            srv.cli("DROP TABLE IF EXISTS default.otel_logs SYNC")
+        ddl = sv.DDL.get(t) or f"CREATE TABLE default.{t} (" + ("Timestamp DateTime64(9), " if t == "otel_logs" else "") + "x UInt8) ENGINE = MergeTree ORDER BY x"
         check(srv.cli(ddl)[0], f"(setup) default.{t}")
     pre = prow(sv, GAUGE, "svc-a", "before.views", "count", "gauge", T - dt.timedelta(hours=1), 9)
     check(all(ok for ok, _ in srv.plant([pre])), "a production row inserted before the views exist")
