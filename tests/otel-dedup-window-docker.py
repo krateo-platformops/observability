@@ -21,6 +21,14 @@ renders the chart (helm template) and loads those scripts, with the chart's user
   E. THE REGRESSION. On B's server: the same block inserted twice leaves ONE copy; a second block sharing one row with the first is kept
      whole; the same under the exporter's async_insert=1, async_insert_deduplicate=0. The control: krateo_audit has no window and stores
      the same block twice.
+  G. THE `TimestampTime` COLUMN (0.1.89). The chart's otel_logs has exactly one column the exporter v0.158.0 does not make:
+     `TimestampTime DateTime DEFAULT toDateTime(Timestamp)`, right after Timestamp (what older exporters made; our readers select it).
+     The drift guard in B allows that one column on otel_logs and nothing else (controls: an extra column, a changed definition, the
+     column on another table and a second copy all still fail). Then, with the column list the REAL exporter's INSERT uses (read from
+     query_log after the collector wrote), which has no TimestampTime: (1) a fresh server: a row inserted as the exporter does gets
+     TimestampTime = toDateTime(Timestamp); (2) a table in the 0.1.87 shape (no column, rows in it), then the scripts: the column exists
+     after Timestamp, old rows read it, new rows fill it; (3) a table in the old exporters' shape (PARTITION BY toDate(TimestampTime)), then
+     the scripts twice: nothing changes, no error. Window 0 still creates otel_logs with the column and no other table.
   F. The render: a custom window shows up in every script, the default is 30000, no script touches a krateo_* table, cmp is first and
      llm_usage last, throw_on_error is false.
 Credentials are generated here and never printed.
@@ -51,6 +59,8 @@ NET = f"dedup-net-{PID}"
 SEVEN = ["otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
          "otel_metrics_exponential_histogram", "otel_metrics_summary"]
 SETTING = re.compile(r", non_replicated_deduplication_window = \d+")
+# The ONE column the chart adds to otel_logs (0.1.89), as SHOW CREATE TABLE prints it.
+EXTRA_COL = "    `TimestampTime` DateTime DEFAULT toDateTime(Timestamp),\n"
 failures = []
 
 
@@ -86,6 +96,15 @@ def window_of(port, table):
     ok, out = ch(port, f"SELECT engine_full FROM system.tables WHERE database = 'default' AND name = '{table}' FORMAT TSVRaw")
     m = re.search(r"non_replicated_deduplication_window = (\d+)", out) if ok else None
     return int(m.group(1)) if m else None
+
+
+def normalise(table, text):
+    """The chart's SHOW CREATE TABLE as the drift guard compares it: the window removed and, on otel_logs only, the ONE allowed extra
+    column removed (it must be there exactly once). Anything else stays, so it is a difference."""
+    out = SETTING.sub("", text)
+    if table == "otel_logs" and out.count(EXTRA_COL) == 1:
+        out = out.replace(EXTRA_COL, "")
+    return out
 
 
 def show(port, table):
@@ -222,7 +241,13 @@ def main():
     check(sorted(re.search(r"EXISTS\s+[`\"]default[`\"]\.[`\"](\w+)[`\"]", s["query"]).group(1) for s in creates) == sorted(SEVEN)
           and sorted(re.search(r"default\.(\w+)", s["query"]).group(1) for s in alters) == sorted(SEVEN), "render: exactly the seven tables, in both")
     check(all(re.search(r"non_replicated_deduplication_window = 30000$", s["query"].strip()) for s in window_q), "render: the default window is 30000 in every script")
-    check(all(s.get("condition") == "SELECT 1" for s in window_q), "render: every dedup script runs at the default (condition SELECT 1)")
+    logs_create = next(s for s in creates if "`otel_logs`" in s["query"])
+    add_col = [s for s in scripts if "ADD COLUMN" in s["query"]]
+    check(all(s.get("condition") == "SELECT 1" for s in window_q if s is not logs_create), "render: every dedup script but the otel_logs CREATE runs at the default (condition SELECT 1)")
+    check("condition" not in logs_create, "render: the otel_logs CREATE has no condition (it runs at window 0 too)")
+    check(len(add_col) == 1 and "condition" not in add_col[0] and " ".join(add_col[0]["query"].split()) == "ALTER TABLE default.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime DateTime DEFAULT toDateTime(Timestamp) AFTER Timestamp"
+          and scripts.index(add_col[0]) == scripts.index(logs_create) + 1, "render: ONE ADD COLUMN script, unconditional, right after the otel_logs CREATE")
+    check(sum("TimestampTime" in s["query"] for s in creates) == 1 and logs_create["query"].count("TimestampTime") == 1, "render: TimestampTime is in the otel_logs CREATE only, once")
     check(not any("krateo_" in s["query"] for s in window_q), "render: no dedup script names a krateo_* table")
     check(scripts[0]["query"] == "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic" and scripts[-1]["query"] == "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic"
           and startup.get("throw_on_error") is False, "render: cmp first, llm_usage last, throw_on_error false")
@@ -232,8 +257,8 @@ def main():
     xs = [s for s in startup_x["scripts"] if "non_replicated_deduplication_window" in s["query"]]
     check(len(xs) == 14 and all(re.search(r"non_replicated_deduplication_window = 12345$", s["query"].strip()) for s in xs), "render: a custom window (12345) is in all 14 scripts")
     _, startup_0 = render("--set", "global.otelDedup.window=0")
-    check(all(s.get("condition") == "SELECT 0" for s in startup_0["scripts"] if "non_replicated_deduplication_window" in s["query"]),
-          "render: window 0 turns every dedup script's condition to SELECT 0")
+    check(all(s.get("condition") == "SELECT 0" for s in startup_0["scripts"] if "non_replicated_deduplication_window" in s["query"] and s["query"] != next(x["query"] for x in startup_0["scripts"] if x["query"].lstrip().startswith("CREATE TABLE") and "`otel_logs`" in x["query"])),
+          "render: window 0 turns every dedup script's condition to SELECT 0, but the otel_logs CREATE has none")
     check(sh("helm", "template", "t", str(ROOT / "charts/krateo-observability"), "--set", "global.otelDedup.window=-1").returncode != 0,
           "render: a negative window is refused by the schema")
     WINDOW = 30000
@@ -262,19 +287,35 @@ def main():
         check(not chusers.server_errors(chusers.server_log(pb_name) or ["unreadable"]), "[B] no server <Error> at that start")
         for t in SEVEN:
             got = show(pb, t)
-            same = got is not None and SETTING.sub("", got) == ref[t]
+            same = got is not None and normalise(t, got) == ref[t]
             check(got is not None and f"non_replicated_deduplication_window = {WINDOW}" in got and same,
                   f"[B] drift guard, {t}: SHOW CREATE TABLE equals the real exporter's plus exactly the window {WINDOW}")
             if got is not None and not same:
-                print("\n".join(list(difflib.unified_diff(ref[t].splitlines(), SETTING.sub("", got).splitlines(), "exporter", "chart", lineterm=""))[:12]))
+                print("\n".join(list(difflib.unified_diff(ref[t].splitlines(), normalise(t, got).splitlines(), "exporter", "chart", lineterm=""))[:12]))
         check(show(pb, "krateo_audit") is None, "[B] krateo_audit is not created by the scripts")
+        logs_text = show(pb, "otel_logs") or ""
+        check(logs_text.index("`Timestamp` ") < logs_text.index(EXTRA_COL) < logs_text.index("`TraceId`"),
+              "[B] otel_logs: TimestampTime is the second column, right after Timestamp")
+        # The drift guard's controls: anything but that one column on otel_logs is still drift.
+        extra = "    `Unexpected` String,\n"
+        controls = [
+            ("an extra column on otel_logs", "otel_logs", logs_text.replace(EXTRA_COL, EXTRA_COL + extra)),
+            ("TimestampTime with another definition", "otel_logs", logs_text.replace(EXTRA_COL, EXTRA_COL.replace("DateTime DEFAULT", "DateTime CODEC(ZSTD(1)) DEFAULT"))),
+            ("TimestampTime twice", "otel_logs", logs_text.replace(EXTRA_COL, EXTRA_COL * 2)),
+            ("a different column instead of TimestampTime", "otel_logs", logs_text.replace(EXTRA_COL, extra)),
+            ("TimestampTime on otel_traces", "otel_traces", (show(pb, "otel_traces") or "").replace("    `TraceId`", EXTRA_COL + "    `TraceId`", 1)),
+            ("a changed ORDER BY on otel_logs", "otel_logs", logs_text.replace("ORDER BY", "ORDER BY TimestampTime,", 1)),
+        ]
+        for what, t, text in controls:
+            check(text != (show(pb, t) or "") and normalise(t, text) != ref[t], f"[B] control: {what} is still drift")
+        check(normalise("otel_logs", logs_text) == ref["otel_logs"], "[B] the allowed difference alone is not drift (control)")
         check(ch(pb, "SELECT count() FROM system.tables WHERE database = 'showback' AND name IN ('mv_otel_usage_gauge', 'mv_otel_usage_sum')") == (True, "2"),
               "[B] the billing views exist after the FIRST start (the metric tables they read are made before them)")
         coll_b, otlp_port = f"dedup-cb-{PID}", free_port()
         env.collector(coll_b, "dedup-b", otlp_port)
         check(wait_tables(pb, ["krateo_audit"]), "[B] the collector (create_schema) made krateo_audit")
         check(window_of(pb, "krateo_audit") is None, "[B] krateo_audit has no window")
-        check(all(show(pb, t) is not None and SETTING.sub("", show(pb, t)) == ref[t] and window_of(pb, t) == WINDOW for t in SEVEN),
+        check(all(show(pb, t) is not None and normalise(t, show(pb, t)) == ref[t] and window_of(pb, t) == WINDOW for t in SEVEN),
               "[B] the collector's create_schema changed nothing: the seven tables are as the scripts made them")
         now = int(time.time() * 1e9)
         res = {"attributes": [{"key": "service.name", "value": {"stringValue": "dedup-e2e"}}]}
@@ -293,6 +334,31 @@ def main():
                     break
                 time.sleep(1)
             check(ch(pb, q) == (True, "1"), f"[B] the collector's insert landed in {t}")
+
+        # The column list of the real exporter's INSERT into otel_logs, from query_log (the collector wrote above).
+        ch(pb, "SYSTEM FLUSH LOGS")
+        ok, qtext = ch(pb, "SELECT query FROM system.query_log WHERE type = 'QueryStart' AND query LIKE 'INSERT INTO %otel_logs%' ORDER BY event_time DESC LIMIT 1 FORMAT TSVRaw")
+        m = re.search(r"otel_logs[`\"]?\s*(?:SETTINGS[^(]*)?\(([^)]*)\)", qtext) if ok else None
+        exporter_cols = [c.strip().strip('`"') for c in m.group(1).split(",")] if m else []
+        check(len(exporter_cols) >= 14 and "Timestamp" in exporter_cols and "TimestampTime" not in exporter_cols,
+              f"[G] the real exporter's INSERT column list was read from query_log ({len(exporter_cols)} columns, none is TimestampTime)")
+
+        def exporter_insert(port, ts, body):
+            """A row inserted as the exporter does: its column list, no TimestampTime."""
+            vals = {"Timestamp": f"toDateTime64('{ts}', 9)", "SeverityText": "'INFO'", "SeverityNumber": "9", "ServiceName": "'ts-test'", "Body": f"'{body}'",
+                    "TraceFlags": "0", "ResourceAttributes": "map('a','b')", "ScopeAttributes": "map()", "LogAttributes": "map()"}
+            sel = ", ".join(vals.get(c, "''") for c in exporter_cols)
+            return ch(port, f"INSERT INTO default.otel_logs ({', '.join(exporter_cols)}) SELECT {sel}")
+
+        def tt_ok(port, body, ts):
+            return ch(port, f"SELECT TimestampTime = toDateTime(Timestamp) AND TimestampTime = toDateTime('{ts}') FROM default.otel_logs WHERE Body = '{body}'") == (True, "1")
+
+        if exporter_cols:
+            TS1 = "2026-12-06 10:00:01"
+            check(exporter_insert(pb, TS1 + ".123456789", "g1")[0], "[G.1] fresh server: a row inserted with the exporter's column list (no TimestampTime)")
+            check(tt_ok(pb, "g1", TS1), "[G.1] TimestampTime = toDateTime(Timestamp) on that row")
+            check(ch(pb, "SELECT position FROM system.columns WHERE database = 'default' AND table = 'otel_logs' AND name = 'TimestampTime'") == (True, "2"),
+                  "[G.1] TimestampTime is the second column of the fresh otel_logs")
 
         # ------------------------------------------------------------------------------------------ E. regression --
         def count(table):
@@ -353,13 +419,95 @@ def main():
             return 1
         check(all(window_of(pc3, t) == WINDOW for t in SEVEN), "[C] the next start replaces an older value (100) and keeps the others; a second start fails nothing")
 
+        # ----------------------------------------------------------------------------- G.2 a table without the column --
+        def table_on_volume(label, ddl):
+            """A plain server on a new volume, the table made from ddl, then stopped; returns the volume."""
+            v = f"dedup-{label}-vol-{PID}"
+            sh("docker", "volume", "create", v)
+            env.volumes.append(v)
+            name = f"dedup-{label}1-{PID}"
+            port = env.ch_server(name, f"dedup-{label}", volume=v)
+            if port is None:
+                return None
+            ok, out = ch(port, ddl)
+            check(ok, f"[G] {label}: the table is made before the scripts run" + ("" if ok else f" ({out[:200]})"))
+            return v, port, name
+
+        if exporter_cols:
+            create_q = next(x["query"] for x in scripts if x["query"].lstrip().startswith("CREATE TABLE") and "`otel_logs`" in x["query"])
+            create_087 = re.sub(r"\n\s*`TimestampTime` DateTime DEFAULT toDateTime\(Timestamp\),", "", create_q)
+            check("TimestampTime" not in create_087, "[G.2] the 0.1.87 shape: the chart's CREATE without the column")
+            got = table_on_volume("g2", create_087)
+            if got:
+                vol2, p2, n2 = got
+                check(ch(p2, "SELECT count() FROM system.columns WHERE database = 'default' AND table = 'otel_logs' AND name = 'TimestampTime'") == (True, "0"),
+                      "[G.2] before the upgrade the table has no TimestampTime")
+                check(exporter_insert(p2, "2026-12-06 10:00:02.000000001", "g2old")[0], "[G.2] a row written before the upgrade")
+                env.stop(n2)
+                env.remove(n2)
+                n2b = f"dedup-g22-{PID}"
+                p2b = env.ch_server(n2b, "dedup-g2", startup, euc, volume=vol2)
+                if p2b is not None:
+                    check(ch(p2b, "SELECT value FROM system.metrics WHERE metric = 'StartupScriptsExecutionState'") == (True, "1"), "[G.2] startup scripts succeeded")
+                    check(ch(p2b, "SELECT position, type, default_expression FROM system.columns WHERE database = 'default' AND table = 'otel_logs' AND name = 'TimestampTime' FORMAT TSVRaw")
+                          == (True, "2\tDateTime\ttoDateTime(Timestamp)"), "[G.2] the scripts added TimestampTime after Timestamp, DateTime DEFAULT toDateTime(Timestamp)")
+                    check(tt_ok(p2b, "g2old", "2026-12-06 10:00:02"), "[G.2] the row written before reads TimestampTime = toDateTime(Timestamp)")
+                    check(exporter_insert(p2b, "2026-12-06 10:00:03.500000000", "g2new")[0] and tt_ok(p2b, "g2new", "2026-12-06 10:00:03"),
+                          "[G.2] a new row inserted as the exporter does fills TimestampTime")
+                    check(window_of(p2b, "otel_logs") == WINDOW, "[G.2] the window is applied as well")
+                    check(not chusers.server_errors(chusers.server_log(n2b) or ["unreadable"]), "[G.2] no server <Error> at that start")
+
+        # ------------------------------------------------------------------- G.3 a table that already has the column --
+        OLD_DDL = """CREATE TABLE default.otel_logs (
+            Timestamp DateTime64(9) CODEC(Delta(8), ZSTD(1)),
+            TimestampTime DateTime DEFAULT toDateTime(Timestamp),
+            TraceId String CODEC(ZSTD(1)), SpanId String CODEC(ZSTD(1)), TraceFlags UInt8,
+            SeverityText LowCardinality(String) CODEC(ZSTD(1)), SeverityNumber UInt8,
+            ServiceName LowCardinality(String) CODEC(ZSTD(1)), Body String CODEC(ZSTD(1)),
+            ResourceSchemaUrl LowCardinality(String) CODEC(ZSTD(1)),
+            ResourceAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+            ScopeSchemaUrl LowCardinality(String) CODEC(ZSTD(1)), ScopeName String CODEC(ZSTD(1)),
+            ScopeVersion LowCardinality(String) CODEC(ZSTD(1)),
+            ScopeAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+            LogAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)), EventName String CODEC(ZSTD(1))
+        ) ENGINE = MergeTree PARTITION BY toDate(TimestampTime) PRIMARY KEY (ServiceName, TimestampTime)
+        ORDER BY (ServiceName, TimestampTime, Timestamp) TTL TimestampTime + toIntervalDay(7)"""
+        if exporter_cols:
+            got = table_on_volume("g3", OLD_DDL)
+            if got:
+                vol3, p3, n3 = got
+                check(exporter_insert(p3, "2026-12-06 10:00:04.000000000", "g3old")[0], "[G.3] a row in the old-exporter-shaped table")
+                before = ch(p3, "SELECT create_table_query FROM system.tables WHERE database = 'default' AND name = 'otel_logs' FORMAT TSVRaw")[1]
+                env.stop(n3)
+                env.remove(n3)
+                for rnd in (1, 2):
+                    n3b = f"dedup-g3{rnd + 1}-{PID}"
+                    p3b = env.ch_server(n3b, "dedup-g3", startup, euc, volume=vol3)
+                    if p3b is None:
+                        break
+                    check(ch(p3b, "SELECT value FROM system.metrics WHERE metric = 'StartupScriptsExecutionState'") == (True, "1"), f"[G.3] start {rnd}: startup scripts succeeded on the table that has the column")
+                    after = ch(p3b, "SELECT create_table_query FROM system.tables WHERE database = 'default' AND name = 'otel_logs' FORMAT TSVRaw")[1]
+                    keep = "PARTITION BY toDate(TimestampTime) PRIMARY KEY (ServiceName, TimestampTime) ORDER BY (ServiceName, TimestampTime, Timestamp) TTL TimestampTime + toIntervalDay(7)"
+                    norm = lambda q: " ".join(q.replace("\\n", " ").split())
+                    check(keep in norm(before) and keep in norm(after) and after.count("TimestampTime") == before.count("TimestampTime"),
+                          f"[G.3] start {rnd}: the table is as it was (still partitioned by toDate(TimestampTime), the same key, one TimestampTime column; only the window is added)")
+                    check(ch(p3b, "SELECT count() FROM system.columns WHERE database = 'default' AND table = 'otel_logs' AND name = 'TimestampTime'") == (True, "1"), f"[G.3] start {rnd}: one TimestampTime column")
+                    check(ch(p3b, "SELECT count() FROM default.otel_logs WHERE Body = 'g3old'") == (True, "1") and tt_ok(p3b, "g3old", "2026-12-06 10:00:04"), f"[G.3] start {rnd}: the row is intact")
+                    check(not chusers.server_errors(chusers.server_log(n3b) or ["unreadable"]), f"[G.3] start {rnd}: no server <Error>")
+                    if rnd == 1:
+                        env.stop(n3b)
+                        env.remove(n3b)
+
         # ------------------------------------------------------------------------------------------- D. window 0 --
         pd = env.ch_server(f"dedup-d-{PID}", "dedup-d", startup_0, euc)
         if pd is None:
             return 1
         check(ch(pd, "SELECT value FROM system.metrics WHERE metric = 'StartupScriptsExecutionState'") == (True, "1"), "[D] startup scripts succeeded with window 0")
-        check(ch(pd, "SELECT count() FROM system.tables WHERE database = 'default' AND name LIKE 'otel%'") == (True, "0"),
-              "[D] window 0: the scripts create no otel_* table and alter nothing")
+        check(ch(pd, "SELECT groupArray(name) FROM system.tables WHERE database = 'default' AND name LIKE 'otel%' FORMAT TSVRaw") == (True, "['otel_logs']"),
+              "[D] window 0: the only otel_* table the scripts create is otel_logs (the column), and they alter no setting")
+        check(ch(pd, "SELECT count() FROM system.columns WHERE database = 'default' AND table = 'otel_logs' AND name = 'TimestampTime'") == (True, "1"),
+              "[D] window 0: otel_logs has TimestampTime (its scripts do not depend on the window)")
+        check(window_of(pd, "otel_logs") == 0, "[D] window 0: the otel_logs table has window 0 (the default, no deduplication)")
     finally:
         env.close()
     print(f"\n{len(failures)} failure(s)")

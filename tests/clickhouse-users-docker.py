@@ -360,9 +360,9 @@ def check_render(root, docs):
     ss = spec["settings"].get("extraConfig", {}).get("startup_scripts") or {}
     check(ss.get("throw_on_error") is False and (ss.get("scripts") or [None])[0] == CMP_SCRIPT and (ss.get("scripts") or [None])[-1] == LLM_USAGE_SCRIPT,
           "extraConfig.startup_scripts: throw_on_error false, and CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic first and llm_usage last")
-    check(all(re.match(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS |ALTER TABLE default\.otel_\w+ MODIFY SETTING non_replicated_deduplication_window = ", x["query"])
+    check(all(re.match(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS |ALTER TABLE default\.otel_\w+ MODIFY SETTING non_replicated_deduplication_window = |ALTER TABLE default\.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime DateTime DEFAULT toDateTime\(Timestamp\) AFTER Timestamp$", x["query"])
               for x in ss.get("scripts", [])),
-          "every startup script is a CREATE ... IF NOT EXISTS, or the ALTER ... MODIFY SETTING of the dedup window on a collector table (nothing drops)")
+          "every startup script is a CREATE ... IF NOT EXISTS, or the ALTER ... MODIFY SETTING of the dedup window on a collector table, or ADD COLUMN IF NOT EXISTS TimestampTime on otel_logs (nothing drops)")
     check(all("CREATE DATABASE" not in (u.get("grants") or [{}])[0].get("query", "").upper()
               for n_, u in users.items() if u.get("grants") and n_ != "showback_app"),
           "no user but showback_app is granted CREATE DATABASE")
@@ -558,7 +558,7 @@ def check_usage_collector(port, name, k):
     check(ch(port, "SELECT value FROM system.metrics WHERE metric = 'StartupScriptsExecutionState'") == (True, "1"),
           "[ch] StartupScriptsExecutionState = 1 (Success)")
     # A real table usage_collector must not reach, so a refusal is ACCESS_DENIED, not UNKNOWN_TABLE.
-    check(ch(port, "CREATE TABLE default.otel_logs (Body String) ENGINE = MergeTree ORDER BY tuple()")[0],
+    check(ch(port, "CREATE TABLE default.otel_logs (Timestamp DateTime64(9), Body String) ENGINE = MergeTree ORDER BY tuple()")[0],
           "[ch] (setup) default.otel_logs exists")
     ok, out = ch(port, "SHOW GRANTS", u, k)
     check((ok, out) == (True, "GRANT INSERT, CREATE TABLE ON cmp.health_records TO usage_collector"),

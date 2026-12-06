@@ -33,8 +33,8 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release (0.1.87), release 0.1.88's claim: the default render is the same, the ClickHouseCluster
-     spec included (so the kind upgrade allow-list needs no new class), no object added or removed, no Secret key gained or lost (Secret
+  6. With --old: against the previous release (0.1.87), release 0.1.89's claim: the default render is the previous one's, the ClickHouseCluster
+     spec differing only by the otel_logs column (the ADD COLUMN script, TimestampTime in the CREATE, no condition on it), no object added or removed, no Secret key gained or lost (Secret
      values are generated per render). Controls: a user added, a grant changed, a replica change, a Deployment change, a planted object, a
      removed Alert, a Secret moved to another namespace. The step that runs it names the old commit.
   7. sandboxVerdict.endpointSecret.namespace (0.1.88): the default renders clickhouse-sandbox-endpoint in the release namespace; a set
@@ -51,7 +51,7 @@ import sys
 import yaml
 
 APP_TAG = "2.46.0"
-OLD_V, NEW_V = "0.1.87", "0.1.88"
+OLD_V, NEW_V = "0.1.88", "0.1.89"
 CH_KEY = ("ClickHouseCluster", "", "krateo-clickstack-clickhouse")
 failures = []
 
@@ -244,6 +244,21 @@ def main():
             renders[tier] = (o_docs, n_docs)
 
         CH = ("ClickHouseCluster", "", "krateo-clickstack-clickhouse")
+        TS_COL = "    `TimestampTime` DateTime DEFAULT toDateTime(Timestamp),\n"
+        DEDUP_COND = 'SELECT {{ if gt (int (dig "otelDedup" "window" 30000 .Values.global)) 0 }}1{{ else }}0{{ end }}'
+
+        def without_0189(obj):
+            """0.1.89's ONE change to the ClickHouseCluster, undone: the ADD COLUMN script is removed and the otel_logs CREATE loses TimestampTime.
+            Its `condition` is read from the rendered text, so it is compared as the rendered `SELECT 1` of the old one. What is left must be the
+            previous release's spec; anything else in the spec is a difference."""
+            t = json.loads(json.dumps(obj))
+            sc = t["spec"]["settings"]["extraConfig"]["startup_scripts"]["scripts"]
+            sc[:] = [x for x in sc if "ADD COLUMN IF NOT EXISTS TimestampTime" not in x["query"]]
+            for x in sc:
+                if x["query"].lstrip().startswith("CREATE TABLE") and "`otel_logs`" in x["query"]:
+                    x["query"] = x["query"].replace(TS_COL, "", 1)
+                    x["condition"] = "SELECT 1"
+            return t
 
         def claim_problems(o_docs, n_docs):
             """Release NEW_V's whole claim, at the default values: the render is the previous release's. No object added or removed, no object
@@ -254,7 +269,7 @@ def main():
             out += [f"object removed: {k[0]}/{k[2]}" for k in o if k not in n]
             out += [f"object added: {k[0]}/{k[2]}" for k in n if k not in o]
             keys = lambda d: sorted(set(d.get("data", {}) | d.get("stringData", {})))
-            out += [f"{k[0]}/{k[2]} changes (nothing may)" for k in o if k in n and k[0] != "Secret" and o[k] != n[k]]
+            out += [f"{k[0]}/{k[2]} changes (nothing may)" for k in o if k in n and k[0] != "Secret" and o[k] != (without_0189(n[k]) if k == CH else n[k])]
             out += [f"Secret {k[2]} gained or lost a key" for k in o if k in n and k[0] == "Secret" and keys(o[k]) != keys(n[k])]
             return out
 
@@ -267,7 +282,8 @@ def main():
         for tier, (o_d, n_d) in renders.items():
             o, n = by_key(o_d), by_key(n_d)
             check(sorted(o) == sorted(n), f"{tier}: the same objects, none added or removed (the Secret keys include namespace)")
-            check(by_key(o_d)[CH]["spec"] == by_key(n_d)[CH]["spec"], f"{tier}: the ClickHouseCluster spec is identical to {OLD_V}'s (no new upgrade class)")
+            check(by_key(o_d)[CH]["spec"] != by_key(n_d)[CH]["spec"] and by_key(o_d)[CH] == without_0189(by_key(n_d)[CH]),
+                  f"{tier}: the ClickHouseCluster spec differs from {OLD_V}'s only by the otel_logs column (the ADD COLUMN script, TimestampTime in the CREATE, no condition on that CREATE)")
             check(claim_problems(o_d, n_d) == [], f"{tier}: the renders are the same by {NEW_V}'s claim ({claim_problems(o_d, n_d)})")
         o_ext, n_ext = renders["extended"]
 
@@ -280,6 +296,8 @@ def main():
             t = claim_problems(o_ext, docs_)
             check(len(t) >= 1 and any(needle in x for x in t), f"control: {label} is reported ({[p[:120] for p in t]})")
 
+        one("a second added column in the otel_logs CREATE", mutate(lambda sp: sp["settings"]["extraConfig"]["startup_scripts"]["scripts"][1].update(query=sp["settings"]["extraConfig"]["startup_scripts"]["scripts"][1]["query"].replace("`TraceId`", "`Other` String,\n    `TraceId`", 1))), "changes (nothing may)")
+        one("another startup script added", mutate(lambda sp: sp["settings"]["extraConfig"]["startup_scripts"]["scripts"].append({"query": "SELECT 1"})), "changes (nothing may)")
         one("a user added", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), "changes (nothing may)")
         one("another user's grant changed", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["users"]["otel_writer"]["grants"][0].update(query="GRANT SELECT ON default.krateo_audit")), "changes (nothing may)")
         one("an extra change in the ClickHouseCluster (a replica count)", mutate(lambda sp: sp.update(replicas=sp.get("replicas", 1) + 1)), "changes (nothing may)")

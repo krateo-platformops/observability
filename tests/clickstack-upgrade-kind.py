@@ -84,11 +84,13 @@ After the upgrade it checks:
                      CREATE DATABASE llm_usage. Name it BEFORE usage-collector: it touches
                      the END of the startup list, which usage-collector then checks whole. The new variables roll ClickHouse once;
        otel-dedup-window
-                     ClickHouse (0.1.87, from any older release): extraConfig.startup_scripts gains FOURTEEN entries, in ONE contiguous block
-                     right after the cmp database script and before everything else the list held after it: for each of otel_logs, otel_traces and
-                     otel_metrics_{gauge,sum,histogram,exponential_histogram,summary}, a CREATE TABLE IF NOT EXISTS default.<t> carrying
-                     non_replicated_deduplication_window = 30000 in its SETTINGS, then ALTER TABLE default.<t> MODIFY SETTING of the same
-                     window, each with condition `SELECT 1`. Nothing else changes (no user, no variable). It is an extraConfig change: the
+                     ClickHouse (0.1.87, from any older release; 0.1.89 adds the column): extraConfig.startup_scripts gains FIFTEEN entries, in
+                     ONE contiguous block right after the cmp database script and before everything else the list held after it: for each of
+                     otel_logs, otel_traces and otel_metrics_{gauge,sum,histogram,exponential_histogram,summary}, a CREATE TABLE IF NOT EXISTS
+                     default.<t> carrying non_replicated_deduplication_window = 30000 in its SETTINGS, then ALTER TABLE default.<t> MODIFY SETTING
+                     of the same window, each with condition `SELECT 1`, EXCEPT otel_logs (0.1.89): its CREATE (which carries the one column
+                     TimestampTime DateTime DEFAULT toDateTime(Timestamp)) has no condition and is followed, before its MODIFY SETTING, by ONE
+                     unconditional ALTER TABLE default.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime ... AFTER Timestamp. Nothing else changes (no user, no variable). It is an extraConfig change: the
                      operator rewrites config.d and rolls ClickHouse once, like the other startup_scripts changes, and the scripts run at
                      that start, before the ports open. NAME IT FIRST (before billing-views, usage-collector and llm-usage-writer): those
                      check the rest of the startup list whole, and this one takes its block out of it. The old release has no such table
@@ -1137,12 +1139,14 @@ def _strip_showback_user(old, new):
 DEDUP_TABLES = ["otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
                 "otel_metrics_exponential_histogram", "otel_metrics_summary"]
 DEDUP_WINDOW = "non_replicated_deduplication_window = 30000"
+ADD_TS_COLUMN = "ALTER TABLE default.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime DateTime DEFAULT toDateTime(Timestamp) AFTER Timestamp"
 
 
 def _strip_otel_dedup_window(old, new):
     """0.1.87 (from any older release). extraConfig.startup_scripts gains, right after the first script (the cmp database), a block
-    of fourteen entries, a CREATE TABLE IF NOT EXISTS and an ALTER TABLE ... MODIFY SETTING for each of the seven collector tables,
-    all with the window 30000 and condition `SELECT 1`; nothing else changes. The block is removed from the new spec, so the other
+    of fifteen entries, a CREATE TABLE IF NOT EXISTS and an ALTER TABLE ... MODIFY SETTING for each of the seven collector tables,
+    all with the window 30000 and condition `SELECT 1` (0.1.89: the otel_logs CREATE has none, carries TimestampTime, and is followed by
+    the unconditional ADD COLUMN IF NOT EXISTS script); nothing else changes. The block is removed from the new spec, so the other
     classes see the list they expect."""
     problems = []
     ost, nst = old.get("settings") or {}, new.get("settings") or {}
@@ -1155,6 +1159,8 @@ def _strip_otel_dedup_window(old, new):
     block = []
     for t in DEDUP_TABLES:
         block += [(f"CREATE TABLE IF NOT EXISTS", t), ("ALTER TABLE", t)]
+        if t == "otel_logs":  # 0.1.89: the column script sits between the CREATE and the MODIFY SETTING
+            block.insert(len(block) - 1, ("ALTER TABLE ADD COLUMN", t))
     start = next((i for i, x in enumerate(new_sc) if "non_replicated_deduplication_window" in x.get("query", "")), None)
     if start is None:
         problems.append("extraConfig.startup_scripts has no dedup script")
@@ -1162,15 +1168,21 @@ def _strip_otel_dedup_window(old, new):
     got = new_sc[start:start + len(block)]
     for (verb, t), x in zip(block, got):
         q = " ".join(x.get("query", "").split())
-        ok = (q.startswith(verb) and re.search(r"[`\"]?default[`\"]?\.[`\"]?" + t + r"[`\"]?[ (]", q) is not None and q.endswith(DEDUP_WINDOW)
-              and x.get("condition") == "SELECT 1" and set(x) == {"query", "condition"})
+        if verb == "ALTER TABLE ADD COLUMN":
+            ok = q == ADD_TS_COLUMN and set(x) == {"query"}
+        elif verb.startswith("CREATE") and t == "otel_logs":
+            ok = (q.startswith(verb) and q.endswith(DEDUP_WINDOW) and set(x) == {"query"}
+                  and q.count("TimestampTime") == 1 and "`TimestampTime` DateTime DEFAULT toDateTime(Timestamp)," in q)
+        else:
+            ok = (q.startswith(verb) and re.search(r"[`\"]?default[`\"]?\.[`\"]?" + t + r"[`\"]?[ (]", q) is not None and q.endswith(DEDUP_WINDOW)
+                  and x.get("condition") == "SELECT 1" and set(x) == {"query", "condition"})
         if not ok:
             problems.append(f"startup script {verb} {t} is not as expected (window 30000, condition SELECT 1): {q[:80]}...{q[-70:]}")
     if len(got) != len(block):
         problems.append(f"the dedup block is {len(got)} scripts, want {len(block)}")
     if start != (1 if new_sc and new_sc[0].get("query") == CMP_STARTUP["scripts"][0]["query"] else 0):
         problems.append(f"the dedup block starts at script {start}, want right after the cmp database script")
-    if sum("non_replicated_deduplication_window" in x.get("query", "") for x in new_sc) != len(block):
+    if sum("non_replicated_deduplication_window" in x.get("query", "") for x in new_sc) != len(block) - 1:
         problems.append("a dedup script outside the block")
     if new_ex.get("throw_on_error") is not False:
         problems.append("startup_scripts.throw_on_error is not false")
@@ -1416,8 +1428,12 @@ def self_test():
     def dedup_block(window=30000, cond="SELECT 1"):
         out = []
         for t in DEDUP_TABLES:
-            out.append({"query": f"CREATE TABLE IF NOT EXISTS `default`.`{t}` (\n    x UInt8\n) ENGINE = MergeTree()\nORDER BY x\nSETTINGS index_granularity = 8192, non_replicated_deduplication_window = {window}",
-                        "condition": cond})
+            logs = t == "otel_logs"
+            col = "    `TimestampTime` DateTime DEFAULT toDateTime(Timestamp),\n" if logs else ""
+            out.append({"query": f"CREATE TABLE IF NOT EXISTS `default`.`{t}` (\n{col}    x UInt8\n) ENGINE = MergeTree()\nORDER BY x\nSETTINGS index_granularity = 8192, non_replicated_deduplication_window = {window}",
+                        **({} if logs else {"condition": cond})})
+            if logs:
+                out.append({"query": ADD_TS_COLUMN})
             out.append({"query": f"ALTER TABLE default.{t} MODIFY SETTING non_replicated_deduplication_window = {window}", "condition": cond})
         return out
 
@@ -1668,8 +1684,13 @@ def self_test():
         ("otel-dedup-window: not named", "clickhouse", ch47, with_od(ch47), [], False),
         ("otel-dedup-window: named, no change", "clickhouse", ch47, ch47, OD, False),
         ("otel-dedup-window: the old spec already has it", "clickhouse", with_od(ch47), with_od(ch47), OD, False),
-        ("otel-dedup-window: a table missing from the block", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"].pop(2)), OD, False),
-        ("otel-dedup-window: another window", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"].__setitem__(slice(1, 15), dedup_block(window=5))), OD, False),
+        ("otel-dedup-window: a table missing from the block", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"].pop(4)), OD, False),
+        ("otel-dedup-window: another window", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"].__setitem__(slice(1, 16), dedup_block(window=5))), OD, False),
+        ("otel-dedup-window: the ADD COLUMN script missing", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"].pop(2)), OD, False),
+        ("otel-dedup-window: the ADD COLUMN script has a condition", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"][2].update({"condition": "SELECT 1"})), OD, False),
+        ("otel-dedup-window: the otel_logs CREATE has a condition", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"][1].update({"condition": "SELECT 1"})), OD, False),
+        ("otel-dedup-window: the otel_logs CREATE lacks the column", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"][1].update({"query": n["settings"]["extraConfig"]["startup_scripts"]["scripts"][1]["query"].replace("    `TimestampTime` DateTime DEFAULT toDateTime(Timestamp),\n", "")})), OD, False),
+        ("otel-dedup-window: the ADD COLUMN script is another statement", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"][2].update({"query": ADD_TS_COLUMN.replace("DateTime DEFAULT", "DateTime64 DEFAULT")})), OD, False),
         ("otel-dedup-window: a condition that is not SELECT 1", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"][3].update({"condition": "SELECT 0"})), OD, False),
         ("otel-dedup-window: a krateo_audit script in the block", "clickhouse", ch47, with_od(ch47, lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"][4].update({"query": "ALTER TABLE default.krateo_audit MODIFY SETTING non_replicated_deduplication_window = 30000"})), OD, False),
         ("otel-dedup-window: the block is not right after cmp", "clickhouse", ch47, with_od(ch47, lambda n: None, at=1) if False else with_od(with_llm(ch47), at=2), OD + LU, False),

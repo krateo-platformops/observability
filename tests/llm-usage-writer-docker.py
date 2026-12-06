@@ -319,6 +319,9 @@ def main():
         check(ch(port, "EXISTS TABLE llm_usage.gateway_cost") == (True, "0"), "[ch] no view yet: nothing at ClickHouse start creates it")
         check(not chusers.server_errors(chusers.server_log(CH_NAME) or ["unreadable"]),
               "[ch] no server <Error> at that start")
+        # Window 0 still makes otel_logs at the first start (0.1.89: the chart's otel_logs CREATE and its TimestampTime column do not depend on the
+        # window). This test starts from a cluster whose collectors have not made it yet, so drop it.
+        check(ch(port, "DROP TABLE IF EXISTS default.otel_logs SYNC")[0], "[ch] (setup) the chart's otel_logs is dropped: the state of a cluster before its collectors wrote")
         # The initContainer with no otel_logs: it logs that, as JSON, and fails; the view does not exist; the writer would not run.
         rc, logs, err = run_ddl()
         check(rc == 4 and len(logs) == 1 and logs[0].get("level") == "error" and "otel_logs does not exist yet" in logs[0].get("msg", "")
