@@ -88,6 +88,13 @@ After the upgrade it checks:
                      sandbox-reader (profile sandbox_reader, ONE SELECT statement on the three metric tables, a row filter on the
                      histogram table), the profile sandbox_reader, and ONE http_handlers rule, GET /sandbox-verdict, right after
                      /events, whose query is the chart's files/sandbox-verdict.sql. Rides the gateway-writer restart: name both;
+       usage-ddl-grant
+                     ClickHouse (0.1.86, from a release that has llm_usage_ddl, 0.1.83-0.1.85): llm_usage_ddl's one grants item becomes
+                     exactly the new statement (CREATE VIEW and DROP VIEW on llm_usage.*, SELECT on TimestampTime, ServiceName,
+                     LogAttributes, TraceId, SpanId of default.otel_logs), nothing else of the user changes. It adds no env variable, so it
+                     does not roll ClickHouse by itself: it rides the gateway-writer restart, name both. (The framework requires one
+                     disruption of a CR with any named change; a row where only this class is named and nothing else rolls ClickHouse
+                     cannot be expressed. It is refused when the old spec has no llm_usage_ddl, so it is never named with llm-usage-writer);
        ops-users     ClickHouse (0.1.57-0.1.64, from a release before them): users chops, chlog-writer and exec_reader (and the
                      two password variables), profiles.exec_reader, portal_reader_snowplow's limits (same keys, new values),
                      snowplow_reader's GRANT gains default.krateo_slo_daily;
@@ -1117,6 +1124,32 @@ def _strip_showback_user(old, new):
     return problems
 
 
+USAGE_DDL_OLD_GRANT = "GRANT CREATE VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes) ON default.otel_logs"
+USAGE_DDL_NEW_GRANT = ("GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, "
+                       "SELECT(TimestampTime, ServiceName, LogAttributes, TraceId, SpanId) ON default.otel_logs")
+
+
+def _strip_usage_ddl_grant(old, new):
+    """0.1.86 (from 0.1.83-0.1.85, which have llm_usage_ddl). llm_usage_ddl's ONE grants item changes from the old statement to
+    exactly the new one; the user's other keys are identical. No env variable changes, so ClickHouse rolls only because another
+    named change (gateway-writer) rolls it."""
+    problems = []
+    old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    o, n = old_users.get("llm_usage_ddl"), new_users.get("llm_usage_ddl")
+    if o is None or n is None:
+        return [f"user llm_usage_ddl missing (old {o is not None}, new {n is not None})"]
+    if o.get("grants") != [{"query": USAGE_DDL_OLD_GRANT}]:
+        problems.append(f"the old llm_usage_ddl.grants is {json.dumps(o.get('grants'))[:200]}, want one item: {USAGE_DDL_OLD_GRANT}")
+    if n.get("grants") != [{"query": USAGE_DDL_NEW_GRANT}]:
+        problems.append(f"llm_usage_ddl.grants is {json.dumps(n.get('grants'))[:200]}, want one item: {USAGE_DDL_NEW_GRANT}")
+    if {k: v for k, v in o.items() if k != "grants"} != {k: v for k, v in n.items() if k != "grants"}:
+        problems.append("llm_usage_ddl differs beyond its grants")
+    if not problems:
+        n["grants"] = o["grants"]
+    return problems
+
+
 def _strip_ops_users(old, new):
     """0.1.57-0.1.64 (from before 0.1.48). Users chops, chlog-writer (env variables for both) and the passwordless
     exec_reader with its profile; portal_reader_snowplow's profile limits change value (same keys); snowplow_reader reads
@@ -1145,6 +1178,7 @@ CHANGES = {
     "gateway-writer": ("clickhouse", _strip_gateway_writer),
     "sandbox-verdict": ("clickhouse", _strip_sandbox_verdict),
     "billing-views": ("clickhouse", _strip_billing_views),
+    "usage-ddl-grant": ("clickhouse", _strip_usage_ddl_grant),
     "usage-collector": ("clickhouse", _strip_usage_collector),
     "ops-users": ("clickhouse", _strip_ops_users),
     "default-user": ("clickhouse", _strip_default_user),
@@ -1322,6 +1356,15 @@ def self_test():
         fn(n)
         return n
     ch47 = ch45_new(uc=True, ops=False)
+    UD = ["usage-ddl-grant"]
+    ud_users = lambda n: n["settings"]["extraUsersConfig"]["users"]["llm_usage_ddl"]
+    ud_old = with_llm(ch47, lambda n: ud_users(n).update({"profile": "default", "grants": [{"query": USAGE_DDL_OLD_GRANT}]}))
+
+    def with_ud(fn=lambda n: None):
+        n = copy.deepcopy(ud_old)
+        ud_users(n)["grants"] = [{"query": USAGE_DDL_NEW_GRANT}]
+        fn(n)
+        return n
     # A release from 0.1.70-0.1.72: the explicit cache size and the mongod container's resources.
     mg_172 = mg_new()
     mg_172["additionalMongodConfig"][CACHE_KEY] = 0.25
@@ -1551,6 +1594,19 @@ def self_test():
         ("showback-user: another user as well", "clickhouse", ch47, with_sb(ch47, lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), SBK, False),
         ("showback-user: a startup script as well", "clickhouse", ch47, with_sb(ch47, lambda n: n["settings"].setdefault("extraConfig", {}).update({"startup_scripts": {"scripts": [{"query": "SELECT 1"}]}})), SBK, False),
         ("showback-user: an unrelated field changed", "clickhouse", ch47, with_sb(ch47, lambda n: n.update({"replicas": 2})), SBK, False),
+        ("usage-ddl-grant: exactly the new statement", "clickhouse", ud_old, with_ud(), UD, True),
+        ("usage-ddl-grant: beside gateway-writer", "clickhouse", ud_old, with_gateway(with_ud()), UD + GW, True),
+        ("usage-ddl-grant: changed, not named", "clickhouse", ud_old, with_ud(), [], False),
+        ("usage-ddl-grant: named, no change", "clickhouse", ud_old, ud_old, UD, False),
+        ("usage-ddl-grant: the old spec already has the new statement", "clickhouse", with_ud(), with_ud(), UD, False),
+        ("usage-ddl-grant: the old spec has another statement", "clickhouse", with_ud(), with_ud(lambda n: ud_users(n).update({"grants": [{"query": "GRANT x"}]})), UD, False),
+        ("usage-ddl-grant: a broader statement (DROP TABLE)", "clickhouse", ud_old, with_ud(lambda n: ud_users(n)["grants"][0].update({"query": USAGE_DDL_NEW_GRANT + ", DROP TABLE ON llm_usage.*"})), UD, False),
+        ("usage-ddl-grant: a narrower statement (no SpanId)", "clickhouse", ud_old, with_ud(lambda n: ud_users(n)["grants"][0].update({"query": USAGE_DDL_NEW_GRANT.replace(", SpanId", "")})), UD, False),
+        ("usage-ddl-grant: a second grants item", "clickhouse", ud_old, with_ud(lambda n: ud_users(n)["grants"].append({"query": "GRANT SELECT ON default.otel_traces"})), UD, False),
+        ("usage-ddl-grant: the profile changed as well", "clickhouse", ud_old, with_ud(lambda n: ud_users(n).update({"profile": "analyst"})), UD, False),
+        ("usage-ddl-grant: the other llm user's grant changed as well", "clickhouse", ud_old, with_ud(lambda n: n["settings"]["extraUsersConfig"]["users"]["llm_usage_writer"].update({"grants": [{"query": "GRANT SELECT ON default.otel_logs"}]})), UD, False),
+        ("usage-ddl-grant: the old spec has no llm_usage_ddl (with llm-usage-writer)", "clickhouse", ch47, with_ud(), UD, False),
+        ("usage-ddl-grant: an unrelated field changed", "clickhouse", ud_old, with_ud(lambda n: n.update({"replicas": 2})), UD, False),
         ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),
