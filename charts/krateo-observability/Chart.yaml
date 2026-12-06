@@ -574,7 +574,7 @@ type: application
 # 0.1.87: ClickHouse drops an insert a collector retried after the server had already committed it (the reply was lost), where it stored
 # the rows twice. The chart now creates the seven tables the collectors' ClickHouse exporters write (otel_logs, otel_traces, the five
 # otel_metrics_*) in extraConfig.startup_scripts, with the MergeTree setting non_replicated_deduplication_window (global.otelDedup.window, default
-# 30000 blocks, sized for a cluster about twice krateo-057) in their SETTINGS, and ALTERs the setting on a table that already exists. The DDL is
+# 30000 blocks, sized for a cluster about twice one with five collector writers) in their SETTINGS, and ALTERs the setting on a table that already exists. The DDL is
 # the exporter v0.158.0's own; tests/otel-dedup-window-docker.py fails if a collector bump changes it. Not krateo_audit or any other krateo_*
 # table. No user, no variable, no workload: only the startup scripts change, 14 entries after the cmp database, so ClickHouse restarts once.
 # 0.1.88: sandboxVerdict.endpointSecret.namespace (default "", the release namespace, a byte-identical render). Set, Secret
@@ -587,7 +587,9 @@ type: application
 # and every other column unchanged), and a new script right after it, ALTER TABLE ... ADD COLUMN IF NOT EXISTS ... AFTER Timestamp, adds it
 # to a table a 0.1.87 or 0.1.88 fresh install made and is a no-op where it exists. Both run at global.otelDedup.window 0 too. Nothing else
 # changes: no user, no variable, no workload; ClickHouse restarts once (the startup scripts change, 15 entries after the cmp database).
-version: 0.1.89
+# 0.1.90: comment and description text only. The otelDedup text (schema description, values.yaml, an earlier note here) no longer names a specific cluster;
+# the sizing sum is the same (5 writers x 1500 x 2 = 15000, default 30000). The render is byte-identical to 0.1.89's. No values key added or removed.
+version: 0.1.90
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

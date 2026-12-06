@@ -482,8 +482,8 @@ All under `opentelemetry-collector:` (the upstream dep):
   closed, and `service.enabled: false`, because a ClusterIP Service with no ports is invalid.
   Ports and receivers go together: a receiver added that listens needs its port enabled (and
   `service.enabled: true` for a Service); `tests/collector-helm4-render.py` fails otherwise.
-- **Prometheus→OTLP bridge (scaffolded, off):** `collector.prometheusScrape.enabled` is a
-  MARKER only. Enabling the bridge is a three-part change: (1) a collector image built WITH
+- **Prometheus→OTLP bridge (not wired, no values key):** the receiver is left out of the rendered
+  config. Enabling the bridge is a three-part change: (1) a collector image built WITH
   the prometheus receiver, (2) set `config.receivers.prometheus` to the scrape config preserved
   in comments there (any value other than upstream's default is kept), (3) add `prometheus` to
   the metrics pipeline receivers.
