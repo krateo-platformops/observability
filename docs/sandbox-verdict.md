@@ -20,10 +20,29 @@ and whether the service said it was healthy. It is a ClickHouse `predefined_quer
 - The statement: `charts/krateo-observability/files/sandbox-verdict.sql`. `values.yaml` carries it byte for
   byte (a subchart's values cannot read a file); `tests/clickstack-render.py` and
   `tests/sandbox-verdict-docker.py` fail on the first differing byte.
-- The OpenAPI 3 document: `charts/krateo-observability/files/sandbox-verdict.openapi.yaml`. A KOG
-  RestDefinition is generated from it (`GET /sandbox-verdict`, basic authentication, response 200).
+- The OpenAPI 3 document: `charts/krateo-observability/files/sandbox-verdict.openapi.yaml`, the contract of the call
+  (`GET /sandbox-verdict`, basic authentication, response 200). The consumer is a platform Job that calls the endpoint
+  directly; nothing is generated from the document.
 - The login: Secret `clickhouse-sandbox-endpoint` (`server-url`, `username`, `password`), the ClickHouse user
-  `sandbox-reader`. Secret `sandbox-reader` holds the same login with `password_sha256_hex`.
+  `sandbox-reader`. Secret `sandbox-reader` holds the same login with `password_sha256_hex`, and stays in the release
+  namespace (ClickHouse reads its hash there).
+
+## Where the login Secret is rendered (`0.1.88`)
+
+The verdict Job runs in a dedicated platform namespace (`krateo-sandbox-verdict`), owned and created by the
+blueprint-sandbox chart, and mounts `clickhouse-sandbox-endpoint`. A Secret cannot be mounted across namespaces, so:
+
+| `sandboxVerdict.endpointSecret.namespace` | Result |
+|---|---|
+| `""` (default) | `clickhouse-sandbox-endpoint` is rendered in the release namespace, as in `0.1.85` to `0.1.87` (identical output). |
+| `"<ns>"` | `clickhouse-sandbox-endpoint` is rendered **only** in `<ns>`: one copy, `metadata.namespace` set. It is built from the same render's password as Secret `sandbox-reader`, so the two cannot differ. |
+
+The value is a string: empty, or a lowercase DNS label (the schema refuses anything else). Secret `sandbox-reader` and
+`clickhouse-portal-endpoint` do not move, and the ClickHouseCluster spec does not depend on the value.
+
+**Precondition: the namespace must exist before this release is applied.** The chart does not create it and does not
+look it up (`lookup` returns nothing under `helm template`, so a guard would pass in CI and mean nothing). Apply
+blueprint-sandbox first, or earlier in the same roll; otherwise the apply fails with `namespace not found`.
 
 ## The call
 
@@ -130,7 +149,7 @@ Each call scans five slices at most: the usage rows of the gauge, sum and histog
 counters' gaps, and the health rows of the gauge table. Each is bound by the daily partitions of a 24 hour and 5 minute window, the table's sort
 key on the metric name (`krateo.usage.*`) and the run id and blueprint filters, and the profile's row and byte limits cap whatever the
 index lets through. This is a bound, not a measurement: a statement over a limit is an HTTP error, which a poller reads as not ready. The
-caller is expected to poll (the KOG resync is 3 minutes) and the end-to-end latency of the rows is 10 to 60 seconds,
+caller is expected to poll (a few minutes between calls is enough) and the end-to-end latency of the rows is 10 to 60 seconds,
 so the deadline should leave room: `3 x health.interval + 2 minutes` after the run starts is the suggested default.
 
 ## What CI proves

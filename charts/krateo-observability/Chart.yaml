@@ -577,7 +577,11 @@ type: application
 # 30000 blocks, sized for a cluster about twice krateo-057) in their SETTINGS, and ALTERs the setting on a table that already exists. The DDL is
 # the exporter v0.158.0's own; tests/otel-dedup-window-docker.py fails if a collector bump changes it. Not krateo_audit or any other krateo_*
 # table. No user, no variable, no workload: only the startup scripts change, 14 entries after the cmp database, so ClickHouse restarts once.
-version: 0.1.87
+# 0.1.88: sandboxVerdict.endpointSecret.namespace (default "", the release namespace, a byte-identical render). Set, Secret
+# clickhouse-sandbox-endpoint is rendered only in that namespace, for the platform's verdict Job, which runs in a namespace the
+# blueprint-sandbox chart owns. Secret sandbox-reader stays in the release namespace. This chart does not create the namespace: it must
+# exist first. Nothing else changes: the ClickHouseCluster spec, the users and the workloads are as in 0.1.87.
+version: 0.1.88
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

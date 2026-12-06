@@ -187,7 +187,9 @@ top-level `global` propagates into clickstack and all its subcharts
   `GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram`,
   and a row filter (`databases`) that shows it only the `krateo.usage.` rows of the histogram table. Secret `sandbox-reader`
   (same keys as the others), read by `CLICKHOUSE_USER_SANDBOX_READER_SHA256` alone, and Secret `clickhouse-sandbox-endpoint`
-  (`server-url`, `username`, `password`) for the KOG resource generated from `files/sandbox-verdict.openapi.yaml`.
+  (`server-url`, `username`, `password`) for the platform's verdict Job. It is rendered in the release namespace, or, with
+  `sandboxVerdict.endpointSecret.namespace` set (`0.1.88`), only in that namespace, which must already exist (the chart does not create it;
+  [sandbox-verdict.md](sandbox-verdict.md)). `sandbox-reader` stays in the release namespace.
   It is the only user of `GET /sandbox-verdict` ([sandbox-verdict.md](sandbox-verdict.md)), the `http_handlers` rule next to `/events`.
 - **`billing-mv-definer`, the billing views' definer** (`0.1.85`): profile `default`, ONE grant statement,
   `GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, INSERT ON showback.usage_records, INSERT ON cmp.health_records`.

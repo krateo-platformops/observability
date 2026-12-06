@@ -103,6 +103,21 @@ hyperdxLoadBalancer:
   name: krateo-clickstack-app-lb
   port: 3000
 
+# sandboxVerdict (0.1.88): where the sandbox verdict's login Secret is rendered. The platform's verdict Job (it calls
+# GET /sandbox-verdict, docs/sandbox-verdict.md) runs in its own namespace, owned and created by the blueprint-sandbox chart, and
+# mounts Secret clickhouse-sandbox-endpoint (server-url, username, password).
+#   endpointSecret.namespace "" (the default): the Secret is in the release namespace, exactly as before (0.1.85-0.1.87).
+#   endpointSecret.namespace "<ns>": the Secret is rendered ONLY in <ns> (one copy, metadata.namespace set), with this render's
+#     sandbox-reader password, so it cannot differ from Secret sandbox-reader, which stays in the release namespace (ClickHouse reads
+#     its password_sha256_hex there). This chart does NOT create <ns> and has no lookup guard for it (lookup is empty under helm
+#     template): the namespace must exist before this release is applied (blueprint-sandbox first, or earlier in the same roll), or the
+#     apply fails with "namespace not found".
+# A top-level key, not under `global`: it is read by this chart's own template, not through clickstack's tpl, so no subchart context
+# needs it. The ClickHouseCluster spec does not depend on it.
+sandboxVerdict:
+  endpointSecret:
+    namespace: ""
+
 # The HyperDX dashboard "CMP performance SLOs" (0.1.67): a labelled ConfigMap in `namespace`, which
 # HyperDX's dashboard provisioner (clickstack.hyperdx.dashboards) upserts by name into every team.
 # Each tile's SQL is rendered from files/sli-span-metrics.sql, a copy of ops/slo-alert/sli-span-metrics.sql
