@@ -89,7 +89,8 @@ type: application
 # namespace stops arriving within at most twice the TTL; a scope that cannot be resolved ends the
 # stream (`: scope unavailable`). Clients reconnect with a current token, as for any closed stream.
 # No new env required.
-version: 0.1.29
+# 0.1.30: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
+version: 0.1.30
 appVersion: "1.6.0"
 home: https://krateo.io
 icon: https://github.com/krateoplatformops/krateo/blob/main/docs/media/logo.svg
@@ -101,3 +102,6 @@ keywords:
 sources:
   - https://github.com/krateo-platformops/observability
   - https://github.com/krateo-platformops/sse-proxy
+annotations:
+  krateo.io/images: |
+    ghcr.io/krateo-platformops/sse-proxy:1.6.0

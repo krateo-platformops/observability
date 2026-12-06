@@ -134,7 +134,8 @@ type: application
 # 0.3.27: the dead values key collector.prometheusScrape (enabled: false) is removed from values.yaml and values.schema.json; no template read it, so the render
 # is byte-identical to 0.3.26's. The comments that pointed at it now say the Prometheus bridge has no values key. Because the schema forbids unknown top-level
 # keys, a values file that still sets collector.prometheusScrape now fails validation: delete it.
-version: 0.3.27
+# 0.3.28: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
+version: 0.3.28
 appVersion: "1.0.10"
 dependencies:
   - name: opentelemetry-collector
@@ -150,3 +151,6 @@ keywords:
 sources:
   - https://github.com/krateo-platformops/observability
   - https://github.com/krateo-platformops/otel-collector
+annotations:
+  krateo.io/images: |
+    ghcr.io/krateo-platformops/otel-collector:1.0.10

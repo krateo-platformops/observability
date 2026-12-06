@@ -9,7 +9,8 @@ description: >-
 type: application
 # version = this Krateo wrapper's own release stream. appVersion = the upstream MCK
 # (mongodb-kubernetes) version actually deployed.
-version: 0.2.0
+# 0.2.1: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
+version: 0.2.1
 appVersion: "1.10.0"
 home: https://krateo.io
 icon: https://raw.githubusercontent.com/krateo-platformops/.github/main/brand/logo.svg
@@ -20,6 +21,11 @@ keywords:
   - krateo
   - clickstack
 annotations:
+  krateo.io/images: |
+    quay.io/mongodb/mongodb-kubernetes:1.10.0
+    quay.io/mongodb/mongodb-agent:108.0.25.9029-1
+    quay.io/mongodb/mongodb-kubernetes-operator-version-upgrade-post-start-hook:1.0.10
+    quay.io/mongodb/mongodb-kubernetes-readinessprobe:1.0.24
   krateo.io/category: database
   krateo.io/maturity: beta
   krateo.io/display-name: MongoDB Operator

@@ -22,7 +22,8 @@ type: application
 # interpolating tests/rollup-query.sql is gone.
 # 0.1.4: comments only: neutral wording in comments and the README (no internal ids or private
 # repo references); no rendered object changes.
-version: 0.1.4
+# 0.1.5: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
+version: 0.1.5
 keywords:
   - slo
   - rollup
@@ -30,3 +31,6 @@ keywords:
   - observability
 sources:
   - https://github.com/krateo-platformops/observability
+annotations:
+  krateo.io/images: |
+    clickhouse/clickhouse-server:26.8-alpine

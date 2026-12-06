@@ -589,7 +589,8 @@ type: application
 # changes: no user, no variable, no workload; ClickHouse restarts once (the startup scripts change, 15 entries after the cmp database).
 # 0.1.90: comment and description text only. The otelDedup text (schema description, values.yaml, an earlier note here) no longer names a specific cluster;
 # the sizing sum is the same (5 writers x 1500 x 2 = 15000, default 30000). The render is byte-identical to 0.1.89's. No values key added or removed.
-version: 0.1.90
+# 0.1.91: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
+version: 0.1.91
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack
@@ -605,6 +606,9 @@ keywords:
   - clickhouse
   - opentelemetry
 annotations:
+  krateo.io/images: |
+    docker.hyperdx.io/hyperdx/hyperdx:2.46.0
+    kiwigrid/k8s-sidecar:2.10.1
   krateo.io/category: observability
   krateo.io/maturity: beta
   krateo.io/requires-alert-provider: ">= 0.2.90"
