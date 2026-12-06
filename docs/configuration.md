@@ -230,25 +230,27 @@ top-level `global` propagates into clickstack and all its subcharts
   (`query_log`/`text_log`/`metric_log`/`part_log`/`asynchronous_metric_log`/`trace_log`) —
   retention-incident fix, do not remove (see Gotchas).
 
-### Retried inserts are dropped: `otelDedup` (`0.1.87`)
+### Retried inserts are dropped: `global.otelDedup` (`0.1.87`)
 
 A collector retries an insert whose reply it never saw. If ClickHouse had already committed it, the rows were stored twice. The MergeTree
 table setting `non_replicated_deduplication_window` makes a table remember the hash of its last N insert blocks and drop a block it has
-already stored. The CronJob `otel-dedup-window` sets it (`ALTER TABLE ... MODIFY SETTING`, idempotent) on the seven tables the collectors'
-ClickHouse exporters write in `default`: `otel_logs`, `otel_traces`, `otel_metrics_gauge`, `otel_metrics_sum`, `otel_metrics_histogram`,
-`otel_metrics_exponential_histogram`, `otel_metrics_summary`. `krateo_audit` and every other `krateo_*` table are not touched.
+already stored. The chart sets it on the seven tables the collectors' ClickHouse exporters write in `default`: `otel_logs`, `otel_traces`,
+`otel_metrics_gauge`, `otel_metrics_sum`, `otel_metrics_histogram`, `otel_metrics_exponential_histogram`, `otel_metrics_summary`.
+`krateo_audit`, `krateo_audit_seal`, `krateo_audit_worm` and every other `krateo_*` table are not touched.
 
-**Why a job.** The exporters create their tables (`create_schema: true`) when a collector starts, after ClickHouse's startup scripts have
-run. A startup `ALTER` finds no table on a fresh install and misses it until the next ClickHouse start. The job looks every `schedule`
-(5 minutes), alters only a table whose setting differs, and needs no particular order: a fresh install, an upgrade over existing tables, a
-table re-created later. A table created between two runs has no window for at most one `schedule`. It runs as the ClickHouse user
-`otel_dedup`, whose one grant is `ALTER MODIFY SETTING` on those seven tables.
+**How.** `extraConfig.startup_scripts` (the place that already creates `cmp` and `llm_usage`) creates each of the seven tables with
+`CREATE TABLE IF NOT EXISTS`, the exporter v0.158.0's own DDL for our settings (ttl 168h, MergeTree, the text indexes it picks on
+ClickHouse 26.2 and later) with the setting added to its SETTINGS clause, and then runs `ALTER TABLE ... MODIFY SETTING` (idempotent) on it.
+The scripts run before the server opens its ports, so before any collector connects: a fresh install gets the tables with the window, and
+the exporter's `create_schema` (`CREATE ... IF NOT EXISTS`) is a no-op; an existing install keeps its table and gets the setting at its next
+ClickHouse start (the startup-script change restarts ClickHouse once). They come before the billing views, whose conditions need the metric
+tables. `tests/otel-dedup-window-docker.py` compares `SHOW CREATE TABLE` of the real exporter's tables with the scripts' and fails on any
+difference other than the setting, so a collector bump that changes the exporter's DDL is caught: regenerate the scripts from the new
+exporter's `internal/sqltemplates`.
 
 | Key | Default | Effect |
 |---|---|---|
-| `otelDedup.window` | `30000` | Insert blocks each table remembers. `0` renders nothing (an applied setting is not removed). |
-| `otelDedup.schedule` | `*/5 * * * *` | How often the job looks. |
-| `otelDedup.image.*` | `clickhouse/clickhouse-server:26.10.3.7` | The client image; keep it on the server's version. |
+| `global.otelDedup.window` | `30000` | Insert blocks each table remembers. `0` skips every one of these scripts (their `condition` is 0): no table is created here and no setting touched; an applied setting stays. |
 
 **Sizing.** The window counts insert blocks, not seconds. It must cover every insert into one table within the exporter's retry horizon,
 `retry_on_failure.max_elapsed_time` (300 s in every collector chart):

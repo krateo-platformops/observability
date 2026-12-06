@@ -75,11 +75,6 @@
         "query": "GRANT SELECT ON default.otel_logs"
       }
     ],
-    "otel_dedup": [
-      {
-        "query": "GRANT ALTER MODIFY SETTING ON default.otel_logs, ALTER MODIFY SETTING ON default.otel_traces, ALTER MODIFY SETTING ON default.otel_metrics_gauge, ALTER MODIFY SETTING ON default.otel_metrics_sum, ALTER MODIFY SETTING ON default.otel_metrics_histogram, ALTER MODIFY SETTING ON default.otel_metrics_exponential_histogram, ALTER MODIFY SETTING ON default.otel_metrics_summary"
-      }
-    ],
     "otel_writer": [
       {
         "query": "GRANT SELECT, INSERT, CREATE TABLE ON default.otel_logs, SELECT, INSERT, CREATE TABLE ON default.otel_traces, SELECT, INSERT, CREATE TABLE ON default.otel_traces_trace_id_ts, SELECT, INSERT, CREATE TABLE ON default.otel_metrics_gauge, SELECT, INSERT, CREATE TABLE ON default.otel_metrics_sum, SELECT, INSERT, CREATE TABLE ON default.otel_metrics_histogram, SELECT, INSERT, CREATE TABLE ON default.otel_metrics_exponential_histogram, SELECT, INSERT, CREATE TABLE ON default.otel_metrics_summary, SELECT, INSERT, CREATE TABLE ON default.krateo_audit, CREATE VIEW ON default.otel_traces_trace_id_ts_mv"
@@ -209,15 +204,6 @@
     ],
     "nightly_reader": [
       "GRANT SELECT ON default.otel_logs TO nightly_reader"
-    ],
-    "otel_dedup": [
-      "GRANT ALTER SETTINGS ON default.otel_logs TO otel_dedup",
-      "GRANT ALTER SETTINGS ON default.otel_metrics_exponential_histogram TO otel_dedup",
-      "GRANT ALTER SETTINGS ON default.otel_metrics_gauge TO otel_dedup",
-      "GRANT ALTER SETTINGS ON default.otel_metrics_histogram TO otel_dedup",
-      "GRANT ALTER SETTINGS ON default.otel_metrics_sum TO otel_dedup",
-      "GRANT ALTER SETTINGS ON default.otel_metrics_summary TO otel_dedup",
-      "GRANT ALTER SETTINGS ON default.otel_traces TO otel_dedup"
     ],
     "otel_writer": [
       "GRANT SELECT, INSERT, CREATE TABLE ON default.krateo_audit TO otel_writer",

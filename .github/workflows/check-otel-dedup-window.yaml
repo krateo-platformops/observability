@@ -1,8 +1,8 @@
-# otel-dedup-window (krateo-observability 0.1.87): the chart's real job and user against ClickHouse 26.10.3.7 and the real
-# ClickHouse exporter (tests/otel-dedup-window-docker.py). Fresh install (the exporter makes the tables after ClickHouse's
-# startup scripts, then the job sets the window), upgrade over tables made without it, the user's one grant, SHOW CREATE TABLE,
-# and the regression: the same block inserted twice leaves one copy, a different block sharing a row is kept, krateo_audit is
-# untouched (the control keeps both copies).
+# The collector tables and their deduplication window (krateo-observability 0.1.87, tests/otel-dedup-window-docker.py), against
+# ClickHouse 26.10.3.7 and the real collector-contrib 0.158.0 exporter. The chart's startup scripts create the seven tables with the
+# window; SHOW CREATE TABLE of each must equal what the exporter makes plus exactly the setting (a collector bump that changes the
+# exporter's DDL fails here). Fresh install, upgrade over tables made without it, window 0, inserts landing through the collector, and
+# the regression: the same block inserted twice leaves one copy, a different block sharing a row is kept, krateo_audit is untouched.
 
 name: check-otel-dedup-window
 
@@ -12,7 +12,6 @@ on:
       - "charts/krateo-observability/**"
       - "tests/otel-dedup-window-docker.py"
       - "tests/clickhouse-users-docker.py"
-      - "tests/clickhouse_users_expected.py"
       - "tests/vendored.py"
       - ".github/workflows/check-otel-dedup-window.yaml"
   push:

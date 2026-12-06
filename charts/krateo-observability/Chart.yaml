@@ -572,10 +572,11 @@ type: application
 # call identity in its view and count each gateway call once, whatever an at-least-once OTLP export retry re-delivers. Nothing
 # else changes: the ClickHouseCluster spec differs in that one query string (ClickHouse rolls once, like any users.d change).
 # 0.1.87: ClickHouse drops an insert a collector retried after the server had already committed it (the reply was lost), where it stored
-# the rows twice. The CronJob otel-dedup-window sets the MergeTree setting non_replicated_deduplication_window (values.yaml, otelDedup.window,
-# default 30000 blocks, sized for a cluster about twice krateo-057) on the seven tables the collectors' ClickHouse exporters write
-# (otel_logs, otel_traces, the five otel_metrics_*), as a new ClickHouse user otel_dedup whose one grant is ALTER MODIFY SETTING on them. Not
-# krateo_audit or any other krateo_* table. A new user means a new users.d entry and a new environment variable: ClickHouse rolls once.
+# the rows twice. The chart now creates the seven tables the collectors' ClickHouse exporters write (otel_logs, otel_traces, the five
+# otel_metrics_*) in extraConfig.startup_scripts, with the MergeTree setting non_replicated_deduplication_window (global.otelDedup.window, default
+# 30000 blocks, sized for a cluster about twice krateo-057) in their SETTINGS, and ALTERs the setting on a table that already exists. The DDL is
+# the exporter v0.158.0's own; tests/otel-dedup-window-docker.py fails if a collector bump changes it. Not krateo_audit or any other krateo_*
+# table. No user, no variable, no workload: only the startup scripts change, 14 entries after the cmp database, so ClickHouse restarts once.
 version: 0.1.87
 appVersion: "3.8.0"
 dependencies:

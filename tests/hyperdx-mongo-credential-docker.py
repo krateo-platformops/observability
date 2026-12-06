@@ -245,13 +245,12 @@ def check_render(root, docs, default):
     check(len(consumers) >= 2, f"found the MONGO_URI consumers ({', '.join(sorted(f'{w}:{c['name']}' for w, c in consumers))})")
     for where, c in consumers:
         check(mongo_uri_ref(c) == want, f"{where} container {c['name']}: MONGO_URI from secretKeyRef {SECRET}/uri")
-    check(not [d for d in docs if d["kind"] == "CronJob" and d["metadata"]["name"] != "otel-dedup-window"], "no check-alerts CronJob renders (hyperdx.tasks stays off; the otel-dedup-window job, 0.1.87, is the chart's own)")
+    check(not [d for d in docs if d["kind"] == "CronJob"], "no check-alerts CronJob renders (hyperdx.tasks stays off)")
     # HyperDX's dashboard provisioner is on since 0.1.67, in ONE form (clickstack 3.8.0 can leave the release
     # namespace out): a Role and RoleBinding in krateo-dashboards and a ServiceAccount, none in krateo-system.
     # tests/clickstack-render.py holds the whole form and every refusal; this only pins that it is wired.
     rbac = sorted(f"{d['kind']}/{d['metadata'].get('namespace', '-')}" for d in docs
-                  if d["kind"] in ("ServiceAccount", "Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding")
-                  and d["metadata"]["name"] != "otel-dedup-window")
+                  if d["kind"] in ("ServiceAccount", "Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding"))
     check(rbac == ["Role/krateo-dashboards", "RoleBinding/krateo-dashboards", "ServiceAccount/-"] or
           rbac == ["Role/krateo-dashboards", "RoleBinding/krateo-dashboards", "ServiceAccount/krateo-system"],
           f"a Role and RoleBinding in krateo-dashboards, one ServiceAccount, no ClusterRole ({rbac})")

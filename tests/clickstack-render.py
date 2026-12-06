@@ -33,12 +33,13 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release's render (0.1.86), release 0.1.87's full claim: the otel-dedup-window job (a
-     ServiceAccount, a ConfigMap, a CronJob and the user's Secret) is added, and the ClickHouseCluster gains the user otel_dedup with
-     its ONE grant (ALTER MODIFY SETTING on the seven collector tables, nothing on krateo_*) and its password variable; nothing else
-     differs (Chart.yaml: only `version`). Controls: krateo_audit in the grant, a second grants item, another user's grant changed,
-     an extra ClickHouseCluster change, an extra Deployment change, a planted object, a removed Alert, a missing CronJob, and two
-     identical renders. This is release 0.1.87's own claim: the step that runs it names the old commit.
+  6. With --old: against the previous release's render (0.1.86), release 0.1.87's full claim: the ClickHouseCluster's
+     extraConfig.startup_scripts gains FOURTEEN entries right after its first script (CREATE TABLE IF NOT EXISTS and ALTER ... MODIFY
+     SETTING with non_replicated_deduplication_window 30000 for the seven collector tables, condition SELECT 1, no krateo_* table), and
+     nothing else differs: no object added or removed, no other object changed, no user, no variable (Chart.yaml: only `version`).
+     Controls: krateo_audit in a script, another window, a script dropped, a script moved, a user added, another user's grant changed, an
+     extra ClickHouseCluster change, an extra Deployment change, a planted object, a removed Alert, and two identical renders. This is
+     release 0.1.87's own claim: the step that runs it names the old commit.
 """
 import argparse
 import json
@@ -142,7 +143,7 @@ def main():
     check(cm is not None and cm["metadata"]["labels"].get("hyperdx.io/dashboard") == "true"
           and list(cm["data"]) == ["cmp-performance-slos.json"], "one labelled dashboard ConfigMap in it, one .json key")
     rbac_kinds = ("Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding", "ServiceAccount")
-    rbac = sorted((d["kind"], d["metadata"].get("namespace", "")) for d in docs if d["kind"] in rbac_kinds and d["metadata"]["name"] != "otel-dedup-window")  # the dedup job's own ServiceAccount (0.1.87) is not the provisioner's
+    rbac = sorted((d["kind"], d["metadata"].get("namespace", "")) for d in docs if d["kind"] in rbac_kinds)
     check(rbac == [("Role", ns), ("RoleBinding", ns), ("ServiceAccount", "")] or
           rbac == [("Role", ns), ("RoleBinding", ns), ("ServiceAccount", "krateo-system")],
           f"RBAC objects: a Role and RoleBinding in {ns} only, one ServiceAccount, no ClusterRole(Binding), nothing in krateo-system ({rbac})")
@@ -242,42 +243,41 @@ def main():
             renders[tier] = (o_docs, n_docs)
 
         CH = ("ClickHouseCluster", "", "krateo-clickstack-clickhouse")
-        ADDED = {("ServiceAccount", "krateo-system", "otel-dedup-window"), ("ConfigMap", "krateo-system", "otel-dedup-window-scripts"),
-                 ("CronJob", "krateo-system", "otel-dedup-window"), ("Secret", "", "clickhouse-otel-dedup-credentials")}
-        ENV = "CLICKHOUSE_USER_OTEL_DEDUP_SHA256"
-        GRANT = ("GRANT ALTER MODIFY SETTING ON default.otel_logs, ALTER MODIFY SETTING ON default.otel_traces, "
-                 "ALTER MODIFY SETTING ON default.otel_metrics_gauge, ALTER MODIFY SETTING ON default.otel_metrics_sum, "
-                 "ALTER MODIFY SETTING ON default.otel_metrics_histogram, ALTER MODIFY SETTING ON default.otel_metrics_exponential_histogram, "
-                 "ALTER MODIFY SETTING ON default.otel_metrics_summary")
+        TABLES = ["otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
+                  "otel_metrics_exponential_histogram", "otel_metrics_summary"]
+        WIN = "non_replicated_deduplication_window = 30000"
 
         def ch_spec(docs_):
             return by_key(docs_)[CH]["spec"]
 
         def claim_problems(o_docs, n_docs):
-            """Release NEW_V's whole claim: the dedup job (ServiceAccount, ConfigMap, CronJob, the user's Secret) and, in the
-            ClickHouseCluster, the user otel_dedup with its ONE grant and its password variable; nothing else differs."""
+            """Release NEW_V's whole claim: the ClickHouseCluster's extraConfig.startup_scripts gains, right after its first script, FOURTEEN
+            entries (CREATE TABLE IF NOT EXISTS and ALTER ... MODIFY SETTING with the window, for the seven collector tables, condition
+            SELECT 1), and nothing else differs: no object added or removed, no other object changed, no user, no variable."""
             out = []
             o, n = by_key(o_docs), by_key(n_docs)
             out += [f"object removed: {k[0]}/{k[2]}" for k in o if k not in n]
-            out += [f"object added: {k[0]}/{k[2]}" for k in n if k not in o and k not in ADDED]
-            out += [f"object not added: {k[0]}/{k[2]}" for k in ADDED if k not in n]
+            out += [f"object added: {k[0]}/{k[2]}" for k in n if k not in o]
             keys = lambda d: sorted(set(d.get("data", {}) | d.get("stringData", {})))
             # a Secret's values are generated at every render: compare its keys only
             out += [f"{k[0]}/{k[2]} changes (nothing but the ClickHouseCluster may)" for k in o if k in n and k != CH and k[0] != "Secret" and o[k] != n[k]]
             out += [f"Secret {k[2]} gained or lost a key" for k in o if k in n and k[0] == "Secret" and keys(o[k]) != keys(n[k])]
-            cj = n.get(("CronJob", "krateo-system", "otel-dedup-window"))
-            if cj and "krateo_" in json.dumps(n.get(("ConfigMap", "krateo-system", "otel-dedup-window-scripts"), {})):
-                out.append("the job's script names a krateo_* table")
             if CH in o and CH in n:
-                us = ch_spec(n_docs)["settings"]["extraUsersConfig"]["users"]
-                g = us.get("otel_dedup", {}).get("grants")
-                if g != [{"query": GRANT}]:
-                    out.append(f"otel_dedup's grants are not the one statement ({g})")
                 back = json.loads(json.dumps(ch_spec(n_docs)))
-                back["settings"]["extraUsersConfig"]["users"].pop("otel_dedup", None)
-                back["containerTemplate"]["env"] = [e for e in back["containerTemplate"]["env"] if e["name"] != ENV]
+                sc = back["settings"]["extraConfig"]["startup_scripts"]["scripts"]
+                dd = [i for i, x in enumerate(sc) if "non_replicated_deduplication_window" in x["query"]]
+                if dd != list(range(1, 15)):
+                    out.append(f"the dedup scripts are at {dd}, want 1..14 (right after the first script)")
+                else:
+                    want = [(v, t) for t in TABLES for v in ("CREATE TABLE IF NOT EXISTS", "ALTER TABLE")]
+                    for (verb, t), x in zip(want, sc[1:15]):
+                        q = " ".join(x["query"].split())
+                        if not (q.startswith(verb) and re.search(r"[`\"]?default[`\"]?\.[`\"]?" + t + r"[`\"]?[ (]", q) and q.endswith(WIN)
+                                and x.get("condition") == "SELECT 1" and set(x) == {"query", "condition"} and "krateo_" not in q):
+                            out.append(f"startup script {verb} {t} is not as claimed: {q[:60]}...{q[-60:]}")
+                    del sc[1:15]
                 if back != ch_spec(o_docs):
-                    out.append("the ClickHouseCluster differs in something other than otel_dedup and its variable: "
+                    out.append("the ClickHouseCluster differs in something other than the fourteen startup scripts: "
                                + "; ".join(spec_diff(ch_spec(o_docs), back)[:3]))
             return out
 
@@ -291,8 +291,7 @@ def main():
         for tier, (o_d, n_d) in renders.items():
             o, n = by_key(o_d), by_key(n_d)
             changed = sorted(k for k in o if k in n and o[k] != n[k] and k[0] != "Secret")
-            check(changed == [CH] and sorted(set(n) - set(o)) == sorted(ADDED) and not set(o) - set(n),
-                  f"{tier}: the ClickHouseCluster differs and exactly the four dedup objects are added, none removed (changed {names(changed)})")
+            check(changed == [CH] and sorted(o) == sorted(n), f"{tier}: the only object that differs is the ClickHouseCluster, none added or removed (changed {names(changed)})")
             check(claim_problems(o_d, n_d) == [], f"{tier}: the renders differ by {NEW_V}'s claim and nothing else ({claim_problems(o_d, n_d)})")
         o_ext, n_ext = renders["extended"]
 
@@ -305,17 +304,19 @@ def main():
             t = claim_problems(o_ext, docs_)
             check(len(t) >= 1 and any(needle in x for x in t), f"control: {label} is reported ({[p[:120] for p in t]})")
 
-        dd = lambda sp: sp["settings"]["extraUsersConfig"]["users"]["otel_dedup"]
-        one("krateo_audit in otel_dedup's grant", mutate(lambda sp: dd(sp)["grants"][0].update(query=GRANT + ", ALTER MODIFY SETTING ON default.krateo_audit")), "otel_dedup's grants")
-        one("a second grants item on otel_dedup", mutate(lambda sp: dd(sp)["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), "otel_dedup's grants")
+        scr = lambda sp: sp["settings"]["extraConfig"]["startup_scripts"]["scripts"]
+        one("krateo_audit in a dedup script", mutate(lambda sp: scr(sp)[4].update(query="ALTER TABLE default.krateo_audit MODIFY SETTING " + WIN)), "not as claimed")
+        one("another window in a script", mutate(lambda sp: scr(sp)[2].update(query=scr(sp)[2]["query"].replace("30000", "5"))), "not as claimed")
+        one("a dedup script dropped", mutate(lambda sp: scr(sp).pop(7)), "the dedup scripts are at")
+        one("a dedup script moved to the end", mutate(lambda sp: scr(sp).append(scr(sp).pop(3))), "the dedup scripts are at")
+        one("a user added", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), "something other than")
         one("another user's grant changed", mutate(lambda sp: sp["settings"]["extraUsersConfig"]["users"]["otel_writer"]["grants"][0].update(query="GRANT SELECT ON default.krateo_audit")), "something other than")
         one("an extra change in the ClickHouseCluster (a replica count)", mutate(lambda sp: sp.update(replicas=sp.get("replicas", 1) + 1)), "something other than")
         one("an extra change in a Deployment", [({**d, "spec": {**d["spec"], "replicas": 9}} if d["kind"] == "Deployment" else d) for d in n_ext], "changes (nothing but the ClickHouseCluster may)")
         one("a planted object", json.loads(json.dumps(n_ext)) + [{"kind": "ConfigMap", "metadata": {"name": "planted", "namespace": "x"}}], "object added: ConfigMap/planted")
         one("a removed Alert", [d for d in n_ext if not (d["kind"] == "Alert" and d["metadata"]["name"] == "sre-app-panic")], "object removed: Alert/sre-app-panic")
-        one("a missing CronJob", [d for d in n_ext if d["kind"] != "CronJob" or d["metadata"]["name"] != "otel-dedup-window"], "object not added: CronJob/otel-dedup-window")
         t = claim_problems(o_ext, o_ext)
-        check(t != [] and any("otel_dedup" in x or "not added" in x for x in t), f"control: two identical renders are reported (the claim can fail) ({[p[:100] for p in t]})")
+        check(t != [] and any("the dedup scripts are at" in x for x in t), f"control: two identical renders are reported (the claim can fail) ({[p[:100] for p in t]})")
 
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0
