@@ -30,7 +30,10 @@ type: application
 # with an empty TraceId or SpanId is never merged). Duplicates are logged per window as "duplicate lines" (reason "same
 # TraceId and SpanId") and totalled as duplicate_lines. The initContainer now runs CREATE OR REPLACE VIEW, so a 0.1.0 view is replaced
 # by the next pass with no manual step (llm_usage_ddl gains DROP VIEW on llm_usage.* only). Needs krateo-observability >= 0.1.86 (llm_usage_ddl may read TraceId and SpanId).
-version: 0.1.1
+# 0.1.2: record.blueprint, record.metric and record.unit are fixed by the schema (const _gateway, llm_cost_usd, USD): showback's
+# price list matches them exactly and never rates a record with another value, so an override now fails the render instead of
+# silently leaving the ledger at 0. record.source is unchanged.
+version: 0.1.2
 keywords:
   - llm
   - usage

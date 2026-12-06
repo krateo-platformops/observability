@@ -77,9 +77,21 @@
       "required": ["source", "blueprint", "metric", "unit"],
       "properties": {
         "source": { "type": "string", "minLength": 1 },
-        "blueprint": { "type": "string", "minLength": 1, "description": "Never empty: showback refuses an empty blueprint, and reserves names starting with `_`." },
-        "metric": { "type": "string", "minLength": 1 },
-        "unit": { "type": "string", "minLength": 1 }
+        "blueprint": {
+          "type": "string",
+          "const": "_gateway",
+          "description": "Fixed. showback's price list (gateway-llm-v1) matches the blueprint, metric and unit exactly, so a record with a different value is never rated and the ledger stays at 0. `_gateway` is this job's reserved name."
+        },
+        "metric": {
+          "type": "string",
+          "const": "llm_cost_usd",
+          "description": "Fixed. showback's price list (gateway-llm-v1) matches the blueprint, metric and unit exactly, so a record with a different value is never rated."
+        },
+        "unit": {
+          "type": "string",
+          "const": "USD",
+          "description": "Fixed. showback's price list (gateway-llm-v1) matches the blueprint, metric and unit exactly, so a record with a different value is never rated."
+        }
       }
     },
     "schedule": { "type": "string", "minLength": 1 },

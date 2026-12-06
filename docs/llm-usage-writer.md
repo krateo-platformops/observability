@@ -47,7 +47,7 @@ One record per (owner, 5-minute window), all of a pass in one JSON array:
   (rounded to 12 decimals); windows are 5-minute UTC boundaries.
 - There is **no `recordId`**: showback >= 0.4.0 derives it from (source, org, tenant, blueprint, resourceId, metric,
   windowStart), so sending a window again replaces its record. Under 0.3.0 the derived id leaves the source out.
-- `blueprint` is `_gateway` (`record.blueprint`, never empty: showback refuses an empty one and reserves names that start
+- `blueprint` is `_gateway`, `metric` is `llm_cost_usd` and `unit` is `USD`: all three are fixed by the chart's schema (an override fails the render), because showback's price list (`gateway-llm-v1`) matches them exactly and never rates a record with another value. (`record.blueprint`, never empty: showback refuses an empty one and reserves names that start
   with `_`; `_platform` and `_unattributed` are taken). `org` is `showback.org`, default `default`, the platform install's org.
 - The field names are showback's (`internal/store/types.go`, which rejects a field it does not know).
 

@@ -361,3 +361,57 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "surprise"
+  - it: the CronJob env carries blueprint _gateway, metric llm_cost_usd, unit USD
+    set:
+      enabled: true
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: REC_BLUEPRINT
+            value: "_gateway"
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: REC_METRIC
+            value: "llm_cost_usd"
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: REC_UNIT
+            value: "USD"
+  - it: refuses a record.blueprint other than _gateway
+    set:
+      record.blueprint: other
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "record.blueprint"
+  - it: refuses a record.metric other than llm_cost_usd
+    set:
+      record.metric: other
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "record.metric"
+  - it: refuses a record.unit other than USD
+    set:
+      record.unit: EUR
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "record.unit"
+  - it: still renders with a different record.source
+    set:
+      enabled: true
+      record.source: other-source
+    template: cronjob.yaml
+    asserts:
+      - isKind:
+          of: CronJob
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: REC_SOURCE
+            value: "other-source"
