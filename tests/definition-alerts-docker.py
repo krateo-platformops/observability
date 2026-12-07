@@ -424,12 +424,13 @@ def main():
         check(db.count(nr) == 0, "(f) the not-Ready alert does not count a Creating definition either")
 
         # (p) paused (0.1.93): a paused definition pages nothing from the three alerts. The witness is a
-        # condition (Synced, False, ReconcilePaused) (core-provider up to 2.13.163, Ready untouched) or
-        # (Ready, Unknown, ReconcilePaused) (from 2.13.164), exactly those two triples.
-        def paused_now(ready_conds):          # 2.13.163: Ready as it was, Synced False ReconcilePaused
+        # condition (Synced, False, ReconcilePaused) (provider-runtime's reconciler, every paused pass on every
+        # version, Ready as it was) or (Ready, Unknown, ReconcilePaused) (provider-runtime v1.31.0+, from
+        # core-provider 2.13.164, spec change pending), exactly those two triples.
+        def paused_now(ready_conds):          # Ready as it was, Synced False ReconcilePaused
             return ready_conds[:1] + [cond("Synced", "False", "ReconcilePaused")]
 
-        def paused_164(since=None):           # 2.13.164: Ready Unknown ReconcilePaused (a spec change is pending)
+        def paused_164(since=None):           # 2.13.164+: Ready Unknown ReconcilePaused (a spec change is pending)
             c = cond("Ready", "Unknown", "ReconcilePaused")
             if since is not None:
                 c["lastTransitionTime"] = (now - dt.timedelta(minutes=since)).strftime("%Y-%m-%dT%H:%M:%SZ")

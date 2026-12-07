@@ -526,10 +526,12 @@ defaultAlerts:
       description: A Krateo provider cannot connect to the system it manages, often because of expired credentials.
     # A PAUSED definition pages nothing from these three alerts (the three where clauses hold the token
     # %NOT_PAUSED%, which templates/default-alerts.yaml replaces with one NOT arrayExists term, so the
-    # witness is defined once). core-provider's pause witness is a condition in status.conditions with
-    # (type Synced, status False, reason ReconcilePaused), which a paused definition shows today
-    # (read at 2.13.163) while its Ready is NOT rewritten and keeps whatever it had, and, from
-    # core-provider 2.13.164, also (type Ready, status Unknown, reason ReconcilePaused) once a spec
+    # witness is defined once). the pause witness is written by the provider-runtime reconciler (pause
+    # annotation, since before v1.27.0), not by core-provider's own code: a condition in status.conditions
+    # with (type Synced, status False, reason ReconcilePaused), written on every paused pass on every
+    # version (the primary signal; a paused definition's Ready can still show any earlier value, e.g.
+    # True Available, or a failed reason), and, from core-provider 2.13.164 (provider-runtime v1.31.0),
+    # also (type Ready, status Unknown, reason ReconcilePaused) once a spec
     # change is pending. Exactly those two triples. A pause is deliberate, so a failed Ready, a long
     # Creating, or a generation that lags (observedGeneration is not stamped while paused) held under it
     # is not an incident. The stuck alert leaves the paused rows out of its subquery too: otherwise,

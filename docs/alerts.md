@@ -798,9 +798,10 @@ asserts 0. Roll the collector first: on an older one no row carries the tag and 
 **A paused definition pages nothing from these three alerts (0.1.93).** Annotation `krateo.io/paused` is deliberate, so the
 three `where` clauses leave out a row whose conditions hold a pause witness, defined once in
 `templates/default-alerts.yaml` (the token `%NOT_PAUSED%` in values). The witness is exactly two
-triples of `status.conditions` (type, status, reason): `Synced`/`False`/`ReconcilePaused`, which a paused definition shows today
-(read at core-provider 2.13.163) while its Ready is not rewritten and keeps whatever it had (a failed reason,
-`Creating`, any); and, from core-provider 2.13.164, `Ready`/`Unknown`/`ReconcilePaused` when a spec change is pending.
+triples of `status.conditions` (type, status, reason): `Synced`/`False`/`ReconcilePaused`, written by the provider-runtime
+reconciler (pause annotation, since before v1.27.0) on every paused pass on every version, so it is the primary signal; a paused
+definition's Ready can show any earlier value (`True`/`Available`, a failed reason, `Creating`); and, from core-provider 2.13.164
+(provider-runtime v1.31.0), provider-runtime also writes `Ready`/`Unknown`/`ReconcilePaused`, only when a spec change is pending.
 `ReconcileGracefullyPaused` is a composition reason and is not a witness. While paused, `observedGeneration` is
 not stamped, so the stuck alert would see a lagging generation: its subquery leaves the paused rows out as well, so
 right after an unpause the rows collected while paused do not fire it at once, and a definition needs 25 minutes or
