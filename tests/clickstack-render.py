@@ -33,7 +33,7 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release (0.1.91), release 0.1.92's claim: the render is the previous one's (comment text only, nothing rendered), the ClickHouseCluster identical, no object added or removed, no Secret key gained or lost (Secret
+  6. With --old: against the previous release (0.1.92), release 0.1.93's claim: the render is the previous one's except the `where` of the three CompositionDefinition alerts (the pause witness), the ClickHouseCluster identical, no object added or removed, no Secret key gained or lost (Secret
      values are generated per render). Controls: a user added, a grant changed, a replica change, a Deployment change, a planted object, a
      removed Alert, a Secret moved to another namespace. The step that runs it names the old commit.
   7. sandboxVerdict.endpointSecret.namespace (0.1.88): the default renders clickhouse-sandbox-endpoint in the release namespace; a set
@@ -50,7 +50,9 @@ import sys
 import yaml
 
 APP_TAG = "2.46.0"
-OLD_V, NEW_V = "0.1.91", "0.1.92"
+OLD_V, NEW_V = "0.1.92", "0.1.93"
+# 0.1.93: the three CompositionDefinition alerts leave out a paused definition; only their spec.where changes.
+PAUSE_ALERTS = ("sre-krateo-definition-not-ready", "sre-krateo-definition-stuck-converging", "sre-krateo-definition-converging-too-long")
 CH_KEY = ("ClickHouseCluster", "", "krateo-clickstack-clickhouse")
 failures = []
 
@@ -253,7 +255,12 @@ def main():
             out += [f"object removed: {k[0]}/{k[2]}" for k in o if k not in n]
             out += [f"object added: {k[0]}/{k[2]}" for k in n if k not in o]
             keys = lambda d: sorted(set(d.get("data", {}) | d.get("stringData", {})))
-            out += [f"{k[0]}/{k[2]} changes (nothing may)" for k in o if k in n and k[0] != "Secret" and o[k] != n[k]]
+            def same(k):
+                if k[0] == "Alert" and k[2] in PAUSE_ALERTS:   # NEW_V's one change: the where, nothing else of the Alert
+                    strip = lambda d: {**d, "spec": {a: b for a, b in d["spec"].items() if a != "where"}}
+                    return strip(o[k]) == strip(n[k])
+                return o[k] == n[k]
+            out += [f"{k[0]}/{k[2]} changes (nothing may)" for k in o if k in n and k[0] != "Secret" and not same(k)]
             out += [f"Secret {k[2]} gained or lost a key" for k in o if k in n and k[0] == "Secret" and keys(o[k]) != keys(n[k])]
             return out
 
@@ -270,6 +277,16 @@ def main():
             check(sorted(o) == sorted(n), f"{tier}: the same objects, none added or removed (the Secret keys include namespace)")
             check(by_key(o_d)[CH] == by_key(n_d)[CH], f"{tier}: the ClickHouseCluster is identical to {OLD_V}'s")
             check(claim_problems(o_d, n_d) == [], f"{tier}: the renders are the same by {NEW_V}'s claim ({claim_problems(o_d, n_d)})")
+        for tier, (o_d, n_d) in renders.items():
+            o, n = by_key(o_d), by_key(n_d)
+            moved = sorted(k[2] for k in o if k in n and k[0] == "Alert" and o[k] != n[k])
+            check(moved == sorted(PAUSE_ALERTS), f"{tier}: the Alerts whose render changed are exactly the three definition alerts ({moved})")
+            for nm in PAUSE_ALERTS:
+                w_o = [v for k, v in o.items() if k[0] == "Alert" and k[2] == nm][0]["spec"]["where"]
+                w_n = [v for k, v in n.items() if k[0] == "Alert" and k[2] == nm][0]["spec"]["where"]
+                want = 2 if nm == PAUSE_ALERTS[1] else 1
+                check(w_n.count("'ReconcilePaused'") == 2 * want and "NOT_PAUSED" not in w_n and "ReconcilePaused" not in w_o,
+                      f"{tier}: {nm} gains the pause witness {want} time(s), no token left")
         o_ext, n_ext = renders["extended"]
 
         def mutate(fn):
@@ -288,6 +305,8 @@ def main():
         one("an extra change in the ClickHouseCluster (a replica count)", mutate(lambda sp: sp.update(replicas=sp.get("replicas", 1) + 1)), "changes (nothing may)")
         one("an extra change in a Deployment", [({**d, "spec": {**d["spec"], "replicas": 9}} if d["kind"] == "Deployment" else d) for d in n_ext], "changes (nothing may)")
         one("a planted object", json.loads(json.dumps(n_ext)) + [{"kind": "ConfigMap", "metadata": {"name": "planted", "namespace": "x"}}], "object added: ConfigMap/planted")
+        one("another Alert's where changed", [({**d, "spec": {**d["spec"], "where": d["spec"]["where"] + " AND 1"}} if d["kind"] == "Alert" and d["metadata"]["name"] == "sre-app-panic" else d) for d in n_ext], "Alert/sre-app-panic changes")
+        one("a definition alert's threshold changed", [({**d, "spec": {**d["spec"], "threshold": 9}} if d["kind"] == "Alert" and d["metadata"]["name"] == PAUSE_ALERTS[0] else d) for d in n_ext], f"Alert/{PAUSE_ALERTS[0]} changes")
         one("a removed Alert", [d for d in n_ext if not (d["kind"] == "Alert" and d["metadata"]["name"] == "sre-app-panic")], "object removed: Alert/sre-app-panic")
         one("the sandbox endpoint Secret moved to another namespace", [({**d, "metadata": {**d["metadata"], "namespace": "elsewhere"}} if d["kind"] == "Secret" and d["metadata"]["name"] == "clickhouse-sandbox-endpoint" else d) for d in n_ext], "object added: Secret/clickhouse-sandbox-endpoint")
 
