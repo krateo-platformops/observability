@@ -795,6 +795,20 @@ object trimmed to `metadata.name`, `namespace`, `generation` and `status.observe
 `tests/definition-alerts-docker.py` runs every other default log Alert over 553 rows of definitions and
 asserts 0. Roll the collector first: on an older one no row carries the tag and both alerts are silent.
 
+**A paused definition pages nothing from these three alerts (0.1.93).** Annotation `krateo.io/paused` is deliberate, so the
+three `where` clauses leave out a row whose conditions hold a pause witness, defined once in
+`templates/default-alerts.yaml` (the token `%NOT_PAUSED%` in values). The witness is exactly two
+triples of `status.conditions` (type, status, reason): `Synced`/`False`/`ReconcilePaused`, which a paused definition shows today
+(read at core-provider 2.13.163) while its Ready is not rewritten and keeps whatever it had (a failed reason,
+`Creating`, any); and, from core-provider 2.13.164, `Ready`/`Unknown`/`ReconcilePaused` when a spec change is pending.
+`ReconcileGracefullyPaused` is a composition reason and is not a witness. While paused, `observedGeneration` is
+not stamped, so the stuck alert would see a lagging generation: its subquery leaves the paused rows out as well, so
+right after an unpause the rows collected while paused do not fire it at once, and a definition needs 25 minutes or
+more of unpaused, unobserved pulls. Known edge, not handled: after an unpause the converging-too-long alert reads
+Ready's original `lastTransitionTime`, so a definition paused while `Creating` for longer than its bound can fire on
+its first unpaused pull if it is still `Creating`. Run in `tests/definition-alerts-docker.py` (paused, 2.13.164
+witness, negative control without the pause, and the unpause case).
+
 **`sre-krateo-definition-not-ready`** (above 0, 15m: any row). The reason sets are (status, reason)
 pairs, as core-provider's table gives them at 2.13.136: healthy `True`/{`Available`, `ScaledToZero`,
 `UpdateWithheldByPolicy`}, converging `False`/{`Creating`, `Deleting`}, unevaluated

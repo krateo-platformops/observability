@@ -591,7 +591,8 @@ type: application
 # the sizing sum is the same (5 writers x 1500 x 2 = 15000, default 30000). The render is byte-identical to 0.1.89's. No values key added or removed.
 # 0.1.91: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
 # 0.1.92: comment text only. The reason-set comments in values.yaml list core-provider's CompositionDefinition table at 2.13.162: NotObserved is converging (it was unevaluated) and five failed reasons are new (ChartUnreadable, ControllerNotRunning, ControllerRolloutFailed, ScaledToZeroUndeclared, ServedVersionRefused). The alerts need no change: the not-ready alert fires on any non-True pair outside the converging ones, and NotObserved stays in definitionConvergenceBounds at 15 minutes. The render is byte-identical to 0.1.91's. No values key added or removed.
-version: 0.1.92
+# 0.1.93: a paused CompositionDefinition (Synced False ReconcilePaused, or from core-provider 2.13.164 Ready Unknown ReconcilePaused) is left out of sre-krateo-definition-not-ready, sre-krateo-definition-stuck-converging (outer where and subquery) and sre-krateo-definition-converging-too-long. The three where clauses hold one token that default-alerts.yaml replaces with the witness. The rendered where of those three alerts changes; no other object does. No values key added or removed. Known edge: after an unpause, converging-too-long reads Ready's original lastTransitionTime, so a definition paused while Creating past its bound can fire on its first unpaused pull if still Creating.
+version: 0.1.93
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

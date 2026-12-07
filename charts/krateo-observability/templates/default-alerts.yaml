@@ -54,7 +54,13 @@ spec:
          one term per reason (map order is by key): that reason, that status, a lastTransitionTime
          older than its minutes. The reason and status are matched to a plain word before they are
          put in SQL. */}}
-  {{- $where := .where }}
+  {{- /* The pause witness, once, for the three CompositionDefinition alerts: a where that holds the token
+         %NOT_PAUSED% (values.yaml) gets this term in its place, wherever the token stands (the stuck
+         alert holds it twice, outer where and subquery). A paused definition is the one with a Synced
+         False ReconcilePaused (core-provider up to 2.13.163) or a Ready Unknown ReconcilePaused (from
+         2.13.164). Exactly those two triples. */}}
+  {{- $notPaused := "NOT arrayExists(c -> (JSONExtractString(c, 'type') = 'Synced' AND JSONExtractString(c, 'status') = 'False' AND JSONExtractString(c, 'reason') = 'ReconcilePaused') OR (JSONExtractString(c, 'type') = 'Ready' AND JSONExtractString(c, 'status') = 'Unknown' AND JSONExtractString(c, 'reason') = 'ReconcilePaused'), JSONExtractArrayRaw(Body, 'status', 'conditions'))" }}
+  {{- $where := (.where | default "") | replace "%NOT_PAUSED%" $notPaused }}
   {{- if .withConvergenceBounds }}
   {{- $terms := list }}
   {{- range $reason, $b := $.Values.defaultAlerts.definitionConvergenceBounds }}

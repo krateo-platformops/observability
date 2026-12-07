@@ -43,6 +43,13 @@ metadata.name, namespace, generation and status.observedGeneration, conditions.
          not the stuck alert's; with generation lagging for 30 minutes it is the stuck alert's and not
          this one's
          one place: raising Creating's bound in the values changes that term of the where and no other
+   paused (0.1.93)
+     (p) for each of the three alerts: Synced False ReconcilePaused beside a failed Ready, a lagging generation held
+         30 minutes, or Creating past its bound does not fire; the same with Ready Unknown ReconcilePaused
+         (core-provider 2.13.164) does not; the identical rows without the pause condition fire (control); a
+         Synced False with another reason, Synced True ReconcilePaused, Ready False ReconcilePaused and
+         ReconcileGracefullyPaused are not witnesses; unpause: 30 minutes of paused unequal rows then 1 unpaused
+         unequal row does not fire the stuck alert, and 6 unpaused ones do
    leak  every other Alert's where (both tiers), over the rows of 79 definitions (some failed), counts 0
          (but the ones that count every row, `where: ''`)
    runbooks  both runbooks' first query runs and names the definition
@@ -415,6 +422,62 @@ def main():
         # alerts, count a definition's row in one alert only.
         db.load(agree)
         check(db.count(nr) == 0, "(f) the not-Ready alert does not count a Creating definition either")
+
+        # (p) paused (0.1.93): a paused definition pages nothing from the three alerts. The witness is a
+        # condition (Synced, False, ReconcilePaused) (core-provider up to 2.13.163, Ready untouched) or
+        # (Ready, Unknown, ReconcilePaused) (from 2.13.164), exactly those two triples.
+        def paused_now(ready_conds):          # 2.13.163: Ready as it was, Synced False ReconcilePaused
+            return ready_conds[:1] + [cond("Synced", "False", "ReconcilePaused")]
+
+        def paused_164(since=None):           # 2.13.164: Ready Unknown ReconcilePaused (a spec change is pending)
+            c = cond("Ready", "Unknown", "ReconcilePaused")
+            if since is not None:
+                c["lastTransitionTime"] = (now - dt.timedelta(minutes=since)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            return [c, cond("Synced", "False", "ReconcilePaused")]
+
+        def verdict(rows, alert_where, label, want):
+            db.load(rows)
+            n = db.count(alert_where)
+            check((n >= 1) == want, f"(p) {label}: {n} rows, {'fires' if n else 'does not fire'}"
+                  + ("" if (n >= 1) == want else f", want {'fires' if want else 'silent'}"))
+
+        failed_ready = ready("False", "ValuesSchemaMissing")
+        # not Ready
+        verdict([row(t, "alpha", paused_now(failed_ready)) for t in three], nr, "not-Ready: failed Ready, Synced False ReconcilePaused", False)
+        verdict([row(t, "alpha", paused_164()) for t in three], nr, "not-Ready: Ready Unknown ReconcilePaused (2.13.164)", False)
+        verdict([row(t, "alpha", failed_ready) for t in three], nr, "not-Ready control: the same failed Ready without the pause condition", True)
+        verdict([row(t, "alpha", [cond("Ready", "Unknown", "SomethingElse"), cond("Synced", "False", "ReconcilePaused")]) for t in three], nr,
+                "not-Ready: an unlisted Ready Unknown beside the Synced witness is still paused", False)
+        verdict([row(t, "alpha", [cond("Ready", "Unknown", "SomethingElse")]) for t in three], nr, "not-Ready control: Ready Unknown with another reason fires", True)
+        verdict([row(t, "alpha", failed_ready[:1] + [cond("Synced", "False", "ReconcileError")]) for t in three], nr, "not-Ready: Synced False with another reason is not a pause", True)
+        verdict([row(t, "alpha", failed_ready[:1] + [cond("Synced", "True", "ReconcilePaused")]) for t in three], nr, "not-Ready: Synced True ReconcilePaused is not a pause", True)
+        verdict([row(t, "alpha", [cond("Ready", "False", "ReconcilePaused"), cond("Synced", "True", "ReconcileSuccess")]) for t in three], nr, "not-Ready: Ready False ReconcilePaused is not the witness", True)
+        verdict([row(t, "alpha", failed_ready[:1] + [cond("Synced", "False", "ReconcileGracefullyPaused")]) for t in three], nr, "not-Ready: ReconcileGracefullyPaused is not a definition witness", True)
+        verdict([row(t, "alpha", paused_now(failed_ready)) for t in three] + [row(t, "beta", failed_ready) for t in three], nr, "not-Ready: a paused definition beside an unpaused failed one", True)
+        # stuck
+        verdict([row(t, "alpha", paused_now(failed_ready), generation=3, observed=2) for t in pulls(now, 30)], st, "stuck: generation != observedGeneration for 30 minutes, Synced False ReconcilePaused", False)
+        verdict([row(t, "alpha", paused_164(), generation=3, observed=2) for t in pulls(now, 30)], st, "stuck: the same with Ready Unknown ReconcilePaused (2.13.164)", False)
+        verdict([row(t, "alpha", failed_ready, generation=3, observed=2) for t in pulls(now, 30)], st, "stuck control: the identical rows without the pause condition", True)
+        ts = pulls(now, 30)
+        verdict([row(t, "alpha", paused_now(ok), generation=3, observed=2) for t in ts[1:]] + [row(ts[0], "alpha", ok, generation=3, observed=2)], st,
+                "stuck unpause: 30 minutes paused unequal, then 1 unpaused unequal pull", False)
+        verdict([row(t, "alpha", paused_164(), generation=3, observed=2) for t in ts[1:]] + [row(ts[0], "alpha", ok, generation=3, observed=2)], st,
+                "stuck unpause: the same paused with the 2.13.164 witness", False)
+        verdict([row(t, "alpha", paused_now(ok), generation=3, observed=2) for t in ts[6:]] + [row(t, "alpha", ok, generation=3, observed=2) for t in ts[:6]], st,
+                "stuck unpause control: 6 unpaused unequal pulls (25 minutes) after the pause fire", True)
+        verdict([row(t, "alpha", paused_now(ok), generation=3, observed=2) for t in ts] + [row(t, "beta", ok, generation=3, observed=2) for t in ts], st,
+                "stuck: a paused definition beside an unpaused one, the unpaused one fires", True)
+        db.load([row(t, "alpha", paused_now(ok), generation=3, observed=2) for t in ts] + [row(t, "beta", ok, generation=3, observed=2) for t in ts])
+        names = ch(db.port, f"SELECT DISTINCT JSONExtractString(Body, 'metadata', 'name') FROM otel_logs WHERE ({st}) AND Timestamp >= now() - {WINDOW}").split()
+        check(names == ["beta"], f"(p) stuck: only the unpaused definition is counted ({names})")
+        # converging too long
+        verdict([row(t, "alpha", paused_now(ready_since("False", "Creating", now, 40))) for t in pulls(now, 10)], tl, "converging: Creating since 40 minutes, Synced False ReconcilePaused", False)
+        verdict([row(t, "alpha", paused_164(40)) for t in pulls(now, 10)], tl, "converging: Ready Unknown ReconcilePaused since 40 minutes (2.13.164)", False)
+        verdict([row(t, "alpha", ready_since("Unknown", "NotObserved", now, 40)[:1] + [cond("Ready", "Unknown", "ReconcilePaused")]) for t in pulls(now, 10)], tl,
+                "converging: NotObserved since 40 minutes beside a Ready Unknown ReconcilePaused (the second triple alone silences)", False)
+        verdict([row(t, "alpha", ready_since("False", "Creating", now, 40)) for t in pulls(now, 10)], tl, "converging control: the identical Creating rows without the pause condition", True)
+        verdict([row(t, "alpha", ready_since("Unknown", "NotObserved", now, 40)) for t in pulls(now, 10)], tl, "converging control: NotObserved since 40 minutes without the pause condition", True)
+        verdict([row(t, "alpha", paused_now(ready_since("False", "Deleting", now, 200))) for t in pulls(now, 10)], tl, "converging: Deleting since 200 minutes, paused", False)
 
         # leak: the rows of 79 definitions, some failed and some stuck, against every other log Alert
         rows = []

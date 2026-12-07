@@ -524,6 +524,21 @@ defaultAlerts:
       thresholdType: above
       interval: 15m
       description: A Krateo provider cannot connect to the system it manages, often because of expired credentials.
+    # A PAUSED definition pages nothing from these three alerts (the three where clauses hold the token
+    # %NOT_PAUSED%, which templates/default-alerts.yaml replaces with one NOT arrayExists term, so the
+    # witness is defined once). core-provider's pause witness is a condition in status.conditions with
+    # (type Synced, status False, reason ReconcilePaused), which a paused definition shows today
+    # (read at 2.13.163) while its Ready is NOT rewritten and keeps whatever it had, and, from
+    # core-provider 2.13.164, also (type Ready, status Unknown, reason ReconcilePaused) once a spec
+    # change is pending. Exactly those two triples. A pause is deliberate, so a failed Ready, a long
+    # Creating, or a generation that lags (observedGeneration is not stamped while paused) held under it
+    # is not an incident. The stuck alert leaves the paused rows out of its subquery too: otherwise,
+    # right after an unpause, the unequal rows collected while paused would fire it at once; with them
+    # out, a definition needs 25 minutes or more of unpaused, unobserved pulls. Known edge, not handled:
+    # after an unpause, the converging-too-long alert reads Ready's original lastTransitionTime, so a
+    # definition paused while Creating for longer than its bound can fire on its first unpaused pull if
+    # it is still Creating.
+    #
     # Ready is read from the object, by pull (otel-collector-deployment 0.3.25, one row per
     # CompositionDefinition every 5 minutes): core-provider writes a failed Ready as a successful
     # reconcile, so no Kubernetes Event says it and none says it cleared. The rows are told apart by
@@ -560,7 +575,7 @@ defaultAlerts:
     - name: sre-krateo-definition-not-ready
       tier: core
       displayName: Krateo — CompositionDefinition not Ready
-      where: ResourceAttributes['telemetry.source'] = 'k8s-objects' AND LogAttributes['k8s.resource.name'] = 'compositiondefinitions' AND arrayExists(c -> JSONExtractString(c, 'type') = 'Ready' AND JSONExtractString(c, 'status') != 'True' AND (JSONExtractString(c, 'status'), JSONExtractString(c, 'reason')) NOT IN (('False', 'Creating'), ('False', 'Deleting'), ('Unknown', 'NotObserved')), JSONExtractArrayRaw(Body, 'status', 'conditions'))
+      where: ResourceAttributes['telemetry.source'] = 'k8s-objects' AND LogAttributes['k8s.resource.name'] = 'compositiondefinitions' AND %NOT_PAUSED% AND arrayExists(c -> JSONExtractString(c, 'type') = 'Ready' AND JSONExtractString(c, 'status') != 'True' AND (JSONExtractString(c, 'status'), JSONExtractString(c, 'reason')) NOT IN (('False', 'Creating'), ('False', 'Deleting'), ('Unknown', 'NotObserved')), JSONExtractArrayRaw(Body, 'status', 'conditions'))
       threshold: 1
       thresholdType: above
       interval: 15m
@@ -584,7 +599,7 @@ defaultAlerts:
     - name: sre-krateo-definition-stuck-converging
       tier: core
       displayName: Krateo — CompositionDefinition not converging
-      where: ResourceAttributes['telemetry.source'] = 'k8s-objects' AND LogAttributes['k8s.resource.name'] = 'compositiondefinitions' AND JSONHas(Body, 'status', 'observedGeneration') AND JSONExtractInt(Body, 'metadata', 'generation') != JSONExtractInt(Body, 'status', 'observedGeneration') AND (JSONExtractString(Body, 'metadata', 'namespace'), JSONExtractString(Body, 'metadata', 'name')) IN (SELECT JSONExtractString(Body, 'metadata', 'namespace'), JSONExtractString(Body, 'metadata', 'name') FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = 'k8s-objects' AND LogAttributes['k8s.resource.name'] = 'compositiondefinitions' AND Timestamp >= now() - INTERVAL 35 MINUTE GROUP BY JSONExtractString(Body, 'metadata', 'namespace'), JSONExtractString(Body, 'metadata', 'name') HAVING countIf(JSONHas(Body, 'status', 'observedGeneration') AND JSONExtractInt(Body, 'metadata', 'generation') != JSONExtractInt(Body, 'status', 'observedGeneration')) >= 6 AND countIf(JSONHas(Body, 'status', 'observedGeneration') AND JSONExtractInt(Body, 'metadata', 'generation') = JSONExtractInt(Body, 'status', 'observedGeneration')) = 0)
+      where: ResourceAttributes['telemetry.source'] = 'k8s-objects' AND LogAttributes['k8s.resource.name'] = 'compositiondefinitions' AND %NOT_PAUSED% AND JSONHas(Body, 'status', 'observedGeneration') AND JSONExtractInt(Body, 'metadata', 'generation') != JSONExtractInt(Body, 'status', 'observedGeneration') AND (JSONExtractString(Body, 'metadata', 'namespace'), JSONExtractString(Body, 'metadata', 'name')) IN (SELECT JSONExtractString(Body, 'metadata', 'namespace'), JSONExtractString(Body, 'metadata', 'name') FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = 'k8s-objects' AND LogAttributes['k8s.resource.name'] = 'compositiondefinitions' AND %NOT_PAUSED% AND Timestamp >= now() - INTERVAL 35 MINUTE GROUP BY JSONExtractString(Body, 'metadata', 'namespace'), JSONExtractString(Body, 'metadata', 'name') HAVING countIf(JSONHas(Body, 'status', 'observedGeneration') AND JSONExtractInt(Body, 'metadata', 'generation') != JSONExtractInt(Body, 'status', 'observedGeneration')) >= 6 AND countIf(JSONHas(Body, 'status', 'observedGeneration') AND JSONExtractInt(Body, 'metadata', 'generation') = JSONExtractInt(Body, 'status', 'observedGeneration')) = 0)
       threshold: 1
       thresholdType: above
       interval: 15m
@@ -607,7 +622,7 @@ defaultAlerts:
       tier: core
       displayName: Krateo — CompositionDefinition converging too long
       withConvergenceBounds: true
-      where: ResourceAttributes['telemetry.source'] = 'k8s-objects' AND LogAttributes['k8s.resource.name'] = 'compositiondefinitions' AND NOT (JSONHas(Body, 'status', 'observedGeneration') AND JSONExtractInt(Body, 'metadata', 'generation') != JSONExtractInt(Body, 'status', 'observedGeneration'))
+      where: ResourceAttributes['telemetry.source'] = 'k8s-objects' AND LogAttributes['k8s.resource.name'] = 'compositiondefinitions' AND %NOT_PAUSED% AND NOT (JSONHas(Body, 'status', 'observedGeneration') AND JSONExtractInt(Body, 'metadata', 'generation') != JSONExtractInt(Body, 'status', 'observedGeneration'))
       threshold: 1
       thresholdType: above
       interval: 15m
