@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.71: default Alert and Metric labels; 0.1.85: gateway-writer, sandbox-reader and GET /sandbox-verdict).
+"""Render checks for the clickstack subchart as krateo-observability wraps it (0.1.65: clickstack 3.8.0; 0.1.67: the dashboard provisioner, confined; 0.1.70: memory limits and one logger; 0.1.71: default Alert and Metric labels; 0.1.85: gateway-writer, sandbox-reader and GET /sandbox-verdict; 0.1.94: the schema names the keys clickstack 3.8.0 reads).
 
 Run: python3 tests/clickstack-render.py [CHART_DIR] [--old OLD_CHART_DIR]
      CHART_DIR defaults to charts/krateo-observability. Needs helm and PyYAML, and the chart's
@@ -33,12 +33,18 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release (0.1.92), release 0.1.93's claim: the render is the previous one's except the `where` of the three CompositionDefinition alerts (the pause witness), the ClickHouseCluster identical, no object added or removed, no Secret key gained or lost (Secret
+  6. With --old: against the previous release (0.1.93), release 0.1.94's claim: the render is the previous one's, every object identical (a schema-only change), the ClickHouseCluster too, no Secret key gained or lost (Secret
      values are generated per render). Controls: a user added, a grant changed, a replica change, a Deployment change, a planted object, a
      removed Alert, a Secret moved to another namespace. The step that runs it names the old commit.
   7. sandboxVerdict.endpointSecret.namespace (0.1.88): the default renders clickhouse-sandbox-endpoint in the release namespace; a set
      namespace renders exactly one copy there, with sandbox-reader's password from the same render, sandbox-reader and
      clickhouse-portal-endpoint unchanged, no Namespace created; an invalid namespace fails the schema.
+  8. values.schema.json names the keys clickstack 3.8.0 reads (0.1.94). clickhouse.image, clickhouse.persistence and
+     clickhouse.resources (which 3.8.0 refuses) are not declared; the keys it does read are
+     (clickhouse.cluster.spec.dataVolumeClaimSpec.resources.requests.storage, containerTemplate.resources and
+     containerTemplate.image.tag, clickstack.deployment.readinessProbe), with bounds that reject a bad value; the
+     default values.yaml validates; a values file that sets clickhouse.persistence fails the render with 3.8.0's
+     removed-key message. clickstack.hyperdx.deployment stays declared: 3.8.0 still reads that deprecated key.
 """
 import argparse
 import json
@@ -50,9 +56,9 @@ import sys
 import yaml
 
 APP_TAG = "2.46.0"
-OLD_V, NEW_V = "0.1.92", "0.1.93"
-# 0.1.93: the three CompositionDefinition alerts leave out a paused definition; only their spec.where changes.
-PAUSE_ALERTS = ("sre-krateo-definition-not-ready", "sre-krateo-definition-stuck-converging", "sre-krateo-definition-converging-too-long")
+OLD_V, NEW_V = "0.1.93", "0.1.94"
+# 0.1.94 changes values.schema.json only: the render is the previous release's, byte for byte in every object.
+DEF_ALERT = "sre-krateo-definition-not-ready"
 CH_KEY = ("ClickHouseCluster", "", "krateo-clickstack-clickhouse")
 failures = []
 
@@ -247,7 +253,7 @@ def main():
         CH = ("ClickHouseCluster", "", "krateo-clickstack-clickhouse")
 
         def claim_problems(o_docs, n_docs):
-            """Release NEW_V's whole claim, at the default values: the render is the previous release's. No object added or removed, no object
+            """Release NEW_V's whole claim, at the default and extended values: the render is the previous release's. No object added or removed, no object
             changed (the ClickHouseCluster spec included: sandboxVerdict.endpointSecret.namespace is not read by it), every Secret has the same
             keys and the same namespace (a Secret's values are generated at every render, so only keys and place are compared)."""
             out = []
@@ -256,9 +262,6 @@ def main():
             out += [f"object added: {k[0]}/{k[2]}" for k in n if k not in o]
             keys = lambda d: sorted(set(d.get("data", {}) | d.get("stringData", {})))
             def same(k):
-                if k[0] == "Alert" and k[2] in PAUSE_ALERTS:   # NEW_V's one change: the where, nothing else of the Alert
-                    strip = lambda d: {**d, "spec": {a: b for a, b in d["spec"].items() if a != "where"}}
-                    return strip(o[k]) == strip(n[k])
                 return o[k] == n[k]
             out += [f"{k[0]}/{k[2]} changes (nothing may)" for k in o if k in n and k[0] != "Secret" and not same(k)]
             out += [f"Secret {k[2]} gained or lost a key" for k in o if k in n and k[0] == "Secret" and keys(o[k]) != keys(n[k])]
@@ -277,16 +280,6 @@ def main():
             check(sorted(o) == sorted(n), f"{tier}: the same objects, none added or removed (the Secret keys include namespace)")
             check(by_key(o_d)[CH] == by_key(n_d)[CH], f"{tier}: the ClickHouseCluster is identical to {OLD_V}'s")
             check(claim_problems(o_d, n_d) == [], f"{tier}: the renders are the same by {NEW_V}'s claim ({claim_problems(o_d, n_d)})")
-        for tier, (o_d, n_d) in renders.items():
-            o, n = by_key(o_d), by_key(n_d)
-            moved = sorted(k[2] for k in o if k in n and k[0] == "Alert" and o[k] != n[k])
-            check(moved == sorted(PAUSE_ALERTS), f"{tier}: the Alerts whose render changed are exactly the three definition alerts ({moved})")
-            for nm in PAUSE_ALERTS:
-                w_o = [v for k, v in o.items() if k[0] == "Alert" and k[2] == nm][0]["spec"]["where"]
-                w_n = [v for k, v in n.items() if k[0] == "Alert" and k[2] == nm][0]["spec"]["where"]
-                want = 2 if nm == PAUSE_ALERTS[1] else 1
-                check(w_n.count("'ReconcilePaused'") == 2 * want and "NOT_PAUSED" not in w_n and "ReconcilePaused" not in w_o,
-                      f"{tier}: {nm} gains the pause witness {want} time(s), no token left")
         o_ext, n_ext = renders["extended"]
 
         def mutate(fn):
@@ -306,7 +299,7 @@ def main():
         one("an extra change in a Deployment", [({**d, "spec": {**d["spec"], "replicas": 9}} if d["kind"] == "Deployment" else d) for d in n_ext], "changes (nothing may)")
         one("a planted object", json.loads(json.dumps(n_ext)) + [{"kind": "ConfigMap", "metadata": {"name": "planted", "namespace": "x"}}], "object added: ConfigMap/planted")
         one("another Alert's where changed", [({**d, "spec": {**d["spec"], "where": d["spec"]["where"] + " AND 1"}} if d["kind"] == "Alert" and d["metadata"]["name"] == "sre-app-panic" else d) for d in n_ext], "Alert/sre-app-panic changes")
-        one("a definition alert's threshold changed", [({**d, "spec": {**d["spec"], "threshold": 9}} if d["kind"] == "Alert" and d["metadata"]["name"] == PAUSE_ALERTS[0] else d) for d in n_ext], f"Alert/{PAUSE_ALERTS[0]} changes")
+        one("a definition alert's threshold changed", [({**d, "spec": {**d["spec"], "threshold": 9}} if d["kind"] == "Alert" and d["metadata"]["name"] == DEF_ALERT else d) for d in n_ext], f"Alert/{DEF_ALERT} changes")
         one("a removed Alert", [d for d in n_ext if not (d["kind"] == "Alert" and d["metadata"]["name"] == "sre-app-panic")], "object removed: Alert/sre-app-panic")
         one("the sandbox endpoint Secret moved to another namespace", [({**d, "metadata": {**d["metadata"], "namespace": "elsewhere"}} if d["kind"] == "Secret" and d["metadata"]["name"] == "clickhouse-sandbox-endpoint" else d) for d in n_ext], "object added: Secret/clickhouse-sandbox-endpoint")
 
@@ -339,6 +332,37 @@ def main():
         check(rc != 0 and "sandboxVerdict/endpointSecret/namespace" in err, f"namespace={bad[:20]!r} fails the schema")
     rc, _, err = helm_template(chart, "sandboxVerdict.endpointSecret.namespace=")
     check(rc == 0, "an empty namespace is valid")
+
+    # 8. the schema and the keys clickstack 3.8.0 reads (0.1.94)
+    print("\n== 8. values.schema.json and the keys clickstack 3.8.0 reads")
+    schema = json.loads((chart / "values.schema.json").read_text())
+    cs = schema["properties"]["clickstack"]["properties"]
+    for stale in ("image", "persistence", "resources"):
+        check(stale not in cs["clickhouse"]["properties"], f"clickstack.clickhouse.{stale} is not declared (3.8.0 refuses it)")
+    check("deployment" in cs["hyperdx"]["properties"] and "deprecated" in cs["hyperdx"]["properties"]["deployment"].get("description", ""),
+          "clickstack.hyperdx.deployment stays declared, described as the deprecated key 3.8.0 still reads")
+    spec_ = cs["clickhouse"]["properties"]["cluster"]["properties"]["spec"]["properties"]
+    check("storage" in spec_["dataVolumeClaimSpec"]["properties"]["resources"]["properties"]["requests"]["properties"], "declared: clickhouse.cluster.spec.dataVolumeClaimSpec.resources.requests.storage")
+    check("resources" in spec_["containerTemplate"]["properties"], "declared: clickhouse.cluster.spec.containerTemplate.resources")
+    check("tag" in spec_["containerTemplate"]["properties"]["image"]["properties"], "declared: clickhouse.cluster.spec.containerTemplate.image.tag")
+    check("readinessProbe" in cs["clickstack"]["properties"]["deployment"]["properties"], "declared: clickstack.clickstack.deployment.readinessProbe")
+    rc, _, err = helm_template(chart)
+    check(rc == 0, "the default values.yaml validates against the schema" + ("" if rc == 0 else f": {err[:300]}"))
+    rc, _, err = helm_template(chart, "clickstack.clickhouse.persistence.size=1Gi")
+    check(rc != 0 and "no longer read" in err and "clickhouse.persistence" in err, "clickhouse.persistence set: the render fails with 3.8.0's removed-key message")
+    for s, where in (("clickstack.clickhouse.cluster.spec.dataVolumeClaimSpec.resources.requests.storage=big", "storage"),
+                     ("clickstack.clickhouse.cluster.spec.containerTemplate.image.tag=", "tag"),
+                     ("clickstack.clickstack.deployment.readinessProbe.periodSeconds=0", "periodSeconds"),
+                     ("clickstack.clickstack.deployment.readinessProbe.enabled=yes", "enabled")):
+        rc, _, err = helm_template(chart, s)
+        check(rc != 0 and where in err, f"--set {s}: the schema refuses it")
+    rc, ok_docs, err = helm_template(chart, "clickstack.clickstack.deployment.readinessProbe.periodSeconds=55",
+                                     "clickstack.clickhouse.cluster.spec.dataVolumeClaimSpec.resources.requests.storage=20Gi")
+    check(rc == 0, "a valid readinessProbe period and storage size render" + ("" if rc == 0 else f": {err[:300]}"))
+    if rc == 0:
+        app = next(d for d in ok_docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "krateo-clickstack")
+        check(app["spec"]["template"]["spec"]["containers"][0]["readinessProbe"]["periodSeconds"] == 55, "clickstack.clickstack.deployment.readinessProbe.periodSeconds reaches the HyperDX container")
+        check(spec(ok_docs, "ClickHouseCluster")["dataVolumeClaimSpec"]["resources"]["requests"]["storage"] == "20Gi", "the storage size reaches the ClickHouseCluster")
 
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0

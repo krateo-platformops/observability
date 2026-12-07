@@ -962,7 +962,10 @@ made at the gateway: agentgateway decides sampling when a request arrives, befor
   overwrite a published version.
 - **ClickHouse settings only count under `cluster.spec`.** Upstream clickstack ignores
   top-level `clickhouse.resources` / `clickhouse.image` / `clickhouse.persistence` /
-  `clickhouse.extraVolumes`. A top-level `resources:` is INERT and silently leaves
+  `clickhouse.extraVolumes` (clickstack 3.6.0 and later refuse the first three at render time, and the
+  schema no longer declares them; the keys it reads are `clickhouse.cluster.spec.dataVolumeClaimSpec`,
+  `containerTemplate.resources` and `containerTemplate.image.tag`, which the schema does declare).
+  Before 3.6.0 a top-level `resources:` was INERT and silently left
   ClickHouse at the operator default (~1Gi) → OOM; an `extraVolumes` ConfigMap mount is a
   dead object (why the `/events` handler moved into `settings.extraConfig` in `0.1.6`).
 - **Retention TTLs are load-bearing.** With no TTL the `otel_*` tables + `system.*` logs

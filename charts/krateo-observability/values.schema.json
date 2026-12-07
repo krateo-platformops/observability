@@ -114,46 +114,97 @@
             "enabled": {
               "type": "boolean"
             },
-            "image": {
-              "type": "string"
-            },
-            "persistence": {
+            "cluster": {
               "type": "object",
               "additionalProperties": true,
+              "description": "The ClickHouseCluster resource. clickstack 3.8.0 reads ClickHouse's image, resources and volume from here; the 1.x keys clickhouse.image, clickhouse.resources and clickhouse.persistence are refused by the render.",
               "properties": {
-                "enabled": {
-                  "type": "boolean"
-                },
-                "size": {
-                  "type": "string"
-                }
-              }
-            },
-            "resources": {
-              "type": "object",
-              "additionalProperties": true,
-              "properties": {
-                "limits": {
+                "spec": {
                   "type": "object",
                   "additionalProperties": true,
                   "properties": {
-                    "cpu": {
-                      "type": "string"
+                    "dataVolumeClaimSpec": {
+                      "type": "object",
+                      "additionalProperties": true,
+                      "properties": {
+                        "resources": {
+                          "type": "object",
+                          "additionalProperties": true,
+                          "properties": {
+                            "requests": {
+                              "type": "object",
+                              "additionalProperties": true,
+                              "properties": {
+                                "storage": {
+                                  "type": "string",
+                                  "pattern": "^[+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([KMGTPE]i?|[mkn]|[eE][+-]?[0-9]+)?$",
+                                  "description": "ClickHouse data volume size (the ClickHouseCluster's dataVolumeClaimSpec), a Kubernetes quantity such as 15Gi. Growing it on a live cluster needs a StorageClass with allowVolumeExpansion."
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
                     },
-                    "memory": {
-                      "type": "string"
-                    }
-                  }
-                },
-                "requests": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "properties": {
-                    "cpu": {
-                      "type": "string"
-                    },
-                    "memory": {
-                      "type": "string"
+                    "containerTemplate": {
+                      "type": "object",
+                      "additionalProperties": true,
+                      "properties": {
+                        "image": {
+                          "type": "object",
+                          "additionalProperties": true,
+                          "properties": {
+                            "tag": {
+                              "type": "string",
+                              "minLength": 1,
+                              "description": "ClickHouse server image tag. Keep it an exact version: the operator reads an empty tag as latest."
+                            }
+                          }
+                        },
+                        "resources": {
+                          "type": "object",
+                          "additionalProperties": true,
+                          "description": "ClickHouse server container requests and limits (cpu, memory).",
+                          "properties": {
+                            "requests": {
+                              "type": "object",
+                              "additionalProperties": true,
+                              "properties": {
+                                "cpu": {
+                                  "type": [
+                                    "string",
+                                    "integer"
+                                  ]
+                                },
+                                "memory": {
+                                  "type": [
+                                    "string",
+                                    "integer"
+                                  ]
+                                }
+                              }
+                            },
+                            "limits": {
+                              "type": "object",
+                              "additionalProperties": true,
+                              "properties": {
+                                "cpu": {
+                                  "type": [
+                                    "string",
+                                    "integer"
+                                  ]
+                                },
+                                "memory": {
+                                  "type": [
+                                    "string",
+                                    "integer"
+                                  ]
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
                     }
                   }
                 }
@@ -312,7 +363,8 @@
                     }
                   }
                 }
-              }
+              },
+              "description": "The deprecated hyperdx key, still read by clickstack 3.8.0: it is overlaid onto clickstack.clickstack, and where both set a field this one wins. Prefer clickstack.clickstack.deployment."
             }
           }
         },
@@ -329,6 +381,49 @@
               "properties": {
                 "size": {
                   "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "clickstack": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "clickstack 3.8.0's own key for what the deprecated hyperdx key holds (the HyperDX app).",
+          "properties": {
+            "deployment": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "readinessProbe": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "HyperDX app readiness probe (httpGet on the API port). Applied only when enabled is true.",
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "path": {
+                      "type": "string",
+                      "description": "HTTP path probed; the template defaults it to /ready."
+                    },
+                    "initialDelaySeconds": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "periodSeconds": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "timeoutSeconds": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "failureThreshold": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  }
                 }
               }
             }
