@@ -599,7 +599,12 @@ type: application
 # stays declared: 3.8.0 still reads that deprecated key (overlaid onto clickstack.clickstack). tests/clickstack-render.py section 8 holds it.
 # 0.1.95: comments and docs only; no template output change. The pause witness comments (default-alerts.yaml, values.yaml, docs/alerts.md, tests/definition-alerts-docker.py) now name the writer: provider-runtime's reconciler writes Synced False ReconcilePaused on every paused pass on every version, and from core-provider 2.13.164 (provider-runtime v1.31.0) also Ready Unknown ReconcilePaused when a spec change is pending. The render is byte-identical to 0.1.94's. No values key added or removed.
 # 0.1.96: comments and docs only; no template output change. The core-provider pin moves to 2.13.164 and hack/check-cd-ready-reasons.py learns the pause witness: a healthy Ready row whose status is not True (2.13.164: Unknown/ReconcilePaused) is accepted only when the where of sre-krateo-definition-not-ready holds %NOT_PAUSED% and the pair is a Ready triple of that token's expansion in templates/default-alerts.yaml. The reason-set comment in values.yaml lists the table at 2.13.164. The render is byte-identical to 0.1.95's. No values key added or removed.
-version: 0.1.96
+# 0.1.97: the provisioned HyperDX dashboard "CMP performance SLOs" gets a text tile first (full width, 3 high, markdown) saying the
+# portal's Observability -> SLOs tab (portal 1.8.281 and later, platform admins) is the primary view and the dashboard is the deep-dive.
+# HyperDX 2.46.0 accepts a markdown tile in a provisioned file (displayType markdown, builder form: source "", where "", select []).
+# The 12 SLI tiles are byte-identical (same statements, wrappers, titles, sizes); only their y moves down by 3. The dashboard has 13 tiles;
+# it is re-upserted by name on the next provisioner tick. docs/SLO.md says the same. No values key added or removed.
+version: 0.1.97
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

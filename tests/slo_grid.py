@@ -6,6 +6,12 @@ COLUMNS = 24
 MIN_HEIGHT = 6  # at 3 the legend showed and the plot area was a few pixels
 
 
+def is_text(t):
+    """A text tile (displayType markdown as HyperDX stores it, or kind MARKDOWN in the chart's tile list) draws
+    words, not a plot: it has no minimum height."""
+    return t.get("kind") == "MARKDOWN" or t.get("config", {}).get("displayType") == "markdown"
+
+
 def grid_problems(tiles):
     out = []
     for t in tiles:
@@ -14,7 +20,7 @@ def grid_problems(tiles):
             out.append(f"{t['id']}: x/y negative or w/h not positive ({x},{y},{w},{h})")
         if x + w > COLUMNS:
             out.append(f"{t['id']}: x+w = {x + w} exceeds the {COLUMNS}-column grid")
-        if h < MIN_HEIGHT:
+        if h < MIN_HEIGHT and not is_text(t):
             out.append(f"{t['id']}: h = {h} is under {MIN_HEIGHT}, too short to draw a chart")
     if tiles and max(t["x"] + t["w"] for t in tiles) != COLUMNS:
         out.append(f"the widest row ends at {max(t['x'] + t['w'] for t in tiles)}, not {COLUMNS}")

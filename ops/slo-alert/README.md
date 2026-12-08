@@ -64,10 +64,11 @@ Targets are **configuration, not code** — set them in `.env` (defaults below):
 
 ## Dashboards and alerts
 
-- **HyperDX dashboard of the CMP performance SLOs** (12 tiles) exists on krateo-057,
-  created through the HyperDX API; it is not shipped by a chart yet. A
-  reconciled, chart-shipped form is being proposed.
-- **Portal SLOs tab** on `/observability` is being designed by frontend.
+- **Portal SLOs tab** (Observability -> SLOs, portal 1.8.281 and later, platform admins) is the primary view of
+  the CMP SLOs. It sends the statements of `sli-span-metrics.sql` byte-exact (the portal vendors the file).
+- **HyperDX dashboard "CMP performance SLOs"**, the operators' deep-dive, is provisioned by the
+  krateo-observability chart: 13 tiles, the portal-pointer text tile plus the 12 SLI tiles
+  ([SLO.md](../../docs/SLO.md#dashboards)).
 - **SLO alerts**: the alert-provider Alerts `cmp-slo-*`, over the Metrics
   `slo-span-calls` and `slo-span-duration`, read the same span metrics.
   krateo-observability ships them from 0.1.52 (`defaultAlerts`, `defaultMetrics`;

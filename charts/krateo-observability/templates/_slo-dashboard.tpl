@@ -1,5 +1,6 @@
 {{- /*
-  The 12 tiles of the dashboard "CMP performance SLOs", in the order and pairing of the dashboard on
+  The 13 tiles of the dashboard "CMP performance SLOs": a text tile first (kind MARKDOWN, 24 wide, 3 high: it
+  points readers at the portal's SLOs tab, the primary view, and carries no query), then the 12 below, in the order and pairing of the dashboard on
   krateo-057, on HyperDX's 24-column grid (x, y, w, h in grid units; 12 columns drew the dashboard in the
   left half). A row is 8 high, the height at which a line chart draws a plot area (3 left only the legend);
   the last tile, a DIAGNOSTIC, is 6 because nothing sits below it. A DIAGNOSTIC tile above another row keeps
@@ -13,18 +14,19 @@
   what it drew before they existed.
 */ -}}
 {{- define "krateo-observability.sloTileList" -}}
-- {id: page-load-p95, kind: SERIES, cols: "ts, p95_ms", "x": 0, "y": 0, "w": 16, "h": 8, title: "Page load p95 (ms) — krateo.page.load (target 2 s)"}
-- {id: rum-attributes-dropped, kind: DIAGNOSTIC, "x": 16, "y": 0, "w": 8, "h": 8, title: "RUM attributes dropped by snowplow"}
-- {id: composition-open-p95, kind: SERIES, cols: "ts, p95_ms", "x": 0, "y": 8, "w": 8, "h": 8, title: "Composition open p95 (ms) (target 2 s)"}
-- {id: form-submit-p95, kind: SERIES, cols: "ts, p95_ms", "x": 8, "y": 8, "w": 8, "h": 8, title: "Form submit p95 (ms) (target 2 s)"}
-- {id: rum-spans-dropped-name, kind: DIAGNOSTIC, "x": 16, "y": 8, "w": 8, "h": 8, title: "RUM spans dropped for their NAME (a naming mistake if > 0)"}
-- {id: page-publish-p95, kind: SERIES, cols: "ts, p95_ms", "x": 0, "y": 16, "w": 8, "h": 8, title: "Page publish p95 (ms) (target 2 s)"}
-- {id: widget-fetch-failure-share, kind: SERIES, cols: "ts, failure_share", "x": 8, "y": 16, "w": 8, "h": 8, title: "Widget fetch failure share (5xx or no response; 4xx is not a failure)"}
-- {id: widget-fetch-4xx, kind: SERIES, "x": 16, "y": 16, "w": 8, "h": 8, title: "Widget fetch 4xx (shown, not counted as failures)"}
-- {id: api-p95, kind: SERIES, cols: "ts, p95_ms", "x": 0, "y": 24, "w": 12, "h": 8, title: "snowplow p95 (ms), all routes — Server spans (target 500 ms)"}
-- {id: api-failure-share, kind: SERIES, cols: "ts, failure_share", "x": 12, "y": 24, "w": 12, "h": 8, title: "snowplow failure share (5xx or no response)"}
-- {id: sli-spans-by-name, kind: SERIES, "x": 0, "y": 32, "w": 12, "h": 8, title: "SLI spans counted, by span name (the traffic behind every SLI)"}
-- {id: abandoned-share, kind: DIAGNOSTIC, "x": 12, "y": 32, "w": 12, "h": 6, title: "Abandoned share per action, from SAMPLED traces (a sudden fall with steady traffic = the flag broke)"}
+- {id: slo-portal-pointer, kind: MARKDOWN, "x": 0, "y": 0, "w": 24, "h": 3}
+- {id: page-load-p95, kind: SERIES, cols: "ts, p95_ms", "x": 0, "y": 3, "w": 16, "h": 8, title: "Page load p95 (ms) — krateo.page.load (target 2 s)"}
+- {id: rum-attributes-dropped, kind: DIAGNOSTIC, "x": 16, "y": 3, "w": 8, "h": 8, title: "RUM attributes dropped by snowplow"}
+- {id: composition-open-p95, kind: SERIES, cols: "ts, p95_ms", "x": 0, "y": 11, "w": 8, "h": 8, title: "Composition open p95 (ms) (target 2 s)"}
+- {id: form-submit-p95, kind: SERIES, cols: "ts, p95_ms", "x": 8, "y": 11, "w": 8, "h": 8, title: "Form submit p95 (ms) (target 2 s)"}
+- {id: rum-spans-dropped-name, kind: DIAGNOSTIC, "x": 16, "y": 11, "w": 8, "h": 8, title: "RUM spans dropped for their NAME (a naming mistake if > 0)"}
+- {id: page-publish-p95, kind: SERIES, cols: "ts, p95_ms", "x": 0, "y": 19, "w": 8, "h": 8, title: "Page publish p95 (ms) (target 2 s)"}
+- {id: widget-fetch-failure-share, kind: SERIES, cols: "ts, failure_share", "x": 8, "y": 19, "w": 8, "h": 8, title: "Widget fetch failure share (5xx or no response; 4xx is not a failure)"}
+- {id: widget-fetch-4xx, kind: SERIES, "x": 16, "y": 19, "w": 8, "h": 8, title: "Widget fetch 4xx (shown, not counted as failures)"}
+- {id: api-p95, kind: SERIES, cols: "ts, p95_ms", "x": 0, "y": 27, "w": 12, "h": 8, title: "snowplow p95 (ms), all routes — Server spans (target 500 ms)"}
+- {id: api-failure-share, kind: SERIES, cols: "ts, failure_share", "x": 12, "y": 27, "w": 12, "h": 8, title: "snowplow failure share (5xx or no response)"}
+- {id: sli-spans-by-name, kind: SERIES, "x": 0, "y": 35, "w": 12, "h": 8, title: "SLI spans counted, by span name (the traffic behind every SLI)"}
+- {id: abandoned-share, kind: DIAGNOSTIC, "x": 12, "y": 35, "w": 12, "h": 6, title: "Abandoned share per action, from SAMPLED traces (a sudden fall with steady traffic = the flag broke)"}
 {{- end -}}
 
 {{- /*
@@ -60,6 +62,15 @@
 {{- end -}}
 
 {{- /*
+  The text of the first tile. A markdown tile is a builder-form config (HyperDX app 2.46.0, common-utils
+  types.ts: displayType markdown, `markdown`, and the required source/where/select left empty, the shape
+  the external API stores for a markdown widget). No URL: the portal's address is per install.
+*/ -}}
+{{- define "krateo-observability.sloPortalPointer" -}}
+**Primary view: Krateo portal → Observability → SLOs** (platform admins). This dashboard is the deep-dive: same SLI definitions (ops/slo-alert/sli-span-metrics.sql), sliceable by any attribute.
+{{- end -}}
+
+{{- /*
   The dashboard file HyperDX's provisioner reads (DashboardWithoutIdSchema, common-utils types.ts at
   app 2.46.0). Raw SQL tiles (configType: sql) take no source: they name their tables, so the one
   variable they need is the CONNECTION, `$conn`, which savedFilterValues seeds by NAME (HyperDX resolves
@@ -68,9 +79,14 @@
 {{- define "krateo-observability.sloDashboardJSON" -}}
 {{- $tiles := list -}}
 {{- range $t := (include "krateo-observability.sloTileList" . | fromYamlArray) -}}
+{{- if eq $t.kind "MARKDOWN" -}}
+{{- $cfg := dict "displayType" "markdown" "markdown" (include "krateo-observability.sloPortalPointer" .) "source" "" "where" "" "select" (list) -}}
+{{- $tiles = append $tiles (dict "id" $t.id "x" $t.x "y" $t.y "w" $t.w "h" $t.h "config" $cfg) -}}
+{{- else -}}
 {{- $sql := include "krateo-observability.sloTileSQL" (dict "id" $t.id "kind" $t.kind "cols" ($t.cols | default "") "Files" $.Files) -}}
 {{- $cfg := dict "configType" "sql" "name" $t.title "displayType" "line" "connection" "$conn" "sqlTemplate" $sql -}}
 {{- $tiles = append $tiles (dict "id" $t.id "x" $t.x "y" $t.y "w" $t.w "h" $t.h "config" $cfg) -}}
+{{- end -}}
 {{- end -}}
 {{- $conn := dict "id" "conn" "type" "CONNECTION" "name" "ClickHouse connection" "variableName" "conn" "minSelections" 1 "maxSelections" 1 "isBroadcastEnabled" false "isVariableEnabled" true -}}
 {{- $saved := dict "type" "variable" "name" "conn" "values" (list .Values.sloDashboard.connection) -}}

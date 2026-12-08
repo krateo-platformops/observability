@@ -7,8 +7,8 @@ platform does), registers HyperDX's first admin and team (POST /api/register/pas
 alert-provider's bootstrap does), and checks:
 
   1. UPSERT. Within the provisioner's minute tick the dashboard "CMP performance SLOs" is in HyperDX's
-     MongoDB, provisioned: true, with the 12 tiles of the chart, raw SQL (configType sql) on the
-     connection variable `$conn`, the CONNECTION filter and its saved value naming the connection
+     MongoDB, provisioned: true, with the 13 tiles of the chart (a markdown tile first, then 12 raw
+     SQL tiles (configType sql) on the connection variable `$conn`), the CONNECTION filter and its saved value naming the connection
      "Local ClickHouse" (by name, no id), tags slo and cmp. It is written once (the log says "Created
      provisioned dashboard" once, not on later ticks) and two ticks later it is still one dashboard
      with the same tiles.
@@ -109,19 +109,24 @@ def main():
         d = got[0]
         check(len(got) == 1 and d.get("provisioned") is True, f"one dashboard, provisioned: true ({len(got)})")
         tiles = d["tiles"]
-        check(len(tiles) == 12 and all(t["config"].get("configType") == "sql" and t["config"].get("connection") == "$conn" for t in tiles),
-              f"12 tiles, all raw SQL on $conn ({len(tiles)})")
+        text, sli = tiles[0], tiles[1:]
+        check(text["id"] == "slo-portal-pointer" and text["config"].get("displayType") == "markdown"
+              and "Krateo portal" in text["config"].get("markdown", "") and (text["x"], text["y"], text["w"]) == (0, 0, COLUMNS),
+              f"the first tile is a full-width markdown tile pointing at the portal ({text['id']}, {text['config'].get('displayType')})")
+        check(len(tiles) == 13 and len(sli) == 12
+              and all(t["config"].get("configType") == "sql" and t["config"].get("connection") == "$conn" for t in sli),
+              f"then 12 tiles, all raw SQL on $conn ({len(sli)} of {len(tiles)})")
         stored = {t["id"]: (t["x"], t["y"], t["w"], t["h"]) for t in tiles}
         check(grid_problems(tiles) == [] and max(t["x"] + t["w"] for t in tiles) == COLUMNS,
               f"as stored in HyperDX the tiles fill the {COLUMNS}-column grid, in bounds, no overlap ({grid_problems(tiles)})")
-        check(stored["page-load-p95"] == (0, 0, 16, 8) and stored["rum-attributes-dropped"] == (16, 0, 8, 8)
-              and stored["abandoned-share"] == (12, 32, 12, 6),
+        check(stored["page-load-p95"] == (0, 3, 16, 8) and stored["rum-attributes-dropped"] == (16, 3, 8, 8)
+              and stored["abandoned-share"] == (12, 35, 12, 6),
               f"stored geometry is the chart's (page-load-p95 {stored['page-load-p95']}, abandoned-share {stored['abandoned-share']})")
         check([f["type"] for f in d.get("filters", [])] == ["CONNECTION"] and d["filters"][0].get("variableName") == "conn",
               "the CONNECTION filter conn")
         check(d.get("savedFilterValues") == [{"type": "variable", "name": "conn", "values": ["Local ClickHouse"]}],
               f"its saved value names the connection, no id ({d.get('savedFilterValues')})")
-        check(sorted(d.get("tags", [])) == ["cmp", "slo"], f"tags slo, cmp ({d.get('tags')})")
+        check(sorted(d.get("tags", [])) == ["cmp", "slo"], f"tags slo, cmp: the portal's SLOs tab links to the dashboard by tag, <observabilityConsoleUrl>/dashboards/list?tag=slo,cmp ({d.get('tags')})")
         first_ids = [t["id"] for t in tiles]
         time.sleep(135)  # two more minute ticks
         again = slo()

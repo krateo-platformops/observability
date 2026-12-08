@@ -18,7 +18,7 @@ breach alerts live in [`ops/slo-alert/`](../ops/slo-alert/).
 All three SLIs are computed from telemetry already collected by the stack —
 no additional instrumentation is required for services that emit OTLP traces
 and structured logs. Each has **one** definition, in one file; every reader (the `cmp-slo-*`
-alerts, the HyperDX dashboard, the portal's SLOs tab, the performance rows below) uses it, and a
+alerts, the portal's SLOs tab, the HyperDX dashboard, the performance rows below) uses it, and a
 reader that needs a different number changes that file rather than keeping its own copy.
 
 | SLI | Definition | Source | Query |
@@ -233,8 +233,17 @@ signal.
 
 ## Dashboards
 
-- **HyperDX dashboard "CMP performance SLOs"**, shipped by `krateo-observability` (0.1.67) through
-  HyperDX's own dashboard provisioner, from a ConfigMap in the namespace `krateo-dashboards`. Twelve
+- **Portal SLOs tab** (Observability → SLOs, portal 1.8.281 and later; platform admins only) is the
+  **primary view** of the CMP SLOs. It sends the statements of
+  [`sli-span-metrics.sql`](../ops/slo-alert/sli-span-metrics.sql) byte-exact: the portal vendors that file, so a
+  change to it must be re-vendored by the portal before the tab shows it. The tab links to the HyperDX dashboard
+  at `<observabilityConsoleUrl>/dashboards/list?tag=slo,cmp` (HyperDX's dashboards list filtered by tag, AND,
+  case-insensitive), shown only where the portal's `observabilityConsoleUrl` is set. The dashboard's tags `slo` and
+  `cmp` (hard-coded in `templates/_slo-dashboard.tpl`) are therefore a **contract**: changing them breaks that link.
+- **HyperDX dashboard "CMP performance SLOs"** is the operators' **deep-dive** (ad-hoc slicing by any attribute),
+  not the primary view. It is shipped by `krateo-observability` (0.1.67) through
+  HyperDX's own dashboard provisioner, from a ConfigMap in the namespace `krateo-dashboards`. A text tile at the
+  top (since 0.1.97) points readers at the portal tab; below it, twelve
   raw-SQL line tiles, in the layout of the dashboard on 057: the seven SLI tiles and two more over the
   span metrics, two diagnostics over snowplow's RUM-ingest counters, and the abandoned share per action,
   which reads SAMPLED traces (`otel_traces`) and is not an SLI. Every tile's query is the statement under its marker in
@@ -252,9 +261,8 @@ signal.
   has no row. The earlier columns, their names, order and values are unchanged, and the new ones come after them.
   HyperDX draws every numeric column of a SQL line tile as a series (app 2.46.0), so the chart wraps those seven
   tiles to select `ts` and the one value column they always had: the dashboard renders as before.
-- **Portal SLOs tab** on `/observability`, being designed by frontend.
 
-Both must read [`ops/slo-alert/sli-span-metrics.sql`](../ops/slo-alert/sli-span-metrics.sql)
+The portal tab and the dashboard must both read [`ops/slo-alert/sli-span-metrics.sql`](../ops/slo-alert/sli-span-metrics.sql)
 (and SLI 3 of [`sli-queries.sql`](../ops/slo-alert/sli-queries.sql) for error-rate), not queries
 of their own.
 
