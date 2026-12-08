@@ -10,6 +10,9 @@ and against variants of it, offline:
   bound removed, stale or with the wrong status       -> exit 1, naming it
   an extra HEALTHY pair (status True)                 -> exit 0 (the alert never fires on a True)
   a "healthy" pair whose status is False              -> exit 1 (the alert would fire on it)
+  healthy Ready/Unknown/ReconcilePaused               -> exit 0 only while the where holds %NOT_PAUSED% and the
+                                                         template's witness names the pair; token absent, witness
+                                                         unparsable, or the pair on the NOT IN list -> exit 1
   an extra CONVERGING pair, an extra UNEVALUATED pair -> exit 1 each, naming it
   a converging pair the table dropped                 -> exit 1 (the alert lists one that is gone)
   a FAILED pair that is True, or now converging       -> exit 1
@@ -92,6 +95,27 @@ rc, out = with_table(variant(add("healthy", "AdoptedByPolicy")))
 check("an extra healthy pair (True) passes: the alert never fires on a True", rc == 0, out)
 rc, out = with_table(variant(add("healthy", "AdoptedByPolicy", status="False")))
 check("a healthy pair whose status is False is refused and named", rc == 1 and "AdoptedByPolicy" in out, out)
+PAUSED = add("healthy", "ReconcilePaused", status="Unknown")
+rc, out = with_values(lambda v: None, variant(PAUSED))
+check("a healthy Ready/Unknown/ReconcilePaused passes while the where holds %NOT_PAUSED%", rc == 0 and "silenced" in out, out)
+
+
+def alert(fn):
+    def mutate(v):
+        for a in v["defaultAlerts"]["alerts"]:
+            if a["name"] == "sre-krateo-definition-not-ready":
+                a["where"] = fn(a["where"])
+    return mutate
+
+
+rc, out = with_values(alert(lambda w: w.replace("%NOT_PAUSED%", "1")), variant(PAUSED))
+check("the same pair fails when the where has no %NOT_PAUSED%", rc == 1 and "ReconcilePaused" in out, out)
+rc, out = with_values(alert(lambda w: w.replace("))", "), ('Unknown', 'ReconcilePaused'))", 1) if "NOT IN" in w else w), variant(PAUSED))
+check("the witness pair on the NOT IN list is refused", rc == 1 and "NOT IN" in out, out)
+rc, out = with_values(lambda v: None, variant(add("healthy", "Elsewhere", status="Unknown")))
+check("a healthy non-True pair that is not a witness triple still fails", rc == 1 and "Elsewhere" in out, out)
+rc, out = with_values(lambda v: None, variant(add("healthy", "ReconcilePaused", status="False")))
+check("a healthy False/ReconcilePaused (a Synced triple, not a Ready one) still fails", rc == 1 and "ReconcilePaused" in out, out)
 for verdict, reason, status in (("converging", "Upgrading", "False"), ("unevaluated", "Pending", "Unknown")):
     rc, out = with_table(variant(add(verdict, reason, status=status)))
     check(f"an extra {verdict} pair is refused and named", rc == 1 and reason in out, out)

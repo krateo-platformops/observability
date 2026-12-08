@@ -7,8 +7,16 @@ sets status.conditions[type=Ready]. Its table, docs/cd-ready-reasons.json, gives
 Ready whose status is not True and whose (status, reason) is NOT IN a list of pairs, so:
 
   - the list is the pairs of every Ready row whose verdict is converging or unevaluated;
-  - every healthy row has status True (the alert never fires on True), and every failed row has a
-    status that is not True (or the alert would be silent on it);
+  - every healthy row has status True (the alert never fires on True), except a (status, reason) the
+    pause witness names: the alert's where holds the token %NOT_PAUSED%, which
+    charts/krateo-observability/templates/default-alerts.yaml expands to one NOT arrayExists term over
+    exactly the triples (type, status, reason) it lists. A healthy Ready row with a status that is not
+    True is accepted only when the token is in the where AND its (status, reason) is a Ready triple of
+    that expansion (2.13.164: Unknown/ReconcilePaused, written on a paused definition with a spec change
+    pending). The triples are parsed from the template, the single source of truth; a template whose
+    witness cannot be parsed fails. Such a pair must not be on the NOT IN list (the witness silences it,
+    not the list). Any other healthy row that is not True fails: the alert would fire on it;
+  - every failed row has a status that is not True (or the alert would be silent on it);
   - the where holds the `status != 'True'` clause.
 
 It holds the message and key names sre-krateo-composition-reconcile-error reads to core-provider's log-line
@@ -46,6 +54,8 @@ ALERT = "sre-krateo-definition-not-ready"
 RECONCILE = "sre-krateo-composition-reconcile-error"
 PIN = "hack/core-provider-pin.yaml"
 VALUES = "charts/krateo-observability/values.yaml"
+TEMPLATE = "charts/krateo-observability/templates/default-alerts.yaml"
+TOKEN = "%NOT_PAUSED%"
 URL = "https://raw.githubusercontent.com/krateo-platformops/core-provider/{tag}/docs/cd-ready-reasons.json"
 # 2026-11-28: core-provider 2.13.136 has 12 Ready rows. A table with fewer has lost rows, or this
 # read the wrong thing, and a comparison over nothing passes.
@@ -66,9 +76,26 @@ def fetch(url):
     raise SystemExit(f"FAIL cannot fetch {url}: {last}")
 
 
-def table_reasons(text):
-    """(pairs the alert lists, failed pairs, Ready rows examined) of a table's text. A pair is
-    (status, reason). Raises when a healthy row is not True or a failed row is True."""
+def witness_ready_pairs(root):
+    """{(status, reason)} of the Ready triples in the %NOT_PAUSED% expansion of the template. Fails
+    closed when the expansion cannot be found or holds no Ready triple."""
+    text = (root / TEMPLATE).read_text()
+    m = re.search(r'\$notPaused\s*:=\s*"(NOT arrayExists\(c -> .*?)"\s*\}\}', text)
+    if not m:
+        raise SystemExit(f"FAIL cannot find the $notPaused witness in {TEMPLATE}: cannot tell which healthy non-True pairs it silences")
+    if not re.search(rf"replace\s+\"{TOKEN}\"\s+\$notPaused", text):
+        raise SystemExit(f"FAIL {TEMPLATE} does not replace {TOKEN} with $notPaused")
+    triples = re.findall(r"JSONExtractString\(c, 'type'\) = '(\w+)' AND JSONExtractString\(c, 'status'\) = '(\w+)' AND JSONExtractString\(c, 'reason'\) = '(\w+)'", m.group(1))
+    if not triples:
+        raise SystemExit(f"FAIL the witness in {TEMPLATE} holds no (type, status, reason) triple")
+    return {(st, rs) for t, st, rs in triples if t == "Ready"}
+
+
+def table_reasons(text, silenced=frozenset()):
+    """(pairs the alert lists, failed pairs, Ready rows examined, healthy pairs that are not True and
+    are silenced) of a table's text. A pair is (status, reason). `silenced` is the Ready pairs the pause
+    witness silences, usable only when the where holds the token. Raises when a healthy row is not True
+    and not silenced, or a failed row is True."""
     try:
         rows = json.loads(text)["reasons"]
     except Exception as e:
@@ -76,13 +103,15 @@ def table_reasons(text):
     ready = [r for r in rows if r.get("condition") == "Ready"]
     if len(ready) < MIN_READY_ROWS:
         raise SystemExit(f"FAIL {len(ready)} Ready rows examined, fewer than {MIN_READY_ROWS} (2026-11-28)")
-    listed, failed = set(), set()
+    listed, failed, paused = set(), set(), set()
     for r in ready:
         v, pair = r.get("verdict"), (r.get("status"), r.get("reason"))
         if v not in KNOWN:
             raise SystemExit(f"FAIL Ready pair {pair} has verdict {v!r}, not one of {sorted(KNOWN)}: "
                              "decide what the alert does with it, then teach this gate")
-        if v == "healthy" and pair[0] != "True":
+        if v == "healthy" and pair[0] != "True" and pair in silenced:
+            paused.add(pair)
+        elif v == "healthy" and pair[0] != "True":
             raise SystemExit(f"FAIL healthy Ready pair {pair} has a status that is not True: the alert would fire on it")
         if v == "failed" and pair[0] == "True":
             raise SystemExit(f"FAIL failed Ready pair {pair} has status True: the alert never fires on a True")
@@ -93,7 +122,7 @@ def table_reasons(text):
     both = listed & failed
     if both:
         raise SystemExit(f"FAIL pair(s) {sorted(both)} are failed in one Ready row and not in another")
-    return listed, failed, len(ready)
+    return listed, failed, len(ready), paused
 
 
 def needs_bound(text):
@@ -117,12 +146,16 @@ def bounds(root, values=None):
     return {k: v["status"] for k, v in b.items()}
 
 
-def alert_list(root, values=None):
+def alert_where(root, values=None):
     values = yaml.safe_load((pathlib.Path(values) if values else root / VALUES).read_text())
     alerts = [a for a in values["defaultAlerts"]["alerts"] if a["name"] == ALERT]
     if len(alerts) != 1:
         raise SystemExit(f"FAIL {len(alerts)} alerts named {ALERT} in {VALUES}")
-    where = alerts[0]["where"]
+    return alerts[0]["where"]
+
+
+def alert_list(root, values=None):
+    where = alert_where(root, values)
     if "JSONExtractString(c, 'status') != 'True'" not in where:
         raise SystemExit(f"FAIL the where of {ALERT} has no `JSONExtractString(c, 'status') != 'True'`: it would fire on a healthy Ready")
     found = re.findall(r"\(JSONExtractString\(c, 'status'\), JSONExtractString\(c, 'reason'\)\) NOT IN \(((?:\('[^']*', '[^']*'\)(?:, )?)+)\)", where)
@@ -181,9 +214,14 @@ def main():
         raise SystemExit(f"FAIL no `tag:` in {PIN}")
     tag = m.group(1)
     text = pathlib.Path(a.table).read_text() if a.table else fetch(a.url or URL.format(tag=tag))
-    good, bad, n = table_reasons(text)
+    # The pause witness silences a healthy non-True pair only when the where holds the token.
+    silenced = witness_ready_pairs(root) if TOKEN in alert_where(root, a.values) else frozenset()
+    good, bad, n, paused = table_reasons(text, silenced)
     have = alert_list(root, a.values)
-    print(f"core-provider {tag}: {n} Ready rows, {len(good)} converging or unevaluated pairs, {len(bad)} failed; alert lists {len(have)}")
+    print(f"core-provider {tag}: {n} Ready rows, {len(good)} converging or unevaluated pairs, {len(bad)} failed, {len(paused)} healthy and silenced by {TOKEN}; alert lists {len(have)}")
+    if have & paused:
+        print(f"FAIL healthy pair(s) {sorted(have & paused)} are on the NOT IN list: the pause witness silences them, the list must not")
+        sys.exit(1)
     missing, extra = sorted(good - have), sorted(have - good)
     if missing:
         print(f"FAIL converging or unevaluated in the table, missing from the alert's list (it would fire on them): {missing}")

@@ -33,7 +33,7 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release (0.1.94), release 0.1.95's claim: the render is the previous one's, every object identical (a comments-and-docs-only change), the ClickHouseCluster too, no Secret key gained or lost (Secret
+  6. With --old: against the previous release (0.1.95), release 0.1.96's claim: the render is the previous one's, every object identical (a comments-and-docs-only change), the ClickHouseCluster too, no Secret key gained or lost (Secret
      values are generated per render). Controls: a user added, a grant changed, a replica change, a Deployment change, a planted object, a
      removed Alert, a Secret moved to another namespace. The step that runs it names the old commit.
   7. sandboxVerdict.endpointSecret.namespace (0.1.88): the default renders clickhouse-sandbox-endpoint in the release namespace; a set
@@ -56,8 +56,8 @@ import sys
 import yaml
 
 APP_TAG = "2.46.0"
-OLD_V, NEW_V = "0.1.94", "0.1.95"
-# 0.1.95 changes comments and docs only: the render is the previous release's, byte for byte in every object.
+OLD_V, NEW_V = "0.1.95", "0.1.96"
+# 0.1.96 changes comments and docs only: the render is the previous release's, byte for byte in every object.
 DEF_ALERT = "sre-krateo-definition-not-ready"
 CH_KEY = ("ClickHouseCluster", "", "krateo-clickstack-clickhouse")
 failures = []
