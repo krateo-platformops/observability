@@ -442,162 +442,24 @@
         "alerts": {
           "type": "array",
           "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "name",
-              "threshold",
-              "thresholdType",
-              "interval"
-            ],
-            "properties": {
-              "name": {
-                "type": "string",
-                "minLength": 1
-              },
-              "displayName": {
-                "type": "string"
-              },
-              "where": {
-                "type": "string"
-              },
-              "description": {
-                "type": "string"
-              },
-              "runbook": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 3072,
-                "description": "Operator guidance, rendered as spec.runbook (alert-provider >= 0.2.69). It follows the description in the HyperDX notification (description, a blank line, the runbook; at most 4096 characters in all) and goes to the RCA prompt between <runbook> tags. No '{{' and no @word after whitespace: HyperDX compiles the message as Handlebars. The template refuses both, and the 4096 overflow."
-              },
-              "threshold": {
-                "anyOf": [
-                  {
-                    "type": "number"
-                  },
-                  {
-                    "type": "string"
-                  }
-                ],
-                "description": "A row count, or a metric value for a metric alert; a fraction for a ratio alert (e.g. 0.001). A number here, or a string holding a plain decimal ('0.001', '500'). The bare number-or-string pair is deliberate: crdgen types a bare `number` as a string in the generated composition CRD and collapses exactly this union to one, so in a composition's spec the threshold is written as a string. The template renders either as a number and refuses a string that is not a plain decimal. Integer-typed until 0.1.51."
-              },
-              "thresholdType": {
-                "type": "string",
-                "enum": [
-                  "above",
-                  "below",
-                  "above_exclusive",
-                  "below_or_equal",
-                  "equal",
-                  "not_equal",
-                  "between",
-                  "not_between"
-                ]
-              },
-              "interval": {
-                "type": "string",
-                "enum": [
-                  "1m",
-                  "5m",
-                  "15m",
-                  "30m",
-                  "1h",
-                  "6h",
-                  "12h",
-                  "1d"
-                ]
-              },
-              "tier": {
-                "type": "string",
-                "enum": [
-                  "core",
-                  "extended"
-                ],
-                "description": "core ships whenever defaultAlerts.enabled; extended also requires defaultAlerts.extended. Absent is treated as core."
-              },
-              "signal": {
-                "type": "string",
-                "enum": [
-                  "containerLogs"
-                ],
-                "description": "Where the rule's signal comes from, when that is a source some installs lack: containerLogs = container stdout/stderr collected by filelog (ResourceAttributes['telemetry.source'] = ''). Such a rule is not rendered when defaultAlerts.containerLogs is false. Absent: not gated."
-              },
-              "metricRef": {
-                "type": "string",
-                "minLength": 1,
-                "description": "Name of a Metric in defaultMetrics to aggregate instead of counting log rows. Excludes where."
-              },
-              "aggregation": {
-                "type": "string",
-                "enum": [
-                  "avg",
-                  "max",
-                  "min",
-                  "sum",
-                  "p95",
-                  "increase"
-                ],
-                "description": "How a metric alert's points over the interval become the compared value. Required with metricRef."
-              },
-              "labels": {
-                "type": "object",
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "description": "Metric alerts only: keep points whose attribute or resource attribute has this value. Resource attributes need alert-provider 0.2.61. With ratio, these select the numerator."
-              },
-              "ratio": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "labels": {
-                    "type": "object",
-                    "additionalProperties": {
-                      "type": "string"
-                    },
-                    "description": "The denominator's points, ANDed; empty keeps every point of the metric."
-                  }
-                },
-                "description": "Metric alerts only, with aggregation sum or increase: compare a share, the aggregation of the points labels keep divided by that of the points ratio.labels keep. Needs alert-provider 0.2.58. Not with groupBy."
-              },
-              "metadataLabels": {
-                "type": "object",
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "description": "Extra labels on the Alert resource, e.g. observability.krateo.io/analysis: human."
-              },
-              "source": {
-                "type": "string",
-                "enum": [
-                  "logs",
-                  "traces"
-                ],
-                "description": "Which rows where reads: logs (default) or traces. Needs alert-provider 0.2.62. Not with metricRef."
-              },
-              "groupBy": {
-                "type": "array",
-                "minItems": 1,
-                "items": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 256,
-                  "pattern": "^[A-Za-z0-9_./-]+$"
-                },
-                "description": "Metric alerts only: one series per distinct value of these attribute keys, e.g. [k8s.namespace.name, k8s.pod.name, k8s.container.name]. Needs alert-provider 0.2.64."
-              },
-              "consecutiveWindows": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 60,
-                "description": "Fire only once the condition has held for this many consecutive intervals; counted per series with groupBy. An empty interval restarts the count. Needs alert-provider 0.2.64."
-              },
-              "withConvergenceBounds": {
-                "type": "boolean",
-                "description": "Append, to where, the clause that reads defaultAlerts.definitionConvergenceBounds: a Ready condition in one of those reasons and statuses, older than its bound."
-              }
-            }
+            "$ref": "#/$defs/defaultAlert"
           }
+        },
+        "extraAlerts": {
+          "type": "array",
+          "description": "Alerts added to the default set, each with the same shape as an alerts entry and rendered through the same template (tier and signal gates, %NOT_PAUSED%, metricRef and the other checks apply). A name that is a default alert's, or listed twice here, fails the render. Unlike alerts, setting this keeps the curated defaults.",
+          "items": {
+            "$ref": "#/$defs/defaultAlert"
+          }
+        },
+        "disabled": {
+          "type": "array",
+          "description": "Names of default alerts (entries of alerts) to leave out of the render. A name that matches no default alert fails the render, so a typo cannot read as a suppressed alert. It applies to the defaults only, not to extraAlerts.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
         },
         "containerLogs": {
           "type": "boolean",
@@ -674,6 +536,165 @@
           "description": {
             "type": "string"
           }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "defaultAlert": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "threshold",
+        "thresholdType",
+        "interval"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "where": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "runbook": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 3072,
+          "description": "Operator guidance, rendered as spec.runbook (alert-provider >= 0.2.69). It follows the description in the HyperDX notification (description, a blank line, the runbook; at most 4096 characters in all) and goes to the RCA prompt between <runbook> tags. No '{{' and no @word after whitespace: HyperDX compiles the message as Handlebars. The template refuses both, and the 4096 overflow."
+        },
+        "threshold": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "A row count, or a metric value for a metric alert; a fraction for a ratio alert (e.g. 0.001). A number here, or a string holding a plain decimal ('0.001', '500'). The bare number-or-string pair is deliberate: crdgen types a bare `number` as a string in the generated composition CRD and collapses exactly this union to one, so in a composition's spec the threshold is written as a string. The template renders either as a number and refuses a string that is not a plain decimal. Integer-typed until 0.1.51."
+        },
+        "thresholdType": {
+          "type": "string",
+          "enum": [
+            "above",
+            "below",
+            "above_exclusive",
+            "below_or_equal",
+            "equal",
+            "not_equal",
+            "between",
+            "not_between"
+          ]
+        },
+        "interval": {
+          "type": "string",
+          "enum": [
+            "1m",
+            "5m",
+            "15m",
+            "30m",
+            "1h",
+            "6h",
+            "12h",
+            "1d"
+          ]
+        },
+        "tier": {
+          "type": "string",
+          "enum": [
+            "core",
+            "extended"
+          ],
+          "description": "core ships whenever defaultAlerts.enabled; extended also requires defaultAlerts.extended. Absent is treated as core."
+        },
+        "signal": {
+          "type": "string",
+          "enum": [
+            "containerLogs"
+          ],
+          "description": "Where the rule's signal comes from, when that is a source some installs lack: containerLogs = container stdout/stderr collected by filelog (ResourceAttributes['telemetry.source'] = ''). Such a rule is not rendered when defaultAlerts.containerLogs is false. Absent: not gated."
+        },
+        "metricRef": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of a Metric in defaultMetrics to aggregate instead of counting log rows. Excludes where."
+        },
+        "aggregation": {
+          "type": "string",
+          "enum": [
+            "avg",
+            "max",
+            "min",
+            "sum",
+            "p95",
+            "increase"
+          ],
+          "description": "How a metric alert's points over the interval become the compared value. Required with metricRef."
+        },
+        "labels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Metric alerts only: keep points whose attribute or resource attribute has this value. Resource attributes need alert-provider 0.2.61. With ratio, these select the numerator."
+        },
+        "ratio": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "labels": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "The denominator's points, ANDed; empty keeps every point of the metric."
+            }
+          },
+          "description": "Metric alerts only, with aggregation sum or increase: compare a share, the aggregation of the points labels keep divided by that of the points ratio.labels keep. Needs alert-provider 0.2.58. Not with groupBy."
+        },
+        "metadataLabels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Extra labels on the Alert resource, e.g. observability.krateo.io/analysis: human."
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "logs",
+            "traces"
+          ],
+          "description": "Which rows where reads: logs (default) or traces. Needs alert-provider 0.2.62. Not with metricRef."
+        },
+        "groupBy": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[A-Za-z0-9_./-]+$"
+          },
+          "description": "Metric alerts only: one series per distinct value of these attribute keys, e.g. [k8s.namespace.name, k8s.pod.name, k8s.container.name]. Needs alert-provider 0.2.64."
+        },
+        "consecutiveWindows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60,
+          "description": "Fire only once the condition has held for this many consecutive intervals; counted per series with groupBy. An empty interval restarts the count. Needs alert-provider 0.2.64."
+        },
+        "withConvergenceBounds": {
+          "type": "boolean",
+          "description": "Append, to where, the clause that reads defaultAlerts.definitionConvergenceBounds: a Ready condition in one of those reasons and statuses, older than its bound."
         }
       }
     }
