@@ -923,20 +923,23 @@ made at the gateway: agentgateway decides sampling when a request arrives, befor
   chart's own Service) — snowplow RESTActions reference it by that exact name; don't rename.
 - `resources`: limits `cpu 200m / memory 128Mi`, requests `cpu 50m / memory 32Mi`. Hardened
   securityContext (`runAsNonRoot`, `readOnlyRootFilesystem`, drop ALL caps).
-- **`rbacScoping.enabled` (default false)** turns on per-caller namespace scoping and creates the
-  ClusterRole and binding the proxy needs in this same chart — the flag without the grants makes
-  every `/notifications` request answer 500. `verb`/`resource`/`apiGroup`/`cacheTTL` default to the
-  binary's (`list events`, core group, 60s).
-- **`auditScoping.{verb,resource,apiGroup}` (sse-proxy 1.3.0)** gives `/audit` its OWN
-  SubjectAccessReview, so an audit-read capability is distinguishable from events access. Rendered
-  **only when `rbacScoping.enabled` is true**: with scoping off the binary refuses `/audit` outright
-  (503 `RBACScopingDisabled`) rather than serving every namespace's records, so env that cannot take
-  effect is not emitted. Leave them unset and `/audit` shares the events permission — the same
-  SubjectAccessReview and the same cache. The resource may be **virtual**: RBAC permits rules on
-  resources with no CRD and SubjectAccessReview evaluates them, so `get auditrecords.audit.krateo.io`
-  works as a capability marker. Bind it per namespace with a RoleBinding for tenants; a cluster-wide
-  grant resolves to `allowAll` and the caller sees every namespace's rows plus the cluster-scoped
-  ones.
+- **`rbacScoping.enabled` (default true, since 0.1.31)** turns on per-caller namespace scoping and
+  creates the ClusterRole and binding the proxy needs in this same chart — the flag without the
+  grants makes every `/notifications` request answer 500. Without scoping, every signed-in user's
+  stream carries events from every namespace; set `enabled: false` to restore that (no ClusterRole,
+  and `/audit` answers 503). `verb`/`resource`/`apiGroup`/`cacheTTL` default to the binary's
+  (`list events`, core group, 60s).
+- **`auditScoping.{verb,resource,apiGroup}` (sse-proxy 1.3.0; default `get auditrecords.audit.krateo.io`
+  since 0.1.31)** gives `/audit` its OWN SubjectAccessReview, so an audit-read capability is
+  distinguishable from events access. Rendered **only when `rbacScoping.enabled` is true**: with
+  scoping off the binary refuses `/audit` outright (503 `RBACScopingDisabled`) rather than serving
+  every namespace's records, so env that cannot take effect is not emitted. The resource is
+  **virtual**: RBAC permits rules on resources with no CRD and SubjectAccessReview evaluates them.
+  Cluster-wide admins pass; a tenant reads a namespace's audit rows only after a RoleBinding in that
+  namespace grants `get auditrecords.audit.krateo.io`, so it fails closed. A cluster-wide grant
+  resolves to `allowAll` and the caller sees every namespace's rows plus the cluster-scoped ones.
+  Set all three to null and `/audit` shares the events permission — the same SubjectAccessReview and
+  the same cache; set only some and the rest are inherited from `rbacScoping`.
 
 ## Dependencies (what must exist around the stack)
 

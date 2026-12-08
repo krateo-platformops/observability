@@ -2,8 +2,9 @@
 """Render-gate for krateo-sse-proxy's feature knobs.
 
 The repo's canonical lint runs `helm template smoke <dir>` with DEFAULT values. That
-proves the chart renders; it says nothing about a knob, because every knob added here is
-default-off and so every conditional branch is unrendered in the only case lint exercises.
+proves the chart renders; it says nothing about a knob, because the OTel knobs here are
+default-off, so their branches are unrendered in the only case lint exercises (scoping has been
+default-on since 0.1.31, and case A pins that).
 A gate that cannot see the field you changed is not a gate.
 
 This renders the REAL chart under explicit value sets and asserts, per case, the WHOLE env
@@ -38,6 +39,13 @@ BASE = {
 # resolved all four collector IPs). Case B therefore also asserts the HOST_IP env EXISTS and is
 # projected from status.hostIP — without that, "$(HOST_IP)" is an unexpanded literal and the
 # exporter would dial a hostname that does not resolve.
+# Scoping is ON by default (0.1.31): RBAC_SCOPING_ENABLED, and /audit's own permission as three
+# AUDIT_SCOPING_* vars. Every case that does not turn scoping off expects them on top of BASE.
+SCOPING = {"RBAC_SCOPING_ENABLED", "AUDIT_SCOPING_VERB", "AUDIT_SCOPING_RESOURCE",
+           "AUDIT_SCOPING_APIGROUP"}
+AUDIT_DEFAULT = {"AUDIT_SCOPING_VERB": "get", "AUDIT_SCOPING_RESOURCE": "auditrecords",
+                 "AUDIT_SCOPING_APIGROUP": "audit.krateo.io"}
+NULL_AUDIT = {"verb": None, "resource": None, "apiGroup": None}
 NODE_LOCAL_OTLP = "http://$(HOST_IP):4318"
 
 
@@ -98,13 +106,21 @@ def main() -> int:
         if not cond:
             failures.append(f"{case}: {detail}")
 
-    # ---- A. defaults: both features off, nothing extra rendered ----
+    # ---- A. defaults: scoping on, OTel off, nothing else rendered ----
     objs = render(root, {})
     env = env_of(objs)
-    check("A defaults", set(env) == BASE,
-          f"env keys == the 5 base vars ({diff(set(env), BASE)})")
-    check("A defaults", not any("event-scoping" in k for k in kinds(objs)),
-          "no scoping ClusterRole/ClusterRoleBinding rendered")
+    check("A defaults", set(env) == BASE | SCOPING,
+          f"env keys == the 5 base vars + scoping ({diff(set(env), BASE | SCOPING)})")
+    check("A defaults", env.get("RBAC_SCOPING_ENABLED") == "true", "RBAC_SCOPING_ENABLED == 'true'")
+    got_audit = {k: env.get(k) for k in AUDIT_DEFAULT}
+    check("A defaults", got_audit == AUDIT_DEFAULT,
+          f"/audit has its own permission: get / auditrecords / audit.krateo.io ({got_audit})")
+    check("A defaults", not any(k.startswith("RBAC_SCOPING_") and k != "RBAC_SCOPING_ENABLED" for k in env),
+          "no RBAC_SCOPING_VERB/RESOURCE/APIGROUP/CACHE_TTL (the binary's events defaults govern)")
+    check("A defaults", kinds([o for o in objs if o["kind"] in ("ClusterRole", "ClusterRoleBinding")])
+          == ["ClusterRole/sse-krateo-sse-proxy-event-scoping",
+              "ClusterRoleBinding/sse-krateo-sse-proxy-event-scoping"],
+          "exactly the -event-scoping ClusterRole and ClusterRoleBinding")
 
     # ---- B. master gate on ----
     # Keep the rendered objects, not just the flattened env: asserting HOST_IP is PROJECTED
@@ -113,8 +129,8 @@ def main() -> int:
     # A's defaults render, where otel is off and HOST_IP legitimately does not exist.
     objs = render(root, {"otel": {"enabled": True}})
     env = env_of(objs)
-    check("B otel.enabled", set(env) == BASE | {"OTEL_ENABLED", "OTEL_EXPORTER_OTLP_ENDPOINT", "HOST_IP"},
-          f"adds exactly OTEL_ENABLED + endpoint ({diff(set(env), BASE | {'OTEL_ENABLED', 'OTEL_EXPORTER_OTLP_ENDPOINT', 'HOST_IP'})})")
+    check("B otel.enabled", set(env) == BASE | SCOPING | {"OTEL_ENABLED", "OTEL_EXPORTER_OTLP_ENDPOINT", "HOST_IP"},
+          f"adds exactly OTEL_ENABLED + endpoint ({diff(set(env), BASE | SCOPING | {'OTEL_ENABLED', 'OTEL_EXPORTER_OTLP_ENDPOINT', 'HOST_IP'})})")
     check("B otel.enabled", env.get("OTEL_ENABLED") == "true", "OTEL_ENABLED == 'true'")
     check("B otel.enabled", env.get("OTEL_EXPORTER_OTLP_ENDPOINT") == NODE_LOCAL_OTLP,
           f"endpoint defaults to the pod's OWN node ({env.get('OTEL_EXPORTER_OTLP_ENDPOINT')})")
@@ -130,8 +146,8 @@ def main() -> int:
     # localhost:4318 and every span is lost silently.
     env = env_of(render(root, {"otel": {"enabled": False, "tracing": True}}))
     check("C tracing-without-master",
-          set(env) == BASE | {"OTEL_TRACING_ENABLED", "OTEL_EXPORTER_OTLP_ENDPOINT", "HOST_IP"},
-          f"adds exactly OTEL_TRACING_ENABLED + endpoint ({diff(set(env), BASE | {'OTEL_TRACING_ENABLED', 'OTEL_EXPORTER_OTLP_ENDPOINT', 'HOST_IP'})})")
+          set(env) == BASE | SCOPING | {"OTEL_TRACING_ENABLED", "OTEL_EXPORTER_OTLP_ENDPOINT", "HOST_IP"},
+          f"adds exactly OTEL_TRACING_ENABLED + endpoint ({diff(set(env), BASE | SCOPING | {'OTEL_TRACING_ENABLED', 'OTEL_EXPORTER_OTLP_ENDPOINT', 'HOST_IP'})})")
     check("C tracing-without-master", env.get("OTEL_EXPORTER_OTLP_ENDPOINT") == NODE_LOCAL_OTLP,
           "endpoint IS emitted even though the master gate is false")
     check("C tracing-without-master", "OTEL_ENABLED" not in env,
@@ -139,8 +155,8 @@ def main() -> int:
 
     # ---- D. per-signal flag diverging downward from an on master ----
     env = env_of(render(root, {"otel": {"enabled": True, "metrics": False}}))
-    check("D metrics-off", set(env) == BASE | {"OTEL_ENABLED", "OTEL_METRICS_ENABLED", "OTEL_EXPORTER_OTLP_ENDPOINT", "HOST_IP"},
-          f"adds OTEL_ENABLED + OTEL_METRICS_ENABLED + endpoint ({diff(set(env), BASE | {'OTEL_ENABLED', 'OTEL_METRICS_ENABLED', 'OTEL_EXPORTER_OTLP_ENDPOINT', 'HOST_IP'})})")
+    check("D metrics-off", set(env) == BASE | SCOPING | {"OTEL_ENABLED", "OTEL_METRICS_ENABLED", "OTEL_EXPORTER_OTLP_ENDPOINT", "HOST_IP"},
+          f"adds OTEL_ENABLED + OTEL_METRICS_ENABLED + endpoint ({diff(set(env), BASE | SCOPING | {'OTEL_ENABLED', 'OTEL_METRICS_ENABLED', 'OTEL_EXPORTER_OTLP_ENDPOINT', 'HOST_IP'})})")
     check("D metrics-off", env.get("OTEL_METRICS_ENABLED") == "false",
           "OTEL_METRICS_ENABLED == 'false' (explicit, so it overrides the master in-binary)")
 
@@ -149,11 +165,11 @@ def main() -> int:
     check("E endpoint-override", env.get("OTEL_EXPORTER_OTLP_ENDPOINT") == "http://gw.obs.svc:4318",
           "explicit endpoint is used verbatim")
 
-    # ---- F. scoping flag carries its own grants ----
+    # ---- F. scoping flag carries its own grants (explicit true == the default) ----
     objs = render(root, {"rbacScoping": {"enabled": True}})
     env = env_of(objs)
-    check("F scoping", set(env) == BASE | {"RBAC_SCOPING_ENABLED"},
-          f"adds exactly RBAC_SCOPING_ENABLED ({diff(set(env), BASE | {'RBAC_SCOPING_ENABLED'})})")
+    check("F scoping", set(env) == BASE | SCOPING,
+          f"explicit enabled=true renders the same as the default ({diff(set(env), BASE | SCOPING)})")
     cr = [o for o in objs if o["kind"] == "ClusterRole"]
     crb = [o for o in objs if o["kind"] == "ClusterRoleBinding"]
     check("F scoping", len(cr) == 1 and len(crb) == 1,
@@ -182,10 +198,10 @@ def main() -> int:
         "enabled": True, "verb": "watch", "resource": "pods",
         "apiGroup": "apps", "cacheTTL": "5m"}}))
     check("G scoping-overrides",
-          set(env) == BASE | {"RBAC_SCOPING_ENABLED", "RBAC_SCOPING_VERB",
-                              "RBAC_SCOPING_RESOURCE", "RBAC_SCOPING_APIGROUP",
-                              "RBAC_SCOPING_CACHE_TTL"},
-          f"all five scoping vars present ({diff(set(env), BASE | {'RBAC_SCOPING_ENABLED', 'RBAC_SCOPING_VERB', 'RBAC_SCOPING_RESOURCE', 'RBAC_SCOPING_APIGROUP', 'RBAC_SCOPING_CACHE_TTL'})})")
+          set(env) == BASE | SCOPING | {"RBAC_SCOPING_VERB", "RBAC_SCOPING_RESOURCE",
+                                        "RBAC_SCOPING_APIGROUP", "RBAC_SCOPING_CACHE_TTL"},
+          "all five RBAC_SCOPING vars present, plus the audit defaults "
+          f"({diff(set(env), BASE | SCOPING | {'RBAC_SCOPING_VERB', 'RBAC_SCOPING_RESOURCE', 'RBAC_SCOPING_APIGROUP', 'RBAC_SCOPING_CACHE_TTL'})})")
     check("G scoping-overrides",
           (env.get("RBAC_SCOPING_VERB"), env.get("RBAC_SCOPING_RESOURCE"),
            env.get("RBAC_SCOPING_APIGROUP"), env.get("RBAC_SCOPING_CACHE_TTL"))
@@ -203,11 +219,35 @@ def main() -> int:
     check("H other-namespace", crb["subjects"][0]["namespace"] == "krateo",
           "the binding subject tracks .Release.Namespace")
 
+    # ---- J. scoping off: no grants, no scoping env, no audit env ----
+    objs = render(root, {"rbacScoping": {"enabled": False}})
+    env = env_of(objs)
+    check("J scoping-off", set(env) == BASE,
+          f"env keys == the 5 base vars: no RBAC_SCOPING_*, no AUDIT_SCOPING_* ({diff(set(env), BASE)})")
+    check("J scoping-off", not [o for o in objs if o["kind"] in ("ClusterRole", "ClusterRoleBinding")],
+          "no ClusterRole or ClusterRoleBinding rendered")
+
+    # ---- K. auditScoping all null: /audit shares the events permission ----
+    objs = render(root, {"auditScoping": NULL_AUDIT})
+    env = env_of(objs)
+    check("K audit-null", set(env) == BASE | {"RBAC_SCOPING_ENABLED"},
+          f"RBAC_SCOPING_ENABLED only, no AUDIT_SCOPING_* ({diff(set(env), BASE | {'RBAC_SCOPING_ENABLED'})})")
+    check("K audit-null", len([o for o in objs if o["kind"] == "ClusterRole"]) == 1,
+          "the scoping ClusterRole is still rendered")
+    # One key null, two set: only the set ones render (the binary inherits the nulled part from
+    # rbacScoping). Pinned so the comment in values.yaml about partial nulls stays true.
+    env = env_of(render(root, {"auditScoping": {"resource": None}}))
+    check("K audit-partial", {k for k in env if k.startswith("AUDIT_SCOPING_")}
+          == {"AUDIT_SCOPING_VERB", "AUDIT_SCOPING_APIGROUP"},
+          "one null key drops only that AUDIT_SCOPING_* var")
+
     # ---- I. the schema actually rejects what it should ----
     for bad, why in [
         ({"otel": {"protocol": "grpc"}}, "otel.protocol (removed: the binary ignores it)"),
         ({"rbacScoping": {"enabledd": True}}, "a typo'd key under rbacScoping"),
         ({"otel": {"enabled": "yes"}}, "a non-boolean otel.enabled"),
+        ({"rbacScoping": {"enabled": "yes"}}, "a non-boolean rbacScoping.enabled"),
+        ({"auditScoping": {"verbs": "get"}}, "a typo'd key under auditScoping"),
     ]:
         try:
             render(root, bad)

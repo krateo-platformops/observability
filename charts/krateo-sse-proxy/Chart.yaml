@@ -90,7 +90,16 @@ type: application
 # stream (`: scope unavailable`). Clients reconnect with a current token, as for any closed stream.
 # No new env required.
 # 0.1.30: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
-version: 0.1.30
+# 0.1.31: per-caller event scoping is ON by default, and /audit gets its OWN permission by default
+# (sse-proxy#29). rbacScoping.enabled is true, so the default render now carries RBAC_SCOPING_ENABLED
+# and the `-event-scoping` ClusterRole and ClusterRoleBinding: a tenant's notification stream holds
+# only the events of namespaces where they may list events, where it held every namespace's before.
+# auditScoping defaults to get auditrecords.audit.krateo.io (a virtual resource), so /audit answers
+# (it was 503 with scoping off) and a tenant reads a namespace's audit rows only after a RoleBinding
+# grants that permission there; cluster-wide admins still pass. Restore the old stream with
+# rbacScoping.enabled=false; share the events permission for /audit by setting all three auditScoping
+# keys to null. No image change (1.6.0 already reads AUDIT_SCOPING_*).
+version: 0.1.31
 appVersion: "1.6.0"
 home: https://krateo.io
 icon: https://github.com/krateoplatformops/krateo/blob/main/docs/media/logo.svg
