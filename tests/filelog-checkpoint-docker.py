@@ -148,11 +148,39 @@ class Case:
             time.sleep(0.5)
         return False
 
+    @staticmethod
+    def documents(raw):
+        """Every JSON document in the exporter's output, and the number of torn fragments skipped.
+
+        The file exporter writes one document per line, but a SIGKILL can stop it between a document and its
+        newline, or in the middle of a document; the restarted agent appends (append: true) to the same file,
+        so one line can then hold a complete document followed by the next one, or a cut-off fragment
+        followed by a complete one. Reading line by line with json.loads raised "Extra data" on the first
+        kind (run 48004337371). The stream is therefore decoded document by document with raw_decode. A
+        fragment that does not decode is dropped, and counted: its records never reached the exporter's
+        output, so they show up as missing lines, which is what a kill may legitimately cost. run() refuses
+        a fragment in any case that is not a kill, so the stop/start and CONTROL cases stay strict.
+        """
+        dec, docs, torn, i, n = json.JSONDecoder(), [], 0, 0, len(raw)
+        while i < n:
+            if raw[i].isspace():
+                i += 1
+                continue
+            try:
+                doc, i = dec.raw_decode(raw, i)
+                docs.append(doc)
+            except json.JSONDecodeError:
+                torn += 1
+                nxt = raw.find('{"resourceLogs"', i + 1)
+                i = n if nxt < 0 else nxt
+        return docs, torn
+
     def got(self):
         raw = self.helper("import sys,os\nif os.path.exists('/out/logs.jsonl'): sys.stdout.write(open('/out/logs.jsonl').read())")
+        docs, self.torn = self.documents(raw)
         out = {}
-        for line in raw.splitlines():
-            for rl in json.loads(line).get("resourceLogs", []):
+        for doc in docs:
+            for rl in doc.get("resourceLogs", []):
                 for sl in rl.get("scopeLogs", []):
                     for rec in sl.get("logRecords", []):
                         body = json.loads(rec["body"]["stringValue"])
@@ -198,6 +226,9 @@ class Case:
             gone = sorted(set(range(1, n + 1)) - set(seen))
             res[t] = {"written": n, "missing": len(gone), "duplicates": len(seen) - len(set(seen)), "ranges": ranges(gone)}
         res["a"]["stop_returned_at"] = at_stop
+        res["torn_fragments"] = self.torn
+        if self.torn and stop != "kill":
+            check(False, f"{self.id}: {self.torn} torn fragment(s) in the exporter output after a clean {stop}")
         return res
 
     def close(self):
@@ -225,7 +256,7 @@ def main():
     check(writable == [CKPT], f"rendered: the only writable hostPath is {CKPT} ({writable})")
     try:
         res = Case(image, sc, agent_config(relay, True)).run()
-        check(all(r["missing"] == 0 for r in res.values()) and res["a"]["written"] > 500, f"stop/start: no line lost {res}")
+        check(all(r["missing"] == 0 for r in res.values() if isinstance(r, dict)) and res["a"]["written"] > 500, f"stop/start: no line lost {res}")
         ctl = Case(image, sc, agent_config(relay, False)).run()
         check(ctl["a"]["missing"] > 100 and ctl["b"]["missing"] == 200, f"CONTROL without checkpoints loses lines {ctl}")
         nr = Case(image, {}, agent_config(relay, True))
