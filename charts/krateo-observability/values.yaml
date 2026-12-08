@@ -224,6 +224,22 @@ defaultAlerts:
   # tests/fixtures/collector-child-values.yaml's mode pairs with false.
   containerLogs: true
 
+  # CUSTOMISING THE SET: use extraAlerts and disabled below. Do NOT set `alerts` to add one alert:
+  # Helm replaces a list wholesale, so a values file that sets `alerts` drops the whole curated
+  # default set and keeps only what it lists, with no error.
+  #
+  # extraAlerts: alerts added to the defaults. Each item has exactly the shape of an `alerts` entry
+  # and goes through the same template, so tier, signal: containerLogs, %NOT_PAUSED%, metricRef and
+  # the other checks apply to it as to a default. The render FAILS when an extraAlerts name is a
+  # default alert's or is listed twice.
+  extraAlerts: []
+
+  # disabled: names of default alerts (entries of `alerts`) to leave out. The render FAILS when a
+  # name matches no default alert, so a typo cannot pass for a suppressed alert. It applies to the
+  # defaults only: naming an extraAlerts entry here fails too, drop that entry from extraAlerts.
+  disabled: []
+
+  # WARNING: setting `alerts` replaces the whole curated list (see extraAlerts and disabled above).
   # THE ALERT SET.
   #
   # Every `where` below was RUN against 7 days of real rows before it was written here, and the

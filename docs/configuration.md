@@ -97,6 +97,11 @@ top-level `global` propagates into clickstack and all its subcharts
 
 ### Krateo additions (this chart's own values)
 
+- `defaultAlerts.extraAlerts` (array, default `[]`, 0.1.98) and `defaultAlerts.disabled` (array of unique
+  strings, default `[]`): add alerts to the default set and drop default alerts by name, without replacing the
+  list. `defaultAlerts.alerts` itself replaces the whole curated list when set. An extra's name that is a
+  default's or is repeated, and a disabled name that matches no default, fail the render. See
+  [Customising the alert set](./alerts.md#customising-the-alert-set-0198).
 - `otelCredentials` → the `otel-clickhouse-credentials` Secret: `secretName`,
   `username: otelcollector`, `password: otelcollectorpass`. **These MUST match the ClickStack
   ClickHouse `otelcollector` user** (clickstack provisions it with the same password).

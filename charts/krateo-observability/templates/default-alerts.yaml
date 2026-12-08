@@ -4,8 +4,10 @@
   the chart shipped the Alert CRD + the alert-troubleshooter machinery but seeded ZERO
   Alert CRs, and the recommended set lived only in a manual ops/ bootstrap script.
 
-  Values-gated (defaultAlerts.enabled, default true) and fully overridable via
-  defaultAlerts.alerts. Each renders as a normal Alert the operator can edit or delete,
+  Values-gated (defaultAlerts.enabled, default true) and customisable through
+  defaultAlerts.extraAlerts (added) and defaultAlerts.disabled (dropped by name). Setting
+  defaultAlerts.alerts replaces the whole curated list, which is the wholesale override, not the
+  way to add one alert. Each renders as a normal Alert the operator can edit or delete,
   and carries the selectable label krateo.io/defaults-set=krateo-observability for easy
   identification/removal (kubectl get alerts,metrics -A -l krateo.io/defaults-set=krateo-observability).
   app.kubernetes.io/managed-by is the release's own, .Release.Service (Helm): Helm 4 uninstall deletes
@@ -24,7 +26,28 @@
   install THIS chart standalone without that CRD, set defaultAlerts.enabled=false.
 */ -}}
 {{- if .Values.defaultAlerts.enabled }}
-{{- range $a := .Values.defaultAlerts.alerts }}
+{{- /* The set that renders: defaultAlerts.alerts less defaultAlerts.disabled, then defaultAlerts.extraAlerts.
+       Everything below runs per entry of it, so an extra alert gets the tier and signal gates, the
+       %NOT_PAUSED% substitution, metricRef and the checks exactly as a default one does. The refusals
+       are here, once: an extra whose name is a default's or another extra's (the second CR would
+       overwrite the first, or fail the install on a name Helm already owns), and a disabled name that
+       is not a default's (a typo would otherwise read as an alert that is switched off but is not).
+       disabled applies to the defaults only, so naming an extra there is refused too. */}}
+{{- $defaults := list }}
+{{- range .Values.defaultAlerts.alerts }}{{ $defaults = append $defaults .name }}{{ end }}
+{{- range $n := .Values.defaultAlerts.disabled | default list }}
+{{- if not (has $n $defaults) }}{{ fail (printf "defaultAlerts.disabled: %q matches no alert in defaultAlerts.alerts (disabled applies to the default set only; an extraAlerts entry is removed from extraAlerts)" $n) }}{{ end }}
+{{- end }}
+{{- $seen := dict }}
+{{- range $e := .Values.defaultAlerts.extraAlerts | default list }}
+{{- if has $e.name $defaults }}{{ fail (printf "defaultAlerts.extraAlerts: %q is already the name of a default alert; pick another name, or list it in defaultAlerts.disabled and add yours under a new name" $e.name) }}{{ end }}
+{{- if hasKey $seen $e.name }}{{ fail (printf "defaultAlerts.extraAlerts: %q is listed twice" $e.name) }}{{ end }}
+{{- $_ := set $seen $e.name true }}
+{{- end }}
+{{- $all := list }}
+{{- range .Values.defaultAlerts.alerts }}{{ if not (has .name ($.Values.defaultAlerts.disabled | default list)) }}{{ $all = append $all . }}{{ end }}{{ end }}
+{{- range .Values.defaultAlerts.extraAlerts | default list }}{{ $all = append $all . }}{{ end }}
+{{- range $a := $all }}
 {{- /* Tier gate: `core` always ships; `extended` only when defaultAlerts.extended is set. An entry
        with no tier is treated as core, so a values override that predates tiering keeps working. */}}
 {{- /* Signal gate, the ONE place: an entry with `signal: containerLogs` reads container stdout/stderr

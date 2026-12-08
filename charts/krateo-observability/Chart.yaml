@@ -604,7 +604,13 @@ type: application
 # HyperDX 2.46.0 accepts a markdown tile in a provisioned file (displayType markdown, builder form: source "", where "", select []).
 # The 12 SLI tiles are byte-identical (same statements, wrappers, titles, sizes); only their y moves down by 3. The dashboard has 13 tiles;
 # it is re-upserted by name on the next provisioner tick. docs/SLO.md says the same. No values key added or removed.
-version: 0.1.97
+# 0.1.98: defaultAlerts.extraAlerts and defaultAlerts.disabled, two new values keys (both arrays, default []). extraAlerts adds alerts of the
+# defaultAlerts.alerts item shape to the default set, rendered through the same template (tier, signal, %NOT_PAUSED%, metricRef and the
+# checks apply); disabled drops default alerts by name. Setting defaultAlerts.alerts still replaces the whole curated list. The render fails
+# on an extra whose name is a default's or is repeated, and on a disabled name that matches no default. values.schema.json declares both keys,
+# with the alerts item schema moved to $defs/defaultAlert and referenced from alerts and extraAlerts. An installer with a closed schema must
+# declare the two keys. The default render is unchanged (helm template at defaults, Secrets aside, identical to 0.1.97).
+version: 0.1.98
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

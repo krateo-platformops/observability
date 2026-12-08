@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""defaultAlerts.extraAlerts and defaultAlerts.disabled (0.1.98): the additive way to customise the alert set.
+
+Setting defaultAlerts.alerts replaces the whole curated list (Helm replaces a list wholesale). The two keys
+are the supported way to change it:
+
+  1. Default. Empty extraAlerts and disabled render exactly the alerts of values.yaml (the core tier, in
+     order), the same as leaving the keys unset.
+  2. extraAlerts. An extra renders next to every default; its %NOT_PAUSED% is substituted; the tier and
+     containerLogs gates apply to it as to a default (an extended extra is absent until
+     defaultAlerts.extended, a containerLogs extra is absent when containerLogs is false); a metricRef extra
+     keeps its metricRef.
+  3. disabled. A named default is gone and nothing else is.
+  4. Refusals. An extra named like a default, two extras with one name, a disabled name that matches no
+     default, and a disabled name that is an extra, each FAIL the render with a message naming the entry.
+  5. The schema declares both keys, the item schema is shared with alerts, and an unknown field in an extra
+     is rejected.
+
+Run: python3 tests/default-alerts-customise.py [repo-root]     Needs helm (the subchart is vendored) and PyYAML.
+"""
+import json
+import pathlib
+import subprocess
+import sys
+
+import yaml
+
+CHART = "charts/krateo-observability"
+failures = []
+
+
+def check(ok, what):
+    print(("ok    " if ok else "FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def helm(root, *args):
+    return subprocess.run(["helm", "template", "obs", str(root / CHART), "-n", "krateo-system", *args],
+                          capture_output=True, text=True)
+
+
+def alerts(root, *args):
+    r = helm(root, *args)
+    if r.returncode:
+        raise SystemExit(f"helm template failed: {r.stderr}")
+    return {d["metadata"]["name"]: d for d in yaml.safe_load_all(r.stdout) if d and d["kind"] == "Alert"}
+
+
+def extra(name, **kw):
+    return {"name": name, "threshold": 1, "thresholdType": "above", "interval": "15m", "where": "1", **kw}
+
+
+def js(key, value):
+    return ["--set-json", f"defaultAlerts.{key}=" + json.dumps(value)]
+
+
+def refused(root, needle, *args):
+    r = helm(root, *args)
+    return r.returncode != 0 and needle in r.stderr
+
+
+def main():
+    root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
+    values = yaml.safe_load((root / CHART / "values.yaml").read_text())
+    da = values["defaultAlerts"]
+    core = [a["name"] for a in da["alerts"] if a.get("tier", "core") != "extended"]
+    paused = next(a["name"] for a in da["alerts"]
+                  if "%NOT_PAUSED%" in (a.get("where") or "") and a.get("tier", "core") != "extended")
+    victim = core[0]
+
+    print("== 1. default")
+    check(da["extraAlerts"] == [] and da["disabled"] == [], "values.yaml: extraAlerts and disabled default to []")
+    base = alerts(root)
+    check(list(base) == core, f"the default render is the {len(core)} core alerts of values.yaml, in order")
+    check(alerts(root, *js("extraAlerts", []), *js("disabled", [])) == base, "explicit empty extraAlerts and disabled render the same")
+
+    print("\n== 2. extraAlerts")
+    pn = extra("x-paused", where="%NOT_PAUSED% AND 1")
+    got = alerts(root, *js("extraAlerts", [pn, extra("x-plain")]))
+    check(set(got) == set(base) | {"x-paused", "x-plain"}, "every default still renders and both extras are added")
+    check(all(got[n] == base[n] for n in base), "the defaults are unchanged by adding extras")
+    w = got["x-paused"]["spec"]["where"]
+    check("%NOT_PAUSED%" not in w and "ReconcilePaused" in w, "an extra's %NOT_PAUSED% is substituted, as a default's is")
+    check(got["x-plain"]["metadata"]["labels"]["krateo.io/defaults-set"] == "krateo-observability", "an extra carries the defaults-set label")
+    ext = [extra("x-ext", tier="extended"), extra("x-logs", signal="containerLogs")]
+    check("x-ext" not in alerts(root, *js("extraAlerts", ext)), "an extended-tier extra is absent without defaultAlerts.extended")
+    check("x-ext" in alerts(root, *js("extraAlerts", ext), "--set", "defaultAlerts.extended=true"), "an extended-tier extra renders with extended")
+    check("x-logs" in alerts(root, *js("extraAlerts", ext)) and "x-logs" not in alerts(root, *js("extraAlerts", ext), "--set", "defaultAlerts.containerLogs=false"),
+          "a containerLogs extra is dropped when containerLogs is false")
+    m = extra("x-metric", metricRef="clickhouse-disk-available", aggregation="min")
+    check(alerts(root, *js("extraAlerts", [m]))["x-metric"]["spec"]["metricRef"]["name"] == "clickhouse-disk-available", "an extra's metricRef is rendered")
+    check(refused(root, "not a plain decimal", *js("extraAlerts", [extra("x-bad", threshold="abc")])), "the template's own checks apply to an extra (a non-numeric threshold fails)")
+
+    print("\n== 3. disabled")
+    got = alerts(root, *js("disabled", [victim]))
+    check(victim not in got and set(got) == set(base) - {victim}, f"{victim} disappears and no other alert does")
+    got = alerts(root, *js("disabled", [victim]), *js("extraAlerts", [extra("x-plain")]))
+    check(set(got) == (set(base) - {victim}) | {"x-plain"}, "disabled and extraAlerts combine")
+    ext_default = next((a["name"] for a in da["alerts"] if a.get("tier") == "extended"), None)
+    if ext_default:
+        check(ext_default not in alerts(root, *js("disabled", [ext_default]), "--set", "defaultAlerts.extended=true"), "an extended-tier default can be disabled")
+    check(set(alerts(root, *js("disabled", [paused]))) == set(base) - {paused}, f"{paused} (a %NOT_PAUSED% default) can be disabled")
+
+    print("\n== 4. refusals")
+    check(refused(root, f'"{victim}" is already the name of a default alert', *js("extraAlerts", [extra(victim)])), "an extra named like a default fails")
+    check(refused(root, f'"{victim}" is already the name of a default alert', *js("extraAlerts", [extra(victim)]), *js("disabled", [victim])),
+          "an extra named like a DISABLED default still fails")
+    check(refused(root, '"x-dup" is listed twice', *js("extraAlerts", [extra("x-dup"), extra("x-dup")])), "two extras with one name fail")
+    check(refused(root, '"sre-no-such-alert" matches no alert', *js("disabled", ["sre-no-such-alert"])), "a disabled name that matches no default fails")
+    check(refused(root, '"x-plain" matches no alert', *js("disabled", ["x-plain"]), *js("extraAlerts", [extra("x-plain")])), "a disabled name that is an extra fails")
+    check(refused(root, "matches no alert", *js("disabled", [victim.upper()])), "a disabled name with the wrong case fails")
+
+    print("\n== 5. schema")
+    schema = json.loads((root / CHART / "values.schema.json").read_text())
+    props = schema["properties"]["defaultAlerts"]["properties"]
+    check(props["alerts"]["items"] == props["extraAlerts"]["items"] == {"$ref": "#/$defs/defaultAlert"}, "alerts and extraAlerts share one item schema")
+    check(props["disabled"]["type"] == "array" and props["disabled"]["items"]["type"] == "string" and props["disabled"]["uniqueItems"] is True,
+          "disabled is an array of unique strings")
+    check(helm(root, *js("extraAlerts", [extra("x-typo", thresholdd=1)])).returncode != 0, "an unknown field in an extra is rejected by the schema")
+    check(helm(root, *js("extraAlerts", [{"name": "x-short"}])).returncode != 0, "an extra missing required fields is rejected by the schema")
+    check(helm(root, *js("disabled", [victim, victim])).returncode != 0, "a duplicated disabled name is rejected by the schema")
+
+    print(f"\n{len(failures)} failure(s)")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

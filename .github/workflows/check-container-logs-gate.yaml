@@ -13,6 +13,7 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/container-logs-gate.py"
+      - "tests/default-alerts-customise.py"
       - "tests/vendored.py"
       - ".github/workflows/check-container-logs-gate.yaml"
   push:
@@ -20,6 +21,7 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/container-logs-gate.py"
+      - "tests/default-alerts-customise.py"
       - "tests/vendored.py"
   workflow_dispatch:
   workflow_call:
@@ -50,3 +52,5 @@ jobs:
         run: pip install --quiet pyyaml
       - name: The container-log rules and the gate
         run: python3 tests/container-logs-gate.py .
+      - name: extraAlerts, disabled and their refusals
+        run: python3 tests/default-alerts-customise.py .

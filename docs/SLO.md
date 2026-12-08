@@ -252,6 +252,12 @@ signal.
   failure shares, a wrapper `SELECT <the tile's own columns> FROM (...) ORDER BY ts`: see the series
   columns below), so a number changes in that file and nowhere else. The dashboard on krateo-057 that was made through the API before this
   (`6af31a07…`) is separate: the provisioned one coexists with it, by name, until it is deleted.
+- **Confirming a dashboard change reached HyperDX** takes two checks, one per hop. First, the
+  `dashboard-watcher` sidecar of the HyperDX pod (kiwigrid/k8s-sidecar) logs `Writing /dashboards/...cmp-performance-slos.json`
+  on every change of the ConfigMap, so that line says the file HyperDX reads was rewritten. Second, HyperDX's own
+  provisioner upserts the dashboard from that file, and upstream does not log the upsert. Confirm it through HyperDX's
+  dashboards list: the chart's kind test (`tests/slo-dashboard-kind.py`) reads the session API `/api/dashboards` and checks
+  the dashboard and its tiles there.
 - **Series columns for the portal (0.1.77).** The series statements return more than the dashboard draws. A
   latency series is `ts, p95_ms, p95_lower_ms, samples`: `p95_ms` is the upper edge of the histogram bucket holding
   the p95 (NULL for the overflow bucket), `p95_lower_ms` the lower edge of that same bucket (0 for the first
