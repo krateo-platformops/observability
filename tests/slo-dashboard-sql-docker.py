@@ -77,20 +77,25 @@ LATENCY = {"page-load-p95": "krateo.page.load", "composition-open-p95": "krateo.
            "form-submit-p95": "krateo.form.submit", "page-publish-p95": "krateo.page.publish", "api-p95": None}
 # The dashboard on krateo-057 (frontend's order and pairing) on HyperDX's 24-column grid: id -> (x, y, w, h, title).
 LAYOUT = {
-    "page-load-p95": (0, 0, 16, 8, "Page load p95 (ms) — krateo.page.load (target 2 s)"),
-    "rum-attributes-dropped": (16, 0, 8, 8, "RUM attributes dropped by snowplow"),
-    "composition-open-p95": (0, 8, 8, 8, "Composition open p95 (ms) (target 2 s)"),
-    "form-submit-p95": (8, 8, 8, 8, "Form submit p95 (ms) (target 2 s)"),
-    "rum-spans-dropped-name": (16, 8, 8, 8, "RUM spans dropped for their NAME (a naming mistake if > 0)"),
-    "page-publish-p95": (0, 16, 8, 8, "Page publish p95 (ms) (target 2 s)"),
-    "widget-fetch-failure-share": (8, 16, 8, 8, "Widget fetch failure share (5xx or no response; 4xx is not a failure)"),
-    "widget-fetch-4xx": (16, 16, 8, 8, "Widget fetch 4xx (shown, not counted as failures)"),
-    "api-p95": (0, 24, 12, 8, "snowplow p95 (ms), all routes — Server spans (target 500 ms)"),
-    "api-failure-share": (12, 24, 12, 8, "snowplow failure share (5xx or no response)"),
-    "sli-spans-by-name": (0, 32, 12, 8, "SLI spans counted, by span name (the traffic behind every SLI)"),
-    "abandoned-share": (12, 32, 12, 6, "Abandoned share per action, from SAMPLED traces (a sudden fall with steady traffic = the flag broke)"),
+    "page-load-p95": (0, 3, 16, 8, "Page load p95 (ms) — krateo.page.load (target 2 s)"),
+    "rum-attributes-dropped": (16, 3, 8, 8, "RUM attributes dropped by snowplow"),
+    "composition-open-p95": (0, 11, 8, 8, "Composition open p95 (ms) (target 2 s)"),
+    "form-submit-p95": (8, 11, 8, 8, "Form submit p95 (ms) (target 2 s)"),
+    "rum-spans-dropped-name": (16, 11, 8, 8, "RUM spans dropped for their NAME (a naming mistake if > 0)"),
+    "page-publish-p95": (0, 19, 8, 8, "Page publish p95 (ms) (target 2 s)"),
+    "widget-fetch-failure-share": (8, 19, 8, 8, "Widget fetch failure share (5xx or no response; 4xx is not a failure)"),
+    "widget-fetch-4xx": (16, 19, 8, 8, "Widget fetch 4xx (shown, not counted as failures)"),
+    "api-p95": (0, 27, 12, 8, "snowplow p95 (ms), all routes — Server spans (target 500 ms)"),
+    "api-failure-share": (12, 27, 12, 8, "snowplow failure share (5xx or no response)"),
+    "sli-spans-by-name": (0, 35, 12, 8, "SLI spans counted, by span name (the traffic behind every SLI)"),
+    "abandoned-share": (12, 35, 12, 6, "Abandoned share per action, from SAMPLED traces (a sudden fall with steady traffic = the flag broke)"),
 }
 EXPECTED_TILES = list(LAYOUT)
+# The text tile that comes first (id, x, y, w, h) and its config: it points readers at the portal, and carries no query.
+POINTER = ("slo-portal-pointer", 0, 0, 24, 3)
+POINTER_CONFIG = {"displayType": "markdown", "select": [], "source": "", "where": "",
+                  "markdown": "**Primary view: Krateo portal \u2192 Observability \u2192 SLOs** (platform admins). This dashboard is the "
+                              "deep-dive: same SLI definitions (ops/slo-alert/sli-span-metrics.sql), sliceable by any attribute."}
 # The tiles whose statement returns more than the tile draws: id -> the columns the tile selected before the portal's were added.
 TILE_COLS = {"page-load-p95": ["ts", "p95_ms"], "composition-open-p95": ["ts", "p95_ms"], "form-submit-p95": ["ts", "p95_ms"],
              "page-publish-p95": ["ts", "p95_ms"], "api-p95": ["ts", "p95_ms"],
@@ -405,7 +410,12 @@ def main():
     print("== 3. the rendered tiles are the file's statements")
     blocks = file_blocks(sql_text)
     dash = rendered_dashboard()
-    tiles = {t["id"]: t for t in dash["tiles"]}
+    first = dash["tiles"][0]
+    check((first["id"], first["x"], first["y"], first["w"], first["h"]) == POINTER and first["config"] == POINTER_CONFIG
+          and "http" not in first["config"]["markdown"],
+          "the first tile is a full-width markdown tile pointing at the portal's SLOs tab, with no URL")
+    check(len(dash["tiles"]) == 13, f"13 tiles: the text tile and the 12 SLI tiles ({len(dash['tiles'])})")
+    tiles = {t["id"]: t for t in dash["tiles"][1:]}
     check(list(tiles) == EXPECTED_TILES, f"the dashboard has the {len(EXPECTED_TILES)} defined tiles, in layout order ({list(tiles)})")
     check({tid: (t["x"], t["y"], t["w"], t["h"], t["config"]["name"]) for tid, t in tiles.items()} == LAYOUT,
           "every tile has the position, size and title of the dashboard on krateo-057")
@@ -427,7 +437,8 @@ def main():
           "one filter, the CONNECTION variable conn")
     check(dash["savedFilterValues"] == [{"type": "variable", "name": "conn", "values": ["Local ClickHouse"]}],
           "the connection is seeded by name, not by id")
-    check(dash["name"] == "CMP performance SLOs" and dash["tags"] == ["slo", "cmp"], "name and tags")
+    check(dash["name"] == "CMP performance SLOs", "name")
+    check(dash["tags"] == ["slo", "cmp"], "the dashboard's tags are exactly slo, cmp: the portal's SLOs tab links to it by tag (<observabilityConsoleUrl>/dashboards/list?tag=slo,cmp), so changing them breaks that link")
 
     print("== 4. the queries on ClickHouse")
     stmts = sli.statements(sql_text)

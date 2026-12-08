@@ -2071,8 +2071,9 @@ def main():
         check(not [d for d in dash if d["name"] == "e2e-provisioned"],
               "the labelled ConfigMap in krateo-system was NOT provisioned (control: the provisioner reads krateo-dashboards only)")
         slo = [d for d in dash if d["name"] == "CMP performance SLOs"]
-        check(len(slo) == 1 and len(slo[0]["tiles"]) == 12 and sorted(slo[0]["tags"]) == ["cmp", "slo"],
-              f"the dashboard CMP performance SLOs is provisioned once, with 12 tiles and its tags ({len(slo)})")
+        check(len(slo) == 1 and len(slo[0]["tiles"]) == 13
+              and slo[0]["tiles"][0]["config"].get("displayType") == "markdown" and sorted(slo[0]["tags"]) == ["cmp", "slo"],
+              f"the dashboard CMP performance SLOs is provisioned once, with 13 tiles (a markdown one first) and its tags ({len(slo)})")
         st, alerts = hx.v2("GET", "/alerts", key=key)
         live = next((x for x in alerts if x["id"] == al["id"]), None) if st == 200 else None
         old_al = next(x for x in mongo_before["alerts"] if x["id"] == al["id"])
