@@ -99,7 +99,12 @@ type: application
 # grants that permission there; cluster-wide admins still pass. Restore the old stream with
 # rbacScoping.enabled=false; share the events permission for /audit by setting all three auditScoping
 # keys to null. No image change (1.6.0 already reads AUDIT_SCOPING_*).
-version: 0.1.31
+# 0.1.32: auditScoping.verb defaults to list, not get. The portal's audit pages gate the same audit
+# data with the caller's `list auditrecords.audit.krateo.io` grant; two verbs for one capability
+# meant two grants, or a user who sees audit in the portal and gets 403 from /audit. One list grant
+# (a namespaced RoleBinding for a tenant; cluster-wide = every namespace plus cluster-scoped rows)
+# now opens both. A cluster that already granted get must grant list too. No image change.
+version: 0.1.32
 appVersion: "1.6.0"
 home: https://krateo.io
 icon: https://github.com/krateoplatformops/krateo/blob/main/docs/media/logo.svg

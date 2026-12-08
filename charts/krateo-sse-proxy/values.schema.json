@@ -250,7 +250,7 @@
     "auditScoping": {
       "type": "object",
       "additionalProperties": false,
-      "description": "/audit's own SubjectAccessReview (sse-proxy 1.3.0). Applies only when rbacScoping.enabled is true -- with scoping off the binary refuses /audit outright. Defaults to get auditrecords.audit.krateo.io (a virtual resource): cluster-wide admins pass, a tenant needs a RoleBinding granting it in the namespace, and without one /audit returns nothing for them. Set all three to null and /audit shares the events permission; set only some and the rest are inherited from rbacScoping rather than reset to a built-in default.",
+      "description": "/audit's own SubjectAccessReview (sse-proxy 1.3.0). Applies only when rbacScoping.enabled is true -- with scoping off the binary refuses /audit outright. Defaults to list auditrecords (the verb the portal's audit pages use, so one list grant opens both).audit.krateo.io (a virtual resource): cluster-wide admins pass, a tenant needs a RoleBinding granting it in the namespace, and without one /audit returns nothing for them. Set all three to null and /audit shares the events permission; set only some and the rest are inherited from rbacScoping rather than reset to a built-in default.",
       "properties": {
         "verb": {
           "type": [

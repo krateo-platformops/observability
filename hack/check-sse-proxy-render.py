@@ -43,7 +43,7 @@ BASE = {
 # AUDIT_SCOPING_* vars. Every case that does not turn scoping off expects them on top of BASE.
 SCOPING = {"RBAC_SCOPING_ENABLED", "AUDIT_SCOPING_VERB", "AUDIT_SCOPING_RESOURCE",
            "AUDIT_SCOPING_APIGROUP"}
-AUDIT_DEFAULT = {"AUDIT_SCOPING_VERB": "get", "AUDIT_SCOPING_RESOURCE": "auditrecords",
+AUDIT_DEFAULT = {"AUDIT_SCOPING_VERB": "list", "AUDIT_SCOPING_RESOURCE": "auditrecords",
                  "AUDIT_SCOPING_APIGROUP": "audit.krateo.io"}
 NULL_AUDIT = {"verb": None, "resource": None, "apiGroup": None}
 NODE_LOCAL_OTLP = "http://$(HOST_IP):4318"
@@ -114,7 +114,7 @@ def main() -> int:
     check("A defaults", env.get("RBAC_SCOPING_ENABLED") == "true", "RBAC_SCOPING_ENABLED == 'true'")
     got_audit = {k: env.get(k) for k in AUDIT_DEFAULT}
     check("A defaults", got_audit == AUDIT_DEFAULT,
-          f"/audit has its own permission: get / auditrecords / audit.krateo.io ({got_audit})")
+          f"/audit has its own permission: list / auditrecords / audit.krateo.io ({got_audit})")
     check("A defaults", not any(k.startswith("RBAC_SCOPING_") and k != "RBAC_SCOPING_ENABLED" for k in env),
           "no RBAC_SCOPING_VERB/RESOURCE/APIGROUP/CACHE_TTL (the binary's events defaults govern)")
     check("A defaults", kinds([o for o in objs if o["kind"] in ("ClusterRole", "ClusterRoleBinding")])
