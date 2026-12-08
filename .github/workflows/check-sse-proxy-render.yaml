@@ -1,10 +1,10 @@
 # Render-gate for krateo-sse-proxy's feature knobs.
 #
 # WHY THIS EXISTS, given lint.yaml already renders every chart. The canonical lint runs
-# `helm template smoke <dir>` with DEFAULT values. Both features this chart gates are
-# default-OFF, so every conditional branch they control is UNRENDERED in the only case lint
-# exercises: the knobs could be deleted outright and lint would stay green. A gate that
-# cannot see the field you changed reports on something else.
+# `helm template smoke <dir>` with DEFAULT values. The OTel knobs are default-OFF, so their
+# branches are UNRENDERED in the only case lint exercises, and the scoping knobs (default-ON since
+# 0.1.31) have an off branch lint never renders: the knobs could be deleted outright and lint would
+# stay green. A gate that cannot see the field you changed reports on something else.
 #
 # It is a separate workflow on purpose. lint.yaml is the org-wide canonical chart-repo lint,
 # identical across every krateo-* chart repo; a per-chart assertion does not belong in it.

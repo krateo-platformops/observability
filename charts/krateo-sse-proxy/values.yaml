@@ -107,15 +107,23 @@ otel:
   # schema validation, reach the pod, and change nothing. Offering gRPC means changing the
   # exporter in telemetry.go; the values key belongs with that change, not ahead of it.
 
-# Per-caller event scoping (sse-proxy#29). DEFAULT-OFF.
+# Per-caller event scoping (sse-proxy#29). DEFAULT-ON.
 #
-# ENABLING THIS ALSO GRANTS THE SERVICE ACCOUNT, in this same chart, and that is deliberate:
+# It is on because without it every signed-in user's notification stream carries events from every
+# namespace: the proxy reads the cluster's whole event table and has no other way to tell a tenant's
+# namespaces from anyone else's. With it on, a caller receives only the events of namespaces where
+# their own identity may `list events`; cluster-wide admins see what they saw before. Set
+# `enabled: false` to restore the old unscoped stream (every caller sees every namespace). That also
+# renders no ClusterRole, and /audit then answers 503 (RBACScopingDisabled) instead of serving
+# every namespace's records.
+#
+# THE FLAG ALSO GRANTS THE SERVICE ACCOUNT, in this same chart, and that is deliberate:
 # the proxy resolves a caller's namespaces with SubjectAccessReviews, and if the flag is on
 # while the SA cannot create them, resolveRequestScope fails and EVERY /notifications request
 # answers 500 — killing every bell on the cluster, admins included. The flag and the grants
 # must be one change, so they are one template.
 rbacScoping:
-  enabled: false
+  enabled: true
   # RBAC_SCOPING_VERB / _RESOURCE / _APIGROUP / _CACHE_TTL. All null = the binary's defaults
   # (list / events / "" / 60s). Set one only to diverge.
   verb: null
@@ -131,18 +139,22 @@ rbacScoping:
 # RBACScopingDisabled), and env vars that cannot take effect would only mislead whoever reads the
 # pod.
 #
-# LEAVE THEM UNSET AND /audit SHARES THE EVENTS PERMISSION — the same SubjectAccessReview, the same
-# cache. Set any one of them and /audit gets its own; the others inherit from rbacScoping rather
-# than resetting to a built-in default.
+# DEFAULT: `get auditrecords.audit.krateo.io`. The resource is VIRTUAL: RBAC permits rules on
+# resources with no CRD behind them and SubjectAccessReview evaluates them, so it works as a
+# capability marker. Cluster-wide admins (a `*` on `*` grant) pass and see every namespace's rows
+# plus the cluster-scoped ones; a tenant reads a namespace's audit rows only after a RoleBinding
+# in that namespace grants `get auditrecords.audit.krateo.io`. This fails closed: with no such
+# grant /audit returns nothing for a tenant. Do not bind it cluster-wide for a tenant — that
+# resolves to allowAll and shows every namespace's rows.
 #
-# The resource may be VIRTUAL: RBAC permits rules on resources with no CRD behind them and
-# SubjectAccessReview evaluates them, so `get auditrecords.audit.krateo.io` works as a capability
-# marker. Bind it per namespace with a RoleBinding for tenants — a cluster-wide grant resolves to
-# allowAll and the caller sees every namespace's rows plus the cluster-scoped ones.
+# OPT-IN TO SHARING THE EVENTS PERMISSION: set all three to null. No AUDIT_SCOPING_* is rendered
+# and /audit uses the events SubjectAccessReview (rbacScoping's), with the same cache. Setting
+# only SOME to null renders AUDIT_SCOPING_* for the rest, and the nulled parts are inherited from
+# rbacScoping (not from the defaults above), which rarely makes a sensible permission.
 auditScoping:
-  verb: null
-  resource: null
-  apiGroup: null
+  verb: get
+  resource: auditrecords
+  apiGroup: audit.krateo.io
 resources:
   limits:
     cpu: 200m
