@@ -112,7 +112,10 @@ def show(port, table):
     return out if ok else None
 
 
-ROWS = [{"Timestamp": f"2026-12-06 10:00:0{i}.000000000", "ServiceName": "dedup-test", "SeverityText": "INFO",
+# The day is yesterday (UTC), not a fixed date: the real otel_logs DDL has TTL TimestampTime + toIntervalDay(7), which
+# drops a fixed-date row once it is 7 days old (llm-usage-writer-docker.py lost rows that way on 2026-12-08).
+DAY = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
+ROWS = [{"Timestamp": f"{DAY} 10:00:0{i}.000000000", "ServiceName": "dedup-test", "SeverityText": "INFO",
          "Body": f"line {n}"} for i, n in enumerate("ABCD")]
 
 
@@ -354,7 +357,7 @@ def main():
             return ch(port, f"SELECT TimestampTime = toDateTime(Timestamp) AND TimestampTime = toDateTime('{ts}') FROM default.otel_logs WHERE Body = '{body}'") == (True, "1")
 
         if exporter_cols:
-            TS1 = "2026-12-06 10:00:01"
+            TS1 = f"{DAY} 10:00:01"
             check(exporter_insert(pb, TS1 + ".123456789", "g1")[0], "[G.1] fresh server: a row inserted with the exporter's column list (no TimestampTime)")
             check(tt_ok(pb, "g1", TS1), "[G.1] TimestampTime = toDateTime(Timestamp) on that row")
             check(ch(pb, "SELECT position FROM system.columns WHERE database = 'default' AND table = 'otel_logs' AND name = 'TimestampTime'") == (True, "2"),
@@ -442,7 +445,7 @@ def main():
                 vol2, p2, n2 = got
                 check(ch(p2, "SELECT count() FROM system.columns WHERE database = 'default' AND table = 'otel_logs' AND name = 'TimestampTime'") == (True, "0"),
                       "[G.2] before the upgrade the table has no TimestampTime")
-                check(exporter_insert(p2, "2026-12-06 10:00:02.000000001", "g2old")[0], "[G.2] a row written before the upgrade")
+                check(exporter_insert(p2, f"{DAY} 10:00:02.000000001", "g2old")[0], "[G.2] a row written before the upgrade")
                 env.stop(n2)
                 env.remove(n2)
                 n2b = f"dedup-g22-{PID}"
@@ -451,8 +454,8 @@ def main():
                     check(ch(p2b, "SELECT value FROM system.metrics WHERE metric = 'StartupScriptsExecutionState'") == (True, "1"), "[G.2] startup scripts succeeded")
                     check(ch(p2b, "SELECT position, type, default_expression FROM system.columns WHERE database = 'default' AND table = 'otel_logs' AND name = 'TimestampTime' FORMAT TSVRaw")
                           == (True, "2\tDateTime\ttoDateTime(Timestamp)"), "[G.2] the scripts added TimestampTime after Timestamp, DateTime DEFAULT toDateTime(Timestamp)")
-                    check(tt_ok(p2b, "g2old", "2026-12-06 10:00:02"), "[G.2] the row written before reads TimestampTime = toDateTime(Timestamp)")
-                    check(exporter_insert(p2b, "2026-12-06 10:00:03.500000000", "g2new")[0] and tt_ok(p2b, "g2new", "2026-12-06 10:00:03"),
+                    check(tt_ok(p2b, "g2old", f"{DAY} 10:00:02"), "[G.2] the row written before reads TimestampTime = toDateTime(Timestamp)")
+                    check(exporter_insert(p2b, f"{DAY} 10:00:03.500000000", "g2new")[0] and tt_ok(p2b, "g2new", f"{DAY} 10:00:03"),
                           "[G.2] a new row inserted as the exporter does fills TimestampTime")
                     check(window_of(p2b, "otel_logs") == WINDOW, "[G.2] the window is applied as well")
                     check(not chusers.server_errors(chusers.server_log(n2b) or ["unreadable"]), "[G.2] no server <Error> at that start")
@@ -476,7 +479,7 @@ def main():
             got = table_on_volume("g3", OLD_DDL)
             if got:
                 vol3, p3, n3 = got
-                check(exporter_insert(p3, "2026-12-06 10:00:04.000000000", "g3old")[0], "[G.3] a row in the old-exporter-shaped table")
+                check(exporter_insert(p3, f"{DAY} 10:00:04.000000000", "g3old")[0], "[G.3] a row in the old-exporter-shaped table")
                 before = ch(p3, "SELECT create_table_query FROM system.tables WHERE database = 'default' AND name = 'otel_logs' FORMAT TSVRaw")[1]
                 env.stop(n3)
                 env.remove(n3)
@@ -492,7 +495,7 @@ def main():
                     check(keep in norm(before) and keep in norm(after) and after.count("TimestampTime") == before.count("TimestampTime"),
                           f"[G.3] start {rnd}: the table is as it was (still partitioned by toDate(TimestampTime), the same key, one TimestampTime column; only the window is added)")
                     check(ch(p3b, "SELECT count() FROM system.columns WHERE database = 'default' AND table = 'otel_logs' AND name = 'TimestampTime'") == (True, "1"), f"[G.3] start {rnd}: one TimestampTime column")
-                    check(ch(p3b, "SELECT count() FROM default.otel_logs WHERE Body = 'g3old'") == (True, "1") and tt_ok(p3b, "g3old", "2026-12-06 10:00:04"), f"[G.3] start {rnd}: the row is intact")
+                    check(ch(p3b, "SELECT count() FROM default.otel_logs WHERE Body = 'g3old'") == (True, "1") and tt_ok(p3b, "g3old", f"{DAY} 10:00:04"), f"[G.3] start {rnd}: the row is intact")
                     check(not chusers.server_errors(chusers.server_log(n3b) or ["unreadable"]), f"[G.3] start {rnd}: no server <Error>")
                     if rnd == 1:
                         env.stop(n3b)

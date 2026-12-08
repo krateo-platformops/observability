@@ -89,8 +89,15 @@ def sh(*cmd, **kw):
 
 
 # ---------------------------------------------------------------------------------------------- fixtures --
-NOW = ts(2026, 12, 5, 10, 7, 30)        # END is 10:05, the 6 windows start at 09:35
-OLD = "2026-12-05 "                      # the day of every row below, UTC
+# The days are relative to the clock, never fixed. The table is built from the collectors' real DDL, whose
+# TTL TimestampTime + toIntervalDay(7) (ttl_only_drop_parts = 1) drops a row once it is 7 days old: with fixed dates
+# the two 2026-12-01 rows vanished on 2026-12-08 and this test failed with 28 rows instead of 30. Same times of day
+# as before, so every window and expected record keeps its meaning; the days stay well inside the TTL.
+_TODAY = time.gmtime()
+BASE_DAY = calendar.timegm((_TODAY.tm_year, _TODAY.tm_mon, _TODAY.tm_mday, 0, 0, 0)) - 86400   # yesterday 00:00 UTC
+LONELY_DAY = BASE_DAY - 2 * 86400                                                               # two days earlier
+NOW = BASE_DAY + 10 * 3600 + 7 * 60 + 30  # END is 10:05, the 6 windows start at 09:35
+OLD = time.strftime("%Y-%m-%d ", time.gmtime(BASE_DAY))  # the day of every row below, UTC
 W = lambda hm, s=10: f"{OLD}{hm}:{s:02d}.000000000"  # noqa: E731
 
 
@@ -137,8 +144,9 @@ ROWS = [
     line(W("10:01", 30), "alice", None), line(W("10:01", 40), "alice", ""),
 ]
 # one owner-less window by itself, on another day: a pass over it has nothing to post
-LONELY_NOW = ts(2026, 12, 1, 10, 7, 30)
-ROWS += [line("2026-12-01 10:01:10.000000000", "", "0.4"), line("2026-12-01 10:02:10.000000000", None, "0.6")]
+LONELY_NOW = LONELY_DAY + 10 * 3600 + 7 * 60 + 30
+LONELY = time.strftime("%Y-%m-%d ", time.gmtime(LONELY_DAY))
+ROWS += [line(f"{LONELY}10:01:10.000000000", "", "0.4"), line(f"{LONELY}10:02:10.000000000", None, "0.6")]
 
 
 def rec(tenant, ws, qty, blueprint="_gateway", org="default"):
@@ -155,7 +163,7 @@ def body(recs):
     return "[" + ",".join(enc(r) for r in recs) + "]"
 
 
-T = ts(2026, 12, 5, 9, 35)
+T = BASE_DAY + 9 * 3600 + 35 * 60
 EXPECT = [rec("bob", T, 2), rec("dave", T + 300, 0.48), rec('o"wner é', T + 900, 0.5), rec("alice", T + 1200, 0.25),
           rec("alice", T + 1500, 0.35), rec("bob", T + 1500, 1.5)]
 EXPECT_NEXT = [rec("dave", T + 300, 0.48), rec('o"wner é', T + 900, 0.5), rec("alice", T + 1200, 0.25), rec("alice", T + 1500, 0.35),
