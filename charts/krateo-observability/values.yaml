@@ -548,23 +548,28 @@ defaultAlerts:
     # event alerts, which read 'k8s-events', read none of them.
     #
     # THE REASON SETS ARE (status, reason) PAIRS, as docs/cd-ready-reasons.json at core-provider
-    # 2.13.162 gives them: healthy True/{Available, ScaledToZero, UpdateWithheldByPolicy}, converging
+    # 2.13.164 gives them: healthy True/{Available, ScaledToZero, UpdateWithheldByPolicy} and
+    # Unknown/ReconcilePaused (healthy since 2.13.164, written on a paused definition with a spec change pending;
+    # silenced by %NOT_PAUSED%, not by the NOT IN list below), converging
     # False/{Creating, Deleting} and Unknown/NotObserved (converging since 2.13.162; it was
     # `unevaluated` before, and the checker still reads both words the same way), and failed
     # False/{Unavailable, ChartUnreadable, ScaledToZeroUndeclared, ControllerRolloutFailed,
     # ControllerNotRunning, ServedVersionRefused, RemoteChartUnreachable, SchemaDefaultContradiction,
     # ValuesSchemaMissing, DerivedNameTooLong, ChartDigestMismatch, ChartVersionMismatch,
-    # TeardownAwaitingDecision, CreateWithheldByPolicy}, all clearance `indefinite`. The alert fires on
+    # TeardownAwaitingDecision, CreateWithheldByPolicy, ChartDigestNotEnforceable, ManagementPolicyInvalid,
+    # DeletionPolicyInvalid}, all clearance `indefinite`. The alert fires on
     # a Ready whose status is not True and whose (status, reason) is NOT one of the converging pairs:
     # every failed reason above, including the five that 2.13.162 added (ChartUnreadable,
-    # ControllerNotRunning, ControllerRolloutFailed, ScaledToZeroUndeclared, ServedVersionRefused), and
+    # ControllerNotRunning, ControllerRolloutFailed, ScaledToZeroUndeclared, ServedVersionRefused) and the three that
+    # 2.13.164 added (ChartDigestNotEnforceable, ManagementPolicyInvalid, DeletionPolicyInvalid), and
     # any False or Unknown pair the table does not list, which is how a reason a later release adds
     # fires. None of them is in an allow-list: a failed reason is caught by being absent from the
     # converging pairs. A Ready=True never fires, whatever its reason: an unknown True reason is not
     # a failure. The converging pairs are the other alerts' (converging-too-long, below).
     # hack/check-cd-ready-reasons.py holds the pairs to the table at the tag pinned in
     # hack/core-provider-pin.yaml, so a pair added to the table as converging fails CI
-    # until it is here.
+    # until it is here. A healthy row whose status is not True passes the gate only when it is a Ready triple of the
+    # %NOT_PAUSED% expansion (templates/default-alerts.yaml) and this where holds the token.
     #
     # threshold 1: any row in the window. A normal rollout of a definition's controller is not
     # Unavailable (core-provider writes that only for a chart it cannot read, 0 replicas without
