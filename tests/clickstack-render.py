@@ -33,9 +33,10 @@ What it holds:
      the API and task processes' telemetry, which #406(c) is about, starts on HYPERDX_API_KEY), the endpoint is still http://$(HOST_IP):4318 with HOST_IP declared before it, the
      service name is krateo-observability, and the Secret carries HYPERDX_API_KEY, which starts the
      API's telemetry. Control: setting the key to "true" is seen as true.
-  6. With --old: against the previous release (0.1.96), release 0.1.97's claim: the render is the previous one's, every object identical but the ConfigMap krateo-slo-dashboard, whose dashboard gains a markdown tile first and whose 12 SLI tiles are identical but for their y (+ the text tile's height); the ClickHouseCluster too, no Secret key gained or lost (Secret
+  6. With --old: against the previous release (0.1.97), release 0.1.98's claim: at the default and the extended values the render is the previous
+     one's, every object identical (the ClickHouseCluster and the SLO dashboard ConfigMap included), and no Secret gains or loses a key (Secret
      values are generated per render). Controls: a user added, a grant changed, a replica change, a Deployment change, a planted object, a
-     removed Alert, a Secret moved to another namespace. The step that runs it names the old commit.
+     removed Alert, a Secret moved to another namespace, a changed dashboard tile. The step that runs it names the old commit.
   7. sandboxVerdict.endpointSecret.namespace (0.1.88): the default renders clickhouse-sandbox-endpoint in the release namespace; a set
      namespace renders exactly one copy there, with sandbox-reader's password from the same render, sandbox-reader and
      clickhouse-portal-endpoint unchanged, no Namespace created; an invalid namespace fails the schema.
@@ -56,9 +57,9 @@ import sys
 import yaml
 
 APP_TAG = "2.46.0"
-OLD_V, NEW_V = "0.1.96", "0.1.97"
-# 0.1.97 adds a markdown tile to the SLO dashboard: the render is the previous release's in every object but the ConfigMap krateo-slo-dashboard,
-# whose JSON gains that tile first and shifts the 12 SLI tiles down by its height; nothing else in them changes.
+OLD_V, NEW_V = "0.1.97", "0.1.98"
+# 0.1.98 adds defaultAlerts.extraAlerts and defaultAlerts.disabled, both empty by default: the render at the default and extended values is the
+# previous release's in every object.
 DASH_CM = ("ConfigMap", "krateo-dashboards", "krateo-slo-dashboard")
 DEF_ALERT = "sre-krateo-definition-not-ready"
 CH_KEY = ("ClickHouseCluster", "", "krateo-clickstack-clickhouse")
@@ -254,31 +255,9 @@ def main():
 
         CH = ("ClickHouseCluster", "", "krateo-clickstack-clickhouse")
 
-        def dashboard_problems(o_cm, n_cm):
-            """The dashboard JSON of the previous release against this one: the new tile is first, a full-width markdown tile with no query, and
-            every one of the 12 SLI tiles is the previous one's (config, size, x, id) with y moved down by exactly the text tile's height."""
-            if o_cm is None or n_cm is None:
-                return ["the SLO dashboard ConfigMap is missing from one render"]
-            f = "cmp-performance-slos.json"
-            o_j, n_j = json.loads(o_cm["data"][f]), json.loads(n_cm["data"][f])
-            out = []
-            first, rest_ = n_j["tiles"][0], n_j["tiles"][1:]
-            if not (first["config"].get("displayType") == "markdown" and first["x"] == 0 and first["y"] == 0 and first["w"] == 24 and "sqlTemplate" not in first["config"]):
-                out.append("the dashboard's first tile is not a full-width markdown tile")
-            if [t["id"] for t in rest_] != [t["id"] for t in o_j["tiles"]]:
-                out.append("the dashboard's SLI tiles are not the previous release's, in order")
-                return out
-            shift = first["h"]
-            for t_o, t_n in zip(o_j["tiles"], rest_):
-                if {**t_o, "y": t_o["y"] + shift} != t_n:
-                    out.append(f"SLO tile {t_o['id']} changes beyond y")
-            if {k: v for k, v in o_j.items() if k != "tiles"} != {k: v for k, v in n_j.items() if k != "tiles"}:
-                out.append("the dashboard changes outside its tiles")
-            return out
-
         def claim_problems(o_docs, n_docs):
             """Release NEW_V's whole claim, at the default and extended values: the render is the previous release's. No object added or removed, no object
-            changed but the SLO dashboard ConfigMap (the ClickHouseCluster spec included), every Secret has the same
+            changed (the ClickHouseCluster spec and the SLO dashboard ConfigMap included), every Secret has the same
             keys and the same namespace (a Secret's values are generated at every render, so only keys and place are compared)."""
             out = []
             o, n = by_key(o_docs), by_key(n_docs)
@@ -287,8 +266,7 @@ def main():
             keys = lambda d: sorted(set(d.get("data", {}) | d.get("stringData", {})))
             def same(k):
                 return o[k] == n[k]
-            out += [f"{k[0]}/{k[2]} changes (nothing may)" for k in o if k in n and k[0] != "Secret" and k != DASH_CM and not same(k)]
-            out += dashboard_problems(o.get(DASH_CM), n.get(DASH_CM))
+            out += [f"{k[0]}/{k[2]} changes (nothing may)" for k in o if k in n and k[0] != "Secret" and not same(k)]
             out += [f"Secret {k[2]} gained or lost a key" for k in o if k in n and k[0] == "Secret" and keys(o[k]) != keys(n[k])]
             return out
 
@@ -333,10 +311,9 @@ def main():
             cm["data"]["cmp-performance-slos.json"] = json.dumps(j)
             return t
 
-        one("an SLI tile's query changed", with_dashboard(lambda j: j["tiles"][1]["config"].update(sqlTemplate=j["tiles"][1]["config"]["sqlTemplate"] + " ")), "changes beyond y")
-        one("an SLI tile moved by something other than the text tile's height", with_dashboard(lambda j: j["tiles"][2].update(y=j["tiles"][2]["y"] + 1)), "changes beyond y")
-        one("the first tile not markdown", with_dashboard(lambda j: j["tiles"][0]["config"].update(displayType="line")), "not a full-width markdown tile")
-        one("an SLI tile dropped", with_dashboard(lambda j: j["tiles"].pop(5)), "not the previous release's, in order")
+        one("an SLI tile's query changed", with_dashboard(lambda j: j["tiles"][1]["config"].update(sqlTemplate=j["tiles"][1]["config"]["sqlTemplate"] + " ")), "krateo-slo-dashboard changes")
+        one("a tile added to the dashboard", with_dashboard(lambda j: j["tiles"].insert(0, {**j["tiles"][0], "id": "extra"})), "krateo-slo-dashboard changes")
+        one("an SLI tile dropped", with_dashboard(lambda j: j["tiles"].pop(5)), "krateo-slo-dashboard changes")
         one("another ConfigMap changed", [({**d, "data": {"x": "1"}} if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "clickstack-config" else d) for d in n_ext], "ConfigMap/clickstack-config changes")
         one("a removed Alert", [d for d in n_ext if not (d["kind"] == "Alert" and d["metadata"]["name"] == "sre-app-panic")], "object removed: Alert/sre-app-panic")
         one("the sandbox endpoint Secret moved to another namespace", [({**d, "metadata": {**d["metadata"], "namespace": "elsewhere"}} if d["kind"] == "Secret" and d["metadata"]["name"] == "clickhouse-sandbox-endpoint" else d) for d in n_ext], "object added: Secret/clickhouse-sandbox-endpoint")
