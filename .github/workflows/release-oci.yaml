@@ -28,7 +28,7 @@ jobs:
   release-oci:
     # Pinned by commit, never a branch: a moved ref would change what a tag publishes with no commit
     # here. Dependabot (.github/dependabot.yml) proposes upgrades; rehearse each with dry_run first.
-    uses: krateo-platformops/.github/.github/workflows/release-oci.yaml@8d4809ca6ac6cbd889ac7ffbd8a8ad6e375d8ed4 # 3.10.1
+    uses: krateo-platformops/.github/.github/workflows/release-oci.yaml@2be040f314ed41a61699a6af4b7cc3d401d8845a # 3.10.2
     permissions:
       contents: read
       packages: write
