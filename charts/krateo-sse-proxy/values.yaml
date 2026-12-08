@@ -139,11 +139,13 @@ rbacScoping:
 # RBACScopingDisabled), and env vars that cannot take effect would only mislead whoever reads the
 # pod.
 #
-# DEFAULT: `get auditrecords.audit.krateo.io`. The resource is VIRTUAL: RBAC permits rules on
+# DEFAULT: `list auditrecords.audit.krateo.io`, the verb the portal's audit pages use for the same
+# data, so ONE `list auditrecords.audit.krateo.io` grant opens both (a namespaced RoleBinding for a
+# tenant; cluster-wide = every namespace plus the cluster-scoped rows). The resource is VIRTUAL: RBAC permits rules on
 # resources with no CRD behind them and SubjectAccessReview evaluates them, so it works as a
 # capability marker. Cluster-wide admins (a `*` on `*` grant) pass and see every namespace's rows
 # plus the cluster-scoped ones; a tenant reads a namespace's audit rows only after a RoleBinding
-# in that namespace grants `get auditrecords.audit.krateo.io`. This fails closed: with no such
+# in that namespace grants `list auditrecords.audit.krateo.io`. This fails closed: with no such
 # grant /audit returns nothing for a tenant. Do not bind it cluster-wide for a tenant — that
 # resolves to allowAll and shows every namespace's rows.
 #
@@ -152,7 +154,7 @@ rbacScoping:
 # only SOME to null renders AUDIT_SCOPING_* for the rest, and the nulled parts are inherited from
 # rbacScoping (not from the defaults above), which rarely makes a sensible permission.
 auditScoping:
-  verb: get
+  verb: list
   resource: auditrecords
   apiGroup: audit.krateo.io
 resources:

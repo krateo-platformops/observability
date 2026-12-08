@@ -929,14 +929,14 @@ made at the gateway: agentgateway decides sampling when a request arrives, befor
   stream carries events from every namespace; set `enabled: false` to restore that (no ClusterRole,
   and `/audit` answers 503). `verb`/`resource`/`apiGroup`/`cacheTTL` default to the binary's
   (`list events`, core group, 60s).
-- **`auditScoping.{verb,resource,apiGroup}` (sse-proxy 1.3.0; default `get auditrecords.audit.krateo.io`
-  since 0.1.31)** gives `/audit` its OWN SubjectAccessReview, so an audit-read capability is
+- **`auditScoping.{verb,resource,apiGroup}` (sse-proxy 1.3.0; default `list auditrecords.audit.krateo.io`
+  since 0.1.31, `list` since 0.1.32)** gives `/audit` its OWN SubjectAccessReview, so an audit-read capability is
   distinguishable from events access. Rendered **only when `rbacScoping.enabled` is true**: with
   scoping off the binary refuses `/audit` outright (503 `RBACScopingDisabled`) rather than serving
   every namespace's records, so env that cannot take effect is not emitted. The resource is
   **virtual**: RBAC permits rules on resources with no CRD and SubjectAccessReview evaluates them.
   Cluster-wide admins pass; a tenant reads a namespace's audit rows only after a RoleBinding in that
-  namespace grants `get auditrecords.audit.krateo.io`, so it fails closed. A cluster-wide grant
+  namespace grants `list auditrecords.audit.krateo.io`, so it fails closed. `list` is the verb the portal's audit pages use, so one grant opens both. A cluster-wide grant
   resolves to `allowAll` and the caller sees every namespace's rows plus the cluster-scoped ones.
   Set all three to null and `/audit` shares the events permission — the same SubjectAccessReview and
   the same cache; set only some and the rest are inherited from `rbacScoping`.
