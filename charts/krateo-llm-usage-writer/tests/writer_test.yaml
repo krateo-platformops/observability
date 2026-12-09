@@ -335,11 +335,54 @@ tests:
           errorPattern: "blueprint"
   - it: refuses a gateway service name that is not a name
     set:
-      gateway.serviceName: "x' OR 1"
+      gateway.serviceNames: ["x' OR 1"]
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "serviceNames"
+  - it: refuses an empty gateway list
+    set:
+      gateway.serviceNames: []
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "serviceNames"
+  - it: refuses the removed single gateway.serviceName key
+    set:
+      gateway.serviceName: krateo-agent-gateway
     template: cronjob.yaml
     asserts:
       - failedTemplate:
           errorPattern: "serviceName"
+  - it: the view counts both gateways by default
+    set:
+      enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["ddl.sh"]
+          pattern: 'WHERE ServiceName IN \(\$GATEWAY_SERVICES\)'
+  - it: the initContainer gets both gateway names as a quoted IN list
+    set:
+      enabled: true
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content:
+            name: GATEWAY_SERVICES
+            value: "'krateo-agent-gateway','krateo-agent-gateway-platform'"
+  - it: a one-element list renders one name
+    set:
+      enabled: true
+      gateway.serviceNames: [only-one]
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content:
+            name: GATEWAY_SERVICES
+            value: "'only-one'"
   - it: refuses zero lookback windows
     set:
       lookbackWindows: 0

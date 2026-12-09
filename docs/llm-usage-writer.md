@@ -15,7 +15,7 @@ It is off by default (`enabled: false`), needs `krateo-observability` >= 0.1.83 
 
 ## Contract
 
-Source: `default.otel_logs`, the lines with `ServiceName = 'krateo-agent-gateway'`. Two access-log fields are
+Source: `default.otel_logs`, the lines whose `ServiceName` is one of the gateways in `gateway.serviceNames`, by default `krateo-agent-gateway` (internal, JWT) and `krateo-agent-gateway-platform` (public, API key). agentgateway's `ServiceName` is the name of the Gateway that served the call, so spend through the public door only appears under the second name. Who pays is still decided by `LogAttributes['owner']`. Two access-log fields are
 used, both arrive as strings in `LogAttributes`:
 
 | field | meaning |
@@ -99,7 +99,7 @@ SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['cost_usd']
        if(LogAttributes['tokens_in'] != '', LogAttributes['tokens_in'], LogAttributes['gen_ai.usage.input_tokens']) AS input_tokens,
        TraceId, SpanId
 FROM default.otel_logs
-WHERE ServiceName = 'krateo-agent-gateway' AND (LogAttributes['cost_usd'] != '' OR LogAttributes['tokens_in'] != '' OR LogAttributes['gen_ai.usage.input_tokens'] != '')
+WHERE ServiceName IN ('krateo-agent-gateway','krateo-agent-gateway-platform') AND (LogAttributes['cost_usd'] != '' OR LogAttributes['tokens_in'] != '' OR LogAttributes['gen_ai.usage.input_tokens'] != '')
 SETTINGS optimize_functions_to_subcolumns = 0
 ```
 
@@ -110,7 +110,7 @@ and the definer is the dedicated `llm_usage_ddl`, not `default`. The `llm_usage`
 (`extraConfig.startup_scripts`, like `cmp`); the view is not, so nothing depends on ClickHouse's start order. While
 `otel_logs` does not exist yet (the collectors create it), `ensure-view` logs `otel_logs does not exist yet` as one JSON
 line and exits non-zero; the Job fails and the next scheduled pass tries again. A view that exists is kept as it is: the
-DDL user can not drop it, so a changed `gateway.serviceName` needs the view dropped by an operator.
+DDL user can not drop it, so a changed `gateway.serviceNames` needs the view dropped by an operator.
 
 No row policy is added and no other user's grants or view of `otel_logs` change: `tests/llm-usage-writer-docker.py`
 takes every pre-existing user's `count()` of `otel_logs` and `SHOW GRANTS` before and after the view exists and holds
