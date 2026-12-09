@@ -34,7 +34,7 @@ data:
              if(LogAttributes['tokens_in'] != '', LogAttributes['tokens_in'], LogAttributes['gen_ai.usage.input_tokens']) AS input_tokens,
              TraceId, SpanId
       FROM default.otel_logs
-      WHERE ServiceName = '$GATEWAY_SERVICE'
+      WHERE ServiceName IN ($GATEWAY_SERVICES)
         AND (LogAttributes['cost_usd'] != '' OR LogAttributes['tokens_in'] != '' OR LogAttributes['gen_ai.usage.input_tokens'] != '')
       SETTINGS optimize_functions_to_subcolumns = 0" 2> "$ERR"
     RC=$?

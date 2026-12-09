@@ -25,10 +25,15 @@ clickhouse:
   # The view the job reads: the gateway's priced lines, five columns (TimestampTime, owner, cost_usd, TraceId, SpanId).
   view: llm_usage.gateway_cost
 
-# The access-log lines the view exposes: the gateway's ServiceName in otel_logs. Used when the view is created; every
-# pass re-creates it (CREATE OR REPLACE), so a view from an older chart version is replaced.
+# The access-log lines the view exposes: the ServiceName values in otel_logs of the gateways whose spend is counted
+# (ServiceName IN (...)). agentgateway's ServiceName is the name of the Gateway that served the call, so the internal
+# (JWT) gateway and the public (API-key) gateway are two names. Used when the view is created; every pass re-creates it
+# (CREATE OR REPLACE), so a view from an older chart version is replaced. Attribution stays by LogAttributes['owner'].
+# The 0.1.x key `gateway.serviceName` is gone: the schema refuses it (use serviceNames).
 gateway:
-  serviceName: krateo-agent-gateway
+  serviceNames:
+    - krateo-agent-gateway
+    - krateo-agent-gateway-platform
 
 showback:
   # Target: showback >= 0.4.0, which derives the record id from (source, org, tenant, blueprint, resourceId, metric,

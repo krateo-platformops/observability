@@ -51,7 +51,13 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "serviceName": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$", "description": "The gateway's ServiceName in otel_logs; it is written into the view's DDL, so only name characters." }
+        "serviceNames": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+          "description": "The ServiceName values in otel_logs of the gateways whose spend is counted (ServiceName IN (...)); they are written into the view's DDL, so only name characters."
+        }
       }
     },
     "showback": {

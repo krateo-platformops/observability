@@ -34,7 +34,12 @@ type: application
 # price list matches them exactly and never rates a record with another value, so an override now fails the render instead of
 # silently leaving the ledger at 0. record.source is unchanged.
 # 0.1.3: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
-version: 0.1.3
+# 0.1.4: the view counts rows of TWO gateways, not one: `gateway.serviceNames` (default krateo-agent-gateway and
+# krateo-agent-gateway-platform) replaces `gateway.serviceName`, and the view reads `ServiceName IN (...)`. agentgateway's
+# ServiceName is the name of the Gateway that served the call, and API-key spend arrives through the -platform gateway, whose
+# rows carry that other name; with one name they were never billed. Attribution is unchanged (LogAttributes['owner']). Values
+# change: the old key `gateway.serviceName` is removed and the schema refuses it (additionalProperties false), so a values file that still sets it fails the render instead of being ignored.
+version: 0.1.4
 keywords:
   - llm
   - usage

@@ -140,7 +140,7 @@ ROWS = [
     line(W("09:36"), "bob", "2.0"),
     # not in any record: before the 6 windows, the open window, another service, unpriced, an empty cost
     line(W("09:34", 59), "alice", "9.0"), line(W("10:05"), "alice", "5.0"),
-    line(W("10:01"), "alice", "100", service="krateo-agent-gateway-platform"),
+    line(W("10:01"), "alice", "100", service="some-other-service"),
     line(W("10:01", 30), "alice", None), line(W("10:01", 40), "alice", ""),
 ]
 # one owner-less window by itself, on another day: a pass over it has nothing to post
@@ -287,7 +287,7 @@ def main():
             cmd = ["docker", "run", "--rm", "--name", f"llm-writer-ddl-{PID}-{seq[0]}", "--network", NET, "--user", "65534",
                    "--read-only", "--tmpfs", "/work:rw,mode=1777", "--env-file", str(denv),
                    "-v", f"{ddl_script}:/scripts/ddl.sh:ro", "-e", "CH_HOST=llm-ch", "-e", "CH_PORT=9000"]
-            for k in ("CH_VIEW", "GATEWAY_SERVICE"):
+            for k in ("CH_VIEW", "GATEWAY_SERVICES"):
                 cmd += ["-e", f"{k}={ddl_env[k]}"]
             r = subprocess.run(cmd + [image, "sh", "/scripts/ddl.sh"], capture_output=True, text=True, timeout=180)
             logs = []
@@ -437,7 +437,7 @@ def main():
         u, k = "llm_usage_writer", pws["llm_usage_writer"]
         check(ch(port, "SHOW GRANTS", u, k) == (True, "GRANT SELECT ON llm_usage.gateway_cost TO llm_usage_writer"),
               "[ch] llm_usage_writer: SHOW GRANTS is exactly one line, SELECT on llm_usage.gateway_cost")
-        priced = [r for r in ROWS if r["ServiceName"] == "krateo-agent-gateway"
+        priced = [r for r in ROWS if r["ServiceName"] in ("krateo-agent-gateway", "krateo-agent-gateway-platform")
                   and any(r["LogAttributes"].get(k) for k in ("cost_usd", "tokens_in", "gen_ai.usage.input_tokens"))]
         check(ch(port, "SELECT count() FROM llm_usage.gateway_cost", u, k) == (True, str(len(priced))),
               f"[ch] llm_usage_writer reads the view: {len(priced)} priced gateway lines of {len(ROWS)} rows")

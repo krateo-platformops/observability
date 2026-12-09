@@ -22,6 +22,7 @@ script reads it again for every request. It runs on the ClickHouse client image,
 | key | default | |
 |---|---|---|
 | `enabled` | `false` | nothing is rendered until true |
+| `gateway.serviceNames` | `krateo-agent-gateway`, `krateo-agent-gateway-platform` | the gateways whose access-log rows are counted (`ServiceName IN (...)`): the internal (JWT) gateway and the public (API-key) one; at least one, name characters only. The 0.1.x key `gateway.serviceName` is refused by the schema |
 | `showback.url` | `http://showback.krateo-system.svc:8080` | required when enabled, no trailing slash |
 | `showback.org` | `default` | the platform install's org |
 | `showback.audience`, `showback.tokenExpirationSeconds` | `showback`, `3600` | projected token |

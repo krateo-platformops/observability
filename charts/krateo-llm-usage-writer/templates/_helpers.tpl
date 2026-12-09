@@ -33,7 +33,17 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
       key: {{ .passwordKey | quote }}
 {{- end -}}
 
-{{/* The initContainer's whole configuration: the DDL user, the view, the gateway's ServiceName. */}}
+{{/* The gateway ServiceNames as the body of a ClickHouse IN (...): each one a single-quoted string literal, comma-separated.
+     The schema already limits a name to name characters; the backslash and quote escapes keep the literal safe anyway. */}}
+{{- define "krateo-llm-usage-writer.gatewayServices" -}}
+{{- $out := list -}}
+{{- range .Values.gateway.serviceNames -}}
+{{- $out = append $out (printf "'%s'" (. | toString | replace "\\" "\\\\" | replace "'" "\\'")) -}}
+{{- end -}}
+{{- join "," $out -}}
+{{- end -}}
+
+{{/* The initContainer's whole configuration: the DDL user, the view, the gateways' ServiceNames. */}}
 {{- define "krateo-llm-usage-writer.ddlEnv" -}}
 - name: CH_HOST
   value: {{ .Values.clickhouse.host | quote }}
@@ -41,8 +51,8 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
   value: {{ .Values.clickhouse.port | quote }}
 - name: CH_VIEW
   value: {{ .Values.clickhouse.view | quote }}
-- name: GATEWAY_SERVICE
-  value: {{ .Values.gateway.serviceName | quote }}
+- name: GATEWAY_SERVICES
+  value: {{ include "krateo-llm-usage-writer.gatewayServices" . | quote }}
 {{ include "krateo-llm-usage-writer.chLogin" .Values.clickhouse.ddlCredentialsSecret }}
 {{- end -}}
 
