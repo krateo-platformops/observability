@@ -109,8 +109,9 @@ so the writer sees three columns of the gateway's priced lines and nothing else;
 and the definer is the dedicated `llm_usage_ddl`, not `default`. The `llm_usage` database is created at ClickHouse start
 (`extraConfig.startup_scripts`, like `cmp`); the view is not, so nothing depends on ClickHouse's start order. While
 `otel_logs` does not exist yet (the collectors create it), `ensure-view` logs `otel_logs does not exist yet` as one JSON
-line and exits non-zero; the Job fails and the next scheduled pass tries again. A view that exists is kept as it is: the
-DDL user can not drop it, so a changed `gateway.serviceNames` needs the view dropped by an operator.
+line and exits non-zero; the Job fails and the next scheduled pass tries again. Every pass runs `CREATE OR REPLACE VIEW`
+(the DDL user holds `DROP VIEW` on `llm_usage.*` and nowhere else), so a changed `gateway.serviceNames` takes effect on
+the next pass with no operator step.
 
 No row policy is added and no other user's grants or view of `otel_logs` change: `tests/llm-usage-writer-docker.py`
 takes every pre-existing user's `count()` of `otel_logs` and `SHOW GRANTS` before and after the view exists and holds
