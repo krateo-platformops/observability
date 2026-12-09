@@ -291,12 +291,18 @@ baselines. Record one row per run:
 | 2026-11-10 13:56:52–14:26:30Z (aborted) | Load A, all steps: **API stress**, in-cluster | up to 50 VUs, ~310 req/s; 288,271 requests (step 4: 158,332) | 99.960 % (114 SLI errors, all HTTP 5xx; step 4: 99.928 %) | (0, 25] | — | All 114 5xx fell at 14:25–14:27Z, 98 of them slower than 5 s (83 over 10 s). ClickHouse sat at its 4-CPU limit from step 1 and sse-proxy `/events` timed out from step 2, before sse-proxy's ClickHouse fix. **Stress, not a baseline.** |
 | 2026-11-10 15:12–15:41Z | Load B: UI key actions, real browser | 1 tenant, 60 iterations (form → Review → Create → Confirm → composition page), portal 1.8.106 | 100.000 % (0 of 4,715 widget fetches failed) | — | composition.open (250, 500]; form.submit (100, 250]; widget.fetch (100, 250] | p50: composition.open (250, 500], form.submit (50, 100], widget.fetch (50, 100]. 60 composition.open and 60 form.submit spans. |
 | 2026-11-11 09:30–10:00Z | Page load (after otel-collector-daemonset 0.1.26 added the 2000 ms bound) | 60 document loads on /dashboard, /blueprints, /compositions as a tenant | 100.000 % | — | page.load (500, 750]: **PASS** (target ≤ 2000) | p50 (500, 750]. |
+| 2026-12-09 11:19:39–11:40:30Z | Load A steps 1–3: **API baseline through the public edge**, second install | 6 → 12 → 25 VUs (300 / 300 / 600 s), 3 service-account identities; 197,149 requests | 100.000 % (0 SLI errors) | (0, 25] p50; (25, 50] p95, in every step | — | Requests went from an in-cluster pod through the public edge and the gateway to snowplow (on 2026-11-10 they went straight to `snowplow:8081`). Trimmed window [11:21:39, 11:38:30): 159,887 calls; per step, trimmed by 1 min: 11,287 / 21,739 / 113,320, all p95 (25, 50]. Completeness: span metrics 197,149 calls vs the load generator's own 197,059 HTTP 200 (+0.05 %, other snowplow traffic in the window; the generator saw no other status). `rum_upload: false`. |
+| 2026-12-09 10:20:30–10:47:39Z | Load B: UI key actions, real browser, second install | 60 form submits (in-cluster Chromium) | 100.000 % (2,151 API calls, 0 SLI errors) | (0, 25] | no data | Browser telemetry was off on this install (no RUM endpoint configured), so no `krateo-frontend` rows: the UI SLIs were not measured. API figures are snowplow's calls in the window. |
+| 2026-12-09 10:52:17–11:09:37Z | Page load, second install | 60 document loads (real browser) | 100.000 % (1,511 API calls, 0 SLI errors) | (25, 50] | no data | As Load B: no RUM on this install, so `krateo.page.load` was not measured. |
 
 Not yet measured: `krateo.page.publish` (needs frontend ≥ 1.8.37 and a disposable install).
 
 All figures come from the span metrics on krateo-057 (`traces.span.metrics.calls/duration`, delta
 histograms with bounds 25, 50, 100, 250, 500, 750, 1000, 1500, 2500, 5000, 10000 ms), so a
-percentile is the bucket it falls in, not an interpolated value. The rows, the script and its
+percentile is the bucket it falls in, not an interpolated value. The 2026-12-09 rows come from a second install, read with
+[`sli-span-metrics.sql`](../ops/slo-alert/sli-span-metrics.sql) (SLIs 1–4 and the burn rate) over the load
+generator's windows, with the bounds of otel-collector-daemonset 0.1.26 and later (2000 ms added); the windows
+and the statements' output are in [`ops/perf/2026-12-09/`](../ops/perf/2026-12-09/). The rows, the script and its
 output are in [`ops/perf/2026-11-10/`](../ops/perf/2026-11-10/): re-run them with
 `python3 ops/perf/2026-11-10/compute.py`. A window ends at the first collector flush after it
 closes, not at the wall-clock end: Load A's 5xx landed in the 14:26:43Z and 14:27:43Z flushes,

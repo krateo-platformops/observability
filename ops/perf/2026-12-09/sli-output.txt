@@ -1,0 +1,84 @@
+### A-all-trim2m SLI1-availability [2026-12-09 11:21:39, 2026-12-09 11:38:30)
+sli_service	calls	sli_errors	availability
+snowplow	159887	0	1
+### A-all-trim2m SLI2-api-latency [2026-12-09 11:21:39, 2026-12-09 11:38:30)
+bounds_ms	n	i50	i95	p50_lower_ms	p50_upper_ms	p95_lower_ms	p95_upper_ms	p95_within_target
+[25,50,100,250,500,750,1000,1500,2000,2500,5000,10000]	159887	1	2	0	25	25	50	1
+### A-all-trim2m SLI3-ui-latency [2026-12-09 11:21:39, 2026-12-09 11:38:30)
+interaction	bounds_ms	n	i50	i95	p50_lower_ms	p50_upper_ms	p95_lower_ms	p95_upper_ms	p95_within_target
+### A-all-trim2m SLI4-widget-failure [2026-12-09 11:21:39, 2026-12-09 11:38:30)
+fetches	failed	failure_share
+0	0	\N
+### A-all-trim2m burn-rate [2026-12-09 11:21:39, 2026-12-09 11:38:30)
+sli_service	calls	sli_errors	burn_rate
+snowplow	159887	0	0
+### A-step1-trim1m SLI1-availability [2026-12-09 11:20:39, 2026-12-09 11:23:39)
+sli_service	calls	sli_errors	availability
+snowplow	11287	0	1
+### A-step1-trim1m SLI2-api-latency [2026-12-09 11:20:39, 2026-12-09 11:23:39)
+bounds_ms	n	i50	i95	p50_lower_ms	p50_upper_ms	p95_lower_ms	p95_upper_ms	p95_within_target
+[25,50,100,250,500,750,1000,1500,2000,2500,5000,10000]	11287	1	2	0	25	25	50	1
+### A-step1-trim1m SLI3-ui-latency [2026-12-09 11:20:39, 2026-12-09 11:23:39)
+interaction	bounds_ms	n	i50	i95	p50_lower_ms	p50_upper_ms	p95_lower_ms	p95_upper_ms	p95_within_target
+### A-step1-trim1m SLI4-widget-failure [2026-12-09 11:20:39, 2026-12-09 11:23:39)
+fetches	failed	failure_share
+0	0	\N
+### A-step1-trim1m burn-rate [2026-12-09 11:20:39, 2026-12-09 11:23:39)
+sli_service	calls	sli_errors	burn_rate
+snowplow	11287	0	0
+### A-step2-trim1m SLI1-availability [2026-12-09 11:26:19, 2026-12-09 11:29:19)
+sli_service	calls	sli_errors	availability
+snowplow	21739	0	1
+### A-step2-trim1m SLI2-api-latency [2026-12-09 11:26:19, 2026-12-09 11:29:19)
+bounds_ms	n	i50	i95	p50_lower_ms	p50_upper_ms	p95_lower_ms	p95_upper_ms	p95_within_target
+[25,50,100,250,500,750,1000,1500,2000,2500,5000,10000]	21739	1	2	0	25	25	50	1
+### A-step2-trim1m SLI3-ui-latency [2026-12-09 11:26:19, 2026-12-09 11:29:19)
+interaction	bounds_ms	n	i50	i95	p50_lower_ms	p50_upper_ms	p95_lower_ms	p95_upper_ms	p95_within_target
+### A-step2-trim1m SLI4-widget-failure [2026-12-09 11:26:19, 2026-12-09 11:29:19)
+fetches	failed	failure_share
+0	0	\N
+### A-step2-trim1m burn-rate [2026-12-09 11:26:19, 2026-12-09 11:29:19)
+sli_service	calls	sli_errors	burn_rate
+snowplow	21739	0	0
+### A-step3-trim1m SLI1-availability [2026-12-09 11:31:30, 2026-12-09 11:39:30)
+sli_service	calls	sli_errors	availability
+snowplow	113320	0	1
+### A-step3-trim1m SLI2-api-latency [2026-12-09 11:31:30, 2026-12-09 11:39:30)
+bounds_ms	n	i50	i95	p50_lower_ms	p50_upper_ms	p95_lower_ms	p95_upper_ms	p95_within_target
+[25,50,100,250,500,750,1000,1500,2000,2500,5000,10000]	113320	1	2	0	25	25	50	1
+### A-step3-trim1m SLI3-ui-latency [2026-12-09 11:31:30, 2026-12-09 11:39:30)
+interaction	bounds_ms	n	i50	i95	p50_lower_ms	p50_upper_ms	p95_lower_ms	p95_upper_ms	p95_within_target
+### A-step3-trim1m SLI4-widget-failure [2026-12-09 11:31:30, 2026-12-09 11:39:30)
+fetches	failed	failure_share
+0	0	\N
+### A-step3-trim1m burn-rate [2026-12-09 11:31:30, 2026-12-09 11:39:30)
+sli_service	calls	sli_errors	burn_rate
+snowplow	113320	0	0
+### B SLI1-availability [2026-12-09 10:20:30, 2026-12-09 10:47:39)
+sli_service	calls	sli_errors	availability
+snowplow	2151	0	1
+### B SLI2-api-latency [2026-12-09 10:20:30, 2026-12-09 10:47:39)
+bounds_ms	n	i50	i95	p50_lower_ms	p50_upper_ms	p95_lower_ms	p95_upper_ms	p95_within_target
+[25,50,100,250,500,750,1000,1500,2000,2500,5000,10000]	2151	1	1	0	25	0	25	1
+### B SLI3-ui-latency [2026-12-09 10:20:30, 2026-12-09 10:47:39)
+interaction	bounds_ms	n	i50	i95	p50_lower_ms	p50_upper_ms	p95_lower_ms	p95_upper_ms	p95_within_target
+### B SLI4-widget-failure [2026-12-09 10:20:30, 2026-12-09 10:47:39)
+fetches	failed	failure_share
+0	0	\N
+### B burn-rate [2026-12-09 10:20:30, 2026-12-09 10:47:39)
+sli_service	calls	sli_errors	burn_rate
+snowplow	2151	0	0
+### P SLI1-availability [2026-12-09 10:52:17, 2026-12-09 11:09:37)
+sli_service	calls	sli_errors	availability
+snowplow	1511	0	1
+### P SLI2-api-latency [2026-12-09 10:52:17, 2026-12-09 11:09:37)
+bounds_ms	n	i50	i95	p50_lower_ms	p50_upper_ms	p95_lower_ms	p95_upper_ms	p95_within_target
+[25,50,100,250,500,750,1000,1500,2000,2500,5000,10000]	1511	1	2	0	25	25	50	1
+### P SLI3-ui-latency [2026-12-09 10:52:17, 2026-12-09 11:09:37)
+interaction	bounds_ms	n	i50	i95	p50_lower_ms	p50_upper_ms	p95_lower_ms	p95_upper_ms	p95_within_target
+### P SLI4-widget-failure [2026-12-09 10:52:17, 2026-12-09 11:09:37)
+fetches	failed	failure_share
+0	0	\N
+### P burn-rate [2026-12-09 10:52:17, 2026-12-09 11:09:37)
+sli_service	calls	sli_errors	burn_rate
+snowplow	1511	0	0

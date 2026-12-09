@@ -1,0 +1,9 @@
+### A-step1-full SLI1-availability [2026-12-09 11:19:39, 2026-12-09 11:25:19)
+sli_service	calls	sli_errors	availability
+snowplow	17451	0	1
+### A-step2-full SLI1-availability [2026-12-09 11:25:19, 2026-12-09 11:30:30)
+sli_service	calls	sli_errors	availability
+snowplow	37857	0	1
+### A-step3-full SLI1-availability [2026-12-09 11:30:30, 2026-12-09 11:41:30)
+sli_service	calls	sli_errors	availability
+snowplow	141841	0	1
