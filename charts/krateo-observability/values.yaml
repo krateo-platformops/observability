@@ -35,12 +35,12 @@ global:
   # otel_metrics_gauge, otel_metrics_sum, otel_metrics_histogram, otel_metrics_exponential_histogram, otel_metrics_summary. NOT
   # krateo_audit, krateo_audit_seal, krateo_audit_worm or any other krateo_* table.
   #
-  # HOW. extraConfig.startup_scripts (below) creates each of the seven tables (CREATE TABLE IF NOT EXISTS, the exporter's own DDL with the
-  # setting added to its SETTINGS clause) and then runs ALTER TABLE ... MODIFY SETTING (idempotent) on it. The scripts run before the
-  # server opens its ports, so before any collector connects: a FRESH install gets the tables with the window, and the exporter's own
-  # create_schema (CREATE ... IF NOT EXISTS) becomes a no-op; an EXISTING install keeps its table and the ALTER adds the
-  # setting at the next ClickHouse start (an extraConfig change restarts it). It reaches the tables by `global` because the cluster spec
-  # is rendered through tpl in the subchart's context, like clickhouseDefaultUser above.
+  # HOW. The schema Job and CronJob (schemaApplier below, templates/clickhouse-schema.yaml, files/clickhouse-schema.yaml) create each of the
+  # seven tables (CREATE TABLE IF NOT EXISTS, the exporter's own DDL with the setting added to its SETTINGS clause) when it does not exist,
+  # and run ALTER TABLE ... MODIFY SETTING on a table whose live setting differs. A FRESH install gets the tables with the window (or the
+  # exporter's own table, which the Job then alters; the exporter's create_schema is the same CREATE ... IF NOT EXISTS); an EXISTING install
+  # keeps its table and the Job its upgrade renders adds the setting. Until 0.1.98 these were extraConfig.startup_scripts. The window is read
+  # here, under `global`, like clickhouseDefaultUser above.
   # The DDL is a copy of what exporter v0.158.0 renders (the collector charts' appVersion) for OUR exporter settings (tables otel_logs,
   # otel_traces and otel_metrics_*, ttl 168h, MergeTree, the text indexes the exporter picks on ClickHouse >= 26.2). tests/otel-dedup-window-docker.py
   # fails on any collector bump that changes that DDL: it compares SHOW CREATE TABLE of the real exporter's tables with these scripts', and
@@ -52,7 +52,7 @@ global:
   # Timestamp). An `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` right after the CREATE adds it to a table that lacks it (one a 0.1.87 or
   # 0.1.88 fresh install made) and does nothing on one that has it. tests/otel-dedup-window-docker.py allows exactly this column and
   # nothing else.
-  # 0 skips every one of those scripts (their `condition` is 0) EXCEPT the otel_logs CREATE and its ADD COLUMN, which always run: with 0 no
+  # 0 renders none of those steps EXCEPT the otel_logs CREATE and its ADD COLUMN, which always run: with 0 no
   # other table is created here and no setting is touched (an applied setting stays; run the ALTER by hand with 0 to remove it).
   #
   # window: how many insert BLOCKS each table remembers. It counts blocks, not seconds, so it must cover every insert into ONE table
@@ -137,6 +137,17 @@ sloDashboard:
   namespace: krateo-dashboards
   name: CMP performance SLOs
   connection: Local ClickHouse
+
+# schemaApplier (0.1.99): the Job and CronJob that apply the chart's ClickHouse schema (templates/clickhouse-schema.yaml, docs/configuration.md).
+# enabled: false renders neither, and nothing creates the billing databases, tables and views, the llm_usage database or the collector
+# tables with their deduplication window (the node collectors' exporters still create their own tables). cronjob.schedule: how often the
+# CronJob re-applies the schema; a run against a complete schema is SELECTs only. cronjob.enabled: false keeps only the Job, which runs
+# on an install or an upgrade that changes the DDL, the image or the chart version.
+schemaApplier:
+  enabled: true
+  cronjob:
+    enabled: true
+    schedule: "*/15 * * * *"
 
 # Default Alert rules so a FRESH install lands on a populated /alerts page instead of an
 # empty one (the chart ships the Alert CRD + alert-troubleshooter but seeded zero Alerts).
@@ -1189,6 +1200,12 @@ clickstack:
                 secretKeyRef:
                   name: billing-mv-definer
                   key: password_sha256_hex
+            # chart_ddl, the user the schema Job and CronJob log in as (0.1.99). A new variable.
+            - name: CLICKHOUSE_USER_CHART_DDL_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-chart-ddl-credentials
+                  key: password_sha256_hex
             # `default`'s two hashes (see global.clickhouseDefaultUser). Both are ALWAYS on the pod, so
             # flipping the switch changes only users.default in extraUsersConfig (a hot reload, no
             # restart). CLOSED: the generated password's hash. OPEN: the hash of the empty string,
@@ -1694,7 +1711,7 @@ clickstack:
               # (0.1.47, Diego 2026-11-16). It runs CREATE TABLE IF NOT EXISTS cmp.health_records
               # itself and then INSERTs, so it gets those two privileges on that one table. No
               # SELECT: it never reads back. No CREATE DATABASE: the platform creates `cmp`
-              # (extraConfig.startup_scripts below), so the collector's credential can't create
+              # (the schema Job, templates/clickhouse-schema.yaml), so the collector's credential can't create
               # databases. Nothing in `default`.
               usage_collector:
                 password_sha256_hex:
@@ -1791,6 +1808,36 @@ clickstack:
                   - query: >-
                       GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum,
                       INSERT ON showback.usage_records, INSERT ON cmp.health_records
+              # chart_ddl: the schema Job and CronJob (0.1.99, templates/clickhouse-schema.yaml), the only user that creates
+              # the chart's own schema. ONE grants item, ONE statement (users.d applies only the first); exactly what the DDL needs:
+              #   CREATE DATABASE on cmp, showback and llm_usage; CREATE TABLE, ALTER ADD COLUMN and ALTER MODIFY SETTING on the
+              #   seven collector tables of `default`; CREATE TABLE on the two billing target tables; CREATE VIEW, ALTER VIEW MODIFY
+              #   QUERY and ALTER MODIFY COMMENT on the three billing views; SET DEFINER on billing-mv-definer (a view with
+              #   DEFINER = that user is refused without it). ClickHouse also demands SELECT on the views' source tables and
+              #   SELECT and INSERT on their target tables of whoever creates a view (verified on 26.10.3.7). Not granted: DROP,
+              #   TRUNCATE, ALTER DELETE or UPDATE, any grant option, anything on logs-only tables, krateo_audit or system.
+              #   Any privilege on a table also lets it see it in system.tables / system.columns, which the steps' guards read.
+              chart_ddl:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_CHART_DDL_SHA256
+                profile: default
+                grants:
+                  - query: >-
+                      GRANT CREATE DATABASE ON cmp.*, CREATE DATABASE ON showback.*, CREATE DATABASE ON llm_usage.*,
+                      CREATE TABLE, ALTER ADD COLUMN, ALTER MODIFY SETTING ON default.otel_logs,
+                      CREATE TABLE, ALTER MODIFY SETTING ON default.otel_traces,
+                      CREATE TABLE, ALTER MODIFY SETTING ON default.otel_metrics_gauge,
+                      CREATE TABLE, ALTER MODIFY SETTING ON default.otel_metrics_sum,
+                      CREATE TABLE, ALTER MODIFY SETTING ON default.otel_metrics_histogram,
+                      CREATE TABLE, ALTER MODIFY SETTING ON default.otel_metrics_exponential_histogram,
+                      CREATE TABLE, ALTER MODIFY SETTING ON default.otel_metrics_summary,
+                      SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum,
+                      CREATE TABLE, SELECT, INSERT ON showback.usage_records,
+                      CREATE TABLE, SELECT, INSERT ON cmp.health_records,
+                      CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON showback.mv_otel_usage_gauge,
+                      CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON showback.mv_otel_usage_sum,
+                      CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON cmp.mv_otel_health,
+                      SET DEFINER ON `billing-mv-definer`
               # exec_reader: people and sessions reading with `kubectl exec <pod> -- clickhouse-client
               # --user exec_reader` (Diego, 2026-11-24). No password, and only from inside the pod: it
               # takes the place of `default` there before `default` gets a password. Whoever may exec
@@ -1847,428 +1894,11 @@ clickstack:
             # size x count = 100M x 5 = 500MB ceiling, ~3% of the volume instead of 333%.
             # Since 0.1.70 these bounds are set by the operator's own settings.logger (above), and
             # NOT here: a `logger` element in extraConfig would be a second definition of it.
-            # THE `cmp` DATABASE (0.1.47), for usage_collector's cmp.health_records. The platform
-            # creates it, not the collector, so the collector's user needs no CREATE DATABASE.
-            # startup_scripts runs each query once per server start, as the server itself (no user),
-            # before the HTTP and native ports open (programs/server/Server.cpp at 26.10.3.7), so `cmp`
-            # exists before any client can log in. IF NOT EXISTS makes every later start a no-op, and
-            # nothing here drops or alters the database. tests/clickhouse-users-docker.py loads it.
-            # ENGINE = Atomic, ClickHouse's own default, says so out loud: the operator recreates only
-            # `default` as Replicated and its database sync skips Atomic ones, and an Atomic database
-            # needs no Keeper at startup. The cluster has one replica.
-            # throw_on_error false: a failed script is logged and the server starts anyway; ClickHouse
-            # serving telemetry matters more than `cmp`. The operator restarts ClickHouse when
-            # extraConfig changes, and 0.1.47's new environment variable rolls it anyway.
-            #
-            # THE `llm_usage` DATABASE (0.1.83), where krateo-llm-usage-writer's view lives, created by llm_usage_ddl (the
-            # CronJob's initContainer), which has CREATE VIEW on it and no CREATE DATABASE. Atomic, like `cmp`. The view
-            # is NOT created here: it needs otel_logs, which the collectors create, so a startup script would depend on
-            # the order of ClickHouse's start and the collectors' first write.
-            startup_scripts:
-              throw_on_error: false
-              scripts:
-                - query: "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic"
-                # THE SEVEN COLLECTOR TABLES WITH THEIR DEDUPLICATION WINDOW (0.1.87, global.otelDedup above). Each: the exporter's CREATE TABLE IF NOT EXISTS
-                # (v0.158.0, tests/otel-dedup-window-docker.py holds it equal to what the real exporter makes, plus the setting), then ALTER ... MODIFY
-                # SETTING for a table that already exists. They come BEFORE the billing views, whose conditions need otel_metrics_gauge and
-                # otel_metrics_sum: on a fresh install those views are now created at the first start, not the second. Window 0 skips all of them.
-                - query: |
-                    CREATE TABLE IF NOT EXISTS `default`.`otel_logs` (
-                        `Timestamp` DateTime64(9) COMMENT 'Event timestamp with nanosecond precision' CODEC(Delta(8), ZSTD(1)),
-                        `TimestampTime` DateTime DEFAULT toDateTime(Timestamp),
-                        `TraceId` String COMMENT 'W3C trace identifier' CODEC(ZSTD(1)),
-                        `SpanId` String COMMENT 'W3C span identifier' CODEC(ZSTD(1)),
-                        `TraceFlags` UInt8 COMMENT 'W3C trace flags',
-                        `SeverityText` LowCardinality(String) COMMENT 'Log severity as text' CODEC(ZSTD(1)),
-                        `SeverityNumber` UInt8 COMMENT 'Log severity as number (1-24)',
-                        `ServiceName` LowCardinality(String) COMMENT 'Service that emitted the log' CODEC(ZSTD(1)),
-                        `Body` String COMMENT 'Log message body' CODEC(ZSTD(1)),
-                        `ResourceSchemaUrl` LowCardinality(String) COMMENT 'Schema URL for the resource' CODEC(ZSTD(1)),
-                        `ResourceAttributes` Map(LowCardinality(String), String) COMMENT 'Resource attributes as key-value pairs' CODEC(ZSTD(1)),
-                        `ScopeSchemaUrl` LowCardinality(String) COMMENT 'Schema URL for the instrumentation scope' CODEC(ZSTD(1)),
-                        `ScopeName` String COMMENT 'Instrumentation scope name' CODEC(ZSTD(1)),
-                        `ScopeVersion` LowCardinality(String) COMMENT 'Instrumentation scope version' CODEC(ZSTD(1)),
-                        `ScopeAttributes` Map(LowCardinality(String), String) COMMENT 'Instrumentation scope attributes' CODEC(ZSTD(1)),
-                        `LogAttributes` Map(LowCardinality(String), String) COMMENT 'Log record attributes' CODEC(ZSTD(1)),
-                        `EventName` String COMMENT 'Event name for log records representing events' CODEC(ZSTD(1)),
-                        `__otel_materialized_k8s.cluster.name` LowCardinality(String) MATERIALIZED ResourceAttributes['k8s.cluster.name'] CODEC(ZSTD(1)),
-                        `__otel_materialized_k8s.container.name` LowCardinality(String) MATERIALIZED ResourceAttributes['k8s.container.name'] CODEC(ZSTD(1)),
-                        `__otel_materialized_k8s.deployment.name` LowCardinality(String) MATERIALIZED ResourceAttributes['k8s.deployment.name'] CODEC(ZSTD(1)),
-                        `__otel_materialized_k8s.namespace.name` LowCardinality(String) MATERIALIZED ResourceAttributes['k8s.namespace.name'] CODEC(ZSTD(1)),
-                        `__otel_materialized_k8s.node.name` LowCardinality(String) MATERIALIZED ResourceAttributes['k8s.node.name'] CODEC(ZSTD(1)),
-                        `__otel_materialized_k8s.pod.name` LowCardinality(String) MATERIALIZED ResourceAttributes['k8s.pod.name'] CODEC(ZSTD(1)),
-                        `__otel_materialized_k8s.pod.uid` LowCardinality(String) MATERIALIZED ResourceAttributes['k8s.pod.uid'] CODEC(ZSTD(1)),
-                        `__otel_materialized_deployment.environment.name` LowCardinality(String) MATERIALIZED ResourceAttributes['deployment.environment.name'] CODEC(ZSTD(1)),
-
-                        INDEX idx_trace_id TraceId TYPE text(tokenizer = 'array'),
-                        INDEX idx_res_attr_key mapKeys(ResourceAttributes) TYPE text(tokenizer = 'array'),
-                        INDEX idx_res_attr_value mapValues(ResourceAttributes) TYPE text(tokenizer = 'array'),
-                        INDEX idx_scope_attr_key mapKeys(ScopeAttributes) TYPE text(tokenizer = 'array'),
-                        INDEX idx_scope_attr_value mapValues(ScopeAttributes) TYPE text(tokenizer = 'array'),
-                        INDEX idx_log_attr_key mapKeys(LogAttributes) TYPE text(tokenizer = 'array'),
-                        INDEX idx_log_attr_value mapValues(LogAttributes) TYPE text(tokenizer = 'array'),
-                        INDEX idx_lower_body lower(Body) TYPE text(tokenizer = 'splitByNonAlpha')
-
-                    ) ENGINE = MergeTree()
-                    PARTITION BY toDate(Timestamp)
-                    ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, Timestamp)
-                    TTL toDateTime(Timestamp) + toIntervalDay(7)
-                    SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1, non_replicated_deduplication_window = {{ int (dig "otelDedup" "window" 30000 .Values.global) }}
-                # No condition on the otel_logs CREATE above and its ADD COLUMN below (0.1.89): they run at window 0 too, because the column is not
-                # about deduplication. The window is rendered into the CREATE as it is (0 is ClickHouse's own default, no deduplication).
-                - query: 'ALTER TABLE default.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime DateTime DEFAULT toDateTime(Timestamp) AFTER Timestamp'
-                - query: 'ALTER TABLE default.otel_logs MODIFY SETTING non_replicated_deduplication_window = {{ int (dig "otelDedup" "window" 30000 .Values.global) }}'
-                  condition: 'SELECT {{ if gt (int (dig "otelDedup" "window" 30000 .Values.global)) 0 }}1{{ else }}0{{ end }}'
-                - query: |
-                    CREATE TABLE IF NOT EXISTS "default"."otel_traces"  (
-                        Timestamp DateTime64(9) CODEC(Delta, ZSTD(1)),
-                        TraceId String CODEC(ZSTD(1)),
-                        SpanId String CODEC(ZSTD(1)),
-                        ParentSpanId String CODEC(ZSTD(1)),
-                        TraceState String CODEC(ZSTD(1)),
-                        SpanName LowCardinality(String) CODEC(ZSTD(1)),
-                        SpanKind LowCardinality(String) CODEC(ZSTD(1)),
-                        ServiceName LowCardinality(String) CODEC(ZSTD(1)),
-                        ResourceAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-                        ScopeName String CODEC(ZSTD(1)),
-                        ScopeVersion String CODEC(ZSTD(1)),
-                        SpanAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-                        Duration UInt64 CODEC(ZSTD(1)),
-                        StatusCode LowCardinality(String) CODEC(ZSTD(1)),
-                        StatusMessage String CODEC(ZSTD(1)),
-                        Events Nested (
-                            Timestamp DateTime64(9),
-                            Name LowCardinality(String),
-                            Attributes Map(LowCardinality(String), String)
-                        ) CODEC(ZSTD(1)),
-                        Links Nested (
-                            TraceId String,
-                            SpanId String,
-                            TraceState String,
-                            Attributes Map(LowCardinality(String), String)
-                        ) CODEC(ZSTD(1)),
-                        INDEX idx_trace_id TraceId TYPE bloom_filter(0.001) GRANULARITY 1,
-                        INDEX idx_res_attr_key mapKeys(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_res_attr_value mapValues(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_span_attr_key mapKeys(SpanAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_span_attr_value mapValues(SpanAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_duration Duration TYPE minmax GRANULARITY 1
-                    ) ENGINE = MergeTree()
-                    PARTITION BY toDate(Timestamp)
-                    ORDER BY (ServiceName, SpanName, toDateTime(Timestamp))
-                    TTL toDateTime(Timestamp) + toIntervalDay(7)
-                    SETTINGS index_granularity=8192, ttl_only_drop_parts = 1, non_replicated_deduplication_window = {{ int (dig "otelDedup" "window" 30000 .Values.global) }}
-                  condition: 'SELECT {{ if gt (int (dig "otelDedup" "window" 30000 .Values.global)) 0 }}1{{ else }}0{{ end }}'
-                - query: 'ALTER TABLE default.otel_traces MODIFY SETTING non_replicated_deduplication_window = {{ int (dig "otelDedup" "window" 30000 .Values.global) }}'
-                  condition: 'SELECT {{ if gt (int (dig "otelDedup" "window" 30000 .Values.global)) 0 }}1{{ else }}0{{ end }}'
-                - query: |
-                    CREATE TABLE IF NOT EXISTS "default"."otel_metrics_gauge"  (
-                        ResourceAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-                        ResourceSchemaUrl String CODEC(ZSTD(1)),
-                        ScopeName String CODEC(ZSTD(1)),
-                        ScopeVersion String CODEC(ZSTD(1)),
-                        ScopeAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-                        ScopeDroppedAttrCount UInt32 CODEC(ZSTD(1)),
-                        ScopeSchemaUrl String CODEC(ZSTD(1)),
-                        ServiceName LowCardinality(String) CODEC(ZSTD(1)),
-                        MetricName LowCardinality(String) CODEC(ZSTD(1)),
-                        MetricDescription String CODEC(ZSTD(1)),
-                        MetricUnit String CODEC(ZSTD(1)),
-                        Attributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-                        StartTimeUnix DateTime CODEC(Delta, ZSTD(1)),
-                        TimeUnix DateTime CODEC(Delta, ZSTD(1)),
-                        Value Float64 CODEC(ZSTD(1)),
-                        Flags UInt32 CODEC(ZSTD(1)),
-                        Exemplars Nested (
-                            FilteredAttributes Map(LowCardinality(String), String),
-                            TimeUnix DateTime,
-                            Value Float64,
-                            SpanId String,
-                            TraceId String
-                        ) CODEC(ZSTD(1)),
-                        INDEX idx_res_attr_key mapKeys(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_res_attr_value mapValues(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_scope_attr_key mapKeys(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_scope_attr_value mapValues(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_attr_key mapKeys(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_attr_value mapValues(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_time_minmax TimeUnix TYPE minmax GRANULARITY 1
-                        ) ENGINE = MergeTree()
-                        TTL toDateTime(TimeUnix) + toIntervalDay(7)
-                        PARTITION BY toDate(TimeUnix)
-                        ORDER BY (ServiceName, MetricName, toStartOfHour(TimeUnix), cityHash64(Attributes), TimeUnix)
-                        SETTINGS index_granularity=8192, ttl_only_drop_parts = 1, non_replicated_deduplication_window = {{ int (dig "otelDedup" "window" 30000 .Values.global) }}
-                  condition: 'SELECT {{ if gt (int (dig "otelDedup" "window" 30000 .Values.global)) 0 }}1{{ else }}0{{ end }}'
-                - query: 'ALTER TABLE default.otel_metrics_gauge MODIFY SETTING non_replicated_deduplication_window = {{ int (dig "otelDedup" "window" 30000 .Values.global) }}'
-                  condition: 'SELECT {{ if gt (int (dig "otelDedup" "window" 30000 .Values.global)) 0 }}1{{ else }}0{{ end }}'
-                - query: |
-                    CREATE TABLE IF NOT EXISTS "default"."otel_metrics_sum"  (
-                                                         ResourceAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-                        ResourceSchemaUrl String CODEC(ZSTD(1)),
-                        ScopeName String CODEC(ZSTD(1)),
-                        ScopeVersion String CODEC(ZSTD(1)),
-                        ScopeAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-                        ScopeDroppedAttrCount UInt32 CODEC(ZSTD(1)),
-                        ScopeSchemaUrl String CODEC(ZSTD(1)),
-                        ServiceName LowCardinality(String) CODEC(ZSTD(1)),
-                        MetricName LowCardinality(String) CODEC(ZSTD(1)),
-                        MetricDescription String CODEC(ZSTD(1)),
-                        MetricUnit String CODEC(ZSTD(1)),
-                        Attributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-                        StartTimeUnix DateTime CODEC(Delta, ZSTD(1)),
-                        TimeUnix DateTime CODEC(Delta, ZSTD(1)),
-                        Value Float64 CODEC(ZSTD(1)),
-                        Flags UInt32  CODEC(ZSTD(1)),
-                        Exemplars Nested (
-                                             FilteredAttributes Map(LowCardinality(String), String),
-                        TimeUnix DateTime,
-                        Value Float64,
-                        SpanId String,
-                        TraceId String
-                        ) CODEC(ZSTD(1)),
-                        AggregationTemporality Int32 CODEC(ZSTD(1)),
-                        IsMonotonic Boolean CODEC(Delta, ZSTD(1)),
-                        INDEX idx_res_attr_key mapKeys(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_res_attr_value mapValues(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_scope_attr_key mapKeys(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_scope_attr_value mapValues(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_attr_key mapKeys(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_attr_value mapValues(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_time_minmax TimeUnix TYPE minmax GRANULARITY 1
-                        ) ENGINE = MergeTree()
-                        TTL toDateTime(TimeUnix) + toIntervalDay(7)
-                        PARTITION BY toDate(TimeUnix)
-                        ORDER BY (ServiceName, MetricName, toStartOfHour(TimeUnix), cityHash64(Attributes), TimeUnix)
-                        SETTINGS index_granularity=8192, ttl_only_drop_parts = 1, non_replicated_deduplication_window = {{ int (dig "otelDedup" "window" 30000 .Values.global) }}
-                  condition: 'SELECT {{ if gt (int (dig "otelDedup" "window" 30000 .Values.global)) 0 }}1{{ else }}0{{ end }}'
-                - query: 'ALTER TABLE default.otel_metrics_sum MODIFY SETTING non_replicated_deduplication_window = {{ int (dig "otelDedup" "window" 30000 .Values.global) }}'
-                  condition: 'SELECT {{ if gt (int (dig "otelDedup" "window" 30000 .Values.global)) 0 }}1{{ else }}0{{ end }}'
-                - query: |
-                    CREATE TABLE IF NOT EXISTS "default"."otel_metrics_histogram"  (
-                                                         ResourceAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-                        ResourceSchemaUrl String CODEC(ZSTD(1)),
-                        ScopeName String CODEC(ZSTD(1)),
-                        ScopeVersion String CODEC(ZSTD(1)),
-                        ScopeAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-                        ScopeDroppedAttrCount UInt32 CODEC(ZSTD(1)),
-                        ScopeSchemaUrl String CODEC(ZSTD(1)),
-                        ServiceName LowCardinality(String) CODEC(ZSTD(1)),
-                        MetricName LowCardinality(String) CODEC(ZSTD(1)),
-                        MetricDescription String CODEC(ZSTD(1)),
-                        MetricUnit String CODEC(ZSTD(1)),
-                        Attributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-                        StartTimeUnix DateTime CODEC(Delta, ZSTD(1)),
-                        TimeUnix DateTime CODEC(Delta, ZSTD(1)),
-                        Count UInt64 CODEC(Delta, ZSTD(1)),
-                        Sum Float64 CODEC(ZSTD(1)),
-                        BucketCounts Array(UInt64) CODEC(ZSTD(1)),
-                        ExplicitBounds Array(Float64) CODEC(ZSTD(1)),
-                        Exemplars Nested (
-                                             FilteredAttributes Map(LowCardinality(String), String),
-                        TimeUnix DateTime,
-                        Value Float64,
-                        SpanId String,
-                        TraceId String
-                        ) CODEC(ZSTD(1)),
-                        Flags UInt32 CODEC(ZSTD(1)),
-                        Min Float64 CODEC(ZSTD(1)),
-                        Max Float64 CODEC(ZSTD(1)),
-                        AggregationTemporality Int32 CODEC(ZSTD(1)),
-                        INDEX idx_res_attr_key mapKeys(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_res_attr_value mapValues(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_scope_attr_key mapKeys(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_scope_attr_value mapValues(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_attr_key mapKeys(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_attr_value mapValues(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_time_minmax TimeUnix TYPE minmax GRANULARITY 1
-                        ) ENGINE = MergeTree()
-                        TTL toDateTime(TimeUnix) + toIntervalDay(7)
-                        PARTITION BY toDate(TimeUnix)
-                        ORDER BY (ServiceName, MetricName, toStartOfHour(TimeUnix), cityHash64(Attributes), TimeUnix)
-                        SETTINGS index_granularity=8192, ttl_only_drop_parts = 1, non_replicated_deduplication_window = {{ int (dig "otelDedup" "window" 30000 .Values.global) }}
-                  condition: 'SELECT {{ if gt (int (dig "otelDedup" "window" 30000 .Values.global)) 0 }}1{{ else }}0{{ end }}'
-                - query: 'ALTER TABLE default.otel_metrics_histogram MODIFY SETTING non_replicated_deduplication_window = {{ int (dig "otelDedup" "window" 30000 .Values.global) }}'
-                  condition: 'SELECT {{ if gt (int (dig "otelDedup" "window" 30000 .Values.global)) 0 }}1{{ else }}0{{ end }}'
-                - query: |
-                    CREATE TABLE IF NOT EXISTS "default"."otel_metrics_exponential_histogram"  (
-                        ResourceAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-                        ResourceSchemaUrl String CODEC(ZSTD(1)),
-                        ScopeName String CODEC(ZSTD(1)),
-                        ScopeVersion String CODEC(ZSTD(1)),
-                        ScopeAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-                        ScopeDroppedAttrCount UInt32 CODEC(ZSTD(1)),
-                        ScopeSchemaUrl String CODEC(ZSTD(1)),
-                        ServiceName LowCardinality(String) CODEC(ZSTD(1)),
-                        MetricName LowCardinality(String) CODEC(ZSTD(1)),
-                        MetricDescription String CODEC(ZSTD(1)),
-                        MetricUnit String CODEC(ZSTD(1)),
-                        Attributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-                        StartTimeUnix DateTime CODEC(Delta, ZSTD(1)),
-                        TimeUnix DateTime CODEC(Delta, ZSTD(1)),
-                        Count UInt64 CODEC(Delta, ZSTD(1)),
-                        Sum Float64 CODEC(ZSTD(1)),
-                        Scale Int32 CODEC(ZSTD(1)),
-                        ZeroCount UInt64 CODEC(ZSTD(1)),
-                        PositiveOffset Int32 CODEC(ZSTD(1)),
-                        PositiveBucketCounts Array(UInt64) CODEC(ZSTD(1)),
-                        NegativeOffset Int32 CODEC(ZSTD(1)),
-                        NegativeBucketCounts Array(UInt64) CODEC(ZSTD(1)),
-                        Exemplars Nested (
-                            FilteredAttributes Map(LowCardinality(String), String),
-                            TimeUnix DateTime,
-                            Value Float64,
-                            SpanId String,
-                            TraceId String
-                        ) CODEC(ZSTD(1)),
-                        Flags UInt32  CODEC(ZSTD(1)),
-                        Min Float64 CODEC(ZSTD(1)),
-                        Max Float64 CODEC(ZSTD(1)),
-                        AggregationTemporality Int32 CODEC(ZSTD(1)),
-                        INDEX idx_res_attr_key mapKeys(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_res_attr_value mapValues(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_scope_attr_key mapKeys(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_scope_attr_value mapValues(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_attr_key mapKeys(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_attr_value mapValues(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_time_minmax TimeUnix TYPE minmax GRANULARITY 1
-                        ) ENGINE = MergeTree()
-                        TTL toDateTime(TimeUnix) + toIntervalDay(7)
-                        PARTITION BY toDate(TimeUnix)
-                        ORDER BY (ServiceName, MetricName, toStartOfHour(TimeUnix), cityHash64(Attributes), TimeUnix)
-                        SETTINGS index_granularity=8192, ttl_only_drop_parts = 1, non_replicated_deduplication_window = {{ int (dig "otelDedup" "window" 30000 .Values.global) }}
-                  condition: 'SELECT {{ if gt (int (dig "otelDedup" "window" 30000 .Values.global)) 0 }}1{{ else }}0{{ end }}'
-                - query: 'ALTER TABLE default.otel_metrics_exponential_histogram MODIFY SETTING non_replicated_deduplication_window = {{ int (dig "otelDedup" "window" 30000 .Values.global) }}'
-                  condition: 'SELECT {{ if gt (int (dig "otelDedup" "window" 30000 .Values.global)) 0 }}1{{ else }}0{{ end }}'
-                - query: |
-                    CREATE TABLE IF NOT EXISTS "default"."otel_metrics_summary"  (
-                                                         ResourceAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-                        ResourceSchemaUrl String CODEC(ZSTD(1)),
-                        ScopeName String CODEC(ZSTD(1)),
-                        ScopeVersion String CODEC(ZSTD(1)),
-                        ScopeAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-                        ScopeDroppedAttrCount UInt32 CODEC(ZSTD(1)),
-                        ScopeSchemaUrl String CODEC(ZSTD(1)),
-                        ServiceName LowCardinality(String) CODEC(ZSTD(1)),
-                        MetricName LowCardinality(String) CODEC(ZSTD(1)),
-                        MetricDescription String CODEC(ZSTD(1)),
-                        MetricUnit String CODEC(ZSTD(1)),
-                        Attributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-                        StartTimeUnix DateTime CODEC(Delta, ZSTD(1)),
-                        TimeUnix DateTime CODEC(Delta, ZSTD(1)),
-                        Count UInt64 CODEC(Delta, ZSTD(1)),
-                        Sum Float64 CODEC(ZSTD(1)),
-                        ValueAtQuantiles Nested(
-                                                   Quantile Float64,
-                                                   Value Float64
-                                               ) CODEC(ZSTD(1)),
-                        Flags UInt32  CODEC(ZSTD(1)),
-                        INDEX idx_res_attr_key mapKeys(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_res_attr_value mapValues(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_scope_attr_key mapKeys(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_scope_attr_value mapValues(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_attr_key mapKeys(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_attr_value mapValues(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-                        INDEX idx_time_minmax TimeUnix TYPE minmax GRANULARITY 1
-                        ) ENGINE = MergeTree()
-                        TTL toDateTime(TimeUnix) + toIntervalDay(7)
-                        PARTITION BY toDate(TimeUnix)
-                        ORDER BY (ServiceName, MetricName, toStartOfHour(TimeUnix), cityHash64(Attributes), TimeUnix)
-                        SETTINGS index_granularity=8192, ttl_only_drop_parts = 1, non_replicated_deduplication_window = {{ int (dig "otelDedup" "window" 30000 .Values.global) }}
-                  condition: 'SELECT {{ if gt (int (dig "otelDedup" "window" 30000 .Values.global)) 0 }}1{{ else }}0{{ end }}'
-                - query: 'ALTER TABLE default.otel_metrics_summary MODIFY SETTING non_replicated_deduplication_window = {{ int (dig "otelDedup" "window" 30000 .Values.global) }}'
-                  condition: 'SELECT {{ if gt (int (dig "otelDedup" "window" 30000 .Values.global)) 0 }}1{{ else }}0{{ end }}'
-                # BILLING VIEWS (0.1.85, docs/billing-views.md). Order matters: the databases and the two target tables
-                # first (IF NOT EXISTS, the DDL of their owners byte for byte), then the views. A view needs its source
-                # table, which the node collectors' exporter creates, so each view's `condition` is 1 only when that
-                # table exists: on a first install the script is skipped (not failed) and the view appears at the next
-                # server start. CREATE ... IF NOT EXISTS never alters a view: see "Changing a view" in the docs.
-                - query: "CREATE DATABASE IF NOT EXISTS showback ENGINE = Atomic"
-                - query: >-
-                    CREATE TABLE IF NOT EXISTS showback.usage_records ( record_id String, org LowCardinality(String),
-                    tenant LowCardinality(String), blueprint LowCardinality(String), resource_id String,
-                    metric LowCardinality(String), quantity Float64, unit LowCardinality(String),
-                    window_start DateTime64(3, 'UTC'), window_end DateTime64(3, 'UTC'),
-                    tags Map(LowCardinality(String), String), source LowCardinality(String) DEFAULT 'adapter',
-                    ingested_at DateTime64(3, 'UTC') DEFAULT now64(3)) ENGINE = ReplacingMergeTree(ingested_at)
-                    PARTITION BY toYYYYMM(window_start)
-                    ORDER BY (org, tenant, blueprint, metric, resource_id, window_start, record_id)
-                - query: >-
-                    CREATE TABLE IF NOT EXISTS cmp.health_records ( record_id String, org LowCardinality(String),
-                    tenant LowCardinality(String), blueprint LowCardinality(String), component LowCardinality(String),
-                    status Enum8('OK' = 1, 'Warning' = 2, 'Critical' = 3, 'Unknown' = 4), reason String,
-                    checked_at DateTime64(3, 'UTC') DEFAULT now64(3)) ENGINE = ReplacingMergeTree(checked_at)
-                    PARTITION BY toYYYYMM(checked_at) ORDER BY (org, tenant, blueprint, component, record_id)
-                - query: |
-                    CREATE MATERIALIZED VIEW IF NOT EXISTS showback.mv_otel_usage_gauge TO showback.usage_records
-                    DEFINER = `billing-mv-definer` SQL SECURITY DEFINER AS
-                    SELECT
-                      hex(sipHash128(org, tenant, blueprint, resource_id, metric, toString(window_end), toString(tags))) AS record_id,
-                      coalesce(nullIf(ResourceAttributes['krateo.org'], ''), 'default') AS org,
-                      ResourceAttributes['krateo.tenant'] AS tenant,
-                      ResourceAttributes['krateo.blueprint'] AS blueprint,
-                      Attributes['krateo.resource.id'] AS resource_id,
-                      substring(MetricName, 14) AS metric,
-                      Value AS quantity,
-                      MetricUnit AS unit,
-                      window_end - toIntervalSecond(toUInt32OrZero(ResourceAttributes['krateo.usage.interval'])) AS window_start,
-                      toDateTime64(TimeUnix, 3, 'UTC') AS window_end,
-                      mapFromArrays(
-                        arrayMap(k -> substring(k, 18), arraySort(arrayFilter(k -> startsWith(k, 'krateo.usage.dim.'), mapKeys(Attributes)))),
-                        arrayMap(k -> Attributes[k], arraySort(arrayFilter(k -> startsWith(k, 'krateo.usage.dim.'), mapKeys(Attributes))))) AS tags,
-                      'otel' AS source
-                    FROM default.otel_metrics_gauge
-                    WHERE startsWith(MetricName, 'krateo.usage.')
-                    AND Attributes['krateo.usage.kind'] IN ('gauge', 'capacity')
-                    AND ResourceAttributes['krateo.sandbox.run_id'] = ''
-                    AND ResourceAttributes['k8s.namespace.name'] NOT LIKE 'bp-sbx-%'
-                    AND ResourceAttributes['krateo.tenant'] != ''
-                  condition: "SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = 'otel_metrics_gauge'"
-                - query: |
-                    CREATE MATERIALIZED VIEW IF NOT EXISTS showback.mv_otel_usage_sum TO showback.usage_records
-                    DEFINER = `billing-mv-definer` SQL SECURITY DEFINER AS
-                    SELECT
-                      hex(sipHash128(org, tenant, blueprint, resource_id, metric, toString(window_end), toString(tags))) AS record_id,
-                      coalesce(nullIf(ResourceAttributes['krateo.org'], ''), 'default') AS org,
-                      ResourceAttributes['krateo.tenant'] AS tenant,
-                      ResourceAttributes['krateo.blueprint'] AS blueprint,
-                      Attributes['krateo.resource.id'] AS resource_id,
-                      substring(MetricName, 14) AS metric,
-                      Value AS quantity,
-                      MetricUnit AS unit,
-                      window_end - toIntervalSecond(toUInt32OrZero(ResourceAttributes['krateo.usage.interval'])) AS window_start,
-                      toDateTime64(TimeUnix, 3, 'UTC') AS window_end,
-                      mapFromArrays(
-                        arrayMap(k -> substring(k, 18), arraySort(arrayFilter(k -> startsWith(k, 'krateo.usage.dim.'), mapKeys(Attributes)))),
-                        arrayMap(k -> Attributes[k], arraySort(arrayFilter(k -> startsWith(k, 'krateo.usage.dim.'), mapKeys(Attributes))))) AS tags,
-                      'otel' AS source
-                    FROM default.otel_metrics_sum
-                    WHERE startsWith(MetricName, 'krateo.usage.')
-                    AND AggregationTemporality = 1 AND IsMonotonic AND Attributes['krateo.usage.kind'] = 'counter'
-                    AND ResourceAttributes['krateo.sandbox.run_id'] = ''
-                    AND ResourceAttributes['k8s.namespace.name'] NOT LIKE 'bp-sbx-%'
-                    AND ResourceAttributes['krateo.tenant'] != ''
-                  condition: "SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = 'otel_metrics_sum'"
-                - query: |
-                    CREATE MATERIALIZED VIEW IF NOT EXISTS cmp.mv_otel_health TO cmp.health_records
-                    DEFINER = `billing-mv-definer` SQL SECURITY DEFINER AS
-                    SELECT
-                      hex(sipHash128(org, tenant, blueprint, component, toString(checked_at))) AS record_id,
-                      coalesce(nullIf(ResourceAttributes['krateo.org'], ''), 'default') AS org,
-                      ResourceAttributes['krateo.tenant'] AS tenant,
-                      ResourceAttributes['krateo.blueprint'] AS blueprint,
-                      coalesce(nullIf(Attributes['krateo.health.component'], ''), '_service') AS component,
-                      CAST(if(Attributes['krateo.health.status'] IN ('OK', 'Warning', 'Critical', 'Unknown'),
-                              Attributes['krateo.health.status'], 'Unknown'),
-                           'Enum8(\'OK\' = 1, \'Warning\' = 2, \'Critical\' = 3, \'Unknown\' = 4)') AS status,
-                      Attributes['krateo.health.reason'] AS reason,
-                      toDateTime64(TimeUnix, 3, 'UTC') AS checked_at
-                    FROM default.otel_metrics_gauge
-                    WHERE MetricName = 'krateo.service.health.status' AND Value = 1
-                    AND ResourceAttributes['krateo.sandbox.run_id'] = ''
-                    AND ResourceAttributes['k8s.namespace.name'] NOT LIKE 'bp-sbx-%'
-                    AND ResourceAttributes['krateo.tenant'] != ''
-                  condition: "SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = 'otel_metrics_gauge'"
-                - query: "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic"
+            # THE SCHEMA IS NOT HERE (0.1.99). The databases cmp, showback and llm_usage, the seven collector tables with their
+            # deduplication window and the billing tables and views were `startup_scripts` until 0.1.98. ClickHouse runs ALL startup
+            # scripts in one try/catch, so the first statement that failed (NOT_A_LEADER on the Replicated `default` database at
+            # start-up) skipped every later one and nothing ran them again before the next server start. They are applied now by the
+            # schema Job and CronJob (schemaApplier below, templates/clickhouse-schema.yaml), statement by statement, with retries.
             # SYSTEM-LOG RETENTION — DO NOT REMOVE (see the dataVolumeClaimSpec comment
             # above: with no <ttl> the system.* log tables grow unbounded and were
             # ~3.6GiB of the 10Gi disk when the bench filled up and inserts died with

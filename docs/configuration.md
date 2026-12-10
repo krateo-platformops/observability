@@ -177,8 +177,8 @@ top-level `global` propagates into clickstack and all its subcharts
   table back, create a database or reach `default`. Its Secret is
   `clickhouse-usage-collector-credentials`, read by `CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256` alone
   (the render fails if another variable reads it). The platform creates `cmp`, through
-  `settings.extraConfig.startup_scripts`: `CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic`, run
-  by the server on every start before its client ports open (from `0.1.83` the same list also creates the
+  the schema Job (`0.1.99`, see "The ClickHouse schema" below): `CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic`, applied on an install or
+  upgrade and re-checked by the CronJob (until `0.1.98` it was `settings.extraConfig.startup_scripts`; the same list also creates the
   `llm_usage` database, see [llm-usage-writer](llm-usage-writer.md)). Nothing here is meant to be overridden:
   the user, Secret and database names are fixed.
 - **`gateway-writer`, the host OTLP gateway's user** (`0.1.85`): profile `default`, ONE grant statement,
@@ -202,7 +202,7 @@ top-level `global` propagates into clickstack and all its subcharts
   read by `CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256` alone. `networks` limits it to `::1` and `127.0.0.1` (two `ip` items): it is only a
   DEFINER and never logs in. `gateway-writer` runs under the new profile `ingest`
   (`default` plus `materialized_views_ignore_errors = 1`); `otel_writer` stays on `default` and the host collectors' metrics exporter sets the
-  same value on its own connection (see [billing-views.md](billing-views.md)). The startup scripts also create the database `showback` and the two target tables
+  same value on its own connection (see [billing-views.md](billing-views.md)). The schema Job also creates the database `showback` and the two target tables
   `IF NOT EXISTS`, ahead of the views.
 - **`chlog-writer`, the tenant log shipper's user** (`0.1.63`): profile `default`, ONE grant statement,
   `GRANT INSERT ON default.otel_logs`. It is the credential of otel-collector-daemonset's `tenantShipper`
@@ -237,6 +237,40 @@ top-level `global` propagates into clickstack and all its subcharts
   (`query_log`/`text_log`/`metric_log`/`part_log`/`asynchronous_metric_log`/`trace_log`) —
   retention-incident fix, do not remove (see Gotchas).
 
+### The ClickHouse schema: the schema Job and CronJob (`0.1.99`)
+
+Until `0.1.98` the chart created its ClickHouse schema in `extraConfig.startup_scripts`. ClickHouse runs all startup scripts in ONE try/catch:
+the first statement that throws (on one install, `NOT_A_LEADER` from the Replicated `default` database during start-up) skips every later
+one, the server starts anyway, and nothing runs them again before the next start. The `showback` database, `showback.usage_records`,
+`cmp.health_records`, the three billing views and `llm_usage` were never created there. Now:
+
+- **What.** The `cmp`, `showback` and `llm_usage` databases, the seven collector tables with their deduplication window (and the `TimestampTime`
+  column of `otel_logs`), `showback.usage_records`, `cmp.health_records` and the three billing views, from `files/clickhouse-schema.yaml`. Each
+  step has a statement and a guard (a `SELECT` on `system.databases`, `system.tables` or `system.columns` that returns 1 while the step is
+  still to run). A run against a complete schema issues SELECTs only and writes nothing to the Replicated `default` database's DDL log.
+- **Job.** `templates/clickhouse-schema.yaml` renders a ConfigMap (one `<n>-<step>.sql` and `.guard.sql` per step, and `apply.sh`), a Job and a
+  CronJob. The Job is a plain Job, not a Helm hook: this chart is installed by composition-dynamic-controller through the helm library, where
+  a hook is not part of the release manifest the controller compares, runs inside the reconcile and is deleted by its policy. A plain Job is in the
+  manifest and removed with the release. Its name carries a hash of the ConfigMap content, the image and the chart version
+  (`krateo-observability-clickhouse-schema-<hash>`): an upgrade that changes any DDL, the image or the chart version renders a NEW Job (a
+  Job's pod template is immutable) and Helm deletes the previous one; a reconcile that changes nothing renders the same Job. No TTL deletes it.
+- **Applier.** Each step is applied on its own. A guard or statement that fails is retried with a doubling backoff (5 s, at most 60 s, 12
+  attempts), which covers a ClickHouse that is still starting or rolling and a transient error such as `NOT_A_LEADER`; `ACCESS_DENIED` and
+  `SYNTAX_ERROR` are not retried. A step that still fails does not stop the others; the run ends with `schema: FAILED step <n>-<name>` for
+  each, and exits 1, so the Job and `kubectl logs` show which statement failed.
+- **CronJob.** The same pod every `schemaApplier.cronjob.schedule` (default every 15 minutes, `concurrencyPolicy: Forbid`): it recreates what a
+  ClickHouse on a fresh data volume lacks, finishes a step the Job could not, and creates a view whose source table appeared later (with window
+  0 the collectors' tables come from their exporters).
+- **User.** `chart_ddl`, Secret `clickhouse-chart-ddl-credentials` (generated once and kept, like every other user's; no password in values),
+  profile `default`, ONE grants statement: `CREATE DATABASE` on the three databases, `CREATE TABLE`, `ALTER ADD COLUMN` and `ALTER MODIFY
+  SETTING` on the seven collector tables, `CREATE TABLE` on the two targets, `CREATE VIEW`, `ALTER VIEW MODIFY QUERY` and `ALTER MODIFY COMMENT`
+  on the three views, `SET DEFINER` on `billing-mv-definer`. ClickHouse also requires of whoever creates a view `SELECT` on its source tables
+  and `SELECT` and `INSERT` on its target (checked on 26.10.3.7). No `DROP`, `TRUNCATE`, `ALTER DELETE`, grant option or access to `krateo_audit`.
+- **Fresh install.** Nothing about the schema needs a server restart: the Job creates the collector tables, or finds the exporters', and creates
+  the views in the same run when their sources exist (the CronJob picks up the rest). The collectors' exporters retry until a table exists.
+- **Values.** `schemaApplier.enabled` (bool, `true`; `false` renders neither object), `schemaApplier.cronjob.enabled` (bool, `true`),
+  `schemaApplier.cronjob.schedule` (string, `"*/15 * * * *"`).
+
 ### Retried inserts are dropped: `global.otelDedup` (`0.1.87`)
 
 A collector retries an insert whose reply it never saw. If ClickHouse had already committed it, the rows were stored twice. The MergeTree
@@ -245,19 +279,18 @@ already stored. The chart sets it on the seven tables the collectors' ClickHouse
 `otel_metrics_gauge`, `otel_metrics_sum`, `otel_metrics_histogram`, `otel_metrics_exponential_histogram`, `otel_metrics_summary`.
 `krateo_audit`, `krateo_audit_seal`, `krateo_audit_worm` and every other `krateo_*` table are not touched.
 
-**How.** `extraConfig.startup_scripts` (the place that already creates `cmp` and `llm_usage`) creates each of the seven tables with
+**How.** The schema Job (the next section) creates each of the seven tables with
 `CREATE TABLE IF NOT EXISTS`, the exporter v0.158.0's own DDL for our settings (ttl 168h, MergeTree, the text indexes it picks on
-ClickHouse 26.2 and later) with the setting added to its SETTINGS clause, and then runs `ALTER TABLE ... MODIFY SETTING` (idempotent) on it.
-The scripts run before the server opens its ports, so before any collector connects: a fresh install gets the tables with the window, and
-the exporter's `create_schema` (`CREATE ... IF NOT EXISTS`) is a no-op; an existing install keeps its table and gets the setting at its next
-ClickHouse start (the startup-script change restarts ClickHouse once). They come before the billing views, whose conditions need the metric
-tables. `tests/otel-dedup-window-docker.py` compares `SHOW CREATE TABLE` of the real exporter's tables with the scripts' and fails on any
-difference other than the setting, so a collector bump that changes the exporter's DDL is caught: regenerate the scripts from the new
+ClickHouse 26.2 and later) with the setting added to its SETTINGS clause, and runs `ALTER TABLE ... MODIFY SETTING` on a table whose live
+setting differs from the window. A fresh install gets the tables with the window (or, if a collector's exporter was first, its own table, which
+the Job then alters: the exporter's `create_schema` is the same `CREATE ... IF NOT EXISTS`); an existing install keeps its table and gets the
+setting from the Job that its upgrade renders. They come before the billing views, whose guards need the metric tables. `tests/otel-dedup-window-docker.py` compares `SHOW CREATE TABLE` of the real exporter's tables with the Job's and fails on any
+difference other than the setting, so a collector bump that changes the exporter's DDL is caught: regenerate `files/clickhouse-schema.yaml` from the new
 exporter's `internal/sqltemplates`.
 
 | Key | Default | Effect |
 |---|---|---|
-| `global.otelDedup.window` | `30000` | Insert blocks each table remembers. `0` skips every one of these scripts (their `condition` is 0): no table is created here and no setting touched; an applied setting stays. |
+| `global.otelDedup.window` | `30000` | Insert blocks each table remembers. `0` renders none of these steps (the `otel_logs` CREATE, with window 0, and its column step stay): no other table is created here and no setting touched; an applied setting stays. |
 
 **Sizing.** The window counts insert blocks, not seconds. It must cover every insert into one table within the exporter's retry horizon,
 `retry_on_failure.max_elapsed_time` (300 s in every collector chart):

@@ -59,6 +59,10 @@ After the upgrade it checks:
      mongod restart before a replacement counts as two; the sequence is printed) and
      Ready again, and its spec must equal the old one with those changes applied and NOTHING else (any other
      difference fails); a CR with none must not restart and must be identical; Keeper never has one.
+       schema-job    ClickHouse (0.1.99): extraConfig.startup_scripts is removed (the Job applies the schema), containerTemplate.env gains
+                     CLICKHOUSE_USER_CHART_DDL_SHA256 and settings.extraUsersConfig.users gains chart_ddl (the fixture's one grants item).
+                     While it is named, the startup-script parts of the older changes are skipped (their users, variables and profiles stay
+                     checked), and the suite waits for the schema Job and reads the schema from the upgraded server;
        default-user  ClickHouse (0.1.68): containerTemplate.env gains exactly CLICKHOUSE_USER_DEFAULT_SHA256_OPEN
                      and settings.extraUsersConfig.users gains exactly `default`;
        single-logger ClickHouse (0.1.70): settings.logger is set (information, 100M, 5, plus the CRD's own
@@ -869,6 +873,8 @@ def _strip_usage_collector(old, new):
     _strip_users(old, new, ["usage_collector"], problems)
     _appended_grants(old, new, "analyst", ANALYST_CMP_GRANTS, problems)
     old_ex, new_ex = (old.get("settings") or {}).get("extraConfig") or {}, (new.get("settings") or {}).get("extraConfig") or {}
+    if SCHEMA_JOB[0]:  # 0.1.99: the cmp database is made by the schema Job; schema-job checks that startup_scripts is gone
+        return problems
     if "startup_scripts" in old_ex:
         problems.append("the old extraConfig already has startup_scripts")
     if new_ex.get("startup_scripts") != CMP_STARTUP:
@@ -949,6 +955,8 @@ def _strip_llm_usage_writer(old, new):
     _strip_users(old, new, LLM_USAGE_USERS, problems)
     new_ex = (new.get("settings") or {}).get("extraConfig") or {}
     old_ex = (old.get("settings") or {}).get("extraConfig") or {}
+    if SCHEMA_JOB[0]:  # 0.1.99: the llm_usage database is made by the schema Job
+        return problems
     scripts = list((new_ex.get("startup_scripts") or {}).get("scripts") or [])
     if "llm_usage" in json.dumps(old_ex.get("startup_scripts") or {}):
         problems.append("the old extraConfig.startup_scripts already names llm_usage")
@@ -1087,6 +1095,11 @@ def _strip_billing_views(old, new):
         problems.append("settings.extraUsersConfig.profiles must gain ingest")
     elif new_prof["ingest"] != INGEST_PROFILE:
         problems.append(f"profiles.ingest is {json.dumps(new_prof['ingest'])[:200]}, want {json.dumps(INGEST_PROFILE)}")
+    if SCHEMA_JOB[0]:  # 0.1.99: the databases, tables and views are made by the schema Job (docs/billing-views.md); the user, env and profile above stay checked
+        if not problems:
+            del new_users["billing-mv-definer"]
+            del new_prof["ingest"]
+        return problems
     old_sc = ((ost.get("extraConfig") or {}).get("startup_scripts") or {}).get("scripts") or []
     new_sc = ((nst.get("extraConfig") or {}).get("startup_scripts") or {}).get("scripts") or []
     # The six come last. Before them: the old list, or (an old release with no startup_scripts at all, before 0.1.47) the one
@@ -1153,6 +1166,10 @@ def _strip_otel_dedup_window(old, new):
     old_sc = ((ost.get("extraConfig") or {}).get("startup_scripts") or {}).get("scripts") or []
     new_ex = (nst.get("extraConfig") or {}).get("startup_scripts") or {}
     new_sc = list(new_ex.get("scripts") or [])
+    if SCHEMA_JOB[0]:  # 0.1.99: the window is applied by the schema Job; the cluster spec must carry no dedup statement at all
+        if "non_replicated_deduplication_window" in json.dumps(nst.get("extraConfig") or {}):
+            problems.append("the new extraConfig still carries the dedup window (the schema Job applies it)")
+        return problems
     if "non_replicated_deduplication_window" in json.dumps(old_sc):
         problems.append("the old extraConfig.startup_scripts already carries the dedup window")
         return problems
@@ -1237,8 +1254,44 @@ def _strip_ops_users(old, new):
     return problems
 
 
+SCHEMA_JOB = [False]  # True while change_problems runs with schema-job named: the startup-script parts of the older changes are the Job's now
+CHART_DDL_ENV = "CLICKHOUSE_USER_CHART_DDL_SHA256"
+CHART_DDL_SECRET = "clickhouse-chart-ddl-credentials"
+
+
+def _strip_schema_job(old, new):
+    """0.1.99 (from any older release). extraConfig.startup_scripts is REMOVED (an older release from 0.1.47 on had it; the schema it made is
+    now applied by the schema Job and CronJob, which are not part of this CR); containerTemplate.env gains CLICKHOUSE_USER_CHART_DDL_SHA256
+    (Secret clickhouse-chart-ddl-credentials, key password_sha256_hex) and extraUsersConfig.users gains chart_ddl: @from_env hash, profile
+    default, no networks, ONE grants item that is exactly the statement tests/fixtures/clickhouse-users-grants.json holds for it. The older
+    changes' startup-script parts are not checked while this one is named (SCHEMA_JOB); the old spec's startup_scripts is dropped from the
+    comparison by change_problems. The new variable rolls ClickHouse once."""
+    problems = []
+    for e in (new.get("containerTemplate") or {}).get("env") or []:
+        ref = ((e.get("valueFrom") or {}).get("secretKeyRef") or {})
+        if e.get("name") == CHART_DDL_ENV and (ref.get("name"), ref.get("key")) != (CHART_DDL_SECRET, "password_sha256_hex"):
+            problems.append(f"{CHART_DDL_ENV} reads {ref.get('name')}/{ref.get('key')}, want {CHART_DDL_SECRET}/password_sha256_hex")
+    _strip_env(old, new, [CHART_DDL_ENV], problems)
+    users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    u = users.get("chart_ddl")
+    if u is not None:
+        want = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"].get("chart_ddl")
+        if u.get("password_sha256_hex") != {"@from_env": CHART_DDL_ENV} or u.get("profile") != "default":
+            problems.append(f"users.chart_ddl password/profile is {json.dumps({k: u.get(k) for k in ('password_sha256_hex', 'profile')})}")
+        if u.get("grants") != want or not want or len(want) != 1:
+            problems.append(f"users.chart_ddl.grants is {json.dumps(u.get('grants'))[:200]}, want the fixture's one item")
+        if set(u) - {"password_sha256_hex", "profile", "grants"}:
+            problems.append(f"users.chart_ddl has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants'})}")
+    _strip_users(old, new, ["chart_ddl"], problems)
+    new_ex = (new.get("settings") or {}).get("extraConfig") or {}
+    if "startup_scripts" in new_ex:
+        problems.append(f"extraConfig.startup_scripts is still there: {json.dumps(new_ex['startup_scripts'])[:200]}")
+    return problems
+
+
 # The allow-list of intended changes: name -> (the CR it touches, the function that checks and strips it).
 CHANGES = {
+    "schema-job": ("clickhouse", _strip_schema_job),
     "showback-user": ("clickhouse", _strip_showback_user),
     "otel-dedup-window": ("clickhouse", _strip_otel_dedup_window),
     "llm-usage-writer": ("clickhouse", _strip_llm_usage_writer),
@@ -1261,13 +1314,21 @@ def change_problems(cr, old, new, names):
     [] when it is. With none named for `cr`, the two must be identical."""
     import copy
     rest, problems = copy.deepcopy(new), []
-    for n in names:
-        if CHANGES[n][0] == cr:
-            problems += [f"{n}: {line}" for line in CHANGES[n][1](old, rest)]
-    if problems:
-        return problems
-    return [f"beyond the intended changes ({', '.join(n for n in names if CHANGES[n][0] == cr) or 'none'}): {line}"
-            for line in spec_diff(old, rest)]
+    SCHEMA_JOB[0] = "schema-job" in names and cr == "clickhouse"
+    try:
+        if SCHEMA_JOB[0]:
+            # The old release's startup scripts are not carried into 0.1.99; _strip_schema_job holds that the new spec has none.
+            old = copy.deepcopy(old)
+            ((old.get("settings") or {}).get("extraConfig") or {}).pop("startup_scripts", None)
+        for n in names:
+            if CHANGES[n][0] == cr:
+                problems += [f"{n}: {line}" for line in CHANGES[n][1](old, rest)]
+        if problems:
+            return problems
+        return [f"beyond the intended changes ({', '.join(n for n in names if CHANGES[n][0] == cr) or 'none'}): {line}"
+                for line in spec_diff(old, rest)]
+    finally:
+        SCHEMA_JOB[0] = False
 
 
 def self_test():
@@ -1755,6 +1816,56 @@ def self_test():
         ok = got == want
         bad += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {name}")
+    # schema-job (0.1.99): startup_scripts is gone, chart_ddl and its env variable are added; the older changes' startup parts are the Job's.
+    SJ = ["schema-job"]
+    ddl_grants = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"]["chart_ddl"]
+
+    def sj_apply(n, env=True, user=True, startup=False, fn=lambda n: None):
+        n = copy.deepcopy(n)
+        if env:
+            n["containerTemplate"]["env"].append({"name": CHART_DDL_ENV, "valueFrom": {"secretKeyRef": {
+                "name": CHART_DDL_SECRET, "key": "password_sha256_hex"}}})
+        if user:
+            n["settings"]["extraUsersConfig"]["users"]["chart_ddl"] = {
+                "password_sha256_hex": {"@from_env": CHART_DDL_ENV}, "profile": "default", "grants": copy.deepcopy(ddl_grants)}
+        if not startup:
+            n["settings"]["extraConfig"].pop("startup_scripts", None)
+        fn(n)
+        return n
+    sju = lambda n: n["settings"]["extraUsersConfig"]["users"]["chart_ddl"]
+    with_startup = lambda n: n["settings"]["extraConfig"].update({"startup_scripts": copy.deepcopy(CMP_STARTUP)})
+    bl_no_startup = bl_apply(copy.deepcopy(chb_old), scripts=False)
+    bl_no_startup["settings"]["extraConfig"].pop("startup_scripts", None)
+    cases += [
+        ("schema-job: from a release that had startup_scripts", "clickhouse", chb_old, sj_apply(chb_old), SJ, True),
+        ("schema-job: from a release with none", "clickhouse", ch45_old, sj_apply(ch45_old), SJ, True),
+        ("schema-job: with billing-views, whose startup scripts are the Job's now", "clickhouse", chb_old,
+         sj_apply(bl_no_startup), BL + SJ, True),
+        ("schema-job: with billing-views named first", "clickhouse", chb_old, sj_apply(bl_no_startup), SJ + BL, True),
+        ("schema-job: billing-views alone does not accept the removal of the startup scripts", "clickhouse", chb_old, bl_no_startup, BL, False),
+        ("schema-job: the startup scripts are still there", "clickhouse", chb_old, sj_apply(chb_old, startup=True), SJ, False),
+        ("schema-job: the startup scripts changed instead of removed", "clickhouse", chb_old,
+         sj_apply(chb_old, startup=True, fn=lambda n: n["settings"]["extraConfig"]["startup_scripts"]["scripts"].append({"query": "CREATE DATABASE x"})), SJ, False),
+        ("schema-job: a dedup statement left in extraConfig", "clickhouse", chb_old,
+         sj_apply(chb_old, fn=lambda n: n["settings"]["extraConfig"].update({"x": "non_replicated_deduplication_window"})), SJ + ["otel-dedup-window"], False),
+        ("schema-job: no env entry", "clickhouse", chb_old, sj_apply(chb_old, env=False), SJ, False),
+        ("schema-job: no user", "clickhouse", chb_old, sj_apply(chb_old, user=False), SJ, False),
+        ("schema-job: the env entry reads another Secret", "clickhouse", chb_old,
+         sj_apply(chb_old, fn=lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "gateway-writer"})), SJ, False),
+        ("schema-job: a broader grant", "clickhouse", chb_old,
+         sj_apply(chb_old, fn=lambda n: sju(n)["grants"][0].update({"query": ddl_grants[0]["query"] + ", DROP TABLE ON default.otel_logs"})), SJ, False),
+        ("schema-job: a second grants item", "clickhouse", chb_old,
+         sj_apply(chb_old, fn=lambda n: sju(n)["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), SJ, False),
+        ("schema-job: an inline hash instead of @from_env", "clickhouse", chb_old,
+         sj_apply(chb_old, fn=lambda n: sju(n).update({"password_sha256_hex": "abc"})), SJ, False),
+        ("schema-job: a network limit nobody declared", "clickhouse", chb_old,
+         sj_apply(chb_old, fn=lambda n: sju(n).update({"networks": {"ip": ["::1"]}})), SJ, False),
+        ("schema-job: another profile", "clickhouse", chb_old, sj_apply(chb_old, fn=lambda n: sju(n).update({"profile": "ingest"})), SJ, False),
+        ("schema-job: an unrelated field changed", "clickhouse", chb_old, sj_apply(chb_old, fn=lambda n: n.update({"replicas": 2})), SJ, False),
+        ("schema-job: an extra user as well", "clickhouse", chb_old,
+         sj_apply(chb_old, fn=lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), SJ, False),
+        ("schema-job: not named, the removal is refused", "clickhouse", chb_old, sj_apply(chb_old), [], False),
+    ]
     for name, cr, old, new, names, want_ok in cases:
         probs = change_problems(cr, old, new, names)
         ok = (not probs) == want_ok
@@ -1856,9 +1967,9 @@ def main():
             check(before["cmp"] == "cmp\tAtomic", f"before: database cmp exists ({before['cmp'] or 'missing'})")
         have = [u for u in USERS if not ("usage-collector" in a.expect_change and u == "usage_collector")
                 and not (u == "portal_rollup" and "portal_rollup" not in before["users"] and not a.expect_no_restart)
-                and not (u in LLM_USAGE_USERS + SHOWBACK_USERS and u not in before["users"] and not a.expect_no_restart)
+                and not (u in LLM_USAGE_USERS + SHOWBACK_USERS + ["chart_ddl"] and u not in before["users"] and not a.expect_no_restart)
                 and not (u in ("gateway-writer", "sandbox-reader") and u not in before["users"] and not a.expect_no_restart)]
-        # portal_rollup (0.1.78), llm_usage_* (0.1.83), showback_app (0.1.84), gateway-writer and sandbox-reader (0.1.85) are absent from every older release; the report-only run (no flags) has no allow-list to name it in
+        # portal_rollup (0.1.78), llm_usage_* (0.1.83), showback_app (0.1.84), gateway-writer and sandbox-reader (0.1.85), chart_ddl (0.1.99) are absent from every older release; the report-only run (no flags) has no allow-list to name it in
         check(all(before["grants"][u] for u in have), f"before: SHOW GRANTS answers for all {len(have)} users")
         uids_before = pod_uids(kube)
         specs_before = cr_specs(kube)
@@ -1919,6 +2030,12 @@ def main():
              lambda: tracker.all_ready() and time.time() - tracker.last_change >= 60
              and all(tracker.disruptions(w) >= e for w, e in want_disruptions.items()), timeout=900, every=5)
         tracker.stop()
+        # 0.1.99: the schema (databases, collector tables with the dedup window, billing tables and views) is applied by a Job, not at server
+        # start. It runs against the rolled ClickHouse; wait for it before reading any of it.
+        wait("the schema Job complete", lambda: any((j.get("status") or {}).get("succeeded") == 1 for j in kube.json(
+            "get", "job", "-l", "app.kubernetes.io/component=clickhouse-schema")["items"]), timeout=900, every=10)
+        cjs = [c["metadata"]["name"] for c in kube.json("get", "cronjob", "-l", "app.kubernetes.io/component=clickhouse-schema")["items"]]
+        check(cjs == ["krateo-observability-clickhouse-schema"], f"the self-healing schema CronJob exists ({cjs})")
         for w in ("hyperdx", "clickhouse", "keeper", "mongodb"):
             print(f"     {w}: {tracker.disruptions(w)} disruption(s); {tracker.report(w)}")
         pods = wait("one HyperDX pod", lambda: (lambda p: p if len(p) == 1 else None)(hyperdx_pod(kube)), timeout=300)
@@ -2150,10 +2267,15 @@ def main():
         for u in kept:
             check(login_as(kube, u, pw_before[u]), f"{u}: logs in after the upgrade with the password it had before")
         check(after["cmp"] == "cmp\tAtomic", "database cmp present")
-        # 0.1.83: the startup script creates the llm_usage database (the view is created later, by the writer chart's initContainer).
+        ddl_pw = user_secret(kube, "chart_ddl")
+        check(bool(ddl_pw) and login_as(kube, "chart_ddl", ddl_pw), "chart_ddl: logs in with the password in Secret clickhouse-chart-ddl-credentials")
+        # The schema Job's outcome, read from the server: the showback database and its table, and the views the sources allow.
+        check(ch(kube, "SELECT count() FROM system.tables WHERE (database, name) IN (('showback', 'usage_records'), ('cmp', 'health_records'))").strip() == "2",
+              "showback.usage_records and cmp.health_records exist (made by the schema Job)")
+        # 0.1.83: the schema Job creates the llm_usage database (the view is created later, by the writer chart's initContainer).
         check(ch(kube, "SELECT engine FROM system.databases WHERE name = 'llm_usage'").strip() == "Atomic", "database llm_usage exists (Atomic)")
-        # 0.1.87: the startup scripts give the seven collector tables the dedup window: the two the test made from the fixtures (ALTER) and the
-        # five metric and summary tables the scripts made. krateo_audit, made from its fixture, has none. Read from the real operator's server.
+        # 0.1.87: the schema Job gives the seven collector tables the dedup window: the two the test made from the fixtures (ALTER) and the
+        # five metric and summary tables it made. krateo_audit, made from its fixture, has none. Read from the real operator's server.
         if "otel-dedup-window" in a.expect_change:
             for t in DEDUP_TABLES:
                 eng = ch(kube, f"SELECT engine_full FROM system.tables WHERE database = 'default' AND name = '{t}'")

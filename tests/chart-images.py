@@ -43,8 +43,6 @@ OPERATOR_ENV = {
 # Images a render runs that the annotation cannot carry, with the reason. Each is checked to still be run.
 KNOWN_UNDECLARED = {
     "krateo-observability": {
-        "clickhouse/clickhouse-server:26.10.3.7":
-            "ClickHouseCluster spec, split repository and tag: the joined ref is not in the render",
         "docker.io/clickhouse/clickhouse-keeper:26.10.3.7":
             "KeeperCluster spec, split repository and tag: the joined ref is not in the render",
         "busybox@sha256:1fcf5df59121b92d61e066df1788e8df0cc35623f5d62d9679a41e163b6a0cdb":

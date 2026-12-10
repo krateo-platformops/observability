@@ -18,12 +18,15 @@ chart. This page is the contract; `tests/billing-views-docker.py` proves it on t
 
 ## What is created, and when
 
-`settings.extraConfig.startup_scripts` of the ClickHouse cluster (`throw_on_error: false`, so a failed script is
-logged and the server starts anyway), in this order, every statement `CREATE ... IF NOT EXISTS` (the `llm_usage` database that 0.1.83 added stays the last script, after the six below):
+The schema Job and CronJob of the chart (`templates/clickhouse-schema.yaml`, `files/clickhouse-schema.yaml`; see "The ClickHouse schema" in
+[configuration.md](configuration.md)) create these, as the ClickHouse user `chart_ddl`. Until 0.1.98 they were `extraConfig.startup_scripts`, which
+ClickHouse runs in one try/catch: the first statement that failed (a `NOT_A_LEADER` from the Replicated `default` database during start-up) skipped
+every later one and nothing ran them again, so on that install none of the objects below existed. Each step is now applied on its own, with
+retries, and guarded by a `SELECT` on the system tables, so a run against a complete schema issues no DDL.
 
 | # | Object | What |
 |---|---|---|
-| 1 | database `cmp` | already created by 0.1.47 |
+| 1 | database `cmp` | Atomic |
 | 2 | database `showback` | Atomic |
 | 3 | `showback.usage_records` | `ReplacingMergeTree(ingested_at)`, the DDL of the showback component (`ddl/001_usage_records.sql`, column `blueprint`), byte for byte |
 | 4 | `cmp.health_records` | `ReplacingMergeTree(checked_at)`, the DDL of cmp-usage-collector (`TableDDL`, column `blueprint`), byte for byte |
@@ -31,15 +34,16 @@ logged and the server starts anyway), in this order, every statement `CREATE ...
 | 6 | view `showback.mv_otel_usage_sum` | delta, monotonic counters, from `default.otel_metrics_sum` |
 | 7 | view `cmp.mv_otel_health` | `krateo.service.health.status`, from `default.otel_metrics_gauge` |
 
+(The `llm_usage` database that 0.1.83 added is the last step of the same list.)
+
 The two tables have other owners (the showback component and cmp-usage-collector create them the same way, with
 the same `IF NOT EXISTS`). The platform makes them first so a view always has a target; whichever creates a table
 first wins and the other is a no-op, which is only safe while the DDL stays identical. Change a table in its
 owner's repository and here together.
 
-Each view script has a `condition`: it runs only when its source table exists. The node collectors' exporter
-creates `otel_metrics_gauge` and `otel_metrics_sum`, so on a first install, before any collector has written, the
-views are skipped (not failed) and appear at the next ClickHouse start. An existing cluster has the tables, so the
-views are created on the start that takes this chart version.
+A view is created when its source table and its target exist and it does not. The Job creates the collector tables itself (or finds the
+exporters'), so on a fresh install the views come in the same run; with `global.otelDedup.window` 0 the Job does not create the metric tables, the
+view is skipped (not failed), and the CronJob, every 15 minutes by default, creates it once the collectors' exporters have made the table.
 
 ## What a view copies
 
@@ -55,7 +59,7 @@ views are created on the start that takes this chart version.
 | `quantity` | `Value` |
 | `window_end` | `TimeUnix` (UTC, millisecond) |
 | `window_start` | `window_end` minus `ResourceAttributes['krateo.usage.interval']` seconds |
-| `tags` | the `krateo.usage.dim.<d>` datapoint attributes, as `<d>`, keys sorted |
+| `tags` | the `krateo.usage.dim.<d>` datapoint attributes, as `<d>`, plus `sandbox_run_id` on an admitted `sandbox-test` row, keys sorted |
 | `source` | `otel` |
 
 The gauge view takes rows whose `krateo.usage.kind` is `gauge` or `capacity`. The sum view takes only delta
@@ -71,12 +75,16 @@ unrecognised value is stored as `Unknown`, not lost); `reason` is `krateo.health
 
 ## What never reaches billing
 
-A row is excluded from all three views when ANY of these holds:
+A row is excluded from the two usage views when ANY of these holds:
 
-- `ResourceAttributes['krateo.sandbox.run_id']` is non-empty: sandbox rows are never billed;
-- `ResourceAttributes['k8s.namespace.name']` matches `bp-sbx-%`: the second belt, for a sandbox row that lost its
-  run id;
+- `ResourceAttributes['krateo.sandbox.run_id']` is non-empty and `ResourceAttributes['krateo.tenant']` is not `sandbox-test`: a sandbox
+  row of any other tenant is never billed (a row of tenant `sandbox-test` with a run id is admitted, see "Sandbox usage" below);
+- `ResourceAttributes['k8s.namespace.name']` matches `bp-sbx-%` and the row has no run id: the second belt, for a sandbox row that lost its
+  run id (a row WITH a run id is judged by the first rule alone);
 - `ResourceAttributes['krateo.tenant']` is empty: a row with no tenant cannot be attributed.
+
+The health view, `cmp.mv_otel_health`, excludes EVERY sandbox row: any non-empty run id (tenant `sandbox-test` included), any `bp-sbx-%`
+namespace, and an empty tenant, so a sandbox run's test components never pollute service health.
 
 The test plants each of these beside a production twin that does land (a negative control per exclusion, so a
 broken harness cannot pass), for usage and for health.
@@ -88,6 +96,16 @@ SELECT count() FROM default.otel_metrics_gauge WHERE startsWith(MetricName, 'kra
 ```
 
 Run it again with `otel_metrics_sum`. Anything above zero is a sender that bypassed the gateway.
+
+## Sandbox usage under tenant `sandbox-test`
+
+The usage views admit a row with a non-empty `krateo.sandbox.run_id` ONLY when `ResourceAttributes['krateo.tenant'] = 'sandbox-test'`. Such a row
+lands in `showback.usage_records` like any other, with the run id added to `tags` as the key `sandbox_run_id`. The tags stay sorted by key (the
+`sandbox_run_id` key sorts among the `krateo.usage.dim.<d>` ones), and `record_id` is computed as above, over the tags, so the same point from two
+runs is two records. A row with a run id and any other tenant stays excluded; the `bp-sbx-%` namespace belt applies to rows without a run id; the
+empty-tenant exclusion stays. A datapoint dimension named `sandbox_run_id` (`krateo.usage.dim.sandbox_run_id`) is dropped from the tags, so a
+sender cannot forge the tag. Rows without a run id keep their tags and `record_id` exactly as before. Pricing a `sandbox-test` row at zero is
+the rating side's job: this chart only lands the row and marks it.
 
 ## Idempotence
 
@@ -115,6 +133,11 @@ kept, read by `CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256` alone. Nothing logs in
 `SQL SECURITY DEFINER`, so its `networks` allows localhost only, `::1` and `127.0.0.1` as two `ip` items (an IPv4 client
 is matched as `::ffff:127.0.0.1`, which `::1` does not cover; the closed `default` user does the same). A login as it
 from another address is refused, with the right password too, and the views still write. The test proves both.
+
+The views are CREATED by a different user, `chart_ddl` (the schema Job's), never by the definer or an inserter. Creating a view with
+`DEFINER = billing-mv-definer` needs `SET DEFINER` on that user, and ClickHouse also demands `SELECT` on the source tables and `SELECT` and
+`INSERT` on the target of whoever creates the view; `chart_ddl`'s one grants statement holds exactly those plus the CREATE and ALTER privileges
+of its steps, and nothing on `krateo_audit`, no DROP or TRUNCATE.
 
 ## A failing view does not stop ingestion
 
@@ -161,18 +184,23 @@ creates the views. Rows from the existing OpenStack path carry `source = 'adapte
 
 ## Changing a view later
 
-Startup scripts only `CREATE ... IF NOT EXISTS`; they never alter an existing view, so a changed statement in
-values does nothing on a cluster that already has the view. To change one, ship `DROP VIEW IF EXISTS` of the old
-view followed by the new `CREATE` in the same release, each gated by a `condition` that tells the old statement from
-the new one (a marker in the view's `create_table_query`, read from `system.tables`). No migration machinery exists
-yet. A `DROP VIEW` loses nothing but the copying in the gap before the new view is created, since the targets keep
-their rows.
+Edit the view's `body` in `files/clickhouse-schema.yaml` and bump the chart. Each view is created with a `COMMENT` that holds a hash of its
+definition (`chart-ddl:<16 hex>`, computed at render time from the body, the target and the definer). The Job that the upgrade renders (its name
+carries a hash of the whole schema, so a changed body is a new Job) finds a view whose comment is not that hash and changes it in place:
+`ALTER TABLE <view> MODIFY QUERY <body>`, then `ALTER TABLE <view> MODIFY COMMENT '<hash>'`. That works on ClickHouse 26.10.3.7 for these views
+with a `TO` table (checked, `tests/billing-views-docker.py`, which first creates the views as an install with the previous definition has them,
+with no comment, and runs the applier over them), and nothing is dropped: the view keeps its target and its `DEFINER`, and there is no gap in
+which rows are not copied. A view that exists with no comment (an install from before the hash) is changed the same way once. A change of the
+target table, the definer or the SQL security of a view is not covered by MODIFY QUERY; that needs a reviewed drop and create. The new
+definition applies to rows inserted after the change; nothing is backfilled.
 
 ## Tests
 
-`tests/billing-views-docker.py` (workflow `check-billing-views`) renders the chart and starts ClickHouse 26.10.3.7
-with the rendered users and startup scripts: the first start without the metric tables, the views after the
-tables exist, no backfill, the fields of every kind of row, the exclusions with their controls, idempotence after
-`OPTIMIZE ... FINAL`, health with latest-status semantics, ingestion with a broken metric target (and the audit side staying strict), and the definer's
-exact grants, its localhost-only networks and its refusals. `tests/clickstack-render.py` holds the render against 0.1.79 to exactly these
-additions, and the kind upgrade suite names the change `billing-views`.
+`tests/billing-views-docker.py` (workflow `check-billing-views`) renders the chart and starts ClickHouse 26.10.3.7 with the rendered users, then
+runs the applier (the Job's script, as `chart_ddl`) against it: the first apply without the metric tables (the views skipped), the views changed in
+place over an install that has the previous definition, a steady-state apply that issues no DDL (counted in `system.query_log`), a transient
+`NOT_A_LEADER` that is retried and a user without the grants that fails visibly, no backfill, the fields of every kind of row, the exclusions
+with their controls (and the `sandbox-test` rows that land with `sandbox_run_id`, with their negative controls: another tenant with a run id,
+a `bp-sbx-%` namespace with no run id, a sandbox health row), idempotence after `OPTIMIZE ... FINAL`, health with latest-status semantics,
+ingestion with a broken metric target (and the audit side staying strict), `chart_ddl`'s exact grants and refusals, and the definer's exact
+grants, its localhost-only networks and its refusals.

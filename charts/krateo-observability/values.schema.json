@@ -59,6 +59,32 @@
         }
       }
     },
+    "schemaApplier": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The Job and CronJob that apply the chart's ClickHouse schema (templates/clickhouse-schema.yaml).",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "false renders neither the Job nor the CronJob, and nothing creates the chart's databases, billing tables and views or the collector tables with their deduplication window."
+        },
+        "cronjob": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "false keeps only the Job (an install, or an upgrade that changes the DDL, the image or the chart version); nothing then heals a ClickHouse that restarted onto an empty volume."
+            },
+            "schedule": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Cron schedule of the self-healing re-apply. A run against a complete schema issues SELECTs only."
+            }
+          }
+        }
+      }
+    },
     "sandboxVerdict": {
       "type": "object",
       "additionalProperties": false,

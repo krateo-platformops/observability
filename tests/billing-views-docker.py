@@ -1,38 +1,27 @@
 #!/usr/bin/env python3
-"""The billing materialized views on the pinned ClickHouse, with this checkout's rendered users and startup scripts.
+"""The billing materialized views and the schema Job that creates them, on the pinned ClickHouse, with this checkout's rendered users and schema.
 
 What it holds (docs/billing-views.md is the contract):
-  1. Render (helm template, default values): the startup scripts create the databases and the two target tables
-     (their owners' DDL, IF NOT EXISTS) BEFORE the three views, every view is DEFINER = `billing-mv-definer` with
-     SQL SECURITY DEFINER and is gated on its source table by a `condition`; the user billing-mv-definer has ONE
-     grants item with exactly SELECT on the two source tables and INSERT on the two targets and `networks` limited
-     to ::1 and 127.0.0.1 (it never logs in); ONLY gateway-writer (metrics only) runs under the profile `ingest`
-     (`default` plus materialized_views_ignore_errors = 1), otel_writer stays on `default`; the Secret and the env
-     variable are wired like every other user's.
-  2. Start clickhouse/clickhouse-server:26.10.3.7 with the rendered users.d and startup scripts and prove, with the
-     exporter's real DDL for the metric tables and rows inserted AS otel_writer and AS gateway-writer:
-       - a first start, before the collectors made the metric tables, skips the views (no error) and still makes
-         the databases and targets; after the tables exist, a restart creates the views; a row inserted before
-         that is not copied (no backfill);
-       - production usage rows (gauge, capacity, delta monotonic counter, with dimensions) land in
-         showback.usage_records with the right fields, tenant, window and tags; cumulative, non-monotonic and
-         kind-mismatched rows, other metrics and rows without a tenant never do;
-       - NEGATIVE CONTROLS: a row with a non-empty krateo.sandbox.run_id never lands, and neither does a row whose
-         host namespace is bp-sbx-*, in the usage and the health view, each beside a production twin that does;
-       - idempotence: the same source row inserted twice has one record_id and collapses to one record after
-         OPTIMIZE FINAL (the later insert wins); rows that differ only by a dimension, a resource or a time do not;
-       - health rows land in cmp.health_records with the status as an Enum8 and the latest status per component by
-         argMax(status, checked_at); an unknown status becomes Unknown;
-       - a failing METRIC view does not stop ingestion: with the target dropped, renamed or replaced, the source
-         INSERT still succeeds as gateway-writer (its profile) and as otel_writer WITH the per-connection setting
-         materialized_views_ignore_errors=1 (what the host collectors' metrics exporter sends), and the source row is
-         stored; the SAME insert as otel_writer WITHOUT the setting FAILS (so audit and trace inserts stay strict), as
-         does it for `default` and with the setting turned off per query; the views work again once the target is back;
-       - an insert into default.krateo_audit (the audit view's source table, which otel_writer feeds) FAILS while its
-         view's target is broken, and works again once the target is back;
-       - billing-mv-definer holds exactly its four grants and cannot do anything else; the inserters cannot write
-         the targets; the views' create_table_query says SQL SECURITY DEFINER with that user; the views still write
-         with the definer limited to localhost, and a network login as the definer is refused.
+  1. Render (helm template, default values): no startup_scripts; the schema ConfigMap's steps create the databases and the two target tables
+     (their owners' DDL, IF NOT EXISTS) BEFORE the three views, every step has a system-table guard, every view is DEFINER = `billing-mv-definer`
+     with SQL SECURITY DEFINER, is created only when its source and target exist, and is changed in place when its comment (a hash of its
+     definition) differs; the usage views admit a run-tagged row only for tenant sandbox-test and the health view excludes every sandbox row;
+     billing-mv-definer has ONE grants item with exactly SELECT on the two source tables and INSERT on the two targets and `networks` limited
+     to ::1 and 127.0.0.1 (it never logs in); chart_ddl (the Job's user) has ONE grants item and a generated Secret; the Job is a plain Job;
+     ONLY gateway-writer (metrics only) runs under the profile `ingest`, otel_writer stays on `default`.
+  2. Start clickhouse/clickhouse-server:26.10.3.7 with the rendered users.d, run the Job's script (apply.sh, as chart_ddl) in it and prove,
+     with the exporter's real DDL for the metric tables and rows inserted AS otel_writer and AS gateway-writer:
+       - a first apply, before the collectors made the metric tables, skips the views (no error) and still makes the databases and targets;
+         after the tables exist, an apply creates the views; a row inserted before that is not copied (no backfill);
+       - an install that has the previous view definition (no comment): the apply changes it in place (MODIFY QUERY, MODIFY COMMENT);
+       - a run against a complete schema issues NO DDL; a transient NOT_A_LEADER is retried; a step that cannot be applied exits 1 by name;
+       - production usage rows land with the right fields, tenant, window and tags; cumulative, non-monotonic and kind-mismatched rows,
+         other metrics and rows without a tenant never do;
+       - sandbox: a row of tenant sandbox-test with a run id lands with the tag sandbox_run_id (tags sorted); NEGATIVE CONTROLS: a run id with
+         another tenant, a bp-sbx-* namespace without a run id, a sandbox health row (and every older exclusion), each beside a production twin;
+       - idempotence, health with latest-status semantics, a failing METRIC view not stopping ingestion (and the audit side staying strict);
+       - chart_ddl holds exactly its grants and is refused everything else; billing-mv-definer holds exactly its four grants, the inserters
+         cannot write the targets, the views say SQL SECURITY DEFINER, the views still write with the definer limited to localhost.
 
 Needs docker, helm with the chart's subchart vendored under charts/ (nothing is downloaded), PyYAML.
 Run: python3 tests/billing-views-docker.py [repo-root]
@@ -177,19 +166,39 @@ def render(root, *extra):
     return [x for x in yaml.safe_load_all(r.stdout) if x]
 
 
+def schema_cm(docs):
+    return next(x for x in docs if x["kind"] == "ConfigMap" and x["metadata"]["name"].startswith("krateo-observability-clickhouse-schema-"))
+
+
+def steps_of(cm):
+    """The schema ConfigMap as an ordered list of {name, guard, query} (the Job applies them in key order)."""
+    d = cm["data"]
+    return [{"name": k[:-len(".guard.sql")], "guard": d[k], "query": d[k[:-len(".guard.sql")] + ".sql"]}
+            for k in sorted(d) if k.endswith(".guard.sql")]
+
+
+CHART_DDL = "chart_ddl"
+CHART_DDL_ENV = "CLICKHOUSE_USER_CHART_DDL_SHA256"
+CHART_DDL_SECRET = "clickhouse-chart-ddl-credentials"
+
+
 def check_render(root, docs):
     chc = next(x for x in docs if x["kind"] == "ClickHouseCluster")
     spec = chc["spec"]
     euc = spec["settings"]["extraUsersConfig"]
     users, profiles = euc["users"], euc["profiles"]
-    ss = spec["settings"]["extraConfig"]["startup_scripts"]
-    scripts = ss["scripts"]
-    # 0.1.87's fourteen dedup scripts (the collector tables and their ALTERs, tests/otel-dedup-window-docker.py) are not this test's subject.
-    q = [s["query"] for s in scripts if "non_replicated_deduplication_window" not in s["query"] and "ADD COLUMN IF NOT EXISTS TimestampTime" not in s["query"]]
-    kind = [re.match(r"(CREATE (?:DATABASE|TABLE|MATERIALIZED VIEW)) IF NOT EXISTS ([\w.]+)", x) for x in q]
-    check(all(kind), "every startup script is CREATE DATABASE | TABLE | MATERIALIZED VIEW ... IF NOT EXISTS")
+    check("startup_scripts" not in spec["settings"].get("extraConfig", {}),
+          "no startup_scripts: ClickHouse runs them in one try/catch, so one failure skipped the rest (the schema is applied by the Job)")
+    cm = schema_cm(docs)
+    scripts = steps_of(cm)
+    # 0.1.87's collector tables and their ALTERs (tests/otel-dedup-window-docker.py) are not this test's subject.
+    q = [s for s in scripts if "non_replicated_deduplication_window" not in s["query"] and "ADD COLUMN IF NOT EXISTS TimestampTime" not in s["query"]
+         and "MODIFY QUERY" not in s["query"] and "MODIFY COMMENT" not in s["query"]]
+    kind = [re.match(r"(CREATE (?:DATABASE|TABLE|MATERIALIZED VIEW)) IF NOT EXISTS ([\w.]+)", s["query"]) for s in q]
+    check(all(kind), "every schema statement is CREATE DATABASE | TABLE | MATERIALIZED VIEW ... IF NOT EXISTS (or a view's MODIFY QUERY / MODIFY COMMENT)")
+    check(all(re.match(r"SELECT .*system\.(tables|databases|columns)", s["guard"]) for s in scripts),
+          "every step has a guard that is a SELECT on system.tables, system.databases or system.columns (steady state writes no DDL)")
     names = [(m.group(1).split()[-1], m.group(2)) for m in kind if m]
-    check(ss.get("throw_on_error") is False, "startup_scripts: throw_on_error false (a failed script never stops the server)")
     pos = {n: i for i, (_, n) in enumerate(names)}
     check(all(pos.get(t, 99) < min(pos.get(v, -1) for v in VIEWS) for t in TARGETS),
           "both target tables are created before the first view")
@@ -197,16 +206,29 @@ def check_render(root, docs):
           "each database is created before its table")
     check([n for k, n in names if k == "VIEW"] == list(VIEWS), f"the views are exactly {list(VIEWS)}, in that order")
     for v, src in VIEWS.items():
-        s = next((x for x in scripts if f"EXISTS {v} " in x["query"]), {})
+        s = next((x for x in scripts if x["name"].endswith(f"{v}-create")), {})
         text = s.get("query", "")
         check("DEFINER = `billing-mv-definer` SQL SECURITY DEFINER" in text, f"{v}: DEFINER = `{DEFINER}` SQL SECURITY DEFINER")
-        check(s.get("condition") == f"SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = '{src}'",
-              f"{v}: runs only when default.{src} exists (the condition)")
+        check(f"'{src}') = 1" in s.get("guard", "") and s.get("guard", "").endswith("= 0"),
+              f"{v}: created only when default.{src} exists and the view does not (the guard)")
         check(f"FROM default.{src}\n" in text, f"{v}: reads default.{src}")
-        check("ResourceAttributes['krateo.sandbox.run_id'] = ''" in text, f"{v}: excludes every row with a run id")
-        check("ResourceAttributes['k8s.namespace.name'] NOT LIKE 'bp-sbx-%'" in text, f"{v}: excludes the sandbox host namespaces")
         check("ResourceAttributes['krateo.tenant'] != ''" in text, f"{v}: excludes rows without a tenant")
-    tbl = {n: next(x for x in q if f"EXISTS {n} " in x) for k, n in names if k == "TABLE"}
+        mod = next((x for x in scripts if x["name"].endswith(f"{v}-modify-query")), {})
+        com = next((x for x in scripts if x["name"].endswith(f"{v}-comment")), {})
+        mk = re.search(r"COMMENT '(chart-ddl:[0-9a-f]{16})'", text)
+        mkv = mk.group(1) if mk else ""
+        check(bool(mk) and mod.get("query", "").startswith(f"ALTER TABLE {v} MODIFY QUERY") and com.get("query") == f"ALTER TABLE {v} MODIFY COMMENT '{mkv}'"
+              and f"comment != '{mkv}'" in mod.get("guard", ""),
+              f"{v}: a view with another definition comment is changed in place (MODIFY QUERY, MODIFY COMMENT)")
+        if v == "cmp.mv_otel_health":
+            check("ResourceAttributes['krateo.sandbox.run_id'] = ''" in text and "NOT LIKE 'bp-sbx-%'" in text and "sandbox-test" not in text,
+                  f"{v}: the HEALTH view excludes every sandbox row, sandbox-test too")
+        else:
+            check("(ResourceAttributes['krateo.sandbox.run_id'] = '' OR ResourceAttributes['krateo.tenant'] = 'sandbox-test')" in text
+                  and "(ResourceAttributes['krateo.sandbox.run_id'] != '' OR ResourceAttributes['k8s.namespace.name'] NOT LIKE 'bp-sbx-%')" in text
+                  and "'sandbox_run_id'" in text,
+                  f"{v}: admits a run-tagged row only for tenant sandbox-test (tag sandbox_run_id); the bp-sbx-% belt stays for rows without a run id")
+    tbl = {n: next(x["query"] for x in q if f"EXISTS {n} " in x["query"]) for k, n in names if k == "TABLE"}
     norm = lambda x: re.sub(r"\s+", " ", x).strip()
     check(norm(tbl["showback.usage_records"]) == SHOWBACK_DDL and norm(tbl["cmp.health_records"]) == HEALTH_DDL,
           "the two target tables are created with exactly their owners' DDL (ReplacingMergeTree on ingested_at and checked_at)")
@@ -217,6 +239,11 @@ def check_render(root, docs):
           f"{DEFINER}: password from {DEFINER_ENV}, profile default, grants and networks, no other key")
     check(u.get("networks") == {"ip": ["::1", "127.0.0.1"]}, f"{DEFINER}: networks are ::1 and 127.0.0.1, two ip items (it is only ever a DEFINER)")
     check(len(g) == 1 and set(g[0]) == {"query"} and g[0]["query"].count("GRANT") == 1, f"{DEFINER}: ONE grants item, ONE statement")
+    d = users.get(CHART_DDL, {})
+    dg = d.get("grants") or []
+    check(d.get("password_sha256_hex") == {"@from_env": CHART_DDL_ENV} and d.get("profile") == "default" and set(d) == {"password_sha256_hex", "profile", "grants"}
+          and len(dg) == 1 and dg[0]["query"].count("GRANT") == 1,
+          f"{CHART_DDL}: password from {CHART_DDL_ENV} (never inline), profile default, ONE grants item, ONE statement")
     check(profiles.get("ingest") == {"profile": "default", "materialized_views_ignore_errors": 1},
           "the profile ingest is `default` plus materialized_views_ignore_errors = 1 and nothing else")
     check(sorted(n for n, x in users.items() if x.get("profile") == "ingest") == ["gateway-writer"],
@@ -226,12 +253,20 @@ def check_render(root, docs):
     env = {e["name"]: e for e in spec["containerTemplate"]["env"]}
     check(((env.get(DEFINER_ENV) or {}).get("valueFrom") or {}).get("secretKeyRef") == {"name": DEFINER, "key": "password_sha256_hex"},
           f"env {DEFINER_ENV} reads Secret {DEFINER}/password_sha256_hex")
-    sec = next((x for x in docs if x["kind"] == "Secret" and x["metadata"]["name"] == DEFINER), None)
-    check(sec is not None and set(sec["data"]) == {"username", "password", "password_sha256_hex"}
-          and base64.b64decode(sec["data"]["username"]).decode() == DEFINER, f"Secret {DEFINER}: username, password, password_sha256_hex")
+    check(((env.get(CHART_DDL_ENV) or {}).get("valueFrom") or {}).get("secretKeyRef") == {"name": CHART_DDL_SECRET, "key": "password_sha256_hex"},
+          f"env {CHART_DDL_ENV} reads Secret {CHART_DDL_SECRET}/password_sha256_hex")
+    for who, sname in ((DEFINER, DEFINER), (CHART_DDL, CHART_DDL_SECRET)):
+        sec = next((x for x in docs if x["kind"] == "Secret" and x["metadata"]["name"] == sname), None)
+        check(sec is not None and set(sec["data"]) == {"username", "password", "password_sha256_hex"}
+              and base64.b64decode(sec["data"]["username"]).decode() == who, f"Secret {sname}: username, password, password_sha256_hex")
+    job = next((x for x in docs if x["kind"] == "Job" and x["metadata"]["name"] == cm["metadata"]["name"]), None)
+    check(job is not None and not (job["metadata"].get("annotations") or {}).get("helm.sh/hook"),
+          "the schema Job is a plain Job (not a Helm hook) named with the hash of the ConfigMap content, the image and the chart version")
+    cj = next((x for x in docs if x["kind"] == "CronJob" and x["metadata"]["name"] == "krateo-observability-clickhouse-schema"), None)
+    check(cj is not None and cj["spec"]["concurrencyPolicy"] == "Forbid", "the self-healing CronJob exists, concurrencyPolicy Forbid")
     doc = (root / DOC).read_text() if (root / DOC).exists() else ""
     check(DIAGNOSTIC in doc, f"{DOC} gives the diagnostic query for rows without a tenant, byte for byte")
-    return chc, scripts
+    return chc, scripts, cm
 
 
 # --- step 2: ClickHouse ---------------------------------------------------------------------------------------------
@@ -270,8 +305,29 @@ class Server:
         subprocess.run(["docker", "restart", self.name], check=True, capture_output=True)
         return self.ready()
 
+    def load_schema(self, cm):
+        """Put the rendered schema ConfigMap (apply.sh and the step files) in the container at /schema, as the Job mounts it."""
+        d = tempfile.mkdtemp(prefix="ch-schema-")
+        for k, v in cm["data"].items():
+            with open(os.path.join(d, k), "w") as f:
+                f.write(v)
+        subprocess.run(["docker", "exec", self.name, "rm", "-rf", "/schema"], check=True, capture_output=True)
+        subprocess.run(["docker", "cp", d, f"{self.name}:/schema"], check=True, capture_output=True)
+        for k in os.listdir(d):
+            os.unlink(os.path.join(d, k))
+        os.rmdir(d)
 
-def start(chc, scripts):
+    def apply(self, user="chart_ddl", attempts=3, path=None):
+        """Run the Job's script inside the server container, as the Job does (clickhouse-client, CLICKHOUSE_PASSWORD from env)."""
+        env = ["-e", "CH_HOST=127.0.0.1", "-e", f"CH_USER={user}", "-e", f"CLICKHOUSE_PASSWORD={self.pws[user]}",
+               "-e", "SCHEMA_BACKOFF=1", "-e", f"SCHEMA_ATTEMPTS={attempts}"]
+        if path:
+            env += ["-e", f"PATH={path}"]
+        p = subprocess.run(["docker", "exec", *env, self.name, "sh", "/schema/apply.sh"], capture_output=True, text=True)
+        return p.returncode, p.stderr
+
+
+def start(chc):
     spec = chc["spec"]
     euc = spec["settings"]["extraUsersConfig"]
     env_lines, pws, var_user = [], {}, {}
@@ -289,13 +345,10 @@ def start(chc, scripts):
     pws["default"] = ""  # this server is OPEN: the empty password
     work = tempfile.mkdtemp(prefix="ch-billing-")
     os.chmod(work, 0o700)
-    usersd, configd, envfile = (os.path.join(work, n) for n in ("99-extra-users-config.yaml", "99-extra-config.yaml", "env"))
+    usersd, envfile = (os.path.join(work, n) for n in ("99-extra-users-config.yaml", "env"))
     with open(usersd, "w") as f:
         yaml.safe_dump(euc, f, sort_keys=True)  # the operator writes this map with its keys sorted
-    with open(configd, "w") as f:  # the rendered startup_scripts, as the operator writes extraConfig to config.d
-        yaml.safe_dump({"startup_scripts": spec["settings"]["extraConfig"]["startup_scripts"]}, f, sort_keys=True)
-    for p in (usersd, configd):
-        os.chmod(p, 0o644)
+    os.chmod(usersd, 0o644)
     fd = os.open(envfile, os.O_WRONLY | os.O_CREAT, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write("\n".join(env_lines + ["CLICKHOUSE_SKIP_USER_SETUP=1"]) + "\n")
@@ -305,9 +358,8 @@ def start(chc, scripts):
     s.close()
     name = f"ch-billing-test-{port}"
     subprocess.run(["docker", "run", "-d", "--name", name, "--env-file", envfile,
-                    "-v", f"{usersd}:/etc/clickhouse-server/users.d/99-extra-users-config.yaml:ro",
-                    "-v", f"{configd}:/etc/clickhouse-server/config.d/99-extra-config.yaml:ro", IMAGE], check=True, capture_output=True)
-    return Server(name, pws), (work, usersd, configd, envfile)
+                    "-v", f"{usersd}:/etc/clickhouse-server/users.d/99-extra-users-config.yaml:ro", IMAGE], check=True, capture_output=True)
+    return Server(name, pws), (work, usersd, envfile)
 
 
 def usage(srv, where):
@@ -320,35 +372,78 @@ def n(srv, sql):
     return srv.s(sql)
 
 
-def run_checks(srv, sv, scripts):
+def old_view(name, target, src, kindcond):
+    """The 0.1.98 definition of a usage view (no sandbox admission, no COMMENT), as an install that already has the view stores it."""
+    dims = "arraySort(arrayFilter(k -> startsWith(k, 'krateo.usage.dim.'), mapKeys(Attributes)))"
+    return (f"CREATE MATERIALIZED VIEW {name} TO {target} DEFINER = `{DEFINER}` SQL SECURITY DEFINER AS SELECT "
+            "hex(sipHash128(org, tenant, blueprint, resource_id, metric, toString(window_end), toString(tags))) AS record_id, "
+            "coalesce(nullIf(ResourceAttributes['krateo.org'], ''), 'default') AS org, ResourceAttributes['krateo.tenant'] AS tenant, "
+            "ResourceAttributes['krateo.blueprint'] AS blueprint, Attributes['krateo.resource.id'] AS resource_id, "
+            "substring(MetricName, 14) AS metric, Value AS quantity, MetricUnit AS unit, "
+            "window_end - toIntervalSecond(toUInt32OrZero(ResourceAttributes['krateo.usage.interval'])) AS window_start, "
+            "toDateTime64(TimeUnix, 3, 'UTC') AS window_end, "
+            f"mapFromArrays(arrayMap(k -> substring(k, 18), {dims}), arrayMap(k -> Attributes[k], {dims})) AS tags, 'otel' AS source "
+            f"FROM default.{src} WHERE startsWith(MetricName, 'krateo.usage.') AND {kindcond} "
+            "AND ResourceAttributes['krateo.sandbox.run_id'] = '' AND ResourceAttributes['k8s.namespace.name'] NOT LIKE 'bp-sbx-%' "
+            "AND ResourceAttributes['krateo.tenant'] != ''")
+
+
+DDL_COUNT = ("SELECT count() FROM system.query_log WHERE user = 'chart_ddl' AND type = 'QueryFinish' "
+             "AND query_kind IN ('Create', 'Alter', 'Drop', 'Rename') AND event_time >= toDateTime({t})")
+
+
+def ddl_since(srv, t):
+    srv.s("SYSTEM FLUSH LOGS")
+    return srv.s(DDL_COUNT.format(t=t))
+
+
+def run_checks(srv, sv, scripts, cm):
     GAUGE, SUM = "otel_metrics_gauge", "otel_metrics_sum"
     T = dt.datetime(2026, 11, 30, 12, 0, 0)
     ts = lambda t: t.strftime("%Y-%m-%d %H:%M:%S.000")
 
-    print("\n== first start: no metric tables yet, as on a fresh install")
-    check(srv.ready(), "ClickHouse answered on the first start")
-    check(srv.s("SELECT count() FROM system.databases WHERE name IN ('showback', 'cmp')") == "2", "the databases showback and cmp exist")
+    print("\n== first apply: no metric tables yet, as on a fresh install")
+    check(srv.ready(), "ClickHouse answered")
+    srv.load_schema(cm)
+    check(srv.s("SELECT count() FROM system.databases WHERE name IN ('showback', 'cmp', 'llm_usage')") == "0", "(control) the server starts with none of the chart's databases: nothing is a startup script")
+    rc, log = srv.apply()
+    check(rc == 0 and "failed 0" in log, f"the applier exits 0 ({log.strip().splitlines()[-1] if log.strip() else ''})")
+    check(srv.s("SELECT count() FROM system.databases WHERE name IN ('showback', 'cmp', 'llm_usage')") == "3", "the databases showback, cmp and llm_usage exist")
     check(srv.s("SELECT count() FROM system.tables WHERE (database, name) IN (('showback', 'usage_records'), ('cmp', 'health_records'))") == "2",
-          "both target tables exist, made by the startup scripts")
+          "both target tables exist, made by the Job")
     check(srv.s("SELECT count() FROM system.tables WHERE engine = 'MaterializedView' AND database IN ('showback', 'cmp')") == "0",
-          "no view yet: each is skipped by its condition while its source table does not exist")
-    check(srv.s("SELECT value FROM system.metrics WHERE metric = 'StartupScriptsExecutionState'") == "1",
-          "StartupScriptsExecutionState = 1 (Success): a skipped view is not a failed script")
+          "no view yet: each is skipped by its guard while its source table does not exist (not a failure)")
 
     print("\n== the collectors create the metric tables; a row exists BEFORE the views")
     for t in ("otel_metrics_gauge", "otel_metrics_sum"):
         check(srv.cli(sv.DDL[t])[0], f"(setup) default.{t} from the exporter's DDL")
     for t in ("otel_logs", "krateo_audit", "otel_metrics_histogram"):  # real tables beside, so a refusal is ACCESS_DENIED
-        if t == "otel_logs":  # window 0 still creates the real otel_logs at the first start (0.1.89); this test wants its stand-in, with Timestamp for the chart's ADD COLUMN
+        if t == "otel_logs":  # window 0 still creates the real otel_logs at the first apply (0.1.89); this test wants its stand-in, with Timestamp for the chart's ADD COLUMN
             srv.cli("DROP TABLE IF EXISTS default.otel_logs SYNC")
         ddl = sv.DDL.get(t) or f"CREATE TABLE default.{t} (" + ("Timestamp DateTime64(9), " if t == "otel_logs" else "") + "x UInt8) ENGINE = MergeTree ORDER BY x"
         check(srv.cli(ddl)[0], f"(setup) default.{t}")
     pre = prow(sv, GAUGE, "svc-a", "before.views", "count", "gauge", T - dt.timedelta(hours=1), 9)
     check(all(ok for ok, _ in srv.plant([pre])), "a production row inserted before the views exist")
-    check(srv.restart(), "ClickHouse answered after a restart")
-    check(srv.s("SELECT value FROM system.metrics WHERE metric = 'StartupScriptsExecutionState'") == "1", "StartupScriptsExecutionState = 1 after the restart")
+
+    print("\n== an install that already has the usage views (their 0.1.98 definition, no comment): the applier changes them in place")
+    check(srv.cli(old_view("showback.mv_otel_usage_gauge", "showback.usage_records", GAUGE, "Attributes['krateo.usage.kind'] IN ('gauge', 'capacity')"))[0],
+          "(setup) the old gauge view, as an existing install holds it")
+    check(srv.cli(old_view("showback.mv_otel_usage_sum", "showback.usage_records", SUM,
+                           "AggregationTemporality = 1 AND IsMonotonic AND Attributes['krateo.usage.kind'] = 'counter'"))[0], "(setup) the old sum view")
+    time.sleep(1.1)
+    t_apply = srv.s("SELECT toUnixTimestamp(now())")
+    time.sleep(1.1)
+    rc, log = srv.apply()
+    check(rc == 0 and "failed 0" in log, f"the second apply exits 0 ({log.strip().splitlines()[-1] if log.strip() else ''})")
+    check("mv_otel_usage_gauge-modify-query: applied" in log and "mv_otel_usage_sum-modify-query: applied" in log
+          and "mv_otel_usage_gauge-create: applied" not in log and "mv_otel_health-create: applied" in log,
+          "the two old views were changed in place (MODIFY QUERY), not dropped or created again; the health view, absent, was created")
     got = srv.s("SELECT name FROM system.tables WHERE engine = 'MaterializedView' AND database IN ('showback', 'cmp') ORDER BY database, name")
-    check(got.split("\n") == ["mv_otel_health", "mv_otel_usage_gauge", "mv_otel_usage_sum"], f"the three views exist after the restart ({got.split()})")
+    check(got.split("\n") == ["mv_otel_health", "mv_otel_usage_gauge", "mv_otel_usage_sum"], f"the three views exist ({got.split()})")
+    marks = {v: srv.s(f"SELECT comment FROM system.tables WHERE database = '{v.split('.')[0]}' AND name = '{v.split('.')[1]}'") for v in VIEWS}
+    expect = {v: re.search(r"COMMENT '(chart-ddl:[0-9a-f]{16})'", next(s["query"] for s in scripts if s["name"].endswith(f"{v}-create"))).group(1) for v in VIEWS}
+    check(marks == expect, f"every view carries the hash of its definition in its comment ({marks})")
+    check(ddl_since(srv, t_apply) != "0", "(control) that apply issued DDL as chart_ddl")
     for v in VIEWS:
         db, name = v.split(".")
         ddl = srv.s(f"SELECT create_table_query FROM system.tables WHERE database = '{db}' AND name = '{name}'")
@@ -357,9 +452,65 @@ def run_checks(srv, sv, scripts):
     check(srv.s("SELECT count() FROM default.otel_metrics_gauge WHERE MetricName = 'krateo.usage.before.views'") == "1"
           and srv.s("SELECT count() FROM showback.usage_records") == "0",
           "no backfill: the row inserted before the views is in the source table and not in usage_records")
+    check(srv.s("SELECT count() FROM system.columns WHERE database = 'default' AND table = 'otel_logs' AND name = 'TimestampTime'") == "1",
+          "the ADD COLUMN step added TimestampTime to the stand-in otel_logs that lacked it")
+
+    print("\n== steady state: a run against a complete schema issues NO DDL")
     ver = srv.s("SELECT arrayStringConcat(arraySort(groupArray(name)), ',') FROM system.tables WHERE database IN ('showback', 'cmp')")
+    time.sleep(1.1)
+    t_steady = srv.s("SELECT toUnixTimestamp(now())")
+    time.sleep(1.1)
+    rc, log = srv.apply()
+    check(rc == 0 and "applied 0" in log and "failed 0" in log, f"the third apply applies nothing ({log.strip().splitlines()[-1] if log.strip() else ''})")
+    check(ddl_since(srv, t_steady) == "0", "chart_ddl issued no CREATE, ALTER, DROP or RENAME in that run (SELECTs only)")
     check(srv.restart() and srv.s("SELECT arrayStringConcat(arraySort(groupArray(name)), ',') FROM system.tables WHERE database IN ('showback', 'cmp')") == ver,
-          "another restart changes nothing (CREATE ... IF NOT EXISTS, no ALTER)")
+          "a restart changes nothing either")
+
+    print("\n== the applier retries a transient error and fails visibly when a statement cannot be applied")
+    srv.cli("DROP DATABASE llm_usage SYNC")
+    shim = ("#!/bin/sh\nf=/shim/count\nn=$(cat $f 2>/dev/null || echo 0)\n"
+            "case \"$*\" in *'CREATE DATABASE IF NOT EXISTS llm_usage'*) if [ $n -lt 2 ]; then echo $((n+1)) > $f; "
+            "echo 'Code: 529. DB::Exception: Cannot enqueue query on this replica, NOT_A_LEADER' >&2; exit 210; fi;; esac\n"
+            "exec /usr/bin/clickhouse-client \"$@\"\n")
+    sd = tempfile.mkdtemp(prefix="ch-shim-")
+    with open(os.path.join(sd, "clickhouse-client"), "w") as f:
+        f.write(shim)
+    os.chmod(os.path.join(sd, "clickhouse-client"), 0o755)
+    subprocess.run(["docker", "exec", srv.name, "rm", "-rf", "/shim"], check=True, capture_output=True)
+    subprocess.run(["docker", "cp", sd, f"{srv.name}:/shim"], check=True, capture_output=True)
+    os.unlink(os.path.join(sd, "clickhouse-client"))
+    os.rmdir(sd)
+    rc, log = srv.apply(path="/shim:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    check(rc == 0 and log.count("database-llm_usage: statement attempt") == 2 and srv.s("SELECT count() FROM system.databases WHERE name = 'llm_usage'") == "1",
+          f"a statement that fails twice with NOT_A_LEADER is retried and then applied (the run exits {rc})")
+    srv.cli("DROP DATABASE llm_usage SYNC")
+    rc, log = srv.apply(user="otel_writer")
+    check(rc == 1 and "FAILED step 0" in log and "applied 0" in log,
+          "a user without the grants: the run exits 1 and names each failed step (ACCESS_DENIED is not retried)")
+    rc, log = srv.apply(attempts=2)
+    check(rc == 0 and srv.s("SELECT count() FROM system.databases WHERE name = 'llm_usage'") == "1", "the next run with the right user heals the missing database")
+
+    print("\n== chart_ddl holds exactly its grants, and no more")
+    got = srv.s("SHOW GRANTS", CHART_DDL).split("\n")
+    info("SHOW GRANTS: " + " | ".join(got))
+    U = f"TO {CHART_DDL}"
+    want = [f"GRANT SET DEFINER ON `{DEFINER}` {U}", f"GRANT CREATE DATABASE ON cmp.* {U}", f"GRANT CREATE DATABASE ON showback.* {U}",
+            f"GRANT CREATE DATABASE ON llm_usage.* {U}",
+            f"GRANT SELECT, INSERT, CREATE TABLE ON cmp.health_records {U}", f"GRANT SELECT, INSERT, CREATE TABLE ON showback.usage_records {U}",
+            f"GRANT ALTER ADD COLUMN, ALTER SETTINGS, CREATE TABLE ON default.otel_logs {U}",
+            f"GRANT SELECT, ALTER SETTINGS, CREATE TABLE ON default.otel_metrics_gauge {U}",
+            f"GRANT SELECT, ALTER SETTINGS, CREATE TABLE ON default.otel_metrics_sum {U}"] + \
+           [f"GRANT ALTER SETTINGS, CREATE TABLE ON default.{x} {U}" for x in
+            ("otel_traces", "otel_metrics_histogram", "otel_metrics_exponential_histogram", "otel_metrics_summary")] + \
+           [f"GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, CREATE VIEW ON {v} {U}" for v in VIEWS]
+    check(sorted(got) == sorted(want), f"{CHART_DDL}: SHOW GRANTS is exactly the DDL's needs (no DROP, TRUNCATE, ALTER DELETE, GRANT OPTION or ALL)")
+    for sql, what in (("DROP TABLE showback.usage_records", "DROP a table"), ("DROP VIEW showback.mv_otel_usage_gauge", "DROP a view"),
+                      ("TRUNCATE TABLE showback.usage_records", "TRUNCATE"), ("ALTER TABLE showback.usage_records DELETE WHERE 1", "ALTER DELETE"),
+                      ("SELECT count() FROM default.krateo_audit", "SELECT krateo_audit"), ("SELECT count() FROM default.otel_logs", "SELECT otel_logs"),
+                      ("CREATE TABLE default.krateo_audit_x (x UInt8) ENGINE = MergeTree ORDER BY x", "CREATE TABLE outside its list"),
+                      ("CREATE USER evil", "CREATE USER"), ("GRANT SELECT ON default.otel_logs TO chart_ddl", "GRANT")):
+        r = srv.cli(sql, CHART_DDL)
+        check(r[0] is False and r[1] in ("497", "164"), f"{CHART_DDL}: refused ({r[1]}): {what}")
 
     print("\n== production usage rows land, with the right fields")
     rows = [prow(sv, GAUGE, "svc-a", "instances.count", "count", "gauge", T, 3, dims={"tier": "gold", "region": "eu"}),
@@ -402,6 +553,39 @@ def run_checks(srv, sv, scripts):
           and n(srv, "SELECT count() FROM showback.usage_records") == str(3 + len(neg)),
           f"no non-krateo.usage.* metric lands; usage_records holds exactly {3 + len(neg)} rows")
     check(srv.s(DIAGNOSTIC) == "1", "the documented diagnostic counts the one production row that had no tenant (n.notenant)")
+
+    print("\n== sandbox usage under tenant sandbox-test is admitted, with the run id as a tag; every other sandbox row stays out")
+    SB = "sandbox-test"
+    sbx = [prow(sv, GAUGE, "svc-s", "sbx.gauge", "count", "gauge", T, 4, tenant=SB, run="run-1", dims={"zeta": "1", "alpha": "2"}),
+           prow(sv, SUM, "svc-s", "sbx.sum", "1", "counter", T, 6, tenant=SB, run="run-1", interval="60"),
+           prow(sv, GAUGE, "svc-s", "sbx.ns", "count", "gauge", T, 5, tenant=SB, run="run-1", ns="bp-sbx-abc"),  # a run id beats the namespace belt
+           prow(sv, GAUGE, "svc-s", "sbx.run2", "count", "gauge", T, 4, tenant=SB, run="run-2", dims={"zeta": "1", "alpha": "2"}),
+           prow(sv, GAUGE, "svc-s", "sbx.run2", "count", "gauge", T, 4, tenant=SB, run="run-3", dims={"zeta": "1", "alpha": "2"}),
+           prow(sv, GAUGE, "svc-s", "sbx.spoof", "count", "gauge", T, 4, tenant=SB, run="run-4", dims={"sandbox_run_id": "forged"})]
+    sbn = [prow(sv, GAUGE, "svc-s", "sbx.othertenant", "count", "gauge", T, 1, tenant="t1", run="run-1"),
+           prow(sv, SUM, "svc-s", "sbx.othertenant.sum", "1", "counter", T, 1, tenant="t2", run="run-1"),
+           prow(sv, GAUGE, "svc-s", "sbx.beltnorun", "count", "gauge", T, 1, tenant=SB, ns="bp-sbx-abc"),  # the belt stays for a row with no run id
+           prow(sv, SUM, "svc-s", "sbx.beltnorun.sum", "1", "counter", T, 1, tenant=SB, ns="bp-sbx-abc"),
+           prow(sv, GAUGE, "svc-s", "sbx.notenant", "count", "gauge", T, 1, tenant="", run="run-1"),
+           prow(sv, SUM, "svc-s", "sbx.cumulative", "1", "counter", T, 1, tenant=SB, run="run-1", temporality=2),
+           prow(sv, GAUGE, "svc-s", "sbx.kindgauge", "1", "counter", T, 1, tenant=SB, run="run-1")]
+    r5 = srv.plant(sbx + sbn, "otel_writer")
+    check(all(ok for ok, _ in r5), f"the sandbox rows insert ({r5})")
+    got = usage(srv, "blueprint = 'svc-s' AND metric IN ('sbx.gauge', 'sbx.sum', 'sbx.ns')").split("\n")
+    want = [f"default\tsandbox-test\tsvc-s\tr1\tsbx.gauge\t4\tcount\t{ts(T - dt.timedelta(seconds=300))}\t{ts(T)}\t{{'alpha':'2','sandbox_run_id':'run-1','zeta':'1'}}\totel\t32",
+            f"default\tsandbox-test\tsvc-s\tr1\tsbx.ns\t5\tcount\t{ts(T - dt.timedelta(seconds=300))}\t{ts(T)}\t{{'sandbox_run_id':'run-1'}}\totel\t32",
+            f"default\tsandbox-test\tsvc-s\tr1\tsbx.sum\t6\t1\t{ts(T - dt.timedelta(seconds=60))}\t{ts(T)}\t{{'sandbox_run_id':'run-1'}}\totel\t32"]
+    check(got == want, f"a sandbox-test row with a run id lands (gauge, delta counter, and one in a bp-sbx-* namespace), tags sorted with sandbox_run_id among them\n       got  {got}\n       want {want}")
+    got = n(srv, "SELECT count(), uniqExact(record_id), arrayStringConcat(arraySort(groupArray(tags['sandbox_run_id'])), ',') FROM showback.usage_records WHERE metric = 'sbx.run2'")
+    check(got == "2\t2\trun-2,run-3", f"the same point from two runs is two records (the run id is in the tags, so in record_id) ({got})")
+    got = n(srv, "SELECT toString(tags) FROM showback.usage_records WHERE metric = 'sbx.spoof'")
+    check(got.replace("\\'", "'") == "{'sandbox_run_id':'run-4'}", f"a datapoint dimension named sandbox_run_id cannot forge the tag ({got})")
+    for m in ("sbx.othertenant", "sbx.othertenant.sum", "sbx.beltnorun", "sbx.beltnorun.sum", "sbx.notenant", "sbx.cumulative", "sbx.kindgauge"):
+        check(srv.s(f"SELECT count() FROM default.{GAUGE} WHERE MetricName = 'krateo.usage.{m}'") == "1"
+              or srv.s(f"SELECT count() FROM default.{SUM} WHERE MetricName = 'krateo.usage.{m}'") == "1", f"(control) the source table holds {m}")
+        check(n(srv, f"SELECT count() FROM showback.usage_records WHERE metric = '{m}'") == "0", f"NEVER lands: {m}")
+    check(n(srv, "SELECT count() FROM showback.usage_records WHERE NOT mapContains(tags, 'sandbox_run_id') AND metric LIKE 'n.%.twin' OR metric = 'instances.count'") == str(len(neg) + 1),
+          "production rows (no run id) carry no sandbox_run_id tag")
 
     print("\n== idempotence: the same source row twice is one record")
     dup = prow(sv, GAUGE, "svc-a", "dup.metric", "count", "gauge", T, 7, rid="dup-a")
@@ -446,6 +630,8 @@ def run_checks(srv, sv, scripts):
              prow_health(sv, "svc-h", "n.run", "OK", HA, run="run-9"),
              prow_health(sv, "svc-h", "n.ns", "OK", HA, ns="bp-sbx-abc"),
              prow_health(sv, "svc-h", "n.notenant", "OK", HA, tenant=""),
+             prow_health(sv, "svc-h", "n.sbxtest", "OK", HA, tenant="sandbox-test", run="run-9"),
+             prow_health(sv, "svc-h", "n.sbxtest-ns", "OK", HA, tenant="sandbox-test", run="run-9", ns="bp-sbx-abc"),
              prow_health(sv, "svc-h", "twin", "OK", HA)]
     check(all(ok for ok, _ in srv.plant(hrows, "otel_writer")), "health rows insert as otel_writer")
     check(all(ok for ok, _ in srv.plant([prow_health(sv, "svc-g", "_service", "Warning", HA)], "gateway-writer")), "a health row inserts as gateway-writer")
@@ -456,7 +642,9 @@ def run_checks(srv, sv, scripts):
                       "weird\tUnknown\t\t" + ts(HA) + "\tdefault\tt1"])
     check(got == want, f"health_records holds the history, the missing component as _service, Bogus as Unknown\n       got  {got.splitlines()}\n       want {want.splitlines()}")
     for c, why in (("n.run", "a run-tagged health row"), ("n.ns", "a health row from a bp-sbx-* namespace"),
-                   ("n.notenant", "a health row without a tenant"), ("ignored", "a value-0 health row")):
+                   ("n.notenant", "a health row without a tenant"),
+                   ("n.sbxtest", "a health row of tenant sandbox-test with a run id (tests must not pollute service health)"),
+                   ("n.sbxtest-ns", "a sandbox-test health row from a bp-sbx-* namespace"), ("ignored", "a value-0 health row")):
         check(n(srv, f"SELECT count() FROM cmp.health_records WHERE component = '{c}'") == "0", f"NEVER lands: {why}")
     check(srv.s("SELECT status, reason FROM (SELECT argMax(status, checked_at) AS status, argMax(reason, checked_at) AS reason "
                 "FROM cmp.health_records WHERE blueprint = 'svc-h' AND component = '_service')") == "Critical\tdb down",
@@ -612,16 +800,18 @@ def main():
     if "--self-test" in argv:
         return self_test(sv)
     docs = render(root)
-    chc, scripts = check_render(root, docs)
+    chc, scripts, cm = check_render(root, docs)
     if "--render-only" not in argv:
-        # The first-start scenario below is a server on which the collectors have not made the metric tables yet. Since 0.1.87 the startup
-        # scripts make them (default window), so the views would exist at the first start; window 0 skips those scripts and gives the
-        # old first start. tests/otel-dedup-window-docker.py holds the default (tables, and the views, at the first start).
-        chc = next(x for x in render(root, "--set", "global.otelDedup.window=0") if x["kind"] == "ClickHouseCluster")
-        scripts = chc["spec"]["settings"]["extraConfig"]["startup_scripts"]["scripts"]
-        srv, files = start(chc, scripts)
+        # The first-apply scenario below is a server on which the collectors have not made the metric tables yet. The default window makes
+        # them (the Job creates the collector tables itself), so the views would exist at the first apply; window 0 skips those steps and
+        # gives the old first start. tests/otel-dedup-window-docker.py holds the default (tables, and the views, at the first apply).
+        docs0 = render(root, "--set", "global.otelDedup.window=0")
+        chc = next(x for x in docs0 if x["kind"] == "ClickHouseCluster")
+        cm = schema_cm(docs0)
+        scripts = steps_of(cm)
+        srv, files = start(chc)
         try:
-            run_checks(srv, sv, scripts)
+            run_checks(srv, sv, scripts, cm)
         finally:
             if failures:
                 subprocess.run(["docker", "logs", "--tail", "60", srv.name])
