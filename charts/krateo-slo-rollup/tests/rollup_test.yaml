@@ -79,3 +79,15 @@ tests:
       - matchRegex:
           path: data["schema.sql"]
           pattern: TTL day \+ toIntervalDay\(31\)
+  - it: applies each schema object only when system.tables lacks it, so a complete schema sends no DDL
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["apply.sh"]
+          pattern: ensure_schema\(\)
+      - matchRegex:
+          path: data["apply.sh"]
+          pattern: _h=\$\(has "\$_o"\)
+      - notMatchRegex:
+          path: data["apply.sh"]
+          pattern: multiquery < /scripts/schema\.sql

@@ -166,7 +166,9 @@ table keeps its old TTL in the meantime.
 
 `rollup.refreshEvery`, `rollup.recomputeDays` and any change to the view's query apply at view
 creation only. Changing them means dropping the view (not the table) with an ops principal; the
-next apply recreates it. `rollup.recomputeDays` must stay below the sources' retention: a day that
+next apply recreates it. (A run creates only an object that `system.tables` lacks and sends no DDL
+otherwise, so the operator's replicated `default` database gets no Keeper DDL log entry from the
+15-minute run; a chart upgrade does not replace an existing view, and never did.) `rollup.recomputeDays` must stay below the sources' retention: a day that
 is partly expired there would replace its complete total here.
 
 ## Detecting a stopped view

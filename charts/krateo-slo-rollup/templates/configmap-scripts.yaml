@@ -72,22 +72,43 @@ data:
 
   apply.sh: |
     #!/bin/sh
-    # Owns the schema: there is no Helm hook. Every run re-asserts it idempotently, brings the TTL
+    # Owns the schema: there is no Helm hook. Every run creates what is missing (it sends no DDL when nothing is), brings the TTL
     # to the configured value, and checks that the view is still refreshing.
     set -eu
     CHQ() { clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --user "$CH_USER" --password "$CH_PASSWORD" --database "$CH_DB" --history_file=/dev/null "$@"; }
-    # has NAME -> 1 if a table or view NAME exists in CH_DB.
-    has() { CHQ -q "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name = '$1'"; }
+    # has NAME -> 1 if a table or view NAME exists in CH_DB, 0 if not; anything else is an error.
+    has() {
+      _n=$(CHQ -q "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name = '$1'") || return 1
+      case "$_n" in 0|1) echo "$_n" ;; *) echo "has $1: unexpected answer '$_n'" >&2; return 1 ;; esac
+    }
+    # ensure_schema: apply each CREATE ... IF NOT EXISTS of schema.sql only when its object is absent.
+    # In a DatabaseReplicated database (the operator's `default`) every DDL statement, even an
+    # IF NOT EXISTS on an existing object, is queued in the Keeper DDL log; a CronJob that re-asserts
+    # the schema every 15 minutes grew that log for ever. A run against a complete schema sends none.
+    # A statement starts at a line beginning CREATE; its object is the word after EXISTS. An existing
+    # view is not re-created, as before: IF NOT EXISTS never replaced it, so a changed view
+    # definition has always needed the view dropped (see the README), now or earlier.
+    ensure_schema() {
+      _names=$(awk '/^CREATE /{for(i=1;i<=NF;i++) if($i=="EXISTS"){print $(i+1);break}}' /scripts/schema.sql) || return 1
+      for _o in $_names; do
+        _h=$(has "$_o") || return 1
+        if [ "$_h" = "0" ]; then
+          echo "creating $_o"
+          awk -v want="$_o" '/^CREATE /{cur="";for(i=1;i<=NF;i++) if($i=="EXISTS"){cur=$(i+1);break}} cur==want && $0 !~ /^[ ]*--/ && $0 !~ /^[ ]*$/' /scripts/schema.sql | CHQ --multiquery || return 1
+        fi
+      done
+    }
 
     for t in {{ .Values.sumTable }} {{ .Values.histogramTable }}; do
-      if [ "$(has "$t")" != "1" ]; then
+      HAS_T=$(has "$t")
+      if [ "$HAS_T" != "1" ]; then
         echo "source table $t does not exist yet: the collector's clickhouse exporter creates it on start; retrying next run" >&2
         exit 1
       fi
     done
 
     HAD_MV=$(has {{ .Values.rollupTable }}_mv)
-    CHQ --multiquery < /scripts/schema.sql
+    ensure_schema
     FAIL=0
 
     # CREATE IF NOT EXISTS leaves an existing table's TTL alone, so a changed ttlDays lands here.

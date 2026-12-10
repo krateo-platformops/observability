@@ -100,11 +100,20 @@ with tempfile.TemporaryDirectory() as tmp:
         check(rc == 0, "first seal creates the tables, the view and the first seal", o[-400:])
         check(ch("SELECT arrayStringConcat(arraySort(groupArray(name)), ',') FROM system.tables WHERE database = 'default'")
               == "krateo_audit,krateo_audit_seal,krateo_audit_worm,krateo_audit_worm_mv", "all four objects exist")
+        # Every CREATE the sealer sent, from the server's own query log. The first run must create the three
+        # objects (the negative control: the counter does see DDL); the three runs after it, against a
+        # complete schema, must send none, because in a DatabaseReplicated database each one is a Keeper
+        # DDL log entry even when the object exists.
+        def creates(user="audit_sealer"):
+            ch("SYSTEM FLUSH LOGS")
+            return ch(f"SELECT count() FROM system.query_log WHERE user = '{user}' AND type = 'QueryFinish' AND query_kind = 'Create'")
+        check(creates() == "3", "CONTROL the first seal sent exactly the 3 CREATEs (table, view, table)", creates())
         for n in (3, 0, 2):
             put(n) if n else None
             time.sleep(1.1)
             rc, o = script("seal", "audit_sealer", "sealer")
             check(rc == 0, f"seal after {n} rows", o[-400:])
+        check(creates() == "3", "three seals on a complete schema sent no DDL (still 3 CREATEs in the query log)", creates())
         check(ch("SELECT sum(row_count) FROM krateo_audit_seal") == "5", "the seals cover the 5 rows", ch("SELECT sum(row_count) FROM krateo_audit_seal"))
         check(status() == (0, "ok"), "audit_verifier: ok", status())
         # What each must NOT be able to do.
@@ -123,6 +132,11 @@ with tempfile.TemporaryDirectory() as tmp:
         check(status() == (0, "ok"), "restored: ok", status())
         ch("DROP VIEW krateo_audit_worm_mv")
         check(status()[1] == "unprotected", "audit_verifier: a missing view is unprotected", status())
+        # A view missing from a schema that is otherwise complete is created again, and only it.
+        before = creates()
+        rc, o = script("seal", "audit_sealer", "sealer")
+        check(rc != 0 and creates() == str(int(before) + 1) and "creating krateo_audit_worm_mv" in o,
+              "CONTROL a dropped view is created again by the next seal (one CREATE; the Job fails to flag the gap)", (rc, before, o[-300:]))
         # Controls: without one grant, each script fails instead of reporting success.
         rc, o = script("seal", "audit_verifier", "verifier")
         check(rc != 0, "CONTROL the sealer script as audit_verifier fails", rc)
