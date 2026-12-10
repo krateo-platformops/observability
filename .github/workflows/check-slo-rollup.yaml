@@ -13,6 +13,7 @@ on:
   pull_request:
     paths:
       - "charts/krateo-slo-rollup/**"
+      - "charts/krateo-observability/values.yaml"
       - ".github/workflows/check-slo-rollup.yaml"
       - ".github/actions/install-helm-unittest/**"
   push:
@@ -48,9 +49,9 @@ jobs:
           set -euo pipefail
           helm unittest charts/krateo-slo-rollup | tee "$RUNNER_TEMP/unittest.out"
           # Floor on the number of cases, so a suite that quietly loses its tests (a renamed file,
-          # a glob that matches nothing) cannot pass. Measured 2026-11-28: 7 cases; raise it when
+          # a glob that matches nothing) cannot pass. Measured 2026-12-10: 8 cases; raise it when
           # cases are added, lower it only when one is deliberately removed.
-          MIN_CASES=7
+          MIN_CASES=8
           line="$(grep -E '^Tests:' "$RUNNER_TEMP/unittest.out" || true)"
           [ -n "$line" ] || { echo "no 'Tests:' summary line in helm unittest's output"; exit 1; }
           passed="$(sed -E 's/^Tests:[[:space:]]+([0-9]+) passed.*/\1/' <<<"$line")"
@@ -59,3 +60,23 @@ jobs:
           [[ "$passed" =~ ^[0-9]+$ && "$total" =~ ^[0-9]+$ ]] || { echo "could not parse: $line"; exit 1; }
           [ "$passed" -eq "$total" ] || { echo "$passed of $total cases passed"; exit 1; }
           [ "$total" -ge "$MIN_CASES" ] || { echo "only $total cases ran, expected at least $MIN_CASES"; exit 1; }
+
+  # apply.sh as the slo_rollup user against a real ClickHouse: a run on a complete schema sends no DDL
+  # (the operator's `default` database logs every statement in Keeper), the first run creates both objects.
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - run: pip install pyyaml
+      - name: apply.sh sends no DDL on a complete schema
+        run: python3 charts/krateo-slo-rollup/tests/apply-docker.py .

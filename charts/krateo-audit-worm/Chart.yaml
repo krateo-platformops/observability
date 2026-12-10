@@ -28,7 +28,13 @@ type: application
 # used the collectors' user, which may also write every other table. clickhouse.credentialsSecret.name
 # is empty by default and still overrides both. tests/users-docker.py runs both scripts as these users.
 # 0.1.10: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
-version: 0.1.10
+# 0.1.11: seal.sh sends no DDL when the schema is complete. It re-ran its 3 CREATE ... IF NOT EXISTS every 15
+# minutes; in a DatabaseReplicated database (the operator's `default`) each one is a Keeper DDL log entry even when
+# the object exists, about 3 of the 20 entries an hour that grew the log. Each statement now runs only when
+# system.tables lacks its object (audit_sealer already reads it there). The first run still creates all three; an
+# existing view is left as it was, as IF NOT EXISTS always did, so a changed view definition still needs the view
+# dropped. No values change.
+version: 0.1.11
 keywords:
   - audit
   - worm

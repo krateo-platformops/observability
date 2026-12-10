@@ -23,7 +23,11 @@ type: application
 # 0.1.4: comments only: neutral wording in comments and the README (no internal ids or private
 # repo references); no rendered object changes.
 # 0.1.5: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
-version: 0.1.5
+# 0.1.6: apply.sh sends no DDL when the schema is complete. It re-ran its 2 CREATE ... IF NOT EXISTS every 15
+# minutes; in a DatabaseReplicated database (the operator's `default`) each one is a Keeper DDL log entry even when
+# the object exists. Each statement now runs only when system.tables lacks its object. The first run still creates
+# both; an existing view is left as it was, as IF NOT EXISTS always did. No values change.
+version: 0.1.6
 keywords:
   - slo
   - rollup

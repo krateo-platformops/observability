@@ -134,6 +134,24 @@ data:
       esac
     }
 
+    # ensure_schema: apply each CREATE ... IF NOT EXISTS of schema.sql only when its object is absent.
+    # In a DatabaseReplicated database (the operator's `default`) every DDL statement, even an
+    # IF NOT EXISTS on an existing object, is queued in the Keeper DDL log; a CronJob that re-asserts
+    # the schema every 15 minutes grew that log for ever. A run against a complete schema sends none.
+    # A statement starts at a line beginning CREATE; its object is the word after EXISTS. An existing
+    # view is not re-created, as before: IF NOT EXISTS never replaced it, so a changed view
+    # definition has always needed the view dropped (see the README), now or earlier.
+    ensure_schema() {
+      _names=$(awk '/^CREATE /{for(i=1;i<=NF;i++) if($i=="EXISTS"){print $(i+1);break}}' /scripts/schema.sql) || return 1
+      for _o in $_names; do
+        _h=$(has "$_o") || return 1
+        if [ "$_h" = "0" ]; then
+          echo "creating $_o"
+          awk -v want="$_o" '/^CREATE /{cur="";for(i=1;i<=NF;i++) if($i=="EXISTS"){cur=$(i+1);break}} cur==want && $0 !~ /^[ ]*--/ && $0 !~ /^[ ]*$/' /scripts/schema.sql | CHQ --multiquery || return 1
+        fi
+      done
+    }
+
     # emit SERVICE STATUS SEV_TEXT SEV_NUM BODY [EXTRA_MAP_ENTRIES]
     # Writes ONE OTel-shaped JSON line to stdout; the collector ships it to
     # otel_logs and HyperDX alerts on krateo.audit.status != ok. The line is built
@@ -146,8 +164,8 @@ data:
 
   seal.sh: |
     #!/bin/sh
-    # Owns the schema: there is no Helm hook. Every run applies schema.sql
-    # idempotently, then seals the window (prev_window_end, now()-lag].
+    # Owns the schema: there is no Helm hook. Every run creates what schema.sql
+    # defines and is missing (it sends no DDL when nothing is), then seals the window (prev_window_end, now()-lag].
     # segment_hash is the SHA256 of the window's arraySort'd row_hashes (a
     # deterministic set hash); seal_hash = SHA256(segment_hash || prev_seal_hash).
     set -eu
@@ -163,7 +181,7 @@ data:
     # after install (a fresh install has neither). Restore it, but say so loudly.
     HAD_WORM=$(has {{ .Values.wormTable }})
     HAD_MV=$(has {{ .Values.wormTable }}_mv)
-    CHQ --multiquery < /scripts/schema.sql
+    ensure_schema
 
     GENESIS=$(CHQ -q "SELECT lower(hex(SHA256('krateo-audit-genesis')))")
     PREV_SEQ=$(CHQ -q "SELECT ifNull(max(seal_seq),0) FROM {{ .Values.sealTable }}")
