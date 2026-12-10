@@ -245,7 +245,9 @@ def check_render(root, docs, default):
     check(len(consumers) >= 2, f"found the MONGO_URI consumers ({', '.join(sorted(f'{w}:{c['name']}' for w, c in consumers))})")
     for where, c in consumers:
         check(mongo_uri_ref(c) == want, f"{where} container {c['name']}: MONGO_URI from secretKeyRef {SECRET}/uri")
-    check(not [d for d in docs if d["kind"] == "CronJob"], "no check-alerts CronJob renders (hyperdx.tasks stays off)")
+    # The chart's own schema CronJob (0.1.99) is the one CronJob allowed; any other, HyperDX's check-alerts one included, fails this.
+    check(not [d for d in docs if d["kind"] == "CronJob" and d["metadata"]["name"] != "krateo-observability-clickhouse-schema"],
+          "no check-alerts CronJob renders (hyperdx.tasks stays off); only the chart's schema CronJob exists")
     # HyperDX's dashboard provisioner is on since 0.1.67, in ONE form (clickstack 3.8.0 can leave the release
     # namespace out): a Role and RoleBinding in krateo-dashboards and a ServiceAccount, none in krateo-system.
     # tests/clickstack-render.py holds the whole form and every refusal; this only pins that it is wired.
