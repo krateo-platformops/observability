@@ -25,12 +25,12 @@
      variable at a user's Secret;
    - showback_app (0.1.84): one statement, SHOW GRANTS exactly it, and in docker it creates database showback, a table,
      a dictionary and works in them and is refused everything else (check_showback_app);
-   - extraConfig.startup_scripts starts with CREATE DATABASE IF NOT EXISTS cmp, ends with CREATE DATABASE llm_usage (the view in it is
+   - the schema ConfigMap (templates/clickhouse-schema.yaml, no startup_scripts) starts with CREATE DATABASE IF NOT EXISTS cmp, ends with CREATE DATABASE llm_usage (the view in it is
      created by krateo-llm-usage-writer's initContainer), and every script is a CREATE ... IF NOT EXISTS;
    - every user's rendered `grants` (the chart's, and upstream's app and otelcollector) is
      byte-identical to tests/fixtures/clickhouse-users-grants.json, so a change to one user's grants
      shows up in that file's diff and nobody else's moves with it.
-2. Load the rendered users.d YAML and startup_scripts into the ClickHouse version krateo-057 runs,
+2. Load the rendered users.d YAML and schema applier (the Job script, run as chart_ddl) into the ClickHouse version krateo-057 runs,
    with the hashes from a 0600 env file, and check per user: login, readonly, SHOW GRANTS (one line
    per object, as expected), CHECK GRANT on the audit tables, and the per-query settings each client
    sends. Then usage_collector against `cmp`, which must exist before it ever logs in: its own
@@ -74,7 +74,7 @@ import urllib.request
 
 import yaml
 
-from clickhouse_users_expected import GRANTS_FIXTURE, parse_grant, privset  # noqa: E402
+from clickhouse_users_expected import GRANTS_FIXTURE, apply_schema, parse_grant, privset  # noqa: E402
 from vendored import require as require_vendored
 
 CHART = "charts/krateo-observability"
@@ -170,12 +170,24 @@ USERS = {
     "billing-mv-definer": ("CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256", "billing-mv-definer", "default",
                            {**d("otel_metrics_gauge", "otel_metrics_sum"),
                             "showback.usage_records": "INSERT", "cmp.health_records": "INSERT"}),
+    # The schema Job's and CronJob's user (0.1.99): the databases, the collector tables' CREATE and dedup window, the billing tables and views.
+    # tests/billing-views-docker.py proves it creates and changes them and is refused everything else.
+    "chart_ddl": ("CLICKHOUSE_USER_CHART_DDL_SHA256", "clickhouse-chart-ddl-credentials", "default",
+                  {"cmp.*": "CREATE DATABASE", "showback.*": "CREATE DATABASE", "llm_usage.*": "CREATE DATABASE",
+                   "default.otel_logs": "CREATE TABLE, ALTER ADD COLUMN, ALTER MODIFY SETTING",
+                   **{f"default.{x}": "CREATE TABLE, ALTER MODIFY SETTING" for x in
+                      ("otel_traces", "otel_metrics_histogram", "otel_metrics_exponential_histogram", "otel_metrics_summary")},
+                   "default.otel_metrics_gauge": "SELECT, CREATE TABLE, ALTER MODIFY SETTING",
+                   "default.otel_metrics_sum": "SELECT, CREATE TABLE, ALTER MODIFY SETTING",
+                   "showback.usage_records": "SELECT, INSERT, CREATE TABLE", "cmp.health_records": "SELECT, INSERT, CREATE TABLE",
+                   **{v: "CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT" for v in
+                      ("showback.mv_otel_usage_gauge", "showback.mv_otel_usage_sum", "cmp.mv_otel_health")},
+                   "`billing-mv-definer`": "SET DEFINER"}),
 }
-# The platform creates `cmp` (extraConfig.startup_scripts); usage_collector never can. The billing views'
-# scripts follow it (0.1.85); tests/billing-views-docker.py holds their DDL.
-# 0.1.83 adds the llm_usage database LAST; the view in it is created by krateo-llm-usage-writer's initContainer, not here.
-CMP_SCRIPT = {"query": "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic"}
-LLM_USAGE_SCRIPT = {"query": "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic"}
+# The platform's schema Job creates `cmp` (templates/clickhouse-schema.yaml); usage_collector never can. The billing views follow it (0.1.85);
+# tests/billing-views-docker.py holds their DDL. 0.1.83 adds the llm_usage database; the view in it is created by krateo-llm-usage-writer's initContainer.
+CMP_STEP = "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic"
+LLM_USAGE_STEP = "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic"
 # cmp-usage-collector's own DDL (internal/health/clickhouse.go TableDDL), for cmp.health_records.
 HEALTH_DDL = ("CREATE TABLE IF NOT EXISTS cmp.health_records ( record_id String, org LowCardinality(String),"
               " tenant LowCardinality(String), blueprint LowCardinality(String), component LowCardinality(String),"
@@ -198,7 +210,8 @@ SHOWBACK_GRANT = ("GRANT CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP 
 DEFAULT_PW = ("CLICKHOUSE_USER_DEFAULT_SHA256", "clickhouse-default-password")
 # Single system tables a user may read, per user; never system.* wholesale.
 # The one wildcard grant a chart user may hold: CREATE VIEW in the database that exists for it alone.
-WILDCARD_ALLOWED = {"llm_usage_ddl": {"llm_usage.*"}, "showback_app": {"showback.*", "*.*"}}
+WILDCARD_ALLOWED = {"llm_usage_ddl": {"llm_usage.*"}, "showback_app": {"showback.*", "*.*"},
+                    "chart_ddl": {"cmp.*", "showback.*", "llm_usage.*"}}
 SYSTEM_GRANTS_ALLOWED = {"hyperdx": {"system.data_skipping_indices"},
                          "chops": {"system.disks", "system.parts", "system.tables"}}
 
@@ -357,15 +370,19 @@ def check_render(root, docs):
               f"Secret {sec}: neither password nor hash appears in the ClickHouseCluster CR")
 
     # Nothing about default, app, otelcollector or the clients changes.
-    ss = spec["settings"].get("extraConfig", {}).get("startup_scripts") or {}
-    check(ss.get("throw_on_error") is False and (ss.get("scripts") or [None])[0] == CMP_SCRIPT and (ss.get("scripts") or [None])[-1] == LLM_USAGE_SCRIPT,
-          "extraConfig.startup_scripts: throw_on_error false, and CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic first and llm_usage last")
-    check(all(re.match(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS |ALTER TABLE default\.otel_\w+ MODIFY SETTING non_replicated_deduplication_window = |ALTER TABLE default\.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime DateTime DEFAULT toDateTime\(Timestamp\) AFTER Timestamp$", x["query"])
-              for x in ss.get("scripts", [])),
-          "every startup script is a CREATE ... IF NOT EXISTS, or the ALTER ... MODIFY SETTING of the dedup window on a collector table, or ADD COLUMN IF NOT EXISTS TimestampTime on otel_logs (nothing drops)")
+    check("startup_scripts" not in spec["settings"].get("extraConfig", {}),
+          "extraConfig has no startup_scripts (ClickHouse runs them in one try/catch: one failure skipped the rest); the schema Job applies the DDL")
+    cm = next(x for x in docs if x["kind"] == "ConfigMap" and x["metadata"]["name"].startswith("krateo-observability-clickhouse-schema-"))
+    cmk = sorted(k for k in cm["data"] if k.endswith(".sql") and not k.endswith(".guard.sql"))
+    qs = [cm["data"][k] for k in cmk]
+    check(qs[0].strip() == CMP_STEP and qs[-1].strip() == LLM_USAGE_STEP,
+          "the schema ConfigMap: CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic first and llm_usage last")
+    check(all(re.match(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS |ALTER TABLE default\.otel_\w+ MODIFY SETTING non_replicated_deduplication_window = |ALTER TABLE default\.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime |ALTER TABLE [\w.]+ MODIFY (QUERY|COMMENT)", x)
+              for x in qs),
+          "every schema statement is a CREATE ... IF NOT EXISTS, the dedup window ALTER, ADD COLUMN IF NOT EXISTS TimestampTime, or a view's MODIFY QUERY / MODIFY COMMENT (nothing drops)")
     check(all("CREATE DATABASE" not in (u.get("grants") or [{}])[0].get("query", "").upper()
-              for n_, u in users.items() if u.get("grants") and n_ != "showback_app"),
-          "no user but showback_app is granted CREATE DATABASE")
+              for n_, u in users.items() if u.get("grants") and n_ not in ("showback_app", "chart_ddl")),
+          "no user but showback_app and chart_ddl is granted CREATE DATABASE")
     check(((users.get("showback_app") or {}).get("grants") or [{}])[0].get("query") == SHOWBACK_GRANT,
           "showback_app: the one grants item is exactly the statement the showback team proved minimal")
     # exec_reader has no password, so its network limit is its only door: pinned whole.
@@ -547,16 +564,22 @@ def wait_ready(port):
     return False
 
 
+SCHEMA = {}  # set by check_clickhouse: the rendered schema ConfigMap's data, the container name, chart_ddl's password and the first apply's exit code
+
+
+def apply_again():
+    return apply_schema(SCHEMA["name"], SCHEMA["data"], "chart_ddl", SCHEMA["pw"])
+
+
 def check_usage_collector(port, name, k):
     """cmp exists before usage_collector's first login; then its whole life cycle, and a restart."""
     u = "usage_collector"
-    # The first query the server answers: startup_scripts ran before the ports opened.
+    # The schema Job ran before any client logged in.
     check(ch(port, "SELECT engine FROM system.databases WHERE name = 'cmp'") == (True, "Atomic"),
-          "[ch] database cmp exists (Atomic) when the server first answers, before usage_collector logs in")
+          "[ch] database cmp exists (Atomic) once the schema applier has run, before usage_collector logs in")
     check(ch(port, "SELECT count() FROM system.query_log WHERE user = 'usage_collector'") in ((True, "0"), (False, "60")),
           "[ch] usage_collector has run nothing yet")
-    check(ch(port, "SELECT value FROM system.metrics WHERE metric = 'StartupScriptsExecutionState'") == (True, "1"),
-          "[ch] StartupScriptsExecutionState = 1 (Success)")
+    check(SCHEMA["rc"] == 0, "[ch] the schema applier exited 0 (every step applied, nothing failed)")
     # A real table usage_collector must not reach, so a refusal is ACCESS_DENIED, not UNKNOWN_TABLE.
     check(ch(port, "CREATE TABLE default.otel_logs (Timestamp DateTime64(9), Body String) ENGINE = MergeTree ORDER BY tuple()")[0],
           "[ch] (setup) default.otel_logs exists")
@@ -587,12 +610,11 @@ def check_usage_collector(port, name, k):
     ]
     for sql, what in refused:
         check(ch(port, sql, u, k) == (False, "497"), f"[ch] {u}: refused (497 ACCESS_DENIED): {what}")
-    # Restart: the startup script meets an existing cmp; nothing is lost and nothing fails.
+    # Restart, then the applier again (what the CronJob does): it meets an existing cmp; nothing is lost and nothing fails.
     subprocess.run(["docker", "restart", name], check=True, capture_output=True)
     if not check(wait_ready(port), "[ch] ClickHouse answered after a restart"):
         return
-    check(ch(port, "SELECT value FROM system.metrics WHERE metric = 'StartupScriptsExecutionState'") == (True, "1"),
-          "[ch] after the restart: StartupScriptsExecutionState = 1 (Success), on an existing cmp")
+    check(apply_again()[0] == 0, "[ch] after the restart: the schema applier exits 0, on an existing cmp")
     check(ch(port, "SELECT count() FROM cmp.health_records") == (True, "2"), "[ch] after the restart: cmp.health_records keeps its rows")
     check(ch(port, HEALTH_DDL, u, k)[0] and ch(port, "INSERT INTO cmp.health_records FORMAT JSONEachRow\n" + row, u, k)[0],
           f"[ch] after the restart: {u} creates-if-not-exists and inserts again")
@@ -601,7 +623,7 @@ def check_usage_collector(port, name, k):
 def check_chlog_writer(port, k):
     """chlog-writer on the real otel_logs DDL: INSERT works, and nothing else does."""
     u = "chlog-writer"
-    reset_collector_tables(port)  # the restart in the usage_collector check ran the startup scripts again
+    reset_collector_tables(port)  # the applier after the restart in the usage_collector check made them again
     root = pathlib.Path(__file__).resolve().parent / "fixtures"
     # Real tables beside otel_logs, so a refusal is ACCESS_DENIED and never UNKNOWN_TABLE. The
     # earlier usage_collector check left a one-column stand-in for otel_logs; replace it.
@@ -1096,21 +1118,15 @@ def reset_collector_tables(port, only=None):
         ch(port, f"DROP TABLE IF EXISTS default.{t} SYNC")
 
 
-def check_clickhouse(euc, startup_scripts):
+def check_clickhouse(euc, schema_data):
     pws = {u: dash_pw() for u in USERS}
     pws["default"] = dash_pw()  # only CLOSED reads it; this server is OPEN
     work = tempfile.mkdtemp(prefix="ch-users-")
     os.chmod(work, 0o700)
     usersd, envfile = os.path.join(work, "99-extra-users-config.yaml"), os.path.join(work, "env")
-    configd = os.path.join(work, "99-extra-config.yaml")
     with open(usersd, "w") as f:
         yaml.safe_dump(euc, f, sort_keys=True)  # the operator writes this map with its keys sorted
     os.chmod(usersd, 0o644)
-    # The rendered startup_scripts, as the operator writes extraConfig to config.d (the rest of
-    # extraConfig, http_handlers among it, would replace the HTTP routes this test queries through).
-    with open(configd, "w") as f:
-        yaml.safe_dump({"startup_scripts": startup_scripts}, f, sort_keys=True)
-    os.chmod(configd, 0o644)
     fd = os.open(envfile, os.O_WRONLY | os.O_CREAT, 0o600)
     with os.fdopen(fd, "w") as f:
         for u, (var, *_r) in USERS.items():
@@ -1121,13 +1137,14 @@ def check_clickhouse(euc, startup_scripts):
     port = free_port()
     name = f"ch-users-test-{port}"
     subprocess.run(["docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{port}:8123", "--env-file", envfile,
-                    "-v", f"{usersd}:/etc/clickhouse-server/users.d/99-extra-users-config.yaml:ro",
-                    "-v", f"{configd}:/etc/clickhouse-server/config.d/99-extra-config.yaml:ro", IMAGE],
+                    "-v", f"{usersd}:/etc/clickhouse-server/users.d/99-extra-users-config.yaml:ro", IMAGE],
                    check=True, capture_output=True)
     CONTAINER[0] = name
     try:
         if not wait_ready(port):
             return check(False, "ClickHouse answered")
+        SCHEMA.update(data=schema_data, name=name, pw=pws["chart_ddl"])
+        SCHEMA["rc"] = apply_again()[0]  # the schema Job, as the first thing that runs against a new server
         reset_collector_tables(port)
         check_usage_collector(port, name, pws["usage_collector"])
         check_chlog_writer(port, pws["chlog-writer"])
@@ -1190,7 +1207,7 @@ def check_clickhouse(euc, startup_scripts):
             check(ok == want, f"[ch] {user}: {'accepted' if want else 'refused'}: {sql.split('SETTINGS ')[1]}")
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
-        for p in (usersd, envfile, configd):
+        for p in (usersd, envfile):
             os.unlink(p)
         os.rmdir(work)
 
@@ -1216,7 +1233,8 @@ def main():
     check("extra_user" in users and set(USERS) <= set(users), "a componentValues user deep-merges beside the chart's users")
     check_guard(root)
     if "--render-only" not in sys.argv:
-        check_clickhouse(euc, chc["spec"]["settings"]["extraConfig"]["startup_scripts"])
+        schema_cm = next(x for x in open_docs if x["kind"] == "ConfigMap" and x["metadata"]["name"].startswith("krateo-observability-clickhouse-schema-"))
+        check_clickhouse(euc, schema_cm["data"])
         check_default_flip(euc["users"], closed_euc["users"])
     if write:
         pathlib.Path(write).write_text(json.dumps(seen, indent=2, sort_keys=True) + "\n")

@@ -1,0 +1,117 @@
+{{- if and .Values.clickstack.clickhouse.enabled .Values.schemaApplier.enabled }}
+{{- /*
+  The ClickHouse schema this chart owns (0.1.99): the seven collector tables with their deduplication window, the cmp,
+  showback and llm_usage databases, the two billing target tables and the three billing materialized views. Until 0.1.98 it
+  was `extraConfig.startup_scripts`; ClickHouse runs ALL startup scripts in ONE try/catch, so the first statement that threw
+  (NOT_A_LEADER on the Replicated `default` database during start-up, 2026-12) skipped every later one, and nothing ran
+  them again before the next server start. Now:
+
+    ConfigMap  one `<n>-<step>.sql` (the statement) and `<n>-<step>.guard.sql` (a SELECT: 1 = still to run) per step, from
+               files/clickhouse-schema.yaml, and apply.sh (files/clickhouse-schema-apply.sh).
+    Job        runs apply.sh on every install and upgrade that changes the DDL. NOT a Helm hook: this chart is installed by
+               composition-dynamic-controller through the helm library, where a post-install/post-upgrade hook is run and
+               waited for inside the reconcile of the release, is not part of the release manifest (so the controller's
+               comparison of the rendered chart with the release never sees it) and is deleted by its delete policy before the
+               next one. A plain Job is part of the manifest: the controller sees it, `helm uninstall` removes it, and its
+               NAME carries a hash of the ConfigMap content, the image and the chart version, so an upgrade that changes the
+               DDL renders a NEW Job (a Job's pod template is immutable, a changed one under the same name would fail the
+               upgrade) and Helm deletes the previous one. A reconcile that changes nothing renders the same Job and does
+               nothing. The Job is not deleted by a TTL (a manifest object that vanished would make the next upgrade fail).
+    CronJob    the same pod, every schemaApplier.cronjob.schedule: heals a ClickHouse that restarted onto an empty volume, a
+               step the Job could not finish, or a view whose source table appeared later. A run against a complete schema
+               issues SELECTs only.
+    User       chart_ddl (Secret clickhouse-chart-ddl-credentials, generated like every other user's by
+               clickhouse-user-credentials.yaml): only what the DDL needs.
+
+  The views are created with a COMMENT that holds a hash of their definition. A view whose comment differs is changed in place
+  (ALTER TABLE ... MODIFY QUERY, then MODIFY COMMENT): that is how an install that already has a view gets a new definition.
+*/}}
+{{- $window := int (dig "otelDedup" "window" 30000 .Values.global) }}
+{{- $steps := list }}
+{{- range $s := (tpl (.Files.Get "files/clickhouse-schema.yaml") (dict "window" $window) | fromYamlArray) }}
+{{- if eq (default "" $s.kind) "view" }}
+{{- $parts := splitList "." $s.view }}
+{{- $tparts := splitList "." $s.target }}
+{{- $body := trim $s.body }}
+{{- $marker := printf "chart-ddl:%s" (printf "%s|%s|%s" $s.target $s.definer $body | sha256sum | trunc 16) }}
+{{- $stale := printf "SELECT count() = 1 FROM system.tables WHERE database = '%s' AND name = '%s' AND engine = 'MaterializedView' AND comment != '%s'" (index $parts 0) (index $parts 1) $marker }}
+{{- $steps = append $steps (dict "name" (printf "%s-create" $s.name)
+      "guard" (printf "SELECT (SELECT count() FROM system.tables WHERE database = 'default' AND name = '%s') = 1 AND (SELECT count() FROM system.tables WHERE database = '%s' AND name = '%s') = 1 AND (SELECT count() FROM system.tables WHERE database = '%s' AND name = '%s') = 0" $s.source (index $tparts 0) (index $tparts 1) (index $parts 0) (index $parts 1))
+      "query" (printf "CREATE MATERIALIZED VIEW IF NOT EXISTS %s TO %s\nDEFINER = `%s` SQL SECURITY DEFINER AS\n%s\nCOMMENT '%s'" $s.view $s.target $s.definer $body $marker)) }}
+{{- $steps = append $steps (dict "name" (printf "%s-modify-query" $s.name) "guard" $stale "query" (printf "ALTER TABLE %s MODIFY QUERY\n%s" $s.view $body)) }}
+{{- $steps = append $steps (dict "name" (printf "%s-comment" $s.name) "guard" $stale "query" (printf "ALTER TABLE %s MODIFY COMMENT '%s'" $s.view $marker)) }}
+{{- else if or (ne (default "" $s.when) "dedup") (gt $window 0) }}
+{{- $steps = append $steps (dict "name" $s.name "guard" $s.guard "query" (trim $s.query)) }}
+{{- end }}
+{{- end }}
+{{- $data := dict "apply.sh" (.Files.Get "files/clickhouse-schema-apply.sh") }}
+{{- range $i, $s := $steps }}
+{{- $key := printf "%03d-%s" (add1 $i) $s.name }}
+{{- $_ := set $data (printf "%s.guard.sql" $key) $s.guard }}
+{{- $_ := set $data (printf "%s.sql" $key) $s.query }}
+{{- end }}
+{{- $spec := .Values.clickstack.clickhouse.cluster.spec }}
+{{- $img := default (dict) (dig "containerTemplate" "image" (dict) $spec) }}
+{{- $image := printf "%s:%s" (default "docker.io/clickhouse/clickhouse-server" $img.repository) (toString (required "clickstack.clickhouse.cluster.spec.containerTemplate.image.tag must be set: the schema Job runs clickhouse-client from the server image" $img.tag)) }}
+{{- $host := printf "%s-clickhouse-headless.%s.svc" (include "clickstack.clickhouse.fullname" (dict "Values" .Values.clickstack "Chart" (dict "Name" "clickstack") "Release" .Release)) .Release.Namespace }}
+{{- $hash := (printf "%s|%s|%s|%s" (toJson $data) $image $host .Chart.Version) | sha256sum | trunc 8 }}
+{{- $name := "krateo-observability-clickhouse-schema" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-{{ $hash }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/component: clickhouse-schema
+    app.kubernetes.io/part-of: krateo-observability-stack
+data:
+{{- range $k := keys $data | sortAlpha }}
+  {{ $k | quote }}: {{ index $data $k | toJson }}
+{{- end }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}-{{ $hash }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/component: clickhouse-schema
+    app.kubernetes.io/part-of: krateo-observability-stack
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: clickhouse-schema
+        app.kubernetes.io/part-of: krateo-observability-stack
+    spec:
+{{- include "krateo-observability.schemaPod" (dict "image" $image "host" $host "name" (printf "%s-%s" $name $hash)) | nindent 6 }}
+{{- if .Values.schemaApplier.cronjob.enabled }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/component: clickhouse-schema
+    app.kubernetes.io/part-of: krateo-observability-stack
+spec:
+  schedule: {{ .Values.schemaApplier.cronjob.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/component: clickhouse-schema
+            app.kubernetes.io/part-of: krateo-observability-stack
+        spec:
+{{- include "krateo-observability.schemaPod" (dict "image" $image "host" $host "name" (printf "%s-%s" $name $hash)) | nindent 10 }}
+{{- end }}
+{{- end }}

@@ -610,7 +610,26 @@ type: application
 # on an extra whose name is a default's or is repeated, and on a disabled name that matches no default. values.schema.json declares both keys,
 # with the alerts item schema moved to $defs/defaultAlert and referenced from alerts and extraAlerts. An installer with a closed schema must
 # declare the two keys. The default render is unchanged (helm template at defaults, Secrets aside, identical to 0.1.97).
-version: 0.1.98
+# 0.1.99: the chart's ClickHouse schema moves out of extraConfig.startup_scripts into a schema Job and a self-healing CronJob. ClickHouse runs ALL
+# startup scripts in one try/catch, so the first statement that threw (NOT_A_LEADER on the Replicated `default` database during start-up) skipped
+# every later one, and nothing ran them again before the next server start: on one install the showback database, usage_records, health_records,
+# the three billing views and the llm_usage database were never created. templates/clickhouse-schema.yaml renders a ConfigMap (one statement and
+# one guard SELECT per step, from files/clickhouse-schema.yaml, and the applier files/clickhouse-schema-apply.sh), a plain (non-hook) Job named
+# with a hash of the ConfigMap, the image and the chart version, and a CronJob (schemaApplier.cronjob.schedule, default every 15 minutes). Each step
+# is applied on its own with retry and backoff (NOT_A_LEADER and other transient errors are retried), a step that still fails is named in the log
+# and fails the Job, and a step whose guard says the schema already has it issues NO DDL, so a steady-state run writes nothing to the Replicated
+# database's DDL log. New ClickHouse user chart_ddl (Secret clickhouse-chart-ddl-credentials, generated like the other users', one grants
+# statement) and env CLICKHOUSE_USER_CHART_DDL_SHA256: this rolls ClickHouse once (the pod template gains a variable and extraConfig loses
+# startup_scripts). The image of the Job is the ClickHouse server image (declared in krateo.io/images). Fresh installs: the Job creates the
+# collector tables itself, or finds the exporters' (the exporter's create_schema is the same CREATE IF NOT EXISTS) and adds the dedup window
+# with ALTER; either way the views are created in the same run when their source tables exist, and by the CronJob otherwise, so there is no
+# second server start. New values keys: schemaApplier.enabled, schemaApplier.cronjob.enabled, schemaApplier.cronjob.schedule.
+# The usage views (showback.mv_otel_usage_gauge and mv_otel_usage_sum) now admit a row with a krateo.sandbox.run_id when its resource attribute
+# krateo.tenant is sandbox-test, with the run id as the tag sandbox_run_id (tags stay sorted; a datapoint dimension of that name is dropped);
+# a run-tagged row of any other tenant is still excluded, the bp-sbx-% belt stays for rows without a run id, and cmp.mv_otel_health still
+# excludes every sandbox row. An install that already has the views gets the new definition in place (ALTER TABLE ... MODIFY QUERY, then
+# MODIFY COMMENT with a hash of the definition): the Job does it on this upgrade. docs/billing-views.md says so.
+version: 0.1.99
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack
@@ -629,6 +648,7 @@ annotations:
   krateo.io/images: |
     docker.hyperdx.io/hyperdx/hyperdx:2.46.0
     kiwigrid/k8s-sidecar:2.10.1
+    clickhouse/clickhouse-server:26.10.3.7
   krateo.io/category: observability
   krateo.io/maturity: beta
   krateo.io/requires-alert-provider: ">= 0.2.90"

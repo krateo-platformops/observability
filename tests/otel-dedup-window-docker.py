@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The collector tables and their deduplication window (krateo-observability 0.1.87), against ClickHouse 26.10.3.7 and the real exporter.
 
-The chart's extraConfig.startup_scripts creates the seven tables the collectors' ClickHouse exporters write (otel_logs, otel_traces,
+The chart's schema Job (templates/clickhouse-schema.yaml, replacing extraConfig.startup_scripts) creates the seven tables the collectors' ClickHouse exporters write (otel_logs, otel_traces,
 otel_metrics_*) with non_replicated_deduplication_window in their SETTINGS, and ALTERs the setting on a table that already exists. This test
 renders the chart (helm template) and loads those scripts, with the chart's users.d, into the server krateo-057 runs.
 
@@ -30,7 +30,7 @@ renders the chart (helm template) and loads those scripts, with the chart's user
      after Timestamp, old rows read it, new rows fill it; (3) a table in the old exporters' shape (PARTITION BY toDate(TimestampTime)), then
      the scripts twice: nothing changes, no error. Window 0 still creates otel_logs with the column and no other table.
   F. The render: a custom window shows up in every script, the default is 30000, no script touches a krateo_* table, cmp is first and
-     llm_usage last, throw_on_error is false.
+     llm_usage last.
 Credentials are generated here and never printed.
 
 Run: python3 tests/otel-dedup-window-docker.py [repo-root]
@@ -89,7 +89,11 @@ def render(*extra):
         raise SystemExit("helm template failed")
     docs = [x for x in yaml.safe_load_all(r.stdout) if x]
     chc = next(d for d in docs if d["kind"] == "ClickHouseCluster")
-    return chc["spec"]["settings"]["extraUsersConfig"], chc["spec"]["settings"]["extraConfig"]["startup_scripts"]
+    cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("krateo-observability-clickhouse-schema-"))
+    # The schema steps, in apply order, shaped like the startup scripts they replaced (query), plus the guard and the ConfigMap to apply.
+    steps = [{"name": k[:-len(".guard.sql")], "guard": cm["data"][k], "query": cm["data"][k[:-len(".guard.sql")] + ".sql"]}
+             for k in sorted(cm["data"]) if k.endswith(".guard.sql")]
+    return chc["spec"]["settings"]["extraUsersConfig"], {"scripts": steps, "cm": cm["data"]}
 
 
 def window_of(port, table):
@@ -136,12 +140,13 @@ class Env:
         self.started = []
         self.volumes = []
         sh("docker", "network", "create", NET)
+        self.applied = {}
         self.pws = {u: secrets.token_urlsafe(24) for u in chusers.USERS}
         self.pws["default"] = secrets.token_urlsafe(24)
         self.n = 0
 
     def ch_server(self, name, alias, startup=None, euc=None, volume=None):
-        """startup None: a plain server (the exporter-only reference). Else the chart's users.d and startup scripts."""
+        """startup None: a plain server (the exporter-only reference). Else the chart's users.d, then the schema applier run against it."""
         self.n += 1
         d = self.work / f"cfg{self.n}"
         d.mkdir()
@@ -154,7 +159,6 @@ class Env:
             cmd += ["-e", "CLICKHOUSE_SKIP_USER_SETUP=1"]
         else:
             (d / "users.yaml").write_text(yaml.safe_dump(euc, sort_keys=True))
-            (d / "config.yaml").write_text(yaml.safe_dump({"startup_scripts": startup}, sort_keys=True))
             fd = os.open(d / "env", os.O_WRONLY | os.O_CREAT, 0o600)
             with os.fdopen(fd, "w") as f:
                 for u, (var, *_r) in chusers.USERS.items():
@@ -162,14 +166,15 @@ class Env:
                 f.write(f"{chusers.DEFAULT_PW[0]}={hashlib.sha256(self.pws['default'].encode()).hexdigest()}\n")
                 f.write(f"{chusers.DEFAULT_OPEN_VAR}={hashlib.sha256(b'').hexdigest()}\n")
                 f.write("CLICKHOUSE_SKIP_USER_SETUP=1\n")
-            for p in ("users.yaml", "config.yaml"):
-                os.chmod(d / p, 0o644)
+            os.chmod(d / "users.yaml", 0o644)
             cmd += ["--env-file", str(d / "env"),
-                    "-v", f"{d}/users.yaml:/etc/clickhouse-server/users.d/99-extra-users-config.yaml:ro",
-                    "-v", f"{d}/config.yaml:/etc/clickhouse-server/config.d/99-extra-config.yaml:ro"]
+                    "-v", f"{d}/users.yaml:/etc/clickhouse-server/users.d/99-extra-users-config.yaml:ro"]
         subprocess.run(cmd + [chusers.IMAGE], check=True, capture_output=True)
         self.started.append(name)
         ok = wait_ready(port)
+        if ok and startup is not None:
+            # The schema Job, as the first thing that runs against a new server: the chart's applier as chart_ddl.
+            self.applied[name] = chusers.apply_schema(name, startup["cm"], "chart_ddl", self.pws["chart_ddl"])[0]
         return port if check(ok, f"[{name}] ClickHouse answers") else None
 
     def collector(self, name, alias, otlp_port=None):
@@ -240,28 +245,31 @@ def main():
     window_q = [s for s in scripts if "non_replicated_deduplication_window" in s["query"]]
     creates = [s for s in window_q if s["query"].lstrip().startswith("CREATE TABLE")]
     alters = [s for s in window_q if s["query"].startswith("ALTER TABLE")]
-    check(len(creates) == 7 and len(alters) == 7, f"render: seven CREATE TABLE and seven ALTER scripts carry the window ({len(creates)}, {len(alters)})")
+    check(len(creates) == 7 and len(alters) == 7, f"render: seven CREATE TABLE and seven ALTER steps carry the window ({len(creates)}, {len(alters)})")
     check(sorted(re.search(r"EXISTS\s+[`\"]default[`\"]\.[`\"](\w+)[`\"]", s["query"]).group(1) for s in creates) == sorted(SEVEN)
           and sorted(re.search(r"default\.(\w+)", s["query"]).group(1) for s in alters) == sorted(SEVEN), "render: exactly the seven tables, in both")
-    check(all(re.search(r"non_replicated_deduplication_window = 30000$", s["query"].strip()) for s in window_q), "render: the default window is 30000 in every script")
+    check(all(re.search(r"non_replicated_deduplication_window = 30000$", s["query"].strip()) for s in window_q), "render: the default window is 30000 in every step")
     logs_create = next(s for s in creates if "`otel_logs`" in s["query"])
     add_col = [s for s in scripts if "ADD COLUMN" in s["query"]]
-    check(all(s.get("condition") == "SELECT 1" for s in window_q if s is not logs_create), "render: every dedup script but the otel_logs CREATE runs at the default (condition SELECT 1)")
-    check("condition" not in logs_create, "render: the otel_logs CREATE has no condition (it runs at window 0 too)")
-    check(len(add_col) == 1 and "condition" not in add_col[0] and " ".join(add_col[0]["query"].split()) == "ALTER TABLE default.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime DateTime DEFAULT toDateTime(Timestamp) AFTER Timestamp"
-          and scripts.index(add_col[0]) == scripts.index(logs_create) + 1, "render: ONE ADD COLUMN script, unconditional, right after the otel_logs CREATE")
+    check(all("= 0 FROM system.tables" in s["guard"] for s in creates), "render: every CREATE TABLE is guarded by a table-does-not-exist SELECT (no DDL when the table exists)")
+    check(all(f"!= '30000'" in s["guard"] and "system.tables" in s["guard"] for s in alters),
+          "render: every window ALTER is guarded by the live setting differing from the window (no DDL when it is already set)")
+    check(len(add_col) == 1 and "system.columns" in add_col[0]["guard"] and " ".join(add_col[0]["query"].split()) == "ALTER TABLE default.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime DateTime DEFAULT toDateTime(Timestamp) AFTER Timestamp"
+          and scripts.index(add_col[0]) == scripts.index(logs_create) + 1, "render: ONE ADD COLUMN step, guarded by system.columns, right after the otel_logs CREATE")
     check(sum("TimestampTime" in s["query"] for s in creates) == 1 and logs_create["query"].count("TimestampTime") == 1, "render: TimestampTime is in the otel_logs CREATE only, once")
-    check(not any("krateo_" in s["query"] for s in window_q), "render: no dedup script names a krateo_* table")
-    check(scripts[0]["query"] == "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic" and scripts[-1]["query"] == "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic"
-          and startup.get("throw_on_error") is False, "render: cmp first, llm_usage last, throw_on_error false")
+    check(not any("krateo_" in s["query"] for s in window_q), "render: no dedup step names a krateo_* table")
+    check(scripts[0]["query"].strip() == "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic" and scripts[-1]["query"].strip() == "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic",
+          "render: cmp first, llm_usage last")
     first_view = min(i for i, s in enumerate(scripts) if "MATERIALIZED VIEW" in s["query"])
-    check(max(scripts.index(s) for s in window_q) < first_view, "render: every dedup script comes before the billing views, whose conditions need the metric tables")
+    check(max(scripts.index(s) for s in window_q) < first_view, "render: every dedup step comes before the billing views, whose guards need the metric tables")
     _, startup_x = render("--set", "global.otelDedup.window=12345")
     xs = [s for s in startup_x["scripts"] if "non_replicated_deduplication_window" in s["query"]]
-    check(len(xs) == 14 and all(re.search(r"non_replicated_deduplication_window = 12345$", s["query"].strip()) for s in xs), "render: a custom window (12345) is in all 14 scripts")
+    check(len(xs) == 14 and all(re.search(r"non_replicated_deduplication_window = 12345$", s["query"].strip()) for s in xs), "render: a custom window (12345) is in all 14 steps")
     _, startup_0 = render("--set", "global.otelDedup.window=0")
-    check(all(s.get("condition") == "SELECT 0" for s in startup_0["scripts"] if "non_replicated_deduplication_window" in s["query"] and s["query"] != next(x["query"] for x in startup_0["scripts"] if x["query"].lstrip().startswith("CREATE TABLE") and "`otel_logs`" in x["query"])),
-          "render: window 0 turns every dedup script's condition to SELECT 0, but the otel_logs CREATE has none")
+    z = [s for s in startup_0["scripts"] if "non_replicated_deduplication_window" in s["query"]]
+    zl = [s for s in startup_0["scripts"] if s["query"].lstrip().startswith("CREATE TABLE")]
+    check(len(z) == 1 and "`otel_logs`" in z[0]["query"] and re.search(r"non_replicated_deduplication_window = 0$", z[0]["query"].strip()) and len(zl) == 3,
+          "render: window 0 renders no dedup ALTER and no collector table but otel_logs (created with window 0); the other two CREATE TABLEs are the billing targets")
     check(sh("helm", "template", "t", str(ROOT / "charts/krateo-observability"), "--set", "global.otelDedup.window=-1").returncode != 0,
           "render: a negative window is refused by the schema")
     WINDOW = 30000
@@ -286,7 +294,7 @@ def main():
         pb = env.ch_server(pb_name, "dedup-b", startup, euc)
         if pb is None:
             return 1
-        check(ch(pb, "SELECT value FROM system.metrics WHERE metric = 'StartupScriptsExecutionState'") == (True, "1"), "[B] startup scripts succeeded")
+        check(env.applied.get(pb_name) == 0, "[B] the schema applier succeeded")
         check(not chusers.server_errors(chusers.server_log(pb_name) or ["unreadable"]), "[B] no server <Error> at that start")
         for t in SEVEN:
             got = show(pb, t)
@@ -408,7 +416,7 @@ def main():
         pc2 = env.ch_server(pc2_name, "dedup-c", startup, euc, volume=vol)
         if pc2 is None:
             return 1
-        check(ch(pc2, "SELECT value FROM system.metrics WHERE metric = 'StartupScriptsExecutionState'") == (True, "1"), "[C] startup scripts succeeded on the existing tables")
+        check(env.applied.get(pc2_name) == 0, "[C] the schema applier succeeded on the existing tables")
         check(all(window_of(pc2, t) == WINDOW for t in SEVEN), f"[C] UPGRADE over tables created without the setting: the seven have the window {WINDOW} (ALTER)")
         check(window_of(pc2, "krateo_audit") is None and show(pc2, "krateo_audit") is not None, "[C] krateo_audit is untouched")
         check(ch(pc2, "SELECT count() FROM default.otel_logs WHERE ServiceName = 'dedup-upgrade'") == (True, "1")
@@ -451,7 +459,7 @@ def main():
                 n2b = f"dedup-g22-{PID}"
                 p2b = env.ch_server(n2b, "dedup-g2", startup, euc, volume=vol2)
                 if p2b is not None:
-                    check(ch(p2b, "SELECT value FROM system.metrics WHERE metric = 'StartupScriptsExecutionState'") == (True, "1"), "[G.2] startup scripts succeeded")
+                    check(env.applied.get(n2b) == 0, "[G.2] the schema applier succeeded")
                     check(ch(p2b, "SELECT position, type, default_expression FROM system.columns WHERE database = 'default' AND table = 'otel_logs' AND name = 'TimestampTime' FORMAT TSVRaw")
                           == (True, "2\tDateTime\ttoDateTime(Timestamp)"), "[G.2] the scripts added TimestampTime after Timestamp, DateTime DEFAULT toDateTime(Timestamp)")
                     check(tt_ok(p2b, "g2old", f"{DAY} 10:00:02"), "[G.2] the row written before reads TimestampTime = toDateTime(Timestamp)")
@@ -488,7 +496,7 @@ def main():
                     p3b = env.ch_server(n3b, "dedup-g3", startup, euc, volume=vol3)
                     if p3b is None:
                         break
-                    check(ch(p3b, "SELECT value FROM system.metrics WHERE metric = 'StartupScriptsExecutionState'") == (True, "1"), f"[G.3] start {rnd}: startup scripts succeeded on the table that has the column")
+                    check(env.applied.get(n3b) == 0, f"[G.3] start {rnd}: the schema applier succeeded on the table that has the column")
                     after = ch(p3b, "SELECT create_table_query FROM system.tables WHERE database = 'default' AND name = 'otel_logs' FORMAT TSVRaw")[1]
                     keep = "PARTITION BY toDate(TimestampTime) PRIMARY KEY (ServiceName, TimestampTime) ORDER BY (ServiceName, TimestampTime, Timestamp) TTL TimestampTime + toIntervalDay(7)"
                     norm = lambda q: " ".join(q.replace("\\n", " ").split())
@@ -505,7 +513,7 @@ def main():
         pd = env.ch_server(f"dedup-d-{PID}", "dedup-d", startup_0, euc)
         if pd is None:
             return 1
-        check(ch(pd, "SELECT value FROM system.metrics WHERE metric = 'StartupScriptsExecutionState'") == (True, "1"), "[D] startup scripts succeeded with window 0")
+        check(env.applied.get(f"dedup-d-{PID}") == 0, "[D] the schema applier succeeded with window 0")
         check(ch(pd, "SELECT groupArray(name) FROM system.tables WHERE database = 'default' AND name LIKE 'otel%' FORMAT TSVRaw") == (True, "['otel_logs']"),
               "[D] window 0: the only otel_* table the scripts create is otel_logs (the column), and they alter no setting")
         check(ch(pd, "SELECT count() FROM system.columns WHERE database = 'default' AND table = 'otel_logs' AND name = 'TimestampTime'") == (True, "1"),

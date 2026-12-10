@@ -4,8 +4,11 @@ ClickHouse on every change) and tests/clickstack-upgrade-kind.py (which compares
 with it). No third-party imports: the kind job runs without PyYAML.
 """
 import json
+import os
 import pathlib
 import re
+import subprocess
+import tempfile
 
 # Every user's grants, byte for byte: the rendered `grants` list and the database's SHOW GRANTS.
 GRANTS_FIXTURE = "tests/fixtures/clickhouse-users-grants.json"
@@ -18,7 +21,7 @@ def parse_grant(stmt):
         return None
     body = body[len("GRANT "):]
     out = {}
-    for m in re.finditer(r"\s*(.+?)\s+ON\s+([\w.*]+)\s*(?:,|$)", body):
+    for m in re.finditer(r"\s*(.+?)\s+ON\s+(`[^`]+`|[\w.*]+)\s*(?:,|$)", body):
         out.setdefault(m.group(2), set()).update(p.strip() for p in _split_privs(m.group(1)))
     return out
 
@@ -38,7 +41,7 @@ def _split_privs(s):
 
 def _norm_priv(p):
     """`SELECT(b, a)` -> `SELECT(a, b)`: the column list is a set, whatever order it is written or printed in."""
-    p = p.strip().replace("ALTER MODIFY TTL", "ALTER TTL")
+    p = p.strip().replace("ALTER MODIFY TTL", "ALTER TTL").replace("ALTER MODIFY SETTING", "ALTER SETTINGS")
     if "(" in p and p.endswith(")"):
         head, cols = p[:-1].split("(", 1)
         p = f"{head.strip()}({', '.join(sorted(c.strip() for c in cols.split(',')))})"
@@ -78,7 +81,29 @@ def lines_to_privileges(lines):
     """SHOW GRANTS lines ('GRANT a, b ON x TO user') -> {object: privileges}."""
     out = {}
     for l in lines:
-        m = re.match(r"GRANT (.+?) ON ([\w.*]+) TO \S+$", l.strip())
+        m = re.match(r"GRANT (.+?) ON (`[^`]+`|[\w.*]+) TO \S+$", l.strip())
         if m:
             out.setdefault(m.group(2), set()).update(privset(m.group(1)))
     return out
+
+
+def apply_schema(container, data, user, password, attempts=3, path=None):
+    """Run the chart's schema applier (the schema ConfigMap's `data`: apply.sh and the step files) inside a ClickHouse container, as the
+    schema Job does: clickhouse-client with CLICKHOUSE_PASSWORD from the environment. Returns (exit code, the script's log)."""
+    d = tempfile.mkdtemp(prefix="ch-schema-")
+    try:
+        for k, v in data.items():
+            with open(os.path.join(d, k), "w") as f:
+                f.write(v)
+        subprocess.run(["docker", "exec", container, "rm", "-rf", "/schema"], check=True, capture_output=True)
+        subprocess.run(["docker", "cp", d, f"{container}:/schema"], check=True, capture_output=True)
+    finally:
+        for k in os.listdir(d):
+            os.unlink(os.path.join(d, k))
+        os.rmdir(d)
+    env = ["-e", "CH_HOST=127.0.0.1", "-e", f"CH_USER={user}", "-e", f"CLICKHOUSE_PASSWORD={password}",
+           "-e", "SCHEMA_BACKOFF=1", "-e", f"SCHEMA_ATTEMPTS={attempts}"]
+    if path:
+        env += ["-e", f"PATH={path}"]
+    p = subprocess.run(["docker", "exec", *env, container, "sh", "/schema/apply.sh"], capture_output=True, text=True)
+    return p.returncode, p.stderr

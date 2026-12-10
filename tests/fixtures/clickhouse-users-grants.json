@@ -25,6 +25,11 @@
         "query": "GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, INSERT ON showback.usage_records, INSERT ON cmp.health_records"
       }
     ],
+    "chart_ddl": [
+      {
+        "query": "GRANT CREATE DATABASE ON cmp.*, CREATE DATABASE ON showback.*, CREATE DATABASE ON llm_usage.*, CREATE TABLE, ALTER ADD COLUMN, ALTER MODIFY SETTING ON default.otel_logs, CREATE TABLE, ALTER MODIFY SETTING ON default.otel_traces, CREATE TABLE, ALTER MODIFY SETTING ON default.otel_metrics_gauge, CREATE TABLE, ALTER MODIFY SETTING ON default.otel_metrics_sum, CREATE TABLE, ALTER MODIFY SETTING ON default.otel_metrics_histogram, CREATE TABLE, ALTER MODIFY SETTING ON default.otel_metrics_exponential_histogram, CREATE TABLE, ALTER MODIFY SETTING ON default.otel_metrics_summary, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, CREATE TABLE, SELECT, INSERT ON showback.usage_records, CREATE TABLE, SELECT, INSERT ON cmp.health_records, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON showback.mv_otel_usage_gauge, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON showback.mv_otel_usage_sum, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON cmp.mv_otel_health, SET DEFINER ON `billing-mv-definer`"
+      }
+    ],
     "chlog-writer": [
       {
         "query": "GRANT INSERT ON default.otel_logs"
@@ -156,6 +161,24 @@
       "GRANT SELECT ON default.otel_metrics_gauge TO `billing-mv-definer`",
       "GRANT SELECT ON default.otel_metrics_sum TO `billing-mv-definer`",
       "GRANT INSERT ON showback.usage_records TO `billing-mv-definer`"
+    ],
+    "chart_ddl": [
+      "GRANT SET DEFINER ON `billing-mv-definer` TO chart_ddl",
+      "GRANT CREATE DATABASE ON cmp.* TO chart_ddl",
+      "GRANT SELECT, INSERT, CREATE TABLE ON cmp.health_records TO chart_ddl",
+      "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, CREATE VIEW ON cmp.mv_otel_health TO chart_ddl",
+      "GRANT ALTER ADD COLUMN, ALTER SETTINGS, CREATE TABLE ON default.otel_logs TO chart_ddl",
+      "GRANT ALTER SETTINGS, CREATE TABLE ON default.otel_metrics_exponential_histogram TO chart_ddl",
+      "GRANT SELECT, ALTER SETTINGS, CREATE TABLE ON default.otel_metrics_gauge TO chart_ddl",
+      "GRANT ALTER SETTINGS, CREATE TABLE ON default.otel_metrics_histogram TO chart_ddl",
+      "GRANT SELECT, ALTER SETTINGS, CREATE TABLE ON default.otel_metrics_sum TO chart_ddl",
+      "GRANT ALTER SETTINGS, CREATE TABLE ON default.otel_metrics_summary TO chart_ddl",
+      "GRANT ALTER SETTINGS, CREATE TABLE ON default.otel_traces TO chart_ddl",
+      "GRANT CREATE DATABASE ON llm_usage.* TO chart_ddl",
+      "GRANT CREATE DATABASE ON showback.* TO chart_ddl",
+      "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, CREATE VIEW ON showback.mv_otel_usage_gauge TO chart_ddl",
+      "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, CREATE VIEW ON showback.mv_otel_usage_sum TO chart_ddl",
+      "GRANT SELECT, INSERT, CREATE TABLE ON showback.usage_records TO chart_ddl"
     ],
     "chlog-writer": [
       "GRANT INSERT ON default.otel_logs TO `chlog-writer`"

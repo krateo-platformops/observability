@@ -107,7 +107,7 @@ The setting is needed: with it on, ClickHouse reads `LogAttributes['owner']` as 
 
 so the writer sees three columns of the gateway's priced lines and nothing else; the view reads with its definer's rights,
 and the definer is the dedicated `llm_usage_ddl`, not `default`. The `llm_usage` database is created at ClickHouse start
-(`extraConfig.startup_scripts`, like `cmp`); the view is not, so nothing depends on ClickHouse's start order. While
+(the schema Job of krateo-observability 0.1.99, like `cmp`); the view is not, so nothing depends on ClickHouse's start order. While
 `otel_logs` does not exist yet (the collectors create it), `ensure-view` logs `otel_logs does not exist yet` as one JSON
 line and exits non-zero; the Job fails and the next scheduled pass tries again. Every pass runs `CREATE OR REPLACE VIEW`
 (the DDL user holds `DROP VIEW` on `llm_usage.*` and nowhere else), so a changed `gateway.serviceNames` takes effect on
@@ -118,7 +118,7 @@ takes every pre-existing user's `count()` of `otel_logs` and `SHOW GRANTS` befor
 them equal, and checks both new users are refused (`ACCESS_DENIED`) on everything but their grant.
 
 `krateo-observability` 0.1.83 still rolls ClickHouse once: it adds two `containerTemplate.env` variables (the password
-hashes of the two users) and one startup script (the database).
+hashes of the two users) and one schema step (the database).
 
 ## What is not in the ledger
 

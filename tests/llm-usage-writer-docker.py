@@ -2,7 +2,7 @@
 """krateo-llm-usage-writer, end to end: the real chart's script, the real ClickHouse users, a fake showback.
 
 Rendered here, not copied: charts/krateo-llm-usage-writer's ConfigMap (run.sh) and CronJob env, and
-charts/krateo-observability's users.d YAML and startup_scripts. Run in Docker: ClickHouse 26.10.3.7 (what krateo-057
+charts/krateo-observability's users.d YAML and the schema applier. Run in Docker: ClickHouse 26.10.3.7 (what krateo-057
 runs) with those users, the chart's own client image (clickhouse-client and busybox wget, as the CronJob runs it, as
 uid 65534 on a read-only root) and tests/fixtures/fake-showback.py, which refuses what showback 0.3.0 refuses.
 
@@ -179,12 +179,12 @@ def main():
     image = container["image"]
     ddl_env = {e["name"]: e["value"] for e in init["env"] if "value" in e}
     base_env = {e["name"]: e["value"] for e in container["env"] if "value" in e}
-    # Window 0: this test starts on a server with NO otel_logs (the collectors make it later). With the default window the startup scripts
-    # (0.1.87) make the collector tables at the first start; tests/otel-dedup-window-docker.py holds that.
+    # Window 0: this test starts on a server with NO otel_logs (the collectors make it later). With the default window the schema Job
+    # (0.1.87) makes the collector tables at the first apply; tests/otel-dedup-window-docker.py holds that.
     obs = helm("charts/krateo-observability", "--set", "global.otelDedup.window=0")
     chc = next(d for d in obs if d["kind"] == "ClickHouseCluster")
     euc = chc["spec"]["settings"]["extraUsersConfig"]
-    startup = chc["spec"]["settings"]["extraConfig"]["startup_scripts"]
+    schema = next(d for d in obs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("krateo-observability-clickhouse-schema-"))["data"]
     check("llm_usage_writer" in euc["users"] and len(euc["users"]["llm_usage_writer"]["grants"]) == 1,
           "krateo-observability renders user llm_usage_writer with exactly one grants item")
     check("llm_usage_ddl" in euc["users"] and euc["users"]["llm_usage_ddl"]["grants"] == [{"query": DDL_GRANT}],
@@ -206,11 +206,9 @@ def main():
     os.chmod(ddl_script, 0o755)
     pws = {u: secrets.token_urlsafe(24) for u in chusers.USERS}
     pws["default"] = secrets.token_urlsafe(24)
-    usersd, configd, envfile = cfg / "users.yaml", cfg / "config.yaml", cfg / "env"
+    usersd, envfile = cfg / "users.yaml", cfg / "env"
     usersd.write_text(yaml.safe_dump(euc, sort_keys=True))
-    configd.write_text(yaml.safe_dump({"startup_scripts": startup}, sort_keys=True))
-    for p in (usersd, configd):
-        os.chmod(p, 0o644)
+    os.chmod(usersd, 0o644)
     fd = os.open(envfile, os.O_WRONLY | os.O_CREAT, 0o600)
     with os.fdopen(fd, "w") as f:
         for u, (var, *_r) in chusers.USERS.items():
@@ -238,8 +236,7 @@ def main():
         started.append(("net", NET))
         subprocess.run(["docker", "run", "-d", "--name", CH_NAME, "--network", NET, "--network-alias", "llm-ch",
                         "-p", f"127.0.0.1:{port}:8123", "--env-file", str(envfile),
-                        "-v", f"{usersd}:/etc/clickhouse-server/users.d/99-extra-users-config.yaml:ro",
-                        "-v", f"{configd}:/etc/clickhouse-server/config.d/99-extra-config.yaml:ro", chusers.IMAGE],
+                        "-v", f"{usersd}:/etc/clickhouse-server/users.d/99-extra-users-config.yaml:ro", chusers.IMAGE],
                        check=True, capture_output=True)
         started.append(("ctr", CH_NAME))
         subprocess.run(["docker", "run", "-d", "--name", FAKE_NAME, "--network", NET, "--network-alias", FAKE_ALIAS,
@@ -250,6 +247,7 @@ def main():
         started.append(("ctr", FAKE_NAME))
         if not check(wait_ready(port), "ClickHouse answers"):
             return
+        schema_rc = chusers.apply_schema(CH_NAME, schema, "chart_ddl", pws["chart_ddl"])[0]  # the schema Job
         for _ in range(30):
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{fake_port}/healthz", timeout=2)
@@ -320,8 +318,7 @@ def main():
             return r.returncode, logs, r.stderr
 
         # ----------------------------------------------------------------------- 1. ClickHouse access --
-        check(ch(port, "SELECT value FROM system.metrics WHERE metric = 'StartupScriptsExecutionState'") == (True, "1"),
-              "[ch] startup scripts succeeded on a server with no otel_logs")
+        check(schema_rc == 0, "[ch] the schema applier succeeded on a server with no otel_logs")
         check(ch(port, "SELECT engine FROM system.databases WHERE name = 'llm_usage'") == (True, "Atomic"),
               "[ch] database llm_usage exists (Atomic)")
         check(ch(port, "EXISTS TABLE llm_usage.gateway_cost") == (True, "0"), "[ch] no view yet: nothing at ClickHouse start creates it")
@@ -442,6 +439,7 @@ def main():
         check(ch(port, "SELECT count() FROM llm_usage.gateway_cost", u, k) == (True, str(len(priced))),
               f"[ch] llm_usage_writer reads the view: {len(priced)} priced gateway lines of {len(ROWS)} rows")
         check(ch(port, "SELECT count() FROM llm_usage.gateway_cost WHERE owner = 'alice'", u, k)[0], "[ch] and filters it")
+        ch(port, "SYSTEM FLUSH LOGS")  # system.query_log is created on the first flush; without it the refusal below would be UNKNOWN_TABLE (60), not ACCESS_DENIED
         for sql, want, what in (
                 ("SELECT count() FROM default.otel_logs", (False, "497"), "count() on default.otel_logs"),
                 ("SELECT * FROM default.otel_logs", (False, "497"), "SELECT * on default.otel_logs"),
