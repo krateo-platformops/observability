@@ -639,7 +639,12 @@ type: application
 # object at the end), and JSONExtractString on a Body that is not one JSON document returns '', so the exclusions never applied and about
 # 270 optimistic-concurrency conflicts an hour kept the alert firing. The phrase is now tested against the err and error fields when Body
 # is a JSON document (as before, exactly) and against the whole Body when it is not. Alert change only; no template, image or value-path change.
-version: 0.1.101
+# 0.1.102: sre-certificate-expiry-warning no longer fires on GKE's netd pod dump. netd (kube-system) periodically logs every Pod object on
+# the node from netlink_metrics.go ("pods are: map[...&Pod{ObjectMeta:...", klog text), and a pod spec holding "certificate" and "expir..." made the
+# rule match: 2,767 rows over 7 days, all from netd, in ALERT with no certificate near expiry. The where gains NOT (ServiceName = 'netd' AND the body
+# holds 'netlink_metrics.go' AND 'pods are:'), next to the dynamic_source.go exclusion. netd is not excluded wholesale: an x509 error it logged itself
+# still counts. Alert change only; no template, image or value-path change.
+version: 0.1.102
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack
