@@ -657,6 +657,23 @@ core-provider logs both whenever it restarts. On krateo-057 they were every matc
 conflicts it re-queues too. 0.1.33 excludes both messages, in `err` or `error`. Over the same 4 days
 what still fires is a CompositionDefinition stuck waiting for its compositions to delete, in 10 windows.
 
+## `sre-krateo-composition-reconcile-error` and console-format lines (0.1.101)
+
+Tenant child clusters (vcluster) run a syncer container that logs in zap console format: tab-separated text
+(`time`, `ERROR`, `controller/controller.go:494`, `Reconciler error`) with a JSON object trailing. The 0.1.33
+exclusions read the `err` and `error` keys with `JSONExtractString`, which returns an empty string for a Body that is not
+one JSON document, so they never applied to these lines. Over 60 minutes about 270 rows an hour from 3 tenant child
+clusters, every one an optimistic-concurrency conflict (`the object has been modified`), kept the alert firing.
+
+Both exclusions now test `if(isValidJSON(Body), concat(err, error), Body)`. A JSON line is judged by the same two
+fields as before, so nothing changes for it; a console line is judged by its whole text. The syncer is not excluded:
+a console `Reconciler error` that is neither a conflict nor a cancellation still counts. The two phrases are the
+apiserver's fixed Conflict message and Go's `context.Canceled` text, which no other error carries, so testing them
+against the whole line cannot hide a different error. No other rule extracts `err` to exclude it; the rest read JSON
+keys of services that log JSON (`rest-dynamic-controller`, `snowplow`) and have no console-format source.
+Tested in `tests/reconcile-error-dedup-docker.py`: a console conflict line does not match, a console non-conflict
+`Reconciler error` does, and a JSON conflict line still does not.
+
 ## `sre-krateo-composition-reconcile-error` and failed definitions (0.1.64, by reconcileID in 0.1.79)
 
 One failing CompositionDefinition used to open two incidents. core-provider requeues a definition it
