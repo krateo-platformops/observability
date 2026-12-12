@@ -634,7 +634,12 @@ type: application
 # can restrict its view to OTLP access-log rows (ScopeName request or agentgateway.access) and a tenant child's stdout lines, which
 # carry the gateway's ServiceName but no scope, can never bill. Nothing else changes: the ClickHouseCluster spec differs in that one query
 # string (ClickHouse rolls once, like any users.d change).
-version: 0.1.100
+# 0.1.101: sre-krateo-composition-reconcile-error's two exclusions (`context canceled`, `the object has been modified`) now hold for
+# console-format lines too. Tenant child clusters (vcluster) run a syncer that logs zap console format (tab-separated text with a JSON
+# object at the end), and JSONExtractString on a Body that is not one JSON document returns '', so the exclusions never applied and about
+# 270 optimistic-concurrency conflicts an hour kept the alert firing. The phrase is now tested against the err and error fields when Body
+# is a JSON document (as before, exactly) and against the whole Body when it is not. Alert change only; no template, image or value-path change.
+version: 0.1.101
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

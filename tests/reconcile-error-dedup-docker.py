@@ -188,6 +188,53 @@ def main():
              "controller-runtime's own retries are still not counted, the rest are", True)
         db.load([line(now - dt.timedelta(seconds=20 + k), f"c{k}", kind="Composition", err="context canceled") for k in range(MIN)])
         da.check(db.count(where) == 0, "context canceled lines still do not count")
+
+        # The where with the two phrase exclusions cut out, and with them as 0.1.100 had them (JSON keys only).
+        phr = "positionCaseInsensitive(if(isValidJSON(Body), concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), Body), '%s') = 0"
+        da.check(all(f" AND {phr % t}" in old for t in ("context canceled", "the object has been modified")),
+                 "the where holds both phrase exclusions, JSON keys for a JSON Body and the whole Body otherwise")
+        noexc, v100 = old, old
+        for t in ("context canceled", "the object has been modified"):
+            noexc = noexc.replace(f" AND {phr % t}", "")
+            v100 = v100.replace(phr % t, phr.replace("if(isValidJSON(Body), ", "").replace(", Body)", "") % t, 1)
+        da.check(noexc != old and v100 != old, "the cut and the 0.1.100 forms differ from the where")
+
+        # console-format lines (the syncer of a tenant child cluster (vcluster): zap console, tab-separated, JSON at the end)
+        def console(ts, err, pod="p"):
+            tail = json.dumps({"component": "vcluster", "controller": "pod", "namespace": "krateo-system", "name": pod,
+                               "reconcileID": f"c-{pod}", "error": err})
+            body = "\t".join([ts.strftime("%Y-%m-%d %H:%M:%S"), "ERROR", "controller/controller.go:494", "Reconciler error", tail])
+            return {"Timestamp": ts_str(ts), "ServiceName": "tenant-a", "SeverityText": "ERROR", "Body": body,
+                    "ResourceAttributes": {}, "LogAttributes": {"container": "syncer"}}
+        conflict = ('sync: patch host object: update object status: Operation cannot be fulfilled on pods "p": the object has been modified; '
+                    'please apply your changes to the latest version and try again')
+        rows = [console(now - dt.timedelta(seconds=20 + k), conflict, f"p{k}") for k in range(MIN)]
+        db.load(rows)
+        base_n, n, n100 = db.count(noexc), db.count(where), db.count(v100)
+        da.check(base_n >= thr and n100 >= thr and n == 0,
+                 f"console-format conflict lines: {base_n} rows without the exclusions, {n100} with 0.1.100's, {n} with the new, want 0")
+        db.load([console(now - dt.timedelta(seconds=20 + k), "sync: " + "Context Canceled", f"p{k}") for k in range(MIN)])
+        da.check(db.count(where) == 0, "console-format context canceled lines do not count")
+        # positive control: a console Reconciler error that is neither still counts, the syncer is not excluded as a whole
+        db.load([console(now - dt.timedelta(seconds=20 + k), "sync: create host object: pods is forbidden: quota exceeded", f"p{k}")
+                 for k in range(MIN)])
+        n = db.count(where)
+        da.check(n == MIN and n >= thr, f"console-format non-conflict Reconciler errors still count: {n}")
+        # mixed: only the non-conflict console lines are counted
+        db.load(rows + [console(now - dt.timedelta(seconds=30 + k), "sync: boom", f"q{k}") for k in range(MIN)])
+        n = db.count(where)
+        da.check(n == MIN, f"console conflicts beside console non-conflicts: {n} counted, want {MIN}")
+        # a JSON-format conflict line is still excluded, in err and in error
+        jl = [line(now - dt.timedelta(seconds=20 + k), f"j{k}", kind="Composition", err=conflict) for k in range(MIN)]
+        db.load(jl)
+        da.check(db.count(noexc) >= thr and db.count(v100) == 0 and db.count(where) == 0, "JSON-format conflict lines (err) still do not count")
+        jl = []
+        for k in range(MIN):
+            r = line(now - dt.timedelta(seconds=20 + k), f"j{k}", kind="Composition")
+            b = json.loads(r["Body"]); b.pop("err"); b["error"] = conflict; r["Body"] = json.dumps(b)
+            jl.append(r)
+        db.load(jl)
+        da.check(db.count(noexc) >= thr and db.count(v100) == 0 and db.count(where) == 0, "JSON-format conflict lines (error) still do not count")
     print(f"\n{da.FAILS} failure(s)")
     sys.exit(1 if da.FAILS else 0)
 
