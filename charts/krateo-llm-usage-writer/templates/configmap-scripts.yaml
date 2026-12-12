@@ -14,7 +14,8 @@ data:
     # definition, so a view from chart 0.1.0 (three columns) is replaced by the next pass and a current one is unchanged. This
     # needs DROP VIEW on llm_usage.* (granted to this user, and only there). The view is DEFINER = CURRENT_USER SQL SECURITY DEFINER: the reader needs no grant on
     # otel_logs, and the definer is this dedicated user. optimize_functions_to_subcolumns = 0: without it ClickHouse reads
-    # LogAttributes['owner'] as a subcolumn, which a column-level SELECT grant does not cover (ACCESS_DENIED).
+    # LogAttributes['owner'] as a subcolumn, which a column-level SELECT grant does not cover (ACCESS_DENIED). The same holds for the
+    # tenant and cost_status subscripts, which this one setting covers: they are map subscripts of the granted column LogAttributes.
     # The ScopeName condition is the guard: only OTLP access-log records bill. agentgateway names the scope of its access log
     # `request` (< 1.6) or `agentgateway.access` (>= 1.6), and the host collector's logs/gateway pipeline admits a record only
     # under one of those two (filter/gateway-access-log), so every real billed row has one. The same ServiceName also arrives from
@@ -35,7 +36,8 @@ data:
     ERR=/work/ddl.err   # /work is an emptyDir: the root filesystem is read-only
     clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --user "$CH_USER" --password="$CH_PASSWORD" --history_file=/dev/null -q "
       CREATE OR REPLACE VIEW $CH_VIEW DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
-      SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['cost_usd'] AS cost_usd,
+      SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['tenant'] AS tenant, LogAttributes['cost_usd'] AS cost_usd,
+             LogAttributes['cost_status'] AS cost_status,
              if(LogAttributes['tokens_in'] != '', LogAttributes['tokens_in'], LogAttributes['gen_ai.usage.input_tokens']) AS input_tokens,
              TraceId, SpanId
       FROM default.otel_logs
@@ -57,8 +59,10 @@ data:
   run.sh: |
     #!/bin/sh
     # One pass: read the last LOOKBACK_WINDOWS complete 5-minute windows of the gateway's priced lines from the
-    # view, and POST one record per (owner, window) to showback in ONE batch. Re-sending a window replaces its
-    # record (showback derives the id from source, tenant, blueprint, metric and window), so a late line corrects it.
+    # view, and POST one record per (owner, tenant, window) to showback in ONE batch. The record's tenant is the owner (the ledger
+    # key); its resourceId is the line's tenant (the instance name), left out when the line has none (the agent gateways). Re-sending a window replaces its
+    # record (showback derives the id from source, org, tenant, blueprint, resourceId, metric and window; an omitted resourceId and an
+    # empty one give the same id), so a late line corrects it.
     # Lines without an owner are never posted: they are counted per window and logged as "unattributable".
     #
     # Exit codes: 0 done (nothing to send counts); 1 retries exhausted (5xx, 408, 429, no answer, unreadable
@@ -101,16 +105,19 @@ data:
     # counted as unpriced and never posted. Anything else that is not usable (text, negative, nan, inf) is counted as
     # unusable. Neither is ever summed.
     V='c IS NOT NULL AND isFinite(c) AND c > 0'
-    OK="NOT d AND $V"
+    # cost_status (the gateway's own verdict, absent on an older proxy): `unpriced` or `missing` WITH model tokens is unpriced
+    # whatever the cost says, so such a line never posts. With no cost_status the rule above stands unchanged.
+    U="(tk AND st IN ('unpriced', 'missing'))"
+    OK="NOT d AND $V AND NOT $U"
     # Z: the cost is 0 or absent. With model tokens that is UNPRICED (a model call the catalog did not price); without
     # tokens it is not a model call at all (a refusal before any model: its 0 is a true zero), counted apart, no warn.
     Z='(e OR (c IS NOT NULL AND c = 0))'
-    ZERO="NOT d AND tk AND $Z"
+    ZERO="NOT d AND tk AND ($Z OR st IN ('unpriced', 'missing'))"
     NOTMODEL="NOT d AND NOT tk AND $Z"
     # One call is one row: a line with a non-empty TraceId and SpanId counts once per (TraceId, SpanId) in the read range
     # (the earliest; d marks the others), so an at-least-once OTLP export retry never bills a call twice. A line with an
     # empty TraceId or SpanId is never merged with another: each counts on its own. d lines are counted as duplicates.
-    SRC="SELECT intDiv(toUnixTimestamp(TimestampTime), $W) * $W AS w, owner, toFloat64OrNull(cost_usd) AS c, cost_usd = '' AS e, coalesce(toFloat64OrNull(input_tokens), 0) > 0 AS tk,
+    SRC="SELECT intDiv(toUnixTimestamp(TimestampTime), $W) * $W AS w, owner, tenant AS inst, cost_status AS st, toFloat64OrNull(cost_usd) AS c, cost_usd = '' AS e, coalesce(toFloat64OrNull(input_tokens), 0) > 0 AS tk,
                 TraceId != '' AND SpanId != '' AND row_number() OVER (PARTITION BY TraceId, SpanId ORDER BY TimestampTime) > 1 AS d
          FROM $CH_VIEW WHERE TimestampTime >= toDateTime({start:UInt32}) AND TimestampTime < toDateTime({end:UInt32})"
     # Values reach the query as typed parameters, never as text.
@@ -120,12 +127,12 @@ data:
     }
 
     CHP --format JSONEachRow -q "
-      SELECT {org:String} AS org, owner AS tenant, {blueprint:String} AS blueprint, {metric:String} AS metric,
+      SELECT {org:String} AS org, owner AS tenant, {blueprint:String} AS blueprint, inst AS resourceId, {metric:String} AS metric,
              round(sum(c), 12) AS quantity, {unit:String} AS unit,
              formatDateTime(toDateTime(w, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS windowStart,
              formatDateTime(toDateTime(w + $W, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS windowEnd,
              {source:String} AS source
-      FROM ($SRC) WHERE owner != '' AND $OK GROUP BY w, owner ORDER BY w, owner" > /work/records.jsonl 2> /work/ch.err
+      FROM ($SRC) WHERE owner != '' AND $OK GROUP BY w, owner, inst ORDER BY w, owner, inst" > /work/records.jsonl 2> /work/ch.err
     RC=$?
     if [ $RC -ne 0 ]; then
       if grep -q 'UNKNOWN_TABLE\|Unknown table\|UNKNOWN_DATABASE' /work/ch.err; then
@@ -135,13 +142,17 @@ data:
       fi
       exit 4
     fi
+    # A line with no tenant has an empty resourceId: leave the field out, so those records are what they were before the field
+    # existed (showback derives the same id from an omitted and an empty one). No JSON string can hold the unescaped pattern.
+    sed -i 's/"resourceId":"",//' /work/records.jsonl || exit 4
 
     # Per window: what is NOT posted. Duplicate lines (same TraceId and SpanId), Lines without an owner (unattributable), lines whose cost is 0 or absent with model
     # tokens (unpriced), lines with a 0 or no cost and no tokens (not a model call: counted, not warned) and lines whose cost
     # is not usable.
     CHP --format TSV -q "
       SELECT formatDateTime(toDateTime(w, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC'),
-             countIf(owner = '' AND $OK), round(sumIf(c, owner = '' AND $OK), 12), countIf($ZERO), countIf($NOTMODEL), countIf(NOT d AND NOT ($V) AND NOT $Z), countIf(d), count()
+             countIf(owner = '' AND $OK), round(sumIf(c, owner = '' AND $OK), 12), countIf($ZERO), countIf($NOTMODEL), countIf(NOT d AND NOT ($V) AND NOT $Z AND NOT $U), countIf(d), count(),
+             countIf($ZERO AND st = 'unpriced'), countIf($ZERO AND st = 'missing')
       FROM ($SRC) GROUP BY w ORDER BY w" > /work/counts.tsv 2> /work/ch.err
     RC=$?
     if [ $RC -ne 0 ]; then
@@ -149,7 +160,7 @@ data:
       exit 4
     fi
     UNATTR=0; UNPRICED=0; NOMODEL=0; UNUSABLE=0; DUPS=0; LINES=0
-    while IFS="$(printf '\t')" read -r ws un cost zero nomodel bad dup all; do
+    while IFS="$(printf '\t')" read -r ws un cost zero nomodel bad dup all su sm; do
       [ -n "$ws" ] || continue
       UNATTR=$(( UNATTR + un )); UNPRICED=$(( UNPRICED + zero )); NOMODEL=$(( NOMODEL + nomodel )); UNUSABLE=$(( UNUSABLE + bad )); DUPS=$(( DUPS + dup )); LINES=$(( LINES + all ))
       if [ "$un" -gt 0 ]; then
@@ -159,7 +170,7 @@ data:
         log warn "duplicate lines" "$(S window_start "$ws")" "$(N lines "$dup")" "$(S reason "same TraceId and SpanId")"
       fi
       if [ "$zero" -gt 0 ]; then
-        log warn "unpriced" "$(S window_start "$ws")" "$(N lines "$zero")" "$(S reason "cost_usd 0 means the model was not priced")" "$(S detail "the line has model tokens and a cost of 0 or none")"
+        log warn "unpriced" "$(S window_start "$ws")" "$(N lines "$zero")" "$(S reason "cost_usd 0 means the model was not priced")" "$(S detail "the line has model tokens and a cost of 0 or none, or cost_status unpriced or missing")" "$(N cost_status_unpriced "$su")" "$(N cost_status_missing "$sm")"
       fi
       if [ "$bad" -gt 0 ]; then
         log warn "unusable cost" "$(S window_start "$ws")" "$(N lines "$bad")" "$(S reason "cost_usd is not a finite number > 0")"

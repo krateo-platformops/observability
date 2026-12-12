@@ -45,7 +45,16 @@ type: application
 # real billed row has one of the two scopes (the host collector's logs/gateway pipeline admits no other). The ClickHouse user
 # llm_usage_ddl must be able to read ScopeName: requires krateo-observability >= 0.1.100 (below it the view cannot be replaced,
 # the pass fails with ACCESS_DENIED and the previous view stays in place).
-version: 0.1.5
+# 0.1.6: bills the PUBLIC LLM route too. `gateway.serviceNames` gains `krateo-gateway` (in attach mode the Gateway that serves the public
+# LLM route; its OTLP access-log rows are the same shape as the agent gateways', with the key's owner, its tenant (the instance name) and
+# a cost that is absent when unpriced). The view also exposes `tenant` and `cost_status` (priced, unpriced, missing); both are map
+# subscripts of LogAttributes read with optimize_functions_to_subcolumns = 0 like owner, so llm_usage_ddl's grant covers them. The record's `tenant`
+# stays the owner (the ledger key); NEW `resourceId` is the line's tenant, so one owner's spend on two instances is two records (a
+# pass groups by window, owner, tenant). A line with no tenant (the agent gateways) posts exactly as before: the field is left out,
+# which showback derives the same id from as an empty one. Unpriced accounting: a line with model tokens and cost_status unpriced or
+# missing is counted and logged as unpriced (the log line carries the status counts) and never posted, even if it carries a cost; a line
+# with no cost_status (an older proxy) keeps the 0.1.1 rule. Owner-less lines (JWT) stay unattributable. No values key is added or removed.
+version: 0.1.6
 keywords:
   - llm
   - usage

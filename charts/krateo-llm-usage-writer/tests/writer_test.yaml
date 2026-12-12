@@ -275,7 +275,7 @@ tests:
     asserts:
       - matchRegex:
           path: data["run.sh"]
-          pattern: 'ZERO="NOT d AND tk AND \$Z"'
+          pattern: 'ZERO="NOT d AND tk AND \(\$Z OR st IN \(.unpriced., .missing.\)\)"'
       - matchRegex:
           path: data["run.sh"]
           pattern: 'NOTMODEL="NOT d AND NOT tk AND \$Z"'
@@ -310,6 +310,23 @@ tests:
       - matchRegex:
           path: data["ddl.sh"]
           pattern: "WHERE ServiceName IN \\(\\$GATEWAY_SERVICES\\)\\s+AND ScopeName IN \\('request', 'agentgateway.access'\\)"
+  - it: the view exposes tenant and cost_status and the job groups by owner and tenant
+    set:
+      enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["ddl.sh"]
+          pattern: "LogAttributes\\['tenant'\\] AS tenant"
+      - matchRegex:
+          path: data["ddl.sh"]
+          pattern: "LogAttributes\\['cost_status'\\] AS cost_status"
+      - matchRegex:
+          path: data["ddl.sh"]
+          pattern: "optimize_functions_to_subcolumns = 0"
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: "GROUP BY w, owner, inst"
   - it: refuses enabled without a showback.url
     set:
       enabled: true
@@ -370,7 +387,7 @@ tests:
       - matchRegex:
           path: data["ddl.sh"]
           pattern: 'WHERE ServiceName IN \(\$GATEWAY_SERVICES\)'
-  - it: the initContainer gets both gateway names as a quoted IN list
+  - it: the initContainer gets the three gateway names as a quoted IN list
     set:
       enabled: true
     template: cronjob.yaml
@@ -379,7 +396,7 @@ tests:
           path: spec.jobTemplate.spec.template.spec.initContainers[0].env
           content:
             name: GATEWAY_SERVICES
-            value: "'krateo-agent-gateway','krateo-agent-gateway-platform'"
+            value: "'krateo-agent-gateway','krateo-agent-gateway-platform','krateo-gateway'"
   - it: a one-element list renders one name
     set:
       enabled: true
