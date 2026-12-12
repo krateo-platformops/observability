@@ -75,6 +75,16 @@ from their own code repos (`krateo-platformops/otel-collector`,
 `krateo-platformops/sse-proxy`) — releasing a new image requires a chart values bump here
 plus a chart version bump.
 
+## The list of published charts
+
+`published-charts.yaml` at the repo root lists, sorted, the `name:` of every `charts/*/Chart.yaml`. It exists so a
+consumer can check its own mirror of this repo's charts against a file instead of hand-copying names. Installer's
+retraction gate reads it to know which charts `retracted-versions.yaml` can speak for. `tests/retracted-versions.py`
+fails when the list differs from the charts directory (a missing name, an extra name, a duplicate or an unsorted
+list), and `tests/retracted-versions-refusal.py` shows it refusing each of those. Both run in
+`check-retracted-versions.yaml`, which triggers on `published-charts.yaml` and `charts/*/Chart.yaml`. Adding,
+renaming or removing a chart means updating the file in the same PR.
+
 ## Bumping a subchart
 
 Every Helm subchart a chart depends on (`clickstack`, `opentelemetry-collector`, `clickhouse-operator-helm`,
