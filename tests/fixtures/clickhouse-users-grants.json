@@ -62,7 +62,7 @@
     ],
     "llm_usage_ddl": [
       {
-        "query": "GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes, TraceId, SpanId) ON default.otel_logs"
+        "query": "GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, ScopeName, LogAttributes, TraceId, SpanId) ON default.otel_logs"
       }
     ],
     "llm_usage_writer": [
@@ -211,7 +211,7 @@
       "GRANT SELECT ON system.data_skipping_indices TO hyperdx"
     ],
     "llm_usage_ddl": [
-      "GRANT SELECT(LogAttributes, ServiceName, SpanId, TimestampTime, TraceId) ON default.otel_logs TO llm_usage_ddl",
+      "GRANT SELECT(LogAttributes, ScopeName, ServiceName, SpanId, TimestampTime, TraceId) ON default.otel_logs TO llm_usage_ddl",
       "GRANT CREATE VIEW, DROP VIEW ON llm_usage.* TO llm_usage_ddl"
     ],
     "llm_usage_writer": [

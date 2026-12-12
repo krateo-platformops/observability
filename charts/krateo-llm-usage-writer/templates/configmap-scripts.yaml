@@ -10,11 +10,16 @@ data:
   ddl.sh: |
     #!/bin/sh
     # The initContainer: create the view the writer reads, as the DDL user (CREATE VIEW on the llm_usage database and
-    # SELECT on five columns of otel_logs, nothing else). CREATE OR REPLACE: every pass writes the same
+    # SELECT on six columns of otel_logs, nothing else). CREATE OR REPLACE: every pass writes the same
     # definition, so a view from chart 0.1.0 (three columns) is replaced by the next pass and a current one is unchanged. This
     # needs DROP VIEW on llm_usage.* (granted to this user, and only there). The view is DEFINER = CURRENT_USER SQL SECURITY DEFINER: the reader needs no grant on
     # otel_logs, and the definer is this dedicated user. optimize_functions_to_subcolumns = 0: without it ClickHouse reads
     # LogAttributes['owner'] as a subcolumn, which a column-level SELECT grant does not cover (ACCESS_DENIED).
+    # The ScopeName condition is the guard: only OTLP access-log records bill. agentgateway names the scope of its access log
+    # `request` (< 1.6) or `agentgateway.access` (>= 1.6), and the host collector's logs/gateway pipeline admits a record only
+    # under one of those two (filter/gateway-access-log), so every real billed row has one. The same ServiceName also arrives from
+    # a tenant child's gateway through the node's stdout collection, a row with no instrumentation scope: it cannot bill,
+    # whatever its attributes say.
     # Exit 0: the view exists. Exit 4: it could not be created, logged as one JSON line; when otel_logs does not exist
     # yet (the collectors create it) that is the message, and the next scheduled pass tries again.
     set -u
@@ -35,6 +40,7 @@ data:
              TraceId, SpanId
       FROM default.otel_logs
       WHERE ServiceName IN ($GATEWAY_SERVICES)
+        AND ScopeName IN ('request', 'agentgateway.access')
         AND (LogAttributes['cost_usd'] != '' OR LogAttributes['tokens_in'] != '' OR LogAttributes['gen_ai.usage.input_tokens'] != '')
       SETTINGS optimize_functions_to_subcolumns = 0" 2> "$ERR"
     RC=$?

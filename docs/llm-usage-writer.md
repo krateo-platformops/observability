@@ -88,7 +88,7 @@ only the first item; the test checks `SHOW GRANTS` of both):
 | user | profile | grant |
 |---|---|---|
 | `llm_usage_writer` (reads the view, posts) | read-only `batch_reader` | `GRANT SELECT ON llm_usage.gateway_cost` |
-| `llm_usage_ddl` (creates the view, nothing else) | `default` | `GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes, TraceId, SpanId) ON default.otel_logs` |
+| `llm_usage_ddl` (creates the view, nothing else) | `default` | `GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, ScopeName, LogAttributes, TraceId, SpanId) ON default.otel_logs` |
 
 The writer has no grant on `otel_logs`. The CronJob's pod runs an initContainer, `ensure-view`, as `llm_usage_ddl` (its
 Secret is mounted in that container alone; the main container has the reader's only):
@@ -99,13 +99,21 @@ SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['cost_usd']
        if(LogAttributes['tokens_in'] != '', LogAttributes['tokens_in'], LogAttributes['gen_ai.usage.input_tokens']) AS input_tokens,
        TraceId, SpanId
 FROM default.otel_logs
-WHERE ServiceName IN ('krateo-agent-gateway','krateo-agent-gateway-platform') AND (LogAttributes['cost_usd'] != '' OR LogAttributes['tokens_in'] != '' OR LogAttributes['gen_ai.usage.input_tokens'] != '')
+WHERE ServiceName IN ('krateo-agent-gateway','krateo-agent-gateway-platform') AND ScopeName IN ('request', 'agentgateway.access') AND (LogAttributes['cost_usd'] != '' OR LogAttributes['tokens_in'] != '' OR LogAttributes['gen_ai.usage.input_tokens'] != '')
 SETTINGS optimize_functions_to_subcolumns = 0
 ```
 
+Only OTLP access-log rows can bill. The ScopeName condition is the guard: agentgateway names the scope of its access log `request`
+(before 1.6) or `agentgateway.access` (1.6 and later), and the host collector's `logs/gateway` pipeline admits an OTLP log record
+only under one of those two scopes with a `gateway` attribute, so every row that was ever billed has one. A tenant child runs its own
+gateway under the same service name, and the node collectors ship its stdout into `otel_logs` as well: that row has the same
+`ServiceName`, from a tenant namespace, but no instrumentation scope, so it is never in the view, whatever it says in its
+attributes. The scope is not a defence against someone who can send OTLP to the host collector and write the scope themselves;
+that path is closed by network policy, not by this view.
+
 The setting is needed: with it on, ClickHouse reads `LogAttributes['owner']` as a subcolumn, which the column-level grant on `LogAttributes` does not cover.
 
-so the writer sees three columns of the gateway's priced lines and nothing else; the view reads with its definer's rights,
+so the writer sees six columns of the gateway's priced lines and nothing else; the view reads with its definer's rights,
 and the definer is the dedicated `llm_usage_ddl`, not `default`. The `llm_usage` database is created at ClickHouse start
 (the schema Job of krateo-observability 0.1.99, like `cmp`); the view is not, so nothing depends on ClickHouse's start order. While
 `otel_logs` does not exist yet (the collectors create it), `ensure-view` logs `otel_logs does not exist yet` as one JSON

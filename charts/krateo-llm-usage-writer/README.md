@@ -15,7 +15,7 @@ ClickHouse access and what is and is not in the ledger are in
 
 The pod mounts a projected token (audience `showback`, 3600 s) at `/var/run/secrets/showback/token`; the
 script reads it again for every request. It runs on the ClickHouse client image, like
-`krateo-portal-rollup`, and needs `krateo-observability` >= 0.1.86 (the users `llm_usage_writer` and `llm_usage_ddl`, their Secrets and the `llm_usage` database, and `llm_usage_ddl`'s read of `TraceId` and `SpanId`; declared in `Chart.yaml`). An initContainer creates the view as `llm_usage_ddl`.
+`krateo-portal-rollup`, and needs `krateo-observability` >= 0.1.100 (the users `llm_usage_writer` and `llm_usage_ddl`, their Secrets and the `llm_usage` database, and `llm_usage_ddl`'s read of `TraceId`, `SpanId` and `ScopeName`; declared in `Chart.yaml`). An initContainer creates the view as `llm_usage_ddl`.
 
 ## Values
 

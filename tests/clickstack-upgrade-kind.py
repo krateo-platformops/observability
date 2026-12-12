@@ -1210,7 +1210,7 @@ def _strip_otel_dedup_window(old, new):
 
 USAGE_DDL_OLD_GRANT = "GRANT CREATE VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes) ON default.otel_logs"
 USAGE_DDL_NEW_GRANT = ("GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, "
-                       "SELECT(TimestampTime, ServiceName, LogAttributes, TraceId, SpanId) ON default.otel_logs")
+                       "SELECT(TimestampTime, ServiceName, ScopeName, LogAttributes, TraceId, SpanId) ON default.otel_logs")
 
 
 def _strip_usage_ddl_grant(old, new):

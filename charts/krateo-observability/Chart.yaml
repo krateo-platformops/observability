@@ -629,7 +629,12 @@ type: application
 # a run-tagged row of any other tenant is still excluded, the bp-sbx-% belt stays for rows without a run id, and cmp.mv_otel_health still
 # excludes every sandbox row. An install that already has the views gets the new definition in place (ALTER TABLE ... MODIFY QUERY, then
 # MODIFY COMMENT with a hash of the definition): the Job does it on this upgrade. docs/billing-views.md says so.
-version: 0.1.99
+# 0.1.100: the ClickHouse user llm_usage_ddl may also read the column ScopeName of otel_logs (its one grant statement is now CREATE VIEW,
+# DROP VIEW ON llm_usage.* and SELECT(TimestampTime, ServiceName, ScopeName, LogAttributes, TraceId, SpanId)), so krateo-llm-usage-writer 0.1.5
+# can restrict its view to OTLP access-log rows (ScopeName request or agentgateway.access) and a tenant child's stdout lines, which
+# carry the gateway's ServiceName but no scope, can never bill. Nothing else changes: the ClickHouseCluster spec differs in that one query
+# string (ClickHouse rolls once, like any users.d change).
+version: 0.1.100
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

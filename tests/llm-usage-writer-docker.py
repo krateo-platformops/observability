@@ -49,7 +49,7 @@ PID = os.getpid()
 NET, CH_NAME, FAKE_NAME = f"llm-writer-net-{PID}", f"llm-writer-ch-{PID}", f"llm-writer-fake-{PID}"
 FAKE_ALIAS = "showback-fake"
 
-DDL_GRANT = "GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes, TraceId, SpanId) ON default.otel_logs"
+DDL_GRANT = "GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, ScopeName, LogAttributes, TraceId, SpanId) ON default.otel_logs"
 failures = []
 
 
@@ -101,7 +101,7 @@ OLD = time.strftime("%Y-%m-%d ", time.gmtime(BASE_DAY))  # the day of every row 
 W = lambda hm, s=10: f"{OLD}{hm}:{s:02d}.000000000"  # noqa: E731
 
 
-def line(when, owner, cost, service="krateo-agent-gateway", tid="", sid="", tokens=None):
+def line(when, owner, cost, service="krateo-agent-gateway", tid="", sid="", tokens=None, scope="request"):
     la = {}
     if tokens:
         la.update(tokens)
@@ -110,13 +110,14 @@ def line(when, owner, cost, service="krateo-agent-gateway", tid="", sid="", toke
     if cost is not None:
         la["cost_usd"] = cost
     la["tenant"] = "ignored-by-the-writer"
-    return {"Timestamp": when, "ServiceName": service, "SeverityText": "INFO", "Body": "request", "LogAttributes": la,
-            "TraceId": tid, "SpanId": sid}
+    return {"Timestamp": when, "ServiceName": service, "ScopeName": scope, "SeverityText": "INFO", "Body": "request",
+            "LogAttributes": la, "TraceId": tid, "SpanId": sid}
 
 
 ROWS = [
     # window 10:00 (the newest complete one): alice has three lines, bob one; two lines have no owner
-    line(W("10:01"), "alice", "0.1"), line(W("10:02"), "alice", "0.2"), line(W("10:04", 59), "alice", "0.05"),
+    # (the 10:02 line has the scope agentgateway >= 1.6 names its access log, the others `request`: both must bill)
+    line(W("10:01"), "alice", "0.1"), line(W("10:02"), "alice", "0.2", scope="agentgateway.access"), line(W("10:04", 59), "alice", "0.05"),
     line(W("10:03"), "bob", "1.5"),
     line(W("10:01", 20), "", "0.7"), line(W("10:02", 20), None, "0.3"),
     # window 09:55: alice 0.25, and three priced lines whose cost is not usable
@@ -142,6 +143,13 @@ ROWS = [
     line(W("09:34", 59), "alice", "9.0"), line(W("10:05"), "alice", "5.0"),
     line(W("10:01"), "alice", "100", service="some-other-service"),
     line(W("10:01", 30), "alice", None), line(W("10:01", 40), "alice", ""),
+    # NOT billed: what a tenant child's stdout reaches otel_logs as. The host's filelog ships the child gateway's stdout under the
+    # gateway's ServiceName from a tenant namespace, and such a row has no instrumentation scope (ScopeName is empty). Even with the
+    # priced attributes written into it (forged here: the worst case), it must not bill. In a closed window, in range, owner and cost
+    # usable, so any record for these owners is the guard failing; the positive controls are the `request` and
+    # `agentgateway.access` rows above, which do bill in the same run.
+    line(W("10:02", 40), "mallory", "9.5", scope=""), line(W("10:03", 40), "mallory", "9.5", scope="", service="krateo-agent-gateway-platform"),
+    line(W("10:03", 45), "mallory", "9.5", scope="some.other.logger"),
 ]
 # one owner-less window by itself, on another day: a pass over it has nothing to post
 LONELY_NOW = LONELY_DAY + 10 * 3600 + 7 * 60 + 30
@@ -344,7 +352,7 @@ def main():
         for f in ("otel_traces.sql", "krateo_audit.sql"):  # real tables, so a refusal below is ACCESS_DENIED and not UNKNOWN_TABLE
             check(ch(port, (ROOT / "tests/fixtures" / f).read_text())[0], f"[ch] (setup) default.{f[:-4]}")
         payload = "\n".join(json.dumps(r) for r in ROWS)
-        check(ch(port, "INSERT INTO default.otel_logs (Timestamp, ServiceName, SeverityText, Body, LogAttributes, TraceId, SpanId) FORMAT JSONEachRow\n"
+        check(ch(port, "INSERT INTO default.otel_logs (Timestamp, ServiceName, ScopeName, SeverityText, Body, LogAttributes, TraceId, SpanId) FORMAT JSONEachRow\n"
                  + payload)[0], f"[ch] (setup) {len(ROWS)} gateway lines inserted")
 
         all_users = {**{u: k for u, k in pws.items() if u != "default"}, "default": "",
@@ -402,10 +410,10 @@ def main():
         d, dk = "llm_usage_ddl", pws["llm_usage_ddl"]
         ok, out = ch(port, "SHOW GRANTS", d, dk)
         check(ok and sorted(out.splitlines()) == sorted(["GRANT CREATE VIEW, DROP VIEW ON llm_usage.* TO llm_usage_ddl",
-                                                         "GRANT SELECT(LogAttributes, ServiceName, SpanId, TimestampTime, TraceId) ON default.otel_logs TO llm_usage_ddl"]),
-              f"[ch] llm_usage_ddl: SHOW GRANTS is exactly CREATE VIEW and DROP VIEW on llm_usage.* and SELECT on five columns of otel_logs ({out.splitlines()})")
+                                                         "GRANT SELECT(LogAttributes, ScopeName, ServiceName, SpanId, TimestampTime, TraceId) ON default.otel_logs TO llm_usage_ddl"]),
+              f"[ch] llm_usage_ddl: SHOW GRANTS is exactly CREATE VIEW and DROP VIEW on llm_usage.* and SELECT on six columns of otel_logs ({out.splitlines()})")
         for g, want in (("CREATE VIEW ON llm_usage.*", "1"), ("DROP VIEW ON llm_usage.*", "1"), ("DROP VIEW ON default.*", "0"), ("DROP TABLE ON llm_usage.*", "0"), ("DROP TABLE ON default.*", "0"), ("SELECT(TimestampTime) ON default.otel_logs", "1"),
-                        ("SELECT(LogAttributes) ON default.otel_logs", "1"), ("SELECT(ServiceName) ON default.otel_logs", "1"),
+                        ("SELECT(LogAttributes) ON default.otel_logs", "1"), ("SELECT(ServiceName) ON default.otel_logs", "1"), ("SELECT(ScopeName) ON default.otel_logs", "1"),
                         ("SELECT(Body) ON default.otel_logs", "0"), ("SELECT(TraceId) ON default.otel_logs", "1"), ("SELECT(SpanId) ON default.otel_logs", "1"),
                         ("SELECT(ResourceAttributes) ON default.otel_logs", "0"),
                         ("SELECT ON default.otel_logs", "0"), ("SELECT ON default.otel_traces", "0"), ("CREATE VIEW ON default.*", "0"),
@@ -435,10 +443,19 @@ def main():
         check(ch(port, "SHOW GRANTS", u, k) == (True, "GRANT SELECT ON llm_usage.gateway_cost TO llm_usage_writer"),
               "[ch] llm_usage_writer: SHOW GRANTS is exactly one line, SELECT on llm_usage.gateway_cost")
         priced = [r for r in ROWS if r["ServiceName"] in ("krateo-agent-gateway", "krateo-agent-gateway-platform")
+                  and r["ScopeName"] in ("request", "agentgateway.access")
                   and any(r["LogAttributes"].get(k) for k in ("cost_usd", "tokens_in", "gen_ai.usage.input_tokens"))]
         check(ch(port, "SELECT count() FROM llm_usage.gateway_cost", u, k) == (True, str(len(priced))),
               f"[ch] llm_usage_writer reads the view: {len(priced)} priced gateway lines of {len(ROWS)} rows")
         check(ch(port, "SELECT count() FROM llm_usage.gateway_cost WHERE owner = 'alice'", u, k)[0], "[ch] and filters it")
+        # The scope guard, on the view itself. Positive control first (both scope names bill, so a zero below is not a dead view),
+        # then the negatives: the stdout-style rows (empty scope, other scope) with forged owner and cost, on both gateway names.
+        check(ch(port, "SELECT count() FROM llm_usage.gateway_cost WHERE owner = 'alice'", u, k)[1] not in ("0", ""),
+              "[ch] CONTROL: the view holds alice's lines (scope request and agentgateway.access), so the guard below is tested against a live view")
+        check(ch(port, "SELECT count() FROM default.otel_logs WHERE LogAttributes['owner'] = 'mallory'") == (True, "3"),
+              "[ch] the forged rows are in otel_logs (3, as the admin sees them)")
+        check(ch(port, "SELECT count() FROM llm_usage.gateway_cost WHERE owner = 'mallory'", u, k) == (True, "0"),
+              "the view holds none of the stdout-style rows (empty scope, another scope) even with owner and cost_usd forged in: they cannot bill")
         ch(port, "SYSTEM FLUSH LOGS")  # system.query_log is created on the first flush; without it the refusal below would be UNKNOWN_TABLE (60), not ACCESS_DENIED
         for sql, want, what in (
                 ("SELECT count() FROM default.otel_logs", (False, "497"), "count() on default.otel_logs"),
@@ -586,7 +603,7 @@ def main():
         before = ledger()
         check(len(before) == 7 and len({r["windowStart"] + r["tenant"] for r in before.values()}) == 7,
               f"the ledger holds one record per (owner, window) over all passes so far, none twice ({len(before)})")
-        check(ch(port, "INSERT INTO default.otel_logs (Timestamp, ServiceName, SeverityText, Body, LogAttributes, TraceId, SpanId) FORMAT JSONEachRow\n"
+        check(ch(port, "INSERT INTO default.otel_logs (Timestamp, ServiceName, ScopeName, SeverityText, Body, LogAttributes, TraceId, SpanId) FORMAT JSONEachRow\n"
                  + json.dumps(line(W("10:03", 30), "alice", "1.0")))[0], "[ch] (setup) a late line for alice in 10:00")
         set_scenario(validate=True)
         rc, logs, err = run_writer()
