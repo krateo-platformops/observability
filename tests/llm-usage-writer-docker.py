@@ -13,7 +13,8 @@ uid 65534 on a read-only root) and tests/fixtures/fake-showback.py, which refuse
      llm_usage_ddl's SHOW GRANTS is exactly CREATE VIEW on llm_usage.* and SELECT on three columns of otel_logs, and it
      is refused everything else; llm_usage_writer's SHOW GRANTS is exactly one line, SELECT on the view; it reads the
      view, cannot read otel_logs (497), nor a column the view does not expose, nor write.
-  2. The records. One batch, exact body, one record per (owner, window), sums per owner per window, a quote and a
+  2. The records. One batch, exact body, one record per (owner, instance, window) (the public route's records carry the
+     line's tenant as resourceId, an agent gateway's leave the field out), sums per owner per window, a quote and a
      non-ASCII character in an owner, no record id; lines of another service, unpriced lines, an unusable cost
      (text, negative, nan), the open window and the windows older than 6 are not in any record; owner-less lines are
      not posted and are counted per window in a structured log line. A second pass re-sends the same 6 windows; a
@@ -101,7 +102,7 @@ OLD = time.strftime("%Y-%m-%d ", time.gmtime(BASE_DAY))  # the day of every row 
 W = lambda hm, s=10: f"{OLD}{hm}:{s:02d}.000000000"  # noqa: E731
 
 
-def line(when, owner, cost, service="krateo-agent-gateway", tid="", sid="", tokens=None, scope="request"):
+def line(when, owner, cost, service="krateo-agent-gateway", tid="", sid="", tokens=None, scope="request", tenant=None, status=None):
     la = {}
     if tokens:
         la.update(tokens)
@@ -109,7 +110,10 @@ def line(when, owner, cost, service="krateo-agent-gateway", tid="", sid="", toke
         la["owner"] = owner
     if cost is not None:
         la["cost_usd"] = cost
-    la["tenant"] = "ignored-by-the-writer"
+    if tenant is not None:  # the agent gateways' rows carry no tenant; the public route's rows carry the key's tenant (the instance name)
+        la["tenant"] = tenant
+    if status is not None:
+        la["cost_status"] = status
     return {"Timestamp": when, "ServiceName": service, "ScopeName": scope, "SeverityText": "INFO", "Body": "request",
             "LogAttributes": la, "TraceId": tid, "SpanId": sid}
 
@@ -150,6 +154,19 @@ ROWS = [
     # `agentgateway.access` rows above, which do bill in the same run.
     line(W("10:02", 40), "mallory", "9.5", scope=""), line(W("10:03", 40), "mallory", "9.5", scope="", service="krateo-agent-gateway-platform"),
     line(W("10:03", 45), "mallory", "9.5", scope="some.other.logger"),
+    line(W("10:03", 50), "mallory", "9.5", scope="", service="krateo-gateway", tenant="evil", status="priced"),
+    # The PUBLIC LLM route (ServiceName krateo-gateway, OTLP scope agentgateway.access, owner and tenant from the API key's metadata).
+    # In window 10:00: acme-user bills on tenant acme (resourceId acme); one owner on two instances is two records; a JWT call has owner ''
+    # and tenant '' and is unattributable.
+    line(W("10:01", 50), "acme-user", "0.002", scope="agentgateway.access", service="krateo-gateway", tenant="acme", status="priced"),
+    line(W("10:02", 50), "multi-user", "0.25", scope="agentgateway.access", service="krateo-gateway", tenant="tenant-a", status="priced"),
+    line(W("10:02", 55), "multi-user", "0.5", scope="agentgateway.access", service="krateo-gateway", tenant="tenant-b", status="priced"),
+    line(W("10:03", 55), "", "0.4", scope="agentgateway.access", service="krateo-gateway", tenant="", status="priced"),
+    # In window 09:55, with model tokens: unpriced, and missing, with no cost (the gateway leaves cost_usd out); one `unpriced` that still
+    # carries a cost (the status wins). None may bill: the positive control is acme-user's 10:00 record, in the same run.
+    line(W("09:56", 30), "acme-user", None, scope="agentgateway.access", service="krateo-gateway", tenant="acme", status="missing", tokens={"tokens_in": "9"}),
+    line(W("09:56", 40), "acme-user", None, scope="agentgateway.access", service="krateo-gateway", tenant="acme", status="unpriced", tokens={"tokens_in": "4"}),
+    line(W("09:56", 50), "acme-user", "0.3", scope="agentgateway.access", service="krateo-gateway", tenant="acme", status="unpriced", tokens={"tokens_in": "6"}),
 ]
 # one owner-less window by itself, on another day: a pass over it has nothing to post
 LONELY_NOW = LONELY_DAY + 10 * 3600 + 7 * 60 + 30
@@ -157,8 +174,12 @@ LONELY = time.strftime("%Y-%m-%d ", time.gmtime(LONELY_DAY))
 ROWS += [line(f"{LONELY}10:01:10.000000000", "", "0.4"), line(f"{LONELY}10:02:10.000000000", None, "0.6")]
 
 
-def rec(tenant, ws, qty, blueprint="_gateway", org="default"):
-    return {"org": org, "tenant": tenant, "blueprint": blueprint, "metric": "llm_cost_usd", "quantity": qty, "unit": "USD",
+def rec(tenant, ws, qty, blueprint="_gateway", org="default", res=None):
+    """res: the instance (resourceId); None for an agent-gateway record, which leaves the field out."""
+    r = {"org": org, "tenant": tenant, "blueprint": blueprint}
+    if res:
+        r["resourceId"] = res
+    return {**r, "metric": "llm_cost_usd", "quantity": qty, "unit": "USD",
             "windowStart": iso(ws), "windowEnd": iso(ws + 300), "source": "gateway"}
 
 
@@ -173,9 +194,11 @@ def body(recs):
 
 T = BASE_DAY + 9 * 3600 + 35 * 60
 EXPECT = [rec("bob", T, 2), rec("dave", T + 300, 0.48), rec('o"wner é', T + 900, 0.5), rec("alice", T + 1200, 0.25),
-          rec("alice", T + 1500, 0.35), rec("bob", T + 1500, 1.5)]
-EXPECT_NEXT = [rec("dave", T + 300, 0.48), rec('o"wner é', T + 900, 0.5), rec("alice", T + 1200, 0.25), rec("alice", T + 1500, 0.35),
-               rec("bob", T + 1500, 1.5), rec("alice", T + 1800, 5)]
+          rec("acme-user", T + 1500, 0.002, res="acme"), rec("alice", T + 1500, 0.35), rec("bob", T + 1500, 1.5),
+          rec("multi-user", T + 1500, 0.25, res="tenant-a"), rec("multi-user", T + 1500, 0.5, res="tenant-b")]
+EXPECT_NEXT = [rec("dave", T + 300, 0.48), rec('o"wner é', T + 900, 0.5), rec("alice", T + 1200, 0.25),
+               rec("acme-user", T + 1500, 0.002, res="acme"), rec("alice", T + 1500, 0.35), rec("bob", T + 1500, 1.5),
+               rec("multi-user", T + 1500, 0.25, res="tenant-a"), rec("multi-user", T + 1500, 0.5, res="tenant-b"), rec("alice", T + 1800, 5)]
 
 
 def main():
@@ -382,8 +405,9 @@ def main():
         check(ok and "DEFINER = llm_usage_ddl SQL SECURITY DEFINER" in flat and "DEFINER = default" not in flat,
               "[ch] the view is DEFINER = llm_usage_ddl SQL SECURITY DEFINER (not default)")
         print("     " + flat[:420])
-        check(ok and "TimestampTime" in flat and "owner" in flat and "cost_usd" in flat and "input_tokens" in flat and "TraceId" in flat and "SpanId" in flat and "Body" not in flat.split("AS SELECT")[-1].split("FROM")[0],
-              "[ch] the view selects TimestampTime, owner, cost_usd, input_tokens, TraceId, SpanId and nothing else")
+        check(ok and all(c in flat for c in ("TimestampTime", "owner", "tenant", "cost_usd", "cost_status", "input_tokens", "TraceId", "SpanId")) and "Body" not in flat.split("AS SELECT")[-1].split("FROM")[0]
+              and "krateo-gateway\\'" in flat,
+              "[ch] the view selects TimestampTime, owner, tenant, cost_usd, cost_status, input_tokens, TraceId, SpanId and nothing else, and reads the public route's Gateway")
 
         # An upgrade from writer 0.1.0: the view has its old three-column shape. The new initContainer replaces it by itself
         # (CREATE OR REPLACE VIEW, which needs DROP VIEW on llm_usage.*), and the writer's grant on the view still holds.
@@ -442,7 +466,7 @@ def main():
         u, k = "llm_usage_writer", pws["llm_usage_writer"]
         check(ch(port, "SHOW GRANTS", u, k) == (True, "GRANT SELECT ON llm_usage.gateway_cost TO llm_usage_writer"),
               "[ch] llm_usage_writer: SHOW GRANTS is exactly one line, SELECT on llm_usage.gateway_cost")
-        priced = [r for r in ROWS if r["ServiceName"] in ("krateo-agent-gateway", "krateo-agent-gateway-platform")
+        priced = [r for r in ROWS if r["ServiceName"] in ("krateo-agent-gateway", "krateo-agent-gateway-platform", "krateo-gateway")
                   and r["ScopeName"] in ("request", "agentgateway.access")
                   and any(r["LogAttributes"].get(k) for k in ("cost_usd", "tokens_in", "gen_ai.usage.input_tokens"))]
         check(ch(port, "SELECT count() FROM llm_usage.gateway_cost", u, k) == (True, str(len(priced))),
@@ -452,10 +476,14 @@ def main():
         # then the negatives: the stdout-style rows (empty scope, other scope) with forged owner and cost, on both gateway names.
         check(ch(port, "SELECT count() FROM llm_usage.gateway_cost WHERE owner = 'alice'", u, k)[1] not in ("0", ""),
               "[ch] CONTROL: the view holds alice's lines (scope request and agentgateway.access), so the guard below is tested against a live view")
-        check(ch(port, "SELECT count() FROM default.otel_logs WHERE LogAttributes['owner'] = 'mallory'") == (True, "3"),
-              "[ch] the forged rows are in otel_logs (3, as the admin sees them)")
+        check(ch(port, "SELECT count() FROM default.otel_logs WHERE LogAttributes['owner'] = 'mallory'") == (True, "4"),
+              "[ch] the forged rows are in otel_logs (4, as the admin sees them, one of them under the public route's krateo-gateway)")
         check(ch(port, "SELECT count() FROM llm_usage.gateway_cost WHERE owner = 'mallory'", u, k) == (True, "0"),
-              "the view holds none of the stdout-style rows (empty scope, another scope) even with owner and cost_usd forged in: they cannot bill")
+              "the view holds none of the stdout-style rows (empty scope, another scope; both agent gateways and krateo-gateway) even with owner and cost_usd forged in: they cannot bill")
+        # The new columns are map subscripts of LogAttributes, read with optimize_functions_to_subcolumns = 0 like owner: the reader sees
+        # them through the view, and the DDL user's column grant covers them.
+        check(ch(port, "SELECT owner, tenant, cost_usd, cost_status FROM llm_usage.gateway_cost WHERE owner = 'acme-user' AND cost_usd = '0.002'", u, k) == (True, "acme-user\tacme\t0.002\tpriced"),
+              "[ch] CONTROL: the reader reads tenant and cost_status through the view, for a krateo-gateway row (acme-user, acme, 0.002, priced)")
         ch(port, "SYSTEM FLUSH LOGS")  # system.query_log is created on the first flush; without it the refusal below would be UNKNOWN_TABLE (60), not ACCESS_DENIED
         for sql, want, what in (
                 ("SELECT count() FROM default.otel_logs", (False, "497"), "count() on default.otel_logs"),
@@ -482,7 +510,7 @@ def main():
         reqs = requests_seen()
         check(rc == 0 and len(reqs) == 1, f"pass 1: exit 0, one POST (exit {rc}, {len(reqs)} requests)")
         r0 = reqs[0] if reqs else {}
-        check(r0.get("body") == body(EXPECT), "pass 1: the body is exactly the 6 expected records, one array, in this order")
+        check(r0.get("body") == body(EXPECT), "pass 1: the body is exactly the 9 expected records, one array, in this order")
         if r0.get("body") != body(EXPECT):
             g, w = str(r0.get("body")), body(EXPECT)
             i = next((i for i, (a, b) in enumerate(zip(g, w)) if a != b), min(len(g), len(w)))
@@ -491,9 +519,24 @@ def main():
         check(r0.get("authorization") == "Bearer tok-1" and r0.get("content_type") == "application/json",
               "pass 1: Authorization: Bearer <token file>, Content-Type: application/json")
         parsed = json.loads(r0.get("body") or "[]")
-        check(all(set(r) == {"org", "tenant", "blueprint", "metric", "quantity", "unit", "windowStart", "windowEnd", "source"}
-                  for r in parsed) and not any("recordId" in r or "record_id" in r for r in parsed),
-              "pass 1: no record id; fields org, tenant, blueprint, metric, quantity, unit, windowStart, windowEnd, source")
+        base_fields = {"org", "tenant", "blueprint", "metric", "quantity", "unit", "windowStart", "windowEnd", "source"}
+        check(all(set(r) in (base_fields, base_fields | {"resourceId"}) for r in parsed) and not any("recordId" in r or "record_id" in r for r in parsed),
+              "pass 1: no record id; fields org, tenant, blueprint, metric, quantity, unit, windowStart, windowEnd, source, and resourceId only on a record that has an instance")
+        with_res = [r for r in parsed if "resourceId" in r]
+        check(len(with_res) == 3 and all(r["resourceId"] != "" for r in with_res) and not any(r.get("resourceId") == "" for r in parsed)
+              and all(("resourceId" in r) == (r["tenant"] in ("acme-user", "multi-user")) for r in parsed),
+              "pass 1: the public route's three records carry resourceId (their tenant), every agent-gateway record leaves the field out (never an empty one)")
+        ar = {(r["tenant"], r.get("resourceId", "")): r for r in parsed if r["windowStart"] == iso(T + 1500)}
+        check(ar.get(("acme-user", "acme"), {}).get("quantity") == 0.002 and ar.get(("acme-user", "acme"), {}).get("tenant") == "acme-user",
+              "pass 1: a krateo-gateway row (agentgateway.access, owner acme-user, tenant acme, cost 0.002, priced) bills to tenant=owner with resourceId=tenant")
+        check(set(k for k in ar if k[0] == "multi-user") == {("multi-user", "tenant-a"), ("multi-user", "tenant-b")}
+              and ar[("multi-user", "tenant-a")]["quantity"] == 0.25 and ar[("multi-user", "tenant-b")]["quantity"] == 0.5,
+              "pass 1: one owner on two instances is two records, same owner, different resourceId, each with its own sum")
+        check(ar.get(("alice", ""), {}).get("quantity") == 0.35 and ar.get(("bob", ""), {}).get("quantity") == 1.5,
+              "pass 1: REGRESSION: the agent-gateway rows (no tenant) bill as before, no resourceId")
+        check(not any(r["tenant"] in ("mallory", "evil") or r.get("resourceId") == "evil" for r in parsed)
+              and not any(r["tenant"] == "acme-user" and r["windowStart"] == iso(T + 1200) for r in parsed),
+              "pass 1: the forged stdout-style rows (krateo-gateway, no scope) and the unpriced/missing rows of 09:55 are in no record")
         by = {(r["tenant"], r["windowStart"]): r["quantity"] for r in parsed}
         check(by.get(("alice", iso(T + 1500))) == 0.35 and by.get(("bob", iso(T + 1500))) == 1.5 and by.get(("alice", iso(T + 1200))) == 0.25,
               "pass 1: sums per owner per window (alice 0.1+0.2+0.05 = 0.35, bob 1.5, alice's 09:55 line 0.25 without the three unusable ones)")
@@ -505,32 +548,34 @@ def main():
         check(all(not l.get("unparsed") and {"time", "level", "msg"} <= set(l) for l in logs) and not err.strip(),
               f"pass 1: every stdout line is a JSON log line with time, level, msg; stderr empty ({err.strip()[:100]!r})")
         un = [l for l in logs if l.get("msg") == "unattributable"]
-        check(len(un) == 1 and un[0].get("window_start") == iso(T + 1500) and un[0].get("lines") == 2 and un[0].get("cost_usd") == 1
-              and un[0].get("level") == "warn", f"pass 1: the 2 owner-less lines of 10:00 are counted and logged as unattributable ({un})")
+        check(len(un) == 1 and un[0].get("window_start") == iso(T + 1500) and un[0].get("lines") == 3 and un[0].get("cost_usd") == 1.4
+              and un[0].get("level") == "warn", f"pass 1: the 3 owner-less lines of 10:00 (two with no owner, one JWT call on krateo-gateway) are counted and logged as unattributable ({un})")
         bad = [l for l in logs if l.get("msg") == "unusable cost"]
         check(len(bad) == 1 and bad[0].get("window_start") == iso(T + 1200) and bad[0].get("lines") == 3,
               f"pass 1: the 3 unusable costs of 09:55 are counted and logged ({bad})")
         zero = [l for l in logs if l.get("msg") == "unpriced"]
-        check(len(zero) == 1 and zero[0].get("window_start") == iso(T + 1200) and zero[0].get("lines") == 3 and zero[0].get("level") == "warn"
-              and zero[0].get("reason") == "cost_usd 0 means the model was not priced",
-              f"pass 1: the 3 token-bearing 0-or-absent-cost lines of 09:55 are warned as unpriced, not as unusable, and not in a record; the 2 refusals (0, no tokens) are not warned ({zero})")
+        check(len(zero) == 1 and zero[0].get("window_start") == iso(T + 1200) and zero[0].get("lines") == 6 and zero[0].get("level") == "warn"
+              and zero[0].get("reason") == "cost_usd 0 means the model was not priced"
+              and zero[0].get("cost_status_unpriced") == 2 and zero[0].get("cost_status_missing") == 1,
+              f"pass 1: the 3 token-bearing 0-or-absent-cost lines of 09:55 and the 3 krateo-gateway lines with cost_status unpriced (2, one of them with a cost) or missing (1) are warned as unpriced with the status counts, not as unusable, and not in a record; the 2 refusals (0, no tokens) are not warned ({zero})")
         dups = [l for l in logs if l.get("msg") == "duplicate lines"]
         check(len(dups) == 1 and dups[0].get("window_start") == iso(T + 300) and dups[0].get("lines") == 1 and dups[0].get("level") == "warn"
               and dups[0].get("reason") == "same TraceId and SpanId",
               f"pass 1: the one repeated (TraceId, SpanId) of 09:40 is posted once and logged as 1 duplicate line; the id-less pair and the SpanId-less pair both count (dave 0.48) ({dups})")
         done = [l for l in logs if l.get("msg") == "posted"]
-        # Expected counts, derived from the fixture lines in the 6 windows 09:35-10:05 (23 lines in range; the 2 of
+        # Expected counts, derived from the fixture lines in the 6 windows 09:35-10:05 (30 lines in range; the 2 of
         # 10:05, the older ones, another service and the empty-cost rows are not in the view or the range):
-        #   records 6: bob 09:35, dave 09:40, o"wner 09:50, alice 09:55, alice 10:00, bob 10:00.
-        #   unattributable 2: the two 10:00 lines with an empty or missing owner and a usable cost (0.7, 0.3).
-        #   unpriced 3 (09:55): alice cost "0" + tokens_in 12; owner-less cost "0.0" + gen_ai.usage.input_tokens 5;
-        #                       alice with no cost + tokens_in 7.
+        #   records 9: bob 09:35, dave 09:40, o"wner 09:50, alice 09:55, then 10:00: acme-user/acme, alice, bob, multi-user/tenant-a, multi-user/tenant-b.
+        #   unattributable 3: the 10:00 lines with an empty or missing owner and a usable cost (0.7, 0.3) and the krateo-gateway JWT call (0.4).
+        #   unpriced 6 (09:55): alice cost "0" + tokens_in 12; owner-less cost "0.0" + gen_ai.usage.input_tokens 5;
+        #                       alice with no cost + tokens_in 7; and three krateo-gateway lines with tokens and cost_status
+        #                       missing, unpriced, unpriced (the last with a cost of 0.3: the status wins).
         #   not_model_call 2 (09:55): alice cost "0" with no tokens; alice cost "0" with tokens_in "0" (not > 0).
         #   unusable 3 (09:55): "abc", "-1", "nan".
         #   duplicates 1 (09:40): the second line of the pair with TraceId t1 and SpanId s1; the two id-less 0.01 lines
         #                         and the two lines with TraceId t2 and no SpanId are not merged.
-        check(len(done) == 1 and done[0].get("unpriced_lines") == 3 and done[0].get("not_model_call_lines") == 2 and done[0].get("unusable_cost_lines") == 3 and done[0].get("duplicate_lines") == 1 and done[0].get("lines") == 23 and done[0].get("records") == 6 and done[0].get("unattributable_lines") == 2 and done[0].get("http_status") == 202,
-              f"pass 1: 'posted' says 6 records, 2 unattributable lines, 202 ({done})")
+        check(len(done) == 1 and done[0].get("unpriced_lines") == 6 and done[0].get("not_model_call_lines") == 2 and done[0].get("unusable_cost_lines") == 3 and done[0].get("duplicate_lines") == 1 and done[0].get("lines") == 30 and done[0].get("records") == 9 and done[0].get("unattributable_lines") == 3 and done[0].get("http_status") == 202,
+              f"pass 1: 'posted' says 9 records, 3 unattributable lines, 6 unpriced, 202 ({done})")
 
         rc, logs, err = run_writer()
         reqs2 = requests_seen()
@@ -601,14 +646,17 @@ def main():
         def ledger():
             return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{fake_port}/ledger", timeout=5).read())
         before = ledger()
-        check(len(before) == 7 and len({r["windowStart"] + r["tenant"] for r in before.values()}) == 7,
-              f"the ledger holds one record per (owner, window) over all passes so far, none twice ({len(before)})")
+        check(len(before) == 10 and len({(r["windowStart"], r["tenant"], r.get("resourceId", "")) for r in before.values()}) == 10,
+              f"the ledger holds one record per (owner, instance, window) over all passes so far, none twice ({len(before)})")
         check(ch(port, "INSERT INTO default.otel_logs (Timestamp, ServiceName, ScopeName, SeverityText, Body, LogAttributes, TraceId, SpanId) FORMAT JSONEachRow\n"
                  + json.dumps(line(W("10:03", 30), "alice", "1.0")))[0], "[ch] (setup) a late line for alice in 10:00")
         set_scenario(validate=True)
         rc, logs, err = run_writer()
         after = ledger()
         mine = {i: r for i, r in after.items() if r["tenant"] == "alice" and r["windowStart"] == iso(T + 1500)}
+        two = {i: r for i, r in after.items() if r["tenant"] == "multi-user" and r["windowStart"] == iso(T + 1500)}
+        check(len(two) == 2 and {r.get("resourceId") for r in two.values()} == {"tenant-a", "tenant-b"},
+              "the ledger keeps one owner's two instances as two records (the id includes resourceId); re-sent over several passes they were replaced, not added")
         check(rc == 0 and len(after) == len(before) and len(mine) == 1 and next(iter(mine.values()))["quantity"] == 1.35,
               f"a late line corrects its window: same ids, alice 10:00 is now 1.35, nothing added ({len(before)} -> {len(after)})")
         # The id includes the source: the same window under another source is a different record, not a replacement.

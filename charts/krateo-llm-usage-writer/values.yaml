@@ -22,22 +22,28 @@ clickhouse:
     name: clickhouse-llm-usage-ddl-credentials
     usernameKey: username
     passwordKey: password
-  # The view the job reads: the gateway's priced lines, columns TimestampTime, owner, cost_usd, input_tokens, TraceId, SpanId.
+  # The view the job reads: the gateway's priced lines, columns TimestampTime, owner, tenant, cost_usd, cost_status,
+  # input_tokens, TraceId, SpanId.
   view: llm_usage.gateway_cost
 
 # The access-log lines the view exposes: the ServiceName values in otel_logs of the gateways whose spend is counted
 # (ServiceName IN (...)). agentgateway's ServiceName is the name of the Gateway that served the call, so the internal
-# (JWT) gateway and the public (API-key) gateway are two names. Used when the view is created; every pass re-creates it
+# (JWT) gateway, the public (API-key) gateway and, in attach mode, the Gateway that serves the public LLM route
+# (krateo-gateway) are three names. Used when the view is created; every pass re-creates it
 # (CREATE OR REPLACE), so a view from an older chart version is replaced. Attribution stays by LogAttributes['owner'].
+# On every gateway owner and tenant come ONLY from the client API key's metadata: a JWT call has owner '' and is never
+# posted. The view also exposes `tenant` (the key's tenant, the instance name) and `cost_status` (priced, unpriced or missing).
 # The 0.1.x key `gateway.serviceName` is gone: the schema refuses it (use serviceNames).
 gateway:
   serviceNames:
     - krateo-agent-gateway
     - krateo-agent-gateway-platform
+    - krateo-gateway
 
 showback:
   # Target: showback >= 0.4.0, which derives the record id from (source, org, tenant, blueprint, resourceId, metric,
-  # windowStart), so a window sent again replaces its record. The job sends no recordId.
+  # windowStart), so a window sent again replaces its record. The job sends no recordId. Its `tenant` is the owner; its
+  # `resourceId` is the line's tenant (the instance name) and is left out of the record when the line has none.
   # The ingest endpoint is <url>/v1/usage. Required when enabled.
   url: http://showback.krateo-system.svc:8080
   # showback's `org` field, required by showback: the platform install's org.
@@ -46,7 +52,7 @@ showback:
   audience: showback
   tokenExpirationSeconds: 3600
 
-# The record. showback derives the id (see above), so none is sent. `blueprint`, `metric` and `unit` are FIXED (the schema
+# The record (one per owner, instance and window). showback derives the id (see above), so none is sent. `blueprint`, `metric` and `unit` are FIXED (the schema
 # accepts only these values): showback rates a record against the price-list entry gateway-llm-v1, which matches blueprint
 # `_gateway`, metric `llm_cost_usd` and unit `USD` exactly, and a record with any other value is never rated (the ledger
 # reads 0 and the credit cap never acts), so an override fails the render. `source` may differ.

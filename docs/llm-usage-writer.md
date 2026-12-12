@@ -15,13 +15,15 @@ It is off by default (`enabled: false`), needs `krateo-observability` >= 0.1.83 
 
 ## Contract
 
-Source: `default.otel_logs`, the lines whose `ServiceName` is one of the gateways in `gateway.serviceNames`, by default `krateo-agent-gateway` (internal, JWT) and `krateo-agent-gateway-platform` (public, API key). agentgateway's `ServiceName` is the name of the Gateway that served the call, so spend through the public door only appears under the second name. Who pays is still decided by `LogAttributes['owner']`. Two access-log fields are
-used, both arrive as strings in `LogAttributes`:
+Source: `default.otel_logs`, the lines whose `ServiceName` is one of the gateways in `gateway.serviceNames`, by default `krateo-agent-gateway` (internal, JWT), `krateo-agent-gateway-platform` (public agent door, API key) and `krateo-gateway` (the Gateway that serves the PUBLIC LLM route in attach mode). agentgateway's `ServiceName` is the name of the Gateway that served the call, so spend through each door appears under its own name. Who pays is still decided by `LogAttributes['owner']`, and on every gateway owner and tenant come only from the client API key's metadata: a JWT call has owner `''`, stays unattributable and is never posted. These access-log fields are
+used, all arrive as strings in `LogAttributes`:
 
 | field | meaning |
 |---|---|
 | `cost_usd` | the request's cost, priced only when the gateway's model catalog is on; a line without it is not priced and is not read |
 | `owner` | the API key's owner, the tenant user; added by the gateway policies next to the existing `tenant` field with the expression `has(apiKey.owner) ? apiKey.owner : ""` |
+| `tenant` | the API key's tenant, the instance name; empty on the agent gateways and on JWT calls |
+| `cost_status` | `priced`, `unpriced` or `missing`; absent on an older proxy |
 
 A cost is usable when `toFloat64OrNull` gives a finite number greater than 0. A cost of 0 or none on a line that has model
 tokens (`tokens_in`, the chart's own access-log field, or `gen_ai.usage.input_tokens`, greater than 0) means the model was
@@ -29,7 +31,7 @@ not priced (the gateway prices a model outside its cost catalog at 0 with no err
 window as `unpriced` in the log (a `warn` line, reason "cost_usd 0 means the model was not priced") and never posted. A 0
 or no cost on a line WITHOUT tokens is not a model call (a request refused before any model, such as a 403, carries
 `cost_usd` "0" as a true zero): it is not posted and not warned, and is counted as `not_model_call_lines` in the summary.
-Anything else (text, `nan`, a negative) is counted as `unusable cost` and never summed. The view lets a line through when it
+A line with model tokens whose `cost_status` is `unpriced` or `missing` is unpriced in the same way, whatever its `cost_usd` says (the gateway leaves `cost_usd` out when it could not price): counted and logged as `unpriced` (the line also carries `cost_status_unpriced` and `cost_status_missing`) and never posted. A line with `cost_status` `priced` and a cost greater than 0 posts as before, and a line with no `cost_status` keeps the rule above. Anything else (text, `nan`, a negative) is counted as `unusable cost` and never summed. The view lets a line through when it
 has a `cost_usd` or a token attribute, so an unpriced line with no cost at all is visible to the job.
 
 Each gateway call counts once. The view exposes `TraceId` and `SpanId`, and rows with the same non-empty pair count once per
@@ -37,16 +39,17 @@ read range (the earliest), so an at-least-once OTLP export retry cannot bill a c
 `SpanId` is never merged with another. Dropped rows are logged per window as `duplicate lines` (reason "same TraceId and
 SpanId") and totalled as `duplicate_lines` in `posted`. The initContainer runs `CREATE OR REPLACE VIEW` (the DDL user holds `DROP VIEW` on `llm_usage.*` and nowhere else), so a view made by chart 0.1.0 is replaced by the next pass with no manual step.
 
-One record per (owner, 5-minute window), all of a pass in one JSON array:
+One record per (owner, tenant, 5-minute window), all of a pass in one JSON array. A public-route record carries the line's tenant as `resourceId`; an agent-gateway record has no tenant and leaves the field out:
 
 ```json
-[{"org":"default","tenant":"alice","blueprint":"_gateway","metric":"llm_cost_usd","quantity":0.35,"unit":"USD","windowStart":"2026-12-05T10:00:00Z","windowEnd":"2026-12-05T10:05:00Z","source":"gateway"}]
+[{"org":"default","tenant":"alice","blueprint":"_gateway","metric":"llm_cost_usd","quantity":0.35,"unit":"USD","windowStart":"2026-12-05T10:00:00Z","windowEnd":"2026-12-05T10:05:00Z","source":"gateway"},
+ {"org":"default","tenant":"acme-user","blueprint":"_gateway","resourceId":"acme","metric":"llm_cost_usd","quantity":0.002,"unit":"USD","windowStart":"2026-12-05T10:00:00Z","windowEnd":"2026-12-05T10:05:00Z","source":"gateway"}]
 ```
 
-- `tenant` is the owner value; `quantity` is the sum of `cost_usd` over the owner's usable lines in the window
+- `tenant` is the owner value (the ledger key, unchanged); `resourceId` is the line's tenant, so one owner's spend on two instances is two records. The field is omitted when the tenant is empty: showback derives the id from an omitted and an empty `resourceId` identically, so omitting keeps every agent-gateway record exactly what it was. `quantity` is the sum of `cost_usd` over the owner's usable lines in the window
   (rounded to 12 decimals); windows are 5-minute UTC boundaries.
 - There is **no `recordId`**: showback >= 0.4.0 derives it from (source, org, tenant, blueprint, resourceId, metric,
-  windowStart), so sending a window again replaces its record. Under 0.3.0 the derived id leaves the source out.
+  windowStart), so sending a window again replaces its record, per (owner, tenant, window). Under 0.3.0 the derived id leaves the source out.
 - `blueprint` is `_gateway`, `metric` is `llm_cost_usd` and `unit` is `USD`: all three are fixed by the chart's schema (an override fails the render), because showback's price list (`gateway-llm-v1`) matches them exactly and never rates a record with another value. (`record.blueprint`, never empty: showback refuses an empty one and reserves names that start
   with `_`; `_platform` and `_unattributed` are taken). `org` is `showback.org`, default `default`, the platform install's org.
 - The field names are showback's (`internal/store/types.go`, which rejects a field it does not know).
@@ -95,11 +98,12 @@ Secret is mounted in that container alone; the main container has the reader's o
 
 ```sql
 CREATE OR REPLACE VIEW llm_usage.gateway_cost DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
-SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['cost_usd'] AS cost_usd,
+SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['tenant'] AS tenant, LogAttributes['cost_usd'] AS cost_usd,
+       LogAttributes['cost_status'] AS cost_status,
        if(LogAttributes['tokens_in'] != '', LogAttributes['tokens_in'], LogAttributes['gen_ai.usage.input_tokens']) AS input_tokens,
        TraceId, SpanId
 FROM default.otel_logs
-WHERE ServiceName IN ('krateo-agent-gateway','krateo-agent-gateway-platform') AND ScopeName IN ('request', 'agentgateway.access') AND (LogAttributes['cost_usd'] != '' OR LogAttributes['tokens_in'] != '' OR LogAttributes['gen_ai.usage.input_tokens'] != '')
+WHERE ServiceName IN ('krateo-agent-gateway','krateo-agent-gateway-platform','krateo-gateway') AND ScopeName IN ('request', 'agentgateway.access') AND (LogAttributes['cost_usd'] != '' OR LogAttributes['tokens_in'] != '' OR LogAttributes['gen_ai.usage.input_tokens'] != '')
 SETTINGS optimize_functions_to_subcolumns = 0
 ```
 
@@ -111,7 +115,7 @@ gateway under the same service name, and the node collectors ship its stdout int
 attributes. The scope is not a defence against someone who can send OTLP to the host collector and write the scope themselves;
 that path is closed by network policy, not by this view.
 
-The setting is needed: with it on, ClickHouse reads `LogAttributes['owner']` as a subcolumn, which the column-level grant on `LogAttributes` does not cover.
+The setting is needed: with it on, ClickHouse reads `LogAttributes['owner']` as a subcolumn, which the column-level grant on `LogAttributes` does not cover. `tenant` and `cost_status` are read the same way, so the grant is unchanged.
 
 so the writer sees six columns of the gateway's priced lines and nothing else; the view reads with its definer's rights,
 and the definer is the dedicated `llm_usage_ddl`, not `default`. The `llm_usage` database is created at ClickHouse start
