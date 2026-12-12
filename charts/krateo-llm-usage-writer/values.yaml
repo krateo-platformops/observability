@@ -16,13 +16,13 @@ clickhouse:
     usernameKey: username
     passwordKey: password
   # krateo-observability's `llm_usage_ddl` user (0.1.83): the view's DEFINER, with CREATE VIEW on llm_usage.* and
-  # SELECT on five columns of otel_logs. The initContainer creates the view as it; its Secret is mounted in that
+  # SELECT on six columns of otel_logs. The initContainer creates the view as it; its Secret is mounted in that
   # container only, never in the one that talks to showback.
   ddlCredentialsSecret:
     name: clickhouse-llm-usage-ddl-credentials
     usernameKey: username
     passwordKey: password
-  # The view the job reads: the gateway's priced lines, five columns (TimestampTime, owner, cost_usd, TraceId, SpanId).
+  # The view the job reads: the gateway's priced lines, columns TimestampTime, owner, cost_usd, input_tokens, TraceId, SpanId.
   view: llm_usage.gateway_cost
 
 # The access-log lines the view exposes: the ServiceName values in otel_logs of the gateways whose spend is counted

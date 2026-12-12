@@ -302,6 +302,14 @@ tests:
       - matchRegex:
           path: data["run.sh"]
           pattern: 'log warn "duplicate lines" .*same TraceId and SpanId'
+  - it: the view admits only OTLP access-log rows (ScopeName request or agentgateway.access) next to the gateway ServiceNames
+    set:
+      enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["ddl.sh"]
+          pattern: "WHERE ServiceName IN \\(\\$GATEWAY_SERVICES\\)\\s+AND ScopeName IN \\('request', 'agentgateway.access'\\)"
   - it: refuses enabled without a showback.url
     set:
       enabled: true

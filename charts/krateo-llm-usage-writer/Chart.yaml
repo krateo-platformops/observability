@@ -39,7 +39,13 @@ type: application
 # ServiceName is the name of the Gateway that served the call, and API-key spend arrives through the -platform gateway, whose
 # rows carry that other name; with one name they were never billed. Attribution is unchanged (LogAttributes['owner']). Values
 # change: the old key `gateway.serviceName` is removed and the schema refuses it (additionalProperties false), so a values file that still sets it fails the render instead of being ignored.
-version: 0.1.4
+# 0.1.5: the view counts only OTLP access-log rows: it adds `ScopeName IN ('request', 'agentgateway.access')` to its WHERE. The same
+# ServiceName also reaches otel_logs from a tenant child's gateway through the nodes' stdout collection, as a row with no scope and
+# no attributes of its own; with the scope required, that stream can never bill, even if an attribute were forged into it. Every
+# real billed row has one of the two scopes (the host collector's logs/gateway pipeline admits no other). The ClickHouse user
+# llm_usage_ddl must be able to read ScopeName: requires krateo-observability >= 0.1.100 (below it the view cannot be replaced,
+# the pass fails with ACCESS_DENIED and the previous view stays in place).
+version: 0.1.5
 keywords:
   - llm
   - usage
@@ -51,5 +57,5 @@ sources:
 annotations:
   krateo.io/images: |
     clickhouse/clickhouse-server:26.8-alpine
-  krateo.io/requires-krateo-observability: ">= 0.1.86"
-  krateo.io/requires-krateo-observability-reason: "Below 0.1.86 the ClickHouse user llm_usage_ddl (created in 0.1.83) cannot read the columns TraceId and SpanId of otel_logs, so the view the CronJob needs cannot be created."
+  krateo.io/requires-krateo-observability: ">= 0.1.100"
+  krateo.io/requires-krateo-observability-reason: "Below 0.1.100 the ClickHouse user llm_usage_ddl cannot read the column ScopeName of otel_logs (and below 0.1.86 not TraceId and SpanId either), so the view the CronJob needs cannot be created."

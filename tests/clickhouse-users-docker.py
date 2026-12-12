@@ -141,7 +141,7 @@ USERS = {
     # The view's definer, and the only user that creates it (the writer chart's initContainer): CREATE VIEW in llm_usage and
     # SELECT on five columns of otel_logs. One statement.
     "llm_usage_ddl": ("CLICKHOUSE_USER_LLM_USAGE_DDL_SHA256", "clickhouse-llm-usage-ddl-credentials", "default",
-                      {"llm_usage.*": "CREATE VIEW, DROP VIEW", "default.otel_logs": "SELECT(TimestampTime, ServiceName, LogAttributes, TraceId, SpanId)"}),
+                      {"llm_usage.*": "CREATE VIEW, DROP VIEW", "default.otel_logs": "SELECT(TimestampTime, ServiceName, ScopeName, LogAttributes, TraceId, SpanId)"}),
     # The showback service's own user (0.1.84), in place of `default`. One statement; SYSTEM RELOAD DICTIONARY is ON *.* because
     # ClickHouse refuses it on a database (INVALID_GRANT, proven in check_showback_app). check_showback_app proves what it can do.
     "showback_app": ("CLICKHOUSE_USER_SHOWBACK_APP_SHA256", "clickhouse-showback-credentials", "default",

@@ -1686,14 +1686,14 @@ clickstack:
               # llm_usage_ddl: the DEFINER of that view (0.1.83), and the only user that creates it: the initContainer
               # of krateo-llm-usage-writer's CronJob runs CREATE OR REPLACE VIEW as it, with this user's Secret
               # mounted in that container alone. ONE grant statement: CREATE VIEW and DROP VIEW in the llm_usage database and SELECT on
-              # five COLUMNS of otel_logs (0.1.86 adds TraceId and SpanId, the call's identity), the ones the view reads, so a view that reads another column is refused. The
+              # six COLUMNS of otel_logs (0.1.86 adds TraceId and SpanId, the call's identity; 0.1.100 adds ScopeName, which the view's guard reads), the ones the view reads, so a view that reads another column is refused. The
               # view is `DEFINER = CURRENT_USER SQL SECURITY DEFINER`: the definer is this user, not `default`.
               llm_usage_ddl:
                 password_sha256_hex:
                   "@from_env": CLICKHOUSE_USER_LLM_USAGE_DDL_SHA256
                 profile: default
                 grants:
-                  - query: "GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, LogAttributes, TraceId, SpanId) ON default.otel_logs"
+                  - query: "GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, ScopeName, LogAttributes, TraceId, SpanId) ON default.otel_logs"
               # showback_app: the showback service's own user (0.1.84), so it stops using `default`. ONE grant
               # statement. Everything is on the showback database (showback.*) except SYSTEM RELOAD DICTIONARY, which
               # is ON *.* because ClickHouse accepts it only globally (a grant ON showback.* is refused with
