@@ -25,6 +25,8 @@ from that one file; everything else still counts.
                     not count; without the exclusion the routine line DOES count (the test sees the bug it fixes);
                     the same message text from another file or from another service still counts (the exclusion is
                     the one message of the one file)
+   netd            GKE's netd Pod-object dump (netlink_metrics.go, "pods are:") must not count; a netd line with a
+                   real x509 expiry error must; the dump text from another service must (the exclusion is netd's)
 
 Run: python3 tests/certificate-expiry-alert-docker.py [repo-root]
 Exit 0 = every expectation held, 1 = at least one did not.
@@ -50,11 +52,16 @@ NAME = "sre-certificate-expiry-warning"
 NS = "krateo-system"
 EXCLUSION = ("NOT (positionCaseInsensitive(Body, 'dynamic_source.go') > 0 "
              "AND positionCaseInsensitive(Body, '\"Certificate needs renewal\"') > 0) AND ")
+NETD_EXCLUSION = ("NOT (ServiceName = 'netd' AND positionCaseInsensitive(Body, 'netlink_metrics.go') > 0 "
+                  "AND positionCaseInsensitive(Body, 'pods are:') > 0) AND ")
 WANT = {"threshold": 1, "thresholdType": "above", "interval": "1h"}
 FAILS = 0
 
 ROUTINE = ('I1201 13:01:04.001603       1 dynamic_source.go:147] "Certificate needs renewal" '
            'logger="cert-manager" reason="certificateAboutToExpire"')
+# Synthetic klog line shaped like GKE's netd Pod-object dump; the pod spec is made up.
+NETD_DUMP = ('I1212 11:00:01.895497       1 netlink_metrics.go:199] pods are: map["10.0.0.10":"&Pod{ObjectMeta:{demo-pod demo '
+             'labels:map[app:demo] ... Args:[--tls-certificate-expiry-warning=72h] ...}"]')
 # (case id, ServiceName, Body, telemetry.source, must count)
 CASES = [
     ("routine-webhook", "cert-manager-webhook", ROUTINE, "", False),
@@ -73,6 +80,10 @@ CASES = [
      'I1201 13:01:04.001603       1 other_source.go:10] "Certificate needs renewal" logger="cert-manager" reason="certificateAboutToExpire"', "", True),
     ("same-message-other-service", "payments-api",
      json.dumps({"level": "info", "msg": "\"Certificate needs renewal\" reason=certificateAboutToExpire"}), "", True),
+    ("netd-pod-dump", "netd", NETD_DUMP, "", False),
+    ("netd-own-x509", "netd",
+     'E1212 11:05:00.000000       1 tls.go:50] dial failed: x509: certificate has expired or is not yet valid', "", True),
+    ("other-service-netd-dump-text", "payments-api", NETD_DUMP, "", True),
     ("control-unrelated-info", "cert-manager-webhook",
      'I1201 13:01:05.000000       1 dynamic_source.go:292] "Updated cert-manager TLS certificate" logger="cert-manager" DNSNames=["cert-manager-webhook"]', "", False),
     ("control-other-source", "cert-manager-webhook", ROUTINE, "k8s-events", False),
@@ -102,6 +113,7 @@ def render(root):
     where = spec.get("where", "")
     check("ResourceAttributes['telemetry.source'] = ''" in where, f"{NAME}: the where reads the filelog source")
     check(EXCLUSION in where, f"{NAME}: the where excludes cert-manager's dynamic_source.go \"Certificate needs renewal\" line")
+    check(NETD_EXCLUSION in where, f"{NAME}: the where excludes GKE's netd netlink_metrics.go \"pods are:\" dump")
     return spec
 
 
@@ -161,6 +173,8 @@ def replay(root, spec):
             n = got.get(cid, 0)
             check((n > 0) == must, f"{cid}: {'counts' if n else 'does not count'} ({n} row), "
                                    f"{'must count' if must else 'must NOT count'}")
+        no_netd = counts(port, where.replace(NETD_EXCLUSION, ""))
+        check(no_netd.get("netd-pod-dump", 0) == 1, "control: without the netd exclusion the dump line counts (this test sees the false firing)")
         loose = counts(port, where.replace(EXCLUSION, ""))
         check(loose.get("routine-webhook", 0) == 1 and loose.get("routine-controller", 0) == 1,
               "control: without the exclusion the routine line counts (this test sees the false firing)")

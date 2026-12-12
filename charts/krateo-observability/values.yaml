@@ -753,11 +753,16 @@ defaultAlerts:
     # "Expire", so it fired this rule on a routine renewal. Only that message from that file is excluded: the same
     # file's Error lines ("Failed to generate serving certificate, retrying..."), the certificates controllers' lines
     # and every other service's expiry text still count. A code search of cert-manager found no "Failed to renew" message to key on.
+    # The netd exclusion: GKE's netd (kube-system) periodically logs a dump of every Pod object on the node from
+    # netlink_metrics.go, in klog text: `... netlink_metrics.go:199] pods are: map["10.x.x.x":"&Pod{ObjectMeta:{...`. The dump
+    # carries whole pod specs (labels, env, args), so any pod with "certificate" and "expir..." in its spec made this rule fire
+    # (2,767 rows in 7 days, all from netd). Only a row from ServiceName netd, from netlink_metrics.go, holding "pods are:" is
+    # excluded; a real x509 error netd logged itself, or the same words from any other service, still counts.
     - name: sre-certificate-expiry-warning
       tier: core
       signal: containerLogs
       displayName: Certificate expiry or TLS verification failure
-      where: 'ResourceAttributes[''telemetry.source''] = '''' AND JSONExtractString(Body, ''msg'') != ''Composition drift detected and self-healed'' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND NOT (positionCaseInsensitive(Body, ''dynamic_source.go'') > 0 AND positionCaseInsensitive(Body, ''"Certificate needs renewal"'') > 0) AND ((positionCaseInsensitive(Body, ''certificate'') > 0 AND (positionCaseInsensitive(Body, ''expir'') > 0 OR positionCaseInsensitive(Body, ''has expired'') > 0)) OR positionCaseInsensitive(Body, ''x509: certificate'') > 0)'
+      where: 'ResourceAttributes[''telemetry.source''] = '''' AND JSONExtractString(Body, ''msg'') != ''Composition drift detected and self-healed'' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND NOT (positionCaseInsensitive(Body, ''dynamic_source.go'') > 0 AND positionCaseInsensitive(Body, ''"Certificate needs renewal"'') > 0) AND NOT (ServiceName = ''netd'' AND positionCaseInsensitive(Body, ''netlink_metrics.go'') > 0 AND positionCaseInsensitive(Body, ''pods are:'') > 0) AND ((positionCaseInsensitive(Body, ''certificate'') > 0 AND (positionCaseInsensitive(Body, ''expir'') > 0 OR positionCaseInsensitive(Body, ''has expired'') > 0)) OR positionCaseInsensitive(Body, ''x509: certificate'') > 0)'
       threshold: 1
       thresholdType: above
       interval: 1h
