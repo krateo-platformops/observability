@@ -1,12 +1,14 @@
 name: check-retracted-versions
 
-# retracted-versions.yaml is read by installer's CI to refuse pins on listed versions. A broken entry
+# published-charts.yaml (the charts this repo publishes) must match charts/*/Chart.yaml, so a new chart
+# triggers this check. retracted-versions.yaml is read by installer's CI to refuse pins on listed versions. A broken entry
 # (a chart this repo does not publish, an unpublished version, a replacement that does not exist)
 # would either block installer or silently retract nothing, so every change to it is checked here.
 on:
   pull_request:
     paths:
       - retracted-versions.yaml
+      - published-charts.yaml
       - tests/retracted-versions.py
       - tests/retracted-versions-refusal.py
       - .github/workflows/check-retracted-versions.yaml
@@ -15,6 +17,7 @@ on:
     branches: [main]
     paths:
       - retracted-versions.yaml
+      - published-charts.yaml
       - tests/retracted-versions.py
       - tests/retracted-versions-refusal.py
       - .github/workflows/check-retracted-versions.yaml
@@ -45,5 +48,5 @@ jobs:
       # The refusal cases first: a list naming a chart this repo does not publish must FAIL the check.
       - name: the check refuses a bad list
         run: python3 tests/retracted-versions-refusal.py
-      - name: retracted-versions.yaml
+      - name: retracted-versions.yaml and published-charts.yaml
         run: python3 tests/retracted-versions.py

@@ -9,6 +9,10 @@ registry) against temp copies of the list:
   - an entry that is not semver                                 -> must exit non-zero
   - an empty `retracted: []`                                    -> must exit zero (nothing retracted is fine)
   - the repo's own list                                         -> must exit zero
+  - published-charts.yaml with a chart missing                  -> must exit non-zero, naming the missing chart
+  - published-charts.yaml with an extra chart                   -> must exit non-zero, naming the extra chart
+  - published-charts.yaml out of order                          -> must exit non-zero
+  - the repo's own published-charts.yaml                        -> must exit zero (the default run above)
 
 Run: python3 tests/retracted-versions-refusal.py
 """
@@ -35,11 +39,16 @@ def entry(**kw):
     return e
 
 
-def run(doc):
+def run(doc, pub=None):
     with tempfile.TemporaryDirectory() as d:
         f = pathlib.Path(d) / "retracted-versions.yaml"
         f.write_text(yaml.safe_dump(doc))
-        r = subprocess.run([sys.executable, str(CHECK), "--offline", "--file", str(f)], capture_output=True, text=True)
+        cmd = [sys.executable, str(CHECK), "--offline", "--file", str(f)]
+        if pub is not None:
+            p = pathlib.Path(d) / "published-charts.yaml"
+            p.write_text(yaml.safe_dump({"charts": pub}, sort_keys=False))
+            cmd += ["--published-file", str(p)]
+        r = subprocess.run(cmd, capture_output=True, text=True)
     return r.returncode, r.stdout + r.stderr
 
 
@@ -52,9 +61,17 @@ def main():
         ("empty list", {"retracted": []}, True, None),
         ("the repo's own list", yaml.safe_load((ROOT / "retracted-versions.yaml").read_text()), True, None),
     ]
+    own = yaml.safe_load((ROOT / "retracted-versions.yaml").read_text())
+    pub = published()
+    cases += [
+        ("published list, chart missing", own, False, f"no published chart is missing (missing: ['{pub[0]}'])", pub[1:]),
+        ("published list, extra chart", own, False, "no chart is listed that this repo does not publish (extra: ['zzz-not-ours'])", pub + ["zzz-not-ours"]),
+        ("published list, unsorted", own, False, "charts are sorted", list(reversed(pub))),
+        ("published list, exact", own, True, None, pub),
+    ]
     bad = 0
-    for name, doc, want_pass, needle in cases:
-        rc, out = run(doc)
+    for name, doc, want_pass, needle, *rest in cases:
+        rc, out = run(doc, rest[0] if rest else None)
         ok = (rc == 0) == want_pass and (needle is None or any(needle in l and l.startswith("FAIL") for l in out.splitlines()))
         print(("ok   " if ok else "FAIL ") + f"{name}: exit {rc}, expected {'pass' if want_pass else 'refusal'}")
         if not ok:
