@@ -368,7 +368,7 @@ def replay(root, specs):
         synthetic = (t("2026-11-13T00:00:00Z"), t("2026-11-15T00:00:00Z"))
         replayed = {b: v for b, v in series if not synthetic[0] <= b < synthetic[1] and v}
         want = {t(k): v for k, v in fixture["windows15m"].items()}
-        check(replayed == want, "per-window counts of the rendered where equal the ones measured on 057 "
+        check(replayed == want, "per-window counts of the rendered where equal the ones measured on a production cluster "
               "(each failure loaded with its 'Performing REST call' twin): "
               + ", ".join(f"{b:%m-%d %H:%M} {v}" for b, v in sorted(replayed.items())))
 
@@ -429,7 +429,7 @@ def replay(root, specs):
                   + (f"ALERT from {fired[0] + WINDOW:%H:%M}, OK after" if fired else "never fired"))
         alerting = sorted({b.date() for b, _, s in f if s == "ALERT"} | {b.date() for b, _, s in p if s == "ALERT"})
         check(alerting == [dt.date(2026, 11, 12), dt.date(2026, 11, 13)],
-              f"in 057's range, ALERT only in the outage and the three-resource case: {[str(d) for d in alerting]}")
+              f"in a production cluster's range, ALERT only in the outage and the three-resource case: {[str(d) for d in alerting]}")
 
         # (c), (d), (f), (g), (h), (i): one resource
         print()

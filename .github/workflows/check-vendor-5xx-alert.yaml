@@ -54,5 +54,5 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
-      - name: Render the Alert and replay the 057 outage through its where
+      - name: Render the Alert and replay the production-cluster outage through its where
         run: python3 tests/vendor-5xx-alert-docker.py .
