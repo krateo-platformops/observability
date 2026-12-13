@@ -3,7 +3,8 @@
 
 k8s.container.ready is meaningless for run-to-completion pods: Job pods (k8s.job.name) and
 incident-provider's check pods (pod label app.kubernetes.io/component=incident-check). The chart
-drops their readiness and nothing else, then deletes the temporary label attribute. k8sattributes
+drops their readiness and nothing else, then deletes the temporary label attributes. Pods a virtual cluster
+syncs to the host have no resolvable owner, so their pod label batch.kubernetes.io/job-name stands in. k8sattributes
 needs a cluster, so this sends metrics whose resources already carry what it would add, runs the
 RENDERED filter and transform, and checks what comes out.
 
@@ -36,6 +37,7 @@ K8SATTR = "k8sattributes/run-to-completion"
 FILTER = "filter/run-to-completion-readiness"
 DROP = "transform/drop-tmp-component"
 TMP = "krateo.tmp.pod.component"
+TMPJOB = "krateo.tmp.pod.job-name"
 
 
 def render(root):
@@ -66,6 +68,7 @@ def main():
     assert order == sorted(order), f"expected {K8SATTR} -> {FILTER} -> {DROP} in the metrics pipeline: {pipeline}"
     labels = relay["processors"][K8SATTR]["extract"]["labels"]
     assert {"tag_name": TMP, "key": "app.kubernetes.io/component", "from": "pod"} in labels, labels
+    assert {"tag_name": TMPJOB, "key": "batch.kubernetes.io/job-name", "from": "pod"} in labels, labels
     cfg = {
         "receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}},
         "processors": {FILTER: relay["processors"][FILTER], DROP: relay["processors"][DROP]},
@@ -89,6 +92,7 @@ def main():
     body = json.dumps({"resourceMetrics": [
         resource_metrics("job-pod", {"k8s.job.name": "seal-123"}, both),
         resource_metrics("check-pod", {TMP: "incident-check"}, both),
+        resource_metrics("synced-job-pod", {TMPJOB: "settle-123"}, both),
         resource_metrics("controller-pod", {TMP: "controller"}, both),
         resource_metrics("plain-pod", {}, both),
     ]}).encode()
@@ -111,7 +115,7 @@ def main():
                         a = {x["key"]: x["value"]["stringValue"] for x in rm["resource"]["attributes"]}
                         names = [m["name"] for sm in rm["scopeMetrics"] for m in sm["metrics"]]
                         got[a["k8s.pod.name"]] = (sorted(names), a)
-                if len(got) == 4:
+                if len(got) == 5:
                     break
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
@@ -128,9 +132,10 @@ def main():
 
     check(names("job-pod") == ["k8s.container.restarts"], f"Job pod: readiness dropped, other metrics kept {names('job-pod')}")
     check(names("check-pod") == ["k8s.container.restarts"], f"check pod: readiness dropped, other metrics kept {names('check-pod')}")
+    check(names("synced-job-pod") == ["k8s.container.restarts"], f"synced Job pod (job-name label only): readiness dropped, other metrics kept {names('synced-job-pod')}")
     check(names("controller-pod") == sorted(both), f"other component label: readiness kept {names('controller-pod')}")
     check(names("plain-pod") == sorted(both), f"plain pod: readiness kept {names('plain-pod')}")
-    check(all(TMP not in a for _, a in got.values()) and len(got) == 4, f"{TMP} removed from every resource")
+    check(all(TMP not in a and TMPJOB not in a for _, a in got.values()) and len(got) == 5, f"{TMP} and {TMPJOB} removed from every resource")
     return 1 if failed else 0
 
 
