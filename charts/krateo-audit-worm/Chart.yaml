@@ -34,7 +34,7 @@ type: application
 # system.tables lacks its object (audit_sealer already reads it there). The first run still creates all three; an
 # existing view is left as it was, as IF NOT EXISTS always did, so a changed view definition still needs the view
 # dropped. No values change.
-version: 0.1.11
+version: 0.1.12
 keywords:
   - audit
   - worm

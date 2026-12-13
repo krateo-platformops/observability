@@ -247,15 +247,15 @@ opentelemetry-collector:
         # 1-minute buckets, and HyperDX (2.35) checks [t-1m, t) at t+0.4s with no evaluation delay.
         # At 60s every point is stamped :59 and lands ~4s later, so every bucket was EMPTY when
         # checked, and under `below 1` an empty bucket fires an ungrouped alert (measured by the CMP
-        # team on krateo-057, alert-provider 0.2.64). At 30s each minute also holds a :29 point that
-        # is already stored. Cost measured on krateo-057: +125,781 rows/hour, +24% of
+        # team on a production cluster, alert-provider 0.2.64). At 30s each minute also holds a :29 point that
+        # is already stored. Cost measured on a production cluster: +125,781 rows/hour, +24% of
         # otel_metrics_gauge rows, ~+0.4 GiB over the 7-day TTL.
         collection_interval: 30s
         node_conditions_to_report: [Ready, MemoryPressure, DiskPressure, PIDPressure]
         allocatable_types_to_report: [cpu, memory, ephemeral-storage]
         # 22.7% of otel_metrics_gauge was these two metrics and nothing reads them.
         #
-        # Measured on krateo-057 (2026-10-23): otel_metrics_gauge held 105,789,485 rows
+        # Measured on a production cluster (2026-10-23): otel_metrics_gauge held 105,789,485 rows
         # in 1.64 GiB, of which k8s.replicaset.available and k8s.replicaset.desired were
         # 12,027,538 rows EACH -- 24,055,076 together, 22.7% of the table. ReplicaSets are
         # churned by every Deployment rollout, so the cardinality is dominated by dead
@@ -396,7 +396,7 @@ opentelemetry-collector:
       # What a CompositionDefinition row keeps: metadata.name, namespace and generation, and
       # status.observedGeneration and status.conditions. The two alerts read only those (Ready's
       # reason and status; generation against observedGeneration). The rest of the object is the
-      # bulk: on krateo-057 (79 definitions, 2026-11-28) the object is 4.3 KB without managedFields
+      # bulk: on a production cluster (79 definitions, 2026-11-28) the object is 4.3 KB without managedFields
       # (kubectl hides them; the list the receiver makes carries them) and these keys are 1.2 KB.
       # keep_keys on the body map, then on metadata and status, tested on the v0.118.0 processor.
       # The JWT sweep follows, as on the events pipeline: a condition message is free text.
@@ -483,7 +483,7 @@ opentelemetry-collector:
           receivers: [k8sobjects]
           # transform runs after compositionresolver, which reads the map body, and last before
           # batch so it sweeps log attributes added by earlier processors. It does not touch
-          # resource attributes: 0 JWT-shaped values in them on krateo-057 over 7 days.
+          # resource attributes: 0 JWT-shaped values in them on a production cluster over 7 days.
           #
           # This collector needs an image with transform, 1.0.5 or later. Older images crash-loop
           # at startup with: unknown type: "transform".

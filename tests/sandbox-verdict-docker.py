@@ -51,7 +51,7 @@ import urllib.request
 import yaml
 
 CHART = "charts/krateo-observability"
-IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on krateo-057 (since 2026-11-11)
+IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
 SQL_FILE = f"{CHART}/files/sandbox-verdict.sql"
 OAS_FILE = f"{CHART}/files/sandbox-verdict.openapi.yaml"
 USER = "sandbox-reader"

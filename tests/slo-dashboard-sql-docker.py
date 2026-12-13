@@ -18,9 +18,9 @@ Holds, for the HyperDX dashboard "CMP performance SLOs" that charts/krateo-obser
      in ChartUtils.tsx), so the wrapper is what keeps the tiles drawing what they drew before the
      statements gained columns for the portal. And every SERIES/DIAGNOSTIC statement in
      the file is a tile of the dashboard and the other way round; and the 12 tiles have the order, titles
-     and layout of the dashboard on krateo-057 (x, y, w, h on 12 columns).
+     and layout of the dashboard on a production cluster (x, y, w, h on 12 columns).
   4. Each RENDERED tile query (HyperDX's {startDateMilliseconds:Int64} etc.) runs on ClickHouse
-     26.10.3.7, the version krateo-057 runs, over the fixture rows of tests/sli-span-metrics-docker.py,
+     26.10.3.7, the version a production cluster runs, over the fixture rows of tests/sli-span-metrics-docker.py,
      twice (TimeUnix DateTime and DateTime64(9), as that test does):
        * with one bucket for the whole window, the series returns the value the corresponding SLI
          statement above returns for the same window: p95_upper_ms (NULL where the statement says
@@ -75,7 +75,7 @@ ORIGINAL_SHA256 = "3c1425bf836e71087cf909c286294d8a1bea42580eacc91b0600a2fbea28f
 # Tile id -> the SLI statement of the file it is the time series of (None: no statement above).
 LATENCY = {"page-load-p95": "krateo.page.load", "composition-open-p95": "krateo.composition.open",
            "form-submit-p95": "krateo.form.submit", "page-publish-p95": "krateo.page.publish", "api-p95": None}
-# The dashboard on krateo-057 (frontend's order and pairing) on HyperDX's 24-column grid: id -> (x, y, w, h, title).
+# The dashboard on a production cluster (frontend's order and pairing) on HyperDX's 24-column grid: id -> (x, y, w, h, title).
 LAYOUT = {
     "page-load-p95": (0, 3, 16, 8, "Page load p95 (ms) — krateo.page.load (target 2 s)"),
     "rum-attributes-dropped": (16, 3, 8, 8, "RUM attributes dropped by snowplow"),
@@ -418,7 +418,7 @@ def main():
     tiles = {t["id"]: t for t in dash["tiles"][1:]}
     check(list(tiles) == EXPECTED_TILES, f"the dashboard has the {len(EXPECTED_TILES)} defined tiles, in layout order ({list(tiles)})")
     check({tid: (t["x"], t["y"], t["w"], t["h"], t["config"]["name"]) for tid, t in tiles.items()} == LAYOUT,
-          "every tile has the position, size and title of the dashboard on krateo-057")
+          "every tile has the position, size and title of the dashboard on a production cluster")
     check(grid_problems(dash["tiles"]) == [], f"the rendered grid is 24 columns, in bounds, no overlap ({grid_problems(dash['tiles'])})")
     check(("DIAGNOSTIC", "abandoned-share") in blocks, "tile 12 (abandoned share) is a DIAGNOSTIC statement: from sampled traces, not an SLI")
     check(sorted(k[1] for k in blocks) == sorted(tiles), "every SERIES/DIAGNOSTIC statement is a tile, and every tile has one")

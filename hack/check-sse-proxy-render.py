@@ -35,7 +35,7 @@ BASE = {
 }
 # The endpoint default is now the pod's OWN node via a projected HOST_IP, not the collector
 # Service's DNS name. The Service is headless, so its name resolved to every collector pod and
-# was never node-local despite the comment that claimed it was (measured on krateo-057: a pod
+# was never node-local despite the comment that claimed it was (measured on a production cluster: a pod
 # resolved all four collector IPs). Case B therefore also asserts the HOST_IP env EXISTS and is
 # projected from status.hostIP — without that, "$(HOST_IP)" is an unexpanded literal and the
 # exporter would dial a hostname that does not resolve.

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Functional test of the audit-to-reconcile join (ops/audit-reconcile-join/query.sql).
 
-Runs the query in a throwaway ClickHouse of the version krateo-057 runs, against krateo_audit and
-otel_traces created from krateo-057's own DDL (tests/fixtures/*.sql, from SHOW CREATE TABLE). It
+Runs the query in a throwaway ClickHouse of the version a production cluster runs, against krateo_audit and
+otel_traces created from a production cluster's own DDL (tests/fixtures/*.sql, from SHOW CREATE TABLE). It
 loads audit writes shaped like snowplow's records and reconcile spans shaped like
 unstructured-runtime's StartReconcileSpan, then checks the query returns exactly the expected rows:
 the matches, every negative control left out, and the ambiguous case flagged rather than resolved.
@@ -23,7 +23,7 @@ import time
 import urllib.parse
 import urllib.request
 
-IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on krateo-057 (since 2026-11-11)
+IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
 QUERY = "ops/audit-reconcile-join/query.sql"
 WINDOW_S = 600
 # Relative to now, not a calendar date: tests/fixtures/otel_traces.sql keeps the production

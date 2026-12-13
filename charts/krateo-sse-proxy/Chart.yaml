@@ -7,7 +7,7 @@ type: application
 # 0.1.13: bump the sse-proxy image to 1.1.7 — prunes the GET /events?composition_id=... scan with a
 # tokenbf prefilter on Body (sse-proxy#20/#21). The composition predicate was JSONExtractString over
 # a non-indexed column, so it could not prune and cost ~2s REGARDLESS of result size; the 0-row case
-# was the slowest of all because nothing could early-exit at LIMIT 200. Measured on krateo-057
+# was the slowest of all because nothing could early-exit at LIMIT 200. Measured on a production cluster
 # 2026-10-12 with the shipped SELECT shape (medians of 3 interleaved rounds): 18.49s for a
 # composition with no events, 5.21s with events, against a 1.33s unfiltered control.
 # 0.1.14: bump the sse-proxy image to 1.1.8 — the /events composition predicate is now ONE indexed
@@ -22,7 +22,7 @@ type: application
 # not on long-lived compositions (v0-1-0 3224/3225).
 # 0.1.15: bump the sse-proxy image to 1.1.9 (sse-proxy#25/#26), with two scan fixes:
 #   (1) The poll cursor was `toUnixTimestamp(Timestamp) > N`. Because the column was wrapped in a
-#   function, no index could prune, so every 3s poll scanned ALL k8s-events rows. On krateo-057 that
+#   function, no index could prune, so every 3s poll scanned ALL k8s-events rows. On a production cluster that
 #   was ~828 polls an hour at ~4.25M rows each, using ~3.25 of ClickHouse's 4-core limit; ClickHouse
 #   was pinned at its CPU limit and every other query waited on it. The cursor is now
 #   `Timestamp >= toDateTime64(N+1, 9)`, which selects the same rows. EXPLAIN indexes=1: 53 parts /
@@ -57,7 +57,7 @@ type: application
 # about 1 event in 9 was dropped that way (sse-proxy#30). Up to about 500 events held per client.
 # 0.1.24: bump the sse-proxy image to 1.5.0 (sse-proxy#45). /events reads are time-bounded on
 # otel_logs.TimestampTime (default 7 days, the TTL) and pruned by the namespace bloom index: one
-# request went from ~4.2 to ~0.1 CPU-s on krateo-057, which is what saturated ClickHouse under the
+# request went from ~4.2 to ~0.1 CPU-s on a production cluster, which is what saturated ClickHouse under the
 # 2026-11-10 performance test's load. A 4 s budget answers 200 with a partial body
 # (X-Events-Status). Every query sends readonly=2, cancel-on-close and max_execution_time, so an
 # abandoned query stops in ClickHouse. A caller that leaves gets 499 (not 500/ERROR) and its
@@ -66,7 +66,7 @@ type: application
 # values. Auth 503s are logged. No new env required.
 # 0.1.25: bump the sse-proxy image to 1.5.1 (sse-proxy#46). Concurrent RBAC scope misses for one
 # identity share ONE resolution, so a burst after an idle gap no longer runs a SubjectAccessReview
-# fan-out per request. On krateo-057's load A (2026-11-11), the 25->50 VU step sent 31 /events past
+# fan-out per request. On a production cluster's load A (2026-11-11), the 25->50 VU step sent 31 /events past
 # snowplow's 10 s page budget (499s) with ClickHouse idle. EVENTS_REQUEST_TIMEOUT (default 8 s) bounds
 # scope resolution plus the query, and the ClickHouse budget shrinks to fit. A scope that misses it
 # answers 200 [] with X-Events-Status: timeout. /audit gets the same (AUDIT_REQUEST_TIMEOUT, 8 s). The
@@ -104,7 +104,7 @@ type: application
 # meant two grants, or a user who sees audit in the portal and gets 403 from /audit. One list grant
 # (a namespaced RoleBinding for a tenant; cluster-wide = every namespace plus cluster-scoped rows)
 # now opens both. A cluster that already granted get must grant list too. No image change.
-version: 0.1.32
+version: 0.1.33
 appVersion: "1.6.0"
 home: https://krateo.io
 icon: https://github.com/krateoplatformops/krateo/blob/main/docs/media/logo.svg

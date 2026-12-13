@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The SLO defaults (0.1.52): the chart's cmp-slo-* Alerts and slo-span-* Metrics equal the CMP SLO generator's.
 
-The five SLO objects were proven on krateo-057 on 2026-11-10, applied there from the CMP team's SLO
+The five SLO objects were proven on a production cluster on 2026-11-10, applied there from the CMP team's SLO
 generator. From 0.1.52 the chart ships them, under the same names so the live CRs (and the HyperDX
 alerts alert-provider keeps their ids for) are adopted, not recreated. This test keeps the two sources
 from drifting apart:

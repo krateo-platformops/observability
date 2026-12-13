@@ -1,5 +1,5 @@
 # krateo-portal-rollup (charts/krateo-portal-rollup): its helm-unittest suite, and the end-to-end test
-# in a throwaway ClickHouse of the version krateo-057 runs (tests/portal-rollups-docker.py). The
+# in a throwaway ClickHouse of the version a production cluster runs (tests/portal-rollups-docker.py). The
 # second one runs the chart's real apply.sh as the portal_rollup user with the grants krateo-observability
 # ships for it, inserts as a user with the collectors' grants, and holds each replacement statement of
 # docs/portal-rollups.md to the original portal stage's result, for every range and several now().

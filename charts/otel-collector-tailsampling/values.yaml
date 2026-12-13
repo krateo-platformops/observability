@@ -18,7 +18,7 @@ opentelemetry-collector:
   # Keep the upstream chart's legacy component names (as both sibling charts do), so this config
   # reads the same as theirs.
   rewriteDeprecatedComponentNames: false
-  # One replica is enough on krateo-057 (a few spans a second). More replicas are safe at any time:
+  # One replica is enough on a production cluster (a few spans a second). More replicas are safe at any time:
   # the daemonset's loadbalancing exporter resolves the headless Service and re-routes by TraceId.
   replicaCount: 1
   image:
@@ -61,7 +61,7 @@ opentelemetry-collector:
         secretKeyRef:
           name: otel-clickhouse-credentials
           key: password
-  # tail_sampling holds every trace in memory for decision_wait. Sized for krateo-057 (about
+  # tail_sampling holds every trace in memory for decision_wait. Sized for a production cluster (about
   # 0.1-0.2 portal requests a second; num_traces below bounds the worst case). Re-size from
   # snowplow's production-scale bench with tracing on (about 250 req/s) before any large install.
   resources:
@@ -120,14 +120,14 @@ opentelemetry-collector:
         # deleting CompositionDefinition lasts ~35s; its root `reconcile` span, which carries
         # provider_runtime.acted=true (the provider-acted rule), ended after the decision on the early
         # spans, so the rule missed and the whole trace was dropped (the 2026-11-29 disposable-cluster capture, #711).
-        # krateo-057, 7 days of KEPT traces (a lower bound: dropped ones are not stored): p99.9 58.2s;
+        # a production cluster, 7 days of KEPT traces (a lower bound: dropped ones are not stored): p99.9 58.2s;
         # the longest sampled-service trace 70s (core-provider). 120s covers that with margin.
         # WHY 30s AFTER ROOT: without it every trace waits 120s. The root normally ends last, so 30s after
         # it keeps the window for children that end after the root (a child ending 20s after is kept:
         # tests/tailsampling-wait-docker.py) and decides the usual trace ~30s after its root, as today.
         # 5s was rejected: 9 of 241 kept krateo-frontend traces had children ending over 5s after the
         # root, up to 1,002s; a not-yet-matching trace would be cached as dropped at root+5s.
-        # SIZE (not changed: num_traces 50000, 512Mi): 3.0 new traces/s on krateo-057 x 120s = about 360
+        # SIZE (not changed: num_traces 50000, 512Mi): 3.0 new traces/s on a production cluster x 120s = about 360
         # traces resident at worst, bursts about 3x (1,100); the usual trace is held ~30s (about 90).
         # The 120s only holds traces whose root is late or never comes.
         decision_wait: 120s
@@ -175,20 +175,20 @@ opentelemetry-collector:
           # krateo-alert-provider (Diego, 2026-11-09): its native tracing (0.2.66) puts a trace with
           # HyperDX API calls on every pass of every Alert (alert.observe/alert.reconcile until 0.2.70;
           # from 0.2.71, provider-runtime's `reconcile` root with connect/observe/update/delete),
-          # about 316K spans a day on krateo-057, 2.3x the whole cluster's 139K the day before. That
+          # about 316K spans a day on a production cluster, 2.3x the whole cluster's 139K the day before. That
           # routine loop is sampled; its errors (HyperDX 429s, failed reconciles) are kept by the two
           # rules above, and incident analysis by alert-provider-incident below.
           # git-provider, incident-provider, core-provider (Diego, 2026-11-10): provider-runtime
           # v1.14.0 traces every reconcile under these OTEL_SERVICE_NAMEs (provider-runtime#60), so
           # each provider's routine loop is sampled before its chart turns tracing on. core-provider
           # already sent a single-span compositiondefinition.observe trace on every pass (31,478 a
-          # day on krateo-057, 0 errors, read by no widget or alert) and is sampled from here on.
+          # day on a production cluster, 0 errors, read by no widget or alert) and is sampled from here on.
           # Their errors stay whole under the two rules above. composition-dynamic-controller is
           # NOT here: the reconcile widgets read its traces.
           # krateo-observability is the HyperDX server's own service.name (Diego, 2026-11-10).
           # alert-provider's HyperDX API calls carry trace context, so HyperDX's server spans
           # (express middleware, mongodb.find) join alert-provider's trace; left out, they kept 82
-          # of 171 alert-provider reconcile traces whole on krateo-057 in one hour (about 11%, not
+          # of 171 alert-provider reconcile traces whole on a production cluster in one hour (about 11%, not
           # 5%). Essentially all of HyperDX's traces are those calls. Its errors and HTTP >= 400
           # stay whole under the two rules above.
           - name: outside-sampled-services

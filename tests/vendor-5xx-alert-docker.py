@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The two vendor 5xx alerts: the rendered Alerts, and a replay of krateo-057's vendor 5xx outage.
+"""The two vendor 5xx alerts: the rendered Alerts, and a replay of a production cluster's vendor 5xx outage.
 
   fast        sre-rest-controller-vendor-5xx             >= 20 rows in 2 consecutive 15m windows
   persistent  sre-rest-controller-vendor-5xx-persistent  >= 4 rows in 4 consecutive 15m windows
@@ -8,11 +8,11 @@
    both), threshold, thresholdType, interval, consecutiveWindows, and no groupBy or metricRef
    (alert-provider refuses groupBy without metricRef, so both count every kind together).
 
-2. Replay. Starts a throwaway ClickHouse of the version krateo-057 runs, creates otel_logs from 057's
+2. Replay. Starts a throwaway ClickHouse of the version a production cluster runs, creates otel_logs from 057's
    own DDL (tests/fixtures/otel_logs.sql, from SHOW CREATE TABLE, minus its 7-day TTL: the replayed
    rows are dated 2026-11), and loads synthetic rows shaped like rest-dynamic-controller's log lines.
    The 057 failures reproduce, minute by minute, the counts saved in
-   tests/fixtures/vendor-5xx-krateo-057.json: kind, status, rows and distinct resources, nothing
+   tests/fixtures/vendor-5xx-production.json: kind, status, rows and distinct resources, nothing
    else. No real err text is used: err is rest-dynamic-controller's own format
    (internal/tools/client/validators.go, "unexpected status: %d: invalid status code: %d") with the
    status filled in, and resource names are made up.
@@ -67,9 +67,9 @@ import urllib.request
 import yaml
 from vendored import require as require_vendored
 
-IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on krateo-057 (since 2026-11-11)
+IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
 DDL = "tests/fixtures/otel_logs.sql"
-COUNTS = "tests/fixtures/vendor-5xx-krateo-057.json"
+COUNTS = "tests/fixtures/vendor-5xx-production.json"
 CHART = "charts/krateo-observability"
 FAST = "sre-rest-controller-vendor-5xx"
 PERSISTENT = "sre-rest-controller-vendor-5xx-persistent"

@@ -78,7 +78,7 @@ spec:
             {{- end }}
             # The collector Service is HEADLESS (clusterIP: None), so its DNS name resolves to
             # EVERY collector pod and the exporter connects to an arbitrary one — measured on
-            # krateo-057: a pod on node …-s9a6, whose local collector is 10.40.3.2, got back all
+            # a production cluster: a pod on node …-s9a6, whose local collector is 10.40.3.2, got back all
             # four collector IPs. internalTrafficPolicy: Local is set on that Service but is inert
             # on a headless one, so it does not rescue the DNS path. Export still WORKED (every
             # collector has the same otlp receiver and clickhouse exporter), which is why the

@@ -250,7 +250,7 @@ signal.
   [`sli-span-metrics.sql`](../ops/slo-alert/sli-span-metrics.sql) (below its `DASHBOARD SERIES` line), with
   only the window and bucket parameters swapped for HyperDX's (and, for the five p95 tiles and the two
   failure shares, a wrapper `SELECT <the tile's own columns> FROM (...) ORDER BY ts`: see the series
-  columns below), so a number changes in that file and nowhere else. The dashboard on krateo-057 that was made through the API before this
+  columns below), so a number changes in that file and nowhere else. The dashboard on a production cluster that was made through the API before this
   (`6af31a07…`) is separate: the provisioned one coexists with it, by name, until it is deleted.
 - **Confirming a dashboard change reached HyperDX** takes two checks, one per hop. First, the
   `dashboard-watcher` sidecar of the HyperDX pod (kiwigrid/k8s-sidecar) logs `Writing /dashboards/...cmp-performance-slos.json`
@@ -297,7 +297,7 @@ baselines. Record one row per run:
 
 Not yet measured: `krateo.page.publish` (needs frontend ≥ 1.8.37 and a disposable install).
 
-All figures come from the span metrics on krateo-057 (`traces.span.metrics.calls/duration`, delta
+All figures come from the span metrics on a production cluster (`traces.span.metrics.calls/duration`, delta
 histograms with bounds 25, 50, 100, 250, 500, 750, 1000, 1500, 2500, 5000, 10000 ms), so a
 percentile is the bucket it falls in, not an interpolated value. The 2026-12-09 rows come from a second install, read with
 [`sli-span-metrics.sql`](../ops/slo-alert/sli-span-metrics.sql) (SLIs 1–4 and the burn rate) over the load

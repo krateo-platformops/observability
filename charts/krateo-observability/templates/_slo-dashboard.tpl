@@ -1,7 +1,7 @@
 {{- /*
   The 13 tiles of the dashboard "CMP performance SLOs": a text tile first (kind MARKDOWN, 24 wide, 3 high: it
   points readers at the portal's SLOs tab, the primary view, and carries no query), then the 12 below, in the order and pairing of the dashboard on
-  krateo-057, on HyperDX's 24-column grid (x, y, w, h in grid units; 12 columns drew the dashboard in the
+  a production cluster, on HyperDX's 24-column grid (x, y, w, h in grid units; 12 columns drew the dashboard in the
   left half). A row is 8 high, the height at which a line chart draws a plot area (3 left only the legend);
   the last tile, a DIAGNOSTIC, is 6 because nothing sits below it. A DIAGNOSTIC tile above another row keeps
   the row's 8: HyperDX packs tiles upward, so a shorter one would pull the tile under it out of its pairing. `kind` is the marker the tile's statement carries in

@@ -21,7 +21,7 @@
      pod template is the one on the Secret;
    - each override that would undo the wiring fails the render.
 2. Run MongoDB in the image MCK runs for this CR, with the hyperdx user on upstream's default
-   password (where krateo-057 is today), start the RENDERED wait-for-mongodb-auth init container
+   password (where a production cluster is today), start the RENDERED wait-for-mongodb-auth init container
    (HyperDX image) with the rendered uri, check it keeps waiting, then set the generated password as
    MCK would and check it finishes, that the rendered uri logs in, and that the default no longer
    does. Passwords come from the render or are generated here, and are never printed.

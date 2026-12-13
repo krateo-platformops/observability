@@ -444,7 +444,7 @@ ORDER BY ts, span_name;
 -- ##### DASHBOARD DIAGNOSTICS ##############################################################
 -- Tiles that are NOT SLIs. Two read what snowplow's RUM ingest drops: snowplow's own counters,
 -- not the span metrics, and those are CUMULATIVE (AggregationTemporality 2, monotonic: measured on
--- krateo-057, 2026-11-29; the span metrics above are DELTA, 1). So a bucket's value is the INCREASE:
+-- a production cluster, 2026-11-29; the span metrics above are DELTA, 1). So a bucket's value is the INCREASE:
 -- per series (resource, attributes, start time), each point minus the point before it, a point
 -- below the one before it (a reset) counting whole. The first point of a series in the window is
 -- only a baseline: the statement reads 5 minutes before {start}, so the first bucket is not short

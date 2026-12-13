@@ -3,7 +3,7 @@
 # values.schema.json `global`). Rendering each chart with it proves its values.schema.json
 # accepts the injection: a closed root (`additionalProperties: false`) that does not declare
 # `global` renders fine on its own but can never install through the platform
-# (krateo-audit-worm 0.1.1 on krateo-057, 2026-10-29).
+# (krateo-audit-worm 0.1.1 on a production cluster, 2026-10-29).
 global:
   compositionName: ci
   compositionNamespace: krateo-system

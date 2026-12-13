@@ -82,7 +82,7 @@ From 0.1.4 the chart ships two, both on the verifier's line. Disable them with
 | `krateo-audit-worm-chain-not-ok` | A run reports a status other than `ok` | The chain is damaged or sealing stopped |
 | `krateo-audit-worm-verifier-silent` | An hour has no `ok` line | **Unverified, not tampered.** The verifier stopped or timed out |
 
-Before 0.1.4 this README told you to create them by hand, and nobody had. On krateo-057 the verifier
+Before 0.1.4 this README told you to create them by hand, and nobody had. On a production cluster the verifier
 timed out from 2026-11-01 for 5 days with no signal.
 
 ## When the seal chain is dropped

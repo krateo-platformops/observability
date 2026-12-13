@@ -3,7 +3,7 @@
 
 The chart is rendered and the gateway pipelines run exactly as rendered, with two changes for Docker:
 the clickhouse exporters become file exporters, and nothing else is touched. Synthetic access-log
-records (the shape of the real ones measured on krateo-057 on 2026-11-28: a 403 `Authorization`
+records (the shape of the real ones measured on a production cluster on 2026-11-28: a 403 `Authorization`
 refusal with an empty `user`, protocol `http`, a route, error "authorization failed") are sent over
 OTLP/HTTP, in BOTH access-log shapes (agentgateway < 1.6: scope `request`, http.status; >= 1.6: scope
 `agentgateway.access`, http.response.status_code), and the checks run on what the collector writes:

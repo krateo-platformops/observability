@@ -47,7 +47,7 @@ import time
 import yaml
 
 CHART = "charts/krateo-observability"
-IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on krateo-057 (since 2026-11-11)
+IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
 DEFINER = "billing-mv-definer"
 DEFINER_ENV = "CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256"
 VIEWS = {"showback.mv_otel_usage_gauge": "otel_metrics_gauge", "showback.mv_otel_usage_sum": "otel_metrics_sum",

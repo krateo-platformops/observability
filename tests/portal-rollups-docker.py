@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""krateo-portal-rollup, end to end in a throwaway ClickHouse of the version krateo-057 runs.
+"""krateo-portal-rollup, end to end in a throwaway ClickHouse of the version a production cluster runs.
 
 What it runs: the chart's own rendered scripts (helm template), its real apply.sh, as the
 `portal_rollup` user with the grants krateo-observability ships for it; the collectors' inserts as a user
@@ -39,7 +39,7 @@ import time
 
 import yaml
 
-IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on krateo-057
+IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster
 ADMIN, ADMIN_PW = "admin", "admin-pw"
 PW = "test-pw"
 fails = 0

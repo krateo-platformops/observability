@@ -2,7 +2,7 @@
 """krateo-llm-usage-writer, end to end: the real chart's script, the real ClickHouse users, a fake showback.
 
 Rendered here, not copied: charts/krateo-llm-usage-writer's ConfigMap (run.sh) and CronJob env, and
-charts/krateo-observability's users.d YAML and the schema applier. Run in Docker: ClickHouse 26.10.3.7 (what krateo-057
+charts/krateo-observability's users.d YAML and the schema applier. Run in Docker: ClickHouse 26.10.3.7 (what a production cluster
 runs) with those users, the chart's own client image (clickhouse-client and busybox wget, as the CronJob runs it, as
 uid 65534 on a read-only root) and tests/fixtures/fake-showback.py, which refuses what showback 0.3.0 refuses.
 

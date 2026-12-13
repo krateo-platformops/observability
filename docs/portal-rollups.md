@@ -242,7 +242,7 @@ Grants: `SELECT` on `krateo_portal_hist_1m`.
 Retention of every rollup is `rollup.ttlDays` (8) days, so the 7-day window and the usage chart's
 bucket-aligned start (up to 6 hours earlier) are both inside it. Read sizes after the switch are in
 the description of the pull request that added the chart (measured on fixture rows; estimated for
-krateo-057 with the method stated there).
+a production cluster with the method stated there).
 
 The views run on every insert into `otel_logs`, `otel_metrics_gauge` and `otel_metrics_histogram`,
 inside the collector's insert. They parse `Body` as JSON once per row for each of the two log views

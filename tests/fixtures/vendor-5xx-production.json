@@ -1,6 +1,6 @@
 {
  "_about": [
-  "Counts only, measured read-only on krateo-057 on 2026-11-16 (otel_logs keeps 7 days; the 2026-11-11/12 rows expire about 2026-11-18).",
+  "Counts only, measured read-only on a production cluster on 2026-11-16 (otel_logs keeps 7 days; the 2026-11-11/12 rows expire about 2026-11-18).",
   "One entry per minute that held a generated REST controller's failed observe with a vendor 5xx: rows of default.otel_logs with",
   "ResourceAttributes['telemetry.source'] = '', JSONExtractString(Body, 'service') = 'rest-dynamic-controller',",
   "JSONExtractString(Body, 'msg') = 'Cannot observe external resource' and match(JSONExtractString(Body, 'err'), 'status( code)?: 5[0-9][0-9]'),",

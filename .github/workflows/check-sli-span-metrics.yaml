@@ -1,5 +1,5 @@
 # THE SLI definitions (ops/slo-alert/sli-span-metrics.sql), run in the ClickHouse version
-# krateo-057 runs, against otel_metrics_sum / otel_metrics_histogram from the DDL the daily rollup
+# a production cluster runs, against otel_metrics_sum / otel_metrics_histogram from the DDL the daily rollup
 # is tested against (charts/krateo-slo-rollup/tests/otel-metrics-tables.sql).
 #
 # Every statement is run the way docs/SLO.md tells a reader to (clickhouse-client --param_start /

@@ -12,7 +12,7 @@ clickhouse-client --readonly=1 --param_start='…' --param_end='…' --queries-f
 `krateo.audit.schema_version`; statement 2 returns no rows (no OTLP slog from the controllers in
 `otel_logs`); statement 3 shows `audit_rows = worm_rows`.
 
-**Baseline on krateo-057** (2026-11-09 15:00 → 11-16 15:00Z; auditLogs OFF except its 11-15
+**Baseline on a production cluster** (2026-11-09 15:00 → 11-16 15:00Z; auditLogs OFF except its 11-15
 08:51–09:08Z flip):
 
 | writer | rows | schema_version |
@@ -29,6 +29,6 @@ Leakage: none. WORM: 3,744 = 3,744.
 **Correction (same day).** The 24 rest-dynamic-controller rows are all from builds **0.48.0 and 0.56.0**
 (`service.version`, 2026-11-09 10:02Z → 11-10 09:40Z): the pre-v0.4 audit shape (an `outcome` key, no
 EventName), from before the library stamped `krateo.audit.schema_version` (stamped by `Emit` since
-krateo-platformops/audit v0.4.0). The build on krateo-057 (0.71.0) uses audit v0.6.0 and has written no
+krateo-platformops/audit v0.4.0). The build on a production cluster (0.71.0) uses audit v0.6.0 and has written no
 audit row since, so it is unobserved, not missing. Its scope is still the non-canonical
 `rest-dynamic-controller/audit`. The check reads the current build once it writes.

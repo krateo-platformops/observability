@@ -8,7 +8,7 @@
 #          (the current context must be kind-*; nothing is written otherwise)
 #
 # Proves:
-#   0. slo_rollup has exactly the four grants SHOW GRANTS lists on krateo-057, and no more
+#   0. slo_rollup has exactly the four grants SHOW GRANTS lists on a production cluster, and no more
 #   A. the CronJob reads clickhouse-slo-rollup-credentials, not the collector's Secret; source
 #      tables missing: the Job fails with a clear message and creates nothing
 #   B. source tables empty: objects created, zero rows, a refresh succeeds, nothing fails; every
@@ -41,7 +41,7 @@ case "$CTX" in
   *) echo "refusing: current context '$CTX' is not kind-*"; exit 1 ;;
 esac
 NS=slo-rollup-e2e; REL=krateo-slo-rollup; T=krateo_slo_daily
-# The server krateo-057 runs (krateo-observability pins 26.10.3.7), as tests/sli-span-metrics-docker.py.
+# The server a production cluster runs (krateo-observability pins 26.10.3.7), as tests/sli-span-metrics-docker.py.
 CH_IMAGE="clickhouse/clickhouse-server:26.10.3.7"
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
 export HELM_CONFIG_HOME="$W/helm/config" HELM_CACHE_HOME="$W/helm/cache" HELM_DATA_HOME="$W/helm/data"
@@ -182,7 +182,7 @@ check "writer has the grants of the shipped otelcollector principal" \
 check "slo_rollup created" CH "CREATE USER slo_rollup IDENTIFIED WITH sha256_password BY '$SLOPW'"
 while IFS= read -r g; do check "slo_rollup: $g" CH "$g"; done <<<"$SLO_GRANTS"
 slo_grants() { CH "SHOW GRANTS FOR slo_rollup" | sort; }
-expect "$(slo_grants)" "$SLO_GRANTS" "slo_rollup's SHOW GRANTS is exactly krateo-057's four statements"
+expect "$(slo_grants)" "$SLO_GRANTS" "slo_rollup's SHOW GRANTS is exactly a production cluster's four statements"
 [ "$FAILS" = 0 ] || exit 1
 
 step "A. The CronJob runs as slo_rollup; source tables missing"
@@ -296,7 +296,7 @@ expect "$(run)" "Failed" "with ALTER TTL revoked the Job fails rather than prete
 check "the log names the grant and the statement" logsays 'needs ALTER TTL'
 expect "$(ttl)" "45" "the table keeps 45 days"
 CH "GRANT ALTER TTL ON default.$T TO slo_rollup"
-expect "$(slo_grants)" "$SLO_GRANTS" "re-granted: slo_rollup's grants are krateo-057's four again"
+expect "$(slo_grants)" "$SLO_GRANTS" "re-granted: slo_rollup's grants are a production cluster's four again"
 expect "$(run)" "Complete" "re-granted, the apply succeeds"
 expect "$(ttl)" "50" "the table now keeps 50 days"
 install "$CHART" || exit 1
