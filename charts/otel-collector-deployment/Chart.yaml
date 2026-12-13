@@ -6,7 +6,7 @@ description: >-
   enriches K8s events with krateo.io/composition-id and exports to ClickHouse.
 type: application
 # 0.3.11: disable k8s.replicaset.available / k8s.replicaset.desired at the k8s_cluster receiver —
-# 22.7% of otel_metrics_gauge (24,055,076 of 105,789,485 rows, 1.64 GiB total, measured on 057
+# 22.7% of otel_metrics_gauge (24,055,076 of 105,789,485 rows, 1.64 GiB total, measured on a production cluster
 # 2026-10-23) with no consumer. ReplicaSets churn on every Deployment rollout, so the rows are
 # dominated by dead ReplicaSets reporting 0/0; k8s.deployment.{available,desired} carries the same
 # fact at the owning controller for 1.6% of the volume. Disabled at the RECEIVER, not via a filter

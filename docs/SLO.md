@@ -244,7 +244,7 @@ signal.
   not the primary view. It is shipped by `krateo-observability` (0.1.67) through
   HyperDX's own dashboard provisioner, from a ConfigMap in the namespace `krateo-dashboards`. A text tile at the
   top (since 0.1.97) points readers at the portal tab; below it, twelve
-  raw-SQL line tiles, in the layout of the dashboard on 057: the seven SLI tiles and two more over the
+  raw-SQL line tiles, in the layout of the dashboard on a production cluster: the seven SLI tiles and two more over the
   span metrics, two diagnostics over snowplow's RUM-ingest counters, and the abandoned share per action,
   which reads SAMPLED traces (`otel_traces`) and is not an SLI. Every tile's query is the statement under its marker in
   [`sli-span-metrics.sql`](../ops/slo-alert/sli-span-metrics.sql) (below its `DASHBOARD SERIES` line), with

@@ -460,7 +460,7 @@ Before 0.1.71 `managed-by` read `krateo-observability-defaults`; Helm 4's uninst
 whose `managed-by` is exactly `Helm` (with the release's annotations), so the old value would have left
 every default Alert and Metric behind. The label stays on the objects: Helm's three-way merge removes a
 label the chart stops rendering, and Helm 4 rejects that too. The extra label the hand-applied objects
-carry on 057 is not rendered: nothing selects on it.
+carry on a production cluster is not rendered: nothing selects on it.
 
 ### Adoption on a production cluster
 
@@ -509,7 +509,7 @@ also treats a live object that the stored manifest lacks as last applied in its 
 the chart's spec. So the roll to 0.1.52 needs no manual step there. plumbing's envtest exercises that
 adoption (`reconcile_test.go`: a live object missing from the stored manifest is patched to the
 rendered value) with an object that already carries Helm's ownership metadata. The unowned case on
-057 was read from the source: the dry-run render passes `TakeOwnership` through (`config.go`).
+a production cluster was read from the source: the dry-run render passes `TakeOwnership` through (`config.go`).
 
 **A plain `helm upgrade` adopts without writing the spec.** Measured on kind on 2026-11-17 with Helm
 v3.20.2, both with `--take-ownership` and after the ownership step below: the upgrade puts the
@@ -517,11 +517,11 @@ hand-applied Alert into the release, but leaves its spec as it was (`generation`
 `displayName` and `description`), and the next upgrade only adds Helm's ownership metadata. Helm
 patches from the object it last applied, and for an adopted object that is the render itself, so a
 later upgrade writes a field only when the chart changes it. Today no cluster upgraded by plain Helm
-has these objects: they were hand-applied on 057 only.
+has these objects: they were hand-applied on a production cluster only.
 
 **The one-time ownership step**, needed only where the upgrade runs without `TakeOwnership` (a plain
 `helm upgrade` by hand, or a controller older than that). Run it once, right before the upgrade. It
-is harmless on 057 too, if you'd rather not depend on the controller's flag:
+is harmless on a production cluster too, if you'd rather not depend on the controller's flag:
 
 ```sh
 kubectl -n krateo-system label \
@@ -546,10 +546,10 @@ what you want here; don't add `--overwrite`. The `managed-by=Helm` label is what
 (from 0.1.71), so it stays; the composition-dynamic-controller re-applies the chart's render, and the
 label reads `Helm` throughout, as on every other default alert.
 
-**What the controller's reconcile changes on each live object on 057.** Compared on 2026-11-17
-against the chart's render (0.1.55, with 057's values):
+**What the controller's reconcile changes on each live object on a production cluster.** Compared on 2026-11-17
+against the chart's render (0.1.55, with a production cluster's values):
 
-- **The three Alerts' `displayName` and `description`.** The objects on 057 carry the generator's
+- **The three Alerts' `displayName` and `description`.** The objects on a production cluster carry the generator's
   earlier wording, which named internal identifiers; the chart ships the generator's current,
   generic text. Nothing else in their specs changes: metricRef, aggregation, labels, ratio,
   threshold, thresholdType and interval are identical. `metadata.generation` goes from 1 to 2, and
@@ -771,10 +771,10 @@ were non-empty:
   PullRequest failing once, then 57 minutes of successes. It goes PENDING, which notifies nothing.
   It also keeps the outage to one firing instead of two.
 - **The floor (corrected in 0.1.51; 0.1.50 said "about 10 rows per resource").** A resource resyncs
-  every 3 minutes (`REST_CONTROLLER_RESYNC_INTERVAL`, unset on all 34 controllers on 057), so a
+  every 3 minutes (`REST_CONTROLLER_RESYNC_INTERVAL`, unset on all 34 controllers on a production cluster), so a
   window holds up to 5 failed passes per resource, fewer when the vendor fails intermittently. A
   failed pass logs 1 to 6 rows: the pass, then one per error retry (1 s base, doubling, at most 5)
-  until a retry succeeds. On 057 that was 2 rows in the 11-12 outage (a retry about 1.4 s later
+  until a retry succeeds. On a production cluster that was 2 rows in the 11-12 outage (a retry about 1.4 s later
   failed too) and 6 rows in 31 s for one hard failure on 11-10. So one resource gives 5 to 30 rows
   a window, and 20 rows needs:
 
@@ -807,7 +807,7 @@ resources, not 2.
 - **Why 4 rows, not 5.** One resource has up to 5 failed passes a window. client-go jitters the
   resync, and an intermittent vendor fails only some passes. A threshold of 5 would let one window
   of 4 break the streak, in exactly the outage this alert is for.
-- **Why 4 windows.** A failure has to last an hour. Every isolated failure on 057 sat in a single
+- **Why 4 windows.** A failure has to last an hour. Every isolated failure on a production cluster sat in a single
   window. The 4 rows of 500 on 11-10 reach the threshold and go PENDING, which notifies nothing.
 
 Replay on a production cluster's counts:

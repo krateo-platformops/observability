@@ -21,7 +21,7 @@ workflow `check-portal-rollups`): the result is **identical**, no bound needed. 
 statements from this file, between the `<!-- stage: ... -->` markers, so the file cannot drift from
 what is proven.
 
-| RA | stage | reads | replaces a scan of | measured on 057 (24 h call) |
+| RA | stage | reads | replaces a scan of | measured on a production cluster (24 h call) |
 |---|---|---|---|---|
 | obs-error-log-digest | `digest` | `krateo_portal_error_1m` | `otel_logs` | 1.32 GB |
 | obs-error-log-digest | `tot` | `krateo_portal_error_1m` | `otel_logs` | 1.32 GB |

@@ -60,14 +60,14 @@ type: application
 # minute; sre-volume-attach-failure skips the incident-check pods' FailedMount events in
 # krateo-incident-checks.
 # 0.1.21: the HyperDX app's liveness failureThreshold goes 3 -> 10. Upstream's 10 + 30x3 budget
-# kills at ~70s and measured boot-to-first-/health-200 on 057 is 41.4s, a ~29s margin that a stack
+# kills at ~70s and measured boot-to-first-/health-200 on a production cluster is 41.4s, a ~29s margin that a stack
 # roll closes -- 15 SIGKILLs on 2026-10-11, each during boot. A startupProbe is not templated by
 # clickstack 3.2.0 and we do not patch upstream, so failureThreshold is the exposed knob. Also sets
 # requests (100m / 512Mi) against upstream's empty `resources`, which left the pod in BestEffort;
 # no limits, on purpose.
 # 0.1.22: bound the ClickHouse SERVER LOG FILES (logger level information, size 100M, count 5).
 # Upstream defaults trace/1000M/50 give a 50GB rotation budget on a 15Gi PVC shared with the
-# data, and on 057 they held /var/log/clickhouse-server at 3.4G of a 90%-full volume.
+# data, and on a production cluster they held /var/log/clickhouse-server at 3.4G of a 90%-full volume.
 # 0.1.23: event alerts skip DELETED watch records, the Event's expiry copy an hour after it.
 # 0.1.24: the log-scoped default alerts also exclude ServiceName 'incident-provider', the name
 # incident-controller is being renamed to. Both names stay excluded while either can be logging,
@@ -143,10 +143,10 @@ type: application
 # (2026-11-10). The new containerTemplate.env ROLLS ClickHouse ONCE. NO client is switched, and
 # default, app and otelcollector are unchanged. Decision: Diego 2026-11-10.
 # 0.1.43: PIN the ClickHouse server image by digest (multi-arch index of 26.8.36.3-alpine, the build
-# 057 runs since the lockdown restart of 2026-11-11 06:32Z). The floating tag `26.8-alpine` made
+# a production cluster runs since the lockdown restart of 2026-11-11 06:32Z). The floating tag `26.8-alpine` made
 # that restart an unplanned minor upgrade (26.8.7.19 -> 26.8.36.3) and left the operator's
 # VersionInSync=False. Same binary, but the pod spec changes, so this ROLLS ClickHouse ONCE. It
-# rides the 057 node-pool recreate (Thu 12 Nov 07:00Z, Diego 2026-11-11) rather than adding a
+# rides the production-cluster node-pool recreate (Thu 12 Nov 07:00Z, Diego 2026-11-11) rather than adding a
 # restart of its own.
 # 0.1.44: HyperDX's MongoDB credential moves to a generated Secret and is ROTATED. It was upstream's
 # public default, and the whole URI sat in plain text in ConfigMap clickstack-config. Now the chart
@@ -167,8 +167,8 @@ type: application
 # rolls and not on Thursday. Schedule it with that in mind.
 # 0.1.45: ClickHouse AND Keeper pinned by an exact version TAG, 26.10.3.7 (Diego, 2026-11-11). 0.1.43's
 # hash-only pin did not work: operator v0.0.7 defaults an empty tag to `latest` before it prefers tag
-# over hash, so the 0.1.44 roll on 057 (17:13Z) ran clickhouse-server:latest = 26.10.3.7, an unplanned
-# move from 26.8.36.3. 057 was healthy on it (0 failed queries, 15 users, ingestion), and the pin keeps
+# over hash, so the 0.1.44 roll on a production cluster (17:13Z) ran clickhouse-server:latest = 26.10.3.7, an unplanned
+# move from 26.8.36.3. A production cluster was healthy on it (0 failed queries, 15 users, ingestion), and the pin keeps
 # exactly that build. Keeper had floated on `latest` since install (26.10.3.7). Same binaries, so it
 # restarts ClickHouse and Keeper once each with no version change. tests/clickhouse-image-pin.py
 # applies the operator's defaulting to the rendered CRs and fails on an empty or inexact tag. The repo's
@@ -204,7 +204,7 @@ type: application
 # 0.1.49: clickstack 3.2.0 -> 3.5.0 (HyperDX 2.35.0 -> 2.39.1). HyperDX's new dashboard provisioner
 # stays OFF (upstream's default): its effectiveNamespaces helper always adds the release namespace to
 # the provisioner's scope, so turning it on grants HyperDX read on every ConfigMap in krateo-system
-# (319 on 057, authn's config among them), and granting only a dedicated namespace makes its sidecar
+# (319 on a production cluster, authn's config among them), and granting only a dedicated namespace makes its sidecar
 # crash-loop on the 403 in krateo-system (kind). templates/hyperdx-dashboards-guard.yaml fails the
 # render if it is turned on. It comes on in a dedicated namespace once an upstream release can leave
 # the release namespace out (Diego, 2026-11-16). So no ServiceAccount, Role or sidecar: the pod keeps
@@ -232,7 +232,7 @@ type: application
 # and runbook now state that floor (each failed pass logs 1 to 6 rows, the pass plus its error
 # retries; 2 in the 11-12 outage) in place of "about 10 rows per resource", and why groupBy is out
 # on both sides (alert-provider refuses it on log alerts; rest-dynamic-controller's request metric is
-# off without OTEL_ENABLED, unset on 057). Replay on 057's counts: the persistent alert fires once in
+# off without OTEL_ENABLED, unset on a production cluster). Replay on a production cluster's counts: the persistent alert fires once in
 # the 11-12 outage (15:30-15:45), silent on the isolated failures. Adds one Alert CR.
 # 0.1.52: the SLO objects proven on a production cluster on 2026-11-10 become chart defaults (Diego's decision;
 # the CMP team agreed and asked that the chart be their single source). Metrics slo-span-calls and

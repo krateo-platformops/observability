@@ -13,7 +13,7 @@ metadata.name, namespace, generation and status.observedGeneration, conditions.
 1. Render. charts/krateo-observability's Alerts: where, threshold, thresholdType, interval, no groupBy
    or metricRef (alert-provider refuses groupBy on a log alert), a runbook HyperDX takes.
 
-2. Run. A throwaway ClickHouse of the version a production cluster runs, otel_logs from 057's own DDL
+2. Run. A throwaway ClickHouse of the version a production cluster runs, otel_logs from a production cluster's own DDL
    (tests/fixtures/otel_logs.sql), synthetic rows shaped like the receiver's, dated from now() because
    the stuck alert reads now(). Each case is its own table state. An alert FIRES when the rendered
    where counts at least `threshold` rows in the last 15 minutes: `above` is count >= threshold

@@ -563,7 +563,7 @@ opentelemetry-collector:
       # core-provider.otel.logs is turned on: from code at core-provider 2.13.95,
       # OTEL_LOGS_ENABLED installs the OTLP LoggerProvider and the otelslog bridge tees EVERY
       # slog record of core-provider and of every composition controller to it (77 processes on
-      # 057), with the audit records among them. The complement would have copied those whole
+      # a production cluster), with the audit records among them. The complement would have copied those whole
       # log streams into otel_logs, which already holds them from filelog. A new OTLP log
       # producer now lands nowhere until it is named here, which is the safe default for a
       # stream whose pod logs filelog already collects.
@@ -796,7 +796,7 @@ opentelemetry-collector:
               # Measured on a production cluster 2026-11-28 over 7 days: all 141 `reason: Authorization` hops
               # (403, error "authorization failed", protocol `http`) have an empty user, and the 25 rows
               # with a user carry no refusal reason (only reason `MCP`, protocol errors), so `user` is the
-              # discriminator. No hop on 057 was refused with a user present, so the "refused after
+              # discriminator. No hop on a production cluster was refused with a user present, so the "refused after
               # verification" side is the rule, not an observation. snowplow's ruling
               # (krateo-platformops/audit docs/schema.md#writers, gateway writer, audit#49): such a hop
               # "is outside the gateway's rows; the collector counts it as a bounded metric with no

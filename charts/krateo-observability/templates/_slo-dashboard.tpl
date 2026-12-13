@@ -7,7 +7,7 @@
   the row's 8: HyperDX packs tiles upward, so a shorter one would pull the tile under it out of its pairing. `kind` is the marker the tile's statement carries in
   files/sli-span-metrics.sql: SERIES for an SLI tile, DIAGNOSTIC for one that is not (the two RUM-ingest
   counters, and the abandoned share, which is read from SAMPLED traces and is not an SLI). Titles are
-  verbatim from 057. `cols`, on the tiles whose statement returns more than the tile draws, is the
+  verbatim from a production cluster. `cols`, on the tiles whose statement returns more than the tile draws, is the
   tile's own column list: HyperDX draws EVERY numeric column of a SQL line tile as a series (app 2.46.0,
   RawSqlChartInstructions / inferValueColumns in ChartUtils.tsx), so the statement's later columns
   (p95_lower_ms, samples, failed, total: for the portal) are cut off by a wrapper, and the tile draws

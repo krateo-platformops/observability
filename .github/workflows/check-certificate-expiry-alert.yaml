@@ -1,5 +1,5 @@
 # sre-certificate-expiry-warning: renders the Alert, then runs its where in the ClickHouse version a production cluster
-# runs, against otel_logs from 057's own DDL: cert-manager's routine "Certificate needs renewal" line must not
+# runs, against otel_logs from a production cluster's own DDL: cert-manager's routine "Certificate needs renewal" line must not
 # count, cert-manager's failure lines and other services' expiry warnings must. No cluster needed.
 #
 # It is a separate workflow on purpose. lint.yaml is the org-wide canonical chart-repo lint,

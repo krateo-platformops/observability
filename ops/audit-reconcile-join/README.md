@@ -89,7 +89,7 @@ kubectl exec -i -n krateo-system krateo-clickstack-clickhouse-clickhouse-0-0-0 -
 ```
 
 It's tested by `tests/audit-reconcile-join-docker.py` (workflow `check-audit-reconcile-join`). The
-test runs the query in the ClickHouse version a production cluster runs, against tables created from 057's own
+test runs the query in the ClickHouse version a production cluster runs, against tables created from a production cluster's own
 DDL (`tests/fixtures/`). It loads matches and negative controls (a reconcile outside the window,
 before the write, on another name, namespace or resource, a non-root span, a non-reconcile span, a
 namespaced twin of a cluster-scoped object), excluded writes (dry run, failed, AuditRecord) and an

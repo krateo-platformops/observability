@@ -8,9 +8,9 @@ per pass, written whether or not a status write follows.
 1. Render. Renders charts/krateo-observability and checks the Alert: core tier, the where, below 5,
    a 15m window, no groupBy or metricRef, and a runbook HyperDX accepts.
 
-2. Replay. Starts a throwaway ClickHouse of the version a production cluster runs, creates otel_logs from 057's
+2. Replay. Starts a throwaway ClickHouse of the version a production cluster runs, creates otel_logs from a production cluster's
    own DDL (tests/fixtures/otel_logs.sql, minus its TTL), and loads synthetic rows shaped like
-   alert-provider's log lines (33 Alerts, one pass a minute: 495 rows per 15m window on 057, lowest
+   alert-provider's log lines (33 Alerts, one pass a minute: 495 rows per 15m window on a production cluster, lowest
    of 671 windows in 7 days 462). The RENDERED where is counted per epoch-aligned 15-minute bucket
    the way HyperDX buckets a tile alert, and walked through HyperDX's state rule for `below`
    (count < threshold; an empty window counts 0).

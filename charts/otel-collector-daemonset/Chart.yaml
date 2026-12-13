@@ -58,7 +58,7 @@ type: application
 # `filter` IS compiled into the running image -- verified with `otelcol-contrib components` on a
 # live agent pod BEFORE writing this, not inferred from "it's contrib". That check exists because
 # otel-collector-deployment 0.3.9 added `transform` to a chart whose custom image lacks it and
-# crash-looped 057: `helm template` renders an invalid component reference perfectly cleanly, and
+# crash-looped a production cluster: `helm template` renders an invalid component reference perfectly cleanly, and
 # only the collector validates its own component set, at startup.
 # 0.1.12: SECURITY (installer#396) — redact by SWEEPING attribute VALUES, not by naming keys.
 #   The per-key statements added in 0.1.9/0.1.10 were measured on a production cluster and still leaked: 22
@@ -249,7 +249,7 @@ type: application
 # both `excluded` and `projected`, so a hop is in exactly one of krateo_audit, krateo.gateway_audit.excluded
 # and krateo.gateway.refused_hops. TWO CHANGES for readers: krateo.gateway_audit.excluded no longer
 # includes these hops (on a production cluster, the 403 `Authorization` ones), and krateo_audit no longer receives
-# a `denied` row for a refusal on an a2a, mcp or llm hop with no verified user (none seen on 057 in 7
+# a `denied` row for a refusal on an a2a, mcp or llm hop with no verified user (none seen on a production cluster in 7
 # days; they would have carried no actor). Added pipelines logs/gateway-refused-hop and metrics/gateway-refused-hop,
 # processors filter/gateway-refused-hop and transform/gateway-refused-hop, connector
 # count/gateway-refused-hop; the audit collector (auditCollector.enabled) carries them too. The same

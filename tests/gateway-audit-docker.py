@@ -177,7 +177,7 @@ def build_cases(base):
         lr = add(tid, a2a, "projected")
         for key in keys:
             set_attr(lr, key, None)
-    # A dialed hop whose endpoint DIFFERS from the configured target (on 057 the proxy reports the
+    # A dialed hop whose endpoint DIFFERS from the configured target (on a production cluster the proxy reports the
     # resolved pod IP, e.g. 10.40.4.22:8083): server.address must be the configured target. Every
     # real fixture record has endpoint == backend_host, so without this a swapped precedence passes.
     lr = add("endpoint-differs", a2a, "projected"); set_attr(lr, "endpoint", "10.40.4.22:8083")

@@ -15,7 +15,7 @@ type: application
 # JSONExtractString half parsing every surviving row; removing it takes the pathological 0-row case
 # from 18.49s to 0.42s (medians, shipped SELECT shape, 3 interleaved rounds, 1.33s control).
 # Safe because otel-collector#11 returns a root composition's own metadata.uid as its composition-id,
-# so a composition's OWN events are labelled too (1,612 of devday-milan's 1,613 over 12h on 057).
+# so a composition's OWN events are labelled too (1,612 of devday-milan's 1,613 over 12h on a production cluster).
 # COST: rows written while composition-id stamping was broken are now invisible to the panel. That
 # decay is fixed going forward by otel-collector 1.0.4, but affected rows persist for otel_logs'
 # 7-day TTL — concentrated on components rolled during the window (v1-12-42 0/8, v0-3-413 0/6),
@@ -31,7 +31,7 @@ type: application
 #   first window that fills the limit. The result is identical to the unbounded query, because
 #   every row outside a full window is older than every row inside it. Granules read: unfiltered
 #   730 -> 4; devday-milan 528 -> 86.
-#   Result equivalence was checked on 057 with pinned samples (count + cityHash64 match).
+#   Result equivalence was checked on a production cluster with pinned samples (count + cityHash64 match).
 #   Independent gate: reviewer-small PASS, from pushed SHA f61dd601.
 # 0.1.18: metadata only -- `sources` names this repo by its current name, krateo-platformops/observability
 # (was the old clickstack-chart, which only redirects). Bumped so the next tag does not overwrite

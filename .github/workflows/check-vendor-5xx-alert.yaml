@@ -1,7 +1,7 @@
 # sre-rest-controller-vendor-5xx: renders the Alert and checks its where, threshold, window and
 # consecutiveWindows, then replays a production cluster's 2026-11-12 vendor 503 outage from its saved counts
-# (tests/fixtures/vendor-5xx-production.json, counts only) in the ClickHouse version 057 runs,
-# against otel_logs from 057's own DDL. The rendered where must fire during the outage, clear within
+# (tests/fixtures/vendor-5xx-production.json, counts only) in the ClickHouse version a production cluster runs,
+# against otel_logs from a production cluster's own DDL. The rendered where must fire during the outage, clear within
 # two windows of the last failure, and stay silent on the isolated 5xx failures, a quiet day, and the
 # 4xx / non-status / other-controller controls. No cluster needed.
 #

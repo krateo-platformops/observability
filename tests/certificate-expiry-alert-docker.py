@@ -12,7 +12,7 @@ from that one file; everything else still counts.
 1. Render. The Alert in the core tier, above 1 over 1h, a plain count of log rows, and a where that carries the
    exclusion and the filelog source predicate.
 
-2. Run. A throwaway ClickHouse of the version a production cluster runs, otel_logs from 057's own DDL
+2. Run. A throwaway ClickHouse of the version a production cluster runs, otel_logs from a production cluster's own DDL
    (tests/fixtures/otel_logs.sql), rows shaped like the filelog receiver's (klog text in Body, the Deployment as
    ServiceName). Each case is one row; the test counts the rows the RENDERED where matches.
 

@@ -449,7 +449,7 @@ ORDER BY ts, span_name;
 -- below the one before it (a reset) counting whole. The first point of a series in the window is
 -- only a baseline: the statement reads 5 minutes before {start}, so the first bucket is not short
 -- by a point, and a series that begins inside the window loses its first point, as a PromQL
--- increase() does. A new snowplow pod is a new series (4 start times in 7 days on 057).
+-- increase() does. A new snowplow pod is a new series (4 start times in 7 days on a production cluster).
 
 -- === DIAGNOSTIC tile=rum-attributes-dropped ===
 -- RUM attributes dropped by snowplow: the increase of snowplow_rum_ingest_attributes_dropped_total.
