@@ -27,7 +27,7 @@ type: application
 # minutes; in a DatabaseReplicated database (the operator's `default`) each one is a Keeper DDL log entry even when
 # the object exists. Each statement now runs only when system.tables lacks its object. The first run still creates
 # both; an existing view is left as it was, as IF NOT EXISTS always did. No values change.
-version: 0.1.6
+version: 0.1.7
 keywords:
   - slo
   - rollup

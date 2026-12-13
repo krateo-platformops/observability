@@ -21,7 +21,7 @@ alert-provider's bootstrap does), and checks:
      breaks the schema (a tile with no config) must produce "Skipping invalid dashboard file" naming
      that file, and no dashboard; and the log must NOT name the chart's own file. So a broken chart
      dashboard fails this test, and the grep is shown to see a bad file when there is one.
-  4. COEXISTENCE. A dashboard of the same name made through the API (as the one on krateo-057 was) is not
+  4. COEXISTENCE. A dashboard of the same name made through the API (as the one on a production cluster was) is not
      touched: the list shows two "CMP performance SLOs", one provisioned, and the log says the
      provisioned copy will coexist. This is the state to verify in before deleting the API-made one.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""krateo-portal-rollup, end to end in a throwaway ClickHouse of the version krateo-057 runs.
+"""krateo-portal-rollup, end to end in a throwaway ClickHouse of the version a production cluster runs.
 
 What it runs: the chart's own rendered scripts (helm template), its real apply.sh, as the
 `portal_rollup` user with the grants krateo-observability ships for it; the collectors' inserts as a user
@@ -39,7 +39,7 @@ import time
 
 import yaml
 
-IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on krateo-057
+IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster
 ADMIN, ADMIN_PW = "admin", "admin-pw"
 PW = "test-pw"
 fails = 0
@@ -344,7 +344,7 @@ def source_ddl(root, dt64):
 def scale_data(ch, db):
     """Production-shaped volumes, generated server-side: about 1.5M log lines in the last 24 hours (125k errors in 97
     distinct problems over 23 services, 125k warnings), 300 pods x 2 metrics x 1440 minutes of gauge samples with
-    12-key resource attributes, and 160 histogram series x 1440 minutes. Not exact copies of 057, whose raw sizes are
+    12-key resource attributes, and 160 histogram series x 1440 minutes. Not exact copies of a production cluster, whose raw sizes are
     in the stage map; what matters is the ratio between the raw rows a stage parses and the rollup rows it reads."""
     ch.q("""INSERT INTO otel_logs (Timestamp, ServiceName, Body, ResourceAttributes)
         SELECT now64(9) - toIntervalSecond(number % 86400) - toIntervalMicrosecond(number % 1000000),

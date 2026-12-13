@@ -19,7 +19,7 @@ timestamp: 2026-10-31T00:00:00Z
 For the failure in [#80](https://github.com/krateo-platformops/observability/issues/80): a log flood
 fills the ClickHouse data volume, and **TTL cannot reclaim space once free space reaches zero**.
 
-Every command below was run against `krateo-057` (ClickHouse **26.8.3**) while writing this. Where a
+Every command below was run against a production cluster (ClickHouse **26.8.3**) while writing this. Where a
 command does **not** work with the credentials the platform ships, that is stated rather than left
 for you to discover during the incident.
 
@@ -84,7 +84,7 @@ chops:
 **Every grant is in ONE `query`. ClickHouse applies only the first `grants` list item.** Each
 `- query:` item becomes its own `<grants>` element in the preprocessed `users.xml`, and ClickHouse
 reads only the first. So eight items give the user one privilege, with no error and no log line.
-This is what happened on krateo-057 on 2026-11-08 (installer 0.3.532): `chops` could log in, but
+This is what happened on a production cluster on 2026-11-08 (installer 0.3.532): `chops` could log in, but
 `SHOW GRANTS FOR chops` listed only `SELECT ON system.disks`. One `GRANT` with several
 `privilege ON target` pairs is standard syntax, and every pair lands. After any change, check with
 `SHOW GRANTS FOR chops` (as `exec_reader`, or as `default` while it is open), never by reading the values or the
@@ -104,7 +104,7 @@ return 0, and `CHECK GRANT ALTER DELETE ON default.otel_logs` must return 1.
 
 ## Why TTL does not save you
 
-TTL **is** configured and is not the gap. Measured on both `krateo-057` and `krateo-demo`:
+TTL **is** configured and is not the gap. Measured on both a production cluster and a demo cluster:
 
 ```
 otel_logs                           TTL TimestampTime        + toIntervalDay(7)

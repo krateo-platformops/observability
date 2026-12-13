@@ -6,7 +6,7 @@ description: >-
   enriches K8s events with krateo.io/composition-id and exports to ClickHouse.
 type: application
 # 0.3.11: disable k8s.replicaset.available / k8s.replicaset.desired at the k8s_cluster receiver —
-# 22.7% of otel_metrics_gauge (24,055,076 of 105,789,485 rows, 1.64 GiB total, measured on 057
+# 22.7% of otel_metrics_gauge (24,055,076 of 105,789,485 rows, 1.64 GiB total, measured on a production cluster
 # 2026-10-23) with no consumer. ReplicaSets churn on every Deployment rollout, so the rows are
 # dominated by dead ReplicaSets reporting 0/0; k8s.deployment.{available,desired} carries the same
 # fact at the owning controller for 1.6% of the volume. Disabled at the RECEIVER, not via a filter
@@ -28,7 +28,7 @@ type: application
 # not the `k8s_attributes` the 0.170.0 chart rewrites to (runtime "unknown type k8s_attributes").
 # 0.3.8: bump the custom collector image to 1.0.4 — compositionresolver invalidates the RESTMapper
 # on a NO-MATCH, so a composition group/version minted after the collector pod started can be
-# learned (otel-collector#22/#24). Measured on krateo-057 2026-10-12: composition-kind event
+# learned (otel-collector#22/#24). Measured on a production cluster 2026-10-12: composition-kind event
 # labelling was ~100% for established group/versions but 0% for newly minted ones —
 # composition.krateo.io/v1-12-42 0/8 and v0-3-413 0/6 (both rolled that morning) against
 # v0-3-0 8159/8165 and v0-1-0 3224/3225. Every chart bump mints a new vX-Y-Z, and the upstream
@@ -42,7 +42,7 @@ type: application
 #   (`replace_all_patterns`) rather than naming keys — naming keys is what let `http.path` through on
 #   the daemonset's traces side. Placed after compositionresolver and before batch, so anything an
 #   earlier processor adds is swept and the batch carries already-redacted records.
-# 0.3.10: REVERT the 0.3.9 transform. It crash-looped this collector on krateo-057:
+# 0.3.10: REVERT the 0.3.9 transform. It crash-looped this collector on a production cluster:
 #     error decoding 'processors': unknown type: "transform" for id: "transform"
 #     (valid values: [memory_limiter k8sattributes resource compositionresolver batch])
 #   This collector runs the CUSTOM image ghcr.io/krateo-platformops/otel-collector, which is built
@@ -64,7 +64,7 @@ type: application
 # ran the Go tests at that tag. Requires 1.0.5 or later, for transform.
 # 0.3.15: k8s_cluster collects every 30s instead of 60s, so a 1-minute HyperDX bucket always holds a
 # point that is already stored when it is checked (the per-pod readiness alert; Diego 2026-11-08):
-# +24% otel_metrics_gauge rows on krateo-057. And k8s.container.ready is dropped for Job-owned pods,
+# +24% otel_metrics_gauge rows on a production cluster. And k8s.container.ready is dropped for Job-owned pods,
 # found by a narrow k8sattributes/job-owner that adds only k8s.job.name: a finished Job's pod reads
 # not-ready forever. Every other metric is unchanged apart from gaining k8s.job.name on Job pods.
 # Requires image 1.0.7 (filterprocessor), which this chart sets.
@@ -76,7 +76,7 @@ type: application
 # 0.3.17: image 1.0.8. compositionresolver also writes krateo.io/composition-name and
 # krateo.io/composition-namespace next to krateo.io/composition-id (name_label_key,
 # namespace_label_key), so the portal's events bell can link to /compositions/<ns>/<name> without
-# listing every composition kind. On krateo-057, 0 of 1,854 live objects carrying a composition-id
+# listing every composition kind. On a production cluster, 0 of 1,854 live objects carrying a composition-id
 # label lack either label. Requires image 1.0.8: the processor's config is strict, so older images
 # refuse the new keys at startup.
 # 0.3.18: image 1.0.9, a dependency-only release: every Dependabot alert on the collector cleared,
@@ -121,7 +121,7 @@ type: application
 # Ready on a definition is a successful reconcile that only writes status.conditions[type=Ready], so
 # core-provider emits no Event for it or for its clearing, and the condition itself is the source for
 # the three alerts in krateo-observability 0.1.62. The transform keeps metadata.name, namespace and
-# generation and status.observedGeneration and conditions (1.2 KB of 4.3 KB an object on krateo-057,
+# generation and status.observedGeneration and conditions (1.2 KB of 4.3 KB an object on a production cluster,
 # 79 definitions, before managedFields), then sweeps JWTs as the events pipeline does. The
 # ClusterRole gains list and watch on compositiondefinitions.core.krateo.io. The events pipeline and
 # its 'k8s-events' tag are unchanged. No image change (1.0.10 has the k8sobjects pull mode, resource
@@ -139,7 +139,7 @@ type: application
 # cluster have their ownerReference rewritten to the virtual cluster's Service, so k8s.job.name was never resolved and a completed Job's ready=0 kept
 # sre-container-not-ready pending. The label is read into krateo.tmp.pod.job-name (k8sattributes/run-to-completion), tested in filter/run-to-completion-readiness,
 # and deleted in transform/drop-tmp-component, so it never reaches storage. No image, template or other value change.
-version: 0.3.29
+version: 0.3.30
 appVersion: "1.0.10"
 dependencies:
   - name: opentelemetry-collector

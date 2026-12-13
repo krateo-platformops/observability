@@ -5,7 +5,7 @@
 #   usage: [SERVER_TZ=Europe/Rome] tests/verify-docker.sh [chart-dir]
 #
 # Proves verify.sh reports each kind of chain damage, names the seal, and keeps a long chain
-# inside activeDeadlineSeconds. It timed out at 264 seals on krateo-057 for 5 days.
+# inside activeDeadlineSeconds. It timed out at 264 seals on a production cluster for 5 days.
 set -uo pipefail
 CHART="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 HERE="$(cd "$(dirname "$0")" && pwd)"

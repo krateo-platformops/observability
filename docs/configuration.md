@@ -299,7 +299,7 @@ exporter's `internal/sqltemplates`.
 
 `writers` is the collector pods that insert into the table, `horizon` is 300 s, and `minimum flush interval` is the shortest gap between two
 inserts of one writer: 200 ms, the batch processor's default timeout (the tail sampler runs `batch: {}`; the other collectors set 5 s, which
-only lowers the real need). The 2 is headroom. krateo-057 runs 5 writers (3 daemonset agents, 1 deployment collector, 1 tail sampler, on 3
+only lowers the real need). The 2 is headroom. A production cluster runs 5 writers (3 daemonset agents, 1 deployment collector, 1 tail sampler, on 3
 nodes): `5 x (300 / 0.2) x 2 = 5 x 1500 x 2 = 15000`. The default, 30000, covers a cluster about twice that (10 writers). Re-do the sum when
 collectors are added or a collector's retry horizon or flush interval changes.
 
@@ -379,7 +379,7 @@ SLOs" through it (observability#243).
   `templates/_slo-dashboard.tpl`. Since 0.1.97 a markdown tile comes first (full width, 3 high; HyperDX
   displayType `markdown`, builder form with empty `source`/`where`/`select`) saying the portal's SLOs tab is the primary view
   and this dashboard the deep-dive; it has no URL, the portal's address being per install. Below it, twelve raw-SQL line
-  tiles, in the order, titles and layout of the dashboard on krateo-057 (their `y` shifted down by the text tile's 3); the twelfth (abandoned share per action) reads SAMPLED traces and is not an SLI. One CONNECTION
+  tiles, in the order, titles and layout of the dashboard on a production cluster (their `y` shifted down by the text tile's 3); the twelfth (abandoned share per action) reads SAMPLED traces and is not an SLI. One CONNECTION
   variable `$conn`, seeded by name (`sloDashboard.connection`, "Local ClickHouse"): HyperDX resolves a
   connection by id or name in the browser, so no id is written. The tiles name their tables, so no source
   variable is needed. Each tile's query is the statement under its marker in
@@ -394,11 +394,11 @@ SLOs" through it (observability#243).
   through the API coexists (two in the list); the provisioned one is `provisioned: true`. An invalid file is
   skipped with a warn log only (`Skipping invalid dashboard file`) and the pod stays Ready: look for that line.
 - **Cumulative diagnostics.** Tiles "RUM attributes dropped" and "RUM spans dropped for their NAME" read
-  snowplow's own counters, which are CUMULATIVE (AggregationTemporality 2, measured on krateo-057), so each
+  snowplow's own counters, which are CUMULATIVE (AggregationTemporality 2, measured on a production cluster), so each
   bucket is an increase per series, not a sum.
 - **RBAC on the platform.** The composition's controller creates these objects with the RBAC core-provider
   generates from the chart: it needs `namespaces` (create), Role/RoleBinding in `krateo-dashboards`,
-  ServiceAccount in `krateo-system` and ConfigMap in `krateo-dashboards`. On krateo-057's controller for 0.1.62
+  ServiceAccount in `krateo-system` and ConfigMap in `krateo-dashboards`. On a production cluster's controller for 0.1.62
   the base ClusterRole holds `namespaces` create and `roles`/`rolebindings` `*`, but its Role in `krateo-system`
   has no `serviceaccounts` and nothing grants configmaps in `krateo-dashboards`: check that the controller of
   the new version has them before pinning.
@@ -411,7 +411,7 @@ SLOs" through it (observability#243).
 
 Why: upstream's `effectiveNamespaces` helper always adds the release namespace to the provisioner's
 scope, whatever `dashboards.namespaces` says. On, it grants HyperDX's ServiceAccount get/list/watch
-on every ConfigMap in `krateo-system` (319 on krateo-057, authn's config among them): a Role there
+on every ConfigMap in `krateo-system` (319 on a production cluster, authn's config among them): a Role there
 with `namespaces: []`, a ClusterRole bound by a RoleBinding there and in each listed namespace with
 `[ns, ...]`, a ClusterRoleBinding with `[ALL]`. RBAC can't select by label. Granting only a dedicated
 namespace (`rbac.create: false`, the grant made elsewhere) fails too: the `dashboard-watcher`
@@ -432,7 +432,7 @@ pick one team), flagged `provisioned: true`, with the app's own `MONGO_URI`. It 
 resources}`; upstream also refuses `enabled` without `hyperdx.serviceAccount.create` or `.name`.
 Upstream's sidecar limit, 64Mi, OOMKilled it within a minute of each start on kind (peak 95Mi,
 steady 72-79Mi). Since 0.1.70 the chart sets `clickstack.hyperdx.dashboards.resources.limits.memory: 256Mi`
-(requests 10m/64Mi and the cpu limit 50m stay upstream's): on krateo-057 its own working set peaked at
+(requests 10m/64Mi and the cpu limit 50m stay upstream's): on a production cluster its own working set peaked at
 112.6 MiB during the startup list (88% of upstream's 128Mi) and sits at 72.5 MiB.
 
 Also from clickstack 3.5.0: the readiness probe reads `/ready` (503 until MongoDB is connected)
@@ -481,7 +481,7 @@ doesn't.
   removed in 0.1.73 so that an upgrade disrupts MongoDB once (a changed mongod config restarts mongod in place,
   changed resources replace the pod; together they were two disruptions). mongod's default cache under the
   1Gi limit is the same 256 MB (`max(50% of (RAM - 1 GB), 256 MB)`, RAM being the cgroup limit). Before 0.1.70, the
-  operator's 500M default applied and, on krateo-057 over 7 days, mongod's working set peaked at 477 MiB (average 452 MiB), at the limit.
+  operator's 500M default applied and, on a production cluster over 7 days, mongod's working set peaked at 477 MiB (average 452 MiB), at the limit.
 - `clickstack.mongodb`: `enabled: true`, plus a StatefulSet PVC
   retention policy (`whenDeleted: Delete`) passed through `spec.statefulSet.spec` so MongoDB
   PVCs are reaped on teardown. The ClickHouse/Keeper orphaned-PVC reaper is **not** a chart
@@ -545,7 +545,7 @@ All under `opentelemetry-collector:` (the upstream dep):
   the Body to `metadata.name`, `namespace`, `generation` and `status.observedGeneration`,
   `conditions` (`keep_keys`), then redacts JWTs. They sit in their own pipeline so the `k8s-events` tag
   stays on events alone: `sre-kubernetes-events-missing` would otherwise read them as events. Volume
-  on krateo-057 (79 definitions, 2026-11-28): 22,752 rows a day, about 1.2 KB each trimmed (4.3 KB
+  on a production cluster (79 definitions, 2026-11-28): 22,752 rows a day, about 1.2 KB each trimmed (4.3 KB
   untrimmed, before `managedFields`), about 27 MB a day uncompressed. **The receiver needs the resource
   at startup**: it is checked against API discovery, and a cluster without core-provider's CRD
   (`compositiondefinitions.core.krateo.io`) crash-loops the collector, the events pipeline with it,
@@ -774,7 +774,7 @@ Wraps the same upstream chart in `daemonset` mode, stock
   on the gateways' traces, and the receiver sets `k8s.namespace.name` and `k8s.pod.name` from
   discovery. The metrics include `agentgateway_requests_total` (route, status, `team` on the agent
   gateway), `agentgateway_request_duration_seconds` and `agentgateway_gen_ai_client_token_usage`,
-  about 2,100 series on krateo-057. They run in their own pipeline, `metrics/agentgateway`, without
+  about 2,100 series on a production cluster. They run in their own pipeline, `metrics/agentgateway`, without
   `k8sattributes`. Tested by `tests/agentgateway-scrape-docker.py` (workflow `check-agentgateway-scrape`).
 - **JSON log lines** (0.1.17, #54): `filelog` promotes a string `level` or `severity_text` to
   `SeverityText` (upper case) and `SeverityNumber`, and a 32-hex `trace_id` to `TraceId`, with a
@@ -847,7 +847,7 @@ projected), `user` is absent or empty, and the gateway named a reason that is no
 of the denial reasons (JwtAuth, Oidc, BasicAuth, APIKeyAuth, ExtAuth, Authorization, RateLimit, Guardrail,
 Overload) or any reason on a 401, 403 or 429. The classes are disjoint, so a hop is in exactly one of
 `krateo_audit`, `krateo.gateway_audit.excluded` and `krateo.gateway.refused_hops`; the excluded count no
-longer includes the refused ones. Measured on krateo-057 2026-11-28: 141 hops in 7 days, all 403 reason
+longer includes the refused ones. Measured on a production cluster 2026-11-28: 141 hops in 7 days, all 403 reason
 `Authorization`, protocol `http`, empty user.
 
 `krateo.gateway.refused_hops` (sum, one per hop), the only attributes, from fixed lists:
@@ -934,7 +934,7 @@ made at the gateway: agentgateway decides sampling when a request arrives, befor
 - **Schema.** This tier owns `otel_traces`: `create_schema: true` with the same 7-day `ttl` the
   daemonset used. The exporter creates a signal's tables only when that signal's exporter starts, so
   once the daemonset routes traces here it no longer creates them.
-- **Sizing.** One replica and 512Mi suit krateo-057, a few spans a second. `num_traces` bounds
+- **Sizing.** One replica and 512Mi suit a production cluster, a few spans a second. `num_traces` bounds
   what's held in memory for `decision_wait` (3 traces/s x 120s is about 360 resident at worst). Re-size from a production-scale bench before a large
   install.
 - **Tested** by `tests/tailsampling-docker.py` (workflow `check-tailsampling`). `otelcol validate`

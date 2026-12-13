@@ -3,7 +3,7 @@
 
 `helm template` renders a config naming a component the image was not built with as perfectly
 valid. Only the collector knows its own component set, and it checks at startup, so the failure
-lands on a cluster. That is how otel-collector-deployment 0.3.9 crash-looped on krateo-057:
+lands on a cluster. That is how otel-collector-deployment 0.3.9 crash-looped on a production cluster:
 
     error decoding 'processors': unknown type: "transform" for id: "transform"
 

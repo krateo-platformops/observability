@@ -30,7 +30,7 @@ Why the composition GVR, and not the Kind:
 
 - **The audit record has no Kind.** snowplow records the API path's parts: group, version and the
   *plural* resource (`acmefeedbacks`).
-- **Guessing a Kind from a plural is wrong on real data.** On krateo-057, Kind `Agentiko` is
+- **Guessing a Kind from a plural is wrong on real data.** On a production cluster, Kind `Agentiko` is
   plural `agentikoes`, and Kind `AgentgatewayPolicies` is plural `agentgatewaypolicies`.
 - **The GVR is exact, and both sides carry it in the same form**, `<group>/<version>/<plural>` with
   the dashed version the audit record has (`composition.krateo.io/v0-1-0/acmefeedbacks`).
@@ -42,7 +42,7 @@ write to every Kind in the pool. From cdc 2.13.100 every root span also carries
 `krateo.composition.gvr`, naming the controller of THAT span, so the query prefers it. Spans from an
 older cdc have only the resource attribute, which for a dedicated controller says the same thing, so
 a window that spans the upgrade still joins. Until 2026-11-15 the key was `k8s.deployment.name`
-(`<resource>-<version>-controller`); on 7 days of krateo-057 data both keys give the same 70 writes,
+(`<resource>-<version>-controller`); on 7 days of a production cluster data both keys give the same 70 writes,
 700 reconciles and 63 matched writes.
 
 The span's `k8s.object.kind` is still returned, as `obj_kind`, so the reader sees the Kind. The
@@ -69,7 +69,7 @@ attributions rather than being hidden.
   writes come back with `reconciles = 0`.
 - **A create without a name can't join.** snowplow records the name from the request path, so a
   `POST` that names its object only in the body (`generateName`, or a create to the collection URL)
-  is recorded as `-`. On krateo-057 a `POST alerts` carried its name and a `POST flexes` was
+  is recorded as `-`. On a production cluster a `POST alerts` carried its name and a `POST flexes` was
   recorded as `-`. Joining those needs the created object's name on the audit record, which is
   snowplow's to add.
 - **No reconcile spans until tracing is on.** composition controllers export spans only with
@@ -89,7 +89,7 @@ kubectl exec -i -n krateo-system krateo-clickstack-clickhouse-clickhouse-0-0-0 -
 ```
 
 It's tested by `tests/audit-reconcile-join-docker.py` (workflow `check-audit-reconcile-join`). The
-test runs the query in the ClickHouse version krateo-057 runs, against tables created from 057's own
+test runs the query in the ClickHouse version a production cluster runs, against tables created from a production cluster's own
 DDL (`tests/fixtures/`). It loads matches and negative controls (a reconcile outside the window,
 before the write, on another name, namespace or resource, a non-root span, a non-reconcile span, a
 namespaced twin of a cluster-scoped object), excluded writes (dry run, failed, AuditRecord) and an

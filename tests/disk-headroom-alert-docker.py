@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """sre-clickhouse-disk-headroom fires on a SUSTAINED low, not on one restart sample (0.1.66).
 
-ClickHouse reports one sample of 0 when it restarts (krateo-057, 2026-11-29: 0 at 21:12:30Z, every
+ClickHouse reports one sample of 0 when it restarts (a production cluster, 2026-11-29: 0 at 21:12:30Z, every
 other sample 7.3-7.5 GiB). The alert aggregated the minimum over its 15-minute window, so that one
 sample fired it on every roll. It now aggregates the maximum.
 
 1. Render. The Alert's metricRef names the Metric whose metricName is the scraped family, with
    aggregation max, thresholdType below, threshold 3 GiB, interval 15m.
-2. Run. A throwaway ClickHouse of the version krateo-057 runs, an otel_metrics_gauge with the columns
+2. Run. A throwaway ClickHouse of the version a production cluster runs, an otel_metrics_gauge with the columns
    a metric alert reads, samples dated from now() at the collector's 30s scrape. An alert FIRES when
    the rendered aggregation of the points in the last `interval` is below the threshold (`below`
    does NOT fire on an empty window since 0.1.72: alert-provider 0.2.90 pushes the rule as its
@@ -40,7 +40,7 @@ import urllib.request
 import yaml
 from vendored import require as require_vendored
 
-IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on krateo-057 (since 2026-11-11)
+IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
 CHART = "charts/krateo-observability"
 ALERT = "sre-clickhouse-disk-headroom"
 FAMILY = "ClickHouseAsyncMetrics_FilesystemMainPathAvailableBytes"

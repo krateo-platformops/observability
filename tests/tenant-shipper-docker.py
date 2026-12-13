@@ -31,7 +31,7 @@ Part 1, routing (file exporter):
      Negative control: two on the SAME directory are not clean; what happens is printed.
   9. a restart with the checkpoint kept loses and duplicates nothing, while lines keep being written.
  10. `otelcol-contrib validate` accepts the unmodified rendered config.
-Part 2, the real exporter against ClickHouse 26.10.3.7 (the version krateo-057 runs):
+Part 2, the real exporter against ClickHouse 26.10.3.7 (the version a production cluster runs):
  11. the user is chlog-writer with INSERT on otel_logs and nothing else; rows arrive through the real
      exporter, and the server's query log shows no access-denied for it.
  12. the persistent queue: ClickHouse is stopped while lines are written, the shipper is stopped, then

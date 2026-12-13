@@ -30,7 +30,7 @@
    - every user's rendered `grants` (the chart's, and upstream's app and otelcollector) is
      byte-identical to tests/fixtures/clickhouse-users-grants.json, so a change to one user's grants
      shows up in that file's diff and nobody else's moves with it.
-2. Load the rendered users.d YAML and schema applier (the Job script, run as chart_ddl) into the ClickHouse version krateo-057 runs,
+2. Load the rendered users.d YAML and schema applier (the Job script, run as chart_ddl) into the ClickHouse version a production cluster runs,
    with the hashes from a 0600 env file, and check per user: login, readonly, SHOW GRANTS (one line
    per object, as expected), CHECK GRANT on the audit tables, and the per-query settings each client
    sends. Then usage_collector against `cmp`, which must exist before it ever logs in: its own
@@ -78,7 +78,7 @@ from clickhouse_users_expected import GRANTS_FIXTURE, apply_schema, parse_grant,
 from vendored import require as require_vendored
 
 CHART = "charts/krateo-observability"
-IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on krateo-057 (since 2026-11-11)
+IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
 
 TELEMETRY6 = ["otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum",
               "otel_metrics_histogram", "krateo_audit"]
@@ -97,7 +97,7 @@ def d(*tables, privs="SELECT"):
 
 
 # user -> (env variable, Secret, profile, {object: privileges}). The kind run of 2026-11-10
-# (users-test-C) is where these were proven against 057's DDL, the real seal/verify Jobs and the MVs.
+# (users-test-C) is where these were proven against a production cluster's DDL, the real seal/verify Jobs and the MVs.
 USERS = {
     "sse_proxy": ("CLICKHOUSE_USER_SSE_PROXY_SHA256", "clickhouse-sse-proxy-credentials",
                   "portal_reader", d("otel_logs", "krateo_audit")),

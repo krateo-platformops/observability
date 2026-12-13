@@ -1,7 +1,7 @@
 # The audit verifier against a real ClickHouse.
 #
 # lint.yaml renders verify.sh but never runs it, and shellcheck can't see the SQL. Its failure on
-# krateo-057 was one only a long chain shows: the old script started two client processes per seal
+# a production cluster was one only a long chain shows: the old script started two client processes per seal
 # and passed activeDeadlineSeconds at 264 seals, so verification stopped with no signal for 5 days.
 # This runs the rendered seal.sh and verify.sh through each kind of chain damage and times a chain
 # of 5,000 seals, about 52 days' worth.

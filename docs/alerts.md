@@ -1,7 +1,7 @@
 ---
 type: Configuration
 title: observability — the default alert set
-description: The 43 Alert CRs (36 core, 7 extended) and 4 Metric CRs the chart seeds, among them the SLO objects adopted from krateo-057 (0.1.52), the measured evidence behind every filter and threshold, and the three rules that decide whether an Alert can fire at all — `where` is ClickHouse SQL and not the Lucene the CRD advertises, severity needs `otel-collector-daemonset` ≥ 0.1.17 and JSON logs, and log alerts must exclude the observability stack or they diagnose themselves. Event alerts skip the DELETED copy of an expired Event.
+description: The 43 Alert CRs (36 core, 7 extended) and 4 Metric CRs the chart seeds, among them the SLO objects adopted from a production cluster (0.1.52), the measured evidence behind every filter and threshold, and the three rules that decide whether an Alert can fire at all — `where` is ClickHouse SQL and not the Lucene the CRD advertises, severity needs `otel-collector-daemonset` ≥ 0.1.17 and JSON logs, and log alerts must exclude the observability stack or they diagnose themselves. Event alerts skip the DELETED copy of an expired Event.
 resource: oci://ghcr.io/krateo-platformops/charts/krateo-observability
 tags: [alerting, alerts, observability, clickhouse, hyperdx, sre, runbook]
 timestamp: 2026-09-18T00:00:00Z
@@ -47,14 +47,14 @@ guard; scoping to logs needs the explicit `ServiceName NOT IN (...)` exclusion.
 
 The incident pipeline counts as part of that stack. `incident-controller` logs `Reconciler error`
 for each Incident it cannot reconcile, and the incident checks it runs in `krateo-incident-checks`
-raise their own events. On krateo-057 (24h to 2026-10-05) the former were 21,440 rows, which kept
+raise their own events. On a production cluster (24h to 2026-10-05) the former were 21,440 rows, which kept
 `sre-krateo-composition-reconcile-error` ALERT in all 1,440 minutes, and the check pods' `FailedMount`
 (a check's ConfigMap gone before its pod mounted it) were 57 of the 131 rows
 `sre-volume-attach-failure` matched. Every alert that fires opens an Incident, so an alert on
 this pipeline's own noise keeps feeding itself. The log alerts exclude `incident-controller`, and
 `sre-volume-attach-failure` skips `krateo-incident-checks`:
 
-| alert, 24h on krateo-057 | rows before | rows after | minutes ALERT before | after | still matches |
+| alert, 24h on a production cluster | rows before | rows after | minutes ALERT before | after | still matches |
 |---|---|---|---|---|---|
 | `sre-krateo-composition-reconcile-error` | 21,446 | 11 | 1,440 | 30 | core-provider CompositionDefinition errors, mongodb-operator |
 | `sre-volume-attach-failure` | 131 | 74 | 124 | 55 | FailedMount in kube-system and gmp-system, FailedAttachVolume in krateo-system |
@@ -72,12 +72,12 @@ The collector's `k8sobjects` receiver watches Events, so it writes one row per c
 Event: `ADDED`, `MODIFIED` as its count grows, and `DELETED` when the apiserver expires it, an
 hour after its last update by default. The `DELETED` row repeats the Event's last state: same
 reason, same message. An alert counting it fires a second time an hour after every failure, and
-that echo opens or counts on an Incident like a real firing. On krateo-057, the two `installer`
+that echo opens or counts on an Incident like a real firing. On a production cluster, the two `installer`
 Warnings of 2026-10-13 22:03 opened an incident, and their `DELETED` copies at 23:03 opened
 another for the same problem.
 
 So every event alert carries `JSONExtractString(Body, 'type') != 'DELETED'`. `MODIFIED` stays: it
-is the Event recurring. Over the 7 days to 2026-10-19 13:00 on krateo-057, with this file's
+is the Event recurring. Over the 7 days to 2026-10-19 13:00 on a production cluster, with this file's
 thresholds and windows (the alerts with no rows in the window are left out):
 
 | alert | rows before | rows after | minutes ALERT before | after |
@@ -97,7 +97,7 @@ thresholds and windows (the alerts with no rows in the window are left out):
 
 ## Measured behaviour
 
-Counts are matching rows over **7 days** on a live cluster (krateo-057). **A zero is not a
+Counts are matching rows over **7 days** on a live cluster (a production cluster). **A zero is not a
 defect** — it means that failure mode did not occur in the window, which is the healthy state
 for most of this list. The number establishes that the clause *evaluates*; it says nothing
 about whether your cluster has that problem.
@@ -299,14 +299,14 @@ cluster on an older release has no `stateSince` at all.
 
 alert-provider has no status field, metric or span that exists on every pass and nothing else.
 `status.stateObservedAt` was one until it stopped being a heartbeat. Its `reconcile` spans are kept
-by tail sampling only when the pass acted (104 an hour on krateo-057, against 1,980 passes), and its
+by tail sampling only when the pass acted (104 an hour on a production cluster, against 1,980 passes), and its
 metrics are the container's (`container.cpu.time`, `k8s.pod.uptime`), which say the process lives,
 not that it evaluates. What every pass does leave, written before and regardless of any status write,
 is provider-runtime's INFO line `External resource is up to date`, one per Alert per pass.
 
 The `where` pins `ServiceName = 'krateo-alert-provider'` because 81 services log the same sentence
-(every generated REST controller; alert-provider is 1,980 of the 17,221 rows an hour on krateo-057).
-Measured on krateo-057 over 7 days: 331,491 rows, 671 complete 15-minute windows, **lowest window
+(every generated REST controller; alert-provider is 1,980 of the 17,221 rows an hour on a production cluster).
+Measured on a production cluster over 7 days: 331,491 rows, 671 complete 15-minute windows, **lowest window
 462, highest 495** (33 Alerts at one pass a minute is 495), none empty. `below 5`: one Alert alone
 is 15 a window, so the alert fires on a stall, a restart loop, or HyperDX refusing every pass, and
 stays quiet on any real count.
@@ -349,7 +349,7 @@ the always-OK alerts rule 1 is about.
 **Update:** [alert-troubleshooter#34](https://github.com/krateo-platformops/alert-troubleshooter/issues/34)
 (*Metric as a custom resource + metricRef on Alert*) is **CLOSED**, and the Alert CRD now carries
 `metricRef` and `labels`. So saturation is no longer blocked on a design — it needs a `Metric` CR
-per quantity, and there are **zero** `Metric` resources on krateo-057, so the metric path is
+per quantity, and there are **zero** `Metric` resources on a production cluster, so the metric path is
 unexercised rather than unavailable. `sre-clickhouse-disk-headroom` (0.1.30) is the first metric
 alert: the minimum of `k8s.volume.available` on the ClickHouse claim, below 3 GiB. It needs
 `otel-collector-daemonset` 0.1.19 for `k8s.volume.*`, and `alert-provider` 0.2.61, whose `labels`
@@ -365,7 +365,7 @@ rolled to 0.1.39 **before** this chart (with alert-provider older than 0.2.90 th
 exist yet and the alert fires on the empty window; see "No data" below).
 
 **Sustained low, since 0.1.66.** The aggregation is `max`, not `min`. ClickHouse reports one sample
-of 0 when it restarts: on krateo-057 the metric read 0 at 21:12:30Z on 2026-11-29 (a pod roll) and at
+of 0 when it restarts: on a production cluster the metric read 0 at 21:12:30Z on 2026-11-29 (a pod roll) and at
 08:48:07Z the same day, and 7.3-7.5 GiB in every other sample of the 24 hours (1441 samples). The
 15-minute minimum made that one sample fire the alert at 21:19:01Z, and would on every roll. With
 `max` the alert fires only when even the highest sample in the window is below 3 GiB, so a disk that
@@ -411,7 +411,7 @@ ownership error. A draft of this set did exactly that against a hand-applied CR 
 cluster.
 
 The SLO set (`cmp-slo-*` and its Metrics `slo-span-*`, 0.1.52) is the one deliberate exception: it
-keeps the names of the SLO objects proven on krateo-057 on 2026-11-10, so those CRs are adopted rather
+keeps the names of the SLO objects proven on a production cluster on 2026-11-10, so those CRs are adopted rather
 than recreated.
 See the next section for the adoption step.
 
@@ -428,7 +428,7 @@ The CMP API objectives, as two Metrics and three core Alerts, each evaluated ove
 | Alert `cmp-slo-metrics-overflow` | sum of `slo-span-calls` rows with `otel.metric.overflow` = "true" | at least 1 row: the SLIs above under-count without going NO DATA |
 
 **Source.** The specs are the CMP team's SLO generator output, the same objects that were proven on
-krateo-057 on 2026-11-10 (applied there by hand). The chart is now their only source, at the CMP
+a production cluster on 2026-11-10 (applied there by hand). The chart is now their only source, at the CMP
 team's request. The output is committed as
 [`tests/fixtures/slo-objects-render.yaml`](../tests/fixtures/slo-objects-render.yaml), with the
 generator commit in its header, and `tests/slo-defaults.py` (workflow `check-slo-defaults`) fails when
@@ -460,11 +460,11 @@ Before 0.1.71 `managed-by` read `krateo-observability-defaults`; Helm 4's uninst
 whose `managed-by` is exactly `Helm` (with the release's annotations), so the old value would have left
 every default Alert and Metric behind. The label stays on the objects: Helm's three-way merge removes a
 label the chart stops rendering, and Helm 4 rejects that too. The extra label the hand-applied objects
-carry on 057 is not rendered: nothing selects on it.
+carry on a production cluster is not rendered: nothing selects on it.
 
-### Adoption on krateo-057
+### Adoption on a production cluster
 
-On krateo-057 the five already exist, applied with `kubectl apply` and carrying no Helm ownership. The
+On a production cluster the five already exist, applied with `kubectl apply` and carrying no Helm ownership. The
 chart renders them under the same names on purpose: an adopted CR is patched in place, so
 alert-provider keeps its `status.hyperdxAlertId` and the HyperDX alert it points to. A recreated CR
 would get a new HyperDX alert. Demo, and any new cluster, has none of them, so there they are created.
@@ -500,7 +500,7 @@ release: invalid ownership metadata`. The check is `checkOwnership` in Helm's
 Helm skips that check only with `TakeOwnership` (`helm upgrade --take-ownership`, Helm 3.17 and
 later), when it adopts whatever exists.
 
-**On krateo-057 the composition controller adopts them itself.** krateo-observability is installed
+**On a production cluster the composition controller adopts them itself.** krateo-observability is installed
 and upgraded there by the composition-dynamic-controller (2.13.105 on 2026-11-16, built with plumbing
 v1.80.0 and Helm v3.20.2), and it passes `TakeOwnership: true` on install, reconcile and upgrade
 (core-provider `go/composition-dynamic-controller/internal/composition/composition.go`). Its reconcile
@@ -509,7 +509,7 @@ also treats a live object that the stored manifest lacks as last applied in its 
 the chart's spec. So the roll to 0.1.52 needs no manual step there. plumbing's envtest exercises that
 adoption (`reconcile_test.go`: a live object missing from the stored manifest is patched to the
 rendered value) with an object that already carries Helm's ownership metadata. The unowned case on
-057 was read from the source: the dry-run render passes `TakeOwnership` through (`config.go`).
+a production cluster was read from the source: the dry-run render passes `TakeOwnership` through (`config.go`).
 
 **A plain `helm upgrade` adopts without writing the spec.** Measured on kind on 2026-11-17 with Helm
 v3.20.2, both with `--take-ownership` and after the ownership step below: the upgrade puts the
@@ -517,11 +517,11 @@ hand-applied Alert into the release, but leaves its spec as it was (`generation`
 `displayName` and `description`), and the next upgrade only adds Helm's ownership metadata. Helm
 patches from the object it last applied, and for an adopted object that is the render itself, so a
 later upgrade writes a field only when the chart changes it. Today no cluster upgraded by plain Helm
-has these objects: they were hand-applied on 057 only.
+has these objects: they were hand-applied on a production cluster only.
 
 **The one-time ownership step**, needed only where the upgrade runs without `TakeOwnership` (a plain
 `helm upgrade` by hand, or a controller older than that). Run it once, right before the upgrade. It
-is harmless on 057 too, if you'd rather not depend on the controller's flag:
+is harmless on a production cluster too, if you'd rather not depend on the controller's flag:
 
 ```sh
 kubectl -n krateo-system label \
@@ -546,10 +546,10 @@ what you want here; don't add `--overwrite`. The `managed-by=Helm` label is what
 (from 0.1.71), so it stays; the composition-dynamic-controller re-applies the chart's render, and the
 label reads `Helm` throughout, as on every other default alert.
 
-**What the controller's reconcile changes on each live object on 057.** Compared on 2026-11-17
-against the chart's render (0.1.55, with 057's values):
+**What the controller's reconcile changes on each live object on a production cluster.** Compared on 2026-11-17
+against the chart's render (0.1.55, with a production cluster's values):
 
-- **The three Alerts' `displayName` and `description`.** The objects on 057 carry the generator's
+- **The three Alerts' `displayName` and `description`.** The objects on a production cluster carry the generator's
   earlier wording, which named internal identifiers; the chart ships the generator's current,
   generic text. Nothing else in their specs changes: metricRef, aggregation, labels, ratio,
   threshold, thresholdType and interval are identical. `metadata.generation` goes from 1 to 2, and
@@ -601,14 +601,14 @@ cookie. This alert matches the **key** instead: any span or span-event attribute
 `http.request.header.authorization`, `proxy-authorization`, `…cookie`, `set-cookie`). otel-collector-daemonset
 0.1.24 deletes those keys at the node agent whatever their value, so a match means the redaction failed or
 a sender bypassed the node agents. The motivating case: upstream kagent tools copy the raw Authorization
-header into spans when tracing is on. On krateo-057, 0 matching spans in the 7 days to 2026-11-09; the same
+header into spans when tracing is on. On a production cluster, 0 matching spans in the 7 days to 2026-11-09; the same
 query found `http.route` keys on 83,084 spans in one day, so it reads the keys. Like the JWT detectors, it's
 labelled `observability.krateo.io/analysis: human`, so no agent reads the leaked span.
 
 ## `sre-probe-failing` and rolls (0.1.32)
 
 Every pod logs one readiness failure as it starts, so before 0.1.32 each installer roll fired this
-alert and started an RCA: 17 of the 26 active 15-minute windows on krateo-057 in the 7 days to
+alert and started an RCA: 17 of the 26 active 15-minute windows on a production cluster in the 7 days to
 2026-11-07, all of them rolls. It now counts a probe event only once Kubernetes has repeated it at least
 3 times (`object.count >= 3`), meaning a probe that kept failing for about 30 seconds or more. Over the
 same week that leaves 1 firing window: snowplow unready for 2 minutes, with 25 repeats.
@@ -616,7 +616,7 @@ same week that leaves 1 firing window: snowplow unready for 2 minutes, with 25 r
 ## Readiness moves to `sre-container-not-ready` (0.1.35)
 
 `sre-probe-failing` counted readiness and liveness events together in 15-minute windows. Readiness
-was nearly all of it: in the 7 days to 2026-11-09 on krateo-057, 160 of the 161 repeated probe events
+was nearly all of it: in the 7 days to 2026-11-09 on a production cluster, 160 of the 161 repeated probe events
 and all 5 firing windows. Each window was a short dip: snowplow unready for about 2 minutes in three
 rolls, about a dozen krateo-system and sre-* test pods unready together at 03:53–03:58 on 2026-11-08,
 and the CMP team's deliberate test. A count of events can't tell a 2-minute dip in a roll from a container
@@ -652,7 +652,7 @@ restarts the container rather than leaving it unready, so the readiness metric w
 
 controller-runtime logs "Reconciler error" for two errors it retries by itself: a reconcile cut short
 by shutdown (`context canceled`) and an optimistic-lock conflict (`the object has been modified`).
-core-provider logs both whenever it restarts. On krateo-057 they were every match in the 2 days to
+core-provider logs both whenever it restarts. On a production cluster they were every match in the 2 days to
 2026-11-07, firing the alert on 4 installer rolls. Config Connector's 516 matches in 4 days were
 conflicts it re-queues too. 0.1.33 excludes both messages, in `err` or `error`. Over the same 4 days
 what still fires is a CompositionDefinition stuck waiting for its compositions to delete, in 10 windows.
@@ -717,7 +717,7 @@ that no longer says the observe-only error logs the refusal line, fails CI. Test
 ## `sre-rest-controller-vendor-5xx` (0.1.50)
 
 A vendor's API answering 5xx to the generated REST controllers: the Deployments that run
-`rest-dynamic-controller`, 34 on krateo-057 (the GitHub provider's `github-provider-kog-*-controller`
+`rest-dynamic-controller`, 34 on a production cluster (the GitHub provider's `github-provider-kog-*-controller`
 among them). When a vendor fails, every resource of the affected kind fails its resync together, and
 before 0.1.50 no alert caught it: the controllers log `Cannot observe external resource`, not
 `Reconciler error`.
@@ -729,14 +729,14 @@ formats a vendor status as `unexpected status: <code>: invalid status code: <cod
 `match(err, 'status( code)?: 5[0-9][0-9]')`. Each failure also logs a `Performing REST call` line,
 which the `msg` filter leaves out so a failure counts once. 4xx is left out on purpose: 401, 403 and
 404 mean credentials, permissions or a missing object, and each resource reports those on its own
-status. In the 7 days to 2026-11-16 there were no 4xx observe failures on krateo-057 at all.
+status. In the 7 days to 2026-11-16 there were no 4xx observe failures on a production cluster at all.
 
 **Not per kind.** Grouping is out on both sides. alert-provider's `groupBy` is for metric alerts
 only: its CRD refuses it on a log alert (`!has(self.groupBy) || has(self.metricRef)`,
-`helm/alert-provider-crds/templates/crd.alert.yaml`, the same rule live on krateo-057 with
+`helm/alert-provider-crds/templates/crd.alert.yaml`, the same rule live on a production cluster with
 alert-provider 0.2.85). And the metric a `Metric` could group,
 `rest_dynamic_controller.external.request.count` (with `http.response.status_code`), is off on
-krateo-057: `rest-dynamic-controller` exports it only with `OTEL_ENABLED`, and none of the 34
+a production cluster: `rest-dynamic-controller` exports it only with `OTEL_ENABLED`, and none of the 34
 controllers' ConfigMaps sets that key (0.1.51). So the alert counts all kinds together, and the kind
 is named in two places instead:
 
@@ -746,7 +746,7 @@ is named in two places instead:
   below: `PullRequest`, `503`, 321, 17) and never selects `err`, which can carry the vendor's
   identifiers.
 
-**Threshold and window: 20 rows in each of 2 consecutive 15-minute windows.** Measured on krateo-057,
+**Threshold and window: 20 rows in each of 2 consecutive 15-minute windows.** Measured on a production cluster,
 every epoch-aligned 15-minute window from 2026-11-09 17:30 to 2026-11-16 19:00 (678 windows); only 9
 were non-empty:
 
@@ -771,10 +771,10 @@ were non-empty:
   PullRequest failing once, then 57 minutes of successes. It goes PENDING, which notifies nothing.
   It also keeps the outage to one firing instead of two.
 - **The floor (corrected in 0.1.51; 0.1.50 said "about 10 rows per resource").** A resource resyncs
-  every 3 minutes (`REST_CONTROLLER_RESYNC_INTERVAL`, unset on all 34 controllers on 057), so a
+  every 3 minutes (`REST_CONTROLLER_RESYNC_INTERVAL`, unset on all 34 controllers on a production cluster), so a
   window holds up to 5 failed passes per resource, fewer when the vendor fails intermittently. A
   failed pass logs 1 to 6 rows: the pass, then one per error retry (1 s base, doubling, at most 5)
-  until a retry succeeds. On 057 that was 2 rows in the 11-12 outage (a retry about 1.4 s later
+  until a retry succeeds. On a production cluster that was 2 rows in the 11-12 outage (a retry about 1.4 s later
   failed too) and 6 rows in 31 s for one hard failure on 11-10. So one resource gives 5 to 30 rows
   a window, and 20 rows needs:
 
@@ -792,7 +792,7 @@ were non-empty:
   restarts the count, so this alert can't see a vendor outage on such a kind.
 
 `tests/vendor-5xx-alert-docker.py` (workflow `check-vendor-5xx-alert`) renders both Alerts, checks their
-specs, and replays these counts (`tests/fixtures/vendor-5xx-krateo-057.json`, counts only) as synthetic
+specs, and replays these counts (`tests/fixtures/vendor-5xx-production.json`, counts only) as synthetic
 rows through the rendered `where` in ClickHouse 26.10.3.7, with the 4xx, non-status, other-controller
 and HyperDX-echo controls left out. Needs alert-provider 0.2.69 (`runbook`; `consecutiveWindows` on a
 log alert since 0.2.64).
@@ -807,10 +807,10 @@ resources, not 2.
 - **Why 4 rows, not 5.** One resource has up to 5 failed passes a window. client-go jitters the
   resync, and an intermittent vendor fails only some passes. A threshold of 5 would let one window
   of 4 break the streak, in exactly the outage this alert is for.
-- **Why 4 windows.** A failure has to last an hour. Every isolated failure on 057 sat in a single
+- **Why 4 windows.** A failure has to last an hour. Every isolated failure on a production cluster sat in a single
   window. The 4 rows of 500 on 11-10 reach the threshold and go PENDING, which notifies nothing.
 
-Replay on krateo-057's counts:
+Replay on a production cluster's counts:
 
 | case | fast (>= 20 x 2) | persistent (>= 4 x 4) |
 |---|---|---|
@@ -915,7 +915,7 @@ each of the six failed reasons fire at 3 pulls, at 2 and at 1; an unrecognised `
 fires, and so does a listed reason under another status; a `True` with an unrecognised reason does not;
 the pairs Creating, Deleting, NotObserved and the three healthy ones do not; a failed Ready under `k8s-events`,
 `''`, no source or another resource does not; unequal generations for 30 minutes fire, for 10 and 20
-do not, one missed pull still fires, two do not, recovery at the latest pull does not. On krateo-057 on
+do not, one missed pull still fires, two do not, recovery at the latest pull does not. On a production cluster on
 2026-11-28 all 79 definitions are Ready=True with equal generations: no row would count.
 
 **`sre-krateo-definition-converging-too-long`** (above 0, 15m). A controller that never rolls out sits
@@ -978,7 +978,7 @@ snowplow's own sample line and the same group with other statuses.
 
 ## `sre-rbac-denied-burst` counts denied users (0.1.75)
 
-Measured on krateo-057 over 7 days, the snowplow arm of `sre-rbac-denied-burst` (status 403) matched 407 lines and
+Measured on a production cluster over 7 days, the snowplow arm of `sre-rbac-denied-burst` (status 403) matched 407 lines and
 **0 came from a real user's request**. Snowplow stamps `work_origin` at each driver's root, a closed set: `unknown`,
 `customer`, `background`, `prewarm-path`, `refresher`, `cohort-seed`, `prewarm-engine-boot`, `prewarm-reseed` (added with
 snowplow 1.12.91) and one more stale-replace origin. Only `customer` is a user's request; the rest is snowplow's own warm-up, refresh and background work. The
@@ -1034,7 +1034,7 @@ The rule was named and described as "composition reconcile errors". Measured ove
 external-secrets (8) and git-provider (5): the composition dynamic controllers never write that literal (it is not in
 unstructured-runtime at any version in use). Its second arm, the `CannotObserveExternalResource` reason, was meant to
 cover the composition side, but the clause also requires `telemetry.source = ''` (container logs), and all 930
-`CannotObserveExternalResource` rows in 7 days on krateo-057 carry `k8s-events`: **that arm never matched**.
+`CannotObserveExternalResource` rows in 7 days on a production cluster carry `k8s-events`: **that arm never matched**.
 
 - `sre-krateo-composition-reconcile-error` keeps the "Reconciler error" arm and every exclusion unchanged; the
   `CannotObserveExternalResource` arm is removed, and the displayName is "Krateo — controller reconcile errors"

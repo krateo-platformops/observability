@@ -15,9 +15,9 @@ type: application
 # 0.1.6: both alerts carry a one-sentence `description` in place of `message`. NEEDS
 # alert-provider-crds with spec.description: an older CRD drops the field.
 # 0.1.7: the ClickHouse client image is pinned by an exact tag, 24.8.14.39-alpine, the build the
-# floating `24.8-alpine` gave 057's Jobs on 2026-11-11. Same image, so nothing that runs changes.
+# floating `24.8-alpine` gave a production cluster's Jobs on 2026-11-11. Same image, so nothing that runs changes.
 # 0.1.8: a failed ClickHouse query is an error, never an answer. seal.sh tested `[ "$(has T)" != "1" ]`,
-# and `set -e` doesn't see a failure inside a test, so during 057's ClickHouse restart (2026-11-11
+# and `set -e` doesn't see a failure inside a test, so during a production cluster's ClickHouse restart (2026-11-11
 # 19:15Z) a refused connection was logged as "source table krateo_audit does not exist yet". The
 # same shape guarded the chain RESET: one failed count on an unsealed chain would have restarted it
 # from a reset genesis. Every answer is now assigned before it's tested, and has() refuses anything
@@ -34,7 +34,7 @@ type: application
 # system.tables lacks its object (audit_sealer already reads it there). The first run still creates all three; an
 # existing view is left as it was, as IF NOT EXISTS always did, so a changed view definition still needs the view
 # dropped. No values change.
-version: 0.1.11
+version: 0.1.12
 keywords:
   - audit
   - worm

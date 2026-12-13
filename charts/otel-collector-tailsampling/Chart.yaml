@@ -20,7 +20,7 @@ type: application
 # 0.1.7: git-provider, incident-provider and core-provider join the sampled services (Diego,
 # 2026-11-10): provider-runtime v1.14.0 traces every reconcile, so their routine loops are sampled
 # at 5% before any chart turns tracing on; errors stay whole. core-provider's existing per-pass
-# compositiondefinition.observe traces (31K a day on krateo-057) are sampled from here on.
+# compositiondefinition.observe traces (31K a day on a production cluster) are sampled from here on.
 # 0.1.8: comments only: alert-provider 0.2.71 (provider-runtime tracing) replaces alert.observe /
 # alert.reconcile with the runtime's reconcile/connect/observe/update/delete. The policies key on the
 # service and on ^incident\. span names, so they are unchanged; the policy test models the new tree.
@@ -80,7 +80,7 @@ type: application
 # provider emits the event and the rule matched nothing; a disposable-cluster capture on 2026-11-29 had exercised it
 # (3/3 degraded traces kept whole, 2 by that rule alone) before the withdrawal.
 # 0.1.21: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
-version: 0.1.21
+version: 0.1.22
 # The collector this chart renders: the upstream chart's own appVersion picks the image tag.
 # Keep equal to otel-collector-daemonset's appVersion, so both tiers run the same build.
 appVersion: "0.158.0"

@@ -40,7 +40,7 @@ type: application
 # remaining sequencing constraint is only that OTEL_LOGS_ENABLED stays false until this ships.
 # 0.1.13: PARTITION the OTLP log stream -- krateo_audit had acquired a SECOND producer, which
 # 0.1.11's own note said to guard against ("If a second ever appears, gate THIS pipeline with a
-# filter on event.name==\"audit\""). MEASURED on krateo-057 2026-10-22: of 2,493 krateo_audit rows,
+# filter on event.name==\"audit\""). MEASURED on a production cluster 2026-10-22: of 2,493 krateo_audit rows,
 # 10 were snowplow audit records and 2,483 were the AGENT GATEWAY's access log, which had no other
 # destination because `logs/audit` is the only otlp-fed logs pipeline here. Two harms, both real:
 # every audit consumer had to remember a ScopeName predicate or count 2,493 "audit records" where
@@ -58,10 +58,10 @@ type: application
 # `filter` IS compiled into the running image -- verified with `otelcol-contrib components` on a
 # live agent pod BEFORE writing this, not inferred from "it's contrib". That check exists because
 # otel-collector-deployment 0.3.9 added `transform` to a chart whose custom image lacks it and
-# crash-looped 057: `helm template` renders an invalid component reference perfectly cleanly, and
+# crash-looped a production cluster: `helm template` renders an invalid component reference perfectly cleanly, and
 # only the collector validates its own component set, at startup.
 # 0.1.12: SECURITY (installer#396) — redact by SWEEPING attribute VALUES, not by naming keys.
-#   The per-key statements added in 0.1.9/0.1.10 were measured on krateo-057 and still leaked: 22
+#   The per-key statements added in 0.1.9/0.1.10 were measured on a production cluster and still leaked: 22
 #   spans in otel_traces carried a raw JWT, every one of them in `http.path`, on spans named
 #   `GET /events/*` and `GET krateo-sse-proxy...:8080`. The list could not catch it because nobody
 #   had thought of that key — which is the flaw in enumerating keys, not a missing entry. All three
@@ -114,11 +114,11 @@ type: application
 # Non-JSON lines are unchanged. TraceId stays empty for snowplow until snowplow#1184 moves its
 # request-path WARN/ERROR sites to the *Context calls that stamp trace_id.
 # 0.1.18: JWT redaction on log bodies targets body.string, so it also covers a map body on the OTLP
-# arms, logs/audit included. Every OTLP body on krateo-057 is a string today, so nothing leaked and
+# arms, logs/audit included. Every OTLP body on a production cluster is a string today, so nothing leaked and
 # no record changes until one matches.
 # 0.1.19: kubeletstats emits k8s.volume.available and k8s.volume.capacity for PersistentVolumeClaims,
 # which a storage headroom alert needs (installer#393). Other volume types are filtered out, and the
-# inode metrics stay off. Adds 2 series per claim, 14 on krateo-057. Every other metric is unchanged.
+# inode metrics stay off. Adds 2 series per claim, 14 on a production cluster. Every other metric is unchanged.
 # 0.1.20: the traces pipeline exports to otel-collector-tailsampling through a TraceId-keyed
 # `loadbalancing` exporter instead of straight to ClickHouse (installer#402, observability#118 step 2).
 # Requires otel-collector-tailsampling >= 0.1.1, which now owns otel_traces; pin it FIRST. The
@@ -136,7 +136,7 @@ type: application
 # page-load objective (p95 <= 2000 ms) is decidable instead of falling in (1500, 2500]. A layout
 # change: krateo-slo-rollup keeps rows per bounds and reports no p95 over a window that spans both
 # layouts, so a 30-day p95 that includes the change day is unavailable until the window passes
-# (krateo-slo-rollup isn't deployed on krateo-057 today). HyperDX and alert quantiles read bounds per row.
+# (krateo-slo-rollup isn't deployed on a production cluster today). HyperDX and alert quantiles read bounds per row.
 # 0.1.27: the gateway's AUDIT COPY (observability#138). logs/gateway-audit projects the agent
 # gateway's acting hops (A2A calls, MCP tools/call/resources/read/prompts/get, LLM completions) from
 # its OTLP access log into krateo_audit as writer `gateway` of krateo-platformops/audit schema v1,
@@ -146,7 +146,7 @@ type: application
 # transform/gateway-audit-classify and counted (krateo.gateway_audit.excluded in otel_metrics_sum, by
 # protocol and method); an MCP method on neither list is projected, never dropped. Needs the access
 # log's audit facts from agentgateway-policies >= 0.2.28 for complete records; with older facts a
-# record is still written and marks what it lacks. Volume on krateo-057: ~2,260 acting hops a week,
+# record is still written and marks what it lacks. Volume on a production cluster: ~2,260 acting hops a week,
 # ~118K rows a year, ~16 MB a year at krateo_audit's measured 140 B/row (365-day TTL), against
 # 8.3 GiB free; 1 GiB a year would take ~60x today's agent traffic. tests/gateway-audit-docker.py.
 # 0.1.28: gateway-audit COUNTS every gateway record it does not project, not only the explicit
@@ -161,12 +161,12 @@ type: application
 # copied those pod logs into otel_logs a second time (filelog already has them). Audit records still
 # reach krateo_audit through logs/audit (attribute event.name == "audit", which audit v0.13.0+ sets
 # alongside the LogRecord EventName). No change today: the gateway is the only non-audit OTLP log
-# producer on krateo-057 (otel_logs, 7 days). tests/otlp-log-routing-docker.py.
+# producer on a production cluster (otel_logs, 7 days). tests/otlp-log-routing-docker.py.
 # Also a comment fix in transform/slo-error: an aborted widget fetch is no longer exported (frontend
 # 1.8.44), so it is no longer listed among the no-status ERROR spans; the rule is unchanged.
 # 0.1.31: readinessProbe.initialDelaySeconds: 10. The first readiness probe ran at container start,
 # before the health_check extension listens (it is ready 2.6-5.0s in), so every new pod logged one
-# "Readiness probe failed ... connection refused" Unhealthy event (14 per roll on krateo-057) and
+# "Readiness probe failed ... connection refused" Unhealthy event (14 per roll on a production cluster) and
 # became Ready at the 10s probe regardless. Same Ready time, no failing probe. No other change.
 # 0.1.32: comments only: neutral wording in comments (no internal ids or private repo
 # references); no rendered object changes.
@@ -248,8 +248,8 @@ type: application
 # gets a third class, `refused` (a hop with a refusal reason and no verified `user`), taken out of
 # both `excluded` and `projected`, so a hop is in exactly one of krateo_audit, krateo.gateway_audit.excluded
 # and krateo.gateway.refused_hops. TWO CHANGES for readers: krateo.gateway_audit.excluded no longer
-# includes these hops (on krateo-057, the 403 `Authorization` ones), and krateo_audit no longer receives
-# a `denied` row for a refusal on an a2a, mcp or llm hop with no verified user (none seen on 057 in 7
+# includes these hops (on a production cluster, the 403 `Authorization` ones), and krateo_audit no longer receives
+# a `denied` row for a refusal on an a2a, mcp or llm hop with no verified user (none seen on a production cluster in 7
 # days; they would have carried no actor). Added pipelines logs/gateway-refused-hop and metrics/gateway-refused-hop,
 # processors filter/gateway-refused-hop and transform/gateway-refused-hop, connector
 # count/gateway-refused-hop; the audit collector (auditCollector.enabled) carries them too. The same
@@ -353,7 +353,7 @@ type: application
 # (opentelemetry-collector.presets.kubernetesAttributes.enabled and opentelemetry-collector.clusterRole.create).
 # tests/fixtures/collector-sandbox-values.yaml sets both. A forwardOnly install that left one on now fails to render.
 # 0.1.49: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
-version: 0.1.49
+version: 0.1.50
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector

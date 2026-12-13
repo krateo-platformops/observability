@@ -1,5 +1,5 @@
 suite: SLO metrics and alerts (0.1.52)
-# The five SLO objects proven on krateo-057 on 2026-11-10, now chart defaults under the same names.
+# The five SLO objects proven on a production cluster on 2026-11-10, now chart defaults under the same names.
 # tests/slo-defaults.py compares their specs with the generator's committed output; this suite pins
 # the names, labels and specs, and the template's threshold and ratio handling.
 templates:

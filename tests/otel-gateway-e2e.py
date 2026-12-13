@@ -79,7 +79,7 @@ PINS = {
     "calico": "https://raw.githubusercontent.com/projectcalico/calico/v3.29.1/manifests/calico.yaml",
     # vcluster chart from https://charts.loft.sh, the version tests/tenant-shipper-kind.py already runs.
     "vcluster": "0.36.0",
-    # ClickHouse: the image krateo-observability pins (SELECT version() on krateo-057, 2026-11-11).
+    # ClickHouse: the image krateo-observability pins (SELECT version() on a production cluster, 2026-11-11).
     "clickhouse": "clickhouse/clickhouse-server:26.10.3.7",
     # The collector image the three collector charts pin (appVersion 0.158.0).
     "collector": "otel/opentelemetry-collector-contrib:0.158.0",

@@ -26,7 +26,7 @@ from vendored import require as require_vendored
 CHART = "charts/otel-collector-daemonset"
 PROC = "transform/browser-resource"
 
-# What k8sattributes adds for snowplow's pod, as stored on krateo-057 (synthetic values).
+# What k8sattributes adds for snowplow's pod, as stored on a production cluster (synthetic values).
 SNOWPLOW_POD = {
     "k8s.pod.name": "snowplow-78ddb75758-abcde", "k8s.deployment.name": "snowplow",
     "k8s.namespace.name": "krateo-system", "service.version": "1.12.67",

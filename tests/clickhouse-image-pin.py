@@ -4,7 +4,7 @@
 operator v0.0.7 (ClickHouse/clickhouse-operator api/v1alpha1/defaults.go) defaults an empty
 `containerTemplate.image.tag` to `latest`, and ContainerImage.String() then prefers the tag over
 `hash`. So a hash-only pin silently becomes `latest`: krateo-observability 0.1.43/0.1.44 did exactly
-that, and the 2026-11-11 roll on krateo-057 ran clickhouse-server:latest (26.10.3.7) instead of the
+that, and the 2026-11-11 roll on a production cluster ran clickhouse-server:latest (26.10.3.7) instead of the
 intended 26.8.36.3. This renders the chart, applies the operator's rule to both CRs, and fails unless
 each resolves to `<repository>:<exact version>`. It also checks the ClickHouse client image of
 krateo-audit-worm's Jobs, a plain image whose floating tag pulled each new build.

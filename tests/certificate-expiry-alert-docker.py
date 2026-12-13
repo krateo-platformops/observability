@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """sre-certificate-expiry-warning: the rendered Alert, and its where run in ClickHouse over cert-manager's and other services' lines.
 
-The rule warns about a certificate that is expiring or untrusted. On krateo-057 it went ALERT on one line,
+The rule warns about a certificate that is expiring or untrusted. On a production cluster it went ALERT on one line,
 cert-manager renewing its own webhook serving certificate (pkg/server/tls/dynamic_source.go, Info level):
 
   I1201 13:01:04.001603 1 dynamic_source.go:147] "Certificate needs renewal" logger="cert-manager" reason="certificateAboutToExpire"
@@ -12,7 +12,7 @@ from that one file; everything else still counts.
 1. Render. The Alert in the core tier, above 1 over 1h, a plain count of log rows, and a where that carries the
    exclusion and the filelog source predicate.
 
-2. Run. A throwaway ClickHouse of the version krateo-057 runs, otel_logs from 057's own DDL
+2. Run. A throwaway ClickHouse of the version a production cluster runs, otel_logs from a production cluster's own DDL
    (tests/fixtures/otel_logs.sql), rows shaped like the filelog receiver's (klog text in Body, the Deployment as
    ServiceName). Each case is one row; the test counts the rows the RENDERED where matches.
 
@@ -45,7 +45,7 @@ import urllib.request
 import yaml
 from vendored import require as require_vendored
 
-IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on krateo-057 (since 2026-11-11)
+IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
 DDL = "tests/fixtures/otel_logs.sql"
 CHART = "charts/krateo-observability"
 NAME = "sre-certificate-expiry-warning"

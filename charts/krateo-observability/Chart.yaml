@@ -60,14 +60,14 @@ type: application
 # minute; sre-volume-attach-failure skips the incident-check pods' FailedMount events in
 # krateo-incident-checks.
 # 0.1.21: the HyperDX app's liveness failureThreshold goes 3 -> 10. Upstream's 10 + 30x3 budget
-# kills at ~70s and measured boot-to-first-/health-200 on 057 is 41.4s, a ~29s margin that a stack
+# kills at ~70s and measured boot-to-first-/health-200 on a production cluster is 41.4s, a ~29s margin that a stack
 # roll closes -- 15 SIGKILLs on 2026-10-11, each during boot. A startupProbe is not templated by
 # clickstack 3.2.0 and we do not patch upstream, so failureThreshold is the exposed knob. Also sets
 # requests (100m / 512Mi) against upstream's empty `resources`, which left the pod in BestEffort;
 # no limits, on purpose.
 # 0.1.22: bound the ClickHouse SERVER LOG FILES (logger level information, size 100M, count 5).
 # Upstream defaults trace/1000M/50 give a 50GB rotation budget on a 15Gi PVC shared with the
-# data, and on 057 they held /var/log/clickhouse-server at 3.4G of a 90%-full volume.
+# data, and on a production cluster they held /var/log/clickhouse-server at 3.4G of a 90%-full volume.
 # 0.1.23: event alerts skip DELETED watch records, the Event's expiry copy an hour after it.
 # 0.1.24: the log-scoped default alerts also exclude ServiceName 'incident-provider', the name
 # incident-controller is being renamed to. Both names stay excluded while either can be logging,
@@ -79,7 +79,7 @@ type: application
 # stream, the one path without redaction since otel-collector-deployment 0.3.10, so the detector
 # could not see a leak there. The comment on severity filters is updated for daemonset 0.1.17.
 # 0.1.27: six alert exclusions name the orchestrator `autopilot`, its real ServiceName. They said
-# `krateo-autopilot`, which matched 0 of 26.74M rows over 7 days on krateo-057. sre-jwt-in-telemetry
+# `krateo-autopilot`, which matched 0 of 26.74M rows over 7 days on a production cluster. sre-jwt-in-telemetry
 # drops its ServiceName exclusion altogether, because it hid the services most likely to leak a token,
 # kagent among them, and this regex cannot match its own query. No default alert's count changes.
 # 0.1.28: HyperDX's own traces and metrics go to the node-local agent. The upstream default named
@@ -99,10 +99,10 @@ type: application
 # an older one refuses the `source` field and the release fails.
 # 0.1.32: sre-probe-failing counts only a probe event repeated at least 3 times, so the single
 # startup readiness failure of every pod in a roll no longer fires it (17 roll windows in 7 days
-# on krateo-057 down to 1, a 2-minute snowplow outage).
+# on a production cluster down to 1, a 2-minute snowplow outage).
 # 0.1.33: sre-krateo-composition-reconcile-error ignores "context canceled" and "the object has been
 # modified", which controller-runtime retries and which core-provider logs on every roll. Its last
-# four firings on krateo-057, all rolls, drop to none; real reconcile errors still match.
+# four firings on a production cluster, all rolls, drop to none; real reconcile errors still match.
 # 0.1.34: the six ServiceName exclusions that skip 'autopilot' also skip 'agentiko', the renamed agent
 # that runs beside autopilot during the side-by-side cutover. 'autopilot' stays until it is retired.
 # 0.1.35: sre-container-not-ready fires when one container stays unready for 5 minutes, naming it;
@@ -143,10 +143,10 @@ type: application
 # (2026-11-10). The new containerTemplate.env ROLLS ClickHouse ONCE. NO client is switched, and
 # default, app and otelcollector are unchanged. Decision: Diego 2026-11-10.
 # 0.1.43: PIN the ClickHouse server image by digest (multi-arch index of 26.8.36.3-alpine, the build
-# 057 runs since the lockdown restart of 2026-11-11 06:32Z). The floating tag `26.8-alpine` made
+# a production cluster runs since the lockdown restart of 2026-11-11 06:32Z). The floating tag `26.8-alpine` made
 # that restart an unplanned minor upgrade (26.8.7.19 -> 26.8.36.3) and left the operator's
 # VersionInSync=False. Same binary, but the pod spec changes, so this ROLLS ClickHouse ONCE. It
-# rides the 057 node-pool recreate (Thu 12 Nov 07:00Z, Diego 2026-11-11) rather than adding a
+# rides the production-cluster node-pool recreate (Thu 12 Nov 07:00Z, Diego 2026-11-11) rather than adding a
 # restart of its own.
 # 0.1.44: HyperDX's MongoDB credential moves to a generated Secret and is ROTATED. It was upstream's
 # public default, and the whole URI sat in plain text in ConfigMap clickstack-config. Now the chart
@@ -167,8 +167,8 @@ type: application
 # rolls and not on Thursday. Schedule it with that in mind.
 # 0.1.45: ClickHouse AND Keeper pinned by an exact version TAG, 26.10.3.7 (Diego, 2026-11-11). 0.1.43's
 # hash-only pin did not work: operator v0.0.7 defaults an empty tag to `latest` before it prefers tag
-# over hash, so the 0.1.44 roll on 057 (17:13Z) ran clickhouse-server:latest = 26.10.3.7, an unplanned
-# move from 26.8.36.3. 057 was healthy on it (0 failed queries, 15 users, ingestion), and the pin keeps
+# over hash, so the 0.1.44 roll on a production cluster (17:13Z) ran clickhouse-server:latest = 26.10.3.7, an unplanned
+# move from 26.8.36.3. A production cluster was healthy on it (0 failed queries, 15 users, ingestion), and the pin keeps
 # exactly that build. Keeper had floated on `latest` since install (26.10.3.7). Same binaries, so it
 # restarts ClickHouse and Keeper once each with no version change. tests/clickhouse-image-pin.py
 # applies the operator's defaulting to the rendered CRs and fails on an empty or inexact tag. The repo's
@@ -204,7 +204,7 @@ type: application
 # 0.1.49: clickstack 3.2.0 -> 3.5.0 (HyperDX 2.35.0 -> 2.39.1). HyperDX's new dashboard provisioner
 # stays OFF (upstream's default): its effectiveNamespaces helper always adds the release namespace to
 # the provisioner's scope, so turning it on grants HyperDX read on every ConfigMap in krateo-system
-# (319 on 057, authn's config among them), and granting only a dedicated namespace makes its sidecar
+# (319 on a production cluster, authn's config among them), and granting only a dedicated namespace makes its sidecar
 # crash-loop on the 403 in krateo-system (kind). templates/hyperdx-dashboards-guard.yaml fails the
 # render if it is turned on. It comes on in a dedicated namespace once an upstream release can leave
 # the release namespace out (Diego, 2026-11-16). So no ServiceAccount, Role or sidecar: the pod keeps
@@ -221,7 +221,7 @@ type: application
 # 0.1.50: one new core alert, sre-rest-controller-vendor-5xx (Diego, 2026-11-16): the generated REST
 # controllers (rest-dynamic-controller) keep failing to observe their resources because the vendor
 # answers 5xx, at least 20 such lines in each of 2 consecutive 15-minute windows. Replayed from
-# krateo-057's counts: it fires once in the 2026-11-12 PullRequest 503 outage (15:00 to 15:45) and
+# a production cluster's counts: it fires once in the 2026-11-12 PullRequest 503 outage (15:00 to 15:45) and
 # stays silent on the isolated 500/502/503/504 failures. Not per kind: groupBy is metric-only in
 # alert-provider, so the incident's records name the controller and the runbook names kind and
 # status. Adds one Alert CR; nothing else in the render changes.
@@ -232,15 +232,15 @@ type: application
 # and runbook now state that floor (each failed pass logs 1 to 6 rows, the pass plus its error
 # retries; 2 in the 11-12 outage) in place of "about 10 rows per resource", and why groupBy is out
 # on both sides (alert-provider refuses it on log alerts; rest-dynamic-controller's request metric is
-# off without OTEL_ENABLED, unset on 057). Replay on 057's counts: the persistent alert fires once in
+# off without OTEL_ENABLED, unset on a production cluster). Replay on a production cluster's counts: the persistent alert fires once in
 # the 11-12 outage (15:30-15:45), silent on the isolated failures. Adds one Alert CR.
-# 0.1.52: the SLO objects proven on krateo-057 on 2026-11-10 become chart defaults (Diego's decision;
+# 0.1.52: the SLO objects proven on a production cluster on 2026-11-10 become chart defaults (Diego's decision;
 # the CMP team agreed and asked that the chart be their single source). Metrics slo-span-calls and
 # slo-span-duration, and core Alerts cmp-slo-api-p95 (p95 of snowplow's span duration above 500 ms),
 # cmp-slo-api-error-ratio (the krateo.sli.error="true" share of snowplow's calls above 0.001, a ratio
 # alert) and cmp-slo-metrics-overflow (any span-metrics overflow row), each over 1h. Specs are the CMP
 # team's SLO generator output, committed as tests/fixtures/slo-objects-render.yaml; check-slo-defaults
-# fails on any drift. Same names as the live objects on krateo-057, so an upgrade there ADOPTS them
+# fails on any drift. Same names as the live objects on a production cluster, so an upgrade there ADOPTS them
 # (and alert-provider keeps their HyperDX alert ids); docs/alerts.md has the pre-check, and the
 # one-time ownership step a plain `helm upgrade` needs. The upgrade rewrites the three Alerts'
 # displayName and description (generic wording); nothing else in their specs changes. Chart labels
@@ -275,7 +275,7 @@ type: application
 # 0.1.57: the portal's ClickHouse login, for the `default` lockdown. New Secret
 # clickhouse-portal-endpoint (server-url, username, password of snowplow_reader), which the portal
 # chart points its endpointRefs at. snowplow_reader also reads krateo_slo_daily (88 portal queries in 3
-# days on krateo-057), and its limits become 4 threads, 15 s and 16 at a time. Nothing logs in with it
+# days on a production cluster), and its limits become 4 threads, 15 s and 16 at a time. Nothing logs in with it
 # until the portal moves. Also: the note beside sre-kubernetes-events-missing counts the idle child's
 # events correctly (36 in 28 minutes, 4 without one looping composition).
 # 0.1.58: ClickHouse user exec_reader for reads inside the ClickHouse pod: no password, localhost only,
@@ -302,7 +302,7 @@ type: application
 # 0.1.61: core alert sre-alert-provider-stalled: fewer than 5 "External resource is up to date" rows from
 # krateo-alert-provider in 15 minutes. alert-provider stopped stamping status.stateObservedAt on every pass
 # (the stamp woke every watcher of Alerts once a minute), and that stamp was the only thing showing a
-# provider that had stopped, so liveness is read from the logs instead. Measured on krateo-057 over 7 days:
+# provider that had stopped, so liveness is read from the logs instead. Measured on a production cluster over 7 days:
 # 495 rows per 15m healthy (33 Alerts), lowest window 462, no empty window. Default render: one more Alert CR
 # (32 core, 38 with defaultAlerts.extended).
 # 0.1.62: three alerts on the CompositionDefinition's own status, read by pull (otel-collector-deployment
@@ -318,7 +318,7 @@ type: application
 # sits in Ready=False Creating or Deleting, or Ready=Unknown NotObserved, for longer than a bound
 # (defaultAlerts.definitionConvergenceBounds, by reason: 30, 120 and 15 minutes), by the condition's
 # own lastTransitionTime. The bounds are one map the alert's where is built from, and the gate fails
-# on a converging or next-pass reason in the table with no bound. On krateo-057 on 2026-11-28 all 79 definitions are Ready=True with the two generations
+# on a converging or next-pass reason in the table with no bound. On a production cluster on 2026-11-28 all 79 definitions are Ready=True with the two generations
 # equal, so no alert has a row to fire on.
 # 0.1.63: ClickHouse user chlog-writer, for the per-child log shipper of otel-collector-daemonset's
 # tenantShipper preset (0.1.41). ONE grant statement, `GRANT INSERT ON default.otel_logs`: no SELECT,
@@ -353,7 +353,7 @@ type: application
 # HyperDX API key to the browser (/api/config), not the API and task processes' telemetry, which starts on
 # HYPERDX_API_KEY and keeps flowing to the unchanged endpoint (installer#406(c)).
 # 0.1.66: sre-clickhouse-disk-headroom aggregates max over its 15m window, was min. ClickHouse reports one
-# sample of 0 when it restarts, so the min fired the alert on every roll (krateo-057, 2026-11-29 21:19Z).
+# sample of 0 when it restarts, so the min fired the alert on every roll (a production cluster, 2026-11-29 21:19Z).
 # It now fires when even the highest sample in the window is below 3 GiB. Detection of a sudden fill is
 # up to one window later. Alert spec and description only; no template, image or value-path change.
 # 0.1.67: the HyperDX dashboard "CMP performance SLOs" ships with the chart (observability#243). HyperDX's
@@ -361,7 +361,7 @@ type: application
 # includeReleaseNamespace: false: a Role and RoleBinding there, nothing in krateo-system, the sidecar
 # watches that namespace only), for every team (ALL_TEAMS). The namespace is this chart's, with
 # helm.sh/resource-policy: keep, and holds one ConfigMap, krateo-slo-dashboard, labelled
-# hyperdx.io/dashboard=true: the 12 raw-SQL line tiles of the dashboard on krateo-057 (same order, titles and
+# hyperdx.io/dashboard=true: the 12 raw-SQL line tiles of the dashboard on a production cluster (same order, titles and
 # layout), each rendered from
 # files/sli-span-metrics.sql, a byte-equal copy of ops/slo-alert/sli-span-metrics.sql, which gained the
 # dashboard's time-series statements below its SLI statements (those are unchanged). One CONNECTION
@@ -390,7 +390,7 @@ type: application
 # unchanged from 0.1.68 (tests/clickstack-render.py section 6). Pair false with the child collector's values.
 # 0.1.70: three measured limits, one logger. (1) The HyperDX pod's dashboard-watcher sidecar memory
 # limit 128Mi -> 256Mi (clickstack.hyperdx.dashboards.resources.limits.memory; requests 10m/64Mi and the
-# cpu limit 50m unchanged): its own working set peaked at 112.6 MiB during the startup list on krateo-057
+# cpu limit 50m unchanged): its own working set peaked at 112.6 MiB during the startup list on a production cluster
 # (88% of 128Mi), steady 72.5 MiB. (2) MongoDB (HyperDX's metadata store): its mongod container ran at its
 # limit, the operator's 500M default (working set max 477 MiB, avg 452 MiB over 7 days). WiredTiger's cache
 # was at its 256 MB floor and, with mongod's own overhead, exceeded the default. clickstack.mongodb.spec now
@@ -458,7 +458,7 @@ type: application
 # (2) hack/check-schema-defaults.py (run by lint.yaml) fails when a `default` in a chart's values.schema.json
 # differs from values.yaml, the class core-provider reports as SchemaDefaultsMatchValues=False. This chart's
 # values.schema.json carries no `default` at all, so the schema is unchanged.
-# 0.1.75: sre-rbac-denied-burst counts denied USER requests. Measured on krateo-057 over 7 days, the rule's snowplow
+# 0.1.75: sre-rbac-denied-burst counts denied USER requests. Measured on a production cluster over 7 days, the rule's snowplow
 # arm counted 407 lines and none came from a user's request: snowplow stamps work_origin at each driver's root and only
 # `customer` is a real request; the other origins are its own warm-up and refresh, whose 403s are its per-identity
 # re-check denying an identity that legitimately lacks access (by design, steady state, whether or not the line says
@@ -505,7 +505,7 @@ type: application
 # tests/clickstack-render.py --old holds that against 0.1.77.
 # 0.1.79: sre-krateo-composition-reconcile-error leaves out a CompositionDefinition controller "Reconciler
 # error" line when a `definition refused` line (core-provider) has the same reconcileID, in place of the join on
-# the 5-minute definitions pull (which could fire before the first pull). Field paths confirmed on krateo-057 with
+# the 5-minute definitions pull (which could fire before the first pull). Field paths confirmed on a production cluster with
 # core-provider 2.13.160: 49 refusal lines in 7 days, each matching one error line by reconcileID. ORDER: the alert
 # is right only with core-provider >= 2.13.153, so the chart declares krateo.io/requires-core-provider
 # ">= 2.13.153" and its -reason (installer's check-chart-requires-floors reads them). The floor is 2.13.153 and
@@ -644,7 +644,7 @@ type: application
 # rule match: 2,767 rows over 7 days, all from netd, in ALERT with no certificate near expiry. The where gains NOT (ServiceName = 'netd' AND the body
 # holds 'netlink_metrics.go' AND 'pods are:'), next to the dynamic_source.go exclusion. netd is not excluded wholesale: an x509 error it logged itself
 # still counts. Alert change only; no template, image or value-path change.
-version: 0.1.102
+version: 0.1.103
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

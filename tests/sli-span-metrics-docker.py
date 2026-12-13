@@ -2,7 +2,7 @@
 """Functional test of THE SLI definitions (ops/slo-alert/sli-span-metrics.sql).
 
 Runs every statement of the file, exactly as committed, with clickhouse-client's --param_start /
---param_end, in a throwaway ClickHouse of the version krateo-057 runs. otel_metrics_sum and
+--param_end, in a throwaway ClickHouse of the version a production cluster runs. otel_metrics_sum and
 otel_metrics_histogram come from the DDL the daily rollup is tested against
 (charts/krateo-slo-rollup/tests/otel-metrics-tables.sql), minus its TTL: the replayed
 performance-test rows are from 2026-11-10 and would otherwise expire under the test. The suite runs
@@ -66,7 +66,7 @@ import time
 import urllib.parse
 import urllib.request
 
-IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on krateo-057 (since 2026-11-11)
+IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
 QUERIES = "ops/slo-alert/sli-span-metrics.sql"
 DDL = "charts/krateo-slo-rollup/tests/otel-metrics-tables.sql"
 ROLLUP_TEMPLATE = "charts/krateo-slo-rollup/templates/configmap-scripts.yaml"

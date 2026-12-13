@@ -84,7 +84,7 @@ otel:
   #
   # IT USED TO RESOLVE TO THE COLLECTOR SERVICE'S DNS NAME AND THIS COMMENT CLAIMED THAT WAS
   # NODE-LOCAL. It is not. That Service is headless (clusterIP: None), so its name resolves to
-  # every collector pod and the exporter picks one arbitrarily — measured on krateo-057: a pod
+  # every collector pod and the exporter picks one arbitrarily — measured on a production cluster: a pod
   # on node …-s9a6, whose local collector is 10.40.3.2, resolved all four collector IPs.
   # `internalTrafficPolicy: Local` is set on that Service but is inert on a headless one. Export
   # still worked, because every collector instance has the same otlp receiver and the same
@@ -92,7 +92,7 @@ otel:
   # attribution — which is exactly why a wrong comment survived: nothing failed.
   #
   # The daemonset collector is the only one on the estate with an OTLP receiver (verified on
-  # krateo-057: its otlp receiver binds :4318 and feeds the `traces` and `metrics` pipelines into
+  # a production cluster: its otlp receiver binds :4318 and feeds the `traces` and `metrics` pipelines into
   # clickhouse); the gateway collector (`...-deployment-...`) declares port 4318 on its Service
   # but runs only k8s_cluster and k8sobjects receivers, so it ACCEPTS THE CONNECTION AND DROPS
   # EVERYTHING. $(HOST_IP) cannot reach it by accident, which the Service name could.

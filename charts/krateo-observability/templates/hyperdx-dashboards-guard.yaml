@@ -4,7 +4,7 @@
 
   Why. Until clickstack 3.8.0 upstream's effectiveNamespaces always put the release namespace in the
   watcher's scope, so turning the provisioner on granted HyperDX's ServiceAccount get/list/watch on
-  EVERY ConfigMap in krateo-system (319 on krateo-057, authn's config and a hop kubeconfig among them):
+  EVERY ConfigMap in krateo-system (319 on a production cluster, authn's config and a hop kubeconfig among them):
   a Role there with namespaces [], a ClusterRole plus a RoleBinding there with [ns, ...], a
   ClusterRoleBinding with [ALL]. With rbac.create false and the grant made elsewhere, the sidecar was
   refused in krateo-system on its first sync, exited and crash-looped, and the pod went NotReady (kind).

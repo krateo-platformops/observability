@@ -3,7 +3,7 @@
 
 The chart's schema Job (templates/clickhouse-schema.yaml, replacing extraConfig.startup_scripts) creates the seven tables the collectors' ClickHouse exporters write (otel_logs, otel_traces,
 otel_metrics_*) with non_replicated_deduplication_window in their SETTINGS, and ALTERs the setting on a table that already exists. This test
-renders the chart (helm template) and loads those scripts, with the chart's users.d, into the server krateo-057 runs.
+renders the chart (helm template) and loads those scripts, with the chart's users.d, into the server a production cluster runs.
 
   A. THE REAL EXPORTER'S TABLES. A plain ClickHouse 26.10.3.7 and ONLY the collector-contrib 0.158.0 collector (the collector charts'
      appVersion) with create_schema true and ttl 168h, as the charts configure the exporter. SHOW CREATE TABLE of the seven tables is

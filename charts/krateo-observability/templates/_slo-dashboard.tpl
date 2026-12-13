@@ -1,13 +1,13 @@
 {{- /*
   The 13 tiles of the dashboard "CMP performance SLOs": a text tile first (kind MARKDOWN, 24 wide, 3 high: it
   points readers at the portal's SLOs tab, the primary view, and carries no query), then the 12 below, in the order and pairing of the dashboard on
-  krateo-057, on HyperDX's 24-column grid (x, y, w, h in grid units; 12 columns drew the dashboard in the
+  a production cluster, on HyperDX's 24-column grid (x, y, w, h in grid units; 12 columns drew the dashboard in the
   left half). A row is 8 high, the height at which a line chart draws a plot area (3 left only the legend);
   the last tile, a DIAGNOSTIC, is 6 because nothing sits below it. A DIAGNOSTIC tile above another row keeps
   the row's 8: HyperDX packs tiles upward, so a shorter one would pull the tile under it out of its pairing. `kind` is the marker the tile's statement carries in
   files/sli-span-metrics.sql: SERIES for an SLI tile, DIAGNOSTIC for one that is not (the two RUM-ingest
   counters, and the abandoned share, which is read from SAMPLED traces and is not an SLI). Titles are
-  verbatim from 057. `cols`, on the tiles whose statement returns more than the tile draws, is the
+  verbatim from a production cluster. `cols`, on the tiles whose statement returns more than the tile draws, is the
   tile's own column list: HyperDX draws EVERY numeric column of a SQL line tile as a series (app 2.46.0,
   RawSqlChartInstructions / inferValueColumns in ChartUtils.tsx), so the statement's later columns
   (p95_lower_ms, samples, failed, total: for the portal) are cut off by a wrapper, and the tile draws

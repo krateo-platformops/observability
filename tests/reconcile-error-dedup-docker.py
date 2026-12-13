@@ -11,7 +11,7 @@ CompositionDefinition-controller error line whose reconcileID is on such a refus
 minutes. 0.1.64 joined the definition to its latest 5-minute pull instead, which missed the entry case:
 this file runs that old clause on the same rows to show it.
 
-Rows are shaped as read from krateo-057 on 2026-11-29 for the error line (ServiceName `installer`, JSON Body
+Rows are shaped as read from a production cluster on 2026-11-29 for the error line (ServiceName `installer`, JSON Body
 with msg "Reconciler error", controllerKind, namespace, name, err) and as the contract documents for the
 refusal line (no live line was available to read; the observe-only case is the 2.13.153 row of the contract). reconcileID is a top-level Body key on both. Each
 case is its own table state, dated from now(). The alert FIRES when its where counts at least its threshold

@@ -1,4 +1,4 @@
-# Performance test runs, krateo-057, 2026-11-10/11
+# Performance test runs, a production cluster, 2026-11-10/11
 
 The raw inputs behind the rows in [docs/SLO.md → Performance results](../../../docs/SLO.md#performance-results).
 

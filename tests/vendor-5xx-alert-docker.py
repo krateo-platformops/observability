@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The two vendor 5xx alerts: the rendered Alerts, and a replay of krateo-057's vendor 5xx outage.
+"""The two vendor 5xx alerts: the rendered Alerts, and a replay of a production cluster's vendor 5xx outage.
 
   fast        sre-rest-controller-vendor-5xx             >= 20 rows in 2 consecutive 15m windows
   persistent  sre-rest-controller-vendor-5xx-persistent  >= 4 rows in 4 consecutive 15m windows
@@ -8,11 +8,11 @@
    both), threshold, thresholdType, interval, consecutiveWindows, and no groupBy or metricRef
    (alert-provider refuses groupBy without metricRef, so both count every kind together).
 
-2. Replay. Starts a throwaway ClickHouse of the version krateo-057 runs, creates otel_logs from 057's
+2. Replay. Starts a throwaway ClickHouse of the version a production cluster runs, creates otel_logs from a production cluster's
    own DDL (tests/fixtures/otel_logs.sql, from SHOW CREATE TABLE, minus its 7-day TTL: the replayed
    rows are dated 2026-11), and loads synthetic rows shaped like rest-dynamic-controller's log lines.
-   The 057 failures reproduce, minute by minute, the counts saved in
-   tests/fixtures/vendor-5xx-krateo-057.json: kind, status, rows and distinct resources, nothing
+   The production-cluster failures reproduce, minute by minute, the counts saved in
+   tests/fixtures/vendor-5xx-production.json: kind, status, rows and distinct resources, nothing
    else. No real err text is used: err is rest-dynamic-controller's own format
    (internal/tools/client/validators.go, "unexpected status: %d: invalid status code: %d") with the
    status filled in, and resource names are made up.
@@ -24,13 +24,13 @@
 
    ROWS PER FAILED PASS. A failed observe logs one line, and the runtime's error retries (1s base,
    doubling, at most 5: REST_CONTROLLER_MIN_ERROR_RETRY_INTERVAL / _MAX_ERROR_RETRIES) log one more
-   each until one succeeds. So one resource's failed resync is 1 to 6 rows. On 057: 2 per resource
+   each until one succeeds. So one resource's failed resync is 1 to 6 rows. On a production cluster: 2 per resource
    per pass in the 2026-11-12 503 outage (the retry ~1.4 s later failed too), 6 in 31 s for one
    resource on 2026-11-10 (retries at 1, 2, 4, 8, 16 s). The single-resource cases run the models
    ONE (1 row a pass, the fewest), TWO (the outage's shape) and SIX (hard down).
 
    Cases:
-     (a) outage    2026-11-12, 17 PullRequests, 503: per-window counts equal 057's. fast: PENDING
+     (a) outage    2026-11-12, 17 PullRequests, 503: per-window counts equal a production cluster's. fast: PENDING
                    after the 13:37 burst alone, ALERT when the 14:45 window closes (15:00), OK when
                    the 15:30 window closes (15:45; last failure 15:25:59). persistent: ALERT when
                    the 15:15 window closes (15:30), OK at 15:45
@@ -67,9 +67,9 @@ import urllib.request
 import yaml
 from vendored import require as require_vendored
 
-IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on krateo-057 (since 2026-11-11)
+IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
 DDL = "tests/fixtures/otel_logs.sql"
-COUNTS = "tests/fixtures/vendor-5xx-krateo-057.json"
+COUNTS = "tests/fixtures/vendor-5xx-production.json"
 CHART = "charts/krateo-observability"
 FAST = "sre-rest-controller-vendor-5xx"
 PERSISTENT = "sre-rest-controller-vendor-5xx-persistent"
@@ -88,7 +88,7 @@ SPECS = {
 ONE = (0,)
 TWO = (0, 1.4)                   # 2026-11-12 outage: the pass, and its first retry ~1.4 s later
 SIX = (0, 1, 3, 7, 15, 31)       # 2026-11-10: the pass and 5 retries at 1, 2, 4, 8, 16 s
-RESYNC = 180                     # REST_CONTROLLER_RESYNC_INTERVAL default, unset on all 34 on 057
+RESYNC = 180                     # REST_CONTROLLER_RESYNC_INTERVAL default, unset on all 34 on a production cluster
 
 WINDOW = dt.timedelta(minutes=15)
 NS = "krateo-system"
@@ -184,7 +184,7 @@ def healthy(ts, kind, i, **kw):
 
 
 def spread(minute, n):
-    """n instants inside one minute, the last at :59, as 057's last failure was 15:25:59."""
+    """n instants inside one minute, the last at :59, as a production cluster's last failure was 15:25:59."""
     return [minute + dt.timedelta(seconds=59 * (j + 1) / n) for j in range(n)]
 
 
@@ -256,7 +256,7 @@ def cases():
 
 def build(fixture, single_cases):
     rows = []
-    # The 057 failures, minute by minute, each with its "Performing REST call" twin.
+    # The production-cluster failures, minute by minute, each with its "Performing REST call" twin.
     for e in fixture["minutes"]:
         m = t(e["minute"])
         for j, ts in enumerate(spread(m, e["rows"])):
@@ -368,7 +368,7 @@ def replay(root, specs):
         synthetic = (t("2026-11-13T00:00:00Z"), t("2026-11-15T00:00:00Z"))
         replayed = {b: v for b, v in series if not synthetic[0] <= b < synthetic[1] and v}
         want = {t(k): v for k, v in fixture["windows15m"].items()}
-        check(replayed == want, "per-window counts of the rendered where equal the ones measured on 057 "
+        check(replayed == want, "per-window counts of the rendered where equal the ones measured on a production cluster "
               "(each failure loaded with its 'Performing REST call' twin): "
               + ", ".join(f"{b:%m-%d %H:%M} {v}" for b, v in sorted(replayed.items())))
 
@@ -429,7 +429,7 @@ def replay(root, specs):
                   + (f"ALERT from {fired[0] + WINDOW:%H:%M}, OK after" if fired else "never fired"))
         alerting = sorted({b.date() for b, _, s in f if s == "ALERT"} | {b.date() for b, _, s in p if s == "ALERT"})
         check(alerting == [dt.date(2026, 11, 12), dt.date(2026, 11, 13)],
-              f"in 057's range, ALERT only in the outage and the three-resource case: {[str(d) for d in alerting]}")
+              f"in a production cluster's range, ALERT only in the outage and the three-resource case: {[str(d) for d in alerting]}")
 
         # (c), (d), (f), (g), (h), (i): one resource
         print()

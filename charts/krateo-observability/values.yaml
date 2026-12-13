@@ -312,7 +312,7 @@ defaultAlerts:
   # entry reusing the name of an alert someone hand-applied fails the upgrade outright with an
   # ownership error, which a draft of this set did against a hand-applied CR on a live cluster.
   # The one exception is the SLO set (cmp-slo-*, 0.1.52): it keeps the names of the SLO objects
-  # proven on krateo-057 on 2026-11-10, so those CRs, and the HyperDX alerts they own, are adopted
+  # proven on a production cluster on 2026-11-10, so those CRs, and the HyperDX alerts they own, are adopted
   # rather than recreated.
   # docs/alerts.md has the adoption step.
   alerts:
@@ -384,7 +384,7 @@ defaultAlerts:
     # that is gone stops counting. Needs alert-provider 0.2.64 (groupBy, consecutiveWindows) and
     # otel-collector-deployment 0.3.15 (30s readiness, no Job pods: a finished Job pod is unready
     # for good, 895 such 5-minute runs in 7 days before 0.3.15). In the 7 days to 2026-11-09 on
-    # krateo-057 it would have fired once: the CMP team's deliberate readiness test.
+    # a production cluster it would have fired once: the CMP team's deliberate readiness test.
     - name: sre-container-not-ready
       tier: core
       displayName: Container not ready for 5 minutes
@@ -468,7 +468,7 @@ defaultAlerts:
     # "External resource is up to date", one line per Alert per pass, written whether or not anything changed
     # and whether or not a status write follows. The ServiceName pin matters: 81 services log the same
     # sentence (every generated REST controller), alert-provider is 1,980 of 17,221 rows an hour on
-    # krateo-057. 33 Alerts x one pass a minute = 495 rows per 15m; the lowest of the 671 complete 15m
+    # a production cluster. 33 Alerts x one pass a minute = 495 rows per 15m; the lowest of the 671 complete 15m
     # windows in 7 days was 462, none were empty. below 5 is not the quiet cluster's count: one Alert
     # alone is 15 per window, so a stall, a restart loop or HyperDX refusing every pass all fall under it.
     # Rule 3 (self-echo) holds by the exact msg equality: HyperDX's query text is another service's row.
@@ -486,7 +486,7 @@ defaultAlerts:
       runbook: "If sre-telemetry-pipeline-stalled is firing too, start there: these rows come through the same pipeline. Otherwise look at the krateo-alert-provider Deployment in krateo-system (pod Ready, restarts, OOMKilled) and its log: 'rate-limiting the provider' lines mean HyperDX is refusing every pass, a missing log means the process is stuck."
     # The last two clauses drop two errors controller-runtime retries on its own: a reconcile cut short
     # by shutdown ("context canceled") and an optimistic-lock conflict ("the object has been
-    # modified"). Both appear whenever core-provider restarts in a roll. On krateo-057 they were every
+    # modified"). Both appear whenever core-provider restarts in a roll. On a production cluster they were every
     # match in the 2 days to 2026-11-07, firing on 4 rolls. Config Connector's 516 matches in 4 days
     # were conflicts it re-queues too. What still fires is real: a CompositionDefinition stuck
     # waiting for its compositions to delete, 10 windows in those 4 days.
@@ -494,7 +494,7 @@ defaultAlerts:
     # ONE ALERT PER CAUSE (0.1.64, made atomic in 0.1.71). core-provider requeues a CompositionDefinition it
     # refused for a failed-verdict Ready reason with error backoff, by design (the runtime writes
     # Synced=False/ReconcileError with the same text), about 1.4 "Reconciler error" lines a minute per
-    # definition, so one such definition opened this alert AND sre-krateo-definition-not-ready (krateo-057,
+    # definition, so one such definition opened this alert AND sre-krateo-definition-not-ready (a production cluster,
     # 2026-11-29, b3-smoke-*). 0.1.64 told those lines apart by joining the definition to its latest Ready
     # in the 5-minute k8s-objects pull, which has an entry gap: the alert could fire before the first pull
     # showed the failure. From core-provider 2.13.146 the engine logs ONE Info line per refused reconcile,
@@ -503,7 +503,7 @@ defaultAlerts:
     # controller-runtime's "Reconciler error" line of that reconcile. So the last clause leaves out a line
     # of the CompositionDefinition controller (controllerKind, structured, not prose) whose reconcileID
     # also appears on a `definition refused` line with verdict `failed` (ServiceName `installer`, as
-    # core-provider logs on krateo-057) in the last 20 minutes: the alert's 15 plus 5 for the refusal being
+    # core-provider logs on a production cluster) in the last 20 minutes: the alert's 15 plus 5 for the refusal being
     # logged just before the error. No pull is involved, so there is no gap. An empty reconcileID never
     # matches (a reconcile not from controller-runtime has none). Counted as before: every other
     # controller's line, and a definition error with no refusal line (a converging or transient error).
@@ -531,7 +531,7 @@ defaultAlerts:
     # Composition observe failures: the Kubernetes Event a composition's controller records when it cannot
     # observe the external resource. Until 0.1.74 this was an OR-arm of sre-krateo-composition-reconcile-error,
     # which also required telemetry.source = '' (container logs), so it never matched: all 930 such rows in
-    # 7 days on krateo-057 carried 'k8s-events'. It is its own alert, with the numbers the dead arm had. A log
+    # 7 days on a production cluster carried 'k8s-events'. It is its own alert, with the numbers the dead arm had. A log
     # alert cannot groupBy (CRD rule `!has(self.groupBy) || has(self.metricRef)`), so it is one series; the
     # stuck resource is named by the runbook's query over the event rows.
     - name: sre-krateo-composition-observe-failure
@@ -605,7 +605,7 @@ defaultAlerts:
     # one seen mid-roll would be core-provider misclassifying that state: report it to core-provider,
     # do not raise the threshold. A log alert cannot be grouped
     # (CRD rule `!has(self.groupBy) || has(self.metricRef)`), so this is one series and its rows name
-    # the definition (the runbook's query lists them). On krateo-057 on 2026-11-28 all 79 are Ready=True.
+    # the definition (the runbook's query lists them). On a production cluster on 2026-11-28 all 79 are Ready=True.
     - name: sre-krateo-definition-not-ready
       tier: core
       displayName: Krateo — CompositionDefinition not Ready
@@ -663,7 +663,7 @@ defaultAlerts:
       description: A CompositionDefinition has been creating, deleting or waiting to be observed for longer than it should; its row in the incident names it.
       runbook: "1. Name the definition, its reason and how long it has been in it, without the message: SELECT JSONExtractString(Body, 'metadata', 'namespace') AS namespace, JSONExtractString(Body, 'metadata', 'name') AS definition, JSONExtractString(c, 'reason') AS reason, min(parseDateTimeBestEffortOrNull(JSONExtractString(c, 'lastTransitionTime'))) AS since FROM otel_logs ARRAY JOIN JSONExtractArrayRaw(Body, 'status', 'conditions') AS c WHERE ResourceAttributes['telemetry.source'] = 'k8s-objects' AND Timestamp > now() - INTERVAL 30 MINUTE AND JSONExtractString(c, 'type') = 'Ready' AND JSONExtractString(c, 'reason') IN ('Creating', 'Deleting', 'NotObserved') GROUP BY namespace, definition, reason. 2. Read the live definition: kubectl get compositiondefinition NAME -n NAMESPACE -o yaml. Creating: the controller Deployment has not rolled out or the CRD is not Established, so look at the controller Deployment and its pods in the definition's namespace. Deleting: the definition waits for its compositions to be deleted, so list them and look for a finalizer that is not clearing. NotObserved: core-provider is not reconciling the definition, so read its log. 3. The action for a reason is in core-provider's reason table, docs/cd-ready-reasons.json in krateo-platformops/core-provider. Read status.writtenBy: when status.writtenBy.name is core-provider, take the file at the tag status.writtenBy.version; when that version is not a tag, or writtenBy is absent, read the file at HEAD and say so. 4. The owner is status.chart.maintainers (name and url); when it is absent the owner is unknown, so say that and do not guess. The bounds are defaultAlerts.definitionConvergenceBounds in this chart's values; a Creating past its bound means the controller Deployment has not reported failure, so look at it."
     # A vendor's API answering 5xx to the generated REST controllers (rest-dynamic-controller, 34
-    # Deployments on krateo-057), seen as the controllers' own "Cannot observe external resource"
+    # Deployments on a production cluster), seen as the controllers' own "Cannot observe external resource"
     # line, whose err carries the status (format "unexpected status: %d: invalid status code: %d").
     # Selected by the JSON `service` the binary writes, not by ServiceName: ServiceName is each
     # controller's Deployment. 4xx is left out: 401/403/404 mean credentials, permissions or a
@@ -671,20 +671,20 @@ defaultAlerts:
     # NOT GROUPED BY KIND, for two reasons. alert-provider refuses groupBy on a log alert (CRD rule
     # `!has(self.groupBy) || has(self.metricRef)`). And the metric a Metric could group, the
     # controllers' rest_dynamic_controller.external.request.count (with http.response.status_code,
-    # per controller), is off on krateo-057: it is exported only with OTEL_ENABLED, and none of the
+    # per controller), is off on a production cluster: it is exported only with OTEL_ENABLED, and none of the
     # 34 controllers' ConfigMaps sets that key. So this counts every kind together. The
     # incident's records name the failing controller (ServiceName, e.g.
     # github-provider-kog-pullrequest-controller), and the runbook's query names kind and status.
-    # Measured on krateo-057, 2026-11-09 to -16, per 15-minute window: the 2026-11-12 outage (17
+    # Measured on a production cluster, 2026-11-09 to -16, per 15-minute window: the 2026-11-12 outage (17
     # PullRequests, all 503) was 28 at 13:30, then 0, 0, 0, then 102, 34, 88, 68 from 14:30, and 0
     # from 15:30 (the last failure was at 15:25:59). The isolated failures (500 x4 on 11-10, 502
     # x2 on 11-10, 503 x1 on 11-11, 504 x1 on 11-16) are at most 4 in a window, and 11-13 to
     # 11-15 had none. At 20 and 2 windows it would have fired once, from 15:00 to 15:45 on
     # 11-12. The 13:37 burst alone, one failed resync of all 17, stays PENDING.
     # THE FLOOR (corrected in 0.1.51). A resource resyncs every 3 minutes (REST_CONTROLLER_RESYNC_
-    # INTERVAL, unset on all 34 on 057), so a 15-minute window holds up to 5 failed passes per
+    # INTERVAL, unset on all 34 on a production cluster), so a 15-minute window holds up to 5 failed passes per
     # resource, fewer if the vendor fails intermittently. A failed pass logs 1 to 6 rows: the pass,
-    # then one per error retry (1 s base, doubling, at most 5) until a retry succeeds. On 057 it
+    # then one per error retry (1 s base, doubling, at most 5) until a retry succeeds. On a production cluster it
     # was 2 in the 11-12 outage and 6 for a hard failure on 11-10. So one resource gives 5 to 30
     # rows a window, and 20 needs at least 4 affected resources when each failure clears on its
     # first retry, 2 at the outage's 2 rows a pass, and 1 resource hard down can fire it. More
@@ -703,7 +703,7 @@ defaultAlerts:
       interval: 15m
       consecutiveWindows: 2
       description: "Resources managed by a generated REST controller keep failing because the vendor's API answers with a 5xx error; the incident names the controller."
-      runbook: "1. Name the kind and the status without printing the error text, which can carry the vendor's identifiers: SELECT ServiceName AS controller, JSONExtractString(Body, 'kind') AS kind, extract(JSONExtractString(Body, 'err'), 'status(?: code)?: (5[0-9][0-9])') AS status, count() AS failures, uniqExact(JSONExtractString(Body, 'name')) AS resources, min(Timestamp) AS first, max(Timestamp) AS last FROM default.otel_logs WHERE Timestamp > now() - INTERVAL 1 HOUR AND JSONExtractString(Body, 'service') = 'rest-dynamic-controller' AND JSONExtractString(Body, 'msg') = 'Cannot observe external resource' AND match(JSONExtractString(Body, 'err'), 'status( code)?: 5[0-9][0-9]') GROUP BY ALL ORDER BY failures DESC. Report it as '<kind>: vendor <status>, <resources> resources'. Do not select err or vendorResponse. This alert needs many failures: at 3-minute resync one resource produces up to 5 failed passes per window, fewer if the vendor fails intermittently, and each failed pass logs 1 to 6 rows (the pass, then one per retry until one succeeds), so it needs at least 4 affected resources when failures clear on their first retry, fewer when retries keep failing, and more against an intermittent failure or a longer resync. A failure of 1 to 3 resources shows up as sre-rest-controller-vendor-5xx-persistent instead. 2. One kind failing is usually one vendor endpoint; several kinds of one provider at once is the vendor as a whole. Check the vendor's status page for that API. 3. A 5xx is the vendor's side. The controller retries on every resync and the resources recover when the vendor does: on krateo-057 on 2026-11-12, 17 PullRequests failed with 503 on and off for about two hours, and all recovered together. Restarting the controller, rotating credentials or recreating the resources does not change the vendor's answer. 4. If it persists while the vendor reports healthy, compare a failing resource with a working one of the same kind (status.conditions) to find the endpoint that fails, and report it to the vendor."
+      runbook: "1. Name the kind and the status without printing the error text, which can carry the vendor's identifiers: SELECT ServiceName AS controller, JSONExtractString(Body, 'kind') AS kind, extract(JSONExtractString(Body, 'err'), 'status(?: code)?: (5[0-9][0-9])') AS status, count() AS failures, uniqExact(JSONExtractString(Body, 'name')) AS resources, min(Timestamp) AS first, max(Timestamp) AS last FROM default.otel_logs WHERE Timestamp > now() - INTERVAL 1 HOUR AND JSONExtractString(Body, 'service') = 'rest-dynamic-controller' AND JSONExtractString(Body, 'msg') = 'Cannot observe external resource' AND match(JSONExtractString(Body, 'err'), 'status( code)?: 5[0-9][0-9]') GROUP BY ALL ORDER BY failures DESC. Report it as '<kind>: vendor <status>, <resources> resources'. Do not select err or vendorResponse. This alert needs many failures: at 3-minute resync one resource produces up to 5 failed passes per window, fewer if the vendor fails intermittently, and each failed pass logs 1 to 6 rows (the pass, then one per retry until one succeeds), so it needs at least 4 affected resources when failures clear on their first retry, fewer when retries keep failing, and more against an intermittent failure or a longer resync. A failure of 1 to 3 resources shows up as sre-rest-controller-vendor-5xx-persistent instead. 2. One kind failing is usually one vendor endpoint; several kinds of one provider at once is the vendor as a whole. Check the vendor's status page for that API. 3. A 5xx is the vendor's side. The controller retries on every resync and the resources recover when the vendor does: on a production cluster on 2026-11-12, 17 PullRequests failed with 503 on and off for about two hours, and all recovered together. Restarting the controller, rotating credentials or recreating the resources does not change the vendor's answer. 4. If it persists while the vendor reports healthy, compare a failing resource with a working one of the same kind (status.conditions) to find the endpoint that fails, and report it to the vendor."
     # The same failures as sre-rest-controller-vendor-5xx, for the few-resource case it misses: at
     # least 4 rows in each of 4 consecutive 15-minute windows, i.e. a vendor 5xx that persists for
     # an hour, however few resources it hits (Diego, 2026-11-16). One resource resyncing every 3
@@ -711,7 +711,7 @@ defaultAlerts:
     # an intermittent vendor fails only some passes, and a streak broken by one window of 4 would
     # miss exactly the outage this is for. Each failed pass logs 1 to 6 rows (see the fast alert),
     # so with 2 or more rows a pass, as in the 11-12 outage, 2 failed passes fill a window and a
-    # 45-minute failure that touches 4 windows can fire it. On krateo-057 (2026-11-09 to -16) it
+    # 45-minute failure that touches 4 windows can fire it. On a production cluster (2026-11-09 to -16) it
     # would have fired once, ALERT from 15:30 to 15:45 on 11-12, one window after the fast alert,
     # in the same outage. The isolated failures (500 x4, 502 x2, 503 x1, 504 x1) are each one
     # window: the 500s reach 4 and go PENDING, which notifies nothing. Replayed, with one resource
@@ -779,7 +779,7 @@ defaultAlerts:
     # exclusion, deliberately. Rule 3's exclusion stops an alert matching its own query text echoed
     # into logs, and this regex cannot match itself. The excluded services are the ones most likely
     # to leak: agents pass `--token eyJ...` on every kubectl call, and a token in HyperDX's own logs
-    # is still a token in the store. Measured with no exclusions: 0 rows over 7 days on krateo-057.
+    # is still a token in the store. Measured with no exclusions: 0 rows over 7 days on a production cluster.
     - name: sre-jwt-in-telemetry
       tier: core
       # A firing means a token got past both collectors. Its incident goes to a person: no RCA,
@@ -813,7 +813,7 @@ defaultAlerts:
     # 0.1.24 deletes those keys whatever the value, so one here means the redaction failed or a sender
     # bypassed the node agents. It complements sre-jwt-in-traces, which matches JWT-shaped VALUES and so
     # misses an opaque bearer token or a session cookie. Upstream kagent tools copy the raw
-    # Authorization header into spans when tracing is on. 0 rows on krateo-057 in the 7 days to
+    # Authorization header into spans when tracing is on. 0 rows on a production cluster in the 7 days to
     # 2026-11-09. Human-only, like the JWT detectors: no agent reads the leaked span.
     - name: sre-credential-header-in-traces
       tier: core
@@ -832,7 +832,7 @@ defaultAlerts:
     # spec.applied, spec.closed or spec.reanalysis. Event-shaped: one line per incident, so the alert
     # fires once for each newly stuck incident and then resolves. Human-only: an RCA of "a check gave
     # no verdict" would re-read the same script output the log line already carries. Validated on
-    # krateo-057 on 2026-11-10: 16 lines at the 0.8.0 roll = 16 Incidents with ChecksUnknown=True.
+    # a production cluster on 2026-11-10: 16 lines at the 0.8.0 roll = 16 Incidents with ChecksUnknown=True.
     # Decision: Diego 2026-11-10 (ChecksUnknown only, not "Open too long").
     - name: sre-incident-checks-unknown
       tier: core
@@ -862,7 +862,7 @@ defaultAlerts:
     # window does not exceed; a disk that really is full still reports about 0 and fires. NEEDS alert-provider
     # 0.2.90: an older one fires on the empty window as before. The cost is that ClickHouse not answering its
     # metrics port is no longer this alert's to report (a wrongly empty scrape reads as no evidence).
-    # 0.1.66: aggregation max, was min. A ClickHouse restart reports ONE sample of 0 (krateo-057,
+    # 0.1.66: aggregation max, was min. A ClickHouse restart reports ONE sample of 0 (a production cluster,
     # 2026-11-29: 0 at 21:12:30Z and at 08:48:07Z, every other sample 7.3-7.5 GiB), and the min
     # over the 15m window made that single sample fire the alert on every roll. With max it fires
     # only when even the highest sample in the window is below 3 GiB: a disk that stays low or
@@ -881,7 +881,7 @@ defaultAlerts:
       runbook: "1. Confirm the disk is the problem. A Ready ClickHouse pod is not evidence of a healthy disk. The definitive symptom is Code: 243 or 'Not enough space' in the ClickHouse log (kubectl logs -n krateo-system -l clickhouse.altinity.com/chi=krateo-clickstack-clickhouse --tail=200). 2. Find and stop the source first, or the disk fills again within the hour: SELECT ServiceName, count() FROM default.otel_logs WHERE Timestamp > now() - INTERVAL 1 HOUR GROUP BY ServiceName ORDER BY 2 DESC LIMIT 10 (works with the shipped otelcollector credentials). Rule out your own diagnostic Jobs, whose output the collectors scrape back into otel_logs. 3. Make room. Expand the volume through the Installer CR, componentValues krateo-observability clickstack.clickhouse.cluster.spec.dataVolumeClaimSpec.resources.requests.storage, never by editing the PVC (the reconciler reverts it). Expansion is one-way; FileSystemResizePending clears when the pod restarts. Or, with an ops principal, drop the oldest partition of otel_logs or otel_traces. 4. NEVER drop a partition of krateo_audit, krateo_audit_seal or krateo_audit_worm: the audit trail is sealed, and removing rows is indistinguishable from tampering. If the audit tables filled the disk, escalate instead. Full runbook: docs/clickhouse-disk-full.md in krateo-platformops/observability."
     # THE SLO ALERTS (0.1.52), the CMP API objectives over the span metrics above, each judged on
     # the last hour. Their specs are the CMP team's SLO generator output, the objects proven on
-    # krateo-057 on 2026-11-10; the chart is now their only source. Keep them equal to
+    # a production cluster on 2026-11-10; the chart is now their only source. Keep them equal to
     # tests/fixtures/slo-objects-render.yaml: tests/slo-defaults.py fails on any difference, so a
     # target change lands in both. Names
     # unprefixed on purpose (see NAMES above). Core: silent while the API meets its objectives, and
@@ -1009,7 +1009,7 @@ defaultAlerts:
       thresholdType: above
       interval: 15m
       description: Kubernetes is reporting far more warnings than usual.
-    # Extended because it depends on the cluster's own event rate: krateo-057's quietest half hour in 7
+    # Extended because it depends on the cluster's own event rate: a production cluster's quietest half hour in 7
     # days had 718 events; an idle child Krateo without CronJobs had 36 in 28 minutes, 32 of them from one
     # looping composition, so without it an idle cluster would fire this with nothing wrong. A row count below 1 is an empty window, which HyperDX does fire on.
     - name: sre-kubernetes-events-missing
@@ -1042,7 +1042,7 @@ clickstack:
     # to take effect; the old top-level `resources:` here was INERT (ClickHouse ran at the
     # operator default ~1Gi and the bell /notifications poller OOMed — MEMORY_LIMIT_EXCEEDED).
     # KEEPER IS PINNED THE SAME WAY (0.1.45). Nothing set its image before, so the operator ran
-    # clickhouse-keeper:latest from day one (26.10.3.7 on 057 since 2026-11-08). An exact tag, with
+    # clickhouse-keeper:latest from day one (26.10.3.7 on a production cluster since 2026-11-08). An exact tag, with
     # the repository spelled out because upstream's keeper.spec has no containerTemplate at all.
     # Keep it on the same version as the server.
     keeper:
@@ -1072,7 +1072,7 @@ clickstack:
           # operator v0.0.7 defaults an empty tag to `latest` (api/v1alpha1/defaults.go,
           # DefaultClickHouseContainerTag) BEFORE ContainerImage.String() prefers tag over hash, so
           # a hash-only pin is impossible. 0.1.43/0.1.44 tried exactly that (tag: null + hash) and
-          # the 057 roll on 2026-11-11 17:13Z ran clickhouse-server:latest = 26.10.3.7 instead of
+          # the production-cluster roll on 2026-11-11 17:13Z ran clickhouse-server:latest = 26.10.3.7 instead of
           # the intended 26.8.36.3. Diego chose to pin what then ran: 26.10.3.7 (index digest
           # sha256:739e099abd11..., the same build `latest` resolved to). An exact patch tag is
           # immutable on Docker Hub in practice; tests/clickhouse-image-pin.py fails the build if
@@ -1321,7 +1321,7 @@ clickstack:
           # `otelcollector`: analyst, mcp_reader, nightly_reader, audit_sealer, audit_verifier,
           # otel_writer, hyperdx, slo_rollup. Same pattern: a chart-generated Secret, the hash via
           # @from_env, one per-table GRANT statement. 0.1.42 only ADDS them; each client moves onto
-          # its user in its own later change. Grants and profiles as tested on kind against 057's
+          # its user in its own later change. Grants and profiles as tested on kind against a production cluster's
           # DDL with ClickHouse 26.8.36.3 and operator 0.0.7 (2026-11-10).
           #
           # Helm deep-merges this map with upstream clickstack's (app, otelcollector) and with any
@@ -1349,7 +1349,7 @@ clickstack:
                   max_concurrent_queries_for_user:
                     const: true
               # snowplow's admin widgets: 4 threads (the server's CPU limit), 15 s, 16 queries at a time
-              # (Diego, 2026-11-24). Measured on krateo-057 over 3 days, 10,650 queries: p99 up to 1.0 s,
+              # (Diego, 2026-11-24). Measured on a production cluster over 3 days, 10,650 queries: p99 up to 1.0 s,
               # max 6.8 s, at most 6 at once; the slowest cost 9 to 13 CPU-seconds, which 2 threads and
               # 8 s (up to 0.1.56) would have refused. Written out in full on purpose. `profile: portal_reader` (inheritance) does not work here: the
               # operator writes this map with its keys sorted, so `profile` lands after the
@@ -1522,7 +1522,7 @@ clickstack:
                 grants:
                   - query: "GRANT SELECT ON default.otel_logs, SELECT ON default.krateo_audit"
               # snowplow_reader: the tables read by the RESTAction stages that use
-              # endpointRef clickhouse-endpoint (41 stages in 35 RESTActions on krateo-057), and
+              # endpointRef clickhouse-endpoint (41 stages in 35 RESTActions on a production cluster), and
               # krateo_slo_daily, which the SLO widgets read where krateo-slo-rollup is installed, and
               # (0.1.78) the five krateo_portal_* rollups of krateo-portal-rollup that replace the scans
               # of the four heaviest stages (docs/portal-rollups.md). Not krateo_portal_rollup_state. The
@@ -1570,7 +1570,7 @@ clickstack:
                       GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces,
                       SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum,
                       SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit
-              # nightly_reader: nightly-review reads otel_logs only (057 query_log, 3 days).
+              # nightly_reader: nightly-review reads otel_logs only (a production cluster query_log, 3 days).
               nightly_reader:
                 password_sha256_hex:
                   "@from_env": CLICKHOUSE_USER_NIGHTLY_READER_SHA256
@@ -1888,7 +1888,7 @@ clickstack:
             # budget of 50GB on a 15Gi volume, i.e. rotation can never reclaim anything because it
             # is allowed to hold more than three times the disk.
             #
-            # Measured on krateo-057 2026-10-12: /var/log/clickhouse-server was 3.4G of a 13.1G/14.7G
+            # Measured on a production cluster 2026-10-12: /var/log/clickhouse-server was 3.4G of a 13.1G/14.7G
             # (90% full) volume — a live 600M clickhouse-server.log growing ~100MB/h plus 15 rotated
             # ~100M .gz files. Data itself was only 9.7G. ClickHouse needs free space to merge, so a
             # volume held at 90% by its own logs degrades SELECTs on the data beside them.
@@ -2197,7 +2197,7 @@ clickstack:
     # HyperDX's DASHBOARD PROVISIONER is ON (0.1.67), confined to ONE dedicated namespace. Until
     # clickstack 3.8.0 it could not be: upstream's effectiveNamespaces always added the release
     # namespace, so turning it on let HyperDX read every ConfigMap in krateo-system (319 on
-    # krateo-057, authn's config and a hop kubeconfig among them). 3.8.0's includeReleaseNamespace:
+    # a production cluster, authn's config and a hop kubeconfig among them). 3.8.0's includeReleaseNamespace:
     # false renders a Role and RoleBinding in the listed namespace only (no ClusterRole, nothing in
     # krateo-system) and the watcher sidecar lists that namespace only. The namespace is this chart's
     # (templates/slo-dashboard-namespace.yaml, kept on uninstall), and holds nothing but dashboard
@@ -2208,7 +2208,7 @@ clickstack:
     # rbac.create false, inline configMaps, DASHBOARD_PROVISIONER_* in deployment.env. Every team gets
     # the dashboards (upstream sets DASHBOARD_PROVISIONER_ALL_TEAMS=true; HyperDX OSS has one team).
     # The sidecar's memory LIMIT is 256Mi (0.1.70); its requests (10m, 64Mi) and cpu limit (50m) are
-    # upstream's 3.8.0 defaults. Measured on krateo-057: its own working set peaks at 112.6 MiB during the
+    # upstream's 3.8.0 defaults. Measured on a production cluster: its own working set peaks at 112.6 MiB during the
     # startup list of ConfigMaps (88% of upstream's 128Mi limit) and sits at 72.5 MiB afterwards, so a
     # slightly larger list or a slower start would have OOM-killed it. The key is the subchart's
     # hyperdx.dashboards.resources (templates/hyperdx/deployment.yaml renders it on the dashboard-watcher
@@ -2238,13 +2238,13 @@ clickstack:
     promql:
       enabled: false
 
-    # The HyperDX app flapped 15 times on krateo-057 (2026-10-11), every one a SIGKILL after a
+    # The HyperDX app flapped 15 times on a production cluster (2026-10-11), every one a SIGKILL after a
     # failed liveness probe. The decisive evidence is that the PREVIOUS container's log held only
     # the OpenTelemetry startup banner and nothing after it: it was being killed DURING BOOT, not
     # while wedged.
     #
     # Upstream's liveness budget is initialDelaySeconds 10 + periodSeconds 30 x failureThreshold 3,
-    # so the kill lands ~70s after the container starts. Measured boot-to-first-/health-200 on 057:
+    # so the kill lands ~70s after the container starts. Measured boot-to-first-/health-200 on a production cluster:
     # 41.4s. That leaves a margin of ~29s, so a boot 70% slower than nominal is fatal -- which is
     # exactly what a stack roll produces (mongo restarting, image pulls, node contention). It then
     # went quiet once the node was warm, which is why this reads as transient and is not.
@@ -2273,7 +2273,7 @@ clickstack:
           memory: 512Mi
       # HyperDX's own telemetry goes to the node-local agent, the same way sse-proxy and snowplow send
       # theirs. Upstream's default endpoint names the bundled collector subchart, which this chart
-      # disables, so nothing arrived: 0 spans from HyperDX in 7 days on krateo-057.
+      # disables, so nothing arrived: 0 spans from HyperDX in 7 days on a production cluster.
       #
       # DO NOT REMOVE OTEL_EXPORTER_OTLP_ENDPOINT to turn this off. With no endpoint the SDK defaults
       # to https://in-otel.hyperdx.io, and HYPERDX_API_KEY is set. To stop exporting, set the
@@ -2378,7 +2378,7 @@ clickstack:
     # which exposes no such field — hence the pvcReaper hook below for CH/Keeper).
     #
     # MEMORY (0.1.70, cache line dropped 0.1.73). The chart set no resources, so the operator's default
-    # applied: a 500M limit on the mongod container (477 MiB). Measured on krateo-057 over 7 days: mongod's
+    # applied: a 500M limit on the mongod container (477 MiB). Measured on a production cluster over 7 days: mongod's
     # working set max 477 MiB, average 452 MiB, i.e. AT the limit. WiredTiger's cache defaults to its 256 MB
     # floor, and that plus mongod's own overhead (connections, index builds, the oplog and journal buffers)
     # exceeded 500M.
