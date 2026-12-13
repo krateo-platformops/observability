@@ -135,7 +135,11 @@ type: application
 # is byte-identical to 0.3.26's. The comments that pointed at it now say the Prometheus bridge has no values key. Because the schema forbids unknown top-level
 # keys, a values file that still sets collector.prometheusScrape now fails validation: delete it.
 # 0.3.28: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
-version: 0.3.28
+# 0.3.29: the readiness filter also drops k8s.container.ready for pods that carry the pod label batch.kubernetes.io/job-name. Pods synced to the host from a virtual
+# cluster have their ownerReference rewritten to the virtual cluster's Service, so k8s.job.name was never resolved and a completed Job's ready=0 kept
+# sre-container-not-ready pending. The label is read into krateo.tmp.pod.job-name (k8sattributes/run-to-completion), tested in filter/run-to-completion-readiness,
+# and deleted in transform/drop-tmp-component, so it never reaches storage. No image, template or other value change.
+version: 0.3.29
 appVersion: "1.0.10"
 dependencies:
   - name: opentelemetry-collector
