@@ -139,7 +139,8 @@ type: application
 # cluster have their ownerReference rewritten to the virtual cluster's Service, so k8s.job.name was never resolved and a completed Job's ready=0 kept
 # sre-container-not-ready pending. The label is read into krateo.tmp.pod.job-name (k8sattributes/run-to-completion), tested in filter/run-to-completion-readiness,
 # and deleted in transform/drop-tmp-component, so it never reaches storage. No image, template or other value change.
-version: 0.3.30
+# 0.3.31: adds the org.opencontainers.image.source annotation, which a consumer's release gate reads to learn who publishes this chart. Annotation only; no template, value or rendered object changes.
+version: 0.3.31
 appVersion: "1.0.10"
 dependencies:
   - name: opentelemetry-collector
@@ -156,5 +157,6 @@ sources:
   - https://github.com/krateo-platformops/observability
   - https://github.com/krateo-platformops/otel-collector
 annotations:
+  org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
     ghcr.io/krateo-platformops/otel-collector:1.0.10

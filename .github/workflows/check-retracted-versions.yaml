@@ -1,7 +1,7 @@
 name: check-retracted-versions
 
 # published-charts.yaml (the charts this repo publishes) must match charts/*/Chart.yaml, so a new chart
-# triggers this check. retracted-versions.yaml is read by installer's CI to refuse pins on listed versions. A broken entry
+# triggers this check; every chart must also carry the org.opencontainers.image.source annotation. retracted-versions.yaml is read by installer's CI to refuse pins on listed versions. A broken entry
 # (a chart this repo does not publish, an unpublished version, a replacement that does not exist)
 # would either block installer or silently retract nothing, so every change to it is checked here.
 on:

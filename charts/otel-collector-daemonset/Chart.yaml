@@ -359,7 +359,8 @@ type: application
 # the same exporter and processors as logs/gateway). The filter also drops audit records and the gateway's access log whatever is
 # listed, so no record is written twice. Unset or empty: the rendered config is byte-identical to 0.1.50. Refused (render fails)
 # with krateoGateway.forwardOnly and in child mode, where logs/otlp-pods already takes these records.
-version: 0.1.51
+# 0.1.52: adds the org.opencontainers.image.source annotation, which a consumer's release gate reads to learn who publishes this chart. Annotation only; no template, value or rendered object changes.
+version: 0.1.52
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector
@@ -377,5 +378,6 @@ sources:
   - https://github.com/krateo-platformops/observability
   - https://github.com/krateo-platformops/otel-collector
 annotations:
+  org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
     otel/opentelemetry-collector-contrib:0.158.0

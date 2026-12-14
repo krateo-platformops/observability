@@ -13,6 +13,9 @@ registry) against temp copies of the list:
   - published-charts.yaml with an extra chart                   -> must exit non-zero, naming the extra chart
   - published-charts.yaml out of order                          -> must exit non-zero
   - the repo's own published-charts.yaml                        -> must exit zero (the default run above)
+  - a fixture chart with no org.opencontainers.image.source     -> must exit non-zero, naming the chart
+  - a fixture chart with a different source value               -> must exit non-zero
+  - a fixture chart with the exact annotation                   -> must exit zero
 
 Run: python3 tests/retracted-versions-refusal.py
 """
@@ -39,7 +42,16 @@ def entry(**kw):
     return e
 
 
-def run(doc, pub=None):
+def fixture_chart(root, name, annotations):
+    d = root / name
+    d.mkdir(parents=True)
+    meta = {"apiVersion": "v2", "name": name, "version": "0.0.1"}
+    if annotations is not None:
+        meta["annotations"] = annotations
+    (d / "Chart.yaml").write_text(yaml.safe_dump(meta))
+
+
+def run(doc, pub=None, charts=None):
     with tempfile.TemporaryDirectory() as d:
         f = pathlib.Path(d) / "retracted-versions.yaml"
         f.write_text(yaml.safe_dump(doc))
@@ -48,6 +60,15 @@ def run(doc, pub=None):
             p = pathlib.Path(d) / "published-charts.yaml"
             p.write_text(yaml.safe_dump({"charts": pub}, sort_keys=False))
             cmd += ["--published-file", str(p)]
+        if charts is not None:
+            cd = pathlib.Path(d) / "charts"
+            for name, ann in charts.items():
+                fixture_chart(cd, name, ann)
+            cmd += ["--charts-dir", str(cd)]
+            if pub is None:
+                p = pathlib.Path(d) / "published-charts.yaml"
+                p.write_text(yaml.safe_dump({"charts": sorted(charts)}, sort_keys=False))
+                cmd += ["--published-file", str(p)]
         r = subprocess.run(cmd, capture_output=True, text=True)
     return r.returncode, r.stdout + r.stderr
 
@@ -69,9 +90,17 @@ def main():
         ("published list, unsorted", own, False, "charts are sorted", list(reversed(pub))),
         ("published list, exact", own, True, None, pub),
     ]
+    src = "org.opencontainers.image.source"
+    good = "https://github.com/krateo-platformops/observability"
+    cases += [
+        ("fixture chart without the source annotation", {"retracted": []}, False, f"zz-no-annotation: annotations[{src}]", None, {"zz-no-annotation": None}),
+        ("fixture chart with other annotations only", {"retracted": []}, False, f"zz-other: annotations[{src}]", None, {"zz-other": {"krateo.io/images": "x"}}),
+        ("fixture chart with a different source", {"retracted": []}, False, f"zz-wrong: annotations[{src}]", None, {"zz-wrong": {src: "https://github.com/someone/else"}}),
+        ("fixture chart with the exact source", {"retracted": []}, True, None, None, {"zz-ok": {src: good, "krateo.io/images": "x"}}),
+    ]
     bad = 0
     for name, doc, want_pass, needle, *rest in cases:
-        rc, out = run(doc, rest[0] if rest else None)
+        rc, out = run(doc, rest[0] if rest else None, rest[1] if len(rest) > 1 else None)
         ok = (rc == 0) == want_pass and (needle is None or any(needle in l and l.startswith("FAIL") for l in out.splitlines()))
         print(("ok   " if ok else "FAIL ") + f"{name}: exit {rc}, expected {'pass' if want_pass else 'refusal'}")
         if not ok:
