@@ -70,6 +70,7 @@ tests:
           path: spec
           value:
             displayName: API p95 latency above its objective
+            severity: Medium
             metricRef:
               name: slo-span-duration
             aggregation: p95
@@ -90,6 +91,7 @@ tests:
           path: spec
           value:
             displayName: API error share above its objective
+            severity: High
             metricRef:
               name: slo-span-calls
             aggregation: sum
@@ -116,6 +118,7 @@ tests:
           path: spec
           value:
             displayName: SLI span metrics hit their cardinality cap (SLIs unreliable)
+            severity: Low
             metricRef:
               name: slo-span-calls
             aggregation: sum

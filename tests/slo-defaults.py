@@ -106,7 +106,11 @@ def main():
         check(got["apiVersion"] == want["apiVersion"], f"{key[1]}: apiVersion {got['apiVersion']}")
         check(got["metadata"]["namespace"] == want["metadata"]["namespace"] == NAMESPACE,
               f"{key[1]}: namespace {got['metadata']['namespace']}")
-        d = diff(want["spec"], got["spec"])
+        # severity is the chart's own addition to an Alert (the generator's fixture predates it): it must be a
+        # valid level, and the rest of the spec still equals the fixture's. A Metric has none.
+        if key[0] == "Alert":
+            check(got["spec"].get("severity") in ("Critical", "High", "Medium", "Low"), f"{key[1]}: severity {got['spec'].get('severity')!r} is a valid level")
+        d = diff(want["spec"], {k: v for k, v in got["spec"].items() if k != "severity"})
         check(not d, f"{key[1]}: spec equals the generator's" + ("" if not d else ": " + "; ".join(d)))
         check(got["metadata"].get("labels") == STANDARD_LABELS,
               f"{key[1]}: labels are exactly the chart's standard three ({got['metadata'].get('labels')})")

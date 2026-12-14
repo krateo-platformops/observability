@@ -1,7 +1,7 @@
 ---
 type: Configuration
 title: observability — the default alert set
-description: The 47 Alert CRs (40 core, 7 extended) and 8 Metric CRs the chart seeds, among them the SLO objects adopted from a production cluster (0.1.52), the measured evidence behind every filter and threshold, and the three rules that decide whether an Alert can fire at all — `where` is ClickHouse SQL and not the Lucene the CRD advertises, severity needs `otel-collector-daemonset` ≥ 0.1.17 and JSON logs, and log alerts must exclude the observability stack or they diagnose themselves. Event alerts skip the DELETED copy of an expired Event.
+description: The Alert CRs (40 rendered by default, 47 with `extended`, 48 with `extended` and `sessionRelay.enabled`) and 8 Metric CRs the chart seeds, among them the SLO objects adopted from a production cluster (0.1.52), the measured evidence behind every filter and threshold, and the three rules that decide whether an Alert can fire at all — `where` is ClickHouse SQL and not the Lucene the CRD advertises, severity needs `otel-collector-daemonset` ≥ 0.1.17 and JSON logs, and log alerts must exclude the observability stack or they diagnose themselves. Event alerts skip the DELETED copy of an expired Event.
 resource: oci://ghcr.io/krateo-platformops/charts/krateo-observability
 tags: [alerting, alerts, observability, clickhouse, hyperdx, sre, runbook]
 timestamp: 2026-09-18T00:00:00Z
@@ -176,6 +176,77 @@ One caveat on the control: the 839 tracks whatever is currently leaking into log
 leak is fixed (installer#395 removes a bearer token from a URL), that count legitimately drops and
 the control weakens. Re-measure it rather than assuming it holds.
 
+## `severity`: how urgent an alert is (0.1.107)
+
+alert-provider's Alert CRD has an optional `spec.severity`, exactly `Critical`, `High`, `Medium` or `Low`,
+with no default; an incident an Alert opens copies it. A `defaultAlerts.alerts` or `extraAlerts` item takes
+the same optional `severity` (the schema refuses any other value, and gives it no default). The template renders
+`spec.severity` only when the entry sets it: an entry without one renders no such line, so an Alert CR
+rendered without it is the same as before 0.1.107.
+
+The rule every default was put to:
+
+| severity | meaning |
+|---|---|
+| Critical | a user-facing outage, or data or billing loss, in progress (lost billing records, the telemetry disk about to fill, ingestion stopped) |
+| High | a degradation, or a risk that becomes an outage without action |
+| Medium | needs attention within a day |
+| Low | informational or hygiene |
+
+Where two levels fitted, the lower was taken. Every default carries one, with its one-line reason beside it
+in `values.yaml` and in this table:
+
+| alert | tier | severity | why |
+|---|---|---|---|
+| `sre-pod-crashloop` | core | High | a container is crash-looping, so part of a workload is down or flapping. |
+| `sre-pod-oomkilled` | core | High | a container is killed at its memory limit and restarts, a degradation that repeats. |
+| `sre-image-pull-failure` | core | High | the pod cannot start at all until the image or its credentials are fixed. |
+| `sre-pod-unschedulable` | core | High | the pod cannot run anywhere, so the capacity or placement it needs is missing. |
+| `sre-pod-evicted` | core | Medium | Kubernetes reschedules the pod; the node pressure behind it is caught by sre-node-resource-pressure. |
+| `sre-pod-sandbox-failure` | core | Medium | often transient and retried by the kubelet; needs a look within a day if it persists. |
+| `sre-probe-failing` | core | Medium | restarts from a failing probe, bounded by the 3+ repeats the rule requires; escalates through crash-loop. |
+| `sre-container-not-ready` | core | High | a container out of the service endpoints for 5 minutes is traffic it is not serving. |
+| `sre-job-failed` | core | Medium | the work of one Job did not run; retried or fixed within a day. |
+| `sre-volume-attach-failure` | core | Medium | a pod waits on a volume; below High because the same pod shows up as unschedulable or not ready when it matters. |
+| `sre-pvc-provisioning-failure` | core | Medium | new storage cannot be provisioned; existing workloads keep running. |
+| `sre-node-not-ready` | core | High | a node is down or out of rotation, so its pods are lost or unschedulable. |
+| `sre-node-resource-pressure` | core | High | disk, memory or PID pressure becomes evictions and an outage without action. |
+| `sre-node-preempted` | core | Low | the provider reclaims a spot node on its own schedule and Kubernetes reschedules; informational. |
+| `sre-loadbalancer-failure` | core | High | a service cannot get or change its cloud load balancer, so traffic cannot reach it. |
+| `sre-telemetry-pipeline-stalled` | core | Critical | ingestion has stopped, so telemetry is being lost and the other alerts are blind. |
+| `sre-alert-provider-stalled` | core | Critical | no Alert is evaluated while it holds, so every other alert is blind. |
+| `sre-krateo-composition-reconcile-error` | core | High | controllers fail to reconcile while resources still show Ready, a degradation that goes unseen. |
+| `sre-krateo-composition-observe-failure` | core | High | a composition is not reconciled against its external resource, a degradation. |
+| `sre-krateo-provider-connection-failure` | core | High | a provider cannot reach its system, often expired credentials; it stays down until fixed. |
+| `sre-krateo-definition-not-ready` | core | High | a CompositionDefinition is not Ready for a reason outside start-up, so its compositions cannot be created or updated. |
+| `sre-krateo-definition-stuck-converging` | core | Medium | a spec change older than 30 minutes is not acted on; the old version keeps serving. |
+| `sre-krateo-definition-converging-too-long` | core | Medium | a definition stays creating or deleting past its bound; the existing one keeps serving. |
+| `sre-rest-controller-vendor-5xx` | core | Medium | a vendor API answers 5xx to a generated controller; the cause is on the vendor's side. |
+| `sre-rest-controller-vendor-5xx-persistent` | core | Medium | the same vendor failure held for an hour; still the vendor's side, so no higher than the burst rule. |
+| `sre-app-panic` | core | High | an application crashed on an unhandled error. |
+| `sre-app-out-of-memory` | core | High | an application ran out of memory, a degradation that becomes an outage. |
+| `sre-certificate-expiry-warning` | core | Medium | an expiring or untrusted certificate becomes an outage only when it lapses; fix within a day. |
+| `sre-jwt-in-telemetry` | core | Critical | an access token is stored unredacted in the logs, a credential leak in progress that must be rotated now. |
+| `sre-jwt-in-traces` | core | Critical | an access token is stored unredacted in the traces, a credential leak in progress that must be rotated now. |
+| `sre-credential-header-in-traces` | core | Critical | a credential header got past redaction into the traces, a leak in progress that must be rotated now. |
+| `sre-incident-checks-unknown` | core | Medium | an incident cannot move on by itself and waits for a person; needs attention within a day. |
+| `sre-clickhouse-disk-headroom` | core | Critical | the telemetry database's disk is about to fill, which stops ingestion. |
+| `sre-session-relay-metering-dropped` | core | Critical | billing records are being lost. |
+| `sre-session-relay-creditstate-missing` | core | Critical | without credit state a suspension cannot be enforced, so billing control is lost. |
+| `sre-session-relay-creditstate-corrupt` | core | Critical | an owner whose credit entry is corrupt cannot be suspended or credited correctly, so billing control is lost. |
+| `sre-session-relay-creditstate-unhealthy` | core | Critical | a relay pod is refusing new sessions, a user-facing outage in progress. |
+| `sre-session-relay-silent` | core, needs sessionRelay.enabled | Critical | the relay sends no heartbeat, so it is down or cannot report, and session billing stops. |
+| `cmp-slo-api-p95` | core | Medium | the latency objective is missed over 1h; users are slower, not blocked. |
+| `cmp-slo-api-error-ratio` | core | High | users are getting failed requests above the objective over 1h. |
+| `cmp-slo-metrics-overflow` | core | Low | the SLI metrics under-count until the cap is raised; hygiene of the measurement, not of the service. |
+| `sre-rbac-denied-burst` | extended | Low | a burst of permission-denied responses, mostly users or tools hitting a boundary; informational. |
+| `sre-snowplow-credential-refused` | extended | Medium | the Kubernetes API refuses snowplow's own account on background work; a missing permission to fix within a day. |
+| `sre-upstream-timeouts` | extended | Medium | calls between services time out more than usual; a baseline-relative signal to look at within a day. |
+| `sre-volume-resize-issue` | extended | Low | a resize waiting for a restart or stuck; the volume keeps working. |
+| `sre-krateo-external-resource-failure` | extended | Medium | providers fail on their external resources far above normal; a baseline-relative signal. |
+| `sre-kubernetes-warning-burst` | extended | Low | far more warnings than usual; a pointer to look, not an incident by itself. |
+| `sre-kubernetes-events-missing` | extended | Medium | no event has been stored for 30 minutes, so every event-based alert is blind. |
+
 ## `defaultAlerts.containerLogs`: rules that need container logs (0.1.69)
 
 A child cluster's collector runs `otel-collector-daemonset` in `mode: deployment` with
@@ -212,7 +283,7 @@ without it. No Metric is dropped: none is read only by these rules. Pair `false`
 | `sre-jwt-in-traces`, `sre-credential-header-in-traces` | core | not | traces |
 | `sre-container-not-ready`, `sre-clickhouse-disk-headroom`, `cmp-slo-api-p95`, `cmp-slo-api-error-ratio`, `cmp-slo-metrics-overflow` | core | not | metrics |
 
-With `false` the default render drops 8 core rules (36 -> 28), and 11 with `extended` (43 -> 32).
+With `false` the default render drops 8 core rules (40 -> 32), and 11 with `extended` (47 -> 36).
 
 ## Customising the alert set (0.1.98)
 
@@ -1112,7 +1183,7 @@ AND ScopeName = 'krateo.llm.relay' AND LogAttributes['event.name'] = 'relay.hear
 with the switch off (the default) the alert is not rendered at all, and an install without a relay cannot fire it.
 The installer turns it on with the relay's first roll. The gate is for this alert only; an entry opts in with
 `gate: sessionRelay` (values schema), and the other four relay alerts are always shipped. With the switch on the
-default render has 41 Alerts (48 with `extended`); the counts above are with it off.
+default render has 41 Alerts (48 with `extended`); the counts above (40, 47) are with it off.
 
 `tests/session-relay-alerts-docker.py` renders the Alerts and runs each rendered spec on ClickHouse over recorded
 fixture rows: a firing case, a quiet case, no data, a counter reset with no false fire and a real increase after it,
