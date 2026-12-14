@@ -644,7 +644,13 @@ type: application
 # rule match: 2,767 rows over 7 days, all from netd, in ALERT with no certificate near expiry. The where gains NOT (ServiceName = 'netd' AND the body
 # holds 'netlink_metrics.go' AND 'pods are:'), next to the dynamic_source.go exclusion. netd is not excluded wholesale: an x509 error it logged itself
 # still counts. Alert change only; no template, image or value-path change.
-version: 0.1.103
+# 0.1.104: showback 0.10.0 (composition-level showback) mirrored. The ClickHouse user showback_app's one grants statement gains ALTER ADD COLUMN
+# (on showback.*), because showback now adds columns to the tables it already created at startup; the other privileges and users are unchanged. The schema
+# Job's step table-showback.usage_records creates a fresh showback.usage_records with composition_id, blueprint_version and class appended last, the same
+# DDL as showback's. No ALTER step for an existing table: showback's own migration owns that. The billing views name their columns, so they leave the new
+# columns at '' and record_id is unchanged; their marker hashes the view body, so no view is recreated. A users.d change (grants) and a new schema Job
+# hash: ClickHouse rolls once, the schema Job runs once.
+version: 0.1.104
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack
