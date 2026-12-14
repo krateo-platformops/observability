@@ -373,10 +373,14 @@
   query: |
     CREATE DATABASE IF NOT EXISTS showback ENGINE = Atomic
 
+# showback.usage_records on a fresh install, the columns of showback 0.10.0 (composition-level showback) included, appended
+# last. There is deliberately no ALTER step here: on a table that already exists (created by an older chart or by showback)
+# showback's own startup migration adds the three columns (the grant ALTER ADD COLUMN of showback_app), so one owner changes
+# an existing table. The billing views name their columns, so they leave the three at their '' defaults.
 - name: table-showback.usage_records
   guard: "SELECT count() = 0 FROM system.tables WHERE database = 'showback' AND name = 'usage_records'"
   query: |
-    CREATE TABLE IF NOT EXISTS showback.usage_records ( record_id String, org LowCardinality(String), tenant LowCardinality(String), blueprint LowCardinality(String), resource_id String, metric LowCardinality(String), quantity Float64, unit LowCardinality(String), window_start DateTime64(3, 'UTC'), window_end DateTime64(3, 'UTC'), tags Map(LowCardinality(String), String), source LowCardinality(String) DEFAULT 'adapter', ingested_at DateTime64(3, 'UTC') DEFAULT now64(3)) ENGINE = ReplacingMergeTree(ingested_at) PARTITION BY toYYYYMM(window_start) ORDER BY (org, tenant, blueprint, metric, resource_id, window_start, record_id)
+    CREATE TABLE IF NOT EXISTS showback.usage_records ( record_id String, org LowCardinality(String), tenant LowCardinality(String), blueprint LowCardinality(String), resource_id String, metric LowCardinality(String), quantity Float64, unit LowCardinality(String), window_start DateTime64(3, 'UTC'), window_end DateTime64(3, 'UTC'), tags Map(LowCardinality(String), String), source LowCardinality(String) DEFAULT 'adapter', ingested_at DateTime64(3, 'UTC') DEFAULT now64(3), composition_id String DEFAULT '', blueprint_version LowCardinality(String) DEFAULT '', class LowCardinality(String) DEFAULT '') ENGINE = ReplacingMergeTree(ingested_at) PARTITION BY toYYYYMM(window_start) ORDER BY (org, tenant, blueprint, metric, resource_id, window_start, record_id)
 
 - name: table-cmp.health_records
   guard: "SELECT count() = 0 FROM system.tables WHERE database = 'cmp' AND name = 'health_records'"

@@ -63,7 +63,9 @@ SHOWBACK_DDL = ("CREATE TABLE IF NOT EXISTS showback.usage_records ( record_id S
                 " metric LowCardinality(String), quantity Float64, unit LowCardinality(String),"
                 " window_start DateTime64(3, 'UTC'), window_end DateTime64(3, 'UTC'),"
                 " tags Map(LowCardinality(String), String), source LowCardinality(String) DEFAULT 'adapter',"
-                " ingested_at DateTime64(3, 'UTC') DEFAULT now64(3)) ENGINE = ReplacingMergeTree(ingested_at)"
+                " ingested_at DateTime64(3, 'UTC') DEFAULT now64(3), composition_id String DEFAULT '',"
+                " blueprint_version LowCardinality(String) DEFAULT '', class LowCardinality(String) DEFAULT '')"
+                " ENGINE = ReplacingMergeTree(ingested_at)"
                 " PARTITION BY toYYYYMM(window_start)"
                 " ORDER BY (org, tenant, blueprint, metric, resource_id, window_start, record_id)")
 HEALTH_DDL = ("CREATE TABLE IF NOT EXISTS cmp.health_records ( record_id String, org LowCardinality(String),"
@@ -523,6 +525,15 @@ def run_checks(srv, sv, scripts, cm):
             f"default\tt1\tsvc-a\tr1\trequests.total\t5\t1\t{ts(T - dt.timedelta(seconds=60))}\t{ts(T)}\t{{}}\totel\t32",
             f"acme\tt1\tsvc-a\tvol-1\tstorage.bytes\t1024\tBy\t{ts(T - dt.timedelta(seconds=300))}\t{ts(T)}\t{{}}\totel\t32"]
     check(got == want, f"exactly the three production rows, every field as expected\n       got  {got}\n       want {want}")
+    # The target table carries composition_id, blueprint_version and class (showback 0.10.0, composition-level showback). The views
+    # name their columns and do not set them, so every view row reads '' there, and record_id is still the hash of the same seven fields.
+    check(n(srv, "SELECT count(), countIf(composition_id = '' AND blueprint_version = '' AND class = ''), "
+                 "countIf(record_id = hex(sipHash128(org, tenant, blueprint, resource_id, metric, toString(window_end), toString(tags)))) "
+                 "FROM showback.usage_records WHERE blueprint = 'svc-a'") == "3\t3\t3",
+          "the view rows have composition_id = blueprint_version = class = '' and the record_id of the seven-field hash, as before the columns existed")
+    check(n(srv, "SELECT arrayStringConcat(arraySlice(groupArray(name), -3), ',') FROM (SELECT name FROM system.columns "
+                 "WHERE database = 'showback' AND table = 'usage_records' ORDER BY position)") == "composition_id,blueprint_version,class",
+          "the three new columns are the last three of showback.usage_records, in that order")
 
     print("\n== rows that must NOT land, each beside a production twin that does")
     neg = [  # (metric, why, rows)
