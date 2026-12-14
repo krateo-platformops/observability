@@ -656,7 +656,8 @@ type: application
 # krateo-llm-relay), substituted for the token %SESSION_RELAY_SERVICE% in an alert's labels. No data does not fire any of them (all `above`).
 # A fifth, sre-session-relay-silent (the relay's heartbeat log rows, below 1 over 15m, all replicas), ships only with defaultAlerts.sessionRelay.enabled (default false: an
 # empty window fires it). Alert and Metric CRs only: no ClickHouse CR, user, grant or setting changes, so no roll.
-version: 0.1.105
+# 0.1.106: adds the org.opencontainers.image.source annotation, which a consumer's release gate reads to learn who publishes this chart. Annotation only; no template, value or rendered object changes.
+version: 0.1.106
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack
@@ -672,6 +673,7 @@ keywords:
   - clickhouse
   - opentelemetry
 annotations:
+  org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
     docker.hyperdx.io/hyperdx/hyperdx:2.46.0
     kiwigrid/k8s-sidecar:2.10.1

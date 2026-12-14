@@ -34,7 +34,8 @@ type: application
 # system.tables lacks its object (audit_sealer already reads it there). The first run still creates all three; an
 # existing view is left as it was, as IF NOT EXISTS always did, so a changed view definition still needs the view
 # dropped. No values change.
-version: 0.1.12
+# 0.1.13: adds the org.opencontainers.image.source annotation, which a consumer's release gate reads to learn who publishes this chart. Annotation only; no template, value or rendered object changes.
+version: 0.1.13
 keywords:
   - audit
   - worm
@@ -42,5 +43,6 @@ keywords:
   - clickhouse
   - observability
 annotations:
+  org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
     clickhouse/clickhouse-server:24.8.14.39-alpine
