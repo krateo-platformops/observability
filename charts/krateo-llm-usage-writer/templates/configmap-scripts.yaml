@@ -23,7 +23,7 @@ data:
     # ServiceName also arrives from a tenant child's gateway through the node's stdout collection, a row with no instrumentation
     # scope: it cannot bill, whatever its attributes say. A request-kind source's row needs a cost or tokens; a row of an
     # interval-kind source (COST_INTERVAL_COND, `0` when there is none; one record per interval of a session, priced or not) is
-    # admitted whatever it carries, and exposes interval_seconds, final and session_id (empty for every other row) and kind.
+    # admitted whatever it carries, and exposes interval_seconds, final, session_id and seq (empty for every other row) and kind.
     # Exit 0: the view exists. Exit 4: it could not be created, logged as one JSON line; when otel_logs does not exist
     # yet (the collectors create it) that is the message, and the next scheduled pass tries again.
     set -u
@@ -45,6 +45,7 @@ data:
              TraceId, SpanId,
              if($COST_INTERVAL_COND, LogAttributes['interval_seconds'], '') AS interval_seconds,
              if($COST_INTERVAL_COND, LogAttributes['final'], '') AS final,
+             if($COST_INTERVAL_COND, LogAttributes['seq'], '') AS seq,
              if($COST_INTERVAL_COND, LogAttributes['session_id'], '') AS session_id,
              if($COST_INTERVAL_COND, 'interval', 'request') AS kind
       FROM default.otel_logs
@@ -71,7 +72,7 @@ data:
     # Lines without an owner are never posted: they are counted per window and logged as "unattributable".
     # Interval-kind cost sources (values costSources, kind interval): their priced records are summed into the same llm_cost_usd
     # records, and the render also posts llm_live_session_seconds (unit s, class live) per (owner, tenant, window), the sum of the
-    # records' interval_seconds. An unpriced session counts once in llm_unpriced_requests (observed), by its final record.
+    # records' interval_seconds. An unpriced session counts once in llm_unpriced_requests (observed), by its FIRST record (seq 0).
     #
     # Exit codes: 0 done (nothing to send counts); 1 retries exhausted (5xx, 408, 429, no answer, unreadable
     # token); 2 showback refused the token (401, 403): permanent, not retried; 3 showback refused the batch
@@ -121,15 +122,15 @@ data:
     # tokens it is not a model call at all (a refusal before any model: its 0 is a true zero), counted apart, no warn.
     Z='(e OR (c IS NOT NULL AND c = 0))'
     # A row of an interval-kind cost source (iv; one record per interval of a session) carries no tokens. Its priced records pass $OK
-    # like any priced line. An unpriced SESSION counts once, by its FINAL record (fin) with cost_status unpriced, never per
+    # like any priced line. An unpriced SESSION counts once, by its FIRST record (seq0: seq = '0', the one a relay crash cannot lose) with cost_status unpriced, never per
     # interval; its other records are neither unpriced nor "not a model call". A request-kind row (iv false) is judged as before.
-    ZERO="NOT d AND ((NOT iv AND tk AND ($Z OR st IN ('unpriced', 'missing'))) OR (iv AND fin AND st = 'unpriced'))"
+    ZERO="NOT d AND ((NOT iv AND tk AND ($Z OR st IN ('unpriced', 'missing'))) OR (iv AND seq0 AND st = 'unpriced'))"
     NOTMODEL="NOT d AND NOT iv AND NOT tk AND $Z"
     # One call is one row: a line with a non-empty TraceId and SpanId counts once per (TraceId, SpanId) in the read range
     # (the earliest; d marks the others), so an at-least-once OTLP export retry never bills a call twice. A line with an
     # empty TraceId or SpanId is never merged with another: each counts on its own. d lines are counted as duplicates.
     SRC="SELECT intDiv(toUnixTimestamp(TimestampTime), $W) * $W AS w, owner, tenant AS inst, cost_status AS st, toFloat64OrNull(cost_usd) AS c, cost_usd = '' AS e, coalesce(toFloat64OrNull(input_tokens), 0) > 0 AS tk,
-                kind = 'interval' AS iv, final = 'true' AS fin, toFloat64OrNull(interval_seconds) AS isec,
+                kind = 'interval' AS iv, seq = '0' AS seq0, toFloat64OrNull(interval_seconds) AS isec,
                 TraceId != '' AND SpanId != '' AND row_number() OVER (PARTITION BY TraceId, SpanId ORDER BY TimestampTime) > 1 AS d
          FROM $CH_VIEW WHERE TimestampTime >= toDateTime({start:UInt32}) AND TimestampTime < toDateTime({end:UInt32})"
     # Values reach the query as typed parameters, never as text.

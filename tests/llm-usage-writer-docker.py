@@ -234,7 +234,9 @@ _S1 = [iline(iw("09:58"), "iv-alice", "inst1", "s1", 0, 60, "0.011"), iline(iw("
        iline(iw("10:01"), "iv-alice", "inst1", "s1", 3, 30, "0.0065", final=True, close="closed")]
 _S2 = [iline(iw("09:58", 30), "iv-bob", "inst3", "s2", 0, 60, None, "unpriced"), iline(iw("09:59", 30), "iv-bob", "inst3", "s2", 1, 60, None, "unpriced"),
        iline(iw("10:00", 15), "iv-bob", "inst3", "s2", 2, 45, None, "unpriced", final=True, close="closed")]
-IV_ROWS = (_S1 + [_S1[1], _S1[3]] + _S2 + [_S2[2]]   # the duplicates: the same TraceId and SpanId again, an exporter retry
+# a session whose final record never arrived (the relay crashed): seq 0 and 1 only, unpriced
+_S4 = [iline(iw("10:02"), "iv-carol", "inst4", "s4", 0, 60, None, "unpriced"), iline(iw("10:03"), "iv-carol", "inst4", "s4", 1, 60, None, "unpriced")]
+IV_ROWS = (_S1 + [_S1[1], _S1[3]] + _S2 + [_S2[2], _S2[0]] + _S4   # the duplicates: the same TraceId and SpanId again, an exporter retry
            + [iline(iw("10:01", 30), "", "x", "s3", 0, 30, "0.003", final=True, close="closed")]   # priced, no owner: observed _unknown only
            # an interval row of the source's service under a scope that is not listed: never read
            + [iline(iw("10:02", 10), "iv-alice", "inst1", "s9", 0, 60, "9.0", scope="krateo.llm.other")]
@@ -987,8 +989,8 @@ def main():
         check(rc == 0 and [l.get("msg") for l in logs] == ["view ready"], f"[iv] INIT with an interval source, exit 0 ({rc}, {[l.get('error') for l in logs]})")
         ok, out = ch(port, f"SELECT count(), countIf(cost_usd = ''), countIf(final = 'true'), uniqExact(session_id), sum(toFloat64(interval_seconds)) FROM llm_usage.gateway_cost "
                            f"WHERE kind = 'interval' AND TimestampTime >= toDateTime({IT})", "llm_usage_writer", pws["llm_usage_writer"])
-        check(ok and out.split("\t")[:4] == ["11", "4", "5", "3"] and float(out.split("\t")[4]) == 540.0,
-              f"[iv] the view admits the interval rows with no cost and no tokens (11 rows incl. 3 duplicates: 3 sessions, 4 with no cost, 5 final, 540 s) and exposes interval_seconds, final, session_id ({out})")
+        check(ok and out.split("\t")[:4] == ["14", "7", "5", "4"] and float(out.split("\t")[4]) == 720.0,
+              f"[iv] the view admits the interval rows with no cost and no tokens (14 rows incl. 4 duplicates: 4 sessions, 7 with no cost, 5 final, 720 s) and exposes interval_seconds, final, session_id, seq ({out})")
 
         def live(owner, ws, qty, res):
             r = rec(owner, ws, qty, res=res)
@@ -996,7 +998,7 @@ def main():
             return r
         EXPECT_IV = [rec("iv-alice", IT + 1200, 0.023, res="inst1"), rec("iv-alice", IT + 1500, 0.1195, res="inst1"),
                      live("iv-alice", IT + 1200, 120, "inst1"), live("iv-bob", IT + 1200, 120, "inst3"),
-                     live("iv-alice", IT + 1500, 90, "inst1"), live("iv-bob", IT + 1500, 45, "inst3")]
+                     live("iv-alice", IT + 1500, 90, "inst1"), live("iv-bob", IT + 1500, 45, "inst3"), live("iv-carol", IT + 1500, 120, "inst4")]
         set_token("tok-501")
         set_scenario()
         rc, logs, err = run_writer(IV_NOW, _script=iv_run, _base=iv_base)
@@ -1008,13 +1010,13 @@ def main():
         if iv_body != body(EXPECT_IV):
             print(f"     got:  {iv_body}\n     want: {body(EXPECT_IV)}")
         sent = json.loads(iv_body) if iv_body else []
-        check(sorted(r["metric"] for r in sent if "class" in r) == ["llm_live_session_seconds"] * 4 and all(r.get("class") == "live" for r in sent if r["metric"] != "llm_cost_usd")
+        check(sorted(r["metric"] for r in sent if "class" in r) == ["llm_live_session_seconds"] * 5 and all(r.get("class") == "live" for r in sent if r["metric"] != "llm_cost_usd")
               and not any("class" in r for r in sent if r["metric"] == "llm_cost_usd") and all(r["source"] == "gateway" for r in sent),
-              "[iv] class live is on the four live-seconds records only; every record has the writer's source")
+              "[iv] class live is on the five live-seconds records only; every record has the writer's source")
         check(not any(r["tenant"] in ("", "x") for r in sent), "[iv] the owner-less interval record is posted in no record")
-        check(any(l.get("msg") == "posted" and l.get("records") == 6 for l in logs), "[iv] the pass logs 'posted' with 6 records")
+        check(any(l.get("msg") == "posted" and l.get("records") == 7 for l in logs), "[iv] the pass logs 'posted' with 7 records")
         led = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{fake_port}/ledger", timeout=5).read())
-        check(sum(1 for r in led.values() if r.get("class") == "live") == 4, "[iv] showback's ledger keeps the four live records apart from the cost records (4 with class live)")
+        check(sum(1 for r in led.values() if r.get("class") == "live") == 5, "[iv] showback's ledger keeps the five live records apart from the cost records (5 with class live)")
         rc, logs, err = run_writer(IV_NOW, _script=iv_run, _base=iv_base)
         check(rc == 0 and requests_seen()[-1]["body"] == iv_body, "[iv] a second pass re-sends the same bytes")
         # 5c. observed.enabled: the usage body is the same bytes, the cost sum has the priced intervals, an unpriced session counts once.
@@ -1023,10 +1025,11 @@ def main():
         reqs = requests_seen()
         rows = json.loads(reqs[1]["body"]).get("rows", []) if len(reqs) > 1 and reqs[1]["path"] == "/v1/observed" else []
         want = [orow("iv-alice", IT + 1200, cost, 0.023), orow("iv-alice", IT + 1500, cost, 0.1195), orow("_unknown", IT + 1500, cost, 0.003),
-                orow("iv-bob", IT + 1500, unpr, 2)]
+                orow("iv-bob", IT + 1200, unpr, 1), orow("iv-bob", IT + 1500, unpr, 1), orow("iv-carol", IT + 1500, unpr, 1)]
         check(rc == 0 and reqs and reqs[0]["body"] == iv_body and sorted(rows, key=key) == sorted(want, key=key),
               "[iv] observed: same /v1/usage bytes; llm_cost_usd holds the priced intervals (alice 0.023 and 0.1195, the owner-less 0.003 as _unknown); "
-              "llm_unpriced_requests for bob is 2 in 10:00 = the unpriced request line + the unpriced SESSION once (its final record, not 3 intervals, the duplicate final once)")
+              "llm_unpriced_requests counts an unpriced SESSION once, on its first record (seq 0) in that record's window: bob 1 in 09:55 (duplicate seq 0 once), bob 1 in 10:00 "
+              "(the unpriced request line, unchanged), carol 1 in 10:00 although her session never got a final record")
         if sorted(rows, key=key) != sorted(want, key=key):
             print(f"     got:  {sorted(rows, key=key)}\n     want: {sorted(want, key=key)}")
         check(not any(r["metric"] == "llm_live_session_seconds" for r in rows), "[iv] llm_live_session_seconds is a usage record only, not an observed row")

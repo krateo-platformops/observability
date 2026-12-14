@@ -104,6 +104,7 @@ SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['tenant'] A
        TraceId, SpanId,
        if(<interval sources>, LogAttributes['interval_seconds'], '') AS interval_seconds,
        if(<interval sources>, LogAttributes['final'], '') AS final,
+       if(<interval sources>, LogAttributes['seq'], '') AS seq,
        if(<interval sources>, LogAttributes['session_id'], '') AS session_id,
        if(<interval sources>, 'interval', 'request') AS kind
 FROM default.otel_logs
@@ -127,7 +128,7 @@ service `krateo-llm-relay`, scope `krateo.llm.relay`; the chart hard-codes neith
 seconds), `cost_usd` (absent when unpriced, otherwise a decimal of at most 8 places), `cost_status` (`priced` or `unpriced`, on every
 record), `final` (`true` or `false`) and, on the final record only, `close_reason`. `TraceId` is per session and `SpanId` unique per
 record, deterministic, so an exporter retry repeats the same ids; the record's timestamp is the end of its interval. The view admits
-these rows without a cost or tokens, and exposes `interval_seconds`, `final`, `session_id` and `kind` (empty, and `request`, for every
+these rows without a cost or tokens, and exposes `interval_seconds`, `final`, `session_id`, `seq` and `kind` (empty, and `request`, for every
 other row). In the writer:
 
 - A priced interval record is a priced line: it passes the same validity rule, the same `TraceId` + `SpanId` dedupe and the same
@@ -137,9 +138,11 @@ other row). In the writer:
   `interval_seconds` of the interval source's records (priced or not; a usable length only, finite and > 0), deduped by `TraceId` +
   `SpanId`; the record's `source` is the writer's `record.source`. Only these records carry `class`, so every other record, and
   every record id, is unchanged; the metric is only queried when the render has an interval source. They follow the cost records in the batch.
-- With `observed.enabled`, an unpriced interval record counts toward `llm_unpriced_requests` once per SESSION: only the final
-  record (`final = 'true'`, `cost_status = 'unpriced'`) counts, not each interval. The unpriced interval records are neither
-  counted as "not a model call". A session whose final record is lost is not counted.
+- With `observed.enabled`, an unpriced interval record counts toward `llm_unpriced_requests` once per SESSION: only the first
+  record (`seq = '0'`, `cost_status = 'unpriced'`) counts, in the window of that record, not each interval. The first record is
+  the interval record at 60 s, or the final record itself for a shorter session, and it is the one a crash of the source cannot
+  lose, so a session whose final record is missing still counts once. Nothing counts on `final`. The unpriced interval records are neither
+  counted as "not a model call".
 - Rows of request sources are judged as before.
 
 Only OTLP access-log rows can bill. The ScopeName condition is the guard: agentgateway names the scope of its access log `request`

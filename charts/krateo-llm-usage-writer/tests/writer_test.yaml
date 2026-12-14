@@ -501,7 +501,7 @@ tests:
           pattern: "'live' AS class"
       - matchRegex:
           path: data["run.sh"]
-          pattern: "iv AND fin AND st = 'unpriced'"
+          pattern: "iv AND seq0 AND st = 'unpriced'"
       - matchRegex:
           path: data["ddl.sh"]
           pattern: "AS interval_seconds"
