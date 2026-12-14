@@ -15,7 +15,7 @@ It is off by default (`enabled: false`), needs `krateo-observability` >= 0.1.83 
 
 ## Contract
 
-Source: `default.otel_logs`, the lines whose `ServiceName` is one of the gateways in `gateway.serviceNames`, by default `krateo-agent-gateway` (internal, JWT), `krateo-agent-gateway-platform` (public agent door, API key) and `krateo-gateway` (the Gateway that serves the PUBLIC LLM route in attach mode). agentgateway's `ServiceName` is the name of the Gateway that served the call, so spend through each door appears under its own name. Who pays is still decided by `LogAttributes['owner']`, and on every gateway owner and tenant come only from the client API key's metadata: a JWT call has owner `''`, stays unattributable and is never posted. These access-log fields are
+Source: `default.otel_logs`, the lines of the cost sources (`costSources`, a list of `(serviceName, scopeName, kind)`; when it is empty, derived from `gateway.serviceNames` x the scopes `request` and `agentgateway.access`; see the view below), that is by default the lines whose `ServiceName` is one of the gateways in `gateway.serviceNames`, by default `krateo-agent-gateway` (internal, JWT), `krateo-agent-gateway-platform` (public agent door, API key) and `krateo-gateway` (the Gateway that serves the PUBLIC LLM route in attach mode). agentgateway's `ServiceName` is the name of the Gateway that served the call, so spend through each door appears under its own name. Who pays is still decided by `LogAttributes['owner']`, and on every gateway owner and tenant come only from the client API key's metadata: a JWT call has owner `''`, stays unattributable and is never posted. These access-log fields are
 used, all arrive as strings in `LogAttributes`:
 
 | field | meaning |
@@ -101,11 +101,49 @@ CREATE OR REPLACE VIEW llm_usage.gateway_cost DEFINER = CURRENT_USER SQL SECURIT
 SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['tenant'] AS tenant, LogAttributes['cost_usd'] AS cost_usd,
        LogAttributes['cost_status'] AS cost_status,
        if(LogAttributes['tokens_in'] != '', LogAttributes['tokens_in'], LogAttributes['gen_ai.usage.input_tokens']) AS input_tokens,
-       TraceId, SpanId
+       TraceId, SpanId,
+       if(<interval sources>, LogAttributes['interval_seconds'], '') AS interval_seconds,
+       if(<interval sources>, LogAttributes['final'], '') AS final,
+       if(<interval sources>, LogAttributes['seq'], '') AS seq,
+       if(<interval sources>, LogAttributes['session_id'], '') AS session_id,
+       if(<interval sources>, 'interval', 'request') AS kind
 FROM default.otel_logs
-WHERE ServiceName IN ('krateo-agent-gateway','krateo-agent-gateway-platform','krateo-gateway') AND ScopeName IN ('request', 'agentgateway.access') AND (LogAttributes['cost_usd'] != '' OR LogAttributes['tokens_in'] != '' OR LogAttributes['gen_ai.usage.input_tokens'] != '')
+WHERE (<request sources>) AND (LogAttributes['cost_usd'] != '' OR LogAttributes['tokens_in'] != '' OR LogAttributes['gen_ai.usage.input_tokens'] != '')
+   OR (<interval sources>)      -- only when there is an interval source
 SETTINGS optimize_functions_to_subcolumns = 0
 ```
+
+`<request sources>` and `<interval sources>` are ORs of `(ServiceName = '…' AND ScopeName = '…')` pairs, one per entry of the values
+list `costSources`, by `kind` (`request`, the default, or `interval`; `0` when a kind has no entry). With `costSources` empty or unset
+the request pairs are `gateway.serviceNames` x the two scopes (`request`, `agentgateway.access`), which is exactly the row set the view
+had before the list existed (`ServiceName IN (…) AND ScopeName IN ('request', 'agentgateway.access')`); when it is set it supersedes
+`gateway.serviceNames`. Both names are limited by the schema to name characters and are written as escaped string literals. The
+columns after `SpanId` were appended in chart 0.3.0; the existing ones keep their names and order.
+
+### Interval sources (`kind: interval`)
+
+An interval source is one that writes one OTel log record per 60 seconds for each open session, plus a final record (for example
+service `krateo-llm-relay`, scope `krateo.llm.relay`; the chart hard-codes neither). All `LogAttributes` are strings: `tenant`,
+`owner`, `plan`, `route`, `provider`, `model`, `session_id`, `seq`, `interval_start` (RFC 3339, ms), `interval_seconds` (decimal
+seconds), `cost_usd` (absent when unpriced, otherwise a decimal of at most 8 places), `cost_status` (`priced` or `unpriced`, on every
+record), `final` (`true` or `false`) and, on the final record only, `close_reason`. `TraceId` is per session and `SpanId` unique per
+record, deterministic, so an exporter retry repeats the same ids; the record's timestamp is the end of its interval. The view admits
+these rows without a cost or tokens, and exposes `interval_seconds`, `final`, `session_id`, `seq` and `kind` (empty, and `request`, for every
+other row). In the writer:
+
+- A priced interval record is a priced line: it passes the same validity rule, the same `TraceId` + `SpanId` dedupe and the same
+  owner / tenant / window grouping, and is summed into the `llm_cost_usd` records (and, with `observed.enabled`, the observed
+  `llm_cost_usd` totals). Nothing in that path knows about intervals.
+- New metric in `/v1/usage`: `llm_live_session_seconds`, unit `s`, `class: "live"`, per (owner, instance, window), the sum of
+  `interval_seconds` of the interval source's records (priced or not; a usable length only, finite and > 0), deduped by `TraceId` +
+  `SpanId`; the record's `source` is the writer's `record.source`. Only these records carry `class`, so every other record, and
+  every record id, is unchanged; the metric is only queried when the render has an interval source. They follow the cost records in the batch.
+- With `observed.enabled`, an unpriced interval record counts toward `llm_unpriced_requests` once per SESSION: only the first
+  record (`seq = '0'`, `cost_status = 'unpriced'`) counts, in the window of that record, not each interval. The first record is
+  the interval record at 60 s, or the final record itself for a shorter session, and it is the one a crash of the source cannot
+  lose, so a session whose final record is missing still counts once. Nothing counts on `final`. The unpriced interval records are neither
+  counted as "not a model call".
+- Rows of request sources are judged as before.
 
 Only OTLP access-log rows can bill. The ScopeName condition is the guard: agentgateway names the scope of its access log `request`
 (before 1.6) or `agentgateway.access` (1.6 and later), and the host collector's `logs/gateway` pipeline admits an OTLP log record
@@ -122,7 +160,7 @@ and the definer is the dedicated `llm_usage_ddl`, not `default`. The `llm_usage`
 (the schema Job of krateo-observability 0.1.99, like `cmp`); the view is not, so nothing depends on ClickHouse's start order. While
 `otel_logs` does not exist yet (the collectors create it), `ensure-view` logs `otel_logs does not exist yet` as one JSON
 line and exits non-zero; the Job fails and the next scheduled pass tries again. Every pass runs `CREATE OR REPLACE VIEW`
-(the DDL user holds `DROP VIEW` on `llm_usage.*` and nowhere else), so a changed `gateway.serviceNames` takes effect on
+(the DDL user holds `DROP VIEW` on `llm_usage.*` and nowhere else), so a changed `gateway.serviceNames` or `costSources` takes effect on
 the next pass with no operator step.
 
 No row policy is added and no other user's grants or view of `otel_logs` change: `tests/llm-usage-writer-docker.py`

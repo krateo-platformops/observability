@@ -60,6 +60,21 @@
         }
       }
     },
+    "costSources": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["serviceName", "scopeName"],
+        "properties": {
+          "serviceName": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$", "description": "The ServiceName of the source's rows in otel_logs; written into the view's DDL as a quoted literal, so only name characters." },
+          "scopeName": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$", "description": "The ScopeName (instrumentation scope) of the source's rows in otel_logs; written into the view's DDL as a quoted literal, so only name characters." },
+          "kind": { "type": "string", "enum": ["request", "interval"], "description": "request (the default when omitted): an access-log line with a cost or model tokens. interval: one record per interval of a session (and a final one), admitted without a cost or tokens; also posted as llm_live_session_seconds." }
+        }
+      },
+      "description": "The cost sources: (serviceName, scopeName) pairs the view admits. When empty or unset it is derived from gateway.serviceNames x the scopes request and agentgateway.access (kind request); when set it supersedes gateway.serviceNames."
+    },
     "showback": {
       "type": "object",
       "additionalProperties": false,

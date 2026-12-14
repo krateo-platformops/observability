@@ -201,6 +201,50 @@ EXPECT_NEXT = [rec("dave", T + 300, 0.48), rec('o"wner é', T + 900, 0.5), rec("
                rec("multi-user", T + 1500, 0.25, res="tenant-a"), rec("multi-user", T + 1500, 0.5, res="tenant-b"), rec("alice", T + 1800, 5)]
 
 
+# ----------------------------------------------------------------------- interval-source fixtures (section 5) --
+# An interval-kind cost source (here named as the session relay is: the chart hard-codes no name) writes one record per 60 s of
+# an open session, plus a final one. Its own day (two days ago, inside the 7-day TTL), so the sections above never see it.
+IV_DAY = BASE_DAY - 86400
+IV_NOW = IV_DAY + 10 * 3600 + 7 * 60 + 30   # END is 10:05, the 6 windows start at 09:35
+IT = IV_DAY + 9 * 3600 + 35 * 60
+IVD = time.strftime("%Y-%m-%d ", time.gmtime(IV_DAY))
+RELAY, RELAY_SCOPE = "krateo-llm-relay", "krateo.llm.relay"
+
+
+def iw(hm, s=0):
+    return f"{IVD}{hm}:{s:02d}.000000000"
+
+
+def iline(when, owner, tenant, session, seq, secs, cost=None, status="priced", final=False, close=None, scope=RELAY_SCOPE):
+    """One interval record: every LogAttribute is a string; cost_usd is ABSENT when unpriced; TraceId per session, SpanId per record."""
+    end = calendar.timegm(time.strptime(when[:19], "%Y-%m-%d %H:%M:%S"))
+    la = {"tenant": tenant, "owner": owner, "plan": "standard", "route": "chat", "provider": "p", "model": "m",
+          "session_id": session, "seq": str(seq), "interval_start": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(end - int(secs))),
+          "interval_seconds": str(secs), "cost_status": status, "final": "true" if final else "false"}
+    if cost is not None:
+        la["cost_usd"] = cost
+    if close:
+        la["close_reason"] = close
+    return {"Timestamp": when, "ServiceName": RELAY, "ScopeName": scope, "SeverityText": "INFO", "Body": "interval",
+            "LogAttributes": la, "TraceId": f"trace-{session}", "SpanId": f"span-{session}-{seq}"}
+
+
+_S1 = [iline(iw("09:58"), "iv-alice", "inst1", "s1", 0, 60, "0.011"), iline(iw("09:59"), "iv-alice", "inst1", "s1", 1, 60, "0.012"),
+       iline(iw("10:00"), "iv-alice", "inst1", "s1", 2, 60, "0.013"),
+       iline(iw("10:01"), "iv-alice", "inst1", "s1", 3, 30, "0.0065", final=True, close="closed")]
+_S2 = [iline(iw("09:58", 30), "iv-bob", "inst3", "s2", 0, 60, None, "unpriced"), iline(iw("09:59", 30), "iv-bob", "inst3", "s2", 1, 60, None, "unpriced"),
+       iline(iw("10:00", 15), "iv-bob", "inst3", "s2", 2, 45, None, "unpriced", final=True, close="closed")]
+# a session whose final record never arrived (the relay crashed): seq 0 and 1 only, unpriced
+_S4 = [iline(iw("10:02"), "iv-carol", "inst4", "s4", 0, 60, None, "unpriced"), iline(iw("10:03"), "iv-carol", "inst4", "s4", 1, 60, None, "unpriced")]
+IV_ROWS = (_S1 + [_S1[1], _S1[3]] + _S2 + [_S2[2], _S2[0]] + _S4   # the duplicates: the same TraceId and SpanId again, an exporter retry
+           + [iline(iw("10:01", 30), "", "x", "s3", 0, 30, "0.003", final=True, close="closed")]   # priced, no owner: observed _unknown only
+           # an interval row of the source's service under a scope that is not listed: never read
+           + [iline(iw("10:02", 10), "iv-alice", "inst1", "s9", 0, 60, "9.0", scope="krateo.llm.other")]
+           # request-kind rows of the same owners in the same window: behave as always
+           + [line(iw("10:02"), "iv-alice", "0.1", service="krateo-gateway", scope="agentgateway.access", tenant="inst1", status="priced", tokens={"tokens_in": "5"}),
+              line(iw("10:03"), "iv-bob", None, service="krateo-gateway", scope="agentgateway.access", tenant="inst3", status="unpriced", tokens={"tokens_in": "5"})])
+
+
 def main():
     chart_docs = helm(WRITER, "--set", "enabled=true")
     cm = next(d for d in chart_docs if d["kind"] == "ConfigMap")
@@ -340,14 +384,14 @@ def main():
             txt = (state / "requests.jsonl").read_text()
             return [json.loads(l) for l in txt.splitlines() if l.strip()]
 
-        def run_ddl():
+        def run_ddl(_env=None, _script=None):
             """The initContainer: the chart's ddl.sh, the DDL user's credentials only, no showback token, read-only root."""
             seq[0] += 1
             cmd = ["docker", "run", "--rm", "--name", f"llm-writer-ddl-{PID}-{seq[0]}", "--network", NET, "--user", "65534",
                    "--read-only", "--tmpfs", "/work:rw,mode=1777", "--env-file", str(denv),
-                   "-v", f"{ddl_script}:/scripts/ddl.sh:ro", "-e", "CH_HOST=llm-ch", "-e", "CH_PORT=9000"]
-            for k in ("CH_VIEW", "GATEWAY_SERVICES"):
-                cmd += ["-e", f"{k}={ddl_env[k]}"]
+                   "-v", f"{_script or ddl_script}:/scripts/ddl.sh:ro", "-e", "CH_HOST=llm-ch", "-e", "CH_PORT=9000"]
+            for k in ("CH_VIEW", "COST_WHERE", "COST_INTERVAL_COND"):
+                cmd += ["-e", f"{k}={(_env or ddl_env)[k]}"]
             r = subprocess.run(cmd + [image, "sh", "/scripts/ddl.sh"], capture_output=True, text=True, timeout=180)
             logs = []
             for l in r.stdout.splitlines():
@@ -436,7 +480,7 @@ def main():
         check(ok and "DEFINER = llm_usage_ddl SQL SECURITY DEFINER" in flat and "DEFINER = default" not in flat,
               "[ch] the view is DEFINER = llm_usage_ddl SQL SECURITY DEFINER (not default)")
         print("     " + flat[:420])
-        check(ok and all(c in flat for c in ("TimestampTime", "owner", "tenant", "cost_usd", "cost_status", "input_tokens", "TraceId", "SpanId")) and "Body" not in flat.split("AS SELECT")[-1].split("FROM")[0]
+        check(ok and all(c in flat for c in ("TimestampTime", "owner", "tenant", "cost_usd", "cost_status", "input_tokens", "TraceId", "SpanId", "interval_seconds", "session_id")) and "Body" not in flat.split("AS SELECT")[-1].split("FROM")[0]
               and "krateo-gateway\\'" in flat,
               "[ch] the view selects TimestampTime, owner, tenant, cost_usd, cost_status, input_tokens, TraceId, SpanId and nothing else, and reads the public route's Gateway")
 
@@ -889,6 +933,106 @@ def main():
         reqs = requests_seen()
         check(rc == 0 and sorted(h["tenant"] for h in hbs(reqs)) == ["_unknown", "acme"] and next(r for r in reqs if r["method"] == "GET")["path"].endswith("labelSelector=team%3Dx"),
               "[obs] tenants.namespaceSelector and tenants.userLabel (here team=x, owner.id) decide the tenant list")
+
+        # ------------------------------------------------------------------ 5. costSources and interval sources --
+        # 5a. The same rows, the same /v1/usage bytes: costSources unset (derived from gateway.serviceNames x the two scopes) and
+        # costSources set to the equivalent explicit pairs (here in reverse order: an OR has no order). usage_off is the unset render's body.
+        values = yaml.safe_load((ROOT / WRITER / "values.yaml").read_text())
+        PAIRS = [{"serviceName": s, "scopeName": sc} for s in values["gateway"]["serviceNames"] for sc in ("request", "agentgateway.access")]
+
+        def render_sources(sources, *extra):
+            docs = helm(WRITER, "--set", "enabled=true", "--set-json", "costSources=" + json.dumps(sources), *extra)
+            c = next(d for d in docs if d["kind"] == "ConfigMap")
+            p = next(d for d in docs if d["kind"] == "CronJob")["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+            envd = lambda x: {e["name"]: e["value"] for e in x["env"] if "value" in e}  # noqa: E731
+            return c["data"], envd(p["initContainers"][0]), envd(p["containers"][0])
+
+        def stage(name, text):
+            f = cfg / name
+            f.write_text(text)
+            os.chmod(f, 0o755)
+            return f
+
+        same_order = render_sources(PAIRS)
+        check(same_order[1]["COST_WHERE"] == ddl_env["COST_WHERE"] and same_order[1]["COST_INTERVAL_COND"] == ddl_env["COST_INTERVAL_COND"] == "0",
+              "[src] costSources unset derives exactly the pairs of gateway.serviceNames x (request, agentgateway.access): the same COST_WHERE as the explicit list")
+        eq_data, eq_ddl_env, eq_base = render_sources(list(reversed(PAIRS)))
+        eq_ddl, eq_run = stage("ddl-eq.sh", eq_data["ddl.sh"]), stage("run-eq.sh", eq_data["run.sh"])
+        rc, logs, err = run_ddl(eq_ddl_env, eq_ddl)
+        check(rc == 0 and [l.get("msg") for l in logs] == ["view ready"], f"[src] INIT with explicit costSources replaces the view, exit 0 ({rc}, {[l.get('error') for l in logs]})")
+        set_token("tok-500")
+        set_scenario()
+        rc, logs, err = run_writer(_script=eq_run, _base=eq_base)
+        eq_reqs = requests_seen()
+        check(rc == 0 and len(eq_reqs) == 1 and usage_off is not None and eq_reqs[0]["body"] == usage_off,
+              f"[src] costSources unset vs the equivalent explicit pairs: byte-identical /v1/usage bodies over the same rows ({len(usage_off or '')} bytes, exit {rc})")
+        check(usage_off is not None and '"class"' not in usage_off and "llm_live_session_seconds" not in usage_off,
+              "[src] with no interval source no record carries a class and none is a live-seconds record")
+        ok, out = ch(port, "SELECT count(), countIf(kind = 'request'), countIf(interval_seconds != '' OR final != '' OR session_id != '') FROM llm_usage.gateway_cost",
+                     "llm_usage_writer", pws["llm_usage_writer"])
+        check(ok and out.split("\t")[1:] == [out.split("\t")[0], "0"],
+              f"[src] with no interval source every view row is kind request and the interval columns are empty ({out})")
+        # An absent field in the old render of the same rows: the old record shape is exactly section 2's (asserted there), now unchanged.
+
+        # 5b. An interval source next to the request sources.
+        iv_sources = list(PAIRS) + [{"serviceName": RELAY, "scopeName": RELAY_SCOPE, "kind": "interval"}]
+        iv_data, iv_ddl_env, iv_base = render_sources(iv_sources)
+        ivo_data, _, ivo_base = render_sources(iv_sources, "--set", "observed.enabled=true")
+        iv_ddl, iv_run, ivo_run = stage("ddl-iv.sh", iv_data["ddl.sh"]), stage("run-iv.sh", iv_data["run.sh"]), stage("run-ivo.sh", ivo_data["run.sh"])
+        check(iv_ddl_env["COST_INTERVAL_COND"] == f"(ServiceName = '{RELAY}' AND ScopeName = '{RELAY_SCOPE}')" and "'live' AS class" in iv_data["run.sh"]
+              and "'live' AS class" not in same_order[0]["run.sh"],
+              "[iv] the interval source renders its own condition; the live-seconds query exists only in a render that has an interval source")
+        payload = "\n".join(json.dumps(r) for r in IV_ROWS)
+        check(ch(port, "INSERT INTO default.otel_logs (Timestamp, ServiceName, ScopeName, SeverityText, Body, LogAttributes, TraceId, SpanId) FORMAT JSONEachRow\n"
+                 + payload)[0], f"[iv] (setup) {len(IV_ROWS)} rows inserted: 2 sessions with duplicates, an owner-less record, an unlisted scope, 2 request lines")
+        rc, logs, err = run_ddl(iv_ddl_env, iv_ddl)
+        check(rc == 0 and [l.get("msg") for l in logs] == ["view ready"], f"[iv] INIT with an interval source, exit 0 ({rc}, {[l.get('error') for l in logs]})")
+        ok, out = ch(port, f"SELECT count(), countIf(cost_usd = ''), countIf(final = 'true'), uniqExact(session_id), sum(toFloat64(interval_seconds)) FROM llm_usage.gateway_cost "
+                           f"WHERE kind = 'interval' AND TimestampTime >= toDateTime({IT})", "llm_usage_writer", pws["llm_usage_writer"])
+        check(ok and out.split("\t")[:4] == ["14", "7", "5", "4"] and float(out.split("\t")[4]) == 720.0,
+              f"[iv] the view admits the interval rows with no cost and no tokens (14 rows incl. 4 duplicates: 4 sessions, 7 with no cost, 5 final, 720 s) and exposes interval_seconds, final, session_id, seq ({out})")
+
+        def live(owner, ws, qty, res):
+            r = rec(owner, ws, qty, res=res)
+            r["metric"], r["unit"], r["class"] = "llm_live_session_seconds", "s", "live"
+            return r
+        EXPECT_IV = [rec("iv-alice", IT + 1200, 0.023, res="inst1"), rec("iv-alice", IT + 1500, 0.1195, res="inst1"),
+                     live("iv-alice", IT + 1200, 120, "inst1"), live("iv-bob", IT + 1200, 120, "inst3"),
+                     live("iv-alice", IT + 1500, 90, "inst1"), live("iv-bob", IT + 1500, 45, "inst3"), live("iv-carol", IT + 1500, 120, "inst4")]
+        set_token("tok-501")
+        set_scenario()
+        rc, logs, err = run_writer(IV_NOW, _script=iv_run, _base=iv_base)
+        reqs = requests_seen()
+        iv_body = reqs[0]["body"] if reqs else ""
+        check(rc == 0 and len(reqs) == 1 and iv_body == body(EXPECT_IV),
+              f"[iv] one batch: the priced intervals sum into llm_cost_usd with the request line (0.023 in 09:55; 0.013+0.0065+0.1 = 0.1195 in 10:00), "
+              f"the duplicates count once, the unpriced session posts no cost, and llm_live_session_seconds is 120 s and 90 s (alice) and 120 s and 45 s (bob) per window (exit {rc})")
+        if iv_body != body(EXPECT_IV):
+            print(f"     got:  {iv_body}\n     want: {body(EXPECT_IV)}")
+        sent = json.loads(iv_body) if iv_body else []
+        check(sorted(r["metric"] for r in sent if "class" in r) == ["llm_live_session_seconds"] * 5 and all(r.get("class") == "live" for r in sent if r["metric"] != "llm_cost_usd")
+              and not any("class" in r for r in sent if r["metric"] == "llm_cost_usd") and all(r["source"] == "gateway" for r in sent),
+              "[iv] class live is on the five live-seconds records only; every record has the writer's source")
+        check(not any(r["tenant"] in ("", "x") for r in sent), "[iv] the owner-less interval record is posted in no record")
+        check(any(l.get("msg") == "posted" and l.get("records") == 7 for l in logs), "[iv] the pass logs 'posted' with 7 records")
+        led = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{fake_port}/ledger", timeout=5).read())
+        check(sum(1 for r in led.values() if r.get("class") == "live") == 5, "[iv] showback's ledger keeps the five live records apart from the cost records (5 with class live)")
+        rc, logs, err = run_writer(IV_NOW, _script=iv_run, _base=iv_base)
+        check(rc == 0 and requests_seen()[-1]["body"] == iv_body, "[iv] a second pass re-sends the same bytes")
+        # 5c. observed.enabled: the usage body is the same bytes, the cost sum has the priced intervals, an unpriced session counts once.
+        set_scenario(namespaces=[])
+        rc, logs, err = run_writer(IV_NOW, _script=ivo_run, _base=ivo_base, KUBE_API=f"https://{FAKE_ALIAS}:8443")
+        reqs = requests_seen()
+        rows = json.loads(reqs[1]["body"]).get("rows", []) if len(reqs) > 1 and reqs[1]["path"] == "/v1/observed" else []
+        want = [orow("iv-alice", IT + 1200, cost, 0.023), orow("iv-alice", IT + 1500, cost, 0.1195), orow("_unknown", IT + 1500, cost, 0.003),
+                orow("iv-bob", IT + 1200, unpr, 1), orow("iv-bob", IT + 1500, unpr, 1), orow("iv-carol", IT + 1500, unpr, 1)]
+        check(rc == 0 and reqs and reqs[0]["body"] == iv_body and sorted(rows, key=key) == sorted(want, key=key),
+              "[iv] observed: same /v1/usage bytes; llm_cost_usd holds the priced intervals (alice 0.023 and 0.1195, the owner-less 0.003 as _unknown); "
+              "llm_unpriced_requests counts an unpriced SESSION once, on its first record (seq 0) in that record's window: bob 1 in 09:55 (duplicate seq 0 once), bob 1 in 10:00 "
+              "(the unpriced request line, unchanged), carol 1 in 10:00 although her session never got a final record")
+        if sorted(rows, key=key) != sorted(want, key=key):
+            print(f"     got:  {sorted(rows, key=key)}\n     want: {sorted(want, key=key)}")
+        check(not any(r["metric"] == "llm_live_session_seconds" for r in rows), "[iv] llm_live_session_seconds is a usage record only, not an observed row")
     finally:
         for kind, name in reversed(started):
             if kind == "ctr":

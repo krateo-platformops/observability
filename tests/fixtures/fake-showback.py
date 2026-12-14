@@ -9,6 +9,8 @@ internal/store/types.go; the record id as showback >= 0.4.0 derives it, which in
     so a client that kept an old token is refused the way a real TokenReview would refuse an expired one;
   - with "validate" on, UsageRecord.Validate: org, tenant, blueprint and metric are required, windowEnd must be after
     windowStart, quantity must be >= 0. (An empty blueprint is refused, so the record sends `_gateway`.)
+  - an optional "class" on a usage record (the llm-usage-writer sends "live" on llm_live_session_seconds records only); it is
+    kept in the stored record and is not part of the id;
   - a ledger (GET /ledger): every accepted record is stored under its derived id, so a window sent again replaces its record.
 Also, for the observed feed and heartbeats (krateo-llm-usage-writer observed.enabled):
   - POST /v1/observed {"rows": [{feed, tenant, metric, window_start, window_end, quantity, unit}]}: same token rule, same
@@ -34,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TOK, STATE = "/tok/token", "/state"
 FIELDS = {"recordId", "org", "tenant", "blueprint", "resourceId", "metric", "quantity", "unit", "windowStart", "windowEnd",
-          "tags", "source"}
+          "tags", "source", "class"}
 N = [0]
 OBSERVED = {}   # (feed, tenant, metric, window_start) -> row
 HEARTBEATS = {}  # (feed, tenant) -> heartbeat

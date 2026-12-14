@@ -1,4 +1,5 @@
 {{- if .Values.enabled }}
+{{- $iv := ne (include "krateo-llm-usage-writer.sourceCond" (dict "root" . "kind" "interval")) "0" }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -16,11 +17,13 @@ data:
     # otel_logs, and the definer is this dedicated user. optimize_functions_to_subcolumns = 0: without it ClickHouse reads
     # LogAttributes['owner'] as a subcolumn, which a column-level SELECT grant does not cover (ACCESS_DENIED). The same holds for the
     # tenant and cost_status subscripts, which this one setting covers: they are map subscripts of the granted column LogAttributes.
-    # The ScopeName condition is the guard: only OTLP access-log records bill. agentgateway names the scope of its access log
-    # `request` (< 1.6) or `agentgateway.access` (>= 1.6), and the host collector's logs/gateway pipeline admits a record only
-    # under one of those two (filter/gateway-access-log), so every real billed row has one. The same ServiceName also arrives from
-    # a tenant child's gateway through the node's stdout collection, a row with no instrumentation scope: it cannot bill,
-    # whatever its attributes say.
+    # The (ServiceName, ScopeName) pairs of COST_WHERE are the guard: only the configured cost sources bill (values costSources;
+    # when it is empty, the gateway.serviceNames x the two scopes agentgateway names its access log, `request` (< 1.6) or
+    # `agentgateway.access` (>= 1.6), which the host collector's logs/gateway pipeline admits (filter/gateway-access-log)). The same
+    # ServiceName also arrives from a tenant child's gateway through the node's stdout collection, a row with no instrumentation
+    # scope: it cannot bill, whatever its attributes say. A request-kind source's row needs a cost or tokens; a row of an
+    # interval-kind source (COST_INTERVAL_COND, `0` when there is none; one record per interval of a session, priced or not) is
+    # admitted whatever it carries, and exposes interval_seconds, final, session_id and seq (empty for every other row) and kind.
     # Exit 0: the view exists. Exit 4: it could not be created, logged as one JSON line; when otel_logs does not exist
     # yet (the collectors create it) that is the message, and the next scheduled pass tries again.
     set -u
@@ -39,11 +42,14 @@ data:
       SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['tenant'] AS tenant, LogAttributes['cost_usd'] AS cost_usd,
              LogAttributes['cost_status'] AS cost_status,
              if(LogAttributes['tokens_in'] != '', LogAttributes['tokens_in'], LogAttributes['gen_ai.usage.input_tokens']) AS input_tokens,
-             TraceId, SpanId
+             TraceId, SpanId,
+             if($COST_INTERVAL_COND, LogAttributes['interval_seconds'], '') AS interval_seconds,
+             if($COST_INTERVAL_COND, LogAttributes['final'], '') AS final,
+             if($COST_INTERVAL_COND, LogAttributes['seq'], '') AS seq,
+             if($COST_INTERVAL_COND, LogAttributes['session_id'], '') AS session_id,
+             if($COST_INTERVAL_COND, 'interval', 'request') AS kind
       FROM default.otel_logs
-      WHERE ServiceName IN ($GATEWAY_SERVICES)
-        AND ScopeName IN ('request', 'agentgateway.access')
-        AND (LogAttributes['cost_usd'] != '' OR LogAttributes['tokens_in'] != '' OR LogAttributes['gen_ai.usage.input_tokens'] != '')
+      WHERE $COST_WHERE
       SETTINGS optimize_functions_to_subcolumns = 0" 2> "$ERR"
     RC=$?
     if [ $RC -eq 0 ]; then
@@ -64,6 +70,9 @@ data:
     # record (showback derives the id from source, org, tenant, blueprint, resourceId, metric and window; an omitted resourceId and an
     # empty one give the same id), so a late line corrects it.
     # Lines without an owner are never posted: they are counted per window and logged as "unattributable".
+    # Interval-kind cost sources (values costSources, kind interval): their priced records are summed into the same llm_cost_usd
+    # records, and the render also posts llm_live_session_seconds (unit s, class live) per (owner, tenant, window), the sum of the
+    # records' interval_seconds. An unpriced session counts once in llm_unpriced_requests (observed), by its FIRST record (seq 0).
     #
     # Exit codes: 0 done (nothing to send counts); 1 retries exhausted (5xx, 408, 429, no answer, unreadable
     # token); 2 showback refused the token (401, 403): permanent, not retried; 3 showback refused the batch
@@ -112,12 +121,16 @@ data:
     # Z: the cost is 0 or absent. With model tokens that is UNPRICED (a model call the catalog did not price); without
     # tokens it is not a model call at all (a refusal before any model: its 0 is a true zero), counted apart, no warn.
     Z='(e OR (c IS NOT NULL AND c = 0))'
-    ZERO="NOT d AND tk AND ($Z OR st IN ('unpriced', 'missing'))"
-    NOTMODEL="NOT d AND NOT tk AND $Z"
+    # A row of an interval-kind cost source (iv; one record per interval of a session) carries no tokens. Its priced records pass $OK
+    # like any priced line. An unpriced SESSION counts once, by its FIRST record (seq0: seq = '0', the one a relay crash cannot lose) with cost_status unpriced, never per
+    # interval; its other records are neither unpriced nor "not a model call". A request-kind row (iv false) is judged as before.
+    ZERO="NOT d AND ((NOT iv AND tk AND ($Z OR st IN ('unpriced', 'missing'))) OR (iv AND seq0 AND st = 'unpriced'))"
+    NOTMODEL="NOT d AND NOT iv AND NOT tk AND $Z"
     # One call is one row: a line with a non-empty TraceId and SpanId counts once per (TraceId, SpanId) in the read range
     # (the earliest; d marks the others), so an at-least-once OTLP export retry never bills a call twice. A line with an
     # empty TraceId or SpanId is never merged with another: each counts on its own. d lines are counted as duplicates.
     SRC="SELECT intDiv(toUnixTimestamp(TimestampTime), $W) * $W AS w, owner, tenant AS inst, cost_status AS st, toFloat64OrNull(cost_usd) AS c, cost_usd = '' AS e, coalesce(toFloat64OrNull(input_tokens), 0) > 0 AS tk,
+                kind = 'interval' AS iv, seq = '0' AS seq0, toFloat64OrNull(interval_seconds) AS isec,
                 TraceId != '' AND SpanId != '' AND row_number() OVER (PARTITION BY TraceId, SpanId ORDER BY TimestampTime) > 1 AS d
          FROM $CH_VIEW WHERE TimestampTime >= toDateTime({start:UInt32}) AND TimestampTime < toDateTime({end:UInt32})"
     # Values reach the query as typed parameters, never as text.
@@ -291,6 +304,23 @@ data:
              {source:String} AS source
       FROM ($SRC) WHERE owner != '' AND $OK GROUP BY w, owner, inst ORDER BY w, owner, inst" > /work/records.jsonl 2> /work/ch.err
     RC=$?
+{{- if $iv }}
+    # Interval-kind cost sources: one more record per (owner, instance, window), metric llm_live_session_seconds, unit s, class live:
+    # the sum of the interval_seconds of the source's records (priced or not), the same TraceId+SpanId dedupe (NOT d), and only
+    # a usable length (finite, > 0). Posted in the same batch, after the cost records.
+    if [ $RC -eq 0 ]; then
+      CHP --format JSONEachRow -q "
+        SELECT {org:String} AS org, owner AS tenant, {blueprint:String} AS blueprint, inst AS resourceId, 'llm_live_session_seconds' AS metric,
+               round(sum(isec), 6) AS quantity, 's' AS unit,
+               formatDateTime(toDateTime(w, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS windowStart,
+               formatDateTime(toDateTime(w + $W, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS windowEnd,
+               {source:String} AS source, 'live' AS class
+        FROM ($SRC) WHERE owner != '' AND iv AND NOT d AND isec IS NOT NULL AND isFinite(isec) AND isec > 0
+        GROUP BY w, owner, inst ORDER BY w, owner, inst" > /work/live.jsonl 2> /work/ch.err
+      RC=$?
+      if [ $RC -eq 0 ]; then cat /work/live.jsonl >> /work/records.jsonl || RC=4; fi
+    fi
+{{- end }}
     if [ $RC -ne 0 ]; then
       if grep -q 'UNKNOWN_TABLE\|Unknown table\|UNKNOWN_DATABASE' /work/ch.err; then
         log error "view missing" "$(S view "$CH_VIEW")" "$(S hint "the initContainer creates it as llm_usage_ddl; krateo-observability >= 0.1.83 provides the user")"

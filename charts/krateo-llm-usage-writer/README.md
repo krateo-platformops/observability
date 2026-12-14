@@ -23,6 +23,7 @@ script reads it again for every request. It runs on the ClickHouse client image,
 |---|---|---|
 | `enabled` | `false` | nothing is rendered until true |
 | `gateway.serviceNames` | `krateo-agent-gateway`, `krateo-agent-gateway-platform`, `krateo-gateway` | the gateways whose access-log rows are counted (`ServiceName IN (...)`): the internal (JWT) gateway, the public agent (API-key) one and the Gateway of the public LLM route (its records carry the key's tenant as `resourceId`); at least one, name characters only. The 0.1.x key `gateway.serviceName` is refused by the schema |
+| `costSources` | `[]` | list of `{serviceName, scopeName, kind}`: the (ServiceName, ScopeName) pairs the view admits. Empty or unset, it is derived from `gateway.serviceNames` x the scopes `request` and `agentgateway.access` (the row set the view always had); set, it supersedes `gateway.serviceNames`. `kind` is `request` (default) or `interval` (a source that writes one record per interval of a session, priced or not: its priced records join the `llm_cost_usd` records and the render also posts `llm_live_session_seconds`, class `live`; see [Interval sources](../../docs/llm-usage-writer.md#interval-sources-kind-interval)). Names: name characters only |
 | `showback.url` | `http://showback.krateo-system.svc:8080` | required when enabled, no trailing slash |
 | `showback.org` | `default` | the platform install's org |
 | `showback.audience`, `showback.tokenExpirationSeconds` | `showback`, `3600` | projected token |
