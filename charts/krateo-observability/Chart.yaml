@@ -650,7 +650,13 @@ type: application
 # DDL as showback's. No ALTER step for an existing table: showback's own migration owns that. The billing views name their columns, so they leave the new
 # columns at '' and record_id is unchanged; their marker hashes the view body, so no view is recreated. A users.d change (grants) and a new schema Job
 # hash: ClickHouse rolls once, the schema Job runs once.
-version: 0.1.104
+# 0.1.105: four core alerts for the session relay's metering and credit state: sre-session-relay-metering-dropped (aggregation increase of
+# relay.metering.dropped over 15m, resets clamped, threshold 1), and sre-session-relay-creditstate-missing, -corrupt and -unhealthy (max of the gauge over
+# 15m, threshold 1). Four Metric CRs (relay-metering-dropped, relay-creditstate-missing, relay-creditstate-corrupt-entries, relay-creditstate-unhealthy), 40
+# Alerts and 8 Metrics by default. The relay is picked by its service.name, one value for all four: defaultAlerts.sessionRelay.serviceName (default
+# krateo-llm-relay), substituted for the token %SESSION_RELAY_SERVICE% in an alert's labels. No data does not fire any of them (all `above`).
+# Alert and Metric CRs only: no ClickHouse CR, user, grant or setting changes, so no roll.
+version: 0.1.105
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

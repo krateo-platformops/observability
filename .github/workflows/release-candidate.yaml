@@ -204,6 +204,12 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
+  check-session-relay-alerts:
+    needs: resolve
+    uses: ./.github/workflows/check-session-relay-alerts.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
   check-filelog-checkpoint:
     needs: resolve
     uses: ./.github/workflows/check-filelog-checkpoint.yaml
@@ -393,6 +399,7 @@ jobs:
       - check-definition-alerts
       - check-disk-headroom-alert
       - check-filelog-checkpoint
+      - check-session-relay-alerts
       - check-gateway-audit
       - check-gateway-refused-hop
       - check-helm4-render

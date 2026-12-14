@@ -1,0 +1,49 @@
+# the four session relay alerts (0.1.105) fire on a rise, a flag or a count and stay quiet on no data, a counter reset and another service: the rendered
+# specs are run in ClickHouse over recorded relay metric rows, with negative and positive controls
+# (tests/session-relay-alerts-docker.py). Separate from lint.yaml, which is the org-wide canonical
+# chart-repo lint.
+
+name: check-session-relay-alerts
+
+on:
+  pull_request:
+    paths:
+      - "charts/krateo-observability/**"
+      - "tests/session-relay-alerts-docker.py"
+      - "tests/vendored.py"
+      - ".github/workflows/check-session-relay-alerts.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "charts/krateo-observability/**"
+      - "tests/session-relay-alerts-docker.py"
+      - "tests/vendored.py"
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  session-relay-alerts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: The four alerts fire on a rise or a flag, and not on no data, a reset or a decoy
+        run: python3 tests/session-relay-alerts-docker.py .

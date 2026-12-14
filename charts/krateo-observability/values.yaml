@@ -188,6 +188,31 @@ defaultMetrics:
     unit: ms
     collectedBy: otel-collector spanmetrics
     description: SLI span duration, buckets 25 ms to 10 s.
+  # The session relay's metering and credit-state metrics (0.1.105), read by the sre-session-relay-* alerts. The relay
+  # pushes them over OTLP (scope krateo.llm.relay, cumulative, every 60 s); the alerts pick the relay by the resource
+  # attribute service.name (defaultAlerts.sessionRelay.serviceName). Other relay metrics exist and have no alert.
+  - name: relay-metering-dropped
+    metricName: relay.metering.dropped
+    type: sum
+    unit: "{record}"
+    collectedBy: krateo-llm-relay (OTLP)
+    description: Billing records the session relay failed to export or dropped (cumulative, monotonic). Any increase is session time that was not billed.
+  - name: relay-creditstate-missing
+    metricName: relay.creditstate.missing
+    type: gauge
+    collectedBy: krateo-llm-relay (OTLP)
+    description: 1 when the credit-state ConfigMap vanished after the relay had read it (suspensions can no longer be enforced), else 0.
+  - name: relay-creditstate-corrupt-entries
+    metricName: relay.creditstate.corrupt_entries
+    type: gauge
+    unit: "{entry}"
+    collectedBy: krateo-llm-relay (OTLP)
+    description: Entries of the credit state the relay could not parse. An owner whose entry is corrupt cannot be suspended.
+  - name: relay-creditstate-unhealthy
+    metricName: relay.creditstate.unhealthy
+    type: gauge
+    collectedBy: krateo-llm-relay (OTLP)
+    description: 1 when the relay refuses new sessions because its credit state is unhealthy (creditstate_unhealthy), else 0.
 
 defaultAlerts:
   # How long a CompositionDefinition's Ready may sit in a reason that should pass, before
@@ -214,6 +239,14 @@ defaultAlerts:
     Creating: {status: "False", minutes: 30}
     Deleting: {status: "False", minutes: 120}
     NotObserved: {status: "Unknown", minutes: 15}
+
+  # The session relay's service.name, the ONE place it is written: the four sre-session-relay-* alerts select
+  # the relay's points by it (their labels carry the token %SESSION_RELAY_SERVICE%, which
+  # templates/default-alerts.yaml replaces with this value). A metric alert's labels hold one value per key, so
+  # this is one name, not a list; the relay's metric names are its own, so a second producer cannot be
+  # mistaken for it. An install whose relay exports under another service.name sets it here.
+  sessionRelay:
+    serviceName: krateo-llm-relay
 
   # Ship the default alert set. Requires the Alert and Metric CRDs from alert-provider-crd; set
   # false when installing this chart standalone without them.
@@ -879,6 +912,64 @@ defaultAlerts:
       interval: 15m
       description: "The telemetry database's disk has had less than 3 GiB free for the whole last 15 minutes (the highest reading in the window is below 3 GiB); a window with no reading does not fire it, and a sudden fill is seen up to one window late, and one restart's zero reading does not fire it. Audit partitions must never be dropped to free space."
       runbook: "1. Confirm the disk is the problem. A Ready ClickHouse pod is not evidence of a healthy disk. The definitive symptom is Code: 243 or 'Not enough space' in the ClickHouse log (kubectl logs -n krateo-system -l clickhouse.altinity.com/chi=krateo-clickstack-clickhouse --tail=200). 2. Find and stop the source first, or the disk fills again within the hour: SELECT ServiceName, count() FROM default.otel_logs WHERE Timestamp > now() - INTERVAL 1 HOUR GROUP BY ServiceName ORDER BY 2 DESC LIMIT 10 (works with the shipped otelcollector credentials). Rule out your own diagnostic Jobs, whose output the collectors scrape back into otel_logs. 3. Make room. Expand the volume through the Installer CR, componentValues krateo-observability clickstack.clickhouse.cluster.spec.dataVolumeClaimSpec.resources.requests.storage, never by editing the PVC (the reconciler reverts it). Expansion is one-way; FileSystemResizePending clears when the pod restarts. Or, with an ops principal, drop the oldest partition of otel_logs or otel_traces. 4. NEVER drop a partition of krateo_audit, krateo_audit_seal or krateo_audit_worm: the audit trail is sealed, and removing rows is indistinguishable from tampering. If the audit tables filled the disk, escalate instead. Full runbook: docs/clickhouse-disk-full.md in krateo-platformops/observability."
+    # THE SESSION RELAY ALERTS (0.1.105): four metric alerts over what the session relay pushes about its billing records and
+    # its credit state. Each reads one metric of the relay, picked by the resource attribute service.name
+    # (defaultAlerts.sessionRelay.serviceName, token %SESSION_RELAY_SERVICE%). The relay exports every 60 s,
+    # cumulative. Threshold 1 with `above` is "any" (above is >=, docs/alerts.md): none of them is `below`, so
+    # a window with no points reads 0 and does not fire, which is the install that has no relay. Not covered, on
+    # purpose: the scope name (krateo.llm.relay), which a metric alert's labels cannot select, and the
+    # relay's other metrics (sessions open, refusals, closes, dial duration, credit-state age, parse errors).
+    # The counter uses aggregation increase: alert-provider's per-series increase over the interval, with
+    # resets clamped, so a restarted relay (counter back to 0) neither fires nor hides a real increase.
+    # groupBy is not offered for increase, so the compared value is the sum over the relay's replicas.
+    - name: sre-session-relay-metering-dropped
+      tier: core
+      displayName: Session relay lost billing records
+      metricRef: relay-metering-dropped
+      aggregation: increase
+      labels:
+        service.name: "%SESSION_RELAY_SERVICE%"
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The session relay failed to export, or dropped, at least one billing record in the last 15 minutes (its drop counter rose). Session time in those records is not billed. A window with no points does not fire it."
+      runbook: "1. This is unbilled session time, so act while the relay is still holding records. 2. Read the session relay's log for export errors (kubectl logs on its Deployment, last 30 minutes) and check the telemetry collector it exports to: Ready, restarts, OOMKilled, and sre-telemetry-pipeline-stalled, which fires when the whole pipeline is down. 3. The amount lost is bounded by the number of dropped records times the relay's export interval (60 s), so the counter's increase in the last window is the size of the gap to bill by hand if it is not recovered. 4. The alert clears once a full window passes with no further drop; a collector that comes back does not give the dropped records back."
+    - name: sre-session-relay-creditstate-missing
+      tier: core
+      displayName: Session relay lost its credit state
+      metricRef: relay-creditstate-missing
+      aggregation: max
+      labels:
+        service.name: "%SESSION_RELAY_SERVICE%"
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The session relay reported that the credit-state ConfigMap it had read has vanished (the highest reading in the last 15 minutes is 1). With no credit state a suspension cannot be enforced. A window with no points does not fire it."
+      runbook: "1. Check that the credit-state ConfigMap exists in the relay's namespace (kubectl get configmap -n NAMESPACE), and who deleted it (the apiserver audit log, or the release that owns it). 2. Recreate it from its owner, the component that writes the credit state, not by hand: a hand-written one is overwritten on that owner's next pass. 3. The relay clears the reading on its next export after it reads the ConfigMap again; the alert clears when the whole window is back to 0, up to 15 minutes later. 4. Until then no owner can be suspended."
+    - name: sre-session-relay-creditstate-corrupt
+      tier: core
+      displayName: Session relay credit state has corrupt entries
+      metricRef: relay-creditstate-corrupt-entries
+      aggregation: max
+      labels:
+        service.name: "%SESSION_RELAY_SERVICE%"
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The session relay could not parse at least one entry of its credit state (the highest count in the last 15 minutes is 1 or more). An owner whose entry is corrupt cannot be suspended. A window with no points does not fire it."
+      runbook: "1. The metric only counts the entries, and names no owner. Read the credit-state ConfigMap in the relay's namespace and the relay's log for its parse errors, which name the entry's key. Do not paste an entry into a ticket: it names an owner. 2. Correct the entry at its source, the component that writes the credit state, so the next write replaces it; editing the ConfigMap by hand is overwritten. 3. The count falls to 0 on the relay's next read of a valid state; the alert clears when the whole window is back to 0, up to 15 minutes later."
+    - name: sre-session-relay-creditstate-unhealthy
+      tier: core
+      displayName: Session relay refuses new sessions (credit state unhealthy)
+      metricRef: relay-creditstate-unhealthy
+      aggregation: max
+      labels:
+        service.name: "%SESSION_RELAY_SERVICE%"
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The session relay is refusing new sessions because its credit state is unhealthy (reason creditstate_unhealthy; the highest reading in the last 15 minutes is 1). Users cannot start sessions. A window with no points does not fire it."
+      runbook: "1. New sessions are being refused now. Read why from the other two credit-state alerts first: sre-session-relay-creditstate-missing (the ConfigMap is gone) and sre-session-relay-creditstate-corrupt (entries do not parse) are the usual causes, and a stale credit state (its writer stopped) is the other. 2. Check the credit-state ConfigMap exists and was updated recently, and that its writer is running. 3. The relay accepts sessions again once its credit state is healthy; the alert clears when the whole window is back to 0, up to 15 minutes later."
     # THE SLO ALERTS (0.1.52), the CMP API objectives over the span metrics above, each judged on
     # the last hour. Their specs are the CMP team's SLO generator output, the objects proven on
     # a production cluster on 2026-11-10; the chart is now their only source. Keep them equal to

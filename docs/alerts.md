@@ -1,7 +1,7 @@
 ---
 type: Configuration
 title: observability — the default alert set
-description: The 43 Alert CRs (36 core, 7 extended) and 4 Metric CRs the chart seeds, among them the SLO objects adopted from a production cluster (0.1.52), the measured evidence behind every filter and threshold, and the three rules that decide whether an Alert can fire at all — `where` is ClickHouse SQL and not the Lucene the CRD advertises, severity needs `otel-collector-daemonset` ≥ 0.1.17 and JSON logs, and log alerts must exclude the observability stack or they diagnose themselves. Event alerts skip the DELETED copy of an expired Event.
+description: The 47 Alert CRs (40 core, 7 extended) and 8 Metric CRs the chart seeds, among them the SLO objects adopted from a production cluster (0.1.52), the measured evidence behind every filter and threshold, and the three rules that decide whether an Alert can fire at all — `where` is ClickHouse SQL and not the Lucene the CRD advertises, severity needs `otel-collector-daemonset` ≥ 0.1.17 and JSON logs, and log alerts must exclude the observability stack or they diagnose themselves. Event alerts skip the DELETED copy of an expired Event.
 resource: oci://ghcr.io/krateo-platformops/charts/krateo-observability
 tags: [alerting, alerts, observability, clickhouse, hyperdx, sre, runbook]
 timestamp: 2026-09-18T00:00:00Z
@@ -1052,3 +1052,44 @@ reconcile-error row; the same under `telemetry.source = ''`, type `DELETED` or a
 "Reconciler error" arm counts exactly as before; and the 0.1.73 where counted no `k8s-events` row.
 
 Separately, the SLO prerequisites no longer say snowplow and the frontend stamp `krateo.sli.error`: the collector computes it (comment and docs only, nothing rendered changes).
+
+## The session relay alerts (0.1.105)
+
+Four core metric alerts over what the session relay pushes by OTLP (scope `krateo.llm.relay`, cumulative,
+every 60 s). Each has a Metric CR (`relay-metering-dropped`, `relay-creditstate-missing`,
+`relay-creditstate-corrupt-entries`, `relay-creditstate-unhealthy`) and a 15-minute interval.
+
+| Alert | Metric (table) | Aggregation | Fires when |
+|---|---|---|---|
+| `sre-session-relay-metering-dropped` | `relay.metering.dropped` (sum, `otel_metrics_sum`) | `increase` | the counter rose by 1 or more in the window: billing records failed to export or were dropped, so session time is unbilled |
+| `sre-session-relay-creditstate-missing` | `relay.creditstate.missing` (gauge, `otel_metrics_gauge`) | `max` | the highest reading is 1: the credit-state ConfigMap vanished after it was read, so suspensions cannot be enforced |
+| `sre-session-relay-creditstate-corrupt` | `relay.creditstate.corrupt_entries` (gauge) | `max` | the highest count is 1 or more: an owner whose entry is corrupt cannot be suspended |
+| `sre-session-relay-creditstate-unhealthy` | `relay.creditstate.unhealthy` (gauge) | `max` | the highest reading is 1: the relay refuses new sessions (`creditstate_unhealthy`) |
+
+**Which service.** The alerts' `labels` select the relay's points by the resource attribute `service.name`, written
+once as `defaultAlerts.sessionRelay.serviceName` (default `krateo-llm-relay`); the four alerts carry the token
+`%SESSION_RELAY_SERVICE%`, which `templates/default-alerts.yaml` replaces, so an install whose relay exports under
+another name changes one value. A metric alert's labels hold one value per key, so this is one name and not a list.
+The scope name cannot be selected by a label either; the relay's metric names (`relay.*`) are its own, so another
+service is not mistaken for it, and `service.name` keeps a second relay deployment under another name out.
+
+**Counter increase and resets.** `increase` is alert-provider's: the per-series increase of a cumulative counter over
+the interval, each point minus the one before it, with a reset clamped (a point lower than the one before counts as
+the new value, never negative), so a relay restart, which zeroes the counter, neither fires nor hides drops after
+the restart. `groupBy` is not offered with `increase`, so the value compared is the sum over the replicas of the relay.
+A drop that lands between the last point before the window and the first inside it is counted in the window that holds
+the point after it. The counter is exported every 60 s, so a drop shows within about one export interval of
+the window.
+
+**No data.** All four are `above` with threshold 1 (`above` is `>=`): a window with no points reads 0, which is below
+1, so an install that has no relay, or a relay that is down, does not fire any of them. Absence is not covered: a
+metric alert cannot express "had points, has none" (a metric `below` is turned around by alert-provider 0.2.90 so
+that an empty window does not fire, and a log-row count, the way `sre-alert-provider-stalled` detects silence,
+reads rows of `otel_logs`, which a metric is not). A silence alert on the relay's heartbeat gauge
+`relay.creditstate.unhealthy` needs a different mechanism and is not shipped.
+
+`tests/session-relay-alerts-docker.py` renders the four Alerts and runs each rendered spec on ClickHouse over recorded
+fixture rows: a firing case, a quiet case, no data, a counter reset with no false fire and a real increase after it,
+and a decoy from another service name, which none of them counts.
+
+The alerts are Alert and Metric CRs only; no ClickHouse CR change.

@@ -118,7 +118,7 @@ spec:
   {{- with .labels }}
   labels:
     {{- range $k, $v := . }}
-    {{ $k | quote }}: {{ $v | quote }}
+    {{ $k | quote }}: {{ $v | replace "%SESSION_RELAY_SERVICE%" $.Values.defaultAlerts.sessionRelay.serviceName | quote }}
     {{- end }}
   {{- end }}
   {{- /* alert-provider >= 0.2.58: compare a share, the aggregation of the points `labels` keep

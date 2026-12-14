@@ -487,6 +487,17 @@
           },
           "uniqueItems": true
         },
+        "sessionRelay": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "serviceName": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.-]+$",
+              "description": "The session relay's resource attribute service.name, the one place it is written. Every alert whose labels hold the token %SESSION_RELAY_SERVICE% (the four sre-session-relay-* alerts, extraAlerts included) selects the relay's points by it. One name: a metric alert's labels hold one value per key. Default krateo-llm-relay."
+            }
+          }
+        },
         "containerLogs": {
           "type": "boolean",
           "description": "false on installs whose collector does not collect container logs (e.g. the child collector in deployment mode with presets.logsCollection: false); every default rule whose signal is container stdout/stderr (signal: containerLogs) is then not rendered, rather than false-firing (below) or going blind (above). Default true."
