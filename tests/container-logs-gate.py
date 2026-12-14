@@ -75,6 +75,8 @@ def main():
     check(marked == CONTAINER_LOG, f"the marked rules are the {len(CONTAINER_LOG)} named (extra {sorted(marked - CONTAINER_LOG)}, missing {sorted(CONTAINER_LOG - marked)})")
 
     print("\n== 3. render")
+    # an entry with `gate` waits for a values switch that is off by default (sre-session-relay-silent)
+    alerts = [a for a in alerts if not a.get("gate")]
     core = {a["name"] for a in alerts if a.get("tier", "core") != "extended"}
     every = {a["name"] for a in alerts}
     for label, extra, universe in (("core", [], core), ("extended", ["--set", "defaultAlerts.extended=true"], every)):

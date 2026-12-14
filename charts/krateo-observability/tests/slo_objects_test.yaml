@@ -126,13 +126,13 @@ tests:
             thresholdType: above
             description: "The spanmetrics connector folded SLI span combinations into its overflow row: more label combinations than its cap (2,000 per service per agent per flush), most likely from new http.route values. Those calls no longer carry service.name, http.route or krateo.sli.error, so the latency and error SLIs under-count without going NO DATA. Find the new routes in otel_traces and raise the cap or narrow the dimensions."
 
-  - it: ships the five in the core tier (36 Alerts, 4 Metrics by default)
+  - it: ships the five in the core tier (40 Alerts, 8 Metrics by default)
     asserts:
       - hasDocuments:
-          count: 36
+          count: 40
         template: default-alerts.yaml
       - hasDocuments:
-          count: 4
+          count: 8
         template: default-metrics.yaml
 
   - it: renders managed-by from the release service on every default Alert and Metric, with the defaults-set label (last document of each file; tests/slo-defaults.py checks every one)
