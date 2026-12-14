@@ -268,7 +268,7 @@ tests:
           pattern: 'log warn "unusable cost"'
       - matchRegex:
           path: data["ddl.sh"]
-          pattern: "LogAttributes\\['cost_usd'\\] != ''"
+          pattern: "LogAttributes\\['cost_usd'\\] AS cost_usd"
   - it: the script splits a 0 or absent cost by model tokens - unpriced with tokens (warn), not a model call without (no warn)
     set:
       enabled: true
@@ -276,10 +276,10 @@ tests:
     asserts:
       - matchRegex:
           path: data["run.sh"]
-          pattern: 'ZERO="NOT d AND tk AND \(\$Z OR st IN \(.unpriced., .missing.\)\)"'
+          pattern: 'ZERO="NOT d AND \(\(NOT iv AND tk AND \(\$Z OR st IN \(.unpriced., .missing.\)\)\)'
       - matchRegex:
           path: data["run.sh"]
-          pattern: 'NOTMODEL="NOT d AND NOT tk AND \$Z"'
+          pattern: 'NOTMODEL="NOT d AND NOT iv AND NOT tk AND \$Z"'
       - notMatchRegex:
           path: data["run.sh"]
           pattern: 'log warn "not a model call"'
@@ -296,7 +296,7 @@ tests:
           pattern: "AS input_tokens,\\s+TraceId, SpanId"
       - matchRegex:
           path: data["ddl.sh"]
-          pattern: "LogAttributes\\['tokens_in'\\] != '' OR LogAttributes\\['gen_ai.usage.input_tokens'\\] != ''"
+          pattern: "if\\(LogAttributes\\['tokens_in'\\] != '', LogAttributes\\['tokens_in'\\], LogAttributes\\['gen_ai.usage.input_tokens'\\]\\) AS input_tokens"
       - matchRegex:
           path: data["run.sh"]
           pattern: "TraceId != '' AND SpanId != '' AND row_number\\(\\) OVER \\(PARTITION BY TraceId, SpanId"
@@ -310,7 +310,7 @@ tests:
     asserts:
       - matchRegex:
           path: data["ddl.sh"]
-          pattern: "WHERE ServiceName IN \\(\\$GATEWAY_SERVICES\\)\\s+AND ScopeName IN \\('request', 'agentgateway.access'\\)"
+          pattern: "WHERE \\$COST_WHERE\\s+SETTINGS"
   - it: the view exposes tenant and cost_status and the job groups by owner and tenant
     set:
       enabled: true
@@ -380,15 +380,18 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "serviceName"
-  - it: the view counts both gateways by default
+  - it: the view takes its rows from COST_WHERE (the cost sources), with no hard-coded service or scope
     set:
       enabled: true
     template: configmap-scripts.yaml
     asserts:
       - matchRegex:
           path: data["ddl.sh"]
-          pattern: 'WHERE ServiceName IN \(\$GATEWAY_SERVICES\)'
-  - it: the initContainer gets the three gateway names as a quoted IN list
+          pattern: 'WHERE \$COST_WHERE'
+      - notMatchRegex:
+          path: data["ddl.sh"]
+          pattern: "ServiceName IN|krateo-llm-relay|krateo-gateway"
+  - it: with costSources unset the initContainer gets the gateway names x the two scopes as pairs, and no interval condition
     set:
       enabled: true
     template: cronjob.yaml
@@ -396,9 +399,14 @@ tests:
       - contains:
           path: spec.jobTemplate.spec.template.spec.initContainers[0].env
           content:
-            name: GATEWAY_SERVICES
-            value: "'krateo-agent-gateway','krateo-agent-gateway-platform','krateo-gateway'"
-  - it: a one-element list renders one name
+            name: COST_WHERE
+            value: "((ServiceName = 'krateo-agent-gateway' AND ScopeName = 'request') OR (ServiceName = 'krateo-agent-gateway' AND ScopeName = 'agentgateway.access') OR (ServiceName = 'krateo-agent-gateway-platform' AND ScopeName = 'request') OR (ServiceName = 'krateo-agent-gateway-platform' AND ScopeName = 'agentgateway.access') OR (ServiceName = 'krateo-gateway' AND ScopeName = 'request') OR (ServiceName = 'krateo-gateway' AND ScopeName = 'agentgateway.access')) AND (LogAttributes['cost_usd'] != '' OR LogAttributes['tokens_in'] != '' OR LogAttributes['gen_ai.usage.input_tokens'] != '')"
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content:
+            name: COST_INTERVAL_COND
+            value: "0"
+  - it: a one-element gateway list derives two pairs (the derived default follows gateway.serviceNames)
     set:
       enabled: true
       gateway.serviceNames: [only-one]
@@ -407,8 +415,173 @@ tests:
       - contains:
           path: spec.jobTemplate.spec.template.spec.initContainers[0].env
           content:
-            name: GATEWAY_SERVICES
-            value: "'only-one'"
+            name: COST_WHERE
+            value: "((ServiceName = 'only-one' AND ScopeName = 'request') OR (ServiceName = 'only-one' AND ScopeName = 'agentgateway.access')) AND (LogAttributes['cost_usd'] != '' OR LogAttributes['tokens_in'] != '' OR LogAttributes['gen_ai.usage.input_tokens'] != '')"
+  - it: an empty costSources list is the unset case
+    set:
+      enabled: true
+      costSources: []
+    template: cronjob.yaml
+    asserts:
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env[?(@.name=="COST_WHERE")].value
+          pattern: "^\\(\\(ServiceName = 'krateo-agent-gateway' AND ScopeName = 'request'\\) OR"
+  - it: costSources renders its pairs, in order, and supersedes gateway.serviceNames
+    set:
+      enabled: true
+      gateway.serviceNames: [ignored-gw]
+      costSources:
+        - serviceName: svc-a
+          scopeName: scope.one
+        - serviceName: svc-b
+          scopeName: scope.two
+          kind: request
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content:
+            name: COST_WHERE
+            value: "((ServiceName = 'svc-a' AND ScopeName = 'scope.one') OR (ServiceName = 'svc-b' AND ScopeName = 'scope.two')) AND (LogAttributes['cost_usd'] != '' OR LogAttributes['tokens_in'] != '' OR LogAttributes['gen_ai.usage.input_tokens'] != '')"
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content:
+            name: COST_INTERVAL_COND
+            value: "0"
+  - it: a kind interval source is admitted without a cost or tokens and exposes its own condition
+    set:
+      enabled: true
+      costSources:
+        - serviceName: svc-a
+          scopeName: scope.one
+        - serviceName: krateo-llm-relay
+          scopeName: krateo.llm.relay
+          kind: interval
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content:
+            name: COST_WHERE
+            value: "(((ServiceName = 'svc-a' AND ScopeName = 'scope.one')) AND (LogAttributes['cost_usd'] != '' OR LogAttributes['tokens_in'] != '' OR LogAttributes['gen_ai.usage.input_tokens'] != '')) OR ((ServiceName = 'krateo-llm-relay' AND ScopeName = 'krateo.llm.relay'))"
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content:
+            name: COST_INTERVAL_COND
+            value: "(ServiceName = 'krateo-llm-relay' AND ScopeName = 'krateo.llm.relay')"
+  - it: only interval sources leaves the request condition empty (0), not the gateway default
+    set:
+      enabled: true
+      costSources:
+        - serviceName: r
+          scopeName: s
+          kind: interval
+    template: cronjob.yaml
+    asserts:
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env[?(@.name=="COST_WHERE")].value
+          pattern: "^\\(\\(0\\) AND "
+  - it: the live-seconds query is rendered only with an interval source, and the interval columns are in the view
+    set:
+      enabled: true
+      costSources:
+        - serviceName: r
+          scopeName: s
+          kind: interval
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: "'llm_live_session_seconds' AS metric"
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: "'s' AS unit"
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: "'live' AS class"
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: "iv AND fin AND st = 'unpriced'"
+      - matchRegex:
+          path: data["ddl.sh"]
+          pattern: "AS interval_seconds"
+      - matchRegex:
+          path: data["ddl.sh"]
+          pattern: "AS session_id"
+  - it: with no interval source the script has no live-seconds query
+    set:
+      enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - notMatchRegex:
+          path: data["run.sh"]
+          pattern: "'llm_live_session_seconds' AS metric|'live' AS class"
+  - it: refuses a costSources name that is not a name (quote, space, backslash, semicolon)
+    set:
+      costSources:
+        - serviceName: "x' OR 1=1 --"
+          scopeName: s
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "serviceName"
+  - it: refuses a scope name with a quote
+    set:
+      costSources:
+        - serviceName: a
+          scopeName: "s'; DROP VIEW v; --"
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "scopeName"
+  - it: refuses a costSources name with a backslash
+    set:
+      costSources:
+        - serviceName: 'a\b'
+          scopeName: s
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "serviceName"
+  - it: refuses an entry without a scopeName, an unknown kind and an unknown key
+    set:
+      costSources:
+        - serviceName: a
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "scopeName"
+  - it: refuses a kind other than request or interval
+    set:
+      costSources:
+        - serviceName: a
+          scopeName: s
+          kind: batch
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "kind"
+  - it: refuses an unknown key in a cost source
+    set:
+      costSources:
+        - serviceName: a
+          scopeName: s
+          extra: x
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "extra"
+  - it: refuses a duplicate cost source
+    set:
+      costSources:
+        - serviceName: a
+          scopeName: s
+        - serviceName: a
+          scopeName: s
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "costSources"
   - it: refuses zero lookback windows
     set:
       lookbackWindows: 0

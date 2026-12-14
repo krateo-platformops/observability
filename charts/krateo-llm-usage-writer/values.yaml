@@ -40,6 +40,19 @@ gateway:
     - krateo-agent-gateway-platform
     - krateo-gateway
 
+# The cost sources, as a list of {serviceName, scopeName, kind}: the view admits a row of otel_logs when its ServiceName and
+# ScopeName are a pair of the list. `kind` is `request` (default: an access-log line with a cost or model tokens, as the
+# gateways write them) or `interval` (a source that writes one record per interval of a session, priced or not, with
+# interval_seconds, final and session_id; it is posted as llm_cost_usd records like the priced lines, and as
+# llm_live_session_seconds records of class live). Both names are name characters only.
+# When it is empty or unset (the default), it is derived from `gateway.serviceNames` above: each ServiceName x the scopes
+# `request` and `agentgateway.access`, all of kind request, which is the row set the view has always had. When it is set it
+# supersedes `gateway.serviceNames` entirely (that key is then not read). Example:
+#   costSources:
+#     - { serviceName: krateo-gateway, scopeName: agentgateway.access }
+#     - { serviceName: krateo-llm-relay, scopeName: krateo.llm.relay, kind: interval }
+costSources: []
+
 showback:
   # Target: showback >= 0.4.0, which derives the record id from (source, org, tenant, blueprint, resourceId, metric,
   # windowStart), so a window sent again replaces its record. The job sends no recordId. Its `tenant` is the owner; its

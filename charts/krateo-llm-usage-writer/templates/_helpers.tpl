@@ -33,17 +33,44 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
       key: {{ .passwordKey | quote }}
 {{- end -}}
 
-{{/* The gateway ServiceNames as the body of a ClickHouse IN (...): each one a single-quoted string literal, comma-separated.
-     The schema already limits a name to name characters; the backslash and quote escapes keep the literal safe anyway. */}}
-{{- define "krateo-llm-usage-writer.gatewayServices" -}}
-{{- $out := list -}}
-{{- range .Values.gateway.serviceNames -}}
-{{- $out = append $out (printf "'%s'" (. | toString | replace "\\" "\\\\" | replace "'" "\\'")) -}}
-{{- end -}}
-{{- join "," $out -}}
+{{/* A string as a single-quoted ClickHouse literal. The schema already limits what reaches here to name characters; the
+     backslash and quote escapes keep the literal safe even if it did not. */}}
+{{- define "krateo-llm-usage-writer.sqlStr" -}}
+{{- printf "'%s'" (. | toString | replace "\\" "\\\\" | replace "'" "\\'") -}}
 {{- end -}}
 
-{{/* The initContainer's whole configuration: the DDL user, the view, the gateways' ServiceNames. */}}
+{{/* The condition (an OR of (ServiceName = .. AND ScopeName = ..) pairs) that selects the rows of the cost sources of one kind
+     (.kind: request or interval); `0` when there are none. costSources, when set, is the whole list (an entry's kind defaults
+     to request). When it is empty, the request pairs are gateway.serviceNames x the two scopes agentgateway names its
+     access log (`request` below 1.6, `agentgateway.access` from 1.6): exactly the rows the view had before costSources. */}}
+{{- define "krateo-llm-usage-writer.sourceCond" -}}
+{{- $kind := .kind -}}
+{{- $out := list -}}
+{{- if .root.Values.costSources -}}
+{{- range .root.Values.costSources -}}
+{{- if eq (.kind | default "request") $kind -}}
+{{- $out = append $out (printf "(ServiceName = %s AND ScopeName = %s)" (include "krateo-llm-usage-writer.sqlStr" .serviceName) (include "krateo-llm-usage-writer.sqlStr" .scopeName)) -}}
+{{- end -}}
+{{- end -}}
+{{- else if eq $kind "request" -}}
+{{- range $svc := .root.Values.gateway.serviceNames -}}
+{{- range $scope := list "request" "agentgateway.access" -}}
+{{- $out = append $out (printf "(ServiceName = %s AND ScopeName = %s)" (include "krateo-llm-usage-writer.sqlStr" $svc) (include "krateo-llm-usage-writer.sqlStr" $scope)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $out -}}{{- join " OR " $out -}}{{- else -}}0{{- end -}}
+{{- end -}}
+
+{{/* The view's WHERE: request-kind rows need a cost or tokens (as always); interval-kind rows are admitted whatever they carry. */}}
+{{- define "krateo-llm-usage-writer.viewWhere" -}}
+{{- $req := include "krateo-llm-usage-writer.sourceCond" (dict "root" . "kind" "request") -}}
+{{- $iv := include "krateo-llm-usage-writer.sourceCond" (dict "root" . "kind" "interval") -}}
+{{- $base := printf "(%s) AND (LogAttributes['cost_usd'] != '' OR LogAttributes['tokens_in'] != '' OR LogAttributes['gen_ai.usage.input_tokens'] != '')" $req -}}
+{{- if eq $iv "0" -}}{{ $base }}{{- else -}}({{ $base }}) OR ({{ $iv }}){{- end -}}
+{{- end -}}
+
+{{/* The initContainer's whole configuration: the DDL user, the view, the cost sources' row filter. */}}
 {{- define "krateo-llm-usage-writer.ddlEnv" -}}
 - name: CH_HOST
   value: {{ .Values.clickhouse.host | quote }}
@@ -51,8 +78,10 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
   value: {{ .Values.clickhouse.port | quote }}
 - name: CH_VIEW
   value: {{ .Values.clickhouse.view | quote }}
-- name: GATEWAY_SERVICES
-  value: {{ include "krateo-llm-usage-writer.gatewayServices" . | quote }}
+- name: COST_WHERE
+  value: {{ include "krateo-llm-usage-writer.viewWhere" . | quote }}
+- name: COST_INTERVAL_COND
+  value: {{ include "krateo-llm-usage-writer.sourceCond" (dict "root" . "kind" "interval") | quote }}
 {{ include "krateo-llm-usage-writer.chLogin" .Values.clickhouse.ddlCredentialsSecret }}
 {{- end -}}
 
