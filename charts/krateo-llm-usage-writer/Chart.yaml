@@ -54,7 +54,15 @@ type: application
 # which showback derives the same id from as an empty one. Unpriced accounting: a line with model tokens and cost_status unpriced or
 # missing is counted and logged as unpriced (the log line carries the status counts) and never posted, even if it carries a cost; a line
 # with no cost_status (an older proxy) keeps the 0.1.1 rule. Owner-less lines (JWT) stay unattributable. No values key is added or removed.
-version: 0.1.6
+# 0.2.0: `observed.enabled` (default false; with it false the render is byte-identical to 0.1.6). When true each pass also sends, after the
+# /v1/usage POST, per-window gateway totals alongside the attributed records to showback's POST /v1/observed (per owner and window, only
+# where there is data: llm_cost_usd, the sum of every priced line of the gateways, attributed or not, with the usage records' validity rules and
+# TraceId/SpanId dedupe, and llm_unpriced_requests, the count of lines with model tokens and no usable price; an owner-less line is tenant
+# `_unknown`), and then one per-tenant pass heartbeat to POST /v1/heartbeat (status ok or unreachable, with a detail naming the failed call; observed_at is the end of the
+# newest complete window; none is sent when showback refuses the token). The tenant list comes from the namespaces matching the new value
+# `tenants.namespaceSelector` (name = label `tenants.userLabel`), plus `_unknown`: a ClusterRole and ClusterRoleBinding (get, list namespaces)
+# and a second projected volume (token with the API's audience, ca.crt, namespace) exist only when observed.enabled; the list is read by clickhouse local over TLS verified against ca.crt, and a failed read never stops the pass.  The /v1/usage records are unchanged. New values keys: observed.enabled, tenants.namespaceSelector, tenants.userLabel.
+version: 0.2.0
 keywords:
   - llm
   - usage

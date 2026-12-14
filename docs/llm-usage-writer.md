@@ -132,6 +132,48 @@ them equal, and checks both new users are refused (`ACCESS_DENIED`) on everythin
 `krateo-observability` 0.1.83 still rolls ClickHouse once: it adds two `containerTemplate.env` variables (the password
 hashes of the two users) and one schema step (the database).
 
+## Per-window gateway totals and per-tenant heartbeats (`observed.enabled`)
+
+Off by default; with it off the chart renders exactly as before. When on, each pass does two more things after the
+`/v1/usage` POST (which is unchanged: same records, ids and fields), reading the same view, the same complete 5-minute
+windows and the same `lookbackWindows` re-send, so a window's `window_end` is identical every time it is sent.
+
+1. **Totals alongside the attributed records**: `POST <showback.url>/v1/observed` with `{"rows":[…]}`, each row
+   `{"feed":"llm","tenant":T,"metric":M,"window_start":…,"window_end":…,"quantity":Q,"unit":U}`, per (owner, window) and only
+   where there is data:
+   - `llm_cost_usd` (`USD`): the sum of the cost of **all** the gateways' priced lines, attributed or not. The same validity
+     rule and the same `TraceId`+`SpanId` dedupe as the records (`NOT d AND c IS NOT NULL AND isFinite(c) AND c > 0 AND NOT
+     (tokens AND cost_status IN ('unpriced','missing'))`), rounded to 12 decimals like the records.
+   - `llm_unpriced_requests` (`request`): the count of lines with model tokens and no usable price (the lines the pass logs
+     as `unpriced`: tokens > 0 and a cost of 0 or none, or a `cost_status` of `unpriced` or `missing`), deduped the same way.
+   - An owner-less line is tenant `_unknown`. The rows are sent even when `/v1/usage` had nothing to send.
+2. **A heartbeat per tenant**: `POST <showback.url>/v1/heartbeat` once per tenant, after the two POSTs,
+   `{"feed":"llm","tenant":T,"observed_at":…,"status":S}` (plus `"detail"` when the status is not `ok`). The tenants are the
+   namespaces matching the label selector `tenants.namespaceSelector` (default `krateo.io/tenant=true`), each named by the
+   value of its label `tenants.userLabel` (default `krateo.io/tenant-user`), plus `_unknown`; a tenant with no usage is
+   still reported. `observed_at` is the end of the newest complete window the pass read (data time, not the wall clock).
+   - `ok` only when `/v1/usage` (or nothing to send) and `/v1/observed` both answered 2xx in this pass.
+   - `unreachable`, with a detail naming the failed call (`POST /v1/usage` or `POST /v1/observed`), when one of them failed after its retries. showback accepts only `ok`, `unreachable`, `unauthorized`, `forbidden_kind`, `no_credential` and `never_observed`; the pass uses the first two.
+   - `unreachable` with its own detail when ClickHouse could not be read; no observed rows are sent then.
+   - No heartbeat at all after a 401 or 403 from showback (the identity is refused; an error line is logged).
+   - If the namespace list cannot be read, a warning is logged and only `_unknown` is reported.
+
+The tenant list is read from the Kubernetes API with the ServiceAccount, so the chart renders a ClusterRole and
+ClusterRoleBinding (`get`, `list` on `namespaces`) only when `observed.enabled`, and mounts a second projected volume with
+the standard in-cluster layout: a token with the API's own audience, the `kube-root-ca.crt` ConfigMap's `ca.crt` and the
+namespace (the showback token is never sent to the API, nor the API token to showback). The list is read inside the
+existing image by `clickhouse local` with the `url()` table function: the server certificate is verified against `ca.crt`
+(`verificationMode` strict, no other CA is trusted), the selector is URL-encoded, and the tenant is
+`JSONExtractString(item, 'metadata', 'labels', <userLabel>)` of each item. The token, the API base, the selector and the label
+are typed query parameters; ClickHouse masks the `Authorization` header in its own error messages, and the script logs only the
+error code, its name and the HTTP status of a failed read, never ClickHouse's text. A failed read (including a certificate that
+does not verify) never stops the pass: `/v1/usage` has already been posted, and only the `_unknown` heartbeat is sent.
+
+Log lines in the pass's existing structured style: `observed rows sent` (rows, window range), `no observed rows`,
+`heartbeats sent` (count, failed, status, observed_at), and `warn`/`error` lines for retries, a failed list or a refused
+token. A failure on the observed side makes the pass exit non-zero like a usage failure (1 retries exhausted, 2 refused
+token, 3 refused rows, 4 ClickHouse).
+
 ## What is not in the ledger
 
 - **Spend before the writer** is not there: the writer sends the last 30 minutes on every pass and never

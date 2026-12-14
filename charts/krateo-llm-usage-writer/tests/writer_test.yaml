@@ -3,6 +3,7 @@ templates:
   - serviceaccount.yaml
   - configmap-scripts.yaml
   - cronjob.yaml
+  - clusterrole.yaml
 tests:
   - it: renders nothing by default (enabled is false)
     asserts:
@@ -483,3 +484,222 @@ tests:
           content:
             name: REC_SOURCE
             value: "other-source"
+  - it: observed off (the default) renders no ClusterRole, no second token, no tenant env and a script without the observed code
+    set:
+      enabled: true
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: clusterrole.yaml
+      - notMatchRegex:
+          path: data["run.sh"]
+          pattern: 'observed_pass|heartbeat|/v1/observed|NS_SELECTOR|KUBE_API'
+        template: configmap-scripts.yaml
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: NS_SELECTOR
+            value: "krateo.io/tenant=true"
+        template: cronjob.yaml
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.volumes
+          content:
+            name: kube-api-token
+            projected:
+              sources:
+                - serviceAccountToken:
+                    expirationSeconds: 3600
+                    path: token
+        template: cronjob.yaml
+  - it: observed on with enabled off still renders nothing
+    set:
+      observed.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: clusterrole.yaml
+      - hasDocuments:
+          count: 0
+        template: cronjob.yaml
+  - it: observed on renders a read-only ClusterRole on namespaces
+    set:
+      enabled: true
+      observed.enabled: true
+    template: clusterrole.yaml
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: [namespaces]
+              verbs: [get, list]
+  - it: observed on binds that ClusterRole to the writer's ServiceAccount
+    set:
+      enabled: true
+      observed.enabled: true
+    template: clusterrole.yaml
+    documentSelector:
+      path: kind
+      value: ClusterRoleBinding
+    asserts:
+      - equal:
+          path: roleRef.name
+          value: krateo-llm-usage-writer-namespaces
+      - equal:
+          path: subjects[0].name
+          value: krateo-llm-usage-writer
+  - it: observed on gives the selector and the label to the script, and mounts the API token at the path it reads
+    set:
+      enabled: true
+      observed.enabled: true
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: NS_SELECTOR
+            value: "krateo.io/tenant=true"
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: TENANT_LABEL
+            value: "krateo.io/tenant-user"
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].volumeMounts
+          content:
+            name: kube-api-token
+            mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+            readOnly: true
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.volumes
+          content:
+            name: kube-api-token
+            projected:
+              sources:
+                - serviceAccountToken:
+                    expirationSeconds: 3600
+                    path: token
+                - configMap:
+                    name: kube-root-ca.crt
+                    items:
+                      - key: ca.crt
+                        path: ca.crt
+                - downwardAPI:
+                    items:
+                      - path: namespace
+                        fieldRef:
+                          apiVersion: v1
+                          fieldPath: metadata.namespace
+  - it: observed on reads the namespace list with clickhouse local over verified TLS, never wget, and parses the JSON
+    set:
+      enabled: true
+      observed.enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'verificationMode>strict</verificationMode'
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'KUBE_CA_FILE:-/var/run/secrets/kubernetes.io/serviceaccount/ca.crt'
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: "JSONExtractString\\(i, 'metadata', 'labels', \\{lbl:String\\}\\)"
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'encodeURLComponent\(\{sel:String\}\)'
+      - notMatchRegex:
+          path: data["run.sh"]
+          pattern: 'wget[^\n]*(KUBE_API|namespaces)'
+      - notMatchRegex:
+          path: data["run.sh"]
+          pattern: 'degraded|not check|not verified'
+      - notMatchRegex:
+          path: data["run.sh"]
+          pattern: 'log [a-z]+ .*(\$_kt|ns\.err)'
+  - it: observed on takes the selector and the label from values
+    set:
+      enabled: true
+      observed.enabled: true
+      tenants.namespaceSelector: "team=x"
+      tenants.userLabel: "example.org/owner"
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: NS_SELECTOR
+            value: "team=x"
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: TENANT_LABEL
+            value: "example.org/owner"
+  - it: observed on adds the observed rows and heartbeats to the script, after the usage post, reusing the record predicates
+    set:
+      enabled: true
+      observed.enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'FROM \(\$SRC\) WHERE \$OK GROUP BY w, owner'
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'FROM \(\$SRC\) WHERE \$ZERO GROUP BY w, owner'
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: '/v1/observed'
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: '/v1/heartbeat'
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'observed_pass ok\n\s+exit "\$OBS_RC"'
+      - notMatchRegex:
+          path: data["run.sh"]
+          pattern: 'log [a-z]+ .*\$_kt'
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'KUBE_API=\$\{KUBE_API:-https://kubernetes.default.svc\}'
+  - it: observed on leaves the usage request and the record query as they are
+    set:
+      enabled: true
+      observed.enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'post_once\(\) \{\n\s+TOKEN=\$\(cat "\$TOKEN_FILE"'
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: "WHERE owner != '' AND \\$OK GROUP BY w, owner, inst"
+  - it: refuses observed.enabled that is not a boolean
+    set:
+      enabled: true
+      observed.enabled: "yes"
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "observed"
+  - it: refuses an empty tenants.namespaceSelector
+    set:
+      enabled: true
+      observed.enabled: true
+      tenants.namespaceSelector: ""
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "namespaceSelector"
+  - it: refuses a tenants.userLabel that is not a label name
+    set:
+      enabled: true
+      observed.enabled: true
+      tenants.userLabel: 'a"b'
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "userLabel"
