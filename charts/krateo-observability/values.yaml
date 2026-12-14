@@ -1706,12 +1706,15 @@ clickstack:
               # holds the statement and the refusals). It can create the showback database, its tables and
               # dictionaries and read and write them; nothing on default.*, krateo_audit, llm_usage or system.*
               # beyond what SYSTEM VIEWS implies. Its Secret is clickhouse-showback-credentials.
+              # ALTER ADD COLUMN (0.1.104): showback 0.10.0 (composition-level showback) adds columns to the tables it
+              # already created, at startup, and rebuilds one table with a staging table and EXCHANGE TABLES (covered
+              # by the CREATE TABLE, DROP TABLE, INSERT and SELECT it holds). It is on showback.* only.
               showback_app:
                 password_sha256_hex:
                   "@from_env": CLICKHOUSE_USER_SHOWBACK_APP_SHA256
                 profile: default
                 grants:
-                  - query: "GRANT CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, SELECT, INSERT, OPTIMIZE, ALTER MODIFY TTL, dictGet, SYSTEM VIEWS ON showback.*, SYSTEM RELOAD DICTIONARY ON *.*"
+                  - query: "GRANT CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, SELECT, INSERT, OPTIMIZE, ALTER MODIFY TTL, ALTER ADD COLUMN, dictGet, SYSTEM VIEWS ON showback.*, SYSTEM RELOAD DICTIONARY ON *.*"
               # usage_collector: the CMP team's cmp-usage-collector, writing service health rows
               # (0.1.47, Diego 2026-11-16). It runs CREATE TABLE IF NOT EXISTS cmp.health_records
               # itself and then INSERTs, so it gets those two privileges on that one table. No

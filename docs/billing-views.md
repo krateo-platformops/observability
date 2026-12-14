@@ -28,7 +28,7 @@ retries, and guarded by a `SELECT` on the system tables, so a run against a comp
 |---|---|---|
 | 1 | database `cmp` | Atomic |
 | 2 | database `showback` | Atomic |
-| 3 | `showback.usage_records` | `ReplacingMergeTree(ingested_at)`, the DDL of the showback component (`ddl/001_usage_records.sql`, column `blueprint`), byte for byte |
+| 3 | `showback.usage_records` | `ReplacingMergeTree(ingested_at)`, the DDL of the showback component (`ddl/001_usage_records.sql`, column `blueprint`), byte for byte, including the three trailing columns of showback 0.10.0 (composition-level showback): `composition_id`, `blueprint_version`, `class`. On an existing table the chart adds nothing: showback's own startup migration adds them (`ALTER ADD COLUMN`, granted to `showback_app`) |
 | 4 | `cmp.health_records` | `ReplacingMergeTree(checked_at)`, the DDL of cmp-usage-collector (`TableDDL`, column `blueprint`), byte for byte |
 | 5 | view `showback.mv_otel_usage_gauge` | gauge and capacity usage, from `default.otel_metrics_gauge` |
 | 6 | view `showback.mv_otel_usage_sum` | delta, monotonic counters, from `default.otel_metrics_sum` |
@@ -61,6 +61,7 @@ view is skipped (not failed), and the CronJob, every 15 minutes by default, crea
 | `window_start` | `window_end` minus `ResourceAttributes['krateo.usage.interval']` seconds |
 | `tags` | the `krateo.usage.dim.<d>` datapoint attributes, as `<d>`, plus `sandbox_run_id` on an admitted `sandbox-test` row, keys sorted |
 | `source` | `otel` |
+| `composition_id`, `blueprint_version`, `class` | not set: the views name their columns, so these read their `''` defaults, and `record_id` is the same hash as before |
 
 The gauge view takes rows whose `krateo.usage.kind` is `gauge` or `capacity`. The sum view takes only delta
 (`AggregationTemporality = 1`), monotonic sums whose kind is `counter`. A cumulative sum, a non-monotonic sum, or a
