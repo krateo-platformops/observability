@@ -111,6 +111,12 @@ After the upgrade it checks:
                      does not roll ClickHouse by itself: it rides the gateway-writer restart, name both. (The framework requires one
                      disruption of a CR with any named change; a row where only this class is named and nothing else rolls ClickHouse
                      cannot be expressed. It is refused when the old spec has no llm_usage_ddl, so it is never named with llm-usage-writer);
+       showback-alter-grant
+                     ClickHouse (0.1.104, from a release that has showback_app, 0.1.84-0.1.103): showback_app's one grants item becomes
+                     exactly the new statement (the old one plus ALTER ADD COLUMN, after ALTER MODIFY TTL), nothing else of the user
+                     changes. It adds no env variable, and a users.d change alone does not roll ClickHouse (the pod template is the same),
+                     so it rides another named change's restart (gateway-writer for 0.1.84). It is refused when the old spec has no
+                     showback_app, so it is never named with showback-user (which adds the user with the new statement whole);
        ops-users     ClickHouse (0.1.57-0.1.64, from a release before them): users chops, chlog-writer and exec_reader (and the
                      two password variables), profiles.exec_reader, portal_reader_snowplow's limits (same keys, new values),
                      snowplow_reader's GRANT gains default.krateo_slo_daily;
@@ -1234,6 +1240,32 @@ def _strip_usage_ddl_grant(old, new):
     return problems
 
 
+SHOWBACK_OLD_GRANT = ("GRANT CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, SELECT, INSERT, OPTIMIZE, "
+                      "ALTER MODIFY TTL, dictGet, SYSTEM VIEWS ON showback.*, SYSTEM RELOAD DICTIONARY ON *.*")
+SHOWBACK_NEW_GRANT = SHOWBACK_OLD_GRANT.replace("ALTER MODIFY TTL, ", "ALTER MODIFY TTL, ALTER ADD COLUMN, ")
+
+
+def _strip_showback_alter_grant(old, new):
+    """0.1.104 (from 0.1.84-0.1.103, which have showback_app). showback_app's ONE grants item changes from the old statement to exactly
+    the new one (ALTER ADD COLUMN added); the user's other keys are identical. No env variable changes, so ClickHouse rolls only
+    because another named change rolls it."""
+    problems = []
+    old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    o, n = old_users.get("showback_app"), new_users.get("showback_app")
+    if o is None or n is None:
+        return [f"user showback_app missing (old {o is not None}, new {n is not None})"]
+    if o.get("grants") != [{"query": SHOWBACK_OLD_GRANT}]:
+        problems.append(f"the old showback_app.grants is {json.dumps(o.get('grants'))[:300]}, want one item: {SHOWBACK_OLD_GRANT}")
+    if n.get("grants") != [{"query": SHOWBACK_NEW_GRANT}]:
+        problems.append(f"showback_app.grants is {json.dumps(n.get('grants'))[:300]}, want one item: {SHOWBACK_NEW_GRANT}")
+    if {k: v for k, v in o.items() if k != "grants"} != {k: v for k, v in n.items() if k != "grants"}:
+        problems.append("showback_app differs beyond its grants")
+    if not problems:
+        n["grants"] = o["grants"]
+    return problems
+
+
 def _strip_ops_users(old, new):
     """0.1.57-0.1.64 (from before 0.1.48). Users chops, chlog-writer (env variables for both) and the passwordless
     exec_reader with its profile; portal_reader_snowplow's profile limits change value (same keys); snowplow_reader reads
@@ -1300,6 +1332,7 @@ CHANGES = {
     "sandbox-verdict": ("clickhouse", _strip_sandbox_verdict),
     "billing-views": ("clickhouse", _strip_billing_views),
     "usage-ddl-grant": ("clickhouse", _strip_usage_ddl_grant),
+    "showback-alter-grant": ("clickhouse", _strip_showback_alter_grant),
     "usage-collector": ("clickhouse", _strip_usage_collector),
     "ops-users": ("clickhouse", _strip_ops_users),
     "default-user": ("clickhouse", _strip_default_user),
@@ -1512,6 +1545,15 @@ def self_test():
     def with_ud(fn=lambda n: None):
         n = copy.deepcopy(ud_old)
         ud_users(n)["grants"] = [{"query": USAGE_DDL_NEW_GRANT}]
+        fn(n)
+        return n
+    SAG = ["showback-alter-grant"]
+    sag_users = lambda n: n["settings"]["extraUsersConfig"]["users"]["showback_app"]
+    sag_old = with_sb(ch47, lambda n: sag_users(n).update({"profile": "default", "grants": [{"query": SHOWBACK_OLD_GRANT}]}))
+
+    def with_sag(fn=lambda n: None):
+        n = copy.deepcopy(sag_old)
+        sag_users(n)["grants"] = [{"query": SHOWBACK_NEW_GRANT}]
         fn(n)
         return n
     # A release from 0.1.70-0.1.72: the explicit cache size and the mongod container's resources.
@@ -1779,6 +1821,15 @@ def self_test():
         ("usage-ddl-grant: the other llm user's grant changed as well", "clickhouse", ud_old, with_ud(lambda n: n["settings"]["extraUsersConfig"]["users"]["llm_usage_writer"].update({"grants": [{"query": "GRANT SELECT ON default.otel_logs"}]})), UD, False),
         ("usage-ddl-grant: the old spec has no llm_usage_ddl (with llm-usage-writer)", "clickhouse", ch47, with_ud(), UD, False),
         ("usage-ddl-grant: an unrelated field changed", "clickhouse", ud_old, with_ud(lambda n: n.update({"replicas": 2})), UD, False),
+        ("showback-alter-grant: exactly the new statement", "clickhouse", sag_old, with_sag(), SAG, True),
+        ("showback-alter-grant: beside gateway-writer", "clickhouse", sag_old, with_gateway(with_sag()), SAG + GW, True),
+        ("showback-alter-grant: changed, not named", "clickhouse", sag_old, with_sag(), [], False),
+        ("showback-alter-grant: named, no change", "clickhouse", sag_old, sag_old, SAG, False),
+        ("showback-alter-grant: the old spec already has the new statement", "clickhouse", with_sag(), with_sag(), SAG, False),
+        ("showback-alter-grant: the old spec has another statement", "clickhouse", with_sag(), with_sag(lambda n: sag_users(n).update({"grants": [{"query": "GRANT x"}]})), SAG, False),
+        ("showback-alter-grant: a broader statement (DROP DATABASE)", "clickhouse", sag_old, with_sag(lambda n: sag_users(n)["grants"][0].update({"query": SHOWBACK_NEW_GRANT + ", DROP DATABASE ON showback.*"})), SAG, False),
+        ("showback-alter-grant: a second grants item", "clickhouse", sag_old, with_sag(lambda n: sag_users(n)["grants"].append({"query": "GRANT SELECT ON default.otel_traces"})), SAG, False),
+        ("showback-alter-grant: the old spec has no showback_app", "clickhouse", ch47, with_sag(), SAG, False),
         ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),
