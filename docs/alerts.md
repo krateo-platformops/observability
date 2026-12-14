@@ -1,7 +1,7 @@
 ---
 type: Configuration
 title: observability — the default alert set
-description: The 47 Alert CRs (40 core, 7 extended) and 8 Metric CRs the chart seeds, among them the SLO objects adopted from a production cluster (0.1.52), the measured evidence behind every filter and threshold, and the three rules that decide whether an Alert can fire at all — `where` is ClickHouse SQL and not the Lucene the CRD advertises, severity needs `otel-collector-daemonset` ≥ 0.1.17 and JSON logs, and log alerts must exclude the observability stack or they diagnose themselves. Event alerts skip the DELETED copy of an expired Event.
+description: The Alert CRs (40 rendered by default, 47 with `extended`, 48 with `extended` and `sessionRelay.enabled`) and 8 Metric CRs the chart seeds, among them the SLO objects adopted from a production cluster (0.1.52), the measured evidence behind every filter and threshold, and the three rules that decide whether an Alert can fire at all — `where` is ClickHouse SQL and not the Lucene the CRD advertises, severity needs `otel-collector-daemonset` ≥ 0.1.17 and JSON logs, and log alerts must exclude the observability stack or they diagnose themselves. Event alerts skip the DELETED copy of an expired Event.
 resource: oci://ghcr.io/krateo-platformops/charts/krateo-observability
 tags: [alerting, alerts, observability, clickhouse, hyperdx, sre, runbook]
 timestamp: 2026-09-18T00:00:00Z
@@ -283,7 +283,7 @@ without it. No Metric is dropped: none is read only by these rules. Pair `false`
 | `sre-jwt-in-traces`, `sre-credential-header-in-traces` | core | not | traces |
 | `sre-container-not-ready`, `sre-clickhouse-disk-headroom`, `cmp-slo-api-p95`, `cmp-slo-api-error-ratio`, `cmp-slo-metrics-overflow` | core | not | metrics |
 
-With `false` the default render drops 8 core rules (36 -> 28), and 11 with `extended` (43 -> 32).
+With `false` the default render drops 8 core rules (40 -> 32), and 11 with `extended` (47 -> 36).
 
 ## Customising the alert set (0.1.98)
 
@@ -1183,7 +1183,7 @@ AND ScopeName = 'krateo.llm.relay' AND LogAttributes['event.name'] = 'relay.hear
 with the switch off (the default) the alert is not rendered at all, and an install without a relay cannot fire it.
 The installer turns it on with the relay's first roll. The gate is for this alert only; an entry opts in with
 `gate: sessionRelay` (values schema), and the other four relay alerts are always shipped. With the switch on the
-default render has 41 Alerts (48 with `extended`); the counts above are with it off.
+default render has 41 Alerts (48 with `extended`); the counts above (40, 47) are with it off.
 
 `tests/session-relay-alerts-docker.py` renders the Alerts and runs each rendered spec on ClickHouse over recorded
 fixture rows: a firing case, a quiet case, no data, a counter reset with no false fire and a real increase after it,
