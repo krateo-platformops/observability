@@ -39,7 +39,8 @@ N = [0]
 OBSERVED = {}   # (feed, tenant, metric, window_start) -> row
 HEARTBEATS = {}  # (feed, tenant) -> heartbeat
 OBS_FIELDS = {"feed", "tenant", "metric", "window_start", "window_end", "quantity", "unit"}
-HB_FIELDS = {"feed", "tenant", "observed_at", "status", "detail"}
+HB_STATUSES = ("ok", "unreachable", "unauthorized", "forbidden_kind", "no_credential", "never_observed")  # exactly showback's; anything else is a 400
+HB_FIELDS ={"feed", "tenant", "observed_at", "status", "detail"}
 KTOK = "/ktok/token"
 LEDGER = {}  # id -> record: a record with an id already there REPLACES it (showback's ReplacingMergeTree)
 
@@ -181,8 +182,8 @@ class H(BaseHTTPRequestHandler):
             return 400, {"error": str(e)}
         if not isinstance(r, dict) or not {"feed", "tenant", "observed_at", "status"} <= set(r) or not set(r) <= HB_FIELDS:
             return 400, {"error": "heartbeat fields: feed, tenant, observed_at, status, detail?"}
-        if not r["tenant"] or r["status"] not in ("ok", "degraded", "unreachable"):
-            return 400, {"error": "invalid heartbeat"}
+        if not r["tenant"] or r["status"] not in HB_STATUSES:
+            return 400, {"error": f"invalid heartbeat status {r['status']!r}"}
         HEARTBEATS[(r["feed"], r["tenant"])] = r
         return 202, {}
 
@@ -214,4 +215,16 @@ class H(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    # With a directory as the second argument, the Kubernetes API stand-in is also served over HTTPS (the same handler): 8443 with
+    # <dir>/good.crt and 8444 with <dir>/bad.crt (a certificate from another CA), both with the key <dir>/srv.key. The test makes
+    # its own CA at run time.
+    if len(sys.argv) > 2:
+        import ssl
+        import threading
+        for port, crt in ((8443, "good.crt"), (8444, "bad.crt")):
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(f"{sys.argv[2]}/{crt}", f"{sys.argv[2]}/srv.key")
+            srv = ThreadingHTTPServer(("0.0.0.0", port), H)
+            srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", int(sys.argv[1]) if len(sys.argv) > 1 else 8080), H).serve_forever()

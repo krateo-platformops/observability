@@ -242,6 +242,26 @@ def main():
     os.chmod(obs_script, 0o755)
     (ktok / "token").write_text("test-token\n")  # the Kubernetes API token (not showback's), obviously fake
     os.chmod(ktok / "token", 0o644)
+    # A test CA made now, and a second one for the negative control: the fake serves the namespace list over HTTPS on 8443 with a
+    # certificate from the first and on 8444 with one from the second. The pod's ca.crt (here in ktok) is the first CA's.
+    tlsd = work / "tls"
+    tlsd.mkdir()
+
+    def openssl(*a):
+        r = subprocess.run(["openssl", *a], cwd=tlsd, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise SystemExit(f"openssl {' '.join(a[:2])} failed: {r.stderr[-300:]}")
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.crt", "-subj", "/CN=test-ca", "-days", "2")
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca2.key", "-out", "ca2.crt", "-subj", "/CN=other-ca", "-days", "2")
+    openssl("req", "-newkey", "rsa:2048", "-nodes", "-keyout", "srv.key", "-out", "srv.csr", "-subj", f"/CN={FAKE_ALIAS}")
+    (tlsd / "ext").write_text(f"subjectAltName=DNS:{FAKE_ALIAS}\n")
+    openssl("x509", "-req", "-in", "srv.csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial", "-out", "good.crt", "-days", "2", "-extfile", "ext")
+    openssl("x509", "-req", "-in", "srv.csr", "-CA", "ca2.crt", "-CAkey", "ca2.key", "-CAcreateserial", "-out", "bad.crt", "-days", "2", "-extfile", "ext")
+    for f in tlsd.iterdir():
+        os.chmod(f, 0o644)
+    os.chmod(tlsd, 0o755)
+    shutil.copy(tlsd / "ca.crt", ktok / "ca.crt")
+    os.chmod(ktok / "ca.crt", 0o644)
     ddl_script = cfg / "ddl.sh"
     ddl_script.write_text(cm["data"]["ddl.sh"])
     os.chmod(ddl_script, 0o755)
@@ -283,7 +303,7 @@ def main():
         subprocess.run(["docker", "run", "-d", "--name", FAKE_NAME, "--network", NET, "--network-alias", FAKE_ALIAS,
                         "-p", f"127.0.0.1:{fake_port}:8080",
                         "-v", f"{ROOT}/tests/fixtures/fake-showback.py:/app/fake.py:ro",
-                        "-v", f"{tok}:/tok", "-v", f"{ktok}:/ktok:ro", "-v", f"{state}:/state", PY_IMAGE, "python", "/app/fake.py", "8080"],
+                        "-v", f"{tok}:/tok", "-v", f"{ktok}:/ktok:ro", "-v", f"{tlsd}:/tls:ro", "-v", f"{state}:/state", PY_IMAGE, "python", "/app/fake.py", "8080", "/tls"],
                        check=True, capture_output=True)
         started.append(("ctr", FAKE_NAME))
         if not check(wait_ready(port), "ClickHouse answers"):
@@ -693,7 +713,7 @@ def main():
         HB_TENANTS = ["_unknown", "alice", "bob", "idle-corp"]
 
         def obs_run(now=NOW, **env):
-            return run_writer(now, _script=obs_script, _base=obs_env, KUBE_API=f"http://{FAKE_ALIAS}:8080", **env)
+            return run_writer(now, _script=obs_script, _base=obs_env, **{"KUBE_API": f"https://{FAKE_ALIAS}:8443", **env})
 
         def paths(reqs):
             return [(r["method"], r["path"].split("?")[0]) for r in reqs]
@@ -752,7 +772,7 @@ def main():
         check(reqs[1]["authorization"] == "Bearer tok-400" and reqs[1]["content_type"] == "application/json",
               "[obs] /v1/observed carries the showback token")
         ns_req = reqs[2] if len(reqs) > 2 else {}
-        check(ns_req.get("authorization") == "Bearer test-token" and ns_req.get("path", "").endswith("labelSelector=krateo.io/tenant%3Dtrue"),
+        check(ns_req.get("authorization") == "Bearer test-token" and ns_req.get("path", "").endswith("labelSelector=krateo.io%2Ftenant%3Dtrue"),
               f"[obs] the namespace list uses the Kubernetes token (not showback's) and the selector from values ({ns_req.get('path')})")
         hb = hbs(reqs)
         check(sorted(h["tenant"] for h in hb) == HB_TENANTS and all(h["status"] == "ok" and "detail" not in h and h["feed"] == "llm" for h in hb),
@@ -828,21 +848,41 @@ def main():
         reqs = requests_seen()
         hb = hbs(reqs)
         check(rc == 1 and [r["path"] for r in reqs if r["path"].startswith("/v1/")].count("/v1/observed") == 2
-              and sorted(h["tenant"] for h in hb) == HB_TENANTS and all(h["status"] == "degraded" and h.get("detail") for h in hb),
-              f"[obs] /v1/observed failing (503, 503): retried, then degraded heartbeats with a detail, never ok, exit 1 (exit {rc})")
+              and sorted(h["tenant"] for h in hb) == HB_TENANTS and all(h["status"] == "unreachable" and "POST /v1/observed failed after retries (http 503)" in h.get("detail", "") for h in hb),
+              f"[obs] /v1/observed failing (503, 503): retried, then unreachable heartbeats whose detail names POST /v1/observed, never ok, never an invented status, exit 1 (exit {rc})")
         set_scenario(namespaces=NAMESPACES, statuses=[503, 503])
         rc, logs, err = obs_run(RETRY_ATTEMPTS="2")
         reqs = requests_seen()
         hb = hbs(reqs)
         check(rc == 1 and any(r["path"] == "/v1/observed" and r["status"] == 202 for r in reqs)
-              and sorted(h["tenant"] for h in hb) == HB_TENANTS and all(h["status"] == "degraded" for h in hb),
-              f"[obs] /v1/usage failing (503, 503) while /v1/observed answers: degraded heartbeats, exit 1 (exit {rc})")
+              and sorted(h["tenant"] for h in hb) == HB_TENANTS and all(h["status"] == "unreachable" and "POST /v1/usage failed after retries (http 503)" in h.get("detail", "") for h in hb),
+              f"[obs] /v1/usage failing (503, 503) while /v1/observed answers: unreachable heartbeats naming POST /v1/usage, exit 1 (exit {rc})")
         # A namespace list that fails: only _unknown reports, with a warning.
         set_scenario(namespaces=NAMESPACES, namespaces_status=500)
         rc, logs, err = obs_run()
         reqs = requests_seen()
         check(rc == 0 and [h["tenant"] for h in hbs(reqs)] == ["_unknown"] and any(l.get("level") == "warn" and "namespace list failed" in l.get("msg", "") for l in logs),
               f"[obs] the namespace list fails (500): a warning, and only the _unknown heartbeat (exit {rc})")
+        # Positive control for TLS: the right CA is what every pass above used (https://...:8443, certificate from the test CA).
+        # Negative control: the same server name with a certificate from ANOTHER CA is refused. The pass still posts /v1/usage and
+        # /v1/observed first, warns, reports only _unknown, and neither token appears in anything it printed.
+        set_scenario(namespaces=NAMESPACES)
+        rc, logs, err = obs_run(KUBE_API=f"https://{FAKE_ALIAS}:8444")
+        reqs = requests_seen()
+        warn = [l for l in logs if l.get("level") == "warn" and "namespace list failed" in l.get("msg", "")]
+        print(f"     negative control, log line: {json.dumps(warn[0]) if warn else None}")
+        check(rc == 0 and paths(reqs) == [("POST", "/v1/usage"), ("POST", "/v1/observed"), ("POST", "/v1/heartbeat")]
+              and [h["tenant"] for h in hbs(reqs)] == ["_unknown"] and hbs(reqs)[0]["status"] == "ok" and len(warn) == 1
+              and not any(r["method"] == "GET" for r in reqs),
+              f"[obs] a server certificate from another CA is refused: no namespace request reaches the server, a warning, only the _unknown heartbeat, and /v1/usage and /v1/observed were posted first ({paths(reqs)}, exit {rc})")
+        check(all(t not in json.dumps(logs) + err for t in ("test-token", "tok-400")) and "SSL" in json.dumps(warn) + json.dumps(logs),
+              "[obs] the refused-certificate pass prints neither token anywhere (logs and stderr), and says why (an SSL error name)")
+        # The same, with the CA file missing: also a refusal, never an unverified request.
+        set_scenario(namespaces=NAMESPACES)
+        rc, logs, err = obs_run(KUBE_CA_FILE="/nonexistent/ca.crt")
+        reqs = requests_seen()
+        check(rc == 0 and not any(r["method"] == "GET" for r in reqs) and [h["tenant"] for h in hbs(reqs)] == ["_unknown"],
+              "[obs] a CA file that does not exist: the list is not read (no unverified fallback), only _unknown is reported")
         # Another selector and label from values reach the script.
         set_scenario(namespaces=[{"name": "n1", "labels": {"team": "x", "owner.id": "acme"}}, {"name": "n2", "labels": {"team": "y", "owner.id": "other"}}])
         rc, logs, err = obs_run(NS_SELECTOR="team=x", TENANT_LABEL="owner.id")

@@ -59,7 +59,7 @@ and the same re-send, per-window gateway totals alongside the attributed records
 only where there is data, `llm_cost_usd` (USD; the sum over all priced lines, attributed or not, with the records' validity
 rule and `TraceId`/`SpanId` dedupe) and `llm_unpriced_requests` (request; lines with model tokens and no usable price). An
 owner-less line is tenant `_unknown`. Then one pass heartbeat per tenant to `POST /v1/heartbeat`: `ok` only when `/v1/usage`
-(or nothing to send) and `/v1/observed` both answered 2xx, `degraded` when one did not, `unreachable` when ClickHouse could
+(or nothing to send) and `/v1/observed` both answered 2xx, `unreachable` (with a detail naming the failed call) when one did not or when ClickHouse could
 not be read; `observed_at` is the end of the newest complete window. After a 401 or 403 nothing more is sent. Tenants are the
 namespaces matching `tenants.namespaceSelector`, named by `tenants.userLabel`, plus `_unknown`. Details in
 [docs/llm-usage-writer.md](../../docs/llm-usage-writer.md).

@@ -153,16 +153,21 @@ windows and the same `lookbackWindows` re-send, so a window's `window_end` is id
    value of its label `tenants.userLabel` (default `krateo.io/tenant-user`), plus `_unknown`; a tenant with no usage is
    still reported. `observed_at` is the end of the newest complete window the pass read (data time, not the wall clock).
    - `ok` only when `/v1/usage` (or nothing to send) and `/v1/observed` both answered 2xx in this pass.
-   - `degraded` (with a detail) when one of them did not, after its retries.
-   - `unreachable` (with a detail) when ClickHouse could not be read; no observed rows are sent then.
+   - `unreachable`, with a detail naming the failed call (`POST /v1/usage` or `POST /v1/observed`), when one of them failed after its retries. showback accepts only `ok`, `unreachable`, `unauthorized`, `forbidden_kind`, `no_credential` and `never_observed`; the pass uses the first two.
+   - `unreachable` with its own detail when ClickHouse could not be read; no observed rows are sent then.
    - No heartbeat at all after a 401 or 403 from showback (the identity is refused; an error line is logged).
    - If the namespace list cannot be read, a warning is logged and only `_unknown` is reported.
 
 The tenant list is read from the Kubernetes API with the ServiceAccount, so the chart renders a ClusterRole and
-ClusterRoleBinding (`get`, `list` on `namespaces`) only when `observed.enabled`, and mounts a second projected token with
-the API's own audience (the showback token is never sent to the API, nor the API token to showback). The image has
-busybox `wget` and no `curl` or `jq`, so the namespace list is read with `wget` and the label value is cut out of the
-compact JSON; busybox `wget` does not verify the API server's certificate.
+ClusterRoleBinding (`get`, `list` on `namespaces`) only when `observed.enabled`, and mounts a second projected volume with
+the standard in-cluster layout: a token with the API's own audience, the `kube-root-ca.crt` ConfigMap's `ca.crt` and the
+namespace (the showback token is never sent to the API, nor the API token to showback). The list is read inside the
+existing image by `clickhouse local` with the `url()` table function: the server certificate is verified against `ca.crt`
+(`verificationMode` strict, no other CA is trusted), the selector is URL-encoded, and the tenant is
+`JSONExtractString(item, 'metadata', 'labels', <userLabel>)` of each item. The token, the API base, the selector and the label
+are typed query parameters; ClickHouse masks the `Authorization` header in its own error messages, and the script logs only the
+error code, its name and the HTTP status of a failed read, never ClickHouse's text. A failed read (including a certificate that
+does not verify) never stops the pass: `/v1/usage` has already been posted, and only the `_unknown` heartbeat is sent.
 
 Log lines in the pass's existing structured style: `observed rows sent` (rows, window range), `no observed rows`,
 `heartbeats sent` (count, failed, status, observed_at), and `warn`/`error` lines for retries, a failed list or a refused

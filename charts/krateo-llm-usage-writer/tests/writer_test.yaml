@@ -582,6 +582,44 @@ tests:
                 - serviceAccountToken:
                     expirationSeconds: 3600
                     path: token
+                - configMap:
+                    name: kube-root-ca.crt
+                    items:
+                      - key: ca.crt
+                        path: ca.crt
+                - downwardAPI:
+                    items:
+                      - path: namespace
+                        fieldRef:
+                          apiVersion: v1
+                          fieldPath: metadata.namespace
+  - it: observed on reads the namespace list with clickhouse local over verified TLS, never wget, and parses the JSON
+    set:
+      enabled: true
+      observed.enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'verificationMode>strict</verificationMode'
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'KUBE_CA_FILE:-/var/run/secrets/kubernetes.io/serviceaccount/ca.crt'
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: "JSONExtractString\\(i, 'metadata', 'labels', \\{lbl:String\\}\\)"
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'encodeURLComponent\(\{sel:String\}\)'
+      - notMatchRegex:
+          path: data["run.sh"]
+          pattern: 'wget[^\n]*(KUBE_API|namespaces)'
+      - notMatchRegex:
+          path: data["run.sh"]
+          pattern: 'degraded|not check|not verified'
+      - notMatchRegex:
+          path: data["run.sh"]
+          pattern: 'log [a-z]+ .*(\$_kt|ns\.err)'
   - it: observed on takes the selector and the label from values
     set:
       enabled: true

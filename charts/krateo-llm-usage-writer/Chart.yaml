@@ -58,10 +58,10 @@ type: application
 # /v1/usage POST, per-window gateway totals alongside the attributed records to showback's POST /v1/observed (per owner and window, only
 # where there is data: llm_cost_usd, the sum of every priced line of the gateways, attributed or not, with the usage records' validity rules and
 # TraceId/SpanId dedupe, and llm_unpriced_requests, the count of lines with model tokens and no usable price; an owner-less line is tenant
-# `_unknown`), and then one per-tenant pass heartbeat to POST /v1/heartbeat (status ok, degraded or unreachable; observed_at is the end of the
+# `_unknown`), and then one per-tenant pass heartbeat to POST /v1/heartbeat (status ok or unreachable, with a detail naming the failed call; observed_at is the end of the
 # newest complete window; none is sent when showback refuses the token). The tenant list comes from the namespaces matching the new value
 # `tenants.namespaceSelector` (name = label `tenants.userLabel`), plus `_unknown`: a ClusterRole and ClusterRoleBinding (get, list namespaces)
-# and a second projected token with the API's audience exist only when observed.enabled. The /v1/usage records are unchanged. New values keys: observed.enabled, tenants.namespaceSelector, tenants.userLabel.
+# and a second projected volume (token with the API's audience, ca.crt, namespace) exist only when observed.enabled; the list is read by clickhouse local over TLS verified against ca.crt, and a failed read never stops the pass.  The /v1/usage records are unchanged. New values keys: observed.enabled, tenants.namespaceSelector, tenants.userLabel.
 version: 0.2.0
 keywords:
   - llm

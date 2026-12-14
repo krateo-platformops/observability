@@ -95,13 +95,25 @@ spec:
               emptyDir:
                 sizeLimit: 16Mi
             {{- if .Values.observed.enabled }}
-            # The Kubernetes API's own token (default audience), for the namespace list only. It is a different token from the
-            # one above: showback never sees it and the API never sees the showback one.
+            # The standard in-cluster layout (token, ca.crt, namespace) for the namespace list only. The token has the API's own
+            # audience and is a different token from the one above: showback never sees it and the API never sees the showback
+            # one. ca.crt is what the API server's certificate is verified against.
             - name: kube-api-token
               projected:
                 sources:
                   - serviceAccountToken:
                       expirationSeconds: {{ .Values.showback.tokenExpirationSeconds }}
                       path: token
+                  - configMap:
+                      name: kube-root-ca.crt
+                      items:
+                        - key: ca.crt
+                          path: ca.crt
+                  - downwardAPI:
+                      items:
+                        - path: namespace
+                          fieldRef:
+                            apiVersion: v1
+                            fieldPath: metadata.namespace
             {{- end }}
 {{- end }}
