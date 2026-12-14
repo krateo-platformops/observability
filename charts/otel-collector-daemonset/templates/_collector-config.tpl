@@ -69,6 +69,9 @@ upstream rendered the ConfigMap.
        the copy upstream builds the config from. */}}
 {{- $gw := $ctx.Values.config.krateoGateway | default dict }}
 {{- $_ := unset $ctx.Values.config "krateoGateway" }}
+{{- /* config.extraOtlpLogSources is this chart's own key too: read it, take it out of the copy. */}}
+{{- $sources := $ctx.Values.config.extraOtlpLogSources | default list }}
+{{- $_ := unset $ctx.Values.config "extraOtlpLogSources" }}
 {{- $drops := include "otel-collector-daemonset.upstreamDefaultsNotRun" . | fromYamlArray }}
 {{- /* Pipelines first, so a receiver named only by a default pipeline left out here counts as
        unused; then receivers and extensions. */}}
@@ -136,6 +139,15 @@ upstream rendered the ConfigMap.
 {{- else }}
 {{- $base = include "opentelemetry-collector.deploymentConfig" $ctx }}
 {{- end }}
+{{- if $sources }}
+{{- if $gw.forwardOnly }}
+{{- fail "opentelemetry-collector.config.extraOtlpLogSources is set and krateoGateway.forwardOnly is true: a forward-only collector has no logs pipeline and no ClickHouse exporter. Clear one of them." }}
+{{- end }}
+{{- if eq $ctx.Values.mode "deployment" }}
+{{- fail "opentelemetry-collector.config.extraOtlpLogSources is set in child mode (mode: deployment): the child's logs/otlp-pods pipeline already writes every OTLP log that is not an audit record or the gateway's access log to otel_logs, so the list would write it twice. Clear the list." }}
+{{- end }}
+{{- $base = include "otel-collector-daemonset.withOtlpLogSources" (dict "config" $base "sources" $sources) }}
+{{- end }}
 {{- if and (not $gw.endpoint) $gw.runId }}
 {{- fail "opentelemetry-collector.config.krateoGateway.runId is set but krateoGateway.endpoint is empty: the run id is stamped only on what is forwarded to the gateway. Set the endpoint, or clear the run id." }}
 {{- end }}
@@ -144,6 +156,38 @@ upstream rendered the ConfigMap.
 {{- else }}
 {{- $base }}
 {{- end }}
+{{- end }}
+
+{{/*
+EXTRA OTLP LOG SOURCES (config.extraOtlpLogSources, a list of {serviceName, scopeName}), only while it is non-empty.
+logs/gateway and logs/audit each keep one class of the OTLP log stream and drop the rest, so a record from any other
+OTLP log producer (a session relay's billing records, say) reaches no table. This adds ONE pipeline,
+logs/otlp-sources: the same otlp receiver, the same processors as logs/gateway (`transform` stays: it carries the JWT
+redaction every log pipeline here has, and its other statements are inert for these records), filter/otlp-sources,
+and the same `clickhouse` exporter (otel_logs, 7 days).
+filter/otlp-sources DROPS a record unless its (resource service.name, instrumentation scope name) is one of the listed
+pairs. It also drops what logs/audit and logs/gateway keep (event.name audit; scope request or agentgateway.access
+with a `gateway` attribute), whatever the list says, so a record is never written twice: the three keep-sets are
+disjoint by construction, not by assumption about what a producer sends. Values are written with toJson, so a
+quote or backslash cannot leave the OTTL string (the schema pattern forbids them anyway).
+Empty or unset: this template is not called and the config is the one built before, byte for byte.
+*/}}
+{{- define "otel-collector-daemonset.withOtlpLogSources" -}}
+{{- $cfg := .config | fromYaml }}
+{{- if hasKey $cfg "Error" }}{{ fail (printf "extraOtlpLogSources: the collector config does not parse: %s" $cfg.Error) }}{{ end }}
+{{- $pairs := list }}
+{{- range $s := .sources }}
+  {{- $pairs = append $pairs (printf "(resource.attributes[\"service.name\"] == %s and instrumentation_scope.name == %s)" (toJson $s.serviceName) (toJson $s.scopeName)) }}
+{{- end }}
+{{- $processors := $cfg.processors | default dict }}
+{{- $_ := set $processors "filter/otlp-sources" (dict "error_mode" "ignore" "logs" (dict "log_record" (list
+      (printf "not (%s)" (join " or " $pairs))
+      "attributes[\"event.name\"] == \"audit\""
+      "(instrumentation_scope.name == \"request\" or instrumentation_scope.name == \"agentgateway.access\") and attributes[\"gateway\"] != nil"))) }}
+{{- $_ := set $cfg "processors" $processors }}
+{{- $pipelines := $cfg.service.pipelines | default dict }}
+{{- $_ := set $pipelines "logs/otlp-sources" (dict "receivers" (list "otlp") "processors" (list "memory_limiter" "k8sattributes" "transform" "filter/otlp-sources" "batch") "exporters" (list "clickhouse")) }}
+{{- toYaml $cfg }}
 {{- end }}
 
 {{/*

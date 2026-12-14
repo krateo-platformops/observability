@@ -217,6 +217,19 @@ opentelemetry-collector:
       # traces pipeline; the gateway takes metrics only. Needs endpoint; the log, host and node presets must be
       # off. false (default) = the child shape: its own ClickHouse writes plus the gateway pipeline.
       forwardOnly: false
+    # EXTRA OTLP LOG SOURCES (0.1.51). This chart's own key, like krateoGateway: a list of
+    # {serviceName, scopeName}. Unset or empty = off, and the render is exactly what it was without
+    # this key (no default is set here on purpose). Each OTLP log pipeline above keeps one class of
+    # record (logs/audit: event.name audit; logs/gateway: the agent gateway's access log), so an OTLP
+    # log from any other producer is dropped. Listing a producer's (resource service.name,
+    # instrumentation scope name) adds ONE pipeline, logs/otlp-sources, that writes those records to
+    # otel_logs (same exporter as logs/gateway; `transform` redaction included). It never takes an
+    # audit record or a gateway access-log record, whatever is listed, so nothing is written twice.
+    # Not valid with krateoGateway.forwardOnly, nor in child mode (logs/otlp-pods covers it there).
+    # Example (a session relay's billing records):
+    #   extraOtlpLogSources:
+    #     - serviceName: krateo-llm-relay
+    #       scopeName: krateo.llm.relay
     # Receivers that listen: otlp only (upstream's default, deep-merged in), on ports otlp and
     # otlp-http above. A receiver added here that listens needs its port enabled there.
     receivers:

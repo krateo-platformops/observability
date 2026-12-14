@@ -27,6 +27,13 @@ logs/otlp-pods takes what logs/audit and logs/gateway do not, and the plain slog
 daemonset sends nowhere, must each land in otel_logs exactly once, while the audit and gateway
 records land only where they did.
 
+Extra sources (otel-collector-daemonset 0.1.51, tests/fixtures/collector-otlp-sources-values.yaml) are run
+too: with opentelemetry-collector.config.extraOtlpLogSources listing a session relay's pair (krateo-llm-relay,
+krateo.llm.relay) and, as a trap, ("x", agentgateway.access), pipeline logs/otlp-sources keeps the listed
+pairs and writes each to otel_logs exactly once. An unlisted scope, a listed service under another scope and
+a plain slog record land nowhere; a real gateway access log, even from the trap pair, and an audit record from
+a listed pair land only where logs/gateway and logs/audit put them, never a second time.
+
 Run: python3 tests/otlp-log-routing-docker.py [repo-root]
 Needs docker and helm. Exit 0 = all passed.
 """
@@ -53,6 +60,7 @@ from vendored import require as require_vendored
 CHART = "charts/otel-collector-daemonset"
 PIPES = ["logs/audit", "logs/gateway"]
 CHILD_VALUES = "tests/fixtures/collector-child-values.yaml"
+SOURCES_VALUES = "tests/fixtures/collector-otlp-sources-values.yaml"
 FAILS = []
 
 
@@ -66,9 +74,11 @@ def sh(*args, check=True, **kw):
     return subprocess.run(list(args), check=check, capture_output=True, text=True, **kw)
 
 
-def render(root, child):
+def render(root, child, values_file=None):
     require_vendored(str(root / CHART))
     values = ["-f", str(root / CHILD_VALUES)] if child else []
+    if values_file:
+        values = ["-f", str(root / values_file)]
     out = sh("helm", "template", "route", str(root / CHART), "-n", "krateo-system", *values).stdout
     docs = [d for d in yaml.safe_load_all(out) if d]
     cm = next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))
@@ -195,13 +205,38 @@ def read_full(path, tid):
     return None
 
 
-def run(root, child):
-    print("--- " + ("child (deployment)" if child else "parent (daemonset)"))
-    relay, image = render(root, child)
-    cfg = test_config(relay, PIPES + (["logs/otlp-pods"] if child else []))
+def source_cases(root):
+    """Cases for the extra-sources run: (tid, request, want)."""
+    cp = "github.com/krateo-platformops/core-provider"
+    relay_ok = wrap("krateo-llm-relay", "krateo.llm.relay", slog_record("relay-listed", "session interval"))
+    # A listed pair that is also an audit record: logs/audit has it; the extra pipeline must not.
+    audit_rec = audit_record("relay-listed-audit", True)
+    return [
+        ("relay-listed", relay_ok, "logs"),
+        ("relay-other-scope", wrap("krateo-llm-relay", "some.other.scope", slog_record("relay-other-scope", "x")), None),
+        ("other-service-listed-scope", wrap("some-service", "krateo.llm.relay", slog_record("other-service-listed-scope", "x")), None),
+        ("plain-slog", wrap("core-provider", cp, slog_record("plain-slog", "reconciling")), None),
+        ("relay-listed-audit", wrap("krateo-llm-relay", "krateo.llm.relay", audit_rec), "audit"),
+        ("gateway-access-log", gateway_record(root, "gateway-access-log"), "logs"),
+        ("gateway-access-log-1.6", convert_request(gateway_record(root, "gateway-access-log-1.6")), "logs"),
+        # The trap pair ("x", agentgateway.access) is listed. A gateway record sent under service x and
+        # that scope matches logs/gateway AND the listed pair: it must still be written once.
+        ("trap-gateway-record", wrap("x", SCOPE_V16, {**slog_record("trap-gateway-record", "GET /v1"),
+                                     "attributes": [kv("t", "trap-gateway-record"), kv("gateway", "gw")]}), "logs"),
+        # Same pair without the `gateway` field is not an access log: it is a listed source and is kept once.
+        ("trap-pair-no-gateway", wrap("x", SCOPE_V16, slog_record("trap-pair-no-gateway", "other")), "logs"),
+    ]
+
+
+def run(root, child, sources=False):
+    print("--- " + ("extra sources (daemonset)" if sources else "child (deployment)" if child else "parent (daemonset)"))
+    relay, image = render(root, child, SOURCES_VALUES if sources else None)
+    cfg = test_config(relay, PIPES + (["logs/otlp-pods"] if child else []) + (["logs/otlp-sources"] if sources else []))
     # In a child the records the daemonset sends nowhere (pods' own logs come by filelog there) land
     # in otel_logs, once. Audit and gateway records are unchanged.
     cases = [(t, r, want or ("logs" if child else None)) for t, r, want in build_cases(root)]
+    if sources:
+        cases = source_cases(root)
     work = pathlib.Path(tempfile.mkdtemp(prefix="otlproute-"))
     os.chmod(work, 0o755)
     (work / "out").mkdir(); os.chmod(work / "out", 0o777)
@@ -233,9 +268,12 @@ def run(root, child):
         for tid, _, want in cases:
             got = [d for d, out in (("audit", audit), ("logs", logs)) if tid in out]
             check(got == ([want] if want else []), f"{tid}: lands in {got or 'neither table'}, want {want or 'neither table'}")
+            check(audit.count(tid) + logs.count(tid) == (1 if want else 0), f"{tid}: written {audit.count(tid) + logs.count(tid)} time(s) in all")
         check(len(audit) == sum(1 for c in cases if c[2] == "audit"), f"krateo_audit got exactly the audit records ({len(audit)})")
         check(len(logs) == sum(1 for c in cases if c[2] == "logs"),
               f"otel_logs got exactly the records meant for it ({len(logs)}: " + ("gateway and app logs, each once" if child else "gateway") + ")")
+        if sources:
+            return
         new = read_full(work / "out" / "logs.jsonl", "gateway-access-log-1.6")
         check(new is not None and new[0] == SCOPE_V16 and "client.address" in new[1] and "http.request.method" in new[1]
               and "src.addr" not in new[1] and "http.method" not in new[1],
@@ -252,6 +290,7 @@ def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     for child in (False, True):
         run(root, child)
+    run(root, False, sources=True)
     print(f"\n{len(FAILS)} failed")
     sys.exit(1 if FAILS else 0)
 
