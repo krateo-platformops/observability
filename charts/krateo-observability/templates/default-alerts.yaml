@@ -145,6 +145,9 @@ spec:
   threshold: {{ if eq (float64 $t) (float64 (int64 $t)) }}{{ int64 $t }}{{ else }}{{ float64 $t }}{{ end }}
   thresholdType: {{ .thresholdType }}
   interval: {{ .interval }}
+  {{- with .severity }}
+  severity: {{ . }}
+  {{- end }}
   {{- with .description }}
   description: {{ . | quote }}
   {{- end }}

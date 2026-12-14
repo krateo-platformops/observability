@@ -283,6 +283,12 @@ defaultAlerts:
   # default alert's or is listed twice.
   extraAlerts: []
 
+  # severity (optional, an extraAlerts item may set it too): Critical | High | Medium | Low, copied to the Alert's
+  # spec.severity and from there to the incidents it opens (alert-provider's Alert CRD, no default). Critical is a
+  # user-facing outage or data/billing loss in progress; High a degradation, or a risk that becomes an outage
+  # without action; Medium needs attention within a day; Low is informational or hygiene. Every default below
+  # carries one, with its reason on the line above; an entry without one renders no spec.severity.
+
   # disabled: names of default alerts (entries of `alerts`) to leave out. The render FAILS when a
   # name matches no default alert, so a typo cannot pass for a suppressed alert. It applies to the
   # defaults only: naming an extraAlerts entry here fails too, drop that entry from extraAlerts.
@@ -355,6 +361,8 @@ defaultAlerts:
   # docs/alerts.md has the adoption step.
   alerts:
     - name: sre-pod-crashloop
+      # a container is crash-looping, so part of a workload is down or flapping.
+      severity: High
       tier: core
       displayName: Pod crash-looping
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') = 'BackOff' AND positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'restarting failed container') > 0
@@ -363,6 +371,8 @@ defaultAlerts:
       interval: 5m
       description: A container keeps crashing and Kubernetes keeps restarting it.
     - name: sre-pod-oomkilled
+      # a container is killed at its memory limit and restarts, a degradation that repeats.
+      severity: High
       tier: core
       displayName: Pod killed for memory
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND (JSONExtractString(Body, 'object', 'reason') = 'OOMKilling' OR positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'oomkill') > 0)
@@ -371,6 +381,8 @@ defaultAlerts:
       interval: 5m
       description: A container was stopped because it used more memory than its limit allows.
     - name: sre-image-pull-failure
+      # the pod cannot start at all until the image or its credentials are fixed.
+      severity: High
       tier: core
       displayName: Image pull failing
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('Failed', 'ErrImagePull', 'ImagePullBackOff') AND positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'pull image') > 0
@@ -379,6 +391,8 @@ defaultAlerts:
       interval: 5m
       description: A pod cannot download its container image, usually because of a wrong tag or expired registry credentials.
     - name: sre-pod-unschedulable
+      # the pod cannot run anywhere, so the capacity or placement it needs is missing.
+      severity: High
       tier: core
       displayName: Pod cannot be scheduled
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') = 'FailedScheduling'
@@ -387,6 +401,8 @@ defaultAlerts:
       interval: 15m
       description: A pod is waiting because no node has room for it or meets its requirements.
     - name: sre-pod-evicted
+      # Kubernetes reschedules the pod; the node pressure behind it is caught by sre-node-resource-pressure.
+      severity: Medium
       tier: core
       displayName: Pod evicted
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('Evicted', 'EvictionThresholdMet')
@@ -395,6 +411,8 @@ defaultAlerts:
       interval: 5m
       description: A pod was removed from its node because the node ran short of memory or disk.
     - name: sre-pod-sandbox-failure
+      # often transient and retried by the kubelet; needs a look within a day if it persists.
+      severity: Medium
       tier: core
       displayName: Pod sandbox / lifecycle failure
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('FailedCreatePodSandBox', 'FailedKillPod', 'FailedSync')
@@ -409,6 +427,8 @@ defaultAlerts:
     # one a short dip during a roll or a node event. Liveness and startup probes stay here, because
     # a failing liveness probe restarts the container and shows no lasting unreadiness.
     - name: sre-probe-failing
+      # restarts from a failing probe, bounded by the 3+ repeats the rule requires; escalates through crash-loop.
+      severity: Medium
       tier: core
       displayName: Liveness or startup probe failing
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') = 'Unhealthy' AND JSONExtractInt(Body, 'object', 'count') >= 3 AND NOT startsWith(JSONExtractString(Body, 'object', 'message'), 'Readiness probe')
@@ -424,6 +444,8 @@ defaultAlerts:
     # for good, 895 such 5-minute runs in 7 days before 0.3.15). In the 7 days to 2026-11-09 on
     # a production cluster it would have fired once: the CMP team's deliberate readiness test.
     - name: sre-container-not-ready
+      # a container out of the service endpoints for 5 minutes is traffic it is not serving.
+      severity: High
       tier: core
       displayName: Container not ready for 5 minutes
       metricRef: k8s-container-ready
@@ -438,6 +460,8 @@ defaultAlerts:
       interval: 1m
       description: A container has failed its readiness check for 5 minutes, so it is not receiving traffic.
     - name: sre-job-failed
+      # the work of one Job did not run; retried or fixed within a day.
+      severity: Medium
       tier: core
       displayName: Job or CronJob failed
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('BackoffLimitExceeded', 'JobFailed', 'FailedCreate')
@@ -446,6 +470,8 @@ defaultAlerts:
       interval: 15m
       description: A Job or CronJob failed, so the work it runs did not happen.
     - name: sre-volume-attach-failure
+      # a pod waits on a volume; below High because the same pod shows up as unschedulable or not ready when it matters.
+      severity: Medium
       tier: core
       displayName: Volume mount or attach failing
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('FailedMount', 'FailedAttachVolume') AND JSONExtractString(Body, 'object', 'involvedObject', 'namespace') != 'krateo-incident-checks'
@@ -454,6 +480,8 @@ defaultAlerts:
       interval: 15m
       description: A pod cannot mount one of its volumes.
     - name: sre-pvc-provisioning-failure
+      # new storage cannot be provisioned; existing workloads keep running.
+      severity: Medium
       tier: core
       displayName: PersistentVolume provisioning failed
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('ProvisioningFailed', 'FailedBinding')
@@ -462,6 +490,8 @@ defaultAlerts:
       interval: 15m
       description: Kubernetes cannot create or find the storage a volume claim asks for.
     - name: sre-node-not-ready
+      # a node is down or out of rotation, so its pods are lost or unschedulable.
+      severity: High
       tier: core
       displayName: Node not ready
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('NodeNotReady', 'NodeNotSchedulable', 'Rebooted')
@@ -470,6 +500,8 @@ defaultAlerts:
       interval: 5m
       description: A node went down, rebooted or stopped accepting new pods.
     - name: sre-node-resource-pressure
+      # disk, memory or PID pressure becomes evictions and an outage without action.
+      severity: High
       tier: core
       displayName: Node under resource pressure
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('NodeHasDiskPressure', 'NodeHasInsufficientMemory', 'NodeHasInsufficientPID', 'FreeDiskSpaceFailed', 'ImageGCFailed')
@@ -478,6 +510,8 @@ defaultAlerts:
       interval: 5m
       description: A node is running low on disk, memory or process IDs.
     - name: sre-node-preempted
+      # the provider reclaims a spot node on its own schedule and Kubernetes reschedules; informational.
+      severity: Low
       tier: core
       displayName: Node preempted or scheduled for termination
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('Preempting', 'Preempted', 'TerminationScheduled')
@@ -486,6 +520,8 @@ defaultAlerts:
       interval: 5m
       description: The cloud provider is taking back a spot or preemptible node.
     - name: sre-loadbalancer-failure
+      # a service cannot get or change its cloud load balancer, so traffic cannot reach it.
+      severity: High
       tier: core
       displayName: LoadBalancer reconciliation failing
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('SyncLoadBalancerFailed', 'CreatingLoadBalancerFailed', 'DeleteLoadBalancerFailed')
@@ -494,6 +530,8 @@ defaultAlerts:
       interval: 15m
       description: Kubernetes cannot create, update or delete a cloud load balancer.
     - name: sre-telemetry-pipeline-stalled
+      # ingestion has stopped, so telemetry is being lost and the other alerts are blind.
+      severity: Critical
       tier: core
       displayName: Telemetry pipeline stalled
       where: ''
@@ -513,6 +551,8 @@ defaultAlerts:
     # A below alert also fires when these rows stop arriving for any reason, the log pipeline included;
     # sre-telemetry-pipeline-stalled fires with it then, and the runbook says how to tell them apart.
     - name: sre-alert-provider-stalled
+      # no Alert is evaluated while it holds, which blinds every other rule; not Critical, as no user-facing service or data is lost by it.
+      severity: High
       tier: core
       signal: containerLogs
       displayName: Alert provider stopped evaluating
@@ -558,6 +598,8 @@ defaultAlerts:
     # hack/check-cd-ready-reasons.py, so a renamed key fails CI. The subquery names the table
     # unqualified (`otel_logs`), as the stuck alert's does.
     - name: sre-krateo-composition-reconcile-error
+      # controllers fail to reconcile while resources still show Ready; needs attention within a day.
+      severity: Medium
       tier: core
       signal: containerLogs
       displayName: Krateo — controller reconcile errors
@@ -573,6 +615,8 @@ defaultAlerts:
     # alert cannot groupBy (CRD rule `!has(self.groupBy) || has(self.metricRef)`), so it is one series; the
     # stuck resource is named by the runbook's query over the event rows.
     - name: sre-krateo-composition-observe-failure
+      # a composition is not reconciled against its external resource; fix within a day.
+      severity: Medium
       tier: core
       displayName: Krateo — composition cannot be observed
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') = 'CannotObserveExternalResource'
@@ -582,6 +626,8 @@ defaultAlerts:
       description: A composition's controller cannot observe the external resource it manages, so the composition is not being reconciled even if it still shows Ready. The runbook names the composition.
       runbook: "1. Name the stuck resource, without the message: SELECT JSONExtractString(Body, 'object', 'involvedObject', 'kind') AS kind, JSONExtractString(Body, 'object', 'involvedObject', 'namespace') AS namespace, JSONExtractString(Body, 'object', 'involvedObject', 'name') AS name, count() AS events FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') = 'CannotObserveExternalResource' AND Timestamp > now() - INTERVAL 15 MINUTE GROUP BY kind, namespace, name ORDER BY events DESC. 2. Read the composition: kubectl get KIND NAME -n NAMESPACE -o yaml, and take status.conditions (Ready and Synced, their reasons and messages). 3. Read the log of its composition controller (the dynamic controller Deployment for that composition kind, in the namespace of the composition definition) for that name. 4. If the composition's own conditions point at the provider, sre-krateo-provider-connection-failure may be firing too."
     - name: sre-krateo-provider-connection-failure
+      # a provider cannot reach its system, often expired credentials; fix within a day, before changes are needed.
+      severity: Medium
       tier: core
       displayName: Krateo — provider cannot reach its target
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') = 'CannotConnectToProvider'
@@ -645,6 +691,8 @@ defaultAlerts:
     # (CRD rule `!has(self.groupBy) || has(self.metricRef)`), so this is one series and its rows name
     # the definition (the runbook's query lists them). On a production cluster on 2026-11-28 all 79 are Ready=True.
     - name: sre-krateo-definition-not-ready
+      # a CompositionDefinition is not Ready for a reason outside start-up, so its compositions cannot be created or updated.
+      severity: High
       tier: core
       displayName: Krateo — CompositionDefinition not Ready
       where: ResourceAttributes['telemetry.source'] = 'k8s-objects' AND LogAttributes['k8s.resource.name'] = 'compositiondefinitions' AND %NOT_PAUSED% AND arrayExists(c -> JSONExtractString(c, 'type') = 'Ready' AND JSONExtractString(c, 'status') != 'True' AND (JSONExtractString(c, 'status'), JSONExtractString(c, 'reason')) NOT IN (('False', 'Creating'), ('False', 'Deleting'), ('Unknown', 'NotObserved')), JSONExtractArrayRaw(Body, 'status', 'conditions'))
@@ -669,6 +717,8 @@ defaultAlerts:
     # subquery needs the table unqualified, as `otel_logs`, which the default database resolves.
     # threshold 1: the rows that count are already the held ones, 3 per 15 minutes each.
     - name: sre-krateo-definition-stuck-converging
+      # a spec change older than 30 minutes is not acted on; the old version keeps serving.
+      severity: Medium
       tier: core
       displayName: Krateo — CompositionDefinition not converging
       where: ResourceAttributes['telemetry.source'] = 'k8s-objects' AND LogAttributes['k8s.resource.name'] = 'compositiondefinitions' AND %NOT_PAUSED% AND JSONHas(Body, 'status', 'observedGeneration') AND JSONExtractInt(Body, 'metadata', 'generation') != JSONExtractInt(Body, 'status', 'observedGeneration') AND (JSONExtractString(Body, 'metadata', 'namespace'), JSONExtractString(Body, 'metadata', 'name')) IN (SELECT JSONExtractString(Body, 'metadata', 'namespace'), JSONExtractString(Body, 'metadata', 'name') FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = 'k8s-objects' AND LogAttributes['k8s.resource.name'] = 'compositiondefinitions' AND %NOT_PAUSED% AND Timestamp >= now() - INTERVAL 35 MINUTE GROUP BY JSONExtractString(Body, 'metadata', 'namespace'), JSONExtractString(Body, 'metadata', 'name') HAVING countIf(JSONHas(Body, 'status', 'observedGeneration') AND JSONExtractInt(Body, 'metadata', 'generation') != JSONExtractInt(Body, 'status', 'observedGeneration')) >= 6 AND countIf(JSONHas(Body, 'status', 'observedGeneration') AND JSONExtractInt(Body, 'metadata', 'generation') = JSONExtractInt(Body, 'status', 'observedGeneration')) = 0)
@@ -691,6 +741,8 @@ defaultAlerts:
     # that is then edited is counted by neither for the few pulls until the stuck alert's 25 minutes.
     # One row per pull is old enough, so threshold 1: the age is already the filter.
     - name: sre-krateo-definition-converging-too-long
+      # a definition stays creating or deleting past its bound; the existing one keeps serving.
+      severity: Medium
       tier: core
       displayName: Krateo — CompositionDefinition converging too long
       withConvergenceBounds: true
@@ -732,6 +784,8 @@ defaultAlerts:
     # leaves empty windows, which restart the count. Replayed in tests/vendor-5xx-alert-docker.py.
     # Needs alert-provider 0.2.69 (runbook; consecutiveWindows on a log alert since 0.2.64).
     - name: sre-rest-controller-vendor-5xx
+      # a vendor API answers 5xx to a generated controller; the cause is on the vendor's side.
+      severity: Medium
       tier: core
       signal: containerLogs
       displayName: Krateo — vendor API failing with 5xx
@@ -755,6 +809,8 @@ defaultAlerts:
     # window: the 500s reach 4 and go PENDING, which notifies nothing. Replayed, with one resource
     # failing for 75 and 45 minutes, jittered and intermittent, in tests/vendor-5xx-alert-docker.py.
     - name: sre-rest-controller-vendor-5xx-persistent
+      # the same vendor failure held for an hour; still the vendor's side, so no higher than the burst rule.
+      severity: Medium
       tier: core
       signal: containerLogs
       displayName: Krateo — vendor API failing with 5xx for an hour
@@ -766,6 +822,8 @@ defaultAlerts:
       description: "Resources managed by a generated REST controller have been failing for an hour because the vendor's API answers with a 5xx error, even if only one resource is affected; the incident names the controller."
       runbook: "1. Name the kind, the status and how many resources, without printing the error text, which can carry the vendor's identifiers: SELECT ServiceName AS controller, JSONExtractString(Body, 'kind') AS kind, extract(JSONExtractString(Body, 'err'), 'status(?: code)?: (5[0-9][0-9])') AS status, count() AS failures, uniqExact(JSONExtractString(Body, 'name')) AS resources, min(Timestamp) AS first, max(Timestamp) AS last FROM default.otel_logs WHERE Timestamp > now() - INTERVAL 2 HOUR AND JSONExtractString(Body, 'service') = 'rest-dynamic-controller' AND JSONExtractString(Body, 'msg') = 'Cannot observe external resource' AND match(JSONExtractString(Body, 'err'), 'status( code)?: 5[0-9][0-9]') GROUP BY ALL ORDER BY failures DESC. Report it as '<kind>: vendor <status>, <resources> resources, since <first>'. Do not select err or vendorResponse. 2. If sre-rest-controller-vendor-5xx is firing too, it is the same outage: work it there. 3. One or a few resources failing while others of the same kind succeed is usually that resource's endpoint or object on the vendor side. Compare a failing resource with a working one of the same kind (status.conditions, and the spec fields that form the request path) and check the vendor's status page for that API. 4. A 5xx is the vendor's side. The controller retries on every resync and the resource recovers when the vendor does. Restarting the controller, rotating credentials or recreating the resource does not change the vendor's answer. 5. If the vendor reports healthy and it persists, report the failing endpoint to the vendor."
     - name: sre-app-panic
+      # an application crashed on an unhandled error.
+      severity: High
       tier: core
       signal: containerLogs
       displayName: Application panic or unhandled traceback
@@ -775,6 +833,8 @@ defaultAlerts:
       interval: 15m
       description: An application crashed on an unhandled error.
     - name: sre-app-out-of-memory
+      # an application ran out of memory, a degradation that becomes an outage.
+      severity: High
       tier: core
       signal: containerLogs
       displayName: Out-of-memory reported by an application
@@ -797,6 +857,8 @@ defaultAlerts:
     # (2,767 rows in 7 days, all from netd). Only a row from ServiceName netd, from netlink_metrics.go, holding "pods are:" is
     # excluded; a real x509 error netd logged itself, or the same words from any other service, still counts.
     - name: sre-certificate-expiry-warning
+      # an expiring or untrusted certificate becomes an outage only when it lapses; fix within a day.
+      severity: Medium
       tier: core
       signal: containerLogs
       displayName: Certificate expiry or TLS verification failure
@@ -819,6 +881,8 @@ defaultAlerts:
     # to leak: agents pass `--token eyJ...` on every kubectl call, and a token in HyperDX's own logs
     # is still a token in the store. Measured with no exclusions: 0 rows over 7 days on a production cluster.
     - name: sre-jwt-in-telemetry
+      # a leaked access token must be rotated and the logging fixed; not Critical, as no outage or data loss is in progress.
+      severity: High
       tier: core
       # A firing means a token got past both collectors. Its incident goes to a person: no RCA,
       # so no agent reads the row. Needs alert-provider 0.2.61; older ones ignore the label.
@@ -835,6 +899,8 @@ defaultAlerts:
     # delete http.header.Authorization and redact the rest, so this is the check for a token that
     # got past them. Needs alert-provider 0.2.62, which adds `source`; an older one refuses the field.
     - name: sre-jwt-in-traces
+      # a leaked access token in traces must be rotated and the redaction fixed; same level as the log variant.
+      severity: High
       tier: core
       metadataLabels:
         observability.krateo.io/analysis: human
@@ -854,6 +920,8 @@ defaultAlerts:
     # Authorization header into spans when tracing is on. 0 rows on a production cluster in the 7 days to
     # 2026-11-09. Human-only, like the JWT detectors: no agent reads the leaked span.
     - name: sre-credential-header-in-traces
+      # a credential header got past redaction; rotate it and fix the redaction; same level as the other leak rules.
+      severity: High
       tier: core
       metadataLabels:
         observability.krateo.io/analysis: human
@@ -873,6 +941,8 @@ defaultAlerts:
     # a production cluster on 2026-11-10: 16 lines at the 0.8.0 roll = 16 Incidents with ChecksUnknown=True.
     # Decision: Diego 2026-11-10 (ChecksUnknown only, not "Open too long").
     - name: sre-incident-checks-unknown
+      # an incident cannot move on by itself and waits for a person; needs attention within a day.
+      severity: Medium
       tier: core
       signal: containerLogs
       metadataLabels:
@@ -908,6 +978,8 @@ defaultAlerts:
     # (a truly full disk reports ~0). Cost: a sudden fill is seen up to one window (15m) later,
     # once the last sample above 3 GiB has left the window.
     - name: sre-clickhouse-disk-headroom
+      # the telemetry database's disk is about to fill, which stops ingestion.
+      severity: Critical
       tier: core
       displayName: ClickHouse disk below 20% free
       metricRef: clickhouse-disk-available
@@ -930,6 +1002,8 @@ defaultAlerts:
     # so the relay exports dropped = 0 at start (docs/alerts.md).
     # groupBy is not offered for increase, so the compared value is the sum over the relay's replicas.
     - name: sre-session-relay-metering-dropped
+      # billing records are being lost.
+      severity: Critical
       tier: core
       displayName: Session relay lost billing records
       metricRef: relay-metering-dropped
@@ -942,6 +1016,8 @@ defaultAlerts:
       description: "The session relay failed to export, or dropped, at least one billing record in the last 15 minutes (its drop counter rose). Session time in those records is not billed. A window with no points does not fire it."
       runbook: "1. This is unbilled session time, so act while the relay is still holding records. 2. Read the session relay's log for export errors (kubectl logs on its Deployment, last 30 minutes) and check the telemetry collector it exports to: Ready, restarts, OOMKilled, and sre-telemetry-pipeline-stalled, which fires when the whole pipeline is down. 3. The amount lost is bounded by the number of dropped records times the relay's export interval (60 s), so the counter's increase in the last window is the size of the gap to bill by hand if it is not recovered. 4. The alert clears once a full window passes with no further drop; a collector that comes back does not give the dropped records back. 5. It does not see drops recorded before the relay's first export after a restart: after a restart or a pod replacement, read the log for the lines of that first minute."
     - name: sre-session-relay-creditstate-missing
+      # without credit state a suspension cannot be enforced; billing is not lost yet.
+      severity: High
       tier: core
       displayName: Session relay lost its credit state
       metricRef: relay-creditstate-missing
@@ -954,6 +1030,8 @@ defaultAlerts:
       description: "The session relay reported that the credit-state ConfigMap it had read has vanished (the highest reading in the last 15 minutes is 1). With no credit state a suspension cannot be enforced. A window with no points does not fire it."
       runbook: "1. Check that the credit-state ConfigMap exists in the relay's namespace (kubectl get configmap -n NAMESPACE), and who deleted it (the apiserver audit log, or the release that owns it). 2. Recreate it from its owner, the component that writes the credit state, not by hand: a hand-written one is overwritten on that owner's next pass. 3. The relay clears the reading on its next export after it reads the ConfigMap again; the alert clears when the whole window is back to 0, up to 15 minutes later. 4. Until then no owner can be suspended."
     - name: sre-session-relay-creditstate-corrupt
+      # an owner whose entry is corrupt cannot be suspended or credited correctly; a risk that grows without action.
+      severity: High
       tier: core
       displayName: Session relay credit state has corrupt entries
       metricRef: relay-creditstate-corrupt-entries
@@ -972,6 +1050,8 @@ defaultAlerts:
     # mask an unhealthy one and a startup blip of seconds gives a minimum of 0. missing and corrupt_entries start at 0
     # and become non-zero only on a real condition, so they keep max over 15 minutes.
     - name: sre-session-relay-creditstate-unhealthy
+      # a relay pod is refusing new sessions, a user-facing outage in progress.
+      severity: Critical
       tier: core
       displayName: Session relay refuses new sessions (credit state unhealthy)
       metricRef: relay-creditstate-unhealthy
@@ -993,6 +1073,8 @@ defaultAlerts:
     # window IS the signal here: with the gate off the alert is not rendered at all (`gate: sessionRelay`). Not
     # signal: containerLogs: the record arrives over OTLP, not from filelog.
     - name: sre-session-relay-silent
+      # the relay sends no heartbeat, so it is down or cannot report, and session billing stops.
+      severity: Critical
       tier: core
       gate: sessionRelay
       displayName: Session relay went silent
@@ -1015,6 +1097,8 @@ defaultAlerts:
     # transform/slo-error processor, ahead of the spanmetrics connector, sets "true" when http.response.status_code >= 500,
     # or when there is no status code and the span status is ERROR, otherwise "false".
     - name: cmp-slo-api-p95
+      # the latency objective is missed over 1h; users are slower, not blocked.
+      severity: Medium
       tier: core
       displayName: API p95 latency above its objective
       metricRef: slo-span-duration
@@ -1028,6 +1112,8 @@ defaultAlerts:
     # The failing share: the 5xx-or-no-response calls (krateo.sli.error "true") over all of
     # snowplow's calls. A 4xx is not a failure.
     - name: cmp-slo-api-error-ratio
+      # users are getting failed requests above the objective over 1h.
+      severity: High
       tier: core
       displayName: API error share above its objective
       metricRef: slo-span-calls
@@ -1045,6 +1131,8 @@ defaultAlerts:
     # Any span-metrics row folded into the connector's cardinality overflow: the two SLIs above would
     # under-count without going NO DATA. Needs no target.
     - name: cmp-slo-metrics-overflow
+      # the SLI metrics under-count until the cap is raised; hygiene of the measurement, not of the service.
+      severity: Low
       tier: core
       displayName: SLI span metrics hit their cardinality cap (SLIs unreliable)
       metricRef: slo-span-calls
@@ -1063,6 +1151,8 @@ defaultAlerts:
     # user's request): the other origins are snowplow's own background work, refused for identities that
     # legitimately lack access.
     - name: sre-rbac-denied-burst
+      # a burst of permission-denied responses, mostly users or tools hitting a boundary; informational.
+      severity: Low
       tier: extended
       signal: containerLogs
       displayName: Users are being denied access
@@ -1079,6 +1169,8 @@ defaultAlerts:
     # stale service-account token. Needs snowplow 1.12.91 (krateo.io/requires-snowplow); before it no line has
     # deny_by and the rule counts 0. The lines carry no error text, only msg_sha256, and the runbook prints none.
     - name: sre-snowplow-credential-refused
+      # the Kubernetes API refuses snowplow's own account on background work; a missing permission to fix within a day.
+      severity: Medium
       tier: extended
       signal: containerLogs
       displayName: Snowplow's own credential was refused
@@ -1094,6 +1186,8 @@ defaultAlerts:
     # snowplow release that writes `err` this way (1.12.88 or later, krateo.io/requires-snowplow); before it
     # the arm matches nothing.
     - name: sre-upstream-timeouts
+      # calls between services time out more than usual; a baseline-relative signal to look at within a day.
+      severity: Medium
       tier: extended
       signal: containerLogs
       displayName: Upstream timeouts elevated
@@ -1103,6 +1197,8 @@ defaultAlerts:
       interval: 15m
       description: Calls between services are timing out or being refused more than usual.
     - name: sre-volume-resize-issue
+      # a resize waiting for a restart or stuck; the volume keeps working.
+      severity: Low
       tier: extended
       displayName: Volume resize pending or failed
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('FileSystemResizeRequired', 'VolumeResizeFailed', 'ExternalExpanding')
@@ -1111,6 +1207,8 @@ defaultAlerts:
       interval: 1h
       description: A volume resize is stuck or waiting for a pod restart.
     - name: sre-krateo-external-resource-failure
+      # providers fail on their external resources far above normal; a baseline-relative signal.
+      severity: Medium
       tier: extended
       displayName: Krateo — external resource operations failing
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') LIKE 'Cannot%ExternalResource'
@@ -1125,6 +1223,8 @@ defaultAlerts:
     # composition cleanup (17 PullRequest children per BuilderPublish) would read as a warning burst.
     # The events stay visible in the portal's per-composition events view, whose /events handler is not filtered.
     - name: sre-kubernetes-warning-burst
+      # far more warnings than usual; a pointer to look, not an incident by itself.
+      severity: Low
       tier: extended
       displayName: Kubernetes warning events elevated
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'type') = 'Warning' AND JSONExtractString(Body, 'object', 'reason') NOT IN ('DeleteNotDeclared', 'KeptExistenceUnanswerable')
@@ -1136,6 +1236,8 @@ defaultAlerts:
     # days had 718 events; an idle child Krateo without CronJobs had 36 in 28 minutes, 32 of them from one
     # looping composition, so without it an idle cluster would fire this with nothing wrong. A row count below 1 is an empty window, which HyperDX does fire on.
     - name: sre-kubernetes-events-missing
+      # no event has been stored for 30 minutes, so every event-based alert is blind.
+      severity: Medium
       tier: extended
       displayName: Kubernetes events stopped arriving
       where: ResourceAttributes['telemetry.source'] = 'k8s-events'

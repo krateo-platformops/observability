@@ -121,6 +121,27 @@ def main():
     check(helm(root, *js("extraAlerts", [{"name": "x-short"}])).returncode != 0, "an extra missing required fields is rejected by the schema")
     check(helm(root, *js("disabled", [victim, victim])).returncode != 0, "a duplicated disabled name is rejected by the schema")
 
+    print("\n== 6. severity")
+    levels = ("Critical", "High", "Medium", "Low")
+    every = alerts(root, "--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true")
+    check(len(every) == len(da["alerts"]), f"every defaultAlerts.alerts entry renders with extended and sessionRelay on ({len(every)})")
+    bad = sorted(n for n, d in every.items() if d["spec"].get("severity") not in levels)
+    check(not bad, f"every default alert renders a spec.severity of Critical, High, Medium or Low (bad: {bad})")
+    check(all(a.get("severity") == every[a["name"]]["spec"]["severity"] for a in da["alerts"]), "the rendered severity is the one values.yaml sets")
+    sch = json.loads((root / CHART / "values.schema.json").read_text())["$defs"]["defaultAlert"]["properties"]["severity"]
+    check(sch["enum"] == list(levels) and "default" not in sch, "the schema's severity is exactly the four values and has no default")
+    got = alerts(root, *js("extraAlerts", [extra("x-sev", severity="Critical"), extra("x-nosev")]))
+    check(got["x-sev"]["spec"]["severity"] == "Critical", "an extraAlerts entry with severity renders it")
+    check("severity" not in got["x-nosev"]["spec"], "an extraAlerts entry without severity renders no severity field")
+    check(all(got[n] == base[n] for n in base), "the defaults are unchanged by adding extras with and without severity")
+    check(helm(root, *js("extraAlerts", [extra("x-bad", severity="Urgent")])).returncode != 0, "an invalid severity in extraAlerts is refused by the schema")
+    check(helm(root, *js("extraAlerts", [extra("x-low", severity="critical")])).returncode != 0, "the severity enum is case-sensitive")
+    custom = [{k: v for k, v in a.items() if k != "severity"} for a in da["alerts"][:2]]
+    check(helm(root, *js("alerts", [{**a, "severity": "Sev1"} for a in custom])).returncode != 0, "an invalid severity in alerts is refused by the schema")
+    nosev = alerts(root, *js("alerts", custom))
+    check(set(nosev) == {a["name"] for a in custom} and all("severity" not in d["spec"] for d in nosev.values()),
+          "an alerts entry without severity renders no severity field")
+
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0
 
