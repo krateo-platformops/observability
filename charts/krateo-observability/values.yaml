@@ -551,8 +551,8 @@ defaultAlerts:
     # A below alert also fires when these rows stop arriving for any reason, the log pipeline included;
     # sre-telemetry-pipeline-stalled fires with it then, and the runbook says how to tell them apart.
     - name: sre-alert-provider-stalled
-      # no Alert is evaluated while it holds, which blinds every other rule; not Critical, as no user-facing service or data is lost by it.
-      severity: High
+      # no Alert is evaluated while it holds, so every other alert is blind.
+      severity: Critical
       tier: core
       signal: containerLogs
       displayName: Alert provider stopped evaluating
@@ -598,8 +598,8 @@ defaultAlerts:
     # hack/check-cd-ready-reasons.py, so a renamed key fails CI. The subquery names the table
     # unqualified (`otel_logs`), as the stuck alert's does.
     - name: sre-krateo-composition-reconcile-error
-      # controllers fail to reconcile while resources still show Ready; needs attention within a day.
-      severity: Medium
+      # controllers fail to reconcile while resources still show Ready, a degradation that goes unseen.
+      severity: High
       tier: core
       signal: containerLogs
       displayName: Krateo — controller reconcile errors
@@ -615,8 +615,8 @@ defaultAlerts:
     # alert cannot groupBy (CRD rule `!has(self.groupBy) || has(self.metricRef)`), so it is one series; the
     # stuck resource is named by the runbook's query over the event rows.
     - name: sre-krateo-composition-observe-failure
-      # a composition is not reconciled against its external resource; fix within a day.
-      severity: Medium
+      # a composition is not reconciled against its external resource, a degradation.
+      severity: High
       tier: core
       displayName: Krateo — composition cannot be observed
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') = 'CannotObserveExternalResource'
@@ -626,8 +626,8 @@ defaultAlerts:
       description: A composition's controller cannot observe the external resource it manages, so the composition is not being reconciled even if it still shows Ready. The runbook names the composition.
       runbook: "1. Name the stuck resource, without the message: SELECT JSONExtractString(Body, 'object', 'involvedObject', 'kind') AS kind, JSONExtractString(Body, 'object', 'involvedObject', 'namespace') AS namespace, JSONExtractString(Body, 'object', 'involvedObject', 'name') AS name, count() AS events FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') = 'CannotObserveExternalResource' AND Timestamp > now() - INTERVAL 15 MINUTE GROUP BY kind, namespace, name ORDER BY events DESC. 2. Read the composition: kubectl get KIND NAME -n NAMESPACE -o yaml, and take status.conditions (Ready and Synced, their reasons and messages). 3. Read the log of its composition controller (the dynamic controller Deployment for that composition kind, in the namespace of the composition definition) for that name. 4. If the composition's own conditions point at the provider, sre-krateo-provider-connection-failure may be firing too."
     - name: sre-krateo-provider-connection-failure
-      # a provider cannot reach its system, often expired credentials; fix within a day, before changes are needed.
-      severity: Medium
+      # a provider cannot reach its system, often expired credentials; it stays down until fixed.
+      severity: High
       tier: core
       displayName: Krateo — provider cannot reach its target
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') = 'CannotConnectToProvider'
@@ -881,8 +881,8 @@ defaultAlerts:
     # to leak: agents pass `--token eyJ...` on every kubectl call, and a token in HyperDX's own logs
     # is still a token in the store. Measured with no exclusions: 0 rows over 7 days on a production cluster.
     - name: sre-jwt-in-telemetry
-      # a leaked access token must be rotated and the logging fixed; not Critical, as no outage or data loss is in progress.
-      severity: High
+      # an access token is stored unredacted in the logs, a credential leak in progress that must be rotated now.
+      severity: Critical
       tier: core
       # A firing means a token got past both collectors. Its incident goes to a person: no RCA,
       # so no agent reads the row. Needs alert-provider 0.2.61; older ones ignore the label.
@@ -899,8 +899,8 @@ defaultAlerts:
     # delete http.header.Authorization and redact the rest, so this is the check for a token that
     # got past them. Needs alert-provider 0.2.62, which adds `source`; an older one refuses the field.
     - name: sre-jwt-in-traces
-      # a leaked access token in traces must be rotated and the redaction fixed; same level as the log variant.
-      severity: High
+      # an access token is stored unredacted in the traces, a credential leak in progress that must be rotated now.
+      severity: Critical
       tier: core
       metadataLabels:
         observability.krateo.io/analysis: human
@@ -920,8 +920,8 @@ defaultAlerts:
     # Authorization header into spans when tracing is on. 0 rows on a production cluster in the 7 days to
     # 2026-11-09. Human-only, like the JWT detectors: no agent reads the leaked span.
     - name: sre-credential-header-in-traces
-      # a credential header got past redaction; rotate it and fix the redaction; same level as the other leak rules.
-      severity: High
+      # a credential header got past redaction into the traces, a leak in progress that must be rotated now.
+      severity: Critical
       tier: core
       metadataLabels:
         observability.krateo.io/analysis: human
@@ -1016,8 +1016,8 @@ defaultAlerts:
       description: "The session relay failed to export, or dropped, at least one billing record in the last 15 minutes (its drop counter rose). Session time in those records is not billed. A window with no points does not fire it."
       runbook: "1. This is unbilled session time, so act while the relay is still holding records. 2. Read the session relay's log for export errors (kubectl logs on its Deployment, last 30 minutes) and check the telemetry collector it exports to: Ready, restarts, OOMKilled, and sre-telemetry-pipeline-stalled, which fires when the whole pipeline is down. 3. The amount lost is bounded by the number of dropped records times the relay's export interval (60 s), so the counter's increase in the last window is the size of the gap to bill by hand if it is not recovered. 4. The alert clears once a full window passes with no further drop; a collector that comes back does not give the dropped records back. 5. It does not see drops recorded before the relay's first export after a restart: after a restart or a pod replacement, read the log for the lines of that first minute."
     - name: sre-session-relay-creditstate-missing
-      # without credit state a suspension cannot be enforced; billing is not lost yet.
-      severity: High
+      # without credit state a suspension cannot be enforced, so billing control is lost.
+      severity: Critical
       tier: core
       displayName: Session relay lost its credit state
       metricRef: relay-creditstate-missing
@@ -1030,8 +1030,8 @@ defaultAlerts:
       description: "The session relay reported that the credit-state ConfigMap it had read has vanished (the highest reading in the last 15 minutes is 1). With no credit state a suspension cannot be enforced. A window with no points does not fire it."
       runbook: "1. Check that the credit-state ConfigMap exists in the relay's namespace (kubectl get configmap -n NAMESPACE), and who deleted it (the apiserver audit log, or the release that owns it). 2. Recreate it from its owner, the component that writes the credit state, not by hand: a hand-written one is overwritten on that owner's next pass. 3. The relay clears the reading on its next export after it reads the ConfigMap again; the alert clears when the whole window is back to 0, up to 15 minutes later. 4. Until then no owner can be suspended."
     - name: sre-session-relay-creditstate-corrupt
-      # an owner whose entry is corrupt cannot be suspended or credited correctly; a risk that grows without action.
-      severity: High
+      # an owner whose credit entry is corrupt cannot be suspended or credited correctly, so billing control is lost.
+      severity: Critical
       tier: core
       displayName: Session relay credit state has corrupt entries
       metricRef: relay-creditstate-corrupt-entries

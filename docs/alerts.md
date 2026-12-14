@@ -214,10 +214,10 @@ in `values.yaml` and in this table:
 | `sre-node-preempted` | core | Low | the provider reclaims a spot node on its own schedule and Kubernetes reschedules; informational. |
 | `sre-loadbalancer-failure` | core | High | a service cannot get or change its cloud load balancer, so traffic cannot reach it. |
 | `sre-telemetry-pipeline-stalled` | core | Critical | ingestion has stopped, so telemetry is being lost and the other alerts are blind. |
-| `sre-alert-provider-stalled` | core | High | no Alert is evaluated while it holds, which blinds every other rule; not Critical, as no user-facing service or data is lost by it. |
-| `sre-krateo-composition-reconcile-error` | core | Medium | controllers fail to reconcile while resources still show Ready; needs attention within a day. |
-| `sre-krateo-composition-observe-failure` | core | Medium | a composition is not reconciled against its external resource; fix within a day. |
-| `sre-krateo-provider-connection-failure` | core | Medium | a provider cannot reach its system, often expired credentials; fix within a day, before changes are needed. |
+| `sre-alert-provider-stalled` | core | Critical | no Alert is evaluated while it holds, so every other alert is blind. |
+| `sre-krateo-composition-reconcile-error` | core | High | controllers fail to reconcile while resources still show Ready, a degradation that goes unseen. |
+| `sre-krateo-composition-observe-failure` | core | High | a composition is not reconciled against its external resource, a degradation. |
+| `sre-krateo-provider-connection-failure` | core | High | a provider cannot reach its system, often expired credentials; it stays down until fixed. |
 | `sre-krateo-definition-not-ready` | core | High | a CompositionDefinition is not Ready for a reason outside start-up, so its compositions cannot be created or updated. |
 | `sre-krateo-definition-stuck-converging` | core | Medium | a spec change older than 30 minutes is not acted on; the old version keeps serving. |
 | `sre-krateo-definition-converging-too-long` | core | Medium | a definition stays creating or deleting past its bound; the existing one keeps serving. |
@@ -226,14 +226,14 @@ in `values.yaml` and in this table:
 | `sre-app-panic` | core | High | an application crashed on an unhandled error. |
 | `sre-app-out-of-memory` | core | High | an application ran out of memory, a degradation that becomes an outage. |
 | `sre-certificate-expiry-warning` | core | Medium | an expiring or untrusted certificate becomes an outage only when it lapses; fix within a day. |
-| `sre-jwt-in-telemetry` | core | High | a leaked access token must be rotated and the logging fixed; not Critical, as no outage or data loss is in progress. |
-| `sre-jwt-in-traces` | core | High | a leaked access token in traces must be rotated and the redaction fixed; same level as the log variant. |
-| `sre-credential-header-in-traces` | core | High | a credential header got past redaction; rotate it and fix the redaction; same level as the other leak rules. |
+| `sre-jwt-in-telemetry` | core | Critical | an access token is stored unredacted in the logs, a credential leak in progress that must be rotated now. |
+| `sre-jwt-in-traces` | core | Critical | an access token is stored unredacted in the traces, a credential leak in progress that must be rotated now. |
+| `sre-credential-header-in-traces` | core | Critical | a credential header got past redaction into the traces, a leak in progress that must be rotated now. |
 | `sre-incident-checks-unknown` | core | Medium | an incident cannot move on by itself and waits for a person; needs attention within a day. |
 | `sre-clickhouse-disk-headroom` | core | Critical | the telemetry database's disk is about to fill, which stops ingestion. |
 | `sre-session-relay-metering-dropped` | core | Critical | billing records are being lost. |
-| `sre-session-relay-creditstate-missing` | core | High | without credit state a suspension cannot be enforced; billing is not lost yet. |
-| `sre-session-relay-creditstate-corrupt` | core | High | an owner whose entry is corrupt cannot be suspended or credited correctly; a risk that grows without action. |
+| `sre-session-relay-creditstate-missing` | core | Critical | without credit state a suspension cannot be enforced, so billing control is lost. |
+| `sre-session-relay-creditstate-corrupt` | core | Critical | an owner whose credit entry is corrupt cannot be suspended or credited correctly, so billing control is lost. |
 | `sre-session-relay-creditstate-unhealthy` | core | Critical | a relay pod is refusing new sessions, a user-facing outage in progress. |
 | `sre-session-relay-silent` | core, needs sessionRelay.enabled | Critical | the relay sends no heartbeat, so it is down or cannot report, and session billing stops. |
 | `cmp-slo-api-p95` | core | Medium | the latency objective is missed over 1h; users are slower, not blocked. |
