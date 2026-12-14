@@ -73,7 +73,7 @@ WANT = {
     "sre-session-relay-metering-dropped": ("relay-metering-dropped", "relay.metering.dropped", "sum", "increase"),
     "sre-session-relay-creditstate-missing": ("relay-creditstate-missing", "relay.creditstate.missing", "gauge", "max"),
     "sre-session-relay-creditstate-corrupt": ("relay-creditstate-corrupt-entries", "relay.creditstate.corrupt_entries", "gauge", "max"),
-    "sre-session-relay-creditstate-unhealthy": ("relay-creditstate-unhealthy", "relay.creditstate.unhealthy", "gauge", "max"),
+    "sre-session-relay-creditstate-unhealthy": ("relay-creditstate-unhealthy", "relay.creditstate.unhealthy", "gauge", "min"),
 }
 COLS = ("MetricName String, TimeUnix DateTime64(9), StartTimeUnix DateTime64(9), Value Float64, "
         "ResourceAttributes Map(LowCardinality(String), String), Attributes Map(LowCardinality(String), String), "
@@ -167,7 +167,7 @@ class DB:
         vals = []
         base_ns = time.time_ns()  # one literal per series: now64() would differ per row and split every series
         for metric, age, value, service, instance, start_age in rows:
-            res = f"map('service.name', '{service}', 'service.instance.id', '{instance}')"
+            res = f"map('service.name', '{service}', 'service.instance.id', '{instance}', 'k8s.pod.name', '{instance}')"
             extra = ", 2, true" if table == "otel_metrics_sum" else ""
             vals.append(f"('{metric}', now64(9) - {age}, fromUnixTimestamp64Nano(toInt64({base_ns - start_age * 10**9})), {value}, {res}, map(), map(), 'krateo.llm.relay'{extra})")
         if vals:
@@ -191,9 +191,19 @@ class DB:
         return int(ch(self.port, f"SELECT count() FROM otel_logs WHERE ({where}) "
                                  f"AND Timestamp >= now64(9) - INTERVAL {minutes} MINUTE").strip())
 
-    def value(self, table, metric_name, labels, agg, minutes):
+    def value(self, table, metric_name, labels, agg, minutes, group=None):
         """The value the alert compares, or 0 for a window with no points (HyperDX reads an empty window as 0)."""
         where = f"MetricName = '{metric_name}' AND {labels_where(labels)}"
+        if agg == "min":
+            # a gauge grouped by the pod (alert-provider's groupExpr: the point's attribute, else the resource's):
+            # one minimum per group over the window, the alert fires when ANY group's value is >= the threshold.
+            key = sql_string(group[0])
+            out = ch(self.port, f"SELECT count(), max(m) FROM (SELECT min(Value) AS m FROM {table} WHERE {where} "
+                                f"AND TimeUnix >= now64(9) - INTERVAL {minutes} MINUTE "
+                                f"GROUP BY if(notEmpty(arrayElement(Attributes, {key})), arrayElement(Attributes, {key}), "
+                                f"arrayElement(ResourceAttributes, {key}))) FORMAT JSONCompact")
+            n, v = json.loads(out)["data"][0]
+            return float(v) if n else 0.0
         if agg == "max":
             out = ch(self.port, f"SELECT count(), max(Value) FROM {table} WHERE {where} "
                                 f"AND TimeUnix >= now64(9) - INTERVAL {minutes} MINUTE FORMAT JSONCompact")
@@ -239,7 +249,8 @@ def main():
         m = metrics.get(spec.get("metricRef", {}).get("name"))
         check(m is not None and spec["metricRef"]["name"] == mref and m.get("metricName") == mname and m.get("type") == mtype,
               f"{name}: metricRef {mref!r} is a {mtype} Metric of {mname}")
-        for k, v in {"aggregation": agg, "thresholdType": "above", "threshold": 1, "interval": "15m"}.items():
+        want_interval = "5m" if name.endswith("unhealthy") else "15m"
+        for k, v in {"aggregation": agg, "thresholdType": "above", "threshold": 1, "interval": want_interval}.items():
             check(spec.get(k) == v, f"{name}: spec.{k} = {spec.get(k)!r}, want {v!r}")
         check(spec.get("labels") == {"service.name": DEFAULT_SERVICE},
               f"{name}: labels = {spec.get('labels')!r}, want the default service name only")
@@ -278,7 +289,7 @@ def main():
             table = "otel_metrics_sum" if mtype == "sum" else "otel_metrics_gauge"
             db.load(table, rows)
             spec = specs[name]
-            v = db.value(table, mname, spec["labels"], agg, minutes)
+            v = db.value(table, mname, spec["labels"], agg, int(spec["interval"].rstrip("m")), spec.get("groupBy"))
             got = v >= spec["threshold"]
             check(got == want, f"{name}: {label}: value {v:g}, {'fires' if got else 'does not fire'}, want {'fire' if want else 'no fire'}")
 
@@ -328,8 +339,7 @@ def main():
         check(v >= 1, f"control: the decoy fixture is not a quiet series (it rises by {v:g} under its own name)")
 
         # gauges
-        for name in ("sre-session-relay-creditstate-missing", "sre-session-relay-creditstate-unhealthy",
-                     "sre-session-relay-creditstate-corrupt"):
+        for name in ("sre-session-relay-creditstate-missing", "sre-session-relay-creditstate-corrupt"):
             G = WANT[name][1]
             high = 2 if name.endswith("corrupt") else 1
             run(name, points(G, minutes, lambda age: 0), False, "all 0")
@@ -344,6 +354,31 @@ def main():
             run(name, rows, False, f"decoy: {high} under another service name next to a healthy relay")
             run(name, points(G, minutes, lambda age: high, instance="pod-b") + points(G, minutes, lambda age: 0, instance="pod-a"),
                 True, f"one of two replicas reports {high}")
+
+        # unhealthy: the minimum over 5 minutes, per pod. The relay reports 1 from start until its first credit-state
+        # read (seconds), then 0 or 1 by health.
+        U = "sre-session-relay-creditstate-unhealthy"
+        G = WANT[U][1]
+        check(specs[U].get("groupBy") == ["k8s.pod.name"], f"{U}: groupBy = {specs[U].get('groupBy')!r}, want ['k8s.pod.name']")
+
+        def pts(pod, ages, value_at, service=DEFAULT_SERVICE):
+            return [(G, age, value_at(age), service, pod, 86400) for age in ages]
+
+        every = lambda step, top: range(top, 0, -step)
+        run(U, pts("pod-a", every(10, 240), lambda age: 1 if age >= 230 else 0), False,
+            "startup blip: 1 for 10 s (two exports), then 0 for the rest of the window")
+        run(U, pts("pod-a", every(60, 480), lambda age: 1), True, "1 held for the whole window on one pod")
+        run(U, pts("pod-a", every(60, 480), lambda age: 1) + pts("pod-b", every(60, 480), lambda age: 0), True,
+            "1 held for the whole window on one pod while another pod is 0 (the healthy one does not mask)")
+        run(U, pts("pod-a", every(60, 480), lambda age: 1 if age > 120 else 0), False, "1 for 3 minutes then 0")
+        run(U, pts("pod-a", every(60, 480), lambda age: 0 if age == 180 else 1), False, "a 0 inside the window, then 1: the minimum is 0")
+        run(U, pts("pod-a", every(60, 480), lambda age: 1, service=OTHER_SERVICE), False, "decoy: 1 held under another service name")
+        run(U, pts("pod-a", every(60, 480), lambda age: 0) + pts("pod-a", every(60, 480), lambda age: 1, service=OTHER_SERVICE), False,
+            "decoy: 1 held under another service name next to a healthy relay")
+        run(U, pts("pod-a", every(60, 480), lambda age: 0), False, "all 0")
+        run(U, [], False, "no points (an install with no relay)")
+        run(U, pts("pod-old", every(60, 480), lambda age: 1 if age > 300 else 0) + pts("pod-new", every(10, 120), lambda age: 1 if age >= 110 else 0),
+            False, "a rollout: the old pod's 1 left the window and the new pod's startup blip is followed by 0")
 
         # the silence alert: a below-1 count of heartbeat rows in the last 15 minutes
         SC = "krateo.llm.relay"

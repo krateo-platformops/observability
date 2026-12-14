@@ -965,18 +965,26 @@ defaultAlerts:
       interval: 15m
       description: "The session relay could not parse at least one entry of its credit state (the highest count in the last 15 minutes is 1 or more). An owner whose entry is corrupt cannot be suspended. A window with no points does not fire it."
       runbook: "1. The metric only counts the entries, and names no owner. Read the credit-state ConfigMap in the relay's namespace and the relay's log for its parse errors, which name the entry's key. Do not paste an entry into a ticket: it names an owner. 2. Correct the entry at its source, the component that writes the credit state, so the next write replaces it; editing the ConfigMap by hand is overwritten. 3. The count falls to 0 on the relay's next read of a valid state; the alert clears when the whole window is back to 0, up to 15 minutes later."
+    # relay.creditstate.unhealthy is 1 from process start until the first successful credit-state read (seconds), then
+    # 0 or 1 by health, so a max over 15 minutes would fire on every restart and rollout. This one fires only on a
+    # SUSTAINED unhealthy state, per pod: the minimum over 5 minutes, one series per pod (groupBy k8s.pod.name, which
+    # k8sattributes puts on the resource of metrics that pass through the node agent), so one healthy replica cannot
+    # mask an unhealthy one and a startup blip of seconds gives a minimum of 0. missing and corrupt_entries start at 0
+    # and become non-zero only on a real condition, so they keep max over 15 minutes.
     - name: sre-session-relay-creditstate-unhealthy
       tier: core
       displayName: Session relay refuses new sessions (credit state unhealthy)
       metricRef: relay-creditstate-unhealthy
-      aggregation: max
+      aggregation: min
+      groupBy:
+        - k8s.pod.name
       labels:
         service.name: "%SESSION_RELAY_SERVICE%"
       threshold: 1
       thresholdType: above
-      interval: 15m
-      description: "The session relay is refusing new sessions because its credit state is unhealthy (reason creditstate_unhealthy; the highest reading in the last 15 minutes is 1). Users cannot start sessions. A window with no points does not fire it."
-      runbook: "1. New sessions are being refused now. Read why from the other two credit-state alerts first: sre-session-relay-creditstate-missing (the ConfigMap is gone) and sre-session-relay-creditstate-corrupt (entries do not parse) are the usual causes, and a stale credit state (its writer stopped) is the other. 2. Check the credit-state ConfigMap exists and was updated recently, and that its writer is running. 3. The relay accepts sessions again once its credit state is healthy; the alert clears when the whole window is back to 0, up to 15 minutes later."
+      interval: 5m
+      description: "A session relay pod has been refusing new sessions for the last 5 minutes because its credit state is unhealthy (reason creditstate_unhealthy; its lowest reading in the window is 1, so a few seconds at startup do not fire it). Users cannot start sessions on that pod. A window with no points does not fire it."
+      runbook: "1. New sessions are being refused on the pod named in the alert. A few seconds of 1 at startup, before the first credit-state read, is expected and is not alerted. 2. Read why from the other two credit-state alerts first: sre-session-relay-creditstate-missing (the ConfigMap is gone) and sre-session-relay-creditstate-corrupt (entries do not parse) are the usual causes, and a stale credit state (its writer stopped) is the other. 3. Check the credit-state ConfigMap exists and was updated recently, and that its writer is running. 4. The relay accepts sessions again once its credit state is healthy; the alert clears when a window holds a 0, up to 5 minutes later."
     # The relay's silence (0.1.105, defaultAlerts.sessionRelay.enabled). The relay writes one OTel log record per
     # process at start and then every 60 s: resource service.name the relay's, scope krateo.llm.relay, one attribute
     # event.name = relay.heartbeat, an empty body. This counts those rows in otel_logs over 15 minutes, across all

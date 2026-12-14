@@ -1057,14 +1057,23 @@ Separately, the SLO prerequisites no longer say snowplow and the frontend stamp 
 
 Four core metric alerts, and a fifth behind a switch (below), over what the session relay pushes by OTLP (scope `krateo.llm.relay`, cumulative,
 every 60 s). Each has a Metric CR (`relay-metering-dropped`, `relay-creditstate-missing`,
-`relay-creditstate-corrupt-entries`, `relay-creditstate-unhealthy`) and a 15-minute interval.
+`relay-creditstate-corrupt-entries`, `relay-creditstate-unhealthy`) and a 15-minute interval, except `unhealthy` (below).
 
 | Alert | Metric (table) | Aggregation | Fires when |
 |---|---|---|---|
 | `sre-session-relay-metering-dropped` | `relay.metering.dropped` (sum, `otel_metrics_sum`) | `increase` | the counter rose by 1 or more in the window: billing records failed to export or were dropped, so session time is unbilled |
 | `sre-session-relay-creditstate-missing` | `relay.creditstate.missing` (gauge, `otel_metrics_gauge`) | `max` | the highest reading is 1: the credit-state ConfigMap vanished after it was read, so suspensions cannot be enforced |
 | `sre-session-relay-creditstate-corrupt` | `relay.creditstate.corrupt_entries` (gauge) | `max` | the highest count is 1 or more: an owner whose entry is corrupt cannot be suspended |
-| `sre-session-relay-creditstate-unhealthy` | `relay.creditstate.unhealthy` (gauge) | `max` | the highest reading is 1: the relay refuses new sessions (`creditstate_unhealthy`) |
+| `sre-session-relay-creditstate-unhealthy` | `relay.creditstate.unhealthy` (gauge) | `min`, per pod, over 5m | the lowest reading of a pod in 5 minutes is 1: that pod refuses new sessions (`creditstate_unhealthy`) |
+
+**`unhealthy` is a sustained, per-pod minimum.** The relay sets `relay.creditstate.unhealthy` to 1 from process start
+until its first successful credit-state read (seconds), then to 0 or 1 by health, so a maximum over 15 minutes would
+fire on every restart and rollout. The alert takes the minimum over 5 minutes, one series per pod (`groupBy`
+`k8s.pod.name`, which the node agent's k8sattributes puts on the resource when the relay exports through it), and
+fires when a pod's minimum is 1: a startup blip of seconds has a minimum of 0 and stays quiet, one healthy replica
+cannot mask an unhealthy one, and the runbook says a few seconds of 1 at startup is expected. If the relay's points
+carry no pod name the group is one series and a healthy replica masks. `relay.creditstate.missing` and
+`corrupt_entries` start at 0 and become non-zero only on a real condition, so they keep the 15-minute maximum.
 
 **Which service.** The alerts' `labels` select the relay's points by the resource attribute `service.name`, written
 once as `defaultAlerts.sessionRelay.serviceName` (default `krateo-llm-relay`); the four alerts carry the token

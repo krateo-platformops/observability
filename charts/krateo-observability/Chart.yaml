@@ -651,8 +651,7 @@ type: application
 # columns at '' and record_id is unchanged; their marker hashes the view body, so no view is recreated. A users.d change (grants) and a new schema Job
 # hash: ClickHouse rolls once, the schema Job runs once.
 # 0.1.105: four core alerts for the session relay's metering and credit state: sre-session-relay-metering-dropped (aggregation increase of
-# relay.metering.dropped over 15m, resets clamped to 0, threshold 1; drops before a series' first exported point are not seen), and sre-session-relay-creditstate-missing, -corrupt and -unhealthy (max of the gauge over
-# 15m, threshold 1). Four Metric CRs (relay-metering-dropped, relay-creditstate-missing, relay-creditstate-corrupt-entries, relay-creditstate-unhealthy), 40
+# relay.metering.dropped over 15m, resets clamped to 0, threshold 1; drops before a series' first exported point are not seen), and sre-session-relay-creditstate-missing, -corrupt (max of the gauge over 15m, threshold 1) and -unhealthy (min over 5m per pod, so the startup 1 does not fire it). Four Metric CRs (relay-metering-dropped, relay-creditstate-missing, relay-creditstate-corrupt-entries, relay-creditstate-unhealthy), 40
 # Alerts and 8 Metrics by default. The relay is picked by its service.name, one value for all four: defaultAlerts.sessionRelay.serviceName (default
 # krateo-llm-relay), substituted for the token %SESSION_RELAY_SERVICE% in an alert's labels. No data does not fire any of them (all `above`).
 # A fifth, sre-session-relay-silent (the relay's heartbeat log rows, below 1 over 15m, all replicas), ships only with defaultAlerts.sessionRelay.enabled (default false: an
