@@ -247,6 +247,11 @@ defaultAlerts:
   # mistaken for it. An install whose relay exports under another service.name sets it here.
   sessionRelay:
     serviceName: krateo-llm-relay
+    # Ship sre-session-relay-silent, which fires when the relay's heartbeat log record stops. Off by default
+    # because it is a `below` count of log rows: an empty window fires it, so on an install with no relay it
+    # would fire forever. Turn it on with the relay's first roll. The other four relay alerts are always on:
+    # no data does not fire them.
+    enabled: false
 
   # Ship the default alert set. Requires the Alert and Metric CRDs from alert-provider-crd; set
   # false when installing this chart standalone without them.
@@ -919,8 +924,10 @@ defaultAlerts:
     # a window with no points reads 0 and does not fire, which is the install that has no relay. Not covered, on
     # purpose: the scope name (krateo.llm.relay), which a metric alert's labels cannot select, and the
     # relay's other metrics (sessions open, refusals, closes, dial duration, credit-state age, parse errors).
-    # The counter uses aggregation increase: alert-provider's per-series increase over the interval, with
-    # resets clamped, so a restarted relay (counter back to 0) neither fires nor hides a real increase.
+    # The counter uses aggregation increase (HyperDX's: per series, the sum of greatest(value - previous point, 0)
+    # over the interval), so a restarted relay (counter back to 0, clamped to 0) neither fires nor hides a later
+    # increase. BLIND SPOT: drops recorded before a series' first exported point after a (re)start are not seen,
+    # so the relay exports dropped = 0 at start (docs/alerts.md).
     # groupBy is not offered for increase, so the compared value is the sum over the relay's replicas.
     - name: sre-session-relay-metering-dropped
       tier: core
@@ -933,7 +940,7 @@ defaultAlerts:
       thresholdType: above
       interval: 15m
       description: "The session relay failed to export, or dropped, at least one billing record in the last 15 minutes (its drop counter rose). Session time in those records is not billed. A window with no points does not fire it."
-      runbook: "1. This is unbilled session time, so act while the relay is still holding records. 2. Read the session relay's log for export errors (kubectl logs on its Deployment, last 30 minutes) and check the telemetry collector it exports to: Ready, restarts, OOMKilled, and sre-telemetry-pipeline-stalled, which fires when the whole pipeline is down. 3. The amount lost is bounded by the number of dropped records times the relay's export interval (60 s), so the counter's increase in the last window is the size of the gap to bill by hand if it is not recovered. 4. The alert clears once a full window passes with no further drop; a collector that comes back does not give the dropped records back."
+      runbook: "1. This is unbilled session time, so act while the relay is still holding records. 2. Read the session relay's log for export errors (kubectl logs on its Deployment, last 30 minutes) and check the telemetry collector it exports to: Ready, restarts, OOMKilled, and sre-telemetry-pipeline-stalled, which fires when the whole pipeline is down. 3. The amount lost is bounded by the number of dropped records times the relay's export interval (60 s), so the counter's increase in the last window is the size of the gap to bill by hand if it is not recovered. 4. The alert clears once a full window passes with no further drop; a collector that comes back does not give the dropped records back. 5. It does not see drops recorded before the relay's first export after a restart: after a restart or a pod replacement, read the log for the lines of that first minute."
     - name: sre-session-relay-creditstate-missing
       tier: core
       displayName: Session relay lost its credit state
@@ -970,6 +977,23 @@ defaultAlerts:
       interval: 15m
       description: "The session relay is refusing new sessions because its credit state is unhealthy (reason creditstate_unhealthy; the highest reading in the last 15 minutes is 1). Users cannot start sessions. A window with no points does not fire it."
       runbook: "1. New sessions are being refused now. Read why from the other two credit-state alerts first: sre-session-relay-creditstate-missing (the ConfigMap is gone) and sre-session-relay-creditstate-corrupt (entries do not parse) are the usual causes, and a stale credit state (its writer stopped) is the other. 2. Check the credit-state ConfigMap exists and was updated recently, and that its writer is running. 3. The relay accepts sessions again once its credit state is healthy; the alert clears when the whole window is back to 0, up to 15 minutes later."
+    # The relay's silence (0.1.105, defaultAlerts.sessionRelay.enabled). The relay writes one OTel log record per
+    # process at start and then every 60 s: resource service.name the relay's, scope krateo.llm.relay, one attribute
+    # event.name = relay.heartbeat, an empty body. This counts those rows in otel_logs over 15 minutes, across all
+    # replicas (no groupBy, so a rollout that replaces pods does not fire it), and fires below 1: the same shape as
+    # sre-alert-provider-stalled. Metrics cannot say this (a metric alert has no absence). Gated, because an empty
+    # window IS the signal here: with the gate off the alert is not rendered at all (`gate: sessionRelay`). Not
+    # signal: containerLogs: the record arrives over OTLP, not from filelog.
+    - name: sre-session-relay-silent
+      tier: core
+      gate: sessionRelay
+      displayName: Session relay went silent
+      where: "ServiceName = '%SESSION_RELAY_SERVICE%' AND ScopeName = 'krateo.llm.relay' AND LogAttributes['event.name'] = 'relay.heartbeat'"
+      threshold: 1
+      thresholdType: below
+      interval: 15m
+      description: "The session relay has sent no heartbeat in the last 15 minutes (it sends one a minute from every replica), so it is down or cannot reach the collector, and session billing records may be lost."
+      runbook: "1. Check the session relay's pods (kubectl get pods in its namespace: Ready, restarts, OOMKilled) and its log. 2. Check the telemetry collector Service the relay exports to: it has endpoints, and sre-telemetry-pipeline-stalled is not firing; if it is, start there, the heartbeat rows come through the same pipeline. 3. Billing records written while the relay cannot export may be lost: check sre-session-relay-metering-dropped too, and treat the silent window as unbilled until the relay's own record count says otherwise. 4. The alert clears when a heartbeat arrives, at the next evaluation after the relay is back."
     # THE SLO ALERTS (0.1.52), the CMP API objectives over the span metrics above, each judged on
     # the last hour. Their specs are the CMP team's SLO generator output, the objects proven on
     # a production cluster on 2026-11-10; the chart is now their only source. Keep them equal to

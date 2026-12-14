@@ -491,6 +491,10 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Ship sre-session-relay-silent, the heartbeat-silence alert (a below count of log rows, so an empty window fires it). Off when absent: an install with no relay must not fire it. Turn it on with the relay's first roll. The other four relay alerts are always shipped."
+            },
             "serviceName": {
               "type": "string",
               "pattern": "^[A-Za-z0-9_.-]+$",
@@ -658,6 +662,13 @@
             "containerLogs"
           ],
           "description": "Where the rule's signal comes from, when that is a source some installs lack: containerLogs = container stdout/stderr collected by filelog (ResourceAttributes['telemetry.source'] = ''). Such a rule is not rendered when defaultAlerts.containerLogs is false. Absent: not gated."
+        },
+        "gate": {
+          "type": "string",
+          "enum": [
+            "sessionRelay"
+          ],
+          "description": "A values switch the entry waits for: sessionRelay = defaultAlerts.sessionRelay.enabled. Without the switch the entry is not rendered. Absent: not gated."
         },
         "metricRef": {
           "type": "string",

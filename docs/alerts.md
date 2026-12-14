@@ -1055,7 +1055,7 @@ Separately, the SLO prerequisites no longer say snowplow and the frontend stamp 
 
 ## The session relay alerts (0.1.105)
 
-Four core metric alerts over what the session relay pushes by OTLP (scope `krateo.llm.relay`, cumulative,
+Four core metric alerts, and a fifth behind a switch (below), over what the session relay pushes by OTLP (scope `krateo.llm.relay`, cumulative,
 every 60 s). Each has a Metric CR (`relay-metering-dropped`, `relay-creditstate-missing`,
 `relay-creditstate-corrupt-entries`, `relay-creditstate-unhealthy`) and a 15-minute interval.
 
@@ -1073,23 +1073,42 @@ another name changes one value. A metric alert's labels hold one value per key, 
 The scope name cannot be selected by a label either; the relay's metric names (`relay.*`) are its own, so another
 service is not mistaken for it, and `service.name` keeps a second relay deployment under another name out.
 
-**Counter increase and resets.** `increase` is alert-provider's: the per-series increase of a cumulative counter over
-the interval, each point minus the one before it, with a reset clamped (a point lower than the one before counts as
-the new value, never negative), so a relay restart, which zeroes the counter, neither fires nor hides drops after
-the restart. `groupBy` is not offered with `increase`, so the value compared is the sum over the replicas of the relay.
-A drop that lands between the last point before the window and the first inside it is counted in the window that holds
-the point after it. The counter is exported every 60 s, so a drop shows within about one export interval of
-the window.
+**Counter increase and resets.** `increase` is passed to HyperDX unchanged (alert-provider `MetricSelect`), which
+computes it in `renderChartConfig.ts` (the Sum branch, HyperDX 2.46.0): per series (`cityHash64(ScopeAttributes,
+ResourceAttributes, Attributes)`, so a restart of the same pod is the same series and a new pod is a new one), the
+Rate of each point is `greatest(Value - previous point, 0)`, and the increase is the sum of Rate over the window. The
+source query reaches back one window, so a drop between the last point before the window and the first inside it is
+counted. A reset (a lower value) is clamped to 0, never counted as its own value, so a relay restart neither fires nor
+hides drops that come after its first point. `groupBy` is not offered with `increase`, so the value compared is the
+sum over the replicas. The counter is exported every 60 s, so a drop shows within about one export interval.
 
-**No data.** All four are `above` with threshold 1 (`above` is `>=`): a window with no points reads 0, which is below
-1, so an install that has no relay, or a relay that is down, does not fire any of them. Absence is not covered: a
-metric alert cannot express "had points, has none" (a metric `below` is turned around by alert-provider 0.2.90 so
-that an empty window does not fire, and a log-row count, the way `sre-alert-provider-stalled` detects silence,
-reads rows of `otel_logs`, which a metric is not). A silence alert on the relay's heartbeat gauge
-`relay.creditstate.unhealthy` needs a different mechanism and is not shipped.
+**Known blind spot.** Drops recorded before a counter series' first exported point after a (re)start are not seen: that
+point has no predecessor (a new series, as after a pod replacement) or sits below the old value (a reset, clamped to
+0), so its own value is not counted. The relay exports `dropped = 0` at start, so a series begins at 0 and every later
+drop is an increase; the case "first point 0, then a rise" fires, and "restart straight to a value above 0" and "a new
+pod whose first point is above 0" do not. `tests/session-relay-alerts-docker.py` holds all three.
 
-`tests/session-relay-alerts-docker.py` renders the four Alerts and runs each rendered spec on ClickHouse over recorded
+**No data.** The four metric alerts are `above` with threshold 1 (`above` is `>=`): a window with no points reads 0,
+which is below 1, so an install that has no relay, or a relay that is down, does not fire any of them. Silence is the
+fifth alert's.
+
+**`sre-session-relay-silent`, behind `defaultAlerts.sessionRelay.enabled` (default false).** The relay writes one OTel
+log record when a process starts and then every 60 s: resource `service.name` the relay's (the same value as above),
+scope `krateo.llm.relay`, one attribute `event.name = relay.heartbeat`, an empty body. The alert counts those rows in
+`otel_logs` over 15 minutes and fires `below 1`, the shape of `sre-alert-provider-stalled`; one count across all
+replicas (no `groupBy`), so a rollout that replaces pods does not fire it, and one replica of several going quiet does
+not either. A metric alert has no absence, which is why this one reads logs. The `where` is `ServiceName = <service>
+AND ScopeName = 'krateo.llm.relay' AND LogAttributes['event.name'] = 'relay.heartbeat'`, so the relay's other rows
+(billing records) and another service's heartbeats do not count. **Gate:** an empty window IS the signal here, so
+with the switch off (the default) the alert is not rendered at all, and an install without a relay cannot fire it.
+The installer turns it on with the relay's first roll. The gate is for this alert only; an entry opts in with
+`gate: sessionRelay` (values schema), and the other four relay alerts are always shipped. With the switch on the
+default render has 41 Alerts (48 with `extended`); the counts above are with it off.
+
+`tests/session-relay-alerts-docker.py` renders the Alerts and runs each rendered spec on ClickHouse over recorded
 fixture rows: a firing case, a quiet case, no data, a counter reset with no false fire and a real increase after it,
-and a decoy from another service name, which none of them counts.
+the blind spot, and a decoy from another service name, which none of them counts; for the silence alert, heartbeats
+from one and two replicas, a pod replacement, a stop of 15 minutes, no rows at all, a decoy service and rows without
+`event.name`, and that it is not rendered with the switch off.
 
 The alerts are Alert and Metric CRs only; no ClickHouse CR change.
