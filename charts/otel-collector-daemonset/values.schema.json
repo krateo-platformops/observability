@@ -481,6 +481,28 @@
                 }
               }
             },
+            "extraOtlpLogSources": {
+              "type": "array",
+              "uniqueItems": true,
+              "description": "OTLP log producers, other than the gateway and audit, whose records are written to otel_logs. Each item is a (resource service.name, instrumentation scope name) pair; the records matching one are kept by an extra pipeline logs/otlp-sources, and every other OTLP log not taken by logs/audit or logs/gateway is still dropped. Unset or empty adds nothing. Not valid with krateoGateway.forwardOnly or in child mode (mode: deployment).",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["serviceName", "scopeName"],
+                "properties": {
+                  "serviceName": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$",
+                    "description": "The record's resource attribute service.name."
+                  },
+                  "scopeName": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$",
+                    "description": "The record's instrumentation scope name."
+                  }
+                }
+              }
+            },
             "krateoGateway": {
               "type": "object",
               "additionalProperties": false,

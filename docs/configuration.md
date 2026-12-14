@@ -827,6 +827,37 @@ Wraps the same upstream chart in `daemonset` mode, stock
   true) turns it off.
 - Same `extraEnvs` Secret wiring and resources as the deployment chart.
 
+### Extra OTLP log sources (`extraOtlpLogSources`, 0.1.51)
+
+The daemonset's OTLP log pipelines each keep one class of record: `logs/audit` keeps `event.name` `audit`,
+`logs/gateway` keeps the agent gateway's access log, and the gateway-audit pipelines keep their own classes.
+An OTLP log from any other producer reaches no table. To write one to `otel_logs`, list its identity:
+
+```yaml
+opentelemetry-collector:
+  config:
+    extraOtlpLogSources:
+      - serviceName: krateo-llm-relay      # resource attribute service.name
+        scopeName: krateo.llm.relay        # instrumentation scope name
+```
+
+- Unset or empty (the default; no `default:` is stamped): the rendered config is byte-identical to before.
+- Non-empty: one extra pipeline `logs/otlp-sources` (receiver `otlp`; processors `memory_limiter`,
+  `k8sattributes`, `transform`, `filter/otlp-sources`, `batch`; exporter `clickhouse`, the same table and 7-day
+  retention as `logs/gateway`). The `transform` stays because it carries the JWT redaction every log pipeline has.
+- `filter/otlp-sources` drops a record unless its (`service.name`, scope name) is one of the pairs. A pair
+  matches both values, so a listed service under another scope is dropped.
+- No record is written twice. The filter also drops what `logs/audit` and `logs/gateway` keep (`event.name` is
+  `audit`; scope `request` or `agentgateway.access` with a `gateway` attribute), whatever is listed. The listing
+  therefore needs no assumption about what the producer sends: even `("x", "agentgateway.access")` cannot
+  duplicate a gateway access log. The gateway-audit pipelines read only gateway candidates, which that
+  condition already excludes.
+- Each item needs both fields, matching `^[A-Za-z0-9][A-Za-z0-9._:/-]*$` (no quotes, so the OTTL string cannot
+  be broken out of); items must be unique.
+- The render fails with `krateoGateway.forwardOnly` (no logs pipeline) and in child mode (`mode: deployment`),
+  where `logs/otlp-pods` already writes every OTLP log that is neither audit nor gateway.
+- Test: `tests/otlp-log-routing-docker.py` (third run, `tests/fixtures/collector-otlp-sources-values.yaml`).
+
 ### The gateway audit copy (`logs/gateway-audit`, 0.1.27)
 
 The agent gateway's access log feeds four consumers of the same `otlp` receiver:

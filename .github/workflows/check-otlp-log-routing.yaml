@@ -20,6 +20,7 @@ on:
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
       - "tests/agentgateway_access_log_v16.py"
       - "tests/fixtures/collector-child-values.yaml"
+      - "tests/fixtures/collector-otlp-sources-values.yaml"
       - ".github/workflows/check-otlp-log-routing.yaml"
   push:
     branches: [main]
@@ -30,6 +31,7 @@ on:
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
       - "tests/agentgateway_access_log_v16.py"
       - "tests/fixtures/collector-child-values.yaml"
+      - "tests/fixtures/collector-otlp-sources-values.yaml"
   workflow_dispatch:
   workflow_call:
     inputs:

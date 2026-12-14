@@ -353,7 +353,13 @@ type: application
 # (opentelemetry-collector.presets.kubernetesAttributes.enabled and opentelemetry-collector.clusterRole.create).
 # tests/fixtures/collector-sandbox-values.yaml sets both. A forwardOnly install that left one on now fails to render.
 # 0.1.49: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
-version: 0.1.50
+# 0.1.51: opentelemetry-collector.config.extraOtlpLogSources, a list of {serviceName, scopeName} (unset by default). Each OTLP log pipeline
+# keeps one class of record, so an OTLP log from any other producer (a session relay's billing records) reached no table. A listed
+# pair adds ONE pipeline, logs/otlp-sources (otlp -> memory_limiter, k8sattributes, transform, filter/otlp-sources, batch -> clickhouse,
+# the same exporter and processors as logs/gateway). The filter also drops audit records and the gateway's access log whatever is
+# listed, so no record is written twice. Unset or empty: the rendered config is byte-identical to 0.1.50. Refused (render fails)
+# with krateoGateway.forwardOnly and in child mode, where logs/otlp-pods already takes these records.
+version: 0.1.51
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector

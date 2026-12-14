@@ -1,0 +1,10 @@
+# Daemonset values for tests/otlp-log-routing-docker.py (extra sources run): a session relay's
+# records are listed, and so is a trap pair that names a gateway access-log scope, to show the
+# gateway's records are still written once.
+opentelemetry-collector:
+  config:
+    extraOtlpLogSources:
+      - serviceName: krateo-llm-relay
+        scopeName: krateo.llm.relay
+      - serviceName: x
+        scopeName: agentgateway.access
