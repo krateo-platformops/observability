@@ -426,10 +426,17 @@ def straddle(ch, grants, work, root):
 
     now = int(ch.q("SELECT toUnixTimestamp(now())"))
     ch.rows("otel_logs", [log_row(now - 3600, 1, "old", jbody("error", "old row"))], user="w", pw=PW, db=db)
+    # The first run must not itself cross a minute boundary: a view created before the boundary gets a cutover a
+    # minute older than one created after it, whose cutover + LAG may then pass inside that same run, so that view
+    # backfills early and the five no longer share one cutover. Starting early in a minute (by the server's clock)
+    # leaves the run the rest of the minute to create the five views.
+    while not 1 <= int(ch.q("SELECT toSecond(now())")) <= 15:
+        time.sleep(1)
     rc, out = run()
     check(rc == 0 and out.count("view created") == 5, f"straddle: first run creates the five views ({out.strip()[-200:]!r})")
     cuts = {int(c) for c in ch.q("SELECT toUnixTimestamp(cutover) FROM krateo_portal_rollup_state FINAL", db=db).splitlines()}
     cut = max(cuts)
+    check(len(cuts) == 1, f"straddle: the five views share one cutover ({sorted(cuts)})")
     check(cut <= int(ch.q("SELECT toUnixTimestamp(now())")), f"straddle: the cutover {cut} has passed when the first run reads the state")
     check(out.count("backfilled") == 0 and out.count("backfill waits") == 5,
           f"straddle: the run that created the views does not backfill, the cutover having passed ({out.strip()[-200:]!r})")
