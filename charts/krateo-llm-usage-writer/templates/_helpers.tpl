@@ -89,4 +89,10 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
   value: {{ .Values.retry.maxBackoffSeconds | quote }}
 - name: REQUEST_TIMEOUT
   value: {{ .Values.requestTimeoutSeconds | quote }}
+{{- if .Values.observed.enabled }}
+- name: NS_SELECTOR
+  value: {{ .Values.tenants.namespaceSelector | quote }}
+- name: TENANT_LABEL
+  value: {{ .Values.tenants.userLabel | quote }}
+{{- end }}
 {{- end -}}

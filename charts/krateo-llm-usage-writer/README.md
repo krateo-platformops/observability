@@ -30,6 +30,8 @@ script reads it again for every request. It runs on the ClickHouse client image,
 | `schedule` | `*/5 * * * *` | |
 | `lookbackWindows` | `6` | complete 5-minute windows re-sent on every pass |
 | `retry.*`, `requestTimeoutSeconds` | 5 tries, 2 s doubling to 30 s, 20 s | retryable failures only |
+| `observed.enabled` | `false` | per-window gateway totals (`POST /v1/observed`) and a heartbeat per tenant (`POST /v1/heartbeat`) on every pass; renders a ClusterRole and binding (`get`, `list` on `namespaces`) and a second projected token. With it off the render is unchanged. See [Observed totals and heartbeats](#observed-totals-and-heartbeats) |
+| `tenants.namespaceSelector`, `tenants.userLabel` | `krateo.io/tenant=true`, `krateo.io/tenant-user` | used only with `observed.enabled`: the namespaces that are tenants and the label whose value names the tenant |
 | `image`, `resources` | the ClickHouse client of `krateo-portal-rollup` | |
 
 `helm unittest charts/krateo-llm-usage-writer` runs the render and schema tests;
@@ -49,3 +51,15 @@ summary. A cost that is text, negative or not finite is logged apart as `unusabl
 The view also exposes `TraceId` and `SpanId`. Rows with the same non-empty pair count once (an at-least-once OTLP
 export retry cannot bill a call twice); a row with an empty `TraceId` or `SpanId` is never merged with another. Dropped
 duplicates are logged per window as `duplicate lines` (reason "same TraceId and SpanId").
+
+## Observed totals and heartbeats
+
+With `observed.enabled: true`, after the `/v1/usage` POST (unchanged) each pass also sends, over the same complete windows
+and the same re-send, per-window gateway totals alongside the attributed records to `POST /v1/observed`: per (owner, window),
+only where there is data, `llm_cost_usd` (USD; the sum over all priced lines, attributed or not, with the records' validity
+rule and `TraceId`/`SpanId` dedupe) and `llm_unpriced_requests` (request; lines with model tokens and no usable price). An
+owner-less line is tenant `_unknown`. Then one pass heartbeat per tenant to `POST /v1/heartbeat`: `ok` only when `/v1/usage`
+(or nothing to send) and `/v1/observed` both answered 2xx, `degraded` when one did not, `unreachable` when ClickHouse could
+not be read; `observed_at` is the end of the newest complete window. After a 401 or 403 nothing more is sent. Tenants are the
+namespaces matching `tenants.namespaceSelector`, named by `tenants.userLabel`, plus `_unknown`. Details in
+[docs/llm-usage-writer.md](../../docs/llm-usage-writer.md).

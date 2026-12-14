@@ -10,6 +10,15 @@ internal/store/types.go; the record id as showback >= 0.4.0 derives it, which in
   - with "validate" on, UsageRecord.Validate: org, tenant, blueprint and metric are required, windowEnd must be after
     windowStart, quantity must be >= 0. (An empty blueprint is refused, so the record sends `_gateway`.)
   - a ledger (GET /ledger): every accepted record is stored under its derived id, so a window sent again replaces its record.
+Also, for the observed feed and heartbeats (krateo-llm-usage-writer observed.enabled):
+  - POST /v1/observed {"rows": [{feed, tenant, metric, window_start, window_end, quantity, unit}]}: same token rule, same
+    scripted statuses; an unknown field or a missing one is a 400. The rows are kept under (feed, tenant, metric,
+    window_start), so a window sent again replaces its row (GET /observed);
+  - POST /v1/heartbeat {feed, tenant, observed_at, status, detail?}: same rules; the last heartbeat of each (feed, tenant) is
+    kept (GET /heartbeats);
+  - GET /api/v1/namespaces?labelSelector=k=v: a stand-in for the Kubernetes API's namespace list, compact JSON, filtered by
+    one equality selector. It needs `Authorization: Bearer <content of /ktok/token>` (a token other than showback's). The
+    namespaces come from /state/scenario.json {"namespaces": [{"name": ..., "labels": {...}}], "namespaces_status": 500}.
 What it adds for the test:
   - /state/scenario.json {"statuses": [...], "validate": bool, "rotate": bool}: the next requests answer these
     statuses in order (202 once the list is empty); with "rotate" the token file is replaced after every request
@@ -20,12 +29,18 @@ import hashlib
 import json
 import os
 import sys
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TOK, STATE = "/tok/token", "/state"
 FIELDS = {"recordId", "org", "tenant", "blueprint", "resourceId", "metric", "quantity", "unit", "windowStart", "windowEnd",
           "tags", "source"}
 N = [0]
+OBSERVED = {}   # (feed, tenant, metric, window_start) -> row
+HEARTBEATS = {}  # (feed, tenant) -> heartbeat
+OBS_FIELDS = {"feed", "tenant", "metric", "window_start", "window_end", "quantity", "unit"}
+HB_FIELDS = {"feed", "tenant", "observed_at", "status", "detail"}
+KTOK = "/ktok/token"
 LEDGER = {}  # id -> record: a record with an id already there REPLACES it (showback's ReplacingMergeTree)
 
 
@@ -67,7 +82,7 @@ class H(BaseHTTPRequestHandler):
         pass
 
     def reply(self, code, obj):
-        b = json.dumps(obj).encode()
+        b = json.dumps(obj, separators=(",", ":")).encode()  # compact, as the Kubernetes API server writes it
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(b)))
@@ -77,7 +92,38 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/ledger":
             return self.reply(200, LEDGER)
+        if self.path == "/observed":
+            return self.reply(200, [dict(zip(("feed", "tenant", "metric", "window_start"), k)) | {"row": v} for k, v in OBSERVED.items()])
+        if self.path == "/heartbeats":
+            return self.reply(200, [v for _, v in sorted(HEARTBEATS.items())])
+        if self.path.startswith("/api/v1/namespaces"):
+            return self.namespaces()
         self.reply(200 if self.path == "/healthz" else 404, {})
+
+    def namespaces(self):
+        sc = scenario()
+        auth = self.headers.get("Authorization", "")
+        try:
+            with open(KTOK) as f:
+                want = f.read().strip()
+        except OSError:
+            want = ""
+        entry = {"n": 0, "method": "GET", "path": self.path, "authorization": auth, "body": ""}
+        if not want or auth != f"Bearer {want}":
+            code, out = 401, {"error": "invalid token"}
+        elif sc.get("namespaces_status"):
+            code, out = sc["namespaces_status"], {"error": "scripted"}
+        else:
+            sel = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("labelSelector", [""])[0]
+            k, _, v = sel.partition("=")
+            items = [{"metadata": {"name": n["name"], "labels": n.get("labels", {}),
+                                   "annotations": {"note": json.dumps({"labels": {"krateo.io/tenant-user": "decoy"}})}}}
+                     for n in sc.get("namespaces", []) if not sel or n.get("labels", {}).get(k) == v]
+            code, out = 200, {"kind": "PartialObjectMetadataList", "apiVersion": "meta.k8s.io/v1", "items": items}
+        entry["status"] = code
+        with open(f"{STATE}/requests.jsonl", "a") as f:
+            f.write(json.dumps(entry) + "\n")
+        self.reply(code, out)
 
     def do_POST(self):
         N[0] += 1
@@ -89,7 +135,7 @@ class H(BaseHTTPRequestHandler):
                  "content_type": self.headers.get("Content-Type", ""), "token_at_request": want, "body": raw}
         code, out = 202, {}
         statuses = sc.get("statuses") or []
-        if self.path != "/v1/usage":
+        if self.path not in ("/v1/usage", "/v1/observed", "/v1/heartbeat"):
             code, out = 404, {"error": "not found"}
         elif auth != f"Bearer {want}" or not want:
             code, out = 401, {"error": "invalid token"}
@@ -99,7 +145,8 @@ class H(BaseHTTPRequestHandler):
             save(sc)
             out = {"error": f"scripted {code}"}
         else:
-            code, out = self.ingest(raw, bool(sc.get("validate")))
+            code, out = {"/v1/usage": self.ingest, "/v1/observed": self.ingest_observed,
+                         "/v1/heartbeat": self.ingest_heartbeat}[self.path](raw, bool(sc.get("validate")))
         entry["status"] = code
         with open(f"{STATE}/requests.jsonl", "a") as f:
             f.write(json.dumps(entry) + "\n")
@@ -110,6 +157,34 @@ class H(BaseHTTPRequestHandler):
                 f.write(nxt + "\n")
             os.replace(tmp, TOK)
         self.reply(code, out)
+
+    def ingest_observed(self, raw, validate):
+        try:
+            body = json.loads(raw)
+        except ValueError as e:
+            return 400, {"error": str(e)}
+        if not isinstance(body, dict) or set(body) != {"rows"} or not isinstance(body["rows"], list) or not body["rows"]:
+            return 400, {"error": "want {\"rows\": [..]}"}
+        for i, r in enumerate(body["rows"]):
+            if not isinstance(r, dict) or set(r) != OBS_FIELDS:
+                return 400, {"error": f"row {i}: fields must be exactly {sorted(OBS_FIELDS)}"}
+            if not isinstance(r["quantity"], (int, float)) or r["quantity"] < 0 or not r["tenant"] or r["window_end"] <= r["window_start"]:
+                return 400, {"error": f"row {i}: invalid"}
+        for r in body["rows"]:
+            OBSERVED[(r["feed"], r["tenant"], r["metric"], r["window_start"])] = r
+        return 202, {"ingested": len(body["rows"])}
+
+    def ingest_heartbeat(self, raw, validate):
+        try:
+            r = json.loads(raw)
+        except ValueError as e:
+            return 400, {"error": str(e)}
+        if not isinstance(r, dict) or not {"feed", "tenant", "observed_at", "status"} <= set(r) or not set(r) <= HB_FIELDS:
+            return 400, {"error": "heartbeat fields: feed, tenant, observed_at, status, detail?"}
+        if not r["tenant"] or r["status"] not in ("ok", "degraded", "unreachable"):
+            return 400, {"error": "invalid heartbeat"}
+        HEARTBEATS[(r["feed"], r["tenant"])] = r
+        return 202, {}
 
     def ingest(self, raw, validate):
         try:

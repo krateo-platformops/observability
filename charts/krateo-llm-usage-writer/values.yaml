@@ -62,6 +62,21 @@ record:
   metric: llm_cost_usd
   unit: USD
 
+# Per-window gateway totals alongside the attributed records, and per-tenant pass heartbeats. Off by default: with it off
+# the chart renders exactly as before. When on, each pass also POSTs <showback.url>/v1/observed (per owner and window: the
+# priced cost of ALL the gateway's lines, attributed or not, and the count of unpriced requests; an owner-less line counts for
+# the tenant `_unknown`), then POSTs <showback.url>/v1/heartbeat once per tenant (status ok only when the whole pass worked).
+# It reads the tenant list from the Kubernetes API (a ClusterRole to get and list namespaces is rendered, and a second
+# projected ServiceAccount token, with the API's own audience, is mounted for it).
+observed:
+  enabled: false
+
+# Used only when observed.enabled: which namespaces are tenants. A namespace matching `namespaceSelector` (a label
+# selector) is a tenant whose name is the value of its `userLabel` label; `_unknown` always gets a heartbeat too.
+tenants:
+  namespaceSelector: "krateo.io/tenant=true"
+  userLabel: "krateo.io/tenant-user"
+
 # Every pass sends the last `lookbackWindows` COMPLETE 5-minute windows (end = now floored to 5 minutes), so a
 # line that arrives late corrects its window through showback's replace semantics.
 schedule: "*/5 * * * *"

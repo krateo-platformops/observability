@@ -225,13 +225,23 @@ def main():
 
     work = pathlib.Path(tempfile.mkdtemp(prefix="llm-writer-"))
     os.chmod(work, 0o755)
-    tok, state, cfg = work / "tok", work / "state", work / "cfg"
-    for d in (tok, state, cfg):
+    tok, state, cfg, ktok = work / "tok", work / "state", work / "cfg", work / "ktok"
+    for d in (tok, state, cfg, ktok):
         d.mkdir()
         os.chmod(d, 0o777 if d != cfg else 0o700)
     script = cfg / "run.sh"
     script.write_text(cm["data"]["run.sh"])
     os.chmod(script, 0o755)
+    # The same chart with observed.enabled: its script and env (NS_SELECTOR, TENANT_LABEL) are what section 4 runs.
+    obs_docs = helm(WRITER, "--set", "enabled=true", "--set", "observed.enabled=true")
+    obs_cm = next(d for d in obs_docs if d["kind"] == "ConfigMap")
+    obs_pod = next(d for d in obs_docs if d["kind"] == "CronJob")["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+    obs_env = {e["name"]: e["value"] for e in obs_pod["containers"][0]["env"] if "value" in e}
+    obs_script = cfg / "run-observed.sh"
+    obs_script.write_text(obs_cm["data"]["run.sh"])
+    os.chmod(obs_script, 0o755)
+    (ktok / "token").write_text("test-token\n")  # the Kubernetes API token (not showback's), obviously fake
+    os.chmod(ktok / "token", 0o644)
     ddl_script = cfg / "ddl.sh"
     ddl_script.write_text(cm["data"]["ddl.sh"])
     os.chmod(ddl_script, 0o755)
@@ -273,7 +283,7 @@ def main():
         subprocess.run(["docker", "run", "-d", "--name", FAKE_NAME, "--network", NET, "--network-alias", FAKE_ALIAS,
                         "-p", f"127.0.0.1:{fake_port}:8080",
                         "-v", f"{ROOT}/tests/fixtures/fake-showback.py:/app/fake.py:ro",
-                        "-v", f"{tok}:/tok", "-v", f"{state}:/state", PY_IMAGE, "python", "/app/fake.py", "8080"],
+                        "-v", f"{tok}:/tok", "-v", f"{ktok}:/ktok:ro", "-v", f"{state}:/state", PY_IMAGE, "python", "/app/fake.py", "8080"],
                        check=True, capture_output=True)
         started.append(("ctr", FAKE_NAME))
         if not check(wait_ready(port), "ClickHouse answers"):
@@ -327,15 +337,16 @@ def main():
                     logs.append({"unparsed": l})
             return r.returncode, logs, r.stderr
 
-        def run_writer(now=NOW, **env):
+        def run_writer(now=NOW, _script=None, _base=None, **env):
             seq[0] += 1
             name = f"llm-writer-run-{PID}-{seq[0]}"
-            e = {**base_env, "CH_HOST": "llm-ch", "CH_PORT": "9000", "SHOWBACK_URL": f"http://{FAKE_ALIAS}:8080",
+            e = {**(_base or base_env), "CH_HOST": "llm-ch", "CH_PORT": "9000", "SHOWBACK_URL": f"http://{FAKE_ALIAS}:8080",
                  "RETRY_INITIAL_BACKOFF": "1", "RETRY_MAX_BACKOFF": "2", "REQUEST_TIMEOUT": "5",
                  "LLM_USAGE_NOW": str(now), **env}
             cmd = ["docker", "run", "--rm", "--name", name, "--network", NET, "--user", "65534", "--read-only",
                    "--tmpfs", "/work:rw,mode=1777", "--env-file", str(wenv),
-                   "-v", f"{script}:/scripts/run.sh:ro", "-v", f"{tok}:/var/run/secrets/showback:ro"]
+                   "-v", f"{_script or script}:/scripts/run.sh:ro", "-v", f"{tok}:/var/run/secrets/showback:ro",
+                   "-v", f"{ktok}:/var/run/secrets/kubernetes.io/serviceaccount:ro"]
             for k, v in e.items():
                 cmd += ["-e", f"{k}={v}"]
             cmd += [image, "sh", "/scripts/run.sh"]
@@ -665,6 +676,179 @@ def main():
                                      headers={"Authorization": "Bearer " + (tok / "token").read_text().strip(), "Content-Type": "application/json"})
         urllib.request.urlopen(req, timeout=5)
         check(len(ledger()) == len(after) + 1, "the same window under another source is its own record (the id includes the source)")
+
+        # ------------------------------------------------------------ 4. observed totals and heartbeats --
+        # The chart rendered with observed.enabled: its script, its env. The late line of section 3 is in (alice 10:00 = 1.35).
+        set_token("tok-400")
+        check(obs_env.get("NS_SELECTOR") == "krateo.io/tenant=true" and obs_env.get("TENANT_LABEL") == "krateo.io/tenant-user"
+              and "NS_SELECTOR" not in base_env and "TENANT_LABEL" not in base_env,
+              "[obs] the observed render passes NS_SELECTOR and TENANT_LABEL from values; the default render passes neither")
+        NAMESPACES = [
+            {"name": "ns-alice", "labels": {"krateo.io/tenant": "true", "krateo.io/tenant-user": "alice"}},
+            {"name": "ns-bob", "labels": {"krateo.io/tenant": "true", "krateo.io/tenant-user": "bob"}},
+            {"name": "ns-idle", "labels": {"krateo.io/tenant": "true", "krateo.io/tenant-user": "idle-corp"}},
+            {"name": "ns-nouser", "labels": {"krateo.io/tenant": "true"}},
+            {"name": "ns-notenant", "labels": {"krateo.io/tenant-user": "ghost"}},
+        ]
+        HB_TENANTS = ["_unknown", "alice", "bob", "idle-corp"]
+
+        def obs_run(now=NOW, **env):
+            return run_writer(now, _script=obs_script, _base=obs_env, KUBE_API=f"http://{FAKE_ALIAS}:8080", **env)
+
+        def paths(reqs):
+            return [(r["method"], r["path"].split("?")[0]) for r in reqs]
+
+        def hbs(reqs):
+            return [json.loads(r["body"]) for r in reqs if r["path"] == "/v1/heartbeat"]
+
+        def observed_ledger():
+            return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{fake_port}/observed", timeout=5).read())
+
+        def heartbeat_ledger():
+            return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{fake_port}/heartbeats", timeout=5).read())
+
+        def orow(tenant, ws, metric, qty, unit=None):
+            return {"feed": "llm", "tenant": tenant, "metric": metric, "window_start": iso(ws), "window_end": iso(ws + 300),
+                    "quantity": qty, "unit": unit or ("USD" if metric == "llm_cost_usd" else "request")}
+        cost, unpr = "llm_cost_usd", "llm_unpriced_requests"
+        EXPECT_OBS = [orow("bob", T, cost, 2), orow("dave", T + 300, cost, 0.48), orow('o"wner é', T + 900, cost, 0.5),
+                      orow("alice", T + 1200, cost, 0.25),
+                      orow("_unknown", T + 1200, unpr, 1), orow("acme-user", T + 1200, unpr, 3), orow("alice", T + 1200, unpr, 2),
+                      orow("_unknown", T + 1500, cost, 1.4), orow("acme-user", T + 1500, cost, 0.002), orow("alice", T + 1500, cost, 1.35),
+                      orow("bob", T + 1500, cost, 1.5), orow("multi-user", T + 1500, cost, 0.75)]
+        key = lambda r: (r["window_start"], r["tenant"], r["metric"])  # noqa: E731
+        END = (NOW // 300) * 300
+
+        # The off render does not touch the observed feed or the Kubernetes API, even with the fake serving both.
+        set_scenario(namespaces=NAMESPACES)
+        rc, logs_off, err = run_writer()
+        off_reqs = requests_seen()
+        check(rc == 0 and paths(off_reqs) == [("POST", "/v1/usage")],
+              f"[obs] observed off: exactly one request, POST /v1/usage, no namespace list, no observed, no heartbeat ({paths(off_reqs)})")
+        usage_off = off_reqs[0]["body"] if off_reqs else None
+
+        set_scenario(namespaces=NAMESPACES)
+        rc, logs, err = obs_run()
+        reqs = requests_seen()
+        check(rc == 0 and paths(reqs) == [("POST", "/v1/usage"), ("POST", "/v1/observed"), ("GET", "/api/v1/namespaces")]
+              + [("POST", "/v1/heartbeat")] * 4,
+              f"[obs] pass: /v1/usage, then /v1/observed, then the namespace list, then 4 heartbeats, in that order, exit 0 ({paths(reqs)}, exit {rc})")
+        check(reqs and reqs[0]["body"] == usage_off, "[obs] the /v1/usage body is byte-for-byte the one observed-off sends")
+        ob = json.loads(reqs[1]["body"]) if len(reqs) > 1 else {}
+        rows = ob.get("rows", [])
+        check(list(ob) == ["rows"] and sorted(rows, key=key) == sorted(EXPECT_OBS, key=key),
+              "[obs] observed rows: llm_cost_usd per (owner, window) over attributed AND owner-less lines (owner '' = _unknown 1.4 in 10:00), "
+              "llm_unpriced_requests per (owner, window) where there are any, nothing for windows or owners without data")
+        if sorted(rows, key=key) != sorted(EXPECT_OBS, key=key):
+            got, want = {json.dumps(r, sort_keys=True) for r in rows}, {json.dumps(r, sort_keys=True) for r in EXPECT_OBS}
+            print(f"     extra: {sorted(got - want)}\n     missing: {sorted(want - got)}")
+        check(all(list(r) == ["feed", "tenant", "metric", "window_start", "window_end", "quantity", "unit"] for r in rows)
+              and reqs[1]["body"].startswith('{"rows":[{"feed":"llm","tenant":"'),
+              "[obs] every row has exactly feed, tenant, metric, window_start, window_end, quantity, unit, in that order")
+        check(next((r["quantity"] for r in rows if r["tenant"] == "dave"), None) == 0.48,
+              "[obs] the same TraceId+SpanId dedupe as the records: dave's duplicated call counts once (0.48, not 0.88)")
+        check(not any(r["tenant"] in ("mallory", "evil") for r in rows) and not any(r["metric"] == cost and r["tenant"] == "acme-user" and r["window_start"] == iso(T + 1200) for r in rows),
+              "[obs] the forged stdout-style rows and the unpriced lines are in no cost row")
+        check(reqs[1]["authorization"] == "Bearer tok-400" and reqs[1]["content_type"] == "application/json",
+              "[obs] /v1/observed carries the showback token")
+        ns_req = reqs[2] if len(reqs) > 2 else {}
+        check(ns_req.get("authorization") == "Bearer test-token" and ns_req.get("path", "").endswith("labelSelector=krateo.io/tenant%3Dtrue"),
+              f"[obs] the namespace list uses the Kubernetes token (not showback's) and the selector from values ({ns_req.get('path')})")
+        hb = hbs(reqs)
+        check(sorted(h["tenant"] for h in hb) == HB_TENANTS and all(h["status"] == "ok" and "detail" not in h and h["feed"] == "llm" for h in hb),
+              f"[obs] one ok heartbeat per tenant: the namespaces' user labels (alice, bob, an idle tenant with no usage), not the one with no user label or no tenant label, and _unknown ({[h['tenant'] for h in hb]})")
+        check(all(h["observed_at"] == iso(END) and list(h) == ["feed", "tenant", "observed_at", "status"] for h in hb) and iso(END) == iso(T + 1800),
+              f"[obs] observed_at is the end of the newest complete window ({iso(END)}), not the wall clock; exact fields")
+        check(all(r["authorization"] == "Bearer tok-400" for r in reqs if r["path"].startswith("/v1/")),
+              "[obs] every showback request carries the showback token")
+        check(any(l.get("msg") == "observed rows sent" and l.get("rows") == 12 for l in logs)
+              and any(l.get("msg") == "heartbeats sent" and l.get("heartbeats") == 4 and l.get("status") == "ok" for l in logs),
+              "[obs] structured log lines 'observed rows sent' (12 rows) and 'heartbeats sent' (4, ok)")
+        check(all(not l.get("unparsed") and {"time", "level", "msg"} <= set(l) for l in logs) and not err.strip(),
+              f"[obs] every stdout line is a JSON log line; stderr empty ({err.strip()[:100]!r})")
+        check(all(t not in json.dumps(logs) for t in ("tok-400", "test-token")), "[obs] neither token is in any log line")
+        led = observed_ledger()
+        check(len(led) == 12, f"[obs] showback holds 12 observed rows after the first pass ({len(led)})")
+        rc, logs, err = obs_run()
+        reqs2 = requests_seen()
+        check(rc == 0 and [r["body"] for r in reqs2 if r["path"] == "/v1/observed"] == [reqs[1]["body"]] * 2,
+              "[obs] a second pass re-sends the same rows, same windows and window_end, byte for byte")
+        check(len(observed_ledger()) == 12, "[obs] and they replace the rows already held (still 12)")
+        hl = heartbeat_ledger()
+        check(sorted(h["tenant"] for h in hl) == HB_TENANTS and all(h["observed_at"] == iso(END) for h in hl),
+              "[obs] showback keeps the newest heartbeat per tenant")
+
+        # An idle pass: nothing to send to /v1/usage, nothing observed, yet every tenant still reports, ok, at the data time.
+        set_scenario(namespaces=NAMESPACES)
+        t_idle = ts(2026, 1, 1, 0, 3)
+        rc, logs, err = obs_run(t_idle)
+        reqs = requests_seen()
+        check(rc == 0 and paths(reqs) == [("GET", "/api/v1/namespaces")] + [("POST", "/v1/heartbeat")] * 4
+              and sorted(h["tenant"] for h in hbs(reqs)) == HB_TENANTS and all(h["status"] == "ok" and h["observed_at"] == "2026-01-01T00:00:00Z" for h in hbs(reqs)),
+              f"[obs] a pass with no data: no usage, no observed rows, 4 ok heartbeats with observed_at = end of the newest window ({paths(reqs)})")
+        # A window with only owner-less lines: nothing for /v1/usage, but the totals still go (tenant _unknown).
+        set_scenario(namespaces=NAMESPACES)
+        rc, logs, err = obs_run(LONELY_NOW)
+        reqs = requests_seen()
+        lonely = json.loads(reqs[0]["body"]).get("rows") if reqs and reqs[0]["path"] == "/v1/observed" else None
+        check(rc == 0 and paths(reqs)[:2] == [("POST", "/v1/observed"), ("GET", "/api/v1/namespaces")] and len(reqs) == 6
+              and lonely == [orow("_unknown", LONELY_DAY + 10 * 3600, cost, 1)],
+              f"[obs] a window with only owner-less lines: no usage record, one observed row (_unknown, 1.0 USD), then heartbeats ({paths(reqs)[:3]}, {lonely})")
+
+        # ClickHouse unreadable: unreachable heartbeats, no observed rows, nothing on /v1/usage, exit 4.
+        set_scenario(namespaces=NAMESPACES)
+        rc, logs, err = obs_run(CH_HOST="llm-ch-down")
+        reqs = requests_seen()
+        hb = hbs(reqs)
+        check(rc == 4 and paths(reqs) == [("GET", "/api/v1/namespaces")] + [("POST", "/v1/heartbeat")] * 4
+              and sorted(h["tenant"] for h in hb) == HB_TENANTS and all(h["status"] == "unreachable" and h.get("detail") for h in hb)
+              and all(h["observed_at"] == iso(END) for h in hb),
+              f"[obs] ClickHouse down: exit 4, no usage, no observed rows, an unreachable heartbeat with a detail per tenant ({paths(reqs)}, exit {rc})")
+        # The view missing is the same: the reader cannot read it.
+        # showback refuses the token on /v1/usage: nothing else is sent, an error line is logged.
+        for code in (401, 403):
+            set_scenario(namespaces=NAMESPACES, statuses=[code])
+            rc, logs, err = obs_run()
+            reqs = requests_seen()
+            check(rc == 2 and paths(reqs) == [("POST", "/v1/usage")] and any(l.get("level") == "error" and l.get("http_status") == code for l in logs),
+                  f"[obs] {code} on /v1/usage: no observed rows, no namespace list, no heartbeat, error logged, exit 2 ({paths(reqs)}, exit {rc})")
+        set_scenario(namespaces=NAMESPACES, statuses=[202, 403])
+        rc, logs, err = obs_run()
+        reqs = requests_seen()
+        check(rc == 2 and paths(reqs) == [("POST", "/v1/usage"), ("POST", "/v1/observed")] and any(l.get("level") == "error" and l.get("http_status") == 403 for l in logs),
+              f"[obs] 403 on /v1/observed: no heartbeat is sent, error logged, exit 2 ({paths(reqs)}, exit {rc})")
+        set_scenario(namespaces=NAMESPACES, statuses=[202, 202, 401])
+        rc, logs, err = obs_run()
+        reqs = requests_seen()
+        check(rc == 2 and len(hbs(reqs)) == 1 and any("no more heartbeats" in l.get("msg", "") for l in logs),
+              f"[obs] 401 on the first heartbeat: the rest are not sent (1 heartbeat attempted, exit {rc})")
+        # A partial pass is never ok.
+        set_scenario(namespaces=NAMESPACES, statuses=[202, 503, 503])
+        rc, logs, err = obs_run(RETRY_ATTEMPTS="2")
+        reqs = requests_seen()
+        hb = hbs(reqs)
+        check(rc == 1 and [r["path"] for r in reqs if r["path"].startswith("/v1/")].count("/v1/observed") == 2
+              and sorted(h["tenant"] for h in hb) == HB_TENANTS and all(h["status"] == "degraded" and h.get("detail") for h in hb),
+              f"[obs] /v1/observed failing (503, 503): retried, then degraded heartbeats with a detail, never ok, exit 1 (exit {rc})")
+        set_scenario(namespaces=NAMESPACES, statuses=[503, 503])
+        rc, logs, err = obs_run(RETRY_ATTEMPTS="2")
+        reqs = requests_seen()
+        hb = hbs(reqs)
+        check(rc == 1 and any(r["path"] == "/v1/observed" and r["status"] == 202 for r in reqs)
+              and sorted(h["tenant"] for h in hb) == HB_TENANTS and all(h["status"] == "degraded" for h in hb),
+              f"[obs] /v1/usage failing (503, 503) while /v1/observed answers: degraded heartbeats, exit 1 (exit {rc})")
+        # A namespace list that fails: only _unknown reports, with a warning.
+        set_scenario(namespaces=NAMESPACES, namespaces_status=500)
+        rc, logs, err = obs_run()
+        reqs = requests_seen()
+        check(rc == 0 and [h["tenant"] for h in hbs(reqs)] == ["_unknown"] and any(l.get("level") == "warn" and "namespace list failed" in l.get("msg", "") for l in logs),
+              f"[obs] the namespace list fails (500): a warning, and only the _unknown heartbeat (exit {rc})")
+        # Another selector and label from values reach the script.
+        set_scenario(namespaces=[{"name": "n1", "labels": {"team": "x", "owner.id": "acme"}}, {"name": "n2", "labels": {"team": "y", "owner.id": "other"}}])
+        rc, logs, err = obs_run(NS_SELECTOR="team=x", TENANT_LABEL="owner.id")
+        reqs = requests_seen()
+        check(rc == 0 and sorted(h["tenant"] for h in hbs(reqs)) == ["_unknown", "acme"] and next(r for r in reqs if r["method"] == "GET")["path"].endswith("labelSelector=team%3Dx"),
+              "[obs] tenants.namespaceSelector and tenants.userLabel (here team=x, owner.id) decide the tenant list")
     finally:
         for kind, name in reversed(started):
             if kind == "ctr":

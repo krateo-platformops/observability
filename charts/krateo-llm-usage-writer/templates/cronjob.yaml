@@ -66,6 +66,11 @@ spec:
                   readOnly: true
                 - name: work
                   mountPath: /work
+                {{- if .Values.observed.enabled }}
+                - name: kube-api-token
+                  mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+                  readOnly: true
+                {{- end }}
               resources:
                 {{- toYaml .Values.resources | nindent 16 }}
               {{- with .Values.containerSecurityContext }}
@@ -89,4 +94,14 @@ spec:
             - name: work
               emptyDir:
                 sizeLimit: 16Mi
+            {{- if .Values.observed.enabled }}
+            # The Kubernetes API's own token (default audience), for the namespace list only. It is a different token from the
+            # one above: showback never sees it and the API never sees the showback one.
+            - name: kube-api-token
+              projected:
+                sources:
+                  - serviceAccountToken:
+                      expirationSeconds: {{ .Values.showback.tokenExpirationSeconds }}
+                      path: token
+            {{- end }}
 {{- end }}

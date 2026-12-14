@@ -125,6 +125,150 @@ data:
       CHQ --param_start="$START" --param_end="$END" --param_org="$SHOWBACK_ORG" --param_blueprint="$REC_BLUEPRINT" \
         --param_metric="$REC_METRIC" --param_unit="$REC_UNIT" --param_source="$REC_SOURCE" "$@"
     }
+{{- if .Values.observed.enabled }}
+
+    # ---- observed.enabled: per-window gateway totals alongside the attributed records, and per-tenant pass heartbeats ----
+    # After the /v1/usage POST (and also when there was nothing to send there) the pass sends, to <url>/v1/observed, per (owner,
+    # window) with data: llm_cost_usd, the sum of the cost of ALL the gateway's priced lines (attributed or not; same $OK and same
+    # TraceId/SpanId dedupe as the records), and llm_unpriced_requests, the count of lines $ZERO selects (model tokens, no usable
+    # price). An owner-less line is tenant _unknown. Then it sends one heartbeat per tenant to <url>/v1/heartbeat: ok only when
+    # /v1/usage (or nothing to send) and /v1/observed both answered 2xx in this pass, degraded when one did not, unreachable
+    # when ClickHouse could not be read. observed_at is the END of the newest complete window (data time, never the wall clock).
+    # No heartbeat is sent after a 401 or 403: showback refused the identity, so it would refuse these too.
+    # The tenants: the namespaces matching NS_SELECTOR, named by the value of their TENANT_LABEL label, plus _unknown. The
+    # Kubernetes API is read with a second token (KUBE_TOKEN_FILE, the API's own audience); busybox wget does not check the
+    # API server's certificate, the same as for any wget over TLS in this image. KUBE_API is overridable for tests.
+    KUBE_API=${KUBE_API:-https://kubernetes.default.svc}
+    KUBE_TOKEN_FILE=${KUBE_TOKEN_FILE:-/var/run/secrets/kubernetes.io/serviceaccount/token}
+    OBS_RC=0
+    HB_AT=$(iso $END)
+
+    # One request, any path, any body file, up to $3 tries (the retry rules of post_once). Sets CODE and DETAIL; never exits.
+    obs_post() {
+      _try=1; _delay=$RETRY_INITIAL_BACKOFF
+      while :; do
+        TOKEN=$(cat "$TOKEN_FILE" 2>/dev/null | tr -d ' \r\n\t')
+        if [ -z "$TOKEN" ]; then
+          CODE=0; DETAIL="token file missing or empty"
+        else
+          : > /work/resp
+          wget -S -q -T "$REQUEST_TIMEOUT" -O /work/resp \
+            --header "Authorization: Bearer $TOKEN" --header "Content-Type: application/json" \
+            --post-file "$2" "$URL$1" > /work/hdr 2>&1
+          _rc=$?
+          CODE=$(awk '{ for (i = 1; i < NF; i++) if ($i ~ /^HTTP\/[0-9.]+$/ && $(i+1) ~ /^[0-9][0-9][0-9]$/) c = $(i+1) } END { print c + 0 }' /work/hdr)
+          if [ "$CODE" -eq 0 ] && [ $_rc -eq 0 ]; then CODE=200; fi
+          DETAIL=$(head -c 200 /work/resp 2>/dev/null)
+          TOKEN=""
+        fi
+        case $CODE in 0|408|429|5??) ;; *) return 0 ;; esac
+        [ "$_try" -ge "$3" ] && return 0
+        log warn "retrying" "$(S path "$1")" "$(N http_status "$CODE")" "$(N attempt "$_try")" "$(N next_delay_seconds "$_delay")" "$(S response "$DETAIL")"
+        sleep "$_delay"
+        _delay=$(( _delay * 2 )); [ "$_delay" -gt "$RETRY_MAX_BACKOFF" ] && _delay=$RETRY_MAX_BACKOFF
+        _try=$(( _try + 1 ))
+      done
+    }
+
+    # /work/tenants: one tenant per line. Returns non-zero (and sets NS_CODE) when the namespace list could not be read.
+    list_tenants() {
+      : > /work/tenants
+      _kt=$(cat "$KUBE_TOKEN_FILE" 2>/dev/null | tr -d ' \r\n\t')
+      if [ -z "$_kt" ]; then return 1; fi
+      _sel=$(printf '%s' "$NS_SELECTOR" | sed 's/ /%20/g; s/=/%3D/g; s/,/%2C/g; s/!/%21/g; s/(/%28/g; s/)/%29/g')
+      : > /work/ns.json
+      wget -S -q -T "$REQUEST_TIMEOUT" -O /work/ns.json \
+        --header "Authorization: Bearer $_kt" --header "Accept: application/json" \
+        "$KUBE_API/api/v1/namespaces?labelSelector=$_sel" > /work/nshdr 2>&1
+      _rc=$?
+      _kt=""
+      NS_CODE=$(awk '{ for (i = 1; i < NF; i++) if ($i ~ /^HTTP\/[0-9.]+$/ && $(i+1) ~ /^[0-9][0-9][0-9]$/) c = $(i+1) } END { print c + 0 }' /work/nshdr)
+      if [ "$NS_CODE" -eq 0 ] && [ $_rc -eq 0 ]; then NS_CODE=200; fi
+      case $NS_CODE in 2??) ;; *) return 1 ;; esac
+      # The list is compact JSON on one line: the value of the tenant label is the text after `"<label>":"`. (An annotation that
+      # quotes the label has backslashes there, so it does not match.)
+      _lbl=$(printf '%s' "$TENANT_LABEL" | sed 's/[][\.*^$/]/\\&/g')
+      grep -o "\"$_lbl\":\"[^\"]*\"" /work/ns.json | sed 's/^"[^"]*":"//; s/"$//' > /work/tenants
+      return 0
+    }
+
+    # heartbeat_all STATUS [DETAIL]: one heartbeat per tenant, one try each. Stops at a 401 or 403.
+    heartbeat_all() {
+      NS_CODE=0
+      if ! list_tenants; then
+        log warn "namespace list failed: only the _unknown heartbeat is sent" "$(N http_status "$NS_CODE")"
+        : > /work/tenants
+      fi
+      echo _unknown >> /work/tenants
+      sort -u /work/tenants | grep -v '^$' > /work/tenants.sorted
+      _hs=$1; _hd=""
+      if [ -n "${2:-}" ]; then _hd=",\"detail\":\"$(js "$2")\""; fi
+      HB_SENT=0; HB_FAILED=0
+      while IFS= read -r _t <&3; do
+        printf '{"feed":"llm","tenant":"%s","observed_at":"%s","status":"%s"%s}' "$(js "$_t")" "$HB_AT" "$_hs" "$_hd" > /work/hb.json
+        obs_post /v1/heartbeat /work/hb.json 1
+        case $CODE in
+          2??) HB_SENT=$(( HB_SENT + 1 )) ;;
+          401|403)
+            log error "showback refused the service account token on a heartbeat: no more heartbeats this pass" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
+            OBS_RC=2; HB_FAILED=$(( HB_FAILED + 1 )); break ;;
+          *)
+            log warn "heartbeat failed" "$(S tenant "$_t")" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
+            HB_FAILED=$(( HB_FAILED + 1 )) ;;
+        esac
+      done 3< /work/tenants.sorted
+      log info "heartbeats sent" "$(N heartbeats "$HB_SENT")" "$(N failed "$HB_FAILED")" "$(S status "$_hs")" "$(S observed_at "$HB_AT")"
+    }
+
+    # observed_pass STATE [DETAIL]: STATE is ok when /v1/usage worked (or had nothing to send), degraded when it did not.
+    # Sets OBS_RC: 0, or the exit code the observed side earns (1 retries exhausted, 2 refused token, 3 refused batch, 4 ClickHouse).
+    observed_pass() {
+      _st=$1; _dt=${2:-}
+      CHP --format JSONEachRow -q "
+        SELECT feed, tenant, metric, window_start, window_end, quantity, unit FROM (
+          SELECT 'llm' AS feed, if(owner = '', '_unknown', owner) AS tenant, 'llm_cost_usd' AS metric,
+                 formatDateTime(toDateTime(w, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS window_start,
+                 formatDateTime(toDateTime(w + $W, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS window_end,
+                 round(sum(c), 12) AS quantity, 'USD' AS unit
+          FROM ($SRC) WHERE $OK GROUP BY w, owner
+          UNION ALL
+          SELECT 'llm', if(owner = '', '_unknown', owner), 'llm_unpriced_requests',
+                 formatDateTime(toDateTime(w, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC'),
+                 formatDateTime(toDateTime(w + $W, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC'),
+                 toFloat64(count()), 'request'
+          FROM ($SRC) WHERE $ZERO GROUP BY w, owner
+        ) ORDER BY window_start, tenant, metric" > /work/observed.jsonl 2> /work/ch.err
+      _crc=$?
+      if [ $_crc -ne 0 ]; then
+        log error "clickhouse query failed" "$(N exit_code $_crc)" "$(S error "$(head -c 300 /work/ch.err)")"
+        OBS_RC=4
+        heartbeat_all unreachable "clickhouse query failed"
+        return 0
+      fi
+      OBS_ROWS=$(wc -l < /work/observed.jsonl | tr -d ' ')
+      if [ "$OBS_ROWS" -gt 0 ]; then
+        { printf '{"rows":['; paste -sd, /work/observed.jsonl | tr -d '\n'; printf ']}'; } > /work/observed.json
+        obs_post /v1/observed /work/observed.json "$RETRY_ATTEMPTS"
+        case $CODE in
+          2??)
+            log info "observed rows sent" "$(N rows "$OBS_ROWS")" "$(N http_status "$CODE")" "$(S window_start "$(iso $START)")" "$(S window_end "$(iso $END)")" ;;
+          401|403)
+            log error "showback refused the service account token: no heartbeat is sent" "$(S path /v1/observed)" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
+            OBS_RC=2
+            return 0 ;;
+          4??)
+            log error "showback refused the observed rows: permanent, not retried" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
+            OBS_RC=3; _st=degraded; _dt="observed rows refused (http $CODE)" ;;
+          *)
+            log error "observed rows not sent" "$(N http_status "$CODE")" "$(N attempts "$RETRY_ATTEMPTS")" "$(S response "$DETAIL")"
+            OBS_RC=1; _st=degraded; _dt="observed rows not sent (http $CODE)" ;;
+        esac
+      else
+        log info "no observed rows" "$(S window_start "$(iso $START)")" "$(S window_end "$(iso $END)")"
+      fi
+      heartbeat_all "$_st" "$_dt"
+    }
+{{- end }}
 
     CHP --format JSONEachRow -q "
       SELECT {org:String} AS org, owner AS tenant, {blueprint:String} AS blueprint, inst AS resourceId, {metric:String} AS metric,
@@ -140,6 +284,9 @@ data:
       else
         log error "clickhouse query failed" "$(N exit_code $RC)" "$(S error "$(head -c 300 /work/ch.err)")"
       fi
+{{- if .Values.observed.enabled }}
+      heartbeat_all unreachable "clickhouse could not be read (see the error line)"
+{{- end }}
       exit 4
     fi
     # A line with no tenant has an empty resourceId: leave the field out, so those records are what they were before the field
@@ -157,6 +304,9 @@ data:
     RC=$?
     if [ $RC -ne 0 ]; then
       log error "clickhouse query failed" "$(N exit_code $RC)" "$(S error "$(head -c 300 /work/ch.err)")"
+{{- if .Values.observed.enabled }}
+      heartbeat_all unreachable "clickhouse could not be read (see the error line)"
+{{- end }}
       exit 4
     fi
     UNATTR=0; UNPRICED=0; NOMODEL=0; UNUSABLE=0; DUPS=0; LINES=0
@@ -180,7 +330,12 @@ data:
     RECORDS=$(wc -l < /work/records.jsonl | tr -d ' ')
     if [ "$RECORDS" -eq 0 ]; then
       log info "nothing to send" "$(N lines "$LINES")" "$(N unattributable_lines "$UNATTR")" "$(N unpriced_lines "$UNPRICED")" "$(N not_model_call_lines "$NOMODEL")" "$(N unusable_cost_lines "$UNUSABLE")" "$(N duplicate_lines "$DUPS")"
+{{- if .Values.observed.enabled }}
+      observed_pass ok
+      exit "$OBS_RC"
+{{- else }}
       exit 0
+{{- end }}
     fi
     { printf '['; paste -sd, /work/records.jsonl | tr -d '\n'; printf ']'; } > /work/body.json
 
@@ -208,17 +363,28 @@ data:
           log info "posted" "$(N records "$RECORDS")" "$(N http_status "$CODE")" "$(N lines "$LINES")" \
             "$(N unattributable_lines "$UNATTR")" "$(N unpriced_lines "$UNPRICED")" "$(N not_model_call_lines "$NOMODEL")" "$(N unusable_cost_lines "$UNUSABLE")" "$(N duplicate_lines "$DUPS")" "$(N attempts "$ATTEMPT")" \
             "$(S window_start "$(iso $START)")" "$(S window_end "$(iso $END)")"
+{{- if .Values.observed.enabled }}
+          observed_pass ok
+          exit "$OBS_RC" ;;
+{{- else }}
           exit 0 ;;
+{{- end }}
         401|403)
           log error "showback refused the service account token: permanent, not retried" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
           exit 2 ;;
         0|408|429|5??) ;;
         *)
           log error "showback refused the batch: permanent, not retried" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
+{{- if .Values.observed.enabled }}
+          observed_pass degraded "usage batch refused (http $CODE)"
+{{- end }}
           exit 3 ;;
       esac
       if [ "$ATTEMPT" -ge "$RETRY_ATTEMPTS" ]; then
         log error "retries exhausted" "$(N http_status "$CODE")" "$(N attempts "$ATTEMPT")" "$(S response "$DETAIL")"
+{{- if .Values.observed.enabled }}
+        observed_pass degraded "usage retries exhausted (http $CODE)"
+{{- end }}
         exit 1
       fi
       log warn "retrying" "$(N http_status "$CODE")" "$(N attempt "$ATTEMPT")" "$(N next_delay_seconds "$DELAY")" "$(S response "$DETAIL")"
