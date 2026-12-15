@@ -1,0 +1,48 @@
+suite: alerts carry a severity
+templates:
+  - alerts.yaml
+tests:
+  - it: renders exactly two Alerts
+    asserts:
+      - hasDocuments:
+          count: 2
+      - isKind:
+          of: Alert
+        documentIndex: 0
+      - isKind:
+          of: Alert
+        documentIndex: 1
+  - it: every Alert has a severity in the CRD's enum
+    asserts:
+      - matchRegex:
+          path: spec.severity
+          pattern: ^(Critical|High|Medium|Low)$
+        documentIndex: 0
+      - matchRegex:
+          path: spec.severity
+          pattern: ^(Critical|High|Medium|Low)$
+        documentIndex: 1
+  - it: chain-not-ok is Critical and verifier-silent is High
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: -chain-not-ok$
+        documentIndex: 0
+      - equal:
+          path: spec.severity
+          value: Critical
+        documentIndex: 0
+      - matchRegex:
+          path: metadata.name
+          pattern: -verifier-silent$
+        documentIndex: 1
+      - equal:
+          path: spec.severity
+          value: High
+        documentIndex: 1
+  - it: renders nothing when alerts.enabled is false
+    set:
+      alerts.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
