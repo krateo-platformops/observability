@@ -77,10 +77,13 @@ emitted as `krateo.audit.unsealed_rows`.
 From 0.1.4 the chart ships two, both on the verifier's line. Disable them with
 `alerts.enabled=false` if the Alert CRD isn't installed.
 
-| Alert | Fires when | Means |
-|---|---|---|
-| `krateo-audit-worm-chain-not-ok` | A run reports a status other than `ok` | The chain is damaged or sealing stopped |
-| `krateo-audit-worm-verifier-silent` | An hour has no `ok` line | **Unverified, not tampered.** The verifier stopped or timed out |
+| Alert | Severity | Fires when | Means |
+|---|---|---|---|
+| `krateo-audit-worm-chain-not-ok` | Critical | A run reports a status other than `ok` | The chain is damaged or sealing stopped |
+| `krateo-audit-worm-verifier-silent` | High | An hour has no `ok` line | **Unverified, not tampered.** The verifier stopped or timed out |
+
+From 0.1.14 each carries `spec.severity`, which incidents copy; it needs alert-provider-crd 0.2.94 or later.
+`helm unittest` fails if an Alert of this chart has none.
 
 Before 0.1.4 this README told you to create them by hand, and nobody had. On a production cluster the verifier
 timed out from 2026-11-01 for 5 days with no signal.

@@ -19,6 +19,8 @@ metadata:
     {{- include "krateo-audit-worm.labels" . | nindent 4 }}
 spec:
   displayName: "Audit chain failed verification"
+  # the audit chain failed its integrity check, so the log may have been tampered with.
+  severity: Critical
   where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') != 'ok'" $verifier | quote }}
   threshold: 1
   thresholdType: above
@@ -34,6 +36,8 @@ metadata:
     {{- include "krateo-audit-worm.labels" . | nindent 4 }}
 spec:
   displayName: "Audit chain not verified this hour"
+  # the chain has gone an hour unverified, which is not the same as shown broken.
+  severity: High
   where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') = 'ok'" $verifier | quote }}
   threshold: 1
   thresholdType: below
