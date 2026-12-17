@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "otel-collector-export.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "otel-collector-export.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "otel-collector-export.selectorLabels" . | nindent 4 }}
+  ports:
+    # CONTRACT (values.yaml): 4317 takes logs, metrics and traces; 4319 takes audit records only.
+    - name: otlp
+      port: 4317
+      targetPort: otlp
+      protocol: TCP
+      appProtocol: grpc
+    - name: otlp-audit
+      port: 4319
+      targetPort: otlp-audit
+      protocol: TCP
+      appProtocol: grpc

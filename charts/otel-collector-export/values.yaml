@@ -1,0 +1,107 @@
+# otel-collector-export: the egress collector. Full description, the contract with the senders, what leaves and what
+# never leaves: docs/export.md.
+#
+# CONTRACTS (the senders build on these; changing one is a breaking change):
+#   Service   krateo-otel-export in the release namespace.
+#   4317      OTLP/gRPC, plaintext: logs, metrics and traces (receiver `otlp`).
+#   4319      OTLP/gRPC, plaintext: audit records ONLY, as log records (receiver `otlp/audit`). Audit is told apart by
+#             the port it arrives on, never by an attribute: what arrives on 4319 is audit, what arrives on 4317 is not.
+#   Scope     the resource attribute k8s.namespace.name, which the senders already set.
+global: {}
+
+# Where the telemetry goes. REQUIRED: the render fails while the list is empty (nothing would leave, and an install
+# that looks configured must not be silent). One entry per external endpoint:
+#
+#   - name: primary                       # ^[a-z0-9]([a-z0-9-]{0,28}[a-z0-9])?$, unique; part of the exporter, pipeline and env var ids
+#     endpoint: https://otlp.example.com:4318   # http: a URL (the exporter appends /v1/logs, /v1/metrics, /v1/traces); grpc: host:port, no scheme
+#     protocol: http                      # http | grpc. Omitted = http.
+#     signals: [logs, metrics, traces]    # subset of logs, metrics, traces, audit. Omitted = logs, metrics, traces: audit is opt-in.
+#     headers:                            # sent on every request. The VALUE is read from a Secret into an environment variable of the
+#       - name: Authorization             # pod and the config holds ${env:NAME} only; it is never in the ConfigMap. The Secret value is
+#         secretKeyRef:                   # sent as it is, so it carries a scheme word itself ("Bearer ...") where the receiver wants one.
+#           name: export-credentials
+#           key: authorization
+#     tls:
+#       insecure: false                   # plaintext. grpc only, and refused together with headers or any other tls key.
+#       insecureSkipVerify: false         # do not verify the server's certificate (a test setting)
+#       caSecretRef: {name: "", key: ""}  # a CA bundle (PEM) from a Secret, mounted as a file, to verify the server with. Optional.
+#       clientCertSecretRef:              # mutual TLS: the client certificate and key (PEM) from a Secret. Optional.
+#         name: ""
+#         certKey: tls.crt
+#         keyKey: tls.key
+#     compression: gzip                   # gzip | none
+#     timeout: 10s                        # one export request
+#
+# A header is a credential, so the render refuses headers on a plaintext destination (an http:// URL, or grpc with tls.insecure).
+# A Secret change is not seen until the pod restarts (the checksum/config annotation follows the ConfigMap only).
+destinations: []
+
+# Which telemetry may leave. The test is the resource attribute k8s.namespace.name, set by the senders' own processors.
+scope:
+  # Namespaces whose telemetry may leave: exact names. Empty = the release namespace only. Telemetry from any other
+  # namespace is dropped here.
+  namespaces: []
+  # Telemetry that carries no k8s.namespace.name (node and cluster level: host metrics, the cluster collector's own
+  # metrics). false drops it. The same scope applies to audit records.
+  unscoped: true
+
+# What a failing or slow destination may cost. Failed batches are retried for a bounded time, held in a bounded queue,
+# and when the queue is full the collector refuses new data at once (the sender's own exporter is configured not to
+# retry, so a refusal costs the sender nothing but that one copy). Nothing here can hold a sender back.
+delivery:
+  queueSize: 1000
+  numConsumers: 4
+  retryInitialInterval: 5s
+  retryMaxInterval: 30s
+  retryMaxElapsedTime: 120s
+
+image:
+  repository: otel/opentelemetry-collector-contrib
+  # Empty = the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+replicaCount: 1
+# memory_limiter sits at 80% of the memory limit (spike 25%) and refuses data before the kernel kills the pod.
+resources:
+  limits:
+    cpu: "1"
+    memory: 512Mi
+  requests:
+    cpu: 100m
+    memory: 128Mi
+# The image's own user (10001). Nothing is written to disk: the root filesystem is read-only.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+imagePullSecrets: []
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}
+priorityClassName: ""
+
+# Ingress to 4317 and 4319, and egress to the destinations, by NetworkPolicy. With a CNI that does not enforce
+# NetworkPolicy this is documentation only; the collector still sends only where `destinations` says.
+networkPolicy:
+  enabled: true
+  # Who may send in: NetworkPolicyPeers (podSelector and namespaceSelector together), ORed.
+  # Empty = every pod in the release namespace (a podSelector with no labels).
+  peers: []
+  # Further ingress rules, as written in a NetworkPolicy (for example the health port 13133, where the CNI also
+  # blocks the node's own probes).
+  extraIngress: []
+  # Where the collector may connect, besides DNS (always allowed, to any namespace): one entry per address block.
+  # Egress is by IP, not by name, so list the blocks the destinations' hostnames resolve to.
+  #   - cidr: 203.0.113.0/24
+  #     ports: [443]
+  # Empty with enabled true = only DNS: nothing leaves (fail closed).
+  egress: []
