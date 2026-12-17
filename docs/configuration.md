@@ -805,7 +805,9 @@ Wraps the same upstream chart in `daemonset` mode, stock
     exporter, so the output lands in `otel_metrics_sum` / `otel_metrics_histogram` with the
     same 7-day TTL.
   - `span_metrics`: DELTA temporality, flushed every 60 s; extra dimensions `http.route`,
-    `http.response.status_code` and `krateo.sli.error`; built-in `span.kind` and
+    `http.response.status_code`, `krateo.sli.error` and, since 0.1.53, `krateo.navigation.type` and
+    `krateo.page.incomplete` (no default: absent from a row whose span lacks them; tested by
+    `tests/span-metrics-dimensions-docker.py`, workflow `check-span-metrics-dimensions`); built-in `span.kind` and
     `collector.instance.id` excluded (`service.name`, `span.name`, `status.code` kept); explicit
     ms buckets 25 … 10000; `aggregation_cardinality_limit: 2000`.
   - Metric names, attribute keys and how to query them: [SLO → span metrics](./SLO.md#span-metrics-the-inputs-for-performance-alerts).

@@ -360,7 +360,8 @@ type: application
 # listed, so no record is written twice. Unset or empty: the rendered config is byte-identical to 0.1.50. Refused (render fails)
 # with krateoGateway.forwardOnly and in child mode, where logs/otlp-pods already takes these records.
 # 0.1.52: adds the org.opencontainers.image.source annotation, which a consumer's release gate reads to learn who publishes this chart. Annotation only; no template, value or rendered object changes.
-version: 0.1.52
+# 0.1.53: the span_metrics connector gains two dimensions, krateo.navigation.type and krateo.page.incomplete, for the browser span krateo.page.ready. No default value, so a span without them has no such key on its row; every existing row is unchanged.
+version: 0.1.53
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector
