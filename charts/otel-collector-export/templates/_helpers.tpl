@@ -246,7 +246,7 @@ No secret value is ever in this text, so it is safe in a ConfigMap.
 {{- $bySignal := dict "logs" (list) "metrics" (list) "traces" (list) "audit" (list) -}}
 {{- range $dest := $m.destinations -}}
 {{- $grpc := eq $dest.protocol "grpc" -}}
-{{- $id := printf "%s/%s" (ternary "otlp" "otlphttp" $grpc) $dest.name -}}
+{{- $id := printf "%s/%s" (ternary "otlp_grpc" "otlp_http" $grpc) $dest.name -}}
 {{- $ex := dict "endpoint" $dest.endpoint "compression" $dest.compression "timeout" $dest.timeout -}}
 {{- if $dest.headers -}}
 {{- $hs := dict -}}

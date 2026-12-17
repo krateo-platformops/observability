@@ -175,7 +175,7 @@ does not expose it, scrape the pod). The names are as that endpoint prints them 
 
 | Metric | Alert when |
 |---|---|
-| `otelcol_exporter_send_failed_<k>` | its rate is above 0 for a few minutes: batches reached the retry limit or were refused for good. The label `exporter` names the destination (`otlphttp/<name>`, `otlp/<name>`). |
+| `otelcol_exporter_send_failed_<k>` | its rate is above 0 for a few minutes: batches reached the retry limit or were refused for good. The label `exporter` names the destination (`otlp_http/<name>`, `otlp_grpc/<name>`). |
 | `otelcol_exporter_enqueue_failed_<k>` | its rate is above 0: the queue was full and data was dropped here. (The series appears with the first failure.) |
 | `otelcol_exporter_queue_size` against `otelcol_exporter_queue_capacity` | the ratio stays above ~0.8: the destination is slower than the input. |
 | `otelcol_exporter_sent_<k>` | its rate is 0 while `otelcol_receiver_accepted_<k>` is not: nothing is leaving. |

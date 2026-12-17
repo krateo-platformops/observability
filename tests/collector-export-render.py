@@ -227,15 +227,15 @@ def main():
     check(sorted(pipes) == ["logs", "logs/audit", "metrics", "traces"], f"pipelines: logs, metrics, traces, logs/audit ({sorted(pipes)})")
     check(all(pipes[p]["receivers"] == ["otlp"] for p in ("logs", "metrics", "traces")) and pipes["logs/audit"]["receivers"] == ["otlp/audit"],
           "logs, metrics and traces come from otlp, and only logs/audit comes from otlp/audit")
-    check(all(pipes[p]["exporters"] == ["otlphttp/primary"] for p in ("logs", "metrics", "traces")) and pipes["logs/audit"]["exporters"] == ["otlp/second"],
+    check(all(pipes[p]["exporters"] == ["otlp_http/primary"] for p in ("logs", "metrics", "traces")) and pipes["logs/audit"]["exporters"] == ["otlp_grpc/second"],
           "each pipeline exports to the destinations that list its signal: audit only to `second`, the rest only to `primary`")
     check(all(pipes[p]["processors"] == ["memory_limiter", "filter/scope", "batch"] for p in pipes), "every pipeline runs memory_limiter, filter/scope, batch")
     ex = cfg["exporters"]
-    check(set(ex) == {"otlphttp/primary", "otlp/second"}, "one exporter per destination: otlphttp/<name> for http, otlp/<name> for grpc")
+    check(set(ex) == {"otlp_http/primary", "otlp_grpc/second"}, "one exporter per destination: otlp_http/<name> for http, otlp_grpc/<name> for grpc")
     check(all(e["retry_on_failure"]["enabled"] and e["retry_on_failure"]["max_elapsed_time"] == "120s" and e["sending_queue"]["enabled"]
               and e["sending_queue"]["queue_size"] == 1000 for e in ex.values()), "each exporter has a bounded retry (120s) and a bounded queue (1000)")
-    check(ex["otlphttp/primary"]["headers"] == {"Authorization": "${env:OTLP_EXPORT_PRIMARY_H0}"}, "the header value is an ${env:} reference")
-    check(ex["otlp/second"]["tls"] == {"ca_file": "/etc/otel-export/second/ca/ca.crt", "cert_file": "/etc/otel-export/second/client/tls.crt",
+    check(ex["otlp_http/primary"]["headers"] == {"Authorization": "${env:OTLP_EXPORT_PRIMARY_H0}"}, "the header value is an ${env:} reference")
+    check(ex["otlp_grpc/second"]["tls"] == {"ca_file": "/etc/otel-export/second/ca/ca.crt", "cert_file": "/etc/otel-export/second/client/tls.crt",
                                        "key_file": "/etc/otel-export/second/client/tls.key"}, "mutual TLS: CA, client certificate and key are file paths")
     flt = cfg["processors"]["filter/scope"]
     check(flt["error_mode"] == "propagate", "filter/scope fails closed: error_mode propagate")
@@ -273,7 +273,7 @@ def main():
           "a destination that lists only logs: one pipeline, no otlp/audit receiver (a signal nobody lists has no pipeline)")
     r4 = render(root, {"destinations": [grpc(signals=["audit"], headers=[], tls={"insecure": True})]})
     c4 = relay(docs_of(r4))
-    check(sorted(c4["service"]["pipelines"]) == ["logs/audit"] and list(c4["receivers"]) == ["otlp/audit"] and c4["exporters"]["otlp/second"]["tls"] == {"insecure": True},
+    check(sorted(c4["service"]["pipelines"]) == ["logs/audit"] and list(c4["receivers"]) == ["otlp/audit"] and c4["exporters"]["otlp_grpc/second"]["tls"] == {"insecure": True},
           "a plaintext grpc destination with no headers renders; audit-only: only logs/audit and otlp/audit")
     dep = kind(docs, "Deployment")[0]
     pod = dep["spec"]["template"]["spec"]
