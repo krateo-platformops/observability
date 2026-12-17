@@ -1350,6 +1350,11 @@ clickstack:
                 secretKeyRef:
                   name: clickhouse-audit-verifier-credentials
                   key: password_sha256_hex
+            - name: CLICKHOUSE_USER_AUDIT_EXPORTER_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-audit-exporter-credentials
+                  key: password_sha256_hex
             - name: CLICKHOUSE_USER_OTEL_WRITER_SHA256
               valueFrom:
                 secretKeyRef:
@@ -1543,7 +1548,7 @@ clickstack:
           # portal's clickhouse-endpoint Secret for snowplow).
           #
           # LOCKDOWN USERS (0.1.42). One user per remaining client of `default`, `app` and
-          # `otelcollector`: analyst, mcp_reader, nightly_reader, audit_sealer, audit_verifier,
+          # `otelcollector`: analyst, mcp_reader, nightly_reader, audit_sealer, audit_verifier, (0.1.108) audit_exporter,
           # otel_writer, hyperdx, slo_rollup. Same pattern: a chart-generated Secret, the hash via
           # @from_env, one per-table GRANT statement. 0.1.42 only ADDS them; each client moves onto
           # its user in its own later change. Grants and profiles as tested on kind against a production cluster's
@@ -1802,7 +1807,7 @@ clickstack:
                 profile: batch_reader
                 grants:
                   - query: "GRANT SELECT ON default.otel_logs"
-              # audit_sealer: the krateo-audit-worm seal CronJob. Every run executes schema.sql's
+              # audit_sealer (0.1.108: the two checkpoint tables): the krateo-audit-worm seal CronJob. Every run executes schema.sql's
               # CREATE ... IF NOT EXISTS, and CREATE MATERIALIZED VIEW IF NOT EXISTS checks SELECT and
               # INSERT on its TO table (krateo_audit_worm) even when the view exists, so the sealer
               # can write WORM rows; it can already write seals. NEVER ALTER, DELETE, DROP or TRUNCATE.
@@ -1815,9 +1820,12 @@ clickstack:
                       GRANT SELECT ON default.krateo_audit,
                       SELECT, INSERT, CREATE TABLE ON default.krateo_audit_worm,
                       SELECT, INSERT, CREATE TABLE ON default.krateo_audit_seal,
-                      CREATE VIEW ON default.krateo_audit_worm_mv
+                      CREATE VIEW ON default.krateo_audit_worm_mv,
+                      SELECT, INSERT, CREATE TABLE ON default.krateo_audit_checkpoint,
+                      SELECT, INSERT, CREATE TABLE ON default.krateo_audit_signer_state
               # audit_verifier: the krateo-audit-worm verify CronJob. SHOW TABLES on the view: without
-              # it the view is invisible to the user and verify reports `unprotected`.
+              # it the view is invisible to the user and verify reports `unprotected`. 0.1.108: SELECT on the checkpoint
+              # table, the signer-state table and the export table, which the chart's later releases create and fill.
               audit_verifier:
                 password_sha256_hex:
                   "@from_env": CLICKHOUSE_USER_AUDIT_VERIFIER_SHA256
@@ -1825,7 +1833,22 @@ clickstack:
                 grants:
                   - query: >-
                       GRANT SELECT ON default.krateo_audit, SELECT ON default.krateo_audit_worm,
-                      SELECT ON default.krateo_audit_seal, SHOW TABLES ON default.krateo_audit_worm_mv
+                      SELECT ON default.krateo_audit_seal, SHOW TABLES ON default.krateo_audit_worm_mv,
+                      SELECT ON default.krateo_audit_checkpoint, SELECT ON default.krateo_audit_signer_state,
+                      SELECT ON default.krateo_audit_export
+              # audit_exporter (0.1.108): the krateo-audit-worm export CronJob, which copies each sealed segment to an object
+              # store. It reads the three audit tables and records what it has exported in krateo_audit_export, the one
+              # table it may write (CREATE TABLE because CREATE TABLE IF NOT EXISTS on an existing table still checks it).
+              # It cannot write the seal or checkpoint tables, and nobody can ALTER, DELETE, DROP or TRUNCATE.
+              audit_exporter:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_AUDIT_EXPORTER_SHA256
+                profile: default
+                grants:
+                  - query: >-
+                      GRANT SELECT ON default.krateo_audit_worm, SELECT ON default.krateo_audit_seal,
+                      SELECT ON default.krateo_audit_checkpoint,
+                      SELECT, INSERT, CREATE TABLE ON default.krateo_audit_export
               # otel_writer: the three collectors, in place of otelcollector. Per table:
               # - INSERT, the rows;
               # - CREATE TABLE, because CREATE TABLE IF NOT EXISTS on an existing table still checks it;

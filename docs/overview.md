@@ -117,7 +117,7 @@ Krateo additions rendered by THIS chart's own templates
 - **ClickHouse user credential Secrets** (`clickhouse-user-credentials.yaml`; `0.1.41` for
   `clickhouse-sse-proxy-credentials` and `clickhouse-snowplow-reader-credentials`, `0.1.42` for the
   rest) — `username`, `password` and `password_sha256_hex` for each chart user: `sse_proxy`,
-  `snowplow_reader`, `analyst`, `mcp_reader`, `nightly_reader`, `audit_sealer`, `audit_verifier`,
+  `snowplow_reader`, `analyst`, `mcp_reader`, `nightly_reader`, `audit_sealer`, `audit_verifier`, (`0.1.108`) `audit_exporter`,
   `otel_writer` (`clickhouse-otel-writer-credentials`), `hyperdx`, `slo_rollup`, (`0.1.78`) `portal_rollup`, (`0.1.83`) `llm_usage_writer`, `llm_usage_ddl`, (`0.1.84`) `showback_app` (Secret `clickhouse-showback-credentials`, not `clickhouse-showback_app-credentials`) and (`0.1.47`)
   `usage_collector`, all named `clickhouse-<user>-credentials`, and (`0.1.63`) `chlog-writer` (Secret `chlog-writer`, a short name on purpose), plus `clickhouse-default-password` for `default`'s password
   (read only while `global.clickhouseDefaultUser.closed` is true, `0.1.68`). The password is generated on first install and kept
