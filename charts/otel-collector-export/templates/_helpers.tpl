@@ -1,0 +1,338 @@
+{{/*
+The Service, Deployment, ServiceAccount, ConfigMap and NetworkPolicy all carry this one name. It is a contract
+with the senders (values.yaml), so it is fixed here and not derived from the release name.
+*/}}
+{{- define "otel-collector-export.fullname" -}}
+krateo-otel-export
+{{- end }}
+
+{{- define "otel-collector-export.selectorLabels" -}}
+app.kubernetes.io/name: otel-collector-export
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{/* The pod label a sender's own NetworkPolicy can select this collector by; a contract, like the Service name. */}}
+{{- define "otel-collector-export.labels" -}}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
+{{ include "otel-collector-export.selectorLabels" . }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+app.kubernetes.io/part-of: krateo
+app.kubernetes.io/component: krateo-otel-export
+{{- end }}
+
+{{- define "otel-collector-export.image" -}}
+{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
+{{- end }}
+
+{{/*
+The checked, completed form of `destinations` and `scope`, as JSON. EVERY mistake in them fails the render here,
+with the entry and the key named, so nothing wrong reaches a ConfigMap. Defaults are applied here and not in
+values.yaml, because Helm replaces a list whole: an entry the user writes never merges with a default entry.
+
+  destinations[]  name, endpoint, protocol, signals[], compression, timeout,
+                  headers[] {name, env, secretName, secretKey}   env = the pod's variable that carries the value
+                  insecure, skipVerify, ca {name, key} | null, cert {name, certKey, keyKey} | null
+  namespaces[]    the scope's full-match RE2 patterns (the release namespace, quoted, when none are listed)
+  exclude[]       {attribute, matches}: a resource carrying the attribute (matching `matches`, when set) never leaves
+  unscoped        bool
+*/}}
+{{- define "otel-collector-export.model" -}}
+{{- $dests := .Values.destinations -}}
+{{- if not $dests -}}
+{{- fail "otel-collector-export: destinations is empty. List at least one destination (name, endpoint, and the signals it takes); with none, nothing would be exported. See docs/export.md." -}}
+{{- end -}}
+{{- if not (kindIs "slice" $dests) -}}
+{{- fail "otel-collector-export: destinations must be a list of destination objects." -}}
+{{- end -}}
+{{- $seen := dict -}}
+{{- $out := list -}}
+{{- range $i, $d := $dests -}}
+{{- $at := printf "destinations[%d]" $i -}}
+{{- if not (kindIs "map" $d) -}}
+{{- fail (printf "otel-collector-export: %s must be an object." $at) -}}
+{{- end -}}
+{{- $name := "" -}}
+{{- if hasKey $d "name" -}}{{- $name = $d.name -}}{{- end -}}
+{{- if not (and (kindIs "string" $name) (regexMatch "^[a-z0-9]([a-z0-9-]{0,28}[a-z0-9])?$" $name)) -}}
+{{- fail (printf "otel-collector-export: %s.name %s is not valid: use 1 to 30 characters, lower-case letters, digits and '-', starting and ending with a letter or digit." $at (toString $name | quote)) -}}
+{{- end -}}
+{{- $at = printf "destinations[%d] (%s)" $i $name -}}
+{{- if hasKey $seen $name -}}
+{{- fail (printf "otel-collector-export: %s: the name %q is used twice; names must be unique." $at $name) -}}
+{{- end -}}
+{{- $_ := set $seen $name true -}}
+
+{{- $protocol := "http" -}}
+{{- if and (hasKey $d "protocol") (not (kindIs "invalid" $d.protocol)) -}}{{- $protocol = $d.protocol -}}{{- end -}}
+{{- if not (has $protocol (list "http" "grpc")) -}}
+{{- fail (printf "otel-collector-export: %s.protocol %s is not valid: use http or grpc." $at (toString $protocol | quote)) -}}
+{{- end -}}
+
+{{- $endpoint := "" -}}
+{{- if hasKey $d "endpoint" -}}{{- $endpoint = $d.endpoint -}}{{- end -}}
+{{- if not (and (kindIs "string" $endpoint) $endpoint) -}}
+{{- fail (printf "otel-collector-export: %s.endpoint is required." $at) -}}
+{{- end -}}
+{{- if eq $protocol "http" -}}
+{{- if not (regexMatch "^https?://[^/?#@[:space:]]+([/][^[:space:]]*)?$" $endpoint) -}}
+{{- fail (printf "otel-collector-export: %s.endpoint %q is not valid for protocol http: it must be a URL, https://host[:port][/path] (or http://), with no user name or password in it." $at $endpoint) -}}
+{{- end -}}
+{{- else -}}
+{{- if not (regexMatch "^(\\[[0-9a-fA-F:.]+\\]|[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?):[0-9]{1,5}$" $endpoint) -}}
+{{- fail (printf "otel-collector-export: %s.endpoint %q is not valid for protocol grpc: it must be host:port, with no scheme (https:// belongs to protocol http)." $at $endpoint) -}}
+{{- end -}}
+{{- end -}}
+
+{{- $signals := list "logs" "metrics" "traces" -}}
+{{- if and (hasKey $d "signals") (not (kindIs "invalid" $d.signals)) -}}
+{{- if not (and (kindIs "slice" $d.signals) $d.signals) -}}
+{{- fail (printf "otel-collector-export: %s.signals must be a non-empty list of logs, metrics, traces, audit (omit it for logs, metrics, traces)." $at) -}}
+{{- end -}}
+{{- $signals = $d.signals -}}
+{{- end -}}
+{{- $sigSeen := dict -}}
+{{- range $s := $signals -}}
+{{- if not (has $s (list "logs" "metrics" "traces" "audit")) -}}
+{{- fail (printf "otel-collector-export: %s.signals: %s is not a signal; use logs, metrics, traces or audit." $at (toString $s | quote)) -}}
+{{- end -}}
+{{- if hasKey $sigSeen $s -}}
+{{- fail (printf "otel-collector-export: %s.signals lists %s twice." $at $s) -}}
+{{- end -}}
+{{- $_ := set $sigSeen $s true -}}
+{{- end -}}
+
+{{- $compression := "gzip" -}}
+{{- if and (hasKey $d "compression") (not (kindIs "invalid" $d.compression)) -}}{{- $compression = $d.compression -}}{{- end -}}
+{{- if not (has $compression (list "gzip" "none")) -}}
+{{- fail (printf "otel-collector-export: %s.compression %s is not valid: use gzip or none." $at (toString $compression | quote)) -}}
+{{- end -}}
+{{- $timeout := "10s" -}}
+{{- if and (hasKey $d "timeout") (not (kindIs "invalid" $d.timeout)) -}}{{- $timeout = $d.timeout -}}{{- end -}}
+{{- if not (and (kindIs "string" $timeout) (regexMatch "^[1-9][0-9]*(ms|s|m)$" $timeout)) -}}
+{{- fail (printf "otel-collector-export: %s.timeout %s is not valid: use a duration such as 10s." $at (toString $timeout | quote)) -}}
+{{- end -}}
+
+{{- $tls := dict -}}
+{{- if and (hasKey $d "tls") (not (kindIs "invalid" $d.tls)) -}}
+{{- if not (kindIs "map" $d.tls) -}}{{- fail (printf "otel-collector-export: %s.tls must be an object." $at) -}}{{- end -}}
+{{- $tls = $d.tls -}}
+{{- end -}}
+{{- $insecure := false -}}
+{{- if hasKey $tls "insecure" -}}{{- $insecure = $tls.insecure -}}{{- end -}}
+{{- $skip := false -}}
+{{- if hasKey $tls "insecureSkipVerify" -}}{{- $skip = $tls.insecureSkipVerify -}}{{- end -}}
+{{- if not (and (kindIs "bool" $insecure) (kindIs "bool" $skip)) -}}
+{{- fail (printf "otel-collector-export: %s.tls.insecure and tls.insecureSkipVerify must be true or false." $at) -}}
+{{- end -}}
+{{- $ca := dict -}}
+{{- if and (hasKey $tls "caSecretRef") (kindIs "map" $tls.caSecretRef) -}}{{- $ca = $tls.caSecretRef -}}{{- end -}}
+{{- $caName := $ca.name | default "" -}}
+{{- $caKey := $ca.key | default "" -}}
+{{- if or (and $caName (not $caKey)) (and $caKey (not $caName)) -}}
+{{- fail (printf "otel-collector-export: %s.tls.caSecretRef needs both name and key (or neither)." $at) -}}
+{{- end -}}
+{{- $cc := dict -}}
+{{- if and (hasKey $tls "clientCertSecretRef") (kindIs "map" $tls.clientCertSecretRef) -}}{{- $cc = $tls.clientCertSecretRef -}}{{- end -}}
+{{- $ccName := $cc.name | default "" -}}
+{{- $ccCert := $cc.certKey | default "tls.crt" -}}
+{{- $ccKey := $cc.keyKey | default "tls.key" -}}
+{{- range $k := list $caKey $ccCert $ccKey -}}
+{{- if and $k (not (regexMatch "^[-._[:alnum:]]+$" $k)) -}}
+{{- fail (printf "otel-collector-export: %s.tls: the Secret key %q is not a valid Secret key name." $at $k) -}}
+{{- end -}}
+{{- end -}}
+{{- if and (eq $protocol "http") $insecure -}}
+{{- fail (printf "otel-collector-export: %s.tls.insecure is for protocol grpc only; for protocol http, write the endpoint as http://... (and note that headers are refused on a plaintext destination)." $at) -}}
+{{- end -}}
+{{- $plain := or (and (eq $protocol "grpc") $insecure) (and (eq $protocol "http") (hasPrefix "http://" $endpoint)) -}}
+{{- if and $plain (or $caName $ccName $skip) -}}
+{{- fail (printf "otel-collector-export: %s sends in plaintext (tls.insecure, or an http:// endpoint), so it cannot also set a CA, a client certificate or insecureSkipVerify: they would be ignored." $at) -}}
+{{- end -}}
+
+{{- $headers := list -}}
+{{- if and (hasKey $d "headers") (not (kindIs "invalid" $d.headers)) -}}
+{{- if not (kindIs "slice" $d.headers) -}}{{- fail (printf "otel-collector-export: %s.headers must be a list." $at) -}}{{- end -}}
+{{- $hSeen := dict -}}
+{{- range $j, $h := $d.headers -}}
+{{- $hat := printf "%s.headers[%d]" $at $j -}}
+{{- if not (kindIs "map" $h) -}}{{- fail (printf "otel-collector-export: %s must be an object with name and secretKeyRef." $hat) -}}{{- end -}}
+{{- $hn := $h.name | default "" -}}
+{{- if not (and (kindIs "string" $hn) (regexMatch "^[A-Za-z0-9][A-Za-z0-9-]*$" $hn)) -}}
+{{- fail (printf "otel-collector-export: %s.name %s is not a valid header name." $hat (toString $hn | quote)) -}}
+{{- end -}}
+{{- if hasKey $hSeen (lower $hn) -}}
+{{- fail (printf "otel-collector-export: %s: the header %s is listed twice." $hat $hn) -}}
+{{- end -}}
+{{- $_ := set $hSeen (lower $hn) true -}}
+{{- $ref := dict -}}
+{{- if kindIs "map" $h.secretKeyRef -}}{{- $ref = $h.secretKeyRef -}}{{- end -}}
+{{- if not (and $ref.name $ref.key) -}}
+{{- fail (printf "otel-collector-export: %s.secretKeyRef needs a name and a key: a header's value comes from a Secret and is never written in values." $hat) -}}
+{{- end -}}
+{{- $headers = append $headers (dict "name" $hn "env" (printf "OTLP_EXPORT_%s_H%d" (upper (replace "-" "_" $name)) $j) "secretName" $ref.name "secretKey" $ref.key) -}}
+{{- end -}}
+{{- end -}}
+{{- if and $headers $plain -}}
+{{- fail (printf "otel-collector-export: %s sends headers in plaintext (tls.insecure, or an http:// endpoint). A header is a credential: use https:// (protocol http) or TLS (protocol grpc), or remove the headers." $at) -}}
+{{- end -}}
+
+{{- $caOut := dict -}}
+{{- if $caName -}}{{- $caOut = dict "name" $caName "key" $caKey -}}{{- end -}}
+{{- $ccOut := dict -}}
+{{- if $ccName -}}{{- $ccOut = dict "name" $ccName "certKey" $ccCert "keyKey" $ccKey -}}{{- end -}}
+{{- $out = append $out (dict "name" $name "endpoint" $endpoint "protocol" $protocol "signals" $signals "compression" $compression "timeout" $timeout "headers" $headers "insecure" $insecure "skipVerify" $skip "ca" $caOut "cert" $ccOut) -}}
+{{- end -}}
+
+{{- $scope := dict -}}
+{{- if kindIs "map" .Values.scope -}}{{- $scope = .Values.scope -}}{{- end -}}
+{{- $ns := list -}}
+{{- if kindIs "slice" $scope.namespaces -}}{{- $ns = $scope.namespaces -}}{{- end -}}
+{{- if not $ns -}}{{- $ns = list (regexQuoteMeta .Release.Namespace) -}}{{- end -}}
+{{- $nsSeen := dict -}}
+{{- range $n := $ns -}}
+{{- if not (and (kindIs "string" $n) $n) -}}
+{{- fail (printf "otel-collector-export: scope.namespaces: %s is not a pattern; list full-match RE2 patterns (a plain namespace name matches itself)." (toString $n | quote)) -}}
+{{- end -}}
+{{- /* mustRegexMatch fails the render on a pattern RE2 cannot parse, and Go's message names the pattern. */ -}}
+{{- $_ := mustRegexMatch $n "" -}}
+{{- if hasKey $nsSeen $n -}}
+{{- fail (printf "otel-collector-export: scope.namespaces lists %q twice." $n) -}}
+{{- end -}}
+{{- $_ := set $nsSeen $n true -}}
+{{- end -}}
+{{- $exclude := list -}}
+{{- if and (hasKey $scope "exclude") (not (kindIs "invalid" $scope.exclude)) -}}
+{{- if not (kindIs "slice" $scope.exclude) -}}{{- fail "otel-collector-export: scope.exclude must be a list of {attribute, matches} objects." -}}{{- end -}}
+{{- range $i, $x := $scope.exclude -}}
+{{- $at := printf "scope.exclude[%d]" $i -}}
+{{- if not (kindIs "map" $x) -}}{{- fail (printf "otel-collector-export: %s must be an object with attribute and, optionally, matches." $at) -}}{{- end -}}
+{{- $attr := $x.attribute | default "" -}}
+{{- if not (and (kindIs "string" $attr) $attr) -}}
+{{- fail (printf "otel-collector-export: %s.attribute is required: the name of a resource attribute." $at) -}}
+{{- end -}}
+{{- $m := "" -}}
+{{- if and (hasKey $x "matches") (not (kindIs "invalid" $x.matches)) -}}
+{{- if not (and (kindIs "string" $x.matches) $x.matches) -}}
+{{- fail (printf "otel-collector-export: %s.matches must be a non-empty full-match RE2 pattern (omit it to exclude on the attribute's presence)." $at) -}}
+{{- end -}}
+{{- $m = $x.matches -}}
+{{- $_ := mustRegexMatch $m "" -}}
+{{- end -}}
+{{- $exclude = append $exclude (dict "attribute" $attr "matches" $m) -}}
+{{- end -}}
+{{- end -}}
+{{- $unscoped := true -}}
+{{- if hasKey $scope "unscoped" -}}{{- $unscoped = $scope.unscoped -}}{{- end -}}
+{{- if not (kindIs "bool" $unscoped) -}}
+{{- fail "otel-collector-export: scope.unscoped must be true or false." -}}
+{{- end -}}
+{{- dict "destinations" $out "namespaces" $ns "exclude" $exclude "unscoped" $unscoped | toJson -}}
+{{- end }}
+
+{{/* Where a destination's CA bundle and client certificate are mounted in the pod. */}}
+{{- define "otel-collector-export.caDir" -}}/etc/otel-export/{{ . }}/ca{{- end }}
+{{- define "otel-collector-export.certDir" -}}/etc/otel-export/{{ . }}/client{{- end }}
+
+{{/*
+The collector's config. Everything a destination needs is written here as a reference: a header value is
+${env:NAME} (the pod's variable, from a Secret), a certificate is a file path (a Secret mounted as a file).
+No secret value is ever in this text, so it is safe in a ConfigMap.
+*/}}
+{{- define "otel-collector-export.config" -}}
+{{- $m := include "otel-collector-export.model" . | fromJson -}}
+{{- $q := .Values.delivery -}}
+{{- $exporters := dict -}}
+{{- $bySignal := dict "logs" (list) "metrics" (list) "traces" (list) "audit" (list) -}}
+{{- range $dest := $m.destinations -}}
+{{- $grpc := eq $dest.protocol "grpc" -}}
+{{- $id := printf "%s/%s" (ternary "otlp_grpc" "otlp_http" $grpc) $dest.name -}}
+{{- $ex := dict "endpoint" $dest.endpoint "compression" $dest.compression "timeout" $dest.timeout -}}
+{{- if $dest.headers -}}
+{{- $hs := dict -}}
+{{- range $h := $dest.headers -}}{{- $_ := set $hs $h.name (printf "${env:%s}" $h.env) -}}{{- end -}}
+{{- $_ := set $ex "headers" $hs -}}
+{{- end -}}
+{{- $tls := dict -}}
+{{- if and $grpc $dest.insecure -}}{{- $_ := set $tls "insecure" true -}}{{- end -}}
+{{- if $dest.ca -}}{{- $_ := set $tls "ca_file" (printf "%s/%s" (include "otel-collector-export.caDir" $dest.name) $dest.ca.key) -}}{{- end -}}
+{{- if $dest.cert -}}
+{{- $_ := set $tls "cert_file" (printf "%s/%s" (include "otel-collector-export.certDir" $dest.name) $dest.cert.certKey) -}}
+{{- $_ := set $tls "key_file" (printf "%s/%s" (include "otel-collector-export.certDir" $dest.name) $dest.cert.keyKey) -}}
+{{- end -}}
+{{- if $dest.skipVerify -}}{{- $_ := set $tls "insecure_skip_verify" true -}}{{- end -}}
+{{- if $tls -}}{{- $_ := set $ex "tls" $tls -}}{{- end -}}
+{{- $_ := set $ex "retry_on_failure" (dict "enabled" true "initial_interval" $q.retryInitialInterval "max_interval" $q.retryMaxInterval "max_elapsed_time" $q.retryMaxElapsedTime) -}}
+{{- $_ := set $ex "sending_queue" (dict "enabled" true "num_consumers" (int64 $q.numConsumers) "queue_size" (int64 $q.queueSize)) -}}
+{{- $_ := set $exporters $id $ex -}}
+{{- range $s := $dest.signals -}}
+{{- $_ := set $bySignal $s (append (index $bySignal $s) $id) -}}
+{{- end -}}
+{{- end -}}
+
+{{- /* OTTL string literals: backslash and double quote are escaped. A pattern is anchored here (full match):
+       IsMatch is a search, so "a" would otherwise match "ab". */ -}}
+{{- $nsAttr := "resource.attributes[\"k8s.namespace.name\"]" -}}
+{{- /* BUILT IN, first, not a value: a resource the senders marked krateo.identity.unverified (any value) never leaves.
+       The sender could not verify who it came from, so its namespace cannot be trusted for the scope decision. */ -}}
+{{- $conds := list "resource.attributes[\"krateo.identity.unverified\"] != nil" -}}
+{{- range $x := $m.exclude -}}
+{{- $path := printf "resource.attributes[\"%s\"]" (replace "\"" "\\\"" (replace "\\" "\\\\" $x.attribute)) -}}
+{{- if $x.matches -}}
+{{- $conds = append $conds (printf "%s != nil and IsMatch(String(%s), \"^(?:%s)$\")" $path $path (replace "\"" "\\\"" (replace "\\" "\\\\" $x.matches))) -}}
+{{- else -}}
+{{- $conds = append $conds (printf "%s != nil" $path) -}}
+{{- end -}}
+{{- end -}}
+{{- $alts := list -}}
+{{- range $p := $m.namespaces -}}{{- $alts = append $alts (printf "(?:%s)" (replace "\"" "\\\"" (replace "\\" "\\\\" $p))) -}}{{- end -}}
+{{- $conds = append $conds (printf "%s != nil and %s != \"\" and not IsMatch(%s, \"^(?:%s)$\")" $nsAttr $nsAttr $nsAttr (join "|" $alts)) -}}
+{{- if not $m.unscoped -}}
+{{- $conds = append $conds (printf "%s == nil or %s == \"\"" $nsAttr $nsAttr) -}}
+{{- end -}}
+{{- $processors := dict
+  "memory_limiter" (dict "check_interval" "5s" "limit_percentage" 80 "spike_limit_percentage" 25)
+  "filter/scope" (dict "error_mode" "propagate" "logs" (dict "log_record" $conds) "metrics" (dict "metric" $conds) "traces" (dict "span" $conds))
+  "batch" (dict "send_batch_size" 2000 "send_batch_max_size" 4000 "timeout" "5s") -}}
+{{- $chain := list "memory_limiter" "filter/scope" "batch" -}}
+
+{{- $receivers := dict -}}
+{{- $pipelines := dict -}}
+{{- range $s := list "logs" "metrics" "traces" -}}
+{{- if index $bySignal $s -}}
+{{- $_ := set $receivers "otlp" (dict "protocols" (dict "grpc" (dict "endpoint" "${env:MY_POD_IP}:4317"))) -}}
+{{- $_ := set $pipelines $s (dict "receivers" (list "otlp") "processors" $chain "exporters" (index $bySignal $s)) -}}
+{{- end -}}
+{{- end -}}
+{{- if $bySignal.audit -}}
+{{- $_ := set $receivers "otlp/audit" (dict "protocols" (dict "grpc" (dict "endpoint" "${env:MY_POD_IP}:4319"))) -}}
+{{- $_ := set $pipelines "logs/audit" (dict "receivers" (list "otlp/audit") "processors" $chain "exporters" $bySignal.audit) -}}
+{{- end -}}
+
+{{- dict
+  "extensions" (dict "health_check" (dict "endpoint" "${env:MY_POD_IP}:13133"))
+  "receivers" $receivers
+  "processors" $processors
+  "exporters" $exporters
+  "service" (dict
+    "extensions" (list "health_check")
+    "telemetry" (dict
+      "resource" (dict "k8s.namespace.name" "${env:OTEL_K8S_NAMESPACE}" "k8s.pod.name" "${env:OTEL_K8S_POD_NAME}" "k8s.pod.ip" "${env:MY_POD_IP}")
+      "metrics" (dict "readers" (list (dict "pull" (dict "exporter" (dict "prometheus" (dict "host" "${env:MY_POD_IP}" "port" 8888)))))))
+    "pipelines" $pipelines)
+  | toYaml -}}
+{{- end }}
+
+{{/* The ConfigMap object; deployment.yaml hashes this same text for checksum/config. */}}
+{{- define "otel-collector-export.configMap" -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "otel-collector-export.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "otel-collector-export.labels" . | nindent 4 }}
+data:
+  relay: |
+    {{- include "otel-collector-export.config" . | nindent 4 }}
+{{- end }}

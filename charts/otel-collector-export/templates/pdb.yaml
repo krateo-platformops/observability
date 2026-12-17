@@ -1,0 +1,16 @@
+{{- if gt (int .Values.replicaCount) 1 }}
+{{- /* As the audit collector's: one copy stays up through a drain or a roll. Only with more than one replica; with one,
+       minAvailable 1 would block every node drain. */}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "otel-collector-export.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "otel-collector-export.labels" . | nindent 4 }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "otel-collector-export.selectorLabels" . | nindent 6 }}
+{{- end }}

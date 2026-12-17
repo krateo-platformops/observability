@@ -70,8 +70,8 @@ jobs:
       - name: Lint, validate schema, render
         run: |
           set -euo pipefail
-          # measured 2026-12-05: 11 chart(s) (clickhouse-operator, krateo-audit-worm, krateo-llm-usage-writer, krateo-observability, krateo-portal-rollup, krateo-slo-rollup, krateo-sse-proxy, mongodb-operator, otel-collector-daemonset, otel-collector-deployment, otel-collector-tailsampling); lower only when a chart is deliberately removed
-          MIN_CHARTS=11
+          # measured 2026-12-17: 13 chart(s) (clickhouse-operator, krateo-audit-worm, krateo-llm-usage-writer, krateo-observability, krateo-portal-rollup, krateo-slo-rollup, krateo-sse-proxy, mongodb-operator, otel-collector-daemonset, otel-collector-deployment, otel-collector-export, otel-collector-gateway, otel-collector-tailsampling); lower only when a chart is deliberately removed
+          MIN_CHARTS=13
           # All first-class charts (chart/, crd-chart/, charts/*). Vendored dependency
           # charts live at depth >=4 (e.g. charts/x/charts/dep), so -maxdepth 3 excludes them.
           mapfile -t dirs < <(find . -maxdepth 3 -name Chart.yaml -printf '%h\n' | sort -u)
@@ -91,10 +91,15 @@ jobs:
             if grep -q '^dependencies:' "${dir}/Chart.yaml" && ! ls "${dir}"/charts/*.tgz >/dev/null 2>&1; then
               echo "::error::${dir}: declares dependencies but charts/ has no vendored archive"; fail=1
             fi
-            helm lint "${dir}" || fail=1
-            helm template smoke "${dir}" >/dev/null || fail=1
+            # A chart that refuses to render with its defaults (otel-collector-export needs a destination) has a minimal
+            # valid configuration in <chart>/ci/default-values.yaml (the ci/*-values.yaml the release's chart checks also
+            # render), which every lint and render below starts from.
+            vals=()
+            if [ -f "${dir}/ci/default-values.yaml" ]; then vals=(-f "${dir}/ci/default-values.yaml"); fi
+            helm lint "${dir}" "${vals[@]}" || fail=1
+            helm template smoke "${dir}" "${vals[@]}" >/dev/null || fail=1
             # As a platform component: with the global block the composition controller injects.
-            helm template smoke "${dir}" -f .github/ci/injected-global.yaml >/dev/null \
+            helm template smoke "${dir}" "${vals[@]}" -f .github/ci/injected-global.yaml >/dev/null \
               || { echo "::error::${dir}: values.schema.json rejects the injected 'global' (declare it, or open the root)"; fail=1; }
             echo "::endgroup::"
           done
