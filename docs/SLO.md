@@ -65,7 +65,7 @@ is described in [configuration](./configuration.md#chartsotel-collector-daemonse
 | ServiceName | Which spans | SLI |
 |-------------|-------------|-----|
 | `snowplow` | SpanKind `SERVER` | API |
-| `krateo-frontend` | instrumentation ScopeName `snowplow/rum-ingest` | UI (`krateo.page.load`, `krateo.composition.open`, `krateo.form.submit`, `krateo.page.publish`, `krateo.widget.fetch`) |
+| `krateo-frontend` | instrumentation ScopeName `snowplow/rum-ingest` | UI (`krateo.page.load`, `krateo.page.ready`, `krateo.composition.open`, `krateo.form.submit`, `krateo.page.publish`, `krateo.widget.fetch`) |
 
 Spans whose `http.route` is `/refreshes` (the SSE stream) or `/telemetry/v1/traces` (the RUM
 ingest itself) are **dropped** before the connector (the CMP team's performance SLOs). They are excluded here rather than
@@ -104,6 +104,8 @@ rule: the span is counted (snowplow never forwards one).
   | `krateo.sli.error` | `true`, `false` | every row but the overflow row |
   | `http.route` | a route template, e.g. `/call` (snowplow's own; on RUM spans, a snowplow route or the portal's) | spans that carry it |
   | `http.response.status_code` | the raw code, e.g. `200`, `404`, `500` | spans that carry it |
+  | `krateo.navigation.type` | `hard` (a document load), `in-app` (a route change) | `krateo.page.ready` spans (otel-collector-daemonset ≥ 0.1.53) |
+  | `krateo.page.incomplete` | `true` | only a `krateo.page.ready` whose 12000 ms timeout fired; a complete page has no such key |
   | `otel.metric.overflow` | `true` | only the overflow row, if the cardinality cap is ever hit; it carries no other key |
 
   A key the span did not carry is **absent** from the map, not empty-valued: ClickHouse returns `''`
@@ -122,6 +124,18 @@ rule: the span is counted (snowplow never forwards one).
   `ERROR` at `>= 400`, so `status.code` would count a RUM 404 as an error. Only
   `http.response.status_code` is read; every source in scope emits that key (as an int), and none
   emits the old `http.status_code`. `http.response.status_code` keeps the raw code.
+- **`krateo.page.ready`** (otel-collector-daemonset ≥ 0.1.53) is one browser span per navigation, a
+  hard load or an in-app route change, ending when every widget of the route has resolved. Its
+  `http.route` is the router's template, never a concrete URL. It has no `http.response.status_code`
+  and its status stays `UNSET`, so `krateo.sli.error` is `false`. A page still unresolved after 12000
+  ms is kept and counted with `krateo.page.incomplete` = `true`: its duration lands in the overflow
+  bucket (`> 10000`), so it can only push the percentile up. The browser sends the flag as a boolean
+  and only when true; the connector keeps it a bool on the OTLP row and the `Attributes` map reads it as the string `true`, and a complete page has no key
+  at all (no default value is configured, so test with `mapContains`, not `= 'false'`). Page-ready
+  counts of widgets (`krateo.page.widgets`, `krateo.page.widgets_errored`) stay on the trace and are
+  not dimensions. An abandoned `krateo.page.ready` is excluded like any other abandoned span.
+  `krateo.page.load` is still emitted for a hard load, so **compute the page-ready objective from
+  `krateo.page.ready` alone**: adding the two counts every hard load twice.
 - **Temporality: DELTA** (`AggregationTemporality = 1`). Each row is the count for its own
   interval (`StartTimeUnix` → `TimeUnix`, flushed every 60 s); an interval with no spans writes no
   row. A window's total is a plain `sum` over rows, across nodes and collector restarts, with no
@@ -169,11 +183,51 @@ Rows per flush (60 s) per node agent, per metric:
   `status.code` × `krateo.sli.error` (×2). On `krateo.widget.fetch` the route must be one snowplow serves (checked against
   its live mux). On the four page-level spans it is the portal router's pattern, which snowplow
   can only shape-check, so it is client-supplied.
+- **krateo.page.ready:** its rows add `krateo.navigation.type` (2 values) and `krateo.page.incomplete`
+  (present or not), so at most 4 rows per route and `status.code`/`krateo.sli.error` pair (which
+  follow one value here), on top of the five frontend span names above. No other span carries either
+  key, so no existing series multiplies. The two widget counters are not dimensions, because
+  each distinct count would be its own row.
 - **Hard cap:** `aggregation_cardinality_limit: 2000` per service per agent per flush, above
   snowplow's loose bound. Under DELTA the connector's state is cleared at every flush, so the cap
   holds per interval: at most 2001 rows (the extra one is `otel.metric.overflow=true`) per
   service per metric per agent per minute, whatever a client sends. Quiet intervals write
   nothing.
+
+### Page ready per route
+
+Both read `krateo.page.ready` only, from the same two metrics (window as in the SQL file's
+`{start}`/`{end}` parameters):
+
+```sql
+-- p95 of page ready per route and navigation type: the bucket holding rank 0.95 * n
+-- (read as "at most <upper> ms", per the percentile rule under SLIs; upper-inclusive, no interpolation)
+SELECT Attributes['http.route'] AS route, Attributes['krateo.navigation.type'] AS navigation,
+       ExplicitBounds AS bounds, sumForEach(BucketCounts) AS buckets, sum(Count) AS n
+FROM otel_metrics_histogram
+WHERE MetricName = 'traces.span.metrics.duration' AND ServiceName = 'krateo-frontend'
+  AND Attributes['span.name'] = 'krateo.page.ready'
+  AND TimeUnix >= {start:DateTime64(9)} AND TimeUnix < {end:DateTime64(9)}
+GROUP BY route, navigation, bounds
+```
+
+Walk `buckets` until the running sum reaches `0.95 * n`; the bound at that index is the p95, "at most
+that many ms". If the rank falls in the last bucket the p95 is above 10000 ms. Rows with different
+`bounds` are never summed (layout rule).
+
+```sql
+-- number of incomplete loads
+SELECT Attributes['http.route'] AS route, sum(Value) AS incomplete_loads
+FROM otel_metrics_sum
+WHERE MetricName = 'traces.span.metrics.calls' AND ServiceName = 'krateo-frontend'
+  AND Attributes['span.name'] = 'krateo.page.ready'
+  AND mapContains(Attributes, 'krateo.page.incomplete')
+  AND TimeUnix >= {start:DateTime64(9)} AND TimeUnix < {end:DateTime64(9)}
+GROUP BY route
+```
+
+The share of incomplete loads is that count over the same query without the `mapContains` line. Add
+`Attributes['krateo.navigation.type']` to the `GROUP BY` to split hard loads from route changes.
 
 ## 28-day rollup
 
