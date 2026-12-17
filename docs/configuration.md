@@ -817,7 +817,9 @@ Wraps the same upstream chart in `daemonset` mode, stock
     exporter, so the output lands in `otel_metrics_sum` / `otel_metrics_histogram` with the
     same 7-day TTL.
   - `span_metrics`: DELTA temporality, flushed every 60 s; extra dimensions `http.route`,
-    `http.response.status_code` and `krateo.sli.error`; built-in `span.kind` and
+    `http.response.status_code`, `krateo.sli.error` and, since 0.1.53, `krateo.navigation.type` and
+    `krateo.page.incomplete` (no default: absent from a row whose span lacks them; tested by
+    `tests/span-metrics-dimensions-docker.py`, workflow `check-span-metrics-dimensions`); built-in `span.kind` and
     `collector.instance.id` excluded (`service.name`, `span.name`, `status.code` kept); explicit
     ms buckets 25 … 10000; `aggregation_cardinality_limit: 2000`.
   - Metric names, attribute keys and how to query them: [SLO → span metrics](./SLO.md#span-metrics-the-inputs-for-performance-alerts).
@@ -870,10 +872,10 @@ opentelemetry-collector:
   where `logs/otlp-pods` already writes every OTLP log that is neither audit nor gateway.
 - Test: `tests/otlp-log-routing-docker.py` (third run, `tests/fixtures/collector-otlp-sources-values.yaml`).
 
-### Identity of pushed telemetry is the connection's (0.1.53)
+### Identity of pushed telemetry is the connection's (0.1.54)
 
 Telemetry pushed to the node agent over OTLP (the `otlp` receiver) is attributed to a pod by where the connection comes from,
-never by what the sender says about itself. Before 0.1.53 `k8sattributes` filled an attribute only when the resource did not
+never by what the sender says about itself. Before 0.1.54 `k8sattributes` filled an attribute only when the resource did not
 already carry it, and it looked a pod up by the resource's own `k8s.pod.ip` or `k8s.pod.uid` before the connection, so a workload
 could claim another namespace, or another pod's IP and uid, and the claim stood. The export collector scopes on
 `k8s.namespace.name`, so a claim could have talked telemetry into the export scope.
@@ -914,7 +916,7 @@ could claim another namespace, or another pod's IP and uid, and the claim stood.
   `tests/export-senders-routing-docker.py` (claims restored and marked for an unresolved sender, deleted on the pipelines without
   `k8sattributes`, never on filelog or scrapes) and `tests/export-identity-kind.py` (a real cluster, workflow `check-export-senders`).
 
-### The export copy (`exportCollector`, 0.1.53)
+### The export copy (`exportCollector`, 0.1.54)
 
 An optional copy of what the node agent writes to ClickHouse, sent to an in-cluster **export collector** (chart
 `otel-collector-export`, Service `krateo-otel-export`), which alone holds the outbound endpoints, their credentials

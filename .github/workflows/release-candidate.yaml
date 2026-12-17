@@ -324,6 +324,12 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
+  check-span-metrics-dimensions:
+    needs: resolve
+    uses: ./.github/workflows/check-span-metrics-dimensions.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
   check-sse-proxy-render:
     needs: resolve
     uses: ./.github/workflows/check-sse-proxy-render.yaml
@@ -424,6 +430,7 @@ jobs:
       - check-slo-dashboard
       - check-slo-defaults
       - check-slo-rollup
+      - check-span-metrics-dimensions
       - check-sse-proxy-render
       - check-tailsampling
       - check-tenant-shipper-kind

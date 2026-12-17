@@ -360,7 +360,8 @@ type: application
 # listed, so no record is written twice. Unset or empty: the rendered config is byte-identical to 0.1.50. Refused (render fails)
 # with krateoGateway.forwardOnly and in child mode, where logs/otlp-pods already takes these records.
 # 0.1.52: adds the org.opencontainers.image.source annotation, which a consumer's release gate reads to learn who publishes this chart. Annotation only; no template, value or rendered object changes.
-# 0.1.53: opentelemetry-collector.config.exportCollector {endpoint, auditEndpoint} (both empty by default). This chart's own key, like
+# 0.1.53: the span_metrics connector gains two dimensions, krateo.navigation.type and krateo.page.incomplete, for the browser span krateo.page.ready. No default value, so a span without them has no such key on its row; every existing row is unchanged.
+# 0.1.54: opentelemetry-collector.config.exportCollector {endpoint, auditEndpoint} (both empty by default). This chart's own key, like
 # krateoGateway: with endpoint set, a copy of what the agent writes to ClickHouse is also sent to the in-cluster export collector
 # (exporter otlp/export, plaintext OTLP/gRPC, no retry, 2s timeout, a 100-batch queue) from the pipelines logs, logs/gateway,
 # logs/otlp-sources, metrics, metrics/slo, metrics/agentgateway, metrics/clickhouse, metrics/gateway-audit-excluded and
@@ -376,7 +377,7 @@ type: application
 # k8sattributes (logs/gateway-audit and the counter branches) have the sender's identity keys deleted. Not in child mode or forwardOnly.
 # One difference for senders that were honest: a claimed k8s.pod.ip is no longer kept once the pod resolved.
 # tests/export-senders-render.py, tests/export-senders-isolation-docker.py, tests/export-senders-routing-docker.py.
-version: 0.1.53
+version: 0.1.54
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector

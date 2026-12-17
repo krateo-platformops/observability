@@ -230,7 +230,7 @@ opentelemetry-collector:
     #   extraOtlpLogSources:
     #     - serviceName: krateo-llm-relay
     #       scopeName: krateo.llm.relay
-    # EXPORT COLLECTOR (0.1.53). This chart's own key, like krateoGateway: templates/_collector-config.tpl reads it and
+    # EXPORT COLLECTOR (0.1.54). This chart's own key, like krateoGateway: templates/_collector-config.tpl reads it and
     # removes it before the collector config is built. EMPTY endpoint = off, and the render is exactly what it was
     # without this key. Set it to the export collector's OTLP/gRPC port (chart otel-collector-export, Service
     # krateo-otel-export, e.g. krateo-otel-export.krateo-system.svc:4317) and this agent also sends a copy of what it writes
@@ -1244,6 +1244,32 @@ opentelemetry-collector:
           - name: http.response.status_code
           # Set on every span by transform/slo-error, so present on every row.
           - name: krateo.sli.error
+          # krateo.navigation.type and krateo.page.incomplete: the two attributes of the browser span
+          # krateo.page.ready (one per navigation, ending when every widget of the route has
+          # resolved), which the page-ready objective is computed from.
+          #   krateo.navigation.type  closed set `hard` | `in-app`: a hard load and an in-app route
+          #                           change are different distributions and must not be mixed.
+          #   krateo.page.incomplete  a typed boolean, sent ONLY when true (a 12000 ms timeout fired:
+          #                           the span is kept and counted, and lands in the overflow bucket
+          #                           above the 10000 ms bound). The connector copies the value, type
+          #                           included (a typed bool true on the OTLP row, verified in the
+          #                           shipped 0.158.0 image), and the clickhouse/metrics exporter
+          #                           stores the string "true" (read back from a real ClickHouse); a complete page has no such key.
+          # NEITHER has a default_value, exactly like the http.* keys: a span without the attribute
+          # (every snowplow span, the other browser spans, a complete page) has no such key on its
+          # row, rather than an invented "none" or "false" that would split rows and have to be
+          # filtered out of every query.
+          # Cardinality: only krateo.page.ready spans can carry them, so the new series are at most
+          # (page.ready routes) x 2 navigation types x (the incomplete flag: 2) x status.code x
+          # krateo.sli.error (page.ready has no response code, status stays UNSET, so both follow
+          # one value in practice), i.e. at most 4 per route. That sits inside the frontend's
+          # share of aggregation_cardinality_limit below. krateo.page.widgets and
+          # krateo.page.widgets_errored are integers on the span and are deliberately NOT
+          # dimensions: each distinct count would multiply the rows.
+          # Compute the page-ready objective from krateo.page.ready ALONE: krateo.page.load is still
+          # emitted for a hard load, so counting both would count every hard load twice.
+          - name: krateo.navigation.type
+          - name: krateo.page.incomplete
         histogram:
           unit: ms
           # Fixed for a p95 that may sit anywhere from 50 ms to 10 s; NOT tuned to any target (the
@@ -1358,7 +1384,7 @@ opentelemetry-collector:
         # (unstructured_runtime.reconcile.*) + the kagent GenAI token metrics arrive as OTLP on the
         # node-local agent's otlp receiver (same one the traces pipeline below uses); without it in
         # this pipeline they had no consumer and never reached otel_metrics_*.
-        # `otlp` is listed here, and templates/_collector-config.tpl moves it out (0.1.53, daemonset mode): `metrics` keeps
+        # `otlp` is listed here, and templates/_collector-config.tpl moves it out (0.1.54, daemonset mode): `metrics` keeps
         # hostmetrics and kubeletstats, which set pod identity themselves, and a pipeline `metrics/otlp` takes the otlp receiver
         # with the same processors and exporters and the pushed-identity transforms around k8sattributes (see withPushedIdentity:
         # identity of pushed telemetry is the connection's). The same applies to logs/audit, logs/gateway, logs/otlp-sources and

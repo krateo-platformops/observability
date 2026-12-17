@@ -216,7 +216,7 @@ Empty or unset: this template is not called and the config is the one built befo
 {{- end }}
 
 {{/*
-IDENTITY OF PUSHED TELEMETRY IS THE CONNECTION'S (0.1.53), always, node agent (mode daemonset) and the replicated audit collector
+IDENTITY OF PUSHED TELEMETRY IS THE CONNECTION'S (0.1.54), always, node agent (mode daemonset) and the replicated audit collector
 cut from its config. Not in child mode or forwardOnly (not the agent's senders; the export copy is refused there).
 
 WHY. k8sattributes fills a resource attribute only when the resource does not already carry it (contrib 0.158.0,
@@ -326,7 +326,7 @@ browser span to service.name (marker included: a browser span has no identity to
 {{- end }}
 
 {{/*
-THE EXPORT COPY (0.1.53), only while config.exportCollector.endpoint is set (default empty: nothing here is
+THE EXPORT COPY (0.1.54), only while config.exportCollector.endpoint is set (default empty: nothing here is
 rendered, and the config is what it is without the key). This chart's own key, read and removed above.
 It sends a copy of what this agent writes to ClickHouse to the in-cluster export collector (chart
 otel-collector-export, Service krateo-otel-export), which alone holds the outbound endpoints, their credentials

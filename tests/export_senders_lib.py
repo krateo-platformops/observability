@@ -338,7 +338,7 @@ def telemetry(port):
     return rows
 
 
-# ------------------------------------------------------------------------------- pushed identity (0.1.53) --
+# ------------------------------------------------------------------------------- pushed identity (0.1.54) --
 IDENTITY_PROCESSORS = ("transform/identity-claim", "transform/identity-verify", "transform/identity-strip")
 
 

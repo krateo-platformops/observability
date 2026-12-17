@@ -2,7 +2,7 @@
 """Render tests of the export copy (opentelemetry-collector.config.exportCollector) in the three sender charts:
 otel-collector-daemonset, otel-collector-deployment, otel-collector-tailsampling. No containers.
 
-  0. PUSHED IDENTITY (0.1.53, not behind a key): the node agent's OTLP-fed pipelines carry the claim / verify / strip transforms
+  0. PUSHED IDENTITY (0.1.54, not behind a key): the node agent's OTLP-fed pipelines carry the claim / verify / strip transforms
      and `metrics` is split into `metrics` (host scrapers) and `metrics/otlp`. The intended diff against the branch point is
      declared once, as a function (export_senders_lib.undo_pushed_identity): with it undone the node agent renders what the
      branch point rendered, and child mode and forward-only (which do not get it) are byte for byte the branch point's.

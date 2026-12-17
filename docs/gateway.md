@@ -44,7 +44,7 @@ so that tenant traffic cannot starve the platform's own telemetry: its own resou
   Secret, and the collector config holds only `endpoint: ${env:CH_ENDPOINT}`. A password with URL-reserved characters
   must be percent-encoded in its Secret (the generated one is alphanumeric).
 
-**The node agent has the same rule for what is pushed to it** (otel-collector-daemonset 0.1.53): the identity of OTLP telemetry is
+**The node agent has the same rule for what is pushed to it** (otel-collector-daemonset 0.1.54): the identity of OTLP telemetry is
 the connection's, never the sender's claim. See "Identity of pushed telemetry is the connection's" in
 [configuration](./configuration.md): a resolved sender gets its pod's own namespace, name and uid, and an unresolved one keeps its
 claim and carries `krateo.identity.unverified` = `"true"`, which the export collector never exports.
