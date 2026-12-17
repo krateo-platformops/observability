@@ -223,7 +223,8 @@ role audit-seal $REL-seal $AUD audit-nosign
 refuse "a policy that cannot sign" e-s5 policy_denied
 expect "$(k logs job/e-s5 -c keyinfo 2>/dev/null | grep -c "transit/sign/$KEYN")" "1" "the log names the path that lacks the capability"
 expect "$(CH "SELECT count() FROM krateo_audit_checkpoint WHERE signature = '' OR kind NOT IN ('anchor', 'live', 'late')")" "0" "CONTROL nothing was signed with less than the documented role"
-sleep 5
+echo "      waiting 65s for the owed seals to pass checkpoint.graceSeconds (60)…"
+sleep 65
 expect "$(run verify e-v2)" "Complete signer_unavailable" "verify: the owed checkpoints are signer_unavailable with their reason, and the Job stays green"
 expect "$(attr e-v2 signer.reason)" "policy_denied" "the line carries the reason"
 role audit-seal $REL-seal $AUD audit-sign
