@@ -246,6 +246,12 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
+  check-otel-export:
+    needs: resolve
+    uses: ./.github/workflows/check-otel-export.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
   check-llm-usage-writer:
     needs: resolve
     uses: ./.github/workflows/check-llm-usage-writer.yaml
@@ -405,6 +411,7 @@ jobs:
       - check-helm4-render
       - check-hyperdx-mongo-credential
       - check-otel-gateway-e2e
+      - check-otel-export
       - check-llm-usage-writer
       - check-otel-dedup-window
       - check-otlp-log-routing
