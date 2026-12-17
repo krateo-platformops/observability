@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Isolation of the export copy: a dead or slow export collector must not change what reaches ClickHouse.
 
-The feature adds an exporter, otlp/export, to the pipelines of otel-collector-daemonset that write ClickHouse tables.
+The feature adds an exporter, otlp_grpc/export, to the pipelines of otel-collector-daemonset that write ClickHouse tables.
 A pipeline hands each batch to every exporter in it, and an error from ANY of them goes back to the receiver. An OTLP
 client answers such an error by sending the batch again, and the ClickHouse exporter, which had already written it,
 writes it a second time. So the question this test measures, not assumes, is whether a refused or a black-holed export
@@ -24,7 +24,7 @@ Five runs: export off; export on with the endpoint refusing connections; export 
 connections and never answers (a black hole: every export waits its full timeout); then the refusing and black-hole runs
 again with the batch processors cut to 50 records / 50 ms, so batches are produced far faster than a black hole can
 take them (the stress runs). Each run asserts, per table, that the rows are all there and none twice, that they equal the
-export-off run, and reads the agent's own metrics for the enqueue and send failures of otlp/export.
+export-off run, and reads the agent's own metrics for the enqueue and send failures of otlp_grpc/export.
 
 Run: python3 tests/export-senders-isolation-docker.py [repo-root]   (env: KEEP_LOGS=1 prints the agent's log tail)
 Needs docker and helm. Exit 0 = all passed.
@@ -167,7 +167,7 @@ def write_file_logs(podsdir, n_lines, rate):
             fh.flush()
 
 
-def exporter_counters(rows, exporters=("otlp/export", "otlp/export-audit")):
+def exporter_counters(rows, exporters=("otlp_grpc/export", "otlp_grpc/export-audit")):
     out = {}
     for name, labels, val in rows:
         if labels.get("exporter") in exporters and name.startswith("otelcol_exporter_"):
@@ -190,9 +190,9 @@ def run_scenario(root, label, mode, kind):
                           no_batch=("logs/gateway",) if kind == "falsifier" else ())
     want_export = mode != "off"
     for p in PIPES:
-        has = "otlp/export" in cfg["service"]["pipelines"][p]["exporters"]
+        has = "otlp_grpc/export" in cfg["service"]["pipelines"][p]["exporters"]
         if p in ("logs", "logs/gateway", "metrics/otlp", "metrics/clickhouse", "metrics/gateway-audit-excluded", "metrics/gateway-refused-hop"):
-            check(has == want_export, f"[{label}] pipeline {p}: otlp/export {'present' if want_export else 'absent'} in the config under test")
+            check(has == want_export, f"[{label}] pipeline {p}: otlp_grpc/export {'present' if want_export else 'absent'} in the config under test")
     with L.Rig("expiso") as rig:
         ch = L.ClickHouse(rig)
         work = rig.tmpdir()
@@ -233,7 +233,7 @@ def run_scenario(root, label, mode, kind):
             if want_export:
                 # let the export queue drain (a black hole takes timeout x queue depth / consumers) before reading counters
                 def drained():
-                    q = [v for n, l, v in L.telemetry(tel_port) if n == "otelcol_exporter_queue_size" and l.get("exporter", "").startswith("otlp/export")]
+                    q = [v for n, l, v in L.telemetry(tel_port) if n == "otelcol_exporter_queue_size" and l.get("exporter", "").startswith("otlp_grpc/export")]
                     return all(v == 0 for v in q)
                 try:
                     wait(drained, "the export queue to drain", 60)
@@ -247,8 +247,8 @@ def run_scenario(root, label, mode, kind):
             r = {"label": label, "mode": mode, "kind": kind, "load_s": load_s, "requests": client.sent, "retries": client.retries,
                  "gave_up": client.gave_up, "records_otlp": 3 * REQS * PER_REQ, "rate": 3 * REQS * PER_REQ / load_s,
                  "enqueue_failed": total(ctr, "otelcol_exporter_enqueue_failed_"), "send_failed": total(ctr, "otelcol_exporter_send_failed_"),
-                 "enqueue_failed_audit": total(ctr, "otelcol_exporter_enqueue_failed_", "otlp/export-audit"),
-                 "send_failed_audit": total(ctr, "otelcol_exporter_send_failed_", "otlp/export-audit"),
+                 "enqueue_failed_audit": total(ctr, "otelcol_exporter_enqueue_failed_", "otlp_grpc/export-audit"),
+                 "send_failed_audit": total(ctr, "otelcol_exporter_send_failed_", "otlp_grpc/export-audit"),
                  "sent_ok": total(ctr, "otelcol_exporter_sent_"), "receiver_refused": refused_by_receiver, "counters": ctr}
             q = ch.q
             r["audit"] = tuple(int(x) for x in q("SELECT count(), uniqExact(LogAttributes['t']) FROM krateo_audit WHERE LogAttributes['t'] LIKE 'a-%'").split())
@@ -301,13 +301,13 @@ def report(r, n):
           + (f"; sink accepted {r['accepted']} connections" if 'accepted' in r else "")
           + f"; rows audit {r['audit']}, gateway {r['gateway']}, metric {r['metric']}, file {r['file']}, scrape {r['scrape']}", flush=True)
     if r["mode"] == "off":
-        check(not r["counters"], f"[{lab}] there is no otlp/export exporter: no counter for it ({len(r['counters'])})")
+        check(not r["counters"], f"[{lab}] there is no otlp_grpc/export exporter: no counter for it ({len(r['counters'])})")
         return
     check(r["send_failed"] > 0, f"[{lab}] the exporter did try and fail: send_failed {r['send_failed']:.0f} (a run that never reached the exporter proves nothing)")
     if r["mode"] == "blackhole":
         check(r.get("accepted", 0) > 0, f"[{lab}] the black hole accepted connections ({r.get('accepted', 0)}), so the exports waited rather than being refused")
     if kind == "normal":
-        check(r["enqueue_failed"] == 0, f"[{lab}] otelcol_exporter_enqueue_failed_* for otlp/export stayed 0 ({r['enqueue_failed']:.0f})")
+        check(r["enqueue_failed"] == 0, f"[{lab}] otelcol_exporter_enqueue_failed_* for otlp_grpc/export stayed 0 ({r['enqueue_failed']:.0f})")
         check(r["receiver_refused"] == 0, f"[{lab}] the agent's otlp receiver refused nothing, so no client was told to resend ({r['receiver_refused']:.0f})")
     elif kind == "stress":
         # The stress batches arrive faster than a black hole can take them (consumers / timeout = 5 per second per signal), so the

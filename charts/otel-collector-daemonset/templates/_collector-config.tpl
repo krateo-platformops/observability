@@ -332,13 +332,13 @@ It sends a copy of what this agent writes to ClickHouse to the in-cluster export
 otel-collector-export, Service krateo-otel-export), which alone holds the outbound endpoints, their credentials
 and the rule for which namespaces' telemetry may leave. Plaintext OTLP/gRPC: the hop is inside the cluster.
 
-Adds exporter otlp/export and appends it AFTER the ClickHouse exporter to the `exporters` of every pipeline that
+Adds exporter otlp_grpc/export and appends it AFTER the ClickHouse exporter to the `exporters` of every pipeline that
 writes a table here: logs, logs/gateway, logs/otlp-sources (when extraOtlpLogSources made it), metrics,
 metrics/otlp (the OTLP half of metrics, see withPushedIdentity), metrics/slo, metrics/agentgateway, metrics/clickhouse and the two counter pipelines
 metrics/gateway-audit-excluded and metrics/gateway-refused-hop. NOT `traces`: spans leave this agent for the
 tail sampler (loadbalancing), which forwards what it keeps (otel-collector-tailsampling). NOT metrics/gateway
 (krateoGateway, a child's forward to the host) and not the pipelines that end in a connector.
-With auditEndpoint set, exporter otlp/export-audit (the export collector's audit port, 4319) is appended to
+With auditEndpoint set, exporter otlp_grpc/export-audit (the export collector's audit port, 4319) is appended to
 logs/audit and logs/gateway-audit and to nothing else, so the audit stream reaches the export collector on a port
 of its own and never through the logs port. auditCollector (the replicated audit Deployment) is cut out of this
 same rendered config, so it forwards the same way: once a sender points at it, the agents no longer see those
@@ -365,14 +365,14 @@ and only the export copy is lost.
 {{- if hasKey $cfg "Error" }}{{ fail (printf "exportCollector: the collector config does not parse: %s" $cfg.Error) }}{{ end }}
 {{- $ec := .ec }}
 {{- $exporters := $cfg.exporters | default dict }}
-{{- $_ := set $exporters "otlp/export" (dict
+{{- $_ := set $exporters "otlp_grpc/export" (dict
       "endpoint" $ec.endpoint
       "tls" (dict "insecure" true)
       "timeout" "2s"
       "retry_on_failure" (dict "enabled" false)
       "sending_queue" (dict "enabled" true "queue_size" 100)) }}
 {{- if $ec.auditEndpoint }}
-{{- $_ := set $exporters "otlp/export-audit" (dict
+{{- $_ := set $exporters "otlp_grpc/export-audit" (dict
       "endpoint" $ec.auditEndpoint
       "tls" (dict "insecure" true)
       "timeout" "2s"
@@ -387,7 +387,7 @@ and only the export copy is lost.
   {{- if or (not $p.processors) (ne (last $p.processors) "batch") }}
   {{- fail (printf "opentelemetry-collector.config.exportCollector is set and pipeline %s does not end its processors in batch (%s): without the batch processor an export queue that refuses a batch sends the refusal back to the receiver, whose client sends it again, and ClickHouse is written twice. Put batch last in the pipeline's processors, or clear exportCollector.endpoint." $name (join ", " ($p.processors | default list))) }}
   {{- end }}
-  {{- $_ := set $p "exporters" (append $p.exporters "otlp/export") }}
+  {{- $_ := set $p "exporters" (append $p.exporters "otlp_grpc/export") }}
   {{- end }}
 {{- end }}
 {{- if $ec.auditEndpoint }}
@@ -397,7 +397,7 @@ and only the export copy is lost.
   {{- if or (not $p.processors) (ne (last $p.processors) "batch") }}
   {{- fail (printf "opentelemetry-collector.config.exportCollector is set and pipeline %s does not end its processors in batch (%s): without the batch processor an export queue that refuses a batch sends the refusal back to the receiver, whose client sends it again, and ClickHouse is written twice. Put batch last in the pipeline's processors, or clear exportCollector.endpoint." $name (join ", " ($p.processors | default list))) }}
   {{- end }}
-  {{- $_ := set $p "exporters" (append $p.exporters "otlp/export-audit") }}
+  {{- $_ := set $p "exporters" (append $p.exporters "otlp_grpc/export-audit") }}
   {{- end }}
 {{- end }}
 {{- end }}

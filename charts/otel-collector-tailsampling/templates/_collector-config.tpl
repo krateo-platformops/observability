@@ -129,7 +129,7 @@ It sends a copy of what this collector writes to ClickHouse to the in-cluster ex
 otel-collector-export, Service krateo-otel-export), which alone holds the outbound endpoints, their credentials
 and the rule for which namespaces' telemetry may leave. Plaintext OTLP/gRPC: the hop is inside the cluster.
 
-Adds exporter otlp/export and appends it AFTER the ClickHouse exporter to the `exporters` of the traces pipeline, after tail_sampling: the copy holds the traces the sampler KEPT, as ClickHouse does.
+Adds exporter otlp_grpc/export and appends it AFTER the ClickHouse exporter to the `exporters` of the traces pipeline, after tail_sampling: the copy holds the traces the sampler KEPT, as ClickHouse does.
 
 A SLOW OR DEAD EXPORT COLLECTOR MUST NEVER HOLD BACK, FAIL OR DUPLICATE A CLICKHOUSE WRITE. A pipeline hands a
 batch to every exporter in it and an error from any one goes back up the pipeline; if it reached the receiver, an
@@ -152,7 +152,7 @@ and only the export copy is lost.
 {{- if hasKey $cfg "Error" }}{{ fail (printf "exportCollector: the collector config does not parse: %s" $cfg.Error) }}{{ end }}
 {{- $ec := .ec }}
 {{- $exporters := $cfg.exporters | default dict }}
-{{- $_ := set $exporters "otlp/export" (dict
+{{- $_ := set $exporters "otlp_grpc/export" (dict
       "endpoint" $ec.endpoint
       "tls" (dict "insecure" true)
       "timeout" "2s"
@@ -166,7 +166,7 @@ and only the export copy is lost.
   {{- if or (not $p.processors) (ne (last $p.processors) "batch") }}
   {{- fail (printf "opentelemetry-collector.config.exportCollector is set and pipeline %s does not end its processors in batch (%s): without the batch processor an export queue that refuses a batch sends the refusal back to the receiver, whose client sends it again, and ClickHouse is written twice. Put batch last in the pipeline's processors, or clear exportCollector.endpoint." $name (join ", " ($p.processors | default list))) }}
   {{- end }}
-  {{- $_ := set $p "exporters" (append $p.exporters "otlp/export") }}
+  {{- $_ := set $p "exporters" (append $p.exporters "otlp_grpc/export") }}
   {{- end }}
 {{- end }}
 {{- toYaml $cfg }}

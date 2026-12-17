@@ -937,13 +937,17 @@ opentelemetry-collector:
   absent. Against 0.1.52 the node agent's render differs only by the pushed-identity change above (`tests/export-senders-render.py`
   compares the default, child, gateway-forwarding, forward-only, extra-sources, audit-collector and tenant-shipper renders with the
   branch point's, with that change undone; child mode, forward-only and the tenant shipper are byte for byte the branch point's).
-- With `endpoint` set, exporter `otlp/export` (OTLP/gRPC, plaintext: the hop is inside the cluster) is appended,
+- The exporter's TYPE name follows the image: the daemonset and the tail sampler run the contrib 0.158.0 image, which lists the gRPC OTLP
+  exporter as `otlp_grpc` (`otlp` is a deprecated alias there that the components gate does not match), so their exporters are
+  `otlp_grpc/export` and `otlp_grpc/export-audit`; the deployment chart's Krateo collector calls it `otlp`, so it keeps `otlp/export`.
+  Nothing that existed before (`otlp/gateway`, the loadbalancing exporter's own protocol, the receivers) is renamed.
+- With `endpoint` set, exporter `otlp_grpc/export` (OTLP/gRPC, plaintext: the hop is inside the cluster) is appended,
   after the ClickHouse exporter, to the pipelines that write a table: `logs`, `logs/gateway`, `logs/otlp-sources`
   (when `extraOtlpLogSources` makes it), `metrics`, `metrics/otlp`, `metrics/slo`, `metrics/agentgateway`, `metrics/clickhouse` and
   the two counter pipelines `metrics/gateway-audit-excluded` and `metrics/gateway-refused-hop`. Not `traces`: spans
   leave the agent for the tail sampler, which forwards what it keeps. Not `metrics/gateway` (a child's forward to the
   host gateway).
-- With `auditEndpoint` also set, exporter `otlp/export-audit` is appended to `logs/audit` and `logs/gateway-audit` and
+- With `auditEndpoint` also set, exporter `otlp_grpc/export-audit` is appended to `logs/audit` and `logs/gateway-audit` and
   to nothing else, so audit records reach the export collector on a port of their own and never through the logs
   port. `auditEndpoint` without `endpoint` fails the render.
 - **The replicated audit collector** (`auditCollector.enabled`) is cut out of this same rendered config, so it
@@ -966,13 +970,13 @@ opentelemetry-collector:
   at about 140 per second for 32 s with a client that resends until it gets a 200, 300 file-log lines, a scrape every
   2 s): with the export endpoint refusing connections, and with it accepting them and never answering, every table
   held every record once and the same rows as with the export off, the receiver refused nothing, no client resent
-  anything, and `otelcol_exporter_enqueue_failed_*` for `otlp/export` stayed 0. With the batch processors cut to 50
+  anything, and `otelcol_exporter_enqueue_failed_*` for `otlp_grpc/export` stayed 0. With the batch processors cut to 50
   records and 50 ms, so that batches come faster than a black hole takes them (10 consumers / 2 s = 5 per second per
   signal), the queue did overflow (1,459 records refused at enqueue in one run, 634 of them audit; the figures vary from run to run) and the ClickHouse rows were
   still complete and single, the receiver still refused nothing. With `batch` taken out of `logs/gateway` as well, the
   refusal reached the receiver (385 refusals, 77 resends) and 1,500 gateway records were in `otel_logs` as 1,885 rows.
   Watch `otelcol_exporter_enqueue_failed_*`, `otelcol_exporter_send_failed_*` and `otelcol_exporter_queue_size` with
-  `exporter="otlp/export"` (and `otlp/export-audit`): they count the copy that did not leave. They do not mean lost
+  `exporter="otlp_grpc/export"` (and `otlp_grpc/export-audit`): they count the copy that did not leave. They do not mean lost
   rows.
 - **`k8s.namespace.name`** is what the export collector filters on, and the senders stamp nothing new. Per forwarded pipeline, as
   measured by `tests/export-senders-routing-docker.py` (the agent's rendered config, `k8sattributes` read from the config because it
@@ -1098,7 +1102,7 @@ made at the gateway: agentgateway decides sampling when a request arrives, befor
   daemonset used. The exporter creates a signal's tables only when that signal's exporter starts, so
   once the daemonset routes traces here it no longer creates them.
 - **Export copy (`exportCollector`, 0.1.24).** `opentelemetry-collector.config.exportCollector.endpoint` (empty by
-  default; this chart's own key) appends exporter `otlp/export` (plaintext OTLP/gRPC, no retry, `timeout: 2s`, a
+  default; this chart's own key) appends exporter `otlp_grpc/export` (plaintext OTLP/gRPC, no retry, `timeout: 2s`, a
   100-batch queue) after the ClickHouse exporter of the `traces` pipeline, which is after `tail_sampling`: the export
   collector receives the traces the sampler keeps, as ClickHouse does. Empty: byte-identical to 0.1.23's, the chart
   label aside. The spans keep the resource attributes the node agent's `k8sattributes` set before `loadbalancing`

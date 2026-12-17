@@ -78,10 +78,10 @@ def check(cond, msg):
 
 def nopify(cfg):
     """clickhouse* and loadbalancing exporters become `nop`: ClickHouse is not what this test is about."""
-    cfg["exporters"] = {k: v for k, v in cfg["exporters"].items() if k.startswith("otlp/export")}
+    cfg["exporters"] = {k: v for k, v in cfg["exporters"].items() if k.startswith("otlp_grpc/export")}
     cfg["exporters"]["nop"] = {}
     for p in cfg["service"]["pipelines"].values():
-        p["exporters"] = [e if (e.startswith("otlp/export") or e in cfg.get("connectors", {})) else "nop" for e in p["exporters"]]
+        p["exporters"] = [e if (e.startswith("otlp_grpc/export") or e in cfg.get("connectors", {})) else "nop" for e in p["exporters"]]
         p["exporters"] = list(dict.fromkeys(p["exporters"]))
 
 
@@ -298,10 +298,10 @@ def run_tailsampling(root):
     cfg["service"].pop("extensions", None)
     cfg.pop("extensions", None)
     cfg["processors"]["tail_sampling"]["decision_wait"] = "3s"
-    cfg["exporters"] = {k: v for k, v in cfg["exporters"].items() if k.startswith("otlp/export")}
+    cfg["exporters"] = {k: v for k, v in cfg["exporters"].items() if k.startswith("otlp_grpc/export")}
     cfg["exporters"]["nop"] = {}
     cfg["service"]["pipelines"] = {"traces": {"receivers": ["otlp"], "processors": relay["service"]["pipelines"]["traces"]["processors"],
-                                              "exporters": ["nop", "otlp/export"]}}
+                                              "exporters": ["nop", "otlp_grpc/export"]}}
     cfg["service"].pop("telemetry", None)
     with L.Rig("exprts") as rig:
         work, out, sdir = rig.tmpdir(), rig.tmpdir(True), rig.tmpdir()

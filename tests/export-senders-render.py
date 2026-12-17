@@ -139,10 +139,10 @@ def schema_has_default(node, path=""):
 def strip_export(cfg):
     """The config with every trace of the export copy taken out."""
     cfg = copy.deepcopy(cfg)
-    for k in [k for k in cfg.get("exporters", {}) if k.startswith("otlp/export")]:
+    for k in [k for k in cfg.get("exporters", {}) if k.startswith(("otlp/export", "otlp_grpc/export"))]:
         del cfg["exporters"][k]
     for p in cfg["service"]["pipelines"].values():
-        p["exporters"] = [e for e in p["exporters"] if not e.startswith("otlp/export")]
+        p["exporters"] = [e for e in p["exporters"] if not e.startswith(("otlp/export", "otlp_grpc/export"))]
     return cfg
 
 
@@ -276,6 +276,7 @@ def identity():
 def on(base):
     print("--- 2. on: exactly the intended pipelines gained the exporter")
     chart = ROOT / "charts" / DS
+    X, XA = L.export_id(DS), L.export_id(DS, True)
     off = relay(helm(chart, [SOURCES]))
     for label, vals, want_audit in (("endpoint", merge(ex(), SOURCES), False), ("endpoint + auditEndpoint", merge(ex(audit=AUD), SOURCES), True)):
         r = helm(chart, [vals])
@@ -284,21 +285,21 @@ def on(base):
             continue
         cfg = relay(r)
         g, changed = gained(cfg, off)
-        want = {p: ["otlp/export"] for p in DS_PIPES}
+        want = {p: [X] for p in DS_PIPES}
         if want_audit:
-            want.update({p: ["otlp/export-audit"] for p in DS_AUDIT})
+            want.update({p: [XA] for p in DS_AUDIT})
         check(g == want, f"{DS} [{label}] pipelines that gained an exporter: {json.dumps(g, sort_keys=True)}" + ("" if g == want else f"; wanted {json.dumps(want, sort_keys=True)}"))
         check(not changed, f"{DS} [{label}] no pipeline changed in any other way ({changed})")
         check("traces" not in g and "traces/slo" not in g, f"{DS} [{label}] the traces pipelines gained nothing (traces leave through the tail sampler)")
-        check(strip_export(cfg) == off, f"{DS} [{label}] with the otlp/export* exporters taken out the config equals the key-unset config")
-        e = cfg["exporters"]["otlp/export"]
+        check(strip_export(cfg) == off, f"{DS} [{label}] with the otlp*/export* exporters taken out the config equals the key-unset config")
+        e = cfg["exporters"][X]
         check(e == {"endpoint": EP, "tls": {"insecure": True}, "timeout": "2s", "retry_on_failure": {"enabled": False},
-                    "sending_queue": {"enabled": True, "queue_size": 100}}, f"{DS} [{label}] exporter otlp/export: {json.dumps(e, sort_keys=True)}")
-        check(("otlp/export-audit" in cfg["exporters"]) == want_audit, f"{DS} [{label}] exporter otlp/export-audit is declared only with auditEndpoint")
-        ae = cfg["exporters"].get("otlp/export-audit")
+                    "sending_queue": {"enabled": True, "queue_size": 100}}, f"{DS} [{label}] exporter {X}: {json.dumps(e, sort_keys=True)}")
+        check((XA in cfg["exporters"]) == want_audit, f"{DS} [{label}] exporter {XA} is declared only with auditEndpoint")
+        ae = cfg["exporters"].get(XA)
         if ae:
             check(ae["endpoint"] == AUD and ae["retry_on_failure"] == {"enabled": False} and ae["tls"] == {"insecure": True},
-                  f"{DS} [{label}] otlp/export-audit dials the audit port, plaintext, no retry")
+                  f"{DS} [{label}] {XA} dials the audit port, plaintext, no retry")
         check("exportCollector" not in yaml.safe_dump(cfg), f"{DS} [{label}] the chart-own key does not reach the collector config")
         declared = set(cfg["exporters"]) | set(cfg.get("connectors", {}))
         check(all(e in declared for p in cfg["service"]["pipelines"].values() for e in p["exporters"]), f"{DS} [{label}] every exporter a pipeline names is declared")
@@ -311,10 +312,10 @@ def on(base):
     if r.returncode == 0:
         ac = relay(r, "-audit")
         pp = ac["service"]["pipelines"]
-        check(pp["logs/gateway"]["exporters"] == ["clickhouse", "otlp/export"], f"audit collector: logs/gateway forwards the gateway access log ({pp['logs/gateway']['exporters']})")
-        check(pp["logs/audit"]["exporters"] == ["clickhouse/audit", "otlp/export-audit"] and pp["logs/gateway-audit"]["exporters"] == ["clickhouse/audit", "otlp/export-audit"],
+        check(pp["logs/gateway"]["exporters"] == ["clickhouse", X], f"audit collector: logs/gateway forwards the gateway access log ({pp['logs/gateway']['exporters']})")
+        check(pp["logs/audit"]["exporters"] == ["clickhouse/audit", XA] and pp["logs/gateway-audit"]["exporters"] == ["clickhouse/audit", XA],
               "audit collector: logs/audit and logs/gateway-audit forward to the audit port")
-        check(pp["metrics/gateway-audit-excluded"]["exporters"] == ["clickhouse/metrics", "otlp/export"], "audit collector: the counter pipelines forward too")
+        check(pp["metrics/gateway-audit-excluded"]["exporters"] == ["clickhouse/metrics", X], "audit collector: the counter pipelines forward too")
         check(all(e in ac["exporters"] or e in ac.get("connectors", {}) for p in pp.values() for e in p["exporters"]), "audit collector: every exporter its pipelines name is declared")
         r2 = helm(chart, [merge(ex(), {"auditCollector": {"enabled": True}})])
         ac2 = relay(r2, "-audit")
@@ -331,13 +332,13 @@ def on(base):
             continue
         cfg = relay(r)
         g, changed = gained(cfg, off)
-        check(g == {p: ["otlp/export"] for p in pipes}, f"{chart_name} pipelines that gained otlp/export: {json.dumps(g, sort_keys=True)}")
+        check(g == {p: [L.export_id(chart_name)] for p in pipes}, f"{chart_name} pipelines that gained otlp/export: {json.dumps(g, sort_keys=True)}")
         check(not changed and strip_export(cfg) == off, f"{chart_name} nothing else changed (with otlp/export taken out the config equals the key-unset config)")
-        check(cfg["exporters"]["otlp/export"] == {"endpoint": EP, "tls": {"insecure": True}, "timeout": "2s", "retry_on_failure": {"enabled": False},
+        check(cfg["exporters"][L.export_id(chart_name)] == {"endpoint": EP, "tls": {"insecure": True}, "timeout": "2s", "retry_on_failure": {"enabled": False},
                                                   "sending_queue": {"enabled": True, "queue_size": 100}}, f"{chart_name} exporter otlp/export as the contract says")
         check("exportCollector" not in yaml.safe_dump(cfg), f"{chart_name} the chart-own key does not reach the collector config")
         for p in pipes:
-            check(cfg["service"]["pipelines"][p]["exporters"][-1] == "otlp/export" and len(cfg["service"]["pipelines"][p]["exporters"]) == 2,
+            check(cfg["service"]["pipelines"][p]["exporters"][-1] == L.export_id(chart_name) and len(cfg["service"]["pipelines"][p]["exporters"]) == 2,
                   f"{chart_name} {p}: exporters {cfg['service']['pipelines'][p]['exporters']} (the ClickHouse exporter first, unchanged)")
 
 

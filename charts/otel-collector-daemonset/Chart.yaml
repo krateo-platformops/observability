@@ -363,9 +363,9 @@ type: application
 # 0.1.53: the span_metrics connector gains two dimensions, krateo.navigation.type and krateo.page.incomplete, for the browser span krateo.page.ready. No default value, so a span without them has no such key on its row; every existing row is unchanged.
 # 0.1.54: opentelemetry-collector.config.exportCollector {endpoint, auditEndpoint} (both empty by default). This chart's own key, like
 # krateoGateway: with endpoint set, a copy of what the agent writes to ClickHouse is also sent to the in-cluster export collector
-# (exporter otlp/export, plaintext OTLP/gRPC, no retry, 2s timeout, a 100-batch queue) from the pipelines logs, logs/gateway,
+# (exporter otlp_grpc/export, plaintext OTLP/gRPC, no retry, 2s timeout, a 100-batch queue) from the pipelines logs, logs/gateway,
 # logs/otlp-sources, metrics, metrics/slo, metrics/agentgateway, metrics/clickhouse, metrics/gateway-audit-excluded and
-# metrics/gateway-refused-hop, never from traces. With auditEndpoint, exporter otlp/export-audit goes on logs/audit and logs/gateway-audit
+# metrics/gateway-refused-hop, never from traces. With auditEndpoint, exporter otlp_grpc/export-audit goes on logs/audit and logs/gateway-audit
 # only. The replicated audit collector is cut from the same config, so it forwards the same way. The render fails with
 # krateoGateway.forwardOnly, in child mode, with tenantShipper.enabled, in a mode other than daemonset, and with auditEndpoint
 # but no endpoint. Both empty: the export adds nothing.
