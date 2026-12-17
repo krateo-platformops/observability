@@ -70,7 +70,10 @@ render itself checks everything the schema cannot (below).
 | `destinations[].tls.clientCertSecretRef.certKey` / `.keyKey` | string | `tls.crt` / `tls.key` | The Secret keys of the PEM certificate and private key. |
 | `destinations[].compression` | string | `gzip` | `gzip` or `none`. |
 | `destinations[].timeout` | string | `10s` | One export request. |
-| `scope.namespaces` | list of strings | `[]` | Namespaces whose telemetry may leave: exact names, no patterns. Empty means **the release namespace only**. |
+| `scope.namespaces` | list of strings | `[]` | Namespaces whose telemetry may leave. Each entry is a **full-match RE2 pattern** on `k8s.namespace.name`, anchored by the chart (`team-a` does not match `team-ab`). A plain name matches itself, so an exact list works; a prefix is `platform-.*`. Empty means **the release namespace only**. A pattern RE2 cannot parse fails the render. |
+| `scope.exclude` | list of objects | `[]` | Resources that **never leave**, whatever `namespaces` and `unscoped` say. |
+| `scope.exclude[].attribute` | string | none | **Required.** A resource attribute name; dots and slashes are fine (`k8s.pod.labels.example.com/third-party`). |
+| `scope.exclude[].matches` | string | none | A full-match RE2 pattern on the attribute's value. Omitted: any resource that carries the attribute is excluded. |
 | `scope.unscoped` | boolean | `true` | Telemetry that carries no `k8s.namespace.name` (node and cluster level). `false` drops it. |
 | `delivery.queueSize` | integer | `1000` | Each exporter's queue, in batches. |
 | `delivery.numConsumers` | integer | `4` | Concurrent senders per exporter. |
@@ -94,7 +97,7 @@ empty `signals`; an endpoint of the wrong shape for its protocol (a `grpc` endpo
 user and password in a URL); `tls.insecure` on `http`; a CA or client certificate or `insecureSkipVerify` on a
 destination that sends in plaintext; **headers on a plaintext destination** (an `http://` URL, or `grpc` with
 `tls.insecure`): a header is a credential and does not travel in the clear; a header with no Secret reference or a
-repeated header name; an invalid compression or timeout; a scope namespace that is not an exact namespace name; an
+repeated header name; an invalid compression or timeout; a scope or exclude pattern RE2 cannot parse (the message is Go's and names the pattern), an empty pattern, or an exclude with no `attribute`; an
 egress entry with no CIDR or no ports. A header value written in the values (`value:`) is refused by the schema: there is
 no key for it.
 
@@ -114,20 +117,23 @@ no key for it.
 
 Leaves, to each destination, only what that destination's `signals` list, and only what passes the scope:
 
-- logs, metrics and traces received on 4317 whose resource carries a `k8s.namespace.name` in `scope.namespaces` (default:
-  the release namespace), plus, while `scope.unscoped` is `true`, those that carry no namespace at all (a missing or empty
+- logs, metrics and traces received on 4317 whose resource carries a `k8s.namespace.name` that fully matches one of
+  `scope.namespaces` (default: the release namespace), and that no `scope.exclude` rule hits, plus, while `scope.unscoped` is `true`, those that carry no namespace at all (a missing or empty
   value);
 - audit records received on 4319, to the destinations that list `audit`, under **the same scope**.
 
 Never leaves:
 
+- anything a `scope.exclude` rule hits: **exclude wins** over `namespaces` and over `unscoped`, so a resource with no
+  namespace but an excluded label is dropped too;
 - anything from another namespace (dropped here, before any exporter);
 - with `unscoped: false`, anything with no namespace;
 - audit, to a destination that does not list `audit`; and anything received on 4317 to a destination that lists only
   `audit`, even if the record looks like an audit record;
 - tenant and child-cluster data: the gateway is not a sender.
 
-The scope filter **fails closed**: a condition that cannot be evaluated refuses the batch, it does not let it through.
+The order per resource is: any exclude rule hits, drop; namespace present, keep only if a pattern fully matches; namespace
+absent (or empty), keep only if `unscoped` is `true`. The scope filter **fails closed**: a condition that cannot be evaluated refuses the batch, it does not let it through.
 Egress is limited a second time by the NetworkPolicy: DNS, and only the address blocks and ports of
 `networkPolicy.egress`. With none configured, **nothing leaves** (fail closed): list the blocks the destinations'
 hostnames resolve to. With a CNI that does not enforce NetworkPolicy, only the first line of defence applies, the
@@ -186,7 +192,10 @@ destinations:
     tls:
       clientCertSecretRef: {name: export-mtls}                          # mutual TLS
 scope:
-  namespaces: [krateo-system, team-a]
+  namespaces: [platform-system, "platform-.*"]       # a name, and a prefix pattern
+  exclude:
+    - {attribute: k8s.namespace.name, matches: "platform-sandbox.*"}   # carve a sub-range out of the prefix
+    - {attribute: k8s.pod.labels.example.com/third-party}               # pods that carry a marker label never leave
   unscoped: false
 networkPolicy:
   egress:
@@ -211,5 +220,5 @@ with the same image, port conventions and labels as its siblings.
   the scope filter, no credential in any ConfigMap, the NetworkPolicy.
 - `tests/export-docker.py` (workflow `check-otel-export`): the collector as rendered, in front of two stand-in receivers
   that need TLS (one a client certificate) and a header credential, made at run time. It proves delivery of all four
-  signals, refusal of a missing or wrong credential, the scope both ways with a control in the same run, audit by port
+  signals, refusal of a missing or wrong credential, the scope both ways with a control in the same run (exact names, a prefix pattern, anchoring, a carve-out by namespace and one by a label attribute, for all four signals), audit by port
   only, the refusals, and a dead destination that costs the sender nothing.

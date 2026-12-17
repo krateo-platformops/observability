@@ -76,7 +76,20 @@
       "additionalProperties": false,
       "description": "Which telemetry may leave, by the resource attribute k8s.namespace.name.",
       "properties": {
-        "namespaces": {"type": "array", "items": {"type": "string"}},
+        "namespaces": {"type": "array", "description": "Full-match RE2 patterns on k8s.namespace.name; a plain name matches itself.", "items": {"type": "string"}},
+        "exclude": {
+          "type": "array",
+          "description": "A resource that carries the attribute (and, when matches is set, a value that fully matches it) never leaves.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["attribute"],
+            "properties": {
+              "attribute": {"type": "string"},
+              "matches": {"type": "string"}
+            }
+          }
+        },
         "unscoped": {"type": "boolean"}
       }
     },

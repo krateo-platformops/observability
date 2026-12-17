@@ -92,9 +92,10 @@ jobs:
               echo "::error::${dir}: declares dependencies but charts/ has no vendored archive"; fail=1
             fi
             # A chart that refuses to render with its defaults (otel-collector-export needs a destination) has a minimal
-            # valid configuration in .github/ci/chart-values/<chart>.yaml, which every lint and render below starts from.
+            # valid configuration in <chart>/ci/default-values.yaml (the ci/*-values.yaml the release's chart checks also
+            # render), which every lint and render below starts from.
             vals=()
-            if [ -f ".github/ci/chart-values/$(basename "${dir}").yaml" ]; then vals=(-f ".github/ci/chart-values/$(basename "${dir}").yaml"); fi
+            if [ -f "${dir}/ci/default-values.yaml" ]; then vals=(-f "${dir}/ci/default-values.yaml"); fi
             helm lint "${dir}" "${vals[@]}" || fail=1
             helm template smoke "${dir}" "${vals[@]}" >/dev/null || fail=1
             # As a platform component: with the global block the composition controller injects.

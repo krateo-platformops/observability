@@ -38,9 +38,19 @@ destinations: []
 
 # Which telemetry may leave. The test is the resource attribute k8s.namespace.name, set by the senders' own processors.
 scope:
-  # Namespaces whose telemetry may leave: exact names. Empty = the release namespace only. Telemetry from any other
-  # namespace is dropped here.
+  # Namespaces whose telemetry may leave. Each entry is a FULL-MATCH RE2 pattern on k8s.namespace.name (anchored here:
+  # "team-a" does not match "team-ab"). A plain namespace name matches itself, so an exact list works; a prefix is
+  # "platform-.*". Empty = the release namespace only. Telemetry from any other namespace is dropped here. A pattern
+  # RE2 cannot parse fails the render.
   namespaces: []
+  # Never leaves, whatever namespaces and unscoped say (checked first). Each entry names a resource attribute; a
+  # resource that carries it never leaves, with any value when `matches` is omitted, else with a value that fully
+  # matches the RE2 pattern. Attribute names may hold dots and slashes. Examples:
+  #   - attribute: k8s.namespace.name            # carve a sub-range out of a prefix in `namespaces`
+  #     matches: platform-sandbox.*
+  #   - attribute: k8s.pod.labels.example.com/third-party    # drop pods that carry a marker label
+  # (The senders stamp a pod's labels as resource attributes named k8s.pod.labels.<label key>.)
+  exclude: []
   # Telemetry that carries no k8s.namespace.name (node and cluster level: host metrics, the cluster collector's own
   # metrics). false drops it. The same scope applies to audit records.
   unscoped: true
@@ -78,6 +88,8 @@ podSecurityContext:
   seccompProfile:
     type: RuntimeDefault
 securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
   allowPrivilegeEscalation: false
   readOnlyRootFilesystem: true
   capabilities:

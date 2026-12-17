@@ -20,7 +20,6 @@ on:
       - "charts/otel-collector-export/**"
       - "tests/collector-export-render.py"
       - "tests/export-docker.py"
-      - ".github/ci/chart-values/otel-collector-export.yaml"
       - ".github/workflows/check-otel-export.yaml"
   push:
     branches: [main]

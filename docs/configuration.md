@@ -982,13 +982,14 @@ Publishes the platform's telemetry to external OTLP endpoints. Full page: [expor
 - **Required.** `destinations` (list; the render fails while it is empty). Each entry: `name`, `endpoint`, `protocol`
   (`http` or `grpc`), `signals` (subset of logs, metrics, traces, audit; audit is opt-in), `headers` (values from Secrets,
   as environment variables, never in the ConfigMap), `tls` (CA and client certificate from Secrets), `compression`, `timeout`.
-- **Scope.** `scope.namespaces` (empty = the release namespace) and `scope.unscoped` (telemetry with no
+- **Scope.** `scope.namespaces` (full-match RE2 patterns; empty = the release namespace), `scope.exclude` (`{attribute, matches}`:
+  a resource carrying the attribute never leaves; wins over everything) and `scope.unscoped` (telemetry with no
   `k8s.namespace.name`); anything else is dropped before the exporters.
 - **Network.** `networkPolicy`: ingress on 4317 and 4319 from `peers` (default: the release namespace's pods); egress DNS
   plus `egress` (`{cidr, ports}`); none listed means nothing leaves.
 - **No upstream subchart**: the pod's env, Secret volumes and `checksum/config` derive from `destinations`.
 - **Tested** by `tests/collector-export-render.py` and `tests/export-docker.py` (workflow `check-otel-export`).
-- Lint and the render gates need one valid destination: `.github/ci/chart-values/otel-collector-export.yaml`.
+- Lint and the render gates need one valid destination: `charts/otel-collector-export/ci/default-values.yaml`.
 
 ## `charts/krateo-sse-proxy`
 

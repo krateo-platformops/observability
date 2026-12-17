@@ -14,6 +14,7 @@ spec:
       {{- include "otel-collector-export.selectorLabels" . | nindent 6 }}
   strategy:
     type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
   template:
     metadata:
       annotations:
@@ -41,8 +42,6 @@ spec:
         - name: otel-collector-export
           image: {{ include "otel-collector-export.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command:
-            - /otelcol-contrib
           args:
             - --config=/conf/relay.yaml
           {{- with .Values.securityContext }}
@@ -82,6 +81,8 @@ spec:
                   key: {{ $h.secretKey }}
             {{- end }}
             {{- end }}
+          # Its endpoint leaves the Service before it stops listening.
+          lifecycle: {preStop: {sleep: {seconds: 10}}}
           livenessProbe:
             httpGet:
               path: /
@@ -92,8 +93,9 @@ spec:
             httpGet:
               path: /
               port: 13133
-            timeoutSeconds: 5
-            failureThreshold: 3
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 2
           {{- with .Values.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -114,7 +116,8 @@ spec:
               readOnly: true
             {{- end }}
             {{- end }}
-      terminationGracePeriodSeconds: 30
+      # preStop, then the collector's own drain of its queues.
+      terminationGracePeriodSeconds: 60
       volumes:
         - name: config
           configMap:

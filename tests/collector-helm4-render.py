@@ -65,7 +65,7 @@ CHANGE = "opentelemetry-collector.config.processors.memory_limiter.check_interva
 CHANGES = {"otel-collector-export": "scope.namespaces={team-a}"}
 # A chart that refuses to render with its defaults (otel-collector-export needs a destination) has a minimal valid
 # configuration here, which every render of it starts from.
-CI_VALUES = ".github/ci/chart-values"
+CI_VALUES = "ci/default-values.yaml"  # under the chart
 
 # chart -> (workload kind, {path into the collector config: why it must not be there}).
 CHARTS = {
@@ -169,7 +169,7 @@ def version(helm):
 
 
 def render(helm, root, chart, args):
-    fixture = root / CI_VALUES / f"{chart}.yaml"
+    fixture = root / "charts" / chart / CI_VALUES
     if fixture.is_file():
         args = ["-f", str(fixture), *args]
     r = subprocess.run([helm, "template", chart, str(root / "charts" / chart), "--namespace", NAMESPACE, *args],

@@ -17,7 +17,7 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | 
 {{ include "otel-collector-export.selectorLabels" . }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
-app.kubernetes.io/part-of: krateo-observability
+app.kubernetes.io/part-of: krateo
 app.kubernetes.io/component: krateo-otel-export
 {{- end }}
 
@@ -33,7 +33,8 @@ values.yaml, because Helm replaces a list whole: an entry the user writes never 
   destinations[]  name, endpoint, protocol, signals[], compression, timeout,
                   headers[] {name, env, secretName, secretKey}   env = the pod's variable that carries the value
                   insecure, skipVerify, ca {name, key} | null, cert {name, certKey, keyKey} | null
-  namespaces[]    the scope's namespaces (the release namespace when none are listed)
+  namespaces[]    the scope's full-match RE2 patterns (the release namespace, quoted, when none are listed)
+  exclude[]       {attribute, matches}: a resource carrying the attribute (matching `matches`, when set) never leaves
   unscoped        bool
 */}}
 {{- define "otel-collector-export.model" -}}
@@ -187,23 +188,46 @@ values.yaml, because Helm replaces a list whole: an entry the user writes never 
 {{- if kindIs "map" .Values.scope -}}{{- $scope = .Values.scope -}}{{- end -}}
 {{- $ns := list -}}
 {{- if kindIs "slice" $scope.namespaces -}}{{- $ns = $scope.namespaces -}}{{- end -}}
-{{- if not $ns -}}{{- $ns = list .Release.Namespace -}}{{- end -}}
+{{- if not $ns -}}{{- $ns = list (regexQuoteMeta .Release.Namespace) -}}{{- end -}}
 {{- $nsSeen := dict -}}
 {{- range $n := $ns -}}
-{{- if not (and (kindIs "string" $n) (le (len $n) 63) (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $n)) -}}
-{{- fail (printf "otel-collector-export: scope.namespaces: %s is not a namespace name (exact names only, no patterns)." (toString $n | quote)) -}}
+{{- if not (and (kindIs "string" $n) $n) -}}
+{{- fail (printf "otel-collector-export: scope.namespaces: %s is not a pattern; list full-match RE2 patterns (a plain namespace name matches itself)." (toString $n | quote)) -}}
 {{- end -}}
+{{- /* mustRegexMatch fails the render on a pattern RE2 cannot parse, and Go's message names the pattern. */ -}}
+{{- $_ := mustRegexMatch $n "" -}}
 {{- if hasKey $nsSeen $n -}}
 {{- fail (printf "otel-collector-export: scope.namespaces lists %q twice." $n) -}}
 {{- end -}}
 {{- $_ := set $nsSeen $n true -}}
+{{- end -}}
+{{- $exclude := list -}}
+{{- if and (hasKey $scope "exclude") (not (kindIs "invalid" $scope.exclude)) -}}
+{{- if not (kindIs "slice" $scope.exclude) -}}{{- fail "otel-collector-export: scope.exclude must be a list of {attribute, matches} objects." -}}{{- end -}}
+{{- range $i, $x := $scope.exclude -}}
+{{- $at := printf "scope.exclude[%d]" $i -}}
+{{- if not (kindIs "map" $x) -}}{{- fail (printf "otel-collector-export: %s must be an object with attribute and, optionally, matches." $at) -}}{{- end -}}
+{{- $attr := $x.attribute | default "" -}}
+{{- if not (and (kindIs "string" $attr) $attr) -}}
+{{- fail (printf "otel-collector-export: %s.attribute is required: the name of a resource attribute." $at) -}}
+{{- end -}}
+{{- $m := "" -}}
+{{- if and (hasKey $x "matches") (not (kindIs "invalid" $x.matches)) -}}
+{{- if not (and (kindIs "string" $x.matches) $x.matches) -}}
+{{- fail (printf "otel-collector-export: %s.matches must be a non-empty full-match RE2 pattern (omit it to exclude on the attribute's presence)." $at) -}}
+{{- end -}}
+{{- $m = $x.matches -}}
+{{- $_ := mustRegexMatch $m "" -}}
+{{- end -}}
+{{- $exclude = append $exclude (dict "attribute" $attr "matches" $m) -}}
+{{- end -}}
 {{- end -}}
 {{- $unscoped := true -}}
 {{- if hasKey $scope "unscoped" -}}{{- $unscoped = $scope.unscoped -}}{{- end -}}
 {{- if not (kindIs "bool" $unscoped) -}}
 {{- fail "otel-collector-export: scope.unscoped must be true or false." -}}
 {{- end -}}
-{{- dict "destinations" $out "namespaces" $ns "unscoped" $unscoped | toJson -}}
+{{- dict "destinations" $out "namespaces" $ns "exclude" $exclude "unscoped" $unscoped | toJson -}}
 {{- end }}
 
 {{/* Where a destination's CA bundle and client certificate are mounted in the pod. */}}
@@ -246,9 +270,23 @@ No secret value is ever in this text, so it is safe in a ConfigMap.
 {{- end -}}
 {{- end -}}
 
-{{- $conds := list (printf "resource.attributes[\"k8s.namespace.name\"] != nil and resource.attributes[\"k8s.namespace.name\"] != \"\" and not IsMatch(resource.attributes[\"k8s.namespace.name\"], \"^(%s)$\")" (join "|" $m.namespaces)) -}}
+{{- /* OTTL string literals: backslash and double quote are escaped. A pattern is anchored here (full match):
+       IsMatch is a search, so "a" would otherwise match "ab". */ -}}
+{{- $nsAttr := "resource.attributes[\"k8s.namespace.name\"]" -}}
+{{- $conds := list -}}
+{{- range $x := $m.exclude -}}
+{{- $path := printf "resource.attributes[\"%s\"]" (replace "\"" "\\\"" (replace "\\" "\\\\" $x.attribute)) -}}
+{{- if $x.matches -}}
+{{- $conds = append $conds (printf "%s != nil and IsMatch(String(%s), \"^(?:%s)$\")" $path $path (replace "\"" "\\\"" (replace "\\" "\\\\" $x.matches))) -}}
+{{- else -}}
+{{- $conds = append $conds (printf "%s != nil" $path) -}}
+{{- end -}}
+{{- end -}}
+{{- $alts := list -}}
+{{- range $p := $m.namespaces -}}{{- $alts = append $alts (printf "(?:%s)" (replace "\"" "\\\"" (replace "\\" "\\\\" $p))) -}}{{- end -}}
+{{- $conds = append $conds (printf "%s != nil and %s != \"\" and not IsMatch(%s, \"^(?:%s)$\")" $nsAttr $nsAttr $nsAttr (join "|" $alts)) -}}
 {{- if not $m.unscoped -}}
-{{- $conds = append $conds "resource.attributes[\"k8s.namespace.name\"] == nil or resource.attributes[\"k8s.namespace.name\"] == \"\"" -}}
+{{- $conds = append $conds (printf "%s == nil or %s == \"\"" $nsAttr $nsAttr) -}}
 {{- end -}}
 {{- $processors := dict
   "memory_limiter" (dict "check_interval" "5s" "limit_percentage" 80 "spike_limit_percentage" 25)

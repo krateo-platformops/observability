@@ -67,7 +67,7 @@ def render(root, chart, workload_kind):
     path = root / chart
     require_vendored(str(path))
     # A chart that refuses to render with its defaults has a minimal valid configuration here.
-    fixture = root / ".github/ci/chart-values" / f"{path.name}.yaml"
+    fixture = path / "ci" / "default-values.yaml"
     values = ["-f", str(fixture)] if fixture.is_file() else []
     out = subprocess.run(
         ["helm", "template", "gate", str(path), "-n", "krateo-system", *values],

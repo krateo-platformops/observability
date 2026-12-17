@@ -38,7 +38,6 @@ on:
       - "tests/tenant-shipper-render.py"
       - "tests/vendored.py"
       - "tests/fixtures/collector-child-values.yaml"
-      - ".github/ci/chart-values/**"
       - ".github/ci/injected-global.yaml"
       - ".github/workflows/check-helm4-render.yaml"
   push:
@@ -56,7 +55,6 @@ on:
       - "tests/tenant-shipper-render.py"
       - "tests/vendored.py"
       - "tests/fixtures/collector-child-values.yaml"
-      - ".github/ci/chart-values/**"
       - ".github/ci/injected-global.yaml"
   workflow_dispatch:
   workflow_call:

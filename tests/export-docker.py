@@ -164,7 +164,6 @@ class Export:
                     os.chmod(f, 0o644)
                     args += ["-v", f"{f}:{mounts[v['name']]}/{item['path']}:ro"]
         args += [c["image"], *c["args"]]
-        assert c["command"] == ["/otelcol-contrib"]
         docker(*args)
         self.wait_ready()
 
@@ -308,7 +307,7 @@ def mtls_probe(port, pki, with_cert):
 
 
 # ---------------------------------------------------------------------------------------------- senders
-def send(net, signal, port, case, namespace, audit_shape=False, count=2, extra=()):
+def send(net, signal, port, case, namespace, audit_shape=False, count=2, extra=(), attrs=None):
     """One telemetrygen call into the export collector. The case name rides in service.name. Returns
     (exit code, seconds)."""
     args = ["run", "--rm", "--network", net, TELEMETRYGEN, signal, "--otlp-endpoint", f"krateo-otel-export:{port}",
@@ -316,6 +315,8 @@ def send(net, signal, port, case, namespace, audit_shape=False, count=2, extra=(
     args += {"logs": ["--logs", str(count)], "metrics": ["--metrics", str(count)], "traces": ["--traces", str(count)]}[signal]
     if namespace is not None:
         args += ["--otlp-attributes", f'k8s.namespace.name="{namespace}"']
+    for k, v in (attrs or {}).items():
+        args += ["--otlp-attributes", f'{k}="{v}"']
     if audit_shape:
         args += ["--telemetry-attributes", 'event.name="audit"']
     args += list(extra)
@@ -440,6 +441,35 @@ def main():
             check(f"r2-{s}-out" not in a_http[s], f"primary did NOT get the {s} of namespace team-b")
         check("r2-audit-none" not in a_grpc["logs"] and "r2-audit-out" not in a_grpc["logs"],
               "second got neither the namespaceless nor the team-b audit record")
+        exp.stop()
+
+        print("== run 7: scope patterns and exclude rules (prefix pattern, carve-out by namespace, carve-out by a label attribute)")
+        LABEL = "k8s.pod.labels.example.com/third-party"  # a label key with a dot and a slash
+        pat = {**base, "scope": {"namespaces": ["platform-system", "team-a", "platform-.*"], "unscoped": True,
+                                 "exclude": [{"attribute": "k8s.namespace.name", "matches": "platform-sandbox.*"}, {"attribute": LABEL}]}}
+        exp = Export(root, net, work, secrets, pat, "run7")
+        created.append(exp)
+        h0, g0 = http_in.offset(), grpc_in.offset()
+        # (case, namespace, extra resource attributes, expected to arrive)
+        pcases = [("sys", "platform-system", {}, True), ("pfx", "platform-a", {}, True), ("pfx2", "platform-b-2", {}, True),
+                  ("exact", "team-a", {}, True), ("sandbox", "platform-sandbox-1", {}, False),
+                  ("other", "other-ns", {}, False), ("anchor-suffix", "team-ab", {}, False), ("anchor-prefix", "xteam-a", {}, False),
+                  ("bare", "platform", {}, False),
+                  ("labelled", "platform-a", {LABEL: "yes"}, False), ("labelled-none", None, {LABEL: "yes"}, False),
+                  ("none", None, {}, True)]
+        for sig in ("logs", "metrics", "traces"):
+            for case, ns, attrs, _ in pcases:
+                send(net, sig, 4317, f"r7-{sig}-{case}", ns, attrs=attrs)
+        for case, ns, attrs, _ in pcases:
+            send(net, "logs", 4319, f"r7-audit-{case}", ns, audit_shape=True, attrs=attrs)
+        wait_for(lambda: all(f"r7-{s}-sys" in http_in.arrived(h0)[s] for s in ("logs", "metrics", "traces")) and "r7-audit-sys" in grpc_in.arrived(g0)["logs"], 60)
+        time.sleep(7)
+        a_http, a_grpc = http_in.arrived(h0), grpc_in.arrived(g0)
+        for sig, got in (("logs", a_http["logs"]), ("metrics", a_http["metrics"]), ("traces", a_http["traces"]), ("audit", a_grpc["logs"])):
+            for case, ns, attrs, expect in pcases:
+                present = f"r7-{sig}-{case}" in got
+                what = f"{sig} of {ns or 'no namespace'}" + (f" with the label" if attrs else "")
+                check(present == expect, f"{case}: {what} {'arrives' if expect else 'does NOT arrive'}")
         exp.stop()
 
         print("== run 3: a WRONG credential in the Secret (control for run 1)")

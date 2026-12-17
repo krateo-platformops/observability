@@ -25,7 +25,7 @@ import tempfile
 import yaml
 
 CHART = "charts/otel-collector-export"
-FIXTURE = ".github/ci/chart-values/otel-collector-export.yaml"
+FIXTURE = "charts/otel-collector-export/ci/default-values.yaml"
 failures = []
 
 
@@ -180,8 +180,9 @@ def main():
          lambda v: v["destinations"][0]["headers"].append({"name": "authorization", "secretKeyRef": {"name": "s", "key": "k"}}), "listed twice"),
         ("an invalid header name", lambda v: v["destinations"][0]["headers"][0].update(name="Bad Name"), "not a valid header name"),
         ("a timeout that is not a duration", lambda v: v["destinations"][0].update(timeout="soon"), "timeout"),
-        ("a scope namespace that is a pattern", lambda v: v.update(scope={"namespaces": ["team-*"]}), "exact names only"),
-        ("a scope namespace in upper case", lambda v: v.update(scope={"namespaces": ["Team"]}), "scope.namespaces"),
+        ("a scope namespace pattern RE2 cannot parse", lambda v: v.update(scope={"namespaces": ["(team"]}), "error parsing regexp"),
+        ("an empty scope namespace pattern", lambda v: v.update(scope={"namespaces": [""]}), "is not a pattern"),
+        ("an exclude pattern RE2 cannot parse", lambda v: v.update(scope={"exclude": [{"attribute": "a", "matches": "[x"}]}), "error parsing regexp"),
         ("a scope namespace twice", lambda v: v.update(scope={"namespaces": ["a", "a"]}), "twice"),
         ("an egress entry with no ports", lambda v: v.update(networkPolicy={"egress": [{"cidr": "203.0.113.0/24", "ports": []}]}), "non-empty list of ports"),
         ("an egress entry with no cidr", lambda v: v.update(networkPolicy={"egress": [{"ports": [443]}]}), "needs a cidr"),
@@ -196,6 +197,7 @@ def main():
         ("an unknown protocol", lambda v: v["destinations"][0].update(protocol="udp"), "destinations[0] (primary).protocol"),
         ("an unknown signal", lambda v: v["destinations"][0].update(signals=["logs", "events"]), "is not a signal"),
         ("a compression the schema would also refuse", lambda v: v["destinations"][0].update(compression="zstd"), "compression"),
+        ("an exclude with no attribute", lambda v: v.update(scope={"exclude": [{"matches": "x"}]}), "scope.exclude[0].attribute is required"),
     ):
         r = render(root, mutate(fn), "--skip-schema-validation")
         check(r.returncode != 0 and needle in r.stderr, f"{what} (schema skipped): the render guard fails, saying `{needle}`")
@@ -207,6 +209,8 @@ def main():
         ("an unknown key on a destination", lambda v: v["destinations"][0].update(token="x"), "token"),
         ("an unknown key under tls", lambda v: v["destinations"][0].update(tls={"password": "x"}), "password"),
         ("an unknown top-level key", lambda v: v.update(endpoint="x"), "endpoint"),
+        ("an exclude with no attribute", lambda v: v.update(scope={"exclude": [{"matches": "x"}]}), "attribute"),
+        ("an unknown key in an exclude", lambda v: v.update(scope={"exclude": [{"attribute": "a", "regex": "x"}]}), "regex"),
         ("a non-integer egress port", lambda v: v.update(networkPolicy={"egress": [{"cidr": "203.0.113.0/24", "ports": ["https"]}]}), "ports"),
     ]
     for what, fn, needle in schema_cases:
@@ -236,13 +240,23 @@ def main():
     flt = cfg["processors"]["filter/scope"]
     check(flt["error_mode"] == "propagate", "filter/scope fails closed: error_mode propagate")
     conds = flt["logs"]["log_record"]
-    check(len(conds) == 1 and '"^(krateo-system)$"' in conds[0],
-          "default scope is the release namespace only; unscoped true adds no second condition")
+    check(len(conds) == 1 and '"^(?:(?:krateo-system))$"' in conds[0],
+          "default scope is the release namespace only, anchored; unscoped true and no exclude add no other condition")
     r2 = render(root, {**base, "scope": {"namespaces": ["a", "b"], "unscoped": False}})
     c2 = relay(docs_of(r2))["processors"]["filter/scope"]
-    check('"^(a|b)$"' in c2["logs"]["log_record"][0] and len(c2["logs"]["log_record"]) == 2 and "== nil" in c2["logs"]["log_record"][1]
+    check('"^(?:(?:a)|(?:b))$"' in c2["logs"]["log_record"][0] and len(c2["logs"]["log_record"]) == 2 and "== nil" in c2["logs"]["log_record"][1]
           and c2["logs"] == {"log_record": c2["logs"]["log_record"]} and c2["metrics"]["metric"] == c2["logs"]["log_record"] == c2["traces"]["span"],
           "scope.namespaces [a, b] and unscoped false: two conditions (not in the list; no namespace), the same for logs, metrics, traces")
+    rx = render(root, {**base, "scope": {"namespaces": ["platform-system", "platform-.*"], "exclude": [
+        {"attribute": "k8s.namespace.name", "matches": "platform-sandbox.*"},
+        {"attribute": "k8s.pod.labels.example.com/third-party"},
+        {"attribute": 'we"ird\\name', "matches": 'a"b\\.c'}]}})
+    cx = relay(docs_of(rx))["processors"]["filter/scope"]["logs"]["log_record"]
+    check(len(cx) == 4 and cx[0] == 'resource.attributes["k8s.namespace.name"] != nil and IsMatch(String(resource.attributes["k8s.namespace.name"]), "^(?:platform-sandbox.*)$")'
+          and cx[1] == 'resource.attributes["k8s.pod.labels.example.com/third-party"] != nil'
+          and '"^(?:(?:platform-system)|(?:platform-.*))$"' in cx[3],
+          "exclude rules come first (presence with no `matches`, anchored full match with it), then the anchored namespace patterns; names with dots and slashes are index keys")
+    check('resource.attributes["we\\"ird\\\\name"]' in cx[2] and '"^(?:a\\"b\\\\.c)$"' in cx[2], "quote and backslash in an attribute name or a pattern are escaped for OTTL")
     r3 = render(root, {"destinations": [dest(signals=["logs"])]})
     c3 = relay(docs_of(r3))
     check(sorted(c3["service"]["pipelines"]) == ["logs"] and list(c3["receivers"]) == ["otlp"],
@@ -254,7 +268,7 @@ def main():
     dep = kind(docs, "Deployment")[0]
     pod = dep["spec"]["template"]["spec"]
     c = pod["containers"][0]
-    check(c["image"] == "otel/opentelemetry-collector-contrib:0.158.0" and c["command"] == ["/otelcol-contrib"], "the image is the other collector charts' (contrib 0.158.0)")
+    check(c["image"] == "otel/opentelemetry-collector-contrib:0.158.0" and c["args"] == ["--config=/conf/relay.yaml"], "the image is the other collector charts' (contrib 0.158.0)")
     check([e["name"] for e in c["env"] if e["name"].startswith("OTLP_EXPORT_")] == ["OTLP_EXPORT_PRIMARY_H0", "OTLP_EXPORT_SECOND_H0"]
           and all("secretKeyRef" in e["valueFrom"] for e in c["env"] if e["name"].startswith("OTLP_EXPORT_")),
           "one environment variable per header, each from a Secret")
