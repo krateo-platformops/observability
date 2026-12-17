@@ -866,7 +866,8 @@ data:
       case "$SIG" in ''|*[!A-Za-z0-9+/=:]*) echo "store: seal $SEQ has an unexpected signature" >&2; exit 1 ;; esac
       HEX=$(xxd -p "$MSG" | tr -d '\n')
       DIG=$(sha256sum "$MSG" | cut -c1-64)
-      if [ "$(CHQ -q "SELECT count() FROM $CPT WHERE seal_seq = $SEQ AND lower(hex(SHA256(message))) = '$DIG'")" != "0" ]; then echo "store: seal $SEQ already has this checkpoint"; continue; fi
+      HAVE=$(CHQ -q "SELECT count() FROM $CPT WHERE seal_seq = $SEQ AND lower(hex(SHA256(message))) = '$DIG'")
+      if [ "$HAVE" != "0" ]; then echo "store: seal $SEQ already has this checkpoint"; continue; fi
       CHQ -q "INSERT INTO $CPT (seal_seq, kind, key_id, key_fp, signed_at, prev_digest, message, signature) SELECT $SEQ, '$KIND', '$KID', '$KFP', fromUnixTimestamp64Nano(toInt64($SNS)), '$PDG', unhex('$HEX'), '$SIG'"
       echo "stored $KIND checkpoint for seal $SEQ ($KID)"
       EVENT=krateo.audit.checkpoint emit krateo-audit-sealer ok INFO 9 "audit checkpoint stored" ",'krateo.audit.seal_seq','$SEQ','krateo.audit.checkpoint.kind','$KIND','krateo.audit.checkpoint.key_id','$KID','krateo.audit.checkpoint.key_fp','$KFP','krateo.audit.checkpoint.signature','$SIG'"
