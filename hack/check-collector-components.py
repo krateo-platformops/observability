@@ -42,16 +42,18 @@ CHARTS = {
     "charts/otel-collector-daemonset": "DaemonSet",
     "charts/otel-collector-tailsampling": "Deployment",
     "charts/otel-collector-gateway": "Deployment",
+    "charts/otel-collector-export": "Deployment",
 }
 # The denominator: configured components compared per chart (receivers, processors, exporters,
 # connectors and extensions in the rendered relay config). Measured 2026-11-28 with
-# `helm template`: deployment 14, daemonset 28, tailsampling 7, gateway 11 (2026-11-30). Floor = measured minus ~20%,
+# `helm template`: deployment 14, daemonset 28, tailsampling 7, gateway 11 (2026-11-30), export 8 (2026-12-17, with its CI fixture: an otlp_http and an otlp_grpc exporter). Floor = measured minus ~20%,
 # rounded down. Raise it when a config grows; lower it only with a reason.
 MIN_COMPONENTS = {
     "charts/otel-collector-deployment": 11,
     "charts/otel-collector-daemonset": 22,
     "charts/otel-collector-tailsampling": 5,
     "charts/otel-collector-gateway": 8,
+    "charts/otel-collector-export": 6,
 }
 SECTIONS = ("receivers", "processors", "exporters", "connectors", "extensions")
 
@@ -64,8 +66,11 @@ def render(root, chart, workload_kind):
     """Return (relay config, pinned image) from the chart as it would really install."""
     path = root / chart
     require_vendored(str(path))
+    # A chart that refuses to render with its defaults has a minimal valid configuration here.
+    fixture = path / "ci" / "default-values.yaml"
+    values = ["-f", str(fixture)] if fixture.is_file() else []
     out = subprocess.run(
-        ["helm", "template", "gate", str(path), "-n", "krateo-system"],
+        ["helm", "template", "gate", str(path), "-n", "krateo-system", *values],
         check=True, capture_output=True, text=True,
     ).stdout
     docs = [d for d in yaml.safe_load_all(out) if d]

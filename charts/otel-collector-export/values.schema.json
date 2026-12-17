@@ -1,0 +1,157 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "otel-collector-export values",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "global": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Global values shared across charts."
+    },
+    "destinations": {
+      "type": "array",
+      "description": "The external OTLP endpoints. Required non-empty: the render fails while it is empty. Each entry is checked by the render with the entry and key named.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string", "description": "Unique; ^[a-z0-9]([a-z0-9-]{0,28}[a-z0-9])?$."},
+          "endpoint": {"type": "string", "description": "A URL for protocol http, host:port for protocol grpc."},
+          "protocol": {"type": "string", "enum": ["http", "grpc"]},
+          "signals": {
+            "type": "array",
+            "items": {"type": "string", "enum": ["logs", "metrics", "traces", "audit"]}
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {"type": "string"},
+                "secretKeyRef": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": {"type": "string"},
+                    "key": {"type": "string"}
+                  }
+                }
+              }
+            }
+          },
+          "tls": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "insecure": {"type": "boolean"},
+              "insecureSkipVerify": {"type": "boolean"},
+              "caSecretRef": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {"type": "string"},
+                  "key": {"type": "string"}
+                }
+              },
+              "clientCertSecretRef": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {"type": "string"},
+                  "certKey": {"type": "string"},
+                  "keyKey": {"type": "string"}
+                }
+              }
+            }
+          },
+          "compression": {"type": "string", "enum": ["gzip", "none"]},
+          "timeout": {"type": "string"}
+        }
+      }
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Which telemetry may leave, by the resource attribute k8s.namespace.name.",
+      "properties": {
+        "namespaces": {"type": "array", "description": "Full-match RE2 patterns on k8s.namespace.name; a plain name matches itself.", "items": {"type": "string"}},
+        "exclude": {
+          "type": "array",
+          "description": "A resource that carries the attribute (and, when matches is set, a value that fully matches it) never leaves.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["attribute"],
+            "properties": {
+              "attribute": {"type": "string"},
+              "matches": {"type": "string"}
+            }
+          }
+        },
+        "unscoped": {"type": "boolean"}
+      }
+    },
+    "delivery": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Retry and queue bounds of every destination's exporter.",
+      "properties": {
+        "queueSize": {"type": "integer", "minimum": 1},
+        "numConsumers": {"type": "integer", "minimum": 1},
+        "retryInitialInterval": {"type": "string"},
+        "retryMaxInterval": {"type": "string"},
+        "retryMaxElapsedTime": {"type": "string"}
+      }
+    },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {"type": "string"},
+        "tag": {"type": "string"},
+        "pullPolicy": {"type": "string", "enum": ["Always", "IfNotPresent", "Never"]}
+      }
+    },
+    "replicaCount": {"type": "integer", "minimum": 0},
+    "resources": {"type": "object", "additionalProperties": true},
+    "podSecurityContext": {"type": "object", "additionalProperties": true},
+    "securityContext": {"type": "object", "additionalProperties": true},
+    "imagePullSecrets": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
+    "nodeSelector": {"type": "object", "additionalProperties": {"type": "string"}},
+    "tolerations": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
+    "affinity": {"type": "object", "additionalProperties": true},
+    "podAnnotations": {"type": "object", "additionalProperties": {"type": "string"}},
+    "priorityClassName": {"type": "string"},
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Ingress to 4317 and 4319 and egress to the destinations.",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "peers": {
+          "type": "array",
+          "description": "NetworkPolicyPeers (podSelector and namespaceSelector together); ORed. Empty = the release namespace's pods.",
+          "items": {"type": "object", "additionalProperties": true}
+        },
+        "extraIngress": {
+          "type": "array",
+          "items": {"type": "object", "additionalProperties": true}
+        },
+        "egress": {
+          "type": "array",
+          "description": "Where the collector may connect besides DNS.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "cidr": {"type": "string"},
+              "ports": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 65535}}
+            }
+          }
+        }
+      }
+    }
+  }
+}
