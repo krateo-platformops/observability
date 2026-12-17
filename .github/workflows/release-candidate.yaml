@@ -258,6 +258,12 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
+  check-export-senders:
+    needs: resolve
+    uses: ./.github/workflows/check-export-senders.yaml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
   check-otlp-log-routing:
     needs: resolve
     uses: ./.github/workflows/check-otlp-log-routing.yaml
@@ -407,6 +413,7 @@ jobs:
       - check-otel-gateway-e2e
       - check-llm-usage-writer
       - check-otel-dedup-window
+      - check-export-senders
       - check-otlp-log-routing
       - check-portal-rollups
       - check-public-text

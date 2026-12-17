@@ -1,0 +1,112 @@
+# The export copy of the three sender charts (otel-collector-daemonset, otel-collector-deployment,
+# otel-collector-tailsampling): opentelemetry-collector.config.exportCollector.
+#
+#   render      helm template only: every chart renders byte for byte what the branch point rendered with the key
+#               unset, exactly the intended pipelines gain the exporter with it set, every guard fails with its
+#               message, and the schema types the keys and sets no default.
+#   routing     the node agent's and the tail sampler's rendered configs run in their pinned image against a
+#               stand-in export collector: each pipeline's data arrives on the right port (audit on its own port and
+#               nowhere else), k8s.namespace.name is read per pipeline, and every rendered config passes `validate`.
+#   isolation   the node agent's rendered config writes to a real ClickHouse while the export endpoint refuses
+#               connections and while it accepts them and never answers: the rows are complete, none twice, and the
+#               same as with the export off; the agent's own enqueue and send failure counters are read.
+#
+# A separate workflow on purpose: lint.yaml is the org-wide canonical chart-repo lint.
+
+name: check-export-senders
+
+on:
+  pull_request:
+    paths:
+      - "charts/otel-collector-daemonset/**"
+      - "charts/otel-collector-deployment/**"
+      - "charts/otel-collector-tailsampling/**"
+      - "tests/export-senders-render.py"
+      - "tests/export-senders-routing-docker.py"
+      - "tests/export-senders-isolation-docker.py"
+      - "tests/export_senders_lib.py"
+      - "tests/vendored.py"
+      - "tests/fixtures/gateway-access-log.otlp.jsonl"
+      - "tests/fixtures/collector-*.yaml"
+      - ".github/workflows/check-export-senders.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "charts/otel-collector-daemonset/**"
+      - "charts/otel-collector-deployment/**"
+      - "charts/otel-collector-tailsampling/**"
+      - "tests/export-senders-render.py"
+      - "tests/export-senders-routing-docker.py"
+      - "tests/export-senders-isolation-docker.py"
+      - "tests/export_senders_lib.py"
+      - "tests/vendored.py"
+      - "tests/fixtures/gateway-access-log.otlp.jsonl"
+      - "tests/fixtures/collector-*.yaml"
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          # the test renders the branch point's charts too (git merge-base with origin/main, HEAD~1 on main itself)
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Off by default, the intended pipelines when on, every guard, the schema
+        run: python3 tests/export-senders-render.py .
+
+  routing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Each pipeline's data arrives on the right port, the namespace attribute is read, every config validates
+        run: python3 tests/export-senders-routing-docker.py .
+
+  isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: A refusing and a black-holed export endpoint leave the ClickHouse rows complete and not duplicated
+        run: python3 tests/export-senders-isolation-docker.py .
