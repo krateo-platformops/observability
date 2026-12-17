@@ -17,8 +17,8 @@ Inputs of every kind are sent and the test reads what each port of the stand-in 
      needs the API server, so for the pipelines that have it the test reads the rendered processor instead). Each pipeline
      is classified, the classification is asserted, and the ones that cannot carry it are the findings;
   4. otel-collector-tailsampling with the key set forwards the traces it keeps, and the resource attributes arrive intact;
-  5. every rendered config is valid for the image its chart ships (otelcol validate), and the Krateo collector image of
-     otel-collector-deployment has no otlp exporter (the reason its render refuses the key on those tags).
+  5. every rendered config is valid for the image its chart ships (otelcol validate), and the Krateo collector image that
+     otel-collector-deployment ships carries the otlp exporter its export copy names.
 
 Run: python3 tests/export-senders-routing-docker.py [repo-root]
 Needs docker and helm. Exit 0 = all passed.
@@ -354,12 +354,13 @@ def run_validation(root):
     validate(image2, L.relay_of(docs2, "-audit"), "the replicated audit collector's config with exportCollector")
     relay3, image3, _ = L.render_chart(root, "otel-collector-tailsampling", L.export_values(audit=None))
     validate(image3, relay3, "otel-collector-tailsampling with exportCollector")
-    # otel-collector-deployment: its Krateo image has no otlp exporter, which is why the render refuses the key on those tags
+    # otel-collector-deployment: the Krateo image it ships must carry the otlp exporter the key names (builds up to 1.0.10 did not,
+    # which is why the render refuses the key on those tags)
     img = yaml.safe_load((pathlib.Path(root) / "charts/otel-collector-deployment/values.yaml").read_text())["opentelemetry-collector"]["image"]
     ref = f"{img['repository']}:{img['tag']}"
     comps = yaml.safe_load(L.sh("docker", "run", "--rm", ref, "components").stdout)
     exps = sorted(e["name"] for e in comps["exporters"])
-    check("otlp" not in exps, f"the shipped Krateo collector image {ref} compiles no otlp exporter (exporters: {', '.join(exps)}), so the deployment chart's render refuses exportCollector on it")
+    check("otlp" in exps, f"the shipped Krateo collector image {ref} compiles the otlp exporter the deployment chart's export copy names (exporters: {', '.join(exps)})")
 
 
 def main():

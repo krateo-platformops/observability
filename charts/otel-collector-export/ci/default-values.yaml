@@ -1,0 +1,22 @@
+# The smallest valid configuration of charts/otel-collector-export, for the gates that render every chart with its
+# defaults (lint.yaml, hack/check-collector-components.py). The chart refuses to render with no destinations, so a
+# default render needs one. It has an http and a grpc destination (both exporter types), and lists audit, so both receivers (4317 and 4319) start and every port the chart
+# declares has a listener behind it. Secret NAMES only: no credential is here, and example.com is nobody's endpoint.
+destinations:
+  - name: primary
+    endpoint: https://otlp.example.com:4318
+    signals: [logs, metrics, traces, audit]
+    headers:
+      - name: Authorization
+        secretKeyRef:
+          name: export-credentials
+          key: authorization
+  - name: second
+    endpoint: collector.example.com:4317
+    protocol: grpc
+    signals: [logs, metrics, traces]
+    headers:
+      - name: Authorization
+        secretKeyRef:
+          name: export-credentials
+          key: authorization

@@ -1,0 +1,6 @@
+{{- /*
+The collector's config, built from `destinations` and `scope` (_helpers.tpl). A ConfigMap, because it holds
+references only: ${env:NAME} for a header value, a file path for a certificate. The pod rolls when it changes
+(checksum/config in deployment.yaml).
+*/ -}}
+{{- include "otel-collector-export.configMap" . }}

@@ -61,6 +61,11 @@ NAMESPACE = "krateo-system"
 EMPTY_SHA = hashlib.sha256(b"").hexdigest()
 # Override used to prove the pods roll: one config value every chart has.
 CHANGE = "opentelemetry-collector.config.processors.memory_limiter.check_interval=7s"
+# The same, for a chart that has no `opentelemetry-collector` node.
+CHANGES = {"otel-collector-export": "scope.namespaces={team-a}"}
+# A chart that refuses to render with its defaults (otel-collector-export needs a destination) has a minimal valid
+# configuration here, which every render of it starts from.
+CI_VALUES = "ci/default-values.yaml"  # under the chart
 
 # chart -> (workload kind, {path into the collector config: why it must not be there}).
 CHARTS = {
@@ -85,6 +90,13 @@ CHARTS = {
         ("receivers", "prometheus"): "upstream default self-scrape",
         ("service", "pipelines", "logs"): "upstream default pipeline; the gateway takes metrics only",
         ("service", "pipelines", "traces"): "upstream default pipeline; the gateway takes metrics only",
+    }),
+    # No upstream subchart: the chart builds its whole config and Deployment, so none of upstream's defaults can come back.
+    # The checks still prove Helm 3 and Helm 4 render it the same, and that its ports and listeners agree.
+    "otel-collector-export": ("Deployment", {
+        ("receivers", "jaeger"): "upstream default receiver; this chart has no upstream defaults",
+        ("receivers", "zipkin"): "upstream default receiver; this chart has no upstream defaults",
+        ("receivers", "prometheus"): "upstream default self-scrape; this chart has no upstream defaults",
     }),
     "otel-collector-daemonset": ("DaemonSet", {
         ("receivers", "jaeger"): "upstream default receiver; no pipeline runs it, its ports are closed",
@@ -157,6 +169,9 @@ def version(helm):
 
 
 def render(helm, root, chart, args):
+    fixture = root / "charts" / chart / CI_VALUES
+    if fixture.is_file():
+        args = ["-f", str(fixture), *args]
     r = subprocess.run([helm, "template", chart, str(root / "charts" / chart), "--namespace", NAMESPACE, *args],
                        capture_output=True, text=True)
     if r.returncode != 0:
@@ -421,7 +436,7 @@ def main():
                         ignore_errors_controls(relay)
                 if forbidden:
                     before = checksum(docs, kind)
-                    changed, err = render(helm, root, chart, [*args, "--set", CHANGE])
+                    changed, err = render(helm, root, chart, [*args, "--set", CHANGES.get(chart, CHANGE)])
                     after = checksum(changed, kind) if changed else None
                     check(bool(before) and before != EMPTY_SHA and changed is not None and after != before,
                           f"{tag}, {v}: checksum/config hashes the config and changes with it "

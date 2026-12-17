@@ -21,6 +21,7 @@ otel-collector-daemonset, otel-collector-deployment, otel-collector-tailsampling
 Run: python3 tests/export-senders-render.py [repo-root]
 Needs helm, git and PyYAML. Exit 0 = all passed.
 """
+import types
 import copy
 import json
 import os
@@ -161,6 +162,12 @@ def gained(on, off):
     return g, changed
 
 
+def image_tag(chart_dir):
+    """The image tag a chart's values.yaml pins under opentelemetry-collector.image, or None when it pins none."""
+    v = yaml.safe_load((chart_dir / "values.yaml").read_text()) or {}
+    return ((v.get("opentelemetry-collector") or {}).get("image") or {}).get("tag") or None
+
+
 def normalise(r, ver, undo):
     """The render as objects: the chart version masked in the helm.sh/chart label, config checksums dropped (they follow the
     config), and, when `undo`, the pushed-identity change undone in every collector config."""
@@ -203,12 +210,19 @@ def off_by_default(base):
             check(False, f"{chart} [{name}]: render failed (new rc {new.returncode}, old rc {old.returncode}): {new.stderr[-200:]}{old.stderr[-200:]}")
             continue
         nv, ov = version(ROOT / "charts" / chart), version(base / "charts" / chart)
+        # A DECLARED change besides the key: a chart whose shipped image tag moved (otel-collector-deployment, to the first
+        # Krateo collector build that has the otlp exporter). The new tag is read back as the branch point's, in the new render
+        # only, so the image tag is the one thing this lets through; both tags are read from the two values files, not written here.
+        nt, ot = image_tag(ROOT / "charts" / chart), image_tag(base / "charts" / chart)
+        if nt and ot and nt != ot:
+            check(nt in new.stdout and ot in old.stdout, f"{chart} [{name}]: the image tag moved {ot} -> {nt} and each render carries its own")
+            new = types.SimpleNamespace(stdout=new.stdout.replace(nt, ot), stderr=new.stderr, returncode=new.returncode)
         got, want = normalise(new, nv, ident), normalise(old, ov, False)
         check(got == want, f"{chart} [{name}]: renders the branch point's objects" + (" with the pushed-identity change undone" if ident else ", byte for byte"))
         has = "transform/identity-claim" in new.stdout
         check(has == ident, f"{chart} [{name}]: the pushed-identity transforms are {'present' if ident else 'absent'} ({has})")
         if name == "default":
-            plain = norm(new.stdout, nv) == norm(helm(ROOT / "charts" / chart, [{"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": ""}}}}]).stdout, nv)
+            plain = norm(helm(ROOT / "charts" / chart, vals).stdout, nv) == norm(helm(ROOT / "charts" / chart, [{"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": ""}}}}]).stdout, nv)
             check(plain, f"{chart}: the default render and the render with the key set empty are byte for byte the same (this revision's own render)")
     for chart in (DS, DEP, TS):
         check(version(ROOT / "charts" / chart) != version(base / "charts" / chart),
@@ -348,15 +362,15 @@ def guards():
     fails("port missing", TS, [ex("krateo-otel-export")], "endpoint")
     fails("unknown key", TS, [{"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": EP, "retries": 3}}}}], "exportCollector")
     fails("audit endpoint on a chart that has no audit path", DEP, [{"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": EP, "auditEndpoint": AUD}}}}], "auditEndpoint")
-    fails("the Krateo collector image has no otlp exporter", DEP, [ex()], "no otlp exporter", "ghcr.io/krateo-platformops/otel-collector:")
+    fails("a Krateo collector image without the otlp exporter (1.0.10)", DEP, [ex(), {"opentelemetry-collector": {"image": {"tag": "1.0.10"}}}], "no otlp exporter", "ghcr.io/krateo-platformops/otel-collector:")
     nobatch = lambda procs: {"opentelemetry-collector": {"config": {"service": {"pipelines": {"traces": {"processors": procs}}}}}}  # noqa: E731
     fails("a forwarded pipeline that does not end in batch", TS, [ex(), nobatch(["memory_limiter", "tail_sampling"])],
           "pipeline traces does not end its processors in batch", "written twice")
     check(helm(ROOT / "charts" / TS, [nobatch(["memory_limiter", "tail_sampling"])]).returncode == 0,
           "otel-collector-tailsampling: the same pipeline without batch renders while the key is unset (the guard belongs to the export copy)")
     # the guard names the image, not the chart: another image, or a newer Krateo build, passes
-    r = helm(ROOT / "charts" / DEP, [ex(), {"opentelemetry-collector": {"image": {"tag": "1.0.11"}}}])
-    check(r.returncode == 0, "otel-collector-deployment: a Krateo collector build newer than 1.0.10 is not refused by the image guard" + ("" if r.returncode == 0 else ": " + r.stderr[-200:]))
+    r = helm(ROOT / "charts" / DEP, [ex()])
+    check(r.returncode == 0, "otel-collector-deployment: the shipped image (newer than 1.0.10) is not refused by the image guard" + ("" if r.returncode == 0 else ": " + r.stderr[-200:]))
     # the key unset never trips a guard, whatever the image
     check(helm(ROOT / "charts" / DEP, []).returncode == 0, "otel-collector-deployment: the key unset renders with the shipped image")
 

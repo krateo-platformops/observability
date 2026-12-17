@@ -37,6 +37,9 @@ repos `krateo-platformops/otel-collector` and `krateo-platformops/sse-proxy`.
 - [release](./release.md) — how a release ships (semver tag → all first-class charts to GHCR).
 - [gateway](./gateway.md) — the host OTLP gateway for child clusters: what it trusts and drops, the
   namespace-label and Service contracts (`krateo-otel-gateway.krateo-system`, 4317/4318), the NetworkPolicy.
+- [export](./export.md) — the egress collector: publishing the platform's telemetry (and, opt-in, audit records) to external
+  OTLP endpoints; the Service and port contract the senders use (`krateo-otel-export`, 4317 and 4319), the namespace scope,
+  credentials from Secrets, the NetworkPolicy, failure behaviour, the metrics to alert on.
 - [sandbox-verdict](./sandbox-verdict.md) — `GET /sandbox-verdict`, the ClickHouse HTTP handler that judges a
   sandbox run: parameters, the verdict set and reasons, the `sandbox-reader` user and its limits, the OpenAPI document.
 - [billing-views](./billing-views.md) — the three ClickHouse materialized views that copy production usage and health rows

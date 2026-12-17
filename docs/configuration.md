@@ -495,10 +495,10 @@ All under `opentelemetry-collector:` (the upstream dep):
 - **Export copy (`exportCollector`, 0.3.32).** `opentelemetry-collector.config.exportCollector.endpoint` (empty by
   default; this chart's own key, removed before the collector config is built) appends exporter `otlp/export`
   (plaintext OTLP/gRPC, no retry, `timeout: 2s`, a 100-batch queue) after the ClickHouse exporter of `logs`,
-  `logs/definitions` and `metrics`, so a copy goes to the export collector (`krateo-otel-export`). Empty: the render is
-  byte-identical to 0.3.31's, the chart label aside. It needs an image with the `otlp` exporter: the Krateo collector
-  build up to `1.0.10` lists only the `clickhouse` and `debug` exporters, so the render fails on those tags with the key
-  set (a build newer than 1.0.10 passes the guard; confirm its `components` list names `otlp`). It also fails when a
+  `logs/definitions` and `metrics`, so a copy goes to the export collector (`krateo-otel-export`). Empty: the render
+  differs from 0.3.31's only by the image tag and the chart label. It needs an image with the `otlp` exporter, which the
+  default image `1.0.11` has: the Krateo collector build up to `1.0.10` lists only the `clickhouse` and `debug` exporters,
+  so the render fails on those tags with the key set. It also fails when a
   forwarded pipeline does not end in `batch`. The reasoning, the measurements and the namespace attribute are in the
   daemonset's section ("The export copy"); `k8s.namespace.name` is set by the receivers themselves here (k8sobjects on
   namespaced objects, k8s_cluster on pod metrics, read from their source, not run: both need an API server), and
@@ -506,7 +506,7 @@ All under `opentelemetry-collector:` (the upstream dep):
 
 - `mode: deployment`, `replicaCount: 1`, image
   `ghcr.io/krateo-platformops/otel-collector:1.0.6` (`1.0.6` = 1.0.5 with its tests run in CI; `1.0.5` = adds `transform`; `1.0.2` =
-  clickhouse-exporter schema-recreate-on-reconnect; `1.0.1` = patched k8sobjects receiver; `1.0.10` = it survives a failed list), `command.name:
+  clickhouse-exporter schema-recreate-on-reconnect; `1.0.1` = patched k8sobjects receiver; `1.0.10` = it survives a failed list; `1.0.11` = adds the `otlp` exporter), `command.name:
   otelcol-krateo` (the binary kept its name when the image repo was renamed).
 - `clusterRole.create: true` with read rules on core/apps/batch/autoscaling resources plus
   `get` on the Krateo CR groups (`composition.krateo.io`, `templates.krateo.io`,
@@ -1111,6 +1111,25 @@ made at the gateway: agentgateway decides sampling when a request arrives, befor
 - **Tested** by `tests/tailsampling-docker.py` (workflow `check-tailsampling`). `otelcol validate`
   doesn't compile the policies' OTTL, so the test runs the pinned image with the chart's own
   policies and checks which traces it keeps.
+
+## `charts/otel-collector-export` — the egress collector (`0.1.0`)
+
+Publishes the platform's telemetry to external OTLP endpoints. Full page: [export.md](export.md).
+
+- **What it is.** One Deployment, `krateo-otel-export`: `4317` takes logs, metrics and traces, `4319` takes audit records
+  only (OTLP/gRPC, plaintext, in-cluster). The senders (`otel-collector-daemonset`, `-deployment`, `-tailsampling`) forward
+  a copy; this chart holds every endpoint, credential, TLS setting, egress rule and the namespace scope.
+- **Required.** `destinations` (list; the render fails while it is empty). Each entry: `name`, `endpoint`, `protocol`
+  (`http` or `grpc`), `signals` (subset of logs, metrics, traces, audit; audit is opt-in), `headers` (values from Secrets,
+  as environment variables, never in the ConfigMap), `tls` (CA and client certificate from Secrets), `compression`, `timeout`.
+- **Scope.** `scope.namespaces` (full-match RE2 patterns; empty = the release namespace), `scope.exclude` (`{attribute, matches}`:
+  a resource carrying the attribute never leaves; wins over everything) and `scope.unscoped` (telemetry with no
+  `k8s.namespace.name`); anything else is dropped before the exporters.
+- **Network.** `networkPolicy`: ingress on 4317 and 4319 from `peers` (default: the release namespace's pods); egress DNS
+  plus `egress` (`{cidr, ports}`); none listed means nothing leaves.
+- **No upstream subchart**: the pod's env, Secret volumes and `checksum/config` derive from `destinations`.
+- **Tested** by `tests/collector-export-render.py` and `tests/export-docker.py` (workflow `check-otel-export`).
+- Lint and the render gates need one valid destination: `charts/otel-collector-export/ci/default-values.yaml`.
 
 ## `charts/krateo-sse-proxy`
 

@@ -15,5 +15,6 @@ charts:
   - mongodb-operator
   - otel-collector-daemonset
   - otel-collector-deployment
+  - otel-collector-export
   - otel-collector-gateway
   - otel-collector-tailsampling
