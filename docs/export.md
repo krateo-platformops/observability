@@ -1,0 +1,215 @@
+---
+type: Configuration
+title: observability — publishing telemetry to external OTLP endpoints
+description: What otel-collector-export is, the Service and port contract the sending collectors build on (krateo-otel-export, 4317 and 4319), every value, what leaves the cluster and what never does, how it fails, the collector metrics to alert on, and an example.
+resource: oci://ghcr.io/krateo-platformops/charts/otel-collector-export
+tags: [export, otlp, opentelemetry, egress, scope, audit, networkpolicy]
+timestamp: 2026-12-17T00:00:00Z
+---
+
+# Publishing the platform's telemetry to external OTLP endpoints
+
+`otel-collector-export` is an **egress collector**. It receives OTLP inside the cluster and publishes it to one or more
+external OTLP endpoints: logs, metrics and traces, and the audit records as an opt-in. It is off until configured (the
+render fails while `destinations` is empty), and nothing in the chart names a customer, a cluster, a vendor or an
+endpoint: everything install-specific is a value.
+
+```
+node agent (otel-collector-daemonset)        --\
+cluster collector (otel-collector-deployment) ---> export collector (this chart) ---> external OTLP endpoint(s)
+tail-sampler (otel-collector-tailsampling)   --/    the only place with an endpoint, a credential,
+                                                    a TLS setting, an egress rule and the namespace scope
+```
+
+The three senders keep writing to ClickHouse exactly as before and additionally forward a **copy** to this collector,
+in-cluster, over plaintext OTLP/gRPC (their `exportCollector` key; see the sender charts). The tenant gateway
+(`otel-collector-gateway`, [gateway.md](gateway.md)) is not a sender: tenant and child-cluster data does not leave
+through this path.
+
+This collector is the single policy point: which namespaces' telemetry may leave (`scope`), which signals go to which
+destination, the credentials, the TLS settings and the outbound NetworkPolicy.
+
+## The contract with the senders
+
+- **Service** `krateo-otel-export` in the release namespace. The name is fixed, not derived from the release name.
+- **Port 4317**, receiver `otlp`: **logs, metrics and traces**. OTLP/gRPC, plaintext.
+- **Port 4319**, receiver `otlp/audit`: **audit records only**, as log records. OTLP/gRPC, plaintext.
+  Audit is separated by **transport**, not by looking at attributes: what arrives on 4319 is audit and goes only to the
+  destinations that list `audit`; what arrives on 4317 is not audit and never goes to them, whatever it carries.
+- **Pod label** `app.kubernetes.io/component: krateo-otel-export`, fixed, for a sender's own NetworkPolicy.
+- **Scope** reads the resource attribute `k8s.namespace.name`, which the senders' existing processors already set. This
+  collector stamps nothing. A sender pipeline that does not set it on namespaced data would be exported as "no
+  namespace" (see `scope.unscoped`); that is to be fixed in the sender, not here.
+
+A signal that no destination lists has **no pipeline here**, so data of that kind is **refused**, not dropped silently:
+the sender's exporter gets an error. Where some signal on 4317 is listed and another is not, the answer is gRPC
+`Unimplemented` for the unlisted one; where none of logs, metrics and traces is listed (an audit-only collector), the
+`otlp` receiver is not started and the connection is refused. The same holds for 4319 when no destination lists `audit`:
+the audit receiver is not started and the connection is refused. The Service and container ports are always
+declared, so a sender's configuration does not depend on the destinations.
+
+## Values
+
+All values are top level. The schema (`values.schema.json`) closes every object, so a misspelt key fails the render; the
+render itself checks everything the schema cannot (below).
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `destinations` | list of objects | `[]` | **Required, non-empty.** The external endpoints; one exporter per entry. |
+| `destinations[].name` | string | none | `^[a-z0-9]([a-z0-9-]{0,28}[a-z0-9])?$`, unique. Part of the exporter id, the pipeline wiring and the environment variable names. |
+| `destinations[].endpoint` | string | none | `protocol: http`: a URL (`https://host[:port][/path]`); the exporter appends `/v1/logs`, `/v1/metrics` and `/v1/traces`. `protocol: grpc`: `host:port`, no scheme. No user name or password in it. |
+| `destinations[].protocol` | string | `http` | `http` or `grpc`. |
+| `destinations[].signals` | list of strings | `[logs, metrics, traces]` | A non-empty subset of `logs`, `metrics`, `traces`, `audit`. `audit` is opt-in: omitted, a destination gets no audit. |
+| `destinations[].headers` | list of objects | none | Request headers (gRPC: metadata), usually a credential. |
+| `destinations[].headers[].name` | string | none | The header name; unique per destination, compared case-insensitively. |
+| `destinations[].headers[].secretKeyRef.name` / `.key` | string | none | The Secret and the key whose value is the header's value. |
+| `destinations[].tls.insecure` | boolean | `false` | Plaintext. `grpc` only. Refused together with headers or any other TLS key. |
+| `destinations[].tls.insecureSkipVerify` | boolean | `false` | Do not verify the server's certificate. A test setting. |
+| `destinations[].tls.caSecretRef.name` / `.key` | string | none | A PEM CA bundle from a Secret, to verify the server with. Both or neither. |
+| `destinations[].tls.clientCertSecretRef.name` | string | none | Mutual TLS: the Secret holding the client certificate and key. |
+| `destinations[].tls.clientCertSecretRef.certKey` / `.keyKey` | string | `tls.crt` / `tls.key` | The Secret keys of the PEM certificate and private key. |
+| `destinations[].compression` | string | `gzip` | `gzip` or `none`. |
+| `destinations[].timeout` | string | `10s` | One export request. |
+| `scope.namespaces` | list of strings | `[]` | Namespaces whose telemetry may leave: exact names, no patterns. Empty means **the release namespace only**. |
+| `scope.unscoped` | boolean | `true` | Telemetry that carries no `k8s.namespace.name` (node and cluster level). `false` drops it. |
+| `delivery.queueSize` | integer | `1000` | Each exporter's queue, in batches. |
+| `delivery.numConsumers` | integer | `4` | Concurrent senders per exporter. |
+| `delivery.retryInitialInterval` / `retryMaxInterval` / `retryMaxElapsedTime` | string | `5s` / `30s` / `120s` | The retry back-off; after `retryMaxElapsedTime` a batch is dropped. |
+| `networkPolicy.enabled` | boolean | `true` | Render the NetworkPolicy. |
+| `networkPolicy.peers` | list of objects | `[]` | Who may send in (NetworkPolicyPeers, ORed). Empty means every pod of the release namespace. |
+| `networkPolicy.extraIngress` | list of objects | `[]` | Further ingress rules, as written in a NetworkPolicy. |
+| `networkPolicy.egress` | list of objects | `[]` | Where the collector may connect besides DNS. |
+| `networkPolicy.egress[].cidr` | string | none | An address block. |
+| `networkPolicy.egress[].ports` | list of integers | none | TCP ports; non-empty. |
+| `image.repository` / `image.tag` / `image.pullPolicy` | string | contrib image / chart `appVersion` / `IfNotPresent` | The collector image (`otel/opentelemetry-collector-contrib`, the same version as the other collector charts). |
+| `replicaCount` | integer | `1` | |
+| `resources`, `podSecurityContext`, `securityContext`, `imagePullSecrets`, `nodeSelector`, `tolerations`, `affinity`, `podAnnotations`, `priorityClassName` | as in Kubernetes | see `values.yaml` | The pod. The defaults run as user 10001 with a read-only root filesystem and no capabilities. |
+| `global` | object | `{}` | Accepted for the platform's injected block; not read. |
+
+### What the render refuses
+
+Each of these fails `helm template` / `helm install` with a message naming the entry and the key: no destinations; a
+name that is not valid or is used twice; a protocol other than `http` and `grpc`; an unknown or repeated signal, or an
+empty `signals`; an endpoint of the wrong shape for its protocol (a `grpc` endpoint with a scheme, an `http` one without,
+user and password in a URL); `tls.insecure` on `http`; a CA or client certificate or `insecureSkipVerify` on a
+destination that sends in plaintext; **headers on a plaintext destination** (an `http://` URL, or `grpc` with
+`tls.insecure`): a header is a credential and does not travel in the clear; a header with no Secret reference or a
+repeated header name; an invalid compression or timeout; a scope namespace that is not an exact namespace name; an
+egress entry with no CIDR or no ports. A header value written in the values (`value:`) is refused by the schema: there is
+no key for it.
+
+## Credentials and key material
+
+- A header's **value never enters the ConfigMap**. The collector's config holds `${env:OTLP_EXPORT_<NAME>_H<n>}`; the
+  Deployment sets that variable from the header's Secret (`secretKeyRef`). The Secret value is sent exactly as it is,
+  so a receiver that wants `Bearer ...` needs that word in the Secret.
+- A **CA bundle and a client certificate/key** are mounted from their Secrets as files under
+  `/etc/otel-export/<name>/ca/` and `/etc/otel-export/<name>/client/`; the config holds the file paths only.
+- The chart renders **no Secret**. The Secrets are the operator's: create them yourself, in the release namespace.
+  A missing Secret or key keeps the pod from starting, which is visible, rather than sending without a credential.
+- A Secret that changes is **not seen until the pod restarts**: the pod's `checksum/config` follows the ConfigMap, and the
+  Secret's values are not in it.
+
+## What leaves and what never leaves
+
+Leaves, to each destination, only what that destination's `signals` list, and only what passes the scope:
+
+- logs, metrics and traces received on 4317 whose resource carries a `k8s.namespace.name` in `scope.namespaces` (default:
+  the release namespace), plus, while `scope.unscoped` is `true`, those that carry no namespace at all (a missing or empty
+  value);
+- audit records received on 4319, to the destinations that list `audit`, under **the same scope**.
+
+Never leaves:
+
+- anything from another namespace (dropped here, before any exporter);
+- with `unscoped: false`, anything with no namespace;
+- audit, to a destination that does not list `audit`; and anything received on 4317 to a destination that lists only
+  `audit`, even if the record looks like an audit record;
+- tenant and child-cluster data: the gateway is not a sender.
+
+The scope filter **fails closed**: a condition that cannot be evaluated refuses the batch, it does not let it through.
+Egress is limited a second time by the NetworkPolicy: DNS, and only the address blocks and ports of
+`networkPolicy.egress`. With none configured, **nothing leaves** (fail closed): list the blocks the destinations'
+hostnames resolve to. With a CNI that does not enforce NetworkPolicy, only the first line of defence applies, the
+collector's own configuration.
+
+## How it fails
+
+The aim is that an export problem never reaches the platform's collectors, and that this collector's memory stays
+bounded.
+
+- **Destination refuses or is down.** The exporter retries with back-off for at most `delivery.retryMaxElapsedTime`
+  (120 s), holding batches in its queue (`delivery.queueSize`). After that the batch is dropped and counted as a failed
+  send. A wrong credential is not retried (the receiver's answer is permanent): the batch is dropped at once and counted.
+- **Queue full.** The exporter drops the new batch and counts it (`enqueue_failed`), with an error in this collector's
+  log. The senders do **not** see it: the receiver answers as soon as the batch processor has the data, before the
+  exporters. Measured in the test: 30 s of input into a collector whose destinations were dead, with a queue of 2, gave
+  the sender no error, dropped more than a thousand records at the queue, and kept the queue at its bound.
+- **Memory.** `memory_limiter` sits at 80% of the memory limit and refuses data above it (the receiver then answers with a
+  retryable error; the senders are configured not to retry). It is the only way this collector pushes back on a sender.
+- **This collector down.** The senders' copies fail at their own exporter; what they write to ClickHouse is not affected
+  (that is the senders' side of the contract).
+- **A signal nobody lists** is refused (above); a destination that is added later takes effect with the next rollout.
+- Export is **at most once**: a dropped batch is not recovered. It is a copy of data that is also in ClickHouse.
+
+## Metrics to alert on
+
+This collector's own telemetry is on port **8888** (`/metrics`, Prometheus format, container port `metrics`; the Service
+does not expose it, scrape the pod). The names are as that endpoint prints them (no `_total` suffix). `<k>` is
+`log_records`, `metric_points` or `spans`.
+
+| Metric | Alert when |
+|---|---|
+| `otelcol_exporter_send_failed_<k>` | its rate is above 0 for a few minutes: batches reached the retry limit or were refused for good. The label `exporter` names the destination (`otlphttp/<name>`, `otlp/<name>`). |
+| `otelcol_exporter_enqueue_failed_<k>` | its rate is above 0: the queue was full and data was dropped here. (The series appears with the first failure.) |
+| `otelcol_exporter_queue_size` against `otelcol_exporter_queue_capacity` | the ratio stays above ~0.8: the destination is slower than the input. |
+| `otelcol_exporter_sent_<k>` | its rate is 0 while `otelcol_receiver_accepted_<k>` is not: nothing is leaving. |
+| `otelcol_receiver_refused_<k>` | above 0: the memory limiter is refusing data. |
+| `otelcol_processor_filter_logs_filtered`, `..._datapoints_filtered`, `..._spans_filtered` | informational: what the scope filter dropped. A sudden fall to 0 is also worth a look. |
+
+## Example
+
+```yaml
+# values.yaml of otel-collector-export
+destinations:
+  - name: primary
+    endpoint: https://otlp.example.com:4318
+    headers:
+      - name: Authorization
+        secretKeyRef: {name: export-credentials, key: authorization}   # the Secret's value is "Bearer ..."
+    tls:
+      caSecretRef: {name: export-ca, key: ca.crt}                      # only if the server's CA is private
+  - name: audit-archive
+    endpoint: archive.example.com:4317
+    protocol: grpc
+    signals: [audit]
+    tls:
+      clientCertSecretRef: {name: export-mtls}                          # mutual TLS
+scope:
+  namespaces: [krateo-system, team-a]
+  unscoped: false
+networkPolicy:
+  egress:
+    - {cidr: 203.0.113.0/24, ports: [443]}
+    - {cidr: 198.51.100.0/24, ports: [4317]}
+```
+
+and, in each sender chart, `opentelemetry-collector.config.exportCollector.endpoint: krateo-otel-export.krateo-system.svc:4317`
+(the daemonset chart also takes `auditEndpoint: krateo-otel-export.krateo-system.svc:4319`).
+
+## Why the chart does not wrap the upstream collector chart
+
+The other collector charts wrap the upstream `opentelemetry-collector` chart. This one cannot: the pod's environment
+(a variable per header, from a Secret), its Secret volumes (a CA and a client certificate per destination) and the
+`checksum/config` annotation all derive from `destinations`, and a subchart can neither read its parent's values nor
+take a computed `extraEnvs`. So it renders its own Deployment, Service, ServiceAccount, ConfigMap and NetworkPolicy,
+with the same image, port conventions and labels as its siblings.
+
+## Tested by
+
+- `tests/collector-export-render.py` (`helm template` only): every render-guard case with a control, the config shape,
+  the scope filter, no credential in any ConfigMap, the NetworkPolicy.
+- `tests/export-docker.py` (workflow `check-otel-export`): the collector as rendered, in front of two stand-in receivers
+  that need TLS (one a client certificate) and a header credential, made at run time. It proves delivery of all four
+  signals, refusal of a missing or wrong credential, the scope both ways with a control in the same run, audit by port
+  only, the refusals, and a dead destination that costs the sender nothing.

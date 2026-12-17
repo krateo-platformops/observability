@@ -972,6 +972,24 @@ made at the gateway: agentgateway decides sampling when a request arrives, befor
   doesn't compile the policies' OTTL, so the test runs the pinned image with the chart's own
   policies and checks which traces it keeps.
 
+## `charts/otel-collector-export` — the egress collector (`0.1.0`)
+
+Publishes the platform's telemetry to external OTLP endpoints. Full page: [export.md](export.md).
+
+- **What it is.** One Deployment, `krateo-otel-export`: `4317` takes logs, metrics and traces, `4319` takes audit records
+  only (OTLP/gRPC, plaintext, in-cluster). The senders (`otel-collector-daemonset`, `-deployment`, `-tailsampling`) forward
+  a copy; this chart holds every endpoint, credential, TLS setting, egress rule and the namespace scope.
+- **Required.** `destinations` (list; the render fails while it is empty). Each entry: `name`, `endpoint`, `protocol`
+  (`http` or `grpc`), `signals` (subset of logs, metrics, traces, audit; audit is opt-in), `headers` (values from Secrets,
+  as environment variables, never in the ConfigMap), `tls` (CA and client certificate from Secrets), `compression`, `timeout`.
+- **Scope.** `scope.namespaces` (empty = the release namespace) and `scope.unscoped` (telemetry with no
+  `k8s.namespace.name`); anything else is dropped before the exporters.
+- **Network.** `networkPolicy`: ingress on 4317 and 4319 from `peers` (default: the release namespace's pods); egress DNS
+  plus `egress` (`{cidr, ports}`); none listed means nothing leaves.
+- **No upstream subchart**: the pod's env, Secret volumes and `checksum/config` derive from `destinations`.
+- **Tested** by `tests/collector-export-render.py` and `tests/export-docker.py` (workflow `check-otel-export`).
+- Lint and the render gates need one valid destination: `.github/ci/chart-values/otel-collector-export.yaml`.
+
 ## `charts/krateo-sse-proxy`
 
 - **`replicaCount: 1` is deliberate.** sse-proxy is a STATEFUL in-memory SSE hub (each pod
