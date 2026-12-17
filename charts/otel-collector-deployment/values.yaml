@@ -161,6 +161,19 @@ opentelemetry-collector:
     enabled: false
 
   config:
+    # EXPORT COLLECTOR (0.3.32). This chart's own key, not a collector setting: templates/_collector-config.tpl reads it
+    # and removes it before the collector config is built. EMPTY endpoint = off, and the render is exactly what it was
+    # without this key. Set it to the export collector's OTLP/gRPC port (chart otel-collector-export, Service
+    # krateo-otel-export, e.g. krateo-otel-export.krateo-system.svc:4317) and this collector also sends a copy of what it writes to
+    # ClickHouse there: exporter `otlp/export`, plaintext (the hop is inside the cluster), appended after the ClickHouse
+    # exporter of the pipelines logs, logs/definitions and metrics. Which of it leaves the cluster, and where to, is decided
+    # by the export collector alone. The exporter keeps a slow or dead export collector from touching the ClickHouse
+    # writes: no retry (a failed batch is dropped at once), a 2s timeout and a 100-batch queue; see withExportCollector in
+    # the template. NEEDS AN IMAGE THAT CARRIES THE otlp EXPORTER: ghcr.io/krateo-platformops/otel-collector up to 1.0.10
+    # lists only the clickhouse and debug exporters, so the render FAILS on those tags rather than start a collector
+    # that refuses its config.
+    exportCollector:
+      endpoint: ""
     receivers:
       # Upstream's default jaeger, otlp and zipkin receivers are not run: this collector receives
       # nothing over the network (templates/_collector-config.tpl leaves them out), and their ports

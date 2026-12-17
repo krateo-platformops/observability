@@ -140,7 +140,12 @@ type: application
 # sre-container-not-ready pending. The label is read into krateo.tmp.pod.job-name (k8sattributes/run-to-completion), tested in filter/run-to-completion-readiness,
 # and deleted in transform/drop-tmp-component, so it never reaches storage. No image, template or other value change.
 # 0.3.31: adds the org.opencontainers.image.source annotation, which a consumer's release gate reads to learn who publishes this chart. Annotation only; no template, value or rendered object changes.
-version: 0.3.31
+# 0.3.32: opentelemetry-collector.config.exportCollector.endpoint (empty by default). This chart's own key: with it set, a copy of what the
+# collector writes to ClickHouse is also sent to the in-cluster export collector (exporter otlp/export, plaintext OTLP/gRPC, no retry,
+# 2s timeout, a 100-batch queue) from the pipelines logs, logs/definitions and metrics. Needs an image with the otlp exporter: the
+# Krateo collector build up to 1.0.10 has none, so the render fails on those tags with the key set. Unset: the rendered objects are
+# byte-identical to 0.3.31's (the chart label aside).
+version: 0.3.32
 appVersion: "1.0.10"
 dependencies:
   - name: opentelemetry-collector
