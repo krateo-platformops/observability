@@ -492,9 +492,21 @@ doesn't.
 
 All under `opentelemetry-collector:` (the upstream dep):
 
+- **Export copy (`exportCollector`, 0.3.32).** `opentelemetry-collector.config.exportCollector.endpoint` (empty by
+  default; this chart's own key, removed before the collector config is built) appends exporter `otlp/export`
+  (plaintext OTLP/gRPC, no retry, `timeout: 2s`, a 100-batch queue) after the ClickHouse exporter of `logs`,
+  `logs/definitions` and `metrics`, so a copy goes to the export collector (`krateo-otel-export`). Empty: the render
+  differs from 0.3.31's only by the image tag and the chart label. It needs an image with the `otlp` exporter, which the
+  default image `1.0.11` has: the Krateo collector build up to `1.0.10` lists only the `clickhouse` and `debug` exporters,
+  so the render fails on those tags with the key set. It also fails when a
+  forwarded pipeline does not end in `batch`. The reasoning, the measurements and the namespace attribute are in the
+  daemonset's section ("The export copy"); `k8s.namespace.name` is set by the receivers themselves here (k8sobjects on
+  namespaced objects, k8s_cluster on pod metrics, read from their source, not run: both need an API server), and
+  node-level metrics have none.
+
 - `mode: deployment`, `replicaCount: 1`, image
   `ghcr.io/krateo-platformops/otel-collector:1.0.6` (`1.0.6` = 1.0.5 with its tests run in CI; `1.0.5` = adds `transform`; `1.0.2` =
-  clickhouse-exporter schema-recreate-on-reconnect; `1.0.1` = patched k8sobjects receiver; `1.0.10` = it survives a failed list), `command.name:
+  clickhouse-exporter schema-recreate-on-reconnect; `1.0.1` = patched k8sobjects receiver; `1.0.10` = it survives a failed list; `1.0.11` = adds the `otlp` exporter), `command.name:
   otelcol-krateo` (the binary kept its name when the image repo was renamed).
 - `clusterRole.create: true` with read rules on core/apps/batch/autoscaling resources plus
   `get` on the Krateo CR groups (`composition.krateo.io`, `templates.krateo.io`,
@@ -860,6 +872,128 @@ opentelemetry-collector:
   where `logs/otlp-pods` already writes every OTLP log that is neither audit nor gateway.
 - Test: `tests/otlp-log-routing-docker.py` (third run, `tests/fixtures/collector-otlp-sources-values.yaml`).
 
+### Identity of pushed telemetry is the connection's (0.1.54)
+
+Telemetry pushed to the node agent over OTLP (the `otlp` receiver) is attributed to a pod by where the connection comes from,
+never by what the sender says about itself. Before 0.1.54 `k8sattributes` filled an attribute only when the resource did not
+already carry it, and it looked a pod up by the resource's own `k8s.pod.ip` or `k8s.pod.uid` before the connection, so a workload
+could claim another namespace, or another pod's IP and uid, and the claim stood. The export collector scopes on
+`k8s.namespace.name`, so a claim could have talked telemetry into the export scope.
+
+- **What runs** (on every pipeline fed by `otlp` alone: `logs/audit`, `logs/gateway`, `logs/otlp-sources`, `traces`, and the new
+  `metrics/otlp`): `transform/identity-claim` before `k8sattributes` moves every identity key the sender set (`k8s.namespace.name`,
+  `k8s.pod.name`, and each key a `k8sattributes` pod association reads from the resource: `k8s.pod.ip`, `k8s.pod.uid`) to
+  `krateo.tmp.claim.<key>` and deletes a sender-set marker; `k8sattributes` resolves from the connection; `transform/identity-verify`
+  right after looks at `k8s.pod.uid`, which `k8sattributes` sets when, and only when, the connection resolved to a pod (the claimed
+  one is gone, and the render fails if `k8s.pod.uid` is not in `extract.metadata`).
+- **Resolved:** the connection wins. The pod's own namespace, name and uid are on the resource; every claim is dropped.
+- **Unresolved** (a sender the agent cannot identify: a `hostNetwork` pod, a client outside the cluster, a pod on another node):
+  the claims are restored, so what ClickHouse holds for such a sender is what it held before, and the resource attribute
+  **`krateo.identity.unverified` is set to the string `"true"`**. It is also set when nothing resolved and nothing was claimed.
+  **Unverified means: the identity on this data is whatever the sender said, or nothing.** The marker is part of the contract with
+  the export collector, which never exports marked data, unconditionally. A sender cannot set or clear it: a sender-set marker is
+  deleted first, and a resolved pod's data carries none.
+- `error_mode` is `ignore`, on purpose: the statements are plain resource-key copies and deletes that cannot fail, and `propagate`
+  would return an error to the receiver, which the client answers by sending the request again to every other pipeline fed by the
+  same receiver. The verify statements fail closed instead: the marker is set first and unconditionally and removed only for a
+  resolved pod, so a statement that stopped partway leaves data marked, never unmarked and unresolved.
+- **`metrics` is split.** It was fed by `hostmetrics`, `kubeletstats` and `otlp`, and a processor cannot tell the source while
+  `kubeletstats` legitimately sets pod identity itself. `metrics` keeps the two scrapers, untouched; `metrics/otlp` takes `otlp`
+  with the same processors and exporters and the two transforms around `k8sattributes`. `logs` (filelog: the container parser
+  reads identity from the file path) and the scrapers are not touched and never marked.
+- **No `k8sattributes` in the pipeline** (`logs/gateway-audit` and the counter branches `logs/gateway-audit-excluded` and
+  `logs/gateway-refused-hop`): there is nothing to resolve identity from, and these are the gateway's own audit and access-log facts,
+  not workload telemetry. `transform/identity-strip` deletes the identity keys a sender set and sets nothing, so the data carries no
+  namespace (and no marker: no claim is kept). It does not add identity there. `traces/slo` keeps only `service.name` already.
+- In `traces` the verify step runs before `transform/browser-resource`, which still trims a browser span to `service.name`.
+- The replicated audit collector is cut from the same config and carries the same transforms; child mode and forward-only do not
+  get them (not the agent's senders, and the export copy is refused there).
+- **What changes in ClickHouse for senders that were honest:** nothing, except that a `k8s.pod.ip` claimed by a sender whose pod
+  resolved is no longer kept (`k8sattributes` does not set it, and the claim cannot be told from a forged one). Namespace, pod name
+  and uid are the pod's own, which an honest claim already equalled. Measured on kind against the base revision:
+  `tests/export-identity-kind.py`. Unresolved senders are stored as before plus the marker.
+- Tests: `tests/export-senders-render.py` (where the transforms sit, the render guard, the intended diff against the base),
+  `tests/export-senders-routing-docker.py` (claims restored and marked for an unresolved sender, deleted on the pipelines without
+  `k8sattributes`, never on filelog or scrapes) and `tests/export-identity-kind.py` (a real cluster, workflow `check-export-senders`).
+
+### The export copy (`exportCollector`, 0.1.54)
+
+An optional copy of what the node agent writes to ClickHouse, sent to an in-cluster **export collector** (chart
+`otel-collector-export`, Service `krateo-otel-export`), which alone holds the outbound endpoints, their credentials
+and the rule for which namespaces' telemetry may leave. Off by default. The three sender charts have the same key:
+`otel-collector-daemonset` (this section), `otel-collector-deployment` and `otel-collector-tailsampling` (their
+sections below).
+
+```yaml
+opentelemetry-collector:
+  config:
+    exportCollector:
+      endpoint: krateo-otel-export.krateo-system.svc:4317      # host:port, no scheme. Empty (the default) = off
+      auditEndpoint: krateo-otel-export.krateo-system.svc:4319 # empty (the default) = audit records are not forwarded
+```
+
+- This chart's own key, like `krateoGateway`: `templates/_collector-config.tpl` reads it and removes it before the
+  collector config is built. Both empty (the default): the export adds nothing, and the render is the same as with the key
+  absent. Against 0.1.52 the node agent's render differs only by the pushed-identity change above (`tests/export-senders-render.py`
+  compares the default, child, gateway-forwarding, forward-only, extra-sources, audit-collector and tenant-shipper renders with the
+  branch point's, with that change undone; child mode, forward-only and the tenant shipper are byte for byte the branch point's).
+- The exporter's TYPE name follows the image: the daemonset and the tail sampler run the contrib 0.158.0 image, which lists the gRPC OTLP
+  exporter as `otlp_grpc` (`otlp` is a deprecated alias there that the components gate does not match), so their exporters are
+  `otlp_grpc/export` and `otlp_grpc/export-audit`; the deployment chart's Krateo collector calls it `otlp`, so it keeps `otlp/export`.
+  Nothing that existed before (`otlp/gateway`, the loadbalancing exporter's own protocol, the receivers) is renamed.
+- With `endpoint` set, exporter `otlp_grpc/export` (OTLP/gRPC, plaintext: the hop is inside the cluster) is appended,
+  after the ClickHouse exporter, to the pipelines that write a table: `logs`, `logs/gateway`, `logs/otlp-sources`
+  (when `extraOtlpLogSources` makes it), `metrics`, `metrics/otlp`, `metrics/slo`, `metrics/agentgateway`, `metrics/clickhouse` and
+  the two counter pipelines `metrics/gateway-audit-excluded` and `metrics/gateway-refused-hop`. Not `traces`: spans
+  leave the agent for the tail sampler, which forwards what it keeps. Not `metrics/gateway` (a child's forward to the
+  host gateway).
+- With `auditEndpoint` also set, exporter `otlp_grpc/export-audit` is appended to `logs/audit` and `logs/gateway-audit` and
+  to nothing else, so audit records reach the export collector on a port of their own and never through the logs
+  port. `auditEndpoint` without `endpoint` fails the render.
+- **The replicated audit collector** (`auditCollector.enabled`) is cut out of this same rendered config, so it
+  forwards the same way, `auditEndpoint` included. This is deliberate: once a sender's OTLP logs endpoint points at
+  `<release>-audit`, its records no longer pass through the node agent, and a copy forwarded by the agent alone would
+  lose them. A record goes through one of the two, never both.
+- **The render fails** with `krateoGateway.forwardOnly` (a forward-only collector writes to no ClickHouse and carries
+  one sandbox run's metrics), in child mode (`mode: deployment`: a child cluster's telemetry belongs to that child and
+  does not leave through the host's export path), with `tenantShipper.enabled` (the shipper carries one child's logs),
+  in any mode but `daemonset`, with `auditEndpoint` and no `endpoint`, and when a pipeline that would gain the exporter
+  does not end its processors in `batch` (next paragraph). A malformed endpoint (a scheme, no port) fails the schema.
+- **A dead or slow export collector does not touch the ClickHouse writes.** The exporter has `retry_on_failure`
+  off (a failed batch is dropped at once, never retried or kept), `timeout: 2s` and `sending_queue` enabled with
+  `queue_size: 100` (default consumers, 10). A pipeline hands each batch to every exporter in it, and an error from
+  any of them goes back up the pipeline; if it reached an OTLP receiver, the client would send the batch again and
+  ClickHouse, which had already written it, would write it twice. A full sending queue does refuse a batch, but the
+  refusal stops at the `batch` processor that ends every one of these pipelines: it is logged, the export copy of
+  that batch is lost, and no receiver sees an error. That is why the render fails on a pipeline without `batch` last.
+  Measured by `tests/export-senders-isolation-docker.py` (a real ClickHouse, the rendered config; 4,500 OTLP records
+  at about 140 per second for 32 s with a client that resends until it gets a 200, 300 file-log lines, a scrape every
+  2 s): with the export endpoint refusing connections, and with it accepting them and never answering, every table
+  held every record once and the same rows as with the export off, the receiver refused nothing, no client resent
+  anything, and `otelcol_exporter_enqueue_failed_*` for `otlp_grpc/export` stayed 0. With the batch processors cut to 50
+  records and 50 ms, so that batches come faster than a black hole takes them (10 consumers / 2 s = 5 per second per
+  signal), the queue did overflow (1,459 records refused at enqueue in one run, 634 of them audit; the figures vary from run to run) and the ClickHouse rows were
+  still complete and single, the receiver still refused nothing. With `batch` taken out of `logs/gateway` as well, the
+  refusal reached the receiver (385 refusals, 77 resends) and 1,500 gateway records were in `otel_logs` as 1,885 rows.
+  Watch `otelcol_exporter_enqueue_failed_*`, `otelcol_exporter_send_failed_*` and `otelcol_exporter_queue_size` with
+  `exporter="otlp_grpc/export"` (and `otlp_grpc/export-audit`): they count the copy that did not leave. They do not mean lost
+  rows.
+- **`k8s.namespace.name`** is what the export collector filters on, and the senders stamp nothing new. Per forwarded pipeline, as
+  measured by `tests/export-senders-routing-docker.py` (the agent's rendered config, `k8sattributes` read from the config because it
+  needs the API server): `logs` (filelog's container parser) and `metrics/agentgateway`, `metrics/clickhouse` (the scrape's
+  discovery labels) carry it themselves; `logs/audit`, `logs/gateway`, `logs/otlp-sources` and `metrics/otlp` get it from
+  `k8sattributes`, from the connection (see "Identity of pushed telemetry"); data from a sender the agent cannot identify carries the
+  sender's claim and `krateo.identity.unverified=true`, which the export collector drops. **`logs/gateway-audit`, `metrics/slo`,
+  `metrics/gateway-audit-excluded` and `metrics/gateway-refused-hop` do not carry it**. The first has no k8sattributes (its records
+  leave the gateway without a namespace, and a namespace a sender claims there is deleted); the SLO span metrics keep only
+  `service.name` on purpose (`transform/slo-resource`, aggregated across namespaces); the two counters aggregate across callers with one
+  resource attribute, `service.name`. For the export collector these are data with no namespace (`scope.unscoped`). Pod labels
+  arrive under the raw label key (the rendered `tag_name` is `$1`), not as `k8s.pod.labels.<key>`.
+- Tests: `tests/export-senders-render.py` (off by default, the intended pipelines, every guard, the schema),
+  `tests/export-senders-routing-docker.py` (each pipeline's data on the right port of a stand-in, audit on its own
+  port only, every rendered config passes `validate` in its image) and `tests/export-senders-isolation-docker.py`
+  (workflow `check-export-senders`).
+
 ### The gateway audit copy (`logs/gateway-audit`, 0.1.27)
 
 The agent gateway's access log feeds four consumers of the same `otlp` receiver:
@@ -967,6 +1101,14 @@ made at the gateway: agentgateway decides sampling when a request arrives, befor
 - **Schema.** This tier owns `otel_traces`: `create_schema: true` with the same 7-day `ttl` the
   daemonset used. The exporter creates a signal's tables only when that signal's exporter starts, so
   once the daemonset routes traces here it no longer creates them.
+- **Export copy (`exportCollector`, 0.1.24).** `opentelemetry-collector.config.exportCollector.endpoint` (empty by
+  default; this chart's own key) appends exporter `otlp_grpc/export` (plaintext OTLP/gRPC, no retry, `timeout: 2s`, a
+  100-batch queue) after the ClickHouse exporter of the `traces` pipeline, which is after `tail_sampling`: the export
+  collector receives the traces the sampler keeps, as ClickHouse does. Empty: byte-identical to 0.1.23's, the chart
+  label aside. The spans keep the resource attributes the node agent's `k8sattributes` set before `loadbalancing`
+  (so `k8s.namespace.name` arrives intact; the browser spans, which `transform/browser-resource` trims to `service.name`,
+  have none). See the daemonset's section ("The export copy") for the isolation measurements;
+  `tests/export-senders-routing-docker.py` sends a kept trace through this chart's rendered config to a stand-in.
 - **Sizing.** One replica and 512Mi suit a production cluster, a few spans a second. `num_traces` bounds
   what's held in memory for `decision_wait` (3 traces/s x 120s is about 360 resident at worst). Re-size from a production-scale bench before a large
   install.

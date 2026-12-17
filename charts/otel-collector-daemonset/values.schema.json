@@ -481,6 +481,23 @@
                 }
               }
             },
+"exportCollector": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Optional copy of what this agent writes to ClickHouse, sent to the in-cluster export collector over plaintext OTLP/gRPC. Empty endpoint = off. Not valid with krateoGateway.forwardOnly, in child mode (mode: deployment) or with tenantShipper.enabled.",
+              "properties": {
+                "endpoint": {
+                  "type": "string",
+                  "pattern": "^$|^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?:[0-9]{1,5}$",
+                  "description": "host:port of the export collector's OTLP/gRPC port, e.g. krateo-otel-export.krateo-system.svc:4317, without a scheme. Empty disables the export copy."
+                },
+                "auditEndpoint": {
+                  "type": "string",
+                  "pattern": "^$|^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?:[0-9]{1,5}$",
+                  "description": "host:port of the export collector's audit port (4319). Empty = audit records are not forwarded. Needs endpoint."
+                }
+              }
+            },
             "extraOtlpLogSources": {
               "type": "array",
               "uniqueItems": true,

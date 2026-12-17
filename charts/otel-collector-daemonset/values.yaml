@@ -230,6 +230,26 @@ opentelemetry-collector:
     #   extraOtlpLogSources:
     #     - serviceName: krateo-llm-relay
     #       scopeName: krateo.llm.relay
+    # EXPORT COLLECTOR (0.1.54). This chart's own key, like krateoGateway: templates/_collector-config.tpl reads it and
+    # removes it before the collector config is built. EMPTY endpoint = off, and the render is exactly what it was
+    # without this key. Set it to the export collector's OTLP/gRPC port (chart otel-collector-export, Service
+    # krateo-otel-export, e.g. krateo-otel-export.krateo-system.svc:4317) and this agent also sends a copy of what it writes
+    # to ClickHouse there: exporter `otlp_grpc/export`, plaintext (the hop is inside the cluster), appended after the
+    # ClickHouse exporter of the pipelines logs, logs/gateway, logs/otlp-sources (when extraOtlpLogSources makes it),
+    # metrics, metrics/slo, metrics/agentgateway, metrics/clickhouse, metrics/gateway-audit-excluded and
+    # metrics/gateway-refused-hop. Never `traces` (the sampled spans are forwarded by otel-collector-tailsampling) and never
+    # metrics/gateway. Which of it leaves the cluster, and where to, is decided by the export collector alone.
+    # The exporter keeps a slow or dead export collector from touching the ClickHouse writes: no retry (a failed batch is
+    # dropped at once), a 2s timeout and a 100-batch queue; see the note on withExportCollector in the template.
+    # Not valid with krateoGateway.forwardOnly, in child mode (mode: deployment) or with tenantShipper.enabled: that
+    # telemetry belongs to a child or a sandbox run and never leaves through this path; the render fails.
+    # auditEndpoint: host:port of the export collector's audit port (4319). Empty = audit records are NOT forwarded.
+    # Set, exporter `otlp_grpc/export-audit` is appended to logs/audit and logs/gateway-audit only, so audit reaches the export
+    # collector on a port of its own and never through the logs port. Needs endpoint. auditCollector (the replicated audit
+    # Deployment) is cut from this same config, so it forwards the same way once senders point at it.
+    exportCollector:
+      endpoint: ""
+      auditEndpoint: ""
     # Receivers that listen: otlp only (upstream's default, deep-merged in), on ports otlp and
     # otlp-http above. A receiver added here that listens needs its port enabled there.
     receivers:
@@ -1364,6 +1384,11 @@ opentelemetry-collector:
         # (unstructured_runtime.reconcile.*) + the kagent GenAI token metrics arrive as OTLP on the
         # node-local agent's otlp receiver (same one the traces pipeline below uses); without it in
         # this pipeline they had no consumer and never reached otel_metrics_*.
+        # `otlp` is listed here, and templates/_collector-config.tpl moves it out (0.1.54, daemonset mode): `metrics` keeps
+        # hostmetrics and kubeletstats, which set pod identity themselves, and a pipeline `metrics/otlp` takes the otlp receiver
+        # with the same processors and exporters and the pushed-identity transforms around k8sattributes (see withPushedIdentity:
+        # identity of pushed telemetry is the connection's). The same applies to logs/audit, logs/gateway, logs/otlp-sources and
+        # traces below, which are fed by otlp alone and get the transforms in place.
         metrics:
           receivers: [hostmetrics, kubeletstats, otlp]
           processors: [memory_limiter, filter/pvc-volumes, k8sattributes, batch]

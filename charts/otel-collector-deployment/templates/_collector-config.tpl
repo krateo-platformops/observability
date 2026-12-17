@@ -68,6 +68,10 @@ pass apply exactly as when upstream rendered the ConfigMap.
 */}}
 {{- define "otel-collector-deployment.collectorConfig" -}}
 {{- $ctx := deepCopy . }}
+{{- /* config.exportCollector is this chart's own key, not a collector setting: read it, and take it out of the
+       copy upstream builds the config from. */}}
+{{- $exp := $ctx.Values.config.exportCollector | default dict }}
+{{- $_ := unset $ctx.Values.config "exportCollector" }}
 {{- $drops := include "otel-collector-deployment.upstreamDefaultsNotRun" . | fromYamlArray }}
 {{- /* Pipelines first, so a receiver named only by a default pipeline left out here counts as
        unused; then receivers and extensions. */}}
@@ -103,11 +107,73 @@ pass apply exactly as when upstream rendered the ConfigMap.
   {{- end }}
 {{- end }}
 {{- end }}
-{{- if eq $ctx.Values.mode "daemonset" }}
-{{- include "opentelemetry-collector.daemonsetConfig" $ctx }}
-{{- else }}
-{{- include "opentelemetry-collector.deploymentConfig" $ctx }}
+{{- if $exp.endpoint }}
+{{- $img := $ctx.Values.image | default dict }}
+{{- if and (eq ($img.repository | default "") "ghcr.io/krateo-platformops/otel-collector") (regexMatch "^[0-9]+\\.[0-9]+\\.[0-9]+$" ($img.tag | default "")) (semverCompare "<=1.0.10" $img.tag) }}
+{{- fail (printf "opentelemetry-collector.config.exportCollector.endpoint is set and the image is %s:%s: that Krateo collector build compiles in the clickhouse and debug exporters only, with no otlp exporter, so the collector would refuse its config at start. Use a build whose `components` list names the otlp exporter, or clear exportCollector.endpoint." $img.repository $img.tag) }}
 {{- end }}
+{{- end }}
+{{- $base := "" }}
+{{- if eq $ctx.Values.mode "daemonset" }}
+{{- $base = include "opentelemetry-collector.daemonsetConfig" $ctx }}
+{{- else }}
+{{- $base = include "opentelemetry-collector.deploymentConfig" $ctx }}
+{{- end }}
+{{- if $exp.endpoint }}
+{{- include "otel-collector-deployment.withExportCollector" (dict "config" $base "ec" $exp) }}
+{{- else }}
+{{- $base }}
+{{- end }}
+{{- end }}
+
+{{/*
+THE EXPORT COPY (0.3.32), only while config.exportCollector.endpoint is set (default empty: nothing here is
+rendered, and the ConfigMap is byte for byte what the previous version rendered). This chart's own key, read and removed above.
+It sends a copy of what this collector writes to ClickHouse to the in-cluster export collector (chart
+otel-collector-export, Service krateo-otel-export), which alone holds the outbound endpoints, their credentials
+and the rule for which namespaces' telemetry may leave. Plaintext OTLP/gRPC: the hop is inside the cluster.
+
+Adds exporter otlp/export and appends it AFTER the ClickHouse exporter to the `exporters` of the pipelines logs (Kubernetes events), logs/definitions (CompositionDefinitions) and metrics (cluster metrics).
+
+A SLOW OR DEAD EXPORT COLLECTOR MUST NEVER HOLD BACK, FAIL OR DUPLICATE A CLICKHOUSE WRITE. A pipeline hands a
+batch to every exporter in it and an error from any one goes back up the pipeline; if it reached the receiver, an
+OTLP client would send the batch again and ClickHouse, which had already written it, would write it twice. So:
+- retry_on_failure is off: a failed batch is dropped at once, never retried or kept;
+- the timeout is short (2s) and the sending queue is enabled, so the pipeline only hands a batch to a consumer
+  goroutine and does not wait for the export;
+- every pipeline that gains the exporter ends in the `batch` processor, and the render FAILS when one does not. A FULL
+  queue refuses a batch, and that refusal goes back up the pipeline, but only as far as `batch`: the processor logs it,
+  drops the export copy of that batch and never passes the error to the receiver, so no client is told to resend.
+  Without `batch` the refusal does reach the client (measured: tests/export-senders-isolation-docker.py, the
+  falsifier run, where the rows are written twice).
+The queue refuses only when batches are produced faster than num_consumers / timeout (10 / 2s = 5 per second per
+signal) drain them, which a black-holed export collector makes the rate that matters; the test measures the refusing
+and the black-holed endpoint at the rendered batch settings and again with tiny batches, where the queue does overflow
+and only the export copy is lost.
+*/}}
+{{- define "otel-collector-deployment.withExportCollector" -}}
+{{- $cfg := .config | fromYaml }}
+{{- if hasKey $cfg "Error" }}{{ fail (printf "exportCollector: the collector config does not parse: %s" $cfg.Error) }}{{ end }}
+{{- $ec := .ec }}
+{{- $exporters := $cfg.exporters | default dict }}
+{{- $_ := set $exporters "otlp/export" (dict
+      "endpoint" $ec.endpoint
+      "tls" (dict "insecure" true)
+      "timeout" "2s"
+      "retry_on_failure" (dict "enabled" false)
+      "sending_queue" (dict "enabled" true "queue_size" 100)) }}
+{{- $_ := set $cfg "exporters" $exporters }}
+{{- $pipelines := $cfg.service.pipelines | default dict }}
+{{- range $name := list "logs" "logs/definitions" "metrics" }}
+  {{- if hasKey $pipelines $name }}
+  {{- $p := index $pipelines $name }}
+  {{- if or (not $p.processors) (ne (last $p.processors) "batch") }}
+  {{- fail (printf "opentelemetry-collector.config.exportCollector is set and pipeline %s does not end its processors in batch (%s): without the batch processor an export queue that refuses a batch sends the refusal back to the receiver, whose client sends it again, and ClickHouse is written twice. Put batch last in the pipeline's processors, or clear exportCollector.endpoint." $name (join ", " ($p.processors | default list))) }}
+  {{- end }}
+  {{- $_ := set $p "exporters" (append $p.exporters "otlp/export") }}
+  {{- end }}
+{{- end }}
+{{- toYaml $cfg }}
 {{- end }}
 
 {{/*

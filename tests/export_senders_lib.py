@@ -1,0 +1,373 @@
+"""Shared helpers of the export-copy tests: tests/export-senders-render.py (no containers),
+tests/export-senders-isolation-docker.py and tests/export-senders-routing-docker.py.
+
+  render_chart(root, chart, values)      helm template -> (relay config dict, image, rendered documents)
+  reduce_config(relay, pipelines, ...)   the rendered config cut down to the pipelines under test and the changes a
+                                         container without an API server needs (k8sattributes out, host scrapers out,
+                                         kubernetes discovery replaced by file_sd); nothing else is touched
+  Net / containers / ClickHouse / OTLP helpers for the docker tests
+No third-party import but PyYAML. Nothing here prints a credential.
+"""
+import copy
+import json
+import os
+import pathlib
+import secrets
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+import yaml
+
+from vendored import require as require_vendored
+
+CH_IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (tests/clickhouse-image-pin.py)
+PY_IMAGE = "python:3.12-alpine"
+# What the chart's ClickHouse exporters dial, and what the collector's own env names. Kept verbatim: the test gives the
+# ClickHouse container this DNS name as a network alias instead of editing the rendered config.
+CH_HOST = "krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc"
+EXPORT_HOST = "krateo-otel-export.krateo-system.svc"
+RELEASE, NAMESPACE = "exp", "krateo-system"
+
+
+def sh(*args, check=True, **kw):
+    return subprocess.run([str(a) for a in args], check=check, capture_output=True, text=True, **kw)
+
+
+# ----------------------------------------------------------------------------------------------- render --
+def render_chart(root, chart, values=None, extra=()):
+    """helm template of charts/<chart>; returns (relay dict, image, documents)."""
+    chart_dir = pathlib.Path(root) / "charts" / chart
+    require_vendored(str(chart_dir))
+    tmp = None
+    args = ["helm", "template", RELEASE, str(chart_dir), "-n", NAMESPACE, *extra]
+    if values:
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False)
+        yaml.safe_dump(values, tmp)
+        tmp.close()
+        args += ["-f", tmp.name]
+    try:
+        out = sh(*args).stdout
+    finally:
+        if tmp:
+            os.unlink(tmp.name)
+    docs = [d for d in yaml.safe_load_all(out) if d]
+    return relay_of(docs), image_of(docs), docs
+
+
+def relay_of(docs, name_part=None):
+    for d in docs:
+        if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}) and (name_part is None or name_part in d["metadata"]["name"]):
+            return yaml.safe_load(d["data"]["relay"])
+    raise SystemExit("no collector ConfigMap in the render")
+
+
+def image_of(docs):
+    for d in docs:
+        if d["kind"] in ("DaemonSet", "Deployment", "StatefulSet"):
+            return d["spec"]["template"]["spec"]["containers"][0]["image"]
+    raise SystemExit("no workload in the render")
+
+
+# The OTLP/gRPC exporter's type name, per chart: the contrib 0.158.0 image of the daemonset and the tail sampler lists it as
+# `otlp_grpc` (`otlp` is a deprecated alias there that the components gate does not match); the Krateo collector of the
+# deployment chart (core v0.118.0 and its successors built on it) still calls it `otlp`.
+EXPORTER_TYPE = {"otel-collector-daemonset": "otlp_grpc", "otel-collector-tailsampling": "otlp_grpc", "otel-collector-deployment": "otlp"}
+
+
+def export_id(chart, audit=False):
+    """The id of the export exporter the chart renders: <type>/export, or <type>/export-audit."""
+    return EXPORTER_TYPE[chart] + "/export" + ("-audit" if audit else "")
+
+
+def export_values(endpoint=EXPORT_HOST + ":4317", audit=EXPORT_HOST + ":4319"):
+    ec = {"endpoint": endpoint}
+    if audit:
+        ec["auditEndpoint"] = audit
+    return {"opentelemetry-collector": {"config": {"exportCollector": ec}}}
+
+
+# ------------------------------------------------------------------------------------- config reduction --
+def reduce_config(relay, pipelines, *, file_sd=None, batch=None, keep_filelog_storage=False, no_batch=()):
+    """The rendered config, cut to `pipelines`, changed only where a container needs it.
+
+    - processor k8sattributes is left out of every pipeline (it needs the API server);
+    - receivers hostmetrics and kubeletstats are left out of the pipelines that name them (they read the node);
+    - filelog loses `storage` (no file_storage extension here); extensions are all dropped;
+    - a prometheus receiver's kubernetes_sd_configs become file_sd_configs (file_sd: a dict of receiver name -> scrape interval), its relabel and metric_relabel rules untouched
+      (the target file is /cfg/targets-<receiver name, / as ->.json);
+    - batch: a dict replacing the `batch` processor's settings (the stress variant); None keeps the rendered one;
+    - no_batch: pipelines whose `batch` processor is taken out (the falsifier run only: it shows what batch protects).
+    Anything else, the exporters included, is exactly as rendered.
+    """
+    cfg = copy.deepcopy(relay)
+    pipes = {}
+    for name in pipelines:
+        if name not in cfg["service"]["pipelines"]:
+            raise SystemExit(f"rendered config has no pipeline {name}")
+        p = copy.deepcopy(cfg["service"]["pipelines"][name])
+        p["processors"] = [x for x in p.get("processors", []) if x != "k8sattributes"]
+        p["receivers"] = [r for r in p["receivers"] if r not in ("hostmetrics", "kubeletstats")]
+        if name in no_batch:
+            p["processors"] = [x for x in p["processors"] if x != "batch"]
+        if not p["receivers"]:
+            raise SystemExit(f"pipeline {name} has no receiver left: leave it out of the list")
+        pipes[name] = p
+    used = {k: set() for k in ("receivers", "processors", "exporters", "connectors")}
+    for p in pipes.values():
+        for kind in ("receivers", "processors", "exporters"):
+            for c in p.get(kind, []):
+                used["connectors" if c in cfg.get("connectors", {}) else kind].add(c)
+    out = {
+        "receivers": {k: v for k, v in cfg["receivers"].items() if k in used["receivers"]},
+        "processors": {k: v for k, v in cfg["processors"].items() if k in used["processors"]},
+        "exporters": {k: v for k, v in cfg["exporters"].items() if k in used["exporters"]},
+        "connectors": {k: v for k, v in cfg.get("connectors", {}).items() if k in used["connectors"]},
+        "service": {"pipelines": pipes, "telemetry": cfg["service"].get("telemetry", {})},
+    }
+    if not out["connectors"]:
+        del out["connectors"]
+    fl = out["receivers"].get("filelog")
+    if fl is not None and not keep_filelog_storage:
+        fl.pop("storage", None)
+    for rname, interval in (file_sd or {}).items():
+        job = out["receivers"][rname]["config"]["scrape_configs"][0]
+        job.pop("kubernetes_sd_configs", None)
+        job["file_sd_configs"] = [{"files": [f"/cfg/targets-{rname.replace('/', '-')}.json"]}]
+        job["scrape_interval"] = interval
+    if batch is not None and "batch" in out["processors"]:
+        out["processors"]["batch"] = dict(batch)
+    return out
+
+
+# ------------------------------------------------------------------------------------------- docker bits --
+class Rig:
+    """One docker network and the containers on it; everything is removed on exit."""
+
+    def __init__(self, prefix):
+        self.id = prefix + "-" + uuid.uuid4().hex[:8]
+        self.net = self.id
+        self.containers = []
+        self.dirs = []
+
+    def __enter__(self):
+        sh("docker", "network", "create", self.net)
+        return self
+
+    def __exit__(self, *exc):
+        for c in reversed(self.containers):
+            sh("docker", "rm", "-f", c, check=False)
+        sh("docker", "network", "rm", self.net, check=False)
+        for d in self.dirs:
+            subprocess.run(["rm", "-rf", str(d)], check=False)
+
+    def tmpdir(self, world_writable=False):
+        d = pathlib.Path(tempfile.mkdtemp(prefix=self.id + "-"))
+        os.chmod(d, 0o777 if world_writable else 0o755)
+        self.dirs.append(d)
+        return d
+
+    def run(self, name, image, *args, alias=None, ports=(), env=None, mounts=(), user=None, extra=()):
+        """docker run -d on the network; returns the container name."""
+        full = f"{self.id}-{name}"
+        cmd = ["docker", "run", "-d", "--name", full, "--network", self.net]
+        if alias:
+            cmd += ["--network-alias", alias]
+        for p in ports:
+            cmd += ["-p", f"127.0.0.1::{p}"]
+        for k, v in (env or {}).items():
+            cmd += ["-e", f"{k}={v}"]
+        for m in mounts:
+            cmd += ["-v", m]
+        if user:
+            cmd += ["--user", user]
+        cmd += list(extra) + [image, *args]
+        sh(*cmd)
+        self.containers.append(full)
+        return full
+
+    def host_port(self, container, port):
+        out = sh("docker", "port", container, str(port)).stdout.split()[0]
+        return int(out.rsplit(":", 1)[1])
+
+    def stop(self, container):
+        sh("docker", "stop", "-t", "2", container, check=False)
+
+    def logs(self, container, tail=None):
+        a = ["docker", "logs"] + (["--tail", str(tail)] if tail else []) + [container]
+        r = subprocess.run(a, capture_output=True, text=True)
+        return r.stdout + r.stderr
+
+
+def wait_until(fn, what, timeout=120, every=0.5):
+    end = time.time() + timeout
+    last = None
+    while time.time() < end:
+        try:
+            v = fn()
+            if v:
+                return v
+        except Exception as e:  # noqa: BLE001 - polling
+            last = e
+        time.sleep(every)
+    raise SystemExit(f"timed out waiting for {what}" + (f" ({last})" if last else ""))
+
+
+class ClickHouse:
+    """A ClickHouse the collector's own exporters write to, under a random user and password made here."""
+
+    def __init__(self, rig):
+        self.user = "otel_writer"
+        self.password = secrets.token_hex(12)
+        self.container = rig.run("ch", CH_IMAGE, alias=CH_HOST,
+                                 env={"CLICKHOUSE_USER": self.user, "CLICKHOUSE_PASSWORD": self.password,
+                                      "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT": "1"},
+                                 extra=["--ulimit", "nofile=262144:262144"])
+        wait_until(lambda: self.q("SELECT 1") == "1", "ClickHouse", 120)
+
+    def q(self, sql):
+        r = sh("docker", "exec", self.container, "clickhouse-client", "--user", self.user, "--password", self.password,
+               "-q", sql, "--format", "TSV", check=False)
+        if r.returncode != 0:
+            raise RuntimeError(r.stderr.strip()[:300])
+        return r.stdout.strip()
+
+    def tables(self):
+        return set(self.q("SELECT name FROM system.tables WHERE database = 'default'").split())
+
+    def env(self):
+        """The env the chart's exporters read (extraEnvs CH_USERNAME, CH_PASSWORD)."""
+        return {"CH_USERNAME": self.user, "CH_PASSWORD": self.password}
+
+
+def collector_env(ch):
+    """The env a node agent has in its pod: MY_POD_IP (here 0.0.0.0, so the receivers and the telemetry listen on the
+    container's interface), the ClickHouse credentials and the names the collector's own telemetry resource reads."""
+    e = {"MY_POD_IP": "0.0.0.0", "K8S_NODE_NAME": "node-a", "OTEL_K8S_NAMESPACE": NAMESPACE, "OTEL_K8S_NODE_IP": "10.0.0.1",
+         "OTEL_K8S_NODE_NAME": "node-a", "OTEL_K8S_POD_IP": "10.0.0.2", "OTEL_K8S_POD_NAME": "agent-0"}
+    if ch is not None:
+        e.update(ch.env())
+    return e
+
+
+# ---------------------------------------------------------------------------------------------- OTLP/JSON --
+def sv(v):
+    return {"stringValue": v}
+
+
+def kv(k, v):
+    return {"key": k, "value": sv(v)}
+
+
+def now_ns():
+    return str(time.time_ns())
+
+
+def log_req(service, scope, records, resource_attrs=()):
+    return {"resourceLogs": [{"resource": {"attributes": [kv("service.name", service), *resource_attrs]},
+                              "scopeLogs": [{"scope": {"name": scope}, "logRecords": records}]}]}
+
+
+def audit_lr(tid):
+    return {"timeUnixNano": now_ns(), "observedTimeUnixNano": now_ns(), "severityNumber": 9, "severityText": "INFO",
+            "body": sv("helm.upgrade composition"), "eventName": "audit",
+            "attributes": [kv("t", tid), kv("event.name", "audit"), kv("schema.version", "1"),
+                           kv("krateo.audit.action", "helm.upgrade"), kv("krateo.audit.outcome", "success")]}
+
+
+def gateway_fixture(root):
+    """The real gateway access-log fixture: [(resource, scope, logRecord)], one per line (a refused hop, two acting hops)."""
+    out = []
+    for line in (pathlib.Path(root) / "tests/fixtures/gateway-access-log.otlp.jsonl").read_text().splitlines():
+        if line.strip():
+            rl = json.loads(line)["resourceLogs"][0]
+            sl = rl["scopeLogs"][0]
+            out.append((rl["resource"], sl["scope"], sl["logRecords"][0]))
+    if len(out) != 3:
+        raise SystemExit("the gateway fixture changed: the test expects its three records")
+    return out
+
+
+def gateway_lr(base_lr, tid):
+    lr = copy.deepcopy(base_lr)
+    lr["attributes"] = [a for a in lr["attributes"] if a["key"] != "t"] + [kv("t", tid)]
+    # The fixture's timestamps are old, and the tables carry a 168h TTL: ClickHouse drops a row that is already expired when
+    # it is inserted. A record the test means to find has to be dated now.
+    lr["timeUnixNano"] = lr["observedTimeUnixNano"] = now_ns()
+    return lr
+
+
+def gauge_req(name, value, attrs=(), resource_attrs=()):
+    return {"resourceMetrics": [{"resource": {"attributes": [kv("service.name", "export-test"), *resource_attrs]},
+                                 "scopeMetrics": [{"scope": {"name": "export.test"}, "metrics": [
+                                     {"name": name, "gauge": {"dataPoints": [
+                                         {"timeUnixNano": now_ns(), "asDouble": float(value), "attributes": list(attrs)}]}}]}]}]}
+
+
+def post(port, path, body, timeout=10):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(),
+                               headers={"content-type": "application/json"}, method="POST")
+    with urllib.request.urlopen(r, timeout=timeout) as resp:
+        resp.read()
+        return resp.status
+
+
+def port_open(port):
+    s = socket.socket()
+    s.settimeout(1)
+    try:
+        s.connect(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def telemetry(port):
+    """The collector's own metrics (Prometheus text) as [(name, {labels}, value)]."""
+    text = urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=10).read().decode()
+    rows = []
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        head, _, val = line.rpartition(" ")
+        name, _, lab = head.partition("{")
+        labels = {}
+        for part in lab.rstrip("}").split('",'):
+            if "=" in part:
+                k, _, v = part.partition("=")
+                labels[k.strip()] = v.strip().strip('"')
+        try:
+            rows.append((name, labels, float(val)))
+        except ValueError:
+            pass
+    return rows
+
+
+# ------------------------------------------------------------------------------- pushed identity (0.1.54) --
+IDENTITY_PROCESSORS = ("transform/identity-claim", "transform/identity-verify", "transform/identity-strip")
+
+
+def undo_pushed_identity(relay):
+    """The node agent's config with this revision's pushed-identity change undone: the three transform processors out of the
+    config and every pipeline, and metrics/otlp folded back into `metrics` (receivers hostmetrics, kubeletstats, otlp). What is
+    left must equal the config of a revision that does not have the change, which is how the tests declare the intended diff
+    and still catch any other."""
+    cfg = copy.deepcopy(relay)
+    for name in IDENTITY_PROCESSORS:
+        cfg["processors"].pop(name, None)
+    pipes = cfg["service"]["pipelines"]
+    for p in pipes.values():
+        p["processors"] = [x for x in p.get("processors", []) if x not in IDENTITY_PROCESSORS]
+    if "metrics/otlp" in pipes:
+        o = pipes.pop("metrics/otlp")
+        if "metrics" in pipes:
+            pipes["metrics"]["receivers"] = pipes["metrics"]["receivers"] + ["otlp"]
+        else:
+            pipes["metrics"] = o
+    return cfg

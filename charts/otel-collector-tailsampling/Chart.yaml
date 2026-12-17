@@ -81,7 +81,11 @@ type: application
 # (3/3 degraded traces kept whole, 2 by that rule alone) before the withdrawal.
 # 0.1.21: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
 # 0.1.23: adds the org.opencontainers.image.source annotation, which a consumer's release gate reads to learn who publishes this chart. Annotation only; no template, value or rendered object changes.
-version: 0.1.23
+# 0.1.24: opentelemetry-collector.config.exportCollector.endpoint (empty by default). This chart's own key: with it set, a copy of the traces
+# the sampler keeps is also sent to the in-cluster export collector (exporter otlp_grpc/export, plaintext OTLP/gRPC, no retry, 2s timeout, a
+# 100-batch queue) from the traces pipeline, after tail_sampling. Unset: the rendered objects are byte-identical to 0.1.23's (the chart
+# label aside).
+version: 0.1.24
 # The collector this chart renders: the upstream chart's own appVersion picks the image tag.
 # Keep equal to otel-collector-daemonset's appVersion, so both tiers run the same build.
 appVersion: "0.158.0"

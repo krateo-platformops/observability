@@ -31,7 +31,21 @@
         },
         "config": {
           "type": "object",
-          "additionalProperties": true
+          "additionalProperties": true,
+          "properties": {
+            "exportCollector": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Optional copy of the traces this tail sampler writes to ClickHouse, sent to the in-cluster export collector over plaintext OTLP/gRPC. Empty endpoint = off.",
+              "properties": {
+                "endpoint": {
+                  "type": "string",
+                  "pattern": "^$|^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?:[0-9]{1,5}$",
+                  "description": "host:port of the export collector's OTLP/gRPC port, e.g. krateo-otel-export.krateo-system.svc:4317, without a scheme. Empty disables the export copy."
+                }
+              }
+            }
+          }
         }
       }
     }

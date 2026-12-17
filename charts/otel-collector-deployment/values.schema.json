@@ -122,6 +122,18 @@
           "type": "object",
           "additionalProperties": true,
           "properties": {
+            "exportCollector": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Optional copy of what this collector writes to ClickHouse, sent to the in-cluster export collector over plaintext OTLP/gRPC. Empty endpoint = off. Needs an image that carries the otlp exporter (the render fails on a Krateo collector image that does not).",
+              "properties": {
+                "endpoint": {
+                  "type": "string",
+                  "pattern": "^$|^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?:[0-9]{1,5}$",
+                  "description": "host:port of the export collector's OTLP/gRPC port, e.g. krateo-otel-export.krateo-system.svc:4317, without a scheme. Empty disables the export copy."
+                }
+              }
+            },
             "receivers": {
               "type": "object",
               "additionalProperties": true,

@@ -96,6 +96,17 @@ opentelemetry-collector:
   podAnnotations:
     checksum/config: '{{ include "otel-collector-tailsampling.configMap" . | sha256sum }}'
   config:
+    # EXPORT COLLECTOR (0.1.24). This chart's own key, not a collector setting: templates/_collector-config.tpl reads it
+    # and removes it before the collector config is built. EMPTY endpoint = off, and the render is exactly what it was
+    # without this key. Set it to the export collector's OTLP/gRPC port (chart otel-collector-export, Service
+    # krateo-otel-export, e.g. krateo-otel-export.krateo-system.svc:4317) and the traces pipeline also sends a copy of the traces
+    # this sampler KEEPS (the exporter comes after tail_sampling) there: exporter `otlp_grpc/export`, plaintext (the hop is
+    # inside the cluster), appended after the ClickHouse exporter. Which of it leaves the cluster, and where to, is decided
+    # by the export collector alone. The exporter keeps a slow or dead export collector from touching the ClickHouse
+    # writes: no retry (a failed batch is dropped at once), a 2s timeout and a 100-batch queue; see withExportCollector in
+    # the template.
+    exportCollector:
+      endpoint: ""
     # OTLP/gRPC in, nothing else: upstream's default jaeger, prometheus and zipkin receivers and
     # otlp's http protocol are left out (templates/_collector-config.tpl).
     receivers:
