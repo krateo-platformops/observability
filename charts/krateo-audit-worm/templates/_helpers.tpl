@@ -68,6 +68,10 @@ lower(hex(SHA256(concat(toString(Timestamp), '|', TraceId, '|', SpanId, '|', toS
   value: {{ printf "%ds" (int .root.Values.checkpoint.signer.timeoutSeconds) | quote }}
 - name: KEY_NAME
   value: {{ $t.keyName | quote }}
+- name: HEAD_MOUNT
+  value: {{ $t.head.mountPath | quote }}
+- name: HEAD_PATH
+  value: {{ $t.head.path | quote }}
 - name: BAO_MOUNT
   value: {{ $t.mountPath | quote }}
 - name: BAO_AUTH_MOUNT

@@ -163,9 +163,11 @@ BAO policy write audit-sign - >/dev/null <<EOF
 path "transit/sign/$KEYN"   { capabilities = ["update"] }
 path "transit/sign/$KEYN/*" { capabilities = ["update"] }
 path "transit/keys/$KEYN"   { capabilities = ["read"] }
+path "secret/data/audit-worm/head" { capabilities = ["read", "create", "update"] }
 EOF
 BAO policy write audit-read - >/dev/null <<EOF
 path "transit/keys/$KEYN" { capabilities = ["read"] }
+path "secret/data/audit-worm/head" { capabilities = ["read"] }
 EOF
 BAO auth enable kubernetes >/dev/null
 BAO write auth/kubernetes/config kubernetes_host=https://kubernetes.default.svc:443 >/dev/null
@@ -205,7 +207,7 @@ if command -v openssl >/dev/null && openssl dgst -sha256 -verify "$W/key1.pem" -
 refuse() { # refuse <label> <seal job name> <want reason>
   insert 2; sleep 8
   local n0; n0=$(CH "SELECT count() FROM krateo_audit_seal")
-  expect "$(run seal "$2" | cut -d' ' -f1)" "Failed" "$1: the Job fails"
+  expect "$(run seal "$2" | cut -d' ' -f1)" "Complete" "$1: the Job does not fail (the seal committed; the checkpoint is owed and reported, not an alarm)"
   expect "$(CH "SELECT count() > $n0 FROM krateo_audit_seal")" "1" "$1: the seal still happened (a failed key step never blocks it)"
   expect "$(CH "SELECT reason FROM krateo_audit_signer_state ORDER BY at DESC LIMIT 1")" "$3" "$1: the preflight's reason is $3"
 }
@@ -215,13 +217,14 @@ role audit-seal $REL-seal another-audience audit-sign
 refuse "a token for another audience" e-s4 auth_failed
 BAO policy write audit-nosign - >/dev/null <<EOF
 path "transit/keys/$KEYN" { capabilities = ["read"] }
+path "secret/data/audit-worm/head" { capabilities = ["read", "create", "update"] }
 EOF
 role audit-seal $REL-seal $AUD audit-nosign
 refuse "a policy that cannot sign" e-s5 policy_denied
 expect "$(k logs job/e-s5 -c keyinfo 2>/dev/null | grep -c "transit/sign/$KEYN")" "1" "the log names the path that lacks the capability"
 expect "$(CH "SELECT count() FROM krateo_audit_checkpoint WHERE signature = '' OR kind NOT IN ('anchor', 'live', 'late')")" "0" "CONTROL nothing was signed with less than the documented role"
 sleep 5
-expect "$(run verify e-v2 | cut -d' ' -f2)" "signer_unavailable" "verify: the owed checkpoints are signer_unavailable with their reason"
+expect "$(run verify e-v2)" "Complete signer_unavailable" "verify: the owed checkpoints are signer_unavailable with their reason, and the Job stays green"
 expect "$(attr e-v2 signer.reason)" "policy_denied" "the line carries the reason"
 role audit-seal $REL-seal $AUD audit-sign
 insert 1; sleep 8
@@ -229,6 +232,26 @@ expect "$(run seal e-s6 | cut -d' ' -f1)" "Complete" "the documented role back: 
 expect "$(CH "SELECT count() FROM krateo_audit_seal WHERE seal_seq > 1 AND seal_seq NOT IN (SELECT seal_seq FROM krateo_audit_checkpoint)")" "0" "every owed checkpoint was signed"
 expect "$(CH "SELECT countIf(kind = 'late') > 0 FROM krateo_audit_checkpoint")" "1" "the back-filled ones are marked late"
 expect "$(run verify e-v3)" "Complete ok" "verify: ok again"
+
+# The signed head: the key service remembers what was signed, so a database that says "unsigned" is not believed.
+expect "$(BAO read -format=json secret/data/audit-worm/head | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["seq"])')" "$(CH "SELECT max(seal_seq) FROM krateo_audit_seal")" "the key service holds the signed head: the newest seal"
+BAO policy write audit-nohead - >/dev/null <<EOF
+path "transit/sign/$KEYN/*" { capabilities = ["update"] }
+path "transit/keys/$KEYN"   { capabilities = ["read"] }
+EOF
+role audit-seal $REL-seal $AUD audit-nohead
+refuse "a policy without the signed head's path" e-s7 policy_denied
+expect "$(k logs job/e-s7 -c keyinfo 2>/dev/null | grep -c "secret/data/audit-worm/head")" "1" "the log names the signed head's path"
+role audit-seal $REL-seal $AUD audit-sign
+CH "CREATE TABLE cp_keep AS krateo_audit_checkpoint"; CH "INSERT INTO cp_keep SELECT * FROM krateo_audit_checkpoint"
+CH "TRUNCATE TABLE krateo_audit_checkpoint"
+insert 1; sleep 8
+expect "$(run seal e-s8 | cut -d' ' -f1)" "Failed" "the checkpoint table truncated: the seal Job fails"
+expect "$(CH "SELECT reason FROM krateo_audit_signer_state ORDER BY at DESC LIMIT 1")" "checkpoint_removed" "the reason is checkpoint_removed"
+expect "$(CH "SELECT count() FROM krateo_audit_checkpoint")" "0" "NOTHING was signed and no anchor was written over the empty table"
+CH "TRUNCATE TABLE krateo_audit_checkpoint"; CH "INSERT INTO krateo_audit_checkpoint SELECT * FROM cp_keep"; CH "DROP TABLE cp_keep"
+sleep 3; insert 1; sleep 8
+expect "$(run seal e-s9 | cut -d' ' -f1)" "Complete" "the checkpoints restored: signing resumes"
 
 echo
 [ "$FAILS" -gt 0 ] && { echo "$FAILS check(s) failed"; exit 1; }

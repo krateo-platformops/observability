@@ -70,18 +70,10 @@
     "images": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "keyService",
-        "openssl"
-      ],
       "properties": {
         "keyService": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "repository",
-            "tag"
-          ],
           "properties": {
             "repository": {
               "type": "string",
@@ -104,10 +96,6 @@
         "openssl": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "repository",
-            "tag"
-          ],
           "properties": {
             "repository": {
               "type": "string",
@@ -133,9 +121,6 @@
     "workVolume": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "sizeLimit"
-      ],
       "properties": {
         "sizeLimit": {
           "type": "string",
@@ -147,13 +132,6 @@
     "checkpoint": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "enabled",
-        "graceSeconds",
-        "batchSeals",
-        "signer",
-        "publicKeys"
-      ],
       "properties": {
         "enabled": {
           "type": "boolean",
@@ -173,11 +151,6 @@
         "signer": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "source",
-            "timeoutSeconds",
-            "transit"
-          ],
           "properties": {
             "source": {
               "type": "string",
@@ -194,14 +167,6 @@
             "transit": {
               "type": "object",
               "additionalProperties": false,
-              "required": [
-                "address",
-                "mountPath",
-                "keyName",
-                "namespace",
-                "auth",
-                "tls"
-              ],
               "properties": {
                 "address": {
                   "type": "string",
@@ -224,12 +189,6 @@
                 "auth": {
                   "type": "object",
                   "additionalProperties": false,
-                  "required": [
-                    "mountPath",
-                    "sealRole",
-                    "verifyRole",
-                    "audience"
-                  ],
                   "properties": {
                     "mountPath": {
                       "type": "string",
@@ -252,11 +211,6 @@
                 "tls": {
                   "type": "object",
                   "additionalProperties": false,
-                  "required": [
-                    "caConfigMapName",
-                    "caKey",
-                    "serverName"
-                  ],
                   "properties": {
                     "caConfigMapName": {
                       "type": "string"
@@ -267,6 +221,22 @@
                     },
                     "serverName": {
                       "type": "string"
+                    }
+                  }
+                },
+                "head": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "mountPath": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$",
+                      "description": "The key-value (version 2) engine that holds the signed head."
+                    },
+                    "path": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$",
+                      "description": "The signed head's path in that engine; its own per install."
                     }
                   }
                 }
@@ -307,9 +277,6 @@
     "status": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "labels"
-      ],
       "properties": {
         "labels": {
           "type": "object",

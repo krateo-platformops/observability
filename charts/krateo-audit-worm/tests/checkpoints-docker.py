@@ -43,6 +43,7 @@ BAO_IMAGE = "{repository}:{tag}".format(**VALUES["images"]["keyService"])
 SSL_IMAGE = "{repository}:{tag}".format(**VALUES["images"]["openssl"])
 TZ = os.environ.get("SERVER_TZ", "UTC")
 KEY = "audit" + "-checkpoint"
+HEADP = "audit-worm/head"
 AUD = "audit-test"
 fails = 0
 ID = uuid.uuid4().hex[:8]
@@ -103,9 +104,9 @@ with tempfile.TemporaryDirectory() as tmp:
     def wipe_work():
         sh("docker", "run", "--rm", "-v", f"{tmp}/work:/w", "--entrypoint", "sh", SSL_IMAGE, "-c", "rm -rf /w/* /w/.[!.]*", check=False)
 
-    def run_step(image, script, env, mounts=(), network=True):
+    def run_step(image, script, env, mounts=(), network=True, work="work"):
         cmd = ["docker", "run", "--rm", "--read-only", "--user", "65534:65534", "--cap-drop", "ALL", "--entrypoint", "sh",
-               "-v", f"{tmp}/scripts:/scripts:ro", "-v", f"{tmp}/work:/work"]
+               "-v", f"{tmp}/scripts:/scripts:ro", "-v", f"{tmp}/{work}:/work"]
         if network:
             cmd += ["--network", NET]
         for m in mounts:
@@ -120,7 +121,8 @@ with tempfile.TemporaryDirectory() as tmp:
 
     def bao_env(role="seal-role", addr=None, token=True):
         return {"BAO_ADDR": addr if addr is not None else f"http://{BAO}:8200", "BAO_CLIENT_TIMEOUT": "5s", "BAO_MOUNT": "transit",
-                "BAO_AUTH_MOUNT": "kubernetes", "BAO_ROLE": role, "JWT_FILE": "/var/run/audit-token/token", "KEY_NAME": KEY}
+                "BAO_AUTH_MOUNT": "kubernetes", "BAO_ROLE": role, "JWT_FILE": "/var/run/audit-token/token", "KEY_NAME": KEY,
+                "HEAD_MOUNT": "secret", "HEAD_PATH": HEADP}
 
     def cp_env(enabled="1", grace="3600", batch="100"):
         return {"CP_ENABLED": enabled, "CP_GRACE_SECONDS": grace, "CP_BATCH": batch}
@@ -171,9 +173,10 @@ with tempfile.TemporaryDirectory() as tmp:
         bao("write", "-f", f"transit/keys/{KEY}", "type=ecdsa-p256", "exportable=false", "allow_plaintext_backup=false")
         bao("policy", "write", "audit-sign", "-", inp=(f'path "transit/sign/{KEY}" {{ capabilities = ["update"] }}\n'
                                                        f'path "transit/sign/{KEY}/*" {{ capabilities = ["update"] }}\n'
-                                                       f'path "transit/keys/{KEY}" {{ capabilities = ["read"] }}\n'))
-        bao("policy", "write", "audit-read", "-", inp=f'path "transit/keys/{KEY}" {{ capabilities = ["read"] }}\n')
-        bao("policy", "write", "audit-nosign", "-", inp=f'path "transit/keys/{KEY}" {{ capabilities = ["read"] }}\n')
+                                                       f'path "transit/keys/{KEY}" {{ capabilities = ["read"] }}\n'
+                                                       f'path "secret/data/{HEADP}" {{ capabilities = ["read", "create", "update"] }}\n'))
+        bao("policy", "write", "audit-read", "-", inp=f'path "transit/keys/{KEY}" {{ capabilities = ["read"] }}\npath "secret/data/{HEADP}" {{ capabilities = ["read"] }}\n')
+        bao("policy", "write", "audit-nosign", "-", inp=f'path "transit/keys/{KEY}" {{ capabilities = ["read"] }}\npath "secret/data/{HEADP}" {{ capabilities = ["read", "create", "update"] }}\n')
         sh("docker", "run", "--rm", "-v", f"{tmp}/pub:/pub", "--user", UID, SSL_IMAGE, "genrsa", "-out", "/pub/jwt.key", "2048")
         sh("docker", "run", "--rm", "-v", f"{tmp}/pub:/pub", "--user", UID, SSL_IMAGE, "rsa", "-in", "/pub/jwt.key", "-pubout", "-out", "/pub/jwt.pub")
         bao("auth", "enable", "-path=kubernetes", "jwt")
@@ -333,7 +336,7 @@ with tempfile.TemporaryDirectory() as tmp:
             check(not ok, f"CONTROL seal {seq}: one flipped byte of the message does not verify", o)
         msg5 = (tmp / "pub" / "m5").read_text()
         check(msg5.startswith("krateo-audit-checkpoint/v1\nalg=ecdsa-p256-sha256\nkind=live\nkey_id=audit-checkpoint.v1\nkey_fp=") and msg5.endswith("\n")
-              and re.search(r"^seq=5\nwindow_start_ns=-?\d+\nwindow_end_ns=-?\d+\nrow_count=\d+\nsegment_hash=[0-9a-f]{64}\nprev_seal_hash=[0-9a-f]{64}\nseal_hash=[0-9a-f]{64}\nsealed_at_ns=\d+\nsigned_at_ns=\d+\n$", msg5, re.M),
+              and re.search(r"^seq=5\nwindow_start_ns=-?\d+\nwindow_end_ns=-?\d+\nrow_count=\d+\nsegment_hash=[0-9a-f]{64}\nprev_seal_hash=[0-9a-f]{64}\nseal_hash=[0-9a-f]{64}\nsealed_at_ns=\d+\nsigned_at_ns=\d+\nprev_checkpoint_sha256=[0-9a-f]{64}\n$", msg5, re.M),
               "the signed message is the canonical form (lines, order, integer nanoseconds, final newline)", msg5)
         fp = hashlib.sha256(base64.b64decode("".join(PEM1.splitlines()[1:-1]))).hexdigest()[:16]
         check(f"key_fp={fp}" in msg5, "key_fp is the fingerprint of the DER public key (the key service's PEM, hashed here)", fp)
@@ -466,7 +469,7 @@ with tempfile.TemporaryDirectory() as tmp:
             insert(2)
             p = seal_pod(**kw)
             check(int(q("SELECT count() FROM krateo_audit_seal")) == n0 + 1, f"{label}: the seal is committed", p)
-            check(p["rc"] != 0, f"{label}: the Job fails", p["rc"])
+            check(p["rc"] == 0, f"{label}: the Job does NOT fail (the seal committed; the checkpoint is owed and reported, not an alarm)", p["rc"])
             check(expect_reason in p.get("keyinfo", ("", ""))[1] + p.get("store", ("", ""))[1], f"{label}: the log names {expect_reason}", p.get("keyinfo", ("", ""))[1][-200:])
             reason = q("SELECT reason FROM krateo_audit_signer_state ORDER BY at DESC LIMIT 1")
             check(reason == expect_reason, f"{label}: the signer state records {expect_reason}", reason)
@@ -477,7 +480,7 @@ with tempfile.TemporaryDirectory() as tmp:
         p = failing("no key service address", "not_configured", addr="")
         time.sleep(2)
         out, a = verify_pod(grace="1")
-        check(out["rc"] != 0 and st(a) == "signer_not_configured", "a key service that is not configured: signer_not_configured (its own status), and the Job fails", (out["rc"], st(a)))
+        check(out["rc"] == 0 and st(a) == "signer_not_configured", "a key service that is not configured: signer_not_configured (its own status); the verify Job stays green, the Alert and the line say what to configure", (out["rc"], st(a)))
         check(a.get("krateo.audit.signer.reason") == "not_configured", "the line carries the reason", a.get("krateo.audit.signer.reason"))
         check(int(a.get("krateo.audit.checkpoint.owed", "0")) >= 2, "two seals are owed", a.get("krateo.audit.checkpoint.owed"))
         check(q("SELECT count() FROM krateo_audit_checkpoint WHERE kind = 'local' OR signature = ''") == "0", "CONTROL nothing was signed locally or stored unsigned")
@@ -485,7 +488,7 @@ with tempfile.TemporaryDirectory() as tmp:
         p = failing("key service unreachable", "unreachable", addr="http://127.0.0.1:9")
         time.sleep(2)
         out, a = verify_pod(grace="1")
-        check(out["rc"] != 0 and st(a) == "signer_unavailable" and a.get("krateo.audit.signer.reason") == "unreachable", "an unreachable key service: signer_unavailable, reason unreachable", (st(a), a.get("krateo.audit.signer.reason")))
+        check(out["rc"] == 0 and st(a) == "signer_unavailable" and a.get("krateo.audit.signer.reason") == "unreachable", "an unreachable key service: signer_unavailable, reason unreachable", (st(a), a.get("krateo.audit.signer.reason")))
 
         # auth_failed: a token for another audience
         set_token(make_jwt(aud="somewhere-else"))
@@ -500,7 +503,7 @@ with tempfile.TemporaryDirectory() as tmp:
         bao("write", "-f", "transit/keys/edkey", "type=ed25519")
         bao("write", "-f", "transit/keys/expkey", "type=ecdsa-p256", "exportable=true")
         for key, reason in (("edkey", "key_wrong_type"), ("expkey", "key_exportable"), ("nokey", "key_missing")):
-            bao("policy", "write", f"p-{key}", "-", inp=f'path "transit/sign/{key}/*" {{ capabilities = ["update"] }}\npath "transit/keys/{key}" {{ capabilities = ["read"] }}\n')
+            bao("policy", "write", f"p-{key}", "-", inp=f'path "transit/sign/{key}/*" {{ capabilities = ["update"] }}\npath "transit/keys/{key}" {{ capabilities = ["read"] }}\npath "secret/data/{HEADP}" {{ capabilities = ["read", "create", "update"] }}\n')
             bao("write", "auth/kubernetes/role/seal-role", "role_type=jwt", f"bound_audiences={AUD}", "user_claim=sub", "bound_subject=sa-seal", f"token_policies=p-{key}", "token_ttl=5m")
             wipe_work()
             env = {**cp_env(), **bao_env(), "KEY_NAME": key}
@@ -535,7 +538,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
         # ===== 6. the verifier does not need the key service =============================================================
         print("== the verifier detects a rewrite with the key service stopped ==", flush=True)
-        sh("docker", "stop", BAO)
+        sh("docker", "pause", BAO)
         out, a = verify_pod(grace="1")
         check(out["rc"] == 0 and st(a) == "ok", "CONTROL the key service stopped: a clean chain still verifies ok", (out["rc"], st(a)))
         q("CREATE TABLE seal_good AS krateo_audit_seal")
@@ -551,6 +554,183 @@ with tempfile.TemporaryDirectory() as tmp:
         q("TRUNCATE TABLE krateo_audit_worm")
         q("INSERT INTO krateo_audit_worm SELECT * FROM worm_good")
         check(verify_pod(grace="1")[1].get("krateo.audit.status") == "ok", "restored: ok again")
+        sh("docker", "unpause", BAO)
+        # ===== 7. the signed head: the signer signs only what the key service's own record allows =============================
+        print("== the signed head: a deleted or rewritten suffix is never signed, nothing is re-anchored ==", flush=True)
+
+        def head():
+            rc, o, _ = bao("read", "-format=json", f"secret/data/{HEADP}")
+            if rc != 0:
+                return None
+            d = json.loads(o)["data"]
+            return {"seq": int(d["data"]["seq"]), "hash": d["data"]["seal_hash"], "version": d["metadata"]["version"], "digest": d["data"]["cp_digest"],
+                    "anchor": int(d["data"]["anchor_seq"]), "data": d["data"]}
+
+        def snap():
+            for t in ("krateo_audit_worm", "krateo_audit_seal", "krateo_audit_checkpoint", "krateo_audit_signer_state"):
+                q(f"DROP TABLE IF EXISTS snap_{t}")
+                q(f"CREATE TABLE snap_{t} AS {t}")
+                q(f"INSERT INTO snap_{t} SELECT * FROM {t}")
+
+        def restore_all():
+            for t in ("krateo_audit_worm", "krateo_audit_seal", "krateo_audit_checkpoint", "krateo_audit_signer_state"):
+                q(f"TRUNCATE TABLE {t}")
+                q(f"INSERT INTO {t} SELECT * FROM snap_{t}")
+
+        def no_new_signature(h0, label):
+            h1 = head()
+            check(h1 is not None and h1["version"] == h0["version"] and h1["seq"] == h0["seq"], f"{label}: the signed head did not move", (h0["seq"], h1 and h1["seq"]))
+
+        def baseline(label):
+            time.sleep(1.1)
+            insert(1)
+            p = seal_pod(grace="1")
+            check(p["rc"] == 0, f"{label}: a baseline seal and checkpoint", (p["rc"], p.get("store", ("", ""))[1][-200:]))
+            h = head()
+            check(h is not None and h["seq"] == int(q("SELECT max(seal_seq) FROM krateo_audit_seal")), f"{label}: the signed head is the newest seal", h and h["seq"])
+            snap()
+            return h
+
+        # an untouched chain keeps sealing and signing (the control of everything below), and the head is created by the first anchor
+        h = baseline("untouched chain")
+        check(h["anchor"] == 4 and q("SELECT count() FROM krateo_audit_checkpoint WHERE kind = 'anchor'") == "1", "the head's first-checkpoint seq is the one anchor (4)", h["anchor"])
+        k = h["seq"] - 2  # the suffix k..head
+
+        # --- H1: the checkpoints of a suffix are deleted, with NO rewrite: refused, nothing signed, restored from the record where it can be
+        q(f"ALTER TABLE krateo_audit_checkpoint DELETE WHERE seal_seq >= {k} SETTINGS mutations_sync = 2")
+        h0 = head()
+        time.sleep(1.1)
+        p = seal_pod(grace="1")
+        check(p["rc"] != 0 and "checkpoint_removed" in p["seal"][1] + p["store"][1], "H1 a suffix's checkpoints deleted (no rewrite): refused as checkpoint_removed, the Job fails", (p["rc"], p["seal"][1][-200:]))
+        no_new_signature(h0, "H1")
+        check(q("SELECT count() FROM krateo_audit_checkpoint WHERE seal_seq >= " + str(k)) == "0", "H1 nothing was signed or restored over the missing checkpoints")
+        out, a = verify_pod(grace="1")
+        check(out["rc"] != 0 and st(a) == "checkpoint_removed", "H1 the verifier reports checkpoint_removed from the signer state", (out["rc"], st(a)))
+        restore_all()
+        h = head()
+
+        # --- H2: the same suffix deleted AND rewritten consistently (rows and seals): the rewrite is not signed
+        victim = q(f"SELECT row_hash FROM krateo_audit_worm WHERE ingested_at > (SELECT window_start FROM krateo_audit_seal WHERE seal_seq = {h['seq']}) AND ingested_at <= (SELECT window_end FROM krateo_audit_seal WHERE seal_seq = {h['seq']}) ORDER BY row_hash LIMIT 1")
+        check(len(victim) == 64, "H2 (setup) a row in the window of the newest signed seal", victim)
+        rewrite(victim, "rewritten, with its checkpoints deleted")
+        q(f"ALTER TABLE krateo_audit_checkpoint DELETE WHERE seal_seq >= {k} SETTINGS mutations_sync = 2")
+        run = run_step(CH_IMAGE, "verify", {**cp_env(enabled="0"), **ch_env()})
+        a0 = json.loads([l for l in run[1].splitlines() if '"krateo.audit.status"' in l][-1])["attributes"]
+        check(st(a0) == "ok", "H2 CONTROL the rewrite is consistent: the chain alone says ok", st(a0))
+        time.sleep(1.1)
+        p = seal_pod(grace="1")
+        check(p["rc"] != 0 and "head_detached" in p["seal"][1] + p["store"][1], "H2 a deleted suffix, rewritten consistently: head_detached, the Job fails, nothing is signed", (p["rc"], p["seal"][1][-200:]))
+        no_new_signature(h, "H2")
+        check(q("SELECT count() FROM krateo_audit_checkpoint WHERE seal_seq >= " + str(k)) == "0", "H2 no checkpoint was written over the rewrite")
+        out, a = verify_pod(grace="1")
+        check(out["rc"] != 0 and st(a) == "head_detached", "H2 the verifier reports head_detached (without the key service)", (out["rc"], st(a)))
+        check(a.get("krateo.audit.checkpoint.head_checked") == "no", "H2 and says the head was not checked against the key service", a.get("krateo.audit.checkpoint.head_checked"))
+        out, a = verify_pod(grace="1", crosscheck=True)
+        check(out["rc"] != 0 and st(a) == "head_regression" and a.get("krateo.audit.checkpoint.head_checked") == "yes", "H2 with the verify role: head_regression against the key service's head", (out["rc"], st(a)))
+        restore_all()
+
+        # --- H3: the checkpoint table is truncated after a consistent rewrite: not re-anchored
+        rewrite(victim, "rewritten, then the checkpoint table truncated")
+        q("TRUNCATE TABLE krateo_audit_checkpoint")
+        time.sleep(1.1)
+        p = seal_pod(grace="1")
+        check(p["rc"] != 0 and "head_detached" in p["seal"][1] + p["store"][1], "H3 truncated checkpoints after a rewrite: head_detached, the Job fails", (p["rc"], p["seal"][1][-200:]))
+        check(q("SELECT count() FROM krateo_audit_checkpoint") == "0", "H3 NO anchor was written over the rewritten chain")
+        no_new_signature(h, "H3")
+        restore_all()
+        # control: truncated, no rewrite: still no anchor
+        q("TRUNCATE TABLE krateo_audit_checkpoint")
+        time.sleep(1.1)
+        p = seal_pod(grace="1")
+        check(p["rc"] != 0 and "checkpoint_removed" in p["seal"][1] + p["store"][1] and q("SELECT count() FROM krateo_audit_checkpoint WHERE kind = 'anchor'") == "0",
+              "H3 CONTROL truncated without a rewrite: checkpoint_removed, and still no anchor", (p["rc"], p["seal"][1][-200:]))
+        restore_all()
+        h = head()
+
+        # --- H7: the newest seal and its checkpoint deleted: a clean shorter chain; only the head says it is shorter
+        q(f"ALTER TABLE krateo_audit_checkpoint DELETE WHERE seal_seq = {h['seq']} SETTINGS mutations_sync = 2")
+        q(f"ALTER TABLE krateo_audit_seal DELETE WHERE seal_seq = {h['seq']} SETTINGS mutations_sync = 2")
+        q(f"ALTER TABLE krateo_audit_worm DELETE WHERE ingested_at > (SELECT window_end FROM snap_krateo_audit_seal WHERE seal_seq = {h['seq'] - 1}) SETTINGS mutations_sync = 2")
+        out, a = verify_pod(grace="1")
+        check(out["rc"] == 0 and st(a) == "ok" and a.get("krateo.audit.checkpoint.head_checked") == "no", "H7 without the key service the shorter chain is ok, and the line says the head was NOT checked", (st(a), a.get("krateo.audit.checkpoint.head_checked")))
+        out, a = verify_pod(grace="1", crosscheck=True)
+        check(out["rc"] != 0 and st(a) == "head_regression" and a.get("krateo.audit.checkpoint.head_seq") == str(h["seq"]), "H7 with the verify role: head_regression", (out["rc"], st(a), a.get("krateo.audit.checkpoint.head_seq")))
+        restore_all()
+        check(verify_pod(grace="1", crosscheck=True)[1].get("krateo.audit.status") == "ok", "H7 CONTROL restored, with the cross-check: ok")
+
+        # --- H8: a stored key id that is not in the form the sealer writes is never used as a path
+        q("INSERT INTO krateo_audit_checkpoint SELECT seal_seq, kind, '../work/svc/audit-checkpoint.v1', key_fp, signed_at, prev_digest, message, signature FROM krateo_audit_checkpoint WHERE seal_seq = 2 OR kind = 'anchor' LIMIT 1")
+        out, a = verify_pod(grace="1")
+        check(out["rc"] != 0 and st(a) in ("checkpoint_invalid", "checkpoint_gap"), "H8 a key id with a path in it is a tamper-class status", (out["rc"], st(a)))
+        q("TRUNCATE TABLE krateo_audit_checkpoint"); q("INSERT INTO krateo_audit_checkpoint SELECT * FROM snap_krateo_audit_checkpoint")
+        q("INSERT INTO krateo_audit_checkpoint SELECT seal_seq, kind, concat('a', char(9), 'b'), key_fp, signed_at, prev_digest, message, signature FROM krateo_audit_checkpoint WHERE kind = 'anchor' LIMIT 1")
+        out, a = verify_pod(grace="1")
+        check(out["rc"] != 0 and st(a) in ("checkpoint_invalid", "checkpoint_gap"), "H8 a key id holding a tab is a tamper-class status, not a shifted field", (out["rc"], st(a)))
+        restore_all()
+        check(verify_pod(grace="1")[1].get("krateo.audit.status") == "ok", "H8 CONTROL restored: ok")
+
+        # --- H4: sealed_at edited to now on seals the signer has not signed: never `live`
+        for _ in range(2):
+            time.sleep(1.1)
+            insert(1)
+            seal_pod(addr="")
+        q("ALTER TABLE krateo_audit_seal UPDATE sealed_at = now64(9) WHERE seal_seq > " + str(h["seq"]) + " SETTINGS mutations_sync = 2")
+        time.sleep(1.1)
+        p = seal_pod(grace="3600")
+        check(p["rc"] == 0, "H4 the unsigned seals are signed, in order", (p["rc"], p.get("store", ("", ""))[1][-200:]))
+        kinds = q(f"SELECT arrayStringConcat(groupArray(kind), ',') FROM (SELECT kind FROM krateo_audit_checkpoint WHERE seal_seq > {h['seq']} ORDER BY seal_seq)")
+        check(kinds and "live" not in kinds.split(",")[:-1] and kinds.split(",")[0] == "late", "H4 sealed_at set to now does not make them live: only the head decides", kinds)
+        h = head()
+        snap()
+
+        # --- H5: two seal pods that read the same head: exactly one advances it
+        print("== two seal pods race ==", flush=True)
+        for d in ("work", "work2"):
+            (tmp / d).mkdir(exist_ok=True)
+            (tmp / d).chmod(0o777)
+        sh("docker", "run", "--rm", "-v", f"{tmp}:/t", "--entrypoint", "sh", SSL_IMAGE, "-c", "rm -rf /t/work2/* /t/work2/.[!.]*", check=False)
+        wipe_work()
+        time.sleep(1.1)
+        insert(1)
+        env = {**cp_env(grace="1"), **bao_env()}
+        rA = run_step(BAO_IMAGE, "keyinfo", env, [TOK], work="work")
+        sh("docker", "run", "--rm", "-v", f"{tmp}:/t", "--entrypoint", "sh", SSL_IMAGE, "-c", "cp -a /t/work/. /t/work2/", check=False)
+        rs = run_step(CH_IMAGE, "seal", {**cp_env(grace="1"), **ch_env(), "LAG_SECONDS": "0"}, work="work")
+        sh("docker", "run", "--rm", "-v", f"{tmp}:/t", "--entrypoint", "sh", SSL_IMAGE, "-c", "cp -a /t/work/. /t/work2/", check=False)
+        sA = run_step(BAO_IMAGE, "sign", env, [TOK], work="work")
+        sB = run_step(BAO_IMAGE, "sign", env, [TOK], work="work2")
+        check("signed seal" in sA[1] and "head_race" not in sA[1], "H5 the first pod signs and advances the head", sA[1][-300:])
+        check("head_race" in sB[1] and "signed seal" not in sB[1], "H5 the second pod, with the head it read, loses the check-and-set and signs nothing it can use", sB[1][-300:])
+        for w in ("work", "work2"):
+            run_step(SSL_IMAGE, "check", cp_env(grace="1"), [KEYS], network=False, work=w)
+        rcA = run_step(CH_IMAGE, "store", {**cp_env(grace="1"), **ch_env()}, work="work")
+        rcB = run_step(CH_IMAGE, "store", {**cp_env(grace="1"), **ch_env()}, work="work2")
+        newest = int(q("SELECT max(seal_seq) FROM krateo_audit_seal"))
+        check(q(f"SELECT count() FROM krateo_audit_checkpoint WHERE seal_seq = {newest}") == "1", "H5 exactly one checkpoint exists for the seal both pods signed", q(f"SELECT count() FROM krateo_audit_checkpoint WHERE seal_seq = {newest}"))
+        check(rcA[0] == 0 and rcB[0] != 0, "H5 the winner's Job passes, the loser's fails (head_race)", (rcA[0], rcB[0], rcB[1][-200:]))
+        check(head()["seq"] == newest and head()["version"] == h["version"] + 1, "H5 the head advanced exactly once", (head()["seq"], head()["version"], h["version"]))
+        snap()
+        h = head()
+
+        # --- H6: the head record is gone while checkpoints exist: reported, not silently re-anchored; recovery is a deliberate act
+        bao("kv", "metadata", "delete", "-mount=secret", HEADP)
+        check(head() is None, "H6 (setup) the head record is deleted from the key service")
+        time.sleep(1.1)
+        p = seal_pod(grace="1")
+        check(p["rc"] != 0 and "head_missing" in p["seal"][1] + p["store"][1], "H6 head missing while checkpoints exist: head_missing, the Job fails", (p["rc"], p["seal"][1][-200:]))
+        check(q("SELECT count() FROM krateo_audit_checkpoint WHERE kind = 'anchor'") == "1" and head() is None, "H6 nothing was anchored or signed, and no head was invented")
+        out, a = verify_pod(grace="1", crosscheck=True)
+        check(out["rc"] != 0 and st(a) == "head_missing", "H6 the verifier reports head_missing", (out["rc"], st(a)))
+        # the operator's recovery, as the README writes it: restore the record from a checkpoint they have verified
+        s_ = q("SELECT max(seal_seq) FROM krateo_audit_checkpoint")
+        sh_ = q(f"SELECT seal_hash FROM krateo_audit_seal WHERE seal_seq = {s_}")
+        dg_ = q(f"SELECT lower(hex(SHA256(message))) FROM krateo_audit_checkpoint WHERE seal_seq = {s_} LIMIT 1")
+        rc, o, e = bao("kv", "put", "-mount=secret", "-cas=0", HEADP, f"seq={s_}", f"seal_hash={sh_}", f"cp_digest={dg_}", "anchor_seq=4", f"key_id={KEY}.v3", "at=0")
+        check(head() is not None and head()["seq"] == int(s_), "H6 the operator restores the head by hand", (rc, o, e))
+        time.sleep(1.1)
+        insert(1)
+        p = seal_pod(grace="1")
+        check(p["rc"] == 0 and head()["seq"] == int(q("SELECT max(seal_seq) FROM krateo_audit_seal")), "H6 after the deliberate recovery, signing resumes", (p["rc"], p["store"][1][-200:] if "store" in p else p))
     finally:
         if "--keep" not in sys.argv:
             cleanup()

@@ -21,7 +21,7 @@ spec:
   displayName: "Audit chain failed verification"
   # the audit chain failed its integrity check, so the log may have been tampered with.
   severity: Critical
-  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') != 'ok'" $verifier | quote }}
+  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('tampered', 'unprotected', 'unsealed', 'stale')" $verifier | quote }}
   threshold: 1
   thresholdType: above
   interval: 1h
@@ -38,7 +38,7 @@ spec:
   displayName: "Audit chain not verified this hour"
   # the chain has gone an hour unverified, which is not the same as shown broken.
   severity: High
-  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') = 'ok'" $verifier | quote }}
+  where: {{ printf "%s" $verifier | quote }}
   threshold: 1
   thresholdType: below
   interval: 1h
@@ -54,14 +54,14 @@ metadata:
   labels:
     {{- include "krateo-audit-worm.labels" . | nindent 4 }}
 spec:
-  displayName: "Audit checkpoint invalid or no longer matching its seal"
-  # a signed checkpoint does not verify or no longer describes its seal: the chain may have been rewritten.
+  displayName: "Audit checkpoint invalid, missing or contradicting the signed head"
+  # a signed checkpoint does not verify, no longer describes its seal, is gone, or contradicts the last signed head: the chain may have been rewritten.
   severity: Critical
-  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('checkpoint_invalid', 'checkpoint_mismatch', 'checkpoint_gap', 'checkpoint_key_changed')" $verifier | quote }}
+  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('checkpoint_invalid', 'checkpoint_mismatch', 'checkpoint_gap', 'checkpoint_key_changed', 'checkpoint_missing', 'head_regression', 'head_missing', 'head_detached', 'checkpoint_removed')" $verifier | quote }}
   threshold: 1
   thresholdType: above
   interval: 1h
-  description: "A signed checkpoint of the audit log is invalid, does not match its seal, is missing from the chain, or its key was changed."
+  description: "A signed checkpoint of the audit log is invalid, does not match its seal, has been removed, or contradicts the last signed head: the log may have been tampered with."
 ---
 apiVersion: observability.krateo.io/v1alpha1
 kind: Alert
@@ -88,14 +88,14 @@ metadata:
   labels:
     {{- include "krateo-audit-worm.labels" . | nindent 4 }}
 spec:
-  displayName: "Audit checkpoints owed: the key service cannot sign"
-  # seals are not being signed, because the key service is not configured, not reachable, or refuses the job: the log is sealed but not yet signed.
+  displayName: "Audit seals not being signed: the key service is not configured or not available"
+  # seals are not being signed, because the key service is not configured, not reachable, or refuses the job: the log is sealed but not yet signed. Not a sign of tampering.
   severity: High
-  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('signer_not_configured', 'signer_unavailable', 'checkpoint_missing')" $verifier | quote }}
+  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('signer_not_configured', 'signer_unavailable')" $verifier | quote }}
   threshold: 1
   thresholdType: above
   interval: 1h
-  description: "Audit seals are waiting for a signed checkpoint: the key service is not configured, is unreachable, or refuses the signing job."
+  description: "Audit seals are waiting for a signed checkpoint: set checkpoint.signer.transit (address, key, roles), or restore the key service. This is not a sign of tampering; the owed seals are signed when it works."
 ---
 apiVersion: observability.krateo.io/v1alpha1
 kind: Alert

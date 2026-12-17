@@ -83,8 +83,8 @@ From 0.1.4 the chart ships two, both on the verifier's line (0.2.0 adds four for
 
 | Alert | Severity | Fires when | Means |
 |---|---|---|---|
-| `krateo-audit-worm-chain-not-ok` | Critical | A run reports a status other than `ok` | The chain is damaged or sealing stopped |
-| `krateo-audit-worm-verifier-silent` | High | An hour has no `ok` line | **Unverified, not tampered.** The verifier stopped or timed out |
+| `krateo-audit-worm-chain-not-ok` | Critical | A run reports `tampered`, `unprotected`, `unsealed` or `stale` | The chain is damaged or sealing stopped |
+| `krateo-audit-worm-verifier-silent` | High | An hour has no verifier line at all (from 0.2.0; before, no `ok` line) | **Unverified, not tampered.** The verifier stopped or timed out |
 
 From 0.1.14 each carries `spec.severity`, which incidents copy; it needs alert-provider-crd 0.2.94 or later.
 `helm unittest` fails if an Alert of this chart has none.
@@ -101,18 +101,19 @@ private key never enters the database or the cluster. The rewritten chain still 
 then no longer matches its seal: `checkpoint_mismatch`.
 
 Nothing is ever signed locally. With no key service configured, or one that is unreachable or refuses the job, the seal still
-happens, the checkpoint is **owed**, the seal Job fails with the reason, and after `checkpoint.graceSeconds` the verifier reports
-it and the alerts fire; the owed checkpoints are signed when the service is back, marked `kind=late`.
+happens, the checkpoint is **owed**, the seal Job stays green and logs the reason once, and after `checkpoint.graceSeconds` the verifier
+reports it (`signer_not_configured`, `signer_unavailable`) and its own, lower, Alert fires; the owed checkpoints are signed when the
+service is back, marked `kind=late`. The tamper-class reasons (below) are different: they fail the Job.
 
 ### The seal pod: five steps, each holding only what it needs
 
 | step | image | holds | does |
 |---|---|---|---|
-| `keyinfo` | `images.keyService` | the pod's service-account token | logs in, checks the key and the token's capabilities (the preflight), reads the key's latest version and public key |
-| `seal` | ClickHouse client | sealer credentials | the seal as before, then the messages to sign |
-| `sign` | `images.keyService` | the token | signs each message with the key version `keyinfo` read |
+| `keyinfo` | `images.keyService` | the pod's service-account token | logs in, checks the key and the token's capabilities (the preflight), reads the key's latest version and public key, and the signed head |
+| `seal` | ClickHouse client | sealer credentials | the seal as before, then decides from the signed head what may be signed, and builds the messages |
+| `sign` | `images.keyService` | the token | signs each message with the key version `keyinfo` read, and advances the signed head by check-and-set after each |
 | `check` | `images.openssl` | nothing | checks each signature against the **pinned** public key before anything is stored |
-| `store` | ClickHouse client | sealer credentials | stores the checkpoints, records the signer's state, fails the Job when one is owed |
+| `store` | ClickHouse client | sealer credentials | stores the checkpoints, records the signer's state, fails the Job only for a tamper-class reason |
 
 The steps hand each other files through an in-memory volume (`workVolume`). A step that talks to the key service never fails the
 pod itself (it records why in `work/<step>.status`), so a key service problem can never block a seal: `store` decides the exit
@@ -141,9 +142,13 @@ pinned in `checkpoint.publicKeys`. `crosscheck` only compares those pins with th
     seal_hash=<64 hex>
     sealed_at_ns=<Unix nanoseconds>
     signed_at_ns=<Unix nanoseconds>
+    prev_checkpoint_sha256=<64 hex: sha256 of the previous checkpoint's message; zeros for the first>
 
-`kind=late` is a checkpoint signed more than `graceSeconds` after its seal (back-filled after an outage); `anchor` is the one
-checkpoint written for a chain that existed before 0.2.0 (below). The table `krateo_audit_checkpoint` holds, per checkpoint, this
+`kind` is decided by the signed head (below), never by a time stored in the database: `live` is only the seal the very run that
+sealed it signs, as the next one after the head; every other seal above the head is `late`; `anchor` is the one first checkpoint, written
+only when the key service holds no head at all. `prev_checkpoint_sha256` chains the messages: a checkpoint removed or replaced in the
+middle breaks the chain, offline, with nothing but the stored messages (the digest is over the message, which is what is signed, not the
+signature, which is not deterministic). The table `krateo_audit_checkpoint` holds, per checkpoint, this
 exact message and the signature as the key service returned it (`vault:v<N>:<base64 of a DER ECDSA signature>`). Each stored checkpoint
 is also a log line (`event.name=krateo.audit.checkpoint`), and each seal a line at seal time (`krateo.audit.seal`), in the
 telemetry pipeline: a second copy, in a second trust domain when the collector also exports logs elsewhere.
@@ -159,30 +164,69 @@ then recompute `seal_hash = sha256(segment_hash ‖ prev_seal_hash)` (the two 64
 check each `prev_seal_hash` against the previous message down to `sha256("krateo-audit-genesis")`. A signature made by v1 does not
 verify with v2's public key, and a flipped byte of the message does not verify at all.
 
+### The signed head: what the signer remembers outside the database
+
+Which seals are signed cannot be decided from the database: whoever can write it can delete checkpoint rows, rewrite the chain to match,
+and have the signer sign the rewrite as "not yet signed". So the key service keeps a **signed head**, a small versioned record
+(its key-value engine, version 2, at `checkpoint.signer.transit.head`): the last seal signed, its seal hash, a digest of its checkpoint's
+message, the seal number of the first checkpoint, and that checkpoint (message and signature). The rules, in the seal pod:
+
+- Seals at or below the head are **never signed again**. Seal `head` must still have the head's seal hash (otherwise `head_detached`: the chain
+  is no longer the one that was signed) and every seal from the first checkpoint to the head must still have its checkpoint (otherwise
+  `checkpoint_removed`); the head's own checkpoint is restored from the head record if its row is gone. Either way nothing is signed.
+- Seals above the head are signed in order; the head is advanced after each signature with a check-and-set write, so two pods that read the same
+  head cannot both advance it: the loser throws its signature away (`head_race`).
+- An anchor is written only when the key service has **no head at all** (the first run on that path), the database has no checkpoint, and the
+  whole chain verifies. A head that is gone while checkpoints exist is `head_missing`: nothing is signed, nothing is anchored.
+- A back-fill (`late`) needs the whole chain to verify first, and each seal is attached to the previous one by the hash chain and to the head.
+
+The verifier, when it has a verify role, also reads the head and says `head_regression` if the database holds less than the head says was
+signed (a shorter chain, a different seal, a missing checkpoint); without the role the line says `head_checked=no`.
+
+**Recovery is a deliberate act.** If the head is lost or has to move back (the key service was restored from an old backup, or a crash left
+the database without checkpoints the head had already passed), an operator writes it by hand, after checking the chain and the checkpoints
+against a copy they trust, and the write is a new version in the key service's own history:
+
+    bao kv put -mount=<head.mountPath> -cas=<current version, 0 if none> <head.path> seq=<last seal whose checkpoint you trust> \
+      seal_hash=<its seal_hash> cp_digest=<sha256 of its checkpoint message: SELECT lower(hex(SHA256(message))) FROM krateo_audit_checkpoint WHERE seal_seq = <seq>> \
+      anchor_seq=<seal number of the first checkpoint> key_id=<its key id> at=0
+
+Seals above that seq are then signed again, marked `late`.
+
 ### Statuses
 
-`krateo.audit.status` on the verifier's line; each fails the Job.
+`krateo.audit.status` on the verifier's line. The first group is tamper-class: it fails the Job, fires the Critical Alerts, and means the
+chain or what protects it is not what was signed. The second is configuration or availability: the verify Job stays green (the chain and every
+checkpoint that exists verify; what is missing is the key service), the line says what is owed and why, and its own Alert fires.
 
 | status | means |
 |---|---|
 | `checkpoint_mismatch` | a valid signature over a seal that is no longer the one that was signed: the chain was rewritten, consistently |
-| `checkpoint_invalid` | a signature that does not verify, a key past its `validUntil`, a message that is not the signed one, or checkpoints that could not be checked |
-| `checkpoint_key_changed` | a pinned public key is not the key service's copy of that version (needs `auth.verifyRole`) |
-| `checkpoint_gap` | a seal with no checkpoint below one that has one; a checkpoint for a seal the chain no longer has (the newest seals were deleted); two anchors |
-| `checkpoint_key_unpinned` | a checkpoint names a key version not in `checkpoint.publicKeys` (usually a rotation): pin it |
-| `signer_not_configured` | seals past `graceSeconds` have no checkpoint and no key service is configured |
-| `signer_unavailable` | the same, and the key service said no: `krateo.audit.signer.reason` is `unreachable`, `sealed`, `auth_failed`, `policy_denied`, `key_missing`, `key_wrong_type`, `key_exportable`, `wrong_version`, `signature_invalid` or `request_refused` |
-| `checkpoint_missing` | the same, with no signer failure recorded (the checkpoint step is not running) |
+| `checkpoint_invalid` | a signature that does not verify, a key past its `validUntil`, a message that is not the signed one, a key id or kind not in the form the sealer writes, or checkpoints that could not be checked |
+| `checkpoint_key_changed` | a pinned public key is not the key service's copy of that version (needs `auth.verifyRole`), or a signature the pinned key does not verify at seal time |
+| `head_regression` | the key service's signed head is ahead of, or different from, what the database holds (needs `auth.verifyRole`) |
+| `checkpoint_gap` | a seal with no checkpoint below one that has one; a checkpoint for a seal the chain no longer has; two anchors; a checkpoint that does not carry the digest of the one before it |
+| `head_missing` | checkpoints exist and the key service holds no signed head: nothing is signed or anchored until an operator restores it |
+| `head_detached` | the seal the head says was signed last is not in the chain any more, or has another hash: nothing is signed |
+| `checkpoint_removed` | checkpoints below the signed head are gone from the database: nothing is signed |
+| `checkpoint_missing` | seals past `graceSeconds` have no checkpoint, and no signer failure is recorded (the checkpoint step is not running), or the chain was not endorsed |
+| `checkpoint_key_unpinned` | a checkpoint names a key version not in `checkpoint.publicKeys` (usually a rotation): pin it. Fails the Job: it cannot be verified yet |
+| `signer_not_configured` | seals past `graceSeconds` have no checkpoint and no key service is configured: **set `checkpoint.signer.transit` (address, key, roles, audience)**. Green Job |
+| `signer_unavailable` | the same, and the key service said no: `krateo.audit.signer.reason` is `unreachable`, `sealed`, `auth_failed`, `policy_denied`, `key_missing`, `key_wrong_type`, `key_exportable`, `wrong_version` or `request_refused`. Green Job |
 
-Precedence: `tampered`, `checkpoint_mismatch`, `checkpoint_invalid`, `checkpoint_key_changed`, `checkpoint_gap`, `unprotected`,
-`unsealed`, `checkpoint_key_unpinned`, `signer_not_configured`, `signer_unavailable`, `checkpoint_missing`, `stale`, `ok`. A seal younger
-than the grace without a checkpoint is `pending` (`krateo.audit.checkpoint.pending`) and fails nothing.
+Precedence: `tampered`, `checkpoint_mismatch`, `checkpoint_invalid`, `checkpoint_key_changed`, `head_regression`, `checkpoint_gap`, `head_missing`,
+`head_detached`, `checkpoint_removed`, `unprotected`, `unsealed`, `checkpoint_key_unpinned`, `signer_not_configured`, `signer_unavailable`,
+`checkpoint_missing`, `stale`, `ok`. A seal younger than the grace without a checkpoint is `pending` (`krateo.audit.checkpoint.pending`) and fails
+nothing. The seal Job itself fails only for the tamper-class reasons (`head_missing`, `head_detached`, `checkpoint_removed`, `anchor_refused`,
+`backfill_refused`, `signature_invalid`, `head_race`); a key service that is not configured or not reachable leaves it green, because the seal
+committed, and logs the reason once when it changes. A default install is therefore quiet in the seal Jobs and the verify Jobs, and says what to
+configure in one place: the `signer-unavailable` Alert and the status line.
 
 The line also carries the status surface a page or a report can read without parsing job logs: `last_seal_at`,
 `checkpoint.signed` (`yes`, `no`, `disabled`), `checkpoint.key_ids`, `checkpoint.head_key_id`, `checkpoint.last_at`,
 `checkpoint.owed`, `checkpoint.owed_oldest_age_seconds`, `checkpoint.pending`, `checkpoint.invalid`, `checkpoint.mismatched`,
-`checkpoint.unpinned`, `checkpoint.late_seals`, `signer.reason`, and the declared labels `location.database`,
-`location.key_service` (`status.labels`, shown as given and never verified). The newest line, as columns:
+`checkpoint.unpinned`, `checkpoint.late_seals`, `checkpoint.head_checked`, `checkpoint.head_seq`, `signer.reason`, and the declared labels
+`location.database`, `location.key_service` (`status.labels`, shown as given and never verified). The newest line, as columns:
 
     SELECT
       JSONExtractString(Body, 'attributes', 'krateo.audit.status')                AS status,
@@ -200,10 +244,11 @@ A record older than `verify.staleAfterSeconds` is itself a finding (the verifier
 
 ### Alerts for checkpoints
 
-`checkpoint-invalid` (Critical: invalid, mismatch, gap, key changed), `checkpoint-key-unpinned` (High), `signer-unavailable` (High:
-`signer_not_configured`, `signer_unavailable`, `checkpoint_missing`) and `checkpoint-late` (Medium: a checkpoint was signed late, after an
-outage). `chain-not-ok` still fires on every status other than `ok`, so a checkpoint failure raises it as well. They exist only
-with `checkpoint.enabled`.
+`checkpoint-invalid` (Critical, tamper wording: `checkpoint_invalid`, `checkpoint_mismatch`, `checkpoint_gap`, `checkpoint_key_changed`,
+`checkpoint_missing`, `head_regression`, `head_missing`, `head_detached`, `checkpoint_removed`), `checkpoint-key-unpinned` (High),
+`signer-unavailable` (High, and not a sign of tampering: `signer_not_configured`, `signer_unavailable`; the text says what to configure) and
+`checkpoint-late` (Medium: a checkpoint was signed late, after an outage). `chain-not-ok` (Critical) is the chain's own: `tampered`,
+`unprotected`, `unsealed`, `stale`; a missing key service never fires it. They exist only with `checkpoint.enabled`.
 
 ### What the operator creates in the key service
 
@@ -214,14 +259,18 @@ for OpenBao or any Vault-compatible service; the names are the values):
 2. The key, an ECDSA P-256 key that **cannot be exported**:
    `bao write -f transit/keys/<keyName> type=ecdsa-p256 exportable=false allow_plaintext_backup=false`. The preflight refuses any other type,
    and an exportable key (`key_exportable`), because its private half could leave the service. Reading the public key needs no export.
-3. The policy of the seal job, and nothing else (it cannot export, rotate, trim, or reach another key):
+3. The policy of the seal job, and nothing else (it cannot export, rotate, trim, or reach another key). The last path is the signed head, in the
+   key-value engine (version 2, mounted at `checkpoint.signer.transit.head.mountPath`, `secret` by default; its `data/` path):
 
        path "transit/sign/<keyName>"   { capabilities = ["update"] }
        path "transit/sign/<keyName>/*" { capabilities = ["update"] }
        path "transit/keys/<keyName>"   { capabilities = ["read"] }
+       path "<head mount>/data/<head path>" { capabilities = ["read", "create", "update"] }
 
-4. Optionally the verifier's policy, which only lets it compare its pinned keys with the service's:
-   `path "transit/keys/<keyName>" { capabilities = ["read"] }`.
+4. Optionally the verifier's policy, which only lets it compare its pinned keys and the signed head with the service's:
+
+       path "transit/keys/<keyName>"   { capabilities = ["read"] }
+       path "<head mount>/data/<head path>" { capabilities = ["read"] }
 5. The Kubernetes auth method, enabled and configured (its `kubernetes_host`, CA and a reviewer identity with TokenReview rights), and one
    role per job. Do not set `token_no_default_policy` (the preflight reads the token's capabilities, which the default policy allows):
 
@@ -236,7 +285,7 @@ version's PEM, and each goes in `checkpoint.publicKeys` as `{keyId: "<keyName>.v
 
 If something above is missing, the seal Job's `keyinfo` step names the first missing one: `not_configured` (no address or key name),
 `unreachable`, `sealed`, `auth_failed` (the login was refused: role, bound service account, namespace or audience), `policy_denied`
-(naming the path that lacks the capability), `key_missing`, `key_wrong_type`, `key_exportable`.
+(naming the path that lacks the capability, the signed head's included), `key_missing`, `key_wrong_type`, `key_exportable`.
 
 ### Rotation
 
@@ -248,17 +297,31 @@ invalid. Never trim a key version that has live checkpoints you still want to ve
 
 ### Upgrading from 0.1.x
 
-The first run that can sign, finding seals but no checkpoint, recomputes the **whole** chain (the verifier's own check, and every
-row against its `row_hash`) and, only if it is clean, writes **one** signed `kind=anchor` checkpoint over the head. A checkpoint vouches
-for every seal below it through the hash chain, so the older seals need none of their own. If the chain does not verify, no anchor is written
-(`anchor_refused`, the Job fails, every run until it is dealt with): the history is never endorsed. A fresh install anchors its first seal
-the same way. Deleting the anchor later leaves seals with no checkpoint below ones that have one: `checkpoint_gap`.
+The first run on a key service path that holds **no signed head**, finding seals but no checkpoint row, recomputes the **whole** chain (the
+verifier's own check, and every row against its `row_hash`) and, only if it is clean, writes **one** signed `kind=anchor` checkpoint over the
+head and creates the signed head. A checkpoint vouches for every seal below it through the hash chain, so the older seals need none of their
+own. If the chain does not verify, no anchor is written (`anchor_refused`, the Job fails, every run until it is dealt with): the history is never
+endorsed. A fresh install anchors its first seal the same way. An anchor is never decided from the database again: an existing head with an empty
+checkpoint table is `checkpoint_removed` or `head_detached`, not a reason to anchor.
 
-**Honest limits.** A checkpoint attests the chain as of the moment it was signed: a rewrite made before the anchor, or *during* a key
-service outage and before the back-fill, is signed as it stands (the late checkpoint says it is late, and the seal-time log line is a second
-witness). A database writer who deletes **every** checkpoint, the anchor and the stored log lines, with no object store holding a copy, returns
-the database to the state before checkpoints; this chart does not hold a second copy outside the database and the telemetry pipeline.
-Nothing here protects against someone who controls the key service or the pinned-keys ConfigMap.
+### What this guarantees, and what it does not
+
+- **A database writer** (the three audit tables, the checkpoint table, the signer-state table; nothing in the key service or the cluster) can
+  no longer get a rewrite signed by deleting checkpoints: the signer signs only seals above the head the key service holds, refuses to sign if
+  the chain no longer holds the seal that was last signed or if checkpoints below the head are missing, and never anchors again. A consistent
+  rewrite of anything at or below the head is `checkpoint_mismatch` (the verifier, with no key service) or `head_detached`. What such a writer
+  can still do: rewrite seals **above** the head, that were never signed (the chain cannot know they were different); delete or rewrite rows before
+  they are sealed; stop the signer from signing by emptying what it needs (the seal Job then fails with the reason); and erase the signer-state
+  row and the log lines (the missing checkpoints still show as `checkpoint_missing` past the grace).
+- **Whoever controls the key service** can sign anything, rewrite or delete the signed head, and trim old key versions. **Whoever can edit
+  the pinned-keys ConfigMap**, or the CronJobs and their scripts, can make the verifier trust a key of their own. Neither is a database writer.
+- **The head itself.** The head is one record in one key service. If it is lost or rolled back (a restore from an old backup), the chart refuses
+  to sign until an operator restores it by hand (above); it cannot tell a rollback from a lawful restore. A second copy of every checkpoint outside
+  the database and the key service, in a locked object store, is what covers the loss or rollback of the head itself; this chart does not hold it
+  yet, and until it does the head and the log lines are the only copies.
+- A checkpoint attests the chain as of the moment it was signed: a rewrite made before the anchor, or above the head during an outage and before the
+  back-fill, is signed as it stands (the late checkpoint says it is late, and `sealed_at`, which the seal hash does not cover, is **not** used
+  to decide anything about signing; it still feeds `pending` and `stale`).
 
 ## When the seal chain is dropped
 
@@ -287,7 +350,11 @@ OpenBao dev server with a Transit engine and a real ClickHouse: a signature made
 `checkpoint_mismatch`; a missing, an invalid, a gapped and an unpinned checkpoint each have their own status; a key service not
 configured, unreachable, refusing a token or a role, or holding a key of the wrong type or an exportable one, never blocks a seal and
 is named; the owed checkpoints are back-filled as late, and not over a chain that does not verify; the anchor is written once on a
-clean chain and refused on a dirty one; and the verifier catches a rewrite with the key service stopped. The login there goes through the
+clean chain and refused on a dirty one; and the verifier catches a rewrite with the key service stopped. It also holds the signed head: a suffix's checkpoints
+deleted, with and without a consistent rewrite of the suffix, is refused (`checkpoint_removed`, `head_detached`) and nothing is signed;
+a truncated checkpoint table is never re-anchored; `sealed_at` set to now does not make a seal `live`; two pods that read the same head
+advance it exactly once; a head that is gone while checkpoints exist is `head_missing` until the operator restores it by hand; and the verifier
+with a verify role reports `head_regression`. `tests/schema-sparse.py` validates sparse documents against the schema. The login there goes through the
 same request as the Kubernetes method, with the JWT method mounted at that path; `tests/e2e-kind.sh` proves the Kubernetes method itself.
 `tests/render-isolation.py` holds the credential split of each step.
 

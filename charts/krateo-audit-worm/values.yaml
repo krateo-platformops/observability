@@ -79,6 +79,13 @@ checkpoint:
       keyName: ""
       # Sent as X-Vault-Namespace when the service uses namespaces.
       namespace: ""
+      # The SIGNED HEAD: a small record in the key service's versioned key-value engine (version 2) that the signing step reads before it signs and
+      # advances with a check-and-set write after each signature: the last seal signed, its seal hash, a digest of its checkpoint message, the first
+      # checkpoint's seal number and that checkpoint itself. It is what stops the signer from signing again, or anchoring again, what the
+      # database only SAYS is unsigned. Use a path of its own per install: two installs on one path would fight over it.
+      head:
+        mountPath: secret
+        path: audit-worm/head
       auth:
         # The Kubernetes auth method's mount; the role the seal job logs in as; the role the verifier logs in as (optional: it only
         # lets the verifier compare its pinned public keys with the service's); the audience of the projected service-account token.

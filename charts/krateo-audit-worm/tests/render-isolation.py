@@ -55,6 +55,9 @@ def violations(pod, expect):
     """expect: container name -> (image, role) where role is 'token', 'db' or 'none'. Returns the broken rules."""
     bad = []
     containers = {c["name"]: c for c in pod.get("initContainers", []) + pod["containers"]}
+    secret_volumes = [v["name"] for v in pod.get("volumes", []) if "secret" in v or any("secret" in src for src in (v.get("projected") or {}).get("sources", []))]
+    if secret_volumes:
+        bad.append(f"Secret volumes {secret_volumes}: a credential mounted as a file is not in the env check")
     if set(containers) != set(expect):
         bad.append(f"containers are {sorted(containers)}, want {sorted(expect)}")
     for name, (image, role) in expect.items():
@@ -63,6 +66,8 @@ def violations(pod, expect):
             continue
         if c["image"] != image:
             bad.append(f"{name}: image {c['image']}, want {image}")
+        if c.get("envFrom"):
+            bad.append(f"{name}: envFrom ({c['envFrom']}) can carry a credential the env check does not see")
         db = {"CH_USER", "CH_PASSWORD"} & env_names(c)
         bao = {n for n in env_names(c) if n.startswith("BAO_") or n in ("JWT_FILE", "KEY_NAME")}
         has_token = "token" in mounts(c)
@@ -150,6 +155,8 @@ plant("the token in the storing step", add_mount("store"), "store: a database st
 plant("a key-service setting in the storing step", add_env("store", {"name": "BAO_ADDR", "value": "x"}), "store: a database step")
 plant("a credential in the OpenSSL step", add_env("check", {"name": "CH_USER", "value": "x"}), "check: a step that holds nothing")
 plant("the token in the OpenSSL step", add_mount("check"), "check: a step that holds nothing")
+plant("an envFrom Secret in the OpenSSL step", lambda p: p["initContainers"][3].update({"envFrom": [{"secretRef": {"name": "x"}}]}), "check: envFrom")
+plant("a Secret volume in the pod", lambda p: p["volumes"].append({"name": "s", "secret": {"secretName": "x"}}), "Secret volumes")
 plant("a writable root in a step", lambda p: p["initContainers"][0]["securityContext"].update({"readOnlyRootFilesystem": False}), "keyinfo: not read-only")
 plant("a step in the wrong image", lambda p: p["initContainers"][3].update({"image": CH_IMAGE}), "check: image")
 
