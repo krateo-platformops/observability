@@ -277,7 +277,7 @@ for OpenBao or any Vault-compatible service; the names are the values):
        bao write auth/kubernetes/role/<sealRole> bound_service_account_names=<release>-seal bound_service_account_namespaces=<namespace> \
          audience=<audience> token_policies=<seal policy> token_ttl=5m token_max_ttl=10m
 
-   and the same for `<verifyRole>` with `<release>-verify`. `<audience>` is `checkpoint.signer.transit.auth.audience`.
+   and the same for `<verifyRole>` with `<release>-verify`. `<audience>` is `checkpoint.signer.transit.auth.audience`: set a dedicated one (an empty audience gives the pod's token the API server's own audience) and bind the roles to it. Set `verifyRole` too: it is what lets the verifier read the signed head and compare its pinned keys with the service's.
 6. If the service uses namespaces: create it and set `checkpoint.signer.transit.namespace`.
 
 Then pin the key: `bao read -field=keys -format=json transit/keys/<keyName>` (or `transit/export/public-key/<keyName>`) gives each
