@@ -3,6 +3,12 @@
 # them; the transform must strip that from krateo-frontend resources and nothing else. The test runs
 # the rendered processor on both kinds of resource and checks what comes out.
 #
+#
+# The second job, `dimensions`, runs the same chart's span metrics for browser spans (the page-ready span's
+# navigation type and incomplete flag as dimensions with no default; the abandoned exclusion; existing rows keep
+# their keys) through the rendered traces/slo processors and connector, into a real ClickHouse. It lives here and not
+# in a workflow of its own because release-candidate.yaml may reference at most 50 workflows.
+#
 # A separate workflow, like check-tailsampling: lint.yaml is the org-wide canonical chart lint.
 
 name: check-browser-resource
@@ -12,6 +18,7 @@ on:
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/browser-resource-docker.py"
+      - "tests/span-metrics-dimensions-docker.py"
       - "tests/vendored.py"
       - ".github/workflows/check-browser-resource.yaml"
   push:
@@ -19,6 +26,7 @@ on:
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/browser-resource-docker.py"
+      - "tests/span-metrics-dimensions-docker.py"
       - "tests/vendored.py"
   workflow_dispatch:
   workflow_call:
@@ -49,3 +57,21 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Run the chart's transform on a browser and a snowplow resource
         run: python3 tests/browser-resource-docker.py .
+
+  dimensions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Run the chart's span metrics on page-ready, page-load and snowplow spans
+        run: python3 tests/span-metrics-dimensions-docker.py .

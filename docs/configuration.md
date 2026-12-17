@@ -819,7 +819,7 @@ Wraps the same upstream chart in `daemonset` mode, stock
   - `span_metrics`: DELTA temporality, flushed every 60 s; extra dimensions `http.route`,
     `http.response.status_code`, `krateo.sli.error` and, since 0.1.53, `krateo.navigation.type` and
     `krateo.page.incomplete` (no default: absent from a row whose span lacks them; tested by
-    `tests/span-metrics-dimensions-docker.py`, workflow `check-span-metrics-dimensions`); built-in `span.kind` and
+    `tests/span-metrics-dimensions-docker.py`, workflow `check-browser-resource`); built-in `span.kind` and
     `collector.instance.id` excluded (`service.name`, `span.name`, `status.code` kept); explicit
     ms buckets 25 … 10000; `aggregation_cardinality_limit: 2000`.
   - Metric names, attribute keys and how to query them: [SLO → span metrics](./SLO.md#span-metrics-the-inputs-for-performance-alerts).
@@ -914,7 +914,7 @@ could claim another namespace, or another pod's IP and uid, and the claim stood.
   `tests/export-identity-kind.py`. Unresolved senders are stored as before plus the marker.
 - Tests: `tests/export-senders-render.py` (where the transforms sit, the render guard, the intended diff against the base),
   `tests/export-senders-routing-docker.py` (claims restored and marked for an unresolved sender, deleted on the pipelines without
-  `k8sattributes`, never on filelog or scrapes) and `tests/export-identity-kind.py` (a real cluster, workflow `check-export-senders`).
+  `k8sattributes`, never on filelog or scrapes) and `tests/export-identity-kind.py` (a real cluster, workflow `check-export`).
 
 ### The export copy (`exportCollector`, 0.1.54)
 
@@ -992,7 +992,7 @@ opentelemetry-collector:
 - Tests: `tests/export-senders-render.py` (off by default, the intended pipelines, every guard, the schema),
   `tests/export-senders-routing-docker.py` (each pipeline's data on the right port of a stand-in, audit on its own
   port only, every rendered config passes `validate` in its image) and `tests/export-senders-isolation-docker.py`
-  (workflow `check-export-senders`).
+  (workflow `check-export`).
 
 ### The gateway audit copy (`logs/gateway-audit`, 0.1.27)
 
@@ -1132,7 +1132,7 @@ Publishes the platform's telemetry to external OTLP endpoints. Full page: [expor
 - **Network.** `networkPolicy`: ingress on 4317 and 4319 from `peers` (default: the release namespace's pods); egress DNS
   plus `egress` (`{cidr, ports}`); none listed means nothing leaves.
 - **No upstream subchart**: the pod's env, Secret volumes and `checksum/config` derive from `destinations`.
-- **Tested** by `tests/collector-export-render.py` and `tests/export-docker.py` (workflow `check-otel-export`).
+- **Tested** by `tests/collector-export-render.py` and `tests/export-docker.py` (workflow `check-export`).
 - Lint and the render gates need one valid destination: `charts/otel-collector-export/ci/default-values.yaml`.
 
 ## `charts/krateo-sse-proxy`

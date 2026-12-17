@@ -246,12 +246,6 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
-  check-otel-export:
-    needs: resolve
-    uses: ./.github/workflows/check-otel-export.yaml
-    with:
-      ref: ${{ needs.resolve.outputs.sha }}
-
   check-llm-usage-writer:
     needs: resolve
     uses: ./.github/workflows/check-llm-usage-writer.yaml
@@ -264,9 +258,9 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
-  check-export-senders:
+  check-export:
     needs: resolve
-    uses: ./.github/workflows/check-export-senders.yaml
+    uses: ./.github/workflows/check-export.yaml
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
@@ -327,12 +321,6 @@ jobs:
   check-slo-rollup:
     needs: resolve
     uses: ./.github/workflows/check-slo-rollup.yaml
-    with:
-      ref: ${{ needs.resolve.outputs.sha }}
-
-  check-span-metrics-dimensions:
-    needs: resolve
-    uses: ./.github/workflows/check-span-metrics-dimensions.yaml
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
@@ -423,10 +411,9 @@ jobs:
       - check-helm4-render
       - check-hyperdx-mongo-credential
       - check-otel-gateway-e2e
-      - check-otel-export
       - check-llm-usage-writer
       - check-otel-dedup-window
-      - check-export-senders
+      - check-export
       - check-otlp-log-routing
       - check-portal-rollups
       - check-public-text
@@ -437,7 +424,6 @@ jobs:
       - check-slo-dashboard
       - check-slo-defaults
       - check-slo-rollup
-      - check-span-metrics-dimensions
       - check-sse-proxy-render
       - check-tailsampling
       - check-tenant-shipper-kind

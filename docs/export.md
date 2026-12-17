@@ -227,7 +227,7 @@ with the same image, port conventions and labels as its siblings.
 
 - `tests/collector-export-render.py` (`helm template` only): every render-guard case with a control, the config shape,
   the scope filter, no credential in any ConfigMap, the NetworkPolicy.
-- `tests/export-docker.py` (workflow `check-otel-export`): the collector as rendered, in front of two stand-in receivers
+- `tests/export-docker.py` (workflow `check-export`): the collector as rendered, in front of two stand-in receivers
   that need TLS (one a client certificate) and a header credential, made at run time. It proves delivery of all four
   signals, refusal of a missing or wrong credential, the scope both ways with a control in the same run (exact names, a prefix pattern, anchoring, a carve-out by namespace and one by a label attribute, for all four signals), audit by port
   only, the refusals, and a dead destination that costs the sender nothing.
