@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""charts/otel-collector-export, by `helm template` only.
+
+  1. the render guard: each mistake in `destinations`, `scope` or `networkPolicy.egress` fails the render with a message
+     that names the entry and the key. Every case is ONE change to a destination that renders (the control), so the
+     failure is that change and nothing else; an empty `destinations` fails too
+  2. the shape of what a good render builds: the contract receivers (4317 `otlp`, 4319 `otlp/audit`, gRPC only), the
+     pipelines each destination's `signals` ask for and no other, audit only from the audit receiver, the scope filter
+     (release namespace by default, `unscoped` both ways), one exporter per destination with a bounded retry and queue
+  3. no credential in any ConfigMap (the contract's proof 6): a header's value is `${env:NAME}` from a Secret; nothing
+     of the Secret (its name, its key, a value) or of the key material is in the ConfigMap, a literal header value is
+     refused by the schema, and the chart renders no Secret. Controls: the same predicate fails on a leaky ConfigMap
+  4. the NetworkPolicy (proof 7): ingress only on 4317 and 4319 from the allowed peers, egress only DNS plus the
+     configured blocks, and with none configured only DNS. Controls: the predicate fails on a policy with an open rule
+
+Run: python3 tests/collector-export-render.py [repo-root]    (needs helm and PyYAML; nothing is downloaded)
+"""
+import copy
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+import yaml
+
+CHART = "charts/otel-collector-export"
+FIXTURE = ".github/ci/chart-values/otel-collector-export.yaml"
+failures = []
+
+
+def check(ok, what):
+    print(("ok    " if ok else "FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+    return ok
+
+
+def render(root, values, *extra):
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        yaml.safe_dump(values, f)
+    try:
+        return subprocess.run(["helm", "template", "x", str(root / CHART), "-n", "krateo-system", "-f", f.name, *extra],
+                              capture_output=True, text=True)
+    finally:
+        pathlib.Path(f.name).unlink()
+
+
+def docs_of(r):
+    return [d for d in yaml.safe_load_all(r.stdout) if d]
+
+
+def kind(docs, k):
+    return [d for d in docs if d["kind"] == k]
+
+
+def relay(docs):
+    return yaml.safe_load(kind(docs, "ConfigMap")[0]["data"]["relay"])
+
+
+def dest(**kw):
+    d = {"name": "primary", "endpoint": "https://otlp.example.com:4318",
+         "headers": [{"name": "Authorization", "secretKeyRef": {"name": "export-credentials", "key": "authorization"}}]}
+    d.update(kw)
+    return d
+
+
+def grpc(**kw):
+    d = {"name": "second", "endpoint": "collector.example.com:4317", "protocol": "grpc",
+         "headers": [{"name": "Authorization", "secretKeyRef": {"name": "export-credentials", "key": "authorization"}}]}
+    d.update(kw)
+    return d
+
+
+# ------------------------------------------------------------------------------------------------ proof 6 and 7 predicates
+def credential_leaks(docs, secret_words):
+    """What in a ConfigMap must not be there: key material, a bearer/basic value, a password-like key with a literal
+    value, an `${env:}` reference to anything but an OTLP_EXPORT_ header variable or the pod's own variables, or any
+    word of a Secret reference (its name or key)."""
+    found = []
+    allowed_env = ("MY_POD_IP", "OTEL_K8S_NAMESPACE", "OTEL_K8S_POD_NAME")
+    for cm in kind(docs, "ConfigMap"):
+        for text in (cm.get("data") or {}).values():
+            low = text.lower()
+            if "begin " in low and "private key" in low or "begin certificate" in low:
+                found.append("PEM material")
+            if "bearer " in low or "basic " in low:
+                found.append("a scheme word with a value")
+            if any(w in text for w in secret_words):
+                found.append("a Secret reference word")
+            cfg = yaml.safe_load(text)
+
+            def walk(o, path=""):
+                if isinstance(o, dict):
+                    for k, v in o.items():
+                        if k.lower() in ("password", "token", "secret", "api_key", "apikey", "bearer_token") and isinstance(v, str) \
+                                and not v.startswith("${env:"):
+                            found.append(f"{path}/{k}: a literal credential key")
+                        walk(v, f"{path}/{k}")
+                elif isinstance(o, list):
+                    for i, v in enumerate(o):
+                        walk(v, f"{path}[{i}]")
+                elif isinstance(o, str) and "${env:" in o:
+                    name = o.split("${env:", 1)[1].split("}", 1)[0]
+                    if not (name.startswith("OTLP_EXPORT_") or name in allowed_env):
+                        found.append(f"{path}: reference to {name}")
+            walk(cfg)
+    return found
+
+
+def policy_ok(np, egress_cidrs):
+    """Ingress: exactly the ports 4317 and 4319 (TCP) and a `from`; egress: DNS first, then only ipBlock rules with ports
+    and exactly the configured blocks. Any rule without a destination or without ports allows too much."""
+    sp = np["spec"]
+    if sp["policyTypes"] != ["Ingress", "Egress"]:
+        return False, "policyTypes"
+    if not all(r.get("from") and {(p["protocol"], p["port"]) for p in r["ports"]} == {("TCP", 4317), ("TCP", 4319)}
+               for r in sp["ingress"][:1]):
+        return False, "ingress ports or peers"
+    for r in sp["egress"]:
+        if not r.get("to") or not r.get("ports"):
+            return False, "an egress rule with no destination or no ports"
+    dns = sp["egress"][0]
+    if dns["to"] != [{"namespaceSelector": {}}] or {(p["protocol"], p["port"]) for p in dns["ports"]} != {("UDP", 53), ("TCP", 53)}:
+        return False, "the first egress rule is not DNS"
+    blocks = [r["to"][0]["ipBlock"]["cidr"] for r in sp["egress"][1:] if "ipBlock" in r["to"][0]]
+    if len(blocks) != len(sp["egress"]) - 1 or blocks != egress_cidrs:
+        return False, f"egress blocks {blocks}"
+    return True, ""
+
+
+def main():
+    root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+    fixture = yaml.safe_load((root / FIXTURE).read_text())
+
+    base = {"destinations": [dest(), grpc(signals=["audit"], tls={"caSecretRef": {"name": "export-ca", "key": "ca.crt"},
+                                                                   "clientCertSecretRef": {"name": "export-mtls"}})]}
+    rb = render(root, base)
+    if not check(rb.returncode == 0, "a valid configuration renders" + ("" if rb.returncode == 0 else f": {rb.stderr[-300:]}")):
+        return 1
+    docs = docs_of(rb)
+
+    print("== 1. the render guard (each case is one change to a configuration that renders; control above)")
+    r_default = subprocess.run(["helm", "template", "x", str(root / CHART), "-n", "krateo-system"], capture_output=True, text=True)
+    check(r_default.returncode != 0 and "destinations is empty" in r_default.stderr,
+          "default values (destinations []) fail the render naming `destinations`")
+    check(render(root, yaml.safe_load((root / FIXTURE).read_text())).returncode == 0, "the CI fixture (one destination) renders")
+
+    def mutate(path_fn):
+        v = copy.deepcopy(base)
+        path_fn(v)
+        return v
+
+    cases = [
+        ("a duplicate name", lambda v: v["destinations"][1].update(name="primary"), "used twice"),
+        ("an upper-case name", lambda v: v["destinations"][0].update(name="Primary"), "destinations[0].name"),
+        ("a name of 31 characters", lambda v: v["destinations"][0].update(name="a" * 31), "destinations[0].name"),
+        ("a name that starts with a dash", lambda v: v["destinations"][0].update(name="-x"), "destinations[0].name"),
+        ("no name", lambda v: v["destinations"][0].pop("name"), "destinations[0].name"),
+        ("a signal twice", lambda v: v["destinations"][0].update(signals=["logs", "logs"]), "lists logs twice"),
+        ("an empty signals list", lambda v: v["destinations"][0].update(signals=[]), "non-empty list"),
+        ("no endpoint", lambda v: v["destinations"][0].pop("endpoint"), "endpoint is required"),
+        ("an http endpoint without a scheme", lambda v: v["destinations"][0].update(endpoint="otlp.example.com:4318"), "must be a URL"),
+        ("an http endpoint with a user name in it", lambda v: v["destinations"][0].update(endpoint="https://u:p@otlp.example.com"), "no user name or password"),
+        ("a grpc endpoint with a scheme", lambda v: v["destinations"][1].update(endpoint="https://collector.example.com:4317"), "no scheme"),
+        ("a grpc endpoint without a port", lambda v: v["destinations"][1].update(endpoint="collector.example.com"), "host:port"),
+        ("tls.insecure with protocol http", lambda v: v["destinations"][0].update(tls={"insecure": True}), "for protocol grpc only"),
+        ("headers on an http:// endpoint", lambda v: v["destinations"][0].update(endpoint="http://otlp.example.com:4318"), "plaintext"),
+        ("headers on grpc with tls.insecure",
+         lambda v: v["destinations"][1].update(tls={"insecure": True}), "plaintext"),
+        ("a CA on a plaintext grpc destination",
+         lambda v: v["destinations"][1].update(headers=[], tls={"insecure": True, "caSecretRef": {"name": "c", "key": "ca.crt"}}),
+         "cannot also set a CA"),
+        ("a CA with a name and no key", lambda v: v["destinations"][0].update(tls={"caSecretRef": {"name": "c", "key": ""}}), "needs both name and key"),
+        ("a CA key that is not a Secret key", lambda v: v["destinations"][0].update(tls={"caSecretRef": {"name": "c", "key": "a/b"}}), "not a valid Secret key"),
+        ("a header with no Secret reference", lambda v: v["destinations"][0].update(headers=[{"name": "Authorization"}]), "secretKeyRef needs a name and a key"),
+        ("a header with a Secret reference lacking its key",
+         lambda v: v["destinations"][0].update(headers=[{"name": "Authorization", "secretKeyRef": {"name": "s"}}]), "secretKeyRef needs a name and a key"),
+        ("a header listed twice, in another case",
+         lambda v: v["destinations"][0]["headers"].append({"name": "authorization", "secretKeyRef": {"name": "s", "key": "k"}}), "listed twice"),
+        ("an invalid header name", lambda v: v["destinations"][0]["headers"][0].update(name="Bad Name"), "not a valid header name"),
+        ("a timeout that is not a duration", lambda v: v["destinations"][0].update(timeout="soon"), "timeout"),
+        ("a scope namespace that is a pattern", lambda v: v.update(scope={"namespaces": ["team-*"]}), "exact names only"),
+        ("a scope namespace in upper case", lambda v: v.update(scope={"namespaces": ["Team"]}), "scope.namespaces"),
+        ("a scope namespace twice", lambda v: v.update(scope={"namespaces": ["a", "a"]}), "twice"),
+        ("an egress entry with no ports", lambda v: v.update(networkPolicy={"egress": [{"cidr": "203.0.113.0/24", "ports": []}]}), "non-empty list of ports"),
+        ("an egress entry with no cidr", lambda v: v.update(networkPolicy={"egress": [{"ports": [443]}]}), "needs a cidr"),
+    ]
+    for what, fn, needle in cases:
+        r = render(root, mutate(fn))
+        check(r.returncode != 0 and needle in r.stderr, f"{what}: the render fails, saying `{needle}`" + ("" if r.returncode != 0 else " (IT RENDERED)"))
+
+    # The schema already refuses these two (an enum); the render guard is the second line, for a values file that
+    # skips schema validation (helm --skip-schema-validation).
+    for what, fn, needle in (
+        ("an unknown protocol", lambda v: v["destinations"][0].update(protocol="udp"), "destinations[0] (primary).protocol"),
+        ("an unknown signal", lambda v: v["destinations"][0].update(signals=["logs", "events"]), "is not a signal"),
+        ("a compression the schema would also refuse", lambda v: v["destinations"][0].update(compression="zstd"), "compression"),
+    ):
+        r = render(root, mutate(fn), "--skip-schema-validation")
+        check(r.returncode != 0 and needle in r.stderr, f"{what} (schema skipped): the render guard fails, saying `{needle}`")
+
+    schema_cases = [
+        ("an unknown protocol", lambda v: v["destinations"][0].update(protocol="udp"), "protocol"),
+        ("an unknown signal", lambda v: v["destinations"][0].update(signals=["logs", "events"]), "signals"),
+        ("a literal header value (key `value`)", lambda v: v["destinations"][0]["headers"][0].update(value="s3cret"), "value"),
+        ("an unknown key on a destination", lambda v: v["destinations"][0].update(token="x"), "token"),
+        ("an unknown key under tls", lambda v: v["destinations"][0].update(tls={"password": "x"}), "password"),
+        ("an unknown top-level key", lambda v: v.update(endpoint="x"), "endpoint"),
+        ("a non-integer egress port", lambda v: v.update(networkPolicy={"egress": [{"cidr": "203.0.113.0/24", "ports": ["https"]}]}), "ports"),
+    ]
+    for what, fn, needle in schema_cases:
+        r = render(root, mutate(fn))
+        check(r.returncode != 0 and needle in r.stderr,
+              f"{what}: refused by values.schema.json" + ("" if r.returncode != 0 else " (IT RENDERED)"))
+
+    print("== 2. what a good render builds")
+    cfg = relay(docs)
+    check(cfg["receivers"] == {"otlp": {"protocols": {"grpc": {"endpoint": "${env:MY_POD_IP}:4317"}}},
+                               "otlp/audit": {"protocols": {"grpc": {"endpoint": "${env:MY_POD_IP}:4319"}}}},
+          "receivers: otlp on 4317 and otlp/audit on 4319, gRPC only")
+    pipes = cfg["service"]["pipelines"]
+    check(sorted(pipes) == ["logs", "logs/audit", "metrics", "traces"], f"pipelines: logs, metrics, traces, logs/audit ({sorted(pipes)})")
+    check(all(pipes[p]["receivers"] == ["otlp"] for p in ("logs", "metrics", "traces")) and pipes["logs/audit"]["receivers"] == ["otlp/audit"],
+          "logs, metrics and traces come from otlp, and only logs/audit comes from otlp/audit")
+    check(all(pipes[p]["exporters"] == ["otlphttp/primary"] for p in ("logs", "metrics", "traces")) and pipes["logs/audit"]["exporters"] == ["otlp/second"],
+          "each pipeline exports to the destinations that list its signal: audit only to `second`, the rest only to `primary`")
+    check(all(pipes[p]["processors"] == ["memory_limiter", "filter/scope", "batch"] for p in pipes), "every pipeline runs memory_limiter, filter/scope, batch")
+    ex = cfg["exporters"]
+    check(set(ex) == {"otlphttp/primary", "otlp/second"}, "one exporter per destination: otlphttp/<name> for http, otlp/<name> for grpc")
+    check(all(e["retry_on_failure"]["enabled"] and e["retry_on_failure"]["max_elapsed_time"] == "120s" and e["sending_queue"]["enabled"]
+              and e["sending_queue"]["queue_size"] == 1000 for e in ex.values()), "each exporter has a bounded retry (120s) and a bounded queue (1000)")
+    check(ex["otlphttp/primary"]["headers"] == {"Authorization": "${env:OTLP_EXPORT_PRIMARY_H0}"}, "the header value is an ${env:} reference")
+    check(ex["otlp/second"]["tls"] == {"ca_file": "/etc/otel-export/second/ca/ca.crt", "cert_file": "/etc/otel-export/second/client/tls.crt",
+                                       "key_file": "/etc/otel-export/second/client/tls.key"}, "mutual TLS: CA, client certificate and key are file paths")
+    flt = cfg["processors"]["filter/scope"]
+    check(flt["error_mode"] == "propagate", "filter/scope fails closed: error_mode propagate")
+    conds = flt["logs"]["log_record"]
+    check(len(conds) == 1 and '"^(krateo-system)$"' in conds[0],
+          "default scope is the release namespace only; unscoped true adds no second condition")
+    r2 = render(root, {**base, "scope": {"namespaces": ["a", "b"], "unscoped": False}})
+    c2 = relay(docs_of(r2))["processors"]["filter/scope"]
+    check('"^(a|b)$"' in c2["logs"]["log_record"][0] and len(c2["logs"]["log_record"]) == 2 and "== nil" in c2["logs"]["log_record"][1]
+          and c2["logs"] == {"log_record": c2["logs"]["log_record"]} and c2["metrics"]["metric"] == c2["logs"]["log_record"] == c2["traces"]["span"],
+          "scope.namespaces [a, b] and unscoped false: two conditions (not in the list; no namespace), the same for logs, metrics, traces")
+    r3 = render(root, {"destinations": [dest(signals=["logs"])]})
+    c3 = relay(docs_of(r3))
+    check(sorted(c3["service"]["pipelines"]) == ["logs"] and list(c3["receivers"]) == ["otlp"],
+          "a destination that lists only logs: one pipeline, no otlp/audit receiver (a signal nobody lists has no pipeline)")
+    r4 = render(root, {"destinations": [grpc(signals=["audit"], headers=[], tls={"insecure": True})]})
+    c4 = relay(docs_of(r4))
+    check(sorted(c4["service"]["pipelines"]) == ["logs/audit"] and list(c4["receivers"]) == ["otlp/audit"] and c4["exporters"]["otlp/second"]["tls"] == {"insecure": True},
+          "a plaintext grpc destination with no headers renders; audit-only: only logs/audit and otlp/audit")
+    dep = kind(docs, "Deployment")[0]
+    pod = dep["spec"]["template"]["spec"]
+    c = pod["containers"][0]
+    check(c["image"] == "otel/opentelemetry-collector-contrib:0.158.0" and c["command"] == ["/otelcol-contrib"], "the image is the other collector charts' (contrib 0.158.0)")
+    check([e["name"] for e in c["env"] if e["name"].startswith("OTLP_EXPORT_")] == ["OTLP_EXPORT_PRIMARY_H0", "OTLP_EXPORT_SECOND_H0"]
+          and all("secretKeyRef" in e["valueFrom"] for e in c["env"] if e["name"].startswith("OTLP_EXPORT_")),
+          "one environment variable per header, each from a Secret")
+    check({v["name"] for v in pod["volumes"] if "secret" in v} == {"client-second", "ca-second"}, "Secret volumes: the CA and the client certificate of `second` only")
+    check(pod["containers"][0]["securityContext"]["readOnlyRootFilesystem"] and pod["securityContext"]["runAsNonRoot"], "read-only root filesystem, non-root")
+    svc = kind(docs, "Service")[0]
+    check(svc["metadata"]["name"] == "krateo-otel-export" and [(p["name"], p["port"]) for p in svc["spec"]["ports"]] == [("otlp", 4317), ("otlp-audit", 4319)],
+          "Service krateo-otel-export: 4317 and 4319 (the contract)")
+    sums = {d["spec"]["template"]["metadata"]["annotations"]["checksum/config"] for d in kind(docs_of(render(root, base)), "Deployment")}
+    sum2 = kind(docs_of(render(root, {**base, "scope": {"namespaces": ["x"]}})), "Deployment")[0]["spec"]["template"]["metadata"]["annotations"]["checksum/config"]
+    check(len(sums) == 1 and sum2 not in sums, "the pod's checksum/config follows the config: a scope change rolls the pod")
+
+    print("== 3. no credential in any ConfigMap")
+    words = ["export-credentials", "authorization", "export-ca", "export-mtls"]
+    check(credential_leaks(docs, words) == [], "the ConfigMap holds no PEM, scheme value, literal credential key, Secret name or key, and only OTLP_EXPORT_ references")
+    check(not kind(docs, "Secret"), "the chart renders no Secret object")
+    sent = copy.deepcopy(base)
+    sent["destinations"][0]["headers"][0]["secretKeyRef"] = {"name": "sentinel-secret-name-1f3a", "key": "sentinel-secret-key-9c2d"}
+    ds = docs_of(render(root, sent))
+    cm_text = kind(ds, "ConfigMap")[0]["data"]["relay"]
+    dep_text = yaml.safe_dump(kind(ds, "Deployment")[0])
+    check("sentinel-secret" not in cm_text and "sentinel-secret-name-1f3a" in dep_text and "sentinel-secret-key-9c2d" in dep_text,
+          "a sentinel Secret name and key reach the Deployment's env (control: it is rendered) and not the ConfigMap")
+    leaky = copy.deepcopy(docs)
+    for label, text in (("a password key", "\nexporters:\n  x:\n    password: hunter2\n"),
+                        ("a bearer value", "\nexporters:\n  x:\n    headers:\n      Authorization: Bearer abc\n"),
+                        ("PEM material", "\nx: |\n  -----BEGIN CERTIFICATE-----\n"),
+                        ("an ${env:} reference to a foreign variable", "\nx: ${env:SOME_PASSWORD}\n")):
+        mutated = copy.deepcopy(leaky)
+        kind(mutated, "ConfigMap")[0]["data"]["relay"] += text
+        check(credential_leaks(mutated, words) != [], f"CONTROL: the ConfigMap check fails on {label}")
+    mutated = copy.deepcopy(docs)
+    kind(mutated, "ConfigMap")[0]["data"]["relay"] += "\n# secret: export-credentials\n"
+    check(credential_leaks(mutated, words) != [], "CONTROL: the ConfigMap check fails on a Secret's name")
+
+    print("== 4. the NetworkPolicy")
+    nps = kind(docs, "NetworkPolicy")
+    check(len(nps) == 1, "one NetworkPolicy")
+    np = nps[0]
+    ok, why = policy_ok(np, [])
+    check(ok, f"defaults: ingress on 4317 and 4319 only, egress only DNS ({why or 'with nothing configured, nothing leaves'})")
+    check(np["spec"]["ingress"][0]["from"] == [{"podSelector": {}}], "default sender peers: the release namespace's own pods (a podSelector with no labels)")
+    check(all(np["spec"]["podSelector"]["matchLabels"].items() <= dep["spec"]["template"]["metadata"]["labels"].items() for _ in [0]),
+          "the policy selects the collector's pods")
+    egress = {"networkPolicy": {"egress": [{"cidr": "203.0.113.0/24", "ports": [443]}, {"cidr": "198.51.100.7/32", "ports": [4317, 4318]}],
+                                "peers": [{"namespaceSelector": {"matchLabels": {"team": "x"}}}]}}
+    rn = docs_of(render(root, {**base, **egress}))
+    np2 = kind(rn, "NetworkPolicy")[0]
+    ok, why = policy_ok(np2, ["203.0.113.0/24", "198.51.100.7/32"])
+    check(ok, f"configured: exactly the two blocks, TCP on their ports ({why})")
+    check(np2["spec"]["ingress"][0]["from"] == egress["networkPolicy"]["peers"], "configured peers replace the default sender peers")
+    ports = [[(p["protocol"], p["port"]) for p in r["ports"]] for r in np2["spec"]["egress"][1:]]
+    check(ports == [[("TCP", 443)], [("TCP", 4317), ("TCP", 4318)]], f"egress ports are the configured ones ({ports})")
+    check(not kind(docs_of(render(root, {**base, "networkPolicy": {"enabled": False}})), "NetworkPolicy"), "networkPolicy.enabled false renders no policy")
+    open_rule = copy.deepcopy(np)
+    open_rule["spec"]["egress"].append({"to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}]})
+    check(not policy_ok(open_rule, [])[0], "CONTROL: the policy check fails on an egress rule with no ports")
+    open_all = copy.deepcopy(np)
+    open_all["spec"]["egress"].append({})
+    check(not policy_ok(open_all, [])[0], "CONTROL: the policy check fails on an empty egress rule (allow all)")
+    wide = copy.deepcopy(np)
+    wide["spec"]["ingress"][0]["ports"].append({"protocol": "TCP", "port": 13133})
+    check(not policy_ok(wide, [])[0], "CONTROL: the policy check fails on an extra ingress port")
+    nofrom = copy.deepcopy(np)
+    del nofrom["spec"]["ingress"][0]["from"]
+    check(not policy_ok(nofrom, [])[0], "CONTROL: the policy check fails on an ingress rule with no peers")
+    extra = docs_of(render(root, {**base, "networkPolicy": {"extraIngress": [{"from": [{"podSelector": {}}], "ports": [{"protocol": "TCP", "port": 13133}]}]}}))
+    check(len(kind(extra, "NetworkPolicy")[0]["spec"]["ingress"]) == 2, "extraIngress is added as a second rule only when set")
+
+    print(f"{len(failures)} failure(s)")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
