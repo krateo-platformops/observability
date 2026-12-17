@@ -48,11 +48,16 @@ scope:
   # matches the RE2 pattern. Attribute names may hold dots and slashes. Examples:
   #   - attribute: k8s.namespace.name            # carve a sub-range out of a prefix in `namespaces`
   #     matches: platform-sandbox.*
-  #   - attribute: k8s.pod.labels.example.com/third-party    # drop pods that carry a marker label
-  # (The senders stamp a pod's labels as resource attributes named k8s.pod.labels.<label key>.)
+  #   - attribute: example.com/third-party    # drop pods that carry a marker label
+  # The attribute name is whatever the senders stamp. For a pod label it is the label key itself (a pod labelled
+  # example.com/third-party=true carries the resource attribute example.com/third-party). A dot in a pattern is a regex
+  # dot (any character); namespace names have none, so it matches itself there, but escape it (\.) where it must not
+  # match anything else.
   exclude: []
   # Telemetry that carries no k8s.namespace.name (node and cluster level: host metrics, the cluster collector's own
   # metrics). false drops it. The same scope applies to audit records.
+  # Some platform-level series carry no namespace by construction (span-metric aggregates, gateway audit rows, counters,
+  # host and node metrics); they travel under `unscoped`, and false drops them along with anything else without one.
   unscoped: true
 
 # What a failing or slow destination may cost. Failed batches are retried for a bounded time, held in a bounded queue,

@@ -249,11 +249,11 @@ def main():
           "scope.namespaces [a, b] and unscoped false: two conditions (not in the list; no namespace), the same for logs, metrics, traces")
     rx = render(root, {**base, "scope": {"namespaces": ["platform-system", "platform-.*"], "exclude": [
         {"attribute": "k8s.namespace.name", "matches": "platform-sandbox.*"},
-        {"attribute": "k8s.pod.labels.example.com/third-party"},
+        {"attribute": "example.com/third-party"},
         {"attribute": 'we"ird\\name', "matches": 'a"b\\.c'}]}})
     cx = relay(docs_of(rx))["processors"]["filter/scope"]["logs"]["log_record"]
     check(len(cx) == 4 and cx[0] == 'resource.attributes["k8s.namespace.name"] != nil and IsMatch(String(resource.attributes["k8s.namespace.name"]), "^(?:platform-sandbox.*)$")'
-          and cx[1] == 'resource.attributes["k8s.pod.labels.example.com/third-party"] != nil'
+          and cx[1] == 'resource.attributes["example.com/third-party"] != nil'
           and '"^(?:(?:platform-system)|(?:platform-.*))$"' in cx[3],
           "exclude rules come first (presence with no `matches`, anchored full match with it), then the anchored namespace patterns; names with dots and slashes are index keys")
     check('resource.attributes["we\\"ird\\\\name"]' in cx[2] and '"^(?:a\\"b\\\\.c)$"' in cx[2], "quote and backslash in an attribute name or a pattern are escaped for OTTL")

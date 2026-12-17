@@ -70,11 +70,11 @@ render itself checks everything the schema cannot (below).
 | `destinations[].tls.clientCertSecretRef.certKey` / `.keyKey` | string | `tls.crt` / `tls.key` | The Secret keys of the PEM certificate and private key. |
 | `destinations[].compression` | string | `gzip` | `gzip` or `none`. |
 | `destinations[].timeout` | string | `10s` | One export request. |
-| `scope.namespaces` | list of strings | `[]` | Namespaces whose telemetry may leave. Each entry is a **full-match RE2 pattern** on `k8s.namespace.name`, anchored by the chart (`team-a` does not match `team-ab`). A plain name matches itself, so an exact list works; a prefix is `platform-.*`. Empty means **the release namespace only**. A pattern RE2 cannot parse fails the render. |
+| `scope.namespaces` | list of strings | `[]` | Namespaces whose telemetry may leave. Each entry is a **full-match RE2 pattern** on `k8s.namespace.name`, anchored by the chart (`team-a` does not match `team-ab`). A plain name matches itself, so an exact list works; a prefix is `platform-.*`. Empty means **the release namespace only**. A pattern RE2 cannot parse fails the render. A dot is a regex dot (any character); namespace names have none, so it matches itself there. |
 | `scope.exclude` | list of objects | `[]` | Resources that **never leave**, whatever `namespaces` and `unscoped` say. |
-| `scope.exclude[].attribute` | string | none | **Required.** A resource attribute name; dots and slashes are fine (`k8s.pod.labels.example.com/third-party`). |
+| `scope.exclude[].attribute` | string | none | **Required.** A resource attribute name; dots and slashes are fine (`example.com/third-party`). It is whatever the senders stamp as a resource attribute; for a pod label that is the label key itself (a pod labelled `example.com/third-party=true` carries the attribute `example.com/third-party`). |
 | `scope.exclude[].matches` | string | none | A full-match RE2 pattern on the attribute's value. Omitted: any resource that carries the attribute is excluded. |
-| `scope.unscoped` | boolean | `true` | Telemetry that carries no `k8s.namespace.name` (node and cluster level). `false` drops it. |
+| `scope.unscoped` | boolean | `true` | Telemetry that carries no `k8s.namespace.name` (node and cluster level). `false` drops it. Some platform-level series carry no namespace by construction (span-metric aggregates, gateway audit rows, counters, host and node metrics), so they travel under `unscoped`; `false` drops them along with anything else that has none. |
 | `delivery.queueSize` | integer | `1000` | Each exporter's queue, in batches. |
 | `delivery.numConsumers` | integer | `4` | Concurrent senders per exporter. |
 | `delivery.retryInitialInterval` / `retryMaxInterval` / `retryMaxElapsedTime` | string | `5s` / `30s` / `120s` | The retry back-off; after `retryMaxElapsedTime` a batch is dropped. |
@@ -195,7 +195,7 @@ scope:
   namespaces: [platform-system, "platform-.*"]       # a name, and a prefix pattern
   exclude:
     - {attribute: k8s.namespace.name, matches: "platform-sandbox.*"}   # carve a sub-range out of the prefix
-    - {attribute: k8s.pod.labels.example.com/third-party}               # pods that carry a marker label never leave
+    - {attribute: example.com/third-party}               # pods that carry a marker label never leave
   unscoped: false
 networkPolicy:
   egress:

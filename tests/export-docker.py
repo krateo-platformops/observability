@@ -444,7 +444,7 @@ def main():
         exp.stop()
 
         print("== run 7: scope patterns and exclude rules (prefix pattern, carve-out by namespace, carve-out by a label attribute)")
-        LABEL = "k8s.pod.labels.example.com/third-party"  # a label key with a dot and a slash
+        LABEL = "example.com/third-party"  # a label key with a dot and a slash
         pat = {**base, "scope": {"namespaces": ["platform-system", "team-a", "platform-.*"], "unscoped": True,
                                  "exclude": [{"attribute": "k8s.namespace.name", "matches": "platform-sandbox.*"}, {"attribute": LABEL}]}}
         exp = Export(root, net, work, secrets, pat, "run7")
@@ -453,7 +453,7 @@ def main():
         # (case, namespace, extra resource attributes, expected to arrive)
         pcases = [("sys", "platform-system", {}, True), ("pfx", "platform-a", {}, True), ("pfx2", "platform-b-2", {}, True),
                   ("exact", "team-a", {}, True), ("sandbox", "platform-sandbox-1", {}, False),
-                  ("other", "other-ns", {}, False), ("anchor-suffix", "team-ab", {}, False), ("anchor-prefix", "xteam-a", {}, False),
+                  ("other", "other-ns", {}, False), ("anchor-suffix", "team-ab", {}, False), ("anchor-prefix", "xteam-a", {}, False), ("anchor-extra", "team-a-extra", {}, False),
                   ("bare", "platform", {}, False),
                   ("labelled", "platform-a", {LABEL: "yes"}, False), ("labelled-none", None, {LABEL: "yes"}, False),
                   ("none", None, {}, True)]
