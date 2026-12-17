@@ -56,7 +56,7 @@ render itself checks everything the schema cannot (below).
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `destinations` | list of objects | `[]` | **Required, non-empty.** The external endpoints; one exporter per entry. |
-| `destinations[].name` | string | none | `^[a-z0-9]([a-z0-9-]{0,28}[a-z0-9])?$`, unique. Part of the exporter id, the pipeline wiring and the environment variable names. |
+| `destinations[].name` | string | none | Lowercase letters, digits and hyphens, 1 to 30 characters, starting and ending with a letter or digit (the exact pattern is in `values.schema.json`); unique. Part of the exporter id, the pipeline wiring and the environment variable names. |
 | `destinations[].endpoint` | string | none | `protocol: http`: a URL (`https://host[:port][/path]`); the exporter appends `/v1/logs`, `/v1/metrics` and `/v1/traces`. `protocol: grpc`: `host:port`, no scheme. No user name or password in it. |
 | `destinations[].protocol` | string | `http` | `http` or `grpc`. |
 | `destinations[].signals` | list of strings | `[logs, metrics, traces]` | A non-empty subset of `logs`, `metrics`, `traces`, `audit`. `audit` is opt-in: omitted, a destination gets no audit. |
