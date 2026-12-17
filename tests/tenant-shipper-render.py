@@ -200,10 +200,17 @@ def without_metrics_exporter(text):
 # The render changes this revision INTENDS against its base, declared here and nowhere else. Each entry
 # is the exact multiset of lines the diff may ADD (INTENDED_REMOVED: REMOVE) for that render; nothing else may
 # differ, so any other drift still fails. An entry is the declaration of one change, not a switch: once the base
-# has the change, the diff is empty, the identity holds again, and the entry is dead text to delete. Empty now:
-# the base carries the node agent's PriorityClass (0.1.45) and this revision adds nothing to these renders.
-INTENDED_ADDED = {}
-INTENDED_REMOVED = {}
+# has the change, the diff is empty, the identity holds again, and the entry is dead text to delete. Declared now
+# (0.1.53): the two span_metrics dimensions krateo.navigation.type and krateo.page.incomplete, and the pod
+# template's config checksum, which is a hash of the rendered config and so changes with it (one value per render).
+DIMS = ["        - name: krateo.navigation.type", "        - name: krateo.page.incomplete"]
+CHECKSUMS = {  # label: (base checksum line, new checksum line)
+    "default values": ("aaeef8887c69406ee33140679aaf05e06f319698dcf1530fba6bb990ac67c2d5", "36c8c63b7b4d3f696cd4f55ab25d5a238b1b2337bd04c5db0f7269b628f05151"),
+    "auditCollector on": ("aaeef8887c69406ee33140679aaf05e06f319698dcf1530fba6bb990ac67c2d5", "36c8c63b7b4d3f696cd4f55ab25d5a238b1b2337bd04c5db0f7269b628f05151"),
+    "child mode": ("2ba608841ca9ece12faf37df5733499268b9cfce0a3052fd73636d9add23fefb", "84fd58a43c3e59579bf4b236da66cded5657b478cf4d06e5e2f270f882856eee"),
+}
+INTENDED_ADDED = {k: DIMS + [f"        checksum/config: '{n}'"] for k, (o, n) in CHECKSUMS.items()}
+INTENDED_REMOVED = {k: [f"        checksum/config: '{o}'"] for k, (o, n) in CHECKSUMS.items()}
 
 
 def test_identity(root, new, tmp):
