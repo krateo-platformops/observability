@@ -117,6 +117,14 @@ After the upgrade it checks:
                      changes. It adds no env variable, and a users.d change alone does not roll ClickHouse (the pod template is the same),
                      so it rides another named change's restart (gateway-writer for 0.1.84). It is refused when the old spec has no
                      showback_app, so it is never named with showback-user (which adds the user with the new statement whole);
+       audit-immutability
+                     ClickHouse (0.1.108, from any older release that has audit_sealer and audit_verifier, 0.1.42 and later): the env variable
+                     CLICKHOUSE_USER_AUDIT_EXPORTER_SHA256 (Secret clickhouse-audit-exporter-credentials) and the user audit_exporter are added
+                     (profile default, ONE grants item that is exactly the statement tests/fixtures/clickhouse-users-grants.json holds for it);
+                     audit_sealer's one grants item becomes the old statement plus SELECT, INSERT, CREATE TABLE on krateo_audit_checkpoint and
+                     krateo_audit_signer_state, and audit_verifier's the old statement plus SELECT on those two and on krateo_audit_export; nothing
+                     else of either user changes. The new variable rolls ClickHouse once. It adds no startup script, so it is independent of the
+                     order of the other names;
        ops-users     ClickHouse (0.1.57-0.1.64, from a release before them): users chops, chlog-writer and exec_reader (and the
                      two password variables), profiles.exec_reader, portal_reader_snowplow's limits (same keys, new values),
                      snowplow_reader's GRANT gains default.krateo_slo_daily;
@@ -178,7 +186,7 @@ SA = "krateo-clickstack"
 NEW_TAG = "2.46.0"  # clickstack 3.8.0's app version
 USERS = ["default", "app", "otelcollector", "sse_proxy", "snowplow_reader", "analyst", "mcp_reader",
          "nightly_reader", "audit_sealer", "audit_verifier", "otel_writer", "hyperdx", "slo_rollup",
-         "portal_rollup", "gateway-writer", "sandbox-reader", "usage_collector", "llm_usage_writer", "llm_usage_ddl", "showback_app"]
+         "portal_rollup", "gateway-writer", "sandbox-reader", "usage_collector", "llm_usage_writer", "llm_usage_ddl", "showback_app", "audit_exporter"]
 OPERATOR_USERS = {"operator"}  # created by the ClickHouse operator, not by this chart
 OTEL_LOGS_DDL = """CREATE TABLE IF NOT EXISTS default.otel_logs (
     Timestamp DateTime64(9) CODEC(Delta(8), ZSTD(1)),
@@ -1266,6 +1274,49 @@ def _strip_showback_alter_grant(old, new):
     return problems
 
 
+AUDIT_IMM_ENV = "CLICKHOUSE_USER_AUDIT_EXPORTER_SHA256"
+AUDIT_IMM_SECRET = "clickhouse-audit-exporter-credentials"
+AUDIT_SEALER_OLD = ("GRANT SELECT ON default.krateo_audit, SELECT, INSERT, CREATE TABLE ON default.krateo_audit_worm, "
+                    "SELECT, INSERT, CREATE TABLE ON default.krateo_audit_seal, CREATE VIEW ON default.krateo_audit_worm_mv")
+AUDIT_SEALER_SUFFIX = (", SELECT, INSERT, CREATE TABLE ON default.krateo_audit_checkpoint, "
+                       "SELECT, INSERT, CREATE TABLE ON default.krateo_audit_signer_state")
+AUDIT_VERIFIER_OLD = ("GRANT SELECT ON default.krateo_audit, SELECT ON default.krateo_audit_worm, "
+                      "SELECT ON default.krateo_audit_seal, SHOW TABLES ON default.krateo_audit_worm_mv")
+AUDIT_VERIFIER_SUFFIX = (", SELECT ON default.krateo_audit_checkpoint, SELECT ON default.krateo_audit_signer_state, "
+                         "SELECT ON default.krateo_audit_export")
+
+
+def _strip_audit_immutability(old, new):
+    """0.1.108 (from any release with audit_sealer and audit_verifier). ClickHouse gains the user audit_exporter and its password
+    variable (Secret clickhouse-audit-exporter-credentials, key password_sha256_hex); audit_sealer's and audit_verifier's ONE grants
+    item each becomes the old statement plus exactly the tables the next krateo-audit-worm releases use; nothing else of either user
+    changes. The new variable rolls ClickHouse once."""
+    problems = []
+    for e in (new.get("containerTemplate") or {}).get("env") or []:
+        ref = ((e.get("valueFrom") or {}).get("secretKeyRef") or {})
+        if e.get("name") == AUDIT_IMM_ENV and (ref.get("name"), ref.get("key")) != (AUDIT_IMM_SECRET, "password_sha256_hex"):
+            problems.append(f"{AUDIT_IMM_ENV} reads {ref.get('name')}/{ref.get('key')}, want {AUDIT_IMM_SECRET}/password_sha256_hex")
+    _strip_env(old, new, [AUDIT_IMM_ENV], problems)
+    users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    u = users.get("audit_exporter")
+    if u is not None and not any(AUDIT_IMM_ENV in p for p in problems):
+        if u.get("password_sha256_hex") != {"@from_env": AUDIT_IMM_ENV} or u.get("profile") != "default":
+            problems.append(f"users.audit_exporter password/profile is {json.dumps({k: u.get(k) for k in ('password_sha256_hex', 'profile')})}")
+        want = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"].get("audit_exporter")
+        if u.get("grants") != want or not want or len(want) != 1:
+            problems.append(f"users.audit_exporter.grants is {json.dumps(u.get('grants'))[:240]}, want the fixture's one item")
+        if set(u) - {"password_sha256_hex", "profile", "grants"}:
+            problems.append(f"users.audit_exporter has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants'})}")
+    _strip_users(old, new, ["audit_exporter"], problems)
+    old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    for user, old_stmt, suffix in (("audit_sealer", AUDIT_SEALER_OLD, AUDIT_SEALER_SUFFIX),
+                                   ("audit_verifier", AUDIT_VERIFIER_OLD, AUDIT_VERIFIER_SUFFIX)):
+        if (old_users.get(user) or {}).get("grants") != [{"query": old_stmt}]:
+            problems.append(f"the old {user}.grants is {json.dumps((old_users.get(user) or {}).get('grants'))[:300]}, want one item: {old_stmt}")
+        _appended_grants(old, new, user, suffix, problems)
+    return problems
+
+
 def _strip_ops_users(old, new):
     """0.1.57-0.1.64 (from before 0.1.48). Users chops, chlog-writer (env variables for both) and the passwordless
     exec_reader with its profile; portal_reader_snowplow's profile limits change value (same keys); snowplow_reader reads
@@ -1333,6 +1384,7 @@ CHANGES = {
     "billing-views": ("clickhouse", _strip_billing_views),
     "usage-ddl-grant": ("clickhouse", _strip_usage_ddl_grant),
     "showback-alter-grant": ("clickhouse", _strip_showback_alter_grant),
+    "audit-immutability": ("clickhouse", _strip_audit_immutability),
     "usage-collector": ("clickhouse", _strip_usage_collector),
     "ops-users": ("clickhouse", _strip_ops_users),
     "default-user": ("clickhouse", _strip_default_user),
@@ -1554,6 +1606,24 @@ def self_test():
     def with_sag(fn=lambda n: None):
         n = copy.deepcopy(sag_old)
         sag_users(n)["grants"] = [{"query": SHOWBACK_NEW_GRANT}]
+        fn(n)
+        return n
+    AI = ["audit-immutability"]
+    ai_users = lambda n: n["settings"]["extraUsersConfig"]["users"]
+    exporter_grants = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"]["audit_exporter"]
+    ai_old = copy.deepcopy(ch47)
+    ai_users(ai_old).update({"audit_sealer": {"password_sha256_hex": {"@from_env": "S"}, "profile": "default", "grants": [{"query": AUDIT_SEALER_OLD}]},
+                             "audit_verifier": {"password_sha256_hex": {"@from_env": "V"}, "profile": "audit_readonly", "grants": [{"query": AUDIT_VERIFIER_OLD}]}})
+
+    def with_ai(fn=lambda n: None, base=None, env=True, user=True, grants=True):
+        n = copy.deepcopy(base or ai_old)
+        if env:
+            n["containerTemplate"]["env"].append({"name": AUDIT_IMM_ENV, "valueFrom": {"secretKeyRef": {"name": AUDIT_IMM_SECRET, "key": "password_sha256_hex"}}})
+        if user:
+            ai_users(n)["audit_exporter"] = {"password_sha256_hex": {"@from_env": AUDIT_IMM_ENV}, "profile": "default", "grants": copy.deepcopy(exporter_grants)}
+        if grants:
+            ai_users(n)["audit_sealer"]["grants"][0]["query"] += AUDIT_SEALER_SUFFIX
+            ai_users(n)["audit_verifier"]["grants"][0]["query"] += AUDIT_VERIFIER_SUFFIX
         fn(n)
         return n
     # A release from 0.1.70-0.1.72: the explicit cache size and the mongod container's resources.
@@ -1830,6 +1900,26 @@ def self_test():
         ("showback-alter-grant: a broader statement (DROP DATABASE)", "clickhouse", sag_old, with_sag(lambda n: sag_users(n)["grants"][0].update({"query": SHOWBACK_NEW_GRANT + ", DROP DATABASE ON showback.*"})), SAG, False),
         ("showback-alter-grant: a second grants item", "clickhouse", sag_old, with_sag(lambda n: sag_users(n)["grants"].append({"query": "GRANT SELECT ON default.otel_traces"})), SAG, False),
         ("showback-alter-grant: the old spec has no showback_app", "clickhouse", ch47, with_sag(), SAG, False),
+        ("audit-immutability: exactly its changes", "clickhouse", ai_old, with_ai(), AI, True),
+        ("audit-immutability: beside gateway-writer", "clickhouse", ai_old, with_gateway(with_ai()), AI + GW, True),
+        ("audit-immutability: beside showback-user and llm-usage-writer", "clickhouse", ai_old, with_sb(with_llm(with_ai())), AI + SBK + LU, True),
+        ("audit-immutability: changed, not named", "clickhouse", ai_old, with_ai(), [], False),
+        ("audit-immutability: named, no change", "clickhouse", ai_old, ai_old, AI, False),
+        ("audit-immutability: the old spec already has it", "clickhouse", with_ai(), with_ai(), AI, False),
+        ("audit-immutability: the old sealer statement is another one", "clickhouse", with_ai(grants=False, user=False, env=False, fn=lambda n: ai_users(n)["audit_sealer"]["grants"][0].update({"query": "GRANT x"})), with_ai(), AI, False),
+        ("audit-immutability: no env entry", "clickhouse", ai_old, with_ai(env=False), AI, False),
+        ("audit-immutability: no exporter user", "clickhouse", ai_old, with_ai(user=False), AI, False),
+        ("audit-immutability: the sealer statement is not widened", "clickhouse", ai_old, with_ai(grants=False, fn=lambda n: ai_users(n)["audit_verifier"]["grants"][0].update({"query": AUDIT_VERIFIER_OLD + AUDIT_VERIFIER_SUFFIX})), AI, False),
+        ("audit-immutability: the sealer gains DELETE", "clickhouse", ai_old, with_ai(fn=lambda n: ai_users(n)["audit_sealer"]["grants"][0].update({"query": ai_users(n)["audit_sealer"]["grants"][0]["query"] + ", ALTER DELETE ON default.krateo_audit_seal"})), AI, False),
+        ("audit-immutability: the verifier gains INSERT", "clickhouse", ai_old, with_ai(fn=lambda n: ai_users(n)["audit_verifier"]["grants"][0].update({"query": ai_users(n)["audit_verifier"]["grants"][0]["query"] + ", INSERT ON default.krateo_audit_export"})), AI, False),
+        ("audit-immutability: a broader exporter statement", "clickhouse", ai_old, with_ai(fn=lambda n: ai_users(n)["audit_exporter"]["grants"][0].update({"query": exporter_grants[0]["query"] + ", INSERT ON default.krateo_audit_seal"})), AI, False),
+        ("audit-immutability: a second exporter grants item", "clickhouse", ai_old, with_ai(fn=lambda n: ai_users(n)["audit_exporter"]["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), AI, False),
+        ("audit-immutability: the env entry reads another Secret", "clickhouse", ai_old, with_ai(fn=lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "gateway-writer"})), AI, False),
+        ("audit-immutability: an inline hash instead of @from_env", "clickhouse", ai_old, with_ai(fn=lambda n: ai_users(n)["audit_exporter"].update({"password_sha256_hex": "abc"})), AI, False),
+        ("audit-immutability: the sealer changed beyond its grants", "clickhouse", ai_old, with_ai(fn=lambda n: ai_users(n)["audit_sealer"].update({"profile": "ingest"})), AI, False),
+        ("audit-immutability: another user as well", "clickhouse", ai_old, with_ai(fn=lambda n: ai_users(n).update({"evil": {}})), AI, False),
+        ("audit-immutability: an unrelated field changed", "clickhouse", ai_old, with_ai(fn=lambda n: n.update({"replicas": 2})), AI, False),
+        ("audit-immutability: the old spec has no audit_sealer", "clickhouse", ch47, with_ai(base=ch47, grants=False), AI, False),
         ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),
@@ -2019,8 +2109,8 @@ def main():
         have = [u for u in USERS if not ("usage-collector" in a.expect_change and u == "usage_collector")
                 and not (u == "portal_rollup" and "portal_rollup" not in before["users"] and not a.expect_no_restart)
                 and not (u in LLM_USAGE_USERS + SHOWBACK_USERS + ["chart_ddl"] and u not in before["users"] and not a.expect_no_restart)
-                and not (u in ("gateway-writer", "sandbox-reader") and u not in before["users"] and not a.expect_no_restart)]
-        # portal_rollup (0.1.78), llm_usage_* (0.1.83), showback_app (0.1.84), gateway-writer and sandbox-reader (0.1.85), chart_ddl (0.1.99) are absent from every older release; the report-only run (no flags) has no allow-list to name it in
+                and not (u in ("gateway-writer", "sandbox-reader", "audit_exporter") and u not in before["users"] and not a.expect_no_restart)]
+        # portal_rollup (0.1.78), llm_usage_* (0.1.83), showback_app (0.1.84), gateway-writer and sandbox-reader (0.1.85), chart_ddl (0.1.99), audit_exporter (0.1.108) are absent from every older release; the report-only run (no flags) has no allow-list to name it in
         check(all(before["grants"][u] for u in have), f"before: SHOW GRANTS answers for all {len(have)} users")
         uids_before = pod_uids(kube)
         specs_before = cr_specs(kube)
@@ -2320,6 +2410,10 @@ def main():
         check(after["cmp"] == "cmp\tAtomic", "database cmp present")
         ddl_pw = user_secret(kube, "chart_ddl")
         check(bool(ddl_pw) and login_as(kube, "chart_ddl", ddl_pw), "chart_ddl: logs in with the password in Secret clickhouse-chart-ddl-credentials")
+        if "audit-immutability" in a.expect_change:
+            exp_pw = user_secret(kube, "audit_exporter")
+            check(bool(exp_pw) and login_as(kube, "audit_exporter", exp_pw),
+                  "audit_exporter: logs in with the password in Secret clickhouse-audit-exporter-credentials")
         # The schema Job's outcome, read from the server: the showback database and its table, and the views the sources allow.
         check(ch(kube, "SELECT count() FROM system.tables WHERE (database, name) IN (('showback', 'usage_records'), ('cmp', 'health_records'))").strip() == "2",
               "showback.usage_records and cmp.health_records exist (made by the schema Job)")

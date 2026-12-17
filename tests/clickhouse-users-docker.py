@@ -115,11 +115,17 @@ USERS = {
                      {"default.krateo_audit": "SELECT",
                       "default.krateo_audit_worm": "SELECT, INSERT, CREATE TABLE",
                       "default.krateo_audit_seal": "SELECT, INSERT, CREATE TABLE",
-                      "default.krateo_audit_worm_mv": "CREATE VIEW"}),
+                      "default.krateo_audit_worm_mv": "CREATE VIEW",
+                      "default.krateo_audit_checkpoint": "SELECT, INSERT, CREATE TABLE",
+                      "default.krateo_audit_signer_state": "SELECT, INSERT, CREATE TABLE"}),
     "audit_verifier": ("CLICKHOUSE_USER_AUDIT_VERIFIER_SHA256", "clickhouse-audit-verifier-credentials",
                        "audit_readonly",
-                       {**d("krateo_audit", "krateo_audit_worm", "krateo_audit_seal"),
+                       {**d("krateo_audit", "krateo_audit_worm", "krateo_audit_seal", "krateo_audit_checkpoint",
+                            "krateo_audit_signer_state", "krateo_audit_export"),
                         "default.krateo_audit_worm_mv": "SHOW TABLES"}),
+    "audit_exporter": ("CLICKHOUSE_USER_AUDIT_EXPORTER_SHA256", "clickhouse-audit-exporter-credentials", "default",
+                       {**d("krateo_audit_worm", "krateo_audit_seal", "krateo_audit_checkpoint"),
+                        "default.krateo_audit_export": "SELECT, INSERT, CREATE TABLE"}),
     "otel_writer": ("CLICKHOUSE_USER_OTEL_WRITER_SHA256", "clickhouse-otel-writer-credentials", "default",
                     {**d(*OTEL_TABLES, privs="SELECT, INSERT, CREATE TABLE"),
                      "default.otel_traces_trace_id_ts_mv": "CREATE VIEW"}),
@@ -345,6 +351,10 @@ def check_render(root, docs):
             check("INSERT" not in got.get("default.krateo_audit_seal", set())
                   and "INSERT" not in got.get("default.krateo_audit_worm", set()),
                   f"{user}: no INSERT on krateo_audit_seal / krateo_audit_worm")
+            check(all("INSERT" not in got.get(f"default.{t}", set()) for t in ("krateo_audit_checkpoint", "krateo_audit_signer_state")),
+                  f"{user}: no INSERT on krateo_audit_checkpoint / krateo_audit_signer_state")
+        if user != "audit_exporter":
+            check("INSERT" not in got.get("default.krateo_audit_export", set()), f"{user}: no INSERT on krateo_audit_export")
 
     env_list = spec["containerTemplate"].get("env", [])
     for user, (var, sec, *_rest) in list(USERS.items()) + [("default", DEFAULT_PW)]:
@@ -821,6 +831,49 @@ def check_analyst_contract(port, name, k):
           f"[ch] {u}: reads showback.usage_records after the restart")
 
 
+def check_audit_immutability(port, pws):
+    """0.1.108: the tables krateo-audit-worm's checkpoint and export features add, as each of the three audit users. The sealer
+    creates and fills the checkpoint and signer-state tables, the exporter creates and fills its own bookkeeping table, the
+    verifier reads all three, and nobody can write another's table or alter, delete, drop or truncate any of them."""
+    refused = lambda r: r[0] is False and r[1] in ("497", "164")
+    sealer, exporter, verifier = ("audit_sealer", pws["audit_sealer"]), ("audit_exporter", pws["audit_exporter"]), ("audit_verifier", pws["audit_verifier"])
+    ddl = "(seal_seq UInt64, note String) ENGINE = MergeTree ORDER BY seal_seq"
+    for t in ("krateo_audit_worm", "krateo_audit_seal"):
+        check(ch(port, f"CREATE TABLE IF NOT EXISTS default.{t} {ddl}")[0], f"[ch] (setup) default.{t} exists, so a refusal below is ACCESS_DENIED")
+    for t in ("krateo_audit_checkpoint", "krateo_audit_signer_state"):
+        check(ch(port, f"CREATE TABLE IF NOT EXISTS default.{t} {ddl}", *sealer)[0], f"[ch] audit_sealer creates {t}")
+        check(ch(port, f"INSERT INTO default.{t} VALUES (1, 'x')", *sealer)[0], f"[ch] audit_sealer inserts into {t}")
+        check(ch(port, f"SELECT count() FROM default.{t}", *sealer) == (True, "1"), f"[ch] audit_sealer reads {t}")
+        check(ch(port, f"SELECT count() FROM default.{t}", *verifier) == (True, "1"), f"[ch] audit_verifier reads {t}")
+        check(ch(port, f"SELECT count() FROM default.{t}", *exporter) == (True, "1") or t == "krateo_audit_signer_state",
+              f"[ch] audit_exporter reads {t} (only the checkpoint table)")
+        for who, cred in (("audit_exporter", exporter), ("audit_verifier", verifier)):
+            check(refused(ch(port, f"INSERT INTO default.{t} VALUES (2, 'y')", *cred)), f"[ch] {who} cannot insert into {t}")
+        for what, sql in (("TRUNCATE", f"TRUNCATE TABLE default.{t}"), ("ALTER DELETE", f"ALTER TABLE default.{t} DELETE WHERE 1"),
+                          ("DROP", f"DROP TABLE default.{t}")):
+            check(refused(ch(port, sql, *sealer)), f"[ch] audit_sealer cannot {what} {t}")
+    check(refused(ch(port, "SELECT count() FROM default.krateo_audit_signer_state", *exporter)), "[ch] audit_exporter cannot read krateo_audit_signer_state")
+    check(ch(port, "CREATE TABLE IF NOT EXISTS default.krateo_audit_export (seal_seq UInt64, object_key String) ENGINE = MergeTree ORDER BY seal_seq", *exporter)[0],
+          "[ch] audit_exporter creates krateo_audit_export")
+    check(ch(port, "INSERT INTO default.krateo_audit_export VALUES (1, 'k')", *exporter)[0], "[ch] audit_exporter inserts into krateo_audit_export")
+    check(ch(port, "SELECT count() FROM default.krateo_audit_export", *verifier) == (True, "1"), "[ch] audit_verifier reads krateo_audit_export")
+    check(refused(ch(port, "SELECT count() FROM default.krateo_audit_export", *sealer)), "[ch] audit_sealer cannot read krateo_audit_export")
+    check(refused(ch(port, "INSERT INTO default.krateo_audit_export VALUES (2, 'k')", *sealer)), "[ch] audit_sealer cannot insert into krateo_audit_export")
+    check(refused(ch(port, "INSERT INTO default.krateo_audit_export VALUES (2, 'k')", *verifier)), "[ch] audit_verifier cannot insert into krateo_audit_export")
+    for what, sql in (("TRUNCATE", "TRUNCATE TABLE default.krateo_audit_export"), ("ALTER DELETE", "ALTER TABLE default.krateo_audit_export DELETE WHERE 1"),
+                      ("DROP", "DROP TABLE default.krateo_audit_export")):
+        check(refused(ch(port, sql, *exporter)), f"[ch] audit_exporter cannot {what} krateo_audit_export")
+    for t in ("krateo_audit_worm", "krateo_audit_seal"):
+        check(ch(port, f"SELECT count() FROM default.{t}", *exporter)[0], f"[ch] audit_exporter reads {t}")
+        check(refused(ch(port, f"INSERT INTO default.{t} VALUES (9, 'z')", *exporter)), f"[ch] audit_exporter cannot insert into {t}")
+    check(refused(ch(port, "INSERT INTO default.krateo_audit_checkpoint VALUES (9, 'z')", *exporter)), "[ch] audit_exporter cannot forge a checkpoint")
+    check(refused(ch(port, "SELECT count() FROM default.krateo_audit", *exporter)), "[ch] audit_exporter cannot read krateo_audit itself")
+    check(refused(ch(port, "CREATE TABLE default.krateo_audit_elsewhere (x UInt8) ENGINE = MergeTree ORDER BY x", *exporter)), "[ch] audit_exporter cannot create another table")
+    check(refused(ch(port, "CREATE TABLE default.krateo_audit_export2 (x UInt8) ENGINE = MergeTree ORDER BY x", *sealer)), "[ch] audit_sealer cannot create the exporter's table")
+    for t in ("krateo_audit_checkpoint", "krateo_audit_signer_state", "krateo_audit_export", "krateo_audit_worm", "krateo_audit_seal"):
+        ch(port, f"DROP TABLE IF EXISTS default.{t} SYNC")
+
+
 def check_showback_app(port, k):
     """showback_app (0.1.84) against a server where `showback` does not exist yet: it creates the database and everything in it,
     and is refused everything else. Runs after check_analyst_contract, which leaves showback behind; this drops it first (as
@@ -1161,6 +1214,7 @@ def check_clickhouse(euc, schema_data):
         check_gateway_writer(port, pws["gateway-writer"])
         check_analyst_contract(port, name, pws["analyst"])
         check_showback_app(port, pws["showback_app"])
+        check_audit_immutability(port, pws)
         # upstream's app and otelcollector log in with the password in the rendered config.
         show_grants_all(port, {**{u: k for u, k in pws.items() if u != "default"}, "default": "",
                                **{u: euc["users"][u]["password"] for u in ("app", "otelcollector")}})
@@ -1177,6 +1231,17 @@ def check_clickhouse(euc, schema_data):
             check(got == want, f"[ch] {user}: SHOW GRANTS is one line per granted object ({len(want)})")
             for g, allowed in (("INSERT ON default.krateo_audit_seal", user == "audit_sealer"),
                                ("INSERT ON default.krateo_audit_worm", user == "audit_sealer"),
+                               ("INSERT ON default.krateo_audit_checkpoint", user == "audit_sealer"),
+                               ("INSERT ON default.krateo_audit_signer_state", user == "audit_sealer"),
+                               ("INSERT ON default.krateo_audit_export", user == "audit_exporter"),
+                               ("SELECT ON default.krateo_audit_checkpoint", user in ("audit_sealer", "audit_verifier", "audit_exporter")),
+                               ("SELECT ON default.krateo_audit_export", user in ("audit_verifier", "audit_exporter")),
+                               ("ALTER DELETE ON default.krateo_audit_checkpoint", False),
+                               ("ALTER DELETE ON default.krateo_audit_export", False),
+                               ("DROP TABLE ON default.krateo_audit_checkpoint", False),
+                               ("DROP TABLE ON default.krateo_audit_export", False),
+                               ("TRUNCATE ON default.krateo_audit_checkpoint", False),
+                               ("TRUNCATE ON default.krateo_audit_export", False),
                                ("ALTER DELETE ON default.krateo_audit", False),
                                ("ALTER DELETE ON default.krateo_audit_worm", False),
                                ("DROP TABLE ON default.krateo_audit_seal", False),

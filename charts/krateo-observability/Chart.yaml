@@ -658,7 +658,13 @@ type: application
 # empty window fires it). Alert and Metric CRs only: no ClickHouse CR, user, grant or setting changes, so no roll.
 # 0.1.106: adds the org.opencontainers.image.source annotation, which a consumer's release gate reads to learn who publishes this chart. Annotation only; no template, value or rendered object changes.
 # 0.1.107: every default alert carries a severity (Critical, High, Medium or Low, by the rule in values.yaml, one-line reason per alert), and defaultAlerts.alerts / extraAlerts items accept an optional `severity` (enum, no default) that renders as the Alert's spec.severity (alert-provider's Alert CRD), copied to the incidents the alert opens. An entry without one renders no field. Alert CRs only: no ClickHouse CR, user, grant or setting changes, so no roll.
-version: 0.1.107
+# 0.1.108: the ClickHouse grants the next krateo-audit-worm releases need, so ClickHouse rolls once for all of them. audit_sealer's one statement gains
+# SELECT, INSERT and CREATE TABLE on default.krateo_audit_checkpoint and default.krateo_audit_signer_state (the signed checkpoints and the record of why one
+# is owed); audit_verifier's gains SELECT on those two and on default.krateo_audit_export; a new user audit_exporter (Secret
+# clickhouse-audit-exporter-credentials, keys username, password, password_sha256_hex, read by CLICKHOUSE_USER_AUDIT_EXPORTER_SHA256 alone) reads the worm,
+# seal and checkpoint tables and may write only default.krateo_audit_export. None of the three can ALTER, DELETE, DROP or TRUNCATE an audit table. The new
+# variable rolls ClickHouse once. This chart must be live before the krateo-audit-worm release that uses the tables: until then that chart creates nothing new.
+version: 0.1.108
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

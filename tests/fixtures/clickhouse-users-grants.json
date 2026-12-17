@@ -10,14 +10,19 @@
         "query": "GRANT SHOW ON *.*, SELECT ON system.*, SELECT ON default.*"
       }
     ],
+    "audit_exporter": [
+      {
+        "query": "GRANT SELECT ON default.krateo_audit_worm, SELECT ON default.krateo_audit_seal, SELECT ON default.krateo_audit_checkpoint, SELECT, INSERT, CREATE TABLE ON default.krateo_audit_export"
+      }
+    ],
     "audit_sealer": [
       {
-        "query": "GRANT SELECT ON default.krateo_audit, SELECT, INSERT, CREATE TABLE ON default.krateo_audit_worm, SELECT, INSERT, CREATE TABLE ON default.krateo_audit_seal, CREATE VIEW ON default.krateo_audit_worm_mv"
+        "query": "GRANT SELECT ON default.krateo_audit, SELECT, INSERT, CREATE TABLE ON default.krateo_audit_worm, SELECT, INSERT, CREATE TABLE ON default.krateo_audit_seal, CREATE VIEW ON default.krateo_audit_worm_mv, SELECT, INSERT, CREATE TABLE ON default.krateo_audit_checkpoint, SELECT, INSERT, CREATE TABLE ON default.krateo_audit_signer_state"
       }
     ],
     "audit_verifier": [
       {
-        "query": "GRANT SELECT ON default.krateo_audit, SELECT ON default.krateo_audit_worm, SELECT ON default.krateo_audit_seal, SHOW TABLES ON default.krateo_audit_worm_mv"
+        "query": "GRANT SELECT ON default.krateo_audit, SELECT ON default.krateo_audit_worm, SELECT ON default.krateo_audit_seal, SHOW TABLES ON default.krateo_audit_worm_mv, SELECT ON default.krateo_audit_checkpoint, SELECT ON default.krateo_audit_signer_state, SELECT ON default.krateo_audit_export"
       }
     ],
     "billing-mv-definer": [
@@ -144,15 +149,26 @@
       "GRANT SELECT ON default.* TO app",
       "GRANT SELECT ON system.* TO app"
     ],
+    "audit_exporter": [
+      "GRANT SELECT ON default.krateo_audit_checkpoint TO audit_exporter",
+      "GRANT SELECT, INSERT, CREATE TABLE ON default.krateo_audit_export TO audit_exporter",
+      "GRANT SELECT ON default.krateo_audit_seal TO audit_exporter",
+      "GRANT SELECT ON default.krateo_audit_worm TO audit_exporter"
+    ],
     "audit_sealer": [
       "GRANT SELECT ON default.krateo_audit TO audit_sealer",
+      "GRANT SELECT, INSERT, CREATE TABLE ON default.krateo_audit_checkpoint TO audit_sealer",
       "GRANT SELECT, INSERT, CREATE TABLE ON default.krateo_audit_seal TO audit_sealer",
+      "GRANT SELECT, INSERT, CREATE TABLE ON default.krateo_audit_signer_state TO audit_sealer",
       "GRANT SELECT, INSERT, CREATE TABLE ON default.krateo_audit_worm TO audit_sealer",
       "GRANT CREATE VIEW ON default.krateo_audit_worm_mv TO audit_sealer"
     ],
     "audit_verifier": [
       "GRANT SELECT ON default.krateo_audit TO audit_verifier",
+      "GRANT SELECT ON default.krateo_audit_checkpoint TO audit_verifier",
+      "GRANT SELECT ON default.krateo_audit_export TO audit_verifier",
       "GRANT SELECT ON default.krateo_audit_seal TO audit_verifier",
+      "GRANT SELECT ON default.krateo_audit_signer_state TO audit_verifier",
       "GRANT SELECT ON default.krateo_audit_worm TO audit_verifier",
       "GRANT SHOW TABLES ON default.krateo_audit_worm_mv TO audit_verifier"
     ],
