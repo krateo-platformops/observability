@@ -2,7 +2,12 @@
 """Render tests of the export copy (opentelemetry-collector.config.exportCollector) in the three sender charts:
 otel-collector-daemonset, otel-collector-deployment, otel-collector-tailsampling. No containers.
 
-  1. OFF BY DEFAULT: with the key unset (or its endpoint empty) every chart renders byte for byte what the branch point
+  0. PUSHED IDENTITY (0.1.53, not behind a key): the node agent's OTLP-fed pipelines carry the claim / verify / strip transforms
+     and `metrics` is split into `metrics` (host scrapers) and `metrics/otlp`. The intended diff against the branch point is
+     declared once, as a function (export_senders_lib.undo_pushed_identity): with it undone the node agent renders what the
+     branch point rendered, and child mode and forward-only (which do not get it) are byte for byte the branch point's.
+  1. OFF BY DEFAULT: with the key unset (or its endpoint empty) every chart renders what this revision renders without the key
+     (the explicit empty key equals the default render), and, with the declared identity change undone, what the branch point
      rendered, for each mode the chart supports (the only difference allowed is the chart's own version in the
      helm.sh/chart label, which this change bumps). The branch point is `git merge-base HEAD origin/main`; override with
      BASE_SHA. On main itself (HEAD is the merge base) there is nothing to compare with and this step is skipped.
@@ -36,7 +41,7 @@ FAILS = []
 EP, AUD = "krateo-otel-export.krateo-system.svc:4317", "krateo-otel-export.krateo-system.svc:4319"
 DS, DEP, TS = "otel-collector-daemonset", "otel-collector-deployment", "otel-collector-tailsampling"
 FIX = ROOT / "tests" / "fixtures"
-DS_PIPES = ["logs", "logs/gateway", "logs/otlp-sources", "metrics", "metrics/slo", "metrics/agentgateway", "metrics/clickhouse",
+DS_PIPES = ["logs", "logs/gateway", "logs/otlp-sources", "metrics", "metrics/otlp", "metrics/slo", "metrics/agentgateway", "metrics/clickhouse",
             "metrics/gateway-audit-excluded", "metrics/gateway-refused-hop"]
 DS_AUDIT = ["logs/audit", "logs/gateway-audit"]
 SOURCES = {"opentelemetry-collector": {"config": {"extraOtlpLogSources": [{"serviceName": "krateo-llm-relay", "scopeName": "krateo.llm.relay"}]}}}
@@ -156,35 +161,102 @@ def gained(on, off):
     return g, changed
 
 
+def normalise(r, ver, undo):
+    """The render as objects: the chart version masked in the helm.sh/chart label, config checksums dropped (they follow the
+    config), and, when `undo`, the pushed-identity change undone in every collector config."""
+    out = []
+    for d in yaml.safe_load_all(norm(r.stdout, ver)):
+        if not d:
+            continue
+        if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
+            relay = yaml.safe_load(d["data"]["relay"])
+            d["data"]["relay"] = L.undo_pushed_identity(relay) if undo else relay
+        ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
+        if ann:
+            ann.pop("checksum/config", None)
+        out.append(d)
+    return out
+
+
 def off_by_default(base):
-    print("--- 1. off by default: byte-identical to the branch point")
+    print("--- 1. off by default; the declared identity change is the only difference from the branch point")
     ds_values = {
-        "default": [],
-        "explicit empty key": [{"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": "", "auditEndpoint": ""}}}}],
-        "child (mode: deployment)": [FIX / "collector-child-values.yaml"],
-        "child with gateway forwarding": [FIX / "collector-child-gateway-values.yaml"],
-        "forward-only sandbox": [FIX / "collector-sandbox-values.yaml"],
-        "extra OTLP log sources": [FIX / "collector-otlp-sources-values.yaml"],
-        "auditCollector enabled": [{"auditCollector": {"enabled": True}}],
-        "tenant shipper": [{"hostAgent": {"enabled": False}, "global": {"compositionId": "c0ffee"},
-                            "tenantShipper": {"enabled": True, "name": "child-a", "tenantNamespace": "tenant-a", "childName": "a",
-                                              "endpoint": "ch.tenant-a.svc:9000", "secretName": "tenant-a-credentials"}}],
+        "default": ([], True),
+        "explicit empty key": ([{"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": "", "auditEndpoint": ""}}}}], True),
+        "child (mode: deployment)": ([FIX / "collector-child-values.yaml"], False),
+        "child with gateway forwarding": ([FIX / "collector-child-gateway-values.yaml"], False),
+        "forward-only sandbox": ([FIX / "collector-sandbox-values.yaml"], False),
+        "extra OTLP log sources": ([FIX / "collector-otlp-sources-values.yaml"], True),
+        "auditCollector enabled": ([{"auditCollector": {"enabled": True}}], True),
+        "tenant shipper": ([{"hostAgent": {"enabled": False}, "global": {"compositionId": "c0ffee"},
+                             "tenantShipper": {"enabled": True, "name": "child-a", "tenantNamespace": "tenant-a", "childName": "a",
+                                               "endpoint": "ch.tenant-a.svc:9000", "secretName": "tenant-a-credentials"}}], False),
     }
-    cases = [(DS, name, v) for name, v in ds_values.items()]
-    cases += [(DEP, "default", []), (DEP, "explicit empty key", [{"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": ""}}}}]),
-              (TS, "default", []), (TS, "explicit empty key", [{"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": ""}}}}])]
-    for chart, name, vals in cases:
+    cases = [(DS, name, v, ident) for name, (v, ident) in ds_values.items()]
+    cases += [(DEP, "default", [], False), (DEP, "explicit empty key", [{"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": ""}}}}], False),
+              (TS, "default", [], False), (TS, "explicit empty key", [{"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": ""}}}}], False)]
+    for chart, name, vals, ident in cases:
         # The branch point has no exportCollector key: a values file that sets it empty is compared with ITS default render.
         old_vals = [] if name == "explicit empty key" else vals
         new, old = helm(ROOT / "charts" / chart, vals), helm(base / "charts" / chart, old_vals)
         if new.returncode != 0 or old.returncode != 0:
             check(False, f"{chart} [{name}]: render failed (new rc {new.returncode}, old rc {old.returncode}): {new.stderr[-200:]}{old.stderr[-200:]}")
             continue
-        a, b = norm(new.stdout, version(ROOT / "charts" / chart)), norm(old.stdout, version(base / "charts" / chart))
-        check(a == b, f"{chart} [{name}]: renders byte for byte what the branch point rendered ({len(a.splitlines())} lines)")
+        nv, ov = version(ROOT / "charts" / chart), version(base / "charts" / chart)
+        got, want = normalise(new, nv, ident), normalise(old, ov, False)
+        check(got == want, f"{chart} [{name}]: renders the branch point's objects" + (" with the pushed-identity change undone" if ident else ", byte for byte"))
+        has = "transform/identity-claim" in new.stdout
+        check(has == ident, f"{chart} [{name}]: the pushed-identity transforms are {'present' if ident else 'absent'} ({has})")
+        if name == "default":
+            plain = norm(new.stdout, nv) == norm(helm(ROOT / "charts" / chart, [{"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": ""}}}}]).stdout, nv)
+            check(plain, f"{chart}: the default render and the render with the key set empty are byte for byte the same (this revision's own render)")
     for chart in (DS, DEP, TS):
         check(version(ROOT / "charts" / chart) != version(base / "charts" / chart),
               f"{chart}: the chart version moved ({version(base / 'charts' / chart)} -> {version(ROOT / 'charts' / chart)})")
+
+
+def identity():
+    print("--- 0. pushed identity: where the transforms sit")
+    r = helm(ROOT / "charts" / DS, [])
+    cfg = relay(r)
+    pp = cfg["service"]["pipelines"]
+    claim, verify, strip = "transform/identity-claim", "transform/identity-verify", "transform/identity-strip"
+
+    def around(name):
+        pr = pp[name]["processors"]
+        i = pr.index("k8sattributes")
+        return pr[i - 1] == claim and pr[i + 1] == verify and pr.count(claim) == pr.count(verify) == 1
+    for name in ("logs/audit", "logs/gateway", "metrics/otlp", "traces"):
+        check(pp[name]["receivers"] == ["otlp"] and around(name), f"{name}: otlp only, and k8sattributes sits between {claim} and {verify}")
+    for name in ("logs/gateway-audit", "logs/gateway-audit-excluded", "logs/gateway-refused-hop"):
+        check(pp[name]["processors"][1] == strip and "k8sattributes" not in pp[name]["processors"] and claim not in pp[name]["processors"],
+              f"{name}: no k8sattributes here, so {strip} (identity keys deleted, nothing set) follows memory_limiter")
+    check(pp["metrics"]["receivers"] == ["hostmetrics", "kubeletstats"] and not [x for x in pp["metrics"]["processors"] if "identity" in x],
+          "metrics: keeps hostmetrics and kubeletstats and no identity transform (they set pod identity themselves)")
+    check(pp["metrics/otlp"]["processors"] == [x for x in pp["metrics"]["processors"] if x != "k8sattributes"][:2] + [claim, "k8sattributes", verify, "batch"]
+          and pp["metrics/otlp"]["exporters"] == pp["metrics"]["exporters"], "metrics/otlp: the processors and exporters of metrics, with the transforms around k8sattributes")
+    for name in ("logs", "metrics/agentgateway", "metrics/clickhouse", "metrics/slo", "traces/slo", "metrics/gateway-audit-excluded", "metrics/gateway-refused-hop"):
+        check(not [x for x in pp[name]["processors"] if "identity" in x], f"{name}: no identity transform (filelog, scrapers, connectors, span metrics are not pushed identity)")
+    check(pp["traces"]["processors"].index("transform/browser-resource") == pp["traces"]["processors"].index(verify) + 1,
+          "traces: transform/browser-resource still runs right after the verify step, so a browser span is still trimmed to service.name")
+    ka = cfg["processors"]["k8sattributes"]
+    keys = {"k8s.namespace.name", "k8s.pod.name"} | {src["name"] for a in ka["pod_association"] for src in a["sources"] if src["from"] == "resource_attribute"}
+    stmts = cfg["processors"][claim]["log_statements"][0]["statements"]
+    check("k8s.pod.uid" in ka["extract"]["metadata"] and keys == {"k8s.namespace.name", "k8s.pod.name", "k8s.pod.ip", "k8s.pod.uid"},
+          f"k8sattributes extracts k8s.pod.uid (the resolved signal) and its resource-attribute associations are {sorted(keys)}")
+    check(all(any(f'delete_key(attributes, "{k}")' == x for x in stmts) for k in keys) and all(cfg["processors"][claim][f"{sig}_statements"] == cfg["processors"][claim]["log_statements"] for sig in ("metric", "trace")),
+          "the claim step deletes every identity key the render's associations read, for logs, metrics and traces")
+    check(cfg["processors"][verify]["error_mode"] == "ignore" and cfg["processors"][verify]["log_statements"][0]["statements"][0] == 'set(attributes["krateo.identity.unverified"], "true")',
+          "the verify step sets the marker first and unconditionally (fail closed), error_mode ignore")
+    r2 = helm(ROOT / "charts" / DS, [{"auditCollector": {"enabled": True}}])
+    ac = relay(r2, "-audit")
+    check(all(x in ac["processors"] for x in (claim, verify, strip)) and ac["service"]["pipelines"]["logs/audit"]["processors"] == pp["logs/audit"]["processors"],
+          "the replicated audit collector carries the same transforms in the same places")
+    for label, vals in (("child", [FIX / "collector-child-values.yaml"]), ("forward-only", [FIX / "collector-sandbox-values.yaml"])):
+        c = relay(helm(ROOT / "charts" / DS, vals))
+        check(not [x for x in c["processors"] if "identity" in x] and "metrics/otlp" not in c["service"]["pipelines"], f"{label} mode: no identity transform, no metrics/otlp")
+    r3 = helm(ROOT / "charts" / DS, [{"opentelemetry-collector": {"config": {"processors": {"k8sattributes": {"extract": {"metadata": ["k8s.namespace.name"]}}}}}}])
+    check(r3.returncode != 0 and "does not extract k8s.pod.uid" in r3.stderr, "k8sattributes without k8s.pod.uid in extract.metadata fails the render" + ("" if r3.returncode else " (it rendered)"))
 
 
 def on(base):
@@ -306,6 +378,7 @@ def schema():
 def main():
     base = base_dir()
     try:
+        identity()
         if base is not None:
             off_by_default(base)
         on(base)

@@ -37,7 +37,9 @@ import export_senders_lib as L  # noqa: E402
 
 FAILS = []
 NS = "testns"
-FORWARDED = ["logs", "logs/gateway", "logs/otlp-sources", "metrics", "metrics/slo", "metrics/agentgateway", "metrics/clickhouse",
+FORGED = "forged-ns"
+MARK = "krateo.identity.unverified"
+FORWARDED = ["logs", "logs/gateway", "logs/otlp-sources", "metrics/otlp", "metrics/slo", "metrics/agentgateway", "metrics/clickhouse",
              "metrics/gateway-audit-excluded", "metrics/gateway-refused-hop"]
 AUDIT = ["logs/audit", "logs/gateway-audit"]
 PIPES = FORWARDED + AUDIT + ["logs/gateway-audit-excluded", "logs/gateway-refused-hop", "traces/slo"]
@@ -173,8 +175,16 @@ def run_sender(root):
         rf["attributes"] = [a for a in rf["attributes"] if a["key"] not in ("user", "reason", "http.status")] + [
             L.kv("user", ""), L.kv("reason", "Authorization"), {"key": "http.status", "value": {"intValue": "403"}}]
         L.post(port, "/v1/logs", {"resourceLogs": [{"resource": res, "scopeLogs": [{"scope": scope, "logRecords": [rf]}]}]})
-        logs("a1", "core-provider", "github.com/krateo-platformops/core-provider/audit", [L.audit_lr("a1")])
         plain = {"timeUnixNano": L.now_ns(), "observedTimeUnixNano": L.now_ns(), "severityNumber": 9, "body": L.sv("reconciling"), "attributes": [L.kv("t", "p1")]}
+        # senders that CLAIM an identity: another namespace, another pod's IP and uid (the agent cannot resolve any sender here:
+        # k8sattributes is out, so these are unresolved senders and their claims must be kept and marked)
+        claim = [L.kv("k8s.namespace.name", FORGED), L.kv("k8s.pod.ip", "10.9.9.9"), L.kv("k8s.pod.uid", "uid-forged")]
+        gres = {"attributes": list(res["attributes"]) + claim}
+        L.post(port, "/v1/logs", {"resourceLogs": [{"resource": gres, "scopeLogs": [{"scope": scope, "logRecords": [L.gateway_lr(lr, "gf")]}]}]})
+        logs("af", "core-provider", "github.com/krateo-platformops/core-provider/audit", [L.audit_lr("af")], claim)
+        logs("sf", "krateo-llm-relay", "krateo.llm.relay", [dict(plain, attributes=[L.kv("t", "sf")])], claim)
+        L.post(port, "/v1/metrics", L.gauge_req("export.test.forged", 1, resource_attrs=claim))
+        logs("a1", "core-provider", "github.com/krateo-platformops/core-provider/audit", [L.audit_lr("a1")])
         logs("p1", "core-provider", "github.com/krateo-platformops/core-provider", [plain])
         listed = dict(plain, attributes=[L.kv("t", "s1")])
         logs("s1", "krateo-llm-relay", "krateo.llm.relay", [listed])
@@ -206,9 +216,9 @@ def run_sender(root):
         check(m_tags.count("a1") == 0 and a_tags.count("a1") == 1, f"the audit record a1 arrives on the audit port once and never on the logs port (audit {a_tags.count('a1')}, logs {m_tags.count('a1')})")
         check("p1" not in m_tags + a_tags, "a record no pipeline keeps (p1) arrives on neither port")
         proj = [r for r in aud_logs if r[1] == AUDIT_SCOPE]
-        check(len(proj) == 2, f"the two acting gateway hops arrive on the audit port as projected audit records ({len(proj)})")
+        check(len(proj) == 3, f"the three acting gateway hops (two real, one with a forged namespace claim) arrive on the audit port as projected audit records ({len(proj)})")
         check(not [r for r in main_logs if r[1] == AUDIT_SCOPE], "no projected audit record arrives on the logs port")
-        check(not [r for r in aud_logs if not (r[2].get("t") == "a1" or r[1] == AUDIT_SCOPE)],
+        check(not [r for r in aud_logs if not (r[2].get("t") in ("a1", "af") or r[1] == AUDIT_SCOPE)],
               f"nothing but audit reaches the audit port ({len(aud_logs)} records: {sorted({r[1] for r in aud_logs})})")
         check(not aud_metrics and not aud_spans, "no metric or span reaches the audit port")
         check("export.test.gauge" in names, "an OTLP metric arrives on the logs/metrics port (pipeline metrics)")
@@ -218,6 +228,27 @@ def run_sender(root):
         check("krateo.gateway_audit.excluded" in names, "the excluded-hop counter arrives (pipeline metrics/gateway-audit-excluded)")
         check(any(n.startswith("traces.span.metrics") for n in names), "the SLO span metrics arrive (pipeline metrics/slo)")
         check(not main_spans, "no span arrives: traces are not forwarded by the node agent")
+
+        # 2b. pushed identity: unresolved senders keep their claim and are marked; the gateway-audit pipelines (no k8sattributes) strip it
+        def res_by_tag(tid):
+            return [r[0] for r in main_logs + aud_logs if r[2].get("t") == tid]
+        for tid in ("gf", "af", "sf"):
+            rs = res_by_tag(tid)
+            check(len(rs) == 1 and rs[0].get("k8s.namespace.name") == FORGED and rs[0].get("k8s.pod.ip") == "10.9.9.9" and rs[0].get(MARK) == "true",
+                  f"{tid}: an unresolved sender's claim is kept (ClickHouse content unchanged) and marked {MARK}=true on the export copy ({rs and {k: v for k, v in rs[0].items() if k.startswith(('k8s', 'krateo'))}})")
+        fm = [res for res, n in main_metrics if n == "export.test.forged"]
+        check(len(fm) == 1 and fm[0].get("k8s.namespace.name") == FORGED and fm[0].get(MARK) == "true", "a metric from an unresolved sender claiming a namespace: claim kept, marked true")
+        a1 = res_by_tag("a1")
+        check(len(a1) == 1 and MARK in a1[0] and a1[0][MARK] == "true" and "k8s.namespace.name" not in a1[0],
+              "an unresolved sender that claimed nothing is marked too (no claim to restore)")
+        check(all(r.get(MARK) is None and "k8s.namespace.name" not in r and "k8s.pod.ip" not in r for r in [p_[0] for p_ in proj]),
+              "logs/gateway-audit (no k8sattributes): the sender's claim is deleted, nothing is set, no marker (incl. the hop that claimed a namespace)")
+        fl = [r[0] for r in main_logs if str(r[3]).startswith("fl-")]
+        check(fl and all(MARK not in r for r in fl), "filelog lines are never marked (pod identity comes from the file path)")
+        sc = [res for res, n in main_metrics if n.startswith("ClickHouseAsync") or n == "agw_test_requests"]
+        check(sc and all(MARK not in r for r in sc), "scraped metrics are never marked")
+        every = [r[0] for r in main_logs + aud_logs] + [res for res, _ in main_metrics + aud_metrics]
+        check(all(not any(k.startswith("krateo.tmp.") for k in r) for r in every), "no krateo.tmp.* attribute ever leaves the agent")
 
         # 3. k8s.namespace.name per forwarded pipeline
         def res_of(pred_log=None, pred_metric=None):
@@ -230,7 +261,7 @@ def run_sender(root):
             "logs/otlp-sources": res_of(lambda r: r[2].get("t") == "s1"),
             "logs/audit": [r[0] for r in aud_logs if r[2].get("t") == "a1"],
             "logs/gateway-audit": [r[0] for r in proj],
-            "metrics": res_of(None, lambda r: r[1] == "export.test.gauge"),
+            "metrics/otlp": res_of(None, lambda r: r[1] == "export.test.gauge"),
             "metrics/clickhouse": res_of(None, lambda r: r[1].startswith("ClickHouseAsync")),
             "metrics/agentgateway": res_of(None, lambda r: r[1] == "agw_test_requests"),
             "metrics/slo": res_of(None, lambda r: r[1].startswith("traces.span.metrics")),
@@ -251,7 +282,7 @@ def run_sender(root):
             keys = sorted({k for r in got for k in r if k not in ("service.name",)})
             print(f"       {'':32s} resource attributes other than service.name that arrived: {keys}")
             EXPECT = {"logs": "native", "logs/gateway": "k8sattributes", "logs/otlp-sources": "k8sattributes", "logs/audit": "k8sattributes",
-                      "metrics": "k8sattributes", "logs/gateway-audit": "ABSENT", "metrics/slo": "ABSENT", "metrics/gateway-refused-hop": "ABSENT",
+                      "metrics/otlp": "k8sattributes", "logs/gateway-audit": "ABSENT", "metrics/slo": "ABSENT", "metrics/gateway-refused-hop": "ABSENT",
                       "metrics/gateway-audit-excluded": "ABSENT", "metrics/clickhouse": "native", "metrics/agentgateway": "native"}
             check(got != [] and cls == EXPECT[pipe], f"namespace attribute of {pipe}: {cls} (expected {EXPECT[pipe]})")
         if os.environ.get("KEEP_LOGS") == "1":

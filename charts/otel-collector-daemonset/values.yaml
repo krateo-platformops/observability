@@ -1358,6 +1358,11 @@ opentelemetry-collector:
         # (unstructured_runtime.reconcile.*) + the kagent GenAI token metrics arrive as OTLP on the
         # node-local agent's otlp receiver (same one the traces pipeline below uses); without it in
         # this pipeline they had no consumer and never reached otel_metrics_*.
+        # `otlp` is listed here, and templates/_collector-config.tpl moves it out (0.1.53, daemonset mode): `metrics` keeps
+        # hostmetrics and kubeletstats, which set pod identity themselves, and a pipeline `metrics/otlp` takes the otlp receiver
+        # with the same processors and exporters and the pushed-identity transforms around k8sattributes (see withPushedIdentity:
+        # identity of pushed telemetry is the connection's). The same applies to logs/audit, logs/gateway, logs/otlp-sources and
+        # traces below, which are fed by otlp alone and get the transforms in place.
         metrics:
           receivers: [hostmetrics, kubeletstats, otlp]
           processors: [memory_limiter, filter/pvc-volumes, k8sattributes, batch]

@@ -197,6 +197,24 @@ def without_metrics_exporter(text):
     return out
 
 
+def without_pushed_identity(text, undo=True):
+    """The render as objects, minus the intended difference of 0.1.53's pushed-identity change (the three identity transforms,
+    the metrics / metrics/otlp split) and the config checksums that follow from it. Nothing else is touched."""
+    from export_senders_lib import undo_pushed_identity
+    out = []
+    for d in yaml.safe_load_all(text):
+        if not d:
+            continue
+        if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
+            relay = yaml.safe_load(d["data"]["relay"])
+            d["data"]["relay"] = undo_pushed_identity(relay) if undo else relay
+        ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
+        if ann:
+            ann.pop("checksum/config", None)
+        out.append(d)
+    return out
+
+
 # The render changes this revision INTENDS against its base, declared here and nowhere else. Each entry
 # is the exact multiset of lines the diff may ADD (INTENDED_REMOVED: REMOVE) for that render; nothing else may
 # differ, so any other drift still fails. An entry is the declaration of one change, not a switch: once the base
@@ -223,6 +241,11 @@ def test_identity(root, new, tmp):
             # renders are compared with exactly that undone, so any other difference still shows.
             al = yaml.safe_dump_all(without_metrics_exporter(a.stdout.replace(str(base.path), "X")), sort_keys=True).splitlines()
             bl = yaml.safe_dump_all(without_metrics_exporter(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()
+        if rendered and "transform/identity-claim" not in a.stdout and "transform/identity-claim" in b.stdout:
+            # This revision's intended change (0.1.53, identity of pushed telemetry is the connection's), undone on the new side
+            # only: the base lacks it. Any other difference still shows.
+            al = yaml.safe_dump_all(without_pushed_identity(a.stdout.replace(str(base.path), "X"), undo=False), sort_keys=True).splitlines()
+            bl = yaml.safe_dump_all(without_pushed_identity(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()
         diff = [l for l in difflib.unified_diff(al, bl, lineterm="", n=0) if not l.startswith(("---", "+++", "@@"))] if rendered else []
         # diff lines are "+text" / "-text"; the file headers were dropped above, so a real added "---" is "+---".
         added, removed = [l[1:] for l in diff if l[0] == "+"], [l[1:] for l in diff if l[0] == "-"]

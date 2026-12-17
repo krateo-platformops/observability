@@ -11,6 +11,11 @@
 #               connections and while it accepts them and never answers: the rows are complete, none twice, and the
 #               same as with the export off; the agent's own enqueue and send failure counters are read.
 #
+#   identity    (kind) pods push OTLP claiming other namespaces, another pod's IP and uid: what ClickHouse and the export copy
+#               hold carries the pod's own identity; an unresolvable sender keeps its claim and is marked
+#               krateo.identity.unverified=true; honest senders are stored with the base revision's attribute keys;
+#               kubeletstats and filelog data are untouched.
+#
 # A separate workflow on purpose: lint.yaml is the org-wide canonical chart-repo lint.
 
 name: check-export-senders
@@ -24,6 +29,8 @@ on:
       - "tests/export-senders-render.py"
       - "tests/export-senders-routing-docker.py"
       - "tests/export-senders-isolation-docker.py"
+      - "tests/export-identity-kind.py"
+      - ".github/actions/install-kind/**"
       - "tests/export_senders_lib.py"
       - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
@@ -38,6 +45,8 @@ on:
       - "tests/export-senders-render.py"
       - "tests/export-senders-routing-docker.py"
       - "tests/export-senders-isolation-docker.py"
+      - "tests/export-identity-kind.py"
+      - ".github/actions/install-kind/**"
       - "tests/export_senders_lib.py"
       - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
@@ -110,3 +119,26 @@ jobs:
         run: pip install --quiet pyyaml
       - name: A refusing and a black-holed export endpoint leave the ClickHouse rows complete and not duplicated
         run: python3 tests/export-senders-isolation-docker.py .
+
+  identity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          # the honest-sender comparison installs the branch point's agent too
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Install kind
+        uses: ./.github/actions/install-kind
+      - name: Pushed telemetry gets the connection's identity, on kind
+        run: python3 tests/export-identity-kind.py .

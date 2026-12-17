@@ -8,9 +8,9 @@ writes it a second time. So the question this test measures, not assumes, is whe
 endpoint can ever produce that error. (The collector's sending queue returns an error to the pipeline when it is FULL.)
 
 What runs: the node agent's config as the chart renders it with exportCollector set (pipelines logs, logs/audit,
-logs/gateway, logs/gateway-audit, logs/gateway-audit-excluded, metrics, metrics/clickhouse and the counter pipelines),
+logs/gateway, logs/gateway-audit, logs/gateway-audit-excluded, metrics/otlp, metrics/clickhouse and the counter pipelines),
 in the chart's collector image, writing to a real ClickHouse (clickhouse-server 26.10.3.7). Changed from the render:
-k8sattributes (needs the API server) is out, the host scrapers are out, the clickhouse scrape discovers its target from a
+k8sattributes (needs the API server) is out (so the pushed-identity transforms around it see an unresolved sender: claims restored, marker set), the host scrapers are out, the clickhouse scrape discovers its target from a
 file instead of the API, and, in the stress runs only, the batch processor's settings. The ClickHouse container carries
 the DNS name the exporters dial as a network alias, so their endpoints are as rendered.
 
@@ -44,7 +44,7 @@ import export_senders_lib as L  # noqa: E402
 
 CHART = "daemonset"
 PIPES = ["logs", "logs/audit", "logs/gateway", "logs/gateway-audit", "logs/gateway-audit-excluded",
-         "logs/gateway-refused-hop", "metrics", "metrics/clickhouse", "metrics/gateway-audit-excluded",
+         "logs/gateway-refused-hop", "metrics/otlp", "metrics/clickhouse", "metrics/gateway-audit-excluded",
          "metrics/gateway-refused-hop"]
 # The load: requests per kind, requests per second per kind, records per request.
 REQS, RATE, PER_REQ = 300, 10, 5          # 30 s; 3 kinds x 10 req/s x 5 records = 150 records/s over OTLP
@@ -191,7 +191,7 @@ def run_scenario(root, label, mode, kind):
     want_export = mode != "off"
     for p in PIPES:
         has = "otlp/export" in cfg["service"]["pipelines"][p]["exporters"]
-        if p in ("logs", "logs/gateway", "metrics", "metrics/clickhouse", "metrics/gateway-audit-excluded", "metrics/gateway-refused-hop"):
+        if p in ("logs", "logs/gateway", "metrics/otlp", "metrics/clickhouse", "metrics/gateway-audit-excluded", "metrics/gateway-refused-hop"):
             check(has == want_export, f"[{label}] pipeline {p}: otlp/export {'present' if want_export else 'absent'} in the config under test")
     with L.Rig("expiso") as rig:
         ch = L.ClickHouse(rig)

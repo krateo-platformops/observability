@@ -165,6 +165,11 @@ upstream rendered the ConfigMap.
 {{- end }}
 {{- $base = include "otel-collector-daemonset.withOtlpLogSources" (dict "config" $base "sources" $sources) }}
 {{- end }}
+{{- /* The identity of pushed telemetry is the connection's (see withPushedIdentity). Node agent only: child mode and forwardOnly
+       are not the agent's senders and export is refused there. */}}
+{{- if and (eq $ctx.Values.mode "daemonset") (not $gw.forwardOnly) }}
+{{- $base = include "otel-collector-daemonset.withPushedIdentity" (dict "config" $base) }}
+{{- end }}
 {{- if $exp.endpoint }}
 {{- $base = include "otel-collector-daemonset.withExportCollector" (dict "config" $base "ec" $exp) }}
 {{- end }}
@@ -211,15 +216,125 @@ Empty or unset: this template is not called and the config is the one built befo
 {{- end }}
 
 {{/*
+IDENTITY OF PUSHED TELEMETRY IS THE CONNECTION'S (0.1.53), always, node agent (mode daemonset) and the replicated audit collector
+cut from its config. Not in child mode or forwardOnly (not the agent's senders; the export copy is refused there).
+
+WHY. k8sattributes fills a resource attribute only when the resource does not already carry it (contrib 0.158.0,
+processor.go setResourceAttribute: written "if !found || value == \"\""), and it reads the pod to look up from the resource's own
+k8s.pod.ip and k8s.pod.uid BEFORE the connection (the pod_association order). So a sender could claim another namespace, or another
+pod's IP or uid, and the claim stood and chose the pod. The export collector scopes on k8s.namespace.name, so a claim would talk
+telemetry into the export scope.
+
+WHAT, on every pipeline fed by the otlp receiver alone (logs/audit, logs/gateway, logs/otlp-sources, traces, and metrics/otlp, the
+OTLP half of what used to be the single `metrics` pipeline; `metrics` keeps hostmetrics and kubeletstats, which set pod identity
+themselves and are not touched; `logs` (filelog) and the scrapers are not touched):
+  1. transform/identity-claim, BEFORE k8sattributes: every identity key the sender set (k8s.namespace.name, k8s.pod.name and each key a
+     k8sattributes pod_association reads from the resource: here k8s.pod.ip and k8s.pod.uid) is copied to krateo.tmp.claim.<key> and
+     deleted, and a sender-set krateo.identity.unverified is deleted. Association can now only come from the connection.
+  2. k8sattributes, as before.
+  3. transform/identity-verify, right after: k8sattributes sets k8s.pod.uid when (and only when) the connection resolved to a pod,
+     because the claimed one was removed and k8s.pod.uid is in its extract.metadata (the render fails if it is not).
+     Resolved: the connection wins, the claims are dropped. Unresolved: every claimed key is restored (so what ClickHouse holds for a
+     sender the agent cannot identify does not change) and the resource attribute krateo.identity.unverified is set to "true"; it is
+     also set when nothing resolved and nothing was claimed. krateo.tmp.* never leaves the transform.
+     The marker is part of the contract with the export collector, which never exports marked data.
+  error_mode ignore, on purpose. The statements are plain resource-key copies and deletes that cannot fail; `propagate` would send an
+  error to the receiver, which the OTLP client answers by sending the request again to every other pipeline fed by the same receiver
+  (the duplication measured for an export refusal). The verify statements are ordered to fail closed instead: the marker is set first
+  and unconditionally and removed only for a resolved pod, so a statement that stopped partway leaves data marked, never unmarked and
+  unresolved.
+Pipelines with no k8sattributes (logs/gateway-audit and the counter branches logs/gateway-audit-excluded and logs/gateway-refused-hop)
+have nothing to resolve identity from. Their records are the gateway's own audit and access-log facts, not workload telemetry, and
+carry no namespace. What is right there is neither to trust a claim nor to invent an identity: transform/identity-strip deletes the
+identity keys (and the marker) a sender set, and sets nothing. The data is then namespace-less, which the export collector reads as
+"no namespace", and the unverified marker is not set because no claim is kept. traces/slo keeps only service.name already
+(transform/slo-resource). In the traces pipeline the verify step runs before transform/browser-resource, which still trims a
+browser span to service.name (marker included: a browser span has no identity to export either way).
+*/}}
+{{- define "otel-collector-daemonset.withPushedIdentity" -}}
+{{- $cfg := .config | fromYaml }}
+{{- if hasKey $cfg "Error" }}{{ fail (printf "pushed identity: the collector config does not parse: %s" $cfg.Error) }}{{ end }}
+{{- $processors := $cfg.processors | default dict }}
+{{- $keys := list "k8s.namespace.name" "k8s.pod.name" }}
+{{- range $id, $proc := $processors }}
+  {{- if eq (first (splitList "/" $id)) "k8sattributes" }}
+  {{- if not (has "k8s.pod.uid" (($proc.extract | default dict).metadata | default list)) }}
+  {{- fail (printf "processor %s does not extract k8s.pod.uid: the pushed-identity check reads it to know the connection resolved to a pod. Add k8s.pod.uid to its extract.metadata." $id) }}
+  {{- end }}
+  {{- range $assoc := ($proc.pod_association | default list) }}
+    {{- range $src := ($assoc.sources | default list) }}
+      {{- if eq ($src.from | default "") "resource_attribute" }}{{ $keys = append $keys $src.name }}{{ end }}
+    {{- end }}
+  {{- end }}
+  {{- end }}
+{{- end }}
+{{- $keys = $keys | uniq | sortAlpha }}
+{{- $claim := list }}
+{{- $verify := list "set(attributes[\"krateo.identity.unverified\"], \"true\")" "set(attributes[\"krateo.tmp.resolved\"], \"true\") where attributes[\"k8s.pod.uid\"] != nil" "delete_key(attributes, \"krateo.identity.unverified\") where attributes[\"krateo.tmp.resolved\"] != nil" }}
+{{- $strip := list "delete_key(attributes, \"krateo.identity.unverified\")" }}
+{{- $claim = append $claim "delete_key(attributes, \"krateo.identity.unverified\")" }}
+{{- range $k := $keys }}
+  {{- $claim = append $claim (printf "set(attributes[\"krateo.tmp.claim.%s\"], attributes[\"%s\"]) where attributes[\"%s\"] != nil" $k $k $k) }}
+  {{- $claim = append $claim (printf "delete_key(attributes, \"%s\")" $k) }}
+  {{- $verify = append $verify (printf "set(attributes[\"%s\"], attributes[\"krateo.tmp.claim.%s\"]) where attributes[\"krateo.tmp.resolved\"] == nil and attributes[\"krateo.tmp.claim.%s\"] != nil" $k $k $k) }}
+  {{- $strip = append $strip (printf "delete_key(attributes, \"%s\")" $k) }}
+{{- end }}
+{{- range $k := $keys }}
+  {{- $verify = append $verify (printf "delete_key(attributes, \"krateo.tmp.claim.%s\")" $k) }}
+{{- end }}
+{{- $verify = append $verify "delete_key(attributes, \"krateo.tmp.resolved\")" }}
+{{- range $name, $stmts := dict "transform/identity-claim" $claim "transform/identity-verify" $verify "transform/identity-strip" $strip }}
+{{- $_ := set $processors $name (dict "error_mode" "ignore"
+      "log_statements" (list (dict "context" "resource" "statements" $stmts))
+      "metric_statements" (list (dict "context" "resource" "statements" $stmts))
+      "trace_statements" (list (dict "context" "resource" "statements" $stmts))) }}
+{{- end }}
+{{- $_ := set $cfg "processors" $processors }}
+{{- $pipelines := $cfg.service.pipelines | default dict }}
+{{- /* metrics: the OTLP half becomes its own pipeline, with the same processors and exporters. */}}
+{{- if hasKey $pipelines "metrics" }}
+  {{- $m := index $pipelines "metrics" }}
+  {{- if has "otlp" $m.receivers }}
+    {{- $_ := set $pipelines "metrics/otlp" (deepCopy $m) }}
+    {{- $_ := set (index $pipelines "metrics/otlp") "receivers" (list "otlp") }}
+    {{- $rest := without $m.receivers "otlp" }}
+    {{- if $rest }}{{ $_ := set $m "receivers" $rest }}{{ else }}{{ $_ := unset $pipelines "metrics" }}{{ end }}
+  {{- end }}
+{{- end }}
+{{- range $name := list "logs/audit" "logs/gateway" "logs/otlp-sources" "traces" "metrics/otlp" "logs/gateway-audit" "logs/gateway-audit-excluded" "logs/gateway-refused-hop" }}
+  {{- if hasKey $pipelines $name }}
+  {{- $p := index $pipelines $name }}
+  {{- $procs := $p.processors | default list }}
+  {{- $new := list }}
+  {{- if and (has "k8sattributes" $procs) (ne $name "logs/gateway-audit") (ne $name "logs/gateway-audit-excluded") (ne $name "logs/gateway-refused-hop") }}
+    {{- range $x := $procs }}
+      {{- if eq $x "k8sattributes" }}{{ $new = concat $new (list "transform/identity-claim" "k8sattributes" "transform/identity-verify") }}{{ else }}{{ $new = append $new $x }}{{ end }}
+    {{- end }}
+  {{- else }}
+    {{- $at := 0 }}
+    {{- if and $procs (eq (first $procs) "memory_limiter") }}{{ $at = 1 }}{{ end }}
+    {{- range $i, $x := $procs }}
+      {{- if eq $i $at }}{{ $new = append $new "transform/identity-strip" }}{{ end }}
+      {{- $new = append $new $x }}
+    {{- end }}
+    {{- if le (len $procs) $at }}{{ $new = append $new "transform/identity-strip" }}{{ end }}
+  {{- end }}
+  {{- $_ := set $p "processors" $new }}
+  {{- end }}
+{{- end }}
+{{- toYaml $cfg }}
+{{- end }}
+
+{{/*
 THE EXPORT COPY (0.1.53), only while config.exportCollector.endpoint is set (default empty: nothing here is
-rendered, and the ConfigMap is byte for byte what 0.1.52 rendered). This chart's own key, read and removed above.
+rendered, and the config is what it is without the key). This chart's own key, read and removed above.
 It sends a copy of what this agent writes to ClickHouse to the in-cluster export collector (chart
 otel-collector-export, Service krateo-otel-export), which alone holds the outbound endpoints, their credentials
 and the rule for which namespaces' telemetry may leave. Plaintext OTLP/gRPC: the hop is inside the cluster.
 
 Adds exporter otlp/export and appends it AFTER the ClickHouse exporter to the `exporters` of every pipeline that
 writes a table here: logs, logs/gateway, logs/otlp-sources (when extraOtlpLogSources made it), metrics,
-metrics/slo, metrics/agentgateway, metrics/clickhouse and the two counter pipelines
+metrics/otlp (the OTLP half of metrics, see withPushedIdentity), metrics/slo, metrics/agentgateway, metrics/clickhouse and the two counter pipelines
 metrics/gateway-audit-excluded and metrics/gateway-refused-hop. NOT `traces`: spans leave this agent for the
 tail sampler (loadbalancing), which forwards what it keeps (otel-collector-tailsampling). NOT metrics/gateway
 (krateoGateway, a child's forward to the host) and not the pipelines that end in a connector.
@@ -266,7 +381,7 @@ and only the export copy is lost.
 {{- end }}
 {{- $_ := set $cfg "exporters" $exporters }}
 {{- $pipelines := $cfg.service.pipelines | default dict }}
-{{- range $name := list "logs" "logs/gateway" "logs/otlp-sources" "metrics" "metrics/slo" "metrics/agentgateway" "metrics/clickhouse" "metrics/gateway-audit-excluded" "metrics/gateway-refused-hop" }}
+{{- range $name := list "logs" "logs/gateway" "logs/otlp-sources" "metrics" "metrics/otlp" "metrics/slo" "metrics/agentgateway" "metrics/clickhouse" "metrics/gateway-audit-excluded" "metrics/gateway-refused-hop" }}
   {{- if hasKey $pipelines $name }}
   {{- $p := index $pipelines $name }}
   {{- if or (not $p.processors) (ne (last $p.processors) "batch") }}

@@ -367,7 +367,14 @@ type: application
 # metrics/gateway-refused-hop, never from traces. With auditEndpoint, exporter otlp/export-audit goes on logs/audit and logs/gateway-audit
 # only. The replicated audit collector is cut from the same config, so it forwards the same way. The render fails with
 # krateoGateway.forwardOnly, in child mode, with tenantShipper.enabled, in a mode other than daemonset, and with auditEndpoint
-# but no endpoint. Both empty: the rendered objects are byte-identical to 0.1.52's (the chart label aside).
+# but no endpoint. Both empty: the export adds nothing.
+# Same release, not behind a key: the identity of telemetry pushed over OTLP is the connection's. On the pipelines fed by otlp alone
+# (logs/audit, logs/gateway, logs/otlp-sources, traces, and the new metrics/otlp, the OTLP half of the old `metrics`, which keeps
+# hostmetrics and kubeletstats) transform/identity-claim moves the sender's k8s.namespace.name, k8s.pod.name and pod-association keys
+# aside before k8sattributes, transform/identity-verify drops them when the connection resolved to a pod (k8s.pod.uid is set) and
+# otherwise restores them and sets krateo.identity.unverified="true", which the export collector never exports. Pipelines with no
+# k8sattributes (logs/gateway-audit and the counter branches) have the sender's identity keys deleted. Not in child mode or forwardOnly.
+# One difference for senders that were honest: a claimed k8s.pod.ip is no longer kept once the pod resolved.
 # tests/export-senders-render.py, tests/export-senders-isolation-docker.py, tests/export-senders-routing-docker.py.
 version: 0.1.53
 appVersion: "0.158.0"

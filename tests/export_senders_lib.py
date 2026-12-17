@@ -104,7 +104,7 @@ def reduce_config(relay, pipelines, *, file_sd=None, batch=None, keep_filelog_st
         if name in no_batch:
             p["processors"] = [x for x in p["processors"] if x != "batch"]
         if not p["receivers"]:
-            raise SystemExit(f"pipeline {name} has no receiver left")
+            raise SystemExit(f"pipeline {name} has no receiver left: leave it out of the list")
         pipes[name] = p
     used = {k: set() for k in ("receivers", "processors", "exporters", "connectors")}
     for p in pipes.values():
@@ -336,3 +336,27 @@ def telemetry(port):
         except ValueError:
             pass
     return rows
+
+
+# ------------------------------------------------------------------------------- pushed identity (0.1.53) --
+IDENTITY_PROCESSORS = ("transform/identity-claim", "transform/identity-verify", "transform/identity-strip")
+
+
+def undo_pushed_identity(relay):
+    """The node agent's config with this revision's pushed-identity change undone: the three transform processors out of the
+    config and every pipeline, and metrics/otlp folded back into `metrics` (receivers hostmetrics, kubeletstats, otlp). What is
+    left must equal the config of a revision that does not have the change, which is how the tests declare the intended diff
+    and still catch any other."""
+    cfg = copy.deepcopy(relay)
+    for name in IDENTITY_PROCESSORS:
+        cfg["processors"].pop(name, None)
+    pipes = cfg["service"]["pipelines"]
+    for p in pipes.values():
+        p["processors"] = [x for x in p.get("processors", []) if x not in IDENTITY_PROCESSORS]
+    if "metrics/otlp" in pipes:
+        o = pipes.pop("metrics/otlp")
+        if "metrics" in pipes:
+            pipes["metrics"]["receivers"] = pipes["metrics"]["receivers"] + ["otlp"]
+        else:
+            pipes["metrics"] = o
+    return cfg
