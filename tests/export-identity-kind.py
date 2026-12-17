@@ -345,7 +345,7 @@ def main():
         vic = json.loads(kc("get", "pod", "victim", "-o", "json", ns="ns-c"))
         v = {"k8s.namespace.name": "ns-b", "k8s.pod.name": "victim", "k8s.pod.ip": vic["status"]["podIP"], "k8s.pod.uid": vic["metadata"]["uid"]}
 
-        # ---- phase 1: this checkout
+        # ---- first: this checkout
         print("--- senders against this checkout's agent", flush=True)
         run_senders({"forge": ({"k8s.namespace.name": "ns-b"}, False), "ipuid": (v, False),
                      "honest-ns": ({"k8s.namespace.name": "ns-a"}, False), "honest-full": ("own", False),
@@ -387,7 +387,7 @@ def main():
         check(ks and all(r["r"].get("k8s.namespace.name") == "ns-a" and MARK not in r["r"] for r in ks), f"kubeletstats pod metrics of talker: namespace ns-a, no marker ({len(ks)} rows)")
         phase1 = {t: {sig: [keys(r) for r in rows] for sig, rows in stored(t).items()} for t in ("honest-ns", "honest-full", "silent")}
 
-        # ---- phase 2: the same senders against the base revision's agent
+        # ---- then: the same senders against the base revision's agent
         print(f"--- the same honest senders against the base revision's agent ({base_sha[:10]})", flush=True)
         base_values = yaml.safe_load((WORK / "agent.yaml").read_text())
         base_values["opentelemetry-collector"]["config"].pop("exportCollector")
