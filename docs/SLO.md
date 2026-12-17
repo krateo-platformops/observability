@@ -136,6 +136,12 @@ rule: the span is counted (snowplow never forwards one).
   not dimensions. An abandoned `krateo.page.ready` is excluded like any other abandoned span.
   `krateo.page.load` is still emitted for a hard load, so **compute the page-ready objective from
   `krateo.page.ready` alone**: adding the two counts every hard load twice.
+  What the two counts mean, as the frontend defines them: `krateo.page.widgets` is the number of widget reads
+  active ON SCREEN when the span ends, the application's own chrome (header, navigation) included, not only the
+  widgets of the routed page, because the frontend has no page-scoped registry of widgets;
+  `krateo.page.widgets_errored` is how many of those are in the error state, never more than the first. Both are
+  integers, always sent together, on every way the span can end, abandoned spans included. So they describe the
+  screen, and comparing them between two routes compares the routes plus the same chrome.
 - **Temporality: DELTA** (`AggregationTemporality = 1`). Each row is the count for its own
   interval (`StartTimeUnix` → `TimeUnix`, flushed every 60 s); an interval with no spans writes no
   row. A window's total is a plain `sum` over rows, across nodes and collector restarts, with no
