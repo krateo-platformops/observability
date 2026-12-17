@@ -87,6 +87,10 @@ STAND_IN = {
 SENDER = r"""
 import json, os, sys, time, urllib.request
 tag, url = os.environ["TAG"], os.environ["URL"]
+# A pod that pushes in its first moments can beat the agent's pod informer: the connection then resolves to no pod and the
+# data is, correctly, unverified. That race is not what these cases are about (the hostNetwork sender covers "unresolved"),
+# so every sender first lets the agent learn of its pod. Seen once in CI as a sender whose four signals all came out marked.
+time.sleep(float(os.environ.get("START_DELAY", "20")))
 claim = json.loads(os.environ.get("CLAIM", "{}"))
 if os.environ.get("OWN") == "1":
     claim = {"k8s.namespace.name": os.environ["POD_NS"], "k8s.pod.name": os.environ["POD_NAME"], "k8s.pod.uid": os.environ["POD_UID"], "k8s.pod.ip": os.environ["POD_IP"]}

@@ -890,6 +890,8 @@ could claim another namespace, or another pod's IP and uid, and the claim stood.
 - **Unresolved** (a sender the agent cannot identify: a `hostNetwork` pod, a client outside the cluster, a pod on another node):
   the claims are restored, so what ClickHouse holds for such a sender is what it held before, and the resource attribute
   **`krateo.identity.unverified` is set to the string `"true"`**. It is also set when nothing resolved and nothing was claimed.
+  A pod's very first telemetry can also be unverified: if it pushes before the agent's pod informer has seen the pod (a moment
+  after the pod starts), the connection resolves to nothing; such data is stored with its claim and the marker, and is not exported.
   **Unverified means: the identity on this data is whatever the sender said, or nothing.** The marker is part of the contract with
   the export collector, which never exports marked data, unconditionally. A sender cannot set or clear it: a sender-set marker is
   deleted first, and a resolved pod's data carries none.
