@@ -921,9 +921,9 @@ opentelemetry-collector:
   held every record once and the same rows as with the export off, the receiver refused nothing, no client resent
   anything, and `otelcol_exporter_enqueue_failed_*` for `otlp/export` stayed 0. With the batch processors cut to 50
   records and 50 ms, so that batches come faster than a black hole takes them (10 consumers / 2 s = 5 per second per
-  signal), the queue did overflow (1,447 records refused at enqueue, 631 of them audit) and the ClickHouse rows were
+  signal), the queue did overflow (1,459 records refused at enqueue in one run, 634 of them audit; the figures vary from run to run) and the ClickHouse rows were
   still complete and single, the receiver still refused nothing. With `batch` taken out of `logs/gateway` as well, the
-  refusal reached the receiver (590 refusals, 118 resends) and 1,500 gateway records were in `otel_logs` as 2,090 rows.
+  refusal reached the receiver (385 refusals, 77 resends) and 1,500 gateway records were in `otel_logs` as 1,885 rows.
   Watch `otelcol_exporter_enqueue_failed_*`, `otelcol_exporter_send_failed_*` and `otelcol_exporter_queue_size` with
   `exporter="otlp/export"` (and `otlp/export-audit`): they count the copy that did not leave. They do not mean lost
   rows.
