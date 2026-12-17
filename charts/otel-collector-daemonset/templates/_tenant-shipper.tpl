@@ -18,6 +18,9 @@ character, a missing value. These refuse the combinations.
 {{- if .Values.hostAgent.enabled }}
 {{- fail "tenantShipper.enabled and hostAgent.enabled are both true. The shipper replaces the node agent (hostPorts, hostPath /, a ClusterRole) and must not render beside it: set hostAgent.enabled to false." }}
 {{- end }}
+{{- if ((((index .Values "opentelemetry-collector").config).exportCollector).endpoint) }}
+{{- fail "tenantShipper.enabled is true and opentelemetry-collector.config.exportCollector.endpoint is set: the shipper carries one child's logs, which belong to that child and never leave the platform through the host's export path (and the shipper's config does not read exportCollector, so the key would do nothing). Clear exportCollector.endpoint." }}
+{{- end }}
 {{- if .Values.auditCollector.enabled }}
 {{- fail "tenantShipper.enabled and auditCollector.enabled are both true. The shipper namespace is shared by every child and never holds an audit Deployment: set auditCollector.enabled to false." }}
 {{- end }}

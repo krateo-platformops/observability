@@ -72,6 +72,9 @@ upstream rendered the ConfigMap.
 {{- /* config.extraOtlpLogSources is this chart's own key too: read it, take it out of the copy. */}}
 {{- $sources := $ctx.Values.config.extraOtlpLogSources | default list }}
 {{- $_ := unset $ctx.Values.config "extraOtlpLogSources" }}
+{{- /* config.exportCollector is this chart's own key too: read it, take it out of the copy. */}}
+{{- $exp := $ctx.Values.config.exportCollector | default dict }}
+{{- $_ := unset $ctx.Values.config "exportCollector" }}
 {{- $drops := include "otel-collector-daemonset.upstreamDefaultsNotRun" . | fromYamlArray }}
 {{- /* Pipelines first, so a receiver named only by a default pipeline left out here counts as
        unused; then receivers and extensions. */}}
@@ -131,6 +134,20 @@ upstream rendered the ConfigMap.
 {{- fail (printf "opentelemetry-collector.config.krateoGateway.forwardOnly is set and opentelemetry-collector.%s is true: that renders a ClusterRole and ClusterRoleBinding named after the release, which a forward-only collector does not need (its pipeline uses no k8sattributes), which collide across concurrent runs and which a namespace delete leaves behind. Set opentelemetry-collector.presets.kubernetesAttributes.enabled to false and opentelemetry-collector.clusterRole.create to false." (join " and opentelemetry-collector." $cluster)) }}
 {{- end }}
 {{- end }}
+{{- if or $exp.endpoint $exp.auditEndpoint }}
+{{- if not $exp.endpoint }}
+{{- fail "opentelemetry-collector.config.exportCollector.auditEndpoint is set but exportCollector.endpoint is empty: audit records are forwarded next to the rest of what this agent writes, never alone. Set the endpoint, or clear auditEndpoint." }}
+{{- end }}
+{{- if $gw.forwardOnly }}
+{{- fail "opentelemetry-collector.config.exportCollector.endpoint is set and krateoGateway.forwardOnly is true: a forward-only collector writes to no ClickHouse, and what it carries is one sandbox run's metrics, which go to the gateway and nowhere else. Clear one of them." }}
+{{- end }}
+{{- if eq $ctx.Values.mode "deployment" }}
+{{- fail "opentelemetry-collector.config.exportCollector.endpoint is set in child mode (mode: deployment): a child cluster's telemetry belongs to that child and must not leave the platform through the host's export path. Clear exportCollector.endpoint." }}
+{{- end }}
+{{- if ne $ctx.Values.mode "daemonset" }}
+{{- fail (printf "opentelemetry-collector.config.exportCollector.endpoint is set and opentelemetry-collector.mode is %q: the export copy is defined for the node agent (mode: daemonset) only." $ctx.Values.mode) }}
+{{- end }}
+{{- end }}
 {{- $base := "" }}
 {{- if eq $ctx.Values.mode "daemonset" }}
 {{- $base = include "opentelemetry-collector.daemonsetConfig" $ctx }}
@@ -147,6 +164,9 @@ upstream rendered the ConfigMap.
 {{- fail "opentelemetry-collector.config.extraOtlpLogSources is set in child mode (mode: deployment): the child's logs/otlp-pods pipeline already writes every OTLP log that is not an audit record or the gateway's access log to otel_logs, so the list would write it twice. Clear the list." }}
 {{- end }}
 {{- $base = include "otel-collector-daemonset.withOtlpLogSources" (dict "config" $base "sources" $sources) }}
+{{- end }}
+{{- if $exp.endpoint }}
+{{- $base = include "otel-collector-daemonset.withExportCollector" (dict "config" $base "ec" $exp) }}
 {{- end }}
 {{- if and (not $gw.endpoint) $gw.runId }}
 {{- fail "opentelemetry-collector.config.krateoGateway.runId is set but krateoGateway.endpoint is empty: the run id is stamped only on what is forwarded to the gateway. Set the endpoint, or clear the run id." }}
@@ -187,6 +207,85 @@ Empty or unset: this template is not called and the config is the one built befo
 {{- $_ := set $cfg "processors" $processors }}
 {{- $pipelines := $cfg.service.pipelines | default dict }}
 {{- $_ := set $pipelines "logs/otlp-sources" (dict "receivers" (list "otlp") "processors" (list "memory_limiter" "k8sattributes" "transform" "filter/otlp-sources" "batch") "exporters" (list "clickhouse")) }}
+{{- toYaml $cfg }}
+{{- end }}
+
+{{/*
+THE EXPORT COPY (0.1.53), only while config.exportCollector.endpoint is set (default empty: nothing here is
+rendered, and the ConfigMap is byte for byte what 0.1.52 rendered). This chart's own key, read and removed above.
+It sends a copy of what this agent writes to ClickHouse to the in-cluster export collector (chart
+otel-collector-export, Service krateo-otel-export), which alone holds the outbound endpoints, their credentials
+and the rule for which namespaces' telemetry may leave. Plaintext OTLP/gRPC: the hop is inside the cluster.
+
+Adds exporter otlp/export and appends it AFTER the ClickHouse exporter to the `exporters` of every pipeline that
+writes a table here: logs, logs/gateway, logs/otlp-sources (when extraOtlpLogSources made it), metrics,
+metrics/slo, metrics/agentgateway, metrics/clickhouse and the two counter pipelines
+metrics/gateway-audit-excluded and metrics/gateway-refused-hop. NOT `traces`: spans leave this agent for the
+tail sampler (loadbalancing), which forwards what it keeps (otel-collector-tailsampling). NOT metrics/gateway
+(krateoGateway, a child's forward to the host) and not the pipelines that end in a connector.
+With auditEndpoint set, exporter otlp/export-audit (the export collector's audit port, 4319) is appended to
+logs/audit and logs/gateway-audit and to nothing else, so the audit stream reaches the export collector on a port
+of its own and never through the logs port. auditCollector (the replicated audit Deployment) is cut out of this
+same rendered config, so it forwards the same way: once a sender points at it, the agents no longer see those
+records and the audit collector is the one that forwards them. Both ends listen to a record once, never twice.
+
+A SLOW OR DEAD EXPORT COLLECTOR MUST NEVER HOLD BACK, FAIL OR DUPLICATE A CLICKHOUSE WRITE. A pipeline hands a
+batch to every exporter in it and an error from any one goes back up the pipeline; if it reached the receiver, an
+OTLP client would send the batch again and ClickHouse, which had already written it, would write it twice. So:
+- retry_on_failure is off: a failed batch is dropped at once, never retried or kept;
+- the timeout is short (2s) and the sending queue is enabled, so the pipeline only hands a batch to a consumer
+  goroutine and does not wait for the export;
+- every pipeline that gains the exporter ends in the `batch` processor, and the render FAILS when one does not. A FULL
+  queue refuses a batch, and that refusal goes back up the pipeline, but only as far as `batch`: the processor logs it,
+  drops the export copy of that batch and never passes the error to the receiver, so no client is told to resend.
+  Without `batch` the refusal does reach the client (measured: tests/export-senders-isolation-docker.py, the
+  falsifier run, where the rows are written twice).
+The queue refuses only when batches are produced faster than num_consumers / timeout (10 / 2s = 5 per second per
+signal) drain them, which a black-holed export collector makes the rate that matters; the test measures the refusing
+and the black-holed endpoint at the rendered batch settings and again with tiny batches, where the queue does overflow
+and only the export copy is lost.
+*/}}
+{{- define "otel-collector-daemonset.withExportCollector" -}}
+{{- $cfg := .config | fromYaml }}
+{{- if hasKey $cfg "Error" }}{{ fail (printf "exportCollector: the collector config does not parse: %s" $cfg.Error) }}{{ end }}
+{{- $ec := .ec }}
+{{- $exporters := $cfg.exporters | default dict }}
+{{- $_ := set $exporters "otlp/export" (dict
+      "endpoint" $ec.endpoint
+      "tls" (dict "insecure" true)
+      "timeout" "2s"
+      "retry_on_failure" (dict "enabled" false)
+      "sending_queue" (dict "enabled" true "queue_size" 100)) }}
+{{- if $ec.auditEndpoint }}
+{{- $_ := set $exporters "otlp/export-audit" (dict
+      "endpoint" $ec.auditEndpoint
+      "tls" (dict "insecure" true)
+      "timeout" "2s"
+      "retry_on_failure" (dict "enabled" false)
+      "sending_queue" (dict "enabled" true "queue_size" 100)) }}
+{{- end }}
+{{- $_ := set $cfg "exporters" $exporters }}
+{{- $pipelines := $cfg.service.pipelines | default dict }}
+{{- range $name := list "logs" "logs/gateway" "logs/otlp-sources" "metrics" "metrics/slo" "metrics/agentgateway" "metrics/clickhouse" "metrics/gateway-audit-excluded" "metrics/gateway-refused-hop" }}
+  {{- if hasKey $pipelines $name }}
+  {{- $p := index $pipelines $name }}
+  {{- if or (not $p.processors) (ne (last $p.processors) "batch") }}
+  {{- fail (printf "opentelemetry-collector.config.exportCollector is set and pipeline %s does not end its processors in batch (%s): without the batch processor an export queue that refuses a batch sends the refusal back to the receiver, whose client sends it again, and ClickHouse is written twice. Put batch last in the pipeline's processors, or clear exportCollector.endpoint." $name (join ", " ($p.processors | default list))) }}
+  {{- end }}
+  {{- $_ := set $p "exporters" (append $p.exporters "otlp/export") }}
+  {{- end }}
+{{- end }}
+{{- if $ec.auditEndpoint }}
+{{- range $name := list "logs/audit" "logs/gateway-audit" }}
+  {{- if hasKey $pipelines $name }}
+  {{- $p := index $pipelines $name }}
+  {{- if or (not $p.processors) (ne (last $p.processors) "batch") }}
+  {{- fail (printf "opentelemetry-collector.config.exportCollector is set and pipeline %s does not end its processors in batch (%s): without the batch processor an export queue that refuses a batch sends the refusal back to the receiver, whose client sends it again, and ClickHouse is written twice. Put batch last in the pipeline's processors, or clear exportCollector.endpoint." $name (join ", " ($p.processors | default list))) }}
+  {{- end }}
+  {{- $_ := set $p "exporters" (append $p.exporters "otlp/export-audit") }}
+  {{- end }}
+{{- end }}
+{{- end }}
 {{- toYaml $cfg }}
 {{- end }}
 
