@@ -1,7 +1,20 @@
+{{- /*
+  The verify pod. With checkpoints on:
+    dump        ClickHouse client  verifier credentials     every checkpoint, with the message rebuilt from its seal
+    crosscheck  key service CLI    service-account token    only when a verify role is set: the service's public keys, to compare with the pinned ones
+    sig         OpenSSL            nothing                  every signature against the pinned public keys
+    verify      ClickHouse client  verifier credentials     the chain and the checkpoints; one status line (the main container)
+  The verifier never needs the key service to detect tampering: `crosscheck` only adds a comparison, and an unreachable service is an
+  attribute of the line, not a verdict.
+*/ -}}
+{{- $name := include "krateo-audit-worm.fullname" . }}
+{{- $image := printf "%s:%s" .Values.image.repository .Values.image.tag }}
+{{- $cp := .Values.checkpoint.enabled }}
+{{- $vrole := .Values.checkpoint.signer.transit.auth.verifyRole }}
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: {{ include "krateo-audit-worm.fullname" . }}-verify
+  name: {{ $name }}-verify
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "krateo-audit-worm.labels" . | nindent 4 }}
@@ -19,25 +32,102 @@ spec:
       template:
         metadata:
           labels:
-            app: {{ include "krateo-audit-worm.fullname" . }}-verify
+            app: {{ $name }}-verify
             {{- include "krateo-audit-worm.labels" . | nindent 12 }}
         spec:
           restartPolicy: Never
+          {{- if $cp }}
+          serviceAccountName: {{ $name }}-verify
+          automountServiceAccountToken: false
+          {{- end }}
           {{- with .Values.podSecurityContext }}
           securityContext:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          containers:
-            - name: verify
-              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          {{- if $cp }}
+          initContainers:
+            - name: dump
+              image: {{ $image | quote }}
               imagePullPolicy: {{ .Values.image.pullPolicy }}
-              command: [sh, /scripts/verify.sh]
+              command: [sh, /scripts/dump.sh]
               env:
+                {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
                 {{- include "krateo-audit-worm.chEnv" (dict "root" . "secret" .Values.verify.credentialsSecret) | nindent 16 }}
               volumeMounts:
                 - name: scripts
                   mountPath: /scripts
                   readOnly: true
+                - name: work
+                  mountPath: /work
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+            {{- if $vrole }}
+            - name: crosscheck
+              image: "{{ .Values.images.keyService.repository }}:{{ .Values.images.keyService.tag }}"
+              imagePullPolicy: {{ .Values.images.keyService.pullPolicy }}
+              command: [sh, /scripts/crosscheck.sh]
+              env:
+                {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
+                {{- include "krateo-audit-worm.baoEnv" (dict "root" . "role" $vrole) | nindent 16 }}
+              volumeMounts:
+                {{- include "krateo-audit-worm.baoMounts" . | nindent 16 }}
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+            {{- end }}
+            - name: sig
+              image: "{{ .Values.images.openssl.repository }}:{{ .Values.images.openssl.tag }}"
+              imagePullPolicy: {{ .Values.images.openssl.pullPolicy }}
+              command: [sh, /scripts/sig.sh]
+              env:
+                {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: work
+                  mountPath: /work
+                - name: keys
+                  mountPath: /keys
+                  readOnly: true
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+          {{- end }}
+          containers:
+            - name: verify
+              image: {{ $image | quote }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: [sh, /scripts/verify.sh]
+              env:
+                {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
+                {{- include "krateo-audit-worm.chEnv" (dict "root" . "secret" .Values.verify.credentialsSecret) | nindent 16 }}
+                {{- with .Values.status.labels.database }}
+                - name: LABEL_DATABASE
+                  value: {{ . | quote }}
+                {{- end }}
+                {{- with .Values.status.labels.keyService }}
+                - name: LABEL_KEY_SERVICE
+                  value: {{ . | quote }}
+                {{- end }}
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                {{- if $cp }}
+                - name: work
+                  mountPath: /work
+                {{- end }}
               resources:
                 {{- toYaml .Values.resources | nindent 16 }}
               {{- with .Values.containerSecurityContext }}
@@ -47,5 +137,8 @@ spec:
           volumes:
             - name: scripts
               configMap:
-                name: {{ include "krateo-audit-worm.fullname" . }}-scripts
+                name: {{ $name }}-scripts
                 defaultMode: 0555
+            {{- if $cp }}
+            {{- include "krateo-audit-worm.cpVolumes" (dict "root" . "token" (ne $vrole "")) | nindent 12 }}
+            {{- end }}

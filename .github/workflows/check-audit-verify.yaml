@@ -36,6 +36,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
@@ -64,3 +65,18 @@ jobs:
       # Both scripts as the users they log in as, against the server version krateo-observability pins.
       - name: Run both scripts as audit_sealer and audit_verifier
         run: python3 charts/krateo-audit-worm/tests/users-docker.py
+      # The credential split of every pod, from the render: the key-service steps hold the token and no database credential, the
+      # database steps hold no token, the OpenSSL steps hold nothing; each violation, planted, is seen.
+      - name: Check which credentials each step of each pod holds
+        run: python3 charts/krateo-audit-worm/tests/render-isolation.py
+      # Signed checkpoints through the pod's real steps, each in its own image (read-only root, uid 65534), against a real OpenBao dev
+      # server with a Transit engine: a signature made by the key service verifies offline with openssl; a consistent rewrite of rows and
+      # seals is caught; every checkpoint status; the key service down, unconfigured or refusing never blocks a seal and the owed
+      # checkpoints are back-filled as late; the anchor on an existing chain; the verifier with the key service stopped.
+      - name: Run the signed checkpoints through the pod's steps
+        run: python3 charts/krateo-audit-worm/tests/checkpoints-docker.py
+      # The first window starts at the epoch in the server's own time zone, which is in the signed message.
+      - name: Again on a server that isn't on UTC
+        run: python3 charts/krateo-audit-worm/tests/checkpoints-docker.py
+        env:
+          SERVER_TZ: Europe/Rome

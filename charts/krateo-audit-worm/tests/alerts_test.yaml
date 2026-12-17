@@ -2,16 +2,22 @@ suite: alerts carry a severity
 templates:
   - alerts.yaml
 tests:
-  - it: renders exactly two Alerts
+  - it: renders exactly six Alerts
     asserts:
       - hasDocuments:
-          count: 2
+          count: 6
       - isKind:
           of: Alert
         documentIndex: 0
       - isKind:
           of: Alert
-        documentIndex: 1
+        documentIndex: 5
+  - it: renders the two chain Alerts alone when checkpoints are off
+    set:
+      checkpoint.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 2
   - it: every Alert has a severity in the CRD's enum
     asserts:
       - matchRegex:
@@ -22,6 +28,22 @@ tests:
           path: spec.severity
           pattern: ^(Critical|High|Medium|Low)$
         documentIndex: 1
+      - matchRegex:
+          path: spec.severity
+          pattern: ^(Critical|High|Medium|Low)$
+        documentIndex: 2
+      - matchRegex:
+          path: spec.severity
+          pattern: ^(Critical|High|Medium|Low)$
+        documentIndex: 3
+      - matchRegex:
+          path: spec.severity
+          pattern: ^(Critical|High|Medium|Low)$
+        documentIndex: 4
+      - matchRegex:
+          path: spec.severity
+          pattern: ^(Critical|High|Medium|Low)$
+        documentIndex: 5
   - it: chain-not-ok is Critical and verifier-silent is High
     asserts:
       - matchRegex:
@@ -40,6 +62,40 @@ tests:
           path: spec.severity
           value: High
         documentIndex: 1
+  - it: the checkpoint Alerts have the severities the design gives them
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: -checkpoint-invalid$
+        documentIndex: 2
+      - equal:
+          path: spec.severity
+          value: Critical
+        documentIndex: 2
+      - matchRegex:
+          path: metadata.name
+          pattern: -checkpoint-key-unpinned$
+        documentIndex: 3
+      - equal:
+          path: spec.severity
+          value: High
+        documentIndex: 3
+      - matchRegex:
+          path: metadata.name
+          pattern: -signer-unavailable$
+        documentIndex: 4
+      - equal:
+          path: spec.severity
+          value: High
+        documentIndex: 4
+      - matchRegex:
+          path: metadata.name
+          pattern: -checkpoint-late$
+        documentIndex: 5
+      - equal:
+          path: spec.severity
+          value: Medium
+        documentIndex: 5
   - it: renders nothing when alerts.enabled is false
     set:
       alerts.enabled: false

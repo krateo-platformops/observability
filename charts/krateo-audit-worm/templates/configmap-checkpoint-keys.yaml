@@ -1,0 +1,25 @@
+{{- /*
+  The trusted public keys of the signed checkpoints, as the release declares them. The verifier trusts these and nothing else: not
+  the database, and not the key service (which can trim old key versions away). One file <keyId>.pem per entry, and validity.tsv
+  with the epoch second after which an entry's key signs nothing valid (keyId, a tab, the second).
+*/ -}}
+{{- if .Values.checkpoint.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-checkpoint-keys
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+data:
+  validity.tsv: |
+    {{- range .Values.checkpoint.publicKeys }}
+    {{- if .validUntil }}
+    {{ .keyId }}	{{ (toDate "2006-01-02T15:04:05Z07:00" .validUntil).Unix }}
+    {{- end }}
+    {{- end }}
+  {{- range .Values.checkpoint.publicKeys }}
+  {{ .keyId }}.pem: |
+    {{- .pem | trim | nindent 4 }}
+  {{- end }}
+{{- end }}

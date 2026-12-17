@@ -3,12 +3,12 @@ name: krateo-audit-worm
 description: >-
   Tamper-evidence (WORM) for the Krateo audit trail. Hash-chains the audit rows
   the OTel collector writes to ClickHouse (krateo_audit) into an append-only seal
-  chain, and continuously verifies it so any retroactive edit or delete is
-  detected.
+  chain, signs every seal with a key held outside the database and the cluster,
+  and continuously verifies both so any retroactive edit or delete is detected.
 type: application
 # No appVersion: this chart ships no first-party image. The seal/verify logic
-# lives in the chart's own ConfigMap and runs on the upstream ClickHouse client
-# image, so the chart version IS the logic version.
+# lives in the chart's own ConfigMap and runs on upstream images (the ClickHouse
+# client, the key service's CLI, OpenSSL), so the chart version IS the logic version.
 # 0.1.5: comments and a schema description only (#106), naming alert-provider-crd as the Alert CRD's
 # owner. Nothing rendered changes, so 0.1.4 stays pinned. A release refuses a published version
 # whose contents differ, even by a comment, so this version has to move.
@@ -36,7 +36,20 @@ type: application
 # dropped. No values change.
 # 0.1.13: adds the org.opencontainers.image.source annotation, which a consumer's release gate reads to learn who publishes this chart. Annotation only; no template, value or rendered object changes.
 # 0.1.14: both alerts carry a spec.severity (chain-not-ok Critical, verifier-silent High), which incidents copy. NEEDS alert-provider-crd 0.2.94 or later: an older CRD drops the field. tests/alerts_test.yaml fails an Alert without one.
-version: 0.1.14
+# 0.2.0: signed checkpoints. Every seal now gets a signature, made by a key that is in a key service and not in the database or the cluster
+# (a Transit-compatible signing API; ECDSA P-256), so someone who can rewrite the tables, and rebuild the whole hash chain to match, still
+# cannot produce a valid checkpoint: the verifier reports checkpoint_mismatch. The seal pod is now five steps in four images, each holding
+# only the credentials its job needs (see templates/cronjob-seal.yaml): the key service's CLI logs in with the pod's own service-account
+# token (a projected volume; two new ServiceAccounts, no RBAC) and signs, OpenSSL checks every signature against the public keys pinned
+# in checkpoint.publicKeys, and the ClickHouse client seals and stores. A key service that is not configured, not reachable or refusing never
+# blocks a seal: the checkpoint is owed, the Job fails with the reason, the verifier reports signer_not_configured or signer_unavailable
+# after checkpoint.graceSeconds, and the owed checkpoints are back-filled, marked kind=late. An install from before checkpoints gets ONE
+# signed anchor over its head, and only if the chain verifies clean. New statuses: checkpoint_mismatch, checkpoint_invalid,
+# checkpoint_key_changed, checkpoint_gap, checkpoint_key_unpinned, signer_not_configured, signer_unavailable, checkpoint_missing. Four new
+# Alerts; new status attributes on the verifier line. NEEDS krateo-observability 0.1.108 or later live first (the grants on the new tables),
+# and a key in the key service (the README lists the objects): until then the Jobs fail with signer_not_configured and seal as before.
+# New values: images, workVolume, checkpoint, status, checkpointTable, signerStateTable; activeDeadlineSeconds is 300 (five steps).
+version: 0.2.0
 keywords:
   - audit
   - worm
@@ -47,3 +60,5 @@ annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
     clickhouse/clickhouse-server:24.8.14.39-alpine
+    openbao/openbao:2.7.3
+    alpine/openssl:3.5.10

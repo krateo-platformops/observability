@@ -159,7 +159,47 @@ data:
     # comma-led list of literal map entries built only from internal values
     # (status names, counts, seal numbers) — never from audit-row content.
     emit() {
-      CHQ -q "SELECT concat('{\"timestamp\":\"', formatDateTime(now(),'%Y-%m-%dT%H:%i:%SZ','UTC'), '\",\"trace_id\":\"', lower(hex(rand64())), lower(hex(rand64())), '\",\"span_id\":\"', lower(hex(rand64())), '\",\"severity_text\":\"$3\",\"severity_number\":$4,\"body\":\"$5\",\"attributes\":', toJSONString(map('event.name','krateo.audit.integrity','service.name','$1','krateo.audit.status','$2'${6:-})), '}') FORMAT TSVRaw"
+      CHQ -q "SELECT concat('{\"timestamp\":\"', formatDateTime(now(),'%Y-%m-%dT%H:%i:%SZ','UTC'), '\",\"trace_id\":\"', lower(hex(rand64())), lower(hex(rand64())), '\",\"span_id\":\"', lower(hex(rand64())), '\",\"severity_text\":\"$3\",\"severity_number\":$4,\"body\":\"$5\",\"attributes\":', toJSONString(map('event.name','${EVENT:-krateo.audit.integrity}','service.name','$1','krateo.audit.status','$2'${6:-})), '}') FORMAT TSVRaw"
+    }
+
+
+    # set_status STEP STATE REASON TEXT: what a pod step that talks to an outside service reports. The step itself never fails the pod
+    # (so the seal is never blocked); the last step reads these files and decides. STATE is ok or fail; TEXT is whatever the service
+    # said, cut to safe characters and 200 of them, never a value that came from an audit row.
+    set_status() {
+      printf '%s\n%s\n%s\n' "$2" "$3" "$(printf '%s' "${4:-}" | tr -c 'A-Za-z0-9 ._:/=,-' ' ' | tr -s ' ' | cut -c1-200)" > "/work/$1.status"
+    }
+
+    # cp_message_expr KIND KEY_ID KEY_FP SIGNED_NS [ALIAS.]: a SQL expression for the canonical message a checkpoint signs, built from the
+    # seal row's columns (qualified by ALIAS. when given) and four SQL expressions. ONE definition: seal.sh builds the message to sign
+    # with it and dump.sh rebuilds the expected message of every stored checkpoint with it, so the two cannot drift apart. Times are
+    # integer nanoseconds, so no time zone or format is in the bytes.
+    cp_message_expr() {
+      _a="${5:-}"
+      printf "concat('krateo-audit-checkpoint/v1', char(10), 'alg=ecdsa-p256-sha256', char(10), 'kind=', %s, char(10), 'key_id=', %s, char(10), 'key_fp=', %s, char(10), 'seq=', toString(%sseal_seq), char(10), 'window_start_ns=', toString(toUnixTimestamp64Nano(%swindow_start)), char(10), 'window_end_ns=', toString(toUnixTimestamp64Nano(%swindow_end)), char(10), 'row_count=', toString(%srow_count), char(10), 'segment_hash=', %ssegment_hash, char(10), 'prev_seal_hash=', %sprev_seal_hash, char(10), 'seal_hash=', %sseal_hash, char(10), 'sealed_at_ns=', toString(toUnixTimestamp64Nano(%ssealed_at)), char(10), 'signed_at_ns=', %s, char(10))" \
+        "$1" "$2" "$3" "$_a" "$_a" "$_a" "$_a" "$_a" "$_a" "$_a" "$_a" "$4"
+    }
+
+    # ensure_schema_file FILE: ensure_schema for another file of CREATE ... IF NOT EXISTS statements.
+    ensure_schema_file() {
+      _names=$(awk '/^CREATE /{for(i=1;i<=NF;i++) if($i=="EXISTS"){print $(i+1);break}}' "$1") || return 1
+      for _o in $_names; do
+        _h=$(has "$_o") || return 1
+        if [ "$_h" = "0" ]; then
+          echo "creating $_o"
+          awk -v want="$_o" '/^CREATE /{cur="";for(i=1;i<=NF;i++) if($i=="EXISTS"){cur=$(i+1);break}} cur==want && $0 !~ /^[ ]*--/ && $0 !~ /^[ ]*$/' "$1" | CHQ --multiquery || return 1
+        fi
+      done
+    }
+
+    # chain_clean: 0 when the whole chain recomputes (the verifier's own chain query), every worm row still hashes to its row_hash, and no row
+    # lies outside time; 1 otherwise. A signer that endorses an anchor or a late checkpoint must know this first. A failed query is an error.
+    chain_clean() {
+      _chain=$(CHQ --queries-file /scripts/verify-chain.sql) || return 2
+      _n=$(printf '%s' "$_chain" | cut -d'|' -f5)
+      _mm=$(CHQ -q "SELECT countIf(row_hash != {{ include "krateo-audit-worm.rowHash" . }}) FROM {{ .Values.wormTable }}") || return 2
+      _im=$(CHQ -q "SELECT count() FROM {{ .Values.wormTable }} WHERE ingested_at <= toDateTime64('1970-01-01 00:00:00', 9) OR ingested_at > now64(9)") || return 2
+      [ "$_n" = "0" ] && [ "$_mm" = "0" ] && [ "$_im" = "0" ]
     }
 
   seal.sh: |
@@ -170,6 +210,74 @@ data:
     # deterministic set hash); seal_hash = SHA256(segment_hash || prev_seal_hash).
     set -eu
     . /scripts/lib.sh
+
+    # Checkpoints (checkpoint.enabled): everything below runs AFTER the seal is committed, so nothing here can stop a seal. It builds
+    # the messages the next steps sign; they are signed and stored by the steps after this one.
+    #   - no checkpoint exists yet and seals do (an install from before checkpoints, or the very first seal): ONE anchor over the
+    #     head, and only if the whole chain verifies; otherwise anchor_refused and nothing is endorsed;
+    #   - otherwise every seal above the anchor that has no checkpoint, oldest first, at most CP_BATCH: kind=live, or kind=late when
+    #     its checkpoint is later than CP_GRACE_SECONDS after the seal (then the chain must verify first: backfill_refused).
+    prepare_checkpoints() {
+      [ "${CP_ENABLED:-0}" = "1" ] || return 0
+      mkdir -p /work/in /work/out /work/ok /work/unpinned /work/bad
+      CPT={{ .Values.checkpointTable }}
+      SEALT={{ .Values.sealTable }}
+      if ! ensure_schema_file /scripts/checkpoint-schema.sql; then
+        set_status seal fail checkpoint_schema "the checkpoint tables cannot be created"
+        return 0
+      fi
+      KEY_ID=$(sed -n 's/^KEY_ID=//p' /work/key.env 2>/dev/null || true)
+      KEY_FP=$(sed -n 's/^KEY_FP=//p' /work/key.env 2>/dev/null || true)
+      case "$KEY_ID" in *[!a-z0-9._-]*) KEY_ID="" ;; esac
+      case "$KEY_ID:$KEY_FP" in
+        [a-z0-9._-]*.v[0-9]*:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+        *) echo "no key information (the key service step reported why); nothing to sign this run"; return 0 ;;
+      esac
+      HEAD_NOW=$(CHQ -q "SELECT ifNull(max(seal_seq), 0) FROM $SEALT")
+      CP_ROWS=$(CHQ -q "SELECT count() FROM $CPT")
+      ANCHOR=$(CHQ -q "SELECT ifNull(max(seal_seq), 0) FROM $CPT WHERE kind = 'anchor'")
+      NOW_NS=$(CHQ -q "SELECT toUnixTimestamp64Nano(now64(9))")
+      : > /work/in/index.tsv
+      if [ "$HEAD_NOW" = "0" ]; then
+        return 0
+      fi
+      if [ "$CP_ROWS" = "0" ]; then
+        CLEAN=0
+        chain_clean || CLEAN=$?
+        if [ "$CLEAN" = "2" ]; then echo "the chain check could not run" >&2; return 2; fi
+        if [ "$CLEAN" != "0" ]; then
+          set_status seal fail anchor_refused "the chain does not verify, so no anchor is written and the history is not endorsed"
+          EVENT=krateo.audit.checkpoint emit krateo-audit-sealer anchor_refused ERROR 17 "audit chain does not verify; no anchor written" ",'krateo.audit.seal_seq','$HEAD_NOW'"
+          return 0
+        fi
+        make_message "$HEAD_NOW" anchor
+        return 0
+      fi
+      OWED_LIST=$(CHQ -q "SELECT seal_seq FROM $SEALT WHERE seal_seq > $ANCHOR AND seal_seq NOT IN (SELECT seal_seq FROM $CPT) ORDER BY seal_seq LIMIT ${CP_BATCH:-100} FORMAT TSVRaw")
+      [ -n "$OWED_LIST" ] || return 0
+      LATE_ANY=$(CHQ -q "SELECT countIf($NOW_NS - toUnixTimestamp64Nano(sealed_at) > ${CP_GRACE_SECONDS:-3600} * 1000000000) FROM $SEALT WHERE seal_seq IN ($(printf '%s' "$OWED_LIST" | tr '\n' ','  | sed 's/,$//'))")
+      if [ "$LATE_ANY" != "0" ]; then
+        CLEAN=0
+        chain_clean || CLEAN=$?
+        if [ "$CLEAN" = "2" ]; then echo "the chain check could not run" >&2; return 2; fi
+        if [ "$CLEAN" != "0" ]; then
+          set_status seal fail backfill_refused "the chain does not verify, so the late checkpoints are not signed"
+          EVENT=krateo.audit.checkpoint emit krateo-audit-sealer backfill_refused ERROR 17 "audit chain does not verify; late checkpoints not signed" ",'krateo.audit.checkpoint.late','$LATE_ANY'"
+          return 0
+        fi
+      fi
+      for SEQ in $OWED_LIST; do
+        KIND=$(CHQ -q "SELECT if($NOW_NS - toUnixTimestamp64Nano(sealed_at) > ${CP_GRACE_SECONDS:-3600} * 1000000000, 'late', 'live') FROM $SEALT WHERE seal_seq = $SEQ")
+        make_message "$SEQ" "$KIND"
+      done
+    }
+
+    # make_message SEQ KIND: /work/in/SEQ.msg, the exact bytes to sign.
+    make_message() {
+      _expr=$(cp_message_expr "'$2'" "'$KEY_ID'" "'$KEY_FP'" "'$NOW_NS'")
+      CHQ -q "SELECT $_expr FROM $SEALT WHERE seal_seq = $1 FORMAT RawBLOB" > "/work/in/$1.msg"
+      printf '%s\t%s\n' "$1" "$2" >> /work/in/index.tsv
+    }
 
     HAS_SOURCE=$(has {{ .Values.sourceTable }})
     if [ "$HAS_SOURCE" != "1" ]; then
@@ -216,6 +324,8 @@ data:
       SEAL=$(CHQ -q "SELECT lower(hex(SHA256(concat('$SEG','$PREV_HASH'))))")
       CHQ -q "INSERT INTO {{ .Values.sealTable }} (seal_seq,window_start,window_end,row_count,segment_hash,prev_seal_hash,seal_hash,sealed_at) VALUES ($NEXT,'$PREV_END','$WM',$CNT,'$SEG','$PREV_HASH','$SEAL',now64(9))"
       echo "sealed seq=$NEXT rows=$CNT window_end=$WM"
+      # a time-stamped witness of the seal in the telemetry pipeline, before any checkpoint exists
+      EVENT=krateo.audit.seal emit krateo-audit-sealer ok INFO 9 "audit seal written" ",'krateo.audit.seal_seq','$NEXT','krateo.audit.seal_hash','$SEAL','krateo.audit.row_count','$CNT'"
     else
       echo "not sealing: watermark $WM has not passed the last window_end $PREV_END"
     fi
@@ -231,6 +341,7 @@ data:
       emit krateo-audit-sealer chain_reset ERROR 17 "audit seal chain was missing and has been restarted; earlier history cannot be verified" ",'krateo.audit.seal_seq','$NEXT'"
       FAIL=1
     fi
+    prepare_checkpoints
     exit $FAIL
 
   verify.sh: |
@@ -259,11 +370,13 @@ data:
     CHECKED=0
     CHAIN_PROBLEM_COUNT=0
     AGE=0
+    LAST_SEAL_AT=""
     HEAD_SEQ=0
     HEAD_HASH=""
     LAST_END="1970-01-01 00:00:00"
     if [ "$HAS_WORM" = "1" ] && [ "$HAS_SEAL" = "1" ]; then
       AGE=$(CHQ -q "SELECT ifNull(toUInt64(dateDiff('second', max(sealed_at), now64(9))), 4294967295) FROM {{ .Values.sealTable }}")
+      LAST_SEAL_AT=$(CHQ -q "SELECT ifNull(formatDateTime(max(sealed_at), '%Y-%m-%dT%H:%i:%SZ', 'UTC'), '') FROM {{ .Values.sealTable }}")
       # Assigned first: set -e can't see a failure inside the here-document, and a failed query
       # must fail the run, never report an empty chain as ok.
       CHAIN=$(CHQ --queries-file /scripts/verify-chain.sql)
@@ -298,13 +411,82 @@ data:
       [ "$IMPOSSIBLE" != "0" ] && PROBLEMS="$PROBLEMS rows_outside_time:$IMPOSSIBLE"
     fi
 
-    # Precedence: tampered > unprotected > unsealed > stale > ok.
+    # ---- Checkpoints (checkpoint.enabled). The signatures were checked by the sig step against the release's pinned public keys; here
+    # the database's facts. A checkpoint above the anchor is owed by every seal; a seal covered by the anchor needs none of its own.
+    CP_SIGNED=disabled; CP_STATUS=""; CP_PENDING=0; CP_OWED=0; CP_OWED_AGE=0; CP_INVALID=0; CP_MISMATCH=0; CP_UNPINNED=0
+    CP_LATE=0; CP_LAST_AT=""; CP_HEAD_KEY=""; CP_KEY_IDS=""; CP_ANCHOR=0; SIGNER_REASON=""; SIGNER_STATE=""; CP_GAP=0; CP_KEYCHANGED=0; CP_ROWS=0
+    if [ "${CP_ENABLED:-0}" = "1" ]; then
+      CPT={{ .Values.checkpointTable }}; STT={{ .Values.signerStateTable }}; SEALT={{ .Values.sealTable }}; G=${CP_GRACE_SECONDS:-{{ .Values.checkpoint.graceSeconds }}}
+      CP_SIGNED=no
+      HAS_CPT=$(has "$CPT")
+      HAS_STT=$(has "$STT")
+      if [ "$HAS_SEAL" = "1" ] && [ "$HAS_CPT" = "1" ]; then
+        CP_ANCHOR=$(CHQ -q "SELECT ifNull(max(seal_seq), 0) FROM $CPT WHERE kind = 'anchor'")
+        CP_ANCHORS=$(CHQ -q "SELECT countIf(kind = 'anchor') FROM $CPT")
+        CP_OWED=$(CHQ -q "SELECT count() FROM $SEALT WHERE seal_seq > $CP_ANCHOR AND seal_seq NOT IN (SELECT seal_seq FROM $CPT) AND sealed_at < now64(9) - INTERVAL $G SECOND")
+        CP_PENDING=$(CHQ -q "SELECT count() FROM $SEALT WHERE seal_seq > $CP_ANCHOR AND seal_seq NOT IN (SELECT seal_seq FROM $CPT) AND sealed_at >= now64(9) - INTERVAL $G SECOND")
+        CP_OWED_AGE=$(CHQ -q "SELECT ifNull(toUInt64(dateDiff('second', min(sealed_at), now64(9))), 0) FROM $SEALT WHERE seal_seq > $CP_ANCHOR AND seal_seq NOT IN (SELECT seal_seq FROM $CPT)")
+        # A seal with no checkpoint below one that has: a hole, or seals the earliest checkpoint does not cover and no anchor does.
+        CP_HOLES=$(CHQ -q "SELECT count() FROM $SEALT WHERE seal_seq > $CP_ANCHOR AND seal_seq NOT IN (SELECT seal_seq FROM $CPT) AND seal_seq < (SELECT ifNull(max(seal_seq), 0) FROM $CPT)")
+        # A checkpoint for a seal the chain no longer has: the newest seals were deleted.
+        CP_AHEAD=$(CHQ -q "SELECT count() FROM $CPT WHERE seal_seq > (SELECT ifNull(max(seal_seq), 0) FROM $SEALT)")
+        CP_BADKIND=$(CHQ -q "SELECT countIf(kind NOT IN ('live', 'late', 'anchor')) FROM $CPT")
+        CP_LATE=$(CHQ -q "SELECT countIf(kind = 'late') FROM $CPT")
+        CP_LAST_AT=$(CHQ -q "SELECT ifNull(formatDateTime(max(signed_at), '%Y-%m-%dT%H:%i:%SZ', 'UTC'), '') FROM $CPT")
+        CP_HEAD_KEY=$(CHQ -q "SELECT ifNull(argMax(key_id, signed_at), '') FROM $CPT")
+        CP_KEY_IDS=$(CHQ -q "SELECT arrayStringConcat(groupUniqArray(key_id), ' ') FROM (SELECT key_id FROM $CPT ORDER BY signed_at DESC LIMIT 50)")
+        CP_GAP=$((CP_HOLES + CP_AHEAD))
+        [ "$CP_ANCHORS" -le 1 ] || CP_GAP=$((CP_GAP + CP_ANCHORS - 1))
+        if [ -r /work/sig.tsv ]; then
+          CP_INVALID=$(( $(awk -F'\t' '$2 == "invalid"' /work/sig.tsv | wc -l) ))
+          CP_UNPINNED=$(( $(awk -F'\t' '$2 == "unpinned"' /work/sig.tsv | wc -l) ))
+          CP_MISMATCH=$(( $(awk -F'\t' '$2 == "ok" && $3 == "0"' /work/sig.tsv | wc -l) ))
+        else
+          # the checkpoints could not be checked at all: that is a failure, not an absence of problems
+          CP_INVALID=1
+        fi
+        CP_INVALID=$((CP_INVALID + CP_BADKIND))
+        CP_ROWS=$(CHQ -q "SELECT count() FROM $CPT")
+        if [ -s /work/keychanged ]; then CP_KEYCHANGED=$(( $(wc -l < /work/keychanged) )); fi
+      elif [ "$HAS_SEAL" = "1" ]; then
+        # no checkpoint table: every seal older than the grace is owed one
+        CP_OWED=$(CHQ -q "SELECT count() FROM $SEALT WHERE sealed_at < now64(9) - INTERVAL $G SECOND")
+      fi
+      if [ "$HAS_STT" = "1" ]; then
+        SIGNER=$(CHQ -q "SELECT concat(state, '|', reason) FROM $STT ORDER BY at DESC LIMIT 1 FORMAT TSVRaw")
+        SIGNER_STATE=${SIGNER%%|*}; SIGNER_REASON=${SIGNER#*|}
+        [ "$SIGNER_STATE" = "failed" ] || SIGNER_REASON=""
+      fi
+      CP_NOTE=""
+      if [ "$CP_MISMATCH" != "0" ]; then CP_STATUS=checkpoint_mismatch
+      elif [ "$CP_INVALID" != "0" ]; then CP_STATUS=checkpoint_invalid
+      elif [ "$CP_KEYCHANGED" != "0" ]; then CP_STATUS=checkpoint_key_changed
+      elif [ "$CP_GAP" != "0" ]; then CP_STATUS=checkpoint_gap
+      elif [ "$CP_UNPINNED" != "0" ]; then CP_STATUS=checkpoint_key_unpinned
+      elif [ "$CP_OWED" != "0" ]; then
+        case "$SIGNER_REASON" in
+          not_configured) CP_STATUS=signer_not_configured ;;
+          "") CP_STATUS=checkpoint_missing ;;
+          *) CP_STATUS=signer_unavailable ;;
+        esac
+      fi
+      if [ -z "$CP_STATUS" ] && [ "$CP_ROWS" != "0" ]; then CP_SIGNED=yes; fi
+    fi
+
+    # Precedence: tampered > checkpoint_mismatch > checkpoint_invalid > checkpoint_key_changed > checkpoint_gap > unprotected > unsealed >
+    # checkpoint_key_unpinned > signer_not_configured > signer_unavailable > checkpoint_missing > stale > ok.
+    CP_HIGH=0; CP_LOW=0
+    case "$CP_STATUS" in checkpoint_mismatch|checkpoint_invalid|checkpoint_key_changed|checkpoint_gap) CP_HIGH=1 ;; "") ;; *) CP_LOW=1 ;; esac
     if [ -n "$PROBLEMS" ]; then
       STATUS=tampered; SEV_TEXT=ERROR; SEV_NUM=17
+    elif [ "$CP_HIGH" = "1" ]; then
+      STATUS=$CP_STATUS; SEV_TEXT=ERROR; SEV_NUM=17
     elif [ "$HAS_MV" != "1" ]; then
       STATUS=unprotected; SEV_TEXT=ERROR; SEV_NUM=17   # mirroring is off: new audit rows are not being sealed
     elif [ "$UNSEALED" != "0" ]; then
       STATUS=unsealed; SEV_TEXT=ERROR; SEV_NUM=17      # old rows outside every seal: sealing stopped or seals were removed
+    elif [ "$CP_LOW" = "1" ]; then
+      STATUS=$CP_STATUS; SEV_TEXT=ERROR; SEV_NUM=17
     elif [ "$CHECKED" = "0" ]; then
       STATUS=ok; SEV_TEXT=INFO; SEV_NUM=9               # schema exists, first seal not yet written
     elif [ "$STALE" = "1" ]; then
@@ -316,6 +498,346 @@ data:
 
     # head_seal_seq/head_seal_hash put the chain head into the log stream on every
     # run: an out-of-band trail in which a full wipe shows as the head going back.
-    emit krateo-audit-verifier "$STATUS" "$SEV_TEXT" "$SEV_NUM" "audit seal chain $STATUS" ",'krateo.audit.checked_seals','$CHECKED','krateo.audit.problem_seals','$PROBLEMS_TRIM','krateo.audit.problem_seal_count','$CHAIN_PROBLEM_COUNT','krateo.audit.newest_seal_age_seconds','$AGE','krateo.audit.head_seal_seq','$HEAD_SEQ','krateo.audit.head_seal_hash','$HEAD_HASH','krateo.audit.unsealed_rows','$UNSEALED','krateo.audit.mismatched_rows','$MISMATCHED'"
+    emit krateo-audit-verifier "$STATUS" "$SEV_TEXT" "$SEV_NUM" "audit seal chain $STATUS" ",'krateo.audit.checked_seals','$CHECKED','krateo.audit.problem_seals','$PROBLEMS_TRIM','krateo.audit.problem_seal_count','$CHAIN_PROBLEM_COUNT','krateo.audit.newest_seal_age_seconds','$AGE','krateo.audit.head_seal_seq','$HEAD_SEQ','krateo.audit.head_seal_hash','$HEAD_HASH','krateo.audit.unsealed_rows','$UNSEALED','krateo.audit.mismatched_rows','$MISMATCHED','krateo.audit.last_seal_at','$LAST_SEAL_AT','krateo.audit.checkpoint.signed','$CP_SIGNED','krateo.audit.checkpoint.pending','$CP_PENDING','krateo.audit.checkpoint.owed','$CP_OWED','krateo.audit.checkpoint.owed_oldest_age_seconds','$CP_OWED_AGE','krateo.audit.checkpoint.invalid','$CP_INVALID','krateo.audit.checkpoint.mismatched','$CP_MISMATCH','krateo.audit.checkpoint.unpinned','$CP_UNPINNED','krateo.audit.checkpoint.key_ids','$CP_KEY_IDS','krateo.audit.checkpoint.head_key_id','$CP_HEAD_KEY','krateo.audit.checkpoint.last_at','$CP_LAST_AT','krateo.audit.checkpoint.late_seals','$CP_LATE','krateo.audit.signer.reason','$SIGNER_REASON'${LABEL_DATABASE:+,'krateo.audit.location.database','$LABEL_DATABASE'}${LABEL_KEY_SERVICE:+,'krateo.audit.location.key_service','$LABEL_KEY_SERVICE'}"
 
     [ "$STATUS" = "ok" ] || exit 1
+
+  checkpoint-schema.sql: |
+    -- The signed checkpoints and the signer's state. Created by the seal job AFTER it has sealed, never with the schema above:
+    -- a missing grant on these tables must not stop a seal. Insert-only by grant.
+    --
+    -- One row per checkpoint. `message` is the exact byte string that was signed (krateo-audit-checkpoint/v1), `signature` is
+    -- what the key service returned, as it returned it (vault:v<N>:<base64 of a DER ECDSA signature>), so an auditor needs nothing
+    -- else from the database. kind is live, late (signed more than checkpoint.graceSeconds after its seal) or anchor (one signature
+    -- over the head of a chain that existed before checkpoints, written only when that chain verified clean).
+    CREATE TABLE IF NOT EXISTS {{ .Values.checkpointTable }}
+    (
+        seal_seq  UInt64,
+        kind      LowCardinality(String),
+        key_id    String,
+        key_fp    String,
+        signed_at DateTime64(9),
+        message   String,
+        signature String
+    )
+    ENGINE = MergeTree
+    ORDER BY (seal_seq, signed_at);
+
+    -- One row per seal run: whether the key service could sign, why not, and how many seals are still owed a checkpoint.
+    CREATE TABLE IF NOT EXISTS {{ .Values.signerStateTable }}
+    (
+        at     DateTime64(9),
+        state  LowCardinality(String),
+        reason String,
+        owed   UInt64
+    )
+    ENGINE = MergeTree
+    ORDER BY at;
+
+  lib-bao.sh: |
+    # Shared by the steps that talk to the key service (keyinfo.sh, sign.sh, crosscheck.sh). Runs in the key service's own image:
+    # `bao`, sh, sed, awk, base64, sha256sum. No jq, no openssl. Nothing here ever signs without the service.
+    . /scripts/lib.sh
+    W=/work
+    ERRF=$W/.bao.err
+    mkdir -p "$W/in" "$W/out" "$W/ok" "$W/unpinned" "$W/bad" "$W/svc"
+
+    # bao_reason CONTEXT: the reason a call failed, from what the CLI wrote to stderr. The CLI exits 2 for every failure, so the text
+    # decides. CONTEXT is login, read or sign.
+    bao_reason() {
+      _t=$(cat "$ERRF" 2>/dev/null)
+      case "$_t" in
+        *"connection refused"*|*"no such host"*|*"i/o timeout"*|*"context deadline exceeded"*|*"x509:"*|*"tls:"*|*"EOF"*|*"unreachable"*|*"lookup "*|*"Client.Timeout"*) echo unreachable ;;
+        *"Code: 503"*|*"is sealed"*) echo sealed ;;
+        *"No value found"*|*"key not found"*|*"signing key not found"*) [ "$1" = login ] && echo auth_failed || echo key_missing ;;
+        *"Code: 403"*|*"permission denied"*) [ "$1" = login ] && echo auth_failed || echo policy_denied ;;
+        *"Code: 400"*|*"Code: 404"*) [ "$1" = login ] && echo auth_failed || echo request_refused ;;
+        *) echo unexpected ;;
+      esac
+    }
+
+    # bao_fail STEP CONTEXT: record why the step could not do its work, say so on stdout, and stop the step (not the pod).
+    bao_fail() {
+      _r=$(bao_reason "$2")
+      set_status "$1" fail "$_r" "$(cat "$ERRF" 2>/dev/null | tr '\n' ' ')"
+      echo "$1: $_r: $(cat "$ERRF" 2>/dev/null | tr '\n' ' ' | cut -c1-300)"
+      exit 0
+    }
+
+    # bao_login STEP ROLE: BAO_TOKEN from the pod's service-account token (a projected, short-lived file) and the Kubernetes
+    # auth method. No long-lived credential exists anywhere.
+    bao_login() {
+      if [ ! -r "$JWT_FILE" ]; then
+        printf 'no service account token at %s' "$JWT_FILE" > "$ERRF"
+        set_status "$1" fail auth_failed "no service account token at $JWT_FILE"
+        echo "$1: auth_failed: no service account token"
+        exit 0
+      fi
+      BAO_TOKEN=$(bao write -field=token "auth/$BAO_AUTH_MOUNT/login" role="$2" jwt=@"$JWT_FILE" 2>"$ERRF") || bao_fail "$1" login
+      export BAO_TOKEN
+    }
+
+    # json_field NAME: the first scalar value of "NAME" in the key read's JSON.
+    json_field() {
+      printf '%s\n' "$KJ" | sed -n "s/^ *\"$1\": *\"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}\$/\1/p" | head -1
+    }
+
+    # pem_of VERSION: the public key of that version out of the key read's JSON ("N": { ... "public_key": "...\n...", ... }).
+    pem_of() {
+      printf '%s\n' "$KJ" | awk -v v="$1" '
+        match($0, /^ *"[0-9]+": *\{/) { cur=$0; gsub(/[^0-9]/, "", cur); next }
+        cur == v && index($0, "\"public_key\"") { s=$0; sub(/.*"public_key": *"/, "", s); sub(/",? *$/, "", s); gsub(/\\n/, "\n", s); printf "%s", s; exit }'
+    }
+
+    # fp_of FILE: the first 16 hex of the SHA-256 of the DER SubjectPublicKeyInfo, with nothing but sed, base64 and sha256sum.
+    fp_of() {
+      sed '/-----/d' "$1" | tr -d '\n\r ' | base64 -d 2>/dev/null | sha256sum | cut -c1-16
+    }
+
+  keyinfo.sh: |
+    #!/bin/sh
+    # Step 1 of the seal pod, in the key service's image. Logs in with the pod's service-account token, checks every thing the signing
+    # needs (the preflight), and reads the key's latest version and public key into /work. It never fails the pod: why it could not is in
+    # /work/keyinfo.status (reason: not_configured, unreachable, sealed, auth_failed, policy_denied, key_missing, key_wrong_type,
+    # key_exportable), and the store step turns that into the Job's failure and the signer state. Nothing is ever signed locally.
+    set -u
+    . /scripts/lib-bao.sh
+    if [ "${CP_ENABLED:-0}" != "1" ]; then set_status keyinfo ok disabled ""; exit 0; fi
+    if [ -z "${BAO_ADDR:-}" ] || [ -z "${KEY_NAME:-}" ]; then
+      set_status keyinfo fail not_configured "checkpoint.signer.transit.address or keyName is empty"
+      echo "keyinfo: not_configured: the key service address or key name is empty, so nothing can be signed"
+      exit 0
+    fi
+    bao_login keyinfo "$BAO_ROLE"
+
+    # What the token may do, so a missing policy is named by its path, not found by a failing call.
+    SIGN_PATH="$BAO_MOUNT/sign/$KEY_NAME/sha2-256"
+    KEY_PATH="$BAO_MOUNT/keys/$KEY_NAME"
+    if CAPS=$(bao write -format=json sys/capabilities-self paths="$SIGN_PATH,$KEY_PATH" 2>"$ERRF"); then
+      caps_of() { printf '%s\n' "$CAPS" | awk -v p="$1" 'index($0, "\"" p "\": [") { f=1; next } f && /\]/ { exit } f { gsub(/[ ",]/, ""); printf "%s ", $0 }'; }
+      case " $(caps_of "$SIGN_PATH")" in *" update "*|*" root "*|*" sudo "*) ;; *)
+        set_status keyinfo fail policy_denied "the token has no update capability on $SIGN_PATH"
+        echo "keyinfo: policy_denied: no update capability on $SIGN_PATH"; exit 0 ;; esac
+      case " $(caps_of "$KEY_PATH")" in *" read "*|*" root "*|*" sudo "*) ;; *)
+        set_status keyinfo fail policy_denied "the token has no read capability on $KEY_PATH"
+        echo "keyinfo: policy_denied: no read capability on $KEY_PATH"; exit 0 ;; esac
+    fi
+
+    KJ=$(bao read -format=json "$KEY_PATH" 2>"$ERRF") || bao_fail keyinfo read
+    TYPE=$(json_field type)
+    SIGNING=$(json_field supports_signing)
+    EXPORTABLE=$(json_field exportable)
+    LATEST=$(json_field latest_version)
+    if [ "$TYPE" != "ecdsa-p256" ] || [ "$SIGNING" != "true" ]; then
+      set_status keyinfo fail key_wrong_type "the key is type $TYPE (supports_signing $SIGNING); it must be ecdsa-p256"
+      echo "keyinfo: key_wrong_type: type=$TYPE supports_signing=$SIGNING"; exit 0
+    fi
+    if [ "$EXPORTABLE" != "false" ]; then
+      set_status keyinfo fail key_exportable "the key is exportable, so its private half can leave the key service; create it with exportable=false"
+      echo "keyinfo: key_exportable"; exit 0
+    fi
+    case "$LATEST" in ''|*[!0-9]*) set_status keyinfo fail unexpected "no latest_version in the key read"; echo "keyinfo: unexpected: no latest_version"; exit 0 ;; esac
+    pem_of "$LATEST" > "$W/key.pem"
+    FP=$(fp_of "$W/key.pem")
+    case "$FP" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *)
+      set_status keyinfo fail unexpected "no public key for version $LATEST in the key read"; echo "keyinfo: unexpected: no public key for version $LATEST"; exit 0 ;; esac
+    printf 'KEY_ID=%s.v%s\nKEY_FP=%s\nKEY_VERSION=%s\n' "$KEY_NAME" "$LATEST" "$FP" "$LATEST" > "$W/key.env"
+    set_status keyinfo ok "" ""
+    echo "keyinfo: ok key_id=$KEY_NAME.v$LATEST key_fp=$FP"
+
+  sign.sh: |
+    #!/bin/sh
+    # Step 3 of the seal pod, in the key service's image: sign each message the seal step built, with the key version it named.
+    # Holds the service-account token and no database or store credential. Never fails the pod: see keyinfo.sh.
+    set -u
+    . /scripts/lib-bao.sh
+    if [ "${CP_ENABLED:-0}" != "1" ]; then set_status sign ok disabled ""; exit 0; fi
+    if [ "$(sed -n 1p "$W/keyinfo.status" 2>/dev/null)" != "ok" ] || [ ! -r "$W/key.env" ]; then
+      echo "sign: no usable key (keyinfo: $(sed -n 2p "$W/keyinfo.status" 2>/dev/null)); nothing signed"
+      set_status sign fail "$(sed -n 2p "$W/keyinfo.status" 2>/dev/null || echo unexpected)" "$(sed -n 3p "$W/keyinfo.status" 2>/dev/null)"
+      exit 0
+    fi
+    set -- "$W"/in/*.msg
+    if [ ! -e "$1" ]; then set_status sign ok "" ""; echo "sign: nothing to sign"; exit 0; fi
+    VER=$(sed -n 's/^KEY_VERSION=//p' "$W/key.env")
+    bao_login sign "$BAO_ROLE"
+    for m in "$@"; do
+      SEQ=${m##*/}; SEQ=${SEQ%.msg}
+      ENC=$(base64 < "$m" | tr -d '\n')
+      SIG=$(bao write -field=signature "$BAO_MOUNT/sign/$KEY_NAME/sha2-256" input="$ENC" marshaling_algorithm=asn1 key_version="$VER" 2>"$ERRF") || bao_fail sign sign
+      case "$SIG" in
+        "vault:v$VER:"*) printf '%s' "$SIG" > "$W/out/$SEQ.sig"; echo "sign: signed seal $SEQ with version $VER" ;;
+        *) printf 'the key service answered with a signature that does not name version %s' "$VER" > "$ERRF"
+           set_status sign fail wrong_version "the signature does not name key version $VER"; echo "sign: wrong_version"; exit 0 ;;
+      esac
+    done
+    set_status sign ok "" ""
+
+  check.sh: |
+    #!/bin/sh
+    # Step 4 of the seal pod, in the OpenSSL image, holding no credential: check every signature the key service returned against the
+    # PINNED public key (the release's checkpoint.publicKeys, mounted at /keys), before anything is stored. A signature that does not
+    # verify is never stored. A key version that is not pinned is stored but marked unpinned (it verifies against the key the service
+    # just returned, so it is genuine; the operator has not pinned it, and the verifier says so until they do).
+    set -u
+    . /scripts/lib.sh
+    W=/work
+    if [ "${CP_ENABLED:-0}" != "1" ]; then set_status check ok disabled ""; exit 0; fi
+    mkdir -p "$W/ok" "$W/unpinned" "$W/bad"
+    set -- "$W"/out/*.sig
+    if [ ! -e "$1" ]; then set_status check ok "" ""; echo "check: no signatures"; exit 0; fi
+    FAILED=""
+    for s in "$@"; do
+      SEQ=${s##*/}; SEQ=${SEQ%.sig}
+      MSG="$W/in/$SEQ.msg"
+      KID=$(sed -n 's/^key_id=//p' "$MSG")
+      MFP=$(sed -n 's/^key_fp=//p' "$MSG")
+      sed 's/^vault:v[0-9]*://' "$s" | base64 -d > "$W/$SEQ.der" 2>/dev/null
+      PEM="/keys/$KID.pem"
+      if [ -r "$PEM" ]; then
+        FP=$(openssl pkey -pubin -in "$PEM" -outform DER 2>/dev/null | sha256sum | cut -c1-16)
+        if [ "$FP" != "$MFP" ]; then echo "check: seal $SEQ: the pinned key $KID has fingerprint $FP, the message names $MFP"; FAILED="$FAILED $SEQ"; : > "$W/bad/$SEQ"; continue; fi
+        if openssl dgst -sha256 -verify "$PEM" -signature "$W/$SEQ.der" "$MSG" >/dev/null 2>&1; then
+          : > "$W/ok/$SEQ"; echo "check: seal $SEQ: verified against the pinned key $KID"
+        else
+          : > "$W/bad/$SEQ"; FAILED="$FAILED $SEQ"; echo "check: seal $SEQ: the signature does not verify against the pinned key $KID"
+        fi
+      elif [ -r "$W/key.pem" ] && openssl dgst -sha256 -verify "$W/key.pem" -signature "$W/$SEQ.der" "$MSG" >/dev/null 2>&1; then
+        : > "$W/unpinned/$SEQ"; echo "check: seal $SEQ: signed with $KID, which is not pinned in checkpoint.publicKeys"
+      else
+        : > "$W/bad/$SEQ"; FAILED="$FAILED $SEQ"; echo "check: seal $SEQ: the signature does not verify and $KID is not pinned"
+      fi
+      rm -f "$W/$SEQ.der"
+    done
+    if [ -n "$FAILED" ]; then set_status check fail signature_invalid "no valid signature for seals:$FAILED"; else set_status check ok "" ""; fi
+
+  store.sh: |
+    #!/bin/sh
+    # The main container of the seal pod, in the ClickHouse image with the sealer's credentials and no key-service token: store the
+    # checkpoints the earlier steps signed and checked, record the signer's state, and decide the pod's exit. The seal was committed
+    # two steps ago; this step fails the Job when a checkpoint is owed, naming why, and the next run signs what is still owed.
+    set -eu
+    . /scripts/lib.sh
+    W=/work
+    [ "${CP_ENABLED:-0}" = "1" ] || exit 0
+    CPT={{ .Values.checkpointTable }}
+    STT={{ .Values.signerStateTable }}
+    SEALT={{ .Values.sealTable }}
+    for f in "$W"/ok/* "$W"/unpinned/*; do
+      [ -e "$f" ] || continue
+      SEQ=${f##*/}
+      MSG="$W/in/$SEQ.msg"
+      KIND=$(sed -n 's/^kind=//p' "$MSG"); KID=$(sed -n 's/^key_id=//p' "$MSG"); KFP=$(sed -n 's/^key_fp=//p' "$MSG"); SNS=$(sed -n 's/^signed_at_ns=//p' "$MSG")
+      SIG=$(cat "$W/out/$SEQ.sig")
+      case "$SEQ" in ''|*[!0-9]*) echo "store: '$SEQ' is not a seal number" >&2; exit 1 ;; esac
+      case "$KIND" in live|late|anchor) ;; *) echo "store: seal $SEQ has kind '$KIND'" >&2; exit 1 ;; esac
+      case "$SNS" in ''|*[!0-9]*) echo "store: seal $SEQ has signed_at_ns '$SNS'" >&2; exit 1 ;; esac
+      case "$KID" in ''|*[!a-z0-9._-]*) echo "store: seal $SEQ has key_id '$KID'" >&2; exit 1 ;; esac
+      case "$KFP" in ''|*[!0-9a-f]*) echo "store: seal $SEQ has key_fp '$KFP'" >&2; exit 1 ;; esac
+      case "$SIG" in ''|*[!A-Za-z0-9+/=:]*) echo "store: seal $SEQ has an unexpected signature" >&2; exit 1 ;; esac
+      HEX=$(xxd -p "$MSG" | tr -d '\n')
+      CHQ -q "INSERT INTO $CPT (seal_seq, kind, key_id, key_fp, signed_at, message, signature) SELECT $SEQ, '$KIND', '$KID', '$KFP', fromUnixTimestamp64Nano(toInt64($SNS)), unhex('$HEX'), '$SIG'"
+      echo "stored $KIND checkpoint for seal $SEQ ($KID)"
+      EVENT=krateo.audit.checkpoint emit krateo-audit-sealer ok INFO 9 "audit checkpoint stored" ",'krateo.audit.seal_seq','$SEQ','krateo.audit.checkpoint.kind','$KIND','krateo.audit.checkpoint.key_id','$KID','krateo.audit.checkpoint.key_fp','$KFP','krateo.audit.checkpoint.signature','$SIG'"
+    done
+
+    # Why anything is owed: the first step that recorded a failure, in pod order.
+    STATE=ok; REASON=""; TEXT=""
+    for step in keyinfo seal sign check; do
+      if [ "$(sed -n 1p "$W/$step.status" 2>/dev/null || true)" = "fail" ]; then
+        STATE=failed; REASON=$(sed -n 2p "$W/$step.status"); TEXT=$(sed -n 3p "$W/$step.status")
+        break
+      fi
+    done
+    ANCHOR=$(CHQ -q "SELECT ifNull(max(seal_seq), 0) FROM $CPT WHERE kind = 'anchor'")
+    OWED=$(CHQ -q "SELECT count() FROM $SEALT WHERE seal_seq > $ANCHOR AND seal_seq NOT IN (SELECT seal_seq FROM $CPT)")
+    CHQ -q "INSERT INTO $STT (at, state, reason, owed) VALUES (now64(9), '$STATE', '$REASON', $OWED)"
+    if [ "$STATE" = "failed" ]; then
+      echo "store: $REASON: $TEXT ($OWED seals owed a checkpoint)" >&2
+      EVENT=krateo.audit.checkpoint emit krateo-audit-sealer "$REASON" ERROR 17 "audit checkpoint owed: $REASON" ",'krateo.audit.signer.reason','$REASON','krateo.audit.checkpoint.owed','$OWED'${LABEL_KEY_SERVICE:+,'krateo.audit.location.key_service','$LABEL_KEY_SERVICE'}"
+      exit 1
+    fi
+    echo "store: $OWED seals owed a checkpoint"
+
+  dump.sh: |
+    #!/bin/sh
+    # Step 1 of the verify pod, in the ClickHouse image with the verifier's credentials: every stored checkpoint, with the message the
+    # chart REBUILDS from the live seal row (same cp_message_expr as the sealer), so the next step can tell a signature that does not
+    # verify (invalid) from a valid signature over a seal that is no longer the one that was signed (mismatch: a consistent rewrite).
+    # One tab-separated line per checkpoint: seal, key id, kind, signed_at_ns, match, signature, hex of the stored message.
+    # match: 1 the stored message equals the rebuilt one, 0 it does not, 2 there is no such seal any more.
+    set -eu
+    . /scripts/lib.sh
+    W=/work
+    [ "${CP_ENABLED:-0}" = "1" ] || exit 0
+    mkdir -p "$W"
+    : > "$W/chk.tsv"
+    HAS_CP=$(has {{ .Values.checkpointTable }})
+    if [ "$HAS_CP" = "0" ]; then echo "dump: the checkpoint table does not exist"; exit 0; fi
+    EXPR=$(cp_message_expr "c.kind" "c.key_id" "c.key_fp" "toString(toUnixTimestamp64Nano(c.signed_at))" "s.")
+    CHQ -q "SELECT c.seal_seq, c.key_id, c.kind, toString(toUnixTimestamp64Nano(c.signed_at)), if(s.seal_seq = 0, 2, if(c.message = $EXPR, 1, 0)), c.signature, hex(c.message) FROM {{ .Values.checkpointTable }} AS c LEFT JOIN {{ .Values.sealTable }} AS s ON c.seal_seq = s.seal_seq ORDER BY c.seal_seq, c.signed_at FORMAT TSVRaw" > "$W/chk.tsv"
+    echo "dump: $(wc -l < "$W/chk.tsv") checkpoints"
+
+  sig.sh: |
+    #!/bin/sh
+    # Step 3 (or 2) of the verify pod, in the OpenSSL image, holding no credential: check every stored signature against the PINNED public
+    # keys of the release (/keys). The database is not a source of keys and neither is the key service. One line per checkpoint in
+    # /work/sig.tsv: seal, result, match. Result: ok; invalid (the signature does not verify, the key's fingerprint is not the one the
+    # message names, the signature names another key version, or the key was past its validUntil when it signed); unpinned (no pinned
+    # key of that id). When the crosscheck step ran, a pinned key that differs from the key service's copy is listed in /work/keychanged.
+    set -u
+    . /scripts/lib.sh
+    W=/work
+    [ "${CP_ENABLED:-0}" = "1" ] || exit 0
+    : > "$W/sig.tsv"; : > "$W/keychanged"
+    TAB=$(printf '\t')
+    while IFS="$TAB" read -r SEQ KID KIND SNS MATCH SIG HEX; do
+      [ -n "$SEQ" ] || continue
+      RESULT=invalid
+      PEM="/keys/$KID.pem"
+      if [ ! -r "$PEM" ]; then
+        RESULT=unpinned
+      else
+        FPF="$W/fp.$KID"
+        [ -s "$FPF" ] || openssl pkey -pubin -in "$PEM" -outform DER 2>/dev/null | sha256sum | cut -c1-16 > "$FPF"
+        printf '%s' "$HEX" | xxd -r -p > "$W/m.tmp"
+        MFP=$(sed -n 's/^key_fp=//p' "$W/m.tmp")
+        SV=${SIG#vault:v}; SV=${SV%%:*}; KV=${KID##*.v}
+        EXP=$(awk -F"$TAB" -v k="$KID" '$1 == k { print $2 }' /keys/validity.tsv 2>/dev/null)
+        if [ "$MFP" != "$(cat "$FPF")" ] || [ "$SV" != "$KV" ]; then
+          RESULT=invalid
+        elif [ -n "$EXP" ] && [ $((SNS / 1000000000)) -gt "$EXP" ]; then
+          RESULT=invalid
+        else
+          printf '%s' "$SIG" | sed 's/^vault:v[0-9]*://' | base64 -d > "$W/s.der" 2>/dev/null
+          if openssl dgst -sha256 -verify "$PEM" -signature "$W/s.der" "$W/m.tmp" >/dev/null 2>&1; then RESULT=ok; fi
+        fi
+      fi
+      printf '%s\t%s\t%s\n' "$SEQ" "$RESULT" "$MATCH" >> "$W/sig.tsv"
+    done < "$W/chk.tsv"
+    # A pinned key that is not the key service's copy of that version.
+    for svc in "$W"/svc/*.pem; do
+      [ -e "$svc" ] || continue
+      KID=${svc##*/}; KID=${KID%.pem}
+      [ -r "/keys/$KID.pem" ] || continue
+      A=$(openssl pkey -pubin -in "/keys/$KID.pem" -outform DER 2>/dev/null | sha256sum | cut -c1-16)
+      B=$(openssl pkey -pubin -in "$svc" -outform DER 2>/dev/null | sha256sum | cut -c1-16)
+      [ "$A" = "$B" ] || { echo "$KID" >> "$W/keychanged"; echo "sig: the pinned key $KID is not the key service's"; }
+    done
+    echo "sig: $(wc -l < "$W/sig.tsv") checkpoints checked: $(grep -c "$(printf '\tok\t')" "$W/sig.tsv" || true) ok"
+
+  crosscheck.sh: |
+    #!/bin/sh
+    # Optional step of the verify pod (a verify role is set), in the key service's image: read the key service's public key of every
+    # version into /work/svc so the next step can compare it with the pinned copy. A comparison only: an unreachable service is a note on
+    # the status line, never a verdict, and the verifier never depends on this step to detect tampering.
+    set -u
+    . /scripts/lib-bao.sh
+    if [ "${CP_ENABLED:-0}" != "1" ] || [ -z "${BAO_ADDR:-}" ] || [ -z "${KEY_NAME:-}" ]; then set_status crosscheck ok skipped ""; exit 0; fi
+    bao_login crosscheck "$BAO_ROLE"
+    KJ=$(bao read -format=json "$BAO_MOUNT/keys/$KEY_NAME" 2>"$ERRF") || bao_fail crosscheck read
+    for v in $(printf '%s\n' "$KJ" | sed -n 's/^ *"\([0-9][0-9]*\)": *{.*/\1/p'); do
+      pem_of "$v" > "$W/svc/$KEY_NAME.v$v.pem"
+    done
+    set_status crosscheck ok "" ""
+    echo "crosscheck: read $(ls "$W/svc" | wc -l) key versions"

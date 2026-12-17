@@ -43,4 +43,75 @@ spec:
   thresholdType: below
   interval: 1h
   description: "The audit log has not been verified in the last hour."
+{{- if .Values.checkpoint.enabled }}
+{{- $sealer := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-sealer'" (include "krateo-audit-worm.name" .) }}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-checkpoint-invalid
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit checkpoint invalid or no longer matching its seal"
+  # a signed checkpoint does not verify or no longer describes its seal: the chain may have been rewritten.
+  severity: Critical
+  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('checkpoint_invalid', 'checkpoint_mismatch', 'checkpoint_gap', 'checkpoint_key_changed')" $verifier | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 1h
+  description: "A signed checkpoint of the audit log is invalid, does not match its seal, is missing from the chain, or its key was changed."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-checkpoint-key-unpinned
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit checkpoint signed with a key that is not pinned"
+  # a checkpoint names a key version the release does not pin, usually after a key rotation: not shown broken, not yet checkable.
+  severity: High
+  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') = 'checkpoint_key_unpinned'" $verifier | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 1h
+  description: "An audit checkpoint was signed with a key version that is not in checkpoint.publicKeys, so it cannot be verified yet."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-signer-unavailable
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit checkpoints owed: the key service cannot sign"
+  # seals are not being signed, because the key service is not configured, not reachable, or refuses the job: the log is sealed but not yet signed.
+  severity: High
+  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('signer_not_configured', 'signer_unavailable', 'checkpoint_missing')" $verifier | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 1h
+  description: "Audit seals are waiting for a signed checkpoint: the key service is not configured, is unreachable, or refuses the signing job."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-checkpoint-late
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit checkpoint signed late"
+  # a checkpoint was signed well after its seal, after an outage of the key service: the exposure is that outage.
+  severity: Medium
+  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.checkpoint.kind') = 'late'" $sealer | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 1h
+  description: "An audit seal was signed late, after the key service was unavailable; the unsigned period is the window of exposure."
+{{- end }}
 {{- end }}

@@ -48,3 +48,88 @@ content). Changing it changes every hash: existing deployments keep the MV they 
 {{- define "krateo-audit-worm.rowHash" -}}
 lower(hex(SHA256(concat(toString(Timestamp), '|', TraceId, '|', SpanId, '|', toString(SeverityText), '|', toString(ServiceName), '|', Body, '|', toString(mapSort(ResourceAttributes)), '|', toString(mapSort(LogAttributes))))))
 {{- end -}}
+
+{{/* The checkpoint settings every step reads. */}}
+{{- define "krateo-audit-worm.cpEnv" -}}
+- name: CP_ENABLED
+  value: {{ ternary "1" "0" .Values.checkpoint.enabled | quote }}
+- name: CP_GRACE_SECONDS
+  value: {{ .Values.checkpoint.graceSeconds | quote }}
+- name: CP_BATCH
+  value: {{ .Values.checkpoint.batchSeals | quote }}
+{{- end -}}
+
+{{/* The key service connection of one step: (dict "root" $ "role" <the job's role>). No credential: the service-account token is a file. */}}
+{{- define "krateo-audit-worm.baoEnv" -}}
+{{- $t := .root.Values.checkpoint.signer.transit }}
+- name: BAO_ADDR
+  value: {{ $t.address | quote }}
+- name: BAO_CLIENT_TIMEOUT
+  value: {{ printf "%ds" (int .root.Values.checkpoint.signer.timeoutSeconds) | quote }}
+- name: KEY_NAME
+  value: {{ $t.keyName | quote }}
+- name: BAO_MOUNT
+  value: {{ $t.mountPath | quote }}
+- name: BAO_AUTH_MOUNT
+  value: {{ $t.auth.mountPath | quote }}
+- name: BAO_ROLE
+  value: {{ .role | quote }}
+- name: JWT_FILE
+  value: /var/run/audit-token/token
+{{- if $t.namespace }}
+- name: BAO_NAMESPACE
+  value: {{ $t.namespace | quote }}
+{{- end }}
+{{- if $t.tls.caConfigMapName }}
+- name: BAO_CACERT
+  value: /var/run/audit-ca/{{ $t.tls.caKey }}
+{{- end }}
+{{- if $t.tls.serverName }}
+- name: BAO_TLS_SERVER_NAME
+  value: {{ $t.tls.serverName | quote }}
+{{- end }}
+{{- end -}}
+
+{{/* The volumes of a pod with checkpoint steps. (dict "root" $ "token" <bool: mount the service-account token>) */}}
+{{- define "krateo-audit-worm.cpVolumes" -}}
+- name: work
+  emptyDir:
+    medium: Memory
+    sizeLimit: {{ .root.Values.workVolume.sizeLimit | quote }}
+- name: keys
+  configMap:
+    name: {{ include "krateo-audit-worm.fullname" .root }}-checkpoint-keys
+{{- if .token }}
+- name: token
+  projected:
+    sources:
+      - serviceAccountToken:
+          path: token
+          expirationSeconds: 600
+          {{- with .root.Values.checkpoint.signer.transit.auth.audience }}
+          audience: {{ . | quote }}
+          {{- end }}
+{{- end }}
+{{- with .root.Values.checkpoint.signer.transit.tls.caConfigMapName }}
+- name: ca
+  configMap:
+    name: {{ . | quote }}
+{{- end }}
+{{- end -}}
+
+{{/* The mounts of a key-service step. */}}
+{{- define "krateo-audit-worm.baoMounts" -}}
+- name: scripts
+  mountPath: /scripts
+  readOnly: true
+- name: work
+  mountPath: /work
+- name: token
+  mountPath: /var/run/audit-token
+  readOnly: true
+{{- if .Values.checkpoint.signer.transit.tls.caConfigMapName }}
+- name: ca
+  mountPath: /var/run/audit-ca
+  readOnly: true
+{{- end }}
+{{- end -}}

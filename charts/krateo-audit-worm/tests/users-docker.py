@@ -48,7 +48,7 @@ with tempfile.TemporaryDirectory() as tmp:
     tmp.chmod(0o755)
     out = sh("helm", "template", "t", str(CHART), "--set", "seal.lagSeconds=0").stdout
     docs = [d for d in yaml.safe_load_all(out) if d]
-    for n, body in next(d for d in docs if d["kind"] == "ConfigMap")["data"].items():
+    for n, body in next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-scripts"))["data"].items():
         (tmp / n).write_text(body)
         (tmp / n).chmod(0o644)
 
@@ -60,7 +60,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check(secret_of("seal") == {"clickhouse-audit-sealer-credentials"}, "the sealer reads audit_sealer's Secret", secret_of("seal"))
     check(secret_of("verify") == {"clickhouse-audit-verifier-credentials"}, "the verifier reads audit_verifier's Secret", secret_of("verify"))
     one = sh("helm", "template", "t", str(CHART), "--set", "clickhouse.credentialsSecret.name=mine").stdout
-    check(one.count('name: "mine"') == 4 and "clickhouse-audit-" not in one, "a named clickhouse.credentialsSecret overrides both jobs", one.count("mine"))
+    check(one.count('name: "mine"') == 8 and "clickhouse-audit-" not in one, "a named clickhouse.credentialsSecret overrides both jobs", one.count("mine"))
     users = {"audit_sealer": "sealer", "audit_verifier": "verifier"}
     (tmp / "users.yaml").write_text(yaml.safe_dump({
         "profiles": {p: PROFILES[p] for p in {USERS[u]["profile"] for u in users} if p in PROFILES},
@@ -116,6 +116,41 @@ with tempfile.TemporaryDirectory() as tmp:
         check(creates() == "3", "three seals on a complete schema sent no DDL (still 3 CREATEs in the query log)", creates())
         check(ch("SELECT sum(row_count) FROM krateo_audit_seal") == "5", "the seals cover the 5 rows", ch("SELECT sum(row_count) FROM krateo_audit_seal"))
         check(status() == (0, "ok"), "audit_verifier: ok", status())
+        # 0.2.0: the checkpoint tables and their steps, as the users that run them (the grants are krateo-observability 0.1.108's).
+        work = tmp / "work"
+        work.mkdir()
+        work.chmod(0o777)
+
+        def step(name, user, pw, **env):
+            r = sh("docker", "run", "--rm", "--network", net, "-v", f"{tmp}:/scripts:ro", "-v", f"{work}:/work", "--entrypoint", "sh", "-e", f"CH_HOST={srv}",
+                   "-e", "CH_PORT=9000", "-e", "CH_DB=default", "-e", f"CH_USER={user}", "-e", f"CH_PASSWORD={pw}", "-e", "LAG_SECONDS=0",
+                   *[x for k, v in env.items() for x in ("-e", f"{k}={v}")], CLIENT, f"/scripts/{name}.sh", check=False)
+            return r.returncode, r.stdout + r.stderr
+
+        cp = dict(CP_ENABLED="1", CP_GRACE_SECONDS="3600", CP_BATCH="100")
+        rc, o = step("seal", "audit_sealer", "sealer", **cp)
+        check(rc == 0 and "creating krateo_audit_checkpoint" in o and "creating krateo_audit_signer_state" in o,
+              "audit_sealer creates the checkpoint and signer-state tables after sealing", o[-300:])
+        check(ch("SELECT arrayStringConcat(arraySort(groupArray(name)), ',') FROM system.tables WHERE database = 'default' AND name LIKE 'krateo_audit%'")
+              == "krateo_audit,krateo_audit_checkpoint,krateo_audit_seal,krateo_audit_signer_state,krateo_audit_worm,krateo_audit_worm_mv", "the new tables exist")
+        # a checkpoint as the steps before `store` leave it (the signature is not checked here: the grants are what this proves)
+        fingerprint = "0123456789abcdef"
+        msg = "krateo-audit-checkpoint/v1\nalg=ecdsa-p256-sha256\nkind=live\nkey" + "_id=k.v1\nkey" + "_fp=" + fingerprint + "\nseq=1\n"
+        for d in ("in", "out", "ok"):
+            (work / d).mkdir(exist_ok=True)
+            (work / d).chmod(0o777)
+        (work / "in" / "1.msg").write_text(msg + "signed_at_ns=1700000000000000000\n")
+        (work / "out" / "1.sig").write_text("vault:v1:AAAA")
+        (work / "ok" / "1").write_text("")
+        rc, o = step("store", "audit_verifier", "verifier", **cp)
+        check(rc != 0, "CONTROL the store step as audit_verifier is refused (it cannot write)", o[-200:])
+        rc, o = step("store", "audit_sealer", "sealer", **cp)
+        check(rc == 0 and ch("SELECT count() FROM krateo_audit_checkpoint") == "1", "audit_sealer stores a checkpoint and the signer's state", o[-300:])
+        check(ch("SELECT count() FROM krateo_audit_signer_state") == "1", "audit_sealer writes the signer state")
+        rc, o = step("dump", "audit_verifier", "verifier", **cp)
+        check(rc == 0 and "dump: 1 checkpoints" in o, "audit_verifier reads the checkpoints and the seals it rebuilds their messages from", o[-300:])
+        rc, o = step("dump", "audit_sealer", "sealer", **cp)
+        check(rc == 0, "audit_sealer reads them too (it needs them to know what is owed)", o[-200:])
         # What each must NOT be able to do.
         for u, pw, q in (("audit_sealer", "sealer", "ALTER TABLE krateo_audit_seal DELETE WHERE 1"), ("audit_sealer", "sealer", "TRUNCATE TABLE krateo_audit_worm"),
                          ("audit_sealer", "sealer", "DROP TABLE krateo_audit_seal"), ("audit_sealer", "sealer", "INSERT INTO krateo_audit (Body) VALUES ('x')"),
