@@ -1233,8 +1233,8 @@ opentelemetry-collector:
           #                           the span is kept and counted, and lands in the overflow bucket
           #                           above the 10000 ms bound). The connector copies the value, type
           #                           included (a typed bool true on the OTLP row, verified in the
-          #                           shipped 0.158.0 image), and the ClickHouse exporter's string map
-          #                           then reads "true"; a complete page has no such key.
+          #                           shipped 0.158.0 image), and the clickhouse/metrics exporter
+          #                           stores the string "true" (read back from a real ClickHouse); a complete page has no such key.
           # NEITHER has a default_value, exactly like the http.* keys: a span without the attribute
           # (every snowplow span, the other browser spans, a complete page) has no such key on its
           # row, rather than an invented "none" or "false" that would split rows and have to be

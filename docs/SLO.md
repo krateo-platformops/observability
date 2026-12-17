@@ -130,7 +130,7 @@ rule: the span is counted (snowplow never forwards one).
   and its status stays `UNSET`, so `krateo.sli.error` is `false`. A page still unresolved after 12000
   ms is kept and counted with `krateo.page.incomplete` = `true`: its duration lands in the overflow
   bucket (`> 10000`), so it can only push the percentile up. The browser sends the flag as a boolean
-  and only when true; the connector keeps it a bool on the OTLP row and the `Attributes` map reads it as the string `true`, and a complete page has no key
+  and only when true; the connector keeps it a bool on the OTLP row and `otel_metrics_*.Attributes['krateo.page.incomplete']` is exactly the string `true` (measured on ClickHouse 26.10 through the chart's own exporter), and a complete page has no key
   at all (no default value is configured, so test with `mapContains`, not `= 'false'`). Page-ready
   counts of widgets (`krateo.page.widgets`, `krateo.page.widgets_errored`) stay on the trace and are
   not dimensions. An abandoned `krateo.page.ready` is excluded like any other abandoned span.

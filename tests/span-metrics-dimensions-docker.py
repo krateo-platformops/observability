@@ -17,12 +17,19 @@ Proves, each against a positive control in the same run:
   * krateo.page.load and a snowplow server span keep exactly the row keys they had before;
   * krateo.page.widgets and krateo.page.widgets_errored are on no row.
 
+Second phase, same run: the metrics pipeline ALSO exports through the chart's own clickhouse/metrics
+exporter (only the endpoint and credentials are replaced) to a real ClickHouse, and the checks read
+otel_metrics_histogram / otel_metrics_sum there: the string the flag is stored as, mapContains for
+rows without it, and the two SQL examples of docs/SLO.md ("Page ready per route"), extracted from the
+document and run UNCHANGED with clickhouse-client --param_start / --param_end.
+
 Run: python3 tests/span-metrics-dimensions-docker.py [repo-root]
 Exit 0 = every check passed, 1 = at least one did not.
 """
 import json
 import os
 import pathlib
+import re
 import socket
 import subprocess
 import sys
@@ -34,6 +41,7 @@ import yaml
 from vendored import require as require_vendored
 
 CHART = "charts/otel-collector-daemonset"
+CH_IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # the version tests/clickhouse-users-docker.py pins
 BOUNDS = [25, 50, 100, 250, 500, 750, 1000, 1500, 2000, 2500, 5000, 10000]
 BASE_KEYS = {"service.name", "span.name", "status.code", "krateo.sli.error"}
 
@@ -119,14 +127,24 @@ def main():
     pipe = relay["service"]["pipelines"]["traces/slo"]
     conn = json.loads(json.dumps(relay["connectors"]["span_metrics"]))
     conn["metrics_flush_interval"] = "2s"
+    ch_exporter = json.loads(json.dumps(relay["exporters"]["clickhouse/metrics"]))
+    ch_exporter.update(endpoint="tcp://spanmetrics-ch:9000", username="default", password="")
+    net = f"spanmetrics-net-{os.getpid()}"
+    subprocess.run(["docker", "network", "create", net], check=True, capture_output=True)
+    subprocess.run(["docker", "run", "-d", "--name", f"{net}-ch", "--network", net, "--network-alias", "spanmetrics-ch",
+                    "-e", "CLICKHOUSE_SKIP_USER_SETUP=1", CH_IMAGE], check=True, capture_output=True)
+    for _ in range(60):
+        if subprocess.run(["docker", "exec", f"{net}-ch", "clickhouse-client", "-q", "SELECT 1"], capture_output=True).returncode == 0:
+            break
+        time.sleep(1)
     cfg = {
         "receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}},
         "processors": {p: relay["processors"][p] for p in pipe["processors"]},
         "connectors": {"span_metrics": conn},
-        "exporters": {"file": {"path": "/out/metrics.json"}},
+        "exporters": {"file": {"path": "/out/metrics.json"}, "clickhouse/metrics": ch_exporter},
         "service": {"pipelines": {
             "traces/slo": {"receivers": ["otlp"], "processors": pipe["processors"], "exporters": ["span_metrics"]},
-            "metrics/slo": {"receivers": ["span_metrics"], "exporters": ["file"]}}},
+            "metrics/slo": {"receivers": ["span_metrics"], "exporters": ["file", "clickhouse/metrics"]}}},
     }
     work = pathlib.Path(tempfile.mkdtemp(prefix="spanmetrics-"))
     os.chmod(work, 0o755)
@@ -138,7 +156,7 @@ def main():
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     name = f"spanmetrics-{port}"
-    subprocess.run(["docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{port}:4318", "-e", "MY_POD_IP=0.0.0.0",
+    subprocess.run(["docker", "run", "-d", "--name", name, "--network", net, "-p", f"127.0.0.1:{port}:4318", "-e", "MY_POD_IP=0.0.0.0",
                     "-v", f"{work}:/cfg:ro", "-v", f"{work / 'out'}:/out", image, "--config=/cfg/relay.yaml"],
                    check=True, capture_output=True)
     body = json.dumps({"resourceSpans": spans()}).encode()
@@ -159,8 +177,23 @@ def main():
                 rows = read_rows(work / "out" / "metrics.json")
                 break
         logs = subprocess.run(["docker", "logs", name], capture_output=True, text=True).stderr[-1500:]
+        time.sleep(4)  # the ClickHouse exporter's batch, after the last flush
+
+        def ch(sql, *params):
+            r = subprocess.run(["docker", "exec", f"{net}-ch", "clickhouse-client", *params, "--format", "TSV", "-q", sql],
+                               capture_output=True, text=True)
+            return r.stdout.strip() if r.returncode == 0 else "ERROR " + r.stderr.strip()[:300]
+        tsv = lambda out: [l.split("\t") for l in out.splitlines()]
+        H = "FROM otel_metrics_histogram WHERE MetricName = 'traces.span.metrics.duration' AND ServiceName = 'krateo-frontend' AND Attributes['span.name'] = 'krateo.page.ready'"
+        cols = ch(f"SELECT Attributes['http.route'], Attributes['krateo.navigation.type'], mapContains(Attributes, 'krateo.page.incomplete'), "
+                  f"Attributes['krateo.page.incomplete'], toString(sumForEach(BucketCounts)), mapKeys(Attributes) {H} GROUP BY Attributes ORDER BY 1, 2, 3")
+        sql = re.findall(r"```sql\n(.*?)```", (root / "docs/SLO.md").read_text().split("### Page ready per route")[1].split("## 28-day rollup")[0], re.S)
+        win = ("--param_start=2000-01-01 00:00:00", "--param_end=2100-01-01 00:00:00")
+        ex = [ch(q, *win) for q in sql]
+        keys = ch("SELECT DISTINCT arrayJoin(mapKeys(Attributes)) FROM otel_metrics_histogram ORDER BY 1")
     finally:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        subprocess.run(["docker", "rm", "-f", name, f"{net}-ch"], capture_output=True)
+        subprocess.run(["docker", "network", "rm", net], capture_output=True)
 
     failed = [False]
 
@@ -188,7 +221,7 @@ def main():
     inc = dash.get(("in-app", "true"))
     # The connector copies the span attribute's VALUE, type included: the row carries a typed bool
     # true (not a string) in OTLP. The ClickHouse exporter writes Attributes as Map(String, String),
-    # so there it reads 'true'; docs/SLO.md says so, and this test cannot read that second step.
+    # so there it reads 'true': the second phase below reads it back from a real ClickHouse.
     check(inc is not None and inc["attrs"].get("krateo.page.incomplete") == {"boolValue": True},
           f"the row carries the flag as the typed bool true, which sv() reads as 'true': {inc['attrs'].get('krateo.page.incomplete') if inc else None}")
     check(inc is not None and inc["buckets"][-1] == 1 and sum(inc["buckets"][:-1]) == 0 and inc["bounds"] == BOUNDS,
@@ -211,6 +244,27 @@ def main():
           f"the snowplow server span keeps its row keys: {sorted(snow[0]['attrs']) if snow else snow}")
     leak = [k for r in rows.values() for k in r["attrs"] if k.startswith("krateo.page.widgets")]
     check(not leak and len(rows) > 0, f"krateo.page.widgets and krateo.page.widgets_errored are on no row ({len(rows)} rows read)")
+    print("ClickHouse page.ready rows:", cols)
+    r = {(c[0], c[1], c[2]): c for c in tsv(cols)} if not cols.startswith("ERROR") else {}
+    inc_row = r.get(("/dashboard", "in-app", "1"))
+    check(inc_row is not None and inc_row[3] == "true", f"ClickHouse: Attributes['krateo.page.incomplete'] of the incomplete row is exactly {inc_row[3]!r}" if inc_row else f"ClickHouse: incomplete row missing: {cols}")
+    check(inc_row is not None and inc_row[4].strip("[]").split(",")[-1] == "1" and sum(map(int, inc_row[4].strip("[]").split(",")[:-1])) == 0,
+          f"ClickHouse: the incomplete span is in the overflow bucket: {inc_row and inc_row[4]}")
+    plain = [c for c in r.values() if c[2] == "0"]
+    check(len(plain) == 4 and all(c[3] == "" and "krateo.page.incomplete" not in c[5] for c in plain),
+          f"ClickHouse: the {len(plain)} rows without the flag have mapContains false and no key in mapKeys")
+    nav = {(c[0], c[1]) for c in r.values()}
+    check({("/dashboard", "hard"), ("/dashboard", "in-app")} <= nav and ("/nonav", "") in nav,
+          f"ClickHouse: Attributes['krateo.navigation.type'] is hard / in-app (and empty, with no key, where unset): {sorted(nav)}")
+    check(not [k for k in keys.splitlines() if k.startswith("krateo.page.widgets")] and "krateo.page.incomplete" in keys.splitlines(),
+          f"ClickHouse: attribute keys stored: {keys.splitlines()}")
+    print("SLO.md example 1 (p95 inputs):", ex[0] if ex else None)
+    print("SLO.md example 2 (incomplete loads):", ex[1] if len(ex) > 1 else None)
+    check(len(ex) == 2 and not any(e.startswith("ERROR") for e in ex), "both SQL examples of docs/SLO.md run unchanged")
+    e1 = [l.split("\t") for l in ex[0].splitlines()] if ex and not ex[0].startswith("ERROR") else []
+    check(any(l[0] == "/dashboard" and l[1] == "in-app" and l[4] == "2" for l in e1) and any(l[0] == "/dashboard" and l[1] == "hard" and l[4] == "1" for l in e1),
+          "example 1 returns n = 2 for /dashboard in-app (one complete, one incomplete) and n = 1 for hard")
+    check(ex[1:] == ["/dashboard\t1"], f"example 2 returns exactly the one incomplete /dashboard load: {ex[1:]}")
     return 1 if failed[0] else 0
 
 
