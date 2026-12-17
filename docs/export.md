@@ -101,6 +101,14 @@ repeated header name; an invalid compression or timeout; a scope or exclude patt
 egress entry with no CIDR or no ports. A header value written in the values (`value:`) is refused by the schema: there is
 no key for it.
 
+## Unverified telemetry never leaves
+
+The senders mark telemetry whose source they could not identify from the connection with the resource attribute
+`krateo.identity.unverified` (string `"true"`). The sender claimed an identity the platform could not verify, so the
+namespace it claims cannot be trusted for the scope decision. This collector drops **any resource that carries the
+attribute, with any value** (`"false"` too: presence is the rule), on all four pipelines, **before** every other scope
+rule. It is built in: not a value, not part of `scope.exclude`, and nothing in `scope` can let such data through.
+
 ## Credentials and key material
 
 - A header's **value never enters the ConfigMap**. The collector's config holds `${env:OTLP_EXPORT_<NAME>_H<n>}`; the
@@ -124,6 +132,7 @@ Leaves, to each destination, only what that destination's `signals` list, and on
 
 Never leaves:
 
+- anything carrying `krateo.identity.unverified` (above), before any other rule;
 - anything a `scope.exclude` rule hits: **exclude wins** over `namespaces` and over `unscoped`, so a resource with no
   namespace but an excluded label is dropped too;
 - anything from another namespace (dropped here, before any exporter);
@@ -132,7 +141,7 @@ Never leaves:
   `audit`, even if the record looks like an audit record;
 - tenant and child-cluster data: the gateway is not a sender.
 
-The order per resource is: any exclude rule hits, drop; namespace present, keep only if a pattern fully matches; namespace
+The order per resource is: `krateo.identity.unverified` present, drop; any exclude rule hits, drop; namespace present, keep only if a pattern fully matches; namespace
 absent (or empty), keep only if `unscoped` is `true`. The scope filter **fails closed**: a condition that cannot be evaluated refuses the batch, it does not let it through.
 Egress is limited a second time by the NetworkPolicy: DNS, and only the address blocks and ports of
 `networkPolicy.egress`. With none configured, **nothing leaves** (fail closed): list the blocks the destinations'

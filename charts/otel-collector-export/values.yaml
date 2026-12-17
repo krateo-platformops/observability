@@ -36,6 +36,11 @@ global: {}
 # A Secret change is not seen until the pod restarts (the checksum/config annotation follows the ConfigMap only).
 destinations: []
 
+# BUILT IN, evaluated before everything below, not a value and not part of `exclude`: a resource that carries the
+# resource attribute krateo.identity.unverified (any value, "false" included: presence is the rule) never leaves, on
+# all four pipelines. The senders set it on telemetry whose source they could not identify from the connection: the
+# sender claimed an identity the platform could not verify, so the namespace it claims cannot be trusted here.
+#
 # Which telemetry may leave. The test is the resource attribute k8s.namespace.name, set by the senders' own processors.
 scope:
   # Namespaces whose telemetry may leave. Each entry is a FULL-MATCH RE2 pattern on k8s.namespace.name (anchored here:

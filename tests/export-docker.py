@@ -456,7 +456,10 @@ def main():
                   ("other", "other-ns", {}, False), ("anchor-suffix", "team-ab", {}, False), ("anchor-prefix", "xteam-a", {}, False), ("anchor-extra", "team-a-extra", {}, False),
                   ("bare", "platform", {}, False),
                   ("labelled", "platform-a", {LABEL: "yes"}, False), ("labelled-none", None, {LABEL: "yes"}, False),
-                  ("none", None, {}, True)]
+                  ("none", None, {}, True),
+                  ("unverified", "platform-a", {"krateo.identity.unverified": "true"}, False),
+                  ("unverified-false", "platform-a", {"krateo.identity.unverified": "false"}, False),
+                  ("unverified-none", None, {"krateo.identity.unverified": "true"}, False)]
         for sig in ("logs", "metrics", "traces"):
             for case, ns, attrs, _ in pcases:
                 send(net, sig, 4317, f"r7-{sig}-{case}", ns, attrs=attrs)

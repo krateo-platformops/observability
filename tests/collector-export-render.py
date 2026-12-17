@@ -240,11 +240,11 @@ def main():
     flt = cfg["processors"]["filter/scope"]
     check(flt["error_mode"] == "propagate", "filter/scope fails closed: error_mode propagate")
     conds = flt["logs"]["log_record"]
-    check(len(conds) == 1 and '"^(?:(?:krateo-system))$"' in conds[0],
+    check(len(conds) == 2 and '"^(?:(?:krateo-system))$"' in conds[1],
           "default scope is the release namespace only, anchored; unscoped true and no exclude add no other condition")
     r2 = render(root, {**base, "scope": {"namespaces": ["a", "b"], "unscoped": False}})
     c2 = relay(docs_of(r2))["processors"]["filter/scope"]
-    check('"^(?:(?:a)|(?:b))$"' in c2["logs"]["log_record"][0] and len(c2["logs"]["log_record"]) == 2 and "== nil" in c2["logs"]["log_record"][1]
+    check('"^(?:(?:a)|(?:b))$"' in c2["logs"]["log_record"][1] and len(c2["logs"]["log_record"]) == 3 and "== nil" in c2["logs"]["log_record"][2]
           and c2["logs"] == {"log_record": c2["logs"]["log_record"]} and c2["metrics"]["metric"] == c2["logs"]["log_record"] == c2["traces"]["span"],
           "scope.namespaces [a, b] and unscoped false: two conditions (not in the list; no namespace), the same for logs, metrics, traces")
     rx = render(root, {**base, "scope": {"namespaces": ["platform-system", "platform-.*"], "exclude": [
@@ -252,11 +252,21 @@ def main():
         {"attribute": "example.com/third-party"},
         {"attribute": 'we"ird\\name', "matches": 'a"b\\.c'}]}})
     cx = relay(docs_of(rx))["processors"]["filter/scope"]["logs"]["log_record"]
+    cx = cx[1:]  # [0] is the built-in unverified rule
     check(len(cx) == 4 and cx[0] == 'resource.attributes["k8s.namespace.name"] != nil and IsMatch(String(resource.attributes["k8s.namespace.name"]), "^(?:platform-sandbox.*)$")'
           and cx[1] == 'resource.attributes["example.com/third-party"] != nil'
           and '"^(?:(?:platform-system)|(?:platform-.*))$"' in cx[3],
           "exclude rules come first (presence with no `matches`, anchored full match with it), then the anchored namespace patterns; names with dots and slashes are index keys")
     check('resource.attributes["we\\"ird\\\\name"]' in cx[2] and '"^(?:a\\"b\\\\.c)$"' in cx[2], "quote and backslash in an attribute name or a pattern are escaped for OTTL")
+    UNV = 'resource.attributes["krateo.identity.unverified"] != nil'
+    for label, vals in (("default scope", base), ("empty scope lists", {**base, "scope": {"namespaces": [], "exclude": []}}),
+                        ("patterns and excludes", {**base, "scope": {"namespaces": ["a.*"], "exclude": [{"attribute": "x"}], "unscoped": False}})):
+        flt = relay(docs_of(render(root, vals)))["processors"]["filter/scope"]
+        check(flt["logs"]["log_record"][0] == UNV and flt["metrics"]["metric"][0] == UNV and flt["traces"]["span"][0] == UNV,
+              f"{label}: the built-in krateo.identity.unverified rule is the FIRST condition of the logs, metrics and traces filters")
+    pp = relay(docs)["service"]["pipelines"]
+    check(all("filter/scope" in p["processors"] for p in pp.values()) and "logs/audit" in pp,
+          "every pipeline, audit included, runs filter/scope, so the rule covers all four signals")
     r3 = render(root, {"destinations": [dest(signals=["logs"])]})
     c3 = relay(docs_of(r3))
     check(sorted(c3["service"]["pipelines"]) == ["logs"] and list(c3["receivers"]) == ["otlp"],

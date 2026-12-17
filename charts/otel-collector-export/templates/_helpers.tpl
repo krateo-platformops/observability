@@ -273,7 +273,9 @@ No secret value is ever in this text, so it is safe in a ConfigMap.
 {{- /* OTTL string literals: backslash and double quote are escaped. A pattern is anchored here (full match):
        IsMatch is a search, so "a" would otherwise match "ab". */ -}}
 {{- $nsAttr := "resource.attributes[\"k8s.namespace.name\"]" -}}
-{{- $conds := list -}}
+{{- /* BUILT IN, first, not a value: a resource the senders marked krateo.identity.unverified (any value) never leaves.
+       The sender could not verify who it came from, so its namespace cannot be trusted for the scope decision. */ -}}
+{{- $conds := list "resource.attributes[\"krateo.identity.unverified\"] != nil" -}}
 {{- range $x := $m.exclude -}}
 {{- $path := printf "resource.attributes[\"%s\"]" (replace "\"" "\\\"" (replace "\\" "\\\\" $x.attribute)) -}}
 {{- if $x.matches -}}
