@@ -29,7 +29,7 @@
     },
     "enabled": {
       "type": "boolean",
-      "description": "Off by default: nothing is rendered until it is true. When true, showback.url is required."
+      "description": "Off by default: nothing is rendered until it is true. When true, the render is refused unless showback.url, showback.org and showback.audience are non-empty (templates/guards.yaml): the schema cannot say so, because a custom resource holds only what was set."
     },
     "clickhouse": {
       "type": "object",
@@ -81,10 +81,11 @@
       "properties": {
         "url": {
           "type": "string",
-          "description": "showback's base URL; the job posts to <url>/v1/usage. Required (non-empty, http or https, no trailing slash) when enabled."
+          "pattern": "^$|^https?://[^\\s/]+(/[^\\s]*[^\\s/])?$",
+          "description": "showback's base URL; the job posts to <url>/v1/usage. A url that is set is http(s)://host[:port][/path] with no trailing slash. The empty string is schema-valid and refused at render when enabled."
         },
-        "org": { "type": "string", "minLength": 1 },
-        "audience": { "type": "string", "minLength": 1 },
+        "org": { "type": "string", "description": "showback's org. Must be non-empty when enabled (refused at render)." },
+        "audience": { "type": "string", "description": "Audience of the projected token. Must be non-empty when enabled (refused at render)." },
         "tokenExpirationSeconds": {
           "type": "integer",
           "minimum": 600,
@@ -185,28 +186,5 @@
     "podSecurityContext": { "type": "object" },
     "containerSecurityContext": { "type": "object" },
     "nameOverride": { "type": "string" }
-  },
-  "allOf": [
-    {
-      "if": {
-        "properties": { "enabled": { "const": true } },
-        "required": ["enabled"]
-      },
-      "then": {
-        "required": ["showback"],
-        "properties": {
-          "showback": {
-            "required": ["url", "org", "audience"],
-            "properties": {
-              "url": {
-                "type": "string",
-                "pattern": "^https?://[^\\s/]+(/[^\\s]*[^\\s/])?$",
-                "description": "Required when enabled: http(s)://host[:port][/path], no trailing slash."
-              }
-            }
-          }
-        }
-      }
-    }
-  ]
+  }
 }

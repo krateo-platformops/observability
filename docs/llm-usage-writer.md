@@ -52,6 +52,7 @@ One record per (owner, tenant, 5-minute window), all of a pass in one JSON array
   windowStart), so sending a window again replaces its record, per (owner, tenant, window). Under 0.3.0 the derived id leaves the source out.
 - `blueprint` is `_gateway`, `metric` is `llm_cost_usd` and `unit` is `USD`: all three are fixed by the chart's schema (an override fails the render), because showback's price list (`gateway-llm-v1`) matches them exactly and never rates a record with another value. (`record.blueprint`, never empty: showback refuses an empty one and reserves names that start
   with `_`; `_platform` and `_unattributed` are taken). `org` is `showback.org`, default `default`, the platform install's org.
+- **`showback.url`, `showback.org` and `showback.audience` must be non-empty when `enabled` is true** (0.3.2). The schema carries no conditional (a custom resource is sparse, so `{enabled: true}` alone must stay valid and take the defaults); it checks only the url's shape (http or https, no trailing slash, the empty string allowed). A render guard (`templates/guards.yaml`) fails an enabled render whose url, org or audience is empty, naming the key.
 - The field names are showback's (`internal/store/types.go`, which rejects a field it does not know).
 
 Schedule: every 5 minutes, `concurrencyPolicy: Forbid`. Every pass sends the last `lookbackWindows` (6) COMPLETE

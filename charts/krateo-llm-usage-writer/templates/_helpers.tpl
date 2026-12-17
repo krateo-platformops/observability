@@ -125,3 +125,17 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
   value: {{ .Values.tenants.userLabel | quote }}
 {{- end }}
 {{- end -}}
+
+{{/*
+When enabled, showback.url, showback.org and showback.audience must be non-empty: the job cannot post without them. The schema
+checks only the url's shape (and allows the empty string) because it cannot see the defaults a sparse custom resource relies on.
+*/}}
+{{- define "krateo-llm-usage-writer.guards" -}}
+{{- if .Values.enabled }}
+{{- range $k := list "url" "org" "audience" }}
+{{- if not (index $.Values.showback $k) }}
+{{- fail (printf "showback.%s is required when enabled is true (it is empty). Set showback.%s, or leave it unset to take the chart's default." $k $k) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

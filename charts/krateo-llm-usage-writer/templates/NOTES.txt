@@ -5,5 +5,5 @@ to {{ .Values.showback.url }}/v1/usage as ServiceAccount {{ .Values.serviceAccou
 showback must list that ServiceAccount as a writer for source "{{ .Values.record.source }}".
 Lines without an owner are not posted; each pass logs how many it saw, per window (msg "unattributable").
 {{- else }}
-enabled is false: nothing is rendered. Set enabled=true and showback.url to turn it on.
+enabled is false: nothing is rendered. Set enabled=true to turn it on (showback.url, org and audience must stay non-empty).
 {{- end }}

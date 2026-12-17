@@ -18,6 +18,8 @@ on:
       - "charts/krateo-observability/**"
       - "docs/llm-usage-writer.md"
       - "tests/llm-usage-writer-docker.py"
+      - "tests/llm-usage-writer-schema.py"
+      - "hack/check-schema-defaults.py"
       - "tests/clickhouse-users-docker.py"
       - "tests/fixtures/fake-showback.py"
       - "tests/fixtures/otel_logs.sql"
@@ -56,6 +58,13 @@ jobs:
           version: v3.19.0
       - name: Install helm-unittest
         uses: ./.github/actions/install-helm-unittest
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: The schema on sparse input, and the render guard
+        run: |
+          pip install --quiet jsonschema pyyaml
+          python3 tests/llm-usage-writer-schema.py .
       - name: helm unittest
         run: |
           set -euo pipefail
