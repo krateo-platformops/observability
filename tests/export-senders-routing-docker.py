@@ -248,6 +248,8 @@ def run_sender(root):
             value = sorted({r.get("k8s.namespace.name") for r in got if has_ns(r)})
             print(f"       {pipe:32s} arrived {len(got)} resource(s); namespace {'present ' + str(value) if native else 'missing'}; "
                   f"k8sattributes extracts it: {by_k8sattr}  => {cls}")
+            keys = sorted({k for r in got for k in r if k not in ("service.name",)})
+            print(f"       {'':32s} resource attributes other than service.name that arrived: {keys}")
             EXPECT = {"logs": "native", "logs/gateway": "k8sattributes", "logs/otlp-sources": "k8sattributes", "logs/audit": "k8sattributes",
                       "metrics": "k8sattributes", "logs/gateway-audit": "ABSENT", "metrics/slo": "ABSENT", "metrics/gateway-refused-hop": "ABSENT",
                       "metrics/gateway-audit-excluded": "ABSENT", "metrics/clickhouse": "native", "metrics/agentgateway": "native"}
