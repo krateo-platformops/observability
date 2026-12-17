@@ -202,6 +202,7 @@ def off_by_default(base):
     cases = [(DS, name, v, ident) for name, (v, ident) in ds_values.items()]
     cases += [(DEP, "default", [], False), (DEP, "explicit empty key", [{"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": ""}}}}], False),
               (TS, "default", [], False), (TS, "explicit empty key", [{"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": ""}}}}], False)]
+    changed = {}
     for chart, name, vals, ident in cases:
         # The branch point has no exportCollector key: a values file that sets it empty is compared with ITS default render.
         old_vals = [] if name == "explicit empty key" else vals
@@ -217,16 +218,27 @@ def off_by_default(base):
         if nt and ot and nt != ot:
             check(nt in new.stdout and ot in old.stdout, f"{chart} [{name}]: the image tag moved {ot} -> {nt} and each render carries its own")
             new = types.SimpleNamespace(stdout=new.stdout.replace(nt, ot), stderr=new.stderr, returncode=new.returncode)
-        got, want = normalise(new, nv, ident), normalise(old, ov, False)
-        check(got == want, f"{chart} [{name}]: renders the branch point's objects" + (" with the pushed-identity change undone" if ident else ", byte for byte"))
+        # The pushed-identity change is a declared difference only against a branch point that does not have it yet. Once
+        # the base carries the transforms (every pull request after the one that introduced them), nothing is undone and
+        # the comparison is byte for byte again, so this section keeps guarding "the key unset changes nothing".
+        undo = ident and "transform/identity-claim" not in old.stdout
+        got, want = normalise(new, nv, undo), normalise(old, ov, False)
+        check(got == want, f"{chart} [{name}]: renders the branch point's objects" + (" with the pushed-identity change undone" if undo else ", byte for byte"))
+        if name == "default":
+            changed[chart] = normalise(new, nv, False) != want
         has = "transform/identity-claim" in new.stdout
         check(has == ident, f"{chart} [{name}]: the pushed-identity transforms are {'present' if ident else 'absent'} ({has})")
         if name == "default":
             plain = norm(helm(ROOT / "charts" / chart, vals).stdout, nv) == norm(helm(ROOT / "charts" / chart, [{"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": ""}}}}]).stdout, nv)
             check(plain, f"{chart}: the default render and the render with the key set empty are byte for byte the same (this revision's own render)")
+    # A chart whose default render differs from the branch point's must have moved its version; one that renders the same
+    # owes no bump (a later pull request that does not touch the chart compares equal and passes).
     for chart in (DS, DEP, TS):
-        check(version(ROOT / "charts" / chart) != version(base / "charts" / chart),
-              f"{chart}: the chart version moved ({version(base / 'charts' / chart)} -> {version(ROOT / 'charts' / chart)})")
+        nv, ov = version(ROOT / "charts" / chart), version(base / "charts" / chart)
+        if changed.get(chart):
+            check(nv != ov, f"{chart}: its default render changed against the branch point, and the chart version moved ({ov} -> {nv})")
+        else:
+            print(f"ok   {chart}: its default render equals the branch point's ({ov} -> {nv}): no version move is owed")
 
 
 def identity():

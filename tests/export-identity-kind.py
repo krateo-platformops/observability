@@ -16,14 +16,14 @@ Each pod claims a different identity in its resource:
 
 Asserted, for ClickHouse (otel_logs, krateo_audit, otel_metrics_gauge, otel_traces) AND for the copy the stand-in received:
   a. forge and ipuid: namespace ns-a, the pod's own name and uid, no unverified marker, nothing of the victim's, no krateo.tmp.*;
-  b. honest-ns, honest-full, silent: the same identity, and, against the base revision's chart installed in the same cluster
+  b. honest-ns, honest-full, silent: the same identity, and, against the pre-change revision's chart installed in the same cluster
      with the same senders, the same resource attribute keys (the one difference, declared: a k8s.pod.ip an honest sender claimed
      is not kept, since k8sattributes does not set it);
   CONTROL: the same forge and ipuid senders against the base revision's agent are stored with the forged claims;
   c. host (unresolvable): its claim is kept (ns-b), krateo.identity.unverified is "true", in ClickHouse and on the export copy;
   d. kubeletstats pod metrics and filelog lines of a pod in ns-a still carry namespace ns-a, its pod name, and no marker.
 
-Run: python3 tests/export-identity-kind.py [repo-root] [--keep]     env BASE_SHA = the revision to compare honest senders with
+Run: python3 tests/export-identity-kind.py [repo-root] [--keep]     env BASE_SHA = the pre-change revision to compare with (default: the last one before the change)
 Needs docker, kind, kubectl, helm, git. Own kubeconfig, never the caller's. Exit 0 = passed.
 """
 import json
@@ -41,6 +41,8 @@ from vendored import require as require_vendored
 
 NS, REL, TS_REL = "krateo-system", "idt", "otel-collector-tailsampling"
 CLUSTER = "idt-" + uuid.uuid4().hex[:6]
+# The last revision of this repository whose node agent keeps a sender's claimed identity: the control installs its chart.
+PRE_CHANGE_REVISION = "252c2bf1a50ad1e1aa70da2bab6fad42f80552e5"
 IMG = "otel/opentelemetry-collector-contrib:0.158.0"
 CH = os.environ.get("CLICKHOUSE_IMAGE", "clickhouse/clickhouse-server:26.10.3.7")
 PY = "python:3.12-alpine"
@@ -87,6 +89,10 @@ STAND_IN = {
 SENDER = r"""
 import json, os, sys, time, urllib.request
 tag, url = os.environ["TAG"], os.environ["URL"]
+# A pod that pushes in its first moments can beat the agent's pod informer: the connection then resolves to no pod and the
+# data is, correctly, unverified. That race is not what these cases are about (the hostNetwork sender covers "unresolved"),
+# so every sender first lets the agent learn of its pod. Seen once in CI as a sender whose four signals all came out marked.
+time.sleep(float(os.environ.get("START_DELAY", "20")))
 claim = json.loads(os.environ.get("CLAIM", "{}"))
 if os.environ.get("OWN") == "1":
     claim = {"k8s.namespace.name": os.environ["POD_NS"], "k8s.pod.name": os.environ["POD_NAME"], "k8s.pod.uid": os.environ["POD_UID"], "k8s.pod.ip": os.environ["POD_IP"]}
@@ -303,7 +309,11 @@ def main():
     root = pathlib.Path(args[0] if args else ".").resolve()
     for c in ("otel-collector-daemonset", "otel-collector-tailsampling"):
         require_vendored(str(root / "charts" / c))
-    base_sha = os.environ.get("BASE_SHA") or sh("git", "-C", str(root), "merge-base", "HEAD", "origin/main").strip()
+    # The comparison and the CONTROL need an agent WITHOUT this change, so the revision is fixed: the last commit before
+    # pushed identity came from the connection (otel-collector-daemonset 0.1.53). The merge base with main was right only
+    # on the pull request that introduced the change; on every later one main already has it, the "old" agent is the new
+    # one, and the control (the forged claim must be stored) fails for the wrong reason.
+    base_sha = os.environ.get("BASE_SHA") or PRE_CHANGE_REVISION
     base = WORK / "base"
     base.mkdir()
     subprocess.run(["tar", "-x", "-C", str(base)], input=subprocess.run(["git", "-C", str(root), "archive", base_sha, "charts/otel-collector-daemonset"],

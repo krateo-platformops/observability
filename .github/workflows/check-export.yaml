@@ -1,6 +1,15 @@
-# The export copy of the three sender charts (otel-collector-daemonset, otel-collector-deployment,
-# otel-collector-tailsampling): opentelemetry-collector.config.exportCollector.
+# External export, both halves, in one workflow: the egress collector (charts/otel-collector-export) and the export copy
+# of the three sender charts (otel-collector-daemonset, otel-collector-deployment, otel-collector-tailsampling:
+# opentelemetry-collector.config.exportCollector). One file, not two, because release-candidate.yaml may reference at
+# most 50 workflows (GitHub refuses the dispatch beyond that); hack/check-release-candidate-coverage.py holds the count.
 #
+#   collector   the egress collector. tests/collector-export-render.py is helm template only: the render guard (each
+#               mistake in `destinations`, `scope` or the egress list fails with a message), the shape of the config, no
+#               credential in any ConfigMap, and the NetworkPolicy. tests/export-docker.py starts the collector from the
+#               Deployment the chart renders, with Secrets the test makes at run time, in front of two stand-in receivers
+#               that need TLS (one with a required client certificate) and a header credential, and proves: logs, metrics,
+#               traces and audit arrive; a wrong credential delivers nothing; what is outside the scope does not arrive;
+#               audit travels by its port only; a dead destination never reaches the sender. Docker only, no cluster.
 #   render      helm template only: every chart renders byte for byte what the branch point rendered with the key
 #               unset, exactly the intended pipelines gain the exporter with it set, every guard fails with its
 #               message, and the schema types the keys and sets no default.
@@ -18,11 +27,14 @@
 #
 # A separate workflow on purpose: lint.yaml is the org-wide canonical chart-repo lint.
 
-name: check-export-senders
+name: check-export
 
 on:
   pull_request:
     paths:
+      - "charts/otel-collector-export/**"
+      - "tests/collector-export-render.py"
+      - "tests/export-docker.py"
       - "charts/otel-collector-daemonset/**"
       - "charts/otel-collector-deployment/**"
       - "charts/otel-collector-tailsampling/**"
@@ -35,10 +47,13 @@ on:
       - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
       - "tests/fixtures/collector-*.yaml"
-      - ".github/workflows/check-export-senders.yaml"
+      - ".github/workflows/check-export.yaml"
   push:
     branches: [main]
     paths:
+      - "charts/otel-collector-export/**"
+      - "tests/collector-export-render.py"
+      - "tests/export-docker.py"
       - "charts/otel-collector-daemonset/**"
       - "charts/otel-collector-deployment/**"
       - "charts/otel-collector-tailsampling/**"
@@ -63,6 +78,27 @@ permissions:
   contents: read
 
 jobs:
+  collector:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Render guard, config shape, no credential in a ConfigMap, NetworkPolicy
+        run: python3 tests/collector-export-render.py .
+      - name: Collector in the pinned image, stand-in receivers with TLS and a header credential
+        run: python3 tests/export-docker.py .
+
   render:
     runs-on: ubuntu-latest
     steps:

@@ -12,6 +12,8 @@ while nothing is left out, so this fails when:
   5. a called workflow has an actions/checkout step that does not set `ref: ${{ inputs.ref || github.sha }}`
      (the gate would test the default branch, not the candidate);
   6. a called job is missing from the `gate` job's `needs`, or does not pass `ref` to the workflow it calls.
+  7. release-candidate.yaml calls more workflows than GitHub lets one workflow reference (MAX_CALLED): the gate could
+     not be dispatched at all.
 
 Run:  python3 hack/check-release-candidate-coverage.py [repo-root] [--self-test]
 Needs PyYAML. Exit 0 = covered. --self-test plants each defect in a temporary tree; every one must be reported.
@@ -28,6 +30,9 @@ WORKFLOWS = ".github/workflows"
 CHECKOUT_REF = "${{ inputs.ref || github.sha }}"
 
 # Workflows the gate does not call, and why. Adding a workflow here is a decision to leave it out of the gate.
+# The most workflows one workflow may reference (GitHub's limit, from its own refusal message).
+MAX_CALLED = 50
+
 EXCLUDED = {
     "release-oci.yaml": "publishes the charts; a gate must not publish",
     "release-notes.yaml": "publishes the release body and CHANGELOG; a gate must not publish",
@@ -68,6 +73,13 @@ def check(root):
     gate = load(wfdir / GATE)
     calls = called_workflows(gate)
     called = {name for name, _ in calls.values()}
+    # GitHub refuses to start a workflow that references more than MAX_CALLED others ("too many workflows are
+    # referenced, total: 51, limit: 50", seen 2026-12-17 when the gate reached 51: no run, no check, only a failed
+    # dispatch at release time). Counted here so a pull request fails first. The remedy is to put a new test in a
+    # job of an existing check workflow that covers the same chart, not in a workflow of its own.
+    if len(called) > MAX_CALLED:
+        problems.append(f"{GATE} calls {len(called)} workflows and GitHub allows {MAX_CALLED}: the gate cannot be dispatched. "
+                        f"Add the new test as a job of an existing check workflow instead of a new workflow file")
 
     for name in sorted(called - set(files)):
         problems.append(f"{GATE} calls {name}, which does not exist")
@@ -182,6 +194,9 @@ def self_test():
         run("a called job missing from the gate's needs fails",
             good, gate_text(["a", "b"], needs=["a"]), {}, "is not in the gate job's needs")
         run("a call that does not pass ref fails", good, gate_text(["a", "b"], with_ref=False), {}, "does not pass `ref`")
+        many = [f"w{i:02d}" for i in range(MAX_CALLED + 1)]
+        run("one workflow more than GitHub allows fails", {f"{n}.yaml": wf_text() for n in many}, gate_text(many), {}, "the gate cannot be dispatched")
+        run("control: exactly the allowed number passes", {f"{n}.yaml": wf_text() for n in many[:-1]}, gate_text(many[:-1]), {}, None)
         tmp = tempfile.mkdtemp()
         (pathlib.Path(tmp) / WORKFLOWS).mkdir(parents=True)
         (pathlib.Path(tmp) / WORKFLOWS / "a.yaml").write_text(wf_text())
