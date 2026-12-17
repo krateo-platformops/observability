@@ -596,80 +596,80 @@ with tempfile.TemporaryDirectory() as tmp:
         check(h["anchor"] == 4 and q("SELECT count() FROM krateo_audit_checkpoint WHERE kind = 'anchor'") == "1", "the head's first-checkpoint seq is the one anchor (4)", h["anchor"])
         k = h["seq"] - 2  # the suffix k..head
 
-        # --- H1: the checkpoints of a suffix are deleted, with NO rewrite: refused, nothing signed, restored from the record where it can be
+        # --- deleted suffix: the checkpoints of a suffix are deleted, with NO rewrite: refused, nothing signed, restored from the record where it can be
         q(f"ALTER TABLE krateo_audit_checkpoint DELETE WHERE seal_seq >= {k} SETTINGS mutations_sync = 2")
         h0 = head()
         time.sleep(1.1)
         p = seal_pod(grace="1")
-        check(p["rc"] != 0 and "checkpoint_removed" in p["seal"][1] + p["store"][1], "H1 a suffix's checkpoints deleted (no rewrite): refused as checkpoint_removed, the Job fails", (p["rc"], p["seal"][1][-200:]))
-        no_new_signature(h0, "H1")
-        check(q("SELECT count() FROM krateo_audit_checkpoint WHERE seal_seq >= " + str(k)) == "0", "H1 nothing was signed or restored over the missing checkpoints")
+        check(p["rc"] != 0 and "checkpoint_removed" in p["seal"][1] + p["store"][1], "deleted suffix a suffix's checkpoints deleted (no rewrite): refused as checkpoint_removed, the Job fails", (p["rc"], p["seal"][1][-200:]))
+        no_new_signature(h0, "deleted suffix")
+        check(q("SELECT count() FROM krateo_audit_checkpoint WHERE seal_seq >= " + str(k)) == "0", "deleted suffix nothing was signed or restored over the missing checkpoints")
         out, a = verify_pod(grace="1")
-        check(out["rc"] != 0 and st(a) == "checkpoint_removed", "H1 the verifier reports checkpoint_removed from the signer state", (out["rc"], st(a)))
+        check(out["rc"] != 0 and st(a) == "checkpoint_removed", "deleted suffix the verifier reports checkpoint_removed from the signer state", (out["rc"], st(a)))
         restore_all()
         h = head()
 
-        # --- H2: the same suffix deleted AND rewritten consistently (rows and seals): the rewrite is not signed
+        # --- rewritten suffix: the same suffix deleted AND rewritten consistently (rows and seals): the rewrite is not signed
         victim = q(f"SELECT row_hash FROM krateo_audit_worm WHERE ingested_at > (SELECT window_start FROM krateo_audit_seal WHERE seal_seq = {h['seq']}) AND ingested_at <= (SELECT window_end FROM krateo_audit_seal WHERE seal_seq = {h['seq']}) ORDER BY row_hash LIMIT 1")
-        check(len(victim) == 64, "H2 (setup) a row in the window of the newest signed seal", victim)
+        check(len(victim) == 64, "rewritten suffix (setup) a row in the window of the newest signed seal", victim)
         rewrite(victim, "rewritten, with its checkpoints deleted")
         q(f"ALTER TABLE krateo_audit_checkpoint DELETE WHERE seal_seq >= {k} SETTINGS mutations_sync = 2")
         run = run_step(CH_IMAGE, "verify", {**cp_env(enabled="0"), **ch_env()})
         a0 = json.loads([l for l in run[1].splitlines() if '"krateo.audit.status"' in l][-1])["attributes"]
-        check(st(a0) == "ok", "H2 CONTROL the rewrite is consistent: the chain alone says ok", st(a0))
+        check(st(a0) == "ok", "rewritten suffix CONTROL the rewrite is consistent: the chain alone says ok", st(a0))
         time.sleep(1.1)
         p = seal_pod(grace="1")
-        check(p["rc"] != 0 and "head_detached" in p["seal"][1] + p["store"][1], "H2 a deleted suffix, rewritten consistently: head_detached, the Job fails, nothing is signed", (p["rc"], p["seal"][1][-200:]))
-        no_new_signature(h, "H2")
-        check(q("SELECT count() FROM krateo_audit_checkpoint WHERE seal_seq >= " + str(k)) == "0", "H2 no checkpoint was written over the rewrite")
+        check(p["rc"] != 0 and "head_detached" in p["seal"][1] + p["store"][1], "rewritten suffix a deleted suffix, rewritten consistently: head_detached, the Job fails, nothing is signed", (p["rc"], p["seal"][1][-200:]))
+        no_new_signature(h, "rewritten suffix")
+        check(q("SELECT count() FROM krateo_audit_checkpoint WHERE seal_seq >= " + str(k)) == "0", "rewritten suffix no checkpoint was written over the rewrite")
         out, a = verify_pod(grace="1")
-        check(out["rc"] != 0 and st(a) == "head_detached", "H2 the verifier reports head_detached (without the key service)", (out["rc"], st(a)))
-        check(a.get("krateo.audit.checkpoint.head_checked") == "no", "H2 and says the head was not checked against the key service", a.get("krateo.audit.checkpoint.head_checked"))
+        check(out["rc"] != 0 and st(a) == "head_detached", "rewritten suffix the verifier reports head_detached (without the key service)", (out["rc"], st(a)))
+        check(a.get("krateo.audit.checkpoint.head_checked") == "no", "rewritten suffix and says the head was not checked against the key service", a.get("krateo.audit.checkpoint.head_checked"))
         out, a = verify_pod(grace="1", crosscheck=True)
-        check(out["rc"] != 0 and st(a) == "head_regression" and a.get("krateo.audit.checkpoint.head_checked") == "yes", "H2 with the verify role: head_regression against the key service's head", (out["rc"], st(a)))
+        check(out["rc"] != 0 and st(a) == "head_regression" and a.get("krateo.audit.checkpoint.head_checked") == "yes", "rewritten suffix with the verify role: head_regression against the key service's head", (out["rc"], st(a)))
         restore_all()
 
-        # --- H3: the checkpoint table is truncated after a consistent rewrite: not re-anchored
+        # --- truncated table: the checkpoint table is truncated after a consistent rewrite: not re-anchored
         rewrite(victim, "rewritten, then the checkpoint table truncated")
         q("TRUNCATE TABLE krateo_audit_checkpoint")
         time.sleep(1.1)
         p = seal_pod(grace="1")
-        check(p["rc"] != 0 and "head_detached" in p["seal"][1] + p["store"][1], "H3 truncated checkpoints after a rewrite: head_detached, the Job fails", (p["rc"], p["seal"][1][-200:]))
-        check(q("SELECT count() FROM krateo_audit_checkpoint") == "0", "H3 NO anchor was written over the rewritten chain")
-        no_new_signature(h, "H3")
+        check(p["rc"] != 0 and "head_detached" in p["seal"][1] + p["store"][1], "truncated table truncated checkpoints after a rewrite: head_detached, the Job fails", (p["rc"], p["seal"][1][-200:]))
+        check(q("SELECT count() FROM krateo_audit_checkpoint") == "0", "truncated table NO anchor was written over the rewritten chain")
+        no_new_signature(h, "truncated table")
         restore_all()
         # control: truncated, no rewrite: still no anchor
         q("TRUNCATE TABLE krateo_audit_checkpoint")
         time.sleep(1.1)
         p = seal_pod(grace="1")
         check(p["rc"] != 0 and "checkpoint_removed" in p["seal"][1] + p["store"][1] and q("SELECT count() FROM krateo_audit_checkpoint WHERE kind = 'anchor'") == "0",
-              "H3 CONTROL truncated without a rewrite: checkpoint_removed, and still no anchor", (p["rc"], p["seal"][1][-200:]))
+              "truncated table CONTROL truncated without a rewrite: checkpoint_removed, and still no anchor", (p["rc"], p["seal"][1][-200:]))
         restore_all()
         h = head()
 
-        # --- H7: the newest seal and its checkpoint deleted: a clean shorter chain; only the head says it is shorter
+        # --- shorter chain: the newest seal and its checkpoint deleted: a clean shorter chain; only the head says it is shorter
         q(f"ALTER TABLE krateo_audit_checkpoint DELETE WHERE seal_seq = {h['seq']} SETTINGS mutations_sync = 2")
         q(f"ALTER TABLE krateo_audit_seal DELETE WHERE seal_seq = {h['seq']} SETTINGS mutations_sync = 2")
         q(f"ALTER TABLE krateo_audit_worm DELETE WHERE ingested_at > (SELECT window_end FROM snap_krateo_audit_seal WHERE seal_seq = {h['seq'] - 1}) SETTINGS mutations_sync = 2")
         out, a = verify_pod(grace="1")
-        check(out["rc"] == 0 and st(a) == "ok" and a.get("krateo.audit.checkpoint.head_checked") == "no", "H7 without the key service the shorter chain is ok, and the line says the head was NOT checked", (st(a), a.get("krateo.audit.checkpoint.head_checked")))
+        check(out["rc"] == 0 and st(a) == "ok" and a.get("krateo.audit.checkpoint.head_checked") == "no", "shorter chain without the key service the shorter chain is ok, and the line says the head was NOT checked", (st(a), a.get("krateo.audit.checkpoint.head_checked")))
         out, a = verify_pod(grace="1", crosscheck=True)
-        check(out["rc"] != 0 and st(a) == "head_regression" and a.get("krateo.audit.checkpoint.head_seq") == str(h["seq"]), "H7 with the verify role: head_regression", (out["rc"], st(a), a.get("krateo.audit.checkpoint.head_seq")))
+        check(out["rc"] != 0 and st(a) == "head_regression" and a.get("krateo.audit.checkpoint.head_seq") == str(h["seq"]), "shorter chain with the verify role: head_regression", (out["rc"], st(a), a.get("krateo.audit.checkpoint.head_seq")))
         restore_all()
-        check(verify_pod(grace="1", crosscheck=True)[1].get("krateo.audit.status") == "ok", "H7 CONTROL restored, with the cross-check: ok")
+        check(verify_pod(grace="1", crosscheck=True)[1].get("krateo.audit.status") == "ok", "shorter chain CONTROL restored, with the cross-check: ok")
 
-        # --- H8: a stored key id that is not in the form the sealer writes is never used as a path
+        # --- bad key id: a stored key id that is not in the form the sealer writes is never used as a path
         q("INSERT INTO krateo_audit_checkpoint SELECT seal_seq, kind, '../work/svc/audit-checkpoint.v1', key_fp, signed_at, prev_digest, message, signature FROM krateo_audit_checkpoint WHERE seal_seq = 2 OR kind = 'anchor' LIMIT 1")
         out, a = verify_pod(grace="1")
-        check(out["rc"] != 0 and st(a) in ("checkpoint_invalid", "checkpoint_gap"), "H8 a key id with a path in it is a tamper-class status", (out["rc"], st(a)))
+        check(out["rc"] != 0 and st(a) in ("checkpoint_invalid", "checkpoint_gap"), "bad key id a key id with a path in it is a tamper-class status", (out["rc"], st(a)))
         q("TRUNCATE TABLE krateo_audit_checkpoint"); q("INSERT INTO krateo_audit_checkpoint SELECT * FROM snap_krateo_audit_checkpoint")
         q("INSERT INTO krateo_audit_checkpoint SELECT seal_seq, kind, concat('a', char(9), 'b'), key_fp, signed_at, prev_digest, message, signature FROM krateo_audit_checkpoint WHERE kind = 'anchor' LIMIT 1")
         out, a = verify_pod(grace="1")
-        check(out["rc"] != 0 and st(a) in ("checkpoint_invalid", "checkpoint_gap"), "H8 a key id holding a tab is a tamper-class status, not a shifted field", (out["rc"], st(a)))
+        check(out["rc"] != 0 and st(a) in ("checkpoint_invalid", "checkpoint_gap"), "bad key id a key id holding a tab is a tamper-class status, not a shifted field", (out["rc"], st(a)))
         restore_all()
-        check(verify_pod(grace="1")[1].get("krateo.audit.status") == "ok", "H8 CONTROL restored: ok")
+        check(verify_pod(grace="1")[1].get("krateo.audit.status") == "ok", "bad key id CONTROL restored: ok")
 
-        # --- H4: sealed_at edited to now on seals the signer has not signed: never `live`
+        # --- edited sealed_at: sealed_at edited to now on seals the signer has not signed: never `live`
         for _ in range(2):
             time.sleep(1.1)
             insert(1)
@@ -677,13 +677,13 @@ with tempfile.TemporaryDirectory() as tmp:
         q("ALTER TABLE krateo_audit_seal UPDATE sealed_at = now64(9) WHERE seal_seq > " + str(h["seq"]) + " SETTINGS mutations_sync = 2")
         time.sleep(1.1)
         p = seal_pod(grace="3600")
-        check(p["rc"] == 0, "H4 the unsigned seals are signed, in order", (p["rc"], p.get("store", ("", ""))[1][-200:]))
+        check(p["rc"] == 0, "edited sealed_at the unsigned seals are signed, in order", (p["rc"], p.get("store", ("", ""))[1][-200:]))
         kinds = q(f"SELECT arrayStringConcat(groupArray(kind), ',') FROM (SELECT kind FROM krateo_audit_checkpoint WHERE seal_seq > {h['seq']} ORDER BY seal_seq)")
-        check(kinds and "live" not in kinds.split(",")[:-1] and kinds.split(",")[0] == "late", "H4 sealed_at set to now does not make them live: only the head decides", kinds)
+        check(kinds and "live" not in kinds.split(",")[:-1] and kinds.split(",")[0] == "late", "edited sealed_at sealed_at set to now does not make them live: only the head decides", kinds)
         h = head()
         snap()
 
-        # --- H5: two seal pods that read the same head: exactly one advances it
+        # --- race: two seal pods that read the same head: exactly one advances it
         print("== two seal pods race ==", flush=True)
         for d in ("work", "work2"):
             (tmp / d).mkdir(exist_ok=True)
@@ -699,38 +699,38 @@ with tempfile.TemporaryDirectory() as tmp:
         sh("docker", "run", "--rm", "-v", f"{tmp}:/t", "--entrypoint", "sh", SSL_IMAGE, "-c", "cp -a /t/work/. /t/work2/", check=False)
         sA = run_step(BAO_IMAGE, "sign", env, [TOK], work="work")
         sB = run_step(BAO_IMAGE, "sign", env, [TOK], work="work2")
-        check("signed seal" in sA[1] and "head_race" not in sA[1], "H5 the first pod signs and advances the head", sA[1][-300:])
-        check("head_race" in sB[1] and "signed seal" not in sB[1], "H5 the second pod, with the head it read, loses the check-and-set and signs nothing it can use", sB[1][-300:])
+        check("signed seal" in sA[1] and "head_race" not in sA[1], "race the first pod signs and advances the head", sA[1][-300:])
+        check("head_race" in sB[1] and "signed seal" not in sB[1], "race the second pod, with the head it read, loses the check-and-set and signs nothing it can use", sB[1][-300:])
         for w in ("work", "work2"):
             run_step(SSL_IMAGE, "check", cp_env(grace="1"), [KEYS], network=False, work=w)
         rcA = run_step(CH_IMAGE, "store", {**cp_env(grace="1"), **ch_env()}, work="work")
         rcB = run_step(CH_IMAGE, "store", {**cp_env(grace="1"), **ch_env()}, work="work2")
         newest = int(q("SELECT max(seal_seq) FROM krateo_audit_seal"))
-        check(q(f"SELECT count() FROM krateo_audit_checkpoint WHERE seal_seq = {newest}") == "1", "H5 exactly one checkpoint exists for the seal both pods signed", q(f"SELECT count() FROM krateo_audit_checkpoint WHERE seal_seq = {newest}"))
-        check(rcA[0] == 0 and rcB[0] != 0, "H5 the winner's Job passes, the loser's fails (head_race)", (rcA[0], rcB[0], rcB[1][-200:]))
-        check(head()["seq"] == newest and head()["version"] == h["version"] + 1, "H5 the head advanced exactly once", (head()["seq"], head()["version"], h["version"]))
+        check(q(f"SELECT count() FROM krateo_audit_checkpoint WHERE seal_seq = {newest}") == "1", "race exactly one checkpoint exists for the seal both pods signed", q(f"SELECT count() FROM krateo_audit_checkpoint WHERE seal_seq = {newest}"))
+        check(rcA[0] == 0 and rcB[0] != 0, "race the winner's Job passes, the loser's fails (head_race)", (rcA[0], rcB[0], rcB[1][-200:]))
+        check(head()["seq"] == newest and head()["version"] == h["version"] + 1, "race the head advanced exactly once", (head()["seq"], head()["version"], h["version"]))
         snap()
         h = head()
 
-        # --- H6: the head record is gone while checkpoints exist: reported, not silently re-anchored; recovery is a deliberate act
+        # --- lost head: the head record is gone while checkpoints exist: reported, not silently re-anchored; recovery is a deliberate act
         bao("kv", "metadata", "delete", "-mount=secret", HEADP)
-        check(head() is None, "H6 (setup) the head record is deleted from the key service")
+        check(head() is None, "lost head (setup) the head record is deleted from the key service")
         time.sleep(1.1)
         p = seal_pod(grace="1")
-        check(p["rc"] != 0 and "head_missing" in p["seal"][1] + p["store"][1], "H6 head missing while checkpoints exist: head_missing, the Job fails", (p["rc"], p["seal"][1][-200:]))
-        check(q("SELECT count() FROM krateo_audit_checkpoint WHERE kind = 'anchor'") == "1" and head() is None, "H6 nothing was anchored or signed, and no head was invented")
+        check(p["rc"] != 0 and "head_missing" in p["seal"][1] + p["store"][1], "lost head head missing while checkpoints exist: head_missing, the Job fails", (p["rc"], p["seal"][1][-200:]))
+        check(q("SELECT count() FROM krateo_audit_checkpoint WHERE kind = 'anchor'") == "1" and head() is None, "lost head nothing was anchored or signed, and no head was invented")
         out, a = verify_pod(grace="1", crosscheck=True)
-        check(out["rc"] != 0 and st(a) == "head_missing", "H6 the verifier reports head_missing", (out["rc"], st(a)))
+        check(out["rc"] != 0 and st(a) == "head_missing", "lost head the verifier reports head_missing", (out["rc"], st(a)))
         # the operator's recovery, as the README writes it: restore the record from a checkpoint they have verified
         s_ = q("SELECT max(seal_seq) FROM krateo_audit_checkpoint")
         sh_ = q(f"SELECT seal_hash FROM krateo_audit_seal WHERE seal_seq = {s_}")
         dg_ = q(f"SELECT lower(hex(SHA256(message))) FROM krateo_audit_checkpoint WHERE seal_seq = {s_} LIMIT 1")
         rc, o, e = bao("kv", "put", "-mount=secret", "-cas=0", HEADP, f"seq={s_}", f"seal_hash={sh_}", f"cp_digest={dg_}", "anchor_seq=4", f"key_id={KEY}.v3", "at=0")
-        check(head() is not None and head()["seq"] == int(s_), "H6 the operator restores the head by hand", (rc, o, e))
+        check(head() is not None and head()["seq"] == int(s_), "lost head the operator restores the head by hand", (rc, o, e))
         time.sleep(1.1)
         insert(1)
         p = seal_pod(grace="1")
-        check(p["rc"] == 0 and head()["seq"] == int(q("SELECT max(seal_seq) FROM krateo_audit_seal")), "H6 after the deliberate recovery, signing resumes", (p["rc"], p["store"][1][-200:] if "store" in p else p))
+        check(p["rc"] == 0 and head()["seq"] == int(q("SELECT max(seal_seq) FROM krateo_audit_seal")), "lost head after the deliberate recovery, signing resumes", (p["rc"], p["store"][1][-200:] if "store" in p else p))
     finally:
         if "--keep" not in sys.argv:
             cleanup()

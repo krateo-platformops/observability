@@ -139,7 +139,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for d in ("in", "out", "ok"):
             (work / d).mkdir(exist_ok=True)
             (work / d).chmod(0o777)
-        (work / "in" / "1.msg").write_text(msg + "signed_at_ns=1700000000000000000\n")
+        (work / "in" / "1.msg").write_text(msg + "signed_at_ns=1700000000000000000\nprev_checkpoint_sha256=" + "0" * 64 + "\n")
         (work / "out" / "1.sig").write_text("vault:v1:AAAA")
         (work / "ok" / "1").write_text("")
         rc, o = step("store", "audit_verifier", "verifier", **cp)
