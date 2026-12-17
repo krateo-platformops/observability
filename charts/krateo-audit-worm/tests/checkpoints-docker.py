@@ -734,7 +734,8 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         if "--keep" not in sys.argv:
             cleanup()
-        wipe_work() if (tmp / "work").exists() else None
+        # the steps run as uid 65534 and wrote into both work directories: the host user cannot remove those files, a root container can
+        sh("docker", "run", "--rm", "-v", f"{tmp}:/t", "--entrypoint", "sh", SSL_IMAGE, "-c", "rm -rf /t/work/* /t/work/.[!.]* /t/work2/* /t/work2/.[!.]*", check=False)
 
 print(f"{fails} failed")
 sys.exit(1 if fails else 0)

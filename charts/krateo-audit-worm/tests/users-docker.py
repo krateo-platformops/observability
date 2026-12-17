@@ -8,6 +8,7 @@ Run: python3 charts/krateo-audit-worm/tests/users-docker.py [repo-root]
 Needs docker, helm, PyYAML. Exit 0 = all passed.
 """
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -117,12 +118,16 @@ with tempfile.TemporaryDirectory() as tmp:
         check(ch("SELECT sum(row_count) FROM krateo_audit_seal") == "5", "the seals cover the 5 rows", ch("SELECT sum(row_count) FROM krateo_audit_seal"))
         check(status() == (0, "ok"), "audit_verifier: ok", status())
         # 0.2.0: the checkpoint tables and their steps, as the users that run them (the grants are krateo-observability 0.1.108's).
+        # Every directory the steps need is made here, by this process, before the first container touches /work, and the containers run as
+        # this process's uid: nothing in it is owned by a uid the host process cannot chmod, read or remove (on Linux a root-written directory
+        # is not, and a test that passes only where Docker maps ownership, as Docker Desktop does, is not a test).
         work = tmp / "work"
-        work.mkdir()
-        work.chmod(0o777)
+        for d in ("", "in", "out", "ok", "unpinned", "bad"):
+            (work / d).mkdir(exist_ok=True)
+            (work / d).chmod(0o777)
 
         def step(name, user, pw, **env):
-            r = sh("docker", "run", "--rm", "--network", net, "-v", f"{tmp}:/scripts:ro", "-v", f"{work}:/work", "--entrypoint", "sh", "-e", f"CH_HOST={srv}",
+            r = sh("docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}", "--network", net, "-v", f"{tmp}:/scripts:ro", "-v", f"{work}:/work", "--entrypoint", "sh", "-e", f"CH_HOST={srv}",
                    "-e", "CH_PORT=9000", "-e", "CH_DB=default", "-e", f"CH_USER={user}", "-e", f"CH_PASSWORD={pw}", "-e", "LAG_SECONDS=0",
                    *[x for k, v in env.items() for x in ("-e", f"{k}={v}")], CLIENT, f"/scripts/{name}.sh", check=False)
             return r.returncode, r.stdout + r.stderr
@@ -136,9 +141,6 @@ with tempfile.TemporaryDirectory() as tmp:
         # a checkpoint as the steps before `store` leave it (the signature is not checked here: the grants are what this proves)
         fingerprint = "0123456789abcdef"
         msg = "krateo-audit-checkpoint/v1\nalg=ecdsa-p256-sha256\nkind=live\nkey" + "_id=k.v1\nkey" + "_fp=" + fingerprint + "\nseq=1\n"
-        for d in ("in", "out", "ok"):
-            (work / d).mkdir(exist_ok=True)
-            (work / d).chmod(0o777)
         (work / "in" / "1.msg").write_text(msg + "signed_at_ns=1700000000000000000\nprev_checkpoint_sha256=" + "0" * 64 + "\n")
         (work / "out" / "1.sig").write_text("vault:v1:AAAA")
         (work / "ok" / "1").write_text("")
