@@ -1,0 +1,2 @@
+{{- /* Refuses the value combinations the schema cannot express (a custom resource is sparse, so the schema carries no if/then); renders nothing. */ -}}
+{{- include "krateo-llm-usage-writer.guards" . -}}

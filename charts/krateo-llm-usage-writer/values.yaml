@@ -57,7 +57,9 @@ showback:
   # Target: showback >= 0.4.0, which derives the record id from (source, org, tenant, blueprint, resourceId, metric,
   # windowStart), so a window sent again replaces its record. The job sends no recordId. Its `tenant` is the owner; its
   # `resourceId` is the line's tenant (the instance name) and is left out of the record when the line has none.
-  # The ingest endpoint is <url>/v1/usage. Required when enabled.
+  # The ingest endpoint is <url>/v1/usage. url, org and audience must be non-empty when enabled: the render fails otherwise
+  # (templates/guards.yaml). The schema only checks the url's shape (http or https, no trailing slash), so a sparse
+  # custom resource that sets none of them stays valid and takes these defaults.
   url: http://showback.krateo-system.svc:8080
   # showback's `org` field, required by showback: the platform install's org.
   org: default

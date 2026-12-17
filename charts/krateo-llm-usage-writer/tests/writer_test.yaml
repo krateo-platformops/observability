@@ -4,6 +4,7 @@ templates:
   - configmap-scripts.yaml
   - cronjob.yaml
   - clusterrole.yaml
+  - guards.yaml
 tests:
   - it: renders nothing by default (enabled is false)
     asserts:
@@ -332,10 +333,33 @@ tests:
     set:
       enabled: true
       showback.url: ""
-    template: cronjob.yaml
+    template: guards.yaml
     asserts:
       - failedTemplate:
-          errorPattern: "showback"
+          errorPattern: "showback.url is required when enabled is true"
+  - it: refuses enabled without a showback.org
+    set:
+      enabled: true
+      showback.org: ""
+    template: guards.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "showback.org is required when enabled is true"
+  - it: refuses enabled without a showback.audience
+    set:
+      enabled: true
+      showback.audience: ""
+    template: guards.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "showback.audience is required when enabled is true"
+  - it: enabled with the default showback url, org and audience passes the guard and renders the CronJob
+    set:
+      enabled: true
+    template: cronjob.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
   - it: refuses enabled with a url that is not http(s)
     set:
       enabled: true
