@@ -168,7 +168,7 @@ data:
     emit_local() {
       _e=$(printf '%s' "${6:-}" | tr -c 'A-Za-z0-9 ._:/=,-' ' ' | tr -s ' ' | cut -c1-200)
       printf '{"timestamp":"%s","trace_id":"%s","span_id":"%s","severity_text":"%s","severity_number":%s,"body":"%s","attributes":{"event.name":"krateo.audit.integrity","service.name":"%s","krateo.audit.status":"%s","krateo.audit.store.error":"%s"}}\n' \
-        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" "$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" "$3" "$4" "$5" "$1" "$2" "$_e"
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(od -An -N 16 -tx1 /dev/urandom | tr -d ' \n')" "$(od -An -N 8 -tx1 /dev/urandom | tr -d ' \n')" "$3" "$4" "$5" "$1" "$2" "$_e"
     }
 
     # require_store SERVICE: the first thing a job does with the database. If the database cannot be asked a question at all (ClickHouse down, scaled to zero,
