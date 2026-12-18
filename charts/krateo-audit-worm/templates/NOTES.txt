@@ -18,24 +18,14 @@ Note: the seal CronJob creates the WORM objects on its first run (no Helm hook).
 Rows written to {{ .Values.sourceTable }} before that run are not sealed.
 {{- if .Values.checkpoint.enabled }}
 
-Signed checkpoints are ON: every seal is signed by the key {{ .Values.checkpoint.signer.transit.keyName | default "(not set)" }} in the key service at {{ .Values.checkpoint.signer.transit.address | default "(not set)" }}.
-{{- if or (not .Values.checkpoint.signer.transit.address) (not .Values.checkpoint.signer.transit.keyName) }}
-  The key service address or key name is empty, so NOTHING CAN BE SIGNED: the seal Job fails on every run with signer_not_configured,
-  and the verifier reports it after {{ .Values.checkpoint.graceSeconds }}s. Set checkpoint.signer.transit.* (see the README for the objects to create in the key service).
-{{- end }}
+Signed checkpoints are ON: every seal is signed by the key {{ .Values.checkpoint.signer.transit.keyName }} in the key service at {{ .Values.checkpoint.signer.transit.address }}.
 {{- if not .Values.checkpoint.publicKeys }}
   checkpoint.publicKeys is empty: a checkpoint is stored but reported checkpoint_key_unpinned until its key version's public key is pinned there.
 {{- end }}
+{{- if not .Values.checkpoint.signer.transit.auth.audience }}
+  checkpoint.signer.transit.auth.audience is empty: the projected token has the API server's audience. Set a dedicated one and bind the key service's roles to it.
+{{- end }}
 {{- else }}
 
-checkpoint.enabled is false: seals are NOT signed (krateo.audit.checkpoint.signed=disabled on the status line).
-{{- end }}
-{{- if and .Values.checkpoint.enabled (not .Values.checkpoint.signer.transit.auth.verifyRole) }}
-
-checkpoint.signer.transit.auth.verifyRole is empty: the verifier will not read the key service's signed head or compare its pinned keys, so a
-rollback of the database below the head shows only as "head not checked" on the status line. Setting it (and its read-only policy) is recommended.
-{{- end }}
-{{- if and .Values.checkpoint.enabled (not .Values.checkpoint.signer.transit.auth.audience) }}
-
-checkpoint.signer.transit.auth.audience is empty: the projected token has the API server's audience. Set a dedicated one and bind the key service's roles to it.
+checkpoint.enabled is false (the default): the chain is NOT signed. Set checkpoint.signer.transit (address, keyName, auth.sealRole, auth.verifyRole) and checkpoint.enabled to sign it.
 {{- end }}

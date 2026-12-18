@@ -8,22 +8,22 @@ set:
   checkpoint.signer.transit.auth.sealRole: seal
   checkpoint.signer.transit.auth.verifyRole: verify
 tests:
-  - it: renders exactly six Alerts
+  - it: renders exactly seven Alerts
     asserts:
       - hasDocuments:
-          count: 6
+          count: 7
       - isKind:
           of: Alert
         documentIndex: 0
       - isKind:
           of: Alert
-        documentIndex: 5
-  - it: renders the two chain Alerts alone when checkpoints are off (the default)
+        documentIndex: 6
+  - it: renders the two chain Alerts and the store Alert when checkpoints are off (the default)
     set:
       checkpoint.enabled: false
     asserts:
       - hasDocuments:
-          count: 2
+          count: 3
   - it: every Alert has a severity in the CRD's enum
     asserts:
       - matchRegex:

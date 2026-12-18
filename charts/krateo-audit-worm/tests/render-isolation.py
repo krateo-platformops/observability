@@ -29,8 +29,12 @@ def check(ok, what, detail=""):
     print(f"{'PASS' if ok else 'FAIL'}  {what}{'' if ok else '  ' + str(detail)[:400]}", flush=True)
 
 
-def render(*args):
-    out = subprocess.run(["helm", "template", "t", str(CHART), *args], capture_output=True, text=True, check=True).stdout
+ON = ["--set", "checkpoint.enabled=true", "--set", "checkpoint.signer.transit.address=https://key-service.example:8200", "--set", "checkpoint.signer.transit.keyName=audit-checkpoint",
+      "--set", "checkpoint.signer.transit.auth.sealRole=seal", "--set", "checkpoint.signer.transit.auth.verifyRole=verify"]
+
+
+def render(*args, on=True):
+    out = subprocess.run(["helm", "template", "t", str(CHART), *(ON if on else []), *args], capture_output=True, text=True, check=True).stdout
     return [d for d in yaml.safe_load_all(out) if d]
 
 
@@ -84,18 +88,21 @@ def violations(pod, expect):
     return bad
 
 
-SEAL = {"keyinfo": (KEY_IMAGE, "token"), "seal": (CH_IMAGE, "db"), "sign": (KEY_IMAGE, "token"), "check": (SSL_IMAGE, "none"), "store": (CH_IMAGE, "db")}
-VERIFY = {"dump": (CH_IMAGE, "db"), "sig": (SSL_IMAGE, "none"), "verify": (CH_IMAGE, "db")}
-VERIFY_X = {**VERIFY, "crosscheck": (KEY_IMAGE, "token")}
+ROUNDS = VALUES["checkpoint"]["batchSeals"]
+SEAL = {"keyinfo": (KEY_IMAGE, "token"), "seal": (CH_IMAGE, "db"), "finish": (CH_IMAGE, "db")}
+for _r in range(1, ROUNDS + 1):
+    SEAL.update({f"sign-{_r}": (KEY_IMAGE, "token"), f"check-{_r}": (SSL_IMAGE, "none"), f"store-{_r}": (CH_IMAGE, "db"), f"commit-{_r}": (KEY_IMAGE, "token")})
+VERIFY = {"dump": (CH_IMAGE, "db"), "crosscheck": (KEY_IMAGE, "token"), "sig": (SSL_IMAGE, "none"), "verify": (CH_IMAGE, "db")}
 
 print("== checkpoints on ==")
 docs = render()
 seal, verify = pod_of(docs, "seal"), pod_of(docs, "verify")
-check([c["name"] for c in seal["initContainers"]] == ["keyinfo", "seal", "sign", "check"] and [c["name"] for c in seal["containers"]] == ["store"],
-      "seal pod: keyinfo, seal, sign, check, then store, in that order")
+want_init = ["keyinfo", "seal"] + [f"{s_}-{r}" for r in range(1, ROUNDS + 1) for s_ in ("sign", "check", "store", "commit")]
+check([c["name"] for c in seal["initContainers"]] == want_init and [c["name"] for c in seal["containers"]] == ["finish"],
+      f"seal pod: keyinfo, seal, then sign, check, store, commit once per seal ({ROUNDS} rounds), then finish, in that order")
 check(not violations(seal, SEAL), "seal pod: every step holds only what it needs", violations(seal, SEAL))
-check(not violations(verify, VERIFY), "verify pod (no verify role): dump, sig, verify, and no key-service step", violations(verify, VERIFY))
-check("token" not in {v["name"] for v in verify["volumes"]}, "verify pod (no verify role): no service-account token volume")
+check(not violations(verify, VERIFY), "verify pod: dump, crosscheck (the token only), sig, verify", violations(verify, VERIFY))
+check([c["name"] for c in verify["initContainers"]] == ["dump", "crosscheck", "sig"], "verify pod: dump, crosscheck, sig, then verify: the verifier always reads the key service itself")
 for pod, who in ((seal, "seal"), (verify, "verify")):
     check(pod.get("automountServiceAccountToken") is False and pod["serviceAccountName"].endswith("-" + who), f"{who} pod: its own ServiceAccount, nothing auto-mounted")
     check({m for c in pod.get("initContainers", []) + pod["containers"] for m in mounts(c)} <= {"scripts", "work", "keys", "token", "ca"}, f"{who} pod: only the expected volumes are mounted")
@@ -110,22 +117,41 @@ check(sorted(d["metadata"]["name"] for d in sas) == ["krateo-audit-worm-seal", "
       "two ServiceAccounts, none auto-mounting")
 check(not [d for d in docs if d["kind"] in ("Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding")], "no RBAC at all")
 
-print("== with a verify role, an audience and a CA ==")
-docs2 = render("--set", "checkpoint.signer.transit.auth.verifyRole=v", "--set", "checkpoint.signer.transit.auth.audience=aud-x",
+print("== with an audience and a CA ==")
+docs2 = render("--set", "checkpoint.signer.transit.auth.audience=aud-x",
                "--set", "checkpoint.signer.transit.tls.caConfigMapName=my-ca")
 verify2, seal2 = pod_of(docs2, "verify"), pod_of(docs2, "seal")
-check(not violations(verify2, VERIFY_X), "verify pod with a verify role: the crosscheck step holds the token only", violations(verify2, VERIFY_X))
-check([c["name"] for c in verify2["initContainers"]] == ["dump", "crosscheck", "sig"], "verify pod: dump, crosscheck, sig, then verify")
 check(next(v for v in seal2["volumes"] if v["name"] == "token")["projected"]["sources"][0]["serviceAccountToken"].get("audience") == "aud-x", "the audience reaches the projected token")
 ca_env = {e["name"]: e["value"] for c in seal2["initContainers"] if c["name"] == "keyinfo" for e in c["env"] if "value" in e}
 check(ca_env.get("BAO_CACERT") == "/var/run/audit-ca/ca.crt", "the CA bundle path reaches the key service step", ca_env.get("BAO_CACERT"))
 
-print("== checkpoints off ==")
-docs3 = render("--set", "checkpoint.enabled=false")
+print("== checkpoints off (the default) ==")
+docs3 = render(on=False)
 seal3 = pod_of(docs3, "seal")
 check(not seal3.get("initContainers") and [c["name"] for c in seal3["containers"]] == ["seal"], "off: the seal pod is the single seal container")
 check(not [d for d in docs3 if d["kind"] == "ServiceAccount"] and "serviceAccountName" not in seal3, "off: no ServiceAccount")
 check(not any(i for d in docs3 for i in [d] if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("checkpoint-keys")), "off: no checkpoint-keys ConfigMap")
+
+def render_fails(*args, on=True):
+    r = subprocess.run(["helm", "template", "t", str(CHART), *(ON if on else []), *args], capture_output=True, text=True)
+    return r.returncode != 0, r.stderr
+
+
+check(not any(d["kind"] == "Alert" and ("checkpoint" in d["metadata"]["name"] or "signer" in d["metadata"]["name"]) for d in docs3), "off: no checkpoint or signer Alert")
+off_pods = yaml.safe_dump([d for d in docs3 if d["kind"] in ("CronJob", "ServiceAccount")])
+check("openbao" not in off_pods and "BAO_" not in off_pods and "audit-token" not in off_pods and "alpine/openssl" not in off_pods, "off: no pod, image, setting or token refers to a key service (the scripts ConfigMap is the chart's logic and stays)")
+check(any(d["kind"] == "Alert" and d["metadata"]["name"].endswith("store-unreachable") for d in docs3), "off: the store-unreachable Alert still exists (the seal and verify Jobs need the database either way)")
+
+print("== the render guards (not schema required: a sparse resource validates) ==")
+for key, args in (("checkpoint.signer.transit.address", ["--set", "checkpoint.signer.transit.address="]), ("checkpoint.signer.transit.keyName", ["--set", "checkpoint.signer.transit.keyName="]),
+                  ("checkpoint.signer.transit.auth.sealRole", ["--set", "checkpoint.signer.transit.auth.sealRole="]),
+                  ("checkpoint.signer.transit.auth.verifyRole", ["--set", "checkpoint.signer.transit.auth.verifyRole="])):
+    failed, err = render_fails(*args)
+    check(failed and key in err, f"enabled with {key} empty: the render fails and names it", err[-200:])
+failed, err = render_fails("--set", "checkpoint.signer.transit.address=https://k.example")
+check(not failed, "CONTROL enabled with everything set renders", err[-200:])
+failed, err = render_fails(on=False)
+check(not failed, "CONTROL off renders with nothing set")
 
 print("== controls: each violation, planted, is seen ==")
 def plant(label, fn, want_in):
@@ -149,16 +175,16 @@ def add_mount(cname):
     return f
 
 
-plant("a database credential in the signing step", add_env("sign", {"name": "CH_PASSWORD", "valueFrom": {"secretKeyRef": {"name": "x", "key": "y"}}}), "sign: a token step")
+plant("a database credential in the signing step", add_env("sign-1", {"name": "CH_PASSWORD", "valueFrom": {"secretKeyRef": {"name": "x", "key": "y"}}}), "sign-1: a token step")
 plant("the token in the sealing step", add_mount("seal"), "seal: a database step")
-plant("the token in the storing step", add_mount("store"), "store: a database step")
-plant("a key-service setting in the storing step", add_env("store", {"name": "BAO_ADDR", "value": "x"}), "store: a database step")
-plant("a credential in the OpenSSL step", add_env("check", {"name": "CH_USER", "value": "x"}), "check: a step that holds nothing")
-plant("the token in the OpenSSL step", add_mount("check"), "check: a step that holds nothing")
-plant("an envFrom Secret in the OpenSSL step", lambda p: p["initContainers"][3].update({"envFrom": [{"secretRef": {"name": "x"}}]}), "check: envFrom")
+plant("the token in the storing step", add_mount("store-1"), "store-1: a database step")
+plant("a key-service setting in the storing step", add_env("store-1", {"name": "BAO_ADDR", "value": "x"}), "store-1: a database step")
+plant("a credential in the OpenSSL step", add_env("check-1", {"name": "CH_USER", "value": "x"}), "check-1: a step that holds nothing")
+plant("the token in the OpenSSL step", add_mount("check-1"), "check-1: a step that holds nothing")
+plant("an envFrom Secret in the OpenSSL step", lambda p: p["initContainers"][3].update({"envFrom": [{"secretRef": {"name": "x"}}]}), "check-1: envFrom")
 plant("a Secret volume in the pod", lambda p: p["volumes"].append({"name": "s", "secret": {"secretName": "x"}}), "Secret volumes")
 plant("a writable root in a step", lambda p: p["initContainers"][0]["securityContext"].update({"readOnlyRootFilesystem": False}), "keyinfo: not read-only")
-plant("a step in the wrong image", lambda p: p["initContainers"][3].update({"image": CH_IMAGE}), "check: image")
+plant("a step in the wrong image", lambda p: p["initContainers"][3].update({"image": CH_IMAGE}), "check-1: image")
 
 print(f"{fails} failed")
 sys.exit(1 if fails else 0)

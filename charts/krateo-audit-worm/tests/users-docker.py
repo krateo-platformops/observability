@@ -122,7 +122,7 @@ with tempfile.TemporaryDirectory() as tmp:
         # this process's uid: nothing in it is owned by a uid the host process cannot chmod, read or remove (on Linux a root-written directory
         # is not, and a test that passes only where Docker maps ownership, as Docker Desktop does, is not a test).
         work = tmp / "work"
-        for d in ("", "in", "out", "ok", "unpinned", "bad"):
+        for d in ("", "in", "out", "ok", "unpinned", "bad", "stored", "presigned"):
             (work / d).mkdir(exist_ok=True)
             (work / d).chmod(0o777)
 
@@ -134,21 +134,22 @@ with tempfile.TemporaryDirectory() as tmp:
 
         cp = dict(CP_ENABLED="1", CP_GRACE_SECONDS="3600", CP_BATCH="100")
         rc, o = step("seal", "audit_sealer", "sealer", **cp)
-        check(rc == 0 and "creating krateo_audit_checkpoint" in o and "creating krateo_audit_signer_state" in o,
-              "audit_sealer creates the checkpoint and signer-state tables after sealing", o[-300:])
+        check(rc == 0 and "creating krateo_audit_checkpoint" in o,
+              "audit_sealer creates the checkpoint table after sealing", o[-300:])
         check(ch("SELECT arrayStringConcat(arraySort(groupArray(name)), ',') FROM system.tables WHERE database = 'default' AND name LIKE 'krateo_audit%'")
-              == "krateo_audit,krateo_audit_checkpoint,krateo_audit_seal,krateo_audit_signer_state,krateo_audit_worm,krateo_audit_worm_mv", "the new tables exist")
+              == "krateo_audit,krateo_audit_checkpoint,krateo_audit_seal,krateo_audit_worm,krateo_audit_worm_mv", "the new table exists, and no signer-state table")
         # a checkpoint as the steps before `store` leave it (the signature is not checked here: the grants are what this proves)
         fingerprint = "0123456789abcdef"
         msg = "krateo-audit-checkpoint/v1\nalg=ecdsa-p256-sha256\nkind=live\nkey" + "_id=k.v1\nkey" + "_fp=" + fingerprint + "\nseq=1\n"
         (work / "in" / "1.msg").write_text(msg + "signed_at_ns=1700000000000000000\nprev_checkpoint_sha256=" + "0" * 64 + "\n")
         (work / "out" / "1.sig").write_text("vault:v1:AAAA")
         (work / "ok" / "1").write_text("")
+        (work / "plan.tsv").write_text("1\tlive\n")
+        cp["ROUND"] = "1"
         rc, o = step("store", "audit_verifier", "verifier", **cp)
         check(rc != 0, "CONTROL the store step as audit_verifier is refused (it cannot write)", o[-200:])
         rc, o = step("store", "audit_sealer", "sealer", **cp)
-        check(rc == 0 and ch("SELECT count() FROM krateo_audit_checkpoint") == "1", "audit_sealer stores a checkpoint and the signer's state", o[-300:])
-        check(ch("SELECT count() FROM krateo_audit_signer_state") == "1", "audit_sealer writes the signer state")
+        check(rc == 0 and ch("SELECT count() FROM krateo_audit_checkpoint") == "1", "audit_sealer stores a checkpoint", o[-300:])
         rc, o = step("dump", "audit_verifier", "verifier", **cp)
         check(rc == 0 and "dump: 1 checkpoints" in o, "audit_verifier reads the checkpoints and the seals it rebuilds their messages from", o[-300:])
         rc, o = step("dump", "audit_sealer", "sealer", **cp)

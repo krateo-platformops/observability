@@ -115,4 +115,21 @@ spec:
   interval: 1h
   description: "An audit seal was signed late, after the key service was unavailable; the unsigned period is the window of exposure."
 {{- end }}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-store-unreachable
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit jobs cannot reach the audit database"
+  # the seal or the verify Job could not ask ClickHouse a question: nothing was sealed or verified. An outage, not tampering and not the key service.
+  severity: High
+  where: {{ printf "(ServiceName = '%s') AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') = 'store_unreachable'" (include "krateo-audit-worm.name" .) | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 1h
+  description: "The audit seal or verify Job could not reach the audit database (ClickHouse), so nothing was sealed or verified. This is an outage, not a sign of tampering; the next run that can connect catches up."
 {{- end }}

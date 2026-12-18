@@ -163,6 +163,24 @@ data:
     }
 
 
+    # emit_local SERVICE STATUS SEV_TEXT SEV_NUM BODY ERROR: one OTel-shaped JSON line built WITHOUT the database (emit asks ClickHouse to build it,
+    # which is the one thing that cannot work while ClickHouse is down). Every value is a name or a number the script chose, ERROR is cut to safe characters.
+    emit_local() {
+      _e=$(printf '%s' "${6:-}" | tr -c 'A-Za-z0-9 ._:/=,-' ' ' | tr -s ' ' | cut -c1-200)
+      printf '{"timestamp":"%s","trace_id":"%s","span_id":"%s","severity_text":"%s","severity_number":%s,"body":"%s","attributes":{"event.name":"krateo.audit.integrity","service.name":"%s","krateo.audit.status":"%s","krateo.audit.store.error":"%s"}}\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" "$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" "$3" "$4" "$5" "$1" "$2" "$_e"
+    }
+
+    # require_store SERVICE: the first thing a job does with the database. If the database cannot be asked a question at all (ClickHouse down, scaled to zero,
+    # refusing this user), the job says so as ITS OWN status, store_unreachable, and stops (exit 1: nothing was sealed or verified). It is neither a tamper-class
+    # status (no chain was read) nor the key service being unreachable (that is signer_unavailable, and only the verifier says it).
+    require_store() {
+      if _o=$(CHQ -q "SELECT 1" 2>&1); then return 0; fi
+      echo "the audit database cannot be reached: $_o" >&2
+      emit_local "$1" store_unreachable ERROR 17 "audit database unreachable; nothing was done" "$_o"
+      exit 1
+    }
+
     # set_status STEP STATE REASON TEXT: what a pod step that talks to an outside service reports. The step itself never fails the pod
     # (so the seal is never blocked); the last step reads these files and decides. STATE is ok or fail; TEXT is whatever the service
     # said, cut to safe characters and 200 of them, never a value that came from an audit row.
@@ -382,6 +400,7 @@ data:
       printf '%s\t%s\n' "$1" "$2" >> /work/plan.tsv
     }
 
+    require_store krateo-audit-sealer
     HAS_SOURCE=$(has {{ .Values.sourceTable }})
     if [ "$HAS_SOURCE" != "1" ]; then
       echo "source table {{ .Values.sourceTable }} does not exist yet: the collector's audit pipeline has not created it; retrying next run" >&2
@@ -458,6 +477,7 @@ data:
     set -eu
     . /scripts/lib.sh
 
+    require_store krateo-audit-verifier
     HAS_WORM=$(has {{ .Values.wormTable }})
     HAS_MV=$(has {{ .Values.wormTable }}_mv)
     HAS_SEAL=$(has {{ .Values.sealTable }})
@@ -967,6 +987,7 @@ data:
     [ "${CP_ENABLED:-0}" = "1" ] || exit 0
     mkdir -p "$W"
     : > "$W/chk.tsv"
+    require_store krateo-audit-verifier
     HAS_CP=$(has {{ .Values.checkpointTable }})
     if [ "$HAS_CP" = "0" ]; then echo "dump: the checkpoint table does not exist"; exit 0; fi
     EXPR=$(cp_message_expr "c.kind" "c.key_id" "c.key_fp" "toString(toUnixTimestamp64Nano(c.signed_at))" "c.prev_digest" "s.")

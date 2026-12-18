@@ -36,26 +36,21 @@ type: application
 # dropped. No values change.
 # 0.1.13: adds the org.opencontainers.image.source annotation, which a consumer's release gate reads to learn who publishes this chart. Annotation only; no template, value or rendered object changes.
 # 0.1.14: both alerts carry a spec.severity (chain-not-ok Critical, verifier-silent High), which incidents copy. NEEDS alert-provider-crd 0.2.94 or later: an older CRD drops the field. tests/alerts_test.yaml fails an Alert without one.
-# 0.2.0: signed checkpoints. Every seal now gets a signature, made by a key that is in a key service and not in the database or the cluster
-# (a Transit-compatible signing API; ECDSA P-256), so someone who can rewrite the tables, and rebuild the whole hash chain to match, still
-# cannot produce a valid checkpoint: the verifier reports checkpoint_mismatch. What is signed is decided by a SIGNED HEAD the key service keeps
-# (a versioned record: the last seal signed, its hash, a digest of its checkpoint, the first checkpoint's seq), advanced by check-and-set, not by
-# the database's own table of checkpoints, which whoever can write the database can empty: seals at or below the head are never signed again,
-# an anchor is written only when there is no head at all, and a head the database no longer matches is head_detached or head_regression. The seal pod is now five steps in four images, each holding
-# only the credentials its job needs (see templates/cronjob-seal.yaml): the key service's CLI logs in with the pod's own service-account
-# token (a projected volume; two new ServiceAccounts, no RBAC) and signs, OpenSSL checks every signature against the public keys pinned
-# in checkpoint.publicKeys, and the ClickHouse client seals and stores. A key service that is not configured, not reachable or refusing never
-# blocks a seal or fails it: the checkpoint is owed, the verifier reports signer_not_configured or signer_unavailable after
-# checkpoint.graceSeconds (its Job stays green; its own Alert says what to configure), and the owed checkpoints are back-filled, marked kind=late.
-# The tamper-class reasons (head_missing, head_detached, checkpoint_removed, anchor_refused, backfill_refused) fail the seal Job. chain-not-ok
-# lists the chain statuses and verifier-silent means "no verifier line at all". An install from before checkpoints gets ONE
-# signed anchor over its head, and only if the chain verifies clean. New statuses: checkpoint_mismatch, checkpoint_invalid,
-# checkpoint_key_changed, head_regression, checkpoint_gap, head_missing, head_detached, checkpoint_removed, checkpoint_key_unpinned,
-# signer_not_configured, signer_unavailable, checkpoint_missing. Four new
-# Alerts; new status attributes on the verifier line. NEEDS krateo-observability 0.1.108 or later live first (the grants on the new tables),
-# and a key and a signed-head path in the key service (the README lists the objects): until then the Jobs fail with signer_not_configured and seal as before.
-# New values: images, workVolume, checkpoint (checkpoint.signer.transit.head names the signed head), status, checkpointTable, signerStateTable;
-# activeDeadlineSeconds is 300 (five steps). No `required` on a key the chart defaults: a sparse custom resource validates.
+# 0.2.0: signed checkpoints, OFF by default (checkpoint.enabled). On, every seal gets a signature made by a key in a key service (a Transit-compatible signing
+# API; ECDSA P-256), not in the database or the cluster, so someone who can rewrite the tables and rebuild the hash chain to match cannot produce a valid checkpoint
+# (checkpoint_mismatch). What is signed is decided by a SIGNED HEAD the key service keeps (a versioned record: the committed head, and at most one intent written
+# before the signature exists), not by the database's table of checkpoints, which a database writer can empty: seals at or below the head are never signed again,
+# an anchor is written only when there is no record at all, and a head the database no longer matches is head_detached or head_regression. The seal pod signs one
+# seal at a time (intent, sign, check, store, commit, repeated checkpoint.batchSeals times), so a crash or the deadline never leaves a seal unstored, and a pending
+# intent is resumed by the next run with no operator step. The verifier always reads the key service itself (the verify role is required, by a render guard, not a
+# schema `required`): what is owed comes from the head and from data inside the hash chain, never from sealed_at or a table the database writer owns (there is no
+# signer-state table). Each step holds only the credentials its job needs; two new ServiceAccounts, no RBAC. Statuses: see the README's one table. A key service
+# that cannot be used leaves the seal Job green (warning line) and the verifier says signer_unavailable only when ITS OWN read fails; the tamper-class reasons fail
+# the Jobs. store_unreachable (ClickHouse down) is its own status for both Jobs, written without the database, with its own Alert. chain-not-ok lists the chain
+# statuses; verifier-silent means no verifier line at all. An install from before checkpoints gets ONE signed anchor over its head, only if the chain verifies.
+# NEEDS krateo-observability 0.1.108 or later live first (the grants on the checkpoint table; its signer-state grants are no longer used), and a key, a policy,
+# two roles and a signed-head path in the key service (the README lists them). New values: images, workVolume, checkpoint (checkpoint.signer.transit.head names
+# the signed head), status, checkpointTable; activeDeadlineSeconds is 300. No `required` on a key the chart defaults: a sparse custom resource validates.
 version: 0.2.0
 keywords:
   - audit

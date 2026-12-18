@@ -75,7 +75,8 @@ with tempfile.TemporaryDirectory() as tmp:
     CHPW = uuid.uuid4().hex
 
     def render(*args, show=None):
-        a = ["helm", "template", "t", str(CHART), "--set", "seal.lagSeconds=0", *args]
+        a = ["helm", "template", "t", str(CHART), "--set", "seal.lagSeconds=0", "--set", "checkpoint.enabled=true", "--set", "checkpoint.signer.transit.address=http://key-service.example:8200",
+             "--set", f"checkpoint.signer.transit.keyName={KEY}", "--set", "checkpoint.signer.transit.auth.sealRole=seal-role", "--set", "checkpoint.signer.transit.auth.verifyRole=verify-role", *args]
         if show:
             a += ["--show-only", show]
         return sh(*a).stdout
