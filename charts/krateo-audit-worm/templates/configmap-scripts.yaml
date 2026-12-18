@@ -322,7 +322,7 @@ data:
         if [ -n "$HEAD_SEQ" ] && [ "$INTENT_SEQ" != "$((FLOOR + 1))" ]; then DETACHED=1; fi
         if [ "$DETACHED" = "1" ]; then
           set_status seal fail head_detached "seal $INTENT_SEQ is not the seal that was about to be signed"
-          EVENT=krateo.audit.checkpoint emit krateo-audit-sealer head_detached ERROR 17 "audit chain changed under the signed head's intent; nothing signed" ",'krateo.audit.seal_seq','$INTENT_SEQ'"
+          EVENT=krateo.audit.checkpoint emit krateo-audit-sealer head_detached ERROR 17 "audit chain changed under the pending intent of the signed head; nothing signed" ",'krateo.audit.seal_seq','$INTENT_SEQ'"
           return 0
         fi
         STORED=$(CHQ -q "SELECT count() FROM $CPT WHERE seal_seq = $INTENT_SEQ")
