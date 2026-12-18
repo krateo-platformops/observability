@@ -181,7 +181,7 @@ expect "$(head -1 "$W/key1.pem")" "-----BEGIN PUBLIC KEY-----" "the key's public
 CH "DROP TABLE IF EXISTS krateo_audit_worm_mv"; for t in krateo_audit_worm krateo_audit_seal krateo_audit_checkpoint krateo_audit_signer_state; do CH "DROP TABLE IF EXISTS $t"; done
 helm upgrade --install $REL "$CHART" -n $NS --wait \
   --set clickhouse.host=clickhouse.$NS.svc --set seal.lagSeconds=5 --set verify.staleAfterSeconds=$STALE \
-  --set clickhouse.credentialsSecret.name=otel-clickhouse-credentials --set alerts.enabled=false --set checkpoint.graceSeconds=60 \
+  --set clickhouse.credentialsSecret.name=otel-clickhouse-credentials --set alerts.enabled=false --set checkpoint.enabled=true --set checkpoint.graceSeconds=60 \
   --set checkpoint.signer.transit.address=http://openbao.$NS.svc:8200 --set checkpoint.signer.transit.keyName=$KEYN \
   --set checkpoint.signer.transit.auth.sealRole=audit-seal --set checkpoint.signer.transit.auth.verifyRole=audit-verify \
   --set checkpoint.signer.transit.auth.audience=$AUD \
@@ -209,7 +209,7 @@ refuse() { # refuse <label> <seal job name> <want reason>
   local n0; n0=$(CH "SELECT count() FROM krateo_audit_seal")
   expect "$(run seal "$2" | cut -d' ' -f1)" "Complete" "$1: the Job does not fail (the seal committed; the checkpoint is owed and reported, not an alarm)"
   expect "$(CH "SELECT count() > $n0 FROM krateo_audit_seal")" "1" "$1: the seal still happened (a failed key step never blocks it)"
-  expect "$(CH "SELECT reason FROM krateo_audit_signer_state ORDER BY at DESC LIMIT 1")" "$3" "$1: the preflight's reason is $3"
+  expect "$(k logs job/$2 -c keyinfo 2>/dev/null | grep -c "keyinfo: $3")" "1" "$1: the preflight's reason is $3"
 }
 role audit-seal someone-else $AUD audit-sign
 refuse "a role bound to another service account" e-s3 auth_failed
@@ -225,8 +225,8 @@ expect "$(k logs job/e-s5 -c keyinfo 2>/dev/null | grep -c "transit/sign/$KEYN")
 expect "$(CH "SELECT count() FROM krateo_audit_checkpoint WHERE signature = '' OR kind NOT IN ('anchor', 'live', 'late')")" "0" "CONTROL nothing was signed with less than the documented role"
 echo "      waiting 65s for the owed seals to pass checkpoint.graceSeconds (60)…"
 sleep 65
-expect "$(run verify e-v2)" "Complete signer_unavailable" "verify: the owed checkpoints are signer_unavailable with their reason, and the Job stays green"
-expect "$(attr e-v2 signer.reason)" "policy_denied" "the line carries the reason"
+expect "$(run verify e-v2)" "Failed checkpoint_missing" "verify: the seals the signer could not sign are checkpoint_missing once past their window and the grace (the verifier read the key service itself)"
+expect "$(attr e-v2 checkpoint.owed | grep -c '^[1-9]')" "1" "the line counts the owed seals"
 role audit-seal $REL-seal $AUD audit-sign
 insert 1; sleep 8
 expect "$(run seal e-s6 | cut -d' ' -f1)" "Complete" "the documented role back: the seal pod passes"
@@ -248,7 +248,7 @@ CH "CREATE TABLE cp_keep AS krateo_audit_checkpoint"; CH "INSERT INTO cp_keep SE
 CH "TRUNCATE TABLE krateo_audit_checkpoint"
 insert 1; sleep 8
 expect "$(run seal e-s8 | cut -d' ' -f1)" "Failed" "the checkpoint table truncated: the seal Job fails"
-expect "$(CH "SELECT reason FROM krateo_audit_signer_state ORDER BY at DESC LIMIT 1")" "checkpoint_removed" "the reason is checkpoint_removed"
+expect "$(k logs job/e-s8 2>/dev/null | grep -c "finish: checkpoint_removed")" "1" "the reason is checkpoint_removed"
 expect "$(CH "SELECT count() FROM krateo_audit_checkpoint")" "0" "NOTHING was signed and no anchor was written over the empty table"
 CH "TRUNCATE TABLE krateo_audit_checkpoint"; CH "INSERT INTO krateo_audit_checkpoint SELECT * FROM cp_keep"; CH "DROP TABLE cp_keep"
 sleep 3; insert 1; sleep 8
