@@ -4,6 +4,12 @@
   with the epoch second after which an entry's key signs nothing valid (keyId, a tab, the second).
 */ -}}
 {{- if .Values.checkpoint.enabled }}
+{{- /* Render guards, not schema `required` (a sparse custom resource must validate): checkpoints on need the key service named. */ -}}
+{{- $t := .Values.checkpoint.signer.transit }}
+{{- if not $t.address }}{{ fail "checkpoint.enabled is true but checkpoint.signer.transit.address is empty: name the key service, or leave checkpoint.enabled false" }}{{ end }}
+{{- if not $t.keyName }}{{ fail "checkpoint.enabled is true but checkpoint.signer.transit.keyName is empty: name the ECDSA P-256 key in the key service" }}{{ end }}
+{{- if not $t.auth.sealRole }}{{ fail "checkpoint.enabled is true but checkpoint.signer.transit.auth.sealRole is empty: the seal pod logs in to the key service as that role" }}{{ end }}
+{{- if not $t.auth.verifyRole }}{{ fail "checkpoint.enabled is true but checkpoint.signer.transit.auth.verifyRole is empty: the verifier reads the signed head and the public keys itself, so it needs its own read-only role" }}{{ end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

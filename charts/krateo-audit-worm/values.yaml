@@ -23,9 +23,8 @@ clickhouse:
 sourceTable: krateo_audit
 wormTable: krateo_audit_worm
 sealTable: krateo_audit_seal
-# Created by this chart's seal job after it has sealed (so a missing grant never blocks sealing): the signed checkpoints, and the signer's state.
+# Created by this chart's seal job after it has sealed (so a missing grant never blocks sealing): the signed checkpoints.
 checkpointTable: krateo_audit_checkpoint
-signerStateTable: krateo_audit_signer_state
 
 # PINNED BY AN EXACT VERSION TAG (0.1.7). `24.8-alpine` floats: each new 24.8 build is pulled on the
 # next Job pod, unannounced. 24.8.14.39-alpine is the build `24.8-alpine` resolved to on 2026-11-11
@@ -56,23 +55,26 @@ images:
 workVolume:
   sizeLimit: 64Mi
 
-# Signed checkpoints: a signature over each seal (its number, window, hashes and times), made by a key that is NOT in the database and
-# is never in the cluster, so a rewrite of the database tables cannot produce a valid checkpoint. The signer is a Transit-compatible
-# signing API at the address below (an ECDSA P-256 key, created by whoever runs the key service; see the README for the exact objects
-# and the minimal policy). Nothing is ever signed locally: with no address, or with the service unreachable, the seal still happens, the
-# checkpoint is owed, and the verifier reports it (signer_not_configured, signer_unavailable) and alerts.
+# Signed checkpoints: a signature over each seal (its number, window, hashes and times), made by a key that is NOT in the database and is never in
+# the cluster, so a rewrite of the database tables cannot produce a valid checkpoint. The signer is a Transit-compatible signing API at the address
+# below (an ECDSA P-256 key, created by whoever runs the key service; see the README for the exact objects and the minimal policy). Nothing is ever
+# signed locally. Off by default; turning it on needs the address, the key and both roles (the render says which is missing). With the key service not
+# reachable the seal still happens, the checkpoint is owed, and the verifier (which reads the key service itself) reports it.
 checkpoint:
-  enabled: true
+  # Off by default: the chart seals and verifies the chain as it always did, no key service is referenced, no checkpoint Alert exists, every Job is green,
+  # and the status line says `checkpoints=off`. ON needs the key service's address, the key, both roles; a render without them fails with the key named.
+  enabled: false
   # A seal younger than this may lack a checkpoint (pending). A checkpoint signed later than this after its seal is marked kind=late.
   graceSeconds: 3600
-  # At most this many seals are signed per run; the rest are signed on the next one.
-  batchSeals: 100
+  # At most this many seals are signed per run (the pod repeats its sign, check, store, commit steps once per seal, so a crash or the Job's deadline can
+  # never leave an earlier seal of the run unstored); the rest are signed on the next run.
+  batchSeals: 5
   signer:
     source: transit
     # Seconds a call to the key service may take.
     timeoutSeconds: 10
     transit:
-      # https://host[:port] of the key service. Empty: nothing can be signed, loudly (signer_not_configured).
+      # https://host[:port] of the key service. Required when checkpoint.enabled.
       address: ""
       # The Transit secrets engine mount, and the name of the key in it (type ecdsa-p256, not exportable).
       mountPath: transit
@@ -87,8 +89,8 @@ checkpoint:
         mountPath: secret
         path: audit-worm/head
       auth:
-        # The Kubernetes auth method's mount; the role the seal job logs in as; the role the verifier logs in as (optional: it only
-        # lets the verifier compare its pinned public keys with the service's); the audience of the projected service-account token.
+        # The Kubernetes auth method's mount; the role the seal job logs in as; the role the verifier logs in as (REQUIRED when enabled: the verifier
+        # reads the signed head and the public keys itself); the audience of the projected service-account token.
         mountPath: kubernetes
         sealRole: ""
         verifyRole: ""

@@ -36,7 +36,6 @@
     "wormTable": { "type": "string", "minLength": 1 },
     "sealTable": { "type": "string", "minLength": 1 },
     "checkpointTable": { "type": "string", "minLength": 1 },
-    "signerStateTable": { "type": "string", "minLength": 1 },
     "image": {
       "type": "object",
       "additionalProperties": false,
@@ -145,8 +144,8 @@
         "batchSeals": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 1000,
-          "description": "At most this many seals are signed per run."
+          "maximum": 20,
+          "description": "At most this many seals are signed per run (the pod repeats its signing steps once per seal)."
         },
         "signer": {
           "type": "object",

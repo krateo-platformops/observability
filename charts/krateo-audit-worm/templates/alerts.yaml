@@ -57,7 +57,8 @@ spec:
   displayName: "Audit checkpoint invalid, missing or contradicting the signed head"
   # a signed checkpoint does not verify, no longer describes its seal, is gone, or contradicts the last signed head: the chain may have been rewritten.
   severity: Critical
-  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('checkpoint_invalid', 'checkpoint_mismatch', 'checkpoint_gap', 'checkpoint_key_changed', 'checkpoint_missing', 'head_regression', 'head_missing', 'head_detached', 'checkpoint_removed')" $verifier | quote }}
+  # The tamper-class statuses of BOTH jobs: the verifier's, and the sealer's own events (the seal pod is the first to see the signed head contradict the chain).
+  where: {{ printf "(%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('checkpoint_invalid', 'checkpoint_mismatch', 'checkpoint_gap', 'checkpoint_key_changed', 'checkpoint_missing', 'head_regression', 'head_missing', 'head_detached', 'checkpoint_removed')) OR (%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('head_detached', 'checkpoint_removed', 'head_missing', 'anchor_refused', 'backfill_refused', 'signature_invalid'))" $verifier $sealer | quote }}
   threshold: 1
   thresholdType: above
   interval: 1h
@@ -88,14 +89,14 @@ metadata:
   labels:
     {{- include "krateo-audit-worm.labels" . | nindent 4 }}
 spec:
-  displayName: "Audit seals not being signed: the key service is not configured or not available"
-  # seals are not being signed, because the key service is not configured, not reachable, or refuses the job: the log is sealed but not yet signed. Not a sign of tampering.
+  displayName: "Audit seals not being signed: the key service cannot be read"
+  # the verifier cannot read the key service (unreachable, or it refuses the verifier's token), so it cannot say what is signed. Not a sign of tampering.
   severity: High
-  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('signer_not_configured', 'signer_unavailable')" $verifier | quote }}
+  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') = 'signer_unavailable'" $verifier | quote }}
   threshold: 1
   thresholdType: above
   interval: 1h
-  description: "Audit seals are waiting for a signed checkpoint: set checkpoint.signer.transit (address, key, roles), or restore the key service. This is not a sign of tampering; the owed seals are signed when it works."
+  description: "The verifier cannot read the key service that signs the audit log (checkpoint.signer.transit), so seals may be waiting for a signed checkpoint. Restore the key service or check the verifier's role. This is not a sign of tampering; the owed seals are signed when it works."
 ---
 apiVersion: observability.krateo.io/v1alpha1
 kind: Alert

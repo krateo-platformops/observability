@@ -1,6 +1,12 @@
 suite: alerts carry a severity
 templates:
   - alerts.yaml
+set:
+  checkpoint.enabled: true
+  checkpoint.signer.transit.address: https://key-service.example:8200
+  checkpoint.signer.transit.keyName: audit-checkpoint
+  checkpoint.signer.transit.auth.sealRole: seal
+  checkpoint.signer.transit.auth.verifyRole: verify
 tests:
   - it: renders exactly six Alerts
     asserts:
@@ -12,7 +18,7 @@ tests:
       - isKind:
           of: Alert
         documentIndex: 5
-  - it: renders the two chain Alerts alone when checkpoints are off
+  - it: renders the two chain Alerts alone when checkpoints are off (the default)
     set:
       checkpoint.enabled: false
     asserts:
@@ -102,3 +108,29 @@ tests:
     asserts:
       - hasDocuments:
           count: 0
+  - it: chain-not-ok lists the chain statuses and no checkpoint or signer status
+    asserts:
+      - matchRegex:
+          path: spec.where
+          pattern: "IN \\('tampered', 'unprotected', 'unsealed', 'stale'\\)$"
+        documentIndex: 0
+  - it: the checkpoint tamper Alert matches the sealer's events as well as the verifier's statuses
+    asserts:
+      - matchRegex:
+          path: spec.where
+          pattern: "krateo-audit-sealer.*head_detached.*checkpoint_removed.*head_missing.*anchor_refused.*backfill_refused"
+        documentIndex: 2
+      - notMatchRegex:
+          path: spec.where
+          pattern: "head_race"
+        documentIndex: 2
+  - it: the signer Alert is the verifier's own read and never mentions tampering as the cause
+    asserts:
+      - matchRegex:
+          path: spec.where
+          pattern: "= 'signer_unavailable'$"
+        documentIndex: 4
+      - notMatchRegex:
+          path: spec.description
+          pattern: "was tampered|may have been tampered"
+        documentIndex: 4

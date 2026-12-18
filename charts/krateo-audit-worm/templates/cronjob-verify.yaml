@@ -1,11 +1,11 @@
 {{- /*
   The verify pod. With checkpoints on:
     dump        ClickHouse client  verifier credentials     every checkpoint, with the message rebuilt from its seal
-    crosscheck  key service CLI    service-account token    only when a verify role is set: the service's public keys, to compare with the pinned ones
+    crosscheck  key service CLI    service-account token    the signed head and the public keys, read by the verifier itself (the verify role is required)
     sig         OpenSSL            nothing                  every signature against the pinned public keys
-    verify      ClickHouse client  verifier credentials     the chain and the checkpoints; one status line (the main container)
-  The verifier never needs the key service to detect tampering: `crosscheck` only adds a comparison, and an unreachable service is an
-  attribute of the line, not a verdict.
+    verify      ClickHouse client  verifier credentials     the chain, the checkpoints and the head; one status line (the main container)
+  What is owed, and whether the database still holds what was last signed, is read from the key service; no status is chosen from a row the database
+  writer can write. A read that fails is reported as signer_unavailable.
 */ -}}
 {{- $name := include "krateo-audit-worm.fullname" . }}
 {{- $image := printf "%s:%s" .Values.image.repository .Values.image.tag }}
@@ -65,7 +65,6 @@ spec:
               securityContext:
                 {{- toYaml . | nindent 16 }}
               {{- end }}
-            {{- if $vrole }}
             - name: crosscheck
               image: "{{ .Values.images.keyService.repository }}:{{ .Values.images.keyService.tag }}"
               imagePullPolicy: {{ .Values.images.keyService.pullPolicy }}
@@ -81,7 +80,6 @@ spec:
               securityContext:
                 {{- toYaml . | nindent 16 }}
               {{- end }}
-            {{- end }}
             - name: sig
               image: "{{ .Values.images.openssl.repository }}:{{ .Values.images.openssl.tag }}"
               imagePullPolicy: {{ .Values.images.openssl.pullPolicy }}
@@ -140,5 +138,5 @@ spec:
                 name: {{ $name }}-scripts
                 defaultMode: 0555
             {{- if $cp }}
-            {{- include "krateo-audit-worm.cpVolumes" (dict "root" . "token" (ne $vrole "")) | nindent 12 }}
+            {{- include "krateo-audit-worm.cpVolumes" (dict "root" . "token" true) | nindent 12 }}
             {{- end }}
