@@ -7,9 +7,9 @@ Tamper-evidence for the audit trail is now active:
   - verify every {{ .Values.verify.schedule }} (stale after {{ .Values.verify.staleAfterSeconds }}s)
 
 The verifier emits one OTel-shaped JSON line per run to stdout
-(event.name=krateo.audit.integrity, krateo.audit.status=ok|tampered|unprotected|unsealed|stale, and the checkpoint statuses).
+(event.name=krateo.audit.integrity, krateo.audit.status=ok|tampered|unprotected|unsealed|stale, and the signed-head statuses).
 {{- if .Values.alerts.enabled }}
-{{ if .Values.checkpoint.enabled }}Seven{{ else }}Three{{ end }} Alerts watch it: a damaged chain, an hour with no verifier line, the audit database unreachable{{ if .Values.checkpoint.enabled }}, and the checkpoint problems (tamper-class; a key that is not pinned; a key service the verifier cannot read; a late signature){{ end }}.
+{{ if .Values.checkpoint.enabled }}Seven{{ else }}Three{{ end }} Alerts watch it: a damaged chain, an hour with no verifier line, the audit database unreachable{{ if .Values.checkpoint.enabled }}, and the signed head (tamper-class problems; a key that is not pinned; a key service the verifier cannot read; a head that is behind the chain){{ end }}.
 {{- else }}
 alerts.enabled is false, so nothing watches this line. A verifier that stops will be silent.
 {{- end }}
@@ -18,13 +18,10 @@ Note: the seal CronJob creates the WORM objects on its first run (no Helm hook).
 Rows written to {{ .Values.sourceTable }} before that run are not sealed.
 {{- if .Values.checkpoint.enabled }}
 
-Signed checkpoints are ON: every seal is signed by the key {{ .Values.checkpoint.signer.transit.keyName }} in the key service at {{ .Values.checkpoint.signer.transit.address }}.
-The signed head (what was last signed) is the record {{ .Values.checkpoint.signer.transit.head.mountPath }}/{{ .Values.checkpoint.signer.transit.head.path }} there; the verifier reads it as role {{ .Values.checkpoint.signer.transit.auth.verifyRole }}. A head that is lost is restored by hand (README, Recovery).
+The signed head is ON: the newest seal is signed by the key {{ .Values.checkpoint.signer.transit.keyName }} in the key service at {{ .Values.checkpoint.signer.transit.address }}.
+The head (what was last signed) is the record {{ .Values.checkpoint.signer.transit.head.mountPath }}/{{ .Values.checkpoint.signer.transit.head.path }} there; the verifier reads it as role {{ .Values.checkpoint.signer.transit.auth.verifyRole }}. A head that is lost is restored by hand (README, Recovery of a lost head).
 {{- if not .Values.checkpoint.publicKeys }}
-  checkpoint.publicKeys is empty: a checkpoint is stored but reported checkpoint_key_unpinned until its key version's public key is pinned there.
-{{- end }}
-{{- if not .Values.checkpoint.signer.transit.auth.audience }}
-  checkpoint.signer.transit.auth.audience is empty: the projected token has the API server's audience. Set a dedicated one and bind the key service's roles to it.
+  checkpoint.publicKeys is empty: the head is written but reported checkpoint_key_unpinned until its key version's public key is pinned there.
 {{- end }}
 {{- else }}
 

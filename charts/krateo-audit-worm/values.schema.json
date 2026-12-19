@@ -139,13 +139,7 @@
         "graceSeconds": {
           "type": "integer",
           "minimum": 60,
-          "description": "A seal younger than this may lack a checkpoint; one signed later than this after its seal is kind=late."
-        },
-        "batchSeals": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 20,
-          "description": "At most this many seals are signed per run (the pod repeats its signing steps once per seal)."
+          "description": "Seals newer than the signed head are pending until their window ended this long (plus seal.lagSeconds) ago; after that the head is stale_head."
         },
         "signer": {
           "type": "object",

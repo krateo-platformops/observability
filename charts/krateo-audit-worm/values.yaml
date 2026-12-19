@@ -55,20 +55,18 @@ images:
 workVolume:
   sizeLimit: 64Mi
 
-# Signed checkpoints: a signature over each seal (its number, window, hashes and times), made by a key that is NOT in the database and is never in
-# the cluster, so a rewrite of the database tables cannot produce a valid checkpoint. The signer is a Transit-compatible signing API at the address
+# The signed head: a signature over the newest seal (its number, window, hashes and times), made by a key that is NOT in the database and is never in
+# the cluster, so a rewrite of the database tables cannot produce a valid one. The seals are a hash chain, so it attests every seal before it. The signer is a Transit-compatible signing API at the address
 # below (an ECDSA P-256 key, created by whoever runs the key service; see the README for the exact objects and the minimal policy). Nothing is ever
 # signed locally. Off by default; turning it on needs the address, the key and both roles (the render says which is missing). With the key service not
-# reachable the seal still happens, the checkpoint is owed, and the verifier (which reads the key service itself) reports it.
+# reachable the seal still happens, the head is signed later, and the verifier (which reads the key service itself) reports it.
 checkpoint:
   # Off by default: the chart seals and verifies the chain as it always did, no key service is referenced, no checkpoint Alert exists, every Job is green,
   # and the status line says `checkpoints=off`. ON needs the key service's address, the key, both roles; a render without them fails with the key named.
   enabled: false
-  # A seal younger than this may lack a checkpoint (pending). A checkpoint signed later than this after its seal is marked kind=late.
+  # Seals newer than the signed head are pending until their window ended this long (plus seal.lagSeconds) ago; after that the head is stale_head (High, not tamper), and a
+  # chain that has never been anchored is anchor_overdue.
   graceSeconds: 3600
-  # At most this many seals are signed per run (the pod repeats its sign, check, store, commit steps once per seal, so a crash or the Job's deadline can
-  # never leave an earlier seal of the run unstored); the rest are signed on the next run.
-  batchSeals: 5
   signer:
     source: transit
     # Seconds a call to the key service may take.
@@ -81,16 +79,15 @@ checkpoint:
       keyName: ""
       # Sent as X-Vault-Namespace when the service uses namespaces.
       namespace: ""
-      # The SIGNED HEAD: a small record in the key service's versioned key-value engine (version 2) that the pod reads before it signs and moves with
-      # check-and-set writes, one seal at a time (an intent before the signature exists, a commit after the checkpoint is stored): the committed head (the last
-      # seal signed, its seal hash, a digest of its checkpoint message, the first checkpoint's seal number and that checkpoint itself) and at most one intent.
-      # It is what stops the signer from signing again, or anchoring again, what the database only SAYS is unsigned. Use a path of its own per install: two installs on one path would fight over it.
+      # The SIGNED HEAD: ONE record in the key service's versioned key-value engine (version 2): the signed message of the newest seal that was signed, its
+      # signature, its number and hash. It is written in one check-and-set write, after the signature was checked against the pinned key, and it is all the signer
+      # remembers: what is signed is decided from it, never from the database. Use a path of its own per install: two installs on one path would fight over it.
       head:
         mountPath: secret
         path: audit-worm/head
       auth:
         # The Kubernetes auth method's mount; the role the seal job logs in as; the role the verifier logs in as (REQUIRED when enabled: the verifier
-        # reads the signed head and the public keys itself); the audience of the projected service-account token.
+        # reads the signed head and the public keys itself); the audience of the projected service-account token (REQUIRED when enabled: the render fails without it).
         mountPath: kubernetes
         sealRole: ""
         verifyRole: ""

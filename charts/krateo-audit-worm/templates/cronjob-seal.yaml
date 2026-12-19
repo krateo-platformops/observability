@@ -2,14 +2,13 @@
   The seal pod. With checkpoints on it runs, in order, each step in the image that has the tool it needs and holding only the credentials its job needs;
   they hand each other files through the in-memory volume `work`:
     keyinfo         key service CLI   service-account token   login, preflight, read the key and the signed head
-    seal            ClickHouse client sealer credentials       seal.sh, then the plan: which seals may be signed, and their messages
-    then, once per seal of the plan (checkpoint.batchSeals rounds, so a crash or the deadline can never leave an earlier seal unstored):
-    sign-N          key service CLI   service-account token   write the intent into the signed head (check-and-set), sign
-    check-N         OpenSSL           nothing                  check the signature against the pinned public key
-    store-N         ClickHouse client sealer credentials       store the checkpoint
-    commit-N        key service CLI   service-account token   commit the signed head (check-and-set)
+    seal            ClickHouse client sealer credentials       seal.sh, then decides whether the newest seal is to be signed and builds the one message
+    sign            key service CLI   service-account token   sign it
+    check           OpenSSL           nothing                  check the signature against the pinned public key
+    put             key service CLI   service-account token   write the signed head: ONE check-and-set write that already holds the checked signature
+    copy            ClickHouse client sealer credentials       keep a copy of the head in the database
     finish          ClickHouse client sealer credentials       the pod's exit (the main container)
-  A step that talks to the key service never fails the pod; it records why in work/<step>.status and a failed round stops the later rounds. With
+  A step that talks to the key service never fails the pod; it records why in work/<step>.status and a failed step stops the later ones. With
   checkpoints off the pod is the single seal container it always was.
 */ -}}
 {{- $name := include "krateo-audit-worm.fullname" . }}
@@ -84,33 +83,27 @@ spec:
               securityContext:
                 {{- toYaml . | nindent 16 }}
               {{- end }}
-            {{- range $n := until (int .Values.checkpoint.batchSeals) }}
-            {{- $round := add1 $n }}
-            - name: sign-{{ $round }}
-              image: "{{ $.Values.images.keyService.repository }}:{{ $.Values.images.keyService.tag }}"
-              imagePullPolicy: {{ $.Values.images.keyService.pullPolicy }}
+            - name: sign
+              image: "{{ .Values.images.keyService.repository }}:{{ .Values.images.keyService.tag }}"
+              imagePullPolicy: {{ .Values.images.keyService.pullPolicy }}
               command: [sh, /scripts/sign.sh]
               env:
-                - name: ROUND
-                  value: {{ $round | quote }}
-                {{- include "krateo-audit-worm.cpEnv" $ | nindent 16 }}
-                {{- include "krateo-audit-worm.baoEnv" (dict "root" $ "role" $.Values.checkpoint.signer.transit.auth.sealRole) | nindent 16 }}
+                {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
+                {{- include "krateo-audit-worm.baoEnv" (dict "root" . "role" .Values.checkpoint.signer.transit.auth.sealRole) | nindent 16 }}
               volumeMounts:
-                {{- include "krateo-audit-worm.baoMounts" $ | nindent 16 }}
+                {{- include "krateo-audit-worm.baoMounts" . | nindent 16 }}
               resources:
-                {{- toYaml $.Values.resources | nindent 16 }}
-              {{- with $.Values.containerSecurityContext }}
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
               securityContext:
                 {{- toYaml . | nindent 16 }}
               {{- end }}
-            - name: check-{{ $round }}
-              image: "{{ $.Values.images.openssl.repository }}:{{ $.Values.images.openssl.tag }}"
-              imagePullPolicy: {{ $.Values.images.openssl.pullPolicy }}
+            - name: check
+              image: "{{ .Values.images.openssl.repository }}:{{ .Values.images.openssl.tag }}"
+              imagePullPolicy: {{ .Values.images.openssl.pullPolicy }}
               command: [sh, /scripts/check.sh]
               env:
-                - name: ROUND
-                  value: {{ $round | quote }}
-                {{- include "krateo-audit-worm.cpEnv" $ | nindent 16 }}
+                {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
               volumeMounts:
                 - name: scripts
                   mountPath: /scripts
@@ -121,20 +114,33 @@ spec:
                   mountPath: /keys
                   readOnly: true
               resources:
-                {{- toYaml $.Values.resources | nindent 16 }}
-              {{- with $.Values.containerSecurityContext }}
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
               securityContext:
                 {{- toYaml . | nindent 16 }}
               {{- end }}
-            - name: store-{{ $round }}
-              image: {{ $image | quote }}
-              imagePullPolicy: {{ $.Values.image.pullPolicy }}
-              command: [sh, /scripts/store.sh]
+            - name: put
+              image: "{{ .Values.images.keyService.repository }}:{{ .Values.images.keyService.tag }}"
+              imagePullPolicy: {{ .Values.images.keyService.pullPolicy }}
+              command: [sh, /scripts/put.sh]
               env:
-                - name: ROUND
-                  value: {{ $round | quote }}
-                {{- include "krateo-audit-worm.cpEnv" $ | nindent 16 }}
-                {{- include "krateo-audit-worm.chEnv" (dict "root" $ "secret" $.Values.seal.credentialsSecret) | nindent 16 }}
+                {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
+                {{- include "krateo-audit-worm.baoEnv" (dict "root" . "role" .Values.checkpoint.signer.transit.auth.sealRole) | nindent 16 }}
+              volumeMounts:
+                {{- include "krateo-audit-worm.baoMounts" . | nindent 16 }}
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+            - name: copy
+              image: {{ $image | quote }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: [sh, /scripts/copy.sh]
+              env:
+                {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
+                {{- include "krateo-audit-worm.chEnv" (dict "root" . "secret" .Values.seal.credentialsSecret) | nindent 16 }}
               volumeMounts:
                 - name: scripts
                   mountPath: /scripts
@@ -142,29 +148,11 @@ spec:
                 - name: work
                   mountPath: /work
               resources:
-                {{- toYaml $.Values.resources | nindent 16 }}
-              {{- with $.Values.containerSecurityContext }}
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
               securityContext:
                 {{- toYaml . | nindent 16 }}
               {{- end }}
-            - name: commit-{{ $round }}
-              image: "{{ $.Values.images.keyService.repository }}:{{ $.Values.images.keyService.tag }}"
-              imagePullPolicy: {{ $.Values.images.keyService.pullPolicy }}
-              command: [sh, /scripts/commit.sh]
-              env:
-                - name: ROUND
-                  value: {{ $round | quote }}
-                {{- include "krateo-audit-worm.cpEnv" $ | nindent 16 }}
-                {{- include "krateo-audit-worm.baoEnv" (dict "root" $ "role" $.Values.checkpoint.signer.transit.auth.sealRole) | nindent 16 }}
-              volumeMounts:
-                {{- include "krateo-audit-worm.baoMounts" $ | nindent 16 }}
-              resources:
-                {{- toYaml $.Values.resources | nindent 16 }}
-              {{- with $.Values.containerSecurityContext }}
-              securityContext:
-                {{- toYaml . | nindent 16 }}
-              {{- end }}
-            {{- end }}
           containers:
             - name: finish
               image: {{ $image | quote }}

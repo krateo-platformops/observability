@@ -55,8 +55,6 @@ lower(hex(SHA256(concat(toString(Timestamp), '|', TraceId, '|', SpanId, '|', toS
   value: {{ ternary "1" "0" .Values.checkpoint.enabled | quote }}
 - name: CP_GRACE_SECONDS
   value: {{ .Values.checkpoint.graceSeconds | quote }}
-- name: CP_BATCH
-  value: {{ .Values.checkpoint.batchSeals | quote }}
 {{- end -}}
 
 {{/* The key service connection of one step: (dict "root" $ "role" <the job's role>). No credential: the service-account token is a file. */}}

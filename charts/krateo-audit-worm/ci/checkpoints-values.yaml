@@ -8,3 +8,4 @@ checkpoint:
       auth:
         sealRole: audit-seal
         verifyRole: audit-verify
+        audience: audit-worm
