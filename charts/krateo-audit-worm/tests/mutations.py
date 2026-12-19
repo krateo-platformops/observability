@@ -26,7 +26,7 @@ MUTATIONS = {
         "a wrong pin, run 1"),
     "no-check-and-set": (
         "the head is written without the version it was read at",
-        [("printf '{\"options\":{\"cas\":%s},\"data\":", "printf '{\"options\":{},\"data\":")],
+        [("printf '{\"options\":{\"cas\":%s},\"data\":", "printf '{\"options\":{\"unchecked\":\"%.0s\"},\"data\":")],
         "loses the check-and-set"),
     "head-detached-ignored": (
         "the seal at the head's number may have another hash",
