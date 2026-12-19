@@ -465,6 +465,7 @@ with tempfile.TemporaryDirectory() as tmp:
             "SELECT 2, 'head', '../work/svc/audit-checkpoint.v1', key_fp, signed_at, prev_seq, prev_digest, message, signature FROM krateo_audit_checkpoint WHERE seal_seq = {a}",
             "SELECT 2, 'head', concat('a', char(9), 'b'), key_fp, signed_at, prev_seq, prev_digest, message, signature FROM krateo_audit_checkpoint WHERE seal_seq = {a}",
             "SELECT 2, 'head', key_id, key_fp, signed_at, prev_seq, prev_digest, message, 'vault:v1:AAAA' FROM krateo_audit_checkpoint WHERE seal_seq = {a}",
+            "SELECT seal_seq, kind, key_id, key_fp, signed_at, prev_seq, prev_digest, message, 'vault:v1:AAAA' FROM krateo_audit_checkpoint WHERE seal_seq = {a}",
             "SELECT 77, 'head', 'zz.v1', key_fp, now64(9) + INTERVAL 3650 DAY, 0, prev_digest, 'garbage', signature FROM krateo_audit_checkpoint WHERE seal_seq = {a}",
             "SELECT 77, 'head', key_id, key_fp, now64(9) + INTERVAL 3650 DAY, 0, prev_digest, message, signature FROM krateo_audit_checkpoint WHERE seal_seq = {a}",
             "SELECT seal_seq + 1, kind, key_id, key_fp, signed_at, prev_seq, prev_digest, message, signature FROM krateo_audit_checkpoint WHERE seal_seq = {a}",
@@ -473,7 +474,7 @@ with tempfile.TemporaryDirectory() as tmp:
             q("INSERT INTO krateo_audit_checkpoint " + j.format(a=anchor_seq))
         check(ncopies() == 2 + len(junk), "(setup) junk and forged rows are in the copy table: a path, a tab, a bad signature, a made-up key, a genuine message at another seal", ncopies())
         out, a = verify_pod()
-        check(out["rc"] == 0 and st(a) == "ok" and int(a.get("krateo.audit.checkpoint.copies_ignored", "0")) >= len(junk) - 1,
+        check(out["rc"] == 0 and st(a) == "ok" and int(a.get("krateo.audit.checkpoint.copies_ignored", "0")) >= len(junk),
               "junk and forged copies change no status: ok, and they are counted as ignored", (out["rc"], st(a), a.get("krateo.audit.checkpoint.copies_ignored"), DIAG[0]))
         p = seal_pod(lag="3600")
         check(p["rc"] == 0, "the signer does not read the copies to decide anything: it is not wedged by them", txt(p)[-300:])
@@ -546,12 +547,12 @@ with tempfile.TemporaryDirectory() as tmp:
         # ===== 6. what is owed comes from the key service and window_end, never sealed_at =====================================
         print("== the head falls behind: stale_head from window_end, never from sealed_at ==", flush=True)
         seal_only(2)
-        q("ALTER TABLE krateo_audit_seal UPDATE sealed_at = now64(9) WHERE seal_seq > " + str(head()["seq"]) + " SETTINGS mutations_sync = 2")
         out, a = verify_pod(grace="3600")
         check(out["rc"] == 0 and st(a) == "ok" and a.get("krateo.audit.checkpoint.pending") == "2", "CONTROL two seals above the head inside the grace are pending, not a failure", (out["rc"], st(a), a.get("krateo.audit.checkpoint.pending")))
-        time.sleep(2)
-        out, a = verify_pod(grace="1")
-        check(out["rc"] != 0 and st(a) == "stale_head" and a.get("krateo.audit.checkpoint.behind") == "2", "past their window, the lag and the grace, with sealed_at bumped to now: stale_head (High), the Job fails", (out["rc"], st(a), a.get("krateo.audit.checkpoint.behind")))
+        time.sleep(62)
+        q("ALTER TABLE krateo_audit_seal UPDATE sealed_at = now64(9) WHERE seal_seq > " + str(head()["seq"]) + " SETTINGS mutations_sync = 2")
+        out, a = verify_pod(grace="60")
+        check(out["rc"] != 0 and st(a) == "stale_head" and a.get("krateo.audit.checkpoint.behind") == "2", "past their window, the lag and the grace, with sealed_at just set to now: stale_head (High), the Job fails", (out["rc"], st(a), a.get("krateo.audit.checkpoint.behind")))
         p = seal_pod()
         check(p["rc"] == 0 and head()["seq"] == top(), "the next signing run signs the NEWEST seal only: the two seals below it are attested by the chain", (p["rc"], txt(p)[-200:]))
         check(ncopies(top()) == 1 and ncopies(top() - 1) == 0, "one new head, no per-seal series")
