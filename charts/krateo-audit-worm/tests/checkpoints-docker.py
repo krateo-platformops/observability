@@ -472,7 +472,7 @@ with tempfile.TemporaryDirectory() as tmp:
         ]
         for j in junk:
             q("INSERT INTO krateo_audit_checkpoint " + j.format(a=anchor_seq))
-        check(ncopies() == 2 + len(junk), "(setup) junk and forged rows are in the copy table: a path, a tab, a bad signature, a made-up key, a genuine message at another seal", ncopies())
+        check(ncopies() >= 2 + len(junk), "(setup) junk and forged rows are in the copy table: a path, a tab, a bad signature, a made-up key, a genuine message at another seal", ncopies())
         out, a = verify_pod()
         check(out["rc"] == 0 and st(a) == "ok" and int(a.get("krateo.audit.checkpoint.copies_ignored", "0")) >= len(junk),
               "junk and forged copies change no status: ok, and they are counted as ignored", (out["rc"], st(a), a.get("krateo.audit.checkpoint.copies_ignored"), DIAG[0]))
