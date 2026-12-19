@@ -1,0 +1,131 @@
+suite: maintenance-window sync (0.1.109)
+# The CronJob that copies the declared MaintenanceWindow objects into ClickHouse (templates/maintenance-sync.yaml). The script's
+# behaviour is held in docker by tests/maintenance-sync-docker.py; this suite pins what the chart renders around it.
+templates:
+  - maintenance-sync.yaml
+release:
+  name: krateo-observability
+  namespace: krateo-system
+tests:
+  - it: lets the job list the one kind and nothing else
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["observability.krateo.io"]
+              resources: ["maintenancewindows"]
+              verbs: ["list"]
+
+  - it: binds that role to the job's own ServiceAccount in the release namespace
+    documentSelector:
+      path: kind
+      value: ClusterRoleBinding
+    asserts:
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: krateo-observability-maintenance-sync
+              namespace: krateo-system
+      - equal:
+          path: roleRef.name
+          value: krateo-observability-maintenance-sync
+
+  - it: runs the sync every five minutes, one at a time, hardened
+    documentSelector:
+      path: kind
+      value: CronJob
+    asserts:
+      - equal:
+          path: spec.schedule
+          value: "*/5 * * * *"
+      - equal:
+          path: spec.concurrencyPolicy
+          value: Forbid
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.serviceAccountName
+          value: krateo-observability-maintenance-sync
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.securityContext.runAsNonRoot
+          value: true
+
+  - it: runs on the image the chart pins for ClickHouse, with no image of its own
+    documentSelector:
+      path: kind
+      value: CronJob
+    asserts:
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].image
+          pattern: '^(docker\.io/)?clickhouse/clickhouse-server:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
+
+  - it: reads its ClickHouse credentials from its own user's Secret and inlines none
+    documentSelector:
+      path: kind
+      value: CronJob
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[1].valueFrom.secretKeyRef
+          value:
+            name: clickhouse-maintenance-sync-credentials
+            key: username
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[2].valueFrom.secretKeyRef
+          value:
+            name: clickhouse-maintenance-sync-credentials
+            key: password
+      - notMatchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[2].value
+          pattern: '.'
+
+  - it: ships the script as the ConfigMap key the CronJob runs
+    documentSelector:
+      path: kind
+      value: ConfigMap
+    asserts:
+      - matchRegex:
+          path: data["sync.sh"]
+          pattern: 'THE LIST MUST HAVE SUCCEEDED before anything is marked deleted'
+      - notMatchRegex:
+          path: data["sync.sh"]
+          pattern: '(?i)CREATE TABLE|ALTER TABLE|DROP |TRUNCATE'
+
+  - it: takes the schedule and the API address from values
+    set:
+      maintenanceSync.schedule: "*/2 * * * *"
+      maintenanceSync.kubeApi: https://api.example.test
+    documentSelector:
+      path: kind
+      value: CronJob
+    asserts:
+      - equal:
+          path: spec.schedule
+          value: "*/2 * * * *"
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[3]
+          value:
+            name: KUBE_API
+            value: https://api.example.test
+
+  - it: renders nothing with maintenanceSync.enabled false
+    set:
+      maintenanceSync.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders nothing without the schema applier, which makes the table
+    set:
+      schemaApplier.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0

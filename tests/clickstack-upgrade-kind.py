@@ -125,6 +125,14 @@ After the upgrade it checks:
                      krateo_audit_signer_state, and audit_verifier's the old statement plus SELECT on those two and on krateo_audit_export; nothing
                      else of either user changes. The new variable rolls ClickHouse once. It adds no startup script, so it is independent of the
                      order of the other names;
+       maintenance-windows
+                     ClickHouse (0.1.109, from any older release that has the user hyperdx, 0.1.42 and later): the env variable
+                     CLICKHOUSE_USER_MAINTENANCE_SYNC_SHA256 (Secret clickhouse-maintenance-sync-credentials) and the user maintenance_sync are
+                     added (profile default, ONE grants item that is exactly the statement tests/fixtures/clickhouse-users-grants.json holds for it);
+                     hyperdx's one grants item becomes the old statement plus `, SELECT ON default.krateo_maintenance_windows`, and, when the old
+                     spec already has the user chart_ddl (0.1.99 and later; before that schema-job adds it whole), chart_ddl's becomes the old
+                     statement plus `, CREATE TABLE ON default.krateo_maintenance_windows`; nothing else of either user changes. The new variable rolls
+                     ClickHouse once. It adds no startup script, so it is independent of the order of the other names;
        ops-users     ClickHouse (0.1.57-0.1.64, from a release before them): users chops, chlog-writer and exec_reader (and the
                      two password variables), profiles.exec_reader, portal_reader_snowplow's limits (same keys, new values),
                      snowplow_reader's GRANT gains default.krateo_slo_daily;
@@ -1317,6 +1325,40 @@ def _strip_audit_immutability(old, new):
     return problems
 
 
+MW_ENV = "CLICKHOUSE_USER_MAINTENANCE_SYNC_SHA256"
+MW_SECRET = "clickhouse-maintenance-sync-credentials"
+MW_HYPERDX_SUFFIX = ", SELECT ON default.krateo_maintenance_windows"
+MW_DDL_SUFFIX = ", CREATE TABLE ON default.krateo_maintenance_windows"
+
+
+def _strip_maintenance_windows(old, new):
+    """0.1.109 (from any release with hyperdx). ClickHouse gains the user maintenance_sync and its password variable (Secret
+    clickhouse-maintenance-sync-credentials, key password_sha256_hex); hyperdx's ONE grants item gains SELECT on the windows table, and chart_ddl's
+    (when the old spec has the user) gains CREATE TABLE on it; nothing else of either user changes. The new variable rolls ClickHouse once."""
+    problems = []
+    for e in (new.get("containerTemplate") or {}).get("env") or []:
+        ref = ((e.get("valueFrom") or {}).get("secretKeyRef") or {})
+        if e.get("name") == MW_ENV and (ref.get("name"), ref.get("key")) != (MW_SECRET, "password_sha256_hex"):
+            problems.append(f"{MW_ENV} reads {ref.get('name')}/{ref.get('key')}, want {MW_SECRET}/password_sha256_hex")
+    _strip_env(old, new, [MW_ENV], problems)
+    users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    u = users.get("maintenance_sync")
+    if u is not None and not any(MW_ENV in p for p in problems):
+        if u.get("password_sha256_hex") != {"@from_env": MW_ENV} or u.get("profile") != "default":
+            problems.append(f"users.maintenance_sync password/profile is {json.dumps({k: u.get(k) for k in ('password_sha256_hex', 'profile')})}")
+        want = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"].get("maintenance_sync")
+        if u.get("grants") != want or not want or len(want) != 1:
+            problems.append(f"users.maintenance_sync.grants is {json.dumps(u.get('grants'))[:240]}, want the fixture's one item")
+        if set(u) - {"password_sha256_hex", "profile", "grants"}:
+            problems.append(f"users.maintenance_sync has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants'})}")
+    _strip_users(old, new, ["maintenance_sync"], problems)
+    old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    _appended_grants(old, new, "hyperdx", MW_HYPERDX_SUFFIX, problems)
+    if "chart_ddl" in old_users:
+        _appended_grants(old, new, "chart_ddl", MW_DDL_SUFFIX, problems)
+    return problems
+
+
 def _strip_ops_users(old, new):
     """0.1.57-0.1.64 (from before 0.1.48). Users chops, chlog-writer (env variables for both) and the passwordless
     exec_reader with its profile; portal_reader_snowplow's profile limits change value (same keys); snowplow_reader reads
@@ -1385,6 +1427,7 @@ CHANGES = {
     "usage-ddl-grant": ("clickhouse", _strip_usage_ddl_grant),
     "showback-alter-grant": ("clickhouse", _strip_showback_alter_grant),
     "audit-immutability": ("clickhouse", _strip_audit_immutability),
+    "maintenance-windows": ("clickhouse", _strip_maintenance_windows),
     "usage-collector": ("clickhouse", _strip_usage_collector),
     "ops-users": ("clickhouse", _strip_ops_users),
     "default-user": ("clickhouse", _strip_default_user),
@@ -1624,6 +1667,28 @@ def self_test():
         if grants:
             ai_users(n)["audit_sealer"]["grants"][0]["query"] += AUDIT_SEALER_SUFFIX
             ai_users(n)["audit_verifier"]["grants"][0]["query"] += AUDIT_VERIFIER_SUFFIX
+        fn(n)
+        return n
+    MW = ["maintenance-windows"]
+    mw_users = lambda n: n["settings"]["extraUsersConfig"]["users"]
+    mw_grants = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"]["maintenance_sync"]
+    HYPERDX_OLD = ("GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, "
+                   "SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit, SELECT ON system.data_skipping_indices")
+    mw_old = copy.deepcopy(ch47)
+    mw_users(mw_old).update({"hyperdx": {"password_sha256_hex": {"@from_env": "H"}, "profile": "hyperdx", "grants": [{"query": HYPERDX_OLD}]}})
+    mw_old_ddl = copy.deepcopy(mw_old)
+    mw_users(mw_old_ddl).update({"chart_ddl": {"password_sha256_hex": {"@from_env": "D"}, "profile": "default", "grants": [{"query": "GRANT CREATE DATABASE ON cmp.*"}]}})
+
+    def with_mw(fn=lambda n: None, base=None, env=True, user=True, grants=True):
+        n = copy.deepcopy(base or mw_old)
+        if env:
+            n["containerTemplate"]["env"].append({"name": MW_ENV, "valueFrom": {"secretKeyRef": {"name": MW_SECRET, "key": "password_sha256_hex"}}})
+        if user:
+            mw_users(n)["maintenance_sync"] = {"password_sha256_hex": {"@from_env": MW_ENV}, "profile": "default", "grants": copy.deepcopy(mw_grants)}
+        if grants:
+            mw_users(n)["hyperdx"]["grants"][0]["query"] += MW_HYPERDX_SUFFIX
+            if "chart_ddl" in mw_users(n):
+                mw_users(n)["chart_ddl"]["grants"][0]["query"] += MW_DDL_SUFFIX
         fn(n)
         return n
     # A release from 0.1.70-0.1.72: the explicit cache size and the mongod container's resources.
@@ -1920,6 +1985,26 @@ def self_test():
         ("audit-immutability: another user as well", "clickhouse", ai_old, with_ai(fn=lambda n: ai_users(n).update({"evil": {}})), AI, False),
         ("audit-immutability: an unrelated field changed", "clickhouse", ai_old, with_ai(fn=lambda n: n.update({"replicas": 2})), AI, False),
         ("audit-immutability: the old spec has no audit_sealer", "clickhouse", ch47, with_ai(base=ch47, grants=False), AI, False),
+        ("maintenance-windows: exactly its changes", "clickhouse", mw_old, with_mw(), MW, True),
+        ("maintenance-windows: with chart_ddl in the old spec", "clickhouse", mw_old_ddl, with_mw(base=mw_old_ddl), MW, True),
+        ("maintenance-windows: beside gateway-writer", "clickhouse", mw_old, with_gateway(with_mw()), MW + GW, True),
+        ("maintenance-windows: changed, not named", "clickhouse", mw_old, with_mw(), [], False),
+        ("maintenance-windows: named, no change", "clickhouse", mw_old, mw_old, MW, False),
+        ("maintenance-windows: the old spec already has it", "clickhouse", with_mw(), with_mw(), MW, False),
+        ("maintenance-windows: no env entry", "clickhouse", mw_old, with_mw(env=False), MW, False),
+        ("maintenance-windows: no user", "clickhouse", mw_old, with_mw(user=False), MW, False),
+        ("maintenance-windows: the env entry reads another Secret", "clickhouse", mw_old, with_mw(fn=lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "clickhouse-hyperdx-credentials"})), MW, False),
+        ("maintenance-windows: an inline hash instead of @from_env", "clickhouse", mw_old, with_mw(fn=lambda n: mw_users(n)["maintenance_sync"].update({"password_sha256_hex": "abc"})), MW, False),
+        ("maintenance-windows: a broader maintenance_sync statement (ALTER DELETE)", "clickhouse", mw_old, with_mw(fn=lambda n: mw_users(n)["maintenance_sync"]["grants"][0].update({"query": mw_grants[0]["query"] + ", ALTER DELETE ON default.krateo_maintenance_windows"})), MW, False),
+        ("maintenance-windows: a second maintenance_sync grants item", "clickhouse", mw_old, with_mw(fn=lambda n: mw_users(n)["maintenance_sync"]["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), MW, False),
+        ("maintenance-windows: hyperdx gains more than the one table", "clickhouse", mw_old, with_mw(fn=lambda n: mw_users(n)["hyperdx"]["grants"][0].update({"query": mw_users(n)["hyperdx"]["grants"][0]["query"] + ", SELECT ON default.otel_traces_trace_id_ts"})), MW, False),
+        ("maintenance-windows: hyperdx is not widened at all", "clickhouse", mw_old, with_mw(grants=False), MW, False),
+        ("maintenance-windows: chart_ddl is not widened", "clickhouse", mw_old_ddl, with_mw(base=mw_old_ddl, fn=lambda n: mw_users(n)["chart_ddl"]["grants"][0].update({"query": "GRANT CREATE DATABASE ON cmp.*"})), MW, False),
+        ("maintenance-windows: chart_ddl gains DROP TABLE", "clickhouse", mw_old_ddl, with_mw(base=mw_old_ddl, fn=lambda n: mw_users(n)["chart_ddl"]["grants"][0].update({"query": mw_users(n)["chart_ddl"]["grants"][0]["query"] + ", DROP TABLE ON default.krateo_maintenance_windows"})), MW, False),
+        ("maintenance-windows: hyperdx changed beyond its grants", "clickhouse", mw_old, with_mw(fn=lambda n: mw_users(n)["hyperdx"].update({"profile": "analyst"})), MW, False),
+        ("maintenance-windows: another user as well", "clickhouse", mw_old, with_mw(fn=lambda n: mw_users(n).update({"evil": {}})), MW, False),
+        ("maintenance-windows: an unrelated field changed", "clickhouse", mw_old, with_mw(fn=lambda n: n.update({"replicas": 2})), MW, False),
+        ("maintenance-windows: the old spec has no hyperdx", "clickhouse", ch47, with_mw(base=ch47, grants=False), MW, False),
         ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),

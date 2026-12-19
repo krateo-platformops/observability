@@ -27,6 +27,10 @@ reader that needs a different number changes that file rather than keeping its o
 | **Latency** | p50 / p95 bucket: API over all snowplow SERVER spans in scope, UI per interaction (`krateo.page.load`, `krateo.composition.open`, `krateo.form.submit`, `krateo.page.publish`) | span metrics: `traces.span.metrics.duration` (`otel_metrics_histogram`) | [`ops/slo-alert/sli-span-metrics.sql`](../ops/slo-alert/sli-span-metrics.sql) |
 | **Error-rate** | `ERROR`/`FATAL` structured log lines per namespace | `otel_logs` | [`ops/slo-alert/sli-queries.sql`](../ops/slo-alert/sli-queries.sql), SLI 3 |
 
+**Planned maintenance.** A declared downtime can be left out of availability, page-ready p95 and error rate: the statements `MAINTENANCE 1` to
+`3` at the end of the SLI file, the dashboard's maintenance tiles, and the manual recompute are in [maintenance-windows.md](maintenance-windows.md).
+The 30-day statements are not maintenance-aware.
+
 Availability and latency are **not** computed from `otel_traces` scans: those were a second
 definition (errors by `StatusCode` rather than `krateo.sli.error`, over a different span set from
 the one the alerts read) and are gone.

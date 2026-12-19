@@ -54,7 +54,8 @@ CH = f"mwsync-ch-{os.getpid()}"
 FAKE = f"mwsync-kube-{os.getpid()}"
 FAKE_BAD = f"mwsync-kube2-{os.getpid()}"
 ALIAS = "kube-api.test"
-PY_IMAGE = "python:3.12-alpine"
+# Pinned by digest (the multi-arch index): the fake Kubernetes API runs in it, and a tag moves.
+PY_IMAGE = "python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc"
 TABLE = "default.krateo_maintenance_windows"
 fails = 0
 
@@ -285,8 +286,8 @@ def run(work, ctr, ddl, grant_sql, sync_script):
     # control: a changed object IS written (the check above cannot pass because the script never writes)
     # ---- 4. a changed end
     print("== a changed end")
-    B2 = win("open-one", "uid-b", "2026-12-03T10:00:00Z", end="2026-12-03T12:00:00Z", settle="1h30m", created="2026-12-03T09:00:00Z")
-    scenario(items=[A, B2, C])
+    OPEN_CLOSED = win("open-one", "uid-b", "2026-12-03T10:00:00Z", end="2026-12-03T12:00:00Z", settle="1h30m", created="2026-12-03T09:00:00Z")
+    scenario(items=[A, OPEN_CLOSED, C])
     n_before = len(snapshot().splitlines())
     rc, logs, _ = sync()
     got = rows()
@@ -300,7 +301,7 @@ def run(work, ctr, ddl, grant_sql, sync_script):
 
     # ---- 5. a removed object
     print("== a removed object")
-    scenario(items=[A, B2])
+    scenario(items=[A, OPEN_CLOSED])
     rc, logs, _ = sync()
     got = rows()
     check(rc == 0 and got["uid-c"]["deleted"] is True and got["uid-c"]["name"] == "short" and got["uid-c"]["end"] == "2026-12-04 11:00:00.000"
@@ -309,13 +310,13 @@ def run(work, ctr, ddl, grant_sql, sync_script):
     check(any(l.get("marked_deleted") == 1 for l in logs), f"the log counts it ({logs})")
     rc, logs, _ = sync()
     check(rc == 0 and any("in sync" in l.get("msg", "") for l in logs), "the next identical pass is quiet again (a deleted window is not deleted twice)")
-    scenario(items=[A, B2, C])
+    scenario(items=[A, OPEN_CLOSED, C])
     rc, _, _ = sync()
     check(rc == 0 and rows()["uid-c"]["deleted"] is False, "a window whose latest row is deleted and that is present again is written live again")
 
     # ---- 6. a failed list changes nothing; an empty answered list marks deleted
     print("== a failed list changes nothing")
-    scenario(items=[A, B2, C])
+    scenario(items=[A, OPEN_CLOSED, C])
     sync()
     base = snapshot()
     base_rows = rows()
@@ -349,7 +350,7 @@ def run(work, ctr, ddl, grant_sql, sync_script):
     rc, logs, _ = sync()
     check(rc == 0 and snapshot() == "" and any("in sync" in l.get("msg", "") for l in logs), "no window and no row: exit 0, nothing written")
     # ---- 7. kind not served
-    scenario(items=[A, B2])
+    scenario(items=[A, OPEN_CLOSED])
     sync()
     base = snapshot()
     scenario(status=404)
@@ -373,7 +374,7 @@ def run(work, ctr, ddl, grant_sql, sync_script):
         "no uid": {**win("typo", "", "2026-12-05T10:00:00Z")},
     }
     for label, obj in bad.items():
-        scenario(items=[A, B2, obj])
+        scenario(items=[A, OPEN_CLOSED, obj])
         rc, logs, _ = sync()
         check(rc == 1 and snapshot() == base, f"{label}: exit 1 and the good objects of the same list are not written either")
     scenario(items=[A, win("fine", "uid-y", "2026-12-05T10:00:00Z", end="2026-12-05T11:00:00Z", settle="1.5m")])
