@@ -3,12 +3,12 @@ name: krateo-audit-worm
 description: >-
   Tamper-evidence (WORM) for the Krateo audit trail. Hash-chains the audit rows
   the OTel collector writes to ClickHouse (krateo_audit) into an append-only seal
-  chain, and continuously verifies it so any retroactive edit or delete is
-  detected.
+  chain, signs the newest seal with a key held outside the database and the cluster,
+  and continuously verifies both so any retroactive edit or delete is detected.
 type: application
 # No appVersion: this chart ships no first-party image. The seal/verify logic
-# lives in the chart's own ConfigMap and runs on the upstream ClickHouse client
-# image, so the chart version IS the logic version.
+# lives in the chart's own ConfigMap and runs on upstream images (the ClickHouse
+# client, the key service's CLI, OpenSSL), so the chart version IS the logic version.
 # 0.1.5: comments and a schema description only (#106), naming alert-provider-crd as the Alert CRD's
 # owner. Nothing rendered changes, so 0.1.4 stays pinned. A release refuses a published version
 # whose contents differ, even by a comment, so this version has to move.
@@ -36,7 +36,23 @@ type: application
 # dropped. No values change.
 # 0.1.13: adds the org.opencontainers.image.source annotation, which a consumer's release gate reads to learn who publishes this chart. Annotation only; no template, value or rendered object changes.
 # 0.1.14: both alerts carry a spec.severity (chain-not-ok Critical, verifier-silent High), which incidents copy. NEEDS alert-provider-crd 0.2.94 or later: an older CRD drops the field. tests/alerts_test.yaml fails an Alert without one.
-version: 0.1.14
+# 0.2.0: a SIGNED HEAD, OFF by default (checkpoint.enabled). The seals are a hash chain, so a signature over the newest seal attests every seal before it. On,
+# the seal pod signs the newest seal with a key in a key service (a Transit-compatible signing API; ECDSA P-256), not in the database or the cluster, so
+# someone who can rewrite the tables and rebuild the hash chain to match cannot produce a valid signature. The one piece of signer state is the head: one record
+# in the key service's key-value engine, written in ONE check-and-set write that already holds a signature checked against the pinned public key, so a stop at
+# any point leaves no trace and a wrong pin that is fixed later recovers by itself. The database holds a COPY of each head written (insert-only, repaired from the
+# key service by the next run); the signer reads it only to refuse once (copies but no record: head_missing), and the verifier ignores every row that does not
+# verify. The verifier always reads the key service itself (the verify role is required, by a render guard, as is a dedicated audience; not by schema
+# `required`): the head must verify against a pinned key and the chain must hold its seal; a head with no data (deleted, destroyed) is head_missing, never
+# empty; a rolled-back record is seen from copies that verify; seals above the head past window_end + lag + grace are stale_head (High), and a chain never
+# anchored is anchor_overdue (High); nothing reads sealed_at. Each step holds only the credentials its job needs; two new ServiceAccounts, no RBAC. Statuses:
+# see the README's one table. A key service that cannot be used leaves the seal Job green (warning line) and the verifier says signer_unavailable only when ITS
+# OWN read fails; the tamper-class reasons fail the Jobs. store_unreachable (ClickHouse down, at the first query or in the middle of a run) is its own status for
+# both Jobs, written without the database, with its own Alert. An install from before checkpoints gets ONE signed anchor over its newest seal, only if the
+# chain verifies. NEEDS krateo-observability 0.1.108 or later live first (the grants on the copy table; its signer-state grants are not used by this chart), and a
+# key, a policy, two roles and a head path in the key service (the README lists them). New values: images, workVolume, checkpoint (checkpoint.signer.transit.head
+# names the signed head), status, checkpointTable; activeDeadlineSeconds is 300. No `required` on a key the chart defaults: a sparse custom resource validates.
+version: 0.2.0
 keywords:
   - audit
   - worm
@@ -47,3 +63,5 @@ annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
     clickhouse/clickhouse-server:24.8.14.39-alpine
+    openbao/openbao:2.7.3
+    alpine/openssl:3.5.10

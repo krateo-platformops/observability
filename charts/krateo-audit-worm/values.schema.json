@@ -35,6 +35,7 @@
     "sourceTable": { "type": "string", "minLength": 1 },
     "wormTable": { "type": "string", "minLength": 1 },
     "sealTable": { "type": "string", "minLength": 1 },
+    "checkpointTable": { "type": "string", "minLength": 1 },
     "image": {
       "type": "object",
       "additionalProperties": false,
@@ -63,6 +64,231 @@
         "schedule": { "type": "string", "minLength": 1 },
         "credentialsSecret": { "type": "string", "minLength": 1 },
         "staleAfterSeconds": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "images": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "keyService": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tag": {
+              "type": "string",
+              "minLength": 1
+            },
+            "pullPolicy": {
+              "type": "string",
+              "enum": [
+                "Always",
+                "IfNotPresent",
+                "Never"
+              ]
+            }
+          }
+        },
+        "openssl": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tag": {
+              "type": "string",
+              "minLength": 1
+            },
+            "pullPolicy": {
+              "type": "string",
+              "enum": [
+                "Always",
+                "IfNotPresent",
+                "Never"
+              ]
+            }
+          }
+        }
+      },
+      "description": "The upstream images of the checkpoint steps (exact tags). Any image with the same commands can be substituted."
+    },
+    "workVolume": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sizeLimit": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Size limit of the in-memory volume the pod's steps share."
+        }
+      }
+    },
+    "checkpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Sign every seal. false (the default) is reported on the status line (checkpoints=off): the chain is unsigned and no key service is referenced."
+        },
+        "graceSeconds": {
+          "type": "integer",
+          "minimum": 60,
+          "description": "Seals newer than the signed head are pending until their window ended this long (plus seal.lagSeconds) ago; after that the head is stale_head."
+        },
+        "signer": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "source": {
+              "type": "string",
+              "enum": [
+                "transit"
+              ],
+              "description": "The one signer: a Transit-compatible signing API."
+            },
+            "timeoutSeconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 120
+            },
+            "transit": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "address": {
+                  "type": "string",
+                  "pattern": "^(https?://[^\\s]+)?$",
+                  "description": "https://host[:port] of the key service. Required when checkpoint.enabled (the render fails without it)."
+                },
+                "mountPath": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$"
+                },
+                "keyName": {
+                  "type": "string",
+                  "pattern": "^([a-z0-9._-]{1,64})?$",
+                  "description": "The ECDSA P-256 key in the Transit engine."
+                },
+                "namespace": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9._/-]*$"
+                },
+                "auth": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "mountPath": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$"
+                    },
+                    "sealRole": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9._-]*$"
+                    },
+                    "verifyRole": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9._-]*$"
+                    },
+                    "audience": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9._:/-]*$"
+                    }
+                  }
+                },
+                "tls": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "caConfigMapName": {
+                      "type": "string"
+                    },
+                    "caKey": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "serverName": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "head": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "mountPath": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$",
+                      "description": "The key-value (version 2) engine that holds the signed head."
+                    },
+                    "path": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$",
+                      "description": "The signed head's path in that engine; its own per install."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "publicKeys": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "keyId",
+              "pem"
+            ],
+            "properties": {
+              "keyId": {
+                "type": "string",
+                "pattern": "^[a-z0-9._-]{1,64}\\.v[0-9]+$",
+                "description": "<keyName>.v<N>, as the checkpoint names it."
+              },
+              "pem": {
+                "type": "string",
+                "pattern": "^-----BEGIN PUBLIC KEY-----",
+                "description": "The PEM public key of that key version."
+              },
+              "validUntil": {
+                "type": "string",
+                "format": "date-time",
+                "description": "A checkpoint signed with this key after this time is invalid."
+              }
+            }
+          }
+        }
+      }
+    },
+    "status": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "labels": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "database": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[A-Za-z0-9 ._:/-]*$",
+              "description": "A declared label, shown as given."
+            },
+            "keyService": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[A-Za-z0-9 ._:/-]*$",
+              "description": "A declared label, shown as given."
+            }
+          }
+        }
       }
     },
     "alerts": {
