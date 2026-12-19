@@ -154,7 +154,10 @@ def main():
     check(cm is not None and cm["metadata"]["labels"].get("hyperdx.io/dashboard") == "true"
           and list(cm["data"]) == ["cmp-performance-slos.json"], "one labelled dashboard ConfigMap in it, one .json key")
     rbac_kinds = ("Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding", "ServiceAccount")
-    rbac = sorted((d["kind"], d["metadata"].get("namespace", "")) for d in docs if d["kind"] in rbac_kinds)
+    # The maintenance-window sync (0.1.109, tests/maintenance-sync-docker.py) has its own ServiceAccount, ClusterRole and ClusterRoleBinding; this
+    # check is about the dashboard provisioner's confinement, so those three are named and left out of it.
+    sync = "krateo-observability-maintenance-sync"
+    rbac = sorted((d["kind"], d["metadata"].get("namespace", "")) for d in docs if d["kind"] in rbac_kinds and d["metadata"]["name"] != sync)
     check(rbac == [("Role", ns), ("RoleBinding", ns), ("ServiceAccount", "")] or
           rbac == [("Role", ns), ("RoleBinding", ns), ("ServiceAccount", "krateo-system")],
           f"RBAC objects: a Role and RoleBinding in {ns} only, one ServiceAccount, no ClusterRole(Binding), nothing in krateo-system ({rbac})")
@@ -200,8 +203,8 @@ def main():
           and d["metadata"]["name"] == "krateo-clickstack" for c in d["spec"]["template"]["spec"]["containers"] if c["name"] == "dashboard-watcher"]
     check(rc == 0 and wn == [ns], f"the renamed key cannot widen the scope: the legacy key wins (rendered={rc == 0}, watcher NAMESPACE {wn})")
     rc, off_docs, err = helm_template(chart, "clickstack.hyperdx.dashboards.enabled=false", "sloDashboard.enabled=false")
-    leftovers = sorted((d["kind"], d["metadata"]["name"]) for d in off_docs if d["kind"] in ("Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding", "Namespace")
-                       or d["metadata"]["name"] == "krateo-slo-dashboard")
+    leftovers = sorted((d["kind"], d["metadata"]["name"]) for d in off_docs if (d["kind"] in ("Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding", "Namespace")
+                                                                          and d["metadata"]["name"] != sync) or d["metadata"]["name"] == "krateo-slo-dashboard")
     off_pod = next(d for d in off_docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "krateo-clickstack")["spec"]["template"]["spec"]
     check(rc == 0 and not leftovers and [c["name"] for c in off_pod["containers"]] == ["app"],
           f"both off: no Namespace, ConfigMap, Role or RoleBinding, one container (the ServiceAccount stays: its own value) ({rc == 0}, {leftovers})")

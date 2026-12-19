@@ -392,7 +392,7 @@ def load(ch, db, tmvariant, windows, extra_calls=()):
     ch.q(logs, db)
     steps = yaml.safe_load(re.sub(r"\{\{.*?\}\}", "0", SCHEMA.read_text()))
     ddl_step = next(s for s in steps if s["name"] == "table-krateo_maintenance_windows")["query"]
-    ch.q(ddl_step.replace("`default`.", f"`{db}`."), db)
+    ch.q(ddl_step.replace("default.krateo_maintenance_windows", f"{db}.krateo_maintenance_windows"), db)
 
 
 def insert(ch, db, table, rows):

@@ -268,8 +268,8 @@ def main():
     _, startup_0 = render("--set", "global.otelDedup.window=0")
     z = [s for s in startup_0["scripts"] if "non_replicated_deduplication_window" in s["query"]]
     zl = [s for s in startup_0["scripts"] if s["query"].lstrip().startswith("CREATE TABLE")]
-    check(len(z) == 1 and "`otel_logs`" in z[0]["query"] and re.search(r"non_replicated_deduplication_window = 0$", z[0]["query"].strip()) and len(zl) == 3,
-          "render: window 0 renders no dedup ALTER and no collector table but otel_logs (created with window 0); the other two CREATE TABLEs are the billing targets")
+    check(len(z) == 1 and "`otel_logs`" in z[0]["query"] and re.search(r"non_replicated_deduplication_window = 0$", z[0]["query"].strip()) and len(zl) == 4,
+          "render: window 0 renders no dedup ALTER and no collector table but otel_logs (created with window 0); the other three CREATE TABLEs are the two billing targets and the maintenance windows table")
     check(sh("helm", "template", "t", str(ROOT / "charts/krateo-observability"), "--set", "global.otelDedup.window=-1").returncode != 0,
           "render: a negative window is refused by the schema")
     WINDOW = 30000

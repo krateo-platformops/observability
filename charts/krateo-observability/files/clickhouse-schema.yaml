@@ -395,7 +395,7 @@
 - name: table-krateo_maintenance_windows
   guard: "SELECT count() = 0 FROM system.tables WHERE database = 'default' AND name = 'krateo_maintenance_windows'"
   query: |
-    CREATE TABLE IF NOT EXISTS `default`.`krateo_maintenance_windows` (`name` String, `uid` String, `start` DateTime64(3, 'UTC'), `end` Nullable(DateTime64(3, 'UTC')), `settle_seconds` UInt32, `reason` String, `declared_at` DateTime64(3, 'UTC'), `declared_late` Bool, `deleted` Bool, `synced_at` DateTime64(3, 'UTC')) ENGINE = ReplacingMergeTree(synced_at) ORDER BY uid
+    CREATE TABLE IF NOT EXISTS default.krateo_maintenance_windows (`name` String, `uid` String, `start` DateTime64(3, 'UTC'), `end` Nullable(DateTime64(3, 'UTC')), `settle_seconds` UInt32, `reason` String, `declared_at` DateTime64(3, 'UTC'), `declared_late` Bool, `deleted` Bool, `synced_at` DateTime64(3, 'UTC')) ENGINE = ReplacingMergeTree(synced_at) ORDER BY uid
 
 # The billing views (docs/billing-views.md). A view is created when its source and target tables exist and it does not, and
 # changed in place (ALTER TABLE ... MODIFY QUERY, then MODIFY COMMENT) when its stored comment is not the marker of the
