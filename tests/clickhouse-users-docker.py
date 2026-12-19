@@ -130,7 +130,7 @@ USERS = {
                     {**d(*OTEL_TABLES, privs="SELECT, INSERT, CREATE TABLE"),
                      "default.otel_traces_trace_id_ts_mv": "CREATE VIEW"}),
     "hyperdx": ("CLICKHOUSE_USER_HYPERDX_SHA256", "clickhouse-hyperdx-credentials", "hyperdx",
-                {**d(*TELEMETRY6), "system.data_skipping_indices": "SELECT"}),
+                {**d(*TELEMETRY6, "krateo_maintenance_windows"), "system.data_skipping_indices": "SELECT"}),
     "slo_rollup": ("CLICKHOUSE_USER_SLO_ROLLUP_SHA256", "clickhouse-slo-rollup-credentials", "default",
                    {**d("otel_metrics_sum", "otel_metrics_histogram"),
                     "default.krateo_slo_daily": "SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL",
@@ -188,7 +188,11 @@ USERS = {
                    "showback.usage_records": "SELECT, INSERT, CREATE TABLE", "cmp.health_records": "SELECT, INSERT, CREATE TABLE",
                    **{v: "CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT" for v in
                       ("showback.mv_otel_usage_gauge", "showback.mv_otel_usage_sum", "cmp.mv_otel_health")},
+                   "default.krateo_maintenance_windows": "CREATE TABLE",
                    "`billing-mv-definer`": "SET DEFINER"}),
+    # The maintenance-window sync CronJob's user (0.1.109): SELECT and INSERT on the one table chart_ddl creates for it.
+    "maintenance_sync": ("CLICKHOUSE_USER_MAINTENANCE_SYNC_SHA256", "clickhouse-maintenance-sync-credentials", "default",
+                         {"default.krateo_maintenance_windows": "SELECT, INSERT"}),
 }
 # The platform's schema Job creates `cmp` (templates/clickhouse-schema.yaml); usage_collector never can. The billing views follow it (0.1.85);
 # tests/billing-views-docker.py holds their DDL. 0.1.83 adds the llm_usage database; the view in it is created by krateo-llm-usage-writer's initContainer.

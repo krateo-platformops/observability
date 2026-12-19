@@ -1,0 +1,134 @@
+{{- if and .Values.clickstack.clickhouse.enabled .Values.schemaApplier.enabled .Values.maintenanceSync.enabled }}
+{{- /*
+  The maintenance-window sync (0.1.109). An administrator declares planned downtime as a cluster-scoped MaintenanceWindow object
+  (observability.krateo.io/v1alpha1, shipped by the alert-provider-crds chart). The SLO statements that leave maintenance out
+  (files/sli-span-metrics.sql, "MAINTENANCE-AWARE STATEMENTS") read the windows from ClickHouse, so this CronJob copies them there:
+  a FULL-STATE sync every maintenanceSync.schedule, upserting every object present and marking deleted every stored window that is
+  gone (files/maintenance-sync.sh has the rules, among them: a failed list changes nothing, and a cluster that does not serve the
+  kind is a healthy no-op).
+
+    CronJob              runs the script on the ClickHouse server image the schema Job runs (no new image), as the ClickHouse user
+                         maintenance_sync (SELECT, INSERT on krateo_maintenance_windows; the table is made by the schema applier).
+    ServiceAccount, ClusterRole, ClusterRoleBinding
+                         `list` on maintenancewindows.observability.krateo.io, and nothing else.
+
+  Nothing here depends on the kind existing: the ClusterRole names a resource the API may not serve, which RBAC allows.
+*/}}
+{{- $spec := .Values.clickstack.clickhouse.cluster.spec }}
+{{- $img := default (dict) (dig "containerTemplate" "image" (dict) $spec) }}
+{{- $image := printf "%s:%s" (default "docker.io/clickhouse/clickhouse-server" $img.repository) (toString (required "clickstack.clickhouse.cluster.spec.containerTemplate.image.tag must be set: the sync job runs clickhouse-client from the server image" $img.tag)) }}
+{{- $host := printf "%s-clickhouse-headless.%s.svc" (include "clickstack.clickhouse.fullname" (dict "Values" .Values.clickstack "Chart" (dict "Name" "clickstack") "Release" .Release)) .Release.Namespace }}
+{{- $name := "krateo-observability-maintenance-sync" }}
+{{- $labels := dict "app.kubernetes.io/managed-by" .Release.Service "app.kubernetes.io/component" "maintenance-sync" "app.kubernetes.io/part-of" "krateo-observability-stack" }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+rules:
+  - apiGroups: ["observability.krateo.io"]
+    resources: ["maintenancewindows"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+data:
+  sync.sh: {{ .Files.Get "files/maintenance-sync.sh" | toJson }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+spec:
+  schedule: {{ .Values.maintenanceSync.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: {{ .Values.maintenanceSync.activeDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            {{- toYaml $labels | nindent 12 }}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: {{ $name }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 101
+            runAsGroup: 101
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: sync
+              image: {{ $image | quote }}
+              command: ["sh", "/scripts/sync.sh"]
+              env:
+                - name: CH_HOST
+                  value: {{ $host | quote }}
+                - name: CH_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: clickhouse-maintenance-sync-credentials
+                      key: username
+                - name: CLICKHOUSE_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: clickhouse-maintenance-sync-credentials
+                      key: password
+                - name: KUBE_API
+                  value: {{ .Values.maintenanceSync.kubeApi | quote }}
+                - name: WORK
+                  value: /work
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                {{- toYaml .Values.maintenanceSync.resources | nindent 16 }}
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: work
+                  mountPath: /work
+          volumes:
+            - name: scripts
+              configMap:
+                name: {{ $name }}
+            - name: work
+              emptyDir:
+                sizeLimit: 64Mi
+{{- end }}
