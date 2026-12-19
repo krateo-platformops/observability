@@ -7,6 +7,7 @@ set:
   checkpoint.signer.transit.keyName: audit-checkpoint
   checkpoint.signer.transit.auth.sealRole: seal
   checkpoint.signer.transit.auth.verifyRole: verify
+  checkpoint.signer.transit.auth.audience: audit-worm
 tests:
   - it: renders exactly seven Alerts
     asserts:
@@ -96,11 +97,11 @@ tests:
         documentIndex: 4
       - matchRegex:
           path: metadata.name
-          pattern: -checkpoint-late$
+          pattern: -head-stale$
         documentIndex: 5
       - equal:
           path: spec.severity
-          value: Medium
+          value: High
         documentIndex: 5
   - it: renders nothing when alerts.enabled is false
     set:
@@ -118,12 +119,22 @@ tests:
     asserts:
       - matchRegex:
           path: spec.where
-          pattern: "krateo-audit-sealer.*head_detached.*checkpoint_removed.*head_missing.*anchor_refused.*backfill_refused"
+          pattern: "krateo-audit-sealer.*head_detached.*head_regression.*head_missing.*sign_refused.*signature_invalid"
         documentIndex: 2
       - notMatchRegex:
           path: spec.where
           pattern: "head_race"
         documentIndex: 2
+      - matchRegex:
+          path: spec.where
+          pattern: "krateo-audit-verifier.*checkpoint_invalid.*checkpoint_mismatch.*checkpoint_key_changed.*head_regression.*head_missing.*head_detached"
+        documentIndex: 2
+  - it: the head-stale Alert is High and reads the verifier's two not-tamper statuses
+    asserts:
+      - matchRegex:
+          path: spec.where
+          pattern: "IN \\('stale_head', 'anchor_overdue'\\)$"
+        documentIndex: 5
   - it: the signer Alert is the verifier's own read and never mentions tampering as the cause
     asserts:
       - matchRegex:

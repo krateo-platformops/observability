@@ -30,7 +30,7 @@ def check(ok, what, detail=""):
 
 
 ON = ["--set", "checkpoint.enabled=true", "--set", "checkpoint.signer.transit.address=https://key-service.example:8200", "--set", "checkpoint.signer.transit.keyName=audit-checkpoint",
-      "--set", "checkpoint.signer.transit.auth.sealRole=seal", "--set", "checkpoint.signer.transit.auth.verifyRole=verify"]
+      "--set", "checkpoint.signer.transit.auth.sealRole=seal", "--set", "checkpoint.signer.transit.auth.verifyRole=verify", "--set", "checkpoint.signer.transit.auth.audience=audit-worm"]
 
 
 def render(*args, on=True):
@@ -88,18 +88,16 @@ def violations(pod, expect):
     return bad
 
 
-ROUNDS = VALUES["checkpoint"]["batchSeals"]
-SEAL = {"keyinfo": (KEY_IMAGE, "token"), "seal": (CH_IMAGE, "db"), "finish": (CH_IMAGE, "db")}
-for _r in range(1, ROUNDS + 1):
-    SEAL.update({f"sign-{_r}": (KEY_IMAGE, "token"), f"check-{_r}": (SSL_IMAGE, "none"), f"store-{_r}": (CH_IMAGE, "db"), f"commit-{_r}": (KEY_IMAGE, "token")})
+SEAL = {"keyinfo": (KEY_IMAGE, "token"), "seal": (CH_IMAGE, "db"), "sign": (KEY_IMAGE, "token"), "check": (SSL_IMAGE, "none"), "put": (KEY_IMAGE, "token"),
+        "copy": (CH_IMAGE, "db"), "finish": (CH_IMAGE, "db")}
 VERIFY = {"dump": (CH_IMAGE, "db"), "crosscheck": (KEY_IMAGE, "token"), "sig": (SSL_IMAGE, "none"), "verify": (CH_IMAGE, "db")}
 
 print("== checkpoints on ==")
 docs = render()
 seal, verify = pod_of(docs, "seal"), pod_of(docs, "verify")
-want_init = ["keyinfo", "seal"] + [f"{s_}-{r}" for r in range(1, ROUNDS + 1) for s_ in ("sign", "check", "store", "commit")]
+want_init = ["keyinfo", "seal", "sign", "check", "put", "copy"]
 check([c["name"] for c in seal["initContainers"]] == want_init and [c["name"] for c in seal["containers"]] == ["finish"],
-      f"seal pod: keyinfo, seal, then sign, check, store, commit once per seal ({ROUNDS} rounds), then finish, in that order")
+      "seal pod: keyinfo, seal, sign, check, put, copy, then finish, in that order")
 check(not violations(seal, SEAL), "seal pod: every step holds only what it needs", violations(seal, SEAL))
 check(not violations(verify, VERIFY), "verify pod: dump, crosscheck (the token only), sig, verify", violations(verify, VERIFY))
 check([c["name"] for c in verify["initContainers"]] == ["dump", "crosscheck", "sig"], "verify pod: dump, crosscheck, sig, then verify: the verifier always reads the key service itself")
@@ -145,7 +143,8 @@ check(any(d["kind"] == "Alert" and d["metadata"]["name"].endswith("store-unreach
 print("== the render guards (not schema required: a sparse resource validates) ==")
 for key, args in (("checkpoint.signer.transit.address", ["--set", "checkpoint.signer.transit.address="]), ("checkpoint.signer.transit.keyName", ["--set", "checkpoint.signer.transit.keyName="]),
                   ("checkpoint.signer.transit.auth.sealRole", ["--set", "checkpoint.signer.transit.auth.sealRole="]),
-                  ("checkpoint.signer.transit.auth.verifyRole", ["--set", "checkpoint.signer.transit.auth.verifyRole="])):
+                  ("checkpoint.signer.transit.auth.verifyRole", ["--set", "checkpoint.signer.transit.auth.verifyRole="]),
+                  ("checkpoint.signer.transit.auth.audience", ["--set", "checkpoint.signer.transit.auth.audience="])):
     failed, err = render_fails(*args)
     check(failed and key in err, f"enabled with {key} empty: the render fails and names it", err[-200:])
 failed, err = render_fails("--set", "checkpoint.signer.transit.address=https://k.example")
@@ -175,16 +174,16 @@ def add_mount(cname):
     return f
 
 
-plant("a database credential in the signing step", add_env("sign-1", {"name": "CH_PASSWORD", "valueFrom": {"secretKeyRef": {"name": "x", "key": "y"}}}), "sign-1: a token step")
+plant("a database credential in the signing step", add_env("sign", {"name": "CH_PASSWORD", "valueFrom": {"secretKeyRef": {"name": "x", "key": "y"}}}), "sign: a token step")
 plant("the token in the sealing step", add_mount("seal"), "seal: a database step")
-plant("the token in the storing step", add_mount("store-1"), "store-1: a database step")
-plant("a key-service setting in the storing step", add_env("store-1", {"name": "BAO_ADDR", "value": "x"}), "store-1: a database step")
-plant("a credential in the OpenSSL step", add_env("check-1", {"name": "CH_USER", "value": "x"}), "check-1: a step that holds nothing")
-plant("the token in the OpenSSL step", add_mount("check-1"), "check-1: a step that holds nothing")
-plant("an envFrom Secret in the OpenSSL step", lambda p: p["initContainers"][3].update({"envFrom": [{"secretRef": {"name": "x"}}]}), "check-1: envFrom")
+plant("the token in the copying step", add_mount("copy"), "copy: a database step")
+plant("a key-service setting in the copying step", add_env("copy", {"name": "BAO_ADDR", "value": "x"}), "copy: a database step")
+plant("a credential in the OpenSSL step", add_env("check", {"name": "CH_USER", "value": "x"}), "check: a step that holds nothing")
+plant("the token in the OpenSSL step", add_mount("check"), "check: a step that holds nothing")
+plant("an envFrom Secret in the OpenSSL step", lambda p: p["initContainers"][3].update({"envFrom": [{"secretRef": {"name": "x"}}]}), "check: envFrom")
 plant("a Secret volume in the pod", lambda p: p["volumes"].append({"name": "s", "secret": {"secretName": "x"}}), "Secret volumes")
 plant("a writable root in a step", lambda p: p["initContainers"][0]["securityContext"].update({"readOnlyRootFilesystem": False}), "keyinfo: not read-only")
-plant("a step in the wrong image", lambda p: p["initContainers"][3].update({"image": CH_IMAGE}), "check-1: image")
+plant("a step in the wrong image", lambda p: p["initContainers"][3].update({"image": CH_IMAGE}), "check: image")
 
 print(f"{fails} failed")
 sys.exit(1 if fails else 0)

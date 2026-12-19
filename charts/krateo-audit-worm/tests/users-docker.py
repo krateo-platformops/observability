@@ -128,7 +128,7 @@ with tempfile.TemporaryDirectory() as tmp:
         # this process's uid: nothing in it is owned by a uid the host process cannot chmod, read or remove (on Linux a root-written directory
         # is not, and a test that passes only where Docker maps ownership, as Docker Desktop does, is not a test).
         work = tmp / "work"
-        for d in ("", "in", "out", "ok", "unpinned", "bad", "stored", "presigned"):
+        for d in ("",):
             (work / d).mkdir(exist_ok=True)
             (work / d).chmod(0o777)
 
@@ -138,28 +138,24 @@ with tempfile.TemporaryDirectory() as tmp:
                    *[x for k, v in env.items() for x in ("-e", f"{k}={v}")], CLIENT, f"/scripts/{name}.sh", check=False)
             return r.returncode, r.stdout + r.stderr
 
-        cp = dict(CP_ENABLED="1", CP_GRACE_SECONDS="3600", CP_BATCH="100")
+        cp = dict(CP_ENABLED="1", CP_GRACE_SECONDS="3600")
         rc, o = step("seal", "audit_sealer", "sealer", **cp)
         check(rc == 0 and "creating krateo_audit_checkpoint" in o,
               "audit_sealer creates the checkpoint table after sealing", o[-300:])
         check(ch("SELECT arrayStringConcat(arraySort(groupArray(name)), ',') FROM system.tables WHERE database = 'default' AND name LIKE 'krateo_audit%'")
               == "krateo_audit,krateo_audit_checkpoint,krateo_audit_seal,krateo_audit_worm,krateo_audit_worm_mv", "the new table exists, and no signer-state table")
-        # a checkpoint as the steps before `store` leave it (the signature is not checked here: the grants are what this proves)
+        # a signed head as the steps before `copy` leave it (the signature is not checked here: the grants are what this proves)
         fingerprint = "0123456789abcdef"
-        msg = "krateo-audit-checkpoint/v1\nalg=ecdsa-p256-sha256\nkind=live\nkey" + "_id=k.v1\nkey" + "_fp=" + fingerprint + "\nseq=1\n"
-        (work / "in" / "1.msg").write_text(msg + "signed_at_ns=1700000000000000000\nprev_checkpoint_sha256=" + "0" * 64 + "\n")
-        (work / "out" / "1.sig").write_text("vault:v1:AAAA")
-        (work / "ok" / "1").write_text("")
-        (work / "plan.tsv").write_text("1\tlive\n")
-        cp["ROUND"] = "1"
-        rc, o = step("store", "audit_verifier", "verifier", **cp)
-        check(rc != 0, "CONTROL the store step as audit_verifier is refused (it cannot write)", o[-200:])
-        rc, o = step("store", "audit_sealer", "sealer", **cp)
-        check(rc == 0 and ch("SELECT count() FROM krateo_audit_checkpoint") == "1", "audit_sealer stores a checkpoint", o[-300:])
+        msg = ("krateo-audit-head/v1\nalg=ecdsa-p256-sha256\nkind=head\nkey" + "_id=k.v1\nkey" + "_fp=" + fingerprint + "\nseq=1\nsigned_at_ns=1700000000000000000\n"
+               "prev_head_seq=0\nprev_head_sha256=" + "0" * 64 + "\n")
+        (work / "head.msg").write_text(msg)
+        (work / "head.sig").write_text("vault:v1:AAAA")
+        rc, o = step("copy", "audit_verifier", "verifier", **cp)
+        check(rc != 0, "CONTROL the copy step as audit_verifier is refused (it cannot write)", o[-200:])
+        rc, o = step("copy", "audit_sealer", "sealer", **cp)
+        check(rc == 0 and ch("SELECT count() FROM krateo_audit_checkpoint") == "1", "audit_sealer copies a signed head", o[-300:])
         rc, o = step("dump", "audit_verifier", "verifier", **cp)
-        check(rc == 0 and "dump: 1 checkpoints" in o, "audit_verifier reads the checkpoints and the seals it rebuilds their messages from", o[-300:])
-        rc, o = step("dump", "audit_sealer", "sealer", **cp)
-        check(rc == 0, "audit_sealer reads them too (it needs them to know what is owed)", o[-200:])
+        check(rc == 0 and "dump: 1 copies" in o, "audit_verifier reads the copies and the seals it rebuilds their messages from", o[-300:])
         # What each must NOT be able to do.
         for u, pw, q in (("audit_sealer", "sealer", "ALTER TABLE krateo_audit_seal DELETE WHERE 1"), ("audit_sealer", "sealer", "TRUNCATE TABLE krateo_audit_worm"),
                          ("audit_sealer", "sealer", "DROP TABLE krateo_audit_seal"), ("audit_sealer", "sealer", "INSERT INTO krateo_audit (Body) VALUES ('x')"),

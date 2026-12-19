@@ -18,7 +18,7 @@
 #      chart's REAL seal and verify pods logging in with their own projected service-account token. The seal pod signs and the verifier
 #      checks the signature against the pinned public key; then a role bound to another service account, a token for another audience
 #      and a role whose policy cannot sign are each refused, the seal still happens, and the Job fails with the reason the preflight reports
-#      (auth_failed, auth_failed, policy_denied naming the sign path); with the role back, the owed checkpoints are signed.
+#      (auth_failed, auth_failed, policy_denied naming the sign path); with the role back, the newest seal is signed.
 set -uo pipefail
 CHART="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 : "${KUBECONFIG:?point KUBECONFIG at a disposable kind cluster}"
@@ -188,26 +188,26 @@ helm upgrade --install $REL "$CHART" -n $NS --wait \
   --set checkpoint.publicKeys[0].keyId=$KEYN.v1 --set-file checkpoint.publicKeys[0].pem="$W/key1.pem" >/dev/null 2>"$W/h.err" \
   && pass "chart upgraded with checkpoints on" || { fail "chart upgrade"; cat "$W/h.err"; exit 1; }
 for cj in seal verify; do k patch cronjob "$REL-$cj" -p '{"spec":{"suspend":true}}' >/dev/null; done
-expect "$(run seal e-s1 | cut -d' ' -f1)" "Complete" "first seal on a fresh chain: the pod logs in, signs, checks and stores"
-expect "$(CH "SELECT arrayStringConcat(groupArray(kind), ',') FROM krateo_audit_checkpoint")" "anchor" "ONE anchor over the head seal"
+expect "$(run seal e-s1 | cut -d' ' -f1)" "Complete" "first seal on a fresh chain: the pod logs in, signs, checks and writes the head"
+expect "$(CH "SELECT arrayStringConcat(groupArray(kind), ',') FROM krateo_audit_checkpoint")" "anchor" "ONE anchor over the newest seal"
 insert 3; sleep 8
 expect "$(run seal e-s2 | cut -d' ' -f1)" "Complete" "second seal"
-expect "$(CH "SELECT arrayStringConcat(groupArray(kind), ',') FROM (SELECT kind FROM krateo_audit_checkpoint ORDER BY seal_seq)")" "anchor,live" "the second seal has a live checkpoint"
+expect "$(CH "SELECT arrayStringConcat(groupArray(kind), ',') FROM (SELECT kind FROM krateo_audit_checkpoint ORDER BY seal_seq)")" "anchor,head" "the second seal has a head, copied"
 expect "$(CH "SELECT key_id FROM krateo_audit_checkpoint ORDER BY seal_seq DESC LIMIT 1")" "$KEYN.v1" "it names the key version"
 expect "$(k logs job/e-s2 -c keyinfo 2>/dev/null | grep -c 'keyinfo: ok')" "1" "the key step logged in with the projected token (ok)"
-expect "$(run verify e-v1)" "Complete ok" "verify: ok with the checkpoints checked against the pinned key"
-expect "$(attr e-v1 checkpoint.signed)" "yes" "the status line says the checkpoints are signed"
+expect "$(run verify e-v1)" "Complete ok" "verify: ok with the head checked against the pinned key"
+expect "$(attr e-v1 checkpoint.signed)" "yes" "the status line says the chain is signed"
 expect "$(attr e-v1 checkpoint.head_key_id)" "$KEYN.v1" "and which key"
 # A signature check done by the cluster's own OpenSSL, from the pinned public key and the stored message and signature: the offline path.
-CH "SELECT message FROM krateo_audit_checkpoint WHERE seal_seq = 2 FORMAT RawBLOB" > "$W/m2" 2>/dev/null
-CH "SELECT replaceRegexpOne(signature, '^vault:v[0-9]+:', '') FROM krateo_audit_checkpoint WHERE seal_seq = 2" | { base64 -d 2>/dev/null || base64 -D; } > "$W/s2.der"
+CH "SELECT message FROM krateo_audit_checkpoint WHERE seal_seq = (SELECT max(seal_seq) FROM krateo_audit_checkpoint) FORMAT RawBLOB" > "$W/m2" 2>/dev/null
+CH "SELECT replaceRegexpOne(signature, '^vault:v[0-9]+:', '') FROM krateo_audit_checkpoint WHERE seal_seq = (SELECT max(seal_seq) FROM krateo_audit_checkpoint)" | { base64 -d 2>/dev/null || base64 -D; } > "$W/s2.der"
 if command -v openssl >/dev/null && openssl dgst -sha256 -verify "$W/key1.pem" -signature "$W/s2.der" "$W/m2" >/dev/null 2>&1; then pass "the stored signature verifies offline with openssl and the public key"; else
   echo "      (host openssl could not verify; skipped: the pod's own check step is the proof above)"; fi
 
 refuse() { # refuse <label> <seal job name> <want reason>
   insert 2; sleep 8
   local n0; n0=$(CH "SELECT count() FROM krateo_audit_seal")
-  expect "$(run seal "$2" | cut -d' ' -f1)" "Complete" "$1: the Job does not fail (the seal committed; the checkpoint is owed and reported, not an alarm)"
+  expect "$(run seal "$2" | cut -d' ' -f1)" "Complete" "$1: the Job does not fail (the seal committed; the verifier reads the key service itself and reports, not an alarm)"
   expect "$(CH "SELECT count() > $n0 FROM krateo_audit_seal")" "1" "$1: the seal still happened (a failed key step never blocks it)"
   expect "$(k logs job/$2 -c keyinfo 2>/dev/null | grep -c "keyinfo: $3")" "1" "$1: the preflight's reason is $3"
 }
@@ -222,16 +222,15 @@ EOF
 role audit-seal $REL-seal $AUD audit-nosign
 refuse "a policy that cannot sign" e-s5 policy_denied
 expect "$(k logs job/e-s5 -c keyinfo 2>/dev/null | grep -c "transit/sign/$KEYN")" "1" "the log names the path that lacks the capability"
-expect "$(CH "SELECT count() FROM krateo_audit_checkpoint WHERE signature = '' OR kind NOT IN ('anchor', 'live', 'late')")" "0" "CONTROL nothing was signed with less than the documented role"
-echo "      waiting 65s for the owed seals to pass checkpoint.graceSeconds (60)…"
+expect "$(CH "SELECT count() FROM krateo_audit_checkpoint WHERE signature = '' OR kind NOT IN ('anchor', 'head')")" "0" "CONTROL nothing was signed with less than the documented role"
+echo "      waiting 65s for the unsigned seals to pass checkpoint.graceSeconds (60)…"
 sleep 65
-expect "$(run verify e-v2)" "Failed checkpoint_missing" "verify: the seals the signer could not sign are checkpoint_missing once past their window and the grace (the verifier read the key service itself)"
-expect "$(attr e-v2 checkpoint.owed | grep -c '^[1-9]')" "1" "the line counts the owed seals"
+expect "$(run verify e-v2)" "Failed stale_head" "verify: the head is stale_head once the seals above it are past their window and the grace (the verifier read the key service itself)"
+expect "$(attr e-v2 checkpoint.behind | grep -c '^[1-9]')" "1" "the line counts the seals behind the head"
 role audit-seal $REL-seal $AUD audit-sign
 insert 1; sleep 8
 expect "$(run seal e-s6 | cut -d' ' -f1)" "Complete" "the documented role back: the seal pod passes"
-expect "$(CH "SELECT count() FROM krateo_audit_seal WHERE seal_seq > 1 AND seal_seq NOT IN (SELECT seal_seq FROM krateo_audit_checkpoint)")" "0" "every owed checkpoint was signed"
-expect "$(CH "SELECT countIf(kind = 'late') > 0 FROM krateo_audit_checkpoint")" "1" "the back-filled ones are marked late"
+expect "$(CH "SELECT max(seal_seq) FROM krateo_audit_seal")" "$(CH "SELECT max(seal_seq) FROM krateo_audit_checkpoint")" "the newest seal is signed (one head over it; the seals below are attested by the chain)"
 expect "$(run verify e-v3)" "Complete ok" "verify: ok again"
 
 # The signed head: the key service remembers what was signed, so a database that says "unsigned" is not believed.
@@ -247,12 +246,11 @@ role audit-seal $REL-seal $AUD audit-sign
 CH "CREATE TABLE cp_keep AS krateo_audit_checkpoint"; CH "INSERT INTO cp_keep SELECT * FROM krateo_audit_checkpoint"
 CH "TRUNCATE TABLE krateo_audit_checkpoint"
 insert 1; sleep 8
-expect "$(run seal e-s8 | cut -d' ' -f1)" "Failed" "the checkpoint table truncated: the seal Job fails"
-expect "$(k logs job/e-s8 2>/dev/null | grep -c "finish: checkpoint_removed")" "1" "the reason is checkpoint_removed"
-expect "$(CH "SELECT count() FROM krateo_audit_checkpoint")" "0" "NOTHING was signed and no anchor was written over the empty table"
+expect "$(run seal e-s8 | cut -d' ' -f1)" "Complete" "the copies deleted: the seal Job passes (the key service's head is what is trusted)"
+expect "$(run verify e-v4)" "Complete ok" "verify: ok with no copy in the database"
 CH "TRUNCATE TABLE krateo_audit_checkpoint"; CH "INSERT INTO krateo_audit_checkpoint SELECT * FROM cp_keep"; CH "DROP TABLE cp_keep"
 sleep 3; insert 1; sleep 8
-expect "$(run seal e-s9 | cut -d' ' -f1)" "Complete" "the checkpoints restored: signing resumes"
+expect "$(run seal e-s9 | cut -d' ' -f1)" "Complete" "the copies restored: signing resumes"
 
 echo
 [ "$FAILS" -gt 0 ] && { echo "$FAILS check(s) failed"; exit 1; }
