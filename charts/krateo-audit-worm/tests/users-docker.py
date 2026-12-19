@@ -60,8 +60,14 @@ with tempfile.TemporaryDirectory() as tmp:
 
     check(secret_of("seal") == {"clickhouse-audit-sealer-credentials"}, "the sealer reads audit_sealer's Secret", secret_of("seal"))
     check(secret_of("verify") == {"clickhouse-audit-verifier-credentials"}, "the verifier reads audit_verifier's Secret", secret_of("verify"))
-    one = sh("helm", "template", "t", str(CHART), "--set", "clickhouse.credentialsSecret.name=mine").stdout
-    check(one.count('name: "mine"') == 8 and "clickhouse-audit-" not in one, "a named clickhouse.credentialsSecret overrides both jobs", one.count("mine"))
+    ON = ["--set", "checkpoint.enabled=true", "--set", "checkpoint.signer.transit.address=https://key-service.example:8200", "--set", "checkpoint.signer.transit.keyName=audit-checkpoint",
+          "--set", "checkpoint.signer.transit.auth.sealRole=seal", "--set", "checkpoint.signer.transit.auth.verifyRole=verify"]
+    for label, extra in (("checkpoints off", []), ("checkpoints on", ON)):
+        one = sh("helm", "template", "t", str(CHART), "--set", "clickhouse.credentialsSecret.name=mine", *extra).stdout
+        pods = [d["spec"]["jobTemplate"]["spec"]["template"]["spec"] for d in yaml.safe_load_all(one) if d and d["kind"] == "CronJob"]
+        db_secrets = {e["valueFrom"]["secretKeyRef"]["name"] for pod in pods for c in pod.get("initContainers", []) + pod["containers"] for e in c.get("env", [])
+                      if e["name"] in ("CH_USER", "CH_PASSWORD") and "valueFrom" in e}
+        check(len(pods) == 2 and db_secrets == {"mine"} and "clickhouse-audit-" not in one, f"a named clickhouse.credentialsSecret overrides both jobs, every database step ({label})", db_secrets)
     users = {"audit_sealer": "sealer", "audit_verifier": "verifier"}
     (tmp / "users.yaml").write_text(yaml.safe_dump({
         "profiles": {p: PROFILES[p] for p in {USERS[u]["profile"] for u in users} if p in PROFILES},

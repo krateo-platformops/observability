@@ -319,6 +319,8 @@ to anchor.
   They can still rewrite seals **above** the committed head and its pending intent (never signed: the chain cannot know they were different), delete or
   rewrite rows before they are sealed, and make the signer refuse by emptying what it needs (the seal Job then fails with the reason; the verifier says
   `head_regression`, `head_detached` or `checkpoint_removed`).
+  One status still reads a time they can write: `stale` (the newest `sealed_at`, from 0.1.x). A writer who bumps it hides a stopped sealer from `stale` only;
+  `unsealed` (rows past the last `window_end`, which is inside the hash chain, and older than `verify.staleAfterSeconds`) still fires. No checkpoint status reads it.
 - **Whoever controls the key service** can sign anything, rewrite or delete the signed head, and trim old key versions. **Whoever can edit the pinned-keys
   ConfigMap**, or the CronJobs and their scripts, can make the verifier trust a key of their own, or read a head that is not there. Neither is a database writer.
 - **The head itself.** The head is one record in one place. If it is lost or rolled back, the chart refuses to sign until an operator restores it by hand, after
