@@ -470,11 +470,13 @@ with tempfile.TemporaryDirectory() as tmp:
             "SELECT 77, 'head', key_id, key_fp, now64(9) + INTERVAL 3650 DAY, 0, prev_digest, message, signature FROM krateo_audit_checkpoint WHERE seal_seq = {a}",
             "SELECT seal_seq + 1, kind, key_id, key_fp, signed_at, prev_seq, prev_digest, message, signature FROM krateo_audit_checkpoint WHERE seal_seq = {a}",
         ]
+        base = ncopies()
         for j in junk:
             q("INSERT INTO krateo_audit_checkpoint " + j.format(a=anchor_seq))
-        check(ncopies() >= 2 + len(junk), "(setup) junk and forged rows are in the copy table: a path, a tab, a bad signature, a made-up key, a genuine message at another seal", ncopies())
+        planted = ncopies() - base
+        check(planted >= len(junk), "(setup) junk and forged rows are in the copy table: a path, a tab, a bad signature, a made-up key, a genuine message at another seal", (planted, len(junk)))
         out, a = verify_pod()
-        check(out["rc"] == 0 and st(a) == "ok" and int(a.get("krateo.audit.checkpoint.copies_ignored", "0")) >= len(junk),
+        check(out["rc"] == 0 and st(a) == "ok" and int(a.get("krateo.audit.checkpoint.copies_ignored", "0")) >= planted,
               "junk and forged copies change no status: ok, and they are counted as ignored", (out["rc"], st(a), a.get("krateo.audit.checkpoint.copies_ignored"), DIAG[0]))
         p = seal_pod(lag="3600")
         check(p["rc"] == 0, "the signer does not read the copies to decide anything: it is not wedged by them", txt(p)[-300:])
