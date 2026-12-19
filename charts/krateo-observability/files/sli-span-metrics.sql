@@ -507,3 +507,375 @@ WHERE ServiceName = 'krateo-frontend'
   AND Timestamp >= {start:DateTime64(9)} AND Timestamp < {end:DateTime64(9)}
 GROUP BY ts, SpanName
 ORDER BY ts, SpanName;
+
+-- ##### MAINTENANCE-AWARE STATEMENTS #######################################################
+-- Planned maintenance windows (docs/maintenance-windows.md). An administrator declares a window as
+-- a MaintenanceWindow object; the sync job of charts/krateo-observability keeps the declared
+-- windows in krateo_maintenance_windows, and the statements below leave the time inside them out.
+-- Nothing above this line changed: the statements above count every point, windows or not, and
+-- the 30-day statements (over krateo_slo_daily) are NOT maintenance-aware in this version.
+--
+-- THE RULE, in every statement of this section: a data point with time t is EXCLUDED iff some
+-- window W of the table, not deleted, has W.start <= t < W.end + W.settle (a window with no end
+-- is open: t >= W.start). t is the point's TimeUnix (the 60 s flush time of a delta point) or a
+-- log record's Timestamp. The latest row of a uid is its state (argMax by synced_at); a deleted
+-- window excludes nothing. With no window, or with no table rows, nothing is excluded and each
+-- statement returns what the same statement without the rule returns, with 0 excluded.
+--
+-- Each statement runs over a caller-chosen [start, end) (parameters as above) and returns, next to
+-- its figure, window_seconds (end - start) and maintenance_seconds: the length of the UNION of the
+-- windows' effective intervals [start, end + settle) clipped to [start, end), overlaps counted
+-- once, an open window running to `end`. The excluded amount is the points it removed.
+--
+-- AVAILABILITY IS CALL-BASED: it is calls not counted as errors over all calls and says nothing
+-- about a period in which nobody called (an outage with no traffic is invisible to it). With no
+-- calls the figure is NULL, never 100 %.
+
+-- === MAINTENANCE 1: API availability (snowplow), maintenance excluded =========================
+-- Same call counts and error rule as SLI 1 above (an error is krateo.sli.error = 'true').
+-- Columns: total_calls and sli_errors are over the points NOT excluded; excluded_calls is what the
+-- rule removed; availability = 1 - sli_errors / total_calls.
+WITH
+    wins AS (
+        SELECT argMax(`start`, synced_at) AS w_start,
+               argMax(isNull(`end`), synced_at) AS w_open,
+               argMax(ifNull(`end`, `start`), synced_at) AS w_end,
+               argMax(settle_seconds, synced_at) AS w_settle
+        FROM krateo_maintenance_windows
+        GROUP BY uid
+        HAVING NOT argMax(deleted, synced_at)
+    ),
+    eff AS (
+        SELECT toDateTime64(w_start, 9) AS f,
+               if(w_open, toDateTime64('2200-01-01 00:00:00', 9),
+                  toDateTime64(w_end, 9) + toIntervalSecond(w_settle)) AS t
+        FROM wins
+    ),
+    (SELECT groupArray((f, t)) FROM eff) AS iv
+SELECT
+    sumIf(Value, NOT excl)                                                    AS total_calls,
+    sumIf(Value, NOT excl AND Attributes['krateo.sli.error'] = 'true')        AS sli_errors,
+    sumIf(Value, excl)                                                        AS excluded_calls,
+    if(total_calls = 0, NULL, 1 - sli_errors / total_calls)                   AS availability,
+    (toUnixTimestamp64Nano({end:DateTime64(9)}) - toUnixTimestamp64Nano({start:DateTime64(9)})) / 1e9 AS window_seconds,
+    (SELECT intervalLengthSum(toUnixTimestamp64Nano(a), toUnixTimestamp64Nano(z)) / 1e9
+     FROM (SELECT greatest(f, {start:DateTime64(9)}) AS a, least(t, {end:DateTime64(9)}) AS z FROM eff)
+     WHERE z > a)                                                             AS maintenance_seconds
+FROM (
+    SELECT Value, Attributes, arrayExists(x -> TimeUnix >= x.1 AND TimeUnix < x.2, iv) AS excl
+    FROM otel_metrics_sum
+    WHERE MetricName = 'traces.span.metrics.calls'
+      AND ServiceName = 'snowplow'
+      AND TimeUnix >= {start:DateTime64(9)} AND TimeUnix < {end:DateTime64(9)}
+);
+
+-- === MAINTENANCE 2: page-ready p95 (krateo.page.ready), maintenance excluded ==================
+-- Target: p95 <= 2000 ms. Hard navigations only (krateo.navigation.type = 'hard') and complete
+-- pages only (krateo.page.incomplete is not 'true'; a complete page has no such key): the two
+-- dimensions the span-metrics connector of otel-collector-daemonset >= 0.1.53 emits, as
+-- Attributes['krateo.navigation.type'] and Attributes['krateo.page.incomplete']. The percentile
+-- rule is the one of SLI 3: the bucket that holds rank 0.95 * n, upper-inclusive, reported as its
+-- upper bound; one row per bucket layout (a reader reports NO percentile for a window with two).
+-- Columns: n is the call count of the points NOT excluded, excluded_count the call count the rule
+-- removed. With no point left the one row has n = 0 and a NULL p95 (the excluded count and the
+-- maintenance time are still reported).
+WITH
+    wins AS (
+        SELECT argMax(`start`, synced_at) AS w_start,
+               argMax(isNull(`end`), synced_at) AS w_open,
+               argMax(ifNull(`end`, `start`), synced_at) AS w_end,
+               argMax(settle_seconds, synced_at) AS w_settle
+        FROM krateo_maintenance_windows
+        GROUP BY uid
+        HAVING NOT argMax(deleted, synced_at)
+    ),
+    eff AS (
+        SELECT toDateTime64(w_start, 9) AS f,
+               if(w_open, toDateTime64('2200-01-01 00:00:00', 9),
+                  toDateTime64(w_end, 9) + toIntervalSecond(w_settle)) AS t
+        FROM wins
+    ),
+    (SELECT groupArray((f, t)) FROM eff) AS iv,
+    agg AS (
+        SELECT ExplicitBounds AS b, sumForEach(BucketCounts) AS bc
+        FROM otel_metrics_histogram
+        WHERE MetricName = 'traces.span.metrics.duration'
+          AND ServiceName = 'krateo-frontend'
+          AND Attributes['span.name'] = 'krateo.page.ready'
+          AND Attributes['krateo.navigation.type'] = 'hard'
+          AND Attributes['krateo.page.incomplete'] != 'true'
+          AND TimeUnix >= {start:DateTime64(9)} AND TimeUnix < {end:DateTime64(9)}
+          AND NOT arrayExists(x -> TimeUnix >= x.1 AND TimeUnix < x.2, iv)
+        GROUP BY ExplicitBounds
+    ),
+    layouts AS (
+        SELECT b, bc FROM agg WHERE arraySum(bc) > 0
+        UNION ALL
+        SELECT CAST([], 'Array(Float64)'), CAST([], 'Array(UInt64)') WHERE (SELECT count() FROM agg WHERE arraySum(bc) > 0) = 0
+    )
+SELECT
+    b                                                                          AS bounds_ms,
+    arraySum(bc)                                                               AS n,
+    arrayFirstIndex(x -> x >= 0.95 * n, arrayCumSum(bc))                       AS i95,
+    if(n = 0, NULL, if(i95 <= 1, 0, b[i95 - 1]))                               AS p95_lower_ms,
+    if(n = 0, NULL, if(i95 > length(b), inf, b[i95]))                          AS p95_upper_ms,
+    if(n = 0, NULL, p95_upper_ms <= 2000)                                      AS p95_within_target,
+    (SELECT sum(Count)
+     FROM otel_metrics_histogram
+     WHERE MetricName = 'traces.span.metrics.duration'
+       AND ServiceName = 'krateo-frontend'
+       AND Attributes['span.name'] = 'krateo.page.ready'
+       AND Attributes['krateo.navigation.type'] = 'hard'
+       AND Attributes['krateo.page.incomplete'] != 'true'
+       AND TimeUnix >= {start:DateTime64(9)} AND TimeUnix < {end:DateTime64(9)}
+       AND arrayExists(x -> TimeUnix >= x.1 AND TimeUnix < x.2, iv))           AS excluded_count,
+    (toUnixTimestamp64Nano({end:DateTime64(9)}) - toUnixTimestamp64Nano({start:DateTime64(9)})) / 1e9 AS window_seconds,
+    (SELECT intervalLengthSum(toUnixTimestamp64Nano(a), toUnixTimestamp64Nano(z)) / 1e9
+     FROM (SELECT greatest(f, {start:DateTime64(9)}) AS a, least(t, {end:DateTime64(9)}) AS z FROM eff)
+     WHERE z > a)                                                             AS maintenance_seconds
+FROM layouts;
+
+-- === MAINTENANCE 3: error rate (log lines), maintenance excluded ==============================
+-- The definition of sli-queries.sql SLI 3 (error-rate): application log lines at ERROR or above
+-- (SeverityNumber >= 17), per namespace, with the same filters (no k8s events, no observability
+-- stack, no krateo-budget-evaluator), over [start, end) instead of 5-minute buckets of the last
+-- 24 h. Columns: errors and total_lines are over the records NOT excluded; excluded_records is the
+-- in-scope records the rule removed (any severity); errors_per_5m = errors per 5 minutes of the
+-- time that was NOT in maintenance (NULL when none was left).
+WITH
+    wins AS (
+        SELECT argMax(`start`, synced_at) AS w_start,
+               argMax(isNull(`end`), synced_at) AS w_open,
+               argMax(ifNull(`end`, `start`), synced_at) AS w_end,
+               argMax(settle_seconds, synced_at) AS w_settle
+        FROM krateo_maintenance_windows
+        GROUP BY uid
+        HAVING NOT argMax(deleted, synced_at)
+    ),
+    eff AS (
+        SELECT toDateTime64(w_start, 9) AS f,
+               if(w_open, toDateTime64('2200-01-01 00:00:00', 9),
+                  toDateTime64(w_end, 9) + toIntervalSecond(w_settle)) AS t
+        FROM wins
+    ),
+    (SELECT groupArray((f, t)) FROM eff) AS iv
+SELECT
+    ResourceAttributes['k8s.namespace.name']                                  AS namespace,
+    countIf(NOT excl AND SeverityNumber >= 17)                                AS errors,
+    countIf(NOT excl)                                                         AS total_lines,
+    countIf(excl)                                                             AS excluded_records,
+    (toUnixTimestamp64Nano({end:DateTime64(9)}) - toUnixTimestamp64Nano({start:DateTime64(9)})) / 1e9 AS window_seconds,
+    (SELECT intervalLengthSum(toUnixTimestamp64Nano(a), toUnixTimestamp64Nano(z)) / 1e9
+     FROM (SELECT greatest(f, {start:DateTime64(9)}) AS a, least(t, {end:DateTime64(9)}) AS z FROM eff)
+     WHERE z > a)                                                             AS maintenance_seconds,
+    if(window_seconds - maintenance_seconds <= 0, NULL, errors * 300 / (window_seconds - maintenance_seconds)) AS errors_per_5m
+FROM (
+    SELECT ResourceAttributes, SeverityNumber, arrayExists(x -> Timestamp >= x.1 AND Timestamp < x.2, iv) AS excl
+    FROM otel_logs
+    WHERE ResourceAttributes['telemetry.source'] != 'k8s-events'
+  AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server', 'krateo-budget-evaluator')
+      AND Timestamp >= {start:DateTime64(9)} AND Timestamp < {end:DateTime64(9)}
+)
+GROUP BY namespace
+ORDER BY namespace;
+
+-- ##### MAINTENANCE-AWARE DASHBOARD SERIES #################################################
+-- The three statements above as time series, for the dashboard tiles: the same rule and filters,
+-- one row per bucket of {step:UInt32} seconds (buckets aligned to multiples of the step since
+-- the epoch, as above). EVERY bucket of the window has a row, including a bucket with no point at
+-- all, because a bucket that was stopped for maintenance is exactly the one whose excluded time
+-- must show: its figure is NULL (or n = 0) and maintenance_seconds is the excluded time of THAT
+-- bucket. With one bucket for the whole window a series returns the figures of the statement above.
+-- Tiles draw only their own columns (the chart wraps them, as for the series above); a tile with
+-- id <x>-excluded draws maintenance_seconds from the statement of <x>.
+
+-- === SERIES tile=api-availability-maint ===
+-- API availability per bucket, maintenance excluded (MAINTENANCE 1). Call-based.
+WITH
+    wins AS (
+        SELECT argMax(`start`, synced_at) AS w_start,
+               argMax(isNull(`end`), synced_at) AS w_open,
+               argMax(ifNull(`end`, `start`), synced_at) AS w_end,
+               argMax(settle_seconds, synced_at) AS w_settle
+        FROM krateo_maintenance_windows
+        GROUP BY uid
+        HAVING NOT argMax(deleted, synced_at)
+    ),
+    eff AS (
+        SELECT toDateTime64(w_start, 9) AS f,
+               if(w_open, toDateTime64('2200-01-01 00:00:00', 9),
+                  toDateTime64(w_end, 9) + toIntervalSecond(w_settle)) AS t
+        FROM wins
+    ),
+    (SELECT groupArray((f, t)) FROM eff) AS iv,
+    buckets AS (
+        SELECT toDateTime(b) AS ts,
+               greatest(toDateTime64(b, 9), {start:DateTime64(9)}) AS lo,
+               least(toDateTime64(b + toUInt32({step:UInt32}), 9), {end:DateTime64(9)}) AS hi
+        FROM (SELECT arrayJoin(range(intDiv(toUInt32(toUnixTimestamp({start:DateTime64(9)})), toUInt32({step:UInt32})) * toUInt32({step:UInt32}),
+                                     toUInt32(toUnixTimestamp({end:DateTime64(9)})) + toUInt32({step:UInt32}),
+                                     toUInt32({step:UInt32}))) AS b)
+        WHERE hi > lo
+    ),
+    maint AS (
+        SELECT ts, intervalLengthSum(toUnixTimestamp64Nano(a), toUnixTimestamp64Nano(z)) / 1e9 AS maintenance_seconds
+        FROM (SELECT ts, greatest(lo, x.1) AS a, least(hi, x.2) AS z FROM buckets ARRAY JOIN iv AS x)
+        WHERE z > a
+        GROUP BY ts
+    ),
+    agg AS (
+        SELECT toDateTime(toStartOfInterval(TimeUnix, INTERVAL {step:UInt32} SECOND)) AS ts,
+               sumIf(Value, NOT arrayExists(x -> TimeUnix >= x.1 AND TimeUnix < x.2, iv)) AS total_calls,
+               sumIf(Value, NOT arrayExists(x -> TimeUnix >= x.1 AND TimeUnix < x.2, iv)
+                            AND Attributes['krateo.sli.error'] = 'true') AS sli_errors,
+               sumIf(Value, arrayExists(x -> TimeUnix >= x.1 AND TimeUnix < x.2, iv)) AS excluded_calls
+        FROM otel_metrics_sum
+        WHERE MetricName = 'traces.span.metrics.calls'
+          AND ServiceName = 'snowplow'
+          AND TimeUnix >= {start:DateTime64(9)} AND TimeUnix < {end:DateTime64(9)}
+        GROUP BY ts
+    )
+SELECT buckets.ts AS ts,
+       if(agg.total_calls = 0, NULL, 1 - agg.sli_errors / agg.total_calls) AS availability,
+       agg.total_calls AS total_calls,
+       agg.excluded_calls AS excluded_calls,
+       maint.maintenance_seconds AS maintenance_seconds
+FROM buckets
+LEFT JOIN agg ON agg.ts = buckets.ts
+LEFT JOIN maint ON maint.ts = buckets.ts
+ORDER BY ts;
+
+-- === SERIES tile=page-ready-p95-maint ===
+-- Page-ready p95 per bucket, maintenance excluded (MAINTENANCE 2): the UPPER bound of the bucket
+-- that holds rank 0.95 * n, NULL in the overflow bucket and where no point is left.
+WITH
+    wins AS (
+        SELECT argMax(`start`, synced_at) AS w_start,
+               argMax(isNull(`end`), synced_at) AS w_open,
+               argMax(ifNull(`end`, `start`), synced_at) AS w_end,
+               argMax(settle_seconds, synced_at) AS w_settle
+        FROM krateo_maintenance_windows
+        GROUP BY uid
+        HAVING NOT argMax(deleted, synced_at)
+    ),
+    eff AS (
+        SELECT toDateTime64(w_start, 9) AS f,
+               if(w_open, toDateTime64('2200-01-01 00:00:00', 9),
+                  toDateTime64(w_end, 9) + toIntervalSecond(w_settle)) AS t
+        FROM wins
+    ),
+    (SELECT groupArray((f, t)) FROM eff) AS iv,
+    buckets AS (
+        SELECT toDateTime(b) AS ts,
+               greatest(toDateTime64(b, 9), {start:DateTime64(9)}) AS lo,
+               least(toDateTime64(b + toUInt32({step:UInt32}), 9), {end:DateTime64(9)}) AS hi
+        FROM (SELECT arrayJoin(range(intDiv(toUInt32(toUnixTimestamp({start:DateTime64(9)})), toUInt32({step:UInt32})) * toUInt32({step:UInt32}),
+                                     toUInt32(toUnixTimestamp({end:DateTime64(9)})) + toUInt32({step:UInt32}),
+                                     toUInt32({step:UInt32}))) AS b)
+        WHERE hi > lo
+    ),
+    maint AS (
+        SELECT ts, intervalLengthSum(toUnixTimestamp64Nano(a), toUnixTimestamp64Nano(z)) / 1e9 AS maintenance_seconds
+        FROM (SELECT ts, greatest(lo, x.1) AS a, least(hi, x.2) AS z FROM buckets ARRAY JOIN iv AS x)
+        WHERE z > a
+        GROUP BY ts
+    ),
+    agg AS (
+        SELECT toDateTime(toStartOfInterval(TimeUnix, INTERVAL {step:UInt32} SECOND)) AS ts,
+               ExplicitBounds AS b, sumForEach(BucketCounts) AS bc, sum(Count) AS cnt
+        FROM otel_metrics_histogram
+        WHERE MetricName = 'traces.span.metrics.duration'
+          AND ServiceName = 'krateo-frontend'
+          AND Attributes['span.name'] = 'krateo.page.ready'
+          AND Attributes['krateo.navigation.type'] = 'hard'
+          AND Attributes['krateo.page.incomplete'] != 'true'
+          AND TimeUnix >= {start:DateTime64(9)} AND TimeUnix < {end:DateTime64(9)}
+          AND NOT arrayExists(x -> TimeUnix >= x.1 AND TimeUnix < x.2, iv)
+        GROUP BY ts, ExplicitBounds
+    ),
+    pct AS (
+        SELECT ts, b, arraySum(bc) AS n,
+               arrayFirstIndex(x -> x >= 0.95 * n, arrayCumSum(bc)) AS i95,
+               if(i95 > length(b), NULL, b[i95]) AS p95_ms,
+               toNullable(if(i95 <= 1, 0, b[i95 - 1])) AS p95_lower_ms
+        FROM agg
+        WHERE n > 0
+    ),
+    excl AS (
+        SELECT toDateTime(toStartOfInterval(TimeUnix, INTERVAL {step:UInt32} SECOND)) AS ts, sum(Count) AS excluded_count
+        FROM otel_metrics_histogram
+        WHERE MetricName = 'traces.span.metrics.duration'
+          AND ServiceName = 'krateo-frontend'
+          AND Attributes['span.name'] = 'krateo.page.ready'
+          AND Attributes['krateo.navigation.type'] = 'hard'
+          AND Attributes['krateo.page.incomplete'] != 'true'
+          AND TimeUnix >= {start:DateTime64(9)} AND TimeUnix < {end:DateTime64(9)}
+          AND arrayExists(x -> TimeUnix >= x.1 AND TimeUnix < x.2, iv)
+        GROUP BY ts
+    )
+SELECT buckets.ts AS ts,
+       pct.p95_ms AS p95_ms,
+       pct.p95_lower_ms AS p95_lower_ms,
+       pct.n AS samples,
+       excl.excluded_count AS excluded_count,
+       maint.maintenance_seconds AS maintenance_seconds
+FROM buckets
+LEFT JOIN pct ON pct.ts = buckets.ts
+LEFT JOIN excl ON excl.ts = buckets.ts
+LEFT JOIN maint ON maint.ts = buckets.ts
+ORDER BY ts, p95_ms;
+
+-- === SERIES tile=error-rate-maint ===
+-- Error lines per bucket, maintenance excluded (MAINTENANCE 3), all namespaces together.
+WITH
+    wins AS (
+        SELECT argMax(`start`, synced_at) AS w_start,
+               argMax(isNull(`end`), synced_at) AS w_open,
+               argMax(ifNull(`end`, `start`), synced_at) AS w_end,
+               argMax(settle_seconds, synced_at) AS w_settle
+        FROM krateo_maintenance_windows
+        GROUP BY uid
+        HAVING NOT argMax(deleted, synced_at)
+    ),
+    eff AS (
+        SELECT toDateTime64(w_start, 9) AS f,
+               if(w_open, toDateTime64('2200-01-01 00:00:00', 9),
+                  toDateTime64(w_end, 9) + toIntervalSecond(w_settle)) AS t
+        FROM wins
+    ),
+    (SELECT groupArray((f, t)) FROM eff) AS iv,
+    buckets AS (
+        SELECT toDateTime(b) AS ts,
+               greatest(toDateTime64(b, 9), {start:DateTime64(9)}) AS lo,
+               least(toDateTime64(b + toUInt32({step:UInt32}), 9), {end:DateTime64(9)}) AS hi
+        FROM (SELECT arrayJoin(range(intDiv(toUInt32(toUnixTimestamp({start:DateTime64(9)})), toUInt32({step:UInt32})) * toUInt32({step:UInt32}),
+                                     toUInt32(toUnixTimestamp({end:DateTime64(9)})) + toUInt32({step:UInt32}),
+                                     toUInt32({step:UInt32}))) AS b)
+        WHERE hi > lo
+    ),
+    maint AS (
+        SELECT ts, intervalLengthSum(toUnixTimestamp64Nano(a), toUnixTimestamp64Nano(z)) / 1e9 AS maintenance_seconds
+        FROM (SELECT ts, greatest(lo, x.1) AS a, least(hi, x.2) AS z FROM buckets ARRAY JOIN iv AS x)
+        WHERE z > a
+        GROUP BY ts
+    ),
+    agg AS (
+        SELECT toDateTime(toStartOfInterval(Timestamp, INTERVAL {step:UInt32} SECOND)) AS ts,
+               countIf(NOT arrayExists(x -> Timestamp >= x.1 AND Timestamp < x.2, iv) AND SeverityNumber >= 17) AS errors,
+               countIf(NOT arrayExists(x -> Timestamp >= x.1 AND Timestamp < x.2, iv)) AS total_lines,
+               countIf(arrayExists(x -> Timestamp >= x.1 AND Timestamp < x.2, iv)) AS excluded_records
+        FROM otel_logs
+        WHERE ResourceAttributes['telemetry.source'] != 'k8s-events'
+  AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server', 'krateo-budget-evaluator')
+          AND Timestamp >= {start:DateTime64(9)} AND Timestamp < {end:DateTime64(9)}
+        GROUP BY ts
+    )
+SELECT buckets.ts AS ts,
+       agg.errors AS errors,
+       agg.total_lines AS total_lines,
+       agg.excluded_records AS excluded_records,
+       maint.maintenance_seconds AS maintenance_seconds
+FROM buckets
+LEFT JOIN agg ON agg.ts = buckets.ts
+LEFT JOIN maint ON maint.ts = buckets.ts
+ORDER BY ts;

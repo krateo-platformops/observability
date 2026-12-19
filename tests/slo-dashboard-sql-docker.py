@@ -89,6 +89,13 @@ LAYOUT = {
     "api-failure-share": (12, 27, 12, 8, "snowplow failure share (5xx or no response)"),
     "sli-spans-by-name": (0, 35, 12, 8, "SLI spans counted, by span name (the traffic behind every SLI)"),
     "abandoned-share": (12, 35, 12, 6, "Abandoned share per action, from SAMPLED traces (a sudden fall with steady traffic = the flag broke)"),
+    # 0.1.109: the maintenance-aware figures, each with its excluded time beside it (tests/maintenance-sli-docker.py holds their queries)
+    "api-availability-maint": (0, 43, 16, 8, "snowplow availability, maintenance excluded (call-based: says nothing about a period with no calls)"),
+    "api-availability-maint-excluded": (16, 43, 8, 8, "Maintenance time excluded (seconds per bucket)"),
+    "page-ready-p95-maint": (0, 51, 16, 8, "Page ready p95 (ms), hard loads, complete pages, maintenance excluded (target 2 s)"),
+    "page-ready-p95-maint-excluded": (16, 51, 8, 8, "Maintenance time excluded (seconds per bucket)"),
+    "error-rate-maint": (0, 59, 16, 8, "Error log lines per bucket, maintenance excluded"),
+    "error-rate-maint-excluded": (16, 59, 8, 8, "Maintenance time excluded (seconds per bucket)"),
 }
 EXPECTED_TILES = list(LAYOUT)
 # The text tile that comes first (id, x, y, w, h) and its config: it points readers at the portal, and carries no query.
@@ -99,7 +106,13 @@ POINTER_CONFIG = {"displayType": "markdown", "select": [], "source": "", "where"
 # The tiles whose statement returns more than the tile draws: id -> the columns the tile selected before the portal's were added.
 TILE_COLS = {"page-load-p95": ["ts", "p95_ms"], "composition-open-p95": ["ts", "p95_ms"], "form-submit-p95": ["ts", "p95_ms"],
              "page-publish-p95": ["ts", "p95_ms"], "api-p95": ["ts", "p95_ms"],
-             "api-failure-share": ["ts", "failure_share"], "widget-fetch-failure-share": ["ts", "failure_share"]}
+             "api-failure-share": ["ts", "failure_share"], "widget-fetch-failure-share": ["ts", "failure_share"],
+             "api-availability-maint": ["ts", "availability"], "page-ready-p95-maint": ["ts", "p95_ms"], "error-rate-maint": ["ts", "errors"],
+             "api-availability-maint-excluded": ["ts", "maintenance_seconds"], "page-ready-p95-maint-excluded": ["ts", "maintenance_seconds"],
+             "error-rate-maint-excluded": ["ts", "maintenance_seconds"]}
+# A tile named <id>-excluded runs the statement of <id> (the template's `from`), wrapped to draw maintenance_seconds only.
+def statement_id(tid):
+    return tid[:-len("-excluded")] if tid.endswith("-excluded") else tid
 # What the portal gets after them.
 EXTRA_COLS = {"p95_ms": ["p95_lower_ms", "samples"], "failure_share": ["failed", "total"]}
 
@@ -414,17 +427,18 @@ def main():
     check((first["id"], first["x"], first["y"], first["w"], first["h"]) == POINTER and first["config"] == POINTER_CONFIG
           and "http" not in first["config"]["markdown"],
           "the first tile is a full-width markdown tile pointing at the portal's SLOs tab, with no URL")
-    check(len(dash["tiles"]) == 13, f"13 tiles: the text tile and the 12 SLI tiles ({len(dash['tiles'])})")
+    check(len(dash["tiles"]) == 19, f"19 tiles: the text tile, the 12 SLI tiles and the 6 maintenance-aware ones ({len(dash['tiles'])})")
     tiles = {t["id"]: t for t in dash["tiles"][1:]}
     check(list(tiles) == EXPECTED_TILES, f"the dashboard has the {len(EXPECTED_TILES)} defined tiles, in layout order ({list(tiles)})")
     check({tid: (t["x"], t["y"], t["w"], t["h"], t["config"]["name"]) for tid, t in tiles.items()} == LAYOUT,
           "every tile has the position, size and title of the dashboard on a production cluster")
     check(grid_problems(dash["tiles"]) == [], f"the rendered grid is 24 columns, in bounds, no overlap ({grid_problems(dash['tiles'])})")
     check(("DIAGNOSTIC", "abandoned-share") in blocks, "tile 12 (abandoned share) is a DIAGNOSTIC statement: from sampled traces, not an SLI")
-    check(sorted(k[1] for k in blocks) == sorted(tiles), "every SERIES/DIAGNOSTIC statement is a tile, and every tile has one")
+    check(sorted(k[1] for k in blocks) == sorted({statement_id(t) for t in tiles}),
+          "every SERIES/DIAGNOSTIC statement is a tile, and every tile has one (a tile `<id>-excluded` shares the statement of `<id>`)")
     for tid, t in tiles.items():
         cfg = t["config"]
-        kinds = [k for k in blocks if k[1] == tid]
+        kinds = [k for k in blocks if k[1] == statement_id(tid)]
         want = wrapped(hyperdx_form(blocks[kinds[0]]), tid) if kinds else None
         check(cfg["configType"] == "sql" and cfg["connection"] == "$conn" and cfg["displayType"] == "line" and cfg["sqlTemplate"] == want,
               f"tile {tid}: raw SQL on connection $conn, sqlTemplate == the file's statement with only the parameters swapped"
