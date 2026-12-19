@@ -159,6 +159,9 @@ schemaApplier:
 #   schedule               how often it syncs; a window's start and end reach the SLO figures within one period.
 #   activeDeadlineSeconds  a pass that runs longer is stopped.
 #   kubeApi                the Kubernetes API the job lists from, TLS verified against the pod's own CA.
+# CLUSTER-SCOPED RBAC: enabled creates a ClusterRole and ClusterRoleBinding (<namespace>-<release>-maintenance-sync, `list` on that one kind). The identity that
+# applies this chart needs `create` on clusterroles and clusterrolebindings; where it may not, set enabled: false, which renders none of the sync and leaves the
+# dashboard's six maintenance tiles out (they also need schemaApplier.enabled: the table is made there, on the first schema run after an upgrade).
 maintenanceSync:
   enabled: true
   schedule: "*/5 * * * *"

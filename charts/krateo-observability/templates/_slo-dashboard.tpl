@@ -86,7 +86,11 @@
 */ -}}
 {{- define "krateo-observability.sloDashboardJSON" -}}
 {{- $tiles := list -}}
+{{- /* The six maintenance tiles (ids ending -maint, -maint-excluded) read krateo_maintenance_windows, which the schema applier creates and the
+       sync fills: they are rendered only when this release creates and syncs it. After an upgrade they need the first schema run. */ -}}
+{{- $mw := and .Values.clickstack.clickhouse.enabled .Values.schemaApplier.enabled .Values.maintenanceSync.enabled -}}
 {{- range $t := (include "krateo-observability.sloTileList" . | fromYamlArray) -}}
+{{- if or $mw (not (contains "-maint" $t.id)) -}}
 {{- if eq $t.kind "MARKDOWN" -}}
 {{- $cfg := dict "displayType" "markdown" "markdown" (include "krateo-observability.sloPortalPointer" .) "source" "" "where" "" "select" (list) -}}
 {{- $tiles = append $tiles (dict "id" $t.id "x" $t.x "y" $t.y "w" $t.w "h" $t.h "config" $cfg) -}}
@@ -94,6 +98,7 @@
 {{- $sql := include "krateo-observability.sloTileSQL" (dict "id" ($t.from | default $t.id) "kind" $t.kind "cols" ($t.cols | default "") "Files" $.Files) -}}
 {{- $cfg := dict "configType" "sql" "name" $t.title "displayType" "line" "connection" "$conn" "sqlTemplate" $sql -}}
 {{- $tiles = append $tiles (dict "id" $t.id "x" $t.x "y" $t.y "w" $t.w "h" $t.h "config" $cfg) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- $conn := dict "id" "conn" "type" "CONNECTION" "name" "ClickHouse connection" "variableName" "conn" "minSelections" 1 "maxSelections" 1 "isBroadcastEnabled" false "isVariableEnabled" true -}}

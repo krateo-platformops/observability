@@ -13,12 +13,18 @@
                          `list` on maintenancewindows.observability.krateo.io, and nothing else.
 
   Nothing here depends on the kind existing: the ClusterRole names a resource the API may not serve, which RBAC allows.
+
+  CLUSTER-SCOPED RBAC: this is the only place the chart creates a ClusterRole and a ClusterRoleBinding (named <namespace>-<release>-maintenance-sync).
+  The identity that installs or upgrades the release needs `create` on clusterroles and clusterrolebindings. Where it may not have it, set
+  maintenanceSync.enabled=false: no ServiceAccount, ClusterRole, ClusterRoleBinding, ConfigMap or CronJob renders, and the dashboard's maintenance
+  tiles are left out with them (the declared windows are then not read and the maintenance-aware figures exclude nothing).
 */}}
 {{- $spec := .Values.clickstack.clickhouse.cluster.spec }}
 {{- $img := default (dict) (dig "containerTemplate" "image" (dict) $spec) }}
 {{- $image := printf "%s:%s" (default "docker.io/clickhouse/clickhouse-server" $img.repository) (toString (required "clickstack.clickhouse.cluster.spec.containerTemplate.image.tag must be set: the sync job runs clickhouse-client from the server image" $img.tag)) }}
 {{- $host := printf "%s-clickhouse-headless.%s.svc" (include "clickstack.clickhouse.fullname" (dict "Values" .Values.clickstack "Chart" (dict "Name" "clickstack") "Release" .Release)) .Release.Namespace }}
-{{- $name := "krateo-observability-maintenance-sync" }}
+{{- /* Cluster-scoped objects need a name no other release of this chart uses: namespace and release name are in it. */}}
+{{- $name := printf "%s-%s-maintenance-sync" .Release.Namespace .Release.Name | trunc 63 | trimSuffix "-" }}
 {{- $labels := dict "app.kubernetes.io/managed-by" .Release.Service "app.kubernetes.io/component" "maintenance-sync" "app.kubernetes.io/part-of" "krateo-observability-stack" }}
 apiVersion: v1
 kind: ServiceAccount

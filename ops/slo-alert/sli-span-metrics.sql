@@ -521,6 +521,9 @@ ORDER BY ts, SpanName;
 -- log record's Timestamp. The latest row of a uid is its state (argMax by synced_at); a deleted
 -- window excludes nothing. With no window, or with no table rows, nothing is excluded and each
 -- statement returns what the same statement without the rule returns, with 0 excluded.
+-- A stored start or end outside 1970-01-01..2200-01-01 is read as the nearest of the two, and a
+-- settle as at most one year, so no value a row can hold makes a statement fail (the sync clamps
+-- them too, with a warning).
 --
 -- Each statement runs over a caller-chosen [start, end) (parameters as above) and returns, next to
 -- its figure, window_seconds (end - start) and maintenance_seconds: the length of the UNION of the
@@ -546,9 +549,10 @@ WITH
         HAVING NOT argMax(deleted, synced_at)
     ),
     eff AS (
-        SELECT toDateTime64(w_start, 9) AS f,
+        SELECT toDateTime64(least(greatest(w_start, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), toDateTime64('2200-01-01 00:00:00', 3, 'UTC')), 9) AS f,
                if(w_open, toDateTime64('2200-01-01 00:00:00', 9),
-                  toDateTime64(w_end, 9) + toIntervalSecond(w_settle)) AS t
+                  toDateTime64(least(greatest(w_end, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), toDateTime64('2200-01-01 00:00:00', 3, 'UTC')), 9)
+                  + toIntervalSecond(least(w_settle, 31536000))) AS t
         FROM wins
     ),
     (SELECT groupArray((f, t)) FROM eff) AS iv
@@ -590,9 +594,10 @@ WITH
         HAVING NOT argMax(deleted, synced_at)
     ),
     eff AS (
-        SELECT toDateTime64(w_start, 9) AS f,
+        SELECT toDateTime64(least(greatest(w_start, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), toDateTime64('2200-01-01 00:00:00', 3, 'UTC')), 9) AS f,
                if(w_open, toDateTime64('2200-01-01 00:00:00', 9),
-                  toDateTime64(w_end, 9) + toIntervalSecond(w_settle)) AS t
+                  toDateTime64(least(greatest(w_end, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), toDateTime64('2200-01-01 00:00:00', 3, 'UTC')), 9)
+                  + toIntervalSecond(least(w_settle, 31536000))) AS t
         FROM wins
     ),
     (SELECT groupArray((f, t)) FROM eff) AS iv,
@@ -653,9 +658,10 @@ WITH
         HAVING NOT argMax(deleted, synced_at)
     ),
     eff AS (
-        SELECT toDateTime64(w_start, 9) AS f,
+        SELECT toDateTime64(least(greatest(w_start, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), toDateTime64('2200-01-01 00:00:00', 3, 'UTC')), 9) AS f,
                if(w_open, toDateTime64('2200-01-01 00:00:00', 9),
-                  toDateTime64(w_end, 9) + toIntervalSecond(w_settle)) AS t
+                  toDateTime64(least(greatest(w_end, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), toDateTime64('2200-01-01 00:00:00', 3, 'UTC')), 9)
+                  + toIntervalSecond(least(w_settle, 31536000))) AS t
         FROM wins
     ),
     (SELECT groupArray((f, t)) FROM eff) AS iv
@@ -702,9 +708,10 @@ WITH
         HAVING NOT argMax(deleted, synced_at)
     ),
     eff AS (
-        SELECT toDateTime64(w_start, 9) AS f,
+        SELECT toDateTime64(least(greatest(w_start, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), toDateTime64('2200-01-01 00:00:00', 3, 'UTC')), 9) AS f,
                if(w_open, toDateTime64('2200-01-01 00:00:00', 9),
-                  toDateTime64(w_end, 9) + toIntervalSecond(w_settle)) AS t
+                  toDateTime64(least(greatest(w_end, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), toDateTime64('2200-01-01 00:00:00', 3, 'UTC')), 9)
+                  + toIntervalSecond(least(w_settle, 31536000))) AS t
         FROM wins
     ),
     (SELECT groupArray((f, t)) FROM eff) AS iv,
@@ -759,9 +766,10 @@ WITH
         HAVING NOT argMax(deleted, synced_at)
     ),
     eff AS (
-        SELECT toDateTime64(w_start, 9) AS f,
+        SELECT toDateTime64(least(greatest(w_start, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), toDateTime64('2200-01-01 00:00:00', 3, 'UTC')), 9) AS f,
                if(w_open, toDateTime64('2200-01-01 00:00:00', 9),
-                  toDateTime64(w_end, 9) + toIntervalSecond(w_settle)) AS t
+                  toDateTime64(least(greatest(w_end, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), toDateTime64('2200-01-01 00:00:00', 3, 'UTC')), 9)
+                  + toIntervalSecond(least(w_settle, 31536000))) AS t
         FROM wins
     ),
     (SELECT groupArray((f, t)) FROM eff) AS iv,
@@ -838,9 +846,10 @@ WITH
         HAVING NOT argMax(deleted, synced_at)
     ),
     eff AS (
-        SELECT toDateTime64(w_start, 9) AS f,
+        SELECT toDateTime64(least(greatest(w_start, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), toDateTime64('2200-01-01 00:00:00', 3, 'UTC')), 9) AS f,
                if(w_open, toDateTime64('2200-01-01 00:00:00', 9),
-                  toDateTime64(w_end, 9) + toIntervalSecond(w_settle)) AS t
+                  toDateTime64(least(greatest(w_end, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), toDateTime64('2200-01-01 00:00:00', 3, 'UTC')), 9)
+                  + toIntervalSecond(least(w_settle, 31536000))) AS t
         FROM wins
     ),
     (SELECT groupArray((f, t)) FROM eff) AS iv,

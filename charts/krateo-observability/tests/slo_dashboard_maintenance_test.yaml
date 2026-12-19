@@ -1,0 +1,38 @@
+suite: the dashboard's maintenance tiles (0.1.109)
+# The six tiles read krateo_maintenance_windows, which the schema applier creates and the sync fills. They render only when this release does both.
+templates:
+  - slo-dashboard-configmap.yaml
+release:
+  name: krateo-observability
+  namespace: krateo-system
+tests:
+  - it: renders the six maintenance tiles by default
+    asserts:
+      - matchRegex:
+          path: data["cmp-performance-slos.json"]
+          pattern: '"id": "api-availability-maint"'
+      - matchRegex:
+          path: data["cmp-performance-slos.json"]
+          pattern: '"id": "error-rate-maint-excluded"'
+
+  - it: leaves them out when the sync is off
+    set:
+      maintenanceSync.enabled: false
+    asserts:
+      - notMatchRegex:
+          path: data["cmp-performance-slos.json"]
+          pattern: '-maint'
+      - matchRegex:
+          path: data["cmp-performance-slos.json"]
+          pattern: '"id": "api-p95"'
+
+  - it: leaves them out when the schema applier, which creates the table, is off
+    set:
+      schemaApplier.enabled: false
+    asserts:
+      - notMatchRegex:
+          path: data["cmp-performance-slos.json"]
+          pattern: '-maint'
+      - matchRegex:
+          path: data["cmp-performance-slos.json"]
+          pattern: '"id": "api-p95"'

@@ -28,7 +28,7 @@ exporter creates) and as DateTime64(9):
      Python computation, a bucket with no point still has its row and its maintenance_seconds, and the buckets'
      maintenance_seconds add up to the statement's.
   5. The rendered dashboard tiles (HyperDX's parameters) return what the series do.
-  6. CONTROLS: each of nine mutations of the statements (a boundary moved, the deleted filter dropped, the first state
+  6. CONTROLS: each of ten mutations of the statements (a boundary moved, the deleted filter dropped, the first state
      read instead of the latest, the union replaced by a sum, the open window closed at its start, a filter dropped) makes
      check 1 fail, so the checks cannot pass on a broken rule.
 
@@ -109,6 +109,11 @@ ROWS = [
     ("w-before", "u7", T(10, day=-1), T(11, day=-1), 600, 0, T(11, 1, day=-1)),
     # w-after: entirely after the range (the day after)
     ("w-after", "u8", T(10, day=1), T(11, day=1), 600, 0, T(11, 1, day=1)),
+    # w-moved: first open, then ended at 19:30, then the end MOVED EARLIER to 18:40 (settle 0): effective [18:10, 18:40). The latest row has the
+    # earliest end, so max(end) over its history (19:30) would be wrong, and points between 18:40 and 19:30 must stay in.
+    ("w-moved", "u11", T(18, 10), None, 0, 0, T(18, 11)),
+    ("w-moved", "u11", T(18, 10), T(19, 30), 0, 0, T(18, 20)),
+    ("w-moved", "u11", T(18, 10), T(18, 40), 0, 0, T(18, 41)),
     # w-straddle: starts before the range and ends inside it: effective [08:30, 09:25), range starts at 09:00
     ("w-straddle", "u9", T(8, 30), T(9, 15), 600, 0, T(9, 16)),
 ]
@@ -124,9 +129,17 @@ def latest(rows):
     return [r for r in best.values() if not r[5]]
 
 
+LO_NS, HI_NS = ns_of("1970-01-01 00:00:00"), ns_of("2200-01-01 00:00:00")
+
+
+def clamp(n):
+    return min(max(n, LO_NS), HI_NS)
+
+
 def intervals(rows):
-    """[(from_ns, to_ns)] of the windows that count, by the rule."""
-    return [(ns_of(r[2]), FAR if r[3] is None else ns_of(r[3]) + r[4] * 10 ** 9) for r in latest(rows)]
+    """[(from_ns, to_ns)] of the windows that count, by the rule. A stored time outside 1970..2200 counts as the nearer of the two and a settle as
+    at most a year, so that nothing a row can hold makes a statement fail."""
+    return [(clamp(ns_of(r[2])), HI_NS if r[3] is None else clamp(ns_of(r[3])) + min(r[4], 31536000) * 10 ** 9) for r in latest(rows)]
 
 
 def excluded(t, ivs):
@@ -174,6 +187,9 @@ CALLS = [
     (T(16, 30, 0), 16, "true"),          # both windows: excluded once
     (T(16, 50, 0), 17, "false"),         # w-over-b only (w-over-a ended 16:40): excluded
     (T(17, 0, 0), 18, "true"),           # exactly w-over-b.end: INCLUDED
+    (T(18, 20, 0), 29, "true"),          # inside w-moved: excluded
+    (T(18, 40, 0), 30, "false"),         # exactly w-moved's LATEST end, settle 0: INCLUDED
+    (T(19, 0, 0), 31, "true"),           # between the latest end (18:40) and the older one (19:30): INCLUDED (max(end) would exclude it)
     (T(19, 59, 59), 19, "false"),        # before the open window
     (T(20, 0, 0), 20, "true"),           # exactly w-open.start: excluded
     (T(21, 59, 59), 21, "false"),        # open: excluded
@@ -222,6 +238,8 @@ PAGES = [
     (T(16, 45), bk(b25=12), "hard", None),           # w-over-b only: excluded
     (T(17, 0, 0), bk(b2500=2, b5000=1), "hard", None),   # exactly w-over-b.end: kept
     (T(18, 0), bk(inf=1), "hard", None),             # kept, in the overflow bucket
+    (T(18, 30), bk(b100=9), "hard", None),           # inside w-moved: excluded
+    (T(19, 0), bk(b250=4), "hard", None),            # after w-moved's latest end, before the older one: kept
     (T(20, 30), bk(b50=100), "hard", None),          # open window: excluded
     (T(12, 0), bk(b50=1), "hard", None),             # kept: outside every window, in the first buckets
 ]
@@ -250,6 +268,8 @@ LOGS = [
     (T(14, 30, 0), 17, "team-a", "app", "logs"),     # exactly w-short.end: kept
     (T(16, 50), 17, "team-b", "app", "logs"),        # excluded
     (T(18, 0), 9, "team-b", "app", "logs"),          # kept info
+    (T(18, 30), 17, "team-a", "app", "logs"),        # inside w-moved: excluded
+    (T(19, 0), 17, "team-a", "app", "logs"),         # after w-moved's latest end, before the older one: kept
     (T(21, 0), 17, "team-b", "app", "logs"),         # open: excluded
     (T(13, 0), 17, "team-a", "krateo-observability", "logs"),   # out of scope: the observability stack
     (T(13, 1), 17, "team-a", "app", "k8s-events"),   # out of scope: k8s events
@@ -360,7 +380,7 @@ class CH:
         args += [f"--param_{k}={v}" for k, v in params.items()]
         out = subprocess.run(args, input=sql, capture_output=True, text=True)
         if out.returncode != 0:
-            raise RuntimeError(out.stderr.strip()[-800:])
+            raise RuntimeError(out.stderr.strip()[:500])
         return [json.loads(l) for l in out.stdout.splitlines() if l.strip()]
 
 
@@ -450,6 +470,211 @@ def all_checks(ch, db, stmts, variant, label, windows, expect_windows=None, muta
     return res
 
 
+
+# --- the document's worked example, generated from the fixture ---------------------------------------------
+DOC = ROOT / "docs/maintenance-windows.md"
+DOC_BEGIN, DOC_END = "<!-- BEGIN worked example (generated by tests/maintenance-sli-docker.py --write-doc; the test fails when it drifts) -->", "<!-- END worked example -->"
+
+
+def fmt_ns(n):
+    s, ns = divmod(n, 10 ** 9)
+    return dt.datetime.fromtimestamp(s, dt.timezone.utc).strftime("%H:%M:%S") + (f".{ns:09d}" if ns else "")
+
+
+def sec(x):
+    return f"{x:g}" if isinstance(x, float) else str(x)
+
+
+def covering(n, ws):
+    """The windows (name, from, to) whose effective interval holds n."""
+    return [w for w in ws if w[1] <= n < w[2]]
+
+
+def example(ch, db, stmts):
+    """The markdown of the worked example, computed from ROWS and the points above, and checked against the statements' own results."""
+    live = latest(ROWS)
+    ws = [(r[0], clamp(ns_of(r[2])), HI_NS if r[3] is None else clamp(ns_of(r[3])) + min(r[4], 31536000) * 10 ** 9) for r in live]
+    ivs = [(a, b) for _, a, b in ws]
+    s, e = ns_of(BIG["start"]), ns_of(BIG["end"])
+    L = []
+    day = BIG["start"][:10]
+    L.append(f"Range `[{BIG['start']}, {BIG['end']})` UTC on a `TimeUnix DateTime64(9)` table, so `window_seconds = {(e - s) // 10 ** 9}`. Every time below is UTC, "
+             "to the nanosecond where it has one.")
+    L.append("")
+    L.append("**Step 1, the rows of `krateo_maintenance_windows`** (`ORDER BY uid, synced_at`):")
+    L.append("")
+    L.append("| name | uid | start | end | settle_seconds | deleted | synced_at |")
+    L.append("|------|-----|-------|-----|----------------|---------|-----------|")
+    for r in sorted(ROWS, key=lambda r: (r[1], r[6])):
+        L.append(f"| {r[0]} | {r[1]} | {r[2]} | {r[3] or 'NULL'} | {r[4]} | {r[5]} | {r[6]} |")
+    L.append("")
+    L.append("Keep the row with the greatest `synced_at` of each `uid`; drop the uid if that row is deleted. What is left, with its effective interval "
+             "`[start, end + settle)` (`[start, +inf)` where `end` is NULL) and that interval cut to the range:")
+    L.append("")
+    L.append("| window | effective interval | inside the range |")
+    L.append("|--------|--------------------|------------------|")
+    segs = []
+    for name, a, b in sorted(ws, key=lambda w: w[1]):
+        ca, cb = max(a, s), min(b, e)
+        L.append(f"| {name} | [{T_from_ns(a)}, {'+inf' if b >= HI_NS else T_from_ns(b)}) | "
+                 + (f"[{T_from_ns(ca)}, {T_from_ns(cb)})" if cb > ca else "none: outside the range") + " |")
+        if cb > ca:
+            segs.append((ca, cb))
+    L.append("")
+    L.append("The deleted window (`w-deleted`) is not in the list: it excludes nothing.")
+    # the union
+    merged = []
+    for a, b in sorted(segs):
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    parts = " + ".join(str((b - a) // 10 ** 9) for a, b in merged)
+    total = sum((b - a) // 10 ** 9 for a, b in merged)
+    L.append("")
+    L.append("`maintenance_seconds` is the length of the UNION of the intervals inside the range (overlaps counted once): "
+             + ", ".join(f"[{fmt_ns(a)}, {fmt_ns(b)}) = {(b - a) // 10 ** 9} s" for a, b in merged) + f". Total {parts} = **{total}**.")
+    st1 = ch.q(stmts["1"], db, **BIG)[0]
+    assert st1["maintenance_seconds"] == total, (st1, total)
+
+    # availability
+    calls = [(ns_of(tm), tm, v, err) for tm, v, err in CALLS + CALLS_FINE if s <= ns_of(tm) < e]
+    L.append("")
+    L.append("**Step 2, availability: the points** (`SELECT TimeUnix, Value, Attributes['krateo.sli.error'] FROM otel_metrics_sum WHERE MetricName = "
+             "'traces.span.metrics.calls' AND ServiceName = 'snowplow' AND TimeUnix >= {start} AND TimeUnix < {end}`):")
+    L.append("")
+    L.append("| TimeUnix | calls | error | inside a window? |")
+    L.append("|----------|-------|-------|------------------|")
+    kept_c = []
+    for n, tm, v, err in sorted(calls):
+        cov = covering(n, ws)
+        notes = []
+        for name, a, b in ws:
+            if n == b:
+                notes.append(f"kept: exactly the end + settle of {name}")
+            if n == a:
+                notes.append(f"{name}: exactly its start")
+        if cov:
+            why = ", ".join(w[0] for w in cov) + (f" ({'; '.join(x for x in notes if 'exactly its start' in x)})" if any("exactly its start" in x for x in notes) else "")
+            L.append(f"| {fmt_ns(n)} | {v} | {err} | excluded by {why} |")
+        else:
+            kept_c.append((v, err))
+            L.append(f"| {fmt_ns(n)} | {v} | {err} | " + ("; ".join(x for x in notes if x.startswith("kept")) or "no: kept") + " |")
+    tot = sum(v for v, _ in kept_c)
+    errs = [v for v, err in kept_c if err == "true"]
+    exc = [v for n, tm, v, err in sorted(calls) if covering(n, ws)]
+    L.append("")
+    L.append(f"- `total_calls` = the calls of the kept rows = {' + '.join(str(v) for v, _ in kept_c)} = **{tot}**;")
+    L.append(f"- `sli_errors` = those of them with error `true` = {' + '.join(map(str, errs))} = **{sum(errs)}**;")
+    L.append(f"- `excluded_calls` = the calls of the excluded rows = {' + '.join(map(str, exc))} = **{sum(exc)}**;")
+    av = 1 - sum(errs) / tot
+    L.append(f"- `availability` = 1 - {sum(errs)} / {tot} = **{av:.6f}** (with `total_calls = 0` it would be NULL);")
+    L.append(f"- `window_seconds` = {(e - s) // 10 ** 9}, `maintenance_seconds` = {total}.")
+    assert (st1["total_calls"], st1["sli_errors"], st1["excluded_calls"]) == (tot, sum(errs), sum(exc)) and abs(st1["availability"] - av) < 1e-12, st1
+
+    # page ready
+    L.append("")
+    L.append("**Step 3, page-ready p95: the points** (`SELECT TimeUnix, ExplicitBounds, BucketCounts, Count, Attributes FROM otel_metrics_histogram WHERE "
+             "MetricName = 'traces.span.metrics.duration' AND ServiceName = 'krateo-frontend' AND Attributes['span.name'] = 'krateo.page.ready' AND "
+             "TimeUnix >= {start} AND TimeUnix < {end}`), all with the bounds 25, 50, 100, 250, 500, 750, 1000, 1500, 2000, 2500, 5000, 10000 ms and an overflow bucket; "
+             "the buckets shown are the non-empty ones:")
+    L.append("")
+    L.append("| TimeUnix | navigation | incomplete | non-empty buckets (upper bound: calls) | Count | counted? |")
+    L.append("|----------|------------|------------|----------------------------------------|-------|----------|")
+    bounds = sli.NEW
+    kept_bc = [0] * (len(bounds) + 1)
+    excluded_count = 0
+    for tm, bc, nav, inc in sorted(PAGES, key=lambda p: ns_of(p[0])):
+        n = ns_of(tm)
+        if not s <= n < e:
+            continue
+        cells = ", ".join(f"{(bounds[i] if i < len(bounds) else 'overflow')}: {c}" for i, c in enumerate(bc) if c)
+        if nav != "hard":
+            why = "no: not a hard navigation"
+        elif inc == "true":
+            why = "no: incomplete page"
+        elif covering(n, ws):
+            why = "excluded by " + ", ".join(w[0] for w in covering(n, ws))
+            excluded_count += sum(bc)
+        else:
+            why = "yes"
+            kept_bc = [x + y for x, y in zip(kept_bc, bc)]
+        L.append(f"| {fmt_ns(n)} | {nav} | {inc if inc is not None else '(absent)'} | {cells} | {sum(bc)} | {why} |")
+    L.append("")
+    L.append("Add the buckets of the rows counted (`yes`) element by element (never rows with different bounds):")
+    L.append("")
+    cum, run = [], 0
+    for c in kept_bc:
+        run += c
+        cum.append(run)
+    idx = [i for i, c in enumerate(kept_bc) if c]
+    L.append("| upper bound (ms) | " + " | ".join(str(bounds[i]) if i < len(bounds) else "overflow" for i in idx) + " |")
+    L.append("|---|" + "---|" * len(idx))
+    L.append("| calls | " + " | ".join(str(kept_bc[i]) for i in idx) + " |")
+    L.append("| running total | " + " | ".join(str(cum[i]) for i in idx) + " |")
+    n_tot = sum(kept_bc)
+    rank = 0.95 * n_tot
+    i95 = next(i for i, c in enumerate(cum) if c >= rank)
+    up = bounds[i95] if i95 < len(bounds) else None
+    lo = bounds[i95 - 1] if i95 > 0 else 0
+    L.append("")
+    L.append(f"`n` = **{n_tot}**; the rank is 0.95 * {n_tot} = {rank:g}. The first running total at or above it is {cum[i95]} in the bucket **{up if up is not None else 'overflow'}**: the p95 "
+             f"is reported as that bucket's upper bound, \"at most {up} ms\", and lies in ({lo}, {up}]"
+             + (f". The target `p95 <= 2000` is {'met' if up <= 2000 else 'not met'}." if up is not None else ", above the last bound."))
+    L.append(f"`excluded_count` = the Count of the rows excluded = **{excluded_count}**.")
+    st2 = ch.q(stmts["2"], db, **BIG)[0]
+    assert (st2["n"], st2["excluded_count"], st2["p95_upper_ms"], st2["p95_lower_ms"]) == (n_tot, excluded_count, up, lo), st2
+
+    # error rate
+    L.append("")
+    L.append("**Step 4, error rate: the log records** (`SELECT Timestamp, ResourceAttributes['k8s.namespace.name'], SeverityNumber, ServiceName, "
+             "ResourceAttributes['telemetry.source'] FROM otel_logs WHERE Timestamp >= {start} AND Timestamp < {end}`; a record is in scope unless its source is "
+             "`k8s-events` or its service is one of the excluded ones of `sli-queries.sql`; an error is `SeverityNumber >= 17`):")
+    L.append("")
+    L.append("| Timestamp | namespace | severity | service | source | counted? |")
+    L.append("|-----------|-----------|----------|---------|--------|----------|")
+    per = {}
+    for tm, sev, ns_, svc, src in sorted(LOGS, key=lambda l: ns_of(l[0])):
+        n = ns_of(tm)
+        if not s <= n < e:
+            continue
+        if src == "k8s-events" or svc in IN_SCOPE_EXCLUDED_SERVICES:
+            why = "no: out of scope"
+        elif covering(n, ws):
+            why = "excluded by " + ", ".join(w[0] for w in covering(n, ws))
+            per.setdefault(ns_, [0, 0, 0])[2] += 1
+        else:
+            why = "yes"
+            g = per.setdefault(ns_, [0, 0, 0])
+            g[1] += 1
+            g[0] += sev >= 17
+        L.append(f"| {fmt_ns(n)} | {ns_} | {sev} | {svc} | {src} | {why} |")
+    L.append("")
+    rows3 = {r["namespace"]: r for r in ch.q(stmts["3"], db, **BIG)}
+    for ns_ in sorted(per):
+        er, tl, ex = per[ns_]
+        rate = er * 300 / ((e - s) // 10 ** 9 - total)
+        L.append(f"- `{ns_}`: `errors` = {er}, `total_lines` = {tl}, `excluded_records` = {ex}, `errors_per_5m` = {er} * 300 / ({(e - s) // 10 ** 9} - {total}) = **{rate:.6f}**.")
+        r = rows3[ns_]
+        assert (r["errors"], r["total_lines"], r["excluded_records"]) == (er, tl, ex) and abs(r["errors_per_5m"] - rate) < 1e-9, (r, per[ns_])
+    return "\n".join(L)
+
+
+def check_doc(ch, db, stmts, write):
+    body = example(ch, db, stmts)
+    block = f"{DOC_BEGIN}\n\n{body}\n\n{DOC_END}"
+    text = DOC.read_text()
+    m = re.search(re.escape(DOC_BEGIN) + r".*?" + re.escape(DOC_END), text, re.S)
+    if write and m:
+        DOC.write_text(text.replace(m.group(0), block))
+        print("document block rewritten")
+        return
+    check(m is not None and m.group(0) == block,
+          "docs/maintenance-windows.md holds the worked example exactly as generated from the fixture (every row, the arithmetic, and the statements' own figures, which equal it)")
+    # the controls: a one-character change of the generated text is a different block, a drifting figure would be noticed
+    check(m is not None and block.replace(" = **", " = *", 1) != m.group(0), "control: a changed figure would not equal the document")
+
+
 def main():
     text = SQL_FILE.read_text()
     stmts = blocks(text)
@@ -516,8 +741,8 @@ def main():
                 check(ok, what)
             r = ch.q(stmts["1"], db, **BIG)[0]
             ws = float(union_seconds(ivs, ns_of(BIG["start"]), ns_of(BIG["end"])))
-            check(ws == 1500 + 4200 + 1800 + 3600 + 7200 and r["maintenance_seconds"] == ws,
-                  f"the union is 18300 s (straddle 1500 + nightly 4200 + short 1800 + overlap 3600 + open 7200), not the sum of the windows: {r['maintenance_seconds']}")
+            check(ws == 1500 + 4200 + 1800 + 3600 + 1800 + 7200 and r["maintenance_seconds"] == ws,
+                  f"the union is 20100 s (straddle 1500 + nightly 4200 + short 1800 + overlap 3600 + moved 1800 + open 7200), not the sum of the windows: {r['maintenance_seconds']}")
             check(r["excluded_calls"] == sum(v for t, v, e in calls if excluded(ns_of(t), ivs) and ns_of(BIG["start"]) <= ns_of(t) < ns_of(BIG["end"])) and r["excluded_calls"] > 0,
                   f"excluded_calls {r['excluded_calls']} is the independent count, and not zero")
             # boundary points, one by one
@@ -526,6 +751,8 @@ def main():
             check(excl_of(T(10)) and not excl_of(T(11, 10)) and not excl_of(T(14, 30)) and excl_of(T(14, 29, 59)) and not excl_of(T(17))
                   and not excl_of(T(9, 25)) and excl_of(T(21, 59, 59)) and not excl_of(T(12, 10)),
                   "the reference itself: start excluded, end + settle included, settle 0, the deleted window excludes nothing")
+            if variant == "dt64":
+                check_doc(ch, db, stmts, "--write-doc" in sys.argv)
             # the latest row of a window has no end although an earlier row had one: it is open (argMax alone skips a NULL)
             ch.q("TRUNCATE TABLE krateo_maintenance_windows", db)
             reopened = [("w-reopened", "u10", T(15), T(15, 30), 0, 0, T(15, 31)), ("w-reopened", "u10", T(15), None, 0, 0, T(16, 0))]
@@ -535,6 +762,32 @@ def main():
                   f"[{variant}] a window whose latest row has no end is open, though an earlier row had one ({r['maintenance_seconds']} s)")
             ch.q("TRUNCATE TABLE krateo_maintenance_windows", db)
             insert_windows(ch, db, (ROWS))
+            # stored times at the extremes: no value a row can hold makes a statement fail
+            ch.q("TRUNCATE TABLE krateo_maintenance_windows", db)
+            extremes = [("far-end", "ux1", T(10), "9999-12-31 23:59:59", 4294967295, 0, T(10, 1)),    # an end in year 9999, the largest settle
+                        ("far-start", "ux2", "9999-01-01 00:00:00", "9999-12-31 23:59:59", 600, 0, T(10, 2)),  # a window that never begins
+                        ("year-one", "ux3", "0001-01-01 00:00:00", T(9, 30), 600, 0, T(10, 3)),   # began in year 1, ended at 09:30 (+10 m)
+                        ("settle-max", "ux4", T(20), T(20, 5), 4294967295, 0, T(10, 4)),           # an end plus the largest settle
+                        ("end-2262", "ux5", T(21), "2262-06-01 00:00:00", 600, 0, T(10, 5))]       # just past what DateTime64(9) holds
+            insert_windows(ch, db, extremes)
+            for what, ok in all_checks(ch, db, stmts, variant, f"[{variant}] extremes", extremes):
+                check(ok, what)
+            r = ch.q(stmts["1"], db, **BIG)[0]
+            check(r["maintenance_seconds"] > 0, f"[{variant}] extremes: the statements return (maintenance_seconds {r['maintenance_seconds']})")
+            for tid in ("api-availability-maint", "page-ready-p95-maint", "error-rate-maint"):
+                rows_ = ch.q(stmts[tid], db, step=3600, **BIG)
+                check(len(rows_) == 13, f"[{variant}] extremes: the series {tid} returns its 13 hourly buckets")
+            old_eff = re.sub(r"SELECT toDateTime64\(least\(greatest\(w_start.*?FROM wins", "SELECT toDateTime64(w_start, 9) AS f,\n               if(w_open, toDateTime64('2200-01-01 00:00:00', 9),\n                  toDateTime64(w_end, 9) + toIntervalSecond(w_settle)) AS t\n        FROM wins", stmts["1"], flags=re.S)
+            try:
+                ch.q(old_eff, db, **BIG)
+                failed = False
+            except RuntimeError as e:
+                failed = "DECIMAL_OVERFLOW" in str(e)
+                if not failed:
+                    print("   control error:", str(e)[:300])
+            check(failed, f"[{variant}] control: with the old arithmetic (no clamp) the same statement over the same rows fails with DECIMAL_OVERFLOW")
+            ch.q("TRUNCATE TABLE krateo_maintenance_windows", db)
+            insert_windows(ch, db, ROWS)
             # a window entirely outside the range changes nothing
             ch.q("TRUNCATE TABLE krateo_maintenance_windows", db)
             insert_windows(ch, db, ([r for r in ROWS if r[0] in ("w-before", "w-after")]))
@@ -672,7 +925,7 @@ def check_tiles(ch, db, stmts, ivs):
               and set(have[0]) == {"ts", col}, f"tile {tid}: the rendered query returns the series' {col} per bucket and nothing else drawn")
         ex = ch.q(tiles[tid + "-excluded"], db, startDateMilliseconds=s // 10 ** 6, endDateMilliseconds=e // 10 ** 6, intervalSeconds=step)
         check([r["maintenance_seconds"] for r in ex] == [r["maintenance_seconds"] for r in want] and set(ex[0]) == {"ts", "maintenance_seconds"}
-              and sum(r["maintenance_seconds"] for r in ex) == 18300, f"tile {tid}-excluded: the excluded time per bucket, 18300 s in all")
+              and sum(r["maintenance_seconds"] for r in ex) == 20100, f"tile {tid}-excluded: the excluded time per bucket, 20100 s in all")
 
 
 def controls(ch, db, stmts, variant):
@@ -689,8 +942,9 @@ def controls(ch, db, stmts, variant):
                                            "2": ("HAVING NOT argMax(deleted, synced_at)", "HAVING 1"),
                                            "3": ("HAVING NOT argMax(deleted, synced_at)", "HAVING 1")}),
         ("the first state is read, not the latest", {k: ("argMax(", "argMin(") for k in "123"}),
-        ("the settle is ignored", {k: ("toDateTime64(w_end, 9) + toIntervalSecond(w_settle)", "toDateTime64(w_end, 9)") for k in "123"}),
-        ("an open window ends at its start", {k: ("toDateTime64('2200-01-01 00:00:00', 9)", "toDateTime64(w_start, 9)") for k in "123"}),
+        ("the history's LARGEST end is read, not the latest row's (an end moved earlier is missed)", {k: ("argMax(ifNull(`end`, `start`), synced_at)", "max(ifNull(`end`, `start`))") for k in "123"}),
+        ("the settle is ignored", {k: ("+ toIntervalSecond(least(w_settle, 31536000))", "+ toIntervalSecond(0)") for k in "123"}),
+        ("an open window ends at its start", {k: ("if(w_open, toDateTime64('2200-01-01 00:00:00', 9),", "if(w_open, toDateTime64(w_start, 9),") for k in "123"}),
         ("overlaps are counted twice", {k: ("intervalLengthSum(toUnixTimestamp64Nano(a), toUnixTimestamp64Nano(z))", "sum(toUnixTimestamp64Nano(z) - toUnixTimestamp64Nano(a))") for k in "123"}),
         ("the range is not clipped", {k: ("least(t, {end:DateTime64(9)})", "t") for k in "123"}),
         ("no window ever excludes (the rule is dropped)", {k: ("arrayExists(x -> ", "arrayExists(x -> 0 AND ") for k in "123"}),

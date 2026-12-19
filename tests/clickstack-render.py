@@ -156,7 +156,7 @@ def main():
     rbac_kinds = ("Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding", "ServiceAccount")
     # The maintenance-window sync (0.1.109, tests/maintenance-sync-docker.py) has its own ServiceAccount, ClusterRole and ClusterRoleBinding; this
     # check is about the dashboard provisioner's confinement, so those three are named and left out of it.
-    sync = "krateo-observability-maintenance-sync"
+    sync = "krateo-system-obs-maintenance-sync"
     rbac = sorted((d["kind"], d["metadata"].get("namespace", "")) for d in docs if d["kind"] in rbac_kinds and d["metadata"]["name"] != sync)
     check(rbac == [("Role", ns), ("RoleBinding", ns), ("ServiceAccount", "")] or
           rbac == [("Role", ns), ("RoleBinding", ns), ("ServiceAccount", "krateo-system")],

@@ -2502,6 +2502,27 @@ def main():
         # The schema Job's outcome, read from the server: the showback database and its table, and the views the sources allow.
         check(ch(kube, "SELECT count() FROM system.tables WHERE (database, name) IN (('showback', 'usage_records'), ('cmp', 'health_records'))").strip() == "2",
               "showback.usage_records and cmp.health_records exist (made by the schema Job)")
+        # 0.1.109: the schema applier creates krateo_maintenance_windows (it can be refused until ClickHouse has rolled, and the 15-minute CronJob then makes it), and
+        # the sync CronJob's pass succeeds against the upgraded server: on this cluster the MaintenanceWindow kind is not served, so the pass logs that and writes nothing.
+        wait("krateo_maintenance_windows exists", lambda: ch(kube, "SELECT count() FROM system.tables WHERE database = 'default' AND name = 'krateo_maintenance_windows'").strip() == "1",
+             timeout=1500, every=15)
+        check(True, "default.krateo_maintenance_windows exists after the upgrade (made by the schema applier)")
+        mw_cj = [c["metadata"]["name"] for c in kube.json("get", "cronjob", "-l", "app.kubernetes.io/component=maintenance-sync")["items"]]
+        check(len(mw_cj) == 1, f"the maintenance-window sync CronJob exists ({mw_cj})")
+        mw_ok, mw_log = False, ""
+        for attempt in range(3):
+            jn = f"mw-sync-check-{attempt}"
+            kube.kn("create", "job", jn, f"--from=cronjob/{mw_cj[0]}")
+            def mw_done(jn=jn):
+                st = kube.json("get", "job", jn).get("status") or {}
+                return "ok" if st.get("succeeded") == 1 else ("failed" if st.get("failed") else None)
+            res = wait(f"the sync Job {jn} to finish", mw_done, timeout=300, every=5)
+            mw_log = kube.kn("logs", f"job/{jn}", check_=False).stdout
+            if res == "ok":
+                mw_ok = True
+                break
+            time.sleep(60)
+        check(mw_ok and "not served" in mw_log, f"one sync pass succeeds after the upgrade and finds the kind not served ({mw_log.strip()[-200:]})")
         # 0.1.83: the schema Job creates the llm_usage database (the view is created later, by the writer chart's initContainer).
         check(ch(kube, "SELECT engine FROM system.databases WHERE name = 'llm_usage'").strip() == "Atomic", "database llm_usage exists (Atomic)")
         # 0.1.87: the schema Job gives the seven collector tables the dedup window: the two the test made from the fixtures (ALTER) and the

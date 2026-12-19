@@ -28,11 +28,11 @@ tests:
           path: subjects
           value:
             - kind: ServiceAccount
-              name: krateo-observability-maintenance-sync
+              name: krateo-system-krateo-observability-maintenance-sync
               namespace: krateo-system
       - equal:
           path: roleRef.name
-          value: krateo-observability-maintenance-sync
+          value: krateo-system-krateo-observability-maintenance-sync
 
   - it: runs the sync every five minutes, one at a time, hardened
     documentSelector:
@@ -47,7 +47,7 @@ tests:
           value: Forbid
       - equal:
           path: spec.jobTemplate.spec.template.spec.serviceAccountName
-          value: krateo-observability-maintenance-sync
+          value: krateo-system-krateo-observability-maintenance-sync
       - equal:
           path: spec.jobTemplate.spec.template.spec.containers[0].securityContext
           value:
@@ -94,7 +94,7 @@ tests:
     asserts:
       - matchRegex:
           path: data["sync.sh"]
-          pattern: 'THE LIST MUST HAVE SUCCEEDED before anything is marked deleted'
+          pattern: 'THE LIST MUST HAVE BEEN READ COMPLETELY before anything is marked deleted'
       - notMatchRegex:
           path: data["sync.sh"]
           pattern: '(?i)CREATE TABLE|ALTER TABLE|DROP |TRUNCATE'

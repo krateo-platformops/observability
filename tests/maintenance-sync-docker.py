@@ -98,13 +98,18 @@ def main():
     # ---- 1. render
     docs = helm()
     kinds = {(d["kind"], d["metadata"]["name"]) for d in docs}
-    name = "krateo-observability-maintenance-sync"
+    name = "krateo-system-obs-maintenance-sync"   # <namespace>-<release>-maintenance-sync: two releases cannot collide
     cr = next(d for d in docs if d["kind"] == "ClusterRole" and d["metadata"]["name"] == name)
     check(cr["rules"] == [{"apiGroups": ["observability.krateo.io"], "resources": ["maintenancewindows"], "verbs": ["list"]}],
           f"the ClusterRole is `list` on maintenancewindows.observability.krateo.io and nothing else ({cr['rules']})")
     crb = next(d for d in docs if d["kind"] == "ClusterRoleBinding" and d["metadata"]["name"] == name)
     check(crb["subjects"] == [{"kind": "ServiceAccount", "name": name, "namespace": "krateo-system"}] and crb["roleRef"]["name"] == name,
           "bound to the job's own ServiceAccount only")
+    r2 = subprocess.run(["helm", "template", "second", str(CHART), "-n", "other-ns"], capture_output=True, text=True)
+    other = {(d["kind"], d["metadata"]["name"]) for d in yaml.safe_load_all(r2.stdout) if d}
+    check(r2.returncode == 0 and ("ClusterRole", "other-ns-second-maintenance-sync") in other and ("ClusterRole", name) not in other
+          and ("ClusterRoleBinding", "other-ns-second-maintenance-sync") in other,
+          "the cluster-scoped names carry the namespace and the release name: a second release in the same cluster does not collide")
     cj = next(d for d in docs if d["kind"] == "CronJob" and d["metadata"]["name"] == name)
     pod = cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]
     ctr = pod["containers"][0]
@@ -221,14 +226,14 @@ def run(work, ctr, ddl, grant_sql, sync_script):
         (state / "scenario.json").write_text(json.dumps(sc))
         os.chmod(state / "scenario.json", 0o644)
 
-    def sync(api=f"https://{ALIAS}:8443", token_file=None, table=TABLE, ca=None, faketime=None):
+    def sync(api=f"https://{ALIAS}:8443", token_file=None, table=TABLE, timeout=None):
         """One pass of the rendered script as the chart runs it. Returns (exit code, the JSON log lines)."""
         (jobtok / "token").write_text(token_file or "test-token\n")
         args = ["docker", "run", "--rm", "--network", NET, "--user", "101:101", "--read-only", "--tmpfs", "/work:rw,mode=1777",
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                 "-v", f"{scripts}:/scripts:ro", "-v", f"{jobtok}:/var/run/secrets/kubernetes.io/serviceaccount:ro",
                 "-e", "CH_HOST=ch", "-e", "CH_USER=maintenance_sync", "-e", f"CLICKHOUSE_PASSWORD={pw}", "-e", f"KUBE_API={api}",
-                "-e", f"MW_TABLE={table}", "-e", f"WORK={env['WORK']}", "--entrypoint", "sh", IMAGE_OF(ctr), "/scripts/sync.sh"]
+                "-e", f"MW_TABLE={table}", "-e", f"WORK={env['WORK']}", "-e", f"KUBE_TIMEOUT={timeout or 20}", "--entrypoint", "sh", IMAGE_OF(ctr), "/scripts/sync.sh"]
         r = subprocess.run(args, capture_output=True, text=True)
         logs = []
         for line in r.stdout.splitlines():
@@ -331,60 +336,146 @@ def run(work, ctr, ddl, grant_sql, sync_script):
         ("no server on that port", dict(scenario=dict(items=[])), dict(api=f"https://{ALIAS}:9")),
         ("a certificate from another CA", dict(scenario=dict(items=[])), dict(api=f"https://{ALIAS}2:8444")),
         ("a server that does not resolve", dict(scenario=dict(items=[])), dict(api="https://no-such-host.test:8443")),
+        ("an API that does not answer in time", dict(scenario=dict(items=[], hang=8)), dict(timeout=2)),
+        ("a failure on the SECOND page (the first alone lacks two windows)", dict(scenario=dict(pages=[[A], [OPEN_CLOSED, C]], fail_page=1)), {}),
+        ("a list of 404 whose discovery fails", dict(scenario=dict(status=404, discovery_status=500)), {}),
+        ("a list of 404 whose discovery is a proxy's page", dict(scenario=dict(status=404, discovery_raw="<html>not found</html>")), {}),
+        ("a list of 404 that discovery contradicts (the kind IS served)", dict(scenario=dict(status=404)), {}),
     ]
     for label, sc, kw in failures:
         scenario(**sc["scenario"])
+        t0 = time.time()
         rc, logs, raw = sync(**kw)
+        dt_ = time.time() - t0
         check(rc == 1 and snapshot() == base and any(l.get("level") == "error" for l in logs),
-              f"{label}: exit 1, an error is logged, and the table is byte-for-byte what it was")
+              f"{label}: exit 1, an error is logged, and the table is byte-for-byte what it was" + ("" if rc == 1 else f" (exit {rc} after {dt_:.1f}s, scenario {sc['scenario']}: {raw[-400:]})"))
     print("== control: an EMPTY list the API answered does mark every window deleted")
     scenario(items=[])
     rc, logs, _ = sync()
     got = rows()
     check(rc == 0 and all(got[u]["deleted"] is True for u in base_rows) and len(snapshot().splitlines()) == len(base.splitlines()) + 3,
           "zero objects, answered with 200: all three windows get a deleted row (so the failures above were refused for being failures, not for being empty)")
-    # ---- 8. no window at all
-    print("== no window at all, and the kind not served")
+    # ---- 8. no window at all, pages
+    print("== no window at all, and a list in pages")
     ch(f"TRUNCATE TABLE {TABLE}")
     scenario(items=[])
     rc, logs, _ = sync()
     check(rc == 0 and snapshot() == "" and any("in sync" in l.get("msg", "") for l in logs), "no window and no row: exit 0, nothing written")
-    # ---- 7. kind not served
-    scenario(items=[A, OPEN_CLOSED])
-    sync()
-    base = snapshot()
-    scenario(status=404)
+    scenario(pages=[[A], [OPEN_CLOSED], [C]])
     rc, logs, _ = sync()
-    # the fake answers 404 with a Status object for the list path when the scenario says so
-    check(rc == 0 and snapshot() == base and any("not served" in l.get("msg", "") for l in logs),
-          "404 (the kind is not served): exit 0, 'not served' in the log, and the live windows stored earlier are NOT marked deleted")
-    (state / "scenario.json").unlink()
-    rc, logs, _ = sync(api=f"https://{ALIAS}:8443")
+    check(rc == 0 and set(rows()) == {"uid-a", "uid-b", "uid-c"} and any(l.get("windows") == 3 for l in logs),
+          "a list of three pages (the continue token needs URL-encoding) is read to the end: all three windows")
+    scenario(pages=[[A], [OPEN_CLOSED]])
+    rc, _, _ = sync()
+    check(rc == 0 and rows()["uid-c"]["deleted"] is True and not rows()["uid-a"]["deleted"],
+          "a window missing from a COMPLETE paged list is marked deleted (the failure on page two above changed nothing)")
+    # ---- 7. the kind is not served: decided by discovery
+    print("== the kind is not served")
+    ch(f"TRUNCATE TABLE {TABLE}")
+    scenario(served=False)
+    rc, logs, _ = sync()
+    check(rc == 0 and snapshot() == "" and any("not served" in l.get("msg", "") for l in logs),
+          "never served, nothing stored: exit 0, 'not served' in the log, nothing written")
+    open_b = win("open-one", "uid-b", "2026-12-03T10:00:00Z", settle="1h30m", created="2026-12-03T09:00:00Z")
+    for label, sc in (("the group is gone from discovery (a CRD removed)", dict(served=False)),
+                      ("the group is served but not the resource", dict(resource_missing=True))):
+        ch(f"TRUNCATE TABLE {TABLE}")
+        scenario(items=[A, open_b])
+        sync()
+        scenario(**sc)
+        rc, logs, _ = sync()
+        got = rows()
+        check(rc == 0 and all(got[u]["deleted"] is True for u in ("uid-a", "uid-b")) and any(l.get("marked_deleted") == 2 for l in logs)
+              and any("not served" in l.get("msg", "") for l in logs),
+              f"{label}: the kind is absent, so the OPEN window and the closed one are marked deleted (an open window must stop excluding), one INFO line")
+        rc, logs, _ = sync()
+        check(rc == 0 and any("in sync" in l.get("msg", "") for l in logs), f"{label}: the next pass is quiet")
+    scenario(items=[A, open_b])
+    rc, _, _ = sync()
+    check(rc == 0 and rows()["uid-b"]["deleted"] is False, "and the kind coming back writes the windows live again")
+    # ---- 4b. an end moved earlier
+    print("== an end moved earlier after a sync: the earlier end wins")
+    ch(f"TRUNCATE TABLE {TABLE}")
+    late = win("moved", "uid-m", "2026-12-06T10:00:00Z", end="2026-12-06T12:00:00Z", settle="0s", created="2026-12-06T09:00:00Z")
+    early = win("moved", "uid-m", "2026-12-06T10:00:00Z", end="2026-12-06T11:00:00Z", settle="0s", created="2026-12-06T09:00:00Z")
+    scenario(items=[late])
+    sync()
+    scenario(items=[early])
+    rc, _, _ = sync()
+    r = ch(f"SELECT count(), toString(max(end)) FROM {TABLE} WHERE uid = 'uid-m'")
+    check(rc == 0 and rows()["uid-m"]["end"] == "2026-12-06 11:00:00.000" and r.stdout.split("\t")[0] == "2" and r.stdout.split("\t")[1].strip() == "2026-12-06 12:00:00.000",
+          "the stored latest row has the EARLIER end (11:00) while max(end) over the history is 12:00: a reader taking max(end) would be wrong, the fixture can tell")
     # ---- 9. unreadable objects
     print("== objects that cannot be read exactly")
     ch(f"TRUNCATE TABLE {TABLE}")
-    scenario(items=[A])
+    scenario(items=[A, OPEN_CLOSED, C])
     sync()
-    base = snapshot()
+    stored_b = ch(f"SELECT * FROM {TABLE} WHERE uid = 'uid-b' FORMAT JSONEachRow").stdout
     bad = {
-        "an end that does not parse": win("typo", "uid-x", "2026-12-05T10:00:00Z", end="tomorrow morning"),
-        "a settle that does not parse": win("typo", "uid-x", "2026-12-05T10:00:00Z", end="2026-12-05T11:00:00Z", settle="ten minutes"),
+        "an end that does not parse": win("open-one", "uid-b", "2026-12-03T10:00:00Z", end="tomorrow morning"),
+        "a settle that does not parse": win("open-one", "uid-b", "2026-12-03T10:00:00Z", end="2026-12-03T11:00:00Z", settle="ten minutes"),
+        "a settle over 24 h": win("open-one", "uid-b", "2026-12-03T10:00:00Z", end="2026-12-03T11:00:00Z", settle="2000000h"),
+        "a settle of 25h": win("open-one", "uid-b", "2026-12-03T10:00:00Z", end="2026-12-03T11:00:00Z", settle="25h"),
         "no start": {"apiVersion": "observability.krateo.io/v1alpha1", "kind": "MaintenanceWindow",
-                     "metadata": {"name": "typo", "uid": "uid-x", "creationTimestamp": "2026-12-05T09:00:00Z"}, "spec": {"reason": "x"}},
-        "no uid": {**win("typo", "", "2026-12-05T10:00:00Z")},
+                     "metadata": {"name": "open-one", "uid": "uid-b", "creationTimestamp": "2026-12-05T09:00:00Z"}, "spec": {"reason": "x"}},
     }
+    C_NEW = win("short", "uid-c", "2026-12-04T10:00:00Z", end="2026-12-04T10:30:00Z", settle="0s", created="2026-12-04T09:00:00Z")
     for label, obj in bad.items():
-        scenario(items=[A, OPEN_CLOSED, obj])
+        scenario(items=[A, obj, C_NEW])
         rc, logs, _ = sync()
-        check(rc == 1 and snapshot() == base, f"{label}: exit 1 and the good objects of the same list are not written either")
-    scenario(items=[A, win("fine", "uid-y", "2026-12-05T10:00:00Z", end="2026-12-05T11:00:00Z", settle="1.5m")])
+        warn = [l for l in logs if "cannot be read" in l.get("msg", "")]
+        check(rc == 1 and rows()["uid-c"]["end"] == "2026-12-04 10:30:00.000" and not rows()["uid-b"]["deleted"]
+              and ch(f"SELECT * FROM {TABLE} WHERE uid = 'uid-b' FORMAT JSONEachRow").stdout == stored_b
+              and warn and warn[0].get("objects") == "open-one",
+              f"{label}: the other objects ARE synced (uid-c changed), the bad one keeps its stored row (not updated, not deleted), it is named in the log, and the pass exits 1")
+        scenario(items=[A, OPEN_CLOSED, C])
+        sync()  # back to the original C for the next case
+    scenario(items=[A, win("nameless", "uid-z", "2026-12-05T10:00:00Z", end="2026-12-05T11:00:00Z", settle="0")])
     rc, _, _ = sync()
-    check(rc == 0 and rows()["uid-y"]["settle_seconds"] == 90, "control: a settle with a fraction (1.5m) reads as 90 s")
+    check(rc == 0 and rows()["uid-z"]["settle_seconds"] == 0, "control: a settle of \"0\" (a valid Go duration) reads as 0 s")
+    scenario(items=[A, win("fine", "uid-y", "2026-12-05T10:00:00Z", end="2026-12-05T11:00:00Z", settle="1.5m"), win("full", "uid-f", "2026-12-05T10:00:00Z", settle="24h")])
+    rc, _, _ = sync()
+    check(rc == 0 and rows()["uid-y"]["settle_seconds"] == 90 and rows()["uid-f"]["settle_seconds"] == 86400, "control: 1.5m reads as 90 s and 24h (the bound) as 86400")
     scenario(items=[A])
     rc, _, _ = sync(table="default.no_such_table")
     check(rc == 1 and snapshot() != "", "the table missing: exit 1 (retry next run) and nothing was created")
     r = ch("SELECT count() FROM system.tables WHERE name = 'no_such_table'")
     check(r.stdout.strip() == "0", "no table was created by the job")
+    # ---- 9b. times beyond what the store can sensibly hold
+    print("== times out of range are clamped, visibly")
+    ch(f"TRUNCATE TABLE {TABLE}")
+    far = [win("far-end", "uid-1", "2026-12-07T10:00:00Z", end="9999-12-31T23:59:59Z"),
+           win("far-start", "uid-2", "9999-01-01T00:00:00Z", end="9999-12-31T23:59:59Z"),
+           win("year-one", "uid-3", "0001-01-01T00:00:00Z", end="2026-12-07T11:00:00Z"),
+           win("in-2262", "uid-4", "2262-06-01T00:00:00Z", end="2299-12-31T23:59:59Z")]
+    scenario(items=far)
+    rc, logs, _ = sync()
+    got = rows()
+    check(rc == 0 and got["uid-1"]["end"] == "2200-01-01 00:00:00.000" and got["uid-2"]["start"] == "2200-01-01 00:00:00.000"
+          and got["uid-2"]["end"] == "2200-01-01 00:00:00.000" and got["uid-3"]["start"] == "1970-01-01 00:00:00.000"
+          and got["uid-4"]["start"] == "2200-01-01 00:00:00.000" and got["uid-1"]["start"] == "2026-12-07 10:00:00.000",
+          f"an end in 9999, a start in 9999, a start in year 1 and a time in 2262 are stored as 2200-01-01 or 1970-01-01 ({ {u: (g['start'], g['end']) for u, g in got.items()} })")
+    warn = [l for l in logs if "clamped" in l.get("msg", "")]
+    check(warn and set(warn[0]["objects"].split(",")) == {"far-end:end", "far-start:start+end", "year-one:start", "in-2262:start+end"},
+          f"and the pass names each object and field in a WARN line ({warn})")
+    scenario(items=far)
+    rc, logs, _ = sync()
+    check(rc == 0 and any("in sync" in l.get("msg", "") for l in logs), "the clamped values are stable: the next pass writes nothing")
+    # ---- 9c. declared_late
+    print("== declared_late")
+    ch(f"TRUNCATE TABLE {TABLE}")
+    def with_status(w, late):
+        w = json.loads(json.dumps(w))
+        w["status"] = {"declaredLate": late}
+        return w
+    scenario(items=[with_status(win("p", "uid-p", "2026-12-08T10:00:00Z", created="2026-12-08T10:00:00Z"), False),   # created at start: by creationTimestamp > start would be false anyway
+                    with_status(win("q", "uid-q", "2026-12-08T10:00:00Z", created="2026-12-08T09:00:00Z"), True),     # created before start, the provider says late
+                    with_status(win("r", "uid-r", "2026-12-08T10:00:00Z", created="2026-12-08T11:00:00Z"), False),    # created after start, the provider says not late
+                    win("s", "uid-s", "2026-12-08T10:00:00Z", created="2026-12-08T11:00:00Z")])                      # no status: compared
+    rc, _, _ = sync()
+    got = rows()
+    check(rc == 0 and [got[u]["declared_late"] for u in ("uid-p", "uid-q", "uid-r", "uid-s")] == [False, True, False, True],
+          "declared_late is the provider's status.declaredLate when the object has it, and creationTimestamp > start only when it has no status")
 
     # ---- 10. least privilege
     print("== what maintenance_sync may do")
