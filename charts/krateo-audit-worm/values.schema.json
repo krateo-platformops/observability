@@ -134,7 +134,7 @@
       "properties": {
         "enabled": {
           "type": "boolean",
-          "description": "Sign every seal. false is reported on the status line and is meant for tests."
+          "description": "Sign every seal. false (the default) is reported on the status line (checkpoints=off): the chain is unsigned and no key service is referenced."
         },
         "graceSeconds": {
           "type": "integer",
@@ -170,7 +170,7 @@
                 "address": {
                   "type": "string",
                   "pattern": "^(https?://[^\\s]+)?$",
-                  "description": "https://host[:port] of the key service. Empty: nothing can be signed (signer_not_configured)."
+                  "description": "https://host[:port] of the key service. Required when checkpoint.enabled (the render fails without it)."
                 },
                 "mountPath": {
                   "type": "string",

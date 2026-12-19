@@ -158,7 +158,7 @@ k rollout status deploy/openbao --timeout=300s >/dev/null && pass "the key servi
 BAO() { k exec -i deploy/openbao -- env BAO_ADDR=http://127.0.0.1:8200 BAO_TOKEN="$BAO_ROOT" bao "$@"; }
 BAO secrets enable -path=transit transit >/dev/null
 BAO write -f transit/keys/$KEYN type=ecdsa-p256 exportable=false allow_plaintext_backup=false >/dev/null
-# The documented minimal policy of the seal job and of the (optional) verifier cross-check.
+# The documented minimal policy of the seal job and of the verifier (its read-only role is required).
 BAO policy write audit-sign - >/dev/null <<EOF
 path "transit/sign/$KEYN"   { capabilities = ["update"] }
 path "transit/sign/$KEYN/*" { capabilities = ["update"] }

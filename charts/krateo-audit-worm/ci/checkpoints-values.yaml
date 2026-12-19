@@ -1,0 +1,10 @@
+# Signed checkpoints on, so the render runs the key service and OpenSSL images the chart declares (checkpoints are off by default).
+checkpoint:
+  enabled: true
+  signer:
+    transit:
+      address: https://key-service.example:8200
+      keyName: audit-checkpoint
+      auth:
+        sealRole: audit-seal
+        verifyRole: audit-verify

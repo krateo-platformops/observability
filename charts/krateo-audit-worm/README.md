@@ -227,6 +227,7 @@ verifier's own read of the key service failed), `store-unreachable` (High, the d
 | `checkpoint_key_unpinned` | verify | 1 | `checkpoint-key-unpinned` | a checkpoint names a key version not in `checkpoint.publicKeys` (usually a rotation): pin it |
 | `signer_unavailable` | verify | 0 | `signer-unavailable` | the verifier's OWN read of the key service failed (`krateo.audit.signer.reason`: `unreachable`, `sealed`, `auth_failed`, `policy_denied`, `key_missing`, `request_refused`); it can say nothing about what is owed. Not tampering |
 | `anchor_pending` | verify | 0 | none | checkpoints are on, the key service holds no record yet and no checkpoint exists: the first seal run writes the anchor |
+| `checkpoint_schema` | seal (warning line) | 1 (seal) | none | the checkpoint table could not be created (a missing grant): the seal committed, nothing is signed this run; fix the grant |
 | `head_race` | seal (event, a warning) | 0 | none | another pod advanced the head first; nothing was lost |
 | `not_configured`, `unreachable`, `auth_failed`, `policy_denied`, `key_missing`, `key_wrong_type`, `key_exportable`, `wrong_version` | seal (a warning line) | 0 | none | the seal pod could not use the key service: the seal committed, the checkpoint is owed, the verifier reads the key service itself and says what it sees |
 

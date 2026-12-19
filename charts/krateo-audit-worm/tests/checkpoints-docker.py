@@ -648,6 +648,16 @@ with tempfile.TemporaryDirectory() as tmp:
         q(f"ALTER TABLE krateo_audit_seal UPDATE sealed_at = now64(9) WHERE seal_seq >= {k} SETTINGS mutations_sync = 2")
         out, a = verify_pod()
         check(out["rc"] != 0 and st(a) not in ("ok", "anchor_pending", "signer_unavailable") and st(a) == "head_regression", "rewritten suffix, checkpoints deleted, sealed_at bumped, default grace: NOT ok, head_regression", (out["rc"], st(a)))
+        # the first draft kept a table of why a checkpoint was owed, which a database writer could write too: a forged row ("not configured", dated far ahead)
+        # turned this tamper into a green Job. The table is gone; planting one anyway must change nothing.
+        q("CREATE TABLE krateo_audit_signer_state (at DateTime64(9), state String, reason String, owed UInt64) ENGINE = MergeTree ORDER BY at")
+        q("INSERT INTO krateo_audit_signer_state VALUES (now64(9) + INTERVAL 3650 DAY, 'failed', 'not_configured', 0)")
+        check(q("SELECT count() FROM krateo_audit_signer_state") == "1", "(setup) a forged signer-state row, dated ten years ahead, is in the database")
+        for g in ("3600", "1"):
+            out, a_f = verify_pod(grace=g)
+            check(out["rc"] != 0 and st(a_f) == "head_regression" and a_f.get("krateo.audit.signer.reason", "") == "",
+                  f"a forged signer-state row changes nothing (grace {g}): the same status, still a failing Job, no reason taken from it", (out["rc"], st(a_f), a_f.get("krateo.audit.signer.reason")))
+        q("DROP TABLE krateo_audit_signer_state")
         time.sleep(1.1)
         p = seal_pod(grace="1")
         check(p["rc"] != 0 and "head_detached" in txt(p), "rewritten suffix: the seal pod says head_detached, the Job fails, nothing is signed", (p["rc"], txt(p)[-300:]))

@@ -81,10 +81,10 @@ checkpoint:
       keyName: ""
       # Sent as X-Vault-Namespace when the service uses namespaces.
       namespace: ""
-      # The SIGNED HEAD: a small record in the key service's versioned key-value engine (version 2) that the signing step reads before it signs and
-      # advances with a check-and-set write after each signature: the last seal signed, its seal hash, a digest of its checkpoint message, the first
-      # checkpoint's seal number and that checkpoint itself. It is what stops the signer from signing again, or anchoring again, what the
-      # database only SAYS is unsigned. Use a path of its own per install: two installs on one path would fight over it.
+      # The SIGNED HEAD: a small record in the key service's versioned key-value engine (version 2) that the pod reads before it signs and moves with
+      # check-and-set writes, one seal at a time (an intent before the signature exists, a commit after the checkpoint is stored): the committed head (the last
+      # seal signed, its seal hash, a digest of its checkpoint message, the first checkpoint's seal number and that checkpoint itself) and at most one intent.
+      # It is what stops the signer from signing again, or anchoring again, what the database only SAYS is unsigned. Use a path of its own per install: two installs on one path would fight over it.
       head:
         mountPath: secret
         path: audit-worm/head
