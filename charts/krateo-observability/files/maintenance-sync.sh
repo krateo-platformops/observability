@@ -37,7 +37,7 @@ cd "$WORK" || exit 1
 
 log() { printf '{"level":"%s","msg":"%s"%s}\n' "$1" "$2" "${3:+,$3}"; }
 ch() { clickhouse-client --host "$CH_HOST" --port "${CH_PORT:-9000}" --user "$CH_USER" "$@"; }
-names() { tr -cd 'a-zA-Z0-9._,:+\n-' | tr '\n' ',' | sed 's/,$//'; }
+names() { tr -cd '[:alnum:]._,:+\n-' | tr '\n' ',' | sed 's/,$//'; }
 
 TOKEN=$(cat "$KUBE_TOKEN_FILE" 2>/dev/null | tr -d ' \r\n\t')
 if [ -z "$TOKEN" ]; then log error "no Kubernetes token"; exit 1; fi
