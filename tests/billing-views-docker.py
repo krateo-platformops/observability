@@ -499,6 +499,7 @@ def run_checks(srv, sv, scripts, cm):
     want = [f"GRANT SET DEFINER ON `{DEFINER}` {U}", f"GRANT CREATE DATABASE ON cmp.* {U}", f"GRANT CREATE DATABASE ON showback.* {U}",
             f"GRANT CREATE DATABASE ON llm_usage.* {U}",
             f"GRANT SELECT, INSERT, CREATE TABLE ON cmp.health_records {U}", f"GRANT SELECT, INSERT, CREATE TABLE ON showback.usage_records {U}",
+            f"GRANT CREATE TABLE ON default.krateo_maintenance_windows {U}",
             f"GRANT ALTER ADD COLUMN, ALTER SETTINGS, CREATE TABLE ON default.otel_logs {U}",
             f"GRANT SELECT, ALTER SETTINGS, CREATE TABLE ON default.otel_metrics_gauge {U}",
             f"GRANT SELECT, ALTER SETTINGS, CREATE TABLE ON default.otel_metrics_sum {U}"] + \

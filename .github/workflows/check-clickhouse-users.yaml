@@ -16,6 +16,8 @@ on:
       - "tests/clickhouse-users-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/clickhouse-users-grants.json"
+      - "tests/maintenance-sync-docker.py"
+      - "tests/fixtures/fake-kube-api.py"
       - ".github/workflows/check-clickhouse-users.yaml"
   push:
     branches: [main]
@@ -24,6 +26,8 @@ on:
       - "tests/clickhouse-users-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/clickhouse-users-grants.json"
+      - "tests/maintenance-sync-docker.py"
+      - "tests/fixtures/fake-kube-api.py"
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -53,3 +57,24 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Render the users, then load them into ClickHouse 26.10.3.7
         run: python3 tests/clickhouse-users-docker.py .
+
+  # The maintenance-window sync CronJob's script (charts/krateo-observability/files/maintenance-sync.sh), run as the chart renders it against a
+  # real ClickHouse (the user and grant the chart renders, the table its schema step creates) and a fake Kubernetes API over TLS. A job of this
+  # workflow and not a workflow of its own: the release gate references at most 50 workflows.
+  maintenance-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Sync against a fake API, with the controls
+        run: python3 tests/maintenance-sync-docker.py .

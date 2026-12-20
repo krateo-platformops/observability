@@ -149,6 +149,32 @@ schemaApplier:
     enabled: true
     schedule: "*/15 * * * *"
 
+# maintenanceSync (0.1.109): the CronJob that copies the declared MaintenanceWindow objects (observability.krateo.io/v1alpha1, a
+# cluster-scoped kind shipped by the alert-provider-crds chart) into ClickHouse, table krateo_maintenance_windows, which the
+# maintenance-aware SLO statements and the dashboard's maintenance tiles read (templates/maintenance-sync.yaml, files/maintenance-sync.sh,
+# docs/maintenance-windows.md). A full-state sync: every window present is upserted, a window that is gone is marked deleted, a failed
+# list changes nothing, and a cluster that does not serve the kind (or has no window) is a healthy no-op. It runs on the ClickHouse
+# server image the schema Job uses, as the ClickHouse user maintenance_sync, and needs a ServiceAccount with `list` on
+# maintenancewindows.observability.krateo.io. It is rendered only with schemaApplier.enabled (the schema applier creates the table).
+#   schedule               how often it syncs; a window's start and end reach the SLO figures within one period.
+#   activeDeadlineSeconds  a pass that runs longer is stopped.
+#   kubeApi                the Kubernetes API the job lists from, TLS verified against the pod's own CA.
+# CLUSTER-SCOPED RBAC: enabled creates a ClusterRole and ClusterRoleBinding (<namespace>-<release>-maintenance-sync, `list` on that one kind). The identity that
+# applies this chart needs `create` on clusterroles and clusterrolebindings; where it may not, set enabled: false, which renders none of the sync and leaves the
+# dashboard's six maintenance tiles out (they also need schemaApplier.enabled: the table is made there, on the first schema run after an upgrade).
+maintenanceSync:
+  enabled: true
+  schedule: "*/5 * * * *"
+  activeDeadlineSeconds: 120
+  kubeApi: https://kubernetes.default.svc
+  resources:
+    requests:
+      cpu: 20m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
 # Default Alert rules so a FRESH install lands on a populated /alerts page instead of an
 # empty one (the chart ships the Alert CRD + alert-troubleshooter but seeded zero Alerts).
 # enabled:true by default; extend/override `alerts` freely, or set enabled:false to seed
@@ -1441,6 +1467,12 @@ clickstack:
                 secretKeyRef:
                   name: clickhouse-chart-ddl-credentials
                   key: password_sha256_hex
+            # maintenance_sync, the maintenance-window sync CronJob's user (0.1.109). A new variable, so 0.1.109 ROLLS ClickHouse once.
+            - name: CLICKHOUSE_USER_MAINTENANCE_SYNC_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-maintenance-sync-credentials
+                  key: password_sha256_hex
             # `default`'s two hashes (see global.clickhouseDefaultUser). Both are ALWAYS on the pod, so
             # flipping the switch changes only users.default in extraUsersConfig (a hot reload, no
             # restart). CLOSED: the generated password's hash. OPEN: the hash of the empty string,
@@ -1875,7 +1907,8 @@ clickstack:
                       SELECT, INSERT, CREATE TABLE ON default.otel_metrics_summary,
                       SELECT, INSERT, CREATE TABLE ON default.krateo_audit,
                       CREATE VIEW ON default.otel_traces_trace_id_ts_mv
-              # hyperdx: the HyperDX UI and alerts, in place of app. The one system table HyperDX
+              # hyperdx: the HyperDX UI and alerts, in place of app (0.1.109: it also reads krateo_maintenance_windows, which the dashboard's
+              # maintenance tiles query; the connection the dashboard uses today logs in as `app`, which reads default.* already). The one system table HyperDX
               # needs a grant for is data_skipping_indices; system.tables, columns, settings,
               # table_engines and one are readable without one.
               hyperdx:
@@ -1887,7 +1920,7 @@ clickstack:
                       GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces,
                       SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum,
                       SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit,
-                      SELECT ON system.data_skipping_indices
+                      SELECT ON system.data_skipping_indices, SELECT ON default.krateo_maintenance_windows
               # slo_rollup: krateo-slo-rollup, off by default. Here so enabling it later neither
               # needs otelcollector nor restarts ClickHouse. (SHOW GRANTS names ALTER MODIFY TTL
               # `ALTER TTL`.)
@@ -2067,7 +2100,7 @@ clickstack:
               # chart_ddl: the schema Job and CronJob (0.1.99, templates/clickhouse-schema.yaml), the only user that creates
               # the chart's own schema. ONE grants item, ONE statement (users.d applies only the first); exactly what the DDL needs:
               #   CREATE DATABASE on cmp, showback and llm_usage; CREATE TABLE, ALTER ADD COLUMN and ALTER MODIFY SETTING on the
-              #   seven collector tables of `default`; CREATE TABLE on the two billing target tables; CREATE VIEW, ALTER VIEW MODIFY
+              #   seven collector tables of `default`; CREATE TABLE on the two billing target tables and (0.1.109) on krateo_maintenance_windows; CREATE VIEW, ALTER VIEW MODIFY
               #   QUERY and ALTER MODIFY COMMENT on the three billing views; SET DEFINER on billing-mv-definer (a view with
               #   DEFINER = that user is refused without it). ClickHouse also demands SELECT on the views' source tables and
               #   SELECT and INSERT on their target tables of whoever creates a view (verified on 26.10.3.7). Not granted: DROP,
@@ -2093,7 +2126,18 @@ clickstack:
                       CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON showback.mv_otel_usage_gauge,
                       CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON showback.mv_otel_usage_sum,
                       CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON cmp.mv_otel_health,
-                      SET DEFINER ON `billing-mv-definer`
+                      SET DEFINER ON `billing-mv-definer`,
+                      CREATE TABLE ON default.krateo_maintenance_windows
+              # maintenance_sync: the maintenance-window sync CronJob (0.1.109, templates/maintenance-sync.yaml). It reads the
+              # declared windows from the Kubernetes API and writes their state into krateo_maintenance_windows, which chart_ddl
+              # creates: SELECT (the job compares what it read with the latest stored state) and INSERT on that one table, no
+              # CREATE, no ALTER, no DELETE, nothing on any otel_* table. ONE grants item, ONE statement.
+              maintenance_sync:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_MAINTENANCE_SYNC_SHA256
+                profile: default
+                grants:
+                  - query: "GRANT SELECT, INSERT ON default.krateo_maintenance_windows"
               # exec_reader: people and sessions reading with `kubectl exec <pod> -- clickhouse-client
               # --user exec_reader` (Diego, 2026-11-24). No password, and only from inside the pod: it
               # takes the place of `default` there before `default` gets a password. Whoever may exec

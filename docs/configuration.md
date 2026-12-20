@@ -158,8 +158,9 @@ top-level `global` propagates into clickstack and all its subcharts
   | `audit_sealer` (audit-worm seal) | `default` | SELECT on `krateo_audit`; SELECT, INSERT, CREATE TABLE on `krateo_audit_worm`, `krateo_audit_seal` and (`0.1.108`) `krateo_audit_checkpoint` and `krateo_audit_signer_state`; CREATE VIEW on `krateo_audit_worm_mv` |
   | `audit_verifier` (audit-worm verify) | `audit_readonly`: readonly=2 | SELECT on the three audit tables and (`0.1.108`) on `krateo_audit_checkpoint`, `krateo_audit_signer_state` and `krateo_audit_export`; SHOW TABLES on `krateo_audit_worm_mv` |
   | `audit_exporter` (audit-worm export, `0.1.108`) | `default` | SELECT on `krateo_audit_worm`, `krateo_audit_seal` and `krateo_audit_checkpoint`; SELECT, INSERT, CREATE TABLE on `krateo_audit_export`, its only writable table. Secret `clickhouse-audit-exporter-credentials`. Nothing on `krateo_audit`. Adding it rolls ClickHouse once |
+  | `maintenance_sync` (maintenance-window sync, `0.1.109`) | `default` | SELECT, INSERT on `krateo_maintenance_windows`, the one table it writes (created by `chart_ddl`). Secret `clickhouse-maintenance-sync-credentials`. Adding it rolls ClickHouse once. `hyperdx` also reads that table, and `chart_ddl` may CREATE it |
   | `otel_writer` (the collectors) | `default` | SELECT, INSERT, CREATE TABLE on the eight `otel_*` tables (with `otel_traces_trace_id_ts`) and `krateo_audit`; CREATE VIEW on `otel_traces_trace_id_ts_mv`. Nothing on `krateo_audit_worm`/`_seal` |
-  | `hyperdx` (HyperDX UI and alerts) | `hyperdx`: readonly=2, 60 s | SELECT on the six tables `mcp_reader` reads, and on `system.data_skipping_indices` |
+  | `hyperdx` (HyperDX UI and alerts) | `hyperdx`: readonly=2, 60 s | SELECT on the six tables `mcp_reader` reads, on `krateo_maintenance_windows` (`0.1.109`) and on `system.data_skipping_indices` |
   | `slo_rollup` (krateo-slo-rollup, off by default) | `default` | SELECT on `otel_metrics_sum/histogram`; SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL on `krateo_slo_daily`; CREATE VIEW on `krateo_slo_daily_mv` |
   | `portal_rollup` (krateo-portal-rollup, `0.1.78`, off by default) | `default` | SELECT on `otel_logs`, `otel_metrics_gauge`, `otel_metrics_histogram`; SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL on each of the five `krateo_portal_*` rollup tables (see [portal-rollups](portal-rollups.md)); SELECT, INSERT, CREATE TABLE on `krateo_portal_rollup_state`; CREATE VIEW on each `<table>_mv` |
   | `llm_usage_writer` (krateo-llm-usage-writer, `0.1.83`, off by default) | `batch_reader`: readonly=2, 60 s, 2 threads, 2 at a time | ONE grant: SELECT on the view `llm_usage.gateway_cost` (three columns of the gateway's priced lines); nothing on `otel_logs`. See [llm-usage-writer](llm-usage-writer.md) |
@@ -265,12 +266,24 @@ one, the server starts anyway, and nothing runs them again before the next start
 - **User.** `chart_ddl`, Secret `clickhouse-chart-ddl-credentials` (generated once and kept, like every other user's; no password in values),
   profile `default`, ONE grants statement: `CREATE DATABASE` on the three databases, `CREATE TABLE`, `ALTER ADD COLUMN` and `ALTER MODIFY
   SETTING` on the seven collector tables, `CREATE TABLE` on the two targets, `CREATE VIEW`, `ALTER VIEW MODIFY QUERY` and `ALTER MODIFY COMMENT`
-  on the three views, `SET DEFINER` on `billing-mv-definer`. ClickHouse also requires of whoever creates a view `SELECT` on its source tables
+  on the three views, `SET DEFINER` on `billing-mv-definer`, and (`0.1.109`) `CREATE TABLE` on `krateo_maintenance_windows`. ClickHouse also requires of whoever creates a view `SELECT` on its source tables
   and `SELECT` and `INSERT` on its target (checked on 26.10.3.7). No `DROP`, `TRUNCATE`, `ALTER DELETE`, grant option or access to `krateo_audit`.
 - **Fresh install.** Nothing about the schema needs a server restart: the Job creates the collector tables, or finds the exporters', and creates
   the views in the same run when their sources exist (the CronJob picks up the rest). The collectors' exporters retry until a table exists.
 - **Values.** `schemaApplier.enabled` (bool, `true`; `false` renders neither object), `schemaApplier.cronjob.enabled` (bool, `true`),
   `schemaApplier.cronjob.schedule` (string, `"*/15 * * * *"`).
+
+### Maintenance windows (`0.1.109`)
+
+`maintenanceSync` renders a CronJob that copies the declared `MaintenanceWindow` objects into `krateo_maintenance_windows` (made by the schema applier)
+for the maintenance-aware SLO statements and the dashboard's six maintenance tiles; the whole behaviour and the manual recompute are in
+[maintenance-windows.md](maintenance-windows.md). Values: `maintenanceSync.enabled` (bool, `true`), `.schedule` (`"*/5 * * * *"`),
+`.activeDeadlineSeconds` (`120`), `.kubeApi` (`https://kubernetes.default.svc`), `.resources`. **It creates cluster-scoped RBAC**, the chart's first: a
+ClusterRole and ClusterRoleBinding named `<namespace>-<release>-maintenance-sync` granting `list` on `maintenancewindows.observability.krateo.io` and
+nothing else, so the identity that installs the release needs `create` on `clusterroles` and `clusterrolebindings`. Where it may not, set
+`maintenanceSync.enabled: false`: no ServiceAccount, ClusterRole, binding, ConfigMap or CronJob renders and the six tiles are left out. The tiles are also
+left out with `schemaApplier.enabled: false`, because the table is made there; after an upgrade they need the first schema run. ClickHouse gains the user
+`maintenance_sync` (one grant, SELECT and INSERT on the table) and rolls once.
 
 ### Retried inserts are dropped: `global.otelDedup` (`0.1.87`)
 

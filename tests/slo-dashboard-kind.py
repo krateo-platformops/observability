@@ -7,7 +7,7 @@ platform does), registers HyperDX's first admin and team (POST /api/register/pas
 alert-provider's bootstrap does), and checks:
 
   1. UPSERT. Within the provisioner's minute tick the dashboard "CMP performance SLOs" is in HyperDX's
-     MongoDB, provisioned: true, with the 13 tiles of the chart (a markdown tile first, then 12 raw
+     MongoDB, provisioned: true, with the 19 tiles of the chart (a markdown tile first, then 18 raw
      SQL tiles (configType sql) on the connection variable `$conn`), the CONNECTION filter and its saved value naming the connection
      "Local ClickHouse" (by name, no id), tags slo and cmp. It is written once (the log says "Created
      provisioned dashboard" once, not on later ticks) and two ticks later it is still one dashboard
@@ -113,9 +113,9 @@ def main():
         check(text["id"] == "slo-portal-pointer" and text["config"].get("displayType") == "markdown"
               and "Krateo portal" in text["config"].get("markdown", "") and (text["x"], text["y"], text["w"]) == (0, 0, COLUMNS),
               f"the first tile is a full-width markdown tile pointing at the portal ({text['id']}, {text['config'].get('displayType')})")
-        check(len(tiles) == 13 and len(sli) == 12
+        check(len(tiles) == 19 and len(sli) == 18
               and all(t["config"].get("configType") == "sql" and t["config"].get("connection") == "$conn" for t in sli),
-              f"then 12 tiles, all raw SQL on $conn ({len(sli)} of {len(tiles)})")
+              f"then 18 tiles, all raw SQL on $conn ({len(sli)} of {len(tiles)})")
         stored = {t["id"]: (t["x"], t["y"], t["w"], t["h"]) for t in tiles}
         check(grid_problems(tiles) == [] and max(t["x"] + t["w"] for t in tiles) == COLUMNS,
               f"as stored in HyperDX the tiles fill the {COLUMNS}-column grid, in bounds, no overlap ({grid_problems(tiles)})")

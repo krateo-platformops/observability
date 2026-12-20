@@ -664,7 +664,24 @@ type: application
 # clickhouse-audit-exporter-credentials, keys username, password, password_sha256_hex, read by CLICKHOUSE_USER_AUDIT_EXPORTER_SHA256 alone) reads the worm,
 # seal and checkpoint tables and may write only default.krateo_audit_export. None of the three can ALTER, DELETE, DROP or TRUNCATE an audit table. The new
 # variable rolls ClickHouse once. This chart must be live before the krateo-audit-worm release that uses the tables: until then that chart creates nothing new.
-version: 0.1.108
+# 0.1.109: planned maintenance windows in the SLO figures (docs/maintenance-windows.md). An administrator declares a downtime as a cluster-scoped
+# MaintenanceWindow object (observability.krateo.io/v1alpha1, shipped by the alert-provider-crds chart; the kind may be absent). New: (1) the table
+# default.krateo_maintenance_windows (one row per STATE of a window; the latest row of a uid wins; `end` NULL is an open window), made by the schema
+# applier, with CREATE TABLE for chart_ddl; (2) a CronJob, maintenanceSync (every 5 minutes, ServiceAccount + ClusterRole `list` on
+# maintenancewindows.observability.krateo.io, the ClickHouse image the schema Job runs, files/maintenance-sync.sh), a FULL-STATE sync: windows present are
+# upserted, windows gone are marked deleted, a failed list changes nothing, a cluster that does not serve the kind (or has no window) is a healthy no-op;
+# (3) the ClickHouse user maintenance_sync (Secret clickhouse-maintenance-sync-credentials, keys username, password, password_sha256_hex, read by
+# CLICKHOUSE_USER_MAINTENANCE_SYNC_SHA256 alone): ONE grants item, SELECT and INSERT on that table; hyperdx's one statement gains SELECT on it; (4) three
+# maintenance-aware statements in files/sli-span-metrics.sql (API availability, page-ready p95, error rate; the statements above them are byte-identical)
+# and six dashboard tiles (a figure with its excluded time beside it). Values: maintenanceSync.{enabled, schedule, activeDeadlineSeconds, kubeApi, resources}.
+# The sync reads every page of the list; the kind not being served is decided by the API's discovery (absent: every stored window is marked deleted; discovery
+# failing: nothing changes); an unreadable object is skipped and named while the others sync; times outside 1970..2200 are clamped with a warning; the statements
+# clamp too. CLUSTER-SCOPED RBAC: this release creates a ClusterRole and ClusterRoleBinding named <namespace>-<release>-maintenance-sync (`list` on
+# maintenancewindows.observability.krateo.io only), the chart's first; the installing identity needs `create` on clusterroles and clusterrolebindings, and
+# maintenanceSync.enabled=false renders none of it and leaves the six dashboard tiles out (so does schemaApplier.enabled=false: the table is made there).
+# The new variable ROLLS ClickHouse once (clickstack-upgrade expect-change class maintenance-windows); nothing is dropped, no table is rewritten, and
+# an install that never declares a window computes the same figures as before, with 0 excluded.
+version: 0.1.109
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

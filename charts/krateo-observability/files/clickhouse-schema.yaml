@@ -387,6 +387,16 @@
   query: |
     CREATE TABLE IF NOT EXISTS cmp.health_records ( record_id String, org LowCardinality(String), tenant LowCardinality(String), blueprint LowCardinality(String), component LowCardinality(String), status Enum8('OK' = 1, 'Warning' = 2, 'Critical' = 3, 'Unknown' = 4), reason String, checked_at DateTime64(3, 'UTC') DEFAULT now64(3)) ENGINE = ReplacingMergeTree(checked_at) PARTITION BY toYYYYMM(checked_at) ORDER BY (org, tenant, blueprint, component, record_id)
 
+# krateo_maintenance_windows: the planned maintenance windows an administrator declared (docs/maintenance-windows.md), one row per
+# STATE of a window, written by the sync CronJob (templates/maintenance-sync.yaml). The latest row of a uid (synced_at) is its state:
+# readers take argMax(.., synced_at) per uid, which is exact on unmerged parts too; the engine only collapses the history in time.
+# `end` NULL is an OPEN window. No TTL: a window is a few rows a year, and a row dropped by a TTL while an older row of the same uid
+# is still in another part could bring a closed window back as open. The SLO windows that read it are at most 30 days.
+- name: table-krateo_maintenance_windows
+  guard: "SELECT count() = 0 FROM system.tables WHERE database = 'default' AND name = 'krateo_maintenance_windows'"
+  query: |
+    CREATE TABLE IF NOT EXISTS default.krateo_maintenance_windows (`name` String, `uid` String, `start` DateTime64(3, 'UTC'), `end` Nullable(DateTime64(3, 'UTC')), `settle_seconds` UInt32, `reason` String, `declared_at` DateTime64(3, 'UTC'), `declared_late` Bool, `deleted` Bool, `synced_at` DateTime64(3, 'UTC')) ENGINE = ReplacingMergeTree(synced_at) ORDER BY uid
+
 # The billing views (docs/billing-views.md). A view is created when its source and target tables exist and it does not, and
 # changed in place (ALTER TABLE ... MODIFY QUERY, then MODIFY COMMENT) when its stored comment is not the marker of the
 # definition below. The marker is a hash of the definition, put in the view's COMMENT, so editing a body here changes it.

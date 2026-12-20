@@ -1,7 +1,7 @@
 {{- /*
-  The 13 tiles of the dashboard "CMP performance SLOs": a text tile first (kind MARKDOWN, 24 wide, 3 high: it
+  The 19 tiles of the dashboard "CMP performance SLOs": a text tile first (kind MARKDOWN, 24 wide, 3 high: it
   points readers at the portal's SLOs tab, the primary view, and carries no query), then the 12 below, in the order and pairing of the dashboard on
-  a production cluster, on HyperDX's 24-column grid (x, y, w, h in grid units; 12 columns drew the dashboard in the
+  a production cluster, then (0.1.109) three rows of a maintenance-aware figure (16 wide) with its excluded time beside it (8 wide), on HyperDX's 24-column grid (x, y, w, h in grid units; 12 columns drew the dashboard in the
   left half). A row is 8 high, the height at which a line chart draws a plot area (3 left only the legend);
   the last tile, a DIAGNOSTIC, is 6 because nothing sits below it. A DIAGNOSTIC tile above another row keeps
   the row's 8: HyperDX packs tiles upward, so a shorter one would pull the tile under it out of its pairing. `kind` is the marker the tile's statement carries in
@@ -11,7 +11,9 @@
   tile's own column list: HyperDX draws EVERY numeric column of a SQL line tile as a series (app 2.46.0,
   RawSqlChartInstructions / inferValueColumns in ChartUtils.tsx), so the statement's later columns
   (p95_lower_ms, samples, failed, total: for the portal) are cut off by a wrapper, and the tile draws
-  what it drew before they existed.
+  what it drew before they existed. `from`, on the three `<id>-excluded` tiles, names the tile whose statement the tile
+  reuses (with its own `cols`): the excluded time of a bucket is a column of the statement that computes the figure, so
+  both tiles run the same text and cannot disagree about the windows.
 */ -}}
 {{- define "krateo-observability.sloTileList" -}}
 - {id: slo-portal-pointer, kind: MARKDOWN, "x": 0, "y": 0, "w": 24, "h": 3}
@@ -27,6 +29,12 @@
 - {id: api-failure-share, kind: SERIES, cols: "ts, failure_share", "x": 12, "y": 27, "w": 12, "h": 8, title: "snowplow failure share (5xx or no response)"}
 - {id: sli-spans-by-name, kind: SERIES, "x": 0, "y": 35, "w": 12, "h": 8, title: "SLI spans counted, by span name (the traffic behind every SLI)"}
 - {id: abandoned-share, kind: DIAGNOSTIC, "x": 12, "y": 35, "w": 12, "h": 6, title: "Abandoned share per action, from SAMPLED traces (a sudden fall with steady traffic = the flag broke)"}
+- {id: api-availability-maint, kind: SERIES, cols: "ts, availability", "x": 0, "y": 43, "w": 16, "h": 8, title: "snowplow availability, maintenance excluded (call-based: says nothing about a period with no calls)"}
+- {id: api-availability-maint-excluded, from: api-availability-maint, kind: SERIES, cols: "ts, maintenance_seconds", "x": 16, "y": 43, "w": 8, "h": 8, title: "Maintenance time excluded (seconds per bucket)"}
+- {id: page-ready-p95-maint, kind: SERIES, cols: "ts, p95_ms", "x": 0, "y": 51, "w": 16, "h": 8, title: "Page ready p95 (ms), hard loads, complete pages, maintenance excluded (target 2 s)"}
+- {id: page-ready-p95-maint-excluded, from: page-ready-p95-maint, kind: SERIES, cols: "ts, maintenance_seconds", "x": 16, "y": 51, "w": 8, "h": 8, title: "Maintenance time excluded (seconds per bucket)"}
+- {id: error-rate-maint, kind: SERIES, cols: "ts, errors", "x": 0, "y": 59, "w": 16, "h": 8, title: "Error log lines per bucket, maintenance excluded"}
+- {id: error-rate-maint-excluded, from: error-rate-maint, kind: SERIES, cols: "ts, maintenance_seconds", "x": 16, "y": 59, "w": 8, "h": 8, title: "Maintenance time excluded (seconds per bucket)"}
 {{- end -}}
 
 {{- /*
@@ -78,14 +86,19 @@
 */ -}}
 {{- define "krateo-observability.sloDashboardJSON" -}}
 {{- $tiles := list -}}
+{{- /* The six maintenance tiles (ids ending -maint, -maint-excluded) read krateo_maintenance_windows, which the schema applier creates and the
+       sync fills: they are rendered only when this release creates and syncs it. After an upgrade they need the first schema run. */ -}}
+{{- $mw := and .Values.clickstack.clickhouse.enabled .Values.schemaApplier.enabled .Values.maintenanceSync.enabled -}}
 {{- range $t := (include "krateo-observability.sloTileList" . | fromYamlArray) -}}
+{{- if or $mw (not (contains "-maint" $t.id)) -}}
 {{- if eq $t.kind "MARKDOWN" -}}
 {{- $cfg := dict "displayType" "markdown" "markdown" (include "krateo-observability.sloPortalPointer" .) "source" "" "where" "" "select" (list) -}}
 {{- $tiles = append $tiles (dict "id" $t.id "x" $t.x "y" $t.y "w" $t.w "h" $t.h "config" $cfg) -}}
 {{- else -}}
-{{- $sql := include "krateo-observability.sloTileSQL" (dict "id" $t.id "kind" $t.kind "cols" ($t.cols | default "") "Files" $.Files) -}}
+{{- $sql := include "krateo-observability.sloTileSQL" (dict "id" ($t.from | default $t.id) "kind" $t.kind "cols" ($t.cols | default "") "Files" $.Files) -}}
 {{- $cfg := dict "configType" "sql" "name" $t.title "displayType" "line" "connection" "$conn" "sqlTemplate" $sql -}}
 {{- $tiles = append $tiles (dict "id" $t.id "x" $t.x "y" $t.y "w" $t.w "h" $t.h "config" $cfg) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- $conn := dict "id" "conn" "type" "CONNECTION" "name" "ClickHouse connection" "variableName" "conn" "minSelections" 1 "maxSelections" 1 "isBroadcastEnabled" false "isVariableEnabled" true -}}

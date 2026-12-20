@@ -579,6 +579,36 @@
           }
         }
       }
+    },
+    "maintenanceSync": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The CronJob that copies the declared MaintenanceWindow objects into ClickHouse (templates/maintenance-sync.yaml).",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "false renders no CronJob, ServiceAccount or RBAC: the maintenance windows are then not synced and the maintenance-aware SLO figures exclude nothing. Needs schemaApplier.enabled."
+        },
+        "schedule": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Cron schedule of the sync."
+        },
+        "activeDeadlineSeconds": {
+          "type": "integer",
+          "minimum": 10,
+          "description": "A sync pass that runs longer is stopped."
+        },
+        "kubeApi": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The Kubernetes API the job lists the windows from; TLS is verified against the pod's own CA."
+        },
+        "resources": {
+          "type": "object",
+          "description": "Resources of the sync container."
+        }
+      }
     }
   },
   "$defs": {

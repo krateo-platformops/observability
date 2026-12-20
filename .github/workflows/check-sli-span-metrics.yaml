@@ -25,6 +25,11 @@ on:
       - "charts/krateo-slo-rollup/templates/configmap-scripts.yaml"
       - "charts/krateo-slo-rollup/values.yaml"
       - "ops/perf/2026-11-10/span-metrics-rows.jsonl"
+      - "ops/slo-alert/sli-queries.sql"
+      - "tests/maintenance-sli-docker.py"
+      - "tests/fixtures/otel_logs.sql"
+      - "charts/krateo-observability/files/**"
+      - "charts/krateo-observability/templates/_slo-dashboard.tpl"
       - ".github/workflows/check-sli-span-metrics.yaml"
   push:
     branches: [main]
@@ -35,6 +40,11 @@ on:
       - "charts/krateo-slo-rollup/templates/configmap-scripts.yaml"
       - "charts/krateo-slo-rollup/values.yaml"
       - "ops/perf/2026-11-10/span-metrics-rows.jsonl"
+      - "ops/slo-alert/sli-queries.sql"
+      - "tests/maintenance-sli-docker.py"
+      - "tests/fixtures/otel_logs.sql"
+      - "charts/krateo-observability/files/**"
+      - "charts/krateo-observability/templates/_slo-dashboard.tpl"
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -58,3 +68,24 @@ jobs:
           python-version: "3.12"
       - name: Run every SLI statement against fixture rows and the performance-test rows
         run: python3 tests/sli-span-metrics-docker.py .
+
+  # The maintenance-aware statements ("MAINTENANCE-AWARE STATEMENTS" at the end of the file) and their dashboard series, against an
+  # independent Python computation of the exclusion rule, over the table the chart's own schema step creates. Not a workflow of its own:
+  # the release gate references at most 50 workflows (hack/check-release-candidate-coverage.py).
+  maintenance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: The exclusion rule, the union of the windows, the series and the controls
+        run: python3 tests/maintenance-sli-docker.py .
