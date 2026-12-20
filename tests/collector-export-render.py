@@ -11,7 +11,7 @@
      of the Secret (its name, its key, a value) or of the key material is in the ConfigMap, a literal header value is
      refused by the schema, and the chart renders no Secret. Controls: the same predicate fails on a leaky ConfigMap
   4. the NetworkPolicy (proof 7): ingress only on 4317 and 4319 from the allowed peers, egress only DNS plus the
-     configured blocks, and with none configured only DNS. Controls: the predicate fails on a policy with an open rule
+     configured blocks, and with none configured only DNS; `networkPolicy.dnsPeers` adds peers to the DNS rule alone. Controls: the predicate fails on a policy with an open rule
 
 Run: python3 tests/collector-export-render.py [repo-root]    (needs helm and PyYAML; nothing is downloaded)
 """
@@ -108,7 +108,7 @@ def credential_leaks(docs, secret_words):
     return found
 
 
-def policy_ok(np, egress_cidrs):
+def policy_ok(np, egress_cidrs, dns_peers=()):
     """Ingress: exactly the ports 4317 and 4319 (TCP) and a `from`; egress: DNS first, then only ipBlock rules with ports
     and exactly the configured blocks. Any rule without a destination or without ports allows too much."""
     sp = np["spec"]
@@ -121,7 +121,7 @@ def policy_ok(np, egress_cidrs):
         if not r.get("to") or not r.get("ports"):
             return False, "an egress rule with no destination or no ports"
     dns = sp["egress"][0]
-    if dns["to"] != [{"namespaceSelector": {}}] or {(p["protocol"], p["port"]) for p in dns["ports"]} != {("UDP", 53), ("TCP", 53)}:
+    if dns["to"] != [{"namespaceSelector": {}}, *dns_peers] or {(p["protocol"], p["port"]) for p in dns["ports"]} != {("UDP", 53), ("TCP", 53)}:
         return False, "the first egress rule is not DNS"
     blocks = [r["to"][0]["ipBlock"]["cidr"] for r in sp["egress"][1:] if "ipBlock" in r["to"][0]]
     if len(blocks) != len(sp["egress"]) - 1 or blocks != egress_cidrs:
@@ -350,6 +350,21 @@ def main():
     check(not policy_ok(nofrom, [])[0], "CONTROL: the policy check fails on an ingress rule with no peers")
     extra = docs_of(render(root, {**base, "networkPolicy": {"extraIngress": [{"from": [{"podSelector": {}}], "ports": [{"protocol": "TCP", "port": 13133}]}]}}))
     check(len(kind(extra, "NetworkPolicy")[0]["spec"]["ingress"]) == 2, "extraIngress is added as a second rule only when set")
+
+    dns_peers = [{"ipBlock": {"cidr": "169.254.20.10/32"}}, {"ipBlock": {"cidr": "10.0.0.10/32"}}]
+    check(np["spec"]["egress"][0]["to"] == [{"namespaceSelector": {}}], "dnsPeers unset: the DNS rule's `to` is the namespaceSelector alone")
+    rd = docs_of(render(root, {**base, "networkPolicy": {"dnsPeers": dns_peers}}))
+    npd = kind(rd, "NetworkPolicy")[0]
+    ok, why = policy_ok(npd, [], dns_peers)
+    check(ok, f"dnsPeers set: DNS to namespaceSelector {{}} plus the two peers, UDP 53 and TCP 53 ({why})")
+    check(npd["spec"]["egress"][0]["to"] == [{"namespaceSelector": {}}, *dns_peers], "dnsPeers: the DNS rule's `to` lists the peers after the namespaceSelector, in order")
+    check({(p["protocol"], p["port"]) for p in npd["spec"]["egress"][0]["ports"]} == {("UDP", 53), ("TCP", 53)}
+          and len(npd["spec"]["egress"][0]["ports"]) == 2, "dnsPeers: the DNS rule keeps exactly UDP 53 and TCP 53")
+    both = {**egress["networkPolicy"], "dnsPeers": dns_peers}
+    nb = kind(docs_of(render(root, {**base, "networkPolicy": both})), "NetworkPolicy")[0]
+    check(nb["spec"]["egress"][1:] == np2["spec"]["egress"][1:] and nb["spec"]["ingress"] == np2["spec"]["ingress"],
+          "dnsPeers does not change the destination egress entries or the ingress rules")
+    check(not policy_ok(npd, [])[0], "CONTROL: the policy check fails on DNS peers nobody configured")
 
     print(f"{len(failures)} failure(s)")
     return 1 if failures else 0

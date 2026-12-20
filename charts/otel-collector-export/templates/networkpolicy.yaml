@@ -1,7 +1,7 @@
 {{- if .Values.networkPolicy.enabled }}
 {{- /*
   Ingress: 4317 and 4319, from the configured peers only (values.yaml: networkPolicy.peers; empty = the pods of the
-  release namespace). Egress: DNS, and the configured address blocks and ports, nothing else. This collector needs
+  release namespace). Egress: DNS (the resolvers in any namespace, plus networkPolicy.dnsPeers: UDP and TCP 53), and the configured address blocks and ports, nothing else. This collector needs
   nothing else (no Kubernetes API, no ClickHouse). A block with no entry in networkPolicy.egress is a block nothing
   leaves through: fail closed.
 */ -}}
@@ -40,6 +40,9 @@ spec:
     # DNS, to any namespace's resolver (the destinations are reached by name).
     - to:
         - namespaceSelector: {}
+        {{- with .Values.networkPolicy.dnsPeers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       ports:
         - protocol: UDP
           port: 53

@@ -139,6 +139,11 @@
           "type": "array",
           "items": {"type": "object", "additionalProperties": true}
         },
+        "dnsPeers": {
+          "type": "array",
+          "description": "Further NetworkPolicyPeers (ipBlock, podSelector, namespaceSelector) allowed on UDP and TCP 53, besides the resolvers in any namespace: a node-local DNS cache, or another resolver no pod selector matches.",
+          "items": {"type": "object", "additionalProperties": true}
+        },
         "egress": {
           "type": "array",
           "description": "Where the collector may connect besides DNS.",
