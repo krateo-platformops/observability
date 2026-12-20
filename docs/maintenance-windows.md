@@ -110,7 +110,8 @@ exporter created them, and the logs `Timestamp` as `DateTime64(9)`. A boundary i
 1. **Read the windows**: `SELECT name, uid, start, end, settle_seconds, deleted, synced_at FROM krateo_maintenance_windows ORDER BY uid, synced_at`.
    Per `uid` keep the row with the greatest `synced_at`; drop the uid if that row has `deleted = 1`. A window's effective interval is
    `[start, end + settle_seconds)`, or `[start, +inf)` where `end` is `NULL`. (A stored time outside 1970-01-01..2200-01-01 counts as the nearer of the
-   two, a settle as at most one year; the sync stores nothing outside them.)
+   two, and a settle as at most one year, a defensive bound only; the contract is a settle of at most 24 h, which the sync enforces, and it stores
+   nothing outside these ranges.)
 2. **Read the raw points** of the statement for the range (the `WHERE` of the statement without the exclusion): `otel_metrics_sum` rows for availability,
    `otel_metrics_histogram` rows for page ready, `otel_logs` rows for the error rate. Mark a point excluded when its time `t` satisfies
    `start <= t < end + settle` for some live window (the start is in, the end plus settle is out).
@@ -270,5 +271,14 @@ Add the buckets of the rows counted (`yes`) element by element (never rows with 
   `list` on `maintenancewindows.observability.krateo.io`, nothing else. The identity that installs the release needs `create` on `clusterroles` and
   `clusterrolebindings`; where it may not, set `maintenanceSync.enabled=false`, which renders none of the sync (no ServiceAccount, ClusterRole, binding,
   ConfigMap or CronJob) and leaves the maintenance tiles out; the declared windows are then not read and the maintenance-aware figures exclude nothing.
+- **Known behaviour: the kind is not served.** A pass that finds the kind not served (a CRD removed, or briefly missing from discovery while the API
+  server restarts or the CRD is re-established) marks every stored live window deleted; the next pass (5 minutes later) writes the windows that still
+  exist live again. For those minutes the figures of a past range do not exclude them, and an open window stops excluding. No data is lost (rows are
+  only appended). On such a cluster, while the table cannot be read (an upgrade before the schema pass, ClickHouse down), the pass exits 0 with one WARN
+  line, because there is nothing it could write; where the kind IS served, an unreadable table fails the pass.
+- **Known behaviour: discovery needs RBAC.** To tell "kind not served" from a failure the job reads `/apis` and `/apis/observability.krateo.io/v1alpha1`.
+  The default `system:discovery` role allows that to every authenticated identity. On a cluster that denies discovery to the job's ServiceAccount, a
+  cluster WITHOUT the CRD fails every pass (`the list answered 404 and discovery failed`, exit 1); grant `get` on the non-resource URLs `/apis` and
+  `/apis/observability.krateo.io/*` to the ServiceAccount (or install the CRD) there. Clusters with the CRD are not affected.
 - **Nothing alerts when the store itself is down**: alerts are evaluated against the store. That needs a check from outside the store and is tracked
   separately.

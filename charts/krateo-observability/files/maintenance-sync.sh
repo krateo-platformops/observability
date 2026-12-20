@@ -12,7 +12,7 @@
 # THE KIND NOT SERVED: on a 404 the job asks the API's own discovery (/apis, then /apis/<group>/<version>). If discovery answers and says
 # the group, the version or the resource is not served, the kind is absent, which means no window is declared (removing a CRD deletes its
 # objects): every stored live window is marked deleted, with one INFO line, and a cluster that never had the kind has nothing stored, so
-# nothing happens there. If discovery itself fails, or contradicts the 404, the pass fails and changes nothing.
+# nothing happens there (and if the table cannot be read at that moment, the pass exits 0 with one WARN: nothing to do). If discovery itself fails, or contradicts the 404, the pass fails and changes nothing.
 # An object that cannot be read exactly (no uid, name or start, an end or a settle that does not parse, a settle over 24 h) is SKIPPED:
 # its previously stored row is left as it is (not updated, not marked deleted), every other object is synced, the object is named in a
 # WARN line, and the pass exits non-zero at the end so the Job shows the problem. A start or end outside 1970..2200 is CLAMPED to the
@@ -125,7 +125,10 @@ while :; do
       FROM (SELECT arrayJoin(JSONExtractArrayRaw(line, 'items')) AS i FROM table)
     )" < list.json >> present.jsonl 2> present.err
   if [ $? -ne 0 ]; then log error "the list could not be read: nothing was changed"; exit 1; fi
-  cont=$(jq1 "SELECT JSONExtractString(line, 'metadata', 'continue') FROM table" list.json)
+  # An unreadable continue token must not read as "no more pages": the pass fails and nothing is marked deleted.
+  if ! cont=$(jq1 "SELECT JSONExtractString(line, 'metadata', 'continue') FROM table" list.json); then
+    log error "the continue token of the list could not be read: nothing was changed"; exit 1
+  fi
   [ -z "$cont" ] && break
 done
 present=$(grep -c '"bad":0' present.jsonl)
@@ -136,7 +139,14 @@ clamp_names=$(grep -v '"clamped":""' present.jsonl | sed -n 's/.*"name":"\([^"]*
 
 # 3. The stored state: the latest row of every uid.
 if ! ch --query "SELECT * FROM $MW_TABLE ORDER BY uid, synced_at DESC LIMIT 1 BY uid FORMAT JSONEachRow" > stored.jsonl 2> stored.err; then
-  log error "the table could not be read (it is made by the schema applier): retrying next run" "\"error\":\"$(head -1 stored.err | grep -o 'Code: [0-9]*\|([A-Z_0-9]*)' | tr '\n' ' ')\""
+  why=$(head -1 stored.err | grep -o 'Code: [0-9]*\|([A-Z_0-9]*)' | tr '\n' ' ')
+  # The kind is confirmed not served: there is nothing to write and nothing this pass could do, so a store that is not ready yet (an upgrade
+  # before the user or the table exists, ClickHouse down) is not a failure; the next pass reconciles. Where the kind IS served it is one.
+  if [ $absent -eq 1 ]; then
+    log warn "the table could not be read and the kind is not served, so there is nothing to do: nothing was changed, the next pass reconciles" "\"error\":\"$why\""
+    exit 0
+  fi
+  log error "the table could not be read (it is made by the schema applier): retrying next run" "\"error\":\"$why\""
   exit 1
 fi
 

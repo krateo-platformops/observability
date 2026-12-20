@@ -522,8 +522,9 @@ ORDER BY ts, SpanName;
 -- window excludes nothing. With no window, or with no table rows, nothing is excluded and each
 -- statement returns what the same statement without the rule returns, with 0 excluded.
 -- A stored start or end outside 1970-01-01..2200-01-01 is read as the nearest of the two, and a
--- settle as at most one year, so no value a row can hold makes a statement fail (the sync clamps
--- them too, with a warning).
+-- settle as at most one year. That is only a DEFENSIVE bound, so that no value a row can hold makes
+-- a statement fail. The contract is settle <= 24 h: the sync refuses a settle over 24 h (the object
+-- is skipped and named in a WARN) and clamps times to the same range, with a warning.
 --
 -- Each statement runs over a caller-chosen [start, end) (parameters as above) and returns, next to
 -- its figure, window_seconds (end - start) and maintenance_seconds: the length of the UNION of the

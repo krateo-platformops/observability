@@ -24,7 +24,8 @@ What is held:
   7. THE KIND NOT SERVED (404) is a healthy no-op: exit 0, nothing written, even with live windows stored.
   8. NO WINDOW AT ALL (an empty list on an empty table) is a healthy no-op: exit 0, nothing written.
   9. An object that cannot be read exactly (an end or a settle that does not parse, no start) fails the whole pass and writes nothing:
-     a typo must not turn a window into an open one. The table missing fails the pass (the schema applier makes it) and writes nothing.
+     a typo must not turn a window into an open one. The table missing fails the pass (the schema applier makes it) and writes nothing,
+     EXCEPT when the kind is confirmed not served: then the pass has nothing to do and exits 0 with one WARN (table missing, ClickHouse down).
  10. LEAST PRIVILEGE. As maintenance_sync a CREATE, ALTER, DROP, TRUNCATE, ALTER DELETE and a SELECT of another table are refused;
      SELECT and INSERT on the one table work.
  11. A new row's synced_at is after every stored one, even when the pod's clock is behind the one that wrote them.
@@ -226,13 +227,13 @@ def run(work, ctr, ddl, grant_sql, sync_script):
         (state / "scenario.json").write_text(json.dumps(sc))
         os.chmod(state / "scenario.json", 0o644)
 
-    def sync(api=f"https://{ALIAS}:8443", token_file=None, table=TABLE, timeout=None):
+    def sync(api=f"https://{ALIAS}:8443", token_file=None, table=TABLE, timeout=None, ch_host="ch"):
         """One pass of the rendered script as the chart runs it. Returns (exit code, the JSON log lines)."""
         (jobtok / "token").write_text(token_file or "test-token\n")
         args = ["docker", "run", "--rm", "--network", NET, "--user", "101:101", "--read-only", "--tmpfs", "/work:rw,mode=1777",
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                 "-v", f"{scripts}:/scripts:ro", "-v", f"{jobtok}:/var/run/secrets/kubernetes.io/serviceaccount:ro",
-                "-e", "CH_HOST=ch", "-e", "CH_USER=maintenance_sync", "-e", f"CLICKHOUSE_PASSWORD={pw}", "-e", f"KUBE_API={api}",
+                "-e", f"CH_HOST={ch_host}", "-e", "CH_USER=maintenance_sync", "-e", f"CLICKHOUSE_PASSWORD={pw}", "-e", f"KUBE_API={api}",
                 "-e", f"MW_TABLE={table}", "-e", f"WORK={env['WORK']}", "-e", f"KUBE_TIMEOUT={timeout or 20}", "--entrypoint", "sh", IMAGE_OF(ctr), "/scripts/sync.sh"]
         r = subprocess.run(args, capture_output=True, text=True)
         logs = []
@@ -441,6 +442,19 @@ def run(work, ctr, ddl, grant_sql, sync_script):
     check(rc == 1 and snapshot() != "", "the table missing: exit 1 (retry next run) and nothing was created")
     r = ch("SELECT count() FROM system.tables WHERE name = 'no_such_table'")
     check(r.stdout.strip() == "0", "no table was created by the job")
+    # The kind confirmed NOT served and the store not ready (an upgrade before the schema pass, ClickHouse down): nothing to do, so exit 0 with
+    # one WARN and no change; where the kind IS served the same failures above stay exit 1.
+    before = snapshot()
+    for kind_label, sc in (("the group gone from discovery", dict(served=False)), ("the resource missing from the group", dict(resource_missing=True))):
+        scenario(**sc)
+        for why, kw in (("the table does not exist", dict(table="default.no_such_table")), ("ClickHouse is unreachable", dict(ch_host="no-such-ch.test"))):
+            rc, logs, raw = sync(**kw)
+            warns = [l for l in logs if l.get("level") == "warn" and "nothing to do" in l.get("msg", "")]
+            check(rc == 0 and len(warns) == 1 and not any(l.get("level") == "error" for l in logs) and snapshot() == before,
+                  f"{kind_label} and {why}: exit 0, one WARN naming why, nothing changed" + ("" if rc == 0 else f" (exit {rc}: {raw[-300:]})"))
+    scenario(items=[A])
+    rc, logs, _ = sync(ch_host="no-such-ch.test")
+    check(rc == 1 and any(l.get("level") == "error" for l in logs), "the kind SERVED and ClickHouse unreachable: still exit 1")
     # ---- 9b. times beyond what the store can sensibly hold
     print("== times out of range are clamped, visibly")
     ch(f"TRUNCATE TABLE {TABLE}")
