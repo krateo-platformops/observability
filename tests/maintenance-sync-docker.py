@@ -352,10 +352,11 @@ def run(work, ctr, ddl, grant_sql, sync_script):
               f"{label}: exit 1, an error is logged, and the table is byte-for-byte what it was" + ("" if rc == 1 else f" (exit {rc} after {dt_:.1f}s, scenario {sc['scenario']}: {raw[-400:]})"))
     print("== control: an EMPTY list the API answered does mark every window deleted")
     scenario(items=[])
-    rc, logs, _ = sync()
+    rc, logs, raw = sync()
     got = rows()
     check(rc == 0 and all(got[u]["deleted"] is True for u in base_rows) and len(snapshot().splitlines()) == len(base.splitlines()) + 3,
-          "zero objects, answered with 200: all three windows get a deleted row (so the failures above were refused for being failures, not for being empty)")
+          "zero objects, answered with 200: all three windows get a deleted row (so the failures above were refused for being failures, not for being empty)"
+          + f" [rc={rc}, deleted per base uid={ {u: got.get(u, {}).get('deleted') for u in base_rows} }, snapshot lines={len(snapshot().splitlines())} vs base+3={len(base.splitlines()) + 3}, output tail: {raw[-400:]!r}]")
     # ---- 8. no window at all, pages
     print("== no window at all, and a list in pages")
     ch(f"TRUNCATE TABLE {TABLE}")
@@ -374,9 +375,9 @@ def run(work, ctr, ddl, grant_sql, sync_script):
     print("== the kind is not served")
     ch(f"TRUNCATE TABLE {TABLE}")
     scenario(served=False)
-    rc, logs, _ = sync()
+    rc, logs, raw = sync()
     check(rc == 0 and snapshot() == "" and any("not served" in l.get("msg", "") for l in logs),
-          "never served, nothing stored: exit 0, 'not served' in the log, nothing written")
+          f"never served, nothing stored: exit 0, 'not served' in the log, nothing written [rc={rc}, tail: {raw[-400:]!r}]")
     open_b = win("open-one", "uid-b", "2026-12-03T10:00:00Z", settle="1h30m", created="2026-12-03T09:00:00Z")
     for label, sc in (("the group is gone from discovery (a CRD removed)", dict(served=False)),
                       ("the group is served but not the resource", dict(resource_missing=True))):
