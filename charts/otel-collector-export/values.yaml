@@ -121,6 +121,15 @@ networkPolicy:
   # Further ingress rules, as written in a NetworkPolicy (for example the health port 13133, where the CNI also
   # blocks the node's own probes).
   extraIngress: []
+  # Further peers the collector may send DNS queries to (UDP and TCP 53), added to the rule that already allows the
+  # resolvers in any namespace: NetworkPolicyPeers as written in a NetworkPolicy (ipBlock, podSelector,
+  # namespaceSelector). For a resolver no pod selector matches, such as a node-local DNS cache (a hostNetwork
+  # DaemonSet answering on a link-local address, which also takes the queries sent to the kube-dns Service IP). Where
+  # DNS times out with the default, list the addresses the lookups really go to:
+  #   - ipBlock: {cidr: 169.254.20.10/32}   # the node-local cache
+  #   - ipBlock: {cidr: 10.96.0.10/32}      # the kube-dns Service IP
+  # Empty = the rule is unchanged.
+  dnsPeers: []
   # Where the collector may connect, besides DNS (always allowed, to any namespace): one entry per address block.
   # Egress is by IP, not by name, so list the blocks the destinations' hostnames resolve to.
   #   - cidr: 203.0.113.0/24

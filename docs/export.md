@@ -81,6 +81,7 @@ render itself checks everything the schema cannot (below).
 | `networkPolicy.enabled` | boolean | `true` | Render the NetworkPolicy. |
 | `networkPolicy.peers` | list of objects | `[]` | Who may send in (NetworkPolicyPeers, ORed). Empty means every pod of the release namespace. |
 | `networkPolicy.extraIngress` | list of objects | `[]` | Further ingress rules, as written in a NetworkPolicy. |
+| `networkPolicy.dnsPeers` | list of objects | `[]` | Further peers allowed on UDP and TCP 53, added to the DNS rule (NetworkPolicyPeers: `ipBlock`, `podSelector`, `namespaceSelector`). For a resolver no pod selector matches, such as a node-local DNS cache on a link-local address (`169.254.20.10/32`) or the kube-dns Service IP, which that cache also answers for. |
 | `networkPolicy.egress` | list of objects | `[]` | Where the collector may connect besides DNS. |
 | `networkPolicy.egress[].cidr` | string | none | An address block. |
 | `networkPolicy.egress[].ports` | list of integers | none | TCP ports; non-empty. |
@@ -144,7 +145,8 @@ Never leaves:
 The order per resource is: `krateo.identity.unverified` present, drop; any exclude rule hits, drop; namespace present, keep only if a pattern fully matches; namespace
 absent (or empty), keep only if `unscoped` is `true`. The scope filter **fails closed**: a condition that cannot be evaluated refuses the batch, it does not let it through.
 Egress is limited a second time by the NetworkPolicy: DNS, and only the address blocks and ports of
-`networkPolicy.egress`. With none configured, **nothing leaves** (fail closed): list the blocks the destinations'
+`networkPolicy.egress`. DNS goes to the resolvers in any namespace; a resolver outside pod selectors (a node-local DNS
+cache) needs `networkPolicy.dnsPeers`, or every lookup times out. With none configured, **nothing leaves** (fail closed): list the blocks the destinations'
 hostnames resolve to. With a CNI that does not enforce NetworkPolicy, only the first line of defence applies, the
 collector's own configuration.
 
