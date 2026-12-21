@@ -27,7 +27,7 @@ opentelemetry-collector:
   fullnameOverride: krateo-otel-gateway
   replicaCount: 1
   image:
-    repository: otel/opentelemetry-collector-contrib
+    repository: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib
   command:
     name: otelcol-contrib
   service:

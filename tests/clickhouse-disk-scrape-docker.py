@@ -43,6 +43,7 @@ WANTED = {
 OBSERVABILITY_VALUES = "charts/krateo-observability/values.yaml"
 CHILD_VALUES = {"opentelemetry-collector": {
     "mode": "deployment", "priorityClassName": "",  # no PriorityClass in child mode (0.1.44)
+    "tolerations": [],  # the default tolerates every taint; a Deployment must not (0.1.56)
     "presets": {"logsCollection": {"enabled": False}, "hostMetrics": {"enabled": False},
                 "kubeletMetrics": {"enabled": False}},
     "clusterRole": {"rules": []}}}

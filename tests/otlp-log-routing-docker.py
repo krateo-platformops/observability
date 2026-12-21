@@ -2,7 +2,7 @@
 """Functional test of where otel-collector-daemonset sends each OTLP log record (0.1.30).
 
 The daemonset's otlp receiver feeds two log pipelines that write tables:
-  * logs/audit    -> krateo_audit (365 days): only records with attribute event.name == "audit";
+  * logs/audit    -> krateo_audit (730 days): only records with attribute event.name == "audit";
   * logs/gateway  -> otel_logs (7 days): only the agent gateway's access log (scope `request`
                      with a `gateway` field).
 Anything else on the OTLP log stream must land in NEITHER. That matters once
@@ -286,11 +286,74 @@ def run(root, child, sources=False):
         shutil.rmtree(work, ignore_errors=True)
 
 
+CH_IMAGE = "clickhouse/clickhouse-server:26.10.3.7"
+
+
+def created_ttl_days(chname, table, pw):
+    """The retention in days the SERVER holds for a table, read from its own DDL (system.tables), not from any config."""
+    import re
+    q = f"SELECT create_table_query FROM system.tables WHERE database = 'default' AND name = '{table}' FORMAT TSVRaw"
+    ddl = sh("docker", "exec", chname, "clickhouse-client", "--user", "ttl", f"--password={pw}", "-q", q, check=False).stdout
+    m = re.search(r"\bTTL\b[^\n]*toIntervalDay\((\d+)\)", ddl)
+    return int(m.group(1)) if m else None
+
+
+def test_created_ttl(root):
+    """The chart's own clickhouse and clickhouse/audit exporters, unchanged but for the endpoint and the credentials, run
+    against a real ClickHouse and CREATE their tables (create_schema). krateo_audit is created with a 730-day TTL, otel_logs
+    with 7, each read back from the server."""
+    print("--- tables created by the chart's exporters: the TTL the server holds")
+    relay, image = render(root, False)
+    net = "ttlnet-" + uuid.uuid4().hex[:6]
+    ch = "ttlch-" + uuid.uuid4().hex[:6]
+    col = "ttlcol-" + uuid.uuid4().hex[:6]
+    work = pathlib.Path(tempfile.mkdtemp(prefix="ttl-"))
+    os.chmod(work, 0o755)
+    pw = uuid.uuid4().hex  # the server refuses a passwordless network login, so the user is made with one
+    sh("docker", "network", "create", net)
+    try:
+        sh("docker", "run", "-d", "--name", ch, "--network", net, "-e", "CLICKHOUSE_USER=ttl", "-e", f"CLICKHOUSE_PASSWORD={pw}", CH_IMAGE)
+        for _ in range(90):
+            if sh("docker", "exec", ch, "clickhouse-client", "--user", "ttl", f"--password={pw}", "-q", "SELECT 1", check=False).stdout.strip() == "1":
+                break
+            time.sleep(1)
+        else:
+            return check(False, "ClickHouse answered")
+        exporters = {}
+        for name in ("clickhouse", "clickhouse/audit"):
+            e = copy.deepcopy(relay["exporters"][name])
+            e["endpoint"] = f"tcp://{ch}:9000"
+            e["username"], e["password"] = "ttl", pw
+            (e.get("sending_queue") or {}).pop("storage", None)
+            exporters[name] = e
+        check(exporters["clickhouse/audit"].get("logs_table_name") == "krateo_audit"
+              and exporters["clickhouse/audit"].get("create_schema") is True, "the audit exporter is the chart's, writes krateo_audit, creates its schema")
+        cfg = {"receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}}, "exporters": exporters,
+               "service": {"pipelines": {"logs": {"receivers": ["otlp"], "exporters": ["clickhouse", "clickhouse/audit"]}}}}
+        (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False)); os.chmod(work / "otel.yaml", 0o644)
+        sh("docker", "run", "-d", "--name", col, "--network", net, "-v", f"{work}:/cfg:ro", image, "--config=/cfg/otel.yaml")
+        got = {}
+        for _ in range(60):
+            got = {t: created_ttl_days(ch, t, pw) for t in ("krateo_audit", "otel_logs")}
+            if all(got.values()):
+                break
+            time.sleep(1)
+        else:
+            print(sh("docker", "logs", "--tail", "40", col, check=False).stderr[-3000:])
+        check(got.get("krateo_audit") == 730, f"krateo_audit was created with a 730-day TTL, as the server reports it ({got.get('krateo_audit')})")
+        check(got.get("otel_logs") == 7, f"otel_logs was created with a 7-day TTL, as the server reports it ({got.get('otel_logs')})")
+    finally:
+        sh("docker", "rm", "-f", col, ch, check=False)
+        sh("docker", "network", "rm", net, check=False)
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     for child in (False, True):
         run(root, child)
     run(root, False, sources=True)
+    test_created_ttl(root)
     print(f"\n{len(FAILS)} failed")
     sys.exit(1 if FAILS else 0)
 

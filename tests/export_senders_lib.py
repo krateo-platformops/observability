@@ -247,7 +247,7 @@ class ClickHouse:
 def collector_env(ch):
     """The env a node agent has in its pod: MY_POD_IP (here 0.0.0.0, so the receivers and the telemetry listen on the
     container's interface), the ClickHouse credentials and the names the collector's own telemetry resource reads."""
-    e = {"MY_POD_IP": "0.0.0.0", "K8S_NODE_NAME": "node-a", "OTEL_K8S_NAMESPACE": NAMESPACE, "OTEL_K8S_NODE_IP": "10.0.0.1",
+    e = {"MY_POD_IP": "0.0.0.0", "K8S_NODE_NAME": "node-a", "K8S_NODE_IP": "10.0.0.1", "OTEL_K8S_NAMESPACE": NAMESPACE, "OTEL_K8S_NODE_IP": "10.0.0.1",
          "OTEL_K8S_NODE_NAME": "node-a", "OTEL_K8S_POD_IP": "10.0.0.2", "OTEL_K8S_POD_NAME": "agent-0"}
     if ch is not None:
         e.update(ch.env())

@@ -58,12 +58,15 @@ spec:
       hostNetwork: false
       hostPID: false
       hostIPC: false
+      {{- with $agent.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with $agent.imagePullSecrets }}
       imagePullSecrets: {{- toYaml . | nindent 8 }}
       {{- end }}
       containers:
         - name: shipper
-          image: "{{ $image.repository | default "otel/opentelemetry-collector-contrib" }}:{{ $image.tag | default .Chart.AppVersion }}"
+          image: "{{ $image.repository | default "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib" }}:{{ $image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ $image.pullPolicy | default "IfNotPresent" }}
           command: [/otelcol-contrib]
           args: ["--config=/conf/relay.yaml"]

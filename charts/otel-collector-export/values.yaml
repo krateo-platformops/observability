@@ -76,7 +76,7 @@ delivery:
   retryMaxElapsedTime: 120s
 
 image:
-  repository: otel/opentelemetry-collector-contrib
+  repository: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib
   # Empty = the chart's appVersion.
   tag: ""
   pullPolicy: IfNotPresent

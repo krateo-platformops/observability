@@ -218,6 +218,33 @@ def off_by_default(base):
         if nt and ot and nt != ot:
             check(nt in new.stdout and ot in old.stdout, f"{chart} [{name}]: the image tag moved {ot} -> {nt} and each render carries its own")
             new = types.SimpleNamespace(stdout=new.stdout.replace(nt, ot), stderr=new.stderr, returncode=new.returncode)
+        # A DECLARED change (0.1.55): the kubelet is reached by node IP. Read back as the node name, in the new render only, and
+        # only against a branch point that still has the name; once the base has the IP this is dead and compares byte for byte.
+        shipped = new
+        by_name, by_ip = "endpoint: ${env:K8S_NODE_NAME}:10250", "endpoint: ${env:K8S_NODE_IP}:10250"
+        if by_name in old.stdout and by_ip in new.stdout:
+            check(new.stdout.count(by_ip) == old.stdout.count(by_name) == 1, f"{chart} [{name}]: the one kubelet endpoint moved from the node name to the node IP")
+            new = types.SimpleNamespace(stdout=new.stdout.replace(by_ip, by_name), stderr=new.stderr, returncode=new.returncode)
+        # DECLARED changes (0.1.56), each read back in the new render only and only against a branch point that lacks it. (1) the audit
+        # exporter's ttl, 17520h for 8760h: every one of the new render's must be matched by one of the base's. (2) the node agent's
+        # toleration, one per DaemonSet pod spec (the agent, the tenant shipper), which the base does not have; child mode has none.
+        # (3) the collector image's registry (0.1.56): the upstream project's GHCR address for Docker Hub's, same name and tag. Every
+        # occurrence in the new render must pair with one in the base's, and neither render may hold the other's spelling.
+        hub, ghcr = "otel/opentelemetry-collector-contrib:", "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:"
+        if hub in old.stdout and ghcr in new.stdout:
+            check(new.stdout.count(ghcr) == old.stdout.count(hub) and hub not in new.stdout.replace(ghcr, "") and ghcr not in old.stdout,
+                  f"{chart} [{name}]: every collector image moved from Docker Hub to the upstream GHCR address, same tag")
+            new = types.SimpleNamespace(stdout=new.stdout.replace(ghcr, hub), stderr=new.stderr, returncode=new.returncode)
+        old_ttl, new_ttl = "ttl: 8760h", "ttl: 17520h"
+        if old_ttl in old.stdout and new_ttl in new.stdout:
+            check(new.stdout.count(new_ttl) == old.stdout.count(old_ttl) and old_ttl not in new.stdout and new_ttl not in old.stdout,
+                  f"{chart} [{name}]: every audit exporter's ttl moved from 8760h to 17520h and nothing else carries either")
+            new = types.SimpleNamespace(stdout=new.stdout.replace(new_ttl, old_ttl), stderr=new.stderr, returncode=new.returncode)
+        tol = "      tolerations:\n        - operator: Exists\n"
+        if chart == DS and tol not in old.stdout and tol in new.stdout:
+            check(new.stdout.count(tol) == 1 and new.stdout.count("kind: DaemonSet") == 1,
+                  f"{chart} [{name}]: the one DaemonSet gained the one tolerations: [{{operator: Exists}}]")
+            new = types.SimpleNamespace(stdout=new.stdout.replace(tol, ""), stderr=new.stderr, returncode=new.returncode)
         # The pushed-identity change is a declared difference only against a branch point that does not have it yet. Once
         # the base carries the transforms (every pull request after the one that introduced them), nothing is undone and
         # the comparison is byte for byte again, so this section keeps guarding "the key unset changes nothing".
@@ -225,7 +252,7 @@ def off_by_default(base):
         got, want = normalise(new, nv, undo), normalise(old, ov, False)
         check(got == want, f"{chart} [{name}]: renders the branch point's objects" + (" with the pushed-identity change undone" if undo else ", byte for byte"))
         if name == "default":
-            changed[chart] = normalise(new, nv, False) != want
+            changed[chart] = normalise(shipped, nv, False) != want
         has = "transform/identity-claim" in new.stdout
         check(has == ident, f"{chart} [{name}]: the pushed-identity transforms are {'present' if ident else 'absent'} ({has})")
         if name == "default":
