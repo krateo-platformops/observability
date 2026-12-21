@@ -330,6 +330,10 @@
                 }
               }
             }
+          },
+          "backupTimeoutSeconds": {
+            "type": "integer",
+            "minimum": 1
           }
         }
       }
@@ -357,6 +361,10 @@
             "12h",
             "1d"
           ]
+        },
+        "logRetention": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*[mhd]$"
         }
       }
     },
@@ -467,6 +475,10 @@
     },
     "fullnameOverride": {
       "type": "string"
+    },
+    "backupTimeoutSeconds": {
+      "type": "integer",
+      "minimum": 0
     }
   }
 }

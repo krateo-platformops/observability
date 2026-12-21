@@ -70,6 +70,17 @@ conditional and no nested `required` (a custom resource built from it is sparse)
 {{- if not $bucket -}}
 {{- fail (printf "krateo-store-backup: set %q has no bucket (s3.bucket, or the set's own s3.bucket)" $name) -}}
 {{- end -}}
+{{- $deadline := int $root.Values.activeDeadlineSeconds -}}
+{{- $bt := int ($set.backupTimeoutSeconds | default $root.Values.backupTimeoutSeconds) -}}
+{{- if eq $bt 0 -}}{{- $bt = sub $deadline 1800 | int -}}{{- end -}}
+{{- if or (lt $bt 60) (gt $bt (sub $deadline 900)) -}}
+{{- fail (printf "krateo-store-backup: set %q: backupTimeoutSeconds %d must be at least 60 and at least 900 s below activeDeadlineSeconds (%d): past the deadline the pod is killed with no failed line" $name $bt $deadline) -}}
+{{- end -}}
+{{- $maxAge := include "krateo-store-backup.seconds" ($set.maxAge | default $root.Values.alerting.maxAge) | int -}}
+{{- $logKeep := include "krateo-store-backup.seconds" $root.Values.alerting.logRetention | int -}}
+{{- if and $root.Values.alerting.enabled (not ($set.suspend | default false)) (ge $maxAge $logKeep) -}}
+{{- fail (printf "krateo-store-backup: set %q: maxAge (%d s) is not shorter than the log retention alerting.logRetention (%d s): the stale alert looks back maxAge in otel_logs, finds nothing and fires on a healthy set. Shorten maxAge, or set alerting.logRetention to the real TTL, or alerting.enabled=false" $name $maxAge $logKeep) -}}
+{{- end -}}
 {{- /* Credentials: the set's own block, else the chart's; an existing Secret, else an ExternalSecret this chart renders. */ -}}
 {{- $sc := $set.credentials | default dict -}}
 {{- $cred := dict "secret" "" "accessKeyIdKey" "accessKeyId" "secretAccessKeyKey" "secretAccessKey" "external" "" -}}
@@ -99,7 +110,7 @@ conditional and no nested `required` (a custom resource built from it is sparse)
 {{- dict "name" $name "databases" $dbs "tables" $tbs "schedule" $set.schedule "mode" $mode
     "fullEverySeconds" (include "krateo-store-backup.seconds" ($set.fullEvery | default $root.Values.fullEvery) | int)
     "retentionDays" (int $set.retentionDays) "suspend" ($set.suspend | default false)
-    "maxAgeSeconds" (include "krateo-store-backup.seconds" ($set.maxAge | default $root.Values.alerting.maxAge) | int)
+    "maxAgeSeconds" $maxAge "backupTimeoutSeconds" $bt
     "endpoint" ($endpoint | trimSuffix "/") "bucket" $bucket "prefix" $prefix "region" $region "pathStyle" $pathStyle
     "credSecret" $cred.secret "accessKeyIdKey" $cred.accessKeyIdKey "secretAccessKeyKey" $cred.secretAccessKeyKey
     "credExternal" $cred.external | toJson -}}
@@ -150,6 +161,8 @@ conditional and no nested `required` (a custom resource built from it is sparse)
   value: {{ .s.region | quote }}
 - name: S3_PATH_STYLE
   value: {{ .s.pathStyle | quote }}
+- name: BACKUP_TIMEOUT_SECONDS
+  value: {{ .s.backupTimeoutSeconds | quote }}
 - name: POLL_SECONDS
   value: {{ .root.Values.pollSeconds | quote }}
 {{- end -}}

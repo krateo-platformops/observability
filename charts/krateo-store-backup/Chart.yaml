@@ -23,5 +23,5 @@ sources:
 annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
-    amazon/aws-cli:2.44.2
+    public.ecr.aws/aws-cli/aws-cli:2.44.2
     clickhouse/clickhouse-server:26.10.3.7

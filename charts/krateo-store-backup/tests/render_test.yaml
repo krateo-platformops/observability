@@ -394,6 +394,60 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: needs storeRef.name
+  - it: refuses a maxAge that is not shorter than the log retention (the stale alert would fire forever on a healthy set)
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets: [{name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30, maxAge: 7d}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: not shorter than the log retention
+  - it: accepts a longer maxAge when alerting.logRetention says the logs live longer, or when alerting is off or the set suspended
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      alerting: {logRetention: 30d}
+      sets: [{name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30, maxAge: 8d}]
+    template: cronjob.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+  - it: refuses a backup time limit that leaves no room before activeDeadlineSeconds
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      activeDeadlineSeconds: 3600
+      sets: [{name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30, backupTimeoutSeconds: 3000}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: backupTimeoutSeconds 3000 must be at least 60
+  - it: the backup stage gets its own time limit, a set's own one first, by default 1800 s below the deadline
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30}
+        - {name: two, databases: [d], schedule: "0 1 * * *", retentionDays: 30, backupTimeoutSeconds: 600}
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[1].env
+          content: {name: BACKUP_TIMEOUT_SECONDS, value: "19800"}
+        documentIndex: 0
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[1].env
+          content: {name: BACKUP_TIMEOUT_SECONDS, value: "600"}
+        documentIndex: 1
   - it: refuses two sets with one name
     set:
       s3: {endpoint: "http://store.example:9000", bucket: bk}

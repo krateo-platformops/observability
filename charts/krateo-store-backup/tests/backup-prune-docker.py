@@ -82,7 +82,7 @@ try:
     c3 = l3["backup_id"]
     ok(rc == 0 and l3["kind"] == "full" and c3 not in (c1, c2), "run 3 starts chain 3 and succeeds", (rc, l3))
     ok(not chain_keys(c1), "chain 1 (newest backup 90 days old, retention 30) is deleted whole", chain_keys(c1)[:3])
-    ok(f"prune: deleted chain {c1} (" in err, "and the run says so", err[-300:])
+    ok(f"prune: chain {c1}: " in err, "and the run says so", err[-300:])
     ok(len(chain_keys(c2)) > 4 and f"{P}{c2}/{c2b}/metadata.json" in chain_keys(c2) and f"{P}{c2}/{c2}/metadata.json" in chain_keys(c2),
        "chain 2 (full 60 days old, newest incremental 5 days) is kept whole: only the newest backup decides", len(chain_keys(c2)))
     ok(f"{P}{c3}/{c3}/metadata.json" in chain_keys(c3), "chain 3 is kept")
@@ -122,8 +122,20 @@ try:
     ok("a delete was refused" in err and f"chain {c3}" in err, "and says which chain it could not delete", err[-400:])
     ok(sorted(chain_keys(c3)) == n3, "the refused chain is exactly as it was, metadata.json included (the data goes first, metadata.json last)", set(n3) ^ set(chain_keys(c3)))
     ok(f"{P}{c6}/{c6}/metadata.json" in chain_keys(c6), "and the new backup was recorded")
-    rc, l7, err = run(docs)
-    ok(rc == 0 and not chain_keys(c3), "the next run, with deletes allowed, deletes the chain", (rc, l7, len(chain_keys(c3)), err[-600:]))
+    # The AWS CLI exits 255 on some client-side errors. One such error in the middle of a prune must not leave the rest of the
+    # chain behind (the listing afterwards decides, and the delete is retried): the first `s3 rm` of this run exits 255 at once.
+    shims = L.tmp / "shim"
+    shims.mkdir()
+    shims.chmod(0o755)
+    (shims / "aws").write_text('''#!/bin/sh
+if [ "$1" = "--endpoint-url" ]; then ep=$2; shift 2; fi
+if [ "$1" = s3 ] && [ "$2" = rm ] && [ ! -e /work/rm255 ]; then touch /work/rm255; echo "simulated client-side error" >&2; exit 255; fi
+exec /usr/local/bin/aws --endpoint-url "$ep" "$@"
+''')
+    (shims / "aws").chmod(0o755)
+    rc, l7, err = run(docs, shims=shims)
+    ok(rc == 0 and not chain_keys(c3), "a client-side exit 255 in the middle of a prune leaves nothing behind: the delete is checked by listing and retried", (rc, l7, len(chain_keys(c3)), err[-600:]))
+    ok("simulated client-side error" in err, "CONTROL the simulated error happened", err[-300:])
 finally:
     L.stop()
 

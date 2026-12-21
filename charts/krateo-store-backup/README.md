@@ -128,6 +128,25 @@ One JSON line on stdout per run, which the node collector ships to `otel_logs`:
 `result` is `success` or `failed`. `reason` is empty on success and on failure one of `store_unreachable`,
 `store_credentials`, `clickhouse_unreachable`, `backup_failed`, `metadata_failed`. `rows` and `bytes` are 0 on a failure.
 
+## Time limit
+
+The backup stage has its own limit, `backupTimeoutSeconds` (chart level, or per set; by default `activeDeadlineSeconds` minus 1800).
+The server's S3 client retries a store it cannot reach, or whose certificate it does not trust, for a very long time: such a
+backup does not fail, it stays in `CREATING_BACKUP`. Past the limit the stage cancels it on the server (`KILL QUERY` with the
+backup's id, then reads `system.backups` once more and logs what it says), and the run logs a failed line with reason
+`backup_timeout` and exits non-zero, so the failed alert fires. `activeDeadlineSeconds` stays as the last resort (it kills the pod
+before a line can be written), so the render refuses a limit within 900 s of it. Not every stage is bounded: a hung plan or
+finalize stage still ends at the deadline with no line.
+
+## One server per run
+
+`clickhouse.host` may be a headless service that answers with every replica, while `system.backups` is per server. The backup
+stage resolves the name once, at its start, and uses that one address for every call of the run.
+
+## One destination per set
+
+A set writes to one object store, one bucket and one prefix. There is deliberately no second destination, replica or region setting.
+
 ## Pruning
 
 At the end of a successful run, oldest chain first: a chain is deleted, whole, only when its **newest** backup's `end_time`
@@ -135,11 +154,24 @@ is older than `retentionDays`; its data first and `metadata.json` last, so a cha
 looks like a chain. The newest complete chain is never deleted, whatever its age. Objects of other sets and other
 prefixes are never listed. Leftovers of a failed full (a chain with no `metadata.json` at all) go after two days.
 
+A chain is deleted by one `aws s3 rm --recursive` process (a plain DeleteObject per key, as every S3-compatible store has it;
+no multi-delete, no version id, never a governance bypass), data first and then the `metadata.json` files. The CLI's exit status
+is not trusted (it exits 255 on some client-side errors): the listing afterwards decides, and what is left is deleted again, three times at most.
+
 A store may refuse a delete (a bucket retention lock answers 403): that is logged
-(`prune: chain <id>: a delete was refused ...`), the run still succeeds, the chain is left exactly as it was, and the next run tries again. On a
-versioned bucket with a lock a plain delete only adds a delete marker; that is also fine here. Set the store's own
-lifecycle rule as a backstop at `retentionDays` plus the full interval plus a few days, never at `retentionDays`: an
-incremental that is still inside the retention needs its full.
+(`prune: chain <id>: a delete was refused ...`), the run still succeeds, the chain is left as it was, and the next run tries again.
+
+**Versioned buckets and Object Lock.** On a versioned bucket (every Object Lock bucket is one) a delete without a version id
+succeeds by writing a delete marker, and the version, with its space, stays. The key is no longer listed, so the planner and the
+pruner treat the chain as gone, and ClickHouse itself leaves one marker per backup (it deletes its own lock file). The prune line
+therefore says `objects no longer listed` and not `freed`, and reports `versions_kept=<n>`: the noncurrent versions still stored
+under the chain (`unknown` if the writer may not list versions). The space comes back only when the bucket has a lifecycle
+rule that expires noncurrent versions, and for a locked bucket that rule has to expire them after the lock period ends: a chain
+deleted at `retentionDays` and locked for the same time is released by the rule some days later. Set the rule's age to the lock
+period, never below `retentionDays` plus the full interval. The chart never lists or deletes by version, so the writer needs
+neither `s3:DeleteObjectVersion` nor `s3:BypassGovernanceRetention`.
+
+Only a plain bucket has been tested so far (see the pull request for what is still open on versioned and locked ones).
 
 ## Secrets
 
@@ -156,7 +188,8 @@ and two remote entries with an optional property each, `apiVersion: external-sec
   ClickHouse password nowhere (stage output, the server's stdout and log files, every `system` table including `query_log`,
   `text_log`, `backups`, `backup_log`, every object in the bucket, and the argument vector of every `clickhouse-client` and
   `aws` call), including the wrong ones given to the failing runs, and finds a planted string in each of those places so a
-  silent scan cannot pass. The access key **id** is not masked and appears in `query_log`; it cannot authenticate alone.
+  silent scan cannot pass. Only the secret key is masked. The access key **id** is not: it appears in clear in `system.query_log`,
+  in `system.backups` and in error messages (the error text of a failed backup is logged by the run); it cannot authenticate alone.
 - **A named collection later:** if the server is given one (for example `backup_s3`), the statement becomes `S3(backup_s3, ...)`
   and the keys leave the statement altogether; that is a change to the chart that owns ClickHouse's configuration.
 
@@ -241,6 +274,17 @@ another service's line, and a `maxAge` of three days. Limits: the same rows are 
 and then every `stale` alert fires together with `sre-telemetry-pipeline-stalled`, as every `below` rule on logs does;
 the `where` matches `ServiceName` to the chart's name label as the sibling charts do and that is not verified against a live
 collector here.
+
+## Network
+
+The object store is reached by the ClickHouse **server**, not only by the Job: the BACKUP and RESTORE statements run there. Egress
+from the ClickHouse pods to the store must be allowed too (this chart's NetworkPolicy covers the Job pods only), and a certificate
+the server does not trust shows up there, as a backup that stays in `CREATING_BACKUP` until the time limit cancels it.
+
+## Alert limits on log retention
+
+The stale alert looks back `maxAge` in `otel_logs`. A `maxAge` that is not shorter than `alerting.logRetention` (default 7d, keep it
+equal to the real table TTL) would fire for ever on a healthy set, so the render refuses it for every set that is not suspended.
 
 ## Not covered by this release
 

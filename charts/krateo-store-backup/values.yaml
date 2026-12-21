@@ -69,6 +69,9 @@ fullEvery: 7d
 alerting:
   enabled: true
   maxAge: 26h
+  # How long otel_logs keeps the run lines (the TTL of the log table). The stale alert looks back maxAge in it, so a maxAge
+  # that is not shorter than this would fire forever on a healthy set: the render refuses it. Keep equal to the real TTL.
+  logRetention: 7d
   # The window of the failed-run alert, a HyperDX interval (1h, 6h, 12h or 1d). The alert clears as soon as a later run succeeds.
   failedWindow: 1d
 
@@ -94,19 +97,23 @@ image:
     repository: clickhouse/clickhouse-server
     tag: "26.10.3.7"
   s3cli:
-    repository: amazon/aws-cli
+    repository: public.ecr.aws/aws-cli/aws-cli
     tag: "2.44.2"
   pullPolicy: IfNotPresent
 
 concurrencyPolicy: Forbid
 # A backup of a large table takes a long time: the whole run, not one query.
 activeDeadlineSeconds: 21600
+# The backup stage's own limit, per set too (backupTimeoutSeconds). Past it the backup is cancelled on the server, the run logs
+# a failed line with reason backup_timeout and the Job fails. It has to leave room before activeDeadlineSeconds (which kills
+# the pod without a line): the render refuses a limit within 900 s of it. 0 takes activeDeadlineSeconds minus 1800.
+backupTimeoutSeconds: 0
 # Seconds between two reads of system.backups while a backup runs.
 pollSeconds: 10
 successfulJobsHistoryLimit: 1
 failedJobsHistoryLimit: 3
 
-# Pruning runs four AWS CLI processes at once, about 100 MiB each.
+# Pruning is one AWS CLI process per chain.
 resources:
   limits:
     cpu: 500m

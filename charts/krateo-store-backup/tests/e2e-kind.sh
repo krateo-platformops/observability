@@ -25,7 +25,7 @@ NS=store-backup-e2e; REL=krateo-store-backup
 CH_IMAGE="clickhouse/clickhouse-server:26.10.3.7"
 # MinIO upstream no longer publishes images; the same server, built by Chainguard, pinned by digest.
 MINIO_IMAGE="cgr.dev/chainguard/minio@sha256:c20251e189233dc49ed79646784d8ffa01ce5571f9a77754d2a53af0447ab904"
-S3CLI_IMAGE="amazon/aws-cli:2.44.2"
+S3CLI_IMAGE="public.ecr.aws/aws-cli/aws-cli:2.44.2"
 BUCKET=backups
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
 export HELM_CONFIG_HOME="$W/helm/config" HELM_CACHE_HOME="$W/helm/cache" HELM_DATA_HOME="$W/helm/data"
