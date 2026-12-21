@@ -167,6 +167,10 @@ jobs:
     # Every old chart from 0.1.84 that does not carry showback-user (the ones that already have showback_app) also gets showback-alter-grant
     # (0.1.104): showback_app's one grants item gains ALTER ADD COLUMN; it adds no variable and rides the gateway-writer restart. The no-flags
     # entry (0.1.48) has no allow-list, so it names nothing, and the entries with showback-user get the new statement whole with the user.
+    # The one old chart that already has showback_app and not showback-user (0.1.84) also gets showback-migrate-grants (0.1.111), named BEFORE
+    # showback-alter-grant: showback_app's one grants item gains ALTER MODIFY ORDER BY and ALTER VIEW MODIFY QUERY (showback 0.13.x's migrations on a 0.12.x
+    # database); it puts the item back to the statement showback-alter-grant expects, which then adds ALTER ADD COLUMN. It adds no variable and rides the
+    # gateway-writer restart. The other entries get the user whole (with the current statement) from showback-user.
     # Every old chart with --expect-change flags also gets audit-immutability (0.1.108): ClickHouse gains the user audit_exporter and its password
     # variable (the pod rolls once), and audit_sealer's and audit_verifier's one grants item each gains the tables the next krateo-audit-worm
     # releases use (checkpoints, signer state, export); every old chart from 0.1.42 on has both users with the same old statements.
@@ -213,7 +217,7 @@ jobs:
             flags: "--expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change showback-user --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change usage-ddl-grant --expect-change audit-immutability --expect-change maintenance-windows"
           - old: dcf55ad9029529e920071153057e78fcbd8b09a8
             old-tag: "2.46.0"
-            flags: "--expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change usage-ddl-grant --expect-change showback-alter-grant --expect-change audit-immutability --expect-change maintenance-windows"
+            flags: "--expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change usage-ddl-grant --expect-change showback-migrate-grants --expect-change showback-alter-grant --expect-change audit-immutability --expect-change maintenance-windows"
     steps:
       - uses: actions/checkout@v7
         with:

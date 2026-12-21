@@ -693,7 +693,16 @@ type: application
 # maintenanceSync.activeDeadlineSeconds, 120), a ClickHouse connection error (209, 210, refused, reset, no route, DNS), a table that is not there yet (60) and a
 # Kubernetes API that cannot be reached; an HTTP status, a refusal, a certificate error or an unreadable object still fails at once; a failure that persists still
 # exits 1. (On a ClickHouse pod replacement the first pass used to log the 209 and exit 1, and the next one, five minutes later, synced.) Values: no new value.
-version: 0.1.110
+# 0.1.111: showback_app's one ClickHouse grants statement gains ALTER MODIFY ORDER BY and ALTER VIEW MODIFY QUERY on showback.*, so showback 0.13.x starts on a database
+# made by 0.12.x. Its startup migration 019 is one ALTER TABLE usage_observed ADD COLUMN piece_start, MODIFY ORDER BY (...), and migration 016 replaces the rating view's query
+# in place (ALTER TABLE mv_usage_to_showback MODIFY QUERY); with the 0.1.110 statement the first is refused (code 497, ALTER ORDER BY) and the service crash-loops. Proven on
+# ClickHouse 26.10.3.7 with showback's own Store.Migrate: 0.13.2 run twice from the 0.12.9 schema as this user succeeds; removing either privilege makes it fail (019, then 016); DROP VIEW
+# and CREATE VIEW are not needed (DROP TABLE and CREATE TABLE cover views). Every grant stays on showback.* (SYSTEM RELOAD DICTIONARY ON *.* is as before). ClickHouse is not rolled by
+# this alone: the operator (clickhouse-operator 0.0.7) treats extraUsersConfig as reloadable (the pod template's checksum/configuration covers only the restart-requiring files), and the
+# server reloads users.d; the clickstack-upgrade suite names the change (expect-change class showback-migrate-grants). New check: tests/showback-migration-docker.py (a job of
+# check-clickhouse-users) runs the next showback release's migration from the previous release's schema as showback_app with exactly this statement (the releases are in
+# tests/showback-migration.txt). No value, template or schema change.
+version: 0.1.111
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

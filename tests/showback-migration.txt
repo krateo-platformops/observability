@@ -1,0 +1,5 @@
+# The showback release the platform runs next, and the one it runs now: tests/showback-migration-docker.py runs the first one's startup
+# migration from the second one's schema as showback_app, holding exactly this chart's grants statement. Edit it with the showback pin.
+# (workflow_dispatch of check-clickhouse-users can override both.)
+from: 0.12.9
+to: 0.13.2

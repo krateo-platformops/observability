@@ -18,6 +18,8 @@ on:
       - "tests/fixtures/clickhouse-users-grants.json"
       - "tests/clickhouse_users_expected.py"
       - "tests/maintenance-sync-docker.py"
+      - "tests/showback-migration-docker.py"
+      - "tests/showback-migration.txt"
       - "tests/fixtures/fake-kube-api.py"
       - ".github/workflows/check-clickhouse-users.yaml"
   push:
@@ -29,12 +31,31 @@ on:
       - "tests/fixtures/clickhouse-users-grants.json"
       - "tests/clickhouse_users_expected.py"
       - "tests/maintenance-sync-docker.py"
+      - "tests/showback-migration-docker.py"
+      - "tests/showback-migration.txt"
       - "tests/fixtures/fake-kube-api.py"
   workflow_dispatch:
+    inputs:
+      showback_from:
+        description: "showback release whose schema the migration starts from (empty: tests/showback-migration.txt)"
+        type: string
+        default: ""
+      showback_to:
+        description: "showback release whose startup migration runs (empty: tests/showback-migration.txt)"
+        type: string
+        default: ""
   workflow_call:
     inputs:
       ref:
         description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
+      showback_from:
+        description: "showback release whose schema the migration starts from (empty: tests/showback-migration.txt)"
+        type: string
+        default: ""
+      showback_to:
+        description: "showback release whose startup migration runs (empty: tests/showback-migration.txt)"
         type: string
         default: ""
 
@@ -59,6 +80,33 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Render the users, then load them into ClickHouse 26.10.3.7
         run: python3 tests/clickhouse-users-docker.py .
+
+  # showback's startup migration, from one release's schema to the next, as showback_app holding exactly this chart's grants statement
+  # (tests/showback-migration-docker.py; the releases are in tests/showback-migration.txt or the dispatch inputs). A job of this workflow and
+  # not a workflow of its own: the release gate references at most 50 workflows.
+  showback-migration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26"
+          cache: false
+      - name: Run the migration of the next showback release on the previous one's schema
+        env:
+          FROM: ${{ inputs.showback_from }}
+          TO: ${{ inputs.showback_to }}
+        run: |
+          set -eu
+          args=""
+          [ -z "$FROM" ] || args="$args --from $FROM"
+          [ -z "$TO" ] || args="$args --to $TO"
+          python3 tests/showback-migration-docker.py . $args
 
   # The maintenance-window sync CronJob's script (charts/krateo-observability/files/maintenance-sync.sh), run as the chart renders it against a
   # real ClickHouse (the user and grant the chart renders, the table its schema step creates) and a fake Kubernetes API over TLS. A job of this
