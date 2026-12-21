@@ -1,0 +1,49 @@
+{{- if and .Values.export.enabled .Values.export.networkPolicy.enabled }}
+{{- /*
+  Egress of the export pod: DNS (resolvers in any namespace, plus networkPolicy.dnsPeers), ClickHouse on its native port, and the
+  object store as networkPolicy.egress says, nothing else. No ingress: nothing connects to a Job.
+*/ -}}
+{{- $np := .Values.export.networkPolicy }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-export
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "krateo-audit-worm.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      krateo.io/audit-job: export
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector: {}
+        {{- with $np.dnsPeers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        {{- toYaml $np.clickhousePeers | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.clickhouse.port }}
+    {{- range $np.egress }}
+    - to:
+        - ipBlock:
+            cidr: {{ .cidr | quote }}
+      ports:
+        {{- range .ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+{{- end }}

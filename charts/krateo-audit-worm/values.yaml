@@ -88,3 +88,90 @@ containerSecurityContext:
 
 nameOverride: ""
 fullnameOverride: ""
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The daily locked export (0.1.15). OFF by default: with enabled=false nothing below renders, so sealing and verifying never
+# depend on an object store.
+#
+# For each CLOSED UTC day the Job writes that day's sealed records once to an S3-compatible bucket, under
+# <prefix>/<YYYY>/<MM>/<DD>/: rows-0001.jsonl.gz ... (each row's exact pre-image and row_hash), seals.jsonl, and manifest.json LAST.
+# With lock.enabled each object also carries a retain-until date of the day's END plus lock.days. A day is exported only when every
+# window starting in it is sealed and graceSeconds have passed. See the README, "The export".
+export:
+  enabled: false
+  # Daily is enough: one run exports every closed day not yet exported, oldest first (at most maxDaysPerRun).
+  schedule: "17 1 * * *"
+  graceSeconds: 3600
+  maxDaysPerRun: 7
+  # A part of rows-NNNN.jsonl.gz is closed once it holds this many bytes of uncompressed rows, at the next seal boundary
+  # (a seal's rows are never split across parts). The work volume must hold about three parts: this value times about 3, plus the
+  # largest seal of a day.
+  partMaxBytes: 536870912
+  # Days exported without the lock that get their retention applied per run, once lock.enabled is on (oldest first).
+  maxRetainPerRun: 60
+  # The newest exported days whose objects are read again every run (size and sha256 against what was recorded).
+  recheckDays: 3
+  # The bookkeeping table of exported days. The ClickHouse user audit_exporter (krateo-observability 0.1.108) may read and write only this one.
+  table: krateo_audit_export
+  # ClickHouse user audit_exporter: SELECT on the worm and seal tables; SELECT, INSERT, CREATE TABLE on the bookkeeping table.
+  clickhouseCredentialsSecret: clickhouse-audit-exporter-credentials
+  s3:
+    # With the scheme: https://s3.example.net or http://minio.minio.svc:9000. The chart never creates or configures a bucket.
+    endpoint: ""
+    bucket: ""
+    # A path inside the bucket, without a slash at either end. Required: every key lives under it.
+    prefix: ""
+    # Only for a store that wants one in its request signature. Empty = us-east-1.
+    region: ""
+    # true: <endpoint>/<bucket>/<key> (MinIO, most self-hosted stores); false: <bucket>.<host>/<key>.
+    pathStyle: true
+    # A CA bundle for a store behind a private CA: a Secret holding the PEM under `key`.
+    caSecret: {name: "", key: ca.crt}
+  # The WRITER's key pair, never inline: an existing Secret, or an ExternalSecret this chart renders (external-secrets.io/v1) into
+  # <fullname>-export-s3. The writer needs put object and put retention, plus list, get and get retention for the read-back; no delete.
+  credentials:
+    existingSecret: {name: "", accessKeyIdKey: accessKeyId, secretAccessKeyKey: secretAccessKey}
+    externalSecret:
+      enabled: false
+      storeRef: {name: "", kind: ClusterSecretStore}
+      refreshInterval: 1h
+      accessKeyId: {remoteRef: {key: "", property: ""}}
+      secretAccessKey: {remoteRef: {key: "", property: ""}}
+  # The lock. enabled=false still writes every object once and says "unlocked" in the status and the log line. Turning it on later
+  # applies the right retain-until to days already exported, oldest first, maxRetainPerRun at a time; it never shortens one.
+  # COMPLIANCE cannot be undone: nobody, the store's root account included, can remove or shorten it before it expires. Prefer GOVERNANCE until
+  # the setup has been proven. The bucket must have been created with Object Lock by whoever owns it.
+  lock:
+    enabled: false
+    mode: GOVERNANCE
+    days: 730
+  # Alerts: the last run failed; no new day exported within maxAgeSeconds (also when none ever was); an object that differs.
+  # Rendered only with the top-level alerts.enabled. The stale alert looks back maxAgeSeconds in otel_logs, so it must stay below how
+  # long that table keeps lines (logRetentionSeconds, keep equal to the real TTL); the render refuses otherwise.
+  alerting:
+    maxAgeSeconds: 129600
+    logRetentionSeconds: 604800
+    failedWindow: 1d
+  # Egress of the Job pod: DNS, ClickHouse, the object store, nothing else. With a CNI that does not enforce NetworkPolicy this is documentation only.
+  networkPolicy:
+    enabled: true
+    dnsPeers: []
+    # NetworkPolicyPeers of ClickHouse (podSelector and namespaceSelector together), port clickhouse.port.
+    clickhousePeers: []
+    # Where the object store is, as {cidr, ports}.
+    egress: []
+  # A day of rows is written in parts, a part at a time, so the volume is bounded by the parts and not by the day. Disk, not memory.
+  workVolumeSizeLimit: 2Gi
+  activeDeadlineSeconds: 14400
+  # Upstream AWS CLI: it lists, reads and writes objects on every S3-compatible store with the same commands.
+  image:
+    repository: public.ecr.aws/aws-cli/aws-cli
+    tag: "2.44.2"
+    pullPolicy: IfNotPresent
+  resources:
+    limits:
+      cpu: 500m
+      memory: 1Gi
+    requests:
+      cpu: 20m
+      memory: 128Mi

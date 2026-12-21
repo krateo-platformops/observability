@@ -1,0 +1,153 @@
+{{- if .Values.export.enabled }}
+{{- include "krateo-audit-worm.exportCheck" . }}
+{{- /*
+  The daily export. Two containers of one pod, running together and talking through files on the work volume:
+    produce (ClickHouse client image)  holds the database login of audit_exporter and no store key
+    ship    (AWS CLI image)            holds the store's writer key and no database login
+  produce decides what is due, recomputes the chain from the rows it writes, and asks ship, task by task, to write, lock and read back.
+  Its own CronJob and its own Job: sealing and verifying never wait for the store.
+*/ -}}
+{{- $e := .Values.export }}
+{{- $fn := include "krateo-audit-worm.fullname" . }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fn }}-export
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  schedule: {{ $e.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: {{ .Values.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: {{ $e.activeDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            app: {{ $fn }}-export
+            krateo.io/audit-job: export
+            {{- include "krateo-audit-worm.labels" . | nindent 12 }}
+        spec:
+          restartPolicy: Never
+          {{- with .Values.podSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          containers:
+            - name: produce
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: [sh, /scripts/export-produce.sh]
+              env:
+                - name: CH_HOST
+                  value: {{ .Values.clickhouse.host | quote }}
+                - name: CH_PORT
+                  value: {{ .Values.clickhouse.port | quote }}
+                - name: CH_DB
+                  value: {{ .Values.clickhouse.database | quote }}
+                # read by clickhouse-client itself: the password is never an argument
+                - name: CLICKHOUSE_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.clickhouse.credentialsSecret.name | default $e.clickhouseCredentialsSecret | quote }}
+                      key: {{ .Values.clickhouse.credentialsSecret.usernameKey | quote }}
+                - name: CLICKHOUSE_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.clickhouse.credentialsSecret.name | default $e.clickhouseCredentialsSecret | quote }}
+                      key: {{ .Values.clickhouse.credentialsSecret.passwordKey | quote }}
+                - name: WORM_TABLE
+                  value: {{ .Values.wormTable | quote }}
+                - name: SEAL_TABLE
+                  value: {{ .Values.sealTable | quote }}
+                - name: EXPORT_TABLE
+                  value: {{ $e.table | quote }}
+                - name: GRACE_SECONDS
+                  value: {{ $e.graceSeconds | quote }}
+                - name: MAX_DAYS
+                  value: {{ $e.maxDaysPerRun | quote }}
+                - name: PART_MAX_BYTES
+                  value: {{ $e.partMaxBytes | quote }}
+                - name: MAX_RETAIN
+                  value: {{ $e.maxRetainPerRun | quote }}
+                - name: RECHECK_DAYS
+                  value: {{ $e.recheckDays | quote }}
+                - name: LOCK_ENABLED
+                  value: {{ $e.lock.enabled | quote }}
+                - name: LOCK_MODE
+                  value: {{ $e.lock.mode | quote }}
+                - name: LOCK_DAYS
+                  value: {{ $e.lock.days | quote }}
+              volumeMounts:
+                - {name: scripts, mountPath: /scripts, readOnly: true}
+                - {name: work, mountPath: /work}
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+            - name: ship
+              image: "{{ $e.image.repository }}:{{ $e.image.tag }}"
+              imagePullPolicy: {{ $e.image.pullPolicy }}
+              command: [bash, /scripts/export-ship.sh]
+              env:
+                - name: S3_ENDPOINT
+                  value: {{ $e.s3.endpoint | quote }}
+                - name: S3_BUCKET
+                  value: {{ $e.s3.bucket | quote }}
+                - name: S3_PREFIX
+                  value: {{ $e.s3.prefix | quote }}
+                - name: S3_REGION
+                  value: {{ $e.s3.region | quote }}
+                - name: S3_PATH_STYLE
+                  value: {{ $e.s3.pathStyle | quote }}
+                - name: LOCK_ENABLED
+                  value: {{ $e.lock.enabled | quote }}
+                - name: LOCK_MODE
+                  value: {{ $e.lock.mode | quote }}
+                # the store's key pair: environment of this container only, never an argument
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "krateo-audit-worm.exportKeysSecret" . | quote }}
+                      key: {{ $e.credentials.existingSecret.accessKeyIdKey | quote }}
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "krateo-audit-worm.exportKeysSecret" . | quote }}
+                      key: {{ $e.credentials.existingSecret.secretAccessKeyKey | quote }}
+                {{- if $e.s3.caSecret.name }}
+                - name: AWS_CA_BUNDLE
+                  value: /ca/{{ $e.s3.caSecret.key }}
+                {{- end }}
+              volumeMounts:
+                - {name: scripts, mountPath: /scripts, readOnly: true}
+                - {name: work, mountPath: /work}
+                {{- if $e.s3.caSecret.name }}
+                - {name: store-ca, mountPath: /ca, readOnly: true}
+                {{- end }}
+              resources:
+                {{- toYaml $e.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+          volumes:
+            - name: scripts
+              configMap:
+                name: {{ $fn }}-export-scripts
+                defaultMode: 0555
+            - name: work
+              emptyDir:
+                sizeLimit: {{ $e.workVolumeSizeLimit }}
+            {{- if $e.s3.caSecret.name }}
+            - name: store-ca
+              secret:
+                secretName: {{ $e.s3.caSecret.name | quote }}
+            {{- end }}
+{{- end }}

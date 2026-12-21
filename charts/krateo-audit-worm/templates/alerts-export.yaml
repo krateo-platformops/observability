@@ -1,0 +1,70 @@
+{{- /*
+  Three Alerts over the line each export run logs (container stdout: `krateo.audit.export`, so it needs the collector's container logs
+  and the Alert CRD from alert-provider-crd, like the two of alerts.yaml).
+
+  export-failed       the last run failed: a result=failed line that no later healthy line (success, idle, waiting) follows.
+  export-stale        no new day exported within maxAgeSeconds, INCLUDING none ever and a job that never ran. It counts the pipeline's own
+                      rows, gated on one sentence: "a line that exported a day exists in the last maxAge". With such a line the gate is
+                      true, the rows count and the alert is quiet; with none, however it came about, the count is 0 and `below 1` fires
+                      (the shape of krateo-store-backup's stale alert).
+  export-object-differs  an object in the store is not what was written: never overwritten, never ignored. Fires on object_differs and
+                      readback_mismatch until a later healthy run.
+*/ -}}
+{{- if and .Values.export.enabled .Values.alerts.enabled }}
+{{- $e := .Values.export }}
+{{- $line := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'event.name') = 'krateo.audit.export'" (include "krateo-audit-worm.name" . | replace "'" "''") }}
+{{- $healthy := printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.result') IN ('success', 'idle', 'waiting')" $line }}
+{{- $failed := printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.result') = 'failed'" $line }}
+{{- $exported := printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.result') = 'success' AND toUInt32OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.export.days_exported')) > 0" $line }}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-export-failed
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit export: last run failed"
+  # a failed export leaves the closed days not yet copied out of the database until the next run succeeds.
+  severity: High
+  where: {{ printf "%s AND Timestamp > (SELECT max(Timestamp) FROM otel_logs WHERE %s)" $failed $healthy | quote }}
+  threshold: 0
+  thresholdType: above
+  interval: {{ $e.alerting.failedWindow }}
+  description: "The last run of the daily audit export failed (see the reason in its krateo.audit.export line) and no run has been healthy since."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-export-stale
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit export: no recent day exported"
+  # the copy outside the database falls behind: closed days are in no store. Fires too when no day has ever been exported.
+  severity: High
+  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND) > 0" $exported (int $e.alerting.maxAgeSeconds) | quote }}
+  threshold: 1
+  thresholdType: below
+  interval: 15m
+  description: {{ printf "No day of the audit trail has been exported in the last %d seconds, or none ever was (or the job never ran)." (int $e.alerting.maxAgeSeconds) | quote }}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-export-object-differs
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit export: an object in the store differs"
+  # the evidence copy no longer matches what was written, or a key is held by other content: possible tampering with the store.
+  severity: Critical
+  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.reason') IN ('object_differs', 'readback_mismatch') AND Timestamp > (SELECT max(Timestamp) FROM otel_logs WHERE %s)" $failed $healthy | quote }}
+  threshold: 0
+  thresholdType: above
+  interval: {{ $e.alerting.failedWindow }}
+  description: "An object of the audit export in the object store does not have the size or sha256 that was written. It is never overwritten; the store needs looking at."
+{{- end }}

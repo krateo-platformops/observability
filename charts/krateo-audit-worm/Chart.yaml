@@ -36,7 +36,10 @@ type: application
 # dropped. No values change.
 # 0.1.13: adds the org.opencontainers.image.source annotation, which a consumer's release gate reads to learn who publishes this chart. Annotation only; no template, value or rendered object changes.
 # 0.1.14: both alerts carry a spec.severity (chain-not-ok Critical, verifier-silent High), which incidents copy. NEEDS alert-provider-crd 0.2.94 or later: an older CRD drops the field. tests/alerts_test.yaml fails an Alert without one.
-version: 0.1.14
+# 0.1.15: an optional daily export of the sealed records to an S3-compatible store with Object Lock (export.enabled, off by default): its own
+# CronJob, a ConfigMap of scripts, a NetworkPolicy, an ExternalSecret and three Alerts, and the auditors' day verifier in files/. With export.enabled=false
+# the render is the one of 0.1.14 apart from the version, and the second image below is not rendered.
+version: 0.1.15
 keywords:
   - audit
   - worm
@@ -47,3 +50,4 @@ annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
     clickhouse/clickhouse-server:24.8.14.39-alpine
+    public.ecr.aws/aws-cli/aws-cli:2.44.2

@@ -54,6 +54,18 @@ jobs:
       # Both Alerts carry a severity in the CRD's enum.
       - name: helm unittest
         run: helm unittest charts/krateo-audit-worm
+      # The daily export (0.1.15): what needs no store. shellcheck on the scripts as they are in files/, the typed closed schema, the render with
+      # its credentials apart, and the auditors' script on good days and on tampered ones.
+      - name: shellcheck the export scripts and the auditors' script
+        run: |
+          shellcheck -s sh charts/krateo-audit-worm/files/export-lib.sh charts/krateo-audit-worm/files/export-produce.sh
+          shellcheck -s bash charts/krateo-audit-worm/files/export-ship.sh charts/krateo-audit-worm/files/audit-verify-day.sh charts/krateo-audit-worm/tests/export-auditor.sh
+      - name: The schema is closed and typed
+        run: python3 charts/krateo-audit-worm/tests/schema-typed.py
+      - name: The export renders only when asked, and with its credentials apart
+        run: python3 charts/krateo-audit-worm/tests/export-render.py
+      - name: The auditors' script on good days and on tampered ones
+        run: charts/krateo-audit-worm/tests/export-auditor.sh
       - name: Run the verifier through each kind of damage
         run: charts/krateo-audit-worm/tests/verify-docker.sh
       # The first window starts at '1970-01-01 00:00:00' in the server's own time zone.
@@ -64,3 +76,45 @@ jobs:
       # Both scripts as the users they log in as, against the server version krateo-observability pins.
       - name: Run both scripts as audit_sealer and audit_verifier
         run: python3 charts/krateo-audit-worm/tests/users-docker.py
+
+  # The export, end to end: the chart's own two containers against a real ClickHouse and a real S3 server (MinIO), one scenario a job.
+  # Every retention is ONE day on a throwaway store; no real bucket is ever touched. The mutant jobs run a scenario twice, with the script
+  # as it is (must pass) and with one guard cut out (must fail): the test for that guard is proven to cover it.
+  export:
+    name: export (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: boundaries, args: "--only boundaries"}
+          - {name: boundaries-non-utc, args: "--only boundaries --tz Europe/Rome"}
+          - {name: blocked, args: "--only blocked,chaintamper"}
+          - {name: resume, args: "--only resume"}
+          - {name: concurrent, args: "--only concurrent"}
+          - {name: storedown, args: "--only storedown"}
+          - {name: differs, args: "--only differs"}
+          - {name: lock, args: "--only lock"}
+          - {name: locklater, args: "--only locklater"}
+          - {name: restricted, args: "--only restricted"}
+          - {name: secrets, args: "--only secrets"}
+          - {name: large, args: "--only large"}
+          - {name: mutant-chain, args: "--mutant chain"}
+          - {name: mutant-overwrite, args: "--mutant overwrite"}
+          - {name: mutant-retain, args: "--mutant retain"}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Run the export scenario
+        run: python3 -u charts/krateo-audit-worm/tests/export-flow.py ${{ matrix.args }}
