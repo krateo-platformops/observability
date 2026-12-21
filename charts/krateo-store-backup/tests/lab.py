@@ -237,7 +237,9 @@ class Lab:
         for f in sd.iterdir():
             f.chmod(0o644)
         work = self.tmp / "work"
-        shutil.rmtree(work, ignore_errors=True)
+        if work.exists():
+            # The stages run as another user (65534): on Linux the files they leave are not ours to delete, so root removes them.
+            sh("docker", "run", "--rm", "-v", f"{self.tmp}:/host", "--entrypoint", "rm", CLIENT, "-rf", "/host/work")
         work.mkdir()
         work.chmod(0o777)
         pod = cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]
