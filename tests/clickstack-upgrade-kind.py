@@ -1379,7 +1379,25 @@ def _strip_slo_maintenance_grants(old, new):
     windows table; slo_rollup's ONE grants item is exactly SLO_ROLLUP_OLD plus the migration and the maintenance read; nothing else of either
     user changes. No env variable changes, so ClickHouse rolls only because another named change rolls it."""
     problems = []
-    _appended_grants(old, new, "snowplow_reader", SLO_SNOWPLOW_SUFFIX, problems)
+    # snowplow_reader: the suffix is stripped from the END of the new statement rather than compared with old + suffix, so that this
+    # change composes with portal-rollup and ops-users, which also append to that statement. Name this change BEFORE them: its suffix
+    # is the outermost. Whatever is left must then match the old statement (by those changes, or by the final spec comparison).
+    users = lambda x: ((x.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    so, sn = users(old).get("snowplow_reader"), users(new).get("snowplow_reader")
+    if so is None or sn is None:
+        problems.append(f"user snowplow_reader missing (old {so is not None}, new {sn is not None})")
+    else:
+        og, ng = so.get("grants") or [], sn.get("grants") or []
+        if len(og) != 1 or len(ng) != 1:
+            problems.append("snowplow_reader must have one GRANT statement on both sides")
+        elif "krateo_maintenance_windows" in og[0].get("query", ""):
+            problems.append("the old snowplow_reader statement already reads krateo_maintenance_windows")
+        elif not ng[0].get("query", "").endswith(SLO_SNOWPLOW_SUFFIX):
+            problems.append(f"snowplow_reader.grants is {json.dumps(ng)[:200]}, want a statement that ends with {SLO_SNOWPLOW_SUFFIX!r}")
+        elif {k: v for k, v in so.items() if k != "grants"} != {k: v for k, v in sn.items() if k != "grants"}:
+            problems.append("snowplow_reader differs beyond its grants")
+        else:
+            ng[0]["query"] = ng[0]["query"][:-len(SLO_SNOWPLOW_SUFFIX)]
     old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
     if (old_users.get("slo_rollup") or {}).get("grants") != [{"query": SLO_ROLLUP_OLD}]:
         problems.append(f"the old slo_rollup.grants is {json.dumps((old_users.get('slo_rollup') or {}).get('grants'))[:300]}, want one item: {SLO_ROLLUP_OLD}")
