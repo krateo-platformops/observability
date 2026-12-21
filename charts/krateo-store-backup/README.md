@@ -208,7 +208,10 @@ deleted at `retentionDays` and locked for the same time is released by the rule 
 period, never below `retentionDays` plus the full interval. The chart never lists or deletes by version, so the writer needs
 neither `s3:DeleteObjectVersion` nor `s3:BypassGovernanceRetention`.
 
-Only a plain bucket has been tested so far (see the pull request for what is still open on versioned and locked ones).
+Measured on MinIO (`tests/backup-buckets-docker.py`) on a plain bucket, a versioned bucket and a bucket with Object Lock and a one-day GOVERNANCE default
+retention, with the writer policy below and not the root key: ClickHouse's own writes succeed on all three (full and incremental), a restore with the read-only
+key works on all three, pruning leaves 0 listed keys, and on the versioned and locked buckets reports the kept versions (48 and 52 in the test) and the
+planner's next run is an incremental on the newest real chain, not on the hidden one. Other stores (a managed one, a different MinIO version) are not tested.
 
 ## Secrets
 
@@ -332,7 +335,7 @@ one and the run fails. It has neither `s3:DeleteObjectVersion` nor `s3:BypassGov
 `s3:DeleteObject` is needed twice over: the chart prunes with it, and ClickHouse removes its own lock file at the end of every BACKUP (on a
 versioned bucket that leaves one delete marker per backup). Measured not needed on the test data: `s3:GetBucketLocation`,
 `s3:ListBucketMultipartUploads`, `s3:AbortMultipartUpload`, `s3:ListMultipartUploadParts`. A store or a large file may still want the multipart ones
-(ClickHouse uploads a part file over 16 MiB in parts: `tests/backup-buckets-docker.py` writes one, and the result is in the pull request);
+(ClickHouse uploads a part file over 16 MiB in parts: the test's 40 MB table did not make either multipart action necessary, but the test does not assert that a multipart upload happened);
 add them only if a backup of a large table fails. For the pruning line to report the versions a locked or versioned bucket keeps, add
 `s3:ListBucketVersions` and `s3:GetBucketVersioning` to the bucket statement; without them it says `versions_kept=unknown`.
 
