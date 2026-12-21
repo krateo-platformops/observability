@@ -357,7 +357,11 @@ opentelemetry-collector:
       kubeletstats:
         collection_interval: 60s
         auth_type: serviceAccount
-        endpoint: "${env:K8S_NODE_NAME}:10250"
+        # The node's IP from the downward API (status.hostIP, which the kubeletMetrics preset sets as
+        # K8S_NODE_IP), as upstream does: it works on any cluster. The node's name does not, since it
+        # resolves in cluster DNS on some providers and not on others. A kubelet serving certificate
+        # often has no IP SAN, so the check stays off.
+        endpoint: "${env:K8S_NODE_IP}:10250"
         insecure_skip_verify: true
         # The volume group is for storage headroom (installer#393). extra_metadata_labels is what
         # puts k8s.volume.type and k8s.persistentvolumeclaim.name on a volume's points: without it

@@ -377,7 +377,10 @@ type: application
 # k8sattributes (logs/gateway-audit and the counter branches) have the sender's identity keys deleted. Not in child mode or forwardOnly.
 # One difference for senders that were honest: a claimed k8s.pod.ip is no longer kept once the pod resolved.
 # tests/export-senders-render.py, tests/export-senders-isolation-docker.py, tests/export-senders-routing-docker.py.
-version: 0.1.54
+# 0.1.55: the kubeletstats endpoint is ${env:K8S_NODE_IP}:10250 (the downward API's status.hostIP, as upstream), not
+# ${env:K8S_NODE_NAME}:10250, which needs node names to resolve in cluster DNS and does not on every provider. Child mode is unchanged
+# (kubeletstats is removed there; the guard now also refuses a left-over K8S_NODE_IP). Values with no endpoint override need nothing.
+version: 0.1.55
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector
