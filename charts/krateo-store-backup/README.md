@@ -150,9 +150,10 @@ the restored Replacing table brings the plain count from 300 to 100.
 so it cannot hurt the server, and a count that fails is `null` with a `note`, never a failed backup. `count() FINAL` is skipped above
 `counts.finalMaxRows` rows (a set may set `finalCountMaxRows`; 0 never counts FINAL). The default, 10,000,000, is a provisional bound and
 not a measurement: how long FINAL takes and how much memory it needs at 10, 50 and 70 million rows has not been measured yet. For a table
-too large to FINAL, a set can name a time column, `dayColumns: {db.table: column}`; the metadata then also carries `day` (the last
-complete UTC day before the backup) with `rows_day_before` and `rows_day_after` (count of that day's rows, FINAL for a merging engine),
-which can be compared the same way. Late rows for that day can still arrive between the two counts, which is why there are two.
+too large to FINAL, a set can name a time column, `dayColumns: {db.table: column}` (a time column of that table); the metadata then also carries `day` (the UTC day BEFORE the last complete one, because
+rows can still arrive for yesterday) with `rows_day_before`, `rows_day_after` (count of that day's rows, FINAL for a merging engine) and
+`day_comparable`, true when the two are equal. If they differ, rows arrived for that day during this backup: the day count is not comparable for
+this run, which is recorded and never a failure. A table without a `dayColumns` entry gets the FINAL count of the whole table, within `finalMaxRows`.
 
 ## The run line
 
@@ -208,8 +209,7 @@ deleted at `retentionDays` and locked for the same time is released by the rule 
 period, never below `retentionDays` plus the full interval. The chart never lists or deletes by version, so the writer needs
 neither `s3:DeleteObjectVersion` nor `s3:BypassGovernanceRetention`.
 
-Measured on MinIO (`tests/backup-buckets-docker.py`) on a plain bucket, a versioned bucket and a bucket with Object Lock and a one-day GOVERNANCE default
-retention, with the writer policy below and not the root key: ClickHouse's own writes succeed on all three (full and incremental), a restore with the read-only
+Measured on MinIO (`tests/backup-buckets-docker.py`) on a plain bucket, a versioned bucket and buckets with Object Lock and a one-day default retention, GOVERNANCE and COMPLIANCE, with the writer policy below and not the root key: ClickHouse's own writes succeed on all three (full and incremental), a restore with the read-only
 key works on all three, pruning leaves 0 listed keys, and on the versioned and locked buckets reports the kept versions (48 and 52 in the test) and the
 planner's next run is an incremental on the newest real chain, not on the hidden one. Other stores (a managed one, a different MinIO version) are not tested.
 
@@ -322,22 +322,24 @@ into an empty target (`RESTORE DATABASE appdb`).
 Both policies are written for the bucket and prefix of a set and were measured on MinIO (`tests/backup-buckets-docker.py`): each action was
 taken away in turn and the run observed.
 
-**The writer** (the chart's Jobs and the ClickHouse server act with this key). The four actions without a note are **required**: remove any
-one and the run fails. It has neither `s3:DeleteObjectVersion` nor `s3:BypassGovernanceRetention`, and never needs them.
+**The writer** (the chart's Jobs and the ClickHouse server act with this key). Both policies were measured **on MinIO** (a real S3 store may
+differ), by taking each action away in turn and watching the run. Four actions are required: remove any one and the run fails
+(`s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`). The three multipart actions are not required on the test data, although
+the test checks that ClickHouse really uploaded a 40 MB part file in parts; they are in the policy because a store, or a failed large upload that
+has to be aborted, will want them. The writer has neither `s3:DeleteObjectVersion` nor `s3:BypassGovernanceRetention`, and never needs them.
 
 ```json
 {"Version": "2012-10-17", "Statement": [
-  {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": ["arn:aws:s3:::<bucket>"]},
-  {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], "Resource": ["arn:aws:s3:::<bucket>/<prefix>/*"]}
+  {"Effect": "Allow", "Action": ["s3:ListBucket", "s3:GetBucketLocation", "s3:ListBucketMultipartUploads"], "Resource": ["arn:aws:s3:::<bucket>"]},
+  {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"],
+   "Resource": ["arn:aws:s3:::<bucket>/<prefix>/*"]}
 ]}
 ```
 
 `s3:DeleteObject` is needed twice over: the chart prunes with it, and ClickHouse removes its own lock file at the end of every BACKUP (on a
 versioned bucket that leaves one delete marker per backup). Measured not needed on the test data: `s3:GetBucketLocation`,
-`s3:ListBucketMultipartUploads`, `s3:AbortMultipartUpload`, `s3:ListMultipartUploadParts`. A store or a large file may still want the multipart ones
-(ClickHouse uploads a part file over 16 MiB in parts: the test's 40 MB table did not make either multipart action necessary, but the test does not assert that a multipart upload happened);
-add them only if a backup of a large table fails. For the pruning line to report the versions a locked or versioned bucket keeps, add
-`s3:ListBucketVersions` and `s3:GetBucketVersioning` to the bucket statement; without them it says `versions_kept=unknown`.
+`s3:ListBucketMultipartUploads`, `s3:AbortMultipartUpload`, `s3:ListMultipartUploadParts`. For the pruning line to report the versions a locked or
+versioned bucket keeps, add `s3:ListBucketVersions` and `s3:GetBucketVersioning` to the bucket statement; without them it says `versions_kept=unknown`.
 
 **The reader** (a restore, here the weekly check's throwaway server): list and read only. Measured: a RESTORE with this key works, and a
 write with it is refused.

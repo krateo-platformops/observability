@@ -41,7 +41,7 @@ try:
     L.ch("SYSTEM STOP TTL MERGES appdb.ttl")
     L.ch("INSERT INTO appdb.plain SELECT number FROM numbers(100)")
     for _ in range(3):
-        L.ch("INSERT INTO appdb.rep SELECT number, toStartOfDay(now('UTC')) - INTERVAL 12 HOUR FROM numbers(100)")
+        L.ch("INSERT INTO appdb.rep SELECT number, toStartOfDay(now('UTC')) - INTERVAL 36 HOUR FROM numbers(100)")
     for _ in range(2):
         L.ch("INSERT INTO appdb.agg SELECT number, countState() FROM numbers(40) GROUP BY number")
     L.ch("INSERT INTO appdb.ttl SELECT now() - INTERVAL 10 DAY - number, number FROM numbers(50)")
@@ -58,7 +58,7 @@ try:
     ok(t["appdb.rep"]["exact"] is False and t["appdb.rep"]["final_exact"] is True, "and exact is FALSE (the plain count can change with a merge) while final_exact is true", t["appdb.rep"])
     ok(t["appdb.agg"]["merges_rows"] is True and t["appdb.agg"]["rows_after"] == 80 and t["appdb.agg"]["rows_final_after"] == 40 and t["appdb.agg"]["exact"] is False, "AggregatingMergeTree: 80 in parts, 40 with FINAL, exact false", t["appdb.agg"])
     ok(t["appdb.ttl"]["row_ttl"] is True and t["appdb.ttl"]["rows_after"] == 50 and t["appdb.ttl"]["exact"] is False and t["appdb.ttl"]["rows_final_after"] is None, "a table with a row TTL: the expired rows are counted, exact false, no FINAL", t["appdb.ttl"])
-    ok(t["appdb.rep"].get("rows_day_before") == 100 and t["appdb.rep"].get("rows_day_after") == 100 and t["appdb.rep"].get("day"), "dayColumns: the last complete UTC day is counted (FINAL), with the day", t["appdb.rep"])
+    ok(t["appdb.rep"].get("rows_day_before") == 100 and t["appdb.rep"].get("rows_day_after") == 100 and t["appdb.rep"].get("day") and t["appdb.rep"].get("day_comparable") is True, "dayColumns: the day before the last complete UTC day is counted (FINAL), with the day, and is comparable (no row arrived during the backup)", t["appdb.rep"])
     ok("appdb.plain" in m["tables"] and "count_semantics" in m and "exact" in m["count_semantics"], "count_semantics defines every field", list(m.get("count_semantics", {})))
 
     # the bound on FINAL
