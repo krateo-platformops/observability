@@ -450,11 +450,12 @@ def start_ch(net):
 def start_collector(net, image, cfg, work, name):
     work.mkdir(exist_ok=True); os.chmod(work, 0o755)
     (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False)); os.chmod(work / "otel.yaml", 0o644)
-    sh("docker", "run", "-d", "--name", name, "--network", net, "-v", f"{work}:/cfg:ro", image, "--config=/cfg/otel.yaml")
+    s_ = socket.socket(); s_.bind(("127.0.0.1", 0)); port = s_.getsockname()[1]; s_.close()
+    sh("docker", "run", "-d", "--name", name, "--network", net, "-p", f"127.0.0.1:{port}:4318", "-v", f"{work}:/cfg:ro", image, "--config=/cfg/otel.yaml")
+    ip = f"127.0.0.1:{port}"
     for _ in range(120):
-        ip = sh("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name).stdout.strip()
         try:
-            urllib.request.urlopen(urllib.request.Request(f"http://{ip}:4318/v1/logs", data=b"{}", headers={"content-type": "application/json"}), timeout=2).read()
+            urllib.request.urlopen(urllib.request.Request(f"http://{ip}/v1/logs", data=b"{}", headers={"content-type": "application/json"}), timeout=2).read()
             return ip
         except urllib.error.HTTPError:
             return ip
@@ -464,7 +465,7 @@ def start_collector(net, image, cfg, work, name):
 
 
 def post(ip, req):
-    urllib.request.urlopen(urllib.request.Request(f"http://{ip}:4318/v1/logs", data=json.dumps(req).encode(),
+    urllib.request.urlopen(urllib.request.Request(f"http://{ip}/v1/logs", data=json.dumps(req).encode(),
                            headers={"content-type": "application/json"}, method="POST"), timeout=20).read()
 
 
