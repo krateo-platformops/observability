@@ -289,11 +289,11 @@ def run(root, child, sources=False):
 CH_IMAGE = "clickhouse/clickhouse-server:26.10.3.7"
 
 
-def created_ttl_days(chname, table):
+def created_ttl_days(chname, table, pw):
     """The retention in days the SERVER holds for a table, read from its own DDL (system.tables), not from any config."""
     import re
     q = f"SELECT create_table_query FROM system.tables WHERE database = 'default' AND name = '{table}' FORMAT TSVRaw"
-    ddl = sh("docker", "exec", chname, "clickhouse-client", "-q", q, check=False).stdout
+    ddl = sh("docker", "exec", chname, "clickhouse-client", "--user", "ttl", f"--password={pw}", "-q", q, check=False).stdout
     m = re.search(r"\bTTL\b[^\n]*toIntervalDay\((\d+)\)", ddl)
     return int(m.group(1)) if m else None
 
@@ -309,11 +309,12 @@ def test_created_ttl(root):
     col = "ttlcol-" + uuid.uuid4().hex[:6]
     work = pathlib.Path(tempfile.mkdtemp(prefix="ttl-"))
     os.chmod(work, 0o755)
+    pw = uuid.uuid4().hex  # the server refuses a passwordless network login, so the user is made with one
     sh("docker", "network", "create", net)
     try:
-        sh("docker", "run", "-d", "--name", ch, "--network", net, CH_IMAGE)
+        sh("docker", "run", "-d", "--name", ch, "--network", net, "-e", "CLICKHOUSE_USER=ttl", "-e", f"CLICKHOUSE_PASSWORD={pw}", CH_IMAGE)
         for _ in range(90):
-            if sh("docker", "exec", ch, "clickhouse-client", "-q", "SELECT 1", check=False).stdout.strip() == "1":
+            if sh("docker", "exec", ch, "clickhouse-client", "--user", "ttl", f"--password={pw}", "-q", "SELECT 1", check=False).stdout.strip() == "1":
                 break
             time.sleep(1)
         else:
@@ -322,7 +323,7 @@ def test_created_ttl(root):
         for name in ("clickhouse", "clickhouse/audit"):
             e = copy.deepcopy(relay["exporters"][name])
             e["endpoint"] = f"tcp://{ch}:9000"
-            e["username"], e["password"] = "default", ""
+            e["username"], e["password"] = "ttl", pw
             (e.get("sending_queue") or {}).pop("storage", None)
             exporters[name] = e
         check(exporters["clickhouse/audit"].get("logs_table_name") == "krateo_audit"
@@ -333,7 +334,7 @@ def test_created_ttl(root):
         sh("docker", "run", "-d", "--name", col, "--network", net, "-v", f"{work}:/cfg:ro", image, "--config=/cfg/otel.yaml")
         got = {}
         for _ in range(60):
-            got = {t: created_ttl_days(ch, t) for t in ("krateo_audit", "otel_logs")}
+            got = {t: created_ttl_days(ch, t, pw) for t in ("krateo_audit", "otel_logs")}
             if all(got.values()):
                 break
             time.sleep(1)
