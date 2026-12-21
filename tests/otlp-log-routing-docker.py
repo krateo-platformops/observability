@@ -348,12 +348,201 @@ def test_created_ttl(root):
         shutil.rmtree(work, ignore_errors=True)
 
 
+# ------------------------------------------------------------------ credentials in URLs (0.1.57) --
+import secrets  # noqa: E402
+
+CRED_NAMES = ["access_token", "refresh_token", "id_token", "token", "api_key", "apikey", "api-key", "client_secret", "secret",
+              "password", "passwd", "sig", "signature", "X-Amz-Signature", "X-Amz-Credential", "X-Amz-Security-Token", "X-Goog-Signature"]
+SHA = "sha256:" + "ab12" * 16
+
+
+def mask_cases(S):
+    """(id, body, attrs, kind, expected_body): kind 'mask' = S must not be stored and the body must be exactly expected_body; 'clean' = the
+    stored row must equal what a collector without the masking stores, byte for byte. S is a secret generated at run time."""
+    R = "<REDACTED>"
+    c = []
+
+    def add(i, body, kind, want=None, attrs=None):
+        c.append((i, body, attrs or {}, kind, want))
+    add("ui-https", f'Get "https://svc:{S}@api.example.com/v1/x?a=1": dial tcp 10.0.0.1:443: i/o timeout', "mask",
+        f'Get "https://{R}@api.example.com/v1/x?a=1": dial tcp 10.0.0.1:443: i/o timeout')
+    add("ui-postgres", f"connect postgres://app:{S}@db.internal:5432/app?sslmode=disable failed", "mask",
+        f"connect postgres://{R}@db.internal:5432/app?sslmode=disable failed")
+    add("ui-mongodb", f"mongodb://root:{S}@mongo-0.mongo:27017,mongo-1.mongo:27017/?replicaSet=rs0", "mask",
+        f"mongodb://{R}@mongo-0.mongo:27017,mongo-1.mongo:27017/?replicaSet=rs0")
+    add("ui-clickhouse", f"dsn=clickhouse://default:{S}@ch:9000/default, retrying", "mask", f"dsn=clickhouse://{R}@ch:9000/default, retrying")
+    add("ui-token-only", f"git fetch https://{S}@github.com/org/repo.git", "mask", f"git fetch https://{R}@github.com/org/repo.git")
+    add("ui-at-in-password", f"redis://u:p@{S}@cache:6379/0", "mask", f"redis://{R}@cache:6379/0")
+    add("ui-end-punct", f"(see https://u:{S}@host.example.com.)", "mask", f"(see https://{R}@host.example.com.)")
+    add("ui-json-body", f'{{"level":"error","msg":"dial","url":"https://u:{S}@h.example.com","email":"a@b.example"}}', "mask",
+        f'{{"level":"error","msg":"dial","url":"https://{R}@h.example.com","email":"a@b.example"}}')
+    for n in CRED_NAMES:
+        add(f"q-{n}", f"GET https://h.example.com/p?a=1&{n}={S}&b=2 returned 401", "mask", f"GET https://h.example.com/p?a=1&{n}={R}&b=2 returned 401")
+        add(f"q-{n}-case", f"GET /p?{n.upper()}={S}", "mask", f"GET /p?{n.upper()}={R}")
+    add("q-first", f"https://h/p?token={S}", "mask", f"https://h/p?token={R}")
+    add("q-percent", f"https://h/p?client_secret=a%2Fb%3D{S}%26z&x=1", "mask", f"https://h/p?client_secret={R}&x=1")
+    add("q-fragment", f"https://h/cb?sig={S}#frag", "mask", f"https://h/cb?sig={R}#frag")
+    add("q-quoted", f'url="https://h/p?password={S}" next', "mask", f'url="https://h/p?password={R}" next')
+    add("q-trailing", f"(failed: https://h/p?x=1&api_key={S}). Retrying.", "mask", f"(failed: https://h/p?x=1&api_key={R}). Retrying.")
+    add("q-semicolon", f"https://h/p?a=1;secret={S};b=2", "mask", f"https://h/p?a=1;secret={R};b=2")
+    add("q-json-escaped-amp", f'{{"url":"https://h/p?a=1\\u0026access_token={S}\\u0026b=2"}}', "mask",
+        f'{{"url":"https://h/p?a=1\\u0026access_token={R}\\u0026b=2"}}')
+    add("q-multi", f"https://h/p?token={S}&password={S}&sig={S}", "mask", f"https://h/p?token={R}&password={R}&sig={R}")
+    add("both", f"https://u:{S}@h/p?token={S}", "mask", f"https://{R}@h/p?token={R}")
+    add("attr-url", "request failed", "mask", "request failed",
+        {"url.full": f"https://u:{S}@h.example.com/x?access_token={S}", "http.url": f"https://h/p?refresh_token={S}", "note": "plain"})
+    # NEGATIVES: nothing here is a credential, and each stored row must equal the unmasked collector's.
+    add("n-email", "contact alice@example.com or bob.smith+tag@mail.example.org", "clean")
+    add("n-digest", f"pulled registry.example.com/team/app@{SHA} and oci://ghcr.io/org/img@{SHA}", "clean")
+    add("n-names", "https://h/p?key=v&code=123&id=9&tokens=ab&mytoken=ab&x_sig=1&token_type=bearer&secrets=1&passwordless=1&design=2", "clean")
+    add("n-plain-url", "https://example.com:8443/a/b?x=1&y=2#top and http://10.0.0.1/", "clean")
+    add("n-at-in-path", "https://example.com/users/@me/profile?next=/a@b", "clean")
+    add("n-empty-value", "https://h/p?token=&x=1", "clean")
+    add("n-no-url", "password=hunter2 token: abc secret@host", "clean")
+    add("n-attrs", "ok", "clean", None, {"http.url": "https://h/p?key=v", "mail": "alice@example.com", "image": f"app@{SHA}"})
+    return c
+
+
+def mask_record(i, body, attrs, audit=False):
+    at = [kv("t", i)] + [kv(k, v) for k, v in attrs.items()]
+    lr = {"timeUnixNano": now_ns(), "observedTimeUnixNano": now_ns(), "severityNumber": 9, "severityText": "INFO", "body": s(body), "attributes": at}
+    if audit:
+        lr["attributes"] += [kv("event.name", "audit"), kv("schema.version", "1"), kv("krateo.audit.action", "helm.upgrade")]
+        lr["eventName"] = "audit"
+    return wrap("masktest", "github.com/krateo-platformops/core-provider" if audit else "masktest", lr)
+
+
+def masked_config(relay, ch, suffix, drop_masking):
+    """The chart's own `transform` processor and its own clickhouse / clickhouse/audit exporters, over a logs pipeline each, writing
+    tables named with `suffix`. drop_masking removes the statements that mask URLs: what 0.1.56 ran (the diff of 0.1.57 is those)."""
+    tr = copy.deepcopy(relay["processors"]["transform"])
+    if drop_masking:
+        tr["log_statements"][0]["statements"] = [x for x in tr["log_statements"][0]["statements"] if "REDACTED>" not in x]
+    exps = {}
+    for name, table in (("clickhouse", "otel_logs"), ("clickhouse/audit", "krateo_audit")):
+        e = copy.deepcopy(relay["exporters"][name])
+        e["endpoint"] = f"tcp://{ch['host']}:9000"
+        e["username"], e["password"] = "ttl", ch["pw"]
+        (e.get("sending_queue") or {}).pop("storage", None)
+        e["logs_table_name"] = table + suffix
+        exps[name] = e
+    return {"receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}}, "processors": {"transform": tr},
+            "exporters": exps,
+            "service": {"pipelines": {"logs": {"receivers": ["otlp"], "processors": ["transform"], "exporters": ["clickhouse"]},
+                                      "logs/audit": {"receivers": ["otlp"], "processors": ["transform"], "exporters": ["clickhouse/audit"]}}}}
+
+
+def ch_query(ch, q):
+    return sh("docker", "exec", ch["name"], "clickhouse-client", "--user", "ttl", f"--password={ch['pw']}", "-q", q, check=False).stdout
+
+
+def start_ch(net):
+    ch = {"name": "maskch-" + uuid.uuid4().hex[:6], "pw": uuid.uuid4().hex}
+    ch["host"] = ch["name"]
+    sh("docker", "run", "-d", "--name", ch["name"], "--network", net, "-e", "CLICKHOUSE_USER=ttl", "-e", f"CLICKHOUSE_PASSWORD={ch['pw']}", CH_IMAGE)
+    for _ in range(90):
+        if ch_query(ch, "SELECT 1").strip() == "1":
+            return ch
+        time.sleep(1)
+    raise SystemExit("ClickHouse never answered")
+
+
+def start_collector(net, image, cfg, work, name):
+    work.mkdir(exist_ok=True); os.chmod(work, 0o755)
+    (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False)); os.chmod(work / "otel.yaml", 0o644)
+    sh("docker", "run", "-d", "--name", name, "--network", net, "-v", f"{work}:/cfg:ro", image, "--config=/cfg/otel.yaml")
+    for _ in range(120):
+        ip = sh("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name).stdout.strip()
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"http://{ip}:4318/v1/logs", data=b"{}", headers={"content-type": "application/json"}), timeout=2).read()
+            return ip
+        except urllib.error.HTTPError:
+            return ip
+        except OSError:
+            time.sleep(0.5)
+    raise SystemExit("collector never answered:\n" + sh("docker", "logs", "--tail", "40", name, check=False).stderr[-3000:])
+
+
+def post(ip, req):
+    urllib.request.urlopen(urllib.request.Request(f"http://{ip}:4318/v1/logs", data=json.dumps(req).encode(),
+                           headers={"content-type": "application/json"}, method="POST"), timeout=20).read()
+
+
+def test_url_masking(root):
+    """Credentials inside URLs are masked before storage, through the real collector into a real ClickHouse (the chart's own transform
+    processor and exporters). A second collector runs the same config without the masking statements, which is 0.1.56's, and writes beside
+    it: the same records leak there, and the rows of everything that holds no credential are byte for byte the same in both."""
+    print("--- credentials in URLs: through the collector into ClickHouse, before (0.1.56's statements) and after")
+    relay, image = render(root, False)
+    S = secrets.token_hex(12)  # generated here, never written to the repository
+    cases = mask_cases(S)
+    net = "masknet-" + uuid.uuid4().hex[:6]
+    work = pathlib.Path(tempfile.mkdtemp(prefix="mask-"))
+    os.chmod(work, 0o755)
+    names = []
+    sh("docker", "network", "create", net)
+    try:
+        ch = start_ch(net)
+        names.append(ch["name"])
+        ips = {}
+        for tag, suffix, drop in (("after", "", False), ("before", "_before", True)):
+            nm = f"mask{tag}-" + uuid.uuid4().hex[:6]
+            names.append(nm)
+            ips[tag] = start_collector(net, image, masked_config(relay, ch, suffix, drop), work / tag, nm)
+        for tag, ip in ips.items():
+            for i, body, attrs, kind, want in cases:
+                post(ip, mask_record(i, body, attrs))
+            # the audit record: governed attributes, event.name and scope, with no credential in it
+            post(ip, mask_record("audit-clean", "helm.upgrade composition", {}, audit=True))
+            post(ip, mask_record("audit-leak", f"helm upgrade failed: https://u:{S}@repo.example.com/charts?access_token={S}", {}, audit=True))
+        want_rows = len(cases) + 2
+        rows = {}
+        for _ in range(60):
+            rows = {}
+            for tag, suffix in (("after", ""), ("before", "_before")):
+                for table in ("otel_logs", "krateo_audit"):
+                    out = ch_query(ch, f"SELECT LogAttributes['t'], Body, toJSONString(LogAttributes), ScopeName, SeverityText, "
+                                       f"toJSONString(ResourceAttributes) FROM default.{table}{suffix} ORDER BY LogAttributes['t'] FORMAT TSVRaw")
+                    rows[(tag, table)] = {l.split("\t")[0]: l.split("\t") for l in out.splitlines() if l}
+            if all(len(r) >= want_rows for r in rows.values()):
+                break
+            time.sleep(1)
+        for key, r in rows.items():
+            check(len(r) >= want_rows, f"{key[0]} {key[1]}: every record arrived ({len(r)}/{want_rows})")
+        for table in ("otel_logs", "krateo_audit"):
+            a, b = rows[("after", table)], rows[("before", table)]
+            for i, body, attrs, kind, want in cases + [("audit-clean", "", {}, "clean", None), ("audit-leak", "", {}, "mask", None)]:
+                ra, rb = a.get(i), b.get(i)
+                if ra is None or rb is None:
+                    check(False, f"{table} {i}: row missing"); continue
+                if kind == "mask":
+                    check(S not in "\t".join(ra[1:]), f"{table} {i}: the secret is not stored once masking is on")
+                    check(S in "\t".join(rb[1:]), f"{table} {i}: the same record leaks the secret on 0.1.56's statements (the control)")
+                    if want is not None:
+                        check(ra[1] == want, f"{table} {i}: the body is exactly the masked one ({ra[1][:110]!r})")
+                else:
+                    check(ra == rb, f"{table} {i}: stored byte for byte as without masking (body, attributes, scope, severity, resource)")
+        # the attribute case: only the credential-bearing values change, the other attribute stays
+        ra = rows[("after", "otel_logs")]["attr-url"]
+        la = json.loads(ra[2])
+        check(la.get("url.full") == "https://<REDACTED>@h.example.com/x?access_token=<REDACTED>" and la.get("http.url") == "https://h/p?refresh_token=<REDACTED>"
+              and la.get("note") == "plain", f"attribute values masked, the others kept ({la})")
+        ra = rows[("after", "krateo_audit")]["audit-clean"]
+        check(ra[3] == "github.com/krateo-platformops/core-provider" and json.loads(ra[2]).get("event.name") == "audit"
+              and json.loads(ra[2]).get("krateo.audit.action") == "helm.upgrade", "audit record: scope, event.name and governed attributes unchanged")
+    finally:
+        sh("docker", "rm", "-f", *names, check=False)
+        sh("docker", "network", "rm", net, check=False)
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     for child in (False, True):
         run(root, child)
     run(root, False, sources=True)
     test_created_ttl(root)
+    test_url_masking(root)
     print(f"\n{len(FAILS)} failed")
     sys.exit(1 if FAILS else 0)
 

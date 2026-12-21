@@ -391,7 +391,14 @@ type: application
 # table. tests/collector-priority-render.py, tests/otlp-log-routing-docker.py.
 # (3) the default collector image (values.yaml, the tenant shipper's fallback, krateo.io/images) is ghcr.io/open-telemetry/opentelemetry-collector-releases/
 # opentelemetry-collector-contrib, not Docker Hub (same tag, same image): anonymous Docker Hub pulls are rate-limited and every node pulls it.
-version: 0.1.56
+# 0.1.57: credentials inside URLs are masked before storage. The `transform` processor masked only JWTs; an HTTP client's error quotes the whole request URL, so a URL's
+# userinfo or a credential-named query parameter was stored as sent (otel_logs 7 days, krateo_audit 730). New statements on log bodies (string bodies, and a map body that
+# matches is converted to its string form, as for the JWT statement) and on every log attribute value, and on every span and span-event attribute value and the span status
+# message: (1) scheme://userinfo@host, any scheme, becomes scheme://<REDACTED>@host; (2) a query parameter named access_token, refresh_token, id_token, token, api_key, apikey,
+# api-key, client_secret, secret, password, passwd, sig, signature, X-Amz-Signature, X-Amz-Credential, X-Amz-Security-Token or X-Goog-Signature (case-insensitive, whole name)
+# keeps its name and loses its value. An email address, an image@sha256 digest and the names key, code and id are left alone. Not retroactive: stored rows keep what they hold.
+# The node agent's pod template changes (config checksum), so each agent rolls once; the tenant shipper reads the same statements. tests/otlp-log-routing-docker.py.
+version: 0.1.57
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector

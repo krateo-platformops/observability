@@ -509,6 +509,22 @@ opentelemetry-collector:
               # or added later -- is caught without enumerating the key. Enumerating is what let
               # http.path through on the traces side for days (installer#396).
               - 'replace_all_patterns(attributes, "value", "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>")'
+              # CREDENTIALS IN URLS (0.1.57). The JWT sweeps above catch a JWT-shaped value and nothing else, but an HTTP client's error
+              # quotes the whole request URL ("Get \"https://user:pw@host/x?access_token=...\": dial tcp ..."), so a URL's userinfo or a
+              # credential-named query parameter was stored as sent, in otel_logs for 7 days and in krateo_audit for 730. (1) userinfo, in any
+              # scheme (https://, postgres://, mongodb://, clickhouse://, ...): `scheme://user:pw@host` becomes `scheme://<REDACTED>@host`; the
+              # userinfo is what sits between `://` and the last `@` before the first `/`, `?`, `#`, space or quote, so an email address, an
+              # `image@sha256:` digest (no `://` before it, and a `/` before the `@`) and a bare host:port are left alone. (2) a query
+              # parameter whose NAME marks a credential (list below, case-insensitive, the whole name, after `?`, `&`, `;` or a JSON-escaped
+              # `\u0026`) keeps its name and loses its value up to the next `&`, `#`, `;`, space, quote, backslash, closing bracket or comma, and a trailing `.`, `!`, `?` or `:` is left as it was; a percent-encoded value is
+              # one run of characters and goes whole. Generic names (key, code, id) are NOT in the list. `$$` is the collector config's escape for
+              # `$`: the regexp replacement reads `$1`. Not retroactive: rows already stored keep what they hold. Names: access_token,
+              # refresh_token, id_token, token, api_key, apikey, api-key, client_secret, secret, password, passwd, sig, signature,
+              # X-Amz-Signature, X-Amz-Credential, X-Amz-Security-Token, X-Goog-Signature.
+              - 'replace_pattern(body.string, "([A-Za-z][A-Za-z0-9+.-]*://)[^/?#\\s\\x22\\x27<>]+@", "$$1<REDACTED>@")'
+              - 'replace_pattern(body.string, "(\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
+              - 'replace_all_patterns(attributes, "value", "([A-Za-z][A-Za-z0-9+.-]*://)[^/?#\\s\\x22\\x27<>]+@", "$$1<REDACTED>@")'
+              - 'replace_all_patterns(attributes, "value", "(\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
               # 2026-11-09: drop any attribute whose KEY names a credential header, whatever its
               # value, in any naming (http.header.Authorization, http.request.header.authorization,
               # http.request.header.cookie, ...). The JWT sweep above only catches JWT-shaped values;
@@ -551,6 +567,12 @@ opentelemetry-collector:
               # browser sending it in a URL, where it also lands in any proxy or access log.
               - 'replace_all_patterns(attributes, "value", "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>")'
               - 'replace_pattern(status.message, "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>")'
+              # Credentials in URLs, as in the log statements above (0.1.57): url.full, url.query, http.url and every other attribute value,
+              # and the status message, which an HTTP client's error fills with the request URL.
+              - 'replace_all_patterns(attributes, "value", "([A-Za-z][A-Za-z0-9+.-]*://)[^/?#\\s\\x22\\x27<>]+@", "$$1<REDACTED>@")'
+              - 'replace_all_patterns(attributes, "value", "(\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
+              - 'replace_pattern(status.message, "([A-Za-z][A-Za-z0-9+.-]*://)[^/?#\\s\\x22\\x27<>]+@", "$$1<REDACTED>@")'
+              - 'replace_pattern(status.message, "(\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
               - 'replace_pattern(attributes["exception.message"], "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>") where attributes["exception.message"] != nil'
           - context: spanevent
             statements:
@@ -561,6 +583,9 @@ opentelemetry-collector:
               - 'replace_all_patterns(attributes, "value", "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>")'
               - 'replace_pattern(attributes["exception.message"], "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>") where attributes["exception.message"] != nil'
               - 'replace_pattern(attributes["error.message"], "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>") where attributes["error.message"] != nil'
+              # Credentials in URLs (0.1.57), as on spans.
+              - 'replace_all_patterns(attributes, "value", "([A-Za-z][A-Za-z0-9+.-]*://)[^/?#\\s\\x22\\x27<>]+@", "$$1<REDACTED>@")'
+              - 'replace_all_patterns(attributes, "value", "(\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
       # THE AUDIT TABLE HAS TWO PRODUCERS NOW, so the pipelines below partition the OTLP log
       # stream instead of letting both land in krateo_audit. The `logs/audit` comment below
       # anticipated exactly this: "If a second [OTLP log producer] ever appears, gate THIS
