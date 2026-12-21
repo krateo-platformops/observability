@@ -75,7 +75,11 @@ try:
     chain = l1["backup_id"]
     url = f"{L.endpoint}/{L.bucket}/{P}{chain}/{chain}"
 
-    def target(stop):
+    ddl = {x: L.ch(f"SHOW CREATE TABLE appdb.{x} FORMAT TSVRaw") for x in ("plain", "rep", "agg", "ttl")}
+
+    def target(mode):
+        """mode: "none" (restore straight away), "global" (SYSTEM STOP MERGES with no table, then RESTORE creates the tables),
+        "tables" (the tables are created first, merges stopped on each, and RESTORE uses them: create_table = 'must-exist')."""
         name = f"{L.srv}-t{uuid.uuid4().hex[:4]}"
         pw = lab.secrets.token_hex(8)
         lab.sh("docker", "run", "-d", "--name", name, "--network", L.net, "-e", "CLICKHOUSE_USER=admin", "-e", f"CLICKHOUSE_PASSWORD={pw}",
@@ -89,23 +93,45 @@ try:
             if q("SELECT 1") == "1":
                 break
             time.sleep(1)
-        if stop:
+        src = f"S3('{url}', '{ro_key}', '{ro_secret}')"
+        if mode == "global":
             print("INFO  SYSTEM STOP MERGES ->", q("SYSTEM STOP MERGES"), "; SYSTEM STOP TTL MERGES ->", q("SYSTEM STOP TTL MERGES"), flush=True)
-        r = q(f"RESTORE DATABASE appdb FROM S3('{url}', '{ro_key}', '{ro_secret}')")
-        return name, q, r
+            return name, q, q(f"RESTORE DATABASE appdb FROM {src}")
+        if mode == "tables":
+            q("CREATE DATABASE appdb")
+            for x in ("plain", "rep", "agg", "ttl"):
+                r = q(ddl[x])
+                if r.startswith("ERR"):
+                    return name, q, r
+                q(f"SYSTEM STOP MERGES appdb.{x}")
+            q("SYSTEM STOP TTL MERGES appdb.ttl")
+            for x in ("plain", "rep", "agg", "ttl"):
+                r = q(f"RESTORE TABLE appdb.{x} FROM {src} SETTINGS create_table = 'must-exist', allow_different_table_def = 1")
+                if r.startswith("ERR"):
+                    return name, q, r
+            return name, q, ""
+        return name, q, q(f"RESTORE DATABASE appdb FROM {src}")
 
-    name, q, r = target(True)
+    name, q, r = target("tables")
     try:
-        ok(not r.startswith("ERR"), "RESTORE with the merges stopped first, with a list-and-get key", r)
+        ok(not r.startswith("ERR"), "the tables created first, merges stopped on each, RESTORE ... create_table = 'must-exist' with a list-and-get key", r)
         got = {x: q(f"SELECT count() FROM appdb.{x}") for x in ("plain", "rep", "agg", "ttl")}
         print("INFO  restored plain counts:", got, flush=True)
-        ok(got == {"plain": "100", "rep": "300", "agg": "80", "ttl": "50"}, "with merges stopped the restored PLAIN counts equal the recorded rows_after, for every engine, the TTL table included", got)
+        ok(got == {"plain": "100", "rep": "300", "agg": "80", "ttl": "50"}, "the restored PLAIN counts equal the recorded rows_after, for every engine, the TTL table included", got)
         fin = {x: q(f"SELECT count() FROM appdb.{x} FINAL") for x in ("rep", "agg")}
         ok(fin == {"rep": "100", "agg": "40"}, "and the FINAL counts equal rows_final_after", fin)
     finally:
         lab.sh("docker", "rm", "-f", "-v", name, check=False)
         L.created[:] = [c for c in L.created if c[1] != name]
-    name, q, r = target(False)
+    # MEASURED, not asserted: a global SYSTEM STOP MERGES on an empty server does not reach tables the RESTORE creates afterwards
+    name, q, r = target("global")
+    try:
+        print("INFO  after a global SYSTEM STOP MERGES and a RESTORE that creates the tables:", {x: q(f"SELECT count() FROM appdb.{x}") for x in ("plain", "rep", "agg", "ttl")},
+              "(recorded rows_after: plain 100, rep 300, agg 80, ttl 50)", flush=True)
+    finally:
+        lab.sh("docker", "rm", "-f", "-v", name, check=False)
+        L.created[:] = [c for c in L.created if c[1] != name]
+    name, q, r = target("none")
     try:
         # control: without the stop a merge changes the plain count (forced here, a real one may come any time)
         q("OPTIMIZE TABLE appdb.rep FINAL")

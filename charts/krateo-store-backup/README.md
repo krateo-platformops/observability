@@ -140,11 +140,14 @@ change the number on the source or on a restored copy at any time. `final_exact`
 equal, and the table has no row TTL. The `engine` and `row_ttl` fields tell the verifier which row of the table applies without
 looking at the server. `rows_final_*` is `null` for engines where FINAL means nothing.
 
-**Stop merges first.** On the throwaway server run `SYSTEM STOP MERGES` and `SYSTEM STOP TTL MERGES` BEFORE the restore (both are
-accepted on an empty server); then nothing changes between the restore and the count. Measured (`tests/backup-counts-docker.py`): with
-both stopped, a ReplacingMergeTree with 3 duplicate parts, an AggregatingMergeTree and a table with expired TTL rows restore to exactly
-the recorded `rows_after` (300, 80, 50) and their FINAL counts equal `rows_final_after` (100, 40); without the stop an `OPTIMIZE` on
-the restored Replacing table brings the plain count from 300 to 100.
+**Stop merges first, on the tables.** Nothing may merge between the restore and the count. A `SYSTEM STOP MERGES` with no table, run on the
+empty throwaway server, did NOT hold in CI (an AggregatingMergeTree came back with its merged 40 rows instead of 80: it only reaches tables that
+exist when it runs, and RESTORE creates them afterwards). The way that holds, measured (`tests/backup-counts-docker.py`): create the tables
+first (the source's `SHOW CREATE TABLE`), run `SYSTEM STOP MERGES db.t` for each (it also stops the TTL merges of a row-TTL table; add
+`SYSTEM STOP TTL MERGES db.t` to be sure), then restore each with `SETTINGS create_table = 'must-exist'` (add `allow_different_table_def = 1` if the
+engine differs, as for a Replicated table on a server without Keeper). With that, a ReplacingMergeTree with 3 duplicate parts, an
+AggregatingMergeTree and a table with expired TTL rows restore to exactly the recorded `rows_after` (300, 80, 50) and their FINAL counts equal
+`rows_final_after` (100, 40). Without the stop an `OPTIMIZE` on the restored Replacing table brings the plain count from 300 to 100.
 
 **Bounds.** Each count runs with its own `max_execution_time` (`counts.maxSeconds`) and `max_memory_usage` (`counts.maxMemoryBytes`),
 so it cannot hurt the server, and a count that fails is `null` with a `note`, never a failed backup. `count() FINAL` is skipped above
@@ -209,7 +212,7 @@ deleted at `retentionDays` and locked for the same time is released by the rule 
 period, never below `retentionDays` plus the full interval. The chart never lists or deletes by version, so the writer needs
 neither `s3:DeleteObjectVersion` nor `s3:BypassGovernanceRetention`.
 
-Measured on MinIO (`tests/backup-buckets-docker.py`) on a plain bucket, a versioned bucket and buckets with Object Lock and a one-day default retention, GOVERNANCE and COMPLIANCE, with the writer policy below and not the root key: ClickHouse's own writes succeed on all three (full and incremental), a restore with the read-only
+Measured on MinIO (`tests/backup-buckets-docker.py`) on a plain bucket, a versioned bucket and buckets with Object Lock and a one-day default retention, GOVERNANCE and COMPLIANCE, with the writer policy below and not the root key: ClickHouse's own writes succeed on all four (full and incremental), a restore with the read-only
 key works on all three, pruning leaves 0 listed keys, and on the versioned and locked buckets reports the kept versions (48 and 52 in the test) and the
 planner's next run is an incremental on the newest real chain, not on the hidden one. Other stores (a managed one, a different MinIO version) are not tested.
 
@@ -273,9 +276,9 @@ The restore the weekly check does is on its OWN throwaway server, never the plat
 and the restore is told to use them and to accept the different engine:
 
 ```sql
-SYSTEM STOP MERGES;  SYSTEM STOP TTL MERGES;
 CREATE DATABASE rdb;
 CREATE TABLE rdb.events (ts DateTime, k UInt32, v String) ENGINE = MergeTree ORDER BY ts;   -- the source's columns and ORDER BY
+SYSTEM STOP MERGES rdb.events;                                                              -- before the data arrives
 RESTORE TABLE rdb.events FROM S3('<url>', '<read key>', '<read secret>')
   SETTINGS create_table = 'must-exist', allow_different_table_def = 1;
 ```
