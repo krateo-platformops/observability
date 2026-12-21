@@ -1,0 +1,63 @@
+{{- /*
+  Two Alerts per set that is not suspended, over the `krateo.backup.run` line each run logs (container stdout, so it needs
+  the collector's container logs, and the Alert CRD from alert-provider-crd: install after it or set alerting.enabled=false).
+
+  <set>-failed : the last run failed. Fires on a result=failed line that no later success follows.
+
+  <set>-stale  : no successful backup within maxAge, INCLUDING none ever and a job that never ran. An alert that counts
+  the success lines (`below 1`) can only look back as far as its window (at most a day), and a set whose maxAge is longer
+  could not be expressed. So it counts the pipeline's own rows instead, gated on one sentence in the where: "a
+  success line exists in the last maxAge". With such a line the gate is true, the rows count and the alert is quiet.
+  With none, however it came about (the job never ran, its pod never started, every run failed, the CronJob is suspended or
+  was deleted), the gate is false, the count is 0, and `below 1` fires. HyperDX reads a window with no rows as 0
+  (docs/alerts.md, "No data"), which is what makes an empty window an alarm here. The same rows are absent when the log
+  pipeline itself is down, and then this fires together with sre-telemetry-pipeline-stalled, as every `below` rule on logs does.
+  The where reads now() in a subquery and the table must be written otel_logs (the convergence alerts do the same).
+*/ -}}
+{{- if .Values.alerting.enabled }}
+{{- $sets := include "krateo-store-backup.sets" . | fromJsonArray }}
+{{- $fn := include "krateo-store-backup.fullname" . }}
+{{- $svc := include "krateo-store-backup.name" . | replace "'" "''" }}
+{{- range $s := $sets }}
+{{- if not $s.suspend }}
+{{- $line := printf "ServiceName = '%s' AND JSONExtractString(Body, 'event') = 'krateo.backup.run' AND JSONExtractString(Body, 'set') = '%s'" $svc $s.name }}
+{{- $success := printf "%s AND JSONExtractString(Body, 'result') = 'success'" $line }}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ printf "%s-%s-failed" $fn $s.name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "krateo-store-backup.labels" $ | nindent 4 }}
+    krateo.io/backup-set: {{ $s.name }}
+spec:
+  displayName: {{ printf "Backup set %s: last run failed" $s.name | quote }}
+  # a failed backup leaves the set uncovered until the next one succeeds.
+  severity: High
+  where: {{ printf "%s AND JSONExtractString(Body, 'result') = 'failed' AND Timestamp > (SELECT max(Timestamp) FROM otel_logs WHERE %s)" $line $success | quote }}
+  threshold: 0
+  thresholdType: above
+  interval: {{ $.Values.alerting.failedWindow }}
+  description: {{ printf "The last backup of set %s failed (see the reason in its krateo.backup.run line), and no run has succeeded since." $s.name | quote }}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ printf "%s-%s-stale" $fn $s.name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "krateo-store-backup.labels" $ | nindent 4 }}
+    krateo.io/backup-set: {{ $s.name }}
+spec:
+  displayName: {{ printf "Backup set %s: no recent successful backup" $s.name | quote }}
+  # nothing recent to restore from: the set may be unrecoverable. Fires too when no backup has ever succeeded.
+  severity: High
+  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND) > 0" $success (int $s.maxAgeSeconds) | quote }}
+  threshold: 1
+  thresholdType: below
+  interval: 15m
+  description: {{ printf "No backup of set %s has succeeded in the last %d seconds, or none has ever succeeded (or the job never ran)." $s.name (int $s.maxAgeSeconds) | quote }}
+{{- end }}
+{{- end }}
+{{- end }}

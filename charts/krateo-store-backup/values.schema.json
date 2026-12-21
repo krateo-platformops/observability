@@ -1,0 +1,400 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "krateo-store-backup values",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "global": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Values the Krateo installer injects into every component chart. Accepted and unused here; declared so the closed root still validates.",
+      "properties": {
+        "imageRegistry": {
+          "type": "string"
+        }
+      }
+    },
+    "s3": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The object store. A set's own s3 block overrides any key.",
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "pattern": "^(https?://[^/\\s]+)?$",
+          "description": "Scheme and host (and port), no path."
+        },
+        "bucket": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]*$"
+        },
+        "prefix": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._/-]*$"
+        },
+        "region": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9-]*$"
+        },
+        "pathStyle": {
+          "type": "boolean"
+        }
+      }
+    },
+    "credentials": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The object-store key pair, by reference to a Secret or from an ExternalSecret this chart renders. Never inlined.",
+      "properties": {
+        "existingSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "accessKeyIdKey": {
+              "type": "string",
+              "minLength": 1
+            },
+            "secretAccessKeyKey": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "externalSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "storeKind": {
+              "type": "string",
+              "enum": [
+                "ClusterSecretStore",
+                "SecretStore"
+              ]
+            },
+            "storeName": {
+              "type": "string"
+            },
+            "refreshInterval": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(s|m|h)$"
+            },
+            "accessKeyIdRemoteKey": {
+              "type": "string"
+            },
+            "secretAccessKeyRemoteKey": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "clickhouse": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "type": "string",
+          "minLength": 1
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "user": {
+          "type": "string"
+        },
+        "credentialsSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "usernameKey": {
+              "type": "string",
+              "minLength": 1
+            },
+            "passwordKey": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "sets": {
+      "type": "array",
+      "description": "The backup sets. Each needs a name, databases and/or tables, a schedule and retentionDays: the render refuses one that lacks them (a guard in the template, not a schema rule, so a sparse resource stays valid).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9]([-a-z0-9]{0,30}[a-z0-9])?$"
+          },
+          "databases": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_]+$"
+            }
+          },
+          "tables": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_]+[.][A-Za-z0-9_]+$"
+            }
+          },
+          "schedule": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "full",
+              "incremental"
+            ]
+          },
+          "fullEvery": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]*[mhd]$"
+          },
+          "retentionDays": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "maxAge": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]*[mhd]$"
+          },
+          "suspend": {
+            "type": "boolean"
+          },
+          "s3": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Overrides of the s3 block for this set.",
+            "properties": {
+              "endpoint": {
+                "type": "string",
+                "pattern": "^(https?://[^/\\s]+)?$",
+                "description": "Scheme and host (and port), no path."
+              },
+              "bucket": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._-]*$"
+              },
+              "prefix": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._/-]*$"
+              },
+              "region": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9-]*$"
+              },
+              "pathStyle": {
+                "type": "boolean"
+              }
+            }
+          },
+          "credentials": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Replaces credentials for this set.",
+            "properties": {
+              "existingSecret": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "accessKeyIdKey": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "secretAccessKeyKey": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              },
+              "externalSecret": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "storeKind": {
+                    "type": "string",
+                    "enum": [
+                      "ClusterSecretStore",
+                      "SecretStore"
+                    ]
+                  },
+                  "storeName": {
+                    "type": "string"
+                  },
+                  "refreshInterval": {
+                    "type": "string",
+                    "pattern": "^[1-9][0-9]*(s|m|h)$"
+                  },
+                  "accessKeyIdRemoteKey": {
+                    "type": "string"
+                  },
+                  "secretAccessKeyRemoteKey": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "fullEvery": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]*[mhd]$"
+    },
+    "alerting": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "maxAge": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*[mhd]$"
+        },
+        "failedWindow": {
+          "type": "string",
+          "enum": [
+            "1h",
+            "6h",
+            "12h",
+            "1d"
+          ]
+        }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "dnsPeers": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "clickhousePeers": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "egress": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "clickhouse": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tag": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "s3cli": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tag": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "pullPolicy": {
+          "type": "string",
+          "enum": [
+            "Always",
+            "IfNotPresent",
+            "Never"
+          ]
+        }
+      }
+    },
+    "concurrencyPolicy": {
+      "type": "string",
+      "enum": [
+        "Allow",
+        "Forbid",
+        "Replace"
+      ]
+    },
+    "activeDeadlineSeconds": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "pollSeconds": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "successfulJobsHistoryLimit": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "failedJobsHistoryLimit": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "resources": {
+      "type": "object"
+    },
+    "podSecurityContext": {
+      "type": "object"
+    },
+    "containerSecurityContext": {
+      "type": "object"
+    },
+    "nameOverride": {
+      "type": "string"
+    },
+    "fullnameOverride": {
+      "type": "string"
+    }
+  }
+}

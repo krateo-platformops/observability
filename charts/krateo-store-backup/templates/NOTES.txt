@@ -1,0 +1,19 @@
+krateo-store-backup {{ .Chart.Version }} installed as {{ include "krateo-store-backup.fullname" . }}.
+{{- $sets := include "krateo-store-backup.sets" . | fromJsonArray }}
+{{- if not $sets }}
+
+sets is empty: nothing is backed up. Add one to `sets` (see values.yaml); each becomes one CronJob.
+{{- else }}
+{{ range $s := $sets }}
+  - {{ $s.name }}: {{ $s.schedule }}, {{ $s.mode }}{{ if eq $s.mode "incremental" }} (a full every {{ $s.fullEverySeconds }}s){{ end }}, pruned after {{ $s.retentionDays }} days{{ if $s.suspend }}, SUSPENDED{{ end }}
+{{- end }}
+
+Each run logs one JSON line: event krateo.backup.run, result success|failed.
+{{- if .Values.alerting.enabled }}
+Two Alerts per set read it: the last run failed, and no successful backup within maxAge (which includes none ever).
+{{- else }}
+alerting.enabled is false, so nothing watches those lines: a set that stops backing up will be silent.
+{{- end }}
+
+The ClickHouse user needs the grants in the README ("The ClickHouse user").
+{{- end }}

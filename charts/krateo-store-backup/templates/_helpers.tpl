@@ -1,0 +1,177 @@
+{{- define "krateo-store-backup.name" -}}
+{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "krateo-store-backup.fullname" -}}
+{{- if .Values.fullnameOverride -}}
+{{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- include "krateo-store-backup.name" . | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "krateo-store-backup.labels" -}}
+app.kubernetes.io/name: {{ include "krateo-store-backup.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/part-of: krateo-observability-stack
+app.kubernetes.io/component: store-backup
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
+{{- end -}}
+
+{{/* "26h" -> 93600. Only m, h and d, as the schema's pattern allows. */}}
+{{- define "krateo-store-backup.seconds" -}}
+{{- $s := toString . -}}
+{{- if not (regexMatch "^[1-9][0-9]*[mhd]$" $s) -}}
+{{- fail (printf "krateo-store-backup: %q is not a duration (a whole number and one of m, h, d, e.g. 26h)" $s) -}}
+{{- end -}}
+{{- $n := int (regexFind "^[0-9]+" $s) -}}
+{{- $u := regexFind "[mhd]$" $s -}}
+{{- if eq $u "m" }}{{ mul $n 60 }}{{ else if eq $u "h" }}{{ mul $n 3600 }}{{ else }}{{ mul $n 86400 }}{{ end -}}
+{{- end -}}
+
+{{/*
+One set, resolved and checked: (dict "root" $ "set" <the set>) -> JSON. Every refusal is here, once. The schema holds no
+conditional and no nested `required` (a custom resource built from it is sparse), so what a set must have is said here.
+*/}}
+{{- define "krateo-store-backup.set" -}}
+{{- $root := .root -}}
+{{- $set := .set -}}
+{{- $name := $set.name | default "" -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,30}[a-z0-9])?$" $name) -}}
+{{- fail (printf "krateo-store-backup: a set needs a name of lowercase letters, digits and '-' (at most 32 characters); got %q" $name) -}}
+{{- end -}}
+{{- $dbs := $set.databases | default list -}}
+{{- $tbs := $set.tables | default list -}}
+{{- if not (or $dbs $tbs) -}}
+{{- fail (printf "krateo-store-backup: set %q has neither databases nor tables: nothing to back up" $name) -}}
+{{- end -}}
+{{- range $d := $dbs }}{{ if not (regexMatch "^[A-Za-z0-9_]+$" (toString $d)) }}{{ fail (printf "krateo-store-backup: set %q: database %q is not a plain name" $name $d) }}{{ end }}{{ end -}}
+{{- range $t := $tbs }}{{ if not (regexMatch "^[A-Za-z0-9_]+[.][A-Za-z0-9_]+$" (toString $t)) }}{{ fail (printf "krateo-store-backup: set %q: table %q is not database.table" $name $t) }}{{ end }}{{ end -}}
+{{- if not $set.schedule -}}
+{{- fail (printf "krateo-store-backup: set %q has no schedule" $name) -}}
+{{- end -}}
+{{- if not (and $set.retentionDays (ge (int $set.retentionDays) 1)) -}}
+{{- fail (printf "krateo-store-backup: set %q has no retentionDays (at least 1): a chain is pruned only when its newest backup is older than it, so it has to be chosen" $name) -}}
+{{- end -}}
+{{- $mode := $set.mode | default "full" -}}
+{{- if not (has $mode (list "full" "incremental")) -}}
+{{- fail (printf "krateo-store-backup: set %q: mode %q is not full or incremental" $name $mode) -}}
+{{- end -}}
+{{- $so := $set.s3 | default dict -}}
+{{- $endpoint := $so.endpoint | default $root.Values.s3.endpoint -}}
+{{- $bucket := $so.bucket | default $root.Values.s3.bucket -}}
+{{- $prefix := (hasKey $so "prefix" | ternary $so.prefix $root.Values.s3.prefix) | default "" | trimAll "/" -}}
+{{- $region := $so.region | default $root.Values.s3.region | default "" -}}
+{{- $pathStyle := (hasKey $so "pathStyle" | ternary $so.pathStyle $root.Values.s3.pathStyle) -}}
+{{- if not (regexMatch "^https?://[^/ ]+$" (toString $endpoint)) -}}
+{{- fail (printf "krateo-store-backup: set %q has no object-store endpoint (s3.endpoint, or the set's own s3.endpoint): scheme and host, e.g. https://s3.example.net" $name) -}}
+{{- end -}}
+{{- if not $bucket -}}
+{{- fail (printf "krateo-store-backup: set %q has no bucket (s3.bucket, or the set's own s3.bucket)" $name) -}}
+{{- end -}}
+{{- /* Credentials: the set's own block, else the chart's; an existing Secret, else an ExternalSecret this chart renders. */ -}}
+{{- $sc := $set.credentials | default dict -}}
+{{- $cred := dict "secret" "" "accessKeyIdKey" "accessKeyId" "secretAccessKeyKey" "secretAccessKey" "external" "" -}}
+{{- $fn := include "krateo-store-backup.fullname" $root -}}
+{{- $sce := ($sc.existingSecret | default dict) -}}
+{{- $sck := ($sc.externalSecret | default dict) -}}
+{{- $rce := $root.Values.credentials.existingSecret -}}
+{{- $rck := $root.Values.credentials.externalSecret -}}
+{{- if $sce.name -}}
+{{- $_ := set $cred "secret" $sce.name -}}{{- $_ := set $cred "accessKeyIdKey" ($sce.accessKeyIdKey | default "accessKeyId") -}}{{- $_ := set $cred "secretAccessKeyKey" ($sce.secretAccessKeyKey | default "secretAccessKey") -}}
+{{- else if $sck.enabled -}}
+{{- $_ := set $cred "secret" (printf "%s-%s-s3" $fn $name) -}}{{- $_ := set $cred "external" "set" -}}
+{{- else if and (not $sc) $rce.name -}}
+{{- $_ := set $cred "secret" $rce.name -}}{{- $_ := set $cred "accessKeyIdKey" ($rce.accessKeyIdKey | default "accessKeyId") -}}{{- $_ := set $cred "secretAccessKeyKey" ($rce.secretAccessKeyKey | default "secretAccessKey") -}}
+{{- else if and (not $sc) $rck.enabled -}}
+{{- $_ := set $cred "secret" (printf "%s-s3" $fn) -}}{{- $_ := set $cred "external" "chart" -}}
+{{- end -}}
+{{- if not $cred.secret -}}
+{{- fail (printf "krateo-store-backup: set %q has no object-store credentials: name an existing Secret (credentials.existingSecret.name) or enable credentials.externalSecret, at the chart or on the set" $name) -}}
+{{- end -}}
+{{- if $cred.external -}}
+{{- $ext := ternary $sck $rck (eq $cred.external "set") -}}
+{{- if not (and $ext.storeName $ext.accessKeyIdRemoteKey $ext.secretAccessKeyRemoteKey) -}}
+{{- fail (printf "krateo-store-backup: set %q: an ExternalSecret needs storeName, accessKeyIdRemoteKey and secretAccessKeyRemoteKey" $name) -}}
+{{- end -}}
+{{- end -}}
+{{- dict "name" $name "databases" $dbs "tables" $tbs "schedule" $set.schedule "mode" $mode
+    "fullEverySeconds" (include "krateo-store-backup.seconds" ($set.fullEvery | default $root.Values.fullEvery) | int)
+    "retentionDays" (int $set.retentionDays) "suspend" ($set.suspend | default false)
+    "maxAgeSeconds" (include "krateo-store-backup.seconds" ($set.maxAge | default $root.Values.alerting.maxAge) | int)
+    "endpoint" ($endpoint | trimSuffix "/") "bucket" $bucket "prefix" $prefix "region" $region "pathStyle" $pathStyle
+    "credSecret" $cred.secret "accessKeyIdKey" $cred.accessKeyIdKey "secretAccessKeyKey" $cred.secretAccessKeyKey
+    "credExternal" $cred.external | toJson -}}
+{{- end -}}
+
+{{/* Every set, resolved, and the checks over the list (a name is used once). -> JSON list. */}}
+{{- define "krateo-store-backup.sets" -}}
+{{- $out := list -}}
+{{- $seen := dict -}}
+{{- range $set := .Values.sets -}}
+{{- $r := include "krateo-store-backup.set" (dict "root" $ "set" $set) | fromJson -}}
+{{- if hasKey $seen $r.name -}}{{- fail (printf "krateo-store-backup: set %q is listed twice" $r.name) -}}{{- end -}}
+{{- $_ := set $seen $r.name true -}}
+{{- $out = append $out $r -}}
+{{- end -}}
+{{- if and $out .Values.networkPolicy.enabled (not (and .Values.networkPolicy.clickhousePeers .Values.networkPolicy.egress)) -}}
+{{- fail "krateo-store-backup: networkPolicy.enabled with sets needs networkPolicy.clickhousePeers (where ClickHouse is) and networkPolicy.egress (where the object store is); without them the policy would block every backup. Set networkPolicy.enabled=false to render none." -}}
+{{- end -}}
+{{- if and $out (not .Values.clickhouse.credentialsSecret.name) -}}
+{{- fail "krateo-store-backup: clickhouse.credentialsSecret.name is empty: name the Secret that holds the backup user's password" -}}
+{{- end -}}
+{{- $out | toJson -}}
+{{- end -}}
+
+{{/* The set's settings as the stages' environment: (dict "root" $ "s" <resolved set>). Nothing secret. */}}
+{{- define "krateo-store-backup.env" -}}
+- {name: WORK, value: /work}
+- {name: HOME, value: /work}
+- name: SET_NAME
+  value: {{ .s.name | quote }}
+- name: DATABASES
+  value: {{ join "," .s.databases | quote }}
+- name: TABLES
+  value: {{ join "," .s.tables | quote }}
+- name: MODE
+  value: {{ .s.mode | quote }}
+- name: FULL_EVERY_SECONDS
+  value: {{ .s.fullEverySeconds | quote }}
+- name: RETENTION_DAYS
+  value: {{ .s.retentionDays | quote }}
+- name: S3_ENDPOINT
+  value: {{ .s.endpoint | quote }}
+- name: S3_BUCKET
+  value: {{ .s.bucket | quote }}
+- name: S3_PREFIX
+  value: {{ .s.prefix | quote }}
+- name: S3_REGION
+  value: {{ .s.region | quote }}
+- name: S3_PATH_STYLE
+  value: {{ .s.pathStyle | quote }}
+- name: POLL_SECONDS
+  value: {{ .root.Values.pollSeconds | quote }}
+{{- end -}}
+
+{{/* The object-store key pair, from the Secret the set resolved to (the CLI and ClickHouse both read it from the environment). */}}
+{{- define "krateo-store-backup.keysEnv" -}}
+- name: AWS_ACCESS_KEY_ID
+  valueFrom:
+    secretKeyRef:
+      name: {{ .s.credSecret | quote }}
+      key: {{ .s.accessKeyIdKey | quote }}
+- name: AWS_SECRET_ACCESS_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ .s.credSecret | quote }}
+      key: {{ .s.secretAccessKeyKey | quote }}
+{{- end -}}
+
+{{- define "krateo-store-backup.mounts" -}}
+- name: scripts
+  mountPath: /scripts
+  readOnly: true
+- name: work
+  mountPath: /work
+{{- end -}}

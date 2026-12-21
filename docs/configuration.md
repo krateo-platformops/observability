@@ -1153,6 +1153,43 @@ Publishes the platform's telemetry to external OTLP endpoints. Full page: [expor
 - **Tested** by `tests/collector-export-render.py` and `tests/export-docker.py` (workflow `check-export`).
 - Lint and the render gates need one valid destination: `charts/otel-collector-export/ci/default-values.yaml`.
 
+## `charts/krateo-store-backup` — ClickHouse backups to an S3-compatible store (`0.1.0`)
+
+Native `BACKUP ... TO S3` of named sets of databases and tables, to any object store that speaks the S3 API. Nothing in it
+names a cloud, a region, an endpoint, a bucket or a storage class, and with `sets: []` (the default) it runs nothing. Full
+reference: [the chart's README](../charts/krateo-store-backup/README.md).
+
+- **Values.** `s3` (`endpoint`, `bucket`, `prefix`, `region`, `pathStyle`; each overridable per set), `credentials`
+  (`existingSecret`, or `externalSecret` rendered at `external-secrets.io/v1` from a store kind and name and two remote
+  keys), `clickhouse` (`host`, `port`, `user`, `credentialsSecret`), `sets` (a list: `name`, `databases` and/or `tables`,
+  `schedule`, `mode` `full` or `incremental`, `fullEvery`, `retentionDays`, `maxAge`, `suspend`, and optional `s3` and
+  `credentials`), `alerting` (`enabled`, `maxAge`, `failedWindow`) and `networkPolicy`.
+- **One CronJob per set**, `concurrencyPolicy: Forbid`, three containers: plan, backup, finalize. An incremental's base is the
+  latest FULL only; a chain is one full and its incrementals. Objects are `<prefix>/<set>/<chain>/<backup>/`, with a
+  `metadata.json` written beside each good backup (set, chain, id, kind, times, ClickHouse version, size, and per table
+  `rows_before`, `rows_after`, `exact`). A backup is a base only once `system.backups` says `BACKUP_CREATED` and its
+  `metadata.json` exists.
+- **Counts for a restore check.** `exact: true` means the table was not written during the backup and a restore holds exactly
+  `rows_after`; `exact: false` means a restore holds a number from `rows_before` to `rows_after`, inclusive, for a table only appended to.
+- **Pruning** deletes whole chains only, when the chain's newest backup is older than `retentionDays`, never the newest complete
+  chain; a delete the store refuses is logged and does not fail the run.
+- **The run line**, one per run: `{"event":"krateo.backup.run","set","result","reason","kind","backup_id","rows","bytes","duration_seconds"}`.
+- **Two Alerts per set**: the last run failed, and no successful backup within `maxAge`. The second fires too when no backup has
+  ever succeeded or the job never ran: it counts the log pipeline's rows and is gated on a success line in the last `maxAge`.
+- **The ClickHouse user** is not created by `krateo-observability` yet. The grants it needs, measured on 26.10.3.7, in the one
+  statement a `users.d` user reads (repeat the `BACKUP, SELECT` pair per database or table of the sets; `BACKUP` does not need
+  `SELECT`, the chart's row counts do):
+
+  ```
+  GRANT BACKUP, SELECT ON <db>.*, BACKUP, SELECT ON <db>.<table>, READ, WRITE ON S3, SELECT ON system.backups
+  ```
+
+  `WRITE ON S3` is the grant for `BACKUP ... TO S3`, `READ ON S3` is needed by an incremental (it reads its base), and
+  `SELECT ON system.backups` lets the run read its own status. Not measured on a `DatabaseReplicated` database.
+- **Secrets.** The keys go to ClickHouse in the BACKUP statement, on the client's standard input, and ClickHouse writes
+  `[HIDDEN]` for the secret key in `query_log`; the secret key and the ClickHouse password were found in no log, process
+  argument, system table or object (a positive control per place).
+
 ## `charts/krateo-sse-proxy`
 
 - **`replicaCount: 1` is deliberate.** sse-proxy is a STATEFUL in-memory SSE hub (each pod

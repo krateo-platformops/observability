@@ -1,0 +1,131 @@
+# krateo-store-backup: native ClickHouse backups to ANY S3-compatible object store.
+#
+# Nothing here names a cloud, a region, an endpoint, a bucket or a storage class. With the defaults
+# (`sets: []`) the chart renders no CronJob, no Secret and no Alert, so it installs anywhere and does nothing.
+# `audit` and `showback` in the examples below are only example names; no logic depends on a set's name.
+
+# The object store. Each set may override any of these with its own `s3` block.
+s3:
+  # Where the store answers, with the scheme: https://s3.example.net or http://minio.minio.svc:9000.
+  endpoint: ""
+  bucket: ""
+  # A path inside the bucket. A set's objects are <prefix>/<set>/<chain>/<backup>/.
+  prefix: ""
+  # Only for a store that wants one in its request signature. Empty = the CLI default.
+  region: ""
+  # true: <endpoint>/<bucket>/<key> (MinIO, most self-hosted stores); false: <bucket>.<host>/<key> (virtual-hosted).
+  pathStyle: true
+
+# The object-store key pair. Never inline: by reference to an existing Secret, or from an ExternalSecret this chart
+# renders. A set's own `credentials` block, if it has one, replaces this one for that set.
+credentials:
+  existingSecret:
+    name: ""
+    accessKeyIdKey: accessKeyId
+    secretAccessKeyKey: secretAccessKey
+  # Renders an ExternalSecret (external-secrets.io/v1) that creates the Secret <fullname>-s3, with the keys
+  # accessKeyId and secretAccessKey, from the two remote keys. Used only while existingSecret.name is empty.
+  externalSecret:
+    enabled: false
+    storeKind: ClusterSecretStore
+    storeName: ""
+    refreshInterval: 1h
+    accessKeyIdRemoteKey: ""
+    secretAccessKeyRemoteKey: ""
+
+# ClickHouse (native protocol). The user needs the grants in the README ("The ClickHouse user"). A user name here
+# is used as it is and only the password is read from the Secret; empty reads both from the Secret.
+clickhouse:
+  host: krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc
+  port: 9000
+  user: ""
+  credentialsSecret:
+    name: ""
+    usernameKey: username
+    passwordKey: password
+
+# The backup sets: a LIST, empty by default. One CronJob each (concurrencyPolicy Forbid).
+#
+#   - name: audit                # lowercase, digits and '-', unique; it is a path segment and a label
+#     databases: [mydb]          # whole databases, tables, views, dictionaries and all (a table of the set's `tables` may be in one)
+#     tables: [otherdb.events]   # and/or single tables, database.table. At least one of the two.
+#     schedule: "0 * * * *"
+#     mode: incremental          # full: every run is a full backup. incremental: a full when the latest full is older
+#     fullEvery: 7d              #   than fullEvery, otherwise an incremental against that full ONLY (m, h or d)
+#     retentionDays: 730         # a chain is pruned only when its NEWEST backup is older than this
+#     maxAge: 2h                 # alert when no backup succeeded for this long (default alerting.maxAge)
+#     suspend: false
+#     s3: {bucket: other, prefix: other}                           # overrides of the s3 block above, any subset
+#     credentials: {existingSecret: {name: other-s3-keys, ...}}    # or an externalSecret block, as above
+sets: []
+
+# What `mode: incremental` uses when a set leaves fullEvery out.
+fullEvery: 7d
+
+# Alerts, two per set that is not suspended: the last run failed, and no successful backup within maxAge. They read the
+# `krateo.backup.run` line each run logs, which needs container logs in otel_logs, and the Alert CRD from
+# alert-provider-crd, so install after it or set enabled=false. The second one also fires when no backup has EVER
+# succeeded, and when the job never ran: see the README ("The alerts").
+alerting:
+  enabled: true
+  maxAge: 26h
+  # The window of the failed-run alert, a HyperDX interval (1h, 6h, 12h or 1d). The alert clears as soon as a later run succeeds.
+  failedWindow: 1d
+
+# Egress policy of the Job pods: DNS, ClickHouse and the object store, nothing else (fail closed). With a CNI that does not
+# enforce NetworkPolicy this is documentation only. Enabled with sets and without `clickhousePeers` and `egress`, the
+# render is refused rather than a policy that blocks every backup.
+networkPolicy:
+  enabled: true
+  # Further peers the pods may send DNS queries to (UDP and TCP 53), besides the resolvers in any namespace.
+  dnsPeers: []
+  # Where ClickHouse is: NetworkPolicyPeers (podSelector and namespaceSelector together), port clickhouse.port.
+  clickhousePeers: []
+  # Where the object store is, as NetworkPolicyEgressRules: `to` (NetworkPolicyPeers) and `ports`.
+  #   - to: [{ipBlock: {cidr: 203.0.113.0/24}}]
+  #     ports: [443]
+  egress: []
+
+# Two upstream images. The ClickHouse client is the server version krateo-observability pins
+# (tests/clickhouse-image-pin.py fails if they differ): BACKUP's syntax and its system.backups columns move between versions.
+# The AWS CLI lists, reads, writes and deletes objects; it is the one tool that does the same on every S3-compatible store.
+image:
+  clickhouse:
+    repository: clickhouse/clickhouse-server
+    tag: "26.10.3.7"
+  s3cli:
+    repository: amazon/aws-cli
+    tag: "2.44.2"
+  pullPolicy: IfNotPresent
+
+concurrencyPolicy: Forbid
+# A backup of a large table takes a long time: the whole run, not one query.
+activeDeadlineSeconds: 21600
+# Seconds between two reads of system.backups while a backup runs.
+pollSeconds: 10
+successfulJobsHistoryLimit: 1
+failedJobsHistoryLimit: 3
+
+resources:
+  limits:
+    cpu: 500m
+    memory: 512Mi
+  requests:
+    cpu: 20m
+    memory: 64Mi
+
+# Hardened by default (the sibling charts' pattern).
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+containerSecurityContext:
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 65534
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+
+nameOverride: ""
+fullnameOverride: ""

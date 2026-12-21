@@ -1,0 +1,232 @@
+"""A lab for the krateo-store-backup docker tests: a real ClickHouse server, a real S3 server (MinIO), and the chart's own
+scripts run the way the CronJob runs them (three containers, one shared /work, the CronJob's own environment).
+
+Nothing here is a test by itself; backup-flow-docker.py, backup-prune-docker.py, backup-secrets-docker.py and
+backup-alerts-docker.py use it. Keys are generated at run time and never printed.
+
+Needs docker, helm, PyYAML.
+"""
+import json
+import os
+import pathlib
+import re
+import secrets
+import shutil
+import subprocess
+import tempfile
+import time
+import urllib.request
+import uuid
+
+import yaml
+
+ROOT = pathlib.Path(__file__).resolve().parents[3]
+CHART = pathlib.Path(os.environ.get("STORE_BACKUP_CHART", ROOT / "charts/krateo-store-backup"))
+VALUES = yaml.safe_load((CHART / "values.yaml").read_text())
+OBS = yaml.safe_load((ROOT / "charts/krateo-observability/values.yaml").read_text())["clickstack"]["clickhouse"]["cluster"]["spec"]
+SERVER = "clickhouse/clickhouse-server:" + OBS["containerTemplate"]["image"]["tag"]
+CLIENT = f"{VALUES['image']['clickhouse']['repository']}:{VALUES['image']['clickhouse']['tag']}"
+S3CLI = f"{VALUES['image']['s3cli']['repository']}:{VALUES['image']['s3cli']['tag']}"
+# MinIO upstream no longer publishes images to Docker Hub or quay.io; this is the same server, built by Chainguard.
+MINIO = "cgr.dev/chainguard/minio@sha256:c20251e189233dc49ed79646784d8ffa01ce5571f9a77754d2a53af0447ab904"
+
+
+
+def grant_statement(user=None, databases=(), tables=()):
+    """The ONE statement the README gives for the backup user (users.d reads a single grants item). The flow test proves each
+    part is needed and that the whole is enough: BACKUP and SELECT on what the sets back up, WRITE on the S3 source (BACKUP TO
+    S3), READ on it for an incremental (base_backup is read), and SELECT on system.backups (the run reads its own status)."""
+    on = [f"BACKUP, SELECT ON {d}.*" for d in databases] + [f"BACKUP, SELECT ON {t}" for t in tables]
+    return "GRANT " + ", ".join(on + ["READ, WRITE ON S3", "SELECT ON system.backups"]) + (f" TO {user}" if user else "")
+
+BUCKET = "backups"
+
+
+def sh(*a, check=True, input=None, **k):
+    r = subprocess.run(list(a), capture_output=True, text=True, input=input, **k)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"{' '.join(a[:6])} failed ({r.returncode}): {(r.stderr or r.stdout)[-600:]}")
+    return r
+
+
+class Checks:
+    def __init__(self):
+        self.fails = 0
+
+    def __call__(self, ok, what, detail=""):
+        self.fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {what}{'' if ok else '  ' + str(detail)[:600]}", flush=True)
+        if not ok and os.environ.get("FAIL_FAST"):
+            # A mutation run needs only to see the first assertion break; the lab is torn down by the test's finally.
+            raise SystemExit(f"FAIL_FAST: {what}")
+        return ok
+
+
+class Lab:
+    def __init__(self, databases=("appdb",), tables=(), user="backup_user", store=True):
+        tag = uuid.uuid4().hex[:8]
+        self.net, self.srv, self.s3 = f"sb-{tag}", f"sb-ch-{tag}", f"sb-s3-{tag}"
+        self.root_key, self.root_secret = "r" + secrets.token_hex(6), secrets.token_urlsafe(24)
+        self.ch_admin_pw = secrets.token_hex(12)
+        self.user, self.user_pw = user, secrets.token_hex(12)
+        self.databases, self.tables, self.store = list(databases), list(tables), store
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="sb-lab-"))
+        self.tmp.chmod(0o755)
+        self.created = []
+        self.port = None
+        self.endpoint = f"http://{self.s3}:9000"
+
+    # -- lifecycle ---------------------------------------------------------------------------------------------------
+    def start(self, grants=True):
+        sh("docker", "network", "create", self.net)
+        self.created.append(("network", self.net))
+        if self.store:
+            sh("docker", "run", "-d", "--name", self.s3, "--network", self.net, "-p", "127.0.0.1::9000", "--tmpfs", "/data",
+               "-e", f"MINIO_ROOT_USER={self.root_key}", "-e", f"MINIO_ROOT_PASSWORD={self.root_secret}", MINIO, "server", "/data")
+            self.created.append(("container", self.s3))
+        # The backup user is defined the way krateo-observability defines its users: in users.d, with ONE grants item.
+        import hashlib
+        usersd = self.tmp / "users.yaml"
+        usersd.write_text(yaml.safe_dump({"users": {self.user: {"password_sha256_hex": hashlib.sha256(self.user_pw.encode()).hexdigest(), "profile": "default",
+                          "grants": [{"query": grant_statement(None, self.databases, self.tables)}] if grants else []}}}))
+        usersd.chmod(0o644)
+        sh("docker", "run", "-d", "--name", self.srv, "--network", self.net, "-v", f"{usersd}:/etc/clickhouse-server/users.d/backup.yaml:ro", "-e", "CLICKHOUSE_USER=admin",
+           "-e", f"CLICKHOUSE_PASSWORD={self.ch_admin_pw}", "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1", SERVER)
+        self.created.append(("container", self.srv))
+        if self.store:
+            self.port = sh("docker", "port", self.s3, "9000/tcp").stdout.split(":")[-1].strip()
+            for _ in range(120):
+                try:
+                    if urllib.request.urlopen(f"http://127.0.0.1:{self.port}/minio/health/ready", timeout=2).status == 200:
+                        break
+                except Exception:
+                    time.sleep(1)
+        for _ in range(120):
+            if self.ch("SELECT 1", check=False) == "1":
+                break
+            time.sleep(1)
+        if self.store:
+            self.aws("s3api", "create-bucket", "--bucket", BUCKET)
+
+    def stop(self):
+        for kind, name in reversed(self.created):
+            if kind == "container":
+                sh("docker", "rm", "-f", "-v", name, check=False)
+            else:
+                sh("docker", "network", "rm", name, check=False)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # -- ClickHouse and the store ------------------------------------------------------------------------------------
+    def ch(self, q, user=None, pw=None, check=True):
+        user, pw = (user or "admin"), (pw or (self.ch_admin_pw if not user else self.user_pw))
+        r = sh("docker", "exec", self.srv, "clickhouse-client", "--user", user, "--password", pw, "-q", q, check=False)
+        if r.returncode != 0:
+            if check:
+                raise RuntimeError(f"clickhouse: {r.stderr[-400:]}")
+            return "ERR " + (re.search(r"Code: (\d+)", r.stderr) or re.search(r"(.*)", r.stderr)).group(1)[:60]
+        return r.stdout.strip()
+
+    def aws(self, *args, key=None, secret=None, check=True, stdin=None):
+        key, secret = key or self.root_key, secret or self.root_secret
+        env = self.tmp / "aws.env"
+        env.write_text(f"AWS_ACCESS_KEY_ID={key}\nAWS_SECRET_ACCESS_KEY={secret}\nAWS_EC2_METADATA_DISABLED=true\nAWS_DEFAULT_REGION=us-east-1\n"
+                       "AWS_REQUEST_CHECKSUM_CALCULATION=when_required\nAWS_RESPONSE_CHECKSUM_VALIDATION=when_required\n")
+        env.chmod(0o600)
+        cmd = ["docker", "run", "--rm", "-i", "--network", self.net, "--env-file", str(env), "-v", f"{self.tmp}:/host", S3CLI,
+               "--endpoint-url", self.endpoint, *args]
+        return sh(*cmd, check=check, input=stdin)
+
+    def keys(self, prefix=""):
+        r = self.aws("s3api", "list-objects-v2", "--bucket", BUCKET, "--prefix", prefix, "--query", "Contents[].Key", "--output", "json")
+        return [k for k in (json.loads(r.stdout or "null") or [])]
+
+    def get(self, key):
+        return self.aws("s3", "cp", f"s3://{BUCKET}/{key}", "-").stdout
+
+    def put(self, key, body):
+        p = self.tmp / "put.bin"
+        p.write_text(body)
+        self.aws("s3api", "put-object", "--bucket", BUCKET, "--key", key, "--body", "/host/put.bin")
+
+    def image_path(self, image):
+        if not hasattr(self, "_paths"):
+            self._paths = {}
+        if image not in self._paths:
+            self._paths[image] = sh("docker", "run", "--rm", "--entrypoint", "printenv", image, "PATH").stdout.strip()
+        return self._paths[image]
+
+    # -- the chart's scripts, run the way the CronJob runs them ------------------------------------------------------
+    def render(self, values):
+        vf = self.tmp / "values.yaml"
+        vf.write_text(yaml.safe_dump(values))
+        out = sh("helm", "template", "t", str(CHART), "-f", str(vf)).stdout
+        return [d for d in yaml.safe_load_all(out) if d]
+
+    def sets_values(self, sets, **extra):
+        v = {"s3": {"endpoint": self.endpoint, "bucket": BUCKET, "prefix": "pre"},
+             "credentials": {"existingSecret": {"name": "s3keys"}},
+             "clickhouse": {"host": self.srv, "user": self.user, "credentialsSecret": {"name": "chcreds"}},
+             "networkPolicy": {"enabled": False}, "pollSeconds": 1, "sets": sets}
+        for k, val in extra.items():
+            v[k] = val
+        return v
+
+    def run(self, docs, set_name, key=None, secret=None, ch_pw=None, env_extra=None, watch=None, shims=None, stage_env=None):
+        """Run one CronJob of the render as three containers. Returns (exit code of the last, the three outputs, the run line or None).
+        watch(stage, container name, process) is called while a stage runs. shims: a directory of wrapper scripts put first on PATH
+        (the secrets test records every argument vector of clickhouse-client and aws with them)."""
+        cj = next(d for d in docs if d["kind"] == "CronJob" and d["metadata"]["labels"].get("krateo.io/backup-set") == set_name)
+        cm = next(d for d in docs if d["kind"] == "ConfigMap")
+        sd = self.tmp / "scripts"
+        shutil.rmtree(sd, ignore_errors=True)
+        sd.mkdir()
+        for n, body in cm["data"].items():
+            (sd / n).write_text(body)
+        sd.chmod(0o755)
+        for f in sd.iterdir():
+            f.chmod(0o644)
+        work = self.tmp / "work"
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir()
+        work.chmod(0o777)
+        pod = cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+        secrets_by = {"s3keys": {"accessKeyId": key or self.root_key, "secretAccessKey": secret or self.root_secret},
+                      "chcreds": {"username": self.user, "password": ch_pw or self.user_pw}}
+        outs, rc = [], 0
+        for c in pod["initContainers"] + pod["containers"]:
+            envf = self.tmp / f"{c['name']}.env"
+            lines = []
+            for e in c["env"]:
+                if "value" in e:
+                    v = e["value"]
+                else:
+                    ref = e["valueFrom"]["secretKeyRef"]
+                    v = secrets_by[ref["name"]][ref["key"]]
+                lines.append(f"{e['name']}={v}")
+            for k, v in {**(env_extra or {}), **((stage_env or {}).get(c["name"]) or {})}.items():
+                lines.append(f"{k}={v}")
+            if shims:
+                lines.append("PATH=/shim:" + self.image_path(c["image"]))
+            envf.write_text("\n".join(lines) + "\n")
+            envf.chmod(0o600)
+            name = f"sb-run-{uuid.uuid4().hex[:6]}"
+            cmd = ["docker", "run", "--rm", "--name", name, "--network", self.net, "--user", "65534:65534", "--read-only", "--cap-drop", "ALL",
+                   "--security-opt", "no-new-privileges", "--env-file", str(envf), "-v", f"{sd}:/scripts:ro", "-v", f"{work}:/work",
+                   *(["-v", f"{shims}:/shim:ro"] if shims else []),
+                   "--entrypoint", c["command"][0], c["image"], *c["command"][1:]]
+            if watch:
+                p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                watch(c["name"], name, p)
+                o, _ = p.communicate()
+                r = subprocess.CompletedProcess(cmd, p.returncode, o, "")
+            else:
+                r = sh(*cmd, check=False)
+            outs.append((c["name"], r.returncode, (r.stdout or "") + (r.stderr or "")))
+            rc = r.returncode
+        text = "\n".join(o for _, _, o in outs)
+        line = None
+        for ln in text.splitlines():
+            if ln.startswith('{"event":"krateo.backup.run"'):
+                line = json.loads(ln)
+        self.last_work = work
+        return rc, outs, line
