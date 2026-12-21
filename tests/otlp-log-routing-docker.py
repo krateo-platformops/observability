@@ -539,6 +539,10 @@ def test_url_masking(root):
 
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+    if os.environ.get("ONLY") == "masking":  # the URL-credential suite alone (used for mutation checks)
+        test_url_masking(root)
+        print(f"\n{len(FAILS)} failed")
+        sys.exit(1 if FAILS else 0)
     for child in (False, True):
         run(root, child)
     run(root, False, sources=True)
