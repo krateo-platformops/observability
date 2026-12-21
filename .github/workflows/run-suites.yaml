@@ -72,7 +72,7 @@ jobs:
           set -euo pipefail
           bash hack/run-suites.sh --list
           for p in all docker kind helm4 final-counts url-masking-cpu selftest; do
-            bash hack/run-suites.sh --dry-run "$p" | head -1
+            plan="$(bash hack/run-suites.sh --dry-run "$p")"; printf '%s\n' "$plan" | sed -n 1p
           done
           # `backup` needs the tree that has the chart: on this tree it is refused, not run empty
           if bash hack/run-suites.sh --dry-run backup; then echo "backup resolved on a tree without its tests"; exit 1; fi
