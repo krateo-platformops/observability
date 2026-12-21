@@ -313,6 +313,7 @@ check "the 0.1.8 table and view (tests/schema-0.1.8.sql)" CHF "$HERE/schema-0.1.
 CH "INSERT INTO $T (day, service, span_name, route, sli_error, bounds, calls, bucket_counts, computed_at) VALUES (today() - 20, 'snowplow', 'GET', '/r', false, [], 100, [], now() - 3600), (today() - 20, 'snowplow', 'GET', '/r', true, [], 4, [], now() - 3600), (today() - 21, 'krateo-frontend', 'krateo.page.load', '', false, [25, 100], 0, [5, 6, 7], now() - 3600)"
 col() { CH "SELECT count() FROM system.columns WHERE database = 'default' AND table = '$T' AND name = 'in_maintenance'"; }
 expect "$(col)" "0" "the 0.1.8 table has no in_maintenance"
+# Before the migration the table has no in_maintenance, so every row is one key's only row: count() here is countIf(NOT in_maintenance) after it.
 BEFORE="$(CH "SELECT sum(calls), sum(arraySum(bucket_counts)), count() FROM $T FINAL")"
 CH "DROP TABLE IF EXISTS default.krateo_maintenance_windows"
 expect "$(run)" "Complete" "apply: the user has ALTER ADD COLUMN, ALTER ORDER BY and DROP VIEW, so the migration runs"
@@ -320,8 +321,10 @@ check "the log says it migrated" logsays 'migrated krateo_slo_daily: added in_ma
 check "and warns that the window table is missing, and says which view it kept" grep -q 'WARN: maintenance window table default.krateo_maintenance_windows does not exist' "$W/job.log"
 expect "$(col)" "1" "the column exists"
 expect "$(CH "SELECT sorting_key FROM system.tables WHERE database = 'default' AND name = '$T'")" "day, service, span_name, route, sli_error, bounds, in_maintenance" "and is the last column of the sorting key"
-expect "$(CH "SELECT sum(calls), sum(arraySum(bucket_counts)), count() FROM $T FINAL")" "$BEFORE" "no row was lost"
-expect "$(CH "SELECT countIf(in_maintenance) FROM $T")" "0" "rows written before the migration read in_maintenance = false"
+# The plain view refreshes at once after it is created and writes a zero row with in_maintenance = true for every recent key, so count() and
+# countIf(in_maintenance) depend on whether that refresh has run. What is promised does not: the sums, and the rows with the flag false, are unchanged.
+expect "$(CH "SELECT sum(calls), sum(arraySum(bucket_counts)), countIf(NOT in_maintenance) FROM $T FINAL")" "$BEFORE" "no row was lost"
+expect "$(CH "SELECT sumIf(calls, in_maintenance), sumIf(arraySum(bucket_counts), in_maintenance) FROM $T FINAL")" "$(printf '0\t0')" "nothing is flagged in_maintenance: rows written before the migration read false and the plain view flags no point"
 expect "$(CH "SELECT position(create_table_query, 'in_maintenance') > 0 AND position(create_table_query, 'synced_at') = 0 FROM system.tables WHERE database = 'default' AND name = '${T}_mv'")" "1" "the view is the plain one (it does not read the missing window table)"
 refresh
 expect "$(CH "SELECT exception FROM system.view_refreshes WHERE view = '${T}_mv'")" "" "and it refreshes"
