@@ -141,6 +141,10 @@ After the upgrade it checks:
                      spec already has the user chart_ddl (0.1.99 and later; before that schema-job adds it whole), chart_ddl's becomes the old
                      statement plus `, CREATE TABLE ON default.krateo_maintenance_windows`; nothing else of either user changes. The new variable rolls
                      ClickHouse once. It adds no startup script, so it is independent of the order of the other names;
+       backup-user   ClickHouse (0.1.112, from any release): the env variable CLICKHOUSE_USER_BACKUP_SHA256 (Secret clickhouse-backup-credentials), the
+                     user backup (`@from_env`, profile backup, ONE grants item that is exactly the statement tests/fixtures/clickhouse-users-grants.json
+                     holds for it) and the settings profile backup (6 h, 2 GiB, 4 threads, 2 queries) are added; nothing else changes. The new
+                     variable rolls ClickHouse once. It adds no startup script, so it is independent of the order of the other names;
        analyst-slo-grants
                      ClickHouse (0.1.112, from a release with analyst): analyst's one grants item gains, at its end, `, SELECT ON
                      default.krateo_slo_daily, SELECT ON default.krateo_maintenance_windows`; nothing else of the user changes. It adds no env
@@ -1402,6 +1406,46 @@ def _strip_audit_immutability(old, new):
     return problems
 
 
+BK_ENV = "CLICKHOUSE_USER_BACKUP_SHA256"
+BK_SECRET = "clickhouse-backup-credentials"
+BK_PROFILE = {"readonly": 0, "max_execution_time": 21600, "max_threads": 4, "max_concurrent_queries_for_user": 2, "max_memory_usage": 2147483648,
+              "constraints": {"max_execution_time": {"max": 21600}, "max_threads": {"max": 4}, "max_concurrent_queries_for_user": {"const": True},
+                              "max_memory_usage": {"max": 2147483648}}}
+
+
+def _strip_backup_user(old, new):
+    """0.1.112 (from any release). ClickHouse gains the user backup, its password variable (Secret clickhouse-backup-credentials, key
+    password_sha256_hex) and its settings profile `backup` (BACKUP_PROFILE: 6 h, 2 GiB, 4 threads, 2 queries); the user is `@from_env`, profile
+    backup, ONE grants item that is exactly the statement tests/fixtures/clickhouse-users-grants.json holds for it. Nothing else changes. The new
+    variable rolls ClickHouse once."""
+    problems = []
+    for e in (new.get("containerTemplate") or {}).get("env") or []:
+        ref = ((e.get("valueFrom") or {}).get("secretKeyRef") or {})
+        if e.get("name") == BK_ENV and (ref.get("name"), ref.get("key")) != (BK_SECRET, "password_sha256_hex"):
+            problems.append(f"{BK_ENV} reads {ref.get('name')}/{ref.get('key')}, want {BK_SECRET}/password_sha256_hex")
+    _strip_env(old, new, [BK_ENV], problems)
+    euc = (new.get("settings") or {}).get("extraUsersConfig") or {}
+    u = (euc.get("users") or {}).get("backup")
+    if u is not None and not any(BK_ENV in p for p in problems):
+        if u.get("password_sha256_hex") != {"@from_env": BK_ENV} or u.get("profile") != "backup":
+            problems.append(f"users.backup password/profile is {json.dumps({k: u.get(k) for k in ('password_sha256_hex', 'profile')})}")
+        want = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"].get("backup")
+        if u.get("grants") != want or not want or len(want) != 1:
+            problems.append(f"users.backup.grants is {json.dumps(u.get('grants'))[:300]}, want the fixture's one item")
+        if set(u) - {"password_sha256_hex", "profile", "grants"}:
+            problems.append(f"users.backup has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants'})}")
+    _strip_users(old, new, ["backup"], problems)
+    old_pr = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("profiles") or {}
+    new_pr = euc.get("profiles") or {}
+    if "backup" in old_pr or "backup" not in new_pr:
+        problems.append("profiles.backup must be absent before and present after")
+    elif new_pr["backup"] != BK_PROFILE:
+        problems.append(f"profiles.backup is {json.dumps(new_pr['backup'])[:300]}, want {json.dumps(BK_PROFILE)[:300]}")
+    if not problems:
+        del new_pr["backup"]
+    return problems
+
+
 MW_ENV = "CLICKHOUSE_USER_MAINTENANCE_SYNC_SHA256"
 MW_SECRET = "clickhouse-maintenance-sync-credentials"
 MW_HYPERDX_SUFFIX = ", SELECT ON default.krateo_maintenance_windows"
@@ -1584,6 +1628,7 @@ CHANGES = {
     "maintenance-windows": ("clickhouse", _strip_maintenance_windows),
     "slo-maintenance-grants": ("clickhouse", _strip_slo_maintenance_grants),
     "analyst-slo-grants": ("clickhouse", _strip_analyst_slo_grants),
+    "backup-user": ("clickhouse", _strip_backup_user),
     "usage-collector": ("clickhouse", _strip_usage_collector),
     "ops-users": ("clickhouse", _strip_ops_users),
     "default-user": ("clickhouse", _strip_default_user),
@@ -1854,6 +1899,20 @@ def self_test():
             mw_users(n)["hyperdx"]["grants"][0]["query"] += MW_HYPERDX_SUFFIX
             if "chart_ddl" in mw_users(n):
                 mw_users(n)["chart_ddl"]["grants"][0]["query"] += MW_DDL_SUFFIX
+        fn(n)
+        return n
+    BK = ["backup-user"]
+    bk_euc = lambda n: n["settings"]["extraUsersConfig"]
+    bk_grants = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"]["backup"]
+
+    def with_bk(fn=lambda n: None, base=None, env=True, user=True, profile=True):
+        n = copy.deepcopy(base or ch47)
+        if env:
+            n["containerTemplate"]["env"].append({"name": BK_ENV, "valueFrom": {"secretKeyRef": {"name": BK_SECRET, "key": "password_sha256_hex"}}})
+        if user:
+            bk_euc(n)["users"]["backup"] = {"password_sha256_hex": {"@from_env": BK_ENV}, "profile": "backup", "grants": copy.deepcopy(bk_grants)}
+        if profile:
+            bk_euc(n).setdefault("profiles", {})["backup"] = copy.deepcopy(BK_PROFILE)
         fn(n)
         return n
     ASG = ["analyst-slo-grants"]
@@ -2145,6 +2204,22 @@ def self_test():
         ("usage-ddl-grant: the old spec has no llm_usage_ddl (with llm-usage-writer)", "clickhouse", ch47, with_ud(), UD, False),
         ("usage-ddl-grant: an unrelated field changed", "clickhouse", ud_old, with_ud(lambda n: n.update({"replicas": 2})), UD, False),
         ("slo-maintenance-grants: beside gateway-writer (the grants alone do not roll ClickHouse)", "clickhouse", smg_old, with_gateway(with_smg()), SMG + GW, True),
+        ("backup-user: exactly its changes", "clickhouse", ch47, with_bk(), BK, True),
+        ("backup-user: beside gateway-writer", "clickhouse", ch47, with_gateway(with_bk()), BK + GW, True),
+        ("backup-user: changed, not named", "clickhouse", ch47, with_bk(), [], False),
+        ("backup-user: named, no change", "clickhouse", ch47, ch47, BK, False),
+        ("backup-user: the old spec already has it", "clickhouse", with_bk(), with_bk(), BK, False),
+        ("backup-user: no env entry", "clickhouse", ch47, with_bk(env=False), BK, False),
+        ("backup-user: no user", "clickhouse", ch47, with_bk(user=False), BK, False),
+        ("backup-user: no profile", "clickhouse", ch47, with_bk(profile=False), BK, False),
+        ("backup-user: the env entry reads another Secret", "clickhouse", ch47, with_bk(fn=lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "clickhouse-chops-credentials"})), BK, False),
+        ("backup-user: an inline hash instead of @from_env", "clickhouse", ch47, with_bk(fn=lambda n: bk_euc(n)["users"]["backup"].update({"password_sha256_hex": "abc"})), BK, False),
+        ("backup-user: a broader statement (INSERT)", "clickhouse", ch47, with_bk(fn=lambda n: bk_euc(n)["users"]["backup"]["grants"][0].update({"query": bk_grants[0]["query"] + ", INSERT ON default.otel_logs"})), BK, False),
+        ("backup-user: a second grants item", "clickhouse", ch47, with_bk(fn=lambda n: bk_euc(n)["users"]["backup"]["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), BK, False),
+        ("backup-user: another profile", "clickhouse", ch47, with_bk(fn=lambda n: bk_euc(n)["users"]["backup"].update({"profile": "default"})), BK, False),
+        ("backup-user: the profile has no time limit", "clickhouse", ch47, with_bk(fn=lambda n: bk_euc(n)["profiles"]["backup"].update({"max_execution_time": 0})), BK, False),
+        ("backup-user: another user as well", "clickhouse", ch47, with_bk(fn=lambda n: bk_euc(n)["users"].update({"evil": {}})), BK, False),
+        ("backup-user: an unrelated field changed", "clickhouse", ch47, with_bk(fn=lambda n: n.update({"replicas": 2})), BK, False),
         ("analyst-slo-grants: beside gateway-writer (the grants alone do not roll ClickHouse)", "clickhouse", ch47, with_gateway(with_asg()), ASG + GW, True),
         ("analyst-slo-grants: named before usage-collector's own suffix (from 0.1.45)", "clickhouse", ch45_old, with_asg(base=ch45_new(ops=False)), ASG + UC, True),
         ("analyst-slo-grants: changed, not named", "clickhouse", ch47, with_asg(), [], False),
@@ -2735,6 +2810,16 @@ def main():
             exp_pw = user_secret(kube, "audit_exporter")
             check(bool(exp_pw) and login_as(kube, "audit_exporter", exp_pw),
                   "audit_exporter: logs in with the password in Secret clickhouse-audit-exporter-credentials")
+        if "backup-user" in a.expect_change:
+            bk_pw = user_secret(kube, "backup")
+            check(bool(bk_pw) and login_as(kube, "backup", bk_pw), "backup: logs in with the password in Secret clickhouse-backup-credentials")
+            r = kube.kn("exec", CH_POD, "-c", "clickhouse-server", "--", "sh", "-c",
+                        'clickhouse-client --user backup --password="$0" -q "SELECT getSetting(\'max_execution_time\'), (SELECT count() FROM system.backups) >= 0, '
+                        'hasColumnInTable(\'system\', \'backups\', \'status\') FORMAT TSV"', bk_pw or "", check_=False)
+            check(r.returncode == 0 and r.stdout.split() == ["21600", "1", "1"], "backup: profile backup applies (max_execution_time 21600) and system.backups is readable")
+            r = kube.kn("exec", CH_POD, "-c", "clickhouse-server", "--", "sh", "-c",
+                        'clickhouse-client --user backup --password="$0" -q "SELECT count() FROM default.otel_logs"', bk_pw or "", check_=False)
+            check(r.returncode != 0, "backup: cannot read otel_logs")
         # The schema Job's outcome, read from the server: the showback database and its table, and the views the sources allow.
         check(ch(kube, "SELECT count() FROM system.tables WHERE (database, name) IN (('showback', 'usage_records'), ('cmp', 'health_records'))").strip() == "2",
               "showback.usage_records and cmp.health_records exist (made by the schema Job)")

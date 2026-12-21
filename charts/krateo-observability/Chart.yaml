@@ -707,6 +707,11 @@ type: application
 # HyperDX pod rolls once. (2) the read-only analyst user also reads default.krateo_slo_daily and default.krateo_maintenance_windows: SELECT only, appended to its one grants item
 # (users.d reads one item per user). The server reloads users.d, so ClickHouse is not restarted by this alone; the clickstack-upgrade suite names the change (expect-change class
 # analyst-slo-grants, named before usage-collector). tests/clickhouse-users-docker.py proves the user holds what it held plus those two and cannot write or read anything else new.
+# (3) a ClickHouse user `backup` for native BACKUP of the audit tables and showback's database to an object store: Secret clickhouse-backup-credentials (generated like every chart user's,
+# variable CLICKHOUSE_USER_BACKUP_SHA256), ONE grants item: BACKUP and SELECT on showback.* and on krateo_audit, krateo_audit_seal, krateo_audit_worm and krateo_audit_checkpoint, READ and WRITE on S3,
+# SELECT on system.backups. READ and WRITE on S3 cannot name a bucket, so the user may use the s3() functions on any URL (the grant is as wide as ClickHouse lets it be). It cannot INSERT, ALTER,
+# DROP, CREATE or TRUNCATE, reads no other table and cannot BACKUP another one. Profile `backup`: readonly 0, max_execution_time 21600 (6 h, not raisable), 2 GiB, 4 threads, 2 queries at a time.
+# The new variable rolls ClickHouse once; expect-change class backup-user. Name it with the other 0.1.112 classes.
 version: 0.1.112
 appVersion: "3.8.0"
 dependencies:

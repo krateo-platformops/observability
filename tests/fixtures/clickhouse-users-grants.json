@@ -25,6 +25,11 @@
         "query": "GRANT SELECT ON default.krateo_audit, SELECT ON default.krateo_audit_worm, SELECT ON default.krateo_audit_seal, SHOW TABLES ON default.krateo_audit_worm_mv, SELECT ON default.krateo_audit_checkpoint, SELECT ON default.krateo_audit_signer_state, SELECT ON default.krateo_audit_export"
       }
     ],
+    "backup": [
+      {
+        "query": "GRANT BACKUP, SELECT ON showback.*, BACKUP, SELECT ON default.krateo_audit, BACKUP, SELECT ON default.krateo_audit_seal, BACKUP, SELECT ON default.krateo_audit_worm, BACKUP, SELECT ON default.krateo_audit_checkpoint, READ, WRITE ON S3, SELECT ON system.backups"
+      }
+    ],
     "billing-mv-definer": [
       {
         "query": "GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, INSERT ON showback.usage_records, INSERT ON cmp.health_records"
@@ -178,6 +183,15 @@
       "GRANT SELECT ON default.krateo_audit_signer_state TO audit_verifier",
       "GRANT SELECT ON default.krateo_audit_worm TO audit_verifier",
       "GRANT SHOW TABLES ON default.krateo_audit_worm_mv TO audit_verifier"
+    ],
+    "backup": [
+      "GRANT READ, WRITE ON S3 TO backup",
+      "GRANT SELECT ON system.backups TO backup",
+      "GRANT SELECT, BACKUP ON default.krateo_audit TO backup",
+      "GRANT SELECT, BACKUP ON default.krateo_audit_checkpoint TO backup",
+      "GRANT SELECT, BACKUP ON default.krateo_audit_seal TO backup",
+      "GRANT SELECT, BACKUP ON default.krateo_audit_worm TO backup",
+      "GRANT SELECT, BACKUP ON showback.* TO backup"
     ],
     "billing-mv-definer": [
       "GRANT INSERT ON cmp.health_records TO `billing-mv-definer`",

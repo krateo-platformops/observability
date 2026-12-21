@@ -127,6 +127,10 @@ USERS = {
     "audit_exporter": ("CLICKHOUSE_USER_AUDIT_EXPORTER_SHA256", "clickhouse-audit-exporter-credentials", "default",
                        {**d("krateo_audit_worm", "krateo_audit_seal", "krateo_audit_checkpoint"),
                         "default.krateo_audit_export": "SELECT, INSERT, CREATE TABLE"}),
+    # backup (0.1.112): BACKUP and SELECT on showback.* and four audit tables, READ and WRITE on S3, SELECT on system.backups.
+    "backup": ("CLICKHOUSE_USER_BACKUP_SHA256", "clickhouse-backup-credentials", "backup",
+               {**{f"default.{t}": "BACKUP, SELECT" for t in ("krateo_audit", "krateo_audit_seal", "krateo_audit_worm", "krateo_audit_checkpoint")},
+                "showback.*": "BACKUP, SELECT", "S3": "READ, WRITE", "system.backups": "SELECT"}),
     "otel_writer": ("CLICKHOUSE_USER_OTEL_WRITER_SHA256", "clickhouse-otel-writer-credentials", "default",
                     {**d(*OTEL_TABLES, privs="SELECT, INSERT, CREATE TABLE"),
                      "default.otel_traces_trace_id_ts_mv": "CREATE VIEW"}),
@@ -221,9 +225,9 @@ SHOWBACK_GRANT = ("GRANT CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP 
 DEFAULT_PW = ("CLICKHOUSE_USER_DEFAULT_SHA256", "clickhouse-default-password")
 # Single system tables a user may read, per user; never system.* wholesale.
 # The one wildcard grant a chart user may hold: CREATE VIEW in the database that exists for it alone.
-WILDCARD_ALLOWED = {"llm_usage_ddl": {"llm_usage.*"}, "showback_app": {"showback.*", "*.*"},
+WILDCARD_ALLOWED = {"llm_usage_ddl": {"llm_usage.*"}, "showback_app": {"showback.*", "*.*"}, "backup": {"showback.*"},
                     "chart_ddl": {"cmp.*", "showback.*", "llm_usage.*"}}
-SYSTEM_GRANTS_ALLOWED = {"hyperdx": {"system.data_skipping_indices"},
+SYSTEM_GRANTS_ALLOWED = {"hyperdx": {"system.data_skipping_indices"}, "backup": {"system.backups"},
                          "chops": {"system.disks", "system.parts", "system.tables"}}
 
 GiB = 1024 ** 3
@@ -257,6 +261,8 @@ PROFILES = {
     "hyperdx": caps(60),
     "audit_readonly": {"readonly": 2},
     "exec_reader": caps(30, 4, 8, 4 * GiB, ro=0, cancel=False),
+    # backup (0.1.112): 6 h, so a long BACKUP is not killed at an interactive profile's seconds; 2 GiB, 4 threads, 2 at a time
+    "backup": caps(21600, 4, 2, 2 * GiB, ro=0, cancel=False),
     # gateway-writer's profile (0.1.85): `default` plus one setting. otel_writer stays on `default`: it also feeds
     # the audit and trace views, whose failure must fail the insert.
     "ingest": {"profile": "default", "materialized_views_ignore_errors": 1},
@@ -1196,6 +1202,53 @@ def reset_collector_tables(port, only=None):
         ch(port, f"DROP TABLE IF EXISTS default.{t} SYNC")
 
 
+def check_backup_user(port, k):
+    """backup (0.1.112): BACKUP and SELECT on showback.* and four audit tables, READ and WRITE on S3, SELECT on system.backups, and nothing
+    else: it cannot write, alter, drop or create, cannot read otel_logs or any other table, and cannot BACKUP another table. The grant is valid
+    while showback does not exist (the schema Job makes the audit tables, showback comes from its own component)."""
+    u = "backup"
+    for g, allowed in (("BACKUP ON default.krateo_audit", True), ("BACKUP ON default.krateo_audit_seal", True), ("BACKUP ON default.krateo_audit_worm", True),
+                       ("BACKUP ON default.krateo_audit_checkpoint", True), ("SELECT ON default.krateo_audit", True), ("SELECT ON default.krateo_audit_worm", True),
+                       ("BACKUP ON showback.usage_records", True), ("SELECT ON showback.usage_records", True),
+                       ("READ ON S3", True), ("WRITE ON S3", True), ("SELECT ON system.backups", True),
+                       # the other audit tables, and every other table
+                       ("BACKUP ON default.krateo_audit_signer_state", False), ("BACKUP ON default.krateo_audit_export", False),
+                       ("SELECT ON default.krateo_audit_signer_state", False), ("SELECT ON default.krateo_audit_export", False),
+                       ("BACKUP ON default.otel_logs", False), ("SELECT ON default.otel_logs", False), ("SELECT ON default.otel_traces", False),
+                       ("BACKUP ON default.krateo_slo_daily", False), ("SELECT ON cmp.health_records", False), ("BACKUP ON cmp.health_records", False),
+                       ("SELECT ON system.query_log", False), ("SELECT ON system.tables", False), ("BACKUP ON system.backups", False),
+                       ("INSERT ON system.backups", False), ("SELECT ON *.*", False), ("BACKUP ON *.*", False), ("SELECT ON default.*", False),
+                       # no write of any kind
+                       *[(f"{p} ON {t}", False) for t in ("default.krateo_audit", "default.krateo_audit_seal", "default.krateo_audit_worm",
+                                                          "default.krateo_audit_checkpoint", "showback.usage_records")
+                         for p in ("INSERT", "ALTER", "ALTER DELETE", "ALTER UPDATE", "DROP TABLE", "TRUNCATE", "CREATE TABLE", "OPTIMIZE")],
+                       ("CREATE DATABASE ON showback.*", False), ("DROP DATABASE ON showback.*", False), ("GRANT OPTION ON *.*", False)):
+        check(ch(port, f"CHECK GRANT {g}", u, k) == (True, "1" if allowed else "0"), f"[ch] {u}: CHECK GRANT {g} = {int(allowed)}")
+    for sql, what in (("SELECT count() FROM default.otel_logs", "read otel_logs"), ("SELECT count() FROM default.krateo_audit_export", "read krateo_audit_export"),
+                      ("INSERT INTO default.krateo_audit VALUES (1)", "INSERT into krateo_audit"),
+                      ("ALTER TABLE default.krateo_audit DELETE WHERE 1", "ALTER DELETE on krateo_audit"),
+                      ("DROP TABLE default.krateo_audit", "DROP krateo_audit"), ("TRUNCATE TABLE default.krateo_audit", "TRUNCATE krateo_audit"),
+                      ("CREATE TABLE default.backup_elsewhere (x UInt8) ENGINE = MergeTree ORDER BY x", "CREATE TABLE"),
+                      ("BACKUP TABLE default.otel_logs TO Null", "BACKUP another table (otel_logs)"),
+                      ("BACKUP TABLE default.krateo_audit_signer_state TO Null", "BACKUP krateo_audit_signer_state"),
+                      ("BACKUP DATABASE default TO Null", "BACKUP the whole default database")):
+        got = ch(port, sql, u, k)
+        check(got[0] is False and got[1] in ("497", "164"), f"[ch] {u}: refused ({got[1]}): {what}")
+    ok = ch(port, "SELECT count() FROM system.backups", u, k)
+    check(ok[0], f"[ch] {u}: reads system.backups ({ok[1]})")
+    # What the profile does to a BACKUP: asked of the server, printed as a finding, not asserted (the destination here is Null, a
+    # backup of a few rows ends in milliseconds, and whether max_execution_time bounds the BACKUP of a large table needs one that
+    # runs for seconds). A statement the grants refuse is a failure above; here only an unexpected server error is shown.
+    for label, sql in (("sync, max_execution_time=0.001", "BACKUP TABLE default.krateo_audit TO Null SETTINGS max_execution_time=0.001"),
+                       ("ASYNC, max_execution_time=0.001", "BACKUP TABLE default.krateo_audit TO Null ASYNC SETTINGS max_execution_time=0.001")):
+        print(f"FINDING backup ({label}): {ch(port, sql, u, k)}", flush=True)
+    time.sleep(2)
+    print(f"FINDING backup (system.backups after those): {ch(port, 'SELECT status, error FROM system.backups ORDER BY start_time FORMAT TSV', u, k)}", flush=True)
+    check(ch(port, "SELECT getSetting('max_execution_time')", u, k) == (True, "21600"), f"[ch] {u}: max_execution_time 21600")
+    check(ch(port, "SELECT getSetting('max_execution_time')", u, k) == (True, "21600")
+          and ch(port, "SELECT 1 SETTINGS max_execution_time=21601", u, k)[0] is False, f"[ch] {u}: max_execution_time cannot be raised above 6 h")
+
+
 def check_clickhouse(euc, schema_data):
     pws = {u: dash_pw() for u in USERS}
     pws["default"] = dash_pw()  # only CLOSED reads it; this server is OPEN
@@ -1230,6 +1283,7 @@ def check_clickhouse(euc, schema_data):
         check_analyst_contract(port, name, pws["analyst"])
         check_showback_app(port, pws["showback_app"])
         check_audit_immutability(port, pws)
+        check_backup_user(port, pws["backup"])
         # upstream's app and otelcollector log in with the password in the rendered config.
         show_grants_all(port, {**{u: k for u, k in pws.items() if u != "default"}, "default": "",
                                **{u: euc["users"][u]["password"] for u in ("app", "otelcollector")}})
@@ -1249,7 +1303,7 @@ def check_clickhouse(euc, schema_data):
                                ("INSERT ON default.krateo_audit_checkpoint", user == "audit_sealer"),
                                ("INSERT ON default.krateo_audit_signer_state", user == "audit_sealer"),
                                ("INSERT ON default.krateo_audit_export", user == "audit_exporter"),
-                               ("SELECT ON default.krateo_audit_checkpoint", user in ("audit_sealer", "audit_verifier", "audit_exporter")),
+                               ("SELECT ON default.krateo_audit_checkpoint", user in ("audit_sealer", "audit_verifier", "audit_exporter", "backup")),
                                ("SELECT ON default.krateo_audit_export", user in ("audit_verifier", "audit_exporter")),
                                ("ALTER DELETE ON default.krateo_audit_checkpoint", False),
                                ("ALTER DELETE ON default.krateo_audit_export", False),

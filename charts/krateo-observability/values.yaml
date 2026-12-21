@@ -1381,6 +1381,11 @@ clickstack:
                 secretKeyRef:
                   name: clickhouse-audit-exporter-credentials
                   key: password_sha256_hex
+            - name: CLICKHOUSE_USER_BACKUP_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-backup-credentials
+                  key: password_sha256_hex
             - name: CLICKHOUSE_USER_OTEL_WRITER_SHA256
               valueFrom:
                 secretKeyRef:
@@ -1693,6 +1698,26 @@ clickstack:
                     const: true
                   max_memory_usage:
                     max: 4294967296
+              # backup (0.1.112): the profile of the `backup` user. A BACKUP of the audit trail and of showback can take hours on a
+              # large table, so max_execution_time is 6 h (21600 s, not raisable) and a long run is not killed at the
+              # 8 to 60 s the interactive profiles allow; max_memory_usage 2 GiB (a backup streams parts, it does not hold the
+              # data), 4 threads (the server's CPU limit), 2 queries at a time for the user. readonly is 0 (BACKUP writes to the
+              # destination); the grants are the limit.
+              backup:
+                readonly: 0
+                max_execution_time: 21600
+                max_threads: 4
+                max_concurrent_queries_for_user: 2
+                max_memory_usage: 2147483648
+                constraints:
+                  max_execution_time:
+                    max: 21600
+                  max_threads:
+                    max: 4
+                  max_concurrent_queries_for_user:
+                    const: true
+                  max_memory_usage:
+                    max: 2147483648
               # analyst: people and agent sessions running ad-hoc queries (port-forward scripts,
               # in-cluster curl, `kubectl exec ... clickhouse-client --user analyst`). readonly=2 so
               # per-query settings (log_comment, max_block_size, ...) are accepted; a client that
@@ -1887,6 +1912,25 @@ clickstack:
                       GRANT SELECT ON default.krateo_audit_worm, SELECT ON default.krateo_audit_seal,
                       SELECT ON default.krateo_audit_checkpoint,
                       SELECT, INSERT, CREATE TABLE ON default.krateo_audit_export
+              # backup (0.1.112): the one user that runs native BACKUP of the audit trail and of showback's database to an
+              # object store. ONE grants item, one statement. BACKUP (with SELECT, which BACKUP of a table needs) on
+              # showback.* and on the four audit tables that krateo-audit-worm's schema makes (krateo_audit, krateo_audit_seal,
+              # krateo_audit_worm, krateo_audit_checkpoint; krateo_audit_signer_state and krateo_audit_export exist too and are
+              # NOT backed up by this grant), READ and WRITE on S3 (the storage the BACKUP writes to: with these two the user
+              # may use the s3() table functions on ANY URL; the grant cannot name a bucket), and SELECT on system.backups, to read the
+              # state of its own backup. It cannot INSERT, ALTER, DROP, CREATE or TRUNCATE anything, reads no other table
+              # (not otel_logs), and cannot BACKUP another table. Valid while showback or a table does not exist yet (a grant
+              # on a missing object is accepted and applies once it is created). Profile `backup`: see below.
+              backup:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_BACKUP_SHA256
+                profile: backup
+                grants:
+                  - query: >-
+                      GRANT BACKUP, SELECT ON showback.*, BACKUP, SELECT ON default.krateo_audit,
+                      BACKUP, SELECT ON default.krateo_audit_seal, BACKUP, SELECT ON default.krateo_audit_worm,
+                      BACKUP, SELECT ON default.krateo_audit_checkpoint, READ, WRITE ON S3,
+                      SELECT ON system.backups
               # otel_writer: the three collectors, in place of otelcollector. Per table:
               # - INSERT, the rows;
               # - CREATE TABLE, because CREATE TABLE IF NOT EXISTS on an existing table still checks it;
