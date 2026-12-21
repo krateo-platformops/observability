@@ -1804,9 +1804,12 @@ clickstack:
                       SELECT ON default.krateo_portal_error_1m, SELECT ON default.krateo_portal_usage_1m,
                       SELECT ON default.krateo_portal_hist_1m, SELECT ON default.krateo_portal_log_stream,
                       SELECT ON default.krateo_portal_log_services, SELECT ON default.krateo_maintenance_windows
-              # analyst: every telemetry table, krateo_audit, and two CMP contract tables, for ops
+              # analyst: every telemetry table, krateo_audit, two CMP contract tables, and the two SLO tables, for ops
               # reading per-tenant health and usage: cmp.health_records (cmp-usage-collector's health
-              # rows) and showback.usage_records (showback's usage). Nothing else in cmp or showback,
+              # rows) and showback.usage_records (showback's usage); since 0.1.112 also krateo_slo_daily
+              # (the daily SLO rollup) and krateo_maintenance_windows (declared maintenance), SELECT only.
+              # users.d reads ONE grants item per user: a grant added later goes into this one statement.
+              # Nothing else in cmp or showback,
               # no sealing tables and no system.query_log (it holds every user's query text) unless
               # Diego adds them. `showback` exists only where the showback component is installed;
               # ClickHouse accepts the grant without it, and it applies once the table is created.
@@ -1823,7 +1826,8 @@ clickstack:
                       SELECT ON default.otel_metrics_histogram,
                       SELECT ON default.otel_metrics_exponential_histogram,
                       SELECT ON default.otel_metrics_summary, SELECT ON default.krateo_audit,
-                      SELECT ON cmp.health_records, SELECT ON showback.usage_records
+                      SELECT ON cmp.health_records, SELECT ON showback.usage_records,
+                      SELECT ON default.krateo_slo_daily, SELECT ON default.krateo_maintenance_windows
               # mcp_reader: clickhouse-mcp-server's run_query for clickstack-agent and incident-agent.
               mcp_reader:
                 password_sha256_hex:
@@ -2525,6 +2529,9 @@ clickstack:
     # container); a map override merges, so only limits.memory is stated here.
     dashboards:
       enabled: true
+      # The watcher sidecar, from its project's own registry: anonymous Docker Hub pulls are rate-limited. Same tag, same image
+      # as the subchart's kiwigrid/k8s-sidecar:2.10.1 default (set here, the vendored subchart is not edited).
+      sidecarImage: quay.io/kiwigrid/k8s-sidecar:2.10.1
       includeReleaseNamespace: false
       namespaces:
         - krateo-dashboards

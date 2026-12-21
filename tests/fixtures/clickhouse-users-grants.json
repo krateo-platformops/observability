@@ -2,7 +2,7 @@
   "rendered": {
     "analyst": [
       {
-        "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT ON default.otel_metrics_exponential_histogram, SELECT ON default.otel_metrics_summary, SELECT ON default.krateo_audit, SELECT ON cmp.health_records, SELECT ON showback.usage_records"
+        "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT ON default.otel_metrics_exponential_histogram, SELECT ON default.otel_metrics_summary, SELECT ON default.krateo_audit, SELECT ON cmp.health_records, SELECT ON showback.usage_records, SELECT ON default.krateo_slo_daily, SELECT ON default.krateo_maintenance_windows"
       }
     ],
     "app": [
@@ -140,6 +140,8 @@
     "analyst": [
       "GRANT SELECT ON cmp.health_records TO analyst",
       "GRANT SELECT ON default.krateo_audit TO analyst",
+      "GRANT SELECT ON default.krateo_maintenance_windows TO analyst",
+      "GRANT SELECT ON default.krateo_slo_daily TO analyst",
       "GRANT SELECT ON default.otel_logs TO analyst",
       "GRANT SELECT ON default.otel_metrics_exponential_histogram TO analyst",
       "GRANT SELECT ON default.otel_metrics_gauge TO analyst",

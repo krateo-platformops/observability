@@ -152,7 +152,7 @@ top-level `global` propagates into clickstack and all its subcharts
 
   | User | Profile | Grants |
   |---|---|---|
-  | `analyst` (ad-hoc queries) | `analyst`: readonly=2, 30 s, 4 threads, 4 GiB, 4 at a time | SELECT on the seven `otel_*` tables and `krateo_audit`; since `0.1.48` also `cmp.health_records` and `showback.usage_records` |
+  | `analyst` (ad-hoc queries) | `analyst`: readonly=2, 30 s, 4 threads, 4 GiB, 4 at a time | SELECT on the seven `otel_*` tables and `krateo_audit`; since `0.1.48` also `cmp.health_records` and `showback.usage_records`; since `0.1.112` also `krateo_slo_daily` and `krateo_maintenance_windows` |
   | `mcp_reader` (clickhouse-mcp-server) | `mcp_reader`: readonly=0 (the client sends readonly=1 per query), 30 s, 2 threads, 2 GiB, 4 at a time | SELECT on `otel_logs`, `otel_traces`, `otel_metrics_gauge/sum/histogram`, `krateo_audit` |
   | `nightly_reader` (nightly-review) | `batch_reader`: readonly=2, 60 s, 2 threads, 2 at a time | SELECT on `otel_logs` |
   | `audit_sealer` (audit-worm seal) | `default` | SELECT on `krateo_audit`; SELECT, INSERT, CREATE TABLE on `krateo_audit_worm`, `krateo_audit_seal` and (`0.1.108`) `krateo_audit_checkpoint` and `krateo_audit_signer_state`; CREATE VIEW on `krateo_audit_worm_mv` |
@@ -221,6 +221,8 @@ top-level `global` propagates into clickstack and all its subcharts
 - **`analyst` reads the CMP contract tables** (`0.1.48`): its one GRANT statement adds
   `SELECT ON cmp.health_records` (cmp-usage-collector's health rows) and
   `SELECT ON showback.usage_records` (showback's usage), for ops reading per-tenant health and usage.
+  Since `0.1.112` the same statement also ends with `SELECT ON default.krateo_slo_daily, SELECT ON
+  default.krateo_maintenance_windows` (the SLO rollup and the declared maintenance windows; read only).
   Nothing else in `cmp` or `showback`, no sealing tables, no `system.query_log`. `showback` exists
   only where the showback component is installed: ClickHouse loads the grant without the database,
   and it applies once showback creates the table. Every user's grants, rendered and as `SHOW GRANTS`
@@ -439,7 +441,7 @@ Off, upstream renders no ServiceAccount, Role, RoleBinding, ClusterRole or sidec
 pod keeps the namespace's `default` ServiceAccount, as in `0.1.48`.
 
 For later, what upstream provides once on: a `dashboard-watcher` sidecar
-(`kiwigrid/k8s-sidecar:2.10.1`) copies the `*.json` keys of ConfigMaps labelled
+(`quay.io/kiwigrid/k8s-sidecar:2.10.1`, set as `clickstack.hyperdx.dashboards.sidecarImage` since 0.1.112; the subchart defaults to Docker Hub) copies the `*.json` keys of ConfigMaps labelled
 `hyperdx.io/dashboard: "true"` into an emptyDir at `/dashboards`, and HyperDX's `provision-dashboards`
 task, a process in the app container, upserts each by `name` into every team each minute
 (`DASHBOARD_PROVISIONER_ALL_TEAMS=true`; `DASHBOARD_PROVISIONER_TEAM_ID` in `deployment.env` would

@@ -106,7 +106,8 @@ USERS = {
     "analyst": ("CLICKHOUSE_USER_ANALYST_SHA256", "clickhouse-analyst-credentials", "analyst",
                 {**d("otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
                      "otel_metrics_exponential_histogram", "otel_metrics_summary", "krateo_audit"),
-                 "cmp.health_records": "SELECT", "showback.usage_records": "SELECT"}),
+                 "cmp.health_records": "SELECT", "showback.usage_records": "SELECT",
+                 **d("krateo_slo_daily", "krateo_maintenance_windows")}),
     "mcp_reader": ("CLICKHOUSE_USER_MCP_READER_SHA256", "clickhouse-mcp-reader-credentials", "mcp_reader",
                    d(*TELEMETRY6)),
     "nightly_reader": ("CLICKHOUSE_USER_NIGHTLY_READER_SHA256", "clickhouse-nightly-reader-credentials",
@@ -1280,6 +1281,29 @@ def check_clickhouse(euc, schema_data):
                            ("DROP TABLE ON default.krateo_maintenance_windows", False), ("SELECT ON default.krateo_audit", False)):
             check(ch(port, f"CHECK GRANT {g}", "slo_rollup", k) == (True, "1" if allowed else "0"),
                   f"[ch] slo_rollup: CHECK GRANT {g} = {int(allowed)}")
+        # analyst (0.1.112): SELECT on the two SLO tables, one statement; and nothing it could not do before. The set it held before is
+        # written out here, so a grant added by accident (or by a later user's change) shows as a difference, not as a pass.
+        k = pws["analyst"]
+        before = {f"GRANT SELECT ON default.{t} TO analyst" for t in ("otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum",
+                  "otel_metrics_histogram", "otel_metrics_exponential_histogram", "otel_metrics_summary", "krateo_audit")} | {
+                  "GRANT SELECT ON cmp.health_records TO analyst", "GRANT SELECT ON showback.usage_records TO analyst"}
+        added = {"GRANT SELECT ON default.krateo_slo_daily TO analyst", "GRANT SELECT ON default.krateo_maintenance_windows TO analyst"}
+        ok, out = ch(port, "SHOW GRANTS", "analyst", k)
+        check(ok and set(out.splitlines()) == before | added,
+              f"[ch] analyst: SHOW GRANTS is what it held before plus exactly the two SLO tables ({sorted(set(out.splitlines()) ^ (before | added))})")
+        for g, allowed in (("SELECT ON default.krateo_slo_daily", True), ("SELECT ON default.krateo_maintenance_windows", True),
+                           # not the two tables' writers' rights
+                           ("INSERT ON default.krateo_slo_daily", False), ("INSERT ON default.krateo_maintenance_windows", False),
+                           ("ALTER DELETE ON default.krateo_slo_daily", False), ("ALTER DELETE ON default.krateo_maintenance_windows", False),
+                           ("ALTER ADD COLUMN ON default.krateo_slo_daily", False), ("DROP TABLE ON default.krateo_slo_daily", False),
+                           ("TRUNCATE ON default.krateo_maintenance_windows", False), ("CREATE TABLE ON default.krateo_slo_daily", False),
+                           # still unreadable, as before: the rollup's view, the portal rollups, the audit side tables, system tables of other users
+                           ("SELECT ON default.krateo_slo_daily_mv", False), ("SELECT ON default.krateo_portal_hist_1m", False),
+                           ("SELECT ON default.krateo_audit_seal", False), ("SELECT ON default.krateo_audit_worm", False),
+                           ("SELECT ON default.krateo_audit_checkpoint", False), ("SELECT ON system.query_log", False),
+                           ("SELECT ON default.llm_usage", False), ("SELECT ON default.*", False), ("SELECT ON *.*", False)):
+            check(ch(port, f"CHECK GRANT {g}", "analyst", k) == (True, "1" if allowed else "0"),
+                  f"[ch] analyst: CHECK GRANT {g} = {int(allowed)}")
         k = pws["snowplow_reader"]
         for g, allowed in (("SELECT ON default.krateo_maintenance_windows", True), ("INSERT ON default.krateo_maintenance_windows", False),
                            ("ALTER DELETE ON default.krateo_maintenance_windows", False)):

@@ -141,6 +141,11 @@ After the upgrade it checks:
                      spec already has the user chart_ddl (0.1.99 and later; before that schema-job adds it whole), chart_ddl's becomes the old
                      statement plus `, CREATE TABLE ON default.krateo_maintenance_windows`; nothing else of either user changes. The new variable rolls
                      ClickHouse once. It adds no startup script, so it is independent of the order of the other names;
+       analyst-slo-grants
+                     ClickHouse (0.1.112, from a release with analyst): analyst's one grants item gains, at its end, `, SELECT ON
+                     default.krateo_slo_daily, SELECT ON default.krateo_maintenance_windows`; nothing else of the user changes. It adds no env
+                     variable, so it rides another named change's restart (name both). Name it BEFORE usage-collector and ops-users, which
+                     also append to that statement: its suffix is the outermost;
        slo-maintenance-grants
                      ClickHouse (0.1.110, from a release that has slo_rollup and snowplow_reader): snowplow_reader's one grants item becomes the old
                      statement plus `, SELECT ON default.krateo_maintenance_windows`, and slo_rollup's one grants item becomes exactly its 0.1.109
@@ -631,12 +636,38 @@ http.server.ThreadingHTTPServer(('0.0.0.0', 4318), H).serve_forever()
 """
 
 
+RECEIVER_IMAGE = "python:3.12-alpine"
+
+
+def preload_images(new_chart):
+    """The receiver's image and the sidecar the NEW chart asks for (clickstack.hyperdx.dashboards.sidecarImage in its values), read from
+    the chart and not written a second time here."""
+    import re
+    text = (pathlib.Path(new_chart) / "values.yaml").read_text()
+    m = re.search(r"^\s+sidecarImage:\s*(\S+)\s*$", text, re.M)
+    return [RECEIVER_IMAGE] + ([m.group(1).strip("\"'")] if m else [])
+
+
+def preload(img):
+    """Pull on the host (three tries) unless already there, then load into the kind node. A failed pull stays a warning: the node pulls
+    on its own, as before; but a pull that worked is never left to the node."""
+    for attempt in range(3):
+        if run("docker", "image", "inspect", img, check_=False).returncode == 0:
+            break
+        run("docker", "pull", img, check_=False, timeout=600)
+        time.sleep(5 * attempt)
+    else:
+        print(f"WARN  could not pull {img} on the host; the node will pull it itself", flush=True)
+        return
+    run("kind", "load", "docker-image", img, "--name", CLUSTER, check_=False, timeout=900)
+
+
 def start_receiver(kube):
     """A stand-in for the node-local collector on hostPort 4318: logs each OTLP POST, answers 200."""
     kube.k("apply", "-f", "-", input_=json.dumps({
         "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "otlp-receiver", "namespace": "default"},
         "spec": {"hostNetwork": True, "containers": [{
-            "name": "r", "image": "python:3.12-alpine", "command": ["python", "-u", "-c", RECEIVER_SCRIPT]}]}}))
+            "name": "r", "image": RECEIVER_IMAGE, "imagePullPolicy": "IfNotPresent", "command": ["python", "-u", "-c", RECEIVER_SCRIPT]}]}}))
     wait("the OTLP receiver listens", lambda: "listening" in kube.k("logs", "otlp-receiver", "-n", "default", check_=False).stdout,
          timeout=300)
 
@@ -1443,6 +1474,44 @@ def _strip_slo_maintenance_grants(old, new):
     return problems
 
 
+# 0.1.112: analyst reads the two SLO tables. users.d holds ONE grants item per user, so the statement grows at its END; the suffix is
+# stripped from the end of the new statement (not compared with old + suffix), so this change composes with usage-collector, which also
+# appends to analyst's statement: name this one BEFORE it, its suffix is the outermost. A later change that appends to a user's one statement
+# at the end adds its (user, suffix) to a table like this one and a name to CHANGES; it does not touch this function.
+ANALYST_SLO_SUFFIX = ", SELECT ON default.krateo_slo_daily, SELECT ON default.krateo_maintenance_windows"
+ANALYST_SLO_GRANTS = {"analyst": ANALYST_SLO_SUFFIX}
+
+
+def _strip_end_suffix_grants(old, new, suffixes):
+    """For each user in suffixes: both specs have it, each with ONE grants item, the new statement ends with the suffix, the old one does not
+    already hold what the suffix grants, and nothing else of the user changes. The suffix is stripped from the new statement."""
+    problems = []
+    users = lambda x: ((x.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    for user, suffix in suffixes.items():
+        o, n = users(old).get(user), users(new).get(user)
+        if o is None or n is None:
+            problems.append(f"user {user} missing (old {o is not None}, new {n is not None})")
+            continue
+        og, ng = o.get("grants") or [], n.get("grants") or []
+        if len(og) != 1 or len(ng) != 1:
+            problems.append(f"{user} must have one GRANT statement on both sides")
+        elif any(t.strip() in og[0].get("query", "") for t in suffix.split(",") if t.strip()):
+            problems.append(f"the old {user} statement already holds part of {suffix!r}")
+        elif not ng[0].get("query", "").endswith(suffix):
+            problems.append(f"{user}.grants is {json.dumps(ng)[:200]}, want a statement that ends with {suffix!r}")
+        elif {k: v for k, v in o.items() if k != "grants"} != {k: v for k, v in n.items() if k != "grants"}:
+            problems.append(f"{user} differs beyond its grants")
+        else:
+            ng[0]["query"] = ng[0]["query"][:-len(suffix)]
+    return problems
+
+
+def _strip_analyst_slo_grants(old, new):
+    """0.1.112 (from a release with analyst). analyst's ONE grants item gains SELECT on krateo_slo_daily and krateo_maintenance_windows at its
+    end; nothing else of the user changes. No env variable changes, so ClickHouse rolls only because another named change rolls it."""
+    return _strip_end_suffix_grants(old, new, ANALYST_SLO_GRANTS)
+
+
 def _strip_ops_users(old, new):
     """0.1.57-0.1.64 (from before 0.1.48). Users chops, chlog-writer (env variables for both) and the passwordless
     exec_reader with its profile; portal_reader_snowplow's profile limits change value (same keys); snowplow_reader reads
@@ -1514,6 +1583,7 @@ CHANGES = {
     "audit-immutability": ("clickhouse", _strip_audit_immutability),
     "maintenance-windows": ("clickhouse", _strip_maintenance_windows),
     "slo-maintenance-grants": ("clickhouse", _strip_slo_maintenance_grants),
+    "analyst-slo-grants": ("clickhouse", _strip_analyst_slo_grants),
     "usage-collector": ("clickhouse", _strip_usage_collector),
     "ops-users": ("clickhouse", _strip_ops_users),
     "default-user": ("clickhouse", _strip_default_user),
@@ -1784,6 +1854,14 @@ def self_test():
             mw_users(n)["hyperdx"]["grants"][0]["query"] += MW_HYPERDX_SUFFIX
             if "chart_ddl" in mw_users(n):
                 mw_users(n)["chart_ddl"]["grants"][0]["query"] += MW_DDL_SUFFIX
+        fn(n)
+        return n
+    ASG = ["analyst-slo-grants"]
+    asg_users = lambda n: n["settings"]["extraUsersConfig"]["users"]
+
+    def with_asg(fn=lambda n: None, base=None):
+        n = copy.deepcopy(base or ch47)
+        asg_users(n)["analyst"]["grants"][0]["query"] += ANALYST_SLO_SUFFIX
         fn(n)
         return n
     SMG = ["slo-maintenance-grants"]
@@ -2067,6 +2145,17 @@ def self_test():
         ("usage-ddl-grant: the old spec has no llm_usage_ddl (with llm-usage-writer)", "clickhouse", ch47, with_ud(), UD, False),
         ("usage-ddl-grant: an unrelated field changed", "clickhouse", ud_old, with_ud(lambda n: n.update({"replicas": 2})), UD, False),
         ("slo-maintenance-grants: beside gateway-writer (the grants alone do not roll ClickHouse)", "clickhouse", smg_old, with_gateway(with_smg()), SMG + GW, True),
+        ("analyst-slo-grants: beside gateway-writer (the grants alone do not roll ClickHouse)", "clickhouse", ch47, with_gateway(with_asg()), ASG + GW, True),
+        ("analyst-slo-grants: named before usage-collector's own suffix (from 0.1.45)", "clickhouse", ch45_old, with_asg(base=ch45_new(ops=False)), ASG + UC, True),
+        ("analyst-slo-grants: changed, not named", "clickhouse", ch47, with_asg(), [], False),
+        ("analyst-slo-grants: named, no change", "clickhouse", ch47, ch47, ASG, False),
+        ("analyst-slo-grants: the old spec already has them", "clickhouse", with_asg(), with_asg(), ASG, False),
+        ("analyst-slo-grants: only one of the two tables", "clickhouse", ch47, with_asg(lambda n: asg_users(n)["analyst"]["grants"][0].update({"query": asg_users(n)["analyst"]["grants"][0]["query"].replace(", SELECT ON default.krateo_maintenance_windows", "")})), ASG, False),
+        ("analyst-slo-grants: also INSERT", "clickhouse", ch47, with_asg(lambda n: asg_users(n)["analyst"]["grants"][0].update({"query": asg_users(n)["analyst"]["grants"][0]["query"] + ", INSERT ON default.krateo_slo_daily"})), ASG, False),
+        ("analyst-slo-grants: a second grants item", "clickhouse", ch47, with_asg(lambda n: asg_users(n)["analyst"]["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), ASG, False),
+        ("analyst-slo-grants: analyst changed beyond its grants", "clickhouse", ch47, with_asg(lambda n: asg_users(n)["analyst"].update({"profile": "other"})), ASG, False),
+        ("analyst-slo-grants: another user widened as well", "clickhouse", ch47, with_asg(lambda n: asg_users(n)["snowplow_reader"]["grants"][0].update({"query": asg_users(n)["snowplow_reader"]["grants"][0]["query"] + ", SELECT ON default.krateo_slo_daily"})), ASG, False),
+        ("analyst-slo-grants: the old spec has no analyst", "clickhouse", ch_old, with_asg(base=ch47), ASG, False),
         ("slo-maintenance-grants: changed, not named", "clickhouse", smg_old, with_smg(), [], False),
         ("slo-maintenance-grants: named, no change", "clickhouse", smg_old, smg_old, SMG, False),
         ("slo-maintenance-grants: the old spec already has them", "clickhouse", with_smg(), with_smg(), SMG, False),
@@ -2298,8 +2387,10 @@ def main():
             kube.helm("upgrade", "--install", op, str(root / "charts" / op), "-n", NS, "--wait", "--timeout", "10m")
         for c in (old, new):
             require_vendored(str(c))
-        run("docker", "pull", "python:3.12-alpine", check_=False, timeout=600)
-        run("kind", "load", "docker-image", "python:3.12-alpine", "--name", CLUSTER, check_=False, timeout=900)
+        # Images the pods use that are not the operators', loaded into the node the same way, so no pod depends on an anonymous pull from
+        # inside the cluster (those have been flaky): the stand-in OTLP receiver's, and the dashboard watcher sidecar's, read from the new chart.
+        for img in preload_images(new):
+            preload(img)
         start_receiver(kube)
 
         step(f"install the old chart ({old})")

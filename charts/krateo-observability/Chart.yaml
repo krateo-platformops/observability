@@ -702,7 +702,12 @@ type: application
 # server reloads users.d; the clickstack-upgrade suite names the change (expect-change class showback-migrate-grants). New check: tests/showback-migration-docker.py (a job of
 # check-clickhouse-users) runs the next showback release's migration from the previous release's schema as showback_app with exactly this statement (the releases are in
 # tests/showback-migration.txt). No value, template or schema change.
-version: 0.1.111
+# 0.1.112: (1) the HyperDX dashboard watcher sidecar is pulled from its project's own registry, quay.io/kiwigrid/k8s-sidecar:2.10.1 (clickstack.hyperdx.dashboards.sidecarImage,
+# set here because the vendored subchart defaults to Docker Hub; same tag, same image), because anonymous Docker Hub pulls are rate-limited. The krateo.io/images annotation follows. The
+# HyperDX pod rolls once. (2) the read-only analyst user also reads default.krateo_slo_daily and default.krateo_maintenance_windows: SELECT only, appended to its one grants item
+# (users.d reads one item per user). The server reloads users.d, so ClickHouse is not restarted by this alone; the clickstack-upgrade suite names the change (expect-change class
+# analyst-slo-grants, named before usage-collector). tests/clickhouse-users-docker.py proves the user holds what it held plus those two and cannot write or read anything else new.
+version: 0.1.112
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack
@@ -721,7 +726,7 @@ annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
     docker.hyperdx.io/hyperdx/hyperdx:2.46.0
-    kiwigrid/k8s-sidecar:2.10.1
+    quay.io/kiwigrid/k8s-sidecar:2.10.1
     clickhouse/clickhouse-server:26.10.3.7
   krateo.io/category: observability
   krateo.io/maturity: beta
