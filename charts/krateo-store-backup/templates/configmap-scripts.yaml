@@ -193,7 +193,7 @@ data:
     delete_keys() {
       [ -s "$1" ] || return 0
       export S3_BUCKET S3_ENDPOINT DELETE_ERR="${2:-/dev/null}"
-      tr '\n' '\0' < "$1" | xargs -0 -n 1 -P 8 sh -c 'aws --endpoint-url "$S3_ENDPOINT" s3api delete-object --bucket "$S3_BUCKET" --key "$1" >/dev/null 2>>"$DELETE_ERR"' _ 2>/dev/null
+      tr '\n' '\0' < "$1" | xargs -0 -n 1 -P 4 sh -c 'aws --endpoint-url "$S3_ENDPOINT" s3api delete-object --bucket "$S3_BUCKET" --key "$1" >/dev/null 2>>"$DELETE_ERR"' _ 2>/dev/null
     }
     # list_keys <prefix> -> every key under it, one per line; 1 when the store did not answer.
     list_keys() {

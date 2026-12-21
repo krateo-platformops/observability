@@ -123,7 +123,7 @@ try:
     ok(sorted(chain_keys(c3)) == n3, "the refused chain is exactly as it was, metadata.json included (the data goes first, metadata.json last)", set(n3) ^ set(chain_keys(c3)))
     ok(f"{P}{c6}/{c6}/metadata.json" in chain_keys(c6), "and the new backup was recorded")
     rc, l7, err = run(docs)
-    ok(rc == 0 and not chain_keys(c3), "the next run, with deletes allowed, deletes the chain", chain_keys(c3)[:3])
+    ok(rc == 0 and not chain_keys(c3), "the next run, with deletes allowed, deletes the chain", (rc, l7, len(chain_keys(c3)), err[-600:]))
 finally:
     L.stop()
 

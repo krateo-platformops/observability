@@ -106,10 +106,11 @@ pollSeconds: 10
 successfulJobsHistoryLimit: 1
 failedJobsHistoryLimit: 3
 
+# Pruning runs four AWS CLI processes at once, about 100 MiB each.
 resources:
   limits:
     cpu: 500m
-    memory: 512Mi
+    memory: 1Gi
   requests:
     cpu: 20m
     memory: 64Mi
