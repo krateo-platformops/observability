@@ -96,26 +96,63 @@ effort: a bucket lock may refuse), and the next run ignores whatever it left. `e
 
 ## `metadata.json`
 
+A real one, written by `tests/backup-replicated-docker.py` for an incremental backup of two ReplicatedMergeTree tables in a
+DatabaseReplicated database (the `count_semantics` object, which defines every field in words, is left out here; it is in the file):
+
 ```json
-{"set":"audit","chain":"20261221T030000Z-1a2b3c4d","id":"20261221T040000Z-5e6f7a8b","kind":"incremental",
- "base":"20261221T030000Z-1a2b3c4d","start_time":"...Z","end_time":"...Z","clickhouse_version":"26.10.3.7",
- "size_bytes":123456,"rows":1750,
- "tables":{"mydb.events":{"rows_before":1750,"rows_after":1750,"exact":true}}}
+{
+  "set": "audit",
+  "chain": "20261221T225807Z-3fa108ba",
+  "id": "20261221T225812Z-2aa262be",
+  "kind": "incremental",
+  "base": "20261221T225807Z-3fa108ba",
+  "start_time": "2026-12-21T22:58:13Z",
+  "end_time": "2026-12-21T22:58:13Z",
+  "clickhouse_version": "26.10.3.7",
+  "size_bytes": 17961,
+  "rows": 775,
+  "tables": {
+    "rdb.events": {"engine": "ReplicatedMergeTree", "row_ttl": false, "merges_rows": false,
+                   "rows_before": 750, "rows_after": 750, "exact": true,
+                   "rows_final_before": null, "rows_final_after": null, "final_exact": null, "note": null},
+    "rdb.names":  {"engine": "ReplicatedMergeTree", "row_ttl": false, "merges_rows": false,
+                   "rows_before": 25, "rows_after": 25, "exact": true,
+                   "rows_final_before": null, "rows_final_after": null, "final_exact": null, "note": null}
+  }
+}
 ```
 
-**What a verifier may assert.** A backup is not one instant: each table is snapshotted when the backup reaches it, and a
-table still being written keeps changing. So no single count can be compared with a restore, and the chart takes two,
-`count()` of every MergeTree-family and Log-family table of the set just before the backup and just after it.
+A backup is not one instant: each table is snapshotted when the backup reaches it, and a table still being written keeps changing.
+So no single count can be compared with a restore, and the chart takes two, `count()` of every MergeTree-family and Log-family
+table of the set just before the backup and just after it. A table of a merging engine, or with a row TTL, changes its own row
+count when a merge runs, so a plain count is not comparable either. What a verifier may assert, per table, in this order:
 
-- `exact: true` (the two counts are equal: the table was not written during the backup): a restore holds **exactly**
-  `rows_after` rows. Assert equality. Measured in `tests/backup-flow-docker.py`.
-- `exact: false`: a restore holds a number from `rows_before` to `rows_after`, **inclusive**, provided the table was only
-  appended to meanwhile. Assert `rows_before <= restored <= rows_after`, never equality. Measured: a table written to during
-  the backup restored to a value in the bracket.
-- Not covered: a table with a collapsing engine (Replacing, Summing, Aggregating, Collapsing) whose count changes as parts
-  merge, a table that has rows deleted by TTL or mutations during the backup, and tables of other engines, views,
-  materialized views and dictionaries (no rows of their own; a view's `TO` table is counted as itself). `rows` is the sum of
-  `rows_after`. A verifier should assert only what is in `tables`.
+| the table | assert | measured in |
+|---|---|---|
+| `exact: true` (MergeTree, Log and Replicated forms; no row TTL; the two counts equal) | the restore holds **exactly** `rows_after` | flow, replicated |
+| `exact: false`, `merges_rows: false`, `row_ttl: false` (written during the backup) | `rows_before <= restored <= rows_after`, only if the table was only appended to meanwhile; never equality | flow |
+| `merges_rows: true` (Replacing, Summing, Aggregating, Collapsing, VersionedCollapsing, and their Replicated and Shared forms) | `count() FINAL` of the restore equals `rows_final_after` when `final_exact` is true, else lies from `rows_final_before` to `rows_final_after`; the plain count only if merges are stopped (below) | counts |
+| `row_ttl: true` | no count is exact while TTL merges can run; with `SYSTEM STOP TTL MERGES` before the restore the plain count equals `rows_after` | counts |
+| any count `null` | nothing: `note` says why (a count failed, or FINAL was skipped above `finalCountMaxRows`) | counts |
+
+`exact` is **false** for every merging engine and every table with a row TTL, even when the two counts are equal, because a merge can
+change the number on the source or on a restored copy at any time. `final_exact` is true only where both FINAL counts exist and are
+equal, and the table has no row TTL. The `engine` and `row_ttl` fields tell the verifier which row of the table applies without
+looking at the server. `rows_final_*` is `null` for engines where FINAL means nothing.
+
+**Stop merges first.** On the throwaway server run `SYSTEM STOP MERGES` and `SYSTEM STOP TTL MERGES` BEFORE the restore (both are
+accepted on an empty server); then nothing changes between the restore and the count. Measured (`tests/backup-counts-docker.py`): with
+both stopped, a ReplacingMergeTree with 3 duplicate parts, an AggregatingMergeTree and a table with expired TTL rows restore to exactly
+the recorded `rows_after` (300, 80, 50) and their FINAL counts equal `rows_final_after` (100, 40); without the stop an `OPTIMIZE` on
+the restored Replacing table brings the plain count from 300 to 100.
+
+**Bounds.** Each count runs with its own `max_execution_time` (`counts.maxSeconds`) and `max_memory_usage` (`counts.maxMemoryBytes`),
+so it cannot hurt the server, and a count that fails is `null` with a `note`, never a failed backup. `count() FINAL` is skipped above
+`counts.finalMaxRows` rows (a set may set `finalCountMaxRows`; 0 never counts FINAL). The default, 10,000,000, is a provisional bound and
+not a measurement: how long FINAL takes and how much memory it needs at 10, 50 and 70 million rows has not been measured yet. For a table
+too large to FINAL, a set can name a time column, `dayColumns: {db.table: column}`; the metadata then also carries `day` (the last
+complete UTC day before the backup) with `rows_day_before` and `rows_day_after` (count of that day's rows, FINAL for a merging engine),
+which can be compared the same way. Late rows for that day can still arrive between the two counts, which is why there are two.
 
 ## The run line
 
@@ -214,38 +251,103 @@ defines its users, then one SQL user per missing element):
 | `SELECT ON system.backups` | the run reads its own backup's status | the status cannot be read |
 | `SELECT ON <db>.*` or the table | this chart's row counts | `count()` is refused; **`BACKUP` itself does not need it** |
 
-It cannot drop, insert into or alter anything (tested). Not measured: a `DatabaseReplicated` database (the operator's `default`), which may need
-more; measure it on the cluster before the first backup of one.
+It cannot drop, insert into or alter anything (tested). Measured on a `DatabaseReplicated` database with one replica and an embedded Keeper (`tests/backup-replicated-docker.py`): the same
+statement is enough for a full and an incremental backup of its Replicated tables. Not measured: a Replicated database with more than one
+replica.
 
 ## Restore
 
-The restore check itself is separate work; this is the command. Pick the backup: the newest chain is the greatest id under
-`<prefix>/<set>/`; its newest backup is the greatest id under that, which has a `metadata.json`. The backup's
-`<url>` is `<endpoint>/<bucket>/<prefix>/<set>/<chain>/<backup>`. An incremental restores the full state in ONE `RESTORE`
-(ClickHouse reads its base itself); never restore the full and then the incrementals on top of it.
+Pick the backup: the newest chain is the greatest id under `<prefix>/<set>/`; its newest backup is the greatest id under that which has a
+`metadata.json`. The backup's `<url>` is `<endpoint>/<bucket>/<prefix>/<set>/<chain>/<backup>`. An incremental restores the full
+state in ONE `RESTORE` (ClickHouse reads its base itself, so the store key needs to read both); never restore the full and then the
+incrementals on top of it. A restore needs only a store key that can **list and read** (the policy below); it was measured with such a key.
+
+The restore the weekly check does is on its OWN throwaway server, never the platform's. Two cases, both measured
+(`tests/backup-replicated-docker.py`, ClickHouse 26.10.3.7) on tables of a DatabaseReplicated database with Replicated engines:
+
+**1. A bare server without Keeper (and without macros)** cannot create a Replicated table or database: `RESTORE DATABASE` and
+`RESTORE TABLE` fail with "No macro 'shard' in config". It works if the tables exist first, with a plain engine and the same columns,
+and the restore is told to use them and to accept the different engine:
 
 ```sql
--- into a scratch database
-CREATE DATABASE scratch;
-RESTORE DATABASE mydb AS scratch FROM S3('<url>', '<access key id>', '<secret key>');
-RESTORE TABLE otherdb.events AS scratch.events FROM S3('<url>', '<access key id>', '<secret key>');
-
--- into an empty target: the database does not exist (dropped, or a new server)
-RESTORE DATABASE mydb FROM S3('<url>', '<access key id>', '<secret key>');
+SYSTEM STOP MERGES;  SYSTEM STOP TTL MERGES;
+CREATE DATABASE rdb;
+CREATE TABLE rdb.events (ts DateTime, k UInt32, v String) ENGINE = MergeTree ORDER BY ts;   -- the source's columns and ORDER BY
+RESTORE TABLE rdb.events FROM S3('<url>', '<read key>', '<read secret>')
+  SETTINGS create_table = 'must-exist', allow_different_table_def = 1;
 ```
 
-The restoring user needs `READ ON S3` and the restore privileges; it writes nothing to the store. Then compare each table's
-`count()` with `metadata.json` as above.
+Without `allow_different_table_def` the restore stops with "The table has a different definition". The restored table is a plain
+MergeTree with the source's data (full and incremental both measured, counts equal). The column list and ORDER BY come from the source
+(`SHOW CREATE TABLE`); the restore check has to carry them. Tables with a PARTITION BY
+or a different primary key than the one you give were not tested.
+
+**2. A server with an embedded Keeper** (`<keeper_server>` and `<zookeeper>` on localhost in `config.d`, and the `shard` and `replica` macros) can
+restore the Replicated tables as they were:
+
+```sql
+RESTORE DATABASE rdb FROM S3('<url>', '<read key>', '<read secret>');          -- measured: the tables keep ReplicatedMergeTree
+RESTORE DATABASE rdb AS scratch FROM S3('<url>', '<read key>', '<read secret>');   -- measured
+```
+
+A server with the macros but **no** Keeper fails with "Can't create replicated database without ZooKeeper" for `RESTORE DATABASE`, and works
+only with the plain-tables-first form of case 1.
+
+**On the platform's own server** (a person restoring by hand): `RESTORE DATABASE rdb AS rdb_copy` of a Replicated database FAILS with
+"Replica r1 of shard 01 of replicated database at /clickhouse/databases/rdb already exists": it would join the source's replica set. Restore
+table by table into an Atomic scratch database instead (measured, the source untouched):
+
+```sql
+CREATE DATABASE scratch;
+RESTORE TABLE rdb.events AS scratch.events FROM S3('<url>', '<read key>', '<read secret>');
+```
+
+For a set of a plain (non-Replicated) database, the same two statements work for a whole database (`RESTORE DATABASE appdb AS scratch`) and
+into an empty target (`RESTORE DATABASE appdb`).
 
 - **Restoring again on top appends.** `allow_non_empty_tables = 1` adds the backup's rows to what is there, so a second restore of the
   same backup doubles them (measured). Restore into a database that does not exist, or drop it first.
 - **Materialized views must not fire on restored data, and a view must not write to a live table.** `RESTORE` writes parts,
-  it does not insert, so restored rows are not run through a view (measured: the scratch target held the events counted once).
-  `RESTORE DATABASE a AS b` rewrites a view whose `TO` table is in the same database to point at `b`'s table (measured).
-  A view whose `TO` table is in ANOTHER database keeps pointing at the live one, so any later insert into the restored source
-  table in the scratch database lands in a live table (measured). Restore into a scratch database only the tables a check needs,
-  or `DROP VIEW` such views in the scratch database before anything writes to it.
+  it does not insert, so restored rows are not run through a view (measured). `RESTORE DATABASE a AS b` rewrites a view whose `TO`
+  table is in the same database to point at `b`'s table (measured). A view whose `TO` table is in ANOTHER database keeps pointing at the
+  live one, so any later insert into the restored source table in the scratch database lands in a live table (measured). Restore into a
+  scratch database only the tables a check needs, or `DROP VIEW` such views before anything writes to it.
 - A dictionary restores with its database and answers (measured); one with a `SOURCE` that names a live table reads the live table.
+
+## The object-store users
+
+Both policies are written for the bucket and prefix of a set and were measured on MinIO (`tests/backup-buckets-docker.py`): each action was
+taken away in turn and the run observed.
+
+**The writer** (the chart's Jobs and the ClickHouse server act with this key). The four actions without a note are **required**: remove any
+one and the run fails. It has neither `s3:DeleteObjectVersion` nor `s3:BypassGovernanceRetention`, and never needs them.
+
+```json
+{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": ["arn:aws:s3:::<bucket>"]},
+  {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], "Resource": ["arn:aws:s3:::<bucket>/<prefix>/*"]}
+]}
+```
+
+`s3:DeleteObject` is needed twice over: the chart prunes with it, and ClickHouse removes its own lock file at the end of every BACKUP (on a
+versioned bucket that leaves one delete marker per backup). Measured not needed on the test data: `s3:GetBucketLocation`,
+`s3:ListBucketMultipartUploads`, `s3:AbortMultipartUpload`, `s3:ListMultipartUploadParts`. A store or a large file may still want the multipart ones
+(ClickHouse uploads a part file over 16 MiB in parts: `tests/backup-buckets-docker.py` writes one, and the result is in the pull request);
+add them only if a backup of a large table fails. For the pruning line to report the versions a locked or versioned bucket keeps, add
+`s3:ListBucketVersions` and `s3:GetBucketVersioning` to the bucket statement; without them it says `versions_kept=unknown`.
+
+**The reader** (a restore, here the weekly check's throwaway server): list and read only. Measured: a RESTORE with this key works, and a
+write with it is refused.
+
+```json
+{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Action": ["s3:ListBucket", "s3:GetBucketLocation"], "Resource": ["arn:aws:s3:::<bucket>"]},
+  {"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": ["arn:aws:s3:::<bucket>/<prefix>/*"]}
+]}
+```
+
+The ClickHouse user a person needs for a manual restore on the platform's server is not part of this chart; the weekly check needs none
+on the platform because its restore runs on its own server.
 
 ## The alerts
 
