@@ -37,7 +37,7 @@ TOOL="${RUN_SUITES_TOOL:-$HOME/krateo/cloud-tools/vmctl/vmctl}"
 STATUS="${RUN_SUITES_STATUS:-$HOME/krateo/cloud-tools/STATUS}"
 OWNER="${RUN_SUITES_OWNER:-}"
 GITLEAKS="${GITLEAKS:-gitleaks}"
-GITLEAKS_ALLOW_PATHS="${GITLEAKS_ALLOW_PATHS:-^tests/fixtures/gateway-access-log\\.otlp\\.jsonl\$}"
+GITLEAKS_ALLOW_PATHS="${GITLEAKS_ALLOW_PATHS:-(^|/)tests/fixtures/gateway-access-log\\.otlp\\.jsonl\$}"
 REF=""; RUNNER_REF=HEAD; SIZE=small; HOURS=""; RESULTS=""; STAGE=""; KEEP=0; GO=0
 EXTRAS=(); NAMES=()
 

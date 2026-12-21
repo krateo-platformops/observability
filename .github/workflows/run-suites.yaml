@@ -165,7 +165,8 @@ jobs:
           grep -qx run "$FAKE_TOOL_LOG"; grep -qx -- '--upload' "$FAKE_TOOL_LOG"; grep -qx -- "/tmp/results:$RUNNER_TEMP/back" "$FAKE_TOOL_LOG"
           grep -q 'run-suites.sh --out /tmp/results selftest' "$FAKE_TOOL_LOG"
           # 5. a secret in the upload refuses the run (the key is assembled here so this file holds none)
-          printf '%s\n%s\n%s\n' "-----BEGIN RSA PRIVATE KEY-----" "$(head -c 900 /dev/urandom | base64 -w 64)" "-----END RSA PRIVATE KEY-----" > "$RUNNER_TEMP/planted.pem"
+          dashes="-----"; kind="RSA PRIVATE KEY"
+          printf '%s\n%s\n%s\n' "${dashes}BEGIN ${kind}${dashes}" "$(head -c 900 /dev/urandom | base64 -w 64)" "${dashes}END ${kind}${dashes}" > "$RUNNER_TEMP/planted.pem"
           rm -f "$FAKE_TOOL_LOG"
           set +e; bash hack/run-suites-on-machine.sh --owner o --runner-ref HEAD --extra "$RUNNER_TEMP/planted.pem" --go selftest; rc=$?; set -e
           [ "$rc" -eq 4 ]; [ ! -e "$FAKE_TOOL_LOG" ]
