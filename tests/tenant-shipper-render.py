@@ -219,13 +219,28 @@ def without_pushed_identity(text, undo=True):
 # is the exact multiset of lines the diff may ADD (INTENDED_REMOVED: REMOVE) for that render; nothing else may
 # differ, so any other drift still fails. An entry is the declaration of one change, not a switch: once the base
 # has the change, the diff is empty, the identity holds again, and the entry is dead text to delete. Declared now
-# (0.1.55): the kubeletstats endpoint, by node IP instead of node name, and the pod template's config checksum, which is a
-# hash of the rendered config and so changes with it. Child mode has no kubeletstats: no entry, it must stay byte for byte.
-OLD_SUM, NEW_SUM = ("1d1c5057110411d70eccc50272a0531df98877fd0ecb701117093f35bb91a6e6",
-                    "54ed7165802d74a28070c4287794c94f14159be7cc9d3692d3dca0734d1ca5e1")
+# (0.1.56): the node agent's toleration (the DaemonSet's pod spec only; child mode has none), the audit exporter's ttl
+# 8760h -> 17520h (every config that carries clickhouse/audit: the node agent, the audit collector, the child), and the pod
+# templates' config checksums, which are hashes of the rendered configs and so change with them. The 0.1.55 entry
+# (kubeletstats endpoint) is deleted: the base has it.
+SUMS = {  # label -> [(base checksum line, new checksum line)], one per config the change touches
+    "default values": [("54ed7165802d74a28070c4287794c94f14159be7cc9d3692d3dca0734d1ca5e1", "bb530ae0853a9c439b979ee355abeaf8ac81030e51f55a284c24e4654c02721e")],
+    "auditCollector on": [("54ed7165802d74a28070c4287794c94f14159be7cc9d3692d3dca0734d1ca5e1", "bb530ae0853a9c439b979ee355abeaf8ac81030e51f55a284c24e4654c02721e"),
+                          ("18cee5288fc69d96f7e67a46f32ecbe9124418ddce8332b260c5a41bbe912a3d", "e1cdf1413e33a7e5e2383d96ee841acb7098fdc94be96e2af46180d8d8aa8b92")],
+    "child mode": [("84fd58a43c3e59579bf4b236da66cded5657b478cf4d06e5e2f270f882856eee", "d89b51d1b2bc32d8a5f7adc87cac0c491b56122731556336a337e6b4eb825f6f")],
+}
+TTL_LINES = {"default values": 1, "auditCollector on": 2, "child mode": 1}  # clickhouse/audit exporters rendered
 NODE_AGENT = ("default values", "auditCollector on")
-INTENDED_ADDED = {k: ["        endpoint: ${env:K8S_NODE_IP}:10250", f"        checksum/config: '{NEW_SUM}'"] for k in NODE_AGENT}
-INTENDED_REMOVED = {k: ["        endpoint: ${env:K8S_NODE_NAME}:10250", f"        checksum/config: '{OLD_SUM}'"] for k in NODE_AGENT}
+
+
+def _sum_line(h):
+    # the node agent's checksum is a quoted string; the audit collector's and the child's are not
+    return f"        checksum/config: '{h}'" if h.startswith(("54ed", "bb53", "84fd", "d89b")) else f"        checksum/config: {h}"
+
+
+INTENDED_ADDED = {k: ["        ttl: 17520h"] * TTL_LINES[k] + [_sum_line(n) for _, n in SUMS[k]]
+                  + (["      tolerations:", "        - operator: Exists"] if k in NODE_AGENT else []) for k in SUMS}
+INTENDED_REMOVED = {k: ["        ttl: 8760h"] * TTL_LINES[k] + [_sum_line(o) for o, _ in SUMS[k]] for k in SUMS}
 
 
 def test_identity(root, new, tmp):
