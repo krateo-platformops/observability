@@ -186,7 +186,7 @@ class Lab:
             stmts.append({"Effect": "Allow", "Action": o, "Resource": [f"arn:aws:s3:::{bucket}/{prefix}"]})
         pol = {"Version": "2012-10-17", "Statement": stmts}
         (self.tmp / f"{name}.json").write_text(json.dumps(pol))
-        key, secret = "u" + secrets.token_hex(6), secrets.token_urlsafe(24)
+        key, secret = "u" + secrets.token_hex(6), "s" + secrets.token_hex(16)
         self.mc("admin", "policy", "create", "l", name, f"/host/{name}.json")
         self.mc("admin", "user", "add", "l", key, secret)
         self.mc("admin", "policy", "attach", "l", name, "--user", key)
