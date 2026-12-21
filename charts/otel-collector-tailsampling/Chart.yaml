@@ -85,7 +85,8 @@ type: application
 # the sampler keeps is also sent to the in-cluster export collector (exporter otlp_grpc/export, plaintext OTLP/gRPC, no retry, 2s timeout, a
 # 100-batch queue) from the traces pipeline, after tail_sampling. Unset: the rendered objects are byte-identical to 0.1.23's (the chart
 # label aside).
-version: 0.1.24
+# 0.1.25: the default collector image is the upstream project's own registry address, ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib (same tag, same image), not Docker Hub: anonymous Docker Hub pulls are rate-limited and every node pulls this image. An install that sets image.repository is unaffected.
+version: 0.1.25
 # The collector this chart renders: the upstream chart's own appVersion picks the image tag.
 # Keep equal to otel-collector-daemonset's appVersion, so both tiers run the same build.
 appVersion: "0.158.0"
@@ -106,5 +107,5 @@ sources:
 annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
-    otel/opentelemetry-collector-contrib:0.158.0
+    ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0
   krateo.io/display-name: OTel Trace Tail Sampler

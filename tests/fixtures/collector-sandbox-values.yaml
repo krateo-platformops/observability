@@ -8,6 +8,7 @@
 opentelemetry-collector:
   mode: deployment
   priorityClassName: ""   # no PriorityClass exists outside the node-agent mode (otel-collector-daemonset 0.1.45); the render fails without it
+  tolerations: []         # the node agent's default tolerates every taint; a Deployment must not (0.1.56)
   fullnameOverride: sandbox-collector
   presets:
     logsCollection: {enabled: false}

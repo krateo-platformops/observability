@@ -53,7 +53,7 @@ import urllib.request
 import yaml
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
-COLLECTOR_IMAGE = "otel/opentelemetry-collector-contrib:0.158.0"
+COLLECTOR_IMAGE = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0"
 PID = os.getpid()
 NET = f"dedup-net-{PID}"
 SEVEN = ["otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
@@ -188,7 +188,7 @@ class Env:
                 "clickhouse": {"endpoint": ep, "database": "default", "logs_table_name": "otel_logs", "traces_table_name": "otel_traces",
                                "metrics_table_name": "otel_metrics", "create_schema": True, "ttl": "168h", "timeout": "10s"},
                 "clickhouse/audit": {"endpoint": ep, "database": "default", "logs_table_name": "krateo_audit",
-                                     "create_schema": True, "ttl": "8760h", "timeout": "10s"}},
+                                     "create_schema": True, "ttl": "17520h", "timeout": "10s"}},
             "service": {"pipelines": {
                 "logs": {"receivers": ["otlp"], "exporters": ["clickhouse", "clickhouse/audit"]},
                 "traces": {"receivers": ["otlp"], "exporters": ["clickhouse"]},

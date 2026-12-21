@@ -85,7 +85,7 @@ render itself checks everything the schema cannot (below).
 | `networkPolicy.egress` | list of objects | `[]` | Where the collector may connect besides DNS. |
 | `networkPolicy.egress[].cidr` | string | none | An address block. |
 | `networkPolicy.egress[].ports` | list of integers | none | TCP ports; non-empty. |
-| `image.repository` / `image.tag` / `image.pullPolicy` | string | contrib image / chart `appVersion` / `IfNotPresent` | The collector image (`otel/opentelemetry-collector-contrib`, the same version as the other collector charts). |
+| `image.repository` / `image.tag` / `image.pullPolicy` | string | contrib image / chart `appVersion` / `IfNotPresent` | The collector image (`ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib`, the same version as the other collector charts). |
 | `replicaCount` | integer | `1` | |
 | `resources`, `podSecurityContext`, `securityContext`, `imagePullSecrets`, `nodeSelector`, `tolerations`, `affinity`, `podAnnotations`, `priorityClassName` | as in Kubernetes | see `values.yaml` | The pod. The defaults run as user 10001 with a read-only root filesystem and no capabilities. |
 | `global` | object | `{}` | Accepted for the platform's injected block; not read. |

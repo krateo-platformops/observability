@@ -136,7 +136,9 @@ only when the adapter has not set them; a gRPC exporter uses `:4317`. The collec
 **Required runner value: `opentelemetry-collector.priorityClassName: ""`.** Since otel-collector-daemonset 0.1.45 (0.1.44 is retracted) the chart
 defaults that value to the node agent's PriorityClass `krateo-node-agent`, which exists only in daemonset mode; any
 `mode: deployment` install (this collector, a vcluster child) must set it to the empty string or the render fails
-naming it. `tests/fixtures/collector-sandbox-values.yaml` sets it.
+naming it. `tests/fixtures/collector-sandbox-values.yaml` sets it. Since 0.1.56 the same install must also set
+`opentelemetry-collector.tolerations: []` (the node agent's default tolerates every taint, which a Deployment must not;
+the render fails otherwise); the same fixture sets it.
 
 **Required runner values, since otel-collector-daemonset 0.1.48: `opentelemetry-collector.presets.kubernetesAttributes.enabled: false`
 and `opentelemetry-collector.clusterRole.create: false`.** The upstream chart renders a ClusterRole and a ClusterRoleBinding named after

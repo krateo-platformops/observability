@@ -57,6 +57,16 @@ character, a missing value. These refuse the combinations.
 {{- end }}
 {{- end }}
 {{- end }}
+{{- if .Values.hostAgent.enabled }}
+{{- $subTol := index .Values "opentelemetry-collector" }}
+{{- if eq $subTol.mode "deployment" }}
+{{- range $t := ($subTol.tolerations | default list) }}
+{{- if and (eq (default "" $t.operator) "Exists") (not $t.key) }}
+{{- fail "opentelemetry-collector.mode is deployment (child mode) and opentelemetry-collector.tolerations has an Exists toleration with no key, the node agent's default. A Deployment that tolerates every taint is not evicted from a dead node and lands on nodes reserved for other work. Set opentelemetry-collector.tolerations to [] (keyed tolerations stay allowed)." }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- if and .Values.hostAgent.enabled .Values.namespaceOverride }}
 {{- $sub := index .Values "opentelemetry-collector" }}
 {{- $subNs := default .Release.Namespace (default "" $sub.namespaceOverride) }}
