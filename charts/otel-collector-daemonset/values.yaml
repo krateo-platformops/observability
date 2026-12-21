@@ -574,8 +574,8 @@ opentelemetry-collector:
       # remember a ScopeName predicate or it reports 2,493 "audit records" when there are 10,
       # and installer#415's userAccessFilter matches ZERO rows in whichever population it was
       # not written for while still returning a result (on an audit view that fails toward
-      # disclosure); (b) krateo_audit carries a TTL of 730 DAYS against otel_logs' 7, so the access
-      # logs were being retained 52x longer than the pod logs they belong with.
+      # disclosure); (b) krateo_audit is kept far longer than otel_logs (the audit table's ttl against
+      # the pod logs' 7 days), so the access logs were being retained many times longer than the pod logs they belong with.
       # WHY TWO FILTERS AND A THIRD PIPELINE, not one filter: dropping the gateway records
       # would lose them, and they are useful -- they are the only per-request record of the LLM
       # and MCP hops. A receiver feeds every pipeline that NAMES it, so otlp fans out to both

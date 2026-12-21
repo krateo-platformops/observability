@@ -40,9 +40,9 @@
             "additionalProperties": false,
             "properties": {
               "key": {"type": "string"},
-              "operator": {"type": "string", "enum": ["Exists", "Equal"]},
+              "operator": {"type": "string", "description": "Exists or Equal today; not an enum here, the API server validates it and newer clusters accept more."},
               "value": {"type": "string"},
-              "effect": {"type": "string", "enum": ["NoSchedule", "PreferNoSchedule", "NoExecute"]},
+              "effect": {"type": "string", "description": "NoSchedule, PreferNoSchedule or NoExecute today; not an enum here, the API server validates it."},
               "tolerationSeconds": {"type": "integer"}
             }
           }

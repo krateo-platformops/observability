@@ -69,8 +69,11 @@ def test_tolerations(root):
     check(r.returncode == 0 and pod_tols(docs) == [want], f"tolerations: an override replaces the default whole ({pod_tols(docs)})")
     r, docs = render(root, "--set-json", "opentelemetry-collector.tolerations=[]")
     check(r.returncode == 0 and pod_tols(docs) == [None], f"tolerations: [] removes them ({pod_tols(docs)})")
-    r, _ = render(root, "--set-json", 'opentelemetry-collector.tolerations=[{"operator":"Bogus"}]')
-    check(r.returncode != 0, "tolerations: the schema refuses an unknown operator")
+    r, docs = render(root, "--set-json", 'opentelemetry-collector.tolerations=[{"key":"k","operator":"Gt","value":"1","effect":"NoSchedule"}]')
+    check(r.returncode == 0 and pod_tols(docs)[0][0]["operator"] == "Gt",
+          "tolerations: the schema does not enumerate operators (the API server validates them; a newer cluster accepts more)")
+    r, _ = render(root, "--set-json", 'opentelemetry-collector.tolerations=[{"operator":5}]')
+    check(r.returncode != 0, "tolerations: the schema still refuses a non-string operator")
 
     r, docs = render(root, "--set", "auditCollector.enabled=true")
     check(r.returncode == 0 and pod_tols(docs, "Deployment", "audit") and all(t is None for t in pod_tols(docs, "Deployment", "audit")),
