@@ -433,7 +433,7 @@ TIME_BIN=""   # set after the install: GNU time comes from the apt package of th
 run_suite() { # runs in a background subshell; writes $dir/result as "rc seconds rss_kb"
   local name="$1" class="$2" limit="$3" group="$4" cmd="$5"
   local dir="$WORK/suites/$name" start rc=0 rss=""
-  rm -rf "$dir"; mkdir -p "$dir/tmp" "$dir/tree"
+  $SUDO rm -rf "$dir"; mkdir -p "$dir/tmp" "$dir/tree"
   start="$(date +%s)"
   {
     echo "== suite $name ($class, limit ${limit}s) started $(date -u +%FT%TZ)"
@@ -458,6 +458,8 @@ run_suite() { # runs in a background subshell; writes $dir/result as "rc seconds
     if [ -n "$group" ] && [ "$class" = kind ]; then kind delete cluster --name "$group" >>"$dir/log" 2>&1 || true; fi
     [ -r "$dir/rss" ] && rss="$(tail -1 "$dir/rss" | tr -dc 0-9)"
   fi
+  # the tree copy and the scratch directory can hold root-owned files from the suite's containers; only the log is kept
+  $SUDO rm -rf "$dir/tree" "$dir/tmp" 2>/dev/null || true
   echo "$rc $(( $(date +%s) - start )) ${rss:-0}" >"$dir/result.tmp"
   mv "$dir/result.tmp" "$dir/result"
 }
@@ -690,7 +692,8 @@ if [ "$DRY" -eq 1 ]; then
 fi
 
 mkdir -p "$OUT" "$WORK"
-rm -rf "$WORK/suites"; mkdir -p "$WORK/suites"
+# files a suite's containers made as root are removed with sudo: an earlier run on this machine may have left some
+$SUDO rm -rf "$WORK/suites"; mkdir -p "$WORK/suites"
 rm -f "$OUT"/summary.* "$OUT"/versions.txt "$OUT"/leftovers.txt
 if [ "$DO_INSTALL" -eq 1 ]; then install_tools; fi
 setup_env
