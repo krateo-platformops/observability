@@ -537,8 +537,84 @@ def test_url_masking(root):
         shutil.rmtree(work, ignore_errors=True)
 
 
+# ------------------------------------------------------------------------- CPU cost of the masking --
+def bench_masking(root, records=200_000, per_post=1000, repeats=3):
+    """CPU seconds the collector spends (its own otelcol_process_cpu_seconds) on `records` log records through otlp -> the chart's
+    `transform` -> nop, with and without the URL-masking statements, interleaved so machine noise lands on both. Two loads: pod-log
+    lines of a few hundred bytes of which 3% quote a URL (query string, no credential), and the worst case, every line quoting one
+    with credentials. Run: ONLY=bench python3 tests/otlp-log-routing-docker.py. Not part of CI."""
+    print("--- CPU cost of the URL-credential statements")
+    relay, image = render(root, False)
+    line = ('{"level":"info","ts":"2026-12-21T10:00:00.123Z","logger":"controller.composition","msg":"reconcile finished",'
+            '"namespace":"tenant-a","name":"web-%d","generation":7,"durationMs":%d,"requeueAfter":"30s","result":"ok"}')
+    url = ('{"level":"error","ts":"2026-12-21T10:00:00.123Z","logger":"client","msg":"Get \\"https://svc:%s@api.example.com/v1/items?page=%d&access_token=%s&sort=asc\\": '
+           'dial tcp 10.0.0.%d:443: i/o timeout","attempt":%d}')
+    secret = secrets.token_hex(12)
+
+    def batch(mix, n0):
+        recs = []
+        for k in range(per_post):
+            i = n0 + k
+            body = (url % (secret, i, secret, i % 250, i % 7)) if (mix == "all" or (mix == "3pct" and i % 33 == 0)) else (line % (i, i % 900))
+            recs.append({"timeUnixNano": now_ns(), "severityNumber": 9, "body": s(body), "attributes": [kv("logger", "controller")]})
+        return {"resourceLogs": [{"resource": {"attributes": [kv("service.name", "bench")]}, "scopeLogs": [{"scope": {"name": "b"}, "logRecords": recs}]}]}
+
+    def cpu(port):
+        text = urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5).read().decode()
+        for l in text.splitlines():
+            if l.startswith(("otelcol_process_cpu_seconds ", "otelcol_process_cpu_seconds{")):
+                return float(l.split()[-1])
+        raise SystemExit("no otelcol_process_cpu_seconds in the collector's metrics")
+
+    def one(drop, mix):
+        tr = copy.deepcopy(relay["processors"]["transform"])
+        if drop:
+            tr["log_statements"][0]["statements"] = [x for x in tr["log_statements"][0]["statements"] if "REDACTED>" not in x]
+        ports = []
+        for _ in range(2):
+            s_ = socket.socket(); s_.bind(("127.0.0.1", 0)); ports.append(s_.getsockname()[1]); s_.close()
+        cfg = {"receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}}, "processors": {"transform": tr}, "exporters": {"nop": {}},
+               "service": {"telemetry": {"metrics": {"level": "normal", "readers": [{"pull": {"exporter": {"prometheus": {"host": "0.0.0.0", "port": 8888}}}}]}},
+                           "pipelines": {"logs": {"receivers": ["otlp"], "processors": ["transform"], "exporters": ["nop"]}}}}
+        work = pathlib.Path(tempfile.mkdtemp(prefix="bench-")); os.chmod(work, 0o755)
+        (work / "otel.yaml").write_text(yaml.safe_dump(cfg)); os.chmod(work / "otel.yaml", 0o644)
+        name = "maskbench-" + uuid.uuid4().hex[:6]
+        try:
+            sh("docker", "run", "-d", "--name", name, "--cpus=2", "-p", f"127.0.0.1:{ports[0]}:4318", "-p", f"127.0.0.1:{ports[1]}:8888",
+               "-v", f"{work}:/cfg:ro", image, "--config=/cfg/otel.yaml")
+            for _ in range(120):
+                try:
+                    cpu(ports[1]); break
+                except OSError:
+                    time.sleep(0.5)
+            ip = f"127.0.0.1:{ports[0]}"
+            for n in range(20):  # warm-up: JIT-free, but the regexps compile and the heap settles
+                post(ip, batch(mix, n * per_post))
+            time.sleep(2)
+            c0 = cpu(ports[1])
+            for n in range(records // per_post):
+                post(ip, batch(mix, n * per_post))
+            time.sleep(2)
+            return cpu(ports[1]) - c0
+        finally:
+            sh("docker", "rm", "-f", name, check=False)
+            shutil.rmtree(work, ignore_errors=True)
+
+    for mix in ("3pct", "all"):
+        res = {"before": [], "after": []}
+        for _ in range(repeats):
+            for tag, drop in (("before", True), ("after", False)):
+                res[tag].append(one(drop, mix))
+        b, a = sorted(res["before"])[len(res["before"]) // 2], sorted(res["after"])[len(res["after"]) // 2]
+        print(f"BENCH {mix}: {records} records; collector CPU seconds, median of {repeats}: before {b:.2f} (runs {[round(x, 2) for x in res['before']]}), "
+              f"after {a:.2f} (runs {[round(x, 2) for x in res['after']]}); +{(a / b - 1) * 100:.1f}%  (+{(a - b) / records * 1e6:.2f} us per record)")
+
+
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+    if os.environ.get("ONLY") == "bench":
+        bench_masking(root)
+        sys.exit(0)
     if os.environ.get("ONLY") == "masking":  # the URL-credential suite alone (used for mutation checks)
         test_url_masking(root)
         print(f"\n{len(FAILS)} failed")
