@@ -336,8 +336,7 @@ def main():
         export = {"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": f"krateo-otel-export.{NS}.svc:4317", "auditEndpoint": f"krateo-otel-export.{NS}.svc:4319"}}}}
         agent_values = {"opentelemetry-collector": {"config": {
             **export["opentelemetry-collector"]["config"],
-            "extraOtlpLogSources": [{"serviceName": "krateo-llm-relay", "scopeName": "krateo.llm.relay"}],
-            "receivers": {"kubeletstats": {"endpoint": "${env:K8S_NODE_IP}:10250"}}}}}
+            "extraOtlpLogSources": [{"serviceName": "krateo-llm-relay", "scopeName": "krateo.llm.relay"}]}}}
         (WORK / "agent.yaml").write_text(yaml.safe_dump(agent_values))
         (WORK / "ts.yaml").write_text(yaml.safe_dump({"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": f"krateo-otel-export.{NS}.svc:4317"}}}}))
         helm("install", TS_REL, str(root / "charts/otel-collector-tailsampling"), "-f", str(WORK / "ts.yaml"))

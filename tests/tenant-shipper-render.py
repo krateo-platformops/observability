@@ -219,16 +219,13 @@ def without_pushed_identity(text, undo=True):
 # is the exact multiset of lines the diff may ADD (INTENDED_REMOVED: REMOVE) for that render; nothing else may
 # differ, so any other drift still fails. An entry is the declaration of one change, not a switch: once the base
 # has the change, the diff is empty, the identity holds again, and the entry is dead text to delete. Declared now
-# (0.1.53): the two span_metrics dimensions krateo.navigation.type and krateo.page.incomplete, and the pod
-# template's config checksum, which is a hash of the rendered config and so changes with it (one value per render).
-DIMS = ["        - name: krateo.navigation.type", "        - name: krateo.page.incomplete"]
-CHECKSUMS = {  # label: (base checksum line, new checksum line)
-    "default values": ("aaeef8887c69406ee33140679aaf05e06f319698dcf1530fba6bb990ac67c2d5", "36c8c63b7b4d3f696cd4f55ab25d5a238b1b2337bd04c5db0f7269b628f05151"),
-    "auditCollector on": ("aaeef8887c69406ee33140679aaf05e06f319698dcf1530fba6bb990ac67c2d5", "36c8c63b7b4d3f696cd4f55ab25d5a238b1b2337bd04c5db0f7269b628f05151"),
-    "child mode": ("2ba608841ca9ece12faf37df5733499268b9cfce0a3052fd73636d9add23fefb", "84fd58a43c3e59579bf4b236da66cded5657b478cf4d06e5e2f270f882856eee"),
-}
-INTENDED_ADDED = {k: DIMS + [f"        checksum/config: '{n}'"] for k, (o, n) in CHECKSUMS.items()}
-INTENDED_REMOVED = {k: [f"        checksum/config: '{o}'"] for k, (o, n) in CHECKSUMS.items()}
+# (0.1.55): the kubeletstats endpoint, by node IP instead of node name, and the pod template's config checksum, which is a
+# hash of the rendered config and so changes with it. Child mode has no kubeletstats: no entry, it must stay byte for byte.
+OLD_SUM, NEW_SUM = ("1d1c5057110411d70eccc50272a0531df98877fd0ecb701117093f35bb91a6e6",
+                    "54ed7165802d74a28070c4287794c94f14159be7cc9d3692d3dca0734d1ca5e1")
+NODE_AGENT = ("default values", "auditCollector on")
+INTENDED_ADDED = {k: ["        endpoint: ${env:K8S_NODE_IP}:10250", f"        checksum/config: '{NEW_SUM}'"] for k in NODE_AGENT}
+INTENDED_REMOVED = {k: ["        endpoint: ${env:K8S_NODE_NAME}:10250", f"        checksum/config: '{OLD_SUM}'"] for k in NODE_AGENT}
 
 
 def test_identity(root, new, tmp):

@@ -481,7 +481,8 @@ either.
 3. ${env:K8S_NODE_NAME} is set only by the daemonset's presets, so a Deployment has none: a
    kubernetes_sd_configs selector `field: spec.nodeName=${env:K8S_NODE_NAME}` is removed from every
    prometheus receiver (it scoped each agent to the pods on its own node; one collector serves the
-   whole child), and the render fails if a reference to it is still left. upstream's k8sattributes
+   whole child), and the render fails if a reference to it, or to ${env:K8S_NODE_IP} (the kubeletstats endpoint, whose receiver is removed
+   above), is still left. upstream's k8sattributes
    preset adds its own node filter only in daemonset mode, so none is pruned here.
 4. A pipeline `logs/otlp-pods` is added. In the daemonset, filelog already collects every pod's
    stdout, which is why logs/gateway keeps only the gateway's access log and a producer's other
@@ -533,8 +534,8 @@ clickhouse/audit exporter, which is what creates krateo_audit in the child.
 {{- $_ := set $cfg "processors" $processors }}
 {{- $_ := set $pipelines "logs/otlp-pods" (dict "receivers" (list "otlp") "processors" (list "memory_limiter" "filter/otlp-pods" "k8sattributes" "transform" "batch") "exporters" (list "clickhouse")) }}
 {{- $out := toYaml $cfg }}
-{{- if regexMatch "\\$\\{env:K8S_NODE_NAME\\}" $out }}
-{{- fail "child mode: the collector config still references ${env:K8S_NODE_NAME}, which only the daemonset sets. Remove the reference (a node-scoped selector or endpoint) from the values." }}
+{{- if regexMatch "\\$\\{env:K8S_NODE_(NAME|IP)\\}" $out }}
+{{- fail "child mode: the collector config still references ${env:K8S_NODE_NAME} or ${env:K8S_NODE_IP}, which only the daemonset sets. Remove the reference (a node-scoped selector or endpoint) from the values." }}
 {{- end }}
 {{- $out }}
 {{- end }}

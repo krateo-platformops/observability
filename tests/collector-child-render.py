@@ -16,7 +16,7 @@ Checked, on the child render:
   3. the collector config has the otlp receiver on 4317 and 4318, pipeline logs/audit feeding exporter
      clickhouse/audit (table krateo_audit), the redaction `transform` on every log pipeline, and
      no filelog, hostmetrics or kubeletstats receiver, no pipeline without a receiver, no pipeline
-     naming an undeclared receiver, no ${env:K8S_NODE_NAME}, and no node filter on k8sattributes;
+     naming an undeclared receiver, no ${env:K8S_NODE_NAME} or ${env:K8S_NODE_IP}, and no node filter on k8sattributes;
   4. the <release>-local Service selects the Deployment's pods (every selector label is a label of
      the pod template) and has internalTrafficPolicy Cluster; the ClusterRole has no nodes/proxy;
   5. with auditCollector on, its Deployment is also free of all of the above (a second pod spec).
@@ -145,7 +145,8 @@ def test_child(root):
     named = {r for p in pipes.values() for r in p["receivers"]}
     check(named <= set(rec) | set(cfg.get("connectors") or {}), "child: every receiver a pipeline names is declared")
     check(set(rec) <= named, f"child: every declared receiver is named by a pipeline (unused: {sorted(set(rec) - named)})")
-    check("${env:K8S_NODE_NAME}" not in raw, "child: no ${env:K8S_NODE_NAME} anywhere in the collector config")
+    for var in ("${env:K8S_NODE_NAME}", "${env:K8S_NODE_IP}"):
+        check(var not in raw, f"child: no {var} anywhere in the collector config")
     check("node_from_env_var" not in raw, "child: no node filter on k8sattributes")
     check(cfg["exporters"].get("clickhouse/audit", {}).get("logs_table_name") == "krateo_audit",
           "child: exporter clickhouse/audit writes krateo_audit")
@@ -204,6 +205,10 @@ def test_refusals(root):
         check(ok, f"refused: mode deployment with {label} fails to render, naming {', '.join(names)}"
                   f"{'' if ok else ' (rc=%d: %s)' % (r.returncode, (err.strip().splitlines() or ['no stderr'])[0][:160])}")
     check(refused == len(cases), f"refusal fixtures: {refused} of {len(cases)} refused")
+    # A reference to the node left in the values is refused too: a Deployment has neither variable.
+    for var in ("K8S_NODE_NAME", "K8S_NODE_IP"):
+        r = helm_template(root, "-f", str(root / CHILD), "--set", f"opentelemetry-collector.config.receivers.otlp.protocols.grpc.endpoint=${{env:{var}}}:4317")
+        check(r.returncode != 0 and "child mode: the collector config still references" in r.stderr, f"refused: a receiver endpoint on {var} in child mode")
     # The positive control: with all three off the same chart renders, so the refusals above are
     # about the presets and not about something else in the command line.
     check(helm_template(root, "-f", str(root / CHILD)).returncode == 0, "control: the same values with the presets off render")
@@ -228,6 +233,9 @@ def test_daemonset(root):
     cm = next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))
     cfg, raw = yaml.safe_load(cm["data"]["relay"]), cm["data"]["relay"]
     check({"filelog", "hostmetrics", "kubeletstats"} <= set(cfg["receivers"]), "daemonset: filelog, hostmetrics and kubeletstats are declared")
+    env = {e["name"]: ((e.get("valueFrom") or {}).get("fieldRef") or {}).get("fieldPath") for c in spec["containers"] for e in c.get("env") or []}
+    check(cfg["receivers"]["kubeletstats"]["endpoint"] == "${env:K8S_NODE_IP}:10250" and env.get("K8S_NODE_IP") == "status.hostIP",
+          "daemonset: kubeletstats reaches the kubelet by the node's IP, and the pod has it from the downward API")
     check("logs" in cfg["service"]["pipelines"], "daemonset: the filelog pipeline is there")
     check("logs/otlp-pods" not in cfg["service"]["pipelines"] and "filter/otlp-pods" not in cfg["processors"],
           "daemonset: none of the child-only entries")
