@@ -228,6 +228,13 @@ def off_by_default(base):
         # DECLARED changes (0.1.56), each read back in the new render only and only against a branch point that lacks it. (1) the audit
         # exporter's ttl, 17520h for 8760h: every one of the new render's must be matched by one of the base's. (2) the node agent's
         # toleration, one per DaemonSet pod spec (the agent, the tenant shipper), which the base does not have; child mode has none.
+        # (3) the collector image's registry (0.1.56): the upstream project's GHCR address for Docker Hub's, same name and tag. Every
+        # occurrence in the new render must pair with one in the base's, and neither render may hold the other's spelling.
+        hub, ghcr = "otel/opentelemetry-collector-contrib:", "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:"
+        if hub in old.stdout and ghcr in new.stdout:
+            check(new.stdout.count(ghcr) == old.stdout.count(hub) and hub not in new.stdout.replace(ghcr, "") and ghcr not in old.stdout,
+                  f"{chart} [{name}]: every collector image moved from Docker Hub to the upstream GHCR address, same tag")
+            new = types.SimpleNamespace(stdout=new.stdout.replace(ghcr, hub), stderr=new.stderr, returncode=new.returncode)
         old_ttl, new_ttl = "ttl: 8760h", "ttl: 17520h"
         if old_ttl in old.stdout and new_ttl in new.stdout:
             check(new.stdout.count(new_ttl) == old.stdout.count(old_ttl) and old_ttl not in new.stdout and new_ttl not in old.stdout,

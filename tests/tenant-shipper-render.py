@@ -221,7 +221,7 @@ def without_pushed_identity(text, undo=True):
 # has the change, the diff is empty, the identity holds again, and the entry is dead text to delete. Declared now
 # (0.1.56): the node agent's toleration (the DaemonSet's pod spec only; child mode has none), the audit exporter's ttl
 # 8760h -> 17520h (every config that carries clickhouse/audit: the node agent, the audit collector, the child), and the pod
-# templates' config checksums, which are hashes of the rendered configs and so change with them. The 0.1.55 entry
+# templates' config checksums, the collector image's registry (0.1.56), which are hashes of the rendered configs and so change with them. The 0.1.55 entry
 # (kubeletstats endpoint) is deleted: the base has it.
 SUMS = {  # label -> [(base checksum line, new checksum line)], one per config the change touches
     "default values": [("54ed7165802d74a28070c4287794c94f14159be7cc9d3692d3dca0734d1ca5e1", "bb530ae0853a9c439b979ee355abeaf8ac81030e51f55a284c24e4654c02721e")],
@@ -240,9 +240,13 @@ def _sum_line(h):
 
 AUDIT_SUMS = {"18cee5288fc69d96f7e67a46f32ecbe9124418ddce8332b260c5a41bbe912a3d", "e1cdf1413e33a7e5e2383d96ee841acb7098fdc94be96e2af46180d8d8aa8b92"}
 
-INTENDED_ADDED = {k: ["        ttl: 17520h"] * TTL_LINES[k] + [_sum_line(n) for _, n in SUMS[k]]
+IMG_OLD = '          image: "otel/opentelemetry-collector-contrib:0.158.0"'
+IMG_NEW = '          image: "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0"'
+# the collector image moved from Docker Hub to the upstream registry on GHCR (same tag): one line per container that runs it
+IMG_LINES = {"default values": 1, "auditCollector on": 2, "child mode": 1}
+INTENDED_ADDED = {k: ["        ttl: 17520h"] * TTL_LINES[k] + [IMG_NEW] * IMG_LINES[k] + [_sum_line(n) for _, n in SUMS[k]]
                   + (["      tolerations:", "        - operator: Exists"] if k in NODE_AGENT else []) for k in SUMS}
-INTENDED_REMOVED = {k: ["        ttl: 8760h"] * TTL_LINES[k] + [_sum_line(o) for o, _ in SUMS[k]] for k in SUMS}
+INTENDED_REMOVED = {k: ["        ttl: 8760h"] * TTL_LINES[k] + [IMG_OLD] * IMG_LINES[k] + [_sum_line(o) for o, _ in SUMS[k]] for k in SUMS}
 
 
 def test_identity(root, new, tmp):
