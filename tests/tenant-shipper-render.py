@@ -234,9 +234,11 @@ NODE_AGENT = ("default values", "auditCollector on")
 
 
 def _sum_line(h):
-    # the node agent's checksum is a quoted string; the audit collector's and the child's are not
-    return f"        checksum/config: '{h}'" if h.startswith(("54ed", "bb53", "84fd", "d89b")) else f"        checksum/config: {h}"
+    # the audit collector's checksum is an unquoted string; every other pod template's is quoted
+    return f"        checksum/config: {h}" if h in AUDIT_SUMS else f"        checksum/config: '{h}'"
 
+
+AUDIT_SUMS = {"18cee5288fc69d96f7e67a46f32ecbe9124418ddce8332b260c5a41bbe912a3d", "e1cdf1413e33a7e5e2383d96ee841acb7098fdc94be96e2af46180d8d8aa8b92"}
 
 INTENDED_ADDED = {k: ["        ttl: 17520h"] * TTL_LINES[k] + [_sum_line(n) for _, n in SUMS[k]]
                   + (["      tolerations:", "        - operator: Exists"] if k in NODE_AGENT else []) for k in SUMS}
