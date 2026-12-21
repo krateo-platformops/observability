@@ -1014,6 +1014,35 @@ def twins_extra(ch, db, stmts, variant):
                 check(ok, f"[{variant}] {lab}: MAINTENANCE {twin} over [{rng['start']}, {rng['end']}) returns what {orig} returns ({len(a)} rows, columns {cols}), plus 0 excluded")
                 if not ok:
                     print("   original", a, "\n   twin", b)
+    # --- the contract the portal relies on: the original's columns first, in its order and names, then the added ones; the added times are 0 (never NULL)
+    # with no window and take the same value on every row of a statement (they depend only on the windows and [start, end))
+    EXTRA_COLS = {"4": ["window_seconds", "maintenance_seconds"], "5": ["window_seconds", "maintenance_seconds"],
+                  "6": ["window_seconds", "maintenance_seconds", "maintenance_not_applied_seconds"]}
+    for lab, rows_, ru in (("no window", [], clean), ("a window and a rollup", ROWS + EXTRA, ru_rows(T(12)))):
+        ch.q("TRUNCATE TABLE krateo_maintenance_windows", db)
+        insert_windows(ch, db, rows_)
+        ch.q("TRUNCATE TABLE krateo_slo_daily", db)
+        insert_ru(ru)
+        for twin, orig, rngs in (("4", "sli1", [BIG]), ("5", "burn", BURN_RANGES), ("6", "30d-1", [RNG30, R_TODAY])):
+            for rng in rngs:
+                a = ch.q(stmts[orig], db, **rng)
+                b = ch.q(stmts[twin], db, **rng)
+                if not a or not b:
+                    continue
+                oc, tc = list(a[0]), list(b[0])
+                check(tc == oc + EXTRA_COLS[twin], f"[{variant}] {lab}: MAINTENANCE {twin} has the columns of {orig} in its order, then {EXTRA_COLS[twin]} ({tc})")
+                for c in EXTRA_COLS[twin]:
+                    vals = {r[c] for r in b}
+                    check(len(vals) == 1 and None not in vals and (lab != "no window" or c == "window_seconds" or vals == {0}),
+                          f"[{variant}] {lab}: MAINTENANCE {twin} {c} is one value on every row ({len(b)} rows), never NULL, and 0 with no window ({sorted(map(str, vals))})")
+    # a window that does not touch the range: the times are 0, not NULL
+    ch.q("TRUNCATE TABLE krateo_maintenance_windows", db)
+    insert_windows(ch, db, [("w-far", "ufar", T(1, day=-300), T(2, day=-300), 0, 0, T(3, day=-300))])
+    for twin, rngs in (("4", [BIG]), ("5", BURN_RANGES), ("6", [RNG30])):
+        for rng in rngs:
+            for r in ch.q(stmts[twin], db, **rng):
+                check(r["maintenance_seconds"] == 0 and r.get("maintenance_not_applied_seconds", 0) == 0,
+                      f"[{variant}] a window outside the range: MAINTENANCE {twin} times are 0, not NULL")
     # --- no row at all: no row, as the original
     ch.q("TRUNCATE TABLE krateo_slo_daily", db)
     check(ch.q(stmts["6"], db, **RNG30) == [] and ch.q(stmts["30d-1"], db, **RNG30) == [], f"[{variant}] no rollup row: MAINTENANCE 6 returns no row, as 30d-1")
