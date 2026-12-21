@@ -3,7 +3,7 @@
 
 showback runs its schema migration at startup (Store.Migrate) as showback_app. A release that needs a privilege the chart's one grants
 statement lacks does not migrate and crash-loops (0.13.2 needed ALTER MODIFY ORDER BY and ALTER VIEW MODIFY QUERY; found on a cluster).
-This test is the gate for that: for any pair of showback release tags,
+This test is the gate for that: for any pair of showback release tags (or full commit SHAs, for a candidate before its tag),
   1. ClickHouse (the image the chart pins) is started with an `admin` user and no `default`;
   2. release FROM's own Store.Migrate builds its schema as admin, and a few usage rows are inserted;
   3. showback_app is created with EXACTLY the statement tests/fixtures/clickhouse-users-grants.json holds for it (the statement the
@@ -78,8 +78,10 @@ def main():
     root = pathlib.Path(a.root).resolve()
     cfg = dict(re.findall(r"^(from|to):\s*(\S+)\s*$", (root / "tests/showback-migration.txt").read_text(), re.M))
     frm, to = a.frm or cfg.get("from"), a.to or cfg.get("to")
-    if not frm or not to or not re.fullmatch(r"v?\d+\.\d+\.\d+", frm) or not re.fullmatch(r"v?\d+\.\d+\.\d+", to):
-        sys.exit(f"need two release tags (from {frm!r}, to {to!r})")
+    # A release tag, or a full 40-hex commit (a candidate before its tag: the gate runs on the exact commit that will be tagged).
+    ref_ok = lambda x: bool(x) and (re.fullmatch(r"v?\d+\.\d+\.\d+", x) or re.fullmatch(r"[0-9a-f]{40}", x))
+    if not ref_ok(frm) or not ref_ok(to):
+        sys.exit(f"need two release tags or full commit SHAs (from {frm!r}, to {to!r})")
     stmt = a.statement or json.loads((root / "tests/fixtures/clickhouse-users-grants.json").read_text())["rendered"]["showback_app"][0]["query"]
     if not stmt.startswith("GRANT ") or " TO " in stmt:
         sys.exit("the statement must be one GRANT without TO")
@@ -101,7 +103,7 @@ def main():
                     sys.exit(f"clone failed: {r.stderr[-300:]}")
             r = run(["git", "-C", str(tmp / "src"), "worktree", "add", "-q", str(wt), tag])
             if r.returncode:
-                sys.exit(f"no tag {tag} in {a.repo}: {r.stderr[-300:]}")
+                sys.exit(f"no tag or commit {tag} in {a.repo}: {r.stderr[-300:]}")
             (wt / "internal/store/zz_gate_test.go").write_text(GO_TEST)
         r = run(["docker", "run", "-d", "--name", name, "-p", "127.0.0.1::9000", "-v", f"{users}:/etc/clickhouse-server/users.d:ro", IMAGE])
         if r.returncode:

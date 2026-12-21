@@ -37,11 +37,11 @@ on:
   workflow_dispatch:
     inputs:
       showback_from:
-        description: "showback release whose schema the migration starts from (empty: tests/showback-migration.txt)"
+        description: "showback release tag or full commit SHA whose schema the migration starts from (empty: tests/showback-migration.txt)"
         type: string
         default: ""
       showback_to:
-        description: "showback release whose startup migration runs (empty: tests/showback-migration.txt)"
+        description: "showback release tag or full commit SHA whose startup migration runs (empty: tests/showback-migration.txt)"
         type: string
         default: ""
   workflow_call:
@@ -51,11 +51,11 @@ on:
         type: string
         default: ""
       showback_from:
-        description: "showback release whose schema the migration starts from (empty: tests/showback-migration.txt)"
+        description: "showback release tag or full commit SHA whose schema the migration starts from (empty: tests/showback-migration.txt)"
         type: string
         default: ""
       showback_to:
-        description: "showback release whose startup migration runs (empty: tests/showback-migration.txt)"
+        description: "showback release tag or full commit SHA whose startup migration runs (empty: tests/showback-migration.txt)"
         type: string
         default: ""
 
