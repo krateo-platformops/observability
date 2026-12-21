@@ -70,25 +70,61 @@
             "enabled": {
               "type": "boolean"
             },
-            "storeKind": {
-              "type": "string",
-              "enum": [
-                "ClusterSecretStore",
-                "SecretStore"
-              ]
-            },
-            "storeName": {
-              "type": "string"
+            "storeRef": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "ClusterSecretStore",
+                    "SecretStore"
+                  ]
+                }
+              }
             },
             "refreshInterval": {
               "type": "string",
               "pattern": "^[1-9][0-9]*(s|m|h)$"
             },
-            "accessKeyIdRemoteKey": {
-              "type": "string"
+            "accessKeyId": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "remoteRef": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "key": {
+                      "type": "string"
+                    },
+                    "property": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
             },
-            "secretAccessKeyRemoteKey": {
-              "type": "string"
+            "secretAccessKey": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "remoteRef": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "key": {
+                      "type": "string"
+                    },
+                    "property": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
             }
           }
         }
@@ -235,25 +271,61 @@
                   "enabled": {
                     "type": "boolean"
                   },
-                  "storeKind": {
-                    "type": "string",
-                    "enum": [
-                      "ClusterSecretStore",
-                      "SecretStore"
-                    ]
-                  },
-                  "storeName": {
-                    "type": "string"
+                  "storeRef": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "ClusterSecretStore",
+                          "SecretStore"
+                        ]
+                      }
+                    }
                   },
                   "refreshInterval": {
                     "type": "string",
                     "pattern": "^[1-9][0-9]*(s|m|h)$"
                   },
-                  "accessKeyIdRemoteKey": {
-                    "type": "string"
+                  "accessKeyId": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "remoteRef": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "key": {
+                            "type": "string"
+                          },
+                          "property": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
                   },
-                  "secretAccessKeyRemoteKey": {
-                    "type": "string"
+                  "secretAccessKey": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "remoteRef": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "key": {
+                            "type": "string"
+                          },
+                          "property": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
                   }
                 }
               }

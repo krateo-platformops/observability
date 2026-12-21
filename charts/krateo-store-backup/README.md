@@ -38,9 +38,12 @@ s3:                       # the object store; every key may be overridden per se
   pathStyle: true         # <endpoint>/<bucket>/<key>; false = <bucket>.<host>/<key>
 credentials:              # the key pair: never inline
   existingSecret: {name: "", accessKeyIdKey: accessKeyId, secretAccessKeyKey: secretAccessKey}
-  externalSecret:         # a Secret <fullname>-s3 from two remote keys (external-secrets.io/v1)
-    {enabled: false, storeKind: ClusterSecretStore, storeName: "", refreshInterval: 1h,
-     accessKeyIdRemoteKey: "", secretAccessKeyRemoteKey: ""}
+  externalSecret:         # a Secret <fullname>-s3 (external-secrets.io/v1); property is left out when empty
+    enabled: false
+    storeRef: {name: "", kind: ClusterSecretStore}
+    refreshInterval: 1h
+    accessKeyId: {remoteRef: {key: "", property: ""}}
+    secretAccessKey: {remoteRef: {key: "", property: ""}}
 clickhouse:
   host: ...clickhouse-headless.krateo-system.svc
   port: 9000              # the native port
@@ -140,8 +143,8 @@ incremental that is still inside the retention needs its full.
 
 ## Secrets
 
-Credentials come from an existing Secret by reference, or from an ExternalSecret the chart renders from values (store kind
-and name, two remote keys, `apiVersion: external-secrets.io/v1`). They reach a container as environment variables only.
+Credentials come from an existing Secret by reference, or from an ExternalSecret the chart renders from values (a store reference
+and two remote entries with an optional property each, `apiVersion: external-secrets.io/v1`). They reach a container as environment variables only.
 
 - **To ClickHouse:** the BACKUP statement carries the keys, `S3('url', 'key', 'secret')`, and goes to the client on standard
   input, written by shell builtins. The client reads its user and password from `CLICKHOUSE_USER` and

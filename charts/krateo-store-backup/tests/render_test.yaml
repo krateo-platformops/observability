@@ -162,7 +162,7 @@ tests:
     set:
       s3: {endpoint: "http://store.example:9000", bucket: bk}
       credentials:
-        externalSecret: {enabled: true, storeKind: SecretStore, storeName: a-store, accessKeyIdRemoteKey: rk-a, secretAccessKeyRemoteKey: rk-b, refreshInterval: 30m}
+        externalSecret: {enabled: true, storeRef: {kind: SecretStore, name: a-store}, accessKeyId: {remoteRef: {key: rk-a}}, secretAccessKey: {remoteRef: {key: rk-b, property: secret-field}}, refreshInterval: 30m}
       clickhouse: {credentialsSecret: {name: chcreds}}
       networkPolicy: {enabled: false}
       sets:
@@ -185,8 +185,12 @@ tests:
           value: krateo-store-backup-s3
         template: externalsecret.yaml
       - equal:
-          path: spec.data[1].remoteRef.key
-          value: rk-b
+          path: spec.data[1].remoteRef
+          value: {key: rk-b, property: secret-field}
+        template: externalsecret.yaml
+      - equal:
+          path: spec.data[0].remoteRef
+          value: {key: rk-a}
         template: externalsecret.yaml
       - contains:
           path: spec.jobTemplate.spec.template.spec.initContainers[0].env
@@ -206,12 +210,15 @@ tests:
           databases: [d]
           schedule: "0 1 * * *"
           retentionDays: 30
-          credentials: {externalSecret: {enabled: true, storeName: s, accessKeyIdRemoteKey: a, secretAccessKeyRemoteKey: b}}
+          credentials: {externalSecret: {enabled: true, storeRef: {name: s}, accessKeyId: {remoteRef: {key: a, property: p1}}, secretAccessKey: {remoteRef: {key: a, property: p2}}}}
     template: externalsecret.yaml
     asserts:
       - equal:
           path: metadata.name
           value: krateo-store-backup-one-s3
+      - equal:
+          path: spec.data[0].remoteRef
+          value: {key: a, property: p1}
 
   - it: renders two Alerts per set that is not suspended, each with a severity in the CRD's enum
     set: *two
@@ -386,7 +393,7 @@ tests:
     template: networkpolicy.yaml
     asserts:
       - failedTemplate:
-          errorPattern: needs storeName
+          errorPattern: needs storeRef.name
   - it: refuses two sets with one name
     set:
       s3: {endpoint: "http://store.example:9000", bucket: bk}

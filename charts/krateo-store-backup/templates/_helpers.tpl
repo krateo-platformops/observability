@@ -92,8 +92,8 @@ conditional and no nested `required` (a custom resource built from it is sparse)
 {{- end -}}
 {{- if $cred.external -}}
 {{- $ext := ternary $sck $rck (eq $cred.external "set") -}}
-{{- if not (and $ext.storeName $ext.accessKeyIdRemoteKey $ext.secretAccessKeyRemoteKey) -}}
-{{- fail (printf "krateo-store-backup: set %q: an ExternalSecret needs storeName, accessKeyIdRemoteKey and secretAccessKeyRemoteKey" $name) -}}
+{{- if not (and (($ext.storeRef | default dict).name) ((($ext.accessKeyId | default dict).remoteRef | default dict).key) ((($ext.secretAccessKey | default dict).remoteRef | default dict).key)) -}}
+{{- fail (printf "krateo-store-backup: set %q: an ExternalSecret needs storeRef.name, accessKeyId.remoteRef.key and secretAccessKey.remoteRef.key" $name) -}}
 {{- end -}}
 {{- end -}}
 {{- dict "name" $name "databases" $dbs "tables" $tbs "schedule" $set.schedule "mode" $mode

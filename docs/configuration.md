@@ -1160,8 +1160,7 @@ names a cloud, a region, an endpoint, a bucket or a storage class, and with `set
 reference: [the chart's README](../charts/krateo-store-backup/README.md).
 
 - **Values.** `s3` (`endpoint`, `bucket`, `prefix`, `region`, `pathStyle`; each overridable per set), `credentials`
-  (`existingSecret`, or `externalSecret` rendered at `external-secrets.io/v1` from a store kind and name and two remote
-  keys), `clickhouse` (`host`, `port`, `user`, `credentialsSecret`), `sets` (a list: `name`, `databases` and/or `tables`,
+  (`existingSecret`, or `externalSecret` rendered at `external-secrets.io/v1`: `storeRef{name,kind}`, `accessKeyId.remoteRef{key,property}`, `secretAccessKey.remoteRef{key,property}`), `clickhouse` (`host`, `port`, `user`, `credentialsSecret`), `sets` (a list: `name`, `databases` and/or `tables`,
   `schedule`, `mode` `full` or `incremental`, `fullEvery`, `retentionDays`, `maxAge`, `suspend`, and optional `s3` and
   `credentials`), `alerting` (`enabled`, `maxAge`, `failedWindow`) and `networkPolicy`.
 - **One CronJob per set**, `concurrencyPolicy: Forbid`, three containers: plan, backup, finalize. An incremental's base is the

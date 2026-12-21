@@ -24,14 +24,14 @@ credentials:
     accessKeyIdKey: accessKeyId
     secretAccessKeyKey: secretAccessKey
   # Renders an ExternalSecret (external-secrets.io/v1) that creates the Secret <fullname>-s3, with the keys
-  # accessKeyId and secretAccessKey, from the two remote keys. Used only while existingSecret.name is empty.
+  # accessKeyId and secretAccessKey. Used only while existingSecret.name is empty. A store entry with several
+  # fields (one entry, two fields) names the field in property; property is left out of the object when empty.
   externalSecret:
     enabled: false
-    storeKind: ClusterSecretStore
-    storeName: ""
+    storeRef: {name: "", kind: ClusterSecretStore}
     refreshInterval: 1h
-    accessKeyIdRemoteKey: ""
-    secretAccessKeyRemoteKey: ""
+    accessKeyId: {remoteRef: {key: "", property: ""}}
+    secretAccessKey: {remoteRef: {key: "", property: ""}}
 
 # ClickHouse (native protocol). The user needs the grants in the README ("The ClickHouse user"). A user name here
 # is used as it is and only the password is read from the Secret; empty reads both from the Secret.
