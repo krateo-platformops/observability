@@ -418,7 +418,9 @@ def masked_config(relay, ch, suffix, drop_masking):
     tables named with `suffix`. drop_masking removes the statements that mask URLs: what 0.1.56 ran (the diff of 0.1.57 is those)."""
     tr = copy.deepcopy(relay["processors"]["transform"])
     if drop_masking:
-        tr["log_statements"][0]["statements"] = [x for x in tr["log_statements"][0]["statements"] if "REDACTED>" not in x]
+        for key in ("log_statements", "trace_statements"):
+            for block in tr.get(key) or []:
+                block["statements"] = [x for x in block["statements"] if "<REDACTED>" not in x]
     exps = {}
     for name, table in (("clickhouse", "otel_logs"), ("clickhouse/audit", "krateo_audit")):
         e = copy.deepcopy(relay["exporters"][name])
@@ -548,7 +550,7 @@ def test_url_masking(root):
         check(len(spans["after"]) == 3 and len(spans["before"]) == 3, "spans arrived on both collectors")
         if len(spans["after"]) == 3 and len(spans["before"]) == 3:
             check(S not in "".join(spans["after"]), "spans: the secret is stored nowhere (attributes, status message, event attributes) once masking is on")
-            check(all(S in x for x in spans["before"]), "spans: all three places leak on 0.1.56's statements (the control)")
+            check(all(S in x for x in spans["before"]), f"spans: all three places leak on 0.1.56's statements (the control): {[(S in x, x[:90]) for x in spans['before']]}")
             sa = json.loads(spans["after"][0])
             check(sa.get("url.full") == "https://<REDACTED>@api.example.com/v1/x?access_token=<REDACTED>&a=1" and sa.get("url.query") == "sig=<REDACTED>&b=2"
                   and sa.get("http.url") == "https://api.example.com/p?key=v&code=1" and sa.get("peer") == "alice@example.com", f"spans: masked values exact, others kept ({sa})")
