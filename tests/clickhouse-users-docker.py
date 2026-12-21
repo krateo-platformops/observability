@@ -11,9 +11,10 @@
    - containerTemplate.env maps each variable to <Secret>/password_sha256_hex;
    - one Secret per user with exactly username, password, password_sha256_hex, and the hash is the
      sha256 of the password; no generated password appears in the ClickHouseCluster CR;
-   - app and otelcollector are untouched (no defaultUserPassword), and otel-clickhouse-credentials
-     still names otelcollector: no client is switched;
-   - `default` (0.1.68): the switch global.clickhouseDefaultUser.closed, off by default. Rendered in
+   - app and otelcollector (0.1.112): upstream's users, their `password` a reference {"@from_env": <var>} to the plain password in
+     their generated Secrets (clickhouse-app-credentials, otel-clickhouse-credentials); no password of either is in the
+     ClickHouseCluster object, and no published default password is anywhere in the default render (tests/no-published-passwords.py);
+   - `default` (0.1.68): the switch global.clickhouseDefaultUser.closed, ON by default since 0.1.112. Rendered in
      both positions: OPEN reads the empty-string hash from CLICKHOUSE_USER_DEFAULT_SHA256_OPEN, any
      host, GRANT ALL with grant option; CLOSED reads the Secret's hash through
      CLICKHOUSE_USER_DEFAULT_SHA256, ::1 and 127.0.0.1, GRANT ALL without grant option; one grants
@@ -75,7 +76,7 @@ import urllib.request
 import yaml
 
 from clickhouse_users_expected import GRANTS_FIXTURE, apply_schema, parse_grant, privset  # noqa: E402
-from vendored import require as require_vendored
+from vendored import published_secrets, require as require_vendored
 
 CHART = "charts/krateo-observability"
 IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
@@ -223,6 +224,24 @@ SHOWBACK_GRANT = ("GRANT CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP 
                   " ALTER MODIFY TTL, ALTER ADD COLUMN, ALTER MODIFY ORDER BY, ALTER VIEW MODIFY QUERY, dictGet, SYSTEM VIEWS ON showback.*, SYSTEM RELOAD DICTIONARY ON *.*")
 # `default`'s future hash: a Secret and an env variable, no users.default entry yet.
 DEFAULT_PW = ("CLICKHOUSE_USER_DEFAULT_SHA256", "clickhouse-default-password")
+# app and otelcollector (0.1.112) are upstream's users. Their `password` is a reference to the plain password in the Secret's key
+# `password` (not a hash): user -> (variable, Secret). Every other user's variable carries the hash.
+PLAIN = {"app": ("CLICKHOUSE_USER_APP_PASSWORD", "clickhouse-app-credentials"),
+         "otelcollector": ("CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD", "otel-clickhouse-credentials")}
+
+
+def all_passwords():
+    """One generated password per user the server holds with a password of its own (a new dict each call)."""
+    return {u: dash_pw() for u in [*USERS, *PLAIN, "default"]}
+
+
+def env_file_lines(pws):
+    """What the server's pod environment holds: a hash per USERS entry and for `default` (closed and open), the plain password of
+    app and otelcollector."""
+    out = [f"{var}={hashlib.sha256(pws[u].encode()).hexdigest()}" for u, (var, *_r) in USERS.items()]
+    out += [f"{var}={pws[u]}" for u, (var, _s) in PLAIN.items()]
+    out += [f"{DEFAULT_PW[0]}={hashlib.sha256(pws['default'].encode()).hexdigest()}", f"{DEFAULT_OPEN_VAR}={hashlib.sha256(b'').hexdigest()}"]
+    return out
 # Single system tables a user may read, per user; never system.* wholesale.
 # The one wildcard grant a chart user may hold: CREATE VIEW in the database that exists for it alone.
 WILDCARD_ALLOWED = {"llm_usage_ddl": {"llm_usage.*"}, "showback_app": {"showback.*", "*.*"}, "backup": {"showback.*"},
@@ -420,11 +439,22 @@ def check_render(root, docs):
           "only gateway-writer runs under the ingest profile; otel_writer stays on default (audit and trace views stay strict)")
     check("default" in users and "no_password" not in users["default"], "users.default is the chart's switch, never no_password")
     check("defaultUserPassword" not in spec["settings"], "no settings.defaultUserPassword")
-    check({"app", "otelcollector"} <= set(users) and all("password" in users[u] for u in ("app", "otelcollector")),
-          "app and otelcollector keep upstream's definition")
-    otel = secrets_.get("otel-clickhouse-credentials") or {}
-    check((otel.get("stringData") or {}).get("username") == "otelcollector",
-          "otel-clickhouse-credentials still names otelcollector (the collectors are not switched)")
+    for user, (var, sec) in PLAIN.items():
+        check(users.get(user, {}).get("password") == {"@from_env": var} and "password_sha256_hex" not in users.get(user, {}),
+              f"{user}: password is {{\"@from_env\": {var}}}, nothing else sets it")
+        ref = (env.get(var, {}).get("valueFrom") or {}).get("secretKeyRef") or {}
+        check(ref == {"name": sec, "key": "password"}, f"env {var} -> {sec}/password")
+        d = (secrets_.get(sec) or {}).get("data") or {}
+        pw = base64.b64decode(d.get("password", "")).decode()
+        check(set(d) == {"username", "password", "password_sha256_hex"} and len(pw) == 32 and base64.b64decode(d.get("username", "")).decode() == user,
+              f"Secret {sec}: keys username, password, password_sha256_hex; username {user}; a generated 32-character password")
+        check(pw not in chc_text and hashlib.sha256(pw.encode()).hexdigest() not in chc_text, f"Secret {sec}: the password is not in the ClickHouseCluster CR")
+    conn = secrets_.get("hyperdx-clickhouse-connections") or {}
+    cj = json.loads(base64.b64decode((conn.get("data") or {}).get("connections.json", "e30=")).decode() or "{}")
+    app_pw = base64.b64decode((secrets_.get("clickhouse-app-credentials") or {}).get("data", {}).get("password", "")).decode()
+    check(isinstance(cj, list) and len(cj) == 1 and cj[0].get("username") == "app" and cj[0].get("password") == app_pw and app_pw
+          and cj[0].get("host") == "http://krateo-clickstack-clickhouse-clickhouse-headless:8123",
+          "Secret hyperdx-clickhouse-connections: HyperDX's one default connection, as app, with the app Secret's password")
     return chc, euc
 
 
@@ -478,8 +508,8 @@ def check_default_user(root, open_docs, closed_docs):
           "default's Secret goes through the same lookup-and-keep as chops (no cluster here to run it)")
 
 
-def env_entry(var, sec):
-    return {"name": var, "valueFrom": {"secretKeyRef": {"name": sec, "key": "password_sha256_hex"}}}
+def env_entry(var, sec, key="password_sha256_hex"):
+    return {"name": var, "valueFrom": {"secretKeyRef": {"name": sec, "key": key}}}
 
 
 def render_env(root, env):
@@ -495,7 +525,8 @@ def check_guard(root):
     r = render_env(root, [env_entry("CLICKHOUSE_USER_SSE_PROXY_SHA256", "clickhouse-sse-proxy-credentials")])
     check(r.returncode != 0 and "must contain CLICKHOUSE_USER_SNOWPLOW_READER_SHA256" in r.stderr,
           "a containerTemplate.env override that drops entries fails the render")
-    full = [env_entry(var, sec) for var, sec, *_r in list(USERS.values()) + [DEFAULT_PW]] + [
+    full = [env_entry(var, sec) for var, sec, *_r in list(USERS.values()) + [DEFAULT_PW]] \
+        + [env_entry(var, sec, "password") for var, sec in PLAIN.values()] + [
         {"name": DEFAULT_OPEN_VAR, "value": hashlib.sha256(b"").hexdigest()}]
     r = render_env(root, full[:-1])
     check(r.returncode != 0 and f"must contain {DEFAULT_OPEN_VAR}" in r.stderr,
@@ -503,8 +534,8 @@ def check_guard(root):
     r = render_env(root, full)
     check(r.returncode == 0, "the chart's own env list, repeated in an override, renders")
     # usage_collector's variable borrowing another user's Secret (the krateo-slo-rollup 0.1.1 shape).
-    borrowed = [env_entry(v, "clickhouse-otel-writer-credentials" if v == "CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256" else s)
-                for v, s in ((e["name"], e["valueFrom"]["secretKeyRef"]["name"]) for e in full[:-1])] + full[-1:]
+    borrowed = [env_entry(v, "clickhouse-otel-writer-credentials" if v == "CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256" else s, k)
+                for v, s, k in ((e["name"], e["valueFrom"]["secretKeyRef"]["name"], e["valueFrom"]["secretKeyRef"]["key"]) for e in full[:-1])] + full[-1:]
     r = render_env(root, borrowed)
     check(r.returncode != 0 and "CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256 reads Secret clickhouse-otel-writer-credentials" in r.stderr,
           "usage_collector's variable reading another user's Secret fails the render")
@@ -532,6 +563,31 @@ def check_guard(root):
     r = render_env(root, full + [env_entry("CLICKHOUSE_USER_OTHER_SHA256", "clickhouse-usage-collector-credentials")])
     check(r.returncode != 0 and "entry CLICKHOUSE_USER_OTHER_SHA256 reads Secret clickhouse-usage-collector-credentials" in r.stderr,
           "another variable reading usage_collector's Secret fails the render")
+
+    def overlay(values, want, msg):
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            yaml.safe_dump(values, f)
+        try:
+            r = render(root, "-f", f.name, expect_fail=True)
+        finally:
+            os.unlink(f.name)
+        check(r.returncode != 0 and want in r.stderr, msg)
+    users = lambda u: {"clickstack": {"clickhouse": {"cluster": {"spec": {"settings": {"extraUsersConfig": {"users": u}}}}}}}
+    # 0.1.112: a literal password for app or otelcollector (the key a values file cannot remove) and the other ways to set one.
+    overlay(users({"app": {"password": "x" * 12}}), "users.app.password must be", "a literal password for app fails the render")
+    overlay(users({"otelcollector": {"password": "x" * 12}}), "users.otelcollector.password must be", "a literal password for otelcollector fails the render")
+    overlay(users({"app": {"password_sha256_hex": "0" * 64}}), "users.app.password must be", "a second kind of password for app fails the render")
+    overlay(users({"otelcollector": {"no_password": True}}), "users.otelcollector.password must be", "no_password for otelcollector fails the render")
+    pub = next(iter(sorted(v for k, v in published_secrets(root / CHART).items() if k != "HYPERDX_API_KEY")))
+    overlay({"otelCredentials": {"password": pub}}, "otelCredentials.password is a published default", "otelCredentials.password set to a published default fails the render")
+    overlay({"otelCredentials": {"password": ""}} | {"clickstack": {"hyperdx": {"deployment": {"defaultConnections": "[]"}}}},
+            "defaultConnections must stay empty", "a non-empty defaultConnections (upstream's, with the password in the pod spec) fails the render")
+    overlay({"clickstack": {"hyperdx": {"deployment": {"initContainers": [{"name": "wait-for-mongodb-auth", "image": "x"}]}}}},
+            "initContainers", "an initContainers override that drops wait-for-clickhouse-connection fails the render")
+    ok = render(root, "--set", "otelCredentials.password=" + "p" * 20)
+    on = next(d for d in ok if d["kind"] == "Secret" and d["metadata"]["name"] == "otel-clickhouse-credentials")["data"]
+    check(base64.b64decode(on["password"]).decode() == "p" * 20 and base64.b64decode(on["password_sha256_hex"]).decode() == hashlib.sha256(b"p" * 20).hexdigest(),
+          "otelCredentials.password, when set, is the password in Secret otel-clickhouse-credentials (honoured)")
 
 
 # --- step 2: ClickHouse ---------------------------------------------------------------------------
@@ -1202,6 +1258,31 @@ def reset_collector_tables(port, only=None):
         ch(port, f"DROP TABLE IF EXISTS default.{t} SYNC")
 
 
+ROOT_DIR = [None]
+
+
+def check_published_refused(port, pws):
+    """0.1.112: every password clickstack publishes as a default (read from the vendored archive now, no literal here) is refused for app,
+    otelcollector and default, and each one's generated password works. `default` is OPEN on this server, so it answers the empty
+    password and refuses the published ones."""
+    pub = published_secrets(ROOT_DIR[0] / CHART)
+    words = {k: v for k, v in pub.items() if k != "HYPERDX_API_KEY"}
+    check(len(words) >= 3, f"the vendored clickstack publishes {len(words)} default passwords ({', '.join(sorted(words))})")
+    for user in ("app", "otelcollector", "default"):
+        for key, value in sorted(words.items()):
+            ok, out = ch(port, "SELECT currentUser()", user, value)
+            check(not ok, f"[ch] {user}: upstream's published {key} is refused ({out if not ok else 'ACCEPTED'})")
+    for user in ("app", "otelcollector"):
+        check(ch(port, "SELECT currentUser()", user, pws[user]) == (True, user), f"[ch] {user}: its generated password works")
+        check(ch(port, "SELECT currentUser()", user, "")[0] is False, f"[ch] {user}: the empty password is refused")
+    check(ch(port, "SELECT currentUser()", "default", "") == (True, "default"), "[ch] default (OPEN on this server): the empty password works")
+    # app and otelcollector keep the grants they had: app reads default.* and shows everything, otelcollector inserts into default.*
+    check(ch(port, "SELECT count() FROM default.otel_logs", "app", pws["app"])[0], "[ch] app reads default.otel_logs")
+    check(ch(port, "INSERT INTO default.otel_logs (Timestamp, Body) VALUES (now(), 'x')", "app", pws["app"])[0] is False, "[ch] app cannot insert")
+    check(ch(port, "INSERT INTO default.otel_logs (Timestamp, Body) VALUES (now(), 'x')", "otelcollector", pws["otelcollector"])[0],
+          "[ch] otelcollector inserts into default.otel_logs")
+
+
 def check_backup_user(port, k):
     """backup (0.1.112): BACKUP and SELECT on showback.* and four audit tables, READ and WRITE on S3, SELECT on system.backups, and nothing
     else: it cannot write, alter, drop or create, cannot read otel_logs or any other table, and cannot BACKUP another table. The grant is valid
@@ -1254,8 +1335,7 @@ def check_backup_user(port, k):
 
 
 def check_clickhouse(euc, schema_data):
-    pws = {u: dash_pw() for u in USERS}
-    pws["default"] = dash_pw()  # only CLOSED reads it; this server is OPEN
+    pws = all_passwords()  # `default`'s is read only by CLOSED; this server is OPEN
     work = tempfile.mkdtemp(prefix="ch-users-")
     os.chmod(work, 0o700)
     usersd, envfile = os.path.join(work, "99-extra-users-config.yaml"), os.path.join(work, "env")
@@ -1264,11 +1344,7 @@ def check_clickhouse(euc, schema_data):
     os.chmod(usersd, 0o644)
     fd = os.open(envfile, os.O_WRONLY | os.O_CREAT, 0o600)
     with os.fdopen(fd, "w") as f:
-        for u, (var, *_r) in USERS.items():
-            f.write(f"{var}={hashlib.sha256(pws[u].encode()).hexdigest()}\n")
-        f.write(f"{DEFAULT_PW[0]}={hashlib.sha256(pws['default'].encode()).hexdigest()}\n")
-        f.write(f"{DEFAULT_OPEN_VAR}={hashlib.sha256(b'').hexdigest()}\n")
-        f.write("CLICKHOUSE_SKIP_USER_SETUP=1\n")
+        f.write("\n".join(env_file_lines(pws)) + "\nCLICKHOUSE_SKIP_USER_SETUP=1\n")
     port = free_port()
     name = f"ch-users-test-{port}"
     subprocess.run(["docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{port}:8123", "--env-file", envfile,
@@ -1288,9 +1364,9 @@ def check_clickhouse(euc, schema_data):
         check_showback_app(port, pws["showback_app"])
         check_audit_immutability(port, pws)
         check_backup_user(port, pws["backup"])
+        check_published_refused(port, pws)
         # upstream's app and otelcollector log in with the password in the rendered config.
-        show_grants_all(port, {**{u: k for u, k in pws.items() if u != "default"}, "default": "",
-                               **{u: euc["users"][u]["password"] for u in ("app", "otelcollector")}})
+        show_grants_all(port, {**{u: k for u, k in pws.items() if u != "default"}, "default": ""})
         for user, (var, sec, prof, objects) in USERS.items():
             k = pws[user]
             check(ch(port, "SELECT currentUser()", user, k) == (True, user), f"[ch] {user}: logs in")
@@ -1406,9 +1482,14 @@ def main():
     write = argv[argv.index("--write-grants") + 1] if "--write-grants" in argv else None
     args = [a for a in argv if not a.startswith("--") and a != write]
     root = pathlib.Path(args[0] if args else ".").resolve()
+    ROOT_DIR[0] = root
     require_vendored(str(root / CHART))
-    open_docs = render(root)
+    open_docs = render(root, "--set", "global.clickhouseDefaultUser.closed=false")
     chc, euc = check_render(root, open_docs)
+    default_chc = next(x for x in render(root) if x["kind"] == "ClickHouseCluster")
+    check(default_chc["spec"]["settings"]["extraUsersConfig"]["users"]["default"]
+          == next(x for x in render(root, "--set", "global.clickhouseDefaultUser.closed=true") if x["kind"] == "ClickHouseCluster")["spec"]["settings"]["extraUsersConfig"]["users"]["default"],
+          "the default render has `default` CLOSED (global.clickhouseDefaultUser.closed is true unless set)")
     closed_docs = render(root, "--set", "global.clickhouseDefaultUser.closed=true")
     check_default_user(root, open_docs, closed_docs)
     closed_euc = next(x for x in closed_docs if x["kind"] == "ClickHouseCluster")["spec"]["settings"]["extraUsersConfig"]

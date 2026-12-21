@@ -9,12 +9,12 @@
 # class is set in the volume claim spec: clickstack.mongodb.spec, clickstack.clickhouse.keeper.spec
 # and clickstack.clickhouse.cluster.spec, each under dataVolumeClaimSpec / volumeClaimTemplates.
 global:
-  # clickhouseDefaultUser.closed: the switch that closes ClickHouse's `default` user (0.1.68).
-  #   false (the default), OPEN: `default` is as it has been, any host, no password (its hash is the
+  # clickhouseDefaultUser.closed: the switch that closes ClickHouse's `default` user (0.1.68). TRUE since 0.1.112.
+  #   false, OPEN: `default` is as it has been, any host, no password (its hash is the
   #     hash of the empty string), all privileges. The operator's no_password is replaced by an empty
   #     password: a client that sends a NON-empty password as `default` is now refused (516); none is
   #     known to.
-  #   true, CLOSED: `default` needs the password in Secret clickhouse-default-password (generated
+  #   true (the default), CLOSED: `default` needs the password in Secret clickhouse-default-password (generated
   #     once and kept, keys username, password, password_sha256_hex), only from localhost (::1 and
   #     127.0.0.1), with GRANT ALL ON *.* and no GRANT OPTION.
   # The installer turns it on only after system.query_log shows zero network `default` queries (a
@@ -26,7 +26,7 @@ global:
   # is a users.d change that ClickHouse hot-reloads: the pod template does not change, nothing
   # restarts.
   clickhouseDefaultUser:
-    closed: false
+    closed: true
 
   # otelDedup.window (0.1.87): DEDUPLICATION OF A RETRIED INSERT. A collector retries an insert whose reply it never saw; if
   # ClickHouse had committed it, the rows were stored twice (measured: 100 rows from 50 sent). The MergeTree table setting
@@ -87,13 +87,17 @@ global:
 # Credentials Secret for the OTel collectors (otel-clickhouse-credentials).
 # Created in THIS release's namespace (krateo-system) — the same namespace the
 # collector pods run in, so no cross-namespace replication is needed.
-# username/password must match the ClickStack ClickHouse `otelcollector` user
-# (clickstack provisions it via extraUsersConfig with this same password).
+# This Secret is also the ClickHouse `otelcollector` user's own (0.1.112, templates/clickhouse-user-credentials.yaml): the
+# server reads that user's password from its key `password`, so it is rendered whenever the chart is, and `enabled` no longer
+# switches it off. Keys username, password and password_sha256_hex.
+# password: EMPTY, the chart generates 32 characters once and keeps them. A value set here is used as it is (a published
+# default, upstream clickstack's or the empty string, is refused). Before 0.1.112 it was upstream's public default,
+# otelcollectorpass: an existing Secret that still holds it is replaced by a generated one in the upgrade.
 otelCredentials:
   enabled: true
   secretName: otel-clickhouse-credentials
   username: otelcollector
-  password: otelcollectorpass
+  password: ""
 
 # HyperDX external access. The upstream chart only emits a ClusterIP Service
 # (krateo-clickstack-app); enabling this renders an ADDITIONAL LoadBalancer Service
@@ -1381,6 +1385,19 @@ clickstack:
                 secretKeyRef:
                   name: clickhouse-audit-exporter-credentials
                   key: password_sha256_hex
+            # app and otelcollector (0.1.112) are upstream's users; their `password` key is the one thing a values file cannot
+            # remove, so it reads the Secret's PLAIN password from the environment (the other users read a hash). The
+            # ClickHouseCluster object holds neither.
+            - name: CLICKHOUSE_USER_APP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-app-credentials
+                  key: password
+            - name: CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: otel-clickhouse-credentials
+                  key: password
             - name: CLICKHOUSE_USER_BACKUP_SHA256
               valueFrom:
                 secretKeyRef:
@@ -1792,9 +1809,18 @@ clickstack:
               # would still widen `app` and change the ClickHouseCluster spec. This is the 3.5.0
               # statement, repeated whole (a list override replaces the list; users.d reads only the
               # first item). Only the grants key is set: the password and profile stay upstream's.
+              # Since 0.1.112 its password is a reference too: {"@from_env": CLICKHOUSE_USER_APP_PASSWORD}, Secret
+              # clickhouse-app-credentials (generated, kept). Upstream's value was the public default `hyperdx`.
               app:
+                password:
+                  "@from_env": CLICKHOUSE_USER_APP_PASSWORD
                 grants:
                   - query: "GRANT SHOW ON *.*, SELECT ON system.*, SELECT ON default.*"
+              # otelcollector (0.1.112): what the three collectors log in as (Secret otel-clickhouse-credentials). Only its password
+              # is set here; upstream's profile and grant stay (GRANT SELECT,INSERT,CREATE,SHOW ON default.*, wider than otel_writer's).
+              otelcollector:
+                password:
+                  "@from_env": CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD
               # Grants: ONE statement per user. users.d YAML applies only the FIRST `grants` item
               # and drops the rest without a word (docs/clickhouse-disk-full.md). Per table, never
               # ON default.* or ON system.*: default.* would reach krateo_audit's sealing tables.
@@ -2551,6 +2577,12 @@ clickstack:
     # 0.1.44). Upstream has no switch for its password Secret, so it stays, empty.
     secrets:
       MONGODB_PASSWORD: ""
+      # Emptied (0.1.112), like MONGODB_PASSWORD above: upstream's public defaults, rendered into clickstack-secret AND into the
+      # ClickHouseCluster's users. Both users read generated Secrets now (clickhouse-app-credentials, otel-clickhouse-credentials),
+      # and nothing reads these keys of clickstack-secret: HyperDX gets its connection from Secret hyperdx-clickhouse-connections,
+      # the bundled collector is disabled, and the check-alerts CronJob is refused. Empty, not null (see MONGO_URI).
+      CLICKHOUSE_PASSWORD: ""
+      CLICKHOUSE_APP_PASSWORD: ""
 
     # HyperDX's DASHBOARD PROVISIONER is ON (0.1.67), confined to ONE dedicated namespace. Until
     # clickstack 3.8.0 it could not be: upstream's effectiveNamespaces always added the release
@@ -2622,6 +2654,10 @@ clickstack:
     deployment:
       livenessProbe:
         failureThreshold: 10
+      # HyperDX's default connection comes from Secret hyperdx-clickhouse-connections (DEFAULT_CONNECTIONS, below), not from here:
+      # upstream renders this value with the `app` password into the pod spec. Empty disables upstream's entry; the template
+      # refuses a non-empty value.
+      defaultConnections: ""
       # Upstream ships `resources: {}`, so the pod lands in BestEffort QoS and is first to be evicted
       # under node pressure. Requests ONLY, deliberately. Measured steady state is 441Mi / 38m, and
       # the observed failure is a probe-budget failure, not a memory failure: a memory LIMIT would
@@ -2671,6 +2707,13 @@ clickstack:
             secretKeyRef:
               name: mongodb-hyperdx-credentials
               key: uri
+        # The default connection (0.1.112): ClickHouse's address and the generated `app` credential, from a Secret. HyperDX uses it
+        # only for a team that has no connection yet.
+        - name: DEFAULT_CONNECTIONS
+          valueFrom:
+            secretKeyRef:
+              name: hyperdx-clickhouse-connections
+              key: connections.json
       # The pod restart trigger for the MongoDB credential. Upstream templates podAnnotations with
       # toYaml, not tpl, so a checksum of the generated Secret cannot be put here; this number is the
       # equivalent. templates/mongodb-hyperdx-credentials.yaml keeps the Secret's password only while
@@ -2680,6 +2723,9 @@ clickstack:
       # that way reaches MongoDB but not the running HyperDX pod.
       podAnnotations:
         krateo.io/mongodb-credential-generation: "1"
+        # The same for the `app` credential (Secret clickhouse-app-credentials): raise it by one and upgrade to rotate it (delete the
+        # Secret first). The pod then rewrites the stored connection (wait-for-clickhouse-connection).
+        krateo.io/clickhouse-app-credential-generation: "1"
       # HyperDX 2.35.0 starts its HTTP server, then connects to MongoDB once (packages/api/src/server.ts).
       # If that connect is refused, it logs "Server start failed" and keeps running, /health still
       # answers 200 and mongoose does not retry an initial connect: a Ready pod with no database. The
@@ -2726,6 +2772,71 @@ clickstack:
                 secretKeyRef:
                   name: mongodb-hyperdx-credentials
                   key: uri
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+        # wait-for-clickhouse-connection (0.1.112): HyperDX stores its ClickHouse connection, password included, in MongoDB the first
+        # time it starts, and DEFAULT_CONNECTIONS is read only for a team that has none (packages/api/src/setupDefaults.ts). An
+        # install that predates 0.1.112 therefore holds the `app` user's public default password there. This waits until ClickHouse
+        # accepts the generated `app` password, then writes it into every stored connection that logs in as `app` to this chart's
+        # ClickHouse service (and only those), and then lets the app start. Idempotent: it runs on every start. It prints
+        # counts and never a value. Runs the app's image for the same reason as wait-for-mongodb-auth (the driver in /app/node_modules).
+        - name: wait-for-clickhouse-connection
+          image: docker.hyperdx.io/hyperdx/hyperdx:2.46.0
+          imagePullPolicy: IfNotPresent
+          workingDir: /app
+          command:
+            - node
+            - -e
+            - |
+              const http = require('http');
+              const { MongoClient } = require('mongodb');
+              const conn = JSON.parse(process.env.CONNECTIONS)[0];
+              const url = new URL(conn.host);
+              const auth = 'Basic ' + Buffer.from(conn.username + ':' + conn.password).toString('base64');
+              const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+              const accepts = () => new Promise((resolve) => {
+                const req = http.request({ host: url.hostname, port: url.port || 80, path: '/?query=SELECT%201', method: 'GET', headers: { authorization: auth }, timeout: 5000 },
+                  (res) => { res.resume(); resolve(res.statusCode === 200); });
+                req.on('error', () => resolve(false));
+                req.on('timeout', () => { req.destroy(); resolve(false); });
+                req.end();
+              });
+              (async () => {
+                while (!(await accepts())) {
+                  console.log('waiting for ClickHouse to accept the ' + conn.username + ' credential');
+                  await sleep(2000);
+                }
+                for (;;) {
+                  const client = new MongoClient(process.env.MONGO_URI, { serverSelectionTimeoutMS: 5000 });
+                  try {
+                    await client.connect();
+                    const host = '^https?://' + url.hostname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(:|/|$)';
+                    const stored = client.db().collection('connections');
+                    const matched = await stored.countDocuments({ username: conn.username, host: { $regex: host } });
+                    const r = await stored.updateMany({ username: conn.username, host: { $regex: host }, password: { $ne: conn.password } }, { $set: { password: conn.password } });
+                    console.log('HyperDX connections that log in as ' + conn.username + ': ' + matched + ', rewritten: ' + r.modifiedCount);
+                    await client.close();
+                    return;
+                  } catch (err) {
+                    console.log('waiting for MongoDB: ' + (err.codeName || err.name));
+                    await client.close().catch(() => {});
+                  }
+                  await sleep(2000);
+                }
+              })();
+          env:
+            - name: MONGO_URI
+              valueFrom:
+                secretKeyRef:
+                  name: mongodb-hyperdx-credentials
+                  key: uri
+            - name: CONNECTIONS
+              valueFrom:
+                secretKeyRef:
+                  name: hyperdx-clickhouse-connections
+                  key: connections.json
           resources:
             requests:
               cpu: 10m

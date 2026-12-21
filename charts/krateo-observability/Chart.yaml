@@ -712,6 +712,17 @@ type: application
 # SELECT on system.backups. READ and WRITE on S3 cannot name a bucket, so the user may use the s3() functions on any URL (the grant is as wide as ClickHouse lets it be). It cannot INSERT, ALTER,
 # DROP, CREATE or TRUNCATE, reads no other table and cannot BACKUP another one. Profile `backup`: readonly 0, max_execution_time 21600 (6 h, not raisable), 2 GiB, 4 threads, 2 queries at a time.
 # The new variable rolls ClickHouse once; expect-change class backup-user. Name it with the other 0.1.112 classes.
+# (4) NO PUBLISHED CLICKHOUSE PASSWORD. upstream clickstack's public defaults were still the passwords of ClickHouse's `app` (HyperDX) and `otelcollector` (the collectors): in
+# clickstack-secret, in otel-clickhouse-credentials and in plain text in the ClickHouseCluster object. Now: both users read a GENERATED password from the pod's environment
+# ({"@from_env": CLICKHOUSE_USER_APP_PASSWORD / CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD}, Secrets clickhouse-app-credentials and otel-clickhouse-credentials, key password; the
+# ClickHouseCluster holds neither); clickstack.hyperdx.secrets.CLICKHOUSE_PASSWORD and CLICKHOUSE_APP_PASSWORD are empty; HyperDX's default connection is Secret
+# hyperdx-clickhouse-connections (defaultConnections is empty); the HyperDX init container wait-for-clickhouse-connection rewrites the `app` password HyperDX stored in MongoDB.
+# A chart-made Secret whose stored password hashes to a published default is REPLACED in the upgrade (hash list: templates/_published-passwords.tpl). otelCredentials.password is empty
+# (generated); a value set there is honoured. The Secret template otel-credentials-secret.yaml is gone (the user's Secret replaces it), and otelCredentials.enabled no longer switches the
+# Secret off. VALUES CHANGES FOR EXISTING INSTALLS: global.clickhouseDefaultUser.closed is TRUE (was false): `default` accepts only localhost, with its generated password; check first
+# that nothing connects as `default` from the network (docs/configuration.md has the query); the way back is --set global.clickhouseDefaultUser.closed=false (a users.d reload).
+# ClickHouse restarts once (two new variables), and THE COLLECTORS MUST BE RESTARTED after the upgrade: they read the new password at start; until then ClickHouse refuses them (516) and
+# their exporters retry for 300 s (no persistent queue). Expect-change class published-passwords (name it with the others). New test: tests/no-published-passwords.py (every chart, every Secret).
 version: 0.1.112
 appVersion: "3.8.0"
 dependencies:

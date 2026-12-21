@@ -141,6 +141,15 @@ After the upgrade it checks:
                      spec already has the user chart_ddl (0.1.99 and later; before that schema-job adds it whole), chart_ddl's becomes the old
                      statement plus `, CREATE TABLE ON default.krateo_maintenance_windows`; nothing else of either user changes. The new variable rolls
                      ClickHouse once. It adds no startup script, so it is independent of the order of the other names;
+       published-passwords
+                     ClickHouse (0.1.112, from any release): the users app and otelcollector, upstream's, read their password from the pod's environment
+                     ({"@from_env": CLICKHOUSE_USER_APP_PASSWORD} from Secret clickhouse-app-credentials, {"@from_env":
+                     CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD} from Secret otel-clickhouse-credentials, both key password) instead of upstream's published
+                     defaults; the two variables are added; nothing else of either user changes. When the old spec has `default` (0.1.68 and later) it
+                     was OPEN and is now exactly the CLOSED form (any network address refused, 127.0.0.1 and ::1 with the generated password); an older
+                     release has none: name default-user as well. The new variables roll ClickHouse once. After the upgrade the live checks read the
+                     Secrets: the passwords are generated (never a published value), the old public ones are refused for app, otelcollector and
+                     default, and the HyperDX connection stored in MongoDB holds the new one;
        backup-user   ClickHouse (0.1.112, from any release): the env variable CLICKHOUSE_USER_BACKUP_SHA256 (Secret clickhouse-backup-credentials), the
                      user backup (`@from_env`, profile backup, ONE grants item that is exactly the statement tests/fixtures/clickhouse-users-grants.json
                      holds for it) and the settings profile backup (6 h, 2 GiB, 4 threads, 2 queries) are added; nothing else changes. The new
@@ -209,7 +218,7 @@ import time
 import urllib.parse
 
 import clickhouse_users_expected as expected
-from vendored import require as require_vendored
+from vendored import published_secrets, require as require_vendored
 
 NS = "krateo-system"
 REL = "krateo-observability"
@@ -303,13 +312,32 @@ def hyperdx_pod(kube):
     return pods
 
 
+DEFAULT_PW = [None]  # the password of `default` once the release has CLOSED it (0.1.112: closed unless set otherwise)
+
+
 def ch(kube, sql, fmt="TSVRaw"):  # noqa: D401
-    """SQL through clickhouse-client in the server pod, as `default` (the operator's no_password)."""
-    r = kube.kn("exec", "-i", CH_POD, "-c", "clickhouse-server", "--", "clickhouse-client",
-                "--format", fmt, "--multiquery", input_=sql, check_=False)
-    if r.returncode != 0:
+    """SQL through clickhouse-client in the server pod, as `default`: with no password while the release has it OPEN (the operator's
+    no_password before 0.1.68, the empty hash after), with the password in Secret clickhouse-default-password once it is CLOSED
+    (0.1.112 and later; 127.0.0.1 inside the pod is the one address CLOSED accepts)."""
+    for attempt in (0, 1):
+        if DEFAULT_PW[0]:
+            r = kube.kn("exec", "-i", CH_POD, "-c", "clickhouse-server", "--", "sh", "-c",
+                        'clickhouse-client --user default --password "$0" --format "$1" --multiquery', DEFAULT_PW[0], fmt, input_=sql, check_=False)
+        else:
+            r = kube.kn("exec", "-i", CH_POD, "-c", "clickhouse-server", "--", "clickhouse-client",
+                        "--format", fmt, "--multiquery", input_=sql, check_=False)
+        if r.returncode == 0:
+            return r.stdout
+        if attempt == 0 and not DEFAULT_PW[0] and ("516" in r.stderr or "Authentication failed" in r.stderr or "password is incorrect" in r.stderr):
+            g = kube.kn("get", "secret", "clickhouse-default-password", "-o", "json", check_=False)
+            if g.returncode == 0:
+                DEFAULT_PW[0] = base64.b64decode(json.loads(g.stdout)["data"]["password"]).decode()
+                continue
+        if attempt == 0 and DEFAULT_PW[0] and ("516" in r.stderr or "Authentication failed" in r.stderr):
+            DEFAULT_PW[0] = None  # the Secret's password is not (yet) the server's: the old, OPEN server
+            continue
         raise RuntimeError(r.stderr.strip()[-600:])
-    return r.stdout
+    raise RuntimeError("unreachable")
 
 
 def free_port():
@@ -441,6 +469,38 @@ def user_secret(kube, user):
     if r.returncode != 0:
         return None
     return base64.b64decode(json.loads(r.stdout)["data"]["password"]).decode()
+
+
+def secret_password(kube, name):
+    """The `password` of a Secret, or None."""
+    r = kube.kn("get", "secret", name, "-o", "json", check_=False)
+    if r.returncode != 0:
+        return None
+    return base64.b64decode((json.loads(r.stdout).get("data") or {}).get("password", "")).decode() or None
+
+
+CONNECTIONS_SCRIPT = (
+    'const { MongoClient } = require("mongodb"); const crypto = require("crypto");'
+    "(async () => {"
+    ' const c = new MongoClient(process.env.MONGO_URI, { serverSelectionTimeoutMS: 15000 });'
+    ' try { await c.connect();'
+    '  const docs = await c.db().collection("connections").find({}).toArray();'
+    '  for (const d of docs) console.log("CONN " + d.username + " " + crypto.createHash("sha256").update(d.password || "").digest("hex"));'
+    ' } finally { await c.close().catch(() => {}); }'
+    '})().catch((e) => { console.log("ERR " + (e.codeName || e.name)); process.exit(1); });')
+assert "'" not in CONNECTIONS_SCRIPT
+
+
+def stored_connection_hashes(kube):
+    """{username: [sha256 of the password HyperDX stored in MongoDB for each connection]}: the hash, never the value."""
+    pod = hyperdx_pod(kube)[0]["metadata"]["name"]
+    r = kube.kn("exec", pod, "-c", "app", "--", "sh", "-c", f"cd /app && node -e '{CONNECTIONS_SCRIPT}'", check_=False)
+    if r.returncode != 0:
+        raise RuntimeError(f"connections probe failed: {(r.stdout + r.stderr).strip()[-300:]}")
+    out = {}
+    for m in re.finditer(r"(?m)^CONN (\S+) ([0-9a-f]{64})$", r.stdout):
+        out.setdefault(m.group(1), []).append(m.group(2))
+    return out
 
 
 def login_as(kube, user, password):
@@ -1406,6 +1466,49 @@ def _strip_audit_immutability(old, new):
     return problems
 
 
+PP_APP_ENV, PP_APP_SECRET = "CLICKHOUSE_USER_APP_PASSWORD", "clickhouse-app-credentials"
+PP_OTEL_ENV, PP_OTEL_SECRET = "CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD", "otel-clickhouse-credentials"
+PP_DEFAULT_CLOSED = {"@replace": "replace", "password_sha256_hex": {"@from_env": "CLICKHOUSE_USER_DEFAULT_SHA256"}, "networks": {"ip": ["::1", "127.0.0.1"]},
+                     "profile": "default", "quota": "default", "grants": [{"query": "GRANT ALL ON *.*"}]}
+
+
+def _strip_published_passwords(old, new):
+    """0.1.112 (from any release). ClickHouse's users app and otelcollector, upstream's, stop carrying a literal password: each `password` becomes
+    {"@from_env": <variable>} (CLICKHOUSE_USER_APP_PASSWORD from Secret clickhouse-app-credentials, CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD from Secret
+    otel-clickhouse-credentials, both key `password`), and the two variables join containerTemplate.env; nothing else of either user changes. When
+    the old spec has the user `default` it is OPEN and the new one is exactly the CLOSED form (global.clickhouseDefaultUser.closed is true now). The
+    new variables roll ClickHouse once. An old release before 0.1.68 has no `default`: name default-user as well."""
+    problems = []
+    refs = {PP_APP_ENV: (PP_APP_SECRET, "password"), PP_OTEL_ENV: (PP_OTEL_SECRET, "password")}
+    for e in (new.get("containerTemplate") or {}).get("env") or []:
+        if e.get("name") in refs:
+            ref = ((e.get("valueFrom") or {}).get("secretKeyRef") or {})
+            if (ref.get("name"), ref.get("key")) != refs[e["name"]]:
+                problems.append(f"{e['name']} reads {ref.get('name')}/{ref.get('key')}, want {refs[e['name']][0]}/{refs[e['name']][1]}")
+    _strip_env(old, new, list(refs), problems)
+    old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    for user, var in (("app", PP_APP_ENV), ("otelcollector", PP_OTEL_ENV)):
+        o, n = old_users.get(user), new_users.get(user)
+        if o is None or n is None:
+            problems.append(f"user {user} missing (old {o is not None}, new {n is not None})")
+            continue
+        if not isinstance(o.get("password"), str) or not o["password"]:
+            problems.append(f"the old {user}.password is not a literal string ({type(o.get('password')).__name__})")
+        if n.get("password") != {"@from_env": var}:
+            problems.append(f"{user}.password is {json.dumps(n.get('password'))[:80]}, want {{\"@from_env\": \"{var}\"}}")
+        elif not problems:
+            n["password"] = o["password"]
+    if "default" in old_users:
+        if old_users["default"].get("password_sha256_hex") != {"@from_env": DEFAULT_USER_ENV}:
+            problems.append("the old default user is not the OPEN form (hash from the _OPEN variable)")
+        if new_users.get("default") != PP_DEFAULT_CLOSED:
+            problems.append(f"default is {json.dumps(new_users.get('default'))[:300]}, want exactly the CLOSED form")
+        elif not problems:
+            new_users["default"] = old_users["default"]
+    return problems
+
+
 BK_ENV = "CLICKHOUSE_USER_BACKUP_SHA256"
 BK_SECRET = "clickhouse-backup-credentials"
 BK_PROFILE = {"readonly": 0, "max_execution_time": 21600, "max_threads": 4, "max_concurrent_queries_for_user": 2, "max_memory_usage": 2147483648,
@@ -1629,6 +1732,7 @@ CHANGES = {
     "slo-maintenance-grants": ("clickhouse", _strip_slo_maintenance_grants),
     "analyst-slo-grants": ("clickhouse", _strip_analyst_slo_grants),
     "backup-user": ("clickhouse", _strip_backup_user),
+    "published-passwords": ("clickhouse", _strip_published_passwords),
     "usage-collector": ("clickhouse", _strip_usage_collector),
     "ops-users": ("clickhouse", _strip_ops_users),
     "default-user": ("clickhouse", _strip_default_user),
@@ -1901,6 +2005,29 @@ def self_test():
                 mw_users(n)["chart_ddl"]["grants"][0]["query"] += MW_DDL_SUFFIX
         fn(n)
         return n
+    PP = ["published-passwords"]
+    pp_euc = lambda n: n["settings"]["extraUsersConfig"]
+
+    def with_pp(fn=lambda n: None, base=None, env=True, app=True, otel=True, closed=True):
+        n = copy.deepcopy(base or pp_old)
+        if env:
+            n["containerTemplate"]["env"] += [{"name": PP_APP_ENV, "valueFrom": {"secretKeyRef": {"name": PP_APP_SECRET, "key": "password"}}},
+                                              {"name": PP_OTEL_ENV, "valueFrom": {"secretKeyRef": {"name": PP_OTEL_SECRET, "key": "password"}}}]
+        if app:
+            pp_euc(n)["users"]["app"]["password"] = {"@from_env": PP_APP_ENV}
+        if otel:
+            pp_euc(n)["users"]["otelcollector"]["password"] = {"@from_env": PP_OTEL_ENV}
+        if closed and "default" in pp_euc(n)["users"]:
+            pp_euc(n)["users"]["default"] = copy.deepcopy(PP_DEFAULT_CLOSED)
+        fn(n)
+        return n
+    pp_old = copy.deepcopy(ch47)
+    pp_euc(pp_old)["users"].update({"app": {"password": "AAAA", "profile": "default", "grants": [{"query": "GRANT SHOW ON *.*"}]},
+                                    "otelcollector": {"password": "BBBB", "profile": "default", "grants": [{"query": "GRANT SELECT ON default.*"}]},
+                                    "default": {"@replace": "replace", "password_sha256_hex": {"@from_env": DEFAULT_USER_ENV}, "networks": {"ip": ["::/0", "::/0"]},
+                                                "profile": "default", "quota": "default", "grants": [{"query": "GRANT ALL ON *.* WITH GRANT OPTION"}]}})
+    pp_old_nodefault = copy.deepcopy(pp_old)
+    del pp_euc(pp_old_nodefault)["users"]["default"]
     BK = ["backup-user"]
     bk_euc = lambda n: n["settings"]["extraUsersConfig"]
     bk_grants = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"]["backup"]
@@ -2204,6 +2331,22 @@ def self_test():
         ("usage-ddl-grant: the old spec has no llm_usage_ddl (with llm-usage-writer)", "clickhouse", ch47, with_ud(), UD, False),
         ("usage-ddl-grant: an unrelated field changed", "clickhouse", ud_old, with_ud(lambda n: n.update({"replicas": 2})), UD, False),
         ("slo-maintenance-grants: beside gateway-writer (the grants alone do not roll ClickHouse)", "clickhouse", smg_old, with_gateway(with_smg()), SMG + GW, True),
+        ("published-passwords: exactly its changes", "clickhouse", pp_old, with_pp(), PP, True),
+        ("published-passwords: from an old spec with no default user", "clickhouse", pp_old_nodefault, with_pp(base=pp_old_nodefault), PP, True),
+        ("published-passwords: beside backup-user", "clickhouse", pp_old, with_bk(base=with_pp()), PP + BK, True),
+        ("published-passwords: changed, not named", "clickhouse", pp_old, with_pp(), [], False),
+        ("published-passwords: named, no change", "clickhouse", pp_old, pp_old, PP, False),
+        ("published-passwords: no env entries", "clickhouse", pp_old, with_pp(env=False), PP, False),
+        ("published-passwords: app still has a literal password", "clickhouse", pp_old, with_pp(app=False), PP, False),
+        ("published-passwords: otelcollector still has a literal password", "clickhouse", pp_old, with_pp(otel=False), PP, False),
+        ("published-passwords: default left OPEN", "clickhouse", pp_old, with_pp(closed=False), PP, False),
+        ("published-passwords: default closed to another address list", "clickhouse", pp_old, with_pp(fn=lambda n: pp_euc(n)["users"]["default"]["networks"].update({"ip": ["::1"]})), PP, False),
+        ("published-passwords: an env entry reads another Secret", "clickhouse", pp_old, with_pp(fn=lambda n: n["containerTemplate"]["env"][-2]["valueFrom"]["secretKeyRef"].update({"name": "clickhouse-chops-credentials"})), PP, False),
+        ("published-passwords: an env entry reads the hash key", "clickhouse", pp_old, with_pp(fn=lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"key": "password_sha256_hex"})), PP, False),
+        ("published-passwords: app's grants widened as well", "clickhouse", pp_old, with_pp(fn=lambda n: pp_euc(n)["users"]["app"]["grants"][0].update({"query": "GRANT ALL ON *.*"})), PP, False),
+        ("published-passwords: otelcollector's profile changed as well", "clickhouse", pp_old, with_pp(fn=lambda n: pp_euc(n)["users"]["otelcollector"].update({"profile": "ingest"})), PP, False),
+        ("published-passwords: another user as well", "clickhouse", pp_old, with_pp(fn=lambda n: pp_euc(n)["users"].update({"evil": {}})), PP, False),
+        ("published-passwords: an unrelated field changed", "clickhouse", pp_old, with_pp(fn=lambda n: n.update({"replicas": 2})), PP, False),
         ("backup-user: exactly its changes", "clickhouse", ch47, with_bk(), BK, True),
         ("backup-user: beside gateway-writer", "clickhouse", ch47, with_gateway(with_bk()), BK + GW, True),
         ("backup-user: changed, not named", "clickhouse", ch47, with_bk(), [], False),
@@ -2497,6 +2640,7 @@ def main():
                  "SELECT now64(9) - toIntervalSecond(number), 'audit', 'event ' || toString(number) FROM numbers(1000)")
         before = ch_snapshot(kube)
         pw_before = {u: user_secret(kube, u) for u in before["users"]}
+        otel_pw_before = secret_password(kube, "otel-clickhouse-credentials")
         if "usage-collector" in a.expect_change:  # an old chart before 0.1.47: no cmp database, no usage_collector user
             check(before["cmp"] == "" and "usage_collector" not in before["users"],
                   f"before: no database cmp and no user usage_collector, as before 0.1.47 ({before['cmp'] or 'no cmp'})")
@@ -2792,6 +2936,11 @@ def main():
                       + ("" if ok else f" (got {got}, want {want_grants[u]})"))
             elif u == "default" or u in OPERATOR_USERS:
                 # Not declared by the chart (the built-in, and the operator's own): they must not have moved.
+                if u == "default" and "published-passwords" in a.expect_change and "default" in before["users"]:
+                    # 0.1.112 CLOSES it: the grant loses WITH GRANT OPTION, nothing else.
+                    want_d = "\n".join(l.replace(" WITH GRANT OPTION", "") for l in before["grants"][u].splitlines())
+                    check(after["grants"][u] == want_d, "SHOW GRANTS FOR default: the same without WITH GRANT OPTION (CLOSED, 0.1.112)")
+                    continue
                 check(u in before["grants"] and after["grants"][u] == before["grants"][u],
                       f"SHOW GRANTS FOR {u}: unchanged (the chart declares no grants for it)")
             else:
@@ -2810,6 +2959,29 @@ def main():
             exp_pw = user_secret(kube, "audit_exporter")
             check(bool(exp_pw) and login_as(kube, "audit_exporter", exp_pw),
                   "audit_exporter: logs in with the password in Secret clickhouse-audit-exporter-credentials")
+        if "published-passwords" in a.expect_change:
+            pub = {k: v for k, v in published_secrets(root / "charts/krateo-observability").items() if k != "HYPERDX_API_KEY"}
+            words = sorted(set(pub.values()))
+            app_pw, otel_pw = secret_password(kube, "clickhouse-app-credentials"), secret_password(kube, "otel-clickhouse-credentials")
+            for who, pw in (("app", app_pw), ("otelcollector", otel_pw)):
+                check(bool(pw) and len(pw) == 32 and pw not in words, f"{who}: the Secret holds a generated password, not a published one")
+                check(bool(pw) and login_as(kube, who, pw), f"{who}: logs in with the password in its Secret")
+                bad = [k for k, w in sorted(pub.items()) if login_as(kube, who, w)]
+                check(not bad, f"{who}: every published default is refused" + ("" if not bad else f" (ACCEPTED: {bad})"))
+            if otel_pw_before in words:
+                check(otel_pw != otel_pw_before, "otel-clickhouse-credentials: the published password it held before the upgrade was ROTATED")
+            else:
+                check(otel_pw == otel_pw_before, "otel-clickhouse-credentials: a password that was not published is kept")
+            r = kube.kn("exec", CH_POD, "-c", "clickhouse-server", "--", "sh", "-c",
+                        'clickhouse-client --user default --password "$0" -q "SELECT 1"', "", check_=False)
+            check(r.returncode != 0, "default: the empty password is refused (CLOSED)")
+            r = kube.kn("exec", CH_POD, "-c", "clickhouse-server", "--", "sh", "-c", 'clickhouse-client --user default -q "SELECT 1"', check_=False)
+            check(r.returncode != 0, "default: no password is refused (CLOSED)")
+            # HyperDX's stored connection holds the new `app` password (rewritten by its init container; HyperDX created the connection
+            # with the published one before the upgrade). POST /api/v2/charts/series below queries through it.
+            conns = stored_connection_hashes(kube)
+            want_h = hashlib.sha256((app_pw or "").encode()).hexdigest()
+            check(bool(conns.get("app")) and set(conns["app"]) == {want_h}, f"HyperDX's stored connection(s) as app hold the new password ({len(conns.get('app', []))} found)")
         if "backup-user" in a.expect_change:
             bk_pw = user_secret(kube, "backup")
             check(bool(bk_pw) and login_as(kube, "backup", bk_pw), "backup: logs in with the password in Secret clickhouse-backup-credentials")

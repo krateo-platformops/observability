@@ -12,6 +12,7 @@ CLI: python3 tests/vendored.py require DIR | seed-old OLD_DIR NEW_DIR
 import pathlib
 import shutil
 import sys
+import tarfile
 
 import yaml
 
@@ -30,6 +31,22 @@ def require(chart_dir):
     if missing:
         raise SystemExit(f"{chart_dir}: the vendored subchart archive is missing from {chart_dir / 'charts'}: {', '.join(missing)}. "
                          "Nothing is downloaded: commit the archive (see docs/release.md, 'Bumping a subchart').")
+
+
+def default_values(chart_dir, name):
+    """The default values.yaml of the vendored subchart `name`, read from its archive in chart_dir/charts (never from the network)."""
+    archives = sorted((pathlib.Path(chart_dir) / "charts").glob(f"{name}-*.tgz"))
+    if len(archives) != 1:
+        raise SystemExit(f"{chart_dir}/charts has {len(archives)} archives for {name}, want exactly one")
+    with tarfile.open(archives[0]) as t:
+        return yaml.safe_load(t.extractfile(f"{name}/values.yaml").read()) or {}
+
+
+def published_secrets(chart_dir):
+    """What upstream clickstack publishes as its default clickstack.secrets (key -> value), taken from the vendored archive at call
+    time. Nothing here is a literal of this repository: a new clickstack release is read as it comes."""
+    s = ((default_values(chart_dir, "clickstack").get("clickstack") or {}).get("secrets")) or {}
+    return {str(k): str(v) for k, v in s.items() if v not in (None, "")}
 
 
 def pinned(chart_dir):
