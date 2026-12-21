@@ -227,22 +227,31 @@ def run(work, ctr, ddl, grant_sql, sync_script):
         (state / "scenario.json").write_text(json.dumps(sc))
         os.chmod(state / "scenario.json", 0o644)
 
-    def sync(api=f"https://{ALIAS}:8443", token_file=None, table=TABLE, timeout=None, ch_host="ch"):
-        """One pass of the rendered script as the chart runs it. Returns (exit code, the JSON log lines)."""
+    def sync_proc(api=f"https://{ALIAS}:8443", token_file=None, table=TABLE, timeout=None, ch_host="ch", deadline=12, password=None):
+        """Starts one pass of the rendered script as the chart runs it. `deadline` is MW_DEADLINE_SECONDS (the Job's activeDeadlineSeconds): the
+        default is short so that a pass that cannot succeed gives up quickly; the retries are bounded by it, as in the chart (120 there)."""
         (jobtok / "token").write_text(token_file or "test-token\n")
         args = ["docker", "run", "--rm", "--network", NET, "--user", "101:101", "--read-only", "--tmpfs", "/work:rw,mode=1777",
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                 "-v", f"{scripts}:/scripts:ro", "-v", f"{jobtok}:/var/run/secrets/kubernetes.io/serviceaccount:ro",
-                "-e", f"CH_HOST={ch_host}", "-e", "CH_USER=maintenance_sync", "-e", f"CLICKHOUSE_PASSWORD={pw}", "-e", f"KUBE_API={api}",
-                "-e", f"MW_TABLE={table}", "-e", f"WORK={env['WORK']}", "-e", f"KUBE_TIMEOUT={timeout or 20}", "--entrypoint", "sh", IMAGE_OF(ctr), "/scripts/sync.sh"]
-        r = subprocess.run(args, capture_output=True, text=True)
+                "-e", f"CH_HOST={ch_host}", "-e", "CH_USER=maintenance_sync", "-e", f"CLICKHOUSE_PASSWORD={password or pw}", "-e", f"KUBE_API={api}",
+                "-e", f"MW_TABLE={table}", "-e", f"WORK={env['WORK']}", "-e", f"KUBE_TIMEOUT={timeout or 20}", "-e", f"MW_DEADLINE_SECONDS={deadline}",
+                "--entrypoint", "sh", IMAGE_OF(ctr), "/scripts/sync.sh"]
+        return subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def finish(proc):
+        out, err = proc.communicate()
         logs = []
-        for line in r.stdout.splitlines():
+        for line in out.splitlines():
             try:
                 logs.append(json.loads(line))
             except ValueError:
                 pass
-        return r.returncode, logs, r.stdout + r.stderr
+        return proc.returncode, logs, out + err
+
+    def sync(**kw):
+        """One pass. Returns (exit code, the JSON log lines, everything printed)."""
+        return finish(sync_proc(**kw))
 
     def rows(where=""):
         r = ch(f"SELECT name, uid, toString(start) AS start, toString(end) AS end, settle_seconds, reason, declared_late, deleted FROM {TABLE} {where} "
@@ -491,6 +500,80 @@ def run(work, ctr, ddl, grant_sql, sync_script):
     got = rows()
     check(rc == 0 and [got[u]["declared_late"] for u in ("uid-p", "uid-q", "uid-r", "uid-s")] == [False, True, False, True],
           "declared_late is the provider's status.declaredLate when the object has it, and creationTimestamp > start only when it has no status")
+
+    # ---- 9d. the store is not ready: retries within the same pass
+    print("== the store is not ready (a ClickHouse pod being replaced, the schema Job not through yet)")
+    ch(f"TRUNCATE TABLE {TABLE}")
+    scenario(items=[A, OPEN_CLOSED, C])
+    # (a) ClickHouse is DOWN when the pass starts and comes up in the middle of it: the pass succeeds, in one run.
+    sh("docker", "stop", CH)
+    t0 = time.time()
+    proc = sync_proc(deadline=90)
+    time.sleep(12)
+    sh("docker", "start", CH)
+    rc, logs, raw = finish(proc)
+    dt_a = time.time() - t0
+    for _ in range(90):
+        if ch("SELECT 1").stdout.strip() == "1":
+            break
+        time.sleep(1)
+    tries = [l for l in logs if "trying again" in l.get("msg", "")]
+    check(rc == 0 and len(rows()) == 3 and tries and any(l.get("msg") == "synced" and l.get("rows_written") == 3 for l in logs),
+          f"ClickHouse down at the start, up 12 s later: ONE pass retried ({len(tries)} times, {dt_a:.0f} s), then synced the three windows and exited 0 [rc={rc}: {raw[-300:]}]")
+    check(all("error" in l for l in tries) and any(re.search(r"Code: (209|210|198)", l.get("error", "")) for l in tries),
+          f"each retry names the error that caused it, a connection-class code ({[l.get('error') for l in tries][:3]})")
+    # (b) the table does not exist when the pass starts (UNKNOWN_TABLE, 60) and is created in the middle of it
+    ch(f"TRUNCATE TABLE {TABLE}")
+    ch("DROP TABLE IF EXISTS default.mw_late")
+    proc = sync_proc(table="default.mw_late", deadline=60)
+    time.sleep(5)
+    r = ch(ddl.replace("default.krateo_maintenance_windows", "default.mw_late"))
+    r2 = ch(f"GRANT SELECT, INSERT ON default.mw_late TO maintenance_sync")
+    rc, logs, raw = finish(proc)
+    tries = [l for l in logs if "trying again" in l.get("msg", "")]
+    n_late = ch("SELECT count() FROM default.mw_late").stdout.strip()
+    check(r.returncode == 0 and r2.returncode == 0 and rc == 0 and tries and n_late == "3" and any("60" in l.get("error", "") for l in tries),
+          f"the table missing (60 UNKNOWN_TABLE) when the pass starts and made 5 s later: the same pass retries and writes the three windows [rc={rc}, rows={n_late}, {raw[-200:]}]")
+    ch("DROP TABLE default.mw_late")
+    # (c) a failure that persists: exit 1, inside the deadline, after more than one attempt
+    scenario(items=[A, OPEN_CLOSED, C])
+    before = snapshot()
+    sh("docker", "stop", CH)
+    t0 = time.time()
+    rc, logs, raw = sync(deadline=25)
+    dt_c = time.time() - t0
+    errs = [l for l in logs if l.get("level") == "error"]
+    sh("docker", "start", CH)
+    for _ in range(90):
+        if ch("SELECT 1").stdout.strip() == "1":
+            break
+        time.sleep(1)
+    check(rc == 1 and dt_c < 25 and errs and errs[-1].get("attempts", 0) >= 2 and snapshot() == before,
+          f"ClickHouse down for the whole pass: exit 1 after {dt_c:.0f} s (inside the 25 s deadline, margin kept), {errs[-1].get('attempts') if errs else None} attempts, nothing changed [rc={rc}: {raw[-300:]}]")
+    # (d) the same, with the chart's own default deadline of 120 s: the time is bounded by it (checked on a short pass above; here only the arithmetic of the render)
+    check(next(e for e in ctr["env"] if e["name"] == "MW_DEADLINE_SECONDS")["value"] == "120",
+          "the CronJob passes its own activeDeadlineSeconds (120) to the script as MW_DEADLINE_SECONDS")
+    # (e) a non-retryable error fails at once: no retry, one attempt, quickly
+    for label, kw in (("a table the user may not read (ACCESS_DENIED)", dict(table="default.some_other_table")),
+                      ("a wrong password (AUTHENTICATION_FAILED)", dict(password="wrong-password"))):
+        t0 = time.time()
+        rc, logs, raw = sync(deadline=60, **kw)
+        dt_e = time.time() - t0
+        check(rc == 1 and dt_e < 20 and not any("trying again" in l.get("msg", "") for l in logs) and any(l.get("attempts") == 1 for l in logs),
+              f"{label}: exit 1 at once ({dt_e:.0f} s of a 60 s deadline), one attempt, no retry [rc={rc}: {raw[-300:]}]")
+    # (f) a Kubernetes API that cannot be reached is retried too, then fails: exit 1, inside the deadline; an HTTP status is not retried
+    scenario(items=[A])
+    t0 = time.time()
+    rc, logs, raw = sync(api=f"https://{ALIAS}:9", deadline=20)
+    dt_f = time.time() - t0
+    check(rc == 1 and dt_f < 20 and any("the Kubernetes API is not reachable" in l.get("msg", "") for l in logs) and snapshot() == before,
+          f"no server on the API's port: retried within the pass, exit 1 after {dt_f:.0f} s (deadline 20), nothing changed [rc={rc}: {raw[-200:]}]")
+    scenario(status=500)
+    rc, logs, raw = sync(deadline=60)
+    check(rc == 1 and not any("trying again" in l.get("msg", "") or "not reachable" in l.get("msg", "") for l in logs), "an HTTP 500 from the API is not retried: exit 1 at once")
+    scenario(items=[A, OPEN_CLOSED, C])
+    rc, _, _ = sync(api=f"https://{ALIAS}2:8444", deadline=60)
+    check(rc == 1, "a certificate from another CA is not retried (it would not become right by waiting): exit 1")
 
     # ---- 10. least privilege
     print("== what maintenance_sync may do")

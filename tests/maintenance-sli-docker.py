@@ -349,6 +349,142 @@ def ref_errors(logs, ivs, start, end):
                 "errors_per_5m": None if ws - ms <= 0 else v["errors"] * 300 / (ws - ms)} for k, v in per.items()}
 
 
+# --- the twins MAINTENANCE 4 (availability), 5 (burn rate) and 6 (30d-1 over krateo_slo_daily) -----------------------
+FRONT = [(T(10, 5), 100, "true")]    # krateo-frontend: one point, inside w-nightly
+GAP = ("w-gap", "u12", T(10, day=-2), T(11, day=-2), 0, 0, T(11, 1, day=-2))   # a window on a day that has no rollup row at all
+# w-edited: its first row (synced 11:00, before the day's computed_at 12:00 of state A) ends at 06:00; its LATEST row (synced 12:30, after it) moves the end
+# earlier to 05:30. Judged by its latest row it is not applied; by its first it would be. w-equal is synced at exactly the day's computed_at: applied.
+EXTRA = [GAP, ("w-edited", "u13", T(5), T(6), 0, 0, T(11, 0)), ("w-edited", "u13", T(5), T(5, 30), 0, 0, T(12, 30)),
+         ("w-equal", "u14", T(3), T(3, 30), 0, 0, T(12, 0))]
+RNG30 = {"start": T(0, day=-3), "end": T(0, day=1)}
+R_TODAY = {"start": T(0), "end": T(0, day=1)}
+BURN_RANGES = [BIG, {"start": T(9, 30), "end": T(10, 30)}, {"start": T(16), "end": T(17)}, {"start": T(10), "end": T(11)}]
+DAY_NS = 86400 * 10 ** 9
+
+
+def ru_rows(ca0):
+    """Rows of krateo_slo_daily as the 0.1.9 refresh writes them: every key with both values of in_maintenance. Day offsets are from D.
+    ca0 is the computed_at of day D's rows. (offset, service, error, in_maintenance, calls, computed_at)"""
+    r = []
+
+    def add(d, svc, err, flag, calls, ca):
+        r.append((d, svc, err, flag, calls, ca))
+    # three days before: no window; one day before: w-before applied (computed after it was synced); no rows for the day before that
+    for err, f, c in ((0, 0, 100), (0, 1, 0), (1, 0, 10), (1, 1, 0)):
+        add(-3, "snowplow", err, f, c, T(6, day=-3))
+    add(-3, "krateo-frontend", 0, 0, 40, T(6, day=-3)); add(-3, "krateo-frontend", 0, 1, 0, T(6, day=-3))
+    for err, f, c in ((0, 0, 80), (0, 1, 20), (1, 0, 2), (1, 1, 3)):
+        add(-1, "snowplow", err, f, c, T(23, day=-1))
+    add(-1, "krateo-frontend", 0, 0, 30, T(23, day=-1)); add(-1, "krateo-frontend", 0, 1, 10, T(23, day=-1))
+    for err, f, c in ((0, 0, 500), (0, 1, 200), (1, 0, 5), (1, 1, 50)):
+        add(0, "snowplow", err, f, c, ca0)
+    add(0, "krateo-frontend", 0, 0, 0, ca0); add(0, "krateo-frontend", 0, 1, 70, ca0)   # every call of the day was in maintenance
+    add(0, "snowplow", 0, 0, 999, T(1))                      # an older version of a key: FINAL keeps the newer one
+    add(-30, "snowplow", 0, 0, 777, T(1, day=-30))           # outside the range
+    add(-1, "otel-gateway", 0, 0, 999, T(23, day=-1))        # not an SLI class
+    return r
+
+
+def ru_json(rows):
+    return [{"day": (D + dt.timedelta(days=d)).strftime("%Y-%m-%d"), "service": svc, "span_name": "GET", "route": "/r", "sli_error": bool(err), "bounds": [],
+             "calls": c, "bucket_counts": [], "computed_at": ca, "in_maintenance": bool(f)} for d, svc, err, f, c, ca in rows] + [
+        # a histogram row: never read by 30d-1 (bounds not empty), but its computed_at counts for the day
+        {"day": D.strftime("%Y-%m-%d"), "service": "snowplow", "span_name": "GET", "route": "/r", "sli_error": False, "bounds": [25.0, 100.0], "calls": 0,
+         "bucket_counts": [1, 2, 3], "computed_at": T(3), "in_maintenance": False}]
+
+
+def live_windows(rows):
+    """[(from_ns, to_ns, synced_ns)] of the windows that count, by the rule; synced is the latest row's synced_at."""
+    out = []
+    for r in latest(rows):
+        a, b = clamp(ns_of(r[2])), (HI_NS if r[3] is None else clamp(ns_of(r[3])) + min(r[4], 31536000) * 10 ** 9)
+        out.append((a, b, max(ns_of(x[6]) for x in rows if x[1] == r[1])))
+    return out
+
+
+def ref_twin_avail(points, ivs, start, end, burn=False):
+    """The MAINTENANCE 4 / 5 row of one SLI class: None when it has no point in [start, end)."""
+    s, e = ns_of(start), ns_of(end)
+    if not any(s <= ns_of(t) < e for t, v, f in points):
+        return None
+    a = ref_avail(points, ivs, start, end)
+    row = {"calls": a["total_calls"], "sli_errors": a["sli_errors"], "window_seconds": a["window_seconds"], "maintenance_seconds": a["maintenance_seconds"]}
+    row["burn_rate" if burn else "availability"] = None if a["total_calls"] == 0 else ((a["sli_errors"] / a["total_calls"]) / (1 - 0.999) if burn else a["availability"])
+    return row
+
+
+def ref_30d(ru, windows, start, end):
+    """MAINTENANCE 6, per service, computed from the rows and the windows alone."""
+    s, e = ns_of(start), ns_of(end)
+    day_lo, day_hi = (s // DAY_NS), (e // DAY_NS)          # whole UTC days [toDate(start), toDate(end))
+    live = live_windows(windows)
+    FINAL = {}
+    for d, svc, err, f, c, ca in ru:
+        k = (d, svc, err, f)
+        if k not in FINAL or ns_of(ca) >= ns_of(FINAL[k][1]):
+            FINAL[k] = (c, ca)
+    rows = [(k, v) for k, v in FINAL.items() if day_lo <= ns_of(T(0, day=k[0])) // DAY_NS < day_hi]
+    days = {}
+    for k, (c, ca) in rows:
+        days[k[0]] = max(days.get(k[0], 0), ns_of(ca))
+    # the histogram row of day D, in the range or not, holds that day's computed_at too
+    if day_lo <= ns_of(T(0)) // DAY_NS < day_hi:
+        days[0] = max(days.get(0, 0), ns_of(T(3)))
+    out = {}
+    for svc in ("snowplow", "krateo-frontend"):
+        mine = [(k, c) for k, (c, ca) in rows if k[1] == svc]
+        if not mine:
+            continue
+        calls = sum(c for k, c in mine if not k[3])
+        errs = sum(c for k, c in mine if not k[3] and k[2])
+        out[svc] = {"calls": calls, "sli_errors": errs, "availability": None if calls == 0 else 1 - errs / calls,
+                    "error_budget_calls": None if calls == 0 else (1 - 0.999) * calls,
+                    "budget_remaining": None if calls == 0 else 1 - errs / ((1 - 0.999) * calls),
+                    "first_day": T(0, day=min(k[0] for k, c in mine))[:10], "last_day": T(0, day=max(k[0] for k, c in mine))[:10],
+                    "days_with_data": len({k[0] for k, c in mine})}
+    ivs = [(a, b) for a, b, _ in live]
+    ms = float(union_seconds(ivs, s, e))
+    na = fractions.Fraction(0)
+    for d, ca in days.items():
+        lo, hi = max(s, ns_of(T(0, day=d))), min(e, ns_of(T(0, day=d)) + DAY_NS)
+        na += union_seconds(ivs, lo, hi) - union_seconds([(a, b) for a, b, sy in live if ca >= sy], lo, hi)
+    for v in out.values():
+        v.update({"window_seconds": float(fractions.Fraction(e - s, 10 ** 9)), "maintenance_seconds": ms, "maintenance_not_applied_seconds": float(na)})
+    return out
+
+
+def twin_checks(ch, db, s, variant, label, windows, ca0=None):
+    """MAINTENANCE 4, 5 and 6 against the independent computation; the windows table holds `windows`. Returns [(what, ok)]."""
+    res = []
+    calls, _, _, _ = point_rows(variant)
+    ivs = intervals(windows)
+    pts = {"snowplow": calls, "krateo-frontend": FRONT}
+    for key, burn in (("4", False), ("5", True)):
+        for rng in (BURN_RANGES if burn else [BIG]):
+            rows = {r["sli_service"]: r for r in ch.q(s[key], db, **rng)}
+            want = {svc: ref_twin_avail(p, ivs, rng["start"], rng["end"], burn) for svc, p in pts.items()}
+            want = {k: v for k, v in want.items() if v}
+            ok = set(rows) == set(want) and all(same(rows[k], v) for k, v in want.items())
+            res.append((f"{label}: MAINTENANCE {key} over [{rng['start']}, {rng['end']}) {sorted(rows)} == the independent computation, every column", ok))
+    # MAINTENANCE 6: the rollup rows of state A (day D computed at 12:00) and state B (computed after every window was synced)
+    for state, ca in (("A", T(12)), ("B", T(23, 59, 59))) if ca0 is None else ((("X", ca0),)):
+        ch.q("TRUNCATE TABLE krateo_slo_daily", db)
+        ru = ru_rows(ca)
+        insert(ch, db, "krateo_slo_daily", ru_json(ru))
+        ch.q("TRUNCATE TABLE krateo_maintenance_windows", db)
+        insert_windows(ch, db, windows + EXTRA)
+        for rng in (RNG30, R_TODAY):
+            rows = {r["sli_service"]: r for r in ch.q(s["6"], db, **rng)}
+            want = ref_30d(ru, windows + EXTRA, rng["start"], rng["end"])
+            ok = set(rows) == set(want) and all(same(rows[k], v) for k, v in want.items())
+            if not ok:
+                print("   have", rows, "\n   want", want)
+            res.append((f"{label}: MAINTENANCE 6, rollup state {state}, over [{rng['start']}, {rng['end']}) {sorted(rows)} == the independent computation, every column", ok))
+    ch.q("TRUNCATE TABLE krateo_maintenance_windows", db)
+    insert_windows(ch, db, windows)
+    return res
+
+
 # --- the file's statements ---------------------------------------------------------------------------------
 
 def strip_comments(sql):
@@ -364,6 +500,9 @@ def blocks(text):
         if m:
             out[m.group(1)] = strip_comments(body)
             continue
+        for key, pat in (("sli1", r"SLI 1:"), ("burn", r"Error budget burn rate, per SLI class"), ("30d-1", r"30d-1:")):
+            if re.match(pat, head):
+                out[key] = strip_comments(body)
         m = re.match(r"SERIES tile=([a-z0-9-]+-maint) ===", head)
         if m:
             out[m.group(1)] = strip_comments(body)
@@ -389,6 +528,8 @@ def num(v):
 
 
 def close(a, b):
+    if isinstance(b, str) and b != "inf":
+        return a == b      # a date, a name
     a, b = num(a), num(b)
     if a is None or b is None:
         return a is None and b is None
@@ -413,6 +554,21 @@ def load(ch, db, tmvariant, windows, extra_calls=()):
     steps = yaml.safe_load(re.sub(r"\{\{.*?\}\}", "0", SCHEMA.read_text()))
     ddl_step = next(s for s in steps if s["name"] == "table-krateo_maintenance_windows")["query"]
     ch.q(ddl_step.replace("default.krateo_maintenance_windows", f"{db}.krateo_maintenance_windows"), db)
+    ch.q(rollup_ddl(), db)
+
+
+_ROLLUP_DDL = []
+
+
+def rollup_ddl():
+    """CREATE TABLE of krateo_slo_daily as the krateo-slo-rollup chart renders it (without its TTL: the fixture days are in the past)."""
+    if not _ROLLUP_DDL:
+        r = subprocess.run(["helm", "template", "t", str(ROOT / "charts/krateo-slo-rollup")], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise SystemExit("helm template (krateo-slo-rollup) failed: " + r.stderr[-500:])
+        cm = next(d for d in yaml.safe_load_all(r.stdout) if d and d["kind"] == "ConfigMap")
+        _ROLLUP_DDL.append(re.sub(r"(?m)^\s*TTL .*;\s*$", "", cm["data"]["schema.sql"]))
+    return _ROLLUP_DDL[0]
 
 
 def insert(ch, db, table, rows):
@@ -467,6 +623,7 @@ def all_checks(ch, db, stmts, variant, label, windows, expect_windows=None, muta
     have = {r["namespace"]: r for r in rows}
     res.append((f"{label}: MAINTENANCE 3 {sorted(have)} == {sorted(want)}, every column",
                 set(have) == set(want) and all(same(have[k], want[k]) for k in want)))
+    res += twin_checks(ch, db, s, variant, label, windows)
     return res
 
 
@@ -678,13 +835,17 @@ def check_doc(ch, db, stmts, write):
 def main():
     text = SQL_FILE.read_text()
     stmts = blocks(text)
-    check(sorted(k for k in stmts if k.isdigit()) == ["1", "2", "3"], f"the file has the MAINTENANCE statements 1, 2, 3 ({sorted(stmts)})")
+    check(sorted(k for k in stmts if k.isdigit()) == ["1", "2", "3", "4", "5", "6"] and {"sli1", "burn", "30d-1"} <= set(stmts),
+          f"the file has the MAINTENANCE statements 1 to 6 and the originals the twins stand for ({sorted(stmts)})")
     check({"api-availability-maint", "page-ready-p95-maint", "error-rate-maint"} <= set(stmts), "and the three series tiles")
     check(all("{start:DateTime64(9)}" in v and "{end:DateTime64(9)}" in v for v in stmts.values()), "every statement takes [start, end)")
     # the three statements say what they are, in their own header
     hdr = text.split("-- ##### MAINTENANCE-AWARE STATEMENTS", 1)[1].split("-- === MAINTENANCE 1", 1)[0]
-    check("CALL-BASED" in hdr.upper() and "nobody called" in hdr and "NOT maintenance-aware" in hdr and "W.start <= t < W.end + W.settle" in hdr,
-          "the header states the rule, that availability is call-based and says nothing about a period with no calls, and that the 30-day statements are not maintenance-aware")
+    check("CALL-BASED" in hdr.upper() and "nobody called" in hdr and "W.start <= t < W.end + W.settle" in hdr and "MAINTENANCE 4, 5 and 6" in hdr
+          and "NOT maintenance-aware" not in hdr,
+          "the header states the rule, that availability is call-based and says nothing about a period with no calls, and names the twins 4, 5 and 6 (no longer 'the 30-day statements are not maintenance-aware')")
+    for k in "456":
+        check("{step" not in stmts[k] and "{start:DateTime64(9)}" in stmts[k], f"MAINTENANCE {k} takes [start, end) and no step")
     # error rate keeps the filters of sli-queries.sql SLI 3
     logs_filter = re.search(r"WHERE ResourceAttributes.*?(?=\n  AND Timestamp)", (ROOT / "ops/slo-alert/sli-queries.sql").read_text(), re.S).group(0)
     check(logs_filter in stmts["3"] and logs_filter in stmts["error-rate-maint"], "the error rate keeps the filters of sli-queries.sql SLI 3 verbatim")
@@ -739,6 +900,8 @@ def main():
             ivs = intervals(ROWS)
             for what, ok in all_checks(ch, db, stmts, variant, f"[{variant}] fixture", ROWS):
                 check(ok, what)
+            print("== the twins")
+            twins_extra(ch, db, stmts, variant)
             r = ch.q(stmts["1"], db, **BIG)[0]
             ws = float(union_seconds(ivs, ns_of(BIG["start"]), ns_of(BIG["end"])))
             check(ws == 1500 + 4200 + 1800 + 3600 + 1800 + 7200 and r["maintenance_seconds"] == ws,
@@ -828,6 +991,68 @@ def main():
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
     print(f"\n{'ALL OK' if not fails else f'{fails} FAILED'}")
     return 1 if fails else 0
+
+
+def twins_extra(ch, db, stmts, variant):
+    """What the twins promise beyond the independent computation: equal to their originals with no window, and the hand-worked figures."""
+    calls, _, _, _ = point_rows(variant)
+    insert_ru = lambda rows: (ch.q("TRUNCATE TABLE krateo_slo_daily", db), insert(ch, db, "krateo_slo_daily", ru_json(rows)))
+    # --- no window (an empty table, and a table with only a deleted window): each twin returns its original's rows, plus 0 excluded
+    clean = [r for r in ru_rows(T(12)) if not (r[3] and r[4])]          # no row flagged: what a rollup with no window holds
+    for lab, rows_ in (("empty table", []), ("only a deleted window", [r for r in ROWS if r[0] == "w-deleted"])):
+        ch.q("TRUNCATE TABLE krateo_maintenance_windows", db)
+        insert_windows(ch, db, rows_)
+        insert_ru(clean)
+        for twin, orig, rngs in (("4", "sli1", [BIG]), ("5", "burn", BURN_RANGES), ("6", "30d-1", [RNG30, R_TODAY])):
+            for rng in rngs:
+                a = ch.q(stmts[orig], db, **rng)
+                b = ch.q(stmts[twin], db, **rng)
+                cols = list(a[0]) if a else []
+                ok = len(a) == len(b) and all(all(close(x[c], y[c]) if not isinstance(x[c], str) else x[c] == y[c] for c in cols) and y["maintenance_seconds"] == 0
+                                              and y["window_seconds"] == float(fractions.Fraction(ns_of(rng["end"]) - ns_of(rng["start"]), 10 ** 9))
+                                              and y.get("maintenance_not_applied_seconds", 0) == 0 for x, y in zip(a, b))
+                check(ok, f"[{variant}] {lab}: MAINTENANCE {twin} over [{rng['start']}, {rng['end']}) returns what {orig} returns ({len(a)} rows, columns {cols}), plus 0 excluded")
+                if not ok:
+                    print("   original", a, "\n   twin", b)
+    # --- no row at all: no row, as the original
+    ch.q("TRUNCATE TABLE krateo_slo_daily", db)
+    check(ch.q(stmts["6"], db, **RNG30) == [] and ch.q(stmts["30d-1"], db, **RNG30) == [], f"[{variant}] no rollup row: MAINTENANCE 6 returns no row, as 30d-1")
+    # --- the hand-worked figures of the fixture windows over the rollup of the fixture days (see ru_rows): state A, day D computed at 12:00; state B, after every window was synced
+    ch.q("TRUNCATE TABLE krateo_maintenance_windows", db)
+    insert_windows(ch, db, ROWS + EXTRA)
+    for state, ca, na in (("A (day computed 12:00:00)", T(12), 23400), ("B (day computed 23:59:59)", T(23, 59, 59), 0)):
+        insert_ru(ru_rows(ca))
+        rows = {r["sli_service"]: r for r in ch.q(stmts["6"], db, **RNG30)}
+        sp = rows["snowplow"]
+        # 40500 = gap 3600 + before 4200 + straddle 3300 + nightly 4200 + short 1800 + overlap 3600 + moved 1800 + open 14400 (to the range end) + edited 1800 + equal 1800
+        check(sp["maintenance_seconds"] == 40500 and sp["maintenance_not_applied_seconds"] == na and sp["window_seconds"] == 4 * 86400,
+              f"[{variant}] rollup state {state}: maintenance_seconds 40500, maintenance_not_applied_seconds {na} (A: short 1800 + overlap 3600 + moved 1800 + open 14400 + edited 1800; the gap day has no row; w-before, straddle, nightly and the one synced at the very second the day was computed are applied) ({sp['maintenance_seconds']}, {sp['maintenance_not_applied_seconds']})")
+        # snowplow calls over the days -3, -1, 0, not flagged: 110 + 82 + 505 = 697, errors 10 + 2 + 5 = 17
+        check(sp["calls"] == 697 and sp["sli_errors"] == 17 and sp["days_with_data"] == 3 and sp["first_day"] == T(0, day=-3)[:10] and sp["last_day"] == T(0)[:10],
+              f"[{variant}] rollup state {state}: snowplow counts only the rows not flagged: 697 calls, 17 errors, 3 days ({sp['calls']}, {sp['sli_errors']})")
+        today = {r["sli_service"]: r for r in ch.q(stmts["6"], db, **R_TODAY)}
+        fe = today["krateo-frontend"]
+        check(fe["calls"] == 0 and fe["availability"] is None and fe["budget_remaining"] is None and fe["days_with_data"] == 1,
+              f"[{variant}] rollup state {state}: a day in which every call was in maintenance keeps its row, with 0 calls and a NULL availability")
+    # --- the not-applied time is the time of a window synced after its day was computed, a window synced before it adds nothing
+    ch.q("TRUNCATE TABLE krateo_maintenance_windows", db)
+    insert_windows(ch, db, [("w-late", "ul", T(10), T(11), 0, 0, T(13))])
+    insert_ru(ru_rows(T(12)))
+    r = ch.q(stmts["6"], db, **R_TODAY)[0]
+    check(r["maintenance_seconds"] == 3600 and r["maintenance_not_applied_seconds"] == 3600, f"[{variant}] a window synced AFTER the day was computed: not applied ({r['maintenance_not_applied_seconds']} of {r['maintenance_seconds']})")
+    ch.q("TRUNCATE TABLE krateo_maintenance_windows", db)
+    insert_windows(ch, db, [("w-early", "ue", T(10), T(11), 0, 0, T(11, 30))])
+    r = ch.q(stmts["6"], db, **R_TODAY)[0]
+    check(r["maintenance_seconds"] == 3600 and r["maintenance_not_applied_seconds"] == 0, f"[{variant}] a window synced BEFORE the day was computed: applied (0 of {r['maintenance_seconds']})")
+    # one applied and one not applied window over the same hour: the time is applied
+    ch.q("TRUNCATE TABLE krateo_maintenance_windows", db)
+    insert_windows(ch, db, [("w-early", "ue", T(10), T(11), 0, 0, T(11, 30)), ("w-late", "ul", T(10, 30), T(11, 30), 0, 0, T(13))])
+    r = ch.q(stmts["6"], db, **R_TODAY)[0]
+    check(r["maintenance_seconds"] == 5400 and r["maintenance_not_applied_seconds"] == 1800,
+          f"[{variant}] two windows overlap, one applied: only the part no applied window covers is not applied (1800 of 5400) ({r['maintenance_not_applied_seconds']})")
+    ch.q("TRUNCATE TABLE krateo_slo_daily", db)
+    ch.q("TRUNCATE TABLE krateo_maintenance_windows", db)
+    insert_windows(ch, db, ROWS)
 
 
 def check_series(ch, db, stmts, variant, ivs, step):
@@ -934,20 +1159,34 @@ def controls(ch, db, stmts, variant):
     muts = [
         ("the window start is exclusive", {"1": ("TimeUnix >= x.1 AND TimeUnix < x.2", "TimeUnix > x.1 AND TimeUnix < x.2"),
                                            "2": ("TimeUnix >= x.1 AND TimeUnix < x.2", "TimeUnix > x.1 AND TimeUnix < x.2"),
-                                           "3": ("Timestamp >= x.1 AND Timestamp < x.2", "Timestamp > x.1 AND Timestamp < x.2")}),
+                                           "3": ("Timestamp >= x.1 AND Timestamp < x.2", "Timestamp > x.1 AND Timestamp < x.2"),
+                                           "4": ("TimeUnix >= x.1 AND TimeUnix < x.2", "TimeUnix > x.1 AND TimeUnix < x.2"),
+                                           "5": ("TimeUnix >= x.1 AND TimeUnix < x.2", "TimeUnix > x.1 AND TimeUnix < x.2")}),
         ("the window end + settle is inclusive", {"1": ("TimeUnix >= x.1 AND TimeUnix < x.2", "TimeUnix >= x.1 AND TimeUnix <= x.2"),
                                                   "2": ("TimeUnix >= x.1 AND TimeUnix < x.2", "TimeUnix >= x.1 AND TimeUnix <= x.2"),
-                                                  "3": ("Timestamp >= x.1 AND Timestamp < x.2", "Timestamp >= x.1 AND Timestamp <= x.2")}),
+                                                  "3": ("Timestamp >= x.1 AND Timestamp < x.2", "Timestamp >= x.1 AND Timestamp <= x.2"),
+                                                  "4": ("TimeUnix >= x.1 AND TimeUnix < x.2", "TimeUnix >= x.1 AND TimeUnix <= x.2"),
+                                                  "5": ("TimeUnix >= x.1 AND TimeUnix < x.2", "TimeUnix >= x.1 AND TimeUnix <= x.2")}),
         ("deleted windows still exclude", {"1": ("HAVING NOT argMax(deleted, synced_at)", "HAVING 1"),
                                            "2": ("HAVING NOT argMax(deleted, synced_at)", "HAVING 1"),
-                                           "3": ("HAVING NOT argMax(deleted, synced_at)", "HAVING 1")}),
-        ("the first state is read, not the latest", {k: ("argMax(", "argMin(") for k in "123"}),
-        ("the history's LARGEST end is read, not the latest row's (an end moved earlier is missed)", {k: ("argMax(ifNull(`end`, `start`), synced_at)", "max(ifNull(`end`, `start`))") for k in "123"}),
-        ("the settle is ignored", {k: ("+ toIntervalSecond(least(w_settle, 31536000))", "+ toIntervalSecond(0)") for k in "123"}),
-        ("an open window ends at its start", {k: ("if(w_open, toDateTime64('2200-01-01 00:00:00', 9),", "if(w_open, toDateTime64(w_start, 9),") for k in "123"}),
-        ("overlaps are counted twice", {k: ("intervalLengthSum(toUnixTimestamp64Nano(a), toUnixTimestamp64Nano(z))", "sum(toUnixTimestamp64Nano(z) - toUnixTimestamp64Nano(a))") for k in "123"}),
-        ("the range is not clipped", {k: ("least(t, {end:DateTime64(9)})", "t") for k in "123"}),
-        ("no window ever excludes (the rule is dropped)", {k: ("arrayExists(x -> ", "arrayExists(x -> 0 AND ") for k in "123"}),
+                                           "3": ("HAVING NOT argMax(deleted, synced_at)", "HAVING 1"),
+                                           "4": ("HAVING NOT argMax(deleted, synced_at)", "HAVING 1"),
+                                           "5": ("HAVING NOT argMax(deleted, synced_at)", "HAVING 1"),
+                                           "6": ("HAVING NOT argMax(deleted, synced_at)", "HAVING 1")}),
+        ("the first state is read, not the latest", {k: ("argMax(", "argMin(") for k in "123456"}),
+        ("the history's LARGEST end is read, not the latest row's (an end moved earlier is missed)", {k: ("argMax(ifNull(`end`, `start`), synced_at)", "max(ifNull(`end`, `start`))") for k in "123456"}),
+        ("the settle is ignored", {k: ("+ toIntervalSecond(least(w_settle, 31536000))", "+ toIntervalSecond(0)") for k in "123456"}),
+        ("an open window ends at its start", {k: ("if(w_open, toDateTime64('2200-01-01 00:00:00', 9),", "if(w_open, toDateTime64(w_start, 9),") for k in "123456"}),
+        ("overlaps are counted twice", {k: ("intervalLengthSum(toUnixTimestamp64Nano(a), toUnixTimestamp64Nano(z))", "sum(toUnixTimestamp64Nano(z) - toUnixTimestamp64Nano(a))") for k in "123456"}),
+        ("the range is not clipped", {k: ("least(t, {end:DateTime64(9)})", "t") for k in "123456"}),
+        ("no window ever excludes (the rule is dropped)", {k: ("arrayExists(x -> ", "arrayExists(x -> 0 AND ") for k in "12345"}),
+        ("30d: the flagged rows are counted (the maintenance rows are not left out)", {"6": ("sumIf(d.calls, NOT d.in_maintenance)", "sumIf(d.calls, 1)")}),
+        ("30d: every window counts as not applied", {"6": ("toDateTime64(c.ca, 3, 'UTC') >= e.s AS applied", "0 AS applied")}),
+        ("30d: every window counts as applied", {"6": ("toDateTime64(c.ca, 3, 'UTC') >= e.s AS applied", "1 AS applied")}),
+        ("30d: a window is applied when computed strictly after it was synced", {"6": ("toDateTime64(c.ca, 3, 'UTC') >= e.s AS applied", "toDateTime64(c.ca, 3, 'UTC') > e.s AS applied")}),
+        ("30d: the day's computed_at is its oldest row, not the newest", {"6": ("SELECT day, max(computed_at) AS ca", "SELECT day, min(computed_at) AS ca")}),
+        ("30d: a window is judged by its first synced_at, not its latest", {"6": ("max(synced_at) AS w_synced", "min(synced_at) AS w_synced")}),
+        ("30d: the time of a window on a day with no row is counted as not applied", {"6": ("FROM eff AS e CROSS JOIN day_ca AS c", "FROM eff AS e CROSS JOIN (SELECT toDate({start:DateTime64(9)}, 'UTC') + number AS day, toDateTime('1970-01-02 00:00:00') AS ca FROM numbers(30)) AS c")}),
     ]
     for label, m in muts:
         res = all_checks(ch, db, stmts, variant, "mutated", ROWS, mutate=m)

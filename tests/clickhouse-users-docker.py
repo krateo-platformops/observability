@@ -102,7 +102,7 @@ USERS = {
     "sse_proxy": ("CLICKHOUSE_USER_SSE_PROXY_SHA256", "clickhouse-sse-proxy-credentials",
                   "portal_reader", d("otel_logs", "krateo_audit")),
     "snowplow_reader": ("CLICKHOUSE_USER_SNOWPLOW_READER_SHA256", "clickhouse-snowplow-reader-credentials",
-                        "portal_reader_snowplow", d(*TELEMETRY6, "krateo_slo_daily", *PORTAL_ROLLUPS)),
+                        "portal_reader_snowplow", d(*TELEMETRY6, "krateo_slo_daily", "krateo_maintenance_windows", *PORTAL_ROLLUPS)),
     "analyst": ("CLICKHOUSE_USER_ANALYST_SHA256", "clickhouse-analyst-credentials", "analyst",
                 {**d("otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
                      "otel_metrics_exponential_histogram", "otel_metrics_summary", "krateo_audit"),
@@ -132,9 +132,9 @@ USERS = {
     "hyperdx": ("CLICKHOUSE_USER_HYPERDX_SHA256", "clickhouse-hyperdx-credentials", "hyperdx",
                 {**d(*TELEMETRY6, "krateo_maintenance_windows"), "system.data_skipping_indices": "SELECT"}),
     "slo_rollup": ("CLICKHOUSE_USER_SLO_ROLLUP_SHA256", "clickhouse-slo-rollup-credentials", "default",
-                   {**d("otel_metrics_sum", "otel_metrics_histogram"),
-                    "default.krateo_slo_daily": "SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL",
-                    "default.krateo_slo_daily_mv": "CREATE VIEW"}),
+                   {**d("otel_metrics_sum", "otel_metrics_histogram", "krateo_maintenance_windows"),
+                    "default.krateo_slo_daily": "SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL, ALTER ADD COLUMN, ALTER MODIFY ORDER BY",
+                    "default.krateo_slo_daily_mv": "CREATE VIEW, DROP VIEW"}),
     "portal_rollup": ("CLICKHOUSE_USER_PORTAL_ROLLUP_SHA256", "clickhouse-portal-rollup-credentials", "default",
                       {**d("otel_logs", "otel_metrics_gauge", "otel_metrics_histogram"),
                        **d(*PORTAL_ROLLUPS, privs="SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL"),
@@ -1258,6 +1258,23 @@ def check_clickhouse(euc, schema_data):
                            ("ALTER DELETE ON default.krateo_slo_daily", False)):
             check(ch(port, f"CHECK GRANT {g}", "chops", k) == (True, "1" if allowed else "0"),
                   f"[ch] chops: CHECK GRANT {g} = {int(allowed)} (docs/clickhouse-disk-full.md)")
+        # slo_rollup (krateo-slo-rollup 0.1.9): the one in-place migration it runs (ADD COLUMN + MODIFY ORDER BY), the replacement of its view, and the
+        # read of the window table; nothing that loses a row or touches another table.
+        k = pws["slo_rollup"]
+        for g, allowed in (("ALTER ADD COLUMN ON default.krateo_slo_daily", True), ("ALTER ORDER BY ON default.krateo_slo_daily", True),
+                           ("ALTER MODIFY TTL ON default.krateo_slo_daily", True), ("DROP VIEW ON default.krateo_slo_daily_mv", True),
+                           ("SELECT ON default.krateo_maintenance_windows", True), ("INSERT ON default.krateo_maintenance_windows", False),
+                           ("ALTER DELETE ON default.krateo_slo_daily", False), ("ALTER DROP COLUMN ON default.krateo_slo_daily", False),
+                           ("DROP TABLE ON default.krateo_slo_daily", False), ("TRUNCATE ON default.krateo_slo_daily", False),
+                           ("DROP VIEW ON default.krateo_slo_daily", False), ("ALTER ADD COLUMN ON default.krateo_maintenance_windows", False),
+                           ("DROP TABLE ON default.krateo_maintenance_windows", False), ("SELECT ON default.krateo_audit", False)):
+            check(ch(port, f"CHECK GRANT {g}", "slo_rollup", k) == (True, "1" if allowed else "0"),
+                  f"[ch] slo_rollup: CHECK GRANT {g} = {int(allowed)}")
+        k = pws["snowplow_reader"]
+        for g, allowed in (("SELECT ON default.krateo_maintenance_windows", True), ("INSERT ON default.krateo_maintenance_windows", False),
+                           ("ALTER DELETE ON default.krateo_maintenance_windows", False)):
+            check(ch(port, f"CHECK GRANT {g}", "snowplow_reader", k) == (True, "1" if allowed else "0"),
+                  f"[ch] snowplow_reader: CHECK GRANT {g} = {int(allowed)}")
         check_exec_reader(port, name)
         # billing-mv-definer: a login only ever happens inside the pod; over the network it is refused (516, AUTHENTICATION_FAILED).
         dk = pws["billing-mv-definer"]

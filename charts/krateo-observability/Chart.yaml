@@ -681,7 +681,19 @@ type: application
 # maintenanceSync.enabled=false renders none of it and leaves the six dashboard tiles out (so does schemaApplier.enabled=false: the table is made there).
 # The new variable ROLLS ClickHouse once (clickstack-upgrade expect-change class maintenance-windows); nothing is dropped, no table is rewritten, and
 # an install that never declares a window computes the same figures as before, with 0 excluded.
-version: 0.1.109
+# 0.1.110: the SLO figures the portal reads leave planned maintenance out (docs/maintenance-windows.md). files/sli-span-metrics.sql (and its identical copy
+# ops/slo-alert/sli-span-metrics.sql) gains three maintenance-aware twins below MAINTENANCE 3, each with the columns of the statement it stands for plus
+# window_seconds and maintenance_seconds: MAINTENANCE 4 (SLI 1, availability per SLI class), MAINTENANCE 5 (the error budget burn rate per SLI class, over any
+# [start, end), so also the last hour) and MAINTENANCE 6 (30d-1 over krateo_slo_daily, leaving out the rows krateo-slo-rollup 0.1.9 flags in_maintenance, with
+# maintenance_not_applied_seconds: the part of the maintenance time the rollup could not yet leave out). Every statement above them, MAINTENANCE 1 to 3 and the
+# series are byte-identical. ClickHouse grants (ONE statement each, so ClickHouse rolls once: clickstack-upgrade expect-change class slo-maintenance-grants):
+# snowplow_reader gains SELECT on default.krateo_maintenance_windows; slo_rollup gains SELECT on it, ALTER ADD COLUMN and ALTER ORDER BY on krateo_slo_daily
+# (the one in-place migration of krateo-slo-rollup 0.1.9) and DROP VIEW on krateo_slo_daily_mv (the replacement of its view); no DROP TABLE, no ALTER DELETE.
+# files/maintenance-sync.sh retries within the same pass, with a doubling backoff and bounded by the Job's own deadline (the env MW_DEADLINE_SECONDS, from
+# maintenanceSync.activeDeadlineSeconds, 120), a ClickHouse connection error (209, 210, refused, reset, no route, DNS), a table that is not there yet (60) and a
+# Kubernetes API that cannot be reached; an HTTP status, a refusal, a certificate error or an unreadable object still fails at once; a failure that persists still
+# exits 1. (On a ClickHouse pod replacement the first pass used to log the 209 and exit 1, and the next one, five minutes later, synced.) Values: no new value.
+version: 0.1.110
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

@@ -29,7 +29,8 @@ reader that needs a different number changes that file rather than keeping its o
 
 **Planned maintenance.** A declared downtime can be left out of availability, page-ready p95 and error rate: the statements `MAINTENANCE 1` to
 `3` at the end of the SLI file, the dashboard's maintenance tiles, and the manual recompute are in [maintenance-windows.md](maintenance-windows.md).
-The 30-day statements are not maintenance-aware.
+Their twins for the portal (`MAINTENANCE 4` to `6`: availability, the burn rate and the 30-day availability over `krateo_slo_daily`) are described there too; the
+30-day one can leave out only what the rollup recomputed (its last 6 days) and reports the rest as `maintenance_not_applied_seconds`.
 
 Availability and latency are **not** computed from `otel_traces` scans: those were a second
 definition (errors by `StatusCode` rather than `krateo.sli.error`, over a different span set from

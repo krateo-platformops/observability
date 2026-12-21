@@ -512,8 +512,10 @@ ORDER BY ts, SpanName;
 -- Planned maintenance windows (docs/maintenance-windows.md). An administrator declares a window as
 -- a MaintenanceWindow object; the sync job of charts/krateo-observability keeps the declared
 -- windows in krateo_maintenance_windows, and the statements below leave the time inside them out.
--- Nothing above this line changed: the statements above count every point, windows or not, and
--- the 30-day statements (over krateo_slo_daily) are NOT maintenance-aware in this version.
+-- Nothing above this line changed: the statements above count every point, windows or not.
+-- MAINTENANCE 4, 5 and 6 are the maintenance-aware twins of SLI 1, of the burn rate and of 30d-1;
+-- the 30-day twin reads krateo_slo_daily, which splits each day by in_maintenance (see its comment
+-- for what it cannot leave out).
 --
 -- THE RULE, in every statement of this section: a data point with time t is EXCLUDED iff some
 -- window W of the table, not deleted, has W.start <= t < W.end + W.settle (a window with no end
@@ -685,6 +687,174 @@ FROM (
 )
 GROUP BY namespace
 ORDER BY namespace;
+
+-- === MAINTENANCE 4: Availability per SLI class (SLI 1), maintenance excluded ===================
+-- The twin of SLI 1 above: the same columns with the same names, over the points NOT excluded, plus
+-- window_seconds and maintenance_seconds as in MAINTENANCE 1. A class whose every point was excluded
+-- keeps its row (calls 0, availability NULL); a class with no point in [start, end) has no row, as
+-- in SLI 1. With no window each row is the one SLI 1 returns, and maintenance_seconds is 0.
+WITH
+    wins AS (
+        SELECT argMax(`start`, synced_at) AS w_start,
+               argMax(isNull(`end`), synced_at) AS w_open,
+               argMax(ifNull(`end`, `start`), synced_at) AS w_end,
+               argMax(settle_seconds, synced_at) AS w_settle
+        FROM krateo_maintenance_windows
+        GROUP BY uid
+        HAVING NOT argMax(deleted, synced_at)
+    ),
+    eff AS (
+        SELECT toDateTime64(least(greatest(w_start, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), toDateTime64('2200-01-01 00:00:00', 3, 'UTC')), 9) AS f,
+               if(w_open, toDateTime64('2200-01-01 00:00:00', 9),
+                  toDateTime64(least(greatest(w_end, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), toDateTime64('2200-01-01 00:00:00', 3, 'UTC')), 9)
+                  + toIntervalSecond(least(w_settle, 31536000))) AS t
+        FROM wins
+    ),
+    (SELECT groupArray((f, t)) FROM eff) AS iv
+SELECT
+    sli_service,
+    sumIf(Value, NOT excl)                                                    AS calls,
+    sumIf(Value, NOT excl AND Attributes['krateo.sli.error'] = 'true')        AS sli_errors,
+    if(calls = 0, NULL, 1 - sli_errors / calls)                               AS availability,
+    (toUnixTimestamp64Nano({end:DateTime64(9)}) - toUnixTimestamp64Nano({start:DateTime64(9)})) / 1e9 AS window_seconds,
+    (SELECT intervalLengthSum(toUnixTimestamp64Nano(a), toUnixTimestamp64Nano(z)) / 1e9
+     FROM (SELECT greatest(f, {start:DateTime64(9)}) AS a, least(t, {end:DateTime64(9)}) AS z FROM eff)
+     WHERE z > a)                                                             AS maintenance_seconds
+FROM (
+    SELECT ServiceName AS sli_service, Value, Attributes, arrayExists(x -> TimeUnix >= x.1 AND TimeUnix < x.2, iv) AS excl
+    FROM otel_metrics_sum
+    WHERE MetricName = 'traces.span.metrics.calls'
+      AND ServiceName IN ('snowplow', 'krateo-frontend')
+      AND TimeUnix >= {start:DateTime64(9)} AND TimeUnix < {end:DateTime64(9)}
+)
+GROUP BY sli_service
+ORDER BY sli_service;
+
+-- === MAINTENANCE 5: Error budget burn rate per SLI class, maintenance excluded ================
+-- The twin of "Error budget burn rate, per SLI class" above, over any [start, end): a reader runs it
+-- over the page window and, with start = end - 1 h, over the last hour. Same columns and names, over
+-- the points NOT excluded, plus window_seconds and maintenance_seconds as in MAINTENANCE 1. The rate
+-- is a ratio of the points that are left, so a window needs no rescaling of the objective.
+WITH
+    wins AS (
+        SELECT argMax(`start`, synced_at) AS w_start,
+               argMax(isNull(`end`), synced_at) AS w_open,
+               argMax(ifNull(`end`, `start`), synced_at) AS w_end,
+               argMax(settle_seconds, synced_at) AS w_settle
+        FROM krateo_maintenance_windows
+        GROUP BY uid
+        HAVING NOT argMax(deleted, synced_at)
+    ),
+    eff AS (
+        SELECT toDateTime64(least(greatest(w_start, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), toDateTime64('2200-01-01 00:00:00', 3, 'UTC')), 9) AS f,
+               if(w_open, toDateTime64('2200-01-01 00:00:00', 9),
+                  toDateTime64(least(greatest(w_end, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), toDateTime64('2200-01-01 00:00:00', 3, 'UTC')), 9)
+                  + toIntervalSecond(least(w_settle, 31536000))) AS t
+        FROM wins
+    ),
+    (SELECT groupArray((f, t)) FROM eff) AS iv
+SELECT
+    sli_service,
+    sumIf(Value, NOT excl)                                                    AS calls,
+    sumIf(Value, NOT excl AND Attributes['krateo.sli.error'] = 'true')        AS sli_errors,
+    if(calls = 0, NULL, (sli_errors / calls) / (1 - 0.999))                   AS burn_rate,
+    (toUnixTimestamp64Nano({end:DateTime64(9)}) - toUnixTimestamp64Nano({start:DateTime64(9)})) / 1e9 AS window_seconds,
+    (SELECT intervalLengthSum(toUnixTimestamp64Nano(a), toUnixTimestamp64Nano(z)) / 1e9
+     FROM (SELECT greatest(f, {start:DateTime64(9)}) AS a, least(t, {end:DateTime64(9)}) AS z FROM eff)
+     WHERE z > a)                                                             AS maintenance_seconds
+FROM (
+    SELECT ServiceName AS sli_service, Value, Attributes, arrayExists(x -> TimeUnix >= x.1 AND TimeUnix < x.2, iv) AS excl
+    FROM otel_metrics_sum
+    WHERE MetricName = 'traces.span.metrics.calls'
+      AND ServiceName IN ('snowplow', 'krateo-frontend')
+      AND TimeUnix >= {start:DateTime64(9)} AND TimeUnix < {end:DateTime64(9)}
+)
+GROUP BY sli_service
+ORDER BY sli_service;
+
+-- === MAINTENANCE 6: 30d-1 Availability and error budget per SLI class, maintenance excluded ===
+-- The twin of 30d-1 above, over krateo_slo_daily FINAL (charts/krateo-slo-rollup >= 0.1.9). The
+-- rollup splits every day's calls by in_maintenance (the rule above applied to each point's TimeUnix
+-- when the day was last recomputed); this statement leaves the in_maintenance rows out. Same columns
+-- and names as 30d-1 (calls, sli_errors, availability, error_budget_calls, budget_remaining are over
+-- the rows NOT flagged; first_day, last_day and days_with_data are over all the rows of the class,
+-- so a day whose every call was in maintenance still counts as a day with data), plus:
+--   window_seconds        end - start, as in MAINTENANCE 1 (not rounded to the whole days the figure reads)
+--   maintenance_seconds   as in MAINTENANCE 1: the union of the windows' effective intervals clipped
+--                         to [start, end). It is what the WINDOWS say, whether or not the rollup could
+--                         apply them to the days they fall on.
+--   maintenance_not_applied_seconds
+--                         the part of maintenance_seconds the rollup has NOT left out. The rollup only
+--                         recomputes its last recomputeDays days (6 by default), and a day is
+--                         computed once and not again after that, so a window declared or moved
+--                         later than a day's computation cannot reach that day. Exactly: over the UTC
+--                         days of [toDate(start), toDate(end)) that have a rollup row, let a day's
+--                         computed_at be the newest computed_at of its rows; a window covers a day
+--                         APPLIED when that computed_at >= the window's latest synced_at, and NOT
+--                         applied when it is earlier. The figure is the length of the union of the
+--                         windows' intervals, cut to [start, end) and to each day, over all days
+--                         that have a row, minus the same union over the days on which the window is
+--                         applied (so time two windows cover, one applied and one not, is applied).
+--                         A day with no rollup row holds nothing to leave out and counts for neither.
+--                         It is 0 when every window reaches the days it covers. A window deleted or
+--                         shortened after a day was computed is not counted here: the day keeps the
+--                         older exclusion until it is recomputed or expires.
+-- With no window, or no table row, each row is the one 30d-1 returns (the in_maintenance rows do not
+-- exist), plus 0 for the two times.
+WITH
+    wins AS (
+        SELECT argMax(`start`, synced_at) AS w_start,
+               argMax(isNull(`end`), synced_at) AS w_open,
+               argMax(ifNull(`end`, `start`), synced_at) AS w_end,
+               argMax(settle_seconds, synced_at) AS w_settle,
+               max(synced_at) AS w_synced
+        FROM krateo_maintenance_windows
+        GROUP BY uid
+        HAVING NOT argMax(deleted, synced_at)
+    ),
+    eff AS (
+        SELECT toDateTime64(least(greatest(w_start, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), toDateTime64('2200-01-01 00:00:00', 3, 'UTC')), 9) AS f,
+               if(w_open, toDateTime64('2200-01-01 00:00:00', 9),
+                  toDateTime64(least(greatest(w_end, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), toDateTime64('2200-01-01 00:00:00', 3, 'UTC')), 9)
+                  + toIntervalSecond(least(w_settle, 31536000))) AS t,
+               w_synced AS s
+        FROM wins
+    ),
+    day_ca AS (
+        SELECT day, max(computed_at) AS ca
+        FROM krateo_slo_daily FINAL
+        WHERE day >= toDate({start:DateTime64(9)}, 'UTC') AND day < toDate({end:DateTime64(9)}, 'UTC')
+        GROUP BY day
+    ),
+    pieces AS (
+        SELECT greatest(e.f, toDateTime64(c.day, 9, 'UTC'), {start:DateTime64(9)}) AS a,
+               least(e.t, toDateTime64(c.day + 1, 9, 'UTC'), {end:DateTime64(9)}) AS z,
+               toDateTime64(c.ca, 3, 'UTC') >= e.s AS applied
+        FROM eff AS e CROSS JOIN day_ca AS c
+    )
+SELECT
+    d.service                                                     AS sli_service,
+    sumIf(d.calls, NOT d.in_maintenance)                          AS calls,
+    sumIf(d.calls, d.sli_error AND NOT d.in_maintenance)          AS sli_errors,
+    if(calls = 0, NULL, 1 - sli_errors / calls)                   AS availability,
+    if(calls = 0, NULL, (1 - 0.999) * calls)                      AS error_budget_calls,
+    if(calls = 0, NULL, 1 - sli_errors / ((1 - 0.999) * calls))   AS budget_remaining,
+    min(d.day)                                                    AS first_day,
+    max(d.day)                                                    AS last_day,
+    uniqExact(d.day)                                              AS days_with_data,
+    (toUnixTimestamp64Nano({end:DateTime64(9)}) - toUnixTimestamp64Nano({start:DateTime64(9)})) / 1e9 AS window_seconds,
+    (SELECT intervalLengthSum(toUnixTimestamp64Nano(a), toUnixTimestamp64Nano(z)) / 1e9
+     FROM (SELECT greatest(f, {start:DateTime64(9)}) AS a, least(t, {end:DateTime64(9)}) AS z FROM eff)
+     WHERE z > a)                                                 AS maintenance_seconds,
+    (SELECT intervalLengthSum(toUnixTimestamp64Nano(a), toUnixTimestamp64Nano(z)) / 1e9 FROM pieces WHERE z > a)
+      - (SELECT intervalLengthSum(toUnixTimestamp64Nano(a), toUnixTimestamp64Nano(z)) / 1e9 FROM pieces WHERE z > a AND applied)
+                                                                  AS maintenance_not_applied_seconds
+FROM krateo_slo_daily AS d FINAL
+WHERE empty(d.bounds)
+  AND d.service IN ('snowplow', 'krateo-frontend')
+  AND d.day >= toDate({start:DateTime64(9)}, 'UTC') AND d.day < toDate({end:DateTime64(9)}, 'UTC')
+GROUP BY d.service
+ORDER BY d.service;
 
 -- ##### MAINTENANCE-AWARE DASHBOARD SERIES #################################################
 -- The three statements above as time series, for the dashboard tiles: the same rule and filters,

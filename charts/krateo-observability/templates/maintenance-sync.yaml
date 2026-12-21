@@ -117,6 +117,9 @@ spec:
                   value: {{ .Values.maintenanceSync.kubeApi | quote }}
                 - name: WORK
                   value: /work
+                # The retries of one pass stop before this Job's own deadline (files/maintenance-sync.sh).
+                - name: MW_DEADLINE_SECONDS
+                  value: {{ .Values.maintenanceSync.activeDeadlineSeconds | quote }}
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true

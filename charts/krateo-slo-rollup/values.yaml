@@ -27,6 +27,15 @@ sumTable: otel_metrics_sum
 histogramTable: otel_metrics_histogram
 rollupTable: krateo_slo_daily
 
+# The table of declared planned-maintenance windows, written by krateo-observability's maintenance
+# sync (docs/maintenance-windows.md in the repo). The rollup's view flags each point whose time is
+# inside a window (the column in_maintenance), so the maintenance-aware 30-day statement can leave
+# those rows out. Database-qualified or not (resolved in clickhouse.database). Empty = no split:
+# every row is written with in_maintenance false. If the table is set but does not exist, the
+# apply Job logs a WARN and creates the plain view instead (and switches when the table appears);
+# a refresh therefore never fails on a missing table. The slo_rollup user needs SELECT on it.
+maintenanceTable: default.krateo_maintenance_windows
+
 rollup:
   # Days a rollup row is kept. Must exceed the SLO window: 40 is a rolling 30 days plus a margin; the schema's minimum is 31
   # (a late look at the previous window, and a TTL that only fires on merge). Changing it after

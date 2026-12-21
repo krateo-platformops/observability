@@ -8,7 +8,7 @@
 #          (the current context must be kind-*; nothing is written otherwise)
 #
 # Proves:
-#   0. slo_rollup has exactly the four grants SHOW GRANTS lists on a production cluster, and no more
+#   0. slo_rollup has exactly the five grants SHOW GRANTS lists on a production cluster, and no more
 #   A. the CronJob reads clickhouse-slo-rollup-credentials, not the collector's Secret; source
 #      tables missing: the Job fails with a clear message and creates nothing
 #   B. source tables empty: objects created, zero rows, a refresh succeeds, nothing fails; every
@@ -24,6 +24,9 @@
 #   G. stopped view: the Job fails as stale, and recovers
 #   H. ttlDays changed: with the shipped grants (ALTER TTL on the rollup) it applies, and the next
 #      run does nothing; with ALTER TTL revoked the Job says so and fails; re-granted, it applies
+#   I. (0.1.9) a table of the 0.1.8 schema with rows in it (tests/schema-0.1.8.sql) is migrated in place by one run: in_maintenance added as
+#      Bool, last in the sorting key, no row lost, nothing dropped but the view; a second run changes nothing; the window table absent (a WARN, the
+#      plain view, the Job completes and the view refreshes), then created (the next run switches to the maintenance view), then dropped again
 #   M. mutations of the SQL (error filter, delta filter, metric filter, bucket sum) each fail C
 #
 # There is no query of the chart's own: the rollup is read the one way every reader reads it, with
@@ -60,8 +63,9 @@ step() { echo; echo "== $* =="; }
 # read it would run (as the writer) and be caught by the checks in A and B, not by a missing Secret.
 ADMINPW="$(openssl rand -hex 12)"; WRITERPW="$(openssl rand -hex 12)"; SLOPW="$(openssl rand -hex 12)"
 SLO_GRANTS="$(printf '%s\n' \
-  "GRANT SELECT, INSERT, ALTER TTL, CREATE TABLE ON default.$T TO slo_rollup" \
-  "GRANT CREATE VIEW ON default.${T}_mv TO slo_rollup" \
+  "GRANT SELECT, INSERT, ALTER ADD COLUMN, ALTER ORDER BY, ALTER TTL, CREATE TABLE ON default.$T TO slo_rollup" \
+  "GRANT CREATE VIEW, DROP VIEW ON default.${T}_mv TO slo_rollup" \
+  "GRANT SELECT ON default.krateo_maintenance_windows TO slo_rollup" \
   "GRANT SELECT ON default.otel_metrics_histogram TO slo_rollup" \
   "GRANT SELECT ON default.otel_metrics_sum TO slo_rollup" | sort)"
 CH() { k exec deploy/clickhouse -- clickhouse-client --user e2e --password "$ADMINPW" --format TSV -q "$1"; }
@@ -182,7 +186,7 @@ check "writer has the grants of the shipped otelcollector principal" \
 check "slo_rollup created" CH "CREATE USER slo_rollup IDENTIFIED WITH sha256_password BY '$SLOPW'"
 while IFS= read -r g; do check "slo_rollup: $g" CH "$g"; done <<<"$SLO_GRANTS"
 slo_grants() { CH "SHOW GRANTS FOR slo_rollup" | sort; }
-expect "$(slo_grants)" "$SLO_GRANTS" "slo_rollup's SHOW GRANTS is exactly a production cluster's four statements"
+expect "$(slo_grants)" "$SLO_GRANTS" "slo_rollup's SHOW GRANTS is exactly a production cluster's five statements"
 [ "$FAILS" = 0 ] || exit 1
 
 step "A. The CronJob runs as slo_rollup; source tables missing"
@@ -296,19 +300,53 @@ expect "$(run)" "Failed" "with ALTER TTL revoked the Job fails rather than prete
 check "the log names the grant and the statement" logsays 'needs ALTER TTL'
 expect "$(ttl)" "45" "the table keeps 45 days"
 CH "GRANT ALTER TTL ON default.$T TO slo_rollup"
-expect "$(slo_grants)" "$SLO_GRANTS" "re-granted: slo_rollup's grants are a production cluster's four again"
+expect "$(slo_grants)" "$SLO_GRANTS" "re-granted: slo_rollup's grants are a production cluster's five again"
 expect "$(run)" "Complete" "re-granted, the apply succeeds"
 expect "$(ttl)" "50" "the table now keeps 50 days"
 install "$CHART" || exit 1
 expect "$(run)" "Complete" "back to the default ttlDays"
 expect "$(ttl)" "40" "the table keeps 40 days again"
 
+step "I. 0.1.9: a 0.1.8 table and view are migrated in place"
+wipe
+check "the 0.1.8 table and view (tests/schema-0.1.8.sql)" CHF "$HERE/schema-0.1.8.sql"
+CH "INSERT INTO $T (day, service, span_name, route, sli_error, bounds, calls, bucket_counts, computed_at) VALUES (today() - 20, 'snowplow', 'GET', '/r', false, [], 100, [], now() - 3600), (today() - 20, 'snowplow', 'GET', '/r', true, [], 4, [], now() - 3600), (today() - 21, 'krateo-frontend', 'krateo.page.load', '', false, [25, 100], 0, [5, 6, 7], now() - 3600)"
+col() { CH "SELECT count() FROM system.columns WHERE database = 'default' AND table = '$T' AND name = 'in_maintenance'"; }
+expect "$(col)" "0" "the 0.1.8 table has no in_maintenance"
+BEFORE="$(CH "SELECT sum(calls), sum(arraySum(bucket_counts)), count() FROM $T FINAL")"
+CH "DROP TABLE IF EXISTS default.krateo_maintenance_windows"
+expect "$(run)" "Complete" "apply: the user has ALTER ADD COLUMN, ALTER ORDER BY and DROP VIEW, so the migration runs"
+check "the log says it migrated" logsays 'migrated krateo_slo_daily: added in_maintenance'
+check "and warns that the window table is missing, and says which view it kept" grep -q 'WARN: maintenance window table default.krateo_maintenance_windows does not exist' "$W/job.log"
+expect "$(col)" "1" "the column exists"
+expect "$(CH "SELECT sorting_key FROM system.tables WHERE database = 'default' AND name = '$T'")" "day, service, span_name, route, sli_error, bounds, in_maintenance" "and is the last column of the sorting key"
+expect "$(CH "SELECT sum(calls), sum(arraySum(bucket_counts)), count() FROM $T FINAL")" "$BEFORE" "no row was lost"
+expect "$(CH "SELECT countIf(in_maintenance) FROM $T")" "0" "rows written before the migration read in_maintenance = false"
+expect "$(CH "SELECT position(create_table_query, 'in_maintenance') > 0 AND position(create_table_query, 'synced_at') = 0 FROM system.tables WHERE database = 'default' AND name = '${T}_mv'")" "1" "the view is the plain one (it does not read the missing window table)"
+refresh
+expect "$(CH "SELECT exception FROM system.view_refreshes WHERE view = '${T}_mv'")" "" "and it refreshes"
+CH "SYSTEM FLUSH LOGS"
+n="$(CH "SELECT count() FROM system.query_log WHERE user = 'slo_rollup' AND type = 'QueryFinish' AND query_kind IN ('Create', 'Alter', 'Drop')")"
+expect "$(run)" "Complete" "a second run"
+CH "SYSTEM FLUSH LOGS"
+expect "$(CH "SELECT count() FROM system.query_log WHERE user = 'slo_rollup' AND type = 'QueryFinish' AND query_kind IN ('Create', 'Alter', 'Drop')")" "$n" "sends no DDL at all (no create, alter or drop)"
+CH "CREATE TABLE IF NOT EXISTS default.krateo_maintenance_windows (\`name\` String, \`uid\` String, \`start\` DateTime64(3, 'UTC'), \`end\` Nullable(DateTime64(3, 'UTC')), \`settle_seconds\` UInt32, \`reason\` String, \`declared_at\` DateTime64(3, 'UTC'), \`declared_late\` Bool, \`deleted\` Bool, \`synced_at\` DateTime64(3, 'UTC')) ENGINE = ReplacingMergeTree(synced_at) ORDER BY uid"
+expect "$(run)" "Complete" "the window table appears: apply"
+check "the log says the view was replaced by the maintenance one" logsays 'replacing krateo_slo_daily_mv: plain -> maintenance'
+refresh
+expect "$(CH "SELECT exception FROM system.view_refreshes WHERE view = '${T}_mv'")" "" "the maintenance view refreshes"
+CH "DROP TABLE default.krateo_maintenance_windows"
+expect "$(run)" "Complete" "the window table dropped under it: apply"
+check "the log says it fell back to the plain view" logsays 'replacing krateo_slo_daily_mv: maintenance -> plain'
+refresh
+expect "$(CH "SELECT exception FROM system.view_refreshes WHERE view = '${T}_mv'")" "" "and the refresh does not fail"
+
 step "M. Each assertion can fail: mutate the SQL, expect a wrong answer"
 CH "ALTER TABLE otel_metrics_sum DELETE WHERE MetricName = 'traces.span.metrics.calls' AND Attributes['http.route'] = '/late' SETTINGS mutations_sync = 2"
 mutant() { # mutant <name> <sed expression>
   rm -rf "$W/mut"; cp -R "$CHART" "$W/mut"
-  sed -i.bak "$2" "$W/mut/templates/configmap-scripts.yaml"; rm -f "$W/mut/templates/configmap-scripts.yaml.bak"
-  cmp -s "$CHART/templates/configmap-scripts.yaml" "$W/mut/templates/configmap-scripts.yaml" && { fail "$1: the mutation changed nothing"; return; }
+  sed -i.bak "$2" "$W/mut/templates/_helpers.tpl"; rm -f "$W/mut/templates/_helpers.tpl.bak"
+  cmp -s "$CHART/templates/_helpers.tpl" "$W/mut/templates/_helpers.tpl" && { fail "$1: the mutation changed nothing"; return; }
   wipe
   install "$W/mut" || return
   [ "$(run)" = "Complete" ] || { fail "$1: apply"; return; }

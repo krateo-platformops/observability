@@ -15,7 +15,7 @@ It adds **no new ingest path** and **nothing to the insert path** of the source 
 | object | purpose |
 |---|---|
 | `…-scripts` ConfigMap | the DDL and the apply logic |
-| `…-apply` CronJob | every `apply.schedule`: creates the table and the view if missing, applies a changed TTL, and fails if the view has stopped refreshing |
+| `…-apply` CronJob | every `apply.schedule`: creates the table and the view if missing, migrates an older table in place and replaces a view that is not the wanted one (0.1.9), applies a changed TTL, and fails if the view has stopped refreshing |
 
 There is **no Helm hook**, as in `krateo-audit-worm`: the CronJob owns the schema, so the objects
 appear on the first run after install. Until the collector has created `otel_metrics_sum` and
@@ -35,11 +35,17 @@ Install this chart in the same namespace.
 Its grants are the least the chart needs, and nothing on `system.*`:
 
 ```
-GRANT SELECT, INSERT, ALTER TTL, CREATE TABLE ON default.krateo_slo_daily TO slo_rollup
-GRANT CREATE VIEW ON default.krateo_slo_daily_mv TO slo_rollup
+GRANT SELECT, INSERT, ALTER ADD COLUMN, ALTER ORDER BY, ALTER TTL, CREATE TABLE ON default.krateo_slo_daily TO slo_rollup
+GRANT CREATE VIEW, DROP VIEW ON default.krateo_slo_daily_mv TO slo_rollup
+GRANT SELECT ON default.krateo_maintenance_windows TO slo_rollup
 GRANT SELECT ON default.otel_metrics_histogram TO slo_rollup
 GRANT SELECT ON default.otel_metrics_sum TO slo_rollup
 ```
+
+(`ALTER ADD COLUMN` and `ALTER ORDER BY` are the one in-place migration of a 0.1.8 table, `DROP VIEW` the replacement of
+its view, and the window table is what the view reads for the planned-maintenance split: see
+[Planned maintenance](#planned-maintenance-019). Needs krateo-observability >= 0.1.110; with the earlier grants the
+migration is refused, the Job fails with the statement an operator can run, and the old table and view keep working.)
 
 The view is created by `slo_rollup` and refreshes as its definer, so the refresh runs with those
 grants too. Up to 0.1.1 the default was the collector's writer, `otel-clickhouse-credentials`: an
@@ -60,6 +66,12 @@ works; that user needs at least the grants above.
 | `calls` | that day's sum of `Value`; 0 on a histogram row |
 | `bucket_counts` | that day's `BucketCounts`, summed element by element; empty on a call-count row |
 | `computed_at` | when the refresh wrote this row |
+| `in_maintenance` | (0.1.9) `Bool`, last in the sorting key: the point's time was inside a declared maintenance window when the day was computed. Rows written before 0.1.9 read `false` |
+
+Every key has BOTH values of `in_maintenance`: the one that holds the day's points and a zero row for the other (a histogram's
+zeros have the same length). That is what makes a changed window reach the table: ReplacingMergeTree keeps the newest row of each
+full key, so a refresh that moves a key's calls from one value to the other also replaces the row it left behind, and the day's
+total (the sum of both values) is the same for every statement that reads the table, maintenance-aware or not.
 
 The error count is `sum(calls)` over `sli_error` rows, not a column of its own: the flag is in the
 key so that latency can also be read per outcome.
@@ -120,7 +132,7 @@ Read the table with the 30-day statements of
 [`ops/slo-alert/sli-span-metrics.sql`](../../ops/slo-alert/sli-span-metrics.sql), the single source
 of the SLI definitions, and with nothing else: **30d-1** availability and error budget per SLI class
 (`snowplow` = API, `krateo-frontend` = UI), **30d-2** API p50 / p95, **30d-3** UI p50 / p95 per
-interaction. They are the file's last three statements and take the same `start` / `end` query
+interaction (and, 0.1.9, **MAINTENANCE 6**, the maintenance-aware twin of 30d-1). The first three are the file's last three SLI statements and take the same `start` / `end` query
 parameters as the span-metric ones (`clickhouse-client --param_start=… --param_end=…`). A figure
 that needs a different query changes that file, not a copy of it. The rules they apply:
 
@@ -149,6 +161,45 @@ A breakdown the statements do not give, such as per route, is a diagnostic, not 
 it by the same rules: add the column to the `GROUP BY` next to `bounds`, keep `FINAL` and whole
 days, and report bucket intervals.
 
+## Planned maintenance (0.1.9)
+
+A downtime declared as a `MaintenanceWindow` is left out of the portal's figures by one rule, in every statement of
+[`docs/maintenance-windows.md`](../../docs/maintenance-windows.md): a data point with time `t` is excluded iff some window
+that is not deleted has `start <= t < end + settle` (an open window: `t >= start`). The refreshable view applies that rule
+to each point's `TimeUnix` and writes the day's calls and bucket counts split by `in_maintenance`; **MAINTENANCE 6** of the
+SLI file (the twin of 30d-1) sums the rows that are not flagged and reports `window_seconds`, `maintenance_seconds` and
+`maintenance_not_applied_seconds`.
+
+**The limit: `rollup.recomputeDays` (6).** The view recomputes only the last `rollup.recomputeDays` whole UTC days
+(today included), because the sources keep 7 days and a day partly expired there would overwrite its complete total here.
+A day older than that is never written again, so a window declared, moved or deleted AFTER a day was last computed cannot
+change that day: the figure keeps the maintenance the day was computed with. Within the last 6 days the next refresh
+(`rollup.refreshEvery`, an hour) brings every day up to date, a deleted window included.
+
+**`maintenance_not_applied_seconds`** is how much of that the figure could not yet leave out. For each UTC day that has a
+rollup row, the day's `computed_at` is the newest of its rows; a window is APPLIED on the day when that is not earlier than the
+window's latest state (`synced_at` in `krateo_maintenance_windows`) and NOT applied when it is earlier. The column is the length
+of the union of the windows' intervals cut to the range and to each day, over those days, minus the same union over the days on
+which the window is applied (time covered by one applied window is applied). It is `0` whenever every window reached the days it
+covers, which is the normal case, and above `0` for a window that reaches back further than the last 6 days, or that was
+synced after the day's last refresh. A reader shows a note only when it is above `0`. Not counted: a day with no row at all
+(it holds nothing to leave out), and a window deleted or shortened after a day was computed (the day keeps the older exclusion
+until it is recomputed or expires).
+
+**The window table is a value.** `maintenanceTable` (default `default.krateo_maintenance_windows`, the table
+krateo-observability's sync fills) is the table the view reads. Empty turns the split off: every row is written with
+`in_maintenance = false` and the maintenance-aware statement then returns what 30d-1 returns. If it is set and the table does not
+exist (the sync is disabled, or this user cannot see it), the apply Job logs a `WARN`, creates and keeps the plain view and exits
+0, so the refresh never fails on a missing table; the run after the table appears replaces the view by the maintenance one.
+
+**Upgrading an existing install.** The first run of 0.1.9 against a 0.1.8 table sends ONE statement,
+`ALTER TABLE krateo_slo_daily ADD COLUMN in_maintenance Bool, MODIFY ORDER BY (day, service, span_name, route, sli_error, bounds, in_maintenance)`
+(ClickHouse allows a sorting-key change only for a column added in the same ALTER, and refuses an explicit `DEFAULT` there; the
+type's default is `false`, so every existing row reads `false`). Nothing is dropped and no row is rewritten. It then drops and
+re-creates the VIEW (the only thing it drops) with the new definition; the next refresh writes the recent days with both
+values. A second run sends nothing. If the user lacks `ALTER ADD COLUMN` or `ALTER ORDER BY` the Job fails and names the
+statement, and the old table and view keep refreshing.
+
 ## Retention
 
 `rollup.ttlDays` (default 40: a 30-day window plus a margin) goes into the `CREATE TABLE`, so it
@@ -165,10 +216,12 @@ statement in its log, until someone with `ALTER TTL` on the table runs it or the
 table keeps its old TTL in the meantime.
 
 `rollup.refreshEvery`, `rollup.recomputeDays` and any change to the view's query apply at view
-creation only. Changing them means dropping the view (not the table) with an ops principal; the
-next apply recreates it. (A run creates only an object that `system.tables` lacks and sends no DDL
+creation only. Changing them means dropping the view (not the table); the next apply recreates it.
+(0.1.9 replaces the view itself when it is not the wanted shape: a 0.1.8 view, the other of the
+two shapes, or a view of another window table; any other change still needs a manual DROP VIEW.
+A run creates only an object that `system.tables` lacks and sends no DDL
 otherwise, so the operator's replicated `default` database gets no Keeper DDL log entry from the
-15-minute run; a chart upgrade does not replace an existing view, and never did.) `rollup.recomputeDays` must stay below the sources' retention: a day that
+15-minute run.) `rollup.recomputeDays` must stay below the sources' retention: a day that
 is partly expired there would replace its complete total here.
 
 ## Detecting a stopped view
@@ -187,7 +240,7 @@ krateo_slo_daily`, with an ops principal (`slo_rollup` cannot drop).
 ## Proof
 
 `tests/e2e-kind.sh` (manual; refuses anything but a `kind-*` context) runs the chart's real Job on
-kind, as `slo_rollup` with exactly the four grants above (checked with `SHOW GRANTS`), against the
+kind, as `slo_rollup` with exactly the grants above (checked with `SHOW GRANTS`), against the
 exporter's real table DDL; the fixture is inserted by a second user with the collector's grants. See
 the script's header for the steps. It covers the CronJob reading `slo_rollup`'s Secret and not the
 collector's; missing and empty sources; known rows read with the 30-day statements of
@@ -196,8 +249,10 @@ collector's; missing and empty sources; known rows read with the 30-day statemen
 p50 / p95 bucket intervals, over midnight, mid-day and now − 30 days windows, with two bucket
 layouts kept to one row each; re-running as a no-op; install over existing rows; a dropped rollup
 table with the writer's insert still succeeding; a stopped view; a TTL change with the shipped
-grants and with `ALTER TTL` revoked; and four mutations of the SQL, each of which must fail.
-`tests/rollup_test.yaml` is the `helm unittest` suite.
+grants and with `ALTER TTL` revoked; and four mutations of the SQL, each of which must fail; and (0.1.9) a table of the 0.1.8 schema with rows in it migrated in place
+(no row lost, the key extended), the migration run twice (a no-op), the window table absent, appearing and dropped (the view falls back and
+back). `tests/apply-docker.py` holds the same against a plain ClickHouse in docker, and the maintenance-aware statements of the SLI file are held by
+`tests/maintenance-sli-docker.py` against an independent computation. `tests/rollup_test.yaml` is the `helm unittest` suite.
 
 ## Limits
 

@@ -75,6 +75,11 @@
       "type": "string",
       "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
     },
+    "maintenanceTable": {
+      "type": "string",
+      "pattern": "^(([A-Za-z_][A-Za-z0-9_]*\\.)?[A-Za-z_][A-Za-z0-9_]*)?$",
+      "description": "The planned-maintenance window table the view reads (krateo-observability's krateo_maintenance_windows), optionally database-qualified. Empty turns the split off: every row is written with in_maintenance = false. A set name whose table does not exist (or this user cannot see) also gives the plain view, with a WARN in the apply Job's log."
+    },
     "rollup": {
       "type": "object",
       "additionalProperties": false,
