@@ -453,8 +453,8 @@ run_suite() { # runs in a background subshell; writes $dir/result as "rc seconds
     rc=$?
     set -e
     [ "$rc" -ne 124 ] || echo "== TIMED OUT: the suite was stopped after ${limit}s and counts as a failure" >>"$dir/log"
-    [ "$class" = kindext ] && kind delete cluster --name "$cluster" --kubeconfig "$dir/kubeconfig" >>"$dir/log" 2>&1 || true
-    [ -n "$group" ] && [ "$class" = kind ] && kind delete cluster --name "$group" >>"$dir/log" 2>&1 || true
+    if [ "$class" = kindext ]; then kind delete cluster --name "$cluster" --kubeconfig "$dir/kubeconfig" >>"$dir/log" 2>&1 || true; fi
+    if [ -n "$group" ] && [ "$class" = kind ]; then kind delete cluster --name "$group" >>"$dir/log" 2>&1 || true; fi
     [ -r "$dir/rss" ] && rss="$(tail -1 "$dir/rss" | tr -dc 0-9)"
   fi
   echo "$rc $(( $(date +%s) - start )) ${rss:-0}" >"$dir/result.tmp"
