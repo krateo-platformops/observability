@@ -14,8 +14,9 @@ returns something else makes the script exit 1 (the setting is only safe when no
 because the window start is in the key and the partition is a function of it).
 
 Output: one TSV row per run on --out (and on stdout):
-  rows  setting  run  wall_seconds  server_seconds  peak_memory_mb  count  distinct_keys  parts  disk_mb
-where setting is `default` or `do_not_merge_across_partitions`.
+  rows  setting  run  wall_seconds  server_seconds  peak_memory_mb  count  distinct_keys  parts  disk_mb  stored_rows  merges
+where setting is `default` or `do_not_merge_across_partitions`, stored_rows is the row count of the table before FINAL (background
+merges may have collapsed duplicates already) and merges is `settled` (merges left to finish before measuring) or `stopped` (--stop-merges).
 
 Needs docker (it starts one ClickHouse server container and removes it at the end) and python3 (standard library only).
 Run:  python3 hack/final-counts-bench.py [--sizes 10000000,50000000,70000000] [--runs 3] [--out results.tsv]
@@ -71,13 +72,16 @@ class Server:
         sh("docker", "rm", "-f", "-v", self.name, check=False)
 
 
-def load(srv, rows):
+def load(srv, rows, stop_merges):
     """Rows are generated on the server. Key k = n % unique: the first `unique` rows are the keys, the rest are second versions."""
     unique = int(rows * 0.9)
     srv.q("DROP TABLE IF EXISTS t SYNC")
+    srv.q("SYSTEM START MERGES")
     srv.q(f"""CREATE TABLE t (window_start DateTime, composition_id String, metric LowCardinality(String), value Float64, version UInt64)
               ENGINE = ReplacingMergeTree(version) PARTITION BY toYYYYMM(window_start)
               ORDER BY (window_start, composition_id, metric)""")
+    if stop_merges:
+        srv.q("SYSTEM STOP MERGES t")
     done = 0
     while done < rows:
         n = min(BATCH, rows - done)
@@ -92,7 +96,7 @@ def load(srv, rows):
         done += n
     # let background merges settle: no merge running and the part count unchanged for 20 s (at most 15 minutes)
     last, stable, deadline = None, 0, time.time() + 900
-    while time.time() < deadline and stable < 4:
+    while not stop_merges and time.time() < deadline and stable < 4:
         parts = srv.q("SELECT count() FROM system.parts WHERE table = 't' AND active")
         running = srv.q("SELECT count() FROM system.merges WHERE table = 't'")
         stable = stable + 1 if (parts == last and running == "0") else 0
@@ -100,12 +104,10 @@ def load(srv, rows):
         time.sleep(5)
     parts = int(srv.q("SELECT count() FROM system.parts WHERE table = 't' AND active"))
     disk = int(srv.q("SELECT sum(bytes_on_disk) FROM system.parts WHERE table = 't' AND active")) // 1048576
-    stored = int(srv.q("SELECT count() FROM t"))
-    if stored != rows:
-        raise SystemExit(f"loaded {stored} rows, wanted {rows}")
+    stored = int(srv.q("SELECT count() FROM t"))  # background merges may already have collapsed some duplicates
     distinct = int(srv.q("SELECT count() FROM (SELECT 1 FROM t GROUP BY window_start, composition_id, metric) "
                          "SETTINGS max_bytes_before_external_group_by = 8000000000"))
-    return parts, disk, distinct
+    return parts, disk, distinct, stored
 
 
 def measure(srv, flag):
@@ -131,12 +133,13 @@ def main():
     ap.add_argument("--out", default="final-counts.tsv")
     ap.add_argument("--image", default=IMAGE)
     ap.add_argument("--memory", default="", help="docker --memory for the server container (default: no limit)")
+    ap.add_argument("--stop-merges", action="store_true", help="SYSTEM STOP MERGES before loading: FINAL on every part as inserted (the worst case)")
     ap.add_argument("--keep", action="store_true", help="leave the server container in place")
     a = ap.parse_args()
     sizes = [int(x) for x in a.sizes.split(",") if x]
     if not sizes or a.runs < 1 or any(s < 1000 for s in sizes):
         raise SystemExit("--sizes must be row counts of at least 1000 and --runs at least 1")
-    header = "rows\tsetting\trun\twall_seconds\tserver_seconds\tpeak_memory_mb\tcount\tdistinct_keys\tparts\tdisk_mb"
+    header = "rows\tsetting\trun\twall_seconds\tserver_seconds\tpeak_memory_mb\tcount\tdistinct_keys\tparts\tdisk_mb\tstored_rows\tmerges"
     srv = Server(a.image, a.memory)
     bad = 0
     try:
@@ -148,7 +151,7 @@ def main():
                 f.write(line + "\n"); print(line, flush=True)
             for rows in sizes:
                 print(f"# loading {rows} rows", file=sys.stderr, flush=True)
-                parts, disk, distinct = load(srv, rows)
+                parts, disk, distinct, stored = load(srv, rows, a.stop_merges)
                 print(f"# {rows} rows: {parts} parts, {disk} MB, {distinct} distinct keys", file=sys.stderr, flush=True)
                 for run in range(1, a.runs + 1):
                     for name, flag in SETTINGS:
@@ -156,7 +159,7 @@ def main():
                         if count != distinct:
                             bad += 1
                             print(f"# WRONG: {rows} rows, {name}, run {run}: count {count}, distinct keys {distinct}", file=sys.stderr, flush=True)
-                        line = f"{rows}\t{name}\t{run}\t{wall:.2f}\t{secs:.2f}\t{mem:.0f}\t{count}\t{distinct}\t{parts}\t{disk}"
+                        line = f"{rows}\t{name}\t{run}\t{wall:.2f}\t{secs:.2f}\t{mem:.0f}\t{count}\t{distinct}\t{parts}\t{disk}\t{stored}\t{'stopped' if a.stop_merges else 'settled'}"
                         f.write(line + "\n"); f.flush(); print(line, flush=True)
     finally:
         if not a.keep:

@@ -218,6 +218,8 @@ jobs:
           python3 "$RUNNER_TEMP/up2/hack/final-counts-bench.py" --sizes 300000,600000 --runs 2 --out "$RUNNER_TEMP/final-counts.tsv"
           column -t -s$'\t' "$RUNNER_TEMP/final-counts.tsv"
           [ "$(wc -l < "$RUNNER_TEMP/final-counts.tsv")" -eq 9 ]
+          python3 "$RUNNER_TEMP/up2/hack/final-counts-bench.py" --stop-merges --sizes 300000 --runs 1 --out "$RUNNER_TEMP/final-counts-unmerged.tsv"
+          column -t -s$'\t' "$RUNNER_TEMP/final-counts-unmerged.tsv"
       - name: Results
         if: ${{ !cancelled() }}
         run: |
@@ -231,6 +233,7 @@ jobs:
             ${{ runner.temp }}/res-profile
             ${{ runner.temp }}/res-suites
             ${{ runner.temp }}/final-counts.tsv
+            ${{ runner.temp }}/final-counts-unmerged.tsv
 
   clean-container:
     runs-on: ubuntu-24.04

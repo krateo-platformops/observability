@@ -24,7 +24,8 @@
 #   helm4             the render suites that need Helm 3.20 and Helm 4 side by side
 #   backup            every test under charts/krateo-store-backup/tests (from the tree you upload), plus a replicated-table
 #                     probe when an extra file named replprobe.py was uploaded
-#   final-counts      time and peak memory of SELECT count() ... FINAL on a ReplacingMergeTree at 10, 50 and 70 million rows
+#   final-counts      time and peak memory of SELECT count() ... FINAL on a ReplacingMergeTree at 10, 50 and 70 million rows,
+#                     with merges settled and with merges stopped (final-counts.tsv, final-counts-unmerged.tsv)
 #   url-masking-cpu   the collector's URL-credential masking CPU measurement (tests/otlp-log-routing-docker.py, ONLY=bench)
 #   selftest          four trivial suites (one passes, one fails, one times out, one crashes) that exercise this runner
 #
@@ -157,7 +158,7 @@ vendor-5xx-alert|docker|||ch26|python3 tests/vendor-5xx-alert-docker.py .
 helm4-render|light|||none|python3 tests/helm4-render.py . "$RS_HELM3B" "$RS_HELM4"
 helm4-collector-render|light|||none|python3 tests/collector-helm4-render.py . "$RS_HELM3B" "$RS_HELM4"
 helm4-tenant-shipper-render|light|||none|BASE_REF=HEAD HELM="$RS_HELM3B" python3 tests/tenant-shipper-render.py . --helm4 "$RS_HELM4"
-final-counts|alone|10800||ch26|python3 hack/final-counts-bench.py --out "$RS_RESULTS/final-counts.tsv"
+final-counts|alone|10800||ch26|python3 hack/final-counts-bench.py --out "$RS_RESULTS/final-counts.tsv" && python3 hack/final-counts-bench.py --stop-merges --out "$RS_RESULTS/final-counts-unmerged.tsv"
 url-masking-cpu|alone|7200||otel|bash -c 'set -o pipefail; grep -q "def bench_masking" tests/otlp-log-routing-docker.py || { echo "the CPU measurement (bench_masking) is not in this tree: upload the branch that has it" >&2; exit 1; }; ONLY=bench python3 tests/otlp-log-routing-docker.py . | tee "$RS_TMP/bench.out"; n=$(grep -c "^BENCH " "$RS_TMP/bench.out" || true); [ "$n" -ge 2 ] || { echo "expected two BENCH lines, got $n" >&2; exit 1; }; grep "^BENCH " "$RS_TMP/bench.out" > "$RS_RESULTS/url-masking-cpu.txt"'
 selftest-pass|selftest|60|||echo "this one passes"
 selftest-fail|selftest|60|||echo "this one fails on purpose"; exit 3
@@ -427,7 +428,7 @@ prepull() {
 # Running one suite
 # ----------------------------------------------------------------------------------------------------------------------
 TIMEOUT_BIN="${RUN_SUITES_TIMEOUT_BIN:-timeout}"
-TIME_BIN=""; [ -x /usr/bin/time ] && /usr/bin/time -f %M true >/dev/null 2>&1 && TIME_BIN=/usr/bin/time
+TIME_BIN=""   # set after the install: GNU time comes from the apt package of the same name
 
 run_suite() { # runs in a background subshell; writes $dir/result as "rc seconds rss_kb"
   local name="$1" class="$2" limit="$3" group="$4" cmd="$5"
@@ -693,6 +694,7 @@ rm -rf "$WORK/suites"; mkdir -p "$WORK/suites"
 rm -f "$OUT"/summary.* "$OUT"/versions.txt "$OUT"/leftovers.txt
 if [ "$DO_INSTALL" -eq 1 ]; then install_tools; fi
 setup_env
+if [ -x /usr/bin/time ] && /usr/bin/time -f %M true >/dev/null 2>&1; then TIME_BIN=/usr/bin/time; fi
 command -v "$TIMEOUT_BIN" >/dev/null 2>&1 || die 3 "no $TIMEOUT_BIN on this machine (GNU coreutils)"
 if [ "$needs_tools" -eq 1 ]; then
   docker info >/dev/null 2>&1 || die 3 "docker is not running (install without --no-install, or start it)"
