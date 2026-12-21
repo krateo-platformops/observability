@@ -16,6 +16,7 @@ on:
       - "tests/clickhouse-users-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/clickhouse-users-grants.json"
+      - "tests/clickhouse_users_expected.py"
       - "tests/maintenance-sync-docker.py"
       - "tests/fixtures/fake-kube-api.py"
       - ".github/workflows/check-clickhouse-users.yaml"
@@ -26,6 +27,7 @@ on:
       - "tests/clickhouse-users-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/clickhouse-users-grants.json"
+      - "tests/clickhouse_users_expected.py"
       - "tests/maintenance-sync-docker.py"
       - "tests/fixtures/fake-kube-api.py"
   workflow_dispatch:

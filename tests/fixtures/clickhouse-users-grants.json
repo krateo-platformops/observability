@@ -117,12 +117,12 @@
     ],
     "slo_rollup": [
       {
-        "query": "GRANT SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL ON default.krateo_slo_daily, CREATE VIEW ON default.krateo_slo_daily_mv"
+        "query": "GRANT SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL ON default.krateo_slo_daily, CREATE VIEW ON default.krateo_slo_daily_mv, SELECT ON default.krateo_maintenance_windows, ALTER ADD COLUMN, ALTER MODIFY ORDER BY ON default.krateo_slo_daily, DROP VIEW ON default.krateo_slo_daily_mv"
       }
     ],
     "snowplow_reader": [
       {
-        "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit, SELECT ON default.krateo_slo_daily, SELECT ON default.krateo_portal_error_1m, SELECT ON default.krateo_portal_usage_1m, SELECT ON default.krateo_portal_hist_1m, SELECT ON default.krateo_portal_log_stream, SELECT ON default.krateo_portal_log_services"
+        "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit, SELECT ON default.krateo_slo_daily, SELECT ON default.krateo_portal_error_1m, SELECT ON default.krateo_portal_usage_1m, SELECT ON default.krateo_portal_hist_1m, SELECT ON default.krateo_portal_log_stream, SELECT ON default.krateo_portal_log_services, SELECT ON default.krateo_maintenance_windows"
       }
     ],
     "sse_proxy": [
@@ -295,13 +295,15 @@
       "GRANT SELECT, INSERT, ALTER ADD COLUMN, ALTER TTL, CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, OPTIMIZE, SYSTEM VIEWS, dictGet ON showback.* TO showback_app"
     ],
     "slo_rollup": [
-      "GRANT SELECT, INSERT, ALTER TTL, CREATE TABLE ON default.krateo_slo_daily TO slo_rollup",
-      "GRANT CREATE VIEW ON default.krateo_slo_daily_mv TO slo_rollup",
+      "GRANT SELECT ON default.krateo_maintenance_windows TO slo_rollup",
+      "GRANT SELECT, INSERT, ALTER ADD COLUMN, ALTER ORDER BY, ALTER TTL, CREATE TABLE ON default.krateo_slo_daily TO slo_rollup",
+      "GRANT CREATE VIEW, DROP VIEW ON default.krateo_slo_daily_mv TO slo_rollup",
       "GRANT SELECT ON default.otel_metrics_histogram TO slo_rollup",
       "GRANT SELECT ON default.otel_metrics_sum TO slo_rollup"
     ],
     "snowplow_reader": [
       "GRANT SELECT ON default.krateo_audit TO snowplow_reader",
+      "GRANT SELECT ON default.krateo_maintenance_windows TO snowplow_reader",
       "GRANT SELECT ON default.krateo_portal_error_1m TO snowplow_reader",
       "GRANT SELECT ON default.krateo_portal_hist_1m TO snowplow_reader",
       "GRANT SELECT ON default.krateo_portal_log_services TO snowplow_reader",

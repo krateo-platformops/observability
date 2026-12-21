@@ -133,6 +133,14 @@ After the upgrade it checks:
                      spec already has the user chart_ddl (0.1.99 and later; before that schema-job adds it whole), chart_ddl's becomes the old
                      statement plus `, CREATE TABLE ON default.krateo_maintenance_windows`; nothing else of either user changes. The new variable rolls
                      ClickHouse once. It adds no startup script, so it is independent of the order of the other names;
+       slo-maintenance-grants
+                     ClickHouse (0.1.110, from a release that has slo_rollup and snowplow_reader): snowplow_reader's one grants item becomes the old
+                     statement plus `, SELECT ON default.krateo_maintenance_windows`, and slo_rollup's one grants item becomes exactly its 0.1.109
+                     statement plus `, SELECT ON default.krateo_maintenance_windows, ALTER ADD COLUMN, ALTER MODIFY ORDER BY ON
+                     default.krateo_slo_daily, DROP VIEW ON default.krateo_slo_daily_mv` (the migration krateo-slo-rollup 0.1.9 runs in place and the
+                     replacement of its view); nothing else of either user changes. It adds no env variable, so it does not roll ClickHouse by
+                     itself: it rides another named change's restart (name both, as for showback-alter-grant), and it is refused when the old
+                     spec has neither user;
        ops-users     ClickHouse (0.1.57-0.1.64, from a release before them): users chops, chlog-writer and exec_reader (and the
                      two password variables), profiles.exec_reader, portal_reader_snowplow's limits (same keys, new values),
                      snowplow_reader's GRANT gains default.krateo_slo_daily;
@@ -1359,6 +1367,44 @@ def _strip_maintenance_windows(old, new):
     return problems
 
 
+SLO_SNOWPLOW_SUFFIX = ", SELECT ON default.krateo_maintenance_windows"
+SLO_ROLLUP_OLD = ("GRANT SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL ON "
+                  "default.krateo_slo_daily, CREATE VIEW ON default.krateo_slo_daily_mv")
+SLO_ROLLUP_SUFFIX = (", SELECT ON default.krateo_maintenance_windows, ALTER ADD COLUMN, ALTER MODIFY ORDER BY ON default.krateo_slo_daily, "
+                     "DROP VIEW ON default.krateo_slo_daily_mv")
+
+
+def _strip_slo_maintenance_grants(old, new):
+    """0.1.110 (from a release with slo_rollup and snowplow_reader). snowplow_reader's ONE grants item is the old statement plus SELECT on the
+    windows table; slo_rollup's ONE grants item is exactly SLO_ROLLUP_OLD plus the migration and the maintenance read; nothing else of either
+    user changes. No env variable changes, so ClickHouse rolls only because another named change rolls it."""
+    problems = []
+    # snowplow_reader: the suffix is stripped from the END of the new statement rather than compared with old + suffix, so that this
+    # change composes with portal-rollup and ops-users, which also append to that statement. Name this change BEFORE them: its suffix
+    # is the outermost. Whatever is left must then match the old statement (by those changes, or by the final spec comparison).
+    users = lambda x: ((x.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    so, sn = users(old).get("snowplow_reader"), users(new).get("snowplow_reader")
+    if so is None or sn is None:
+        problems.append(f"user snowplow_reader missing (old {so is not None}, new {sn is not None})")
+    else:
+        og, ng = so.get("grants") or [], sn.get("grants") or []
+        if len(og) != 1 or len(ng) != 1:
+            problems.append("snowplow_reader must have one GRANT statement on both sides")
+        elif "krateo_maintenance_windows" in og[0].get("query", ""):
+            problems.append("the old snowplow_reader statement already reads krateo_maintenance_windows")
+        elif not ng[0].get("query", "").endswith(SLO_SNOWPLOW_SUFFIX):
+            problems.append(f"snowplow_reader.grants is {json.dumps(ng)[:200]}, want a statement that ends with {SLO_SNOWPLOW_SUFFIX!r}")
+        elif {k: v for k, v in so.items() if k != "grants"} != {k: v for k, v in sn.items() if k != "grants"}:
+            problems.append("snowplow_reader differs beyond its grants")
+        else:
+            ng[0]["query"] = ng[0]["query"][:-len(SLO_SNOWPLOW_SUFFIX)]
+    old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    if (old_users.get("slo_rollup") or {}).get("grants") != [{"query": SLO_ROLLUP_OLD}]:
+        problems.append(f"the old slo_rollup.grants is {json.dumps((old_users.get('slo_rollup') or {}).get('grants'))[:300]}, want one item: {SLO_ROLLUP_OLD}")
+    _appended_grants(old, new, "slo_rollup", SLO_ROLLUP_SUFFIX, problems)
+    return problems
+
+
 def _strip_ops_users(old, new):
     """0.1.57-0.1.64 (from before 0.1.48). Users chops, chlog-writer (env variables for both) and the passwordless
     exec_reader with its profile; portal_reader_snowplow's profile limits change value (same keys); snowplow_reader reads
@@ -1428,6 +1474,7 @@ CHANGES = {
     "showback-alter-grant": ("clickhouse", _strip_showback_alter_grant),
     "audit-immutability": ("clickhouse", _strip_audit_immutability),
     "maintenance-windows": ("clickhouse", _strip_maintenance_windows),
+    "slo-maintenance-grants": ("clickhouse", _strip_slo_maintenance_grants),
     "usage-collector": ("clickhouse", _strip_usage_collector),
     "ops-users": ("clickhouse", _strip_ops_users),
     "default-user": ("clickhouse", _strip_default_user),
@@ -1689,6 +1736,21 @@ def self_test():
             mw_users(n)["hyperdx"]["grants"][0]["query"] += MW_HYPERDX_SUFFIX
             if "chart_ddl" in mw_users(n):
                 mw_users(n)["chart_ddl"]["grants"][0]["query"] += MW_DDL_SUFFIX
+        fn(n)
+        return n
+    SMG = ["slo-maintenance-grants"]
+    smg_users = lambda n: n["settings"]["extraUsersConfig"]["users"]
+    smg_old = copy.deepcopy(ch47)
+    smg_users(smg_old).update({"snowplow_reader": {"password_sha256_hex": {"@from_env": "P"}, "profile": "portal_reader_snowplow",
+                                                   "grants": [{"query": "GRANT SELECT ON default.otel_logs, SELECT ON default.krateo_slo_daily"}]},
+                               "slo_rollup": {"password_sha256_hex": {"@from_env": "R"}, "profile": "default", "grants": [{"query": SLO_ROLLUP_OLD}]}})
+
+    def with_smg(fn=lambda n: None, base=None, snow=True, roll=True):
+        n = copy.deepcopy(base or smg_old)
+        if snow:
+            smg_users(n)["snowplow_reader"]["grants"][0]["query"] += SLO_SNOWPLOW_SUFFIX
+        if roll:
+            smg_users(n)["slo_rollup"]["grants"][0]["query"] += SLO_ROLLUP_SUFFIX
         fn(n)
         return n
     # A release from 0.1.70-0.1.72: the explicit cache size and the mongod container's resources.
@@ -1956,6 +2018,18 @@ def self_test():
         ("usage-ddl-grant: the other llm user's grant changed as well", "clickhouse", ud_old, with_ud(lambda n: n["settings"]["extraUsersConfig"]["users"]["llm_usage_writer"].update({"grants": [{"query": "GRANT SELECT ON default.otel_logs"}]})), UD, False),
         ("usage-ddl-grant: the old spec has no llm_usage_ddl (with llm-usage-writer)", "clickhouse", ch47, with_ud(), UD, False),
         ("usage-ddl-grant: an unrelated field changed", "clickhouse", ud_old, with_ud(lambda n: n.update({"replicas": 2})), UD, False),
+        ("slo-maintenance-grants: beside gateway-writer (the grants alone do not roll ClickHouse)", "clickhouse", smg_old, with_gateway(with_smg()), SMG + GW, True),
+        ("slo-maintenance-grants: changed, not named", "clickhouse", smg_old, with_smg(), [], False),
+        ("slo-maintenance-grants: named, no change", "clickhouse", smg_old, smg_old, SMG, False),
+        ("slo-maintenance-grants: the old spec already has them", "clickhouse", with_smg(), with_smg(), SMG, False),
+        ("slo-maintenance-grants: snowplow_reader is not widened", "clickhouse", smg_old, with_smg(snow=False), SMG, False),
+        ("slo-maintenance-grants: slo_rollup is not widened", "clickhouse", smg_old, with_smg(roll=False), SMG, False),
+        ("slo-maintenance-grants: slo_rollup also gains DROP TABLE", "clickhouse", smg_old, with_smg(lambda n: smg_users(n)["slo_rollup"]["grants"][0].update({"query": smg_users(n)["slo_rollup"]["grants"][0]["query"] + ", DROP TABLE ON default.krateo_slo_daily"})), SMG, False),
+        ("slo-maintenance-grants: snowplow_reader also gains INSERT", "clickhouse", smg_old, with_smg(lambda n: smg_users(n)["snowplow_reader"]["grants"][0].update({"query": smg_users(n)["snowplow_reader"]["grants"][0]["query"] + ", INSERT ON default.krateo_maintenance_windows"})), SMG, False),
+        ("slo-maintenance-grants: a second slo_rollup grants item", "clickhouse", smg_old, with_smg(lambda n: smg_users(n)["slo_rollup"]["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), SMG, False),
+        ("slo-maintenance-grants: the old slo_rollup statement is another one", "clickhouse", with_smg(lambda n: smg_users(n)["slo_rollup"]["grants"][0].update({"query": "GRANT SELECT ON default.otel_logs"}), snow=False, roll=False), with_smg(lambda n: smg_users(n)["slo_rollup"]["grants"][0].update({"query": "GRANT SELECT ON default.otel_logs" + SLO_ROLLUP_SUFFIX}), roll=False), SMG, False),
+        ("slo-maintenance-grants: slo_rollup changed beyond its grants", "clickhouse", smg_old, with_smg(lambda n: smg_users(n)["slo_rollup"].update({"profile": "analyst"})), SMG, False),
+        ("slo-maintenance-grants: the old spec has no slo_rollup", "clickhouse", ch47, with_smg(base=ch47, snow=False, roll=False), SMG, False),
         ("showback-alter-grant: exactly the new statement", "clickhouse", sag_old, with_sag(), SAG, True),
         ("showback-alter-grant: beside gateway-writer", "clickhouse", sag_old, with_gateway(with_sag()), SAG + GW, True),
         ("showback-alter-grant: changed, not named", "clickhouse", sag_old, with_sag(), [], False),

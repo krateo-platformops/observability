@@ -41,9 +41,11 @@ Consequences, stated so nobody has to infer them:
   with no traffic is invisible to it. With no call left after the rule the figure is `NULL`, never 100 %.
 - Undeclared downtime counts in full. History produced before the windows existed is not rewritten.
 - Deleting a window removes its exclusion from then on (the store keeps the row, marked deleted).
-- **The 30-day statements (over `krateo_slo_daily`) are not maintenance-aware in this version.** They read a per-day rollup that cannot apply a
-  sub-day exclusion; making the rollup maintenance-aware is the next step. A stopped cluster emits no events, so in practice the 30-day figures
-  differ only by the events of the settle periods.
+- **The 30-day figure has a limit the others do not** (krateo-observability 0.1.110, krateo-slo-rollup 0.1.9). It reads `krateo_slo_daily`, a per-day
+  rollup whose view applies the rule above to each point when it recomputes a day, and writes the day's calls split by `in_maintenance`. The view
+  recomputes only its last `rollup.recomputeDays` (6) days, so a window declared, moved or deleted after a day was last computed does not change that
+  day. `maintenance_not_applied_seconds` says how much of the maintenance time the figure could not leave out; the portal shows a note when it is above 0.
+  An older rollup (0.1.8 and earlier) holds no flagged rows: its days read as not in maintenance, and the 30-day figure over them equals the old one.
 - A 7-day figure over a cluster that was up a few hours a day is a correct figure over few events. The excluded time is shown beside it so that
   nobody reads it as seven days of service.
 
@@ -93,6 +95,23 @@ At the end of `ops/slo-alert/sli-span-metrics.sql`, below the dashboard sections
 | `MAINTENANCE 1`: API availability (snowplow), maintenance excluded | `total_calls`, `sli_errors`, `excluded_calls`, `availability` |
 | `MAINTENANCE 2`: page-ready p95 (`krateo.page.ready`, hard navigations, complete pages), maintenance excluded | per bucket layout: `bounds_ms`, `n`, `p95_lower_ms`, `p95_upper_ms`, `p95_within_target` (target p95 <= 2000 ms), `excluded_count` |
 | `MAINTENANCE 3`: error rate (the log-line definition of `sli-queries.sql` SLI 3), maintenance excluded | per namespace: `errors`, `total_lines`, `excluded_records`, `errors_per_5m` |
+
+The portal reads three more, the maintenance-aware **twins** of the statements it vendors. Each returns the columns of the statement it stands for, with
+the same names, plus `window_seconds` and `maintenance_seconds` as above; with no window, or no row in the windows table, it returns exactly what its original
+returns, plus 0 for both times:
+
+| Statement | Twin of | Differs from it by |
+|-----------|---------|--------------------|
+| `MAINTENANCE 4`: availability per SLI class | `SLI 1` | the counts are over the points not excluded; a class whose every point was excluded keeps its row with `calls` 0 and a `NULL` availability |
+| `MAINTENANCE 5`: error budget burn rate per SLI class | `Error budget burn rate, per SLI class` | the same; one statement for any `[start, end)`, so also the last hour |
+| `MAINTENANCE 6`: availability and error budget per SLI class over `krateo_slo_daily FINAL` | `30d-1` | leaves out the rows the rollup flagged `in_maintenance`; adds `maintenance_not_applied_seconds` |
+
+`maintenance_not_applied_seconds` (`MAINTENANCE 6`) is the part of `maintenance_seconds` that falls on a day whose rollup row was computed before that window's
+latest state was synced (`day.computed_at < window.synced_at`): the rollup could not yet leave it out. Exactly: over the UTC days of `[toDate(start), toDate(end))`
+that have a rollup row (a day's `computed_at` is the newest of its rows), take the union of the windows' effective intervals cut to `[start, end)` and to each
+day, and subtract the same union over the days on which the window is applied (`computed_at >= synced_at`); time that an applied window covers is applied. A day
+with no rollup row counts for neither. A window deleted or shortened after a day was computed is not counted: the day keeps its older exclusion until it is
+recomputed or expires. `maintenance_seconds` and `window_seconds` are of the range given, not rounded to the whole days the figure reads.
 
 Each takes `{start:DateTime64(9)}` and `{end:DateTime64(9)}`, the window `[start, end)`. `window_seconds` is `end - start`. `maintenance_seconds`
 is the length of the **union** of the windows' effective intervals clipped to `[start, end)`: overlapping windows are counted once and an open
@@ -262,8 +281,10 @@ Add the buckets of the rows counted (`yes`) element by element (never rows with 
   `krateo-observability-maintenance-sync`: its last Job succeeded, and its log says `in sync`, `synced` or `not served`.
 - **A window does not exclude.** Check, in order: the object exists (`kubectl get maintenancewindows`); the latest row of its uid is not deleted
   and has the end you expect (read 1); the points you expect to be excluded lie in `[start, end + settle)`; the sync ran after you changed it.
-- **A pass fails** with `the list failed`: the job's ServiceAccount cannot list the kind, or the API is unreachable. Nothing was changed, and the next
-  pass retries. With `objects that cannot be read exactly were skipped`: the log names them; fix or delete them (every other window was synced).
+- **A pass fails** with `the list failed`: the job's ServiceAccount cannot list the kind, or the API refused or answered something else. Nothing was
+  changed, and the next pass retries. A ClickHouse connection error (209, 210, refused, a host that does not resolve), a table that is not there yet (60) and a
+  Kubernetes API that cannot be reached are retried inside the pass, with a doubling backoff, until a margin before the Job's `activeDeadlineSeconds`
+  (the log says `trying again in this pass`, with the error); only a failure that lasts that long exits 1. With `objects that cannot be read exactly were skipped`: the log names them; fix or delete them (every other window was synced).
 - **The dashboard's maintenance tiles** are rendered only when the release creates and syncs the table (`schemaApplier.enabled` and
   `maintenanceSync.enabled`). After an upgrade they need the first schema run (the table is made by the schema applier, which can be refused until
   ClickHouse has rolled: the next 15-minute pass makes it); until then the tiles show an error and the statements fail with an unknown table.

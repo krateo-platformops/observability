@@ -1786,6 +1786,8 @@ clickstack:
               # snowplow_reader: the tables read by the RESTAction stages that use
               # endpointRef clickhouse-endpoint (41 stages in 35 RESTActions on a production cluster), and
               # krateo_slo_daily, which the SLO widgets read where krateo-slo-rollup is installed, and
+              # (0.1.110) krateo_maintenance_windows, which the maintenance-aware SLO statements
+              # (MAINTENANCE 4-6 of files/sli-span-metrics.sql) read for the declared windows, and
               # (0.1.78) the five krateo_portal_* rollups of krateo-portal-rollup that replace the scans
               # of the four heaviest stages (docs/portal-rollups.md). Not krateo_portal_rollup_state. The
               # portal logs in with Secret clickhouse-portal-endpoint.
@@ -1801,7 +1803,7 @@ clickstack:
                       SELECT ON default.krateo_slo_daily,
                       SELECT ON default.krateo_portal_error_1m, SELECT ON default.krateo_portal_usage_1m,
                       SELECT ON default.krateo_portal_hist_1m, SELECT ON default.krateo_portal_log_stream,
-                      SELECT ON default.krateo_portal_log_services
+                      SELECT ON default.krateo_portal_log_services, SELECT ON default.krateo_maintenance_windows
               # analyst: every telemetry table, krateo_audit, and two CMP contract tables, for ops
               # reading per-tenant health and usage: cmp.health_records (cmp-usage-collector's health
               # rows) and showback.usage_records (showback's usage). Nothing else in cmp or showback,
@@ -1923,7 +1925,11 @@ clickstack:
                       SELECT ON system.data_skipping_indices, SELECT ON default.krateo_maintenance_windows
               # slo_rollup: krateo-slo-rollup, off by default. Here so enabling it later neither
               # needs otelcollector nor restarts ClickHouse. (SHOW GRANTS names ALTER MODIFY TTL
-              # `ALTER TTL`.)
+              # `ALTER TTL` and ALTER MODIFY ORDER BY `ALTER ORDER BY`.) 0.1.110, for chart 0.1.9 of
+              # krateo-slo-rollup: SELECT on the window table its view reads; ALTER ADD COLUMN and
+              # ALTER ORDER BY on the rollup table (the one in-place ALTER that adds in_maintenance to
+              # the table and its sorting key); DROP VIEW on its view (the view is replaced when its
+              # definition changes). Nothing else is dropped or altered: no DROP TABLE, no ALTER DELETE.
               slo_rollup:
                 password_sha256_hex:
                   "@from_env": CLICKHOUSE_USER_SLO_ROLLUP_SHA256
@@ -1932,7 +1938,10 @@ clickstack:
                   - query: >-
                       GRANT SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram,
                       SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL ON default.krateo_slo_daily,
-                      CREATE VIEW ON default.krateo_slo_daily_mv
+                      CREATE VIEW ON default.krateo_slo_daily_mv,
+                      SELECT ON default.krateo_maintenance_windows,
+                      ALTER ADD COLUMN, ALTER MODIFY ORDER BY ON default.krateo_slo_daily,
+                      DROP VIEW ON default.krateo_slo_daily_mv
               # portal_rollup: krateo-portal-rollup (0.1.78), off by default like slo_rollup. SELECT on the
               # three sources the rollup views read. On each of its five rollup tables: SELECT, INSERT (the
               # backfill), CREATE TABLE (every run's CREATE ... IF NOT EXISTS checks it), ALTER DELETE (the

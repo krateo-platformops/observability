@@ -161,7 +161,7 @@ top-level `global` propagates into clickstack and all its subcharts
   | `maintenance_sync` (maintenance-window sync, `0.1.109`) | `default` | SELECT, INSERT on `krateo_maintenance_windows`, the one table it writes (created by `chart_ddl`). Secret `clickhouse-maintenance-sync-credentials`. Adding it rolls ClickHouse once. `hyperdx` also reads that table, and `chart_ddl` may CREATE it |
   | `otel_writer` (the collectors) | `default` | SELECT, INSERT, CREATE TABLE on the eight `otel_*` tables (with `otel_traces_trace_id_ts`) and `krateo_audit`; CREATE VIEW on `otel_traces_trace_id_ts_mv`. Nothing on `krateo_audit_worm`/`_seal` |
   | `hyperdx` (HyperDX UI and alerts) | `hyperdx`: readonly=2, 60 s | SELECT on the six tables `mcp_reader` reads, on `krateo_maintenance_windows` (`0.1.109`) and on `system.data_skipping_indices` |
-  | `slo_rollup` (krateo-slo-rollup, off by default) | `default` | SELECT on `otel_metrics_sum/histogram`; SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL on `krateo_slo_daily`; CREATE VIEW on `krateo_slo_daily_mv` |
+  | `slo_rollup` (krateo-slo-rollup, off by default) | `default` | SELECT on `otel_metrics_sum/histogram`; SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL on `krateo_slo_daily`; CREATE VIEW on `krateo_slo_daily_mv`; since `0.1.110` also SELECT on `krateo_maintenance_windows`, ALTER ADD COLUMN and ALTER MODIFY ORDER BY on `krateo_slo_daily` (the one in-place migration of krateo-slo-rollup 0.1.9) and DROP VIEW on `krateo_slo_daily_mv` |
   | `portal_rollup` (krateo-portal-rollup, `0.1.78`, off by default) | `default` | SELECT on `otel_logs`, `otel_metrics_gauge`, `otel_metrics_histogram`; SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL on each of the five `krateo_portal_*` rollup tables (see [portal-rollups](portal-rollups.md)); SELECT, INSERT, CREATE TABLE on `krateo_portal_rollup_state`; CREATE VIEW on each `<table>_mv` |
   | `llm_usage_writer` (krateo-llm-usage-writer, `0.1.83`, off by default) | `batch_reader`: readonly=2, 60 s, 2 threads, 2 at a time | ONE grant: SELECT on the view `llm_usage.gateway_cost` (three columns of the gateway's priced lines); nothing on `otel_logs`. See [llm-usage-writer](llm-usage-writer.md) |
   | `llm_usage_ddl` (the view's definer, `0.1.83`) | `default` | ONE statement: CREATE VIEW on `llm_usage.*` and SELECT on the columns `TimestampTime`, `ServiceName`, `ScopeName`, `LogAttributes`, `TraceId`, `SpanId` of `otel_logs` (`ScopeName` since 0.1.100); the writer chart's initContainer creates the view as it |
@@ -283,7 +283,9 @@ ClusterRole and ClusterRoleBinding named `<namespace>-<release>-maintenance-sync
 nothing else, so the identity that installs the release needs `create` on `clusterroles` and `clusterrolebindings`. Where it may not, set
 `maintenanceSync.enabled: false`: no ServiceAccount, ClusterRole, binding, ConfigMap or CronJob renders and the six tiles are left out. The tiles are also
 left out with `schemaApplier.enabled: false`, because the table is made there; after an upgrade they need the first schema run. ClickHouse gains the user
-`maintenance_sync` (one grant, SELECT and INSERT on the table) and rolls once.
+`maintenance_sync` (one grant, SELECT and INSERT on the table) and rolls once. Since `0.1.110` the pass retries a ClickHouse connection error, a table not yet
+there and an unreachable Kubernetes API inside the pass, bounded by `maintenanceSync.activeDeadlineSeconds` (the CronJob passes it to the script as
+`MW_DEADLINE_SECONDS`), and `snowplow_reader` also reads the table (SELECT), which the portal's maintenance-aware statements need.
 
 ### Retried inserts are dropped: `global.otelDedup` (`0.1.87`)
 

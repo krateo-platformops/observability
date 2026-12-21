@@ -7,22 +7,31 @@ tests:
     template: configmap-scripts.yaml
     asserts:
       - matchRegex:
-          path: data["schema.sql"]
+          path: data["view-maintenance.sql"]
+          pattern: CREATE MATERIALIZED VIEW IF NOT EXISTS krateo_slo_daily_mv\s+REFRESH EVERY 1 HOUR APPEND TO krateo_slo_daily
+      - matchRegex:
+          path: data["view-plain.sql"]
           pattern: CREATE MATERIALIZED VIEW IF NOT EXISTS krateo_slo_daily_mv\s+REFRESH EVERY 1 HOUR APPEND TO krateo_slo_daily
       - matchRegex:
           path: data["schema.sql"]
           pattern: ENGINE = ReplacingMergeTree\(computed_at\)
       - notMatchRegex:
-          path: data["schema.sql"]
+          path: data["view-maintenance.sql"]
           pattern: MATERIALIZED VIEW IF NOT EXISTS \S+ TO
-  - it: keeps both delta filters and both metric names
+  - it: keeps both delta filters and both metric names, in both shapes of the view
     template: configmap-scripts.yaml
     asserts:
       - matchRegex:
-          path: data["schema.sql"]
+          path: data["view-maintenance.sql"]
           pattern: MetricName = 'traces\.span\.metrics\.calls'\s+AND AggregationTemporality = 1
       - matchRegex:
-          path: data["schema.sql"]
+          path: data["view-maintenance.sql"]
+          pattern: MetricName = 'traces\.span\.metrics\.duration'\s+AND AggregationTemporality = 1
+      - matchRegex:
+          path: data["view-plain.sql"]
+          pattern: MetricName = 'traces\.span\.metrics\.calls'\s+AND AggregationTemporality = 1
+      - matchRegex:
+          path: data["view-plain.sql"]
           pattern: MetricName = 'traces\.span\.metrics\.duration'\s+AND AggregationTemporality = 1
   - it: stamps the TTL into both the table and the apply step
     template: configmap-scripts.yaml
@@ -41,7 +50,10 @@ tests:
       rollup.recomputeDays: 3
     asserts:
       - matchRegex:
-          path: data["schema.sql"]
+          path: data["view-maintenance.sql"]
+          pattern: toStartOfDay\(now\(\), 'UTC'\) - toIntervalDay\(2\)
+      - matchRegex:
+          path: data["view-plain.sql"]
           pattern: toStartOfDay\(now\(\), 'UTC'\) - toIntervalDay\(2\)
   - it: reads the credentials from the slo_rollup Secret and inlines none
     template: cronjob-apply.yaml
@@ -91,3 +103,62 @@ tests:
       - notMatchRegex:
           path: data["apply.sh"]
           pattern: multiquery < /scripts/schema\.sql
+  - it: has in_maintenance as the LAST column of the sorting key
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["schema.sql"]
+          pattern: in_maintenance Bool
+      - matchRegex:
+          path: data["schema.sql"]
+          pattern: ORDER BY \(day, service, span_name, route, sli_error, bounds, in_maintenance\)
+  - it: the maintenance view reads the window table by value, and the plain view never names it
+    template: configmap-scripts.yaml
+    set:
+      maintenanceTable: other.windows_t
+    asserts:
+      - matchRegex:
+          path: data["view-maintenance.sql"]
+          pattern: FROM other\.windows_t\s+GROUP BY uid\s+HAVING NOT argMax\(deleted, synced_at\)
+      - notMatchRegex:
+          path: data["view-plain.sql"]
+          pattern: windows_t|synced_at
+      - matchRegex:
+          path: data["apply.sh"]
+          pattern: MT="other\.windows_t"
+  - it: writes both values of the flag for every key, so no older row of a key survives
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["view-maintenance.sql"]
+          pattern: NOT in_maintenance AS in_maintenance
+      - matchRegex:
+          path: data["view-plain.sql"]
+          pattern: NOT in_maintenance AS in_maintenance
+  - it: an empty maintenanceTable renders no maintenance view and the plain one only
+    template: configmap-scripts.yaml
+    set:
+      maintenanceTable: ""
+    asserts:
+      - notExists:
+          path: data["view-maintenance.sql"]
+      - exists:
+          path: data["view-plain.sql"]
+  - it: migrates an existing table with ONE ALTER (ADD COLUMN and MODIFY ORDER BY), and drops nothing but the view
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["apply.sh"]
+          pattern: ALTER TABLE \$T ADD COLUMN in_maintenance Bool, MODIFY ORDER BY \(day, service, span_name, route, sli_error, bounds, in_maintenance\)
+      - notMatchRegex:
+          path: data["apply.sh"]
+          pattern: DROP TABLE|TRUNCATE|DELETE
+      - matchRegex:
+          path: data["apply.sh"]
+          pattern: DROP VIEW IF EXISTS \$MV
+  - it: refuses a maintenanceTable that is not a table name
+    template: configmap-scripts.yaml
+    set:
+      maintenanceTable: "a; DROP TABLE x"
+    asserts:
+      - failedTemplate: {}

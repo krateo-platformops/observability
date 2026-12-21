@@ -28,7 +28,16 @@ type: application
 # the object exists. Each statement now runs only when system.tables lacks its object. The first run still creates
 # both; an existing view is left as it was, as IF NOT EXISTS always did. No values change.
 # 0.1.8: adds the org.opencontainers.image.source annotation, which a consumer's release gate reads to learn who publishes this chart. Annotation only; no template, value or rendered object changes.
-version: 0.1.8
+# 0.1.9: planned maintenance (docs/maintenance-windows.md). krateo_slo_daily gains in_maintenance Bool as the LAST column of its sorting key, and the refreshable view
+# splits each day's calls and bucket counts by whether each point's time was inside a declared maintenance window (the rule of the SLI file's MAINTENANCE
+# statements; the window table is the new value maintenanceTable, default default.krateo_maintenance_windows). Every key is written with both values (a zero
+# row for the one with no points), so a changed window replaces the older row and the day's total stays the sum of both. apply.sh migrates an existing table
+# in place: ONE ALTER (ADD COLUMN in_maintenance Bool, MODIFY ORDER BY ... in_maintenance; ClickHouse refuses an explicit DEFAULT in the same ALTER, the type's
+# default is false) and then replaces the view when it is not the wanted shape (DROP VIEW, CREATE); nothing else is dropped, no row is lost, a second run sends
+# nothing. A missing window table gives the plain view and a WARN, never a failed refresh; maintenanceTable "" turns the split off. The schema.sql key now holds
+# the table only; the view is view-maintenance.sql and view-plain.sql. Needs krateo-observability >= 0.1.110 (slo_rollup gains SELECT on the window table,
+# ALTER ADD COLUMN and ALTER ORDER BY on the rollup table, DROP VIEW on its view). The rollup still recomputes only recomputeDays (6) days: see the README.
+version: 0.1.9
 keywords:
   - slo
   - rollup

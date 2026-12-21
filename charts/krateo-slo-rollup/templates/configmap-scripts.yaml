@@ -12,6 +12,11 @@ data:
     -- A row is either a call count (bounds empty) or a duration histogram (bounds set), because the
     -- two metrics live in two source tables. Bounds are in the key so that buckets from two bucket
     -- layouts never land in one row: they can only be summed when their bounds are identical.
+    -- in_maintenance (0.1.9) splits each day's points by whether the point's time was inside a declared
+    -- maintenance window when the day was computed (see view-maintenance.sql); a reader that does not
+    -- care sums both values, a maintenance-aware one leaves the true rows out. It is the LAST key column
+    -- because a column can only be added to the key in the ALTER that adds it (apply.sh migrates a
+    -- 0.1.8 table in place).
     CREATE TABLE IF NOT EXISTS {{ .Values.rollupTable }}
     (
         day           Date,
@@ -22,53 +27,25 @@ data:
         bounds        Array(Float64),
         calls         UInt64,
         bucket_counts Array(UInt64),
-        computed_at   DateTime
+        computed_at   DateTime,
+        in_maintenance Bool
     )
     ENGINE = ReplacingMergeTree(computed_at)
     PARTITION BY toYYYYMM(day)
-    ORDER BY (day, service, span_name, route, sli_error, bounds)
+    ORDER BY (day, service, span_name, route, sli_error, bounds, in_maintenance)
     TTL day + toIntervalDay({{ .Values.rollup.ttlDays }});
 
-    -- Refreshable, not insert-triggered: it runs on ClickHouse's scheduler and is not part of any
-    -- INSERT into the source tables, so its failure cannot fail the exporter's insert. Rows are
-    -- deltas (AggregationTemporality = 1), each the count for its own interval, so a day is their
-    -- sum; a cumulative row would be a running total, and is left out rather than summed.
-    CREATE MATERIALIZED VIEW IF NOT EXISTS {{ .Values.rollupTable }}_mv
-    REFRESH EVERY {{ .Values.rollup.refreshEvery }} APPEND TO {{ .Values.rollupTable }}
-    AS
-    SELECT day, service, span_name, route, sli_error, bounds, calls, bucket_counts, now() AS computed_at
-    FROM
-    (
-        SELECT
-            toDate(TimeUnix, 'UTC')                                 AS day,
-            ServiceName                                             AS service,
-            Attributes['span.name']                                 AS span_name,
-            Attributes['http.route']                                AS route,
-            Attributes['krateo.sli.error'] = 'true'                 AS sli_error,
-            CAST([], 'Array(Float64)')                              AS bounds,
-            toUInt64(round(sum(Value)))                             AS calls,
-            CAST([], 'Array(UInt64)')                               AS bucket_counts
-        FROM {{ .Values.sumTable }}
-        WHERE MetricName = 'traces.span.metrics.calls'
-          AND AggregationTemporality = 1
-          AND TimeUnix >= toStartOfDay(now(), 'UTC') - toIntervalDay({{ sub (int .Values.rollup.recomputeDays) 1 }})
-        GROUP BY day, service, span_name, route, sli_error
-        UNION ALL
-        SELECT
-            toDate(TimeUnix, 'UTC')                                 AS day,
-            ServiceName                                             AS service,
-            Attributes['span.name']                                 AS span_name,
-            Attributes['http.route']                                AS route,
-            Attributes['krateo.sli.error'] = 'true'                 AS sli_error,
-            ExplicitBounds                                          AS bounds,
-            toUInt64(0)                                             AS calls,
-            sumForEach(BucketCounts)                                AS bucket_counts
-        FROM {{ .Values.histogramTable }}
-        WHERE MetricName = 'traces.span.metrics.duration'
-          AND AggregationTemporality = 1
-          AND TimeUnix >= toStartOfDay(now(), 'UTC') - toIntervalDay({{ sub (int .Values.rollup.recomputeDays) 1 }})
-        GROUP BY day, service, span_name, route, sli_error, bounds
-    );
+  # The refreshable view. Not insert-triggered: it runs on ClickHouse's scheduler and is not part of any
+  # INSERT into the source tables, so its failure cannot fail the exporter's insert. Rows are deltas
+  # (AggregationTemporality = 1), each the count for its own interval, so a day is their sum; a
+  # cumulative row would be a running total, and is left out rather than summed.
+  # Two shapes of the same SELECT; apply.sh creates the one that fits (see its ensure_view).
+  view-plain.sql: |
+    {{- include "krateo-slo-rollup.view" (dict "ctx" . "maint" false) | nindent 4 }}
+{{- if .Values.maintenanceTable }}
+  view-maintenance.sql: |
+    {{- include "krateo-slo-rollup.view" (dict "ctx" . "maint" true) | nindent 4 }}
+{{- end }}
 
   apply.sh: |
     #!/bin/sh
@@ -110,6 +87,68 @@ data:
     HAD_MV=$(has {{ .Values.rollupTable }}_mv)
     ensure_schema
     FAIL=0
+
+    # Migration of a table made by 0.1.8 or earlier (no in_maintenance): ONE ALTER adds the column (Bool, so its default is false: ClickHouse refuses to put a column with an explicit DEFAULT expression into the key in the ALTER that adds it) and appends it to
+    # the sorting key. ClickHouse allows a sorting-key change only for a column added in the same ALTER, which is why the column is the
+    # key's last. Nothing is dropped and no row is rewritten: existing rows read in_maintenance = false (the type's default), and the next refresh of each
+    # recent day writes the day again with both values. A table that has the column is left alone, so a second run sends nothing.
+    T={{ .Values.rollupTable }}
+    HAS_COL=$(CHQ -q "SELECT count() FROM system.columns WHERE database = currentDatabase() AND table = '$T' AND name = 'in_maintenance'") || HAS_COL=err
+    case "$HAS_COL" in
+      1) ;;
+      0)
+        if CHQ -q "ALTER TABLE $T ADD COLUMN in_maintenance Bool, MODIFY ORDER BY (day, service, span_name, route, sli_error, bounds, in_maintenance)"; then
+          echo "migrated $T: added in_maintenance (Bool, default false) to the table and its sorting key"
+          HAS_COL=1
+        else
+          echo "table $T not migrated: this user needs ALTER ADD COLUMN and ALTER ORDER BY ON {{ .Values.clickhouse.database }}.$T, or run with an ops principal: ALTER TABLE {{ .Values.clickhouse.database }}.$T ADD COLUMN in_maintenance Bool, MODIFY ORDER BY (day, service, span_name, route, sli_error, bounds, in_maintenance). The view keeps its old definition until then." >&2
+          FAIL=1
+        fi ;;
+      *) echo "has column in_maintenance: unexpected answer '$HAS_COL'" >&2; FAIL=1 ;;
+    esac
+
+    # ensure_view: the view is one of two shapes of the same SELECT (see the chart's _helpers.tpl): view-maintenance.sql reads the
+    # window table maintenanceTable and flags the points inside a declared window; view-plain.sql flags none. The wanted shape is
+    # maintenance when maintenanceTable is set AND that table exists (and this user can see it), plain otherwise, with a WARN: a missing
+    # window table must not make every refresh fail, and the rollup then simply has no maintenance rows. The existing view is replaced
+    # (DROP VIEW, then CREATE) only when its shape is not the wanted one: a 0.1.8 view (no in_maintenance in it), the other shape, or a
+    # view of another window table. A complete schema sends no DDL. The rows the dropped view wrote stay; the new one rewrites the recent days.
+    MT="{{ .Values.maintenanceTable }}"
+    MV=$T"_mv"
+    WANT=plain
+    if [ -n "$MT" ]; then
+      case "$MT" in
+        *.*) MT_DB=${MT%%.*}; MT_T=${MT#*.}; MT_WHERE="database = '$MT_DB'" ;;
+        *) MT_T=$MT; MT_WHERE="database = currentDatabase()" ;;
+      esac
+      MT_HAS=$(CHQ -q "SELECT count() FROM system.tables WHERE $MT_WHERE AND name = '$MT_T'") || MT_HAS=err
+      case "$MT_HAS" in
+        1) WANT=maintenance ;;
+        0) echo "WARN: maintenance window table $MT does not exist (or this user cannot see it): the view is the plain one and no day is split by maintenance; the next run switches when the table appears" >&2 ;;
+        *) echo "WARN: could not look up $MT ('$MT_HAS'): the existing view is left as it is" >&2; WANT="" ;;
+      esac
+    fi
+    if [ "$HAS_COL" = "1" ] && [ -n "$WANT" ]; then
+      HAS_V=$(has "$MV") || HAS_V=err
+      case "$HAS_V" in
+        0) STATE=absent ;;
+        1) STATE=$(CHQ -q "SELECT multiIf(position(create_table_query, 'in_maintenance') = 0, 'old', position(create_table_query, 'synced_at') = 0, 'plain', '${MT_T:-}' = '' OR position(create_table_query, '${MT_T:-}') > 0, 'maintenance', 'other') FROM system.tables WHERE database = currentDatabase() AND name = '$MV'") || STATE=err ;;
+        *) STATE=err ;;
+      esac
+      if [ "$STATE" = "err" ] || [ -z "$STATE" ]; then
+        echo "could not read the state of $MV" >&2; FAIL=1
+      elif [ "$STATE" != "$WANT" ]; then
+        if [ "$STATE" = "absent" ]; then
+          echo "creating $MV ($WANT)"
+        else
+          echo "replacing $MV: $STATE -> $WANT"
+          CHQ -q "DROP VIEW IF EXISTS $MV" || { echo "could not drop $MV: this user needs DROP VIEW ON {{ .Values.clickhouse.database }}.$MV" >&2; FAIL=1; }
+        fi
+        if [ "$FAIL" = "0" ] || [ "$STATE" = "absent" ]; then
+          CHQ --multiquery < /scripts/view-$WANT.sql || FAIL=1
+        fi
+      fi
+    fi
 
     # CREATE IF NOT EXISTS leaves an existing table's TTL alone, so a changed ttlDays lands here.
     # Compared first: ALTER MODIFY TTL queues a mutation, which a run with nothing to do must not.
