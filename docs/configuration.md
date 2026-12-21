@@ -1188,6 +1188,7 @@ reference: [the chart's README](../charts/krateo-store-backup/README.md).
   (`existingSecret`, or `externalSecret` rendered at `external-secrets.io/v1`: `storeRef{name,kind}`, `accessKeyId.remoteRef{key,property}`, `secretAccessKey.remoteRef{key,property}`), `clickhouse` (`host`, `port`, `user`, `credentialsSecret`), `sets` (a list: `name`, `databases` and/or `tables`,
   `schedule`, `mode` `full` or `incremental`, `fullEvery`, `retentionDays`, `maxAge`, `suspend`, and optional `s3` and
   `credentials`), `alerting` (`enabled`, `maxAge`, `failedWindow`) and `networkPolicy`.
+- **Limits and counts.** `backupTimeoutSeconds` (chart or set; by default `activeDeadlineSeconds` minus 1800) cancels a backup that does not finish and logs reason `backup_timeout`; `alerting.logRetention` (default 7d) is the log table's TTL, and a `maxAge` that is not shorter than it is refused; `counts.maxSeconds`, `counts.maxMemoryBytes` and `counts.finalMaxRows` (a set: `finalCountMaxRows`, `dayColumns`) bound the row counts in `metadata.json`, which also carry the engine, whether the table merges rows away or has a row TTL, and `count() FINAL` for the merging engines.
 - **One CronJob per set**, `concurrencyPolicy: Forbid`, three containers: plan, backup, finalize. An incremental's base is the
   latest FULL only; a chain is one full and its incrementals. Objects are `<prefix>/<set>/<chain>/<backup>/`, with a
   `metadata.json` written beside each good backup (set, chain, id, kind, times, ClickHouse version, size, and per table
