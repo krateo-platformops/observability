@@ -83,10 +83,9 @@ try:
     ok(m1["set"] == "audit" and m1["chain"] == full_id and m1["id"] == full_id and m1["kind"] == "full" and m1["base"] is None
        and m1["clickhouse_version"].startswith("26.10") and m1["size_bytes"] == line["bytes"] and m1["start_time"] <= m1["end_time"],
        "metadata.json: set, chain, id, kind, times, ClickHouse version, size", m1)
-    ok(m1["tables"] == {"appdb.daily": {"rows_before": 1, "rows_after": 1, "exact": True},
-                        "appdb.events": {"rows_before": 1000, "rows_after": 1000, "exact": True},
-                        "appdb.names": {"rows_before": 10, "rows_after": 10, "exact": True},
-                        "otherdb.t1": {"rows_before": 300, "rows_after": 300, "exact": True}} and m1["rows"] == 1311,
+    ok({t: (v["rows_before"], v["rows_after"], v["exact"]) for t, v in m1["tables"].items()} == {
+        "appdb.daily": (1, 1, False), "appdb.events": (1000, 1000, True), "appdb.names": (10, 10, True), "otherdb.t1": (300, 300, True)}
+       and m1["tables"]["appdb.daily"]["merges_rows"] is True and m1["tables"]["appdb.daily"]["final_exact"] is True and m1["rows"] == 1311,
        "metadata.json: per-table counts of the MergeTree tables of the set (the view, the dictionary and the unlisted database are not counted)", m1["tables"])
     # The materialized view has not run yet (rows were inserted before it... it was created first, so daily holds counts)
     ok(L.ch("SELECT sum(c) FROM appdb.daily") == "1000", "CONTROL the materialized view fed the target table", L.ch("SELECT sum(c) FROM appdb.daily"))
@@ -111,13 +110,14 @@ try:
     def writer(stage, name, proc):
         if stage != "backup":
             return
-        time.sleep(4)
-        L.ch("INSERT INTO appdb.events SELECT now(), number, 'live' FROM numbers(77)")
+        # Written for as long as the stage runs, so that some rows land between its count before and its count after.
+        while proc.poll() is None:
+            L.ch("INSERT INTO appdb.events SELECT now(), number, 'live' FROM numbers(7)")
     rc, outs, line4 = L.run(docs, "audit", env_extra={"POLL_SECONDS": "9"}, watch=writer)
     inc3 = line4["backup_id"]
     m4 = meta(full_id, inc3)
     ev = m4["tables"]["appdb.events"]
-    ok(rc == 0 and ev["exact"] is False and ev["rows_after"] - ev["rows_before"] == 77 and m4["tables"]["otherdb.t1"]["exact"] is True,
+    ok(rc == 0 and ev["exact"] is False and ev["rows_after"] > ev["rows_before"] and m4["tables"]["otherdb.t1"]["exact"] is True,
        "a table written during the backup has exact=false and the two counts differ; an idle table stays exact", m4["tables"])
 
     # 4. RESTORE into a scratch database
@@ -151,7 +151,7 @@ try:
     ok(int(live_after) == int(live_before) + 25, "MEASURED (the hazard the README warns of): a restored view whose TO table is in another database still points at the LIVE table, "
        "so an insert into the scratch events lands there", (live_before, live_after, cross))
     # 5. into an empty target, from the incremental alone; a second restore appends
-    ok(L.ch("SELECT count() FROM appdb.events") == str(ev["rows_after"]), "CONTROL the live table before the drop", L.ch("SELECT count() FROM appdb.events"))
+    ok(int(L.ch("SELECT count() FROM appdb.events")) >= ev["rows_after"], "CONTROL the live table before the drop has at least the recorded rows_after", L.ch("SELECT count() FROM appdb.events"))
     L.ch("DROP DATABASE appdb SYNC")
     L.ch(restore_sql("RESTORE DATABASE appdb", full_id, inc3))
     n2 = int(L.ch("SELECT count() FROM appdb.events"))
