@@ -390,7 +390,8 @@ def mask_cases(S):
     add("q-multi", f"https://h/p?token={S}&password={S}&sig={S}", "mask", f"https://h/p?token={R}&password={R}&sig={R}")
     add("both", f"https://u:{S}@h/p?token={S}", "mask", f"https://{R}@h/p?token={R}")
     add("attr-url", "request failed", "mask", "request failed",
-        {"url.full": f"https://u:{S}@h.example.com/x?access_token={S}", "http.url": f"https://h/p?refresh_token={S}", "note": "plain"})
+        {"url.full": f"https://u:{S}@h.example.com/x?access_token={S}", "http.url": f"https://h/p?refresh_token={S}", "note": "plain",
+         "url.query": f"page=1&sig={S}", "first": f"password={S}", "t2": "token_type=bearer&key=v"})
     # NEGATIVES: nothing here is a credential, and each stored row must equal the unmasked collector's.
     add("n-email", "contact alice@example.com or bob.smith+tag@mail.example.org", "clean")
     add("n-digest", f"pulled registry.example.com/team/app@{SHA} and oci://ghcr.io/org/img@{SHA}", "clean")
@@ -425,11 +426,14 @@ def masked_config(relay, ch, suffix, drop_masking):
         e["username"], e["password"] = "ttl", ch["pw"]
         (e.get("sending_queue") or {}).pop("storage", None)
         e["logs_table_name"] = table + suffix
+        if "traces_table_name" in e:
+            e["traces_table_name"] = e["traces_table_name"] + suffix
         exps[name] = e
     return {"receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}}, "processors": {"transform": tr},
             "exporters": exps,
             "service": {"pipelines": {"logs": {"receivers": ["otlp"], "processors": ["transform"], "exporters": ["clickhouse"]},
-                                      "logs/audit": {"receivers": ["otlp"], "processors": ["transform"], "exporters": ["clickhouse/audit"]}}}}
+                                      "logs/audit": {"receivers": ["otlp"], "processors": ["transform"], "exporters": ["clickhouse/audit"]},
+                                      "traces": {"receivers": ["otlp"], "processors": ["transform"], "exporters": ["clickhouse"]}}}}
 
 
 def ch_query(ch, q):
@@ -496,6 +500,16 @@ def test_url_masking(root):
             # the audit record: governed attributes, event.name and scope, with no credential in it
             post(ip, mask_record("audit-clean", "helm.upgrade composition", {}, audit=True))
             post(ip, mask_record("audit-leak", f"helm upgrade failed: https://u:{S}@repo.example.com/charts?access_token={S}", {}, audit=True))
+        for tag, ip in ips.items():  # spans: url.full / http.url / url.query attributes, the status message, and a span event
+            tid = uuid.uuid4().hex
+            span = {"traceId": tid, "spanId": uuid.uuid4().hex[:16], "name": "GET upstream", "kind": 3, "startTimeUnixNano": now_ns(), "endTimeUnixNano": now_ns(),
+                    "attributes": [kv("url.full", f"https://u:{S}@api.example.com/v1/x?access_token={S}&a=1"), kv("url.query", f"sig={S}&b=2"),
+                                   kv("http.url", "https://api.example.com/p?key=v&code=1"), kv("peer", "alice@example.com")],
+                    "status": {"code": 2, "message": f'Get "https://svc:{S}@h.example.com/y?password={S}": dial tcp: timeout'},
+                    "events": [{"timeUnixNano": now_ns(), "name": "exception", "attributes": [kv("exception.message", f"postgres://app:{S}@db:5432/x"), kv("exception.type", "error")]}]}
+            req = {"resourceSpans": [{"resource": {"attributes": [kv("service.name", "masktest")]}, "scopeSpans": [{"scope": {"name": "masktest"}, "spans": [span]}]}]}
+            urllib.request.urlopen(urllib.request.Request(f"http://{ip}/v1/traces", data=json.dumps(req).encode(),
+                                   headers={"content-type": "application/json"}, method="POST"), timeout=20).read()
         want_rows = len(cases) + 2
         rows = {}
         for _ in range(60):
@@ -523,11 +537,27 @@ def test_url_masking(root):
                         check(ra[1] == want, f"{table} {i}: the body is exactly the masked one ({ra[1][:110]!r})")
                 else:
                     check(ra == rb, f"{table} {i}: stored byte for byte as without masking (body, attributes, scope, severity, resource)")
+        spans = {}
+        for tag, suffix in (("after", ""), ("before", "_before")):
+            for _ in range(60):
+                out = ch_query(ch, f"SELECT toJSONString(SpanAttributes), StatusMessage, toJSONString(Events.Attributes) FROM default.otel_traces{suffix} FORMAT TSVRaw")
+                if out.strip():
+                    break
+                time.sleep(1)
+            spans[tag] = out.strip().split("\t")
+        check(len(spans["after"]) == 3 and len(spans["before"]) == 3, "spans arrived on both collectors")
+        if len(spans["after"]) == 3 and len(spans["before"]) == 3:
+            check(S not in "".join(spans["after"]), "spans: the secret is stored nowhere (attributes, status message, event attributes) once masking is on")
+            check(all(S in x for x in spans["before"]), "spans: all three places leak on 0.1.56's statements (the control)")
+            sa = json.loads(spans["after"][0])
+            check(sa.get("url.full") == "https://<REDACTED>@api.example.com/v1/x?access_token=<REDACTED>&a=1" and sa.get("url.query") == "sig=<REDACTED>&b=2"
+                  and sa.get("http.url") == "https://api.example.com/p?key=v&code=1" and sa.get("peer") == "alice@example.com", f"spans: masked values exact, others kept ({sa})")
         # the attribute case: only the credential-bearing values change, the other attribute stays
         ra = rows[("after", "otel_logs")]["attr-url"]
         la = json.loads(ra[2])
         check(la.get("url.full") == "https://<REDACTED>@h.example.com/x?access_token=<REDACTED>" and la.get("http.url") == "https://h/p?refresh_token=<REDACTED>"
-              and la.get("note") == "plain", f"attribute values masked, the others kept ({la})")
+              and la.get("note") == "plain" and la.get("url.query") == "page=1&sig=<REDACTED>" and la.get("first") == "password=<REDACTED>"
+              and la.get("t2") == "token_type=bearer&key=v", f"attribute values masked (a query string without its `?` too), the others kept ({la})")
         ra = rows[("after", "krateo_audit")]["audit-clean"]
         check(ra[3] == "github.com/krateo-platformops/core-provider" and json.loads(ra[2]).get("event.name") == "audit"
               and json.loads(ra[2]).get("krateo.audit.action") == "helm.upgrade", "audit record: scope, event.name and governed attributes unchanged")
