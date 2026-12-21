@@ -170,11 +170,11 @@ conditional and no nested `required` (a custom resource built from it is sparse)
 - name: BACKUP_TIMEOUT_SECONDS
   value: {{ .s.backupTimeoutSeconds | quote }}
 - name: COUNT_MAX_SECONDS
-  value: {{ .root.Values.counts.maxSeconds | quote }}
+  value: {{ .root.Values.counts.maxSeconds | int64 | quote }}
 - name: COUNT_MAX_MEMORY
-  value: {{ .root.Values.counts.maxMemoryBytes | quote }}
+  value: {{ .root.Values.counts.maxMemoryBytes | int64 | quote }}
 - name: FINAL_MAX_ROWS
-  value: {{ .s.finalCountMaxRows | quote }}
+  value: {{ .s.finalCountMaxRows | int64 | quote }}
 - name: DAY_COLUMNS
   value: {{ .s.dayColumns | quote }}
 - name: POLL_SECONDS

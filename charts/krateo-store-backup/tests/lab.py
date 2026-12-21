@@ -57,6 +57,11 @@ KEEPER_XML = """<clickhouse>
 """
 
 
+# Macros only: a server that can name a Replicated table's paths but has no Keeper to create it in.
+MACROS_XML = """<clickhouse><macros><shard>01</shard><replica>r1</replica></macros></clickhouse>
+"""
+
+
 def sh(*a, check=True, input=None, **k):
     r = subprocess.run(list(a), capture_output=True, text=True, input=input, **k)
     if check and r.returncode != 0:

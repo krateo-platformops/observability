@@ -29,13 +29,14 @@ DDL = "(ts DateTime, k UInt32, v String) ENGINE = ReplicatedMergeTree ORDER BY t
 class Target:
     """A throwaway ClickHouse server on the lab network: standalone, or with an embedded Keeper."""
 
-    def __init__(self, keeper):
+    def __init__(self, mode):
+        """mode: "none" (a bare server), "macros" (shard and replica macros, no Keeper), "keeper" (macros and an embedded Keeper)."""
         self.name = f"{L.srv}-t{uuid.uuid4().hex[:4]}"
         self.pw = lab.secrets.token_hex(8)
         extra = []
-        if keeper:
+        if mode != "none":
             kc = L.tmp / f"{self.name}.xml"
-            kc.write_text(lab.KEEPER_XML)
+            kc.write_text(lab.KEEPER_XML if mode == "keeper" else lab.MACROS_XML)
             kc.chmod(0o644)
             extra = ["-v", f"{kc}:/etc/clickhouse-server/config.d/keeper.xml:ro"]
         lab.sh("docker", "run", "-d", "--name", self.name, "--network", L.net, *extra, "-e", "CLICKHOUSE_USER=admin",
@@ -105,10 +106,10 @@ try:
         rc2, n = t.q(f"SELECT count() FROM {db}.names")
         return (e, n) if rc1 == 0 and rc2 == 0 else (e if rc1 else None, n if rc2 else None)
 
-    def attempt(label, keeper, steps, db="rdb", bid=None, expect=True):
+    def attempt(label, mode, steps, db="rdb", bid=None, expect=True):
         """steps: SQL run on a fresh target, with {url} filled in. Returns True when the data is there and equal to the metadata."""
         bid = bid or inc
-        t = Target(keeper)
+        t = Target(mode)
         try:
             err = ""
             for st in steps:
@@ -117,7 +118,7 @@ try:
                     err = out
                     break
             got = counts(t, db) if not err else None
-            good = (not err) and got == (str(want["rdb.events"]), str(want["rdb.names"])) if bid == inc else (not err) and got is not None
+            good = (not err) and got == ("750", "25") if bid == inc else (not err) and got is not None
             engine = t.q(f"SELECT engine FROM system.tables WHERE database='{db}' AND name='events'")[1] if not err else ""
             print(f"INFO  {label}: {'WORKS, tables are ' + engine + ', counts ' + str(got) if good else 'FAILS: ' + short(err or got)}", flush=True)
             return good
@@ -126,23 +127,25 @@ try:
 
     R = "RESTORE {what} FROM {{url}}"
     results = {}
-    results["A standalone, no Keeper: RESTORE DATABASE"] = attempt("A standalone without Keeper, RESTORE DATABASE rdb", False, ["RESTORE DATABASE rdb FROM {url}"])
-    results["B standalone, no Keeper: RESTORE TABLE"] = attempt("B standalone without Keeper, RESTORE TABLE rdb.events", False, ["CREATE DATABASE rdb", "RESTORE TABLE rdb.events FROM {url}"])
     plain = "(ts DateTime, k UInt32, v String) ENGINE = MergeTree ORDER BY ts"
     plain2 = "(id UInt32, n String) ENGINE = MergeTree ORDER BY id"
-    results["C pre-created plain tables, create_table never"] = attempt(
-        "C standalone, plain MergeTree tables created first, RESTORE ... SETTINGS create_table = 'never'", False,
-        ["CREATE DATABASE rdb", f"CREATE TABLE rdb.events {plain}", f"CREATE TABLE rdb.names {plain2}",
-         "RESTORE TABLE rdb.events FROM {url} SETTINGS create_table = 'never'", "RESTORE TABLE rdb.names FROM {url} SETTINGS create_table = 'never'"])
-    results["C2 same with allow_different_table_def"] = attempt(
-        "C2 as C, with allow_different_table_def = 1", False,
-        ["CREATE DATABASE rdb", f"CREATE TABLE rdb.events {plain}", f"CREATE TABLE rdb.names {plain2}",
-         "RESTORE TABLE rdb.events FROM {url} SETTINGS create_table = 'never', allow_different_table_def = 1",
-         "RESTORE TABLE rdb.names FROM {url} SETTINGS create_table = 'never', allow_different_table_def = 1"])
-    results["D standalone with embedded Keeper: RESTORE DATABASE"] = attempt("D standalone with an embedded Keeper, RESTORE DATABASE rdb", True, ["RESTORE DATABASE rdb FROM {url}"])
-    results["E embedded Keeper, into an Atomic database"] = attempt(
-        "E embedded Keeper, CREATE DATABASE scratch (Atomic), RESTORE DATABASE rdb AS scratch", True,
-        ["CREATE DATABASE scratch", "RESTORE DATABASE rdb AS scratch FROM {url}"], db="scratch")
+    pre = ["CREATE DATABASE rdb", f"CREATE TABLE rdb.events {plain}", f"CREATE TABLE rdb.names {plain2}"]
+
+    def restore_tables(settings):
+        return [f"RESTORE TABLE rdb.{t} FROM {{url}} SETTINGS {settings}" for t in ("events", "names")]
+    results["A bare server: RESTORE DATABASE"] = attempt("A bare standalone server, RESTORE DATABASE rdb", "none", ["RESTORE DATABASE rdb FROM {url}"])
+    results["B bare server: RESTORE TABLE into an Atomic database"] = attempt("B bare standalone server, CREATE DATABASE rdb, RESTORE TABLE rdb.events", "none", ["CREATE DATABASE rdb", "RESTORE TABLE rdb.events FROM {url}"])
+    results["C bare server: plain tables first, create_table = must-exist"] = attempt(
+        "C bare standalone server, plain MergeTree tables created first, RESTORE TABLE ... SETTINGS create_table = 'must-exist'", "none", pre + restore_tables("create_table = 'must-exist'"))
+    results["C2 bare server: same, allow_different_table_def = 1"] = attempt(
+        "C2 as C, with allow_different_table_def = 1", "none", pre + restore_tables("create_table = 'must-exist', allow_different_table_def = 1"))
+    results["H macros only, no Keeper: RESTORE DATABASE"] = attempt("H standalone with the macros but no Keeper, RESTORE DATABASE rdb", "macros", ["RESTORE DATABASE rdb FROM {url}"])
+    results["H2 macros only, no Keeper: plain tables first"] = attempt("H2 macros but no Keeper, plain tables first, create_table = must-exist, allow_different_table_def = 1", "macros", pre + restore_tables("create_table = 'must-exist', allow_different_table_def = 1"))
+    results["D embedded Keeper: RESTORE DATABASE"] = attempt("D standalone with an embedded Keeper, RESTORE DATABASE rdb", "keeper", ["RESTORE DATABASE rdb FROM {url}"])
+    results["E embedded Keeper: RESTORE DATABASE rdb AS scratch"] = attempt(
+        "E embedded Keeper, RESTORE DATABASE rdb AS scratch (the database is created by the restore)", "keeper", ["RESTORE DATABASE rdb AS scratch FROM {url}"], db="scratch")
+    results["I embedded Keeper: RESTORE TABLE into an Atomic database"] = attempt(
+        "I embedded Keeper, CREATE DATABASE rdb (Atomic), RESTORE TABLE rdb.events and rdb.names", "keeper", ["CREATE DATABASE rdb"] + [f"RESTORE TABLE rdb.{t} FROM {{url}}" for t in ("events", "names")])
     for k, v in results.items():
         print(f"INFO  RESULT {k}: {'works' if v else 'does not work'}", flush=True)
 
@@ -162,8 +165,8 @@ try:
             print("INFO  source count after it:", L.ch("SELECT count() FROM rdb.events"), "; its engine:", short(L.ch(f"SELECT engine_full FROM system.tables WHERE database='{db}' AND name='events'")), flush=True)
     ok(L.ch("SELECT count() FROM rdb.events") == "750", "the source table is untouched by a restore beside it", L.ch("SELECT count() FROM rdb.events"))
 
-    working = [k for k, v in results.items() if v and k[0] in "BCDE"]
-    standalone = [k for k, v in results.items() if v and k[0] in "BC"]
+    working = [k for k, v in results.items() if v]
+    standalone = [k for k, v in results.items() if v and k.split()[0] in ("B", "C", "C2", "H", "H2")]
     ok(bool(standalone), "AT LEAST ONE restore of Replicated tables works on a standalone server without Keeper", results)
     ok(bool(working), "AT LEAST ONE restore works on a standalone server (with or without Keeper)", results)
     if standalone:
@@ -171,9 +174,11 @@ try:
         print(f"INFO  the first working standalone command shape is: {best}", flush=True)
         # the same on the FULL backup (the incremental's base) with the same key
         steps = {"B": ["CREATE DATABASE rdb", "RESTORE TABLE rdb.events FROM {url}"],
-                 "C": ["CREATE DATABASE rdb", f"CREATE TABLE rdb.events {plain}", "RESTORE TABLE rdb.events FROM {url} SETTINGS create_table = 'never'"],
-                 "C2": ["CREATE DATABASE rdb", f"CREATE TABLE rdb.events {plain}", "RESTORE TABLE rdb.events FROM {url} SETTINGS create_table = 'never', allow_different_table_def = 1"]}[best.split()[0]]
-        t = Target(False)
+                 "C": pre[:2] + ["RESTORE TABLE rdb.events FROM {url} SETTINGS create_table = 'must-exist'"],
+                 "C2": pre[:2] + ["RESTORE TABLE rdb.events FROM {url} SETTINGS create_table = 'must-exist', allow_different_table_def = 1"],
+                 "H": ["RESTORE DATABASE rdb FROM {url}"],
+                 "H2": pre[:2] + ["RESTORE TABLE rdb.events FROM {url} SETTINGS create_table = 'must-exist', allow_different_table_def = 1"]}[best.split()[0]]
+        t = Target("macros" if best.split()[0] in ("H", "H2") else "none")
         try:
             err = ""
             for st in steps:

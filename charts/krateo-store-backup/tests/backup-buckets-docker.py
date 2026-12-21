@@ -46,6 +46,9 @@ try:
     L.ch("CREATE DATABASE appdb")
     L.ch("CREATE TABLE appdb.events (ts DateTime, k UInt32) ENGINE = MergeTree ORDER BY ts")
     L.ch("INSERT INTO appdb.events SELECT now() - number, number FROM numbers(300)")
+    # a part file over the multipart threshold (16 MiB): ClickHouse writes it with a multipart upload
+    L.ch("CREATE TABLE appdb.big (k UInt32, v String CODEC(NONE)) ENGINE = MergeTree ORDER BY k")
+    L.ch("INSERT INTO appdb.big SELECT number, randomString(1024) FROM numbers(40000) SETTINGS max_block_size = 40000")
 
     # --- the writer policy, action by action, on a plain bucket
     key, secret, pol = L.make_user("writer", WRITER + OPTIONAL)
@@ -88,6 +91,7 @@ try:
         if not (l1 and l1["result"] == "success"):
             continue
         L.ch("INSERT INTO appdb.events SELECT now(), 1000 + number FROM numbers(50)")
+        expected = L.ch("SELECT count() FROM appdb.events")
         rc, outs, l2 = L.run(docs, "audit", key=wk, secret=ws)
         ok(rc == 0 and l2 and l2["result"] == "success" and l2["kind"] == "incremental", f"[{kind}] incremental backup", (rc, l2, [o[2][-600:] for o in outs]))
         chain = l1["backup_id"]
@@ -100,7 +104,7 @@ try:
         q = f"RESTORE TABLE appdb.events AS scratch.events FROM S3('{L.endpoint}/{b}/{P}{chain}/{inc}', '{rk}', '{rs}')"
         r = lab.sh("docker", "exec", L.srv, "clickhouse-client", "--user", "admin", "--password", L.ch_admin_pw, "-q", q, check=False)
         n = L.ch("SELECT count() FROM scratch.events", check=False) if r.returncode == 0 else r.stderr[-300:]
-        ok(n == "350", f"[{kind}] RESTORE with a store key that can only list and read", n)
+        ok(n == expected, f"[{kind}] RESTORE with a store key that can only list and read", n)
         # a second chain (the first one is made older than fullEvery but inside the retention), then the first goes past the retention
         age(chain, chain, 10)
         age(chain, inc, 9)

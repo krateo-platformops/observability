@@ -135,7 +135,7 @@ exec /usr/local/bin/aws --endpoint-url "$ep" "$@"
     (shims / "aws").chmod(0o755)
     rc, l7, err = run(docs, shims=shims)
     ok(rc == 0 and not chain_keys(c3), "a client-side exit 255 in the middle of a prune leaves nothing behind: the delete is checked by listing and retried", (rc, l7, len(chain_keys(c3)), err[-600:]))
-    ok("simulated client-side error" in err, "CONTROL the simulated error happened", err[-300:])
+    ok((L.last_work / "rm255").exists(), "CONTROL the simulated exit 255 happened (the shim left its marker)", err[-300:])
 finally:
     L.stop()
 
