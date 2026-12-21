@@ -29,6 +29,7 @@ CLIENT = f"{VALUES['image']['clickhouse']['repository']}:{VALUES['image']['click
 S3CLI = f"{VALUES['image']['s3cli']['repository']}:{VALUES['image']['s3cli']['tag']}"
 # MinIO upstream no longer publishes images to Docker Hub or quay.io; this is the same server, built by Chainguard.
 MINIO = "cgr.dev/chainguard/minio@sha256:c20251e189233dc49ed79646784d8ffa01ce5571f9a77754d2a53af0447ab904"
+MC = "cgr.dev/chainguard/minio-client@sha256:42e12600bb3c827e81f6d65edd19d1f627f781963c614061b8b00d4453b02a86"  # MinIO admin client, same builder
 
 
 
@@ -40,6 +41,20 @@ def grant_statement(user=None, databases=(), tables=()):
     return "GRANT " + ", ".join(on + ["READ, WRITE ON S3", "SELECT ON system.backups"]) + (f" TO {user}" if user else "")
 
 BUCKET = "backups"
+
+
+# One-node Keeper inside the server and the macros a Replicated database needs: what a single-replica test server needs.
+KEEPER_XML = """<clickhouse>
+  <keeper_server>
+    <tcp_port>9181</tcp_port><server_id>1</server_id>
+    <log_storage_path>/var/lib/clickhouse/coordination/log</log_storage_path>
+    <snapshot_storage_path>/var/lib/clickhouse/coordination/snapshots</snapshot_storage_path>
+    <raft_configuration><server><id>1</id><hostname>localhost</hostname><port>9234</port></server></raft_configuration>
+  </keeper_server>
+  <zookeeper><node><host>localhost</host><port>9181</port></node></zookeeper>
+  <macros><shard>01</shard><replica>r1</replica></macros>
+</clickhouse>
+"""
 
 
 def sh(*a, check=True, input=None, **k):
@@ -63,13 +78,14 @@ class Checks:
 
 
 class Lab:
-    def __init__(self, databases=("appdb",), tables=(), user="backup_user", store=True):
+    def __init__(self, databases=("appdb",), tables=(), user="backup_user", store=True, replicated=False):
         tag = uuid.uuid4().hex[:8]
         self.net, self.srv, self.s3 = f"sb-{tag}", f"sb-ch-{tag}", f"sb-s3-{tag}"
         self.root_key, self.root_secret = "r" + secrets.token_hex(6), secrets.token_urlsafe(24)
         self.ch_admin_pw = secrets.token_hex(12)
         self.user, self.user_pw = user, secrets.token_hex(12)
         self.databases, self.tables, self.store = list(databases), list(tables), store
+        self.replicated, self.bucket = replicated, BUCKET
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="sb-lab-"))
         self.tmp.chmod(0o755)
         self.created = []
@@ -90,7 +106,13 @@ class Lab:
         usersd.write_text(yaml.safe_dump({"users": {self.user: {"password_sha256_hex": hashlib.sha256(self.user_pw.encode()).hexdigest(), "profile": "default",
                           "grants": [{"query": grant_statement(None, self.databases, self.tables)}] if grants else []}}}))
         usersd.chmod(0o644)
-        sh("docker", "run", "-d", "--name", self.srv, "--network", self.net, "-v", f"{usersd}:/etc/clickhouse-server/users.d/backup.yaml:ro", "-e", "CLICKHOUSE_USER=admin",
+        extra = []
+        if self.replicated:
+            kc = self.tmp / "keeper.xml"
+            kc.write_text(KEEPER_XML)
+            kc.chmod(0o644)
+            extra = ["-v", f"{kc}:/etc/clickhouse-server/config.d/keeper.xml:ro"]
+        sh("docker", "run", "-d", "--name", self.srv, "--network", self.net, *extra, "-v", f"{usersd}:/etc/clickhouse-server/users.d/backup.yaml:ro", "-e", "CLICKHOUSE_USER=admin",
            "-e", f"CLICKHOUSE_PASSWORD={self.ch_admin_pw}", "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1", SERVER)
         self.created.append(("container", self.srv))
         if self.store:
@@ -136,17 +158,46 @@ class Lab:
                "--endpoint-url", self.endpoint, *args]
         return sh(*cmd, check=check, input=stdin)
 
+    def mc(self, *args, check=True, stdin=None):
+        """The MinIO admin client, as the root user, against this lab's store."""
+        script = ["alias", "set", "l", self.endpoint, self.root_key, self.root_secret]
+        env = self.tmp / "mc"
+        env.mkdir(exist_ok=True)
+        env.chmod(0o777)
+        base = ["docker", "run", "--rm", "-i", "--network", self.net, "-v", f"{env}:/mc", "-v", f"{self.tmp}:/host", "-e", "MC_CONFIG_DIR=/mc", MC]
+        sh(*base, *script, check=False)
+        return sh(*base, *args, check=check, input=stdin)
+
+    def make_user(self, name, actions, bucket=None, prefix="*"):
+        """A store user with exactly `actions` on the bucket (bucket-level actions) and its objects. Returns (key, secret)."""
+        bucket = bucket or self.bucket
+        bucket_level = {"s3:ListBucket", "s3:GetBucketLocation", "s3:ListBucketMultipartUploads", "s3:ListBucketVersions", "s3:GetBucketVersioning"}
+        stmts = []
+        b = [a for a in actions if a in bucket_level]
+        o = [a for a in actions if a not in bucket_level]
+        if b:
+            stmts.append({"Effect": "Allow", "Action": b, "Resource": [f"arn:aws:s3:::{bucket}"]})
+        if o:
+            stmts.append({"Effect": "Allow", "Action": o, "Resource": [f"arn:aws:s3:::{bucket}/{prefix}"]})
+        pol = {"Version": "2012-10-17", "Statement": stmts}
+        (self.tmp / f"{name}.json").write_text(json.dumps(pol))
+        key, secret = "u" + secrets.token_hex(6), secrets.token_urlsafe(24)
+        self.mc("admin", "policy", "create", "l", name, f"/host/{name}.json")
+        self.mc("admin", "user", "add", "l", key, secret)
+        self.mc("admin", "policy", "attach", "l", name, "--user", key)
+        return key, secret, pol
+
     def keys(self, prefix=""):
-        r = self.aws("s3api", "list-objects-v2", "--bucket", BUCKET, "--prefix", prefix, "--query", "Contents[].Key", "--output", "json")
+        r = self.aws("s3api", "list-objects-v2", "--bucket", self.bucket, "--prefix", prefix, "--query", "Contents[].Key", "--output", "json")
         return [k for k in (json.loads(r.stdout or "null") or [])]
 
     def get(self, key):
-        return self.aws("s3", "cp", f"s3://{BUCKET}/{key}", "-").stdout
+        return self.aws("s3", "cp", f"s3://{self.bucket}/{key}", "-").stdout
 
     def put(self, key, body):
         p = self.tmp / "put.bin"
         p.write_text(body)
-        self.aws("s3api", "put-object", "--bucket", BUCKET, "--key", key, "--body", "/host/put.bin")
+        self.aws("s3api", "put-object", "--bucket", self.bucket, "--key", key, "--body", "/host/put.bin")
 
     def image_path(self, image):
         if not hasattr(self, "_paths"):
@@ -163,7 +214,7 @@ class Lab:
         return [d for d in yaml.safe_load_all(out) if d]
 
     def sets_values(self, sets, **extra):
-        v = {"s3": {"endpoint": self.endpoint, "bucket": BUCKET, "prefix": "pre"},
+        v = {"s3": {"endpoint": self.endpoint, "bucket": self.bucket, "prefix": "pre"},
              "credentials": {"existingSecret": {"name": "s3keys"}},
              "clickhouse": {"host": self.srv, "user": self.user, "credentialsSecret": {"name": "chcreds"}},
              "networkPolicy": {"enabled": False}, "pollSeconds": 1, "sets": sets}
