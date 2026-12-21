@@ -96,6 +96,8 @@ jobs:
         uses: ./.github/actions/install-helm-unittest
       - name: helm unittest
         run: helm unittest charts/krateo-store-backup
+      - name: No open object in the schema (the installer's CRD prunes what is not declared)
+        run: python3 charts/krateo-store-backup/tests/schema-typed.py
 
   store-backup-flow:
     runs-on: ubuntu-latest

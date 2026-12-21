@@ -52,7 +52,7 @@ clickhouse:
 sets: []                  # a LIST, empty by default
 fullEvery: 7d             # what an incremental set uses when it has no fullEvery
 alerting: {enabled: true, maxAge: 26h, failedWindow: 1d}
-networkPolicy: {enabled: true, dnsPeers: [], clickhousePeers: [], egress: []}
+networkPolicy: {enabled: true, dnsPeers: [], clickhousePeers: [], egress: []}   # egress: [{cidr: 203.0.113.0/24, ports: [443]}]
 image: {clickhouse: {...}, s3cli: {...}, pullPolicy: IfNotPresent}
 pollSeconds: 10           # between two reads of system.backups
 activeDeadlineSeconds: 21600

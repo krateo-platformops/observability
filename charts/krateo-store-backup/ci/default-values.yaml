@@ -16,12 +16,8 @@ networkPolicy:
         matchLabels:
           app.kubernetes.io/name: clickhouse
   egress:
-    - to:
-        - ipBlock:
-            cidr: 203.0.113.0/24
-      ports:
-        - protocol: TCP
-          port: 443
+    - cidr: 203.0.113.0/24
+      ports: [443]
 sets:
   - name: example
     databases: [example_db]

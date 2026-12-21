@@ -95,8 +95,8 @@ networkPolicy:
   dnsPeers: []
   # Where ClickHouse is: NetworkPolicyPeers (podSelector and namespaceSelector together), port clickhouse.port.
   clickhousePeers: []
-  # Where the object store is, as NetworkPolicyEgressRules: `to` (NetworkPolicyPeers) and `ports`.
-  #   - to: [{ipBlock: {cidr: 203.0.113.0/24}}]
+  # Where the object store is, as {cidr, ports}: one TCP egress rule each (the export collector's shape).
+  #   - cidr: 203.0.113.0/24
   #     ports: [443]
   egress: []
 

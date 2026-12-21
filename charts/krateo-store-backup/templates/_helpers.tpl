@@ -135,6 +135,11 @@ conditional and no nested `required` (a custom resource built from it is sparse)
 {{- if and $out .Values.networkPolicy.enabled (not (and .Values.networkPolicy.clickhousePeers .Values.networkPolicy.egress)) -}}
 {{- fail "krateo-store-backup: networkPolicy.enabled with sets needs networkPolicy.clickhousePeers (where ClickHouse is) and networkPolicy.egress (where the object store is); without them the policy would block every backup. Set networkPolicy.enabled=false to render none." -}}
 {{- end -}}
+{{- range $i, $e := .Values.networkPolicy.egress -}}
+{{- if not (and (kindIs "map" $e) $e.cidr (kindIs "slice" $e.ports) $e.ports) -}}
+{{- fail (printf "krateo-store-backup: networkPolicy.egress[%d] needs a cidr and a non-empty list of ports" $i) -}}
+{{- end -}}
+{{- end -}}
 {{- if and $out (not .Values.clickhouse.credentialsSecret.name) -}}
 {{- fail "krateo-store-backup: clickhouse.credentialsSecret.name is empty: name the Secret that holds the backup user's password" -}}
 {{- end -}}

@@ -307,7 +307,7 @@ tests:
       clickhouse: {credentialsSecret: {name: chcreds}}
       networkPolicy:
         clickhousePeers: [{podSelector: {matchLabels: {app: ch}}}]
-        egress: [{to: [{ipBlock: {cidr: 203.0.113.0/24}}], ports: [{port: 443, protocol: TCP}]}]
+        egress: [{cidr: 203.0.113.0/24, ports: [443]}]
       sets: [{name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30}]
     template: networkpolicy.yaml
     asserts:
@@ -320,8 +320,21 @@ tests:
           path: spec.egress
           count: 3
       - equal:
-          path: spec.egress[2].to[0].ipBlock.cidr
-          value: 203.0.113.0/24
+          path: spec.egress[2]
+          value: {to: [{ipBlock: {cidr: 203.0.113.0/24}}], ports: [{protocol: TCP, port: 443}]}
+  - it: refuses an egress entry without a cidr and ports
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy:
+        clickhousePeers: [{podSelector: {matchLabels: {app: ch}}}]
+        egress: [{cidr: 203.0.113.0/24}]
+      sets: [{name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: needs a cidr and a non-empty list of ports
   - it: renders no NetworkPolicy without sets
     template: networkpolicy.yaml
     asserts:

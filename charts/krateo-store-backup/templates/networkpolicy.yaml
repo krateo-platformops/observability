@@ -37,6 +37,13 @@ spec:
         - protocol: TCP
           port: {{ .Values.clickhouse.port }}
     {{- range .Values.networkPolicy.egress }}
-    - {{- toYaml . | nindent 6 }}
+    - to:
+        - ipBlock:
+            cidr: {{ .cidr | quote }}
+      ports:
+        {{- range .ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
     {{- end }}
 {{- end }}
