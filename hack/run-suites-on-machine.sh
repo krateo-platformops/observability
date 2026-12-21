@@ -8,7 +8,8 @@
 #                     ref goes into the upload: never the working tree, never .git, never an untracked file.
 #   --runner-ref REF  where hack/run-suites.sh, hack/final-counts-bench.py and the requirements file come from (default HEAD),
 #                     laid over the tree, so a ref that predates them can still be run
-#   --extra FILE      one more file for the machine, placed in .extra/ (repeatable); the suite list names the ones it uses
+#   --extra [NAME=]FILE  one more file for the machine, placed in .extra/ as NAME (default: the file's own name); repeatable.
+#                     The suite list names the ones it uses (replprobe.py)
 #   --owner NAME      the machine's owner label (or $RUN_SUITES_OWNER); required to print or run the command
 #   --size NAME       machine size (default small: 8 vCPU / 32 GB)
 #   --hours N         the machine's hard limit in hours (default by profile)
@@ -23,7 +24,9 @@
 #   anything else    HEAD
 #
 # Variables: RUN_SUITES_TOOL (the machine tool, default ~/krateo/cloud-tools/vmctl/vmctl), RUN_SUITES_STATUS (the status
-# file, default ~/krateo/cloud-tools/STATUS), RUN_SUITES_OWNER, GITLEAKS (default gitleaks).
+# file, default ~/krateo/cloud-tools/STATUS), RUN_SUITES_OWNER, GITLEAKS (default gitleaks), GITLEAKS_ALLOW_PATHS (a regular
+# expression of upload paths the scan skips: the default is one committed test fixture, an OTLP log whose attribute "key" fields
+# the generic-api-key rule takes for keys; everything else, every --extra file included, is scanned).
 #
 # Exit codes: 0 done (printed, or the run's own result with --go: 1 = a suite failed, 3 = setup failed, see run-suites.sh);
 # 2 usage or a bad ref; 4 refused (status not LIVE, or a finding in the upload).
@@ -34,6 +37,7 @@ TOOL="${RUN_SUITES_TOOL:-$HOME/krateo/cloud-tools/vmctl/vmctl}"
 STATUS="${RUN_SUITES_STATUS:-$HOME/krateo/cloud-tools/STATUS}"
 OWNER="${RUN_SUITES_OWNER:-}"
 GITLEAKS="${GITLEAKS:-gitleaks}"
+GITLEAKS_ALLOW_PATHS="${GITLEAKS_ALLOW_PATHS:-^tests/fixtures/gateway-access-log\\.otlp\\.jsonl\$}"
 REF=""; RUNNER_REF=HEAD; SIZE=small; HOURS=""; RESULTS=""; STAGE=""; KEEP=0; GO=0
 EXTRAS=(); NAMES=()
 
@@ -84,7 +88,7 @@ fi
 
 TREE_SHA="$(git -C "$REPO" rev-parse --verify --quiet "${REF}^{commit}")" || die 2 "ref $REF is not a commit of this repository (git fetch it first)"
 RUNNER_SHA="$(git -C "$REPO" rev-parse --verify --quiet "${RUNNER_REF}^{commit}")" || die 2 "runner ref $RUNNER_REF is not a commit of this repository"
-for f in "${EXTRAS[@]}"; do [ -f "$f" ] || die 2 "--extra $f is not a file"; done
+for f in "${EXTRAS[@]}"; do [ -f "${f#*=}" ] || die 2 "--extra ${f#*=} is not a file"; done
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 if [ -n "$STAGE" ]; then
@@ -113,7 +117,9 @@ if [ -f "$UP/.github/workflows/kind-suites.yaml" ]; then
 fi
 if [ "${#EXTRAS[@]}" -gt 0 ]; then
   mkdir -p "$UP/.extra"
-  for f in "${EXTRAS[@]}"; do cp "$f" "$UP/.extra/$(basename "$f")"; done
+  for f in "${EXTRAS[@]}"; do
+    case "$f" in *=*) cp "${f#*=}" "$UP/.extra/${f%%=*}" ;; *) cp "$f" "$UP/.extra/$(basename "$f")" ;; esac
+  done
 fi
 printf 'tree %s (%s)\nrunner files %s (%s)\n' "$TREE_SHA" "$REF" "$RUNNER_SHA" "$RUNNER_REF" >"$UP/.run-suites-commit"
 
@@ -121,8 +127,11 @@ printf 'tree %s (%s)\nrunner files %s (%s)\n' "$TREE_SHA" "$REF" "$RUNNER_SHA" "
 find "$UP" -name .git -prune -print | grep -q . && die 4 "the upload contains a .git"
 # scan the upload for secrets; a finding refuses the run
 if ! command -v "$GITLEAKS" >/dev/null 2>&1; then die 4 "$GITLEAKS is not installed: the upload cannot be scanned, so it is not sent"; fi
-if "$GITLEAKS" dir --help >/dev/null 2>&1; then scan=("$GITLEAKS" dir --no-banner --redact "$UP"); else scan=("$GITLEAKS" detect --no-git --no-banner --redact --source "$UP"); fi
-"${scan[@]}" >&2 || die 4 "gitleaks found something in the upload (above); nothing was sent"
+GL_CFG="$(mktemp "${TMPDIR:-/tmp}/gitleaks.XXXXXX")"
+printf '[extend]\nuseDefault = true\n\n[[allowlists]]\ndescription = "committed test fixtures"\npaths = ['"'%s'"']\n' "$GITLEAKS_ALLOW_PATHS" >"$GL_CFG"
+if "$GITLEAKS" dir --help >/dev/null 2>&1; then scan=("$GITLEAKS" dir --no-banner --redact --config "$GL_CFG" "$UP"); else scan=("$GITLEAKS" detect --no-git --no-banner --redact --config "$GL_CFG" --source "$UP"); fi
+if ! "${scan[@]}" >&2; then rm -f "$GL_CFG"; die 4 "gitleaks found something in the upload (above); nothing was sent"; fi
+rm -f "$GL_CFG"
 
 if [ -n "$STAGE" ]; then
   printf 'staged %s (tree %s, runner %s); scanned clean\n' "$UP" "$TREE_SHA" "$RUNNER_SHA"
