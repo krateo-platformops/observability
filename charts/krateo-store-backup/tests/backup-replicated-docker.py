@@ -137,10 +137,10 @@ try:
     results["B bare server: RESTORE TABLE into an Atomic database"] = attempt("B bare standalone server, CREATE DATABASE rdb, RESTORE TABLE rdb.events", "none", ["CREATE DATABASE rdb", "RESTORE TABLE rdb.events FROM {url}"])
     results["C bare server: plain tables first, create_table = must-exist"] = attempt(
         "C bare standalone server, plain MergeTree tables created first, RESTORE TABLE ... SETTINGS create_table = 'must-exist'", "none", pre + restore_tables("create_table = 'must-exist'"))
-    results["C2 bare server: same, allow_different_table_def = 1"] = attempt(
-        "C2 as C, with allow_different_table_def = 1", "none", pre + restore_tables("create_table = 'must-exist', allow_different_table_def = 1"))
+    results["CC bare server: same, allow_different_table_def = 1"] = attempt(
+        "CC as C, with allow_different_table_def = 1", "none", pre + restore_tables("create_table = 'must-exist', allow_different_table_def = 1"))
     results["H macros only, no Keeper: RESTORE DATABASE"] = attempt("H standalone with the macros but no Keeper, RESTORE DATABASE rdb", "macros", ["RESTORE DATABASE rdb FROM {url}"])
-    results["H2 macros only, no Keeper: plain tables first"] = attempt("H2 macros but no Keeper, plain tables first, create_table = must-exist, allow_different_table_def = 1", "macros", pre + restore_tables("create_table = 'must-exist', allow_different_table_def = 1"))
+    results["HH macros only, no Keeper: plain tables first"] = attempt("HH macros but no Keeper, plain tables first, create_table = must-exist, allow_different_table_def = 1", "macros", pre + restore_tables("create_table = 'must-exist', allow_different_table_def = 1"))
     results["D embedded Keeper: RESTORE DATABASE"] = attempt("D standalone with an embedded Keeper, RESTORE DATABASE rdb", "keeper", ["RESTORE DATABASE rdb FROM {url}"])
     results["E embedded Keeper: RESTORE DATABASE rdb AS scratch"] = attempt(
         "E embedded Keeper, RESTORE DATABASE rdb AS scratch (the database is created by the restore)", "keeper", ["RESTORE DATABASE rdb AS scratch FROM {url}"], db="scratch")
@@ -166,7 +166,7 @@ try:
     ok(L.ch("SELECT count() FROM rdb.events") == "750", "the source table is untouched by a restore beside it", L.ch("SELECT count() FROM rdb.events"))
 
     working = [k for k, v in results.items() if v]
-    standalone = [k for k, v in results.items() if v and k.split()[0] in ("B", "C", "C2", "H", "H2")]
+    standalone = [k for k, v in results.items() if v and k.split()[0] in ("B", "C", "CC", "H", "HH")]
     ok(bool(standalone), "AT LEAST ONE restore of Replicated tables works on a standalone server without Keeper", results)
     ok(bool(working), "AT LEAST ONE restore works on a standalone server (with or without Keeper)", results)
     if standalone:
@@ -175,10 +175,10 @@ try:
         # the same on the FULL backup (the incremental's base) with the same key
         steps = {"B": ["CREATE DATABASE rdb", "RESTORE TABLE rdb.events FROM {url}"],
                  "C": pre[:2] + ["RESTORE TABLE rdb.events FROM {url} SETTINGS create_table = 'must-exist'"],
-                 "C2": pre[:2] + ["RESTORE TABLE rdb.events FROM {url} SETTINGS create_table = 'must-exist', allow_different_table_def = 1"],
+                 "CC": pre[:2] + ["RESTORE TABLE rdb.events FROM {url} SETTINGS create_table = 'must-exist', allow_different_table_def = 1"],
                  "H": ["RESTORE DATABASE rdb FROM {url}"],
-                 "H2": pre[:2] + ["RESTORE TABLE rdb.events FROM {url} SETTINGS create_table = 'must-exist', allow_different_table_def = 1"]}[best.split()[0]]
-        t = Target("macros" if best.split()[0] in ("H", "H2") else "none")
+                 "HH": pre[:2] + ["RESTORE TABLE rdb.events FROM {url} SETTINGS create_table = 'must-exist', allow_different_table_def = 1"]}[best.split()[0]]
+        t = Target("macros" if best.split()[0] in ("H", "HH") else "none")
         try:
             err = ""
             for st in steps:
