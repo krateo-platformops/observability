@@ -152,7 +152,7 @@ USERS = {
     # ClickHouse refuses it on a database (INVALID_GRANT, proven in check_showback_app). check_showback_app proves what it can do.
     "showback_app": ("CLICKHOUSE_USER_SHOWBACK_APP_SHA256", "clickhouse-showback-credentials", "default",
                      {"showback.*": "CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, SELECT, INSERT, OPTIMIZE,"
-                                    " ALTER MODIFY TTL, ALTER ADD COLUMN, dictGet, SYSTEM VIEWS",
+                                    " ALTER MODIFY TTL, ALTER ADD COLUMN, ALTER MODIFY ORDER BY, ALTER VIEW MODIFY QUERY, dictGet, SYSTEM VIEWS",
                       "*.*": "SYSTEM RELOAD DICTIONARY"}),
     "usage_collector": ("CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256", "clickhouse-usage-collector-credentials",
                         "default", {"cmp.health_records": "INSERT, CREATE TABLE"}),
@@ -215,7 +215,7 @@ SHOWBACK_DDL = ("CREATE TABLE IF NOT EXISTS showback.usage_records ( record_id S
                 " PARTITION BY toYYYYMM(window_start)"
                 " ORDER BY (org, tenant, blueprint, metric, resource_id, window_start, record_id)")
 SHOWBACK_GRANT = ("GRANT CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, SELECT, INSERT, OPTIMIZE,"
-                  " ALTER MODIFY TTL, ALTER ADD COLUMN, dictGet, SYSTEM VIEWS ON showback.*, SYSTEM RELOAD DICTIONARY ON *.*")
+                  " ALTER MODIFY TTL, ALTER ADD COLUMN, ALTER MODIFY ORDER BY, ALTER VIEW MODIFY QUERY, dictGet, SYSTEM VIEWS ON showback.*, SYSTEM RELOAD DICTIONARY ON *.*")
 # `default`'s future hash: a Secret and an env variable, no users.default entry yet.
 DEFAULT_PW = ("CLICKHOUSE_USER_DEFAULT_SHA256", "clickhouse-default-password")
 # Single system tables a user may read, per user; never system.* wholesale.
@@ -893,7 +893,7 @@ def check_showback_app(port, k):
     ok, out = ch(port, "SHOW GRANTS", u, k)
     lines = sorted(out.splitlines()) if ok else [out]
     want = sorted(["GRANT CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, SELECT, INSERT, OPTIMIZE,"
-                   " ALTER ADD COLUMN, ALTER TTL, dictGet, SYSTEM VIEWS ON showback.* TO showback_app",
+                   " ALTER ADD COLUMN, ALTER ORDER BY, ALTER TTL, ALTER VIEW MODIFY QUERY, dictGet, SYSTEM VIEWS ON showback.* TO showback_app",
                    "GRANT SYSTEM RELOAD DICTIONARY ON *.* TO showback_app"])
     norm = lambda ls: sorted(re.sub(r"^GRANT (.+?) ON ", lambda m: "GRANT " + ", ".join(sorted(privset(m.group(1)))) + " ON ", l) for l in ls)
     check(ok and norm(lines) == norm(want),
@@ -913,6 +913,14 @@ def check_showback_app(port, k):
         ("ALTER TABLE showback.t MODIFY TTL d + INTERVAL 30 DAY", "ALTER MODIFY TTL"),
         ("ALTER TABLE showback.t ADD COLUMN IF NOT EXISTS c1 String DEFAULT ''", "ALTER ADD COLUMN"),
         ("ALTER TABLE showback.t ADD COLUMN IF NOT EXISTS c2 LowCardinality(String) DEFAULT '', ADD COLUMN IF NOT EXISTS c3 String DEFAULT ''", "ALTER ADD COLUMN, several at once"),
+        # showback 0.13.x's startup migrations on a 0.12.x database (019 and 016): the sorting key is extended by a column added in the same ALTER, and a
+        # materialized view's query is replaced in place.
+        ("ALTER TABLE showback.t ADD COLUMN ps DateTime64(3, 'UTC'), MODIFY ORDER BY (k, ps)", "ALTER MODIFY ORDER BY (with the column it appends)"),
+        ("CREATE TABLE showback.mv_tgt (k UInt64, v String) ENGINE = MergeTree ORDER BY k", "a materialized view's target table"),
+        ("CREATE MATERIALIZED VIEW showback.mv TO showback.mv_tgt AS SELECT k, v FROM showback.t", "CREATE MATERIALIZED VIEW"),
+        ("ALTER TABLE showback.mv MODIFY QUERY SELECT k, concat(v, 'x') AS v FROM showback.t", "ALTER VIEW MODIFY QUERY"),
+        ("DROP VIEW showback.mv", "DROP VIEW (covered by DROP TABLE)"),
+        ("DROP TABLE showback.mv_tgt", "DROP the view's target table"),
         ("CREATE TABLE showback.t_new AS showback.t", "a staging table (CREATE TABLE ... AS)"),
         ("INSERT INTO showback.t_new SELECT * FROM showback.t", "INSERT ... SELECT into the staging table"),
         ("EXCHANGE TABLES showback.t AND showback.t_new", "EXCHANGE TABLES inside showback"),
@@ -947,6 +955,8 @@ def check_showback_app(port, k):
         ("ALTER TABLE default.krateo_audit ADD COLUMN IF NOT EXISTS zz String DEFAULT ''", "ALTER ADD COLUMN on krateo_audit"),
         ("ALTER TABLE llm_usage.t ADD COLUMN IF NOT EXISTS zz String DEFAULT ''", "ALTER ADD COLUMN in llm_usage"),
         ("ALTER TABLE default.otel_logs ADD COLUMN IF NOT EXISTS zz String DEFAULT ''", "ALTER ADD COLUMN on otel_logs"),
+        ("ALTER TABLE llm_usage.t ADD COLUMN zz2 String, MODIFY ORDER BY (x, zz2)", "ALTER MODIFY ORDER BY in llm_usage"),
+        ("ALTER TABLE default.krateo_audit MODIFY QUERY SELECT 1", "ALTER VIEW MODIFY QUERY on krateo_audit"),
         ("EXCHANGE TABLES showback.t AND default.krateo_audit", "EXCHANGE TABLES across into default"),
         ("DROP TABLE default.otel_logs", "DROP TABLE outside showback"),
         ("DROP TABLE llm_usage.t", "DROP TABLE in llm_usage"),

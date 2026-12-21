@@ -117,6 +117,14 @@ After the upgrade it checks:
                      changes. It adds no env variable, and a users.d change alone does not roll ClickHouse (the pod template is the same),
                      so it rides another named change's restart (gateway-writer for 0.1.84). It is refused when the old spec has no
                      showback_app, so it is never named with showback-user (which adds the user with the new statement whole);
+       showback-migrate-grants
+                     ClickHouse (0.1.111, from a release that has showback_app, 0.1.84-0.1.110): showback_app's one grants item becomes exactly the
+                     current statement (ALTER MODIFY ORDER BY and ALTER VIEW MODIFY QUERY added after ALTER ADD COLUMN: showback 0.13.x's migrations
+                     019 and 016 on a 0.12.x database), nothing else of the user changes. It adds no env variable, and the operator reloads users.d
+                     without rolling the pod (clickhouse-operator 0.0.7: extraUsersConfig is not a restart-requiring file, so the pod template's
+                     checksum/configuration annotation does not move), so it rides another named change's restart. Name it BEFORE
+                     showback-alter-grant: it puts the statement back to the one that class expects (the old release is 0.1.84-0.1.103 for it);
+                     it is refused when the old spec has no showback_app (showback-user adds the user whole) or already has the new statement;
        audit-immutability
                      ClickHouse (0.1.108, from any older release that has audit_sealer and audit_verifier, 0.1.42 and later): the env variable
                      CLICKHOUSE_USER_AUDIT_EXPORTER_SHA256 (Secret clickhouse-audit-exporter-credentials) and the user audit_exporter are added
@@ -1290,6 +1298,36 @@ def _strip_showback_alter_grant(old, new):
     return problems
 
 
+SHOWBACK_MIGRATE_GRANT = SHOWBACK_NEW_GRANT.replace("ALTER ADD COLUMN, ", "ALTER ADD COLUMN, ALTER MODIFY ORDER BY, ALTER VIEW MODIFY QUERY, ")
+
+
+def _strip_showback_migrate_grants(old, new):
+    """0.1.111 (from a release that has showback_app, 0.1.84-0.1.110). showback_app's ONE grants item becomes exactly the current statement
+    (ALTER MODIFY ORDER BY and ALTER VIEW MODIFY QUERY added after ALTER ADD COLUMN: showback 0.13.x's migrations 019 and 016), nothing else of the
+    user changes. The old statement is either the 0.1.84 one (a release before 0.1.104) or the 0.1.104-0.1.110 one; the new spec's item is
+    put back to the 0.1.104-0.1.110 statement, so that with showback-alter-grant named AFTER this one (which then sees the statement it
+    expects) an old 0.1.84-0.1.103 release composes, and an old 0.1.104-0.1.110 release has nothing left to explain. It is refused when the old spec
+    has no showback_app (showback-user adds the user whole, with whatever statement it then has) or already has the new statement. It adds no
+    env variable and users.d is reloaded live, so it rides another named change's restart."""
+    problems = []
+    old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    o, n = old_users.get("showback_app"), new_users.get("showback_app")
+    if o is None or n is None:
+        return [f"user showback_app missing (old {o is not None}, new {n is not None})"]
+    if o.get("grants") == [{"query": SHOWBACK_MIGRATE_GRANT}]:
+        problems.append("the old showback_app.grants already has the new statement")
+    elif o.get("grants") not in ([{"query": SHOWBACK_OLD_GRANT}], [{"query": SHOWBACK_NEW_GRANT}]):
+        problems.append(f"the old showback_app.grants is {json.dumps(o.get('grants'))[:300]}, want one item: {SHOWBACK_OLD_GRANT} (or the one with ALTER ADD COLUMN)")
+    if n.get("grants") != [{"query": SHOWBACK_MIGRATE_GRANT}]:
+        problems.append(f"showback_app.grants is {json.dumps(n.get('grants'))[:300]}, want one item: {SHOWBACK_MIGRATE_GRANT}")
+    if {k: v for k, v in o.items() if k != "grants"} != {k: v for k, v in n.items() if k != "grants"}:
+        problems.append("showback_app differs beyond its grants")
+    if not problems:
+        n["grants"] = [{"query": SHOWBACK_NEW_GRANT}]
+    return problems
+
+
 AUDIT_IMM_ENV = "CLICKHOUSE_USER_AUDIT_EXPORTER_SHA256"
 AUDIT_IMM_SECRET = "clickhouse-audit-exporter-credentials"
 AUDIT_SEALER_OLD = ("GRANT SELECT ON default.krateo_audit, SELECT, INSERT, CREATE TABLE ON default.krateo_audit_worm, "
@@ -1471,6 +1509,7 @@ CHANGES = {
     "sandbox-verdict": ("clickhouse", _strip_sandbox_verdict),
     "billing-views": ("clickhouse", _strip_billing_views),
     "usage-ddl-grant": ("clickhouse", _strip_usage_ddl_grant),
+    "showback-migrate-grants": ("clickhouse", _strip_showback_migrate_grants),
     "showback-alter-grant": ("clickhouse", _strip_showback_alter_grant),
     "audit-immutability": ("clickhouse", _strip_audit_immutability),
     "maintenance-windows": ("clickhouse", _strip_maintenance_windows),
@@ -1696,6 +1735,15 @@ def self_test():
     def with_sag(fn=lambda n: None):
         n = copy.deepcopy(sag_old)
         sag_users(n)["grants"] = [{"query": SHOWBACK_NEW_GRANT}]
+        fn(n)
+        return n
+    SMG_ = ["showback-migrate-grants"]
+    # 0.1.104-0.1.110's statement (old) -> the current one (new); 0.1.84's (sag_old) -> the current one, which needs showback-alter-grant too.
+    sag_new = with_sag()
+
+    def with_smg_(base, fn=lambda n: None):
+        n = copy.deepcopy(base)
+        sag_users(n)["grants"] = [{"query": SHOWBACK_MIGRATE_GRANT}]
         fn(n)
         return n
     AI = ["audit-immutability"]
@@ -2039,6 +2087,25 @@ def self_test():
         ("showback-alter-grant: a broader statement (DROP DATABASE)", "clickhouse", sag_old, with_sag(lambda n: sag_users(n)["grants"][0].update({"query": SHOWBACK_NEW_GRANT + ", DROP DATABASE ON showback.*"})), SAG, False),
         ("showback-alter-grant: a second grants item", "clickhouse", sag_old, with_sag(lambda n: sag_users(n)["grants"].append({"query": "GRANT SELECT ON default.otel_traces"})), SAG, False),
         ("showback-alter-grant: the old spec has no showback_app", "clickhouse", ch47, with_sag(), SAG, False),
+        ("showback-migrate-grants: from 0.1.104-0.1.110 (the statement with ALTER ADD COLUMN)", "clickhouse", sag_new, with_smg_(sag_new), SMG_, True),
+        ("showback-migrate-grants: from 0.1.104-0.1.110, beside gateway-writer", "clickhouse", sag_new, with_gateway(with_smg_(sag_new)), SMG_ + GW, True),
+        ("showback-migrate-grants: composed with showback-alter-grant, from 0.1.84 (this one first)", "clickhouse", sag_old, with_smg_(sag_old), SMG_ + SAG, True),
+        ("showback-migrate-grants: composed with showback-alter-grant and gateway-writer", "clickhouse", sag_old, with_gateway(with_smg_(sag_old)), SMG_ + SAG + GW, True),
+        ("showback-migrate-grants: composed, but showback-alter-grant first (it cannot see the statement it expects)", "clickhouse", sag_old, with_smg_(sag_old), SAG + SMG_, False),
+        ("showback-migrate-grants: from 0.1.84 without showback-alter-grant (ALTER ADD COLUMN left unexplained)", "clickhouse", sag_old, with_smg_(sag_old), SMG_, False),
+        ("showback-migrate-grants: changed, not named", "clickhouse", sag_new, with_smg_(sag_new), [], False),
+        ("showback-migrate-grants: changed, only showback-alter-grant named", "clickhouse", sag_old, with_smg_(sag_old), SAG, False),
+        ("showback-migrate-grants: named, no change", "clickhouse", sag_new, sag_new, SMG_, False),
+        ("showback-migrate-grants: the old spec already has the new statement", "clickhouse", with_smg_(sag_new), with_smg_(sag_new), SMG_, False),
+        ("showback-migrate-grants: the old spec has another statement", "clickhouse", with_smg_(sag_new, lambda n: sag_users(n).update({"grants": [{"query": "GRANT x"}]})), with_smg_(sag_new), SMG_, False),
+        ("showback-migrate-grants: a broader statement (DROP DATABASE)", "clickhouse", sag_new, with_smg_(sag_new, lambda n: sag_users(n)["grants"][0].update({"query": SHOWBACK_MIGRATE_GRANT + ", DROP DATABASE ON showback.*"})), SMG_, False),
+        ("showback-migrate-grants: only one of the two privileges", "clickhouse", sag_new, with_smg_(sag_new, lambda n: sag_users(n)["grants"][0].update({"query": SHOWBACK_MIGRATE_GRANT.replace("ALTER VIEW MODIFY QUERY, ", "")})), SMG_, False),
+        ("showback-migrate-grants: a second grants item", "clickhouse", sag_new, with_smg_(sag_new, lambda n: sag_users(n)["grants"].append({"query": "GRANT SELECT ON default.otel_traces"})), SMG_, False),
+        ("showback-migrate-grants: showback_app changed beyond its grants", "clickhouse", sag_new, with_smg_(sag_new, lambda n: sag_users(n).update({"profile": "analyst"})), SMG_, False),
+        ("showback-migrate-grants: the old spec has no showback_app", "clickhouse", ch47, with_smg_(sag_new), SMG_, False),
+        ("showback-migrate-grants: named beside showback-user (which adds the user whole, so nothing to migrate)", "clickhouse", ch47, with_sb(ch47, lambda n: sag_users(n).update({"profile": "default", "grants": [{"query": SHOWBACK_MIGRATE_GRANT}]})), SBK + SMG_, False),
+        ("showback-user: the user is added with the current statement", "clickhouse", ch47, with_sb(ch47, lambda n: sag_users(n).update({"profile": "default", "grants": [{"query": SHOWBACK_MIGRATE_GRANT}]})), SBK, True),
+        ("showback-migrate-grants: another user as well", "clickhouse", sag_new, with_smg_(sag_new, lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), SMG_, False),
         ("audit-immutability: exactly its changes", "clickhouse", ai_old, with_ai(), AI, True),
         ("audit-immutability: beside gateway-writer", "clickhouse", ai_old, with_gateway(with_ai()), AI + GW, True),
         ("audit-immutability: beside showback-user and llm-usage-writer", "clickhouse", ai_old, with_sb(with_llm(with_ai())), AI + SBK + LU, True),
@@ -2083,6 +2150,10 @@ def self_test():
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),
     ]
+    fx = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"]["showback_app"]
+    for name, got_ok in (("showback-migrate-grants: SHOWBACK_MIGRATE_GRANT is the chart's showback_app statement (the fixture's)", fx == [{"query": SHOWBACK_MIGRATE_GRANT}]),):
+        bad += not got_ok
+        print(f"{'ok  ' if got_ok else 'FAIL'} {name}")
     for name, got_ok in (("logger_problems: the one logger passes", not logger_problems(ch_new(user=False))),
                          ("logger_problems: the old spec (logger only in extraConfig) fails", bool(logger_problems(ch_old))),
                          ("logger_problems: both definitions fail", bool(logger_problems(ch_new(lambda n: n["settings"]["extraConfig"].update({"logger": dict(LOGGER)}), user=False))))):

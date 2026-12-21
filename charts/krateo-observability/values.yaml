@@ -1999,12 +1999,18 @@ clickstack:
               # ALTER ADD COLUMN (0.1.104): showback 0.10.0 (composition-level showback) adds columns to the tables it
               # already created, at startup, and rebuilds one table with a staging table and EXCHANGE TABLES (covered
               # by the CREATE TABLE, DROP TABLE, INSERT and SELECT it holds). It is on showback.* only.
+              # ALTER MODIFY ORDER BY and ALTER VIEW MODIFY QUERY (0.1.111): showback 0.13.x runs these at startup on
+              # a database made by 0.12.x. Migration 019 (usage_observed.piece_start) is one ALTER TABLE ... ADD COLUMN,
+              # MODIFY ORDER BY, which needs ALTER ORDER BY; migration 016 replaces the rating view's query in place
+              # (ALTER TABLE mv_usage_to_showback MODIFY QUERY), which needs ALTER VIEW MODIFY QUERY. Each was proven
+              # individually necessary against ClickHouse 26.10.3.7 (0.13.2's migration run twice from the 0.12.9
+              # schema as this user); DROP VIEW and CREATE VIEW are not needed, DROP TABLE and CREATE TABLE cover views.
               showback_app:
                 password_sha256_hex:
                   "@from_env": CLICKHOUSE_USER_SHOWBACK_APP_SHA256
                 profile: default
                 grants:
-                  - query: "GRANT CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, SELECT, INSERT, OPTIMIZE, ALTER MODIFY TTL, ALTER ADD COLUMN, dictGet, SYSTEM VIEWS ON showback.*, SYSTEM RELOAD DICTIONARY ON *.*"
+                  - query: "GRANT CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, SELECT, INSERT, OPTIMIZE, ALTER MODIFY TTL, ALTER ADD COLUMN, ALTER MODIFY ORDER BY, ALTER VIEW MODIFY QUERY, dictGet, SYSTEM VIEWS ON showback.*, SYSTEM RELOAD DICTIONARY ON *.*"
               # usage_collector: the CMP team's cmp-usage-collector, writing service health rows
               # (0.1.47, Diego 2026-11-16). It runs CREATE TABLE IF NOT EXISTS cmp.health_records
               # itself and then INSERTs, so it gets those two privileges on that one table. No
