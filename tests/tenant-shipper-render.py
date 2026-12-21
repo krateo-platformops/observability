@@ -469,7 +469,7 @@ def test_config_and_pod(new, root):
     env = {e["name"]: e for e in ctr["env"]}
     check(env["CH_PASSWORD"]["valueFrom"]["secretKeyRef"] == {"name": "ada-chlog-writer", "key": "password"} and "CH_USERNAME" not in env,
           "pod: the password is read from the named Secret's `password`; the user is not a variable")
-    check(ctr["image"] == "otel/opentelemetry-collector-contrib:0.158.0" and ctr["command"] == ["/otelcol-contrib"],
+    check(ctr["image"] == "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0" and ctr["command"] == ["/otelcol-contrib"],
           f"pod: the stock contrib image at appVersion ({ctr['image']})")
     check(ds["spec"]["template"]["metadata"]["annotations"]["checksum/config"]
           and spec["serviceAccountName"] == SHIP, "pod: checksum/config and its own ServiceAccount")

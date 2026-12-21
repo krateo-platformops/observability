@@ -87,7 +87,20 @@ def helm_release(name):
     """core-provider's release name: the composition name and 8 random characters. Nothing in the shipper may depend on it."""
     return f"{name}-" + "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(8))
 CH = os.environ.get("CLICKHOUSE_IMAGE", "clickhouse/clickhouse-server:26.10.3.7")
-COLLECTOR = "otel/opentelemetry-collector-contrib:0.158.0"
+
+
+def _collector_image():
+    """The image the chart under test asks for, read from the chart itself (its values and appVersion), never a second string here:
+    a pre-loaded name that differs from the rendered one would make kind pull from the internet unnoticed. The published
+    SHIPPER_VERSION and this checkout's chart name different registries across the move to GHCR."""
+    import subprocess as sp
+    values = yaml.safe_load(sp.run(["helm", "show", "values", *CHART_ARGS], check=True, capture_output=True, text=True).stdout)
+    chart = yaml.safe_load(sp.run(["helm", "show", "chart", *CHART_ARGS], check=True, capture_output=True, text=True).stdout)
+    img = values["opentelemetry-collector"]["image"]
+    return f"{img['repository']}:{img.get('tag') or chart['appVersion']}"
+
+
+COLLECTOR = _collector_image()
 BUSY = "busybox:1.36"
 LOGS_NS = "krateo-tenant-logs"
 ALLOWED = {"k8s.pod.name", "k8s.namespace.name", "k8s.container.name", "k8s.container.restart_count", "host.pod.name"}

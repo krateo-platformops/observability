@@ -389,6 +389,8 @@ type: application
 # days; it was 8760h, 365): two years, a common minimum for security logs. It applies when krateo_audit is CREATED; an existing table
 # keeps its TTL until someone runs ALTER TABLE krateo_audit MODIFY TTL toDateTime(Timestamp) + toIntervalDay(730). Nothing here alters a
 # table. tests/collector-priority-render.py, tests/otlp-log-routing-docker.py.
+# (3) the default collector image (values.yaml, the tenant shipper's fallback, krateo.io/images) is ghcr.io/open-telemetry/opentelemetry-collector-releases/
+# opentelemetry-collector-contrib, not Docker Hub (same tag, same image): anonymous Docker Hub pulls are rate-limited and every node pulls it.
 version: 0.1.56
 appVersion: "0.158.0"
 dependencies:
@@ -409,4 +411,4 @@ sources:
 annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
-    otel/opentelemetry-collector-contrib:0.158.0
+    ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0

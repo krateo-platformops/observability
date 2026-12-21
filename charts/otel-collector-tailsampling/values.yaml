@@ -22,7 +22,7 @@ opentelemetry-collector:
   # the daemonset's loadbalancing exporter resolves the headless Service and re-routes by TraceId.
   replicaCount: 1
   image:
-    repository: otel/opentelemetry-collector-contrib
+    repository: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib
   command:
     name: otelcol-contrib
   # HEADLESS: the loadbalancing exporter's DNS resolver needs one A record per replica, which a

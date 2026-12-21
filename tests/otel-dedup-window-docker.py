@@ -53,7 +53,7 @@ import urllib.request
 import yaml
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
-COLLECTOR_IMAGE = "otel/opentelemetry-collector-contrib:0.158.0"
+COLLECTOR_IMAGE = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0"
 PID = os.getpid()
 NET = f"dedup-net-{PID}"
 SEVEN = ["otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",

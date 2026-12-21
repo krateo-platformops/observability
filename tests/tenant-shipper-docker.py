@@ -557,7 +557,7 @@ def main():
     relay_b, _, _ = render(root, "tenant-b", "cb")
     ctr = pod["containers"][0]
     image, sc = ctr["image"], ctr["securityContext"]
-    check(image == "otel/opentelemetry-collector-contrib:0.158.0", f"image {image}")
+    check(image == "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0", f"image {image}")
     check(sc.get("runAsUser") == 0 and sc.get("capabilities") == {"drop": ["ALL"]} and sc.get("readOnlyRootFilesystem") is True
           and sc.get("allowPrivilegeEscalation") is False, "rendered: root with no capabilities, read-only root, no escalation")
     # 10: validate the unmodified rendered config.

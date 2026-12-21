@@ -587,7 +587,7 @@ All under `opentelemetry-collector:` (the upstream dep):
 ## `charts/otel-collector-daemonset` — node-level collector
 
 Wraps the same upstream chart in `daemonset` mode, stock
-`otel/opentelemetry-collector-contrib` image (`command.name: otelcol-contrib`):
+`ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib` image (`command.name: otelcol-contrib`):
 
 - **Priority** (0.1.44, value changed in 0.1.45): the agent runs at the PriorityClass `krateo-node-agent`
   (`priorityClass.{create,name,value}`; value **999999999**, `PreemptLowerPriority`, not the default class),

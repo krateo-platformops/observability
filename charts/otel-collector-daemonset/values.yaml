@@ -124,7 +124,7 @@ opentelemetry-collector:
     clusterIP: None
 
   image:
-    repository: otel/opentelemetry-collector-contrib
+    repository: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib
 
   # Root, and nothing beyond it (Diego, 2026-11-23). kubelet creates the checkpoint hostPath as
   # root:root 0755, so a non-root agent cannot write it. Everything else root could use is taken

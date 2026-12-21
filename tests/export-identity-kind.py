@@ -43,7 +43,7 @@ NS, REL, TS_REL = "krateo-system", "idt", "otel-collector-tailsampling"
 CLUSTER = "idt-" + uuid.uuid4().hex[:6]
 # The last revision of this repository whose node agent keeps a sender's claimed identity: the control installs its chart.
 PRE_CHANGE_REVISION = "252c2bf1a50ad1e1aa70da2bab6fad42f80552e5"
-IMG = "otel/opentelemetry-collector-contrib:0.158.0"
+IMG = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0"
 CH = os.environ.get("CLICKHOUSE_IMAGE", "clickhouse/clickhouse-server:26.10.3.7")
 PY = "python:3.12-alpine"
 MARK = "krateo.identity.unverified"

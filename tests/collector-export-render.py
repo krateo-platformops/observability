@@ -278,7 +278,7 @@ def main():
     dep = kind(docs, "Deployment")[0]
     pod = dep["spec"]["template"]["spec"]
     c = pod["containers"][0]
-    check(c["image"] == "otel/opentelemetry-collector-contrib:0.158.0" and c["args"] == ["--config=/conf/relay.yaml"], "the image is the other collector charts' (contrib 0.158.0)")
+    check(c["image"] == "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0" and c["args"] == ["--config=/conf/relay.yaml"], "the image is the other collector charts' (contrib 0.158.0)")
     check([e["name"] for e in c["env"] if e["name"].startswith("OTLP_EXPORT_")] == ["OTLP_EXPORT_PRIMARY_H0", "OTLP_EXPORT_SECOND_H0"]
           and all("secretKeyRef" in e["valueFrom"] for e in c["env"] if e["name"].startswith("OTLP_EXPORT_")),
           "one environment variable per header, each from a Secret")

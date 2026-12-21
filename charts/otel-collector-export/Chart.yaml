@@ -15,7 +15,8 @@ type: application
 # 0.1.1: `networkPolicy.dnsPeers` (default empty: the render is byte-identical to 0.1.0 apart from the chart label) adds
 # peers to the DNS egress rule, for a resolver no pod selector matches (a node-local DNS cache, on a link-local address
 # that also takes the queries sent to the kube-dns Service IP); without it every lookup timed out there.
-version: 0.1.1
+# 0.1.2: the default collector image is the upstream project's own registry address, ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib (same tag, same image), not Docker Hub: anonymous Docker Hub pulls are rate-limited and every node pulls this image. An install that sets image.repository is unaffected.
+version: 0.1.2
 # The collector this chart runs: keep equal to the other collector charts' appVersion.
 appVersion: "0.158.0"
 home: https://krateo.io
@@ -31,5 +32,5 @@ sources:
 annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
-    otel/opentelemetry-collector-contrib:0.158.0
+    ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0
   krateo.io/display-name: OTel Export

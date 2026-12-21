@@ -59,7 +59,7 @@ artifact name is the chart name (see [release](./release.md)).
   `0.158.1` chart. The deployment-mode one runs the custom
   `ghcr.io/krateo-platformops/otel-collector` image (binary `otelcol-krateo`, the
   `compositionresolver` processor); the daemonset-mode one runs the stock
-  `otel/opentelemetry-collector-contrib` image for node-level collection.
+  `ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib` image for node-level collection.
 - **The SSE proxy** (`krateo-sse-proxy`) is a small Krateo-built Go service
   (`ghcr.io/krateo-platformops/sse-proxy:1.1.2`), deliberately single-replica (a stateful
   in-memory SSE hub — see [configuration](./configuration.md)).

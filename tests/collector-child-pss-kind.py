@@ -39,7 +39,7 @@ CHART = "charts/otel-collector-daemonset"
 CHILD_VALUES = "tests/fixtures/collector-child-values.yaml"
 NS, REL, CTRL, CLUSTER = "krateo-system", "child", "control", "child-" + uuid.uuid4().hex[:6]
 CH = os.environ.get("CLICKHOUSE_IMAGE", "clickhouse/clickhouse-server:26.10.3.7")
-IMG = "otel/opentelemetry-collector-contrib:0.158.0"
+IMG = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0"
 FAILS = []
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="child-pss-kind-"))
 KC = str(WORK / "kubeconfig")
