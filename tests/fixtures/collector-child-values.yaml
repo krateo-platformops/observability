@@ -7,6 +7,7 @@
 opentelemetry-collector:
   mode: deployment
   priorityClassName: ""   # no PriorityClass exists in child mode (0.1.44)
+  tolerations: []         # the node agent's default tolerates every taint; a Deployment must not (0.1.56)
   presets:
     logsCollection: {enabled: false}
     hostMetrics: {enabled: false}

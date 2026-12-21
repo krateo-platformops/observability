@@ -58,6 +58,9 @@ spec:
       hostNetwork: false
       hostPID: false
       hostIPC: false
+      {{- with $agent.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with $agent.imagePullSecrets }}
       imagePullSecrets: {{- toYaml . | nindent 8 }}
       {{- end }}

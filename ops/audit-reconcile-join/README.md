@@ -65,7 +65,7 @@ attributions rather than being hidden.
 
 ## Limits
 
-- **7 days, not 365.** `otel_traces` keeps spans for 7 days and `krateo_audit` for 365. Older
+- **7 days, not the audit table's retention.** `otel_traces` keeps spans for 7 days and `krateo_audit` for 730 (365 on a table created before otel-collector-daemonset 0.1.56). Older
   writes come back with `reconciles = 0`.
 - **A create without a name can't join.** snowplow records the name from the request path, so a
   `POST` that names its object only in the body (`generateName`, or a create to the collection URL)

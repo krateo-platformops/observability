@@ -380,7 +380,16 @@ type: application
 # 0.1.55: the kubeletstats endpoint is ${env:K8S_NODE_IP}:10250 (the downward API's status.hostIP, as upstream), not
 # ${env:K8S_NODE_NAME}:10250, which needs node names to resolve in cluster DNS and does not on every provider. Child mode is unchanged
 # (kubeletstats is removed there; the guard now also refuses a left-over K8S_NODE_IP). Values with no endpoint override need nothing.
-version: 0.1.55
+# 0.1.56: (1) the node agent runs on EVERY node: opentelemetry-collector.tolerations defaults to [{operator: Exists}] (it was unset), so a
+# tainted node (a provider's system pool, CriticalAddonsOnly=true:NoSchedule; control-plane nodes) gets an agent and sends its node
+# metrics and logs. The tenant shipper reads the same value. A list replaces the default whole; [] tolerates nothing. Child mode
+# (mode: deployment) must now set opentelemetry-collector.tolerations to [] (a keyed list is allowed): a Deployment that tolerates every
+# taint is not evicted from a dead node and lands on nodes reserved for other work, so the render refuses the keyless Exists. The
+# DaemonSet's pod spec gains the toleration, so each agent rolls once. (2) the clickhouse/audit exporter's ttl default is 17520h (730
+# days; it was 8760h, 365): two years, a common minimum for security logs. It applies when krateo_audit is CREATED; an existing table
+# keeps its TTL until someone runs ALTER TABLE krateo_audit MODIFY TTL toDateTime(Timestamp) + toIntervalDay(730). Nothing here alters a
+# table. tests/collector-priority-render.py, tests/otlp-log-routing-docker.py.
+version: 0.1.56
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector

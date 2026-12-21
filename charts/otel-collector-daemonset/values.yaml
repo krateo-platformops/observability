@@ -97,6 +97,15 @@ opentelemetry-collector:
   # The DaemonSet's pods run at priorityClass.name's priority; see priorityClass above.
   priorityClassName: krateo-node-agent
 
+  # The node agent runs on EVERY node, tainted or not: an agent that tolerates nothing sends no node metrics
+  # and no logs from a node with a taint (a provider's system pool, CriticalAddonsOnly=true:NoSchedule). An
+  # empty-key Exists tolerates every taint, control-plane nodes included. The tenant shipper reads this value
+  # too. To narrow it, set a list of your own: a list REPLACES this one whole, and [] tolerates nothing. Child
+  # mode (mode: deployment) must set [] (or keyed tolerations): a Deployment that tolerates every taint is not
+  # evicted from a dead node and lands on nodes reserved for other work, so the render refuses it.
+  tolerations:
+    - operator: Exists
+
   # Keep the config on the CANONICAL component names (`k8sattributes`, `filelog`, ...) rather than the
   # `k8s_attributes`/`file_log` form the chart rewrites to by default since ~0.162.x. The daemonset runs
   # the upstream contrib image (which still keeps the deprecated aliases), so it works either way — but
@@ -565,7 +574,7 @@ opentelemetry-collector:
       # remember a ScopeName predicate or it reports 2,493 "audit records" when there are 10,
       # and installer#415's userAccessFilter matches ZERO rows in whichever population it was
       # not written for while still returning a result (on an audit view that fails toward
-      # disclosure); (b) krateo_audit carries TTL 365 DAYS against otel_logs' 7, so the access
+      # disclosure); (b) krateo_audit carries a TTL of 730 DAYS against otel_logs' 7, so the access
       # logs were being retained 52x longer than the pod logs they belong with.
       # WHY TWO FILTERS AND A THIRD PIPELINE, not one filter: dropping the gateway records
       # would lose them, and they are useful -- they are the only per-request record of the LLM
@@ -1128,12 +1137,15 @@ opentelemetry-collector:
         database: default
         logs_table_name: krateo_audit
         create_schema: true
-        # 8760h = 365 days, Diego's retention decision on installer#407. Cost is not a factor:
-        # the non-preview trail measures ~1.5 MiB/year. SAME CAVEAT as the sibling ttl above --
-        # create_schema is CREATE ... IF NOT EXISTS, so this applies at table CREATION only.
-        # krateo_audit does not exist yet, which is the one window in which this value is free;
-        # once it does, changing it needs ALTER TABLE krateo_audit MODIFY TTL.
-        ttl: 8760h
+        # 17520h = 730 days (two years, a common minimum for security logs; 8760h = 365 days before
+        # 0.1.56). Cost is not a factor: the non-preview trail measures ~1.5 MiB/year. SAME CAVEAT as
+        # the sibling ttl above -- create_schema is CREATE ... IF NOT EXISTS, so this applies at table
+        # CREATION only. A krateo_audit that already exists keeps the TTL it was created with (365 days
+        # before 0.1.56) until someone runs, once, as a user allowed ALTER MODIFY TTL:
+        #   ALTER TABLE krateo_audit MODIFY TTL toDateTime(Timestamp) + toIntervalDay(730);
+        # Nothing in this chart alters a table. Keep it equal to the TTL the WORM copy and any native
+        # backup retention are sized to.
+        ttl: 17520h
         timeout: 10s
         retry_on_failure:
           enabled: true
@@ -1338,7 +1350,7 @@ opentelemetry-collector:
           exporters: [clickhouse/audit]
         # The gateway access logs' own home: same otlp receiver, a filter that keeps ONLY the
         # gateway's access log (filter/gateway-access-log, 0.1.30), and the 7-day
-        # `clickhouse` exporter (otel_logs) rather than the 365-day krateo_audit. Without this
+        # `clickhouse` exporter (otel_logs) rather than the 730-day krateo_audit. Without this
         # pipeline the filter above would DELETE them; they are the only per-request record of
         # the LLM and MCP hops, carrying jwt.sub, team, gen_ai.* token counts, mcp.* and the
         # per-request http.*, so they belong with the other logs, not in the audit trail and
@@ -1355,7 +1367,7 @@ opentelemetry-collector:
         # logs/gateway still writes every access-log record to otel_logs unchanged. This one keeps
         # the acting hops (transform/gateway-audit-classify), redacts like the others (`transform`
         # runs BEFORE the projection, so no token reaches a projected value), maps them to schema v1
-        # for writer G, and writes krateo_audit (365 days) through clickhouse/audit. A projected
+        # for writer G, and writes krateo_audit (730 days) through clickhouse/audit. A projected
         # record carries event.name=audit, so a consumer of krateo_audit sees one population per
         # ScopeName and never needs to know this pipeline exists.
         logs/gateway-audit:

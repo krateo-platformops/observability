@@ -617,6 +617,15 @@ Wraps the same upstream chart in `daemonset` mode, stock
   - **Child mode** (`mode: deployment`) runs no node agent, creates no class, and needs
     `opentelemetry-collector.priorityClassName: ""` (the render fails otherwise). The tenant shipper, the
     Deployment-mode collectors and the audit collector are unchanged.
+- **Tolerations** (0.1.56): `opentelemetry-collector.tolerations` defaults to `[{operator: Exists}]`, so the node
+  agent runs on every node, a tainted one included (a provider's system pool with
+  `CriticalAddonsOnly=true:NoSchedule`, control-plane nodes); without it that node sends no node metrics and no
+  logs. The tenant shipper (also a DaemonSet that reads pod logs from nodes) reads the same value. To narrow it,
+  set a list of your own: it replaces the default whole, and `[]` tolerates nothing. **Child mode** (`mode:
+  deployment`) must set `opentelemetry-collector.tolerations: []` (keyed tolerations stay allowed): a Deployment
+  that tolerates every taint is not evicted from a dead node and lands on nodes reserved for other work, so the
+  render fails on a toleration with operator `Exists` and no key. The audit collector Deployment has none.
+  `tests/collector-priority-render.py` checks each case.
 - **Headless Service** (`service.enabled: true`, `clusterIP: None`) — a stable in-cluster
   DNS name for the node-local OTLP receiver
   (`<release>-opentelemetry-collector.<ns>.svc:4317` grpc / `:4318` http; under the
@@ -762,6 +771,7 @@ Wraps the same upstream chart in `daemonset` mode, stock
       kubeletMetrics: {enabled: false}
     clusterRole:
       rules: []      # drops nodes/proxy; the pods, namespaces and replicasets k8sattributes reads stay
+    tolerations: []  # the node agent's default (every taint) is refused in a Deployment (0.1.56)
   ```
 
   With `mode: deployment` and any of the three presets on, the render **fails**, naming the preset:
@@ -1012,11 +1022,26 @@ opentelemetry-collector:
   port only, every rendered config passes `validate` in its image) and `tests/export-senders-isolation-docker.py`
   (workflow `check-export`).
 
+### `krateo_audit` retention (730 days, 0.1.56)
+
+The `clickhouse/audit` exporter's `ttl` defaults to `17520h`, 730 days: two years, a common minimum for security
+logs (`otel_logs` keeps 7). The exporter's `create_schema` is `CREATE TABLE IF NOT EXISTS`, so the value applies when
+the table is **created**. A `krateo_audit` that already exists keeps the TTL it was created with (365 days before
+0.1.56) until someone runs, once, as a user that holds ALTER MODIFY TTL on it:
+
+```sql
+ALTER TABLE krateo_audit MODIFY TTL toDateTime(Timestamp) + toIntervalDay(730);
+```
+
+Nothing in this chart alters a table, and no exporter or schema Job here re-applies a TTL. Read what the server holds
+with `SELECT create_table_query FROM system.tables WHERE name = 'krateo_audit'`.
+`tests/otlp-log-routing-docker.py` runs the chart's exporters against a real ClickHouse and reads both TTLs back.
+
 ### The gateway audit copy (`logs/gateway-audit`, 0.1.27)
 
 The agent gateway's access log feeds four consumers of the same `otlp` receiver:
 - `logs/gateway`: every record to `otel_logs` (7 days), unchanged;
-- `logs/gateway-audit`: the acting hops to `krateo_audit` (365 days), projected to writer `gateway`
+- `logs/gateway-audit`: the acting hops to `krateo_audit` (730 days), projected to writer `gateway`
   of krateo-platformops/audit schema v1, scope `github.com/krateo-platformops/observability/gateway-audit`;
 - `logs/gateway-audit-excluded`: the rest, counted (`krateo.gateway_audit.excluded` in `otel_metrics_sum`,
   attributes `protocol`, `mcp.method.name`, `a2a.method`, `http.method`), except the refused hops below;

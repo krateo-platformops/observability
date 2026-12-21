@@ -32,6 +32,21 @@
           "type": "string",
           "description": "The pods' PriorityClass. The chart's default is priorityClass.name; empty in child mode."
         },
+        "tolerations": {
+          "type": "array",
+          "description": "The pods' tolerations, replaced whole by an override. The default tolerates every taint so the node agent runs on every node; the tenant shipper reads it too. Child mode (deployment) refuses a keyless Exists toleration: set [] there.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "key": {"type": "string"},
+              "operator": {"type": "string", "enum": ["Exists", "Equal"]},
+              "value": {"type": "string"},
+              "effect": {"type": "string", "enum": ["NoSchedule", "PreferNoSchedule", "NoExecute"]},
+              "tolerationSeconds": {"type": "integer"}
+            }
+          }
+        },
         "image": {
           "type": "object",
           "additionalProperties": true,
