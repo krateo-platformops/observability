@@ -185,13 +185,13 @@
       "GRANT SHOW TABLES ON default.krateo_audit_worm_mv TO audit_verifier"
     ],
     "backup": [
-      "GRANT READ, WRITE ON S3 TO backup",
-      "GRANT SELECT ON system.backups TO backup",
+      "GRANT S3 ON *.* TO backup",
       "GRANT SELECT, BACKUP ON default.krateo_audit TO backup",
       "GRANT SELECT, BACKUP ON default.krateo_audit_checkpoint TO backup",
       "GRANT SELECT, BACKUP ON default.krateo_audit_seal TO backup",
       "GRANT SELECT, BACKUP ON default.krateo_audit_worm TO backup",
-      "GRANT SELECT, BACKUP ON showback.* TO backup"
+      "GRANT SELECT, BACKUP ON showback.* TO backup",
+      "GRANT SELECT ON system.backups TO backup"
     ],
     "billing-mv-definer": [
       "GRANT INSERT ON cmp.health_records TO `billing-mv-definer`",

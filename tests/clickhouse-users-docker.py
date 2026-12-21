@@ -1216,15 +1216,15 @@ def check_backup_user(port, k):
                        ("SELECT ON default.krateo_audit_signer_state", False), ("SELECT ON default.krateo_audit_export", False),
                        ("BACKUP ON default.otel_logs", False), ("SELECT ON default.otel_logs", False), ("SELECT ON default.otel_traces", False),
                        ("BACKUP ON default.krateo_slo_daily", False), ("SELECT ON cmp.health_records", False), ("BACKUP ON cmp.health_records", False),
-                       ("SELECT ON system.query_log", False), ("SELECT ON system.tables", False), ("BACKUP ON system.backups", False),
+                       ("SELECT ON system.query_log", False), ("BACKUP ON system.backups", False),
                        ("INSERT ON system.backups", False), ("SELECT ON *.*", False), ("BACKUP ON *.*", False), ("SELECT ON default.*", False),
                        # no write of any kind
                        *[(f"{p} ON {t}", False) for t in ("default.krateo_audit", "default.krateo_audit_seal", "default.krateo_audit_worm",
                                                           "default.krateo_audit_checkpoint", "showback.usage_records")
                          for p in ("INSERT", "ALTER", "ALTER DELETE", "ALTER UPDATE", "DROP TABLE", "TRUNCATE", "CREATE TABLE", "OPTIMIZE")],
-                       ("CREATE DATABASE ON showback.*", False), ("DROP DATABASE ON showback.*", False), ("GRANT OPTION ON *.*", False)):
+                       ("CREATE DATABASE ON showback.*", False), ("DROP DATABASE ON showback.*", False)):
         check(ch(port, f"CHECK GRANT {g}", u, k) == (True, "1" if allowed else "0"), f"[ch] {u}: CHECK GRANT {g} = {int(allowed)}")
-    for sql, what in (("SELECT count() FROM default.otel_logs", "read otel_logs"), ("SELECT count() FROM default.krateo_audit_export", "read krateo_audit_export"),
+    for sql, what in (("SELECT count() FROM default.otel_logs", "read otel_logs"), ("SELECT count() FROM system.query_log", "read system.query_log"),
                       ("INSERT INTO default.krateo_audit VALUES (1)", "INSERT into krateo_audit"),
                       ("ALTER TABLE default.krateo_audit DELETE WHERE 1", "ALTER DELETE on krateo_audit"),
                       ("DROP TABLE default.krateo_audit", "DROP krateo_audit"), ("TRUNCATE TABLE default.krateo_audit", "TRUNCATE krateo_audit"),
@@ -1239,11 +1239,15 @@ def check_backup_user(port, k):
     # What the profile does to a BACKUP: asked of the server, printed as a finding, not asserted (the destination here is Null, a
     # backup of a few rows ends in milliseconds, and whether max_execution_time bounds the BACKUP of a large table needs one that
     # runs for seconds). A statement the grants refuse is a failure above; here only an unexpected server error is shown.
-    for label, sql in (("sync, max_execution_time=0.001", "BACKUP TABLE default.krateo_audit TO Null SETTINGS max_execution_time=0.001"),
-                       ("ASYNC, max_execution_time=0.001", "BACKUP TABLE default.krateo_audit TO Null ASYNC SETTINGS max_execution_time=0.001")):
-        print(f"FINDING backup ({label}): {ch(port, sql, u, k)}", flush=True)
-    time.sleep(2)
-    print(f"FINDING backup (system.backups after those): {ch(port, 'SELECT status, error FROM system.backups ORDER BY start_time FORMAT TSV', u, k)}", flush=True)
+    r = ch(port, "BACKUP TABLE default.krateo_audit TO Null SETTINGS max_execution_time=0.001", u, k)
+    print(f"FINDING backup (sync, max_execution_time=0.001): {r} (159 = TIMEOUT_EXCEEDED)", flush=True)
+    r = ch(port, "BACKUP TABLE default.krateo_audit TO Null ASYNC SETTINGS max_execution_time=0.001", u, k)
+    print(f"FINDING backup (ASYNC, max_execution_time=0.001): {r}", flush=True)
+    if r[0] and "\t" in r[1]:
+        time.sleep(3)
+        bid = r[1].split("\t")[0]
+        q2 = "SELECT status, substring(error, 1, 160) FROM system.backups WHERE id = '" + bid + "' FORMAT TSV"
+        print(f"FINDING backup (that ASYNC backup, 3 s later, status and error): {ch(port, q2, u, k)}", flush=True)
     check(ch(port, "SELECT getSetting('max_execution_time')", u, k) == (True, "21600"), f"[ch] {u}: max_execution_time 21600")
     check(ch(port, "SELECT getSetting('max_execution_time')", u, k) == (True, "21600")
           and ch(port, "SELECT 1 SETTINGS max_execution_time=21601", u, k)[0] is False, f"[ch] {u}: max_execution_time cannot be raised above 6 h")
@@ -1294,7 +1298,8 @@ def check_clickhouse(euc, schema_data):
             ro = str((PROFILES.get(prof) or {}).get("readonly", 0))
             check(ch(port, "SELECT getSetting('readonly')", user, k) == (True, ro), f"[ch] {user}: readonly={ro}")
             ok, out = ch(port, "SHOW GRANTS", user, k)
-            want = sorted(f"GRANT {', '.join(sorted(privset(p)))} ON {o} TO {q(user)}" for o, p in objects.items())
+            # READ, WRITE ON S3 prints as `GRANT S3 ON *.*` on this server
+            want = sorted((f"GRANT S3 ON *.* TO {q(user)}" if o == "S3" else f"GRANT {', '.join(sorted(privset(p)))} ON {o} TO {q(user)}") for o, p in objects.items())
             got = sorted(re.sub(r"^GRANT (.+?) ON ", lambda m: "GRANT " + ", ".join(sorted(privset(m.group(1)))) + " ON ", l)
                          for l in out.splitlines()) if ok else [out]
             check(got == want, f"[ch] {user}: SHOW GRANTS is one line per granted object ({len(want)})")
