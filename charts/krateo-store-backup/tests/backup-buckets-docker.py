@@ -54,7 +54,10 @@ try:
     key, secret, pol = L.make_user("writer", WRITER + OPTIONAL)
     print("INFO  writer policy:", json.dumps(pol), flush=True)
     docs = L.render(L.sets_values([SET]))
+    mp0 = int(L.ch("SELECT coalesce(sum(value), 0) FROM system.events WHERE event = 'S3CreateMultipartUpload'") or 0)
     rc, outs, line = L.run(docs, "audit", key=key, secret=secret)
+    mp1 = int(L.ch("SELECT coalesce(sum(value), 0) FROM system.events WHERE event = 'S3CreateMultipartUpload'") or 0)
+    ok(mp1 > mp0, "CONTROL ClickHouse really used a multipart upload for the 40 MB part file (S3CreateMultipartUpload rose), so the writer policy below is measured with it", (mp0, mp1))
     ok(rc == 0 and line and line["result"] == "success" and line["kind"] == "full", "a full backup with the writer policy (not the root key)", (rc, line, [o[2][-500:] for o in outs]))
     rc, outs, line = L.run(docs, "audit", key=key, secret=secret)
     ok(rc == 0 and line and line["result"] == "success" and line["kind"] == "incremental", "and an incremental, which reads its base", (rc, line, [o[2][-500:] for o in outs]))
@@ -73,11 +76,11 @@ try:
     ok(rc == 0 and line and line["result"] == "success", "without the two optional version actions the run still succeeds", (rc, line))
 
     # --- three buckets
-    for kind in ("plain", "versioned", "locked"):
+    for kind in ("plain", "versioned", "locked", "compliance"):
         b = f"bk-{kind}"
-        if kind == "locked":
+        if kind in ("locked", "compliance"):
             L.mc("mb", "--with-lock", f"l/{b}")
-            L.mc("retention", "set", "--default", "GOVERNANCE", "1d", f"l/{b}")
+            L.mc("retention", "set", "--default", "GOVERNANCE" if kind == "locked" else "COMPLIANCE", "1d", f"l/{b}")
         else:
             L.mc("mb", f"l/{b}")
             if kind == "versioned":
@@ -133,9 +136,9 @@ try:
         m5 = json.loads(L.get(f"{P}{l3['backup_id']}/{l5['backup_id']}/metadata.json")) if l5 and l5.get("backup_id") else {}
         ok(rc == 0 and l5 and l5["kind"] == "incremental" and m5.get("base") == l3["backup_id"], f"[{kind}] with the old chain hidden by delete markers the next run is an incremental on chain 2", (rc, l5, m5.get("base")))
         # a governance retention is never bypassed: the writer holds no bypass, and the chart never asks
-        if kind == "locked":
+        if kind in ("locked", "compliance"):
             r = L.aws("s3api", "get-object-retention", "--bucket", b, "--key", L.keys(f"{P}")[0], check=False)
-            print("INFO  [locked] retention of a current object:", (r.stdout or r.stderr)[-200:].strip().replace("\n", " "), flush=True)
+            print(f"INFO  [{kind}] retention of a current object:", (r.stdout or r.stderr)[-200:].strip().replace("\n", " "), flush=True)
 finally:
     L.stop()
 

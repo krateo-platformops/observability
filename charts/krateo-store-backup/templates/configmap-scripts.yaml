@@ -87,11 +87,13 @@ data:
     if [ "$MODE" = "incremental" ] && [ -n "$latest" ]; then
       meta=$(get_key "$SETP/$latest/$latest/metadata.json") || stage_fail "$(store_reason)"
       fe=$(printf '%s' "$meta" | jq -r '.end_time // empty')
+      bver=$(printf '%s' "$meta" | jq -r '.clickhouse_version // empty')
       if [ -n "$fe" ]; then
         age=$(( start - $(date -u -d "$fe" +%s) ))
         if [ "$age" -lt "$FULL_EVERY_SECONDS" ]; then kind=incremental; chain=$latest; base=$latest; fi
       fi
     fi
+    put BASE_VERSION "${bver:-}" "$W/plan.env"
     put KIND "$kind" "$W/plan.env"; put CHAIN "$chain" "$W/plan.env"; put BACKUP_ID "$id" "$W/plan.env"; put BASE_ID "$base" "$W/plan.env"
     echo "plan: $kind backup $id in chain $chain${base:+ on base $base}" >&2
 
@@ -116,6 +118,12 @@ data:
 
     ver=$(CHQ -q "SELECT version()" 2>"$W/ch.err") || fail clickhouse_unreachable "$(cat "$W/ch.err")"
     put CH_VERSION "$ver" "$W/result.env"
+    # The server may have been upgraded since the full backup this one would build on. That mix is not tested: start a new chain.
+    if [ "$KIND" = "incremental" ] && [ -n "${BASE_VERSION:-}" ] && [ "$BASE_VERSION" != "$ver" ]; then
+      log "backup: the server is $ver and the base backup was taken by $BASE_VERSION: a new full backup instead of an incremental"
+      KIND=full; CHAIN=$BACKUP_ID; BASE_ID=""
+      put KIND full "$W/result.env"; put CHAIN "$BACKUP_ID" "$W/result.env"; put BASE_ID "" "$W/result.env"
+    fi
 
     # The set: whole databases and single tables, in one statement.
     items=""; dblist=""; tblist=""
