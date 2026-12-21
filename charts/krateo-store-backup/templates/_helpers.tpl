@@ -81,6 +81,12 @@ conditional and no nested `required` (a custom resource built from it is sparse)
 {{- if and $root.Values.alerting.enabled (not ($set.suspend | default false)) (ge $maxAge $logKeep) -}}
 {{- fail (printf "krateo-store-backup: set %q: maxAge (%d s) is not shorter than the log retention alerting.logRetention (%d s): the stale alert looks back maxAge in otel_logs, finds nothing and fires on a healthy set. Shorten maxAge, or set alerting.logRetention to the real TTL, or alerting.enabled=false" $name $maxAge $logKeep) -}}
 {{- end -}}
+{{- $dc := list -}}
+{{- range $tbl, $col := ($set.dayColumns | default dict) -}}
+{{- if not (regexMatch "^[A-Za-z0-9_]+[.][A-Za-z0-9_]+$" (toString $tbl)) -}}{{- fail (printf "krateo-store-backup: set %q: dayColumns key %q is not database.table" $name $tbl) -}}{{- end -}}
+{{- if not (regexMatch "^[A-Za-z0-9_]+$" (toString $col)) -}}{{- fail (printf "krateo-store-backup: set %q: dayColumns column %q is not a plain name" $name $col) -}}{{- end -}}
+{{- $dc = append $dc (printf "%s=%s" $tbl $col) -}}
+{{- end -}}
 {{- /* Credentials: the set's own block, else the chart's; an existing Secret, else an ExternalSecret this chart renders. */ -}}
 {{- $sc := $set.credentials | default dict -}}
 {{- $cred := dict "secret" "" "accessKeyIdKey" "accessKeyId" "secretAccessKeyKey" "secretAccessKey" "external" "" -}}
@@ -110,7 +116,7 @@ conditional and no nested `required` (a custom resource built from it is sparse)
 {{- dict "name" $name "databases" $dbs "tables" $tbs "schedule" $set.schedule "mode" $mode
     "fullEverySeconds" (include "krateo-store-backup.seconds" ($set.fullEvery | default $root.Values.fullEvery) | int)
     "retentionDays" (int $set.retentionDays) "suspend" ($set.suspend | default false)
-    "maxAgeSeconds" $maxAge "backupTimeoutSeconds" $bt
+    "maxAgeSeconds" $maxAge "dayColumns" (join "," (sortAlpha $dc)) "finalCountMaxRows" (int (hasKey $set "finalCountMaxRows" | ternary $set.finalCountMaxRows $root.Values.counts.finalMaxRows)) "backupTimeoutSeconds" $bt
     "endpoint" ($endpoint | trimSuffix "/") "bucket" $bucket "prefix" $prefix "region" $region "pathStyle" $pathStyle
     "credSecret" $cred.secret "accessKeyIdKey" $cred.accessKeyIdKey "secretAccessKeyKey" $cred.secretAccessKeyKey
     "credExternal" $cred.external | toJson -}}
@@ -163,6 +169,14 @@ conditional and no nested `required` (a custom resource built from it is sparse)
   value: {{ .s.pathStyle | quote }}
 - name: BACKUP_TIMEOUT_SECONDS
   value: {{ .s.backupTimeoutSeconds | quote }}
+- name: COUNT_MAX_SECONDS
+  value: {{ .root.Values.counts.maxSeconds | quote }}
+- name: COUNT_MAX_MEMORY
+  value: {{ .root.Values.counts.maxMemoryBytes | quote }}
+- name: FINAL_MAX_ROWS
+  value: {{ .s.finalCountMaxRows | quote }}
+- name: DAY_COLUMNS
+  value: {{ .s.dayColumns | quote }}
 - name: POLL_SECONDS
   value: {{ .root.Values.pollSeconds | quote }}
 {{- end -}}

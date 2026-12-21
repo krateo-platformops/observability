@@ -129,20 +129,51 @@ data:
     cond="0"
     [ -n "$dblist" ] && cond="database IN ($dblist)"
     [ -n "$tblist" ] && cond="$cond OR concat(database, '.', name) IN ($tblist)"
-    CHQ -q "SELECT concat(database, '.', name) FROM system.tables WHERE ($cond) AND (engine LIKE '%MergeTree' OR engine LIKE '%Log') AND NOT startsWith(name, '.inner') ORDER BY 1" > "$W/tables.txt" 2>"$W/ch.err" || fail clickhouse_unreachable "$(cat "$W/ch.err")"
+    # A table-level row TTL is the clause `TTL <expr>` in engine_full (a column TTL does not drop rows).
+    CHQ -q "SELECT concat(database, '.', name), engine, toUInt8(position(engine_full, ' TTL ') > 0) FROM system.tables WHERE ($cond) AND (engine LIKE '%MergeTree' OR engine LIKE '%Log') AND NOT startsWith(name, '.inner') ORDER BY 1 FORMAT TSV" > "$W/tables.txt" 2>"$W/ch.err" || fail clickhouse_unreachable "$(cat "$W/ch.err")"
 
-    # Counts BEFORE and AFTER the backup. A backup is not one instant (each table is snapshotted when the
-    # backup reaches it, and a table still being written keeps changing), so no single count can be compared with a
-    # restore. A table whose two counts are equal was not written during the backup and a restore must equal them.
+    # Counts BEFORE and AFTER the backup. A backup is not one instant (each table is snapshotted when the backup reaches it, and a
+    # table still being written keeps changing), so no single count can be compared with a restore. Three things the plain
+    # count() cannot promise, and what is recorded for them:
+    #  * an engine that merges rows away (Replacing, Summing, Aggregating, Collapsing, VersionedCollapsing, and their Replicated and
+    #    Shared forms) holds a different number of rows after a later merge, on the source and on a restored copy: count() FINAL
+    #    is the number a merge cannot change. It is bounded (FINAL_MAX_ROWS) and every count runs with its own time and memory
+    #    limit, so it can never hurt the server;
+    #  * a table with a row TTL loses rows when a TTL merge runs;
+    #  * a count that fails does not fail the backup: it is recorded as null with the reason.
+    # Optionally (DAY_COLUMNS, table=column pairs) the count FINAL of the last complete UTC day before the backup is recorded too.
+    MERGING='^(Replicated|Shared)?(Replacing|Summing|Aggregating|Collapsing|VersionedCollapsing)MergeTree$'
+    DAY=$(date -u -d "1 day ago" +%Y-%m-%d); DAY_END=$(date -u +%Y-%m-%d)
+    put DAY "$DAY" "$W/result.env"
+    cnt() { CHQ --max_execution_time="${COUNT_MAX_SECONDS:-120}" --max_memory_usage="${COUNT_MAX_MEMORY:-1000000000}" -q "$1" 2>"$W/ch.err"; }
+    errtxt() { head -c 160 "$W/ch.err" | tr '\t\n' '  '; }
     count_all() {
-      : > "$1"
-      while IFS= read -r t; do
+      local f=$1 t eng ttl q plain final dayc why col pair
+      : > "$f"
+      while IFS=$'\t' read -r t eng ttl; do
         [ -n "$t" ] || continue
-        n=$(CHQ -q "SELECT count() FROM \`${t%%.*}\`.\`${t#*.}\`" 2>"$W/ch.err") || return 1
-        printf '%s\t%s\n' "$t" "$n" >> "$1"
+        q="\`${t%%.*}\`.\`${t#*.}\`"
+        why=""; final="-"; dayc="-"
+        plain=$(cnt "SELECT count() FROM $q") || { plain="-"; why="count failed: $(errtxt)"; }
+        if [[ $eng =~ $MERGING ]]; then
+          if grep -qxF "$t" "$W/final.skip" 2>/dev/null; then why="count FINAL skipped: more than ${FINAL_MAX_ROWS} rows (finalCountMaxRows)"
+          elif [ "${FINAL_MAX_ROWS:-0}" -le 0 ]; then why="count FINAL disabled (finalCountMaxRows 0)"
+          elif [ "$plain" != "-" ] && [ "$plain" -gt "${FINAL_MAX_ROWS:-0}" ] 2>/dev/null; then why="count FINAL skipped: $plain rows is more than ${FINAL_MAX_ROWS} (finalCountMaxRows)"; echo "$t" >> "$W/final.skip"
+          else final=$(cnt "SELECT count() FROM $q FINAL") || { final="-"; why="count FINAL failed: $(errtxt)"; }
+          fi
+        fi
+        col=""
+        IFS=, read -r -a pairs <<< "${DAY_COLUMNS:-}"
+        for pair in "${pairs[@]}"; do [ "${pair%%=*}" = "$t" ] && col=${pair#*=}; done
+        if [ -n "$col" ]; then
+          fin=""; [[ $eng =~ $MERGING ]] && fin=" FINAL"
+          dayc=$(cnt "SELECT count() FROM $q$fin WHERE \`$col\` >= toDateTime('$DAY 00:00:00', 'UTC') AND \`$col\` < toDateTime('$DAY_END 00:00:00', 'UTC')") || { dayc="-"; why="$why; count of day $DAY failed: $(errtxt)"; }
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\n' "$t" "$plain" "$final" "$dayc" "$why" >> "$f"
       done < "$W/tables.txt"
     }
-    count_all "$W/rows.before" || fail backup_failed "count before: $(cat "$W/ch.err")"
+    : > "$W/final.skip"
+    count_all "$W/rows.before"
 
     esc() { local s=${1//\\/\\\\}; printf '%s' "${s//\'/\\\'}"; }
     AK=$(esc "$AWS_ACCESS_KEY_ID"); SK=$(esc "$AWS_SECRET_ACCESS_KEY")
@@ -157,7 +188,7 @@ data:
     EOF
 
     # The only thing that makes a backup good is system.backups saying BACKUP_CREATED.
-    gone=0; status=""; timed_out=0
+    gone=0; status=""
     while :; do
       status=$(CHQ -q "SELECT status FROM system.backups WHERE id = '$BACKUP_ID'" 2>"$W/ch.err") || status="?"
       case "$status" in
@@ -186,8 +217,9 @@ data:
       fail backup_failed "status $status: $err"
     fi
     bytes=$(CHQ -q "SELECT total_size FROM system.backups WHERE id = '$BACKUP_ID'" 2>/dev/null) || bytes=0
-    count_all "$W/rows.after" || fail backup_failed "count after: $(cat "$W/ch.err")"
-    paste "$W/rows.before" "$W/rows.after" | awk -F'\t' '{print $1 "\t" $2 "\t" $4}' > "$W/rows.tsv"
+    count_all "$W/rows.after"
+    # table, engine, row ttl, plain before and after, final before and after, day count before and after, why a count is missing
+    paste "$W/tables.txt" "$W/rows.before" "$W/rows.after" | awk -F'\t' 'BEGIN {OFS="\t"} {w = ($8 != "") ? $8 : $13; print $1, $2, $3, $5, $10, $6, $11, $7, $12, w}' > "$W/rows.tsv"
     rows=$(awk -F'\t' '{s+=$2} END {print s+0}' "$W/rows.after")
     put RESULT success "$W/result.env"; put BYTES "${bytes:-0}" "$W/result.env"; put ROWS "$rows" "$W/result.env"
     put BACKUP_END_EPOCH "$ended" "$W/result.env"
@@ -249,13 +281,34 @@ data:
     }
 
     if [ "$RESULT" = "success" ]; then
-      tables=$(jq -Rn '[inputs | split("\t") | {key: .[0], value: {rows_before: (.[1]|tonumber), rows_after: (.[2]|tonumber), exact: (.[1] == .[2])}}] | from_entries' < "$W/rows.tsv")
+      tables=$(jq -Rn --arg day "${DAY:-}" '
+        def n($x): if $x == "-" or $x == "" then null else ($x | tonumber) end;
+        [inputs | split("\t") | . as $f
+         | ($f[1] | test("^(Replicated|Shared)?(Replacing|Summing|Aggregating|Collapsing|VersionedCollapsing)MergeTree$")) as $merging
+         | ($f[2] == "1") as $ttl | n($f[3]) as $pb | n($f[4]) as $pa | n($f[5]) as $fb | n($f[6]) as $fa | n($f[7]) as $db | n($f[8]) as $da
+         | {key: $f[0], value: ({
+             engine: $f[1], row_ttl: $ttl, merges_rows: $merging,
+             rows_before: $pb, rows_after: $pa,
+             exact: (if $pb == null or $pa == null then null else ($pb == $pa and ($merging | not) and ($ttl | not)) end),
+             rows_final_before: (if $merging then $fb else null end), rows_final_after: (if $merging then $fa else null end),
+             final_exact: (if $merging and $fb != null and $fa != null then ($fb == $fa and ($ttl | not)) else null end),
+             note: (if ($f[9] // "") == "" then null else $f[9] end)
+           } + (if $db != null or $da != null then {day: $day, rows_day_before: $db, rows_day_after: $da} else {} end))}] | from_entries' < "$W/rows.tsv")
       jq -n --arg set "$SET_NAME" --arg chain "$CHAIN" --arg id "$BACKUP_ID" --arg kind "$KIND" --arg base "$BASE_ID" \
         --arg st "$(iso "$BACKUP_START_EPOCH")" --arg en "$(iso "$BACKUP_END_EPOCH")" --arg ver "$CH_VERSION" \
         --argjson bytes "${BYTES:-0}" --argjson rows "${ROWS:-0}" --argjson tables "$tables" \
         '{set: $set, chain: $chain, id: $id, kind: $kind, base: (if $base == "" then null else $base end),
           start_time: $st, end_time: $en, clickhouse_version: $ver, size_bytes: $bytes, rows: $rows,
-          count_semantics: "rows_before and rows_after are count() of each MergeTree and Log table taken just before and just after the backup. exact is true when they are equal: a restore must then hold exactly that many rows. Otherwise the table was written during the backup and a restore holds a number between the two (inclusive) when it only grew or only shrank in that time.",
+          count_semantics: {
+            rows_before_after: "count() of the table just before and just after the backup; null when the count failed (see note).",
+            exact: "true only when rows_before equals rows_after AND the engine never merges rows away AND the table has no row TTL: a restore (with merges stopped) then holds exactly rows_after. false: compare as below. null: a count is missing.",
+            bracket: "when exact is false and the table is not a merging engine and has no row TTL, a restore holds a number from rows_before to rows_after inclusive if the table only grew or only shrank during the backup.",
+            merges_rows: "the engine merges rows away (Replacing, Summing, Aggregating, Collapsing, VersionedCollapsing, and their Replicated and Shared forms): plain counts of the source or of a restore can change when a merge runs, so compare rows_final_before and rows_final_after (count() FINAL) instead.",
+            final_exact: "true when the two FINAL counts are equal and the table has no row TTL: a restore must then have exactly rows_final_after rows with FINAL. false: it was written during the backup, compare the FINAL count of the restore with the bracket from rows_final_before to rows_final_after.",
+            row_ttl: "the table has a row TTL: a TTL merge can delete rows at any time, on the source and on a restore; no count is exact. Stop TTL merges (SYSTEM STOP TTL MERGES) on the throwaway server, or compare only rows that cannot expire.",
+            rows_final: "null for an engine where FINAL means nothing, or when the count was skipped or failed (note says which). It is skipped above finalCountMaxRows rows.",
+            day: "optional, set by dayColumns: the last complete UTC day before the backup, with count() (FINAL for a merging engine) of the rows of that day, before and after."
+          },
           tables: $tables}' > "$W/metadata.json" && \
         AWS s3api put-object --bucket "$S3_BUCKET" --key "$SETP/$CHAIN/$BACKUP_ID/metadata.json" --body "$W/metadata.json" --content-type application/json >/dev/null 2>"$W/aws.err" \
         || { RESULT=failed; REASON=metadata_failed; cp "$W/aws.err" "$W/detail.txt"; }

@@ -334,6 +334,17 @@
           "backupTimeoutSeconds": {
             "type": "integer",
             "minimum": 1
+          },
+          "finalCountMaxRows": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "dayColumns": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_]+$"
+            }
           }
         }
       }
@@ -479,6 +490,24 @@
     "backupTimeoutSeconds": {
       "type": "integer",
       "minimum": 0
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "maxMemoryBytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "finalMaxRows": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
     }
   }
 }

@@ -53,11 +53,22 @@ clickhouse:
 #     mode: incremental          # full: every run is a full backup. incremental: a full when the latest full is older
 #     fullEvery: 7d              #   than fullEvery, otherwise an incremental against that full ONLY (m, h or d)
 #     retentionDays: 730         # a chain is pruned only when its NEWEST backup is older than this
+#     finalCountMaxRows: 50000000      # this set's bound for count() FINAL (default counts.finalMaxRows)
+#     dayColumns: {db.table: ts}        # also record count() FINAL of the last complete UTC day, by this time column
 #     maxAge: 2h                 # alert when no backup succeeded for this long (default alerting.maxAge)
 #     suspend: false
 #     s3: {bucket: other, prefix: other}                           # overrides of the s3 block above, any subset
 #     credentials: {existingSecret: {name: other-s3-keys, ...}}    # or an externalSecret block, as above
 sets: []
+
+# The row counts the backup records in metadata.json (rows_before, rows_after, and count() FINAL for the engines that merge rows
+# away). Each count runs with its own limits so it can never hurt the server, and a count that fails is recorded as null with
+# the reason and does not fail the backup. finalMaxRows (a set may override it as finalCountMaxRows): no count() FINAL above it
+# (0 = never). The default is a provisional bound, not a measurement: see the README before relying on it.
+counts:
+  maxSeconds: 120
+  maxMemoryBytes: 1000000000
+  finalMaxRows: 10000000
 
 # What `mode: incremental` uses when a set leaves fullEvery out.
 fullEvery: 7d

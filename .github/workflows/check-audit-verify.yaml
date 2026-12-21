@@ -18,6 +18,7 @@
 #   store-backup-failures  every failure, nothing a failed run leaves is ever a base, the grants element by element
 #   store-backup-prune     whole-chain pruning, a refused delete
 #   store-backup-buckets   a plain, a versioned and an Object Lock bucket with the minimal writer policy
+#   store-backup-counts    metadata.json counts for Replacing, Aggregating and TTL tables, the FINAL bound, a restore with merges stopped
 #   store-backup-stage     the backup time limit against an unreachable store, one server behind a name that answers with two
 #   store-backup-replicated  a DatabaseReplicated database: backup, incremental, restore into a standalone server with a read-only store key
 #   store-backup-secrets   no secret in any log, argument, query log or object, with a positive control per sink
@@ -190,6 +191,25 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Time limit and one server
         run: python3 charts/krateo-store-backup/tests/backup-stage-docker.py
+
+  store-backup-counts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Counts for merging engines
+        run: python3 charts/krateo-store-backup/tests/backup-counts-docker.py
 
   store-backup-prune:
     runs-on: ubuntu-latest
