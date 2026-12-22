@@ -167,4 +167,50 @@ for label, args in (("default", []), ("export and signed head on", [*ENABLED, *C
             check(bool(hardening(pl)), "a container without the seccomp profile is seen by the check")
 
 
+# ---- the signature of the export (export.signing): off by default, and when on the three kinds of credential stay apart
+SIGNED = ["-f", str(CHART / "ci" / "signed-export-values.yaml")]
+dsign, _ = render(*ENABLED)
+pod0 = next(d for d in dsign if d["kind"] == "CronJob" and d["metadata"]["name"].endswith("-export"))["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+check([c["name"] for c in pod0["containers"]] == ["produce", "ship"], f"signing off: the export pod is the two containers it was: {[c['name'] for c in pod0['containers']]}")
+check(not any(d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-export-keys") for d in dsign) and not any(d["kind"] == "Alert" and d["metadata"]["name"].endswith("export-unsigned") for d in dsign),
+      "signing off: no pinned-keys ConfigMap and no unsigned-day Alert")
+check("serviceAccountName" not in pod0, "signing off: the pod has no ServiceAccount of its own")
+env0 = {c["name"]: {e["name"]: e.get("value", "") for e in c.get("env", [])} for c in pod0["containers"]}
+check(env0["produce"].get("SIGN_ENABLED") == "0", "signing off: SIGN_ENABLED=0 in the producer")
+dsg, esg = render(*SIGNED)
+check(dsg is not None, f"the signed render works {esg[:300]}")
+if dsg is not None:
+    pod = next(d for d in dsg if d["kind"] == "CronJob" and d["metadata"]["name"].endswith("-export"))["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+    byname = {c["name"]: c for c in pod["containers"]}
+    check(list(byname) == ["produce", "ship", "sign", "check"], f"signing on: produce, ship, sign and check: {list(byname)}")
+    en = {n: {e["name"]: e for e in c.get("env", [])} for n, c in byname.items()}
+    mt = {n: {m["name"] for m in c.get("volumeMounts", [])} for n, c in byname.items()}
+    check(not any(k.startswith(("BAO_", "JWT")) for k in en["produce"]) and "token" not in mt["produce"], "the database container has no key service setting and no token")
+    check(not any(k.startswith(("BAO_", "JWT", "CH_", "CLICKHOUSE_")) for k in en["ship"]) and "token" not in mt["ship"], "the store container has no key service setting, no database variable, no token")
+    check(not any(k.startswith(("CH_", "CLICKHOUSE_", "AWS_")) for k in en["sign"]) and not any("valueFrom" in e for e in en["sign"].values()) and "token" in mt["sign"] and "keys" not in mt["sign"],
+          "the signing step holds the token and no Secret at all: no database login, no store key")
+    check(en["check"] == {} and "token" not in mt["check"] and mt["check"] == {"scripts", "work", "keys"}, f"the check step holds no environment and no token, only the pinned keys: {mt['check']}")
+    check(en["produce"]["SIGN_ENABLED"]["value"] == "1" and en["produce"]["HEADS_TABLE"]["value"] == "krateo_audit_checkpoint", "the producer is told to sign and where the signed heads are")
+    check(en["sign"]["KEY_NAME"]["value"] == "audit-manifest" and en["sign"]["BAO_ROLE"]["value"] == "audit-export" and en["sign"]["KEY_NAME"]["value"] != "audit-checkpoint", "the signing step uses the export's own key and role, not the heads'")
+    check(pod.get("serviceAccountName", "").endswith("-export") and pod.get("automountServiceAccountToken") is False, "its own ServiceAccount, and the automatic token off")
+    tok = next(v for v in pod["volumes"] if v["name"] == "token")["projected"]["sources"][0]["serviceAccountToken"]
+    check(tok["audience"] == "audit-worm" and tok["expirationSeconds"] <= 600, f"the projected token has the dedicated audience and a short life: {tok}")
+    check(any(d["kind"] == "ServiceAccount" and d["metadata"]["name"].endswith("-export") for d in dsg), "the ServiceAccount is rendered")
+    km = next(d for d in dsg if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-export-keys"))
+    check("audit-manifest.v1.pem" in km["data"] and "BEGIN PUBLIC KEY" in km["data"]["audit-manifest.v1.pem"] and "PRIVATE" not in str(km["data"]), "the pinned public key is in the keys ConfigMap, and no private key")
+    check(any(d["kind"] == "Alert" and d["metadata"]["name"].endswith("export-unsigned") for d in dsg), "the unsigned-day Alert exists once signing is configured")
+    cm = next(d for d in dsg if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("export-scripts"))
+    check("export-sign.sh" in cm["data"] and "export-check.sh" in cm["data"], "the two scripts are in the scripts ConfigMap")
+    check(not any("PRIVATE KEY" in str(d) for d in dsg), "no private key anywhere in the render")
+for bad_args, why in ((["--set", "export.signing.keyName=audit-checkpoint"], "the manifest key being the heads' key"),
+                      (["--set", "export.signing.role="], "signing without a role"),
+                      (["--set", "export.signing.keyName="], "signing without a key name"),
+                      (["--set", "export.signing.publicKeys=null"], "signing without a pinned key"),
+                      (["--set", "checkpoint.signer.transit.auth.audience="], "signing without a dedicated audience"),
+                      (["--set", "checkpoint.signer.transit.address="], "signing without the key service's address"),
+                      (["--set", "export.signing.keyName=another-key"], "a pinned key that is not a version of the named key")):
+    xd, xe = render(*SIGNED, *bad_args)
+    check(xd is None and xe, f"refused: {why}")
+
+
 sys.exit(1 if FAILS else 0)

@@ -422,7 +422,9 @@ Under `<export.s3.prefix>/<YYYY>/<MM>/<DD>/`:
 |---|---|
 | `rows-0001.jsonl.gz`, `rows-0002.jsonl.gz`, ... | one JSON line per row: `{"seal_seq":N,"row_hash":"<64 hex>","preimage":"<exact string>"}`, sorted by `seal_seq`, then `row_hash` bytewise (the order the segment hash needs), gzip with no timestamp so the bytes are stable. A part holds whole seals and is closed at the first seal boundary at or after `export.partMaxBytes` of uncompressed rows. A pre-image that is not valid UTF-8 is carried as `preimage_b64`. |
 | `seals.jsonl` | one line per seal of the day: `seal_seq`, `window_start_ns`, `window_end_ns` (Unix ns, UTC, as strings), `row_count`, `segment_hash`, `prev_seal_hash`, `seal_hash`, `sealed_at_ns` |
+| `checkpoints.jsonl` | only with `checkpoint.enabled` and a day of at least two seals: the signed heads the sealer wrote for the day's seals below its last one (`seal_seq`, `kind`, `key_id`, `signed_at_ns`, `message_b64`, `signature`), listed in the manifest like any file |
 | `manifest.json` | written after the files it lists: a day without it is incomplete |
+| `manifest.<manifest sha256>.<16 hex>.sig` | only with `export.signing.enabled`: the signature of the manifest (see "Signing the export"), an object of its own, never listed in the manifest, written with the day's lock |
 | `lock-<YYYYMMDDTHHMMSSZ>.json` | one per **application of a lock** (the first one at export time included), written after the lock is on: `mode`, `retain_until`, `retain_until_ns`, `covers_until_ns`, `retention_days`, `applied_at`, `manifest_sha256`. No such file means the day was never locked by this export. Not listed in the manifest. |
 
 `manifest.json` (`"schema":"krateo-audit-export/v1"`) carries `day`, `day_start_ns`, `day_end_ns`, `covers_until_ns`, `kind`, `first_day`, `seal_count`,
@@ -590,12 +592,71 @@ A retain-until **longer** than configured (more than two days beyond it) is a `l
 It checks the manifest (including `covers_until_ns` and the event times), every file's size and sha256, that no file is unlisted (lock records and other versions of a listed file,
 downloaded as `<name>.v-<versionId>`, are allowed; a version that differs is `version_differs`), each seal's `seal_hash` and its link to the one before, each part's rows (sorted, counted,
 their `sha256(row_hash...)` equal to the seal's `segment_hash`, each pre-image to its `row_hash`), the lock records, and the links between the directories given. It prints one line per problem, each starting with its class
-(`manifest`, `file`, `seal`, `segment`, `row`, `count`, `lock`, `chain_link`, `missing_day`, `version_differs`), and ends with `ok` or `FAILED`.
+(`manifest`, `file`, `seal`, `segment`, `row`, `count`, `lock`, `chain_link`, `missing_day`, `version_differs`, `signature`), and ends with `ok` or `FAILED`.
 
 With `--retention-days N`, a day before the oldest directory given whose retention has passed is `expired` (removed by the lifecycle, which is correct), not `missing_day`, and the output says
 `chain verified from <day>`: the chain cannot start at the genesis any more once the first days are gone. A hole after a present day is always `missing_day`. For each day the script prints
 `locked since <applied_at of the first lock record>, retained until ...` or `no lock record: never locked by this export`. The store's own answer (`aws s3api get-object-retention`, with the reader's key) stays
 the authority; the files only document it, and when a day was *written* is the objects' `LastModified` in the store, because the manifest deliberately holds no time.
+
+### Signing the export
+
+Off by default (`export.signing.enabled: false`): the run line says `signing=disabled`, NOTES says the export is **not signed**, and nothing about a key service is rendered
+(no container, no ServiceAccount, no ConfigMap, no Alert). Without a signature the manifests prove only what the database says: they match its record, or they do not.
+An installation with no key service is therefore quiet, not alarmed: the unsigned-day Alert exists only once signing is configured.
+
+Switched on, each day's manifest is signed by a **second key** in the key service that `checkpoint.signer.transit` names (the same address, auth mount, audience, namespace and CA;
+`export.signing.keyName`, `.role` and `.publicKeys` are the export's own). The key is not the one that signs the heads: a key that signs both could be made to sign a forged head
+by whoever can ask it to sign. The chart holds no key and no secret: only names and public keys. The export pod gets two more containers, `sign` (the key service's image; the
+pod's projected service-account token and nothing else) and `check` (the OpenSSL image; no credential and no environment). The three kinds of credential stay in three containers.
+
+What is signed (UTF-8, `\n` line ends), built by the `sign` container from the manifest **file** it is given (it computes the sha256 and reads the day out of the file; the
+producer states neither):
+
+    krateo-audit-manifest/v1
+    alg=ecdsa-p256-sha256
+    key_id=<keyName>.v<N>
+    key_fp=<first 16 hex of the sha256 of the DER public key>
+    day=<YYYY-MM-DD>
+    manifest_sha256=<64 hex>
+    chain_origin=<64 hex: the seal_hash of seal 1>
+    installation=<export.signing.installationId, or ->
+    signed_at_ns=<that container's clock, Unix ns>
+
+The `check` container verifies the signature against the **pinned** public keys (`export.signing.publicKeys`, a ConfigMap: not the database, not the key service) before anything is
+uploaded, and refuses one that does not verify, one that names a key that is not pinned or whose fingerprint is not the pin's, or one signed after the key's `validUntil`: a locked
+object cannot be taken back. The signature object is `{"schema":"krateo-audit-export-sig/v1","day","manifest_sha256","key_id","message_b64","signature"}`, named
+`manifest.<sha256 of the manifest>.<first 16 hex of its own sha256>.sig`: nothing that took a name before can block it, and a repeated attempt adds an object and overwrites none. It is
+written beside the day with the day's lock and recorded in the bookkeeping table with the day's other objects, so the verifier checks that it is in place.
+
+**The chain's identity.** `chain_origin` is the `seal_hash` of seal 1, which an auditor sees in the first day's `seals.jsonl`; it binds a genuine day to its own chain, so that a signed day of
+one platform cannot be presented as another's when both use the same key service. `installationId` is an optional second label with the same effect. The auditors' script compares both
+across the days it is given, and with `--chain-origin` and `--installation` when the auditor knows them.
+
+**The key service being down never blocks a seal or an export.** The day is written and locked unsigned, the run line says `signing=down:<reason>` (`unreachable`, `sealed`, `auth_failed`,
+`policy_denied`, `key_missing`, `key_wrong_type`, `key_exportable`, `timeout`) or `refused:<reason>` (the check step would not let a signature through: a wrong pin), and
+`krateo.audit.export.unsigned_days` counts the days in the last `export.signing.backfillDays` days with no signature. A later run signs them: it regenerates the day's manifest from the
+database (which must hash exactly as recorded, or the run fails with `repair_mismatch`, the alarm it always is) and uploads **only** the signature object, with the day's lock, which a locked
+day allows because the signature is an object of its own and the manifest never changes. `krateo.audit.export.signed_late_days` counts those. The Alert `export-unsigned` (High, not a sign
+of tampering) fires when a day has stayed unsigned for more than `export.signing.alertAfterSeconds`. The key service's egress is a rule of `export.networkPolicy.egress`, like the store's.
+
+**The heads.** With `checkpoint.enabled` the day's `checkpoints.jsonl` holds the signed heads of the seals **below** the day's last seal, each with its message and signature as the key service
+returned them. The newest seals of a day are covered by the heads of the next day's file: a head can still be written, after the day was exported, for a seal that already exists, and a
+locked file that changed could not be regenerated as recorded. A head is signed by the heads' key, at seal time; the manifest signature is made by the export's key, at export time, over
+the whole day. The two are independent evidence.
+
+**What the signature proves, and what it does not.** That the export job, with access to the key service, made this manifest, at the latest at the time in the message (never before
+the day's end). An auditor with the pinned public key and the bucket alone can tell it from a false day written by someone who can write to the bucket, whatever the database says. Whoever
+controls that job **and** the database can sign false days from then on; they cannot change a day that is already locked, nor make an earlier signature say something else. The time in the message is
+that container's clock, not a time the key service vouches for. The key service's own operator can sign anything with the key: the pin names a key, not a person.
+
+**For auditors**, with the public key from your own pinned copy (`bao read -field=keys -format=json transit/keys/<keyName>`, or `transit/export/public-key/<keyName>/<N>`):
+
+    bash audit-verify-day.sh --manifest-pubkey manifest-v1.pem --head-pubkey head-v1.pem --chain-origin <seal 1's hash> --installation <label> day-21 day-22
+
+Repeat `--manifest-pubkey` for every key version. A day with no signature object that verifies is `signature`, and so is a signature made by a key that is not given, one over another
+manifest, another day, another chain or another installation, and a head that does not verify or whose seal is not the seal of `seals.jsonl`. With `--manifest-pubkey` the manifest that counts is the one a
+signature names, and no recorded hash is needed; with both, it must be both. The last line then says `signed by a pinned key, with no database`.
 
 ### Finding a record by event time
 
@@ -607,7 +668,7 @@ arbitrarily old events. Do not assume a day.
 ### The Job's line and its Alerts
 
 One JSON line per run on stdout (`event.name=krateo.audit.export`): `krateo.audit.export.result` (`success`, `idle`, `waiting`, `failed`), `.reason`, `.days_exported`, `.last_day`, `.retained_days`,
-`.rechecked_objects`, `.lock` (`locked` or `unlocked`), `.readback` (`verified`, `not_verified` or `none`), `.mode`, `.conditional` (`works`, `ignored`, `unsupported`), `.repaired_days`, `.unlocked_days`. The verifier prints its own line
+`.rechecked_objects`, `.lock` (`locked` or `unlocked`), `.readback` (`verified`, `not_verified` or `none`), `.mode`, `.conditional` (`works`, `ignored`, `unsupported`), `.repaired_days`, `.unlocked_days`. The signature adds `.signing` (`disabled`, `idle`, `ok`, `down:<reason>`, `refused:<reason>`), `.signed_days`, `.signed_late_days`, `.unsigned_days` and `.unsigned_late_days`; with `export.signing.enabled` the Alert `export-unsigned` (High) reads the last. The verifier prints its own line
 (`event.name=krateo.audit.export.verify`) with `.verify.days`, `.verified`, `.differs`, `.foreign`, `.retention`, `.unreadable`, `.incomplete`, `.findings`, `.late`; with `verify.enabled` three more Alerts read it: `export-verify-findings` (Critical),
 `export-unverified` (High: an uploaded day not verified within `export.verify.withinSeconds`) and `export-verifier-stale` (High: the verifier has not run healthy in that time, **also when it never ran**). With `alerts.enabled` three Alerts read the writer's line: `export-failed` (High: the last run failed and none has been healthy since), `export-stale`
 (High: no new day exported within `export.alerting.maxAgeSeconds`, **also when none ever was**) and `export-object-differs` (Critical; it can only fire when the writer's key may read, otherwise the verifier is the check).

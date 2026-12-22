@@ -25,8 +25,15 @@ Scenarios (each starts from a clean chain, bucket and bookkeeping table):
   secrets      no key or password in the logs or in any argument vector of the two containers
   large        a large day in parts with the containers' memory capped and the work volume watched
   chaintamper  a consistent rewrite of a sealed row is refused before anything is written
+  signed       export.signing against a real key service (OpenBao): every day gets manifest.<sha256>.<16 hex>.sig with the day's lock; the auditors' script, given the
+               pinned public key and the bucket and NO database and no recorded hash, proves the origin; a squatter's consistent false day, one signed by another key, a
+               changed signature, another chain's or another installation's day, a day with no signature are all refused; the signed heads in checkpoints.jsonl
+  signdown     the key service cut off: the days are exported unsigned (signing=down, unsigned_days), nothing blocks; a late head for a day's last seal appears; when the
+               key service is back a later run signs the days that are LOCKED already, as objects of their own, and the manifests are never touched
+  signrefused  a wrong pin, a role that cannot sign, a token of another audience: nothing is uploaded unsigned-as-signed, the export goes on, the state says why
 Mutants (each must break exactly the scenario that guards it): chain (segment check removed), overwrite (never-overwrite removed),
-retain (retain-until from the upload time, not the day's end), final412 (a 412 is final: the repair is never sent unconditionally).
+retain (retain-until from the upload time, not the day's end), final412 (a 412 is final: the repair is never sent unconditionally),
+sigcheck (the auditors' script does not check the signature), sigorigin (it does not compare the chain origin), check (the export's check step verifies nothing).
 
 Every retention is one day, on a throwaway store. Exit 0 = all passed (for --mutant: the mutant was caught).
 """
@@ -45,6 +52,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from exportlab import CHART, CLIENT, DAY_NS, EMPTY, GENESIS, H, NS, Checks, Lab, day_name, sh, today_ns  # noqa: E402
 
 VERIFY = CHART / "files" / "audit-verify-day.sh"
+HKEY, MKEY = "audit-checkpoint", "audit-manifest"
 
 
 # ---------------------------------------------------------------------------------------------------------------------- chains
@@ -1010,10 +1018,315 @@ def s_helper_bound(lab, chk):
     chk(lab.keys(bucket, "audit") == ["audit/2026/12/01/ok.bin"], "only the control object is in the store", lab.keys(bucket, "audit"))
 
 
+
+# ---------------------------------------------------------------------------------------------------------------------- the signature
+def openssl_local(*args, inp=None):
+    return subprocess.run(["openssl", *args], capture_output=True, input=inp, check=True).stdout
+
+
+def fp_of(pem):
+    """The first 16 hex of the sha256 of the DER public key: what a signed message carries as key_fp."""
+    der = openssl_local("pkey", "-pubin", "-outform", "DER", inp=pem.encode())
+    return hashlib.sha256(der).hexdigest()[:16]
+
+
+def ensure_cp_table(lab):
+    lab.ch("DROP TABLE IF EXISTS krateo_audit_checkpoint SYNC")
+    docs = lab.render({})
+    schema = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-scripts") and "checkpoint-schema.sql" in d["data"])["data"]["checkpoint-schema.sql"]
+    r = subprocess.run(["docker", "exec", "-i", lab.srv, "clickhouse-client", "--user", "admin", "--password", lab.admin_pw, "--multiquery"], input=schema, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError("checkpoint-schema.sql: " + r.stderr[-300:])
+
+
+def plant_head(lab, s, fp, key=HKEY, version=1):
+    """A signed head over seal s, as the sealer would have copied it: the message of the chart's own format, signed by the key service."""
+    signed = s["window_end_ns"] + 3 * NS
+    msg = ("krateo-audit-head/v1\nalg=ecdsa-p256-sha256\nkind=head\nkey_id=%s.v%d\nkey_fp=%s\nseq=%d\nwindow_start_ns=%d\nwindow_end_ns=%d\nrow_count=%d\nsegment_hash=%s\n"
+           "prev_seal_hash=%s\nseal_hash=%s\nsealed_at_ns=%d\nsigned_at_ns=%d\nprev_head_seq=0\nprev_head_sha256=%s\n"
+           % (key, version, fp, s["seal_seq"], s["window_start_ns"], s["window_end_ns"], s["row_count"], s["segment_hash"], s["prev_seal_hash"], s["seal_hash"],
+              s["window_end_ns"] + NS, signed, "0" * 64)).encode()
+    sig = lab.bao_sign(key, msg)
+    lab.ch(f"INSERT INTO krateo_audit_checkpoint SELECT {s['seal_seq']}, 'head', '{key}.v{version}', '{fp}', fromUnixTimestamp64Nano(toInt64({signed})), 0, '{'0' * 64}', unhex('{msg.hex()}'), '{sig}'")
+
+
+def pins(lab):
+    d = lab.tmp / "pins"
+    d.mkdir(exist_ok=True)
+    (d / "manifest.pem").write_text(lab.key_pem(MKEY))
+    (d / "head.pem").write_text(lab.key_pem(HKEY))
+    return str(d / "manifest.pem"), str(d / "head.pem")
+
+
+def attacker_key(lab, name="attacker"):
+    """A key of another party, made now: returns (private key path, public PEM). Nothing is kept."""
+    d = lab.tmp / "pins"
+    d.mkdir(exist_ok=True)
+    priv = d / f"{name}.key"
+    openssl_local("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(priv))
+    pub = openssl_local("ec", "-in", str(priv), "-pubout").decode()
+    (d / f"{name}.pem").write_text(pub)
+    return priv, pub, str(d / f"{name}.pem")
+
+
+def forge_sig(priv, pub, day_dir, origin, install="lab", key_id="attacker.v1"):
+    """A signature object over the manifest that is in day_dir, made with a key that is not pinned: a squatter signing his own day."""
+    man = (day_dir / "manifest.json").read_bytes()
+    h = hashlib.sha256(man).hexdigest()
+    m = json.loads(man)
+    msg = (f"krateo-audit-manifest/v1\nalg=ecdsa-p256-sha256\nkey_id={key_id}\nkey_fp={fp_of(pub)}\nday={m['day']}\nmanifest_sha256={h}\nchain_origin={origin}\n"
+           f"installation={install}\nsigned_at_ns={int(m['day_end_ns']) + 5 * NS}\n").encode()
+    (day_dir / "m.txt").write_bytes(msg)
+    der = openssl_local("dgst", "-sha256", "-sign", str(priv), str(day_dir / "m.txt"))
+    (day_dir / "m.txt").unlink()
+    obj = {"schema": "krateo-audit-export-sig/v1", "day": m["day"], "manifest_sha256": h, "key_id": key_id, "message_b64": base64_of(msg), "signature": "vault:v1:" + base64_of(der)}
+    (day_dir / f"manifest.{h}.0123456789abcdef.sig").write_text(json.dumps(obj, indent=0) + "\n")
+
+
+def base64_of(b):
+    import base64
+    return base64.b64encode(b).decode()
+
+
+def refake(day_dir):
+    """The squatter's consistent false day: the real files re-serialised (so the manifest and seals.jsonl have other sha256), every listing and count still true."""
+    seals = (day_dir / "seals.jsonl").read_text().splitlines()
+    (day_dir / "seals.jsonl").write_text("".join(json.dumps(json.loads(x), separators=(", ", ": ")) + "\n" for x in seals))
+    m = json.loads((day_dir / "manifest.json").read_text())
+    for f in m["files"]:
+        if f["name"] == "seals.jsonl":
+            data = (day_dir / "seals.jsonl").read_bytes()
+            f["bytes"], f["sha256"] = len(data), hashlib.sha256(data).hexdigest()
+    (day_dir / "manifest.json").write_text(json.dumps(m, separators=(",", ":")) + "\n")
+
+
+def copy_days(lab, dirs, name):
+    import shutil
+    root = lab.tmp / f"var-{name}"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir()
+    out = []
+    for d in dirs:
+        shutil.copytree(d, root / d.name)
+        out.append(root / d.name)
+    return out
+
+
+def sig_objects(lab, bucket, prefix="audit"):
+    return [k for k in lab.keys(bucket, prefix) if k.endswith(".sig")]
+
+
+def s_signed(lab, chk):
+    """Signing end to end, against a real key service. The auditors' script, given only the pinned public keys and the downloaded bucket, tells the genuine export
+    from a squatter's consistent false one, with no database and no recorded hash."""
+    lab.start_keyservice()
+    seals = fresh(lab, chain_lock())
+    ensure_cp_table(lab)
+    hfp = fp_of(lab.key_pem(HKEY))
+    for s in seals:
+        plant_head(lab, s, hfp)
+    origin = seals[0]["seal_hash"]
+    bucket = lab.bucket(lock=True)
+    vals = lab.values(bucket, "audit", top=lab.signing(), lock=LOCK_ONE)
+    r = lab.run_export(vals)
+    n = int(r.attr("days_exported") or 0)
+    chk(r.result() == "success" and n >= 3 and r.attr("signing") == "ok", "the export of closed days succeeds, and the run line says signing=ok", (r.line, r.err))
+    chk(r.attr("signed_days") == str(n) and r.attr("unsigned_days") == "0" and r.attr("unsigned_late_days") == "0", "every day exported was signed, none is owed", r.line)
+    sigs = sig_objects(lab, bucket)
+    chk(len(sigs) == n, f"one signature object per day ({n})", sigs)
+    dirs = lab.download(bucket, "audit")
+    named = all(len(list(d.glob("manifest." + hashlib.sha256((d / "manifest.json").read_bytes()).hexdigest() + ".*.sig"))) == 1 for d in dirs)
+    chk(named and len(dirs) == n, "each signature object is named by the sha256 of the manifest of its day", [p.name for d in dirs for p in d.glob("manifest.*.sig")])
+    # the retention of ONE day has passed for the two older days (lapsed: written without a lock, as their manifests are) and not for the newest
+    newest = sorted(sigs)[-1]
+    nm, nu = lock_of(lab, bucket, newest)
+    chk(nm == "GOVERNANCE" and nu, "the newest day's signature carries the day's lock", (nm, nu))
+    chk(lock_of(lab, bucket, newest.rsplit("/", 1)[0] + "/manifest.json")[0] == nm, "the same mode as that day's manifest", nm)
+    rows = lab.ch("SELECT count() FROM krateo_audit_export WHERE arrayExists(x -> x LIKE '%.sig|%', objects)", user="audit_exporter")
+    chk(int(rows) >= n, "the database records the signature objects with the day's others", rows)
+    chk(not any("BEGIN" in x for x in (r.out.get("sign", ""), r.err.get("sign", ""), r.out.get("check", ""), r.err.get("check", ""))), "no key material in the signing containers' output", "")
+    pm, ph = pins(lab)
+    rc, out = verify_dirs(dirs, "--manifest-pubkey", pm, "--head-pubkey", ph, "--chain-origin", origin, "--installation", "lab", "--retention-days", "1")
+    chk(rc == 0 and "signed by a pinned key, with no database" in out, "the auditors' script proves the origin of every day from the pinned key and the bucket alone", out[-500:])
+    chk("signed head(s) verified" in out and "FAILED" not in out, "and checks the signed heads of checkpoints.jsonl against the pinned head key", out[-600:])
+    chk(any(d for d in dirs if (d / "checkpoints.jsonl").exists()), "checkpoints.jsonl is in the days with more than one seal", [d.name for d in dirs])
+    rc2, out2 = verify_dirs(dirs, "--manifest-pubkey", pm, "--retention-days", "1")
+    chk(rc2 == 0, "the heads are optional: without --head-pubkey the same days pass (and the script says the heads were not checked)", out2[-300:])
+    rc3, out3 = verify_dirs(dirs, "--retention-days", "1")
+    chk(rc3 == 0 and "origin not proven" in out3, "control: with no key and no hash the script still says only that the days are consistent", out3[-300:])
+
+    # ---- a squatter's consistent false day: no signature of its manifest
+    v = copy_days(lab, dirs, "fake")
+    refake(v[-1])
+    rc, out = verify_dirs(v, "--retention-days", "1")
+    chk(rc == 0, "control: the squatter's false day is consistent (re-serialised, every listing true): without a key the script cannot tell", out[-300:])
+    rc, out = verify_dirs(v, "--manifest-pubkey", pm, "--retention-days", "1")
+    chk(rc == 1 and "signature " in out, "with the pinned key the false day is refused as `signature`, with no recorded hash", out[-400:])
+    # ---- the squatter signs his day with his own key
+    priv, pub, apem = attacker_key(lab)
+    forge_sig(priv, pub, v[-1], origin)
+    rc, out = verify_dirs(v, "--manifest-pubkey", pm, "--retention-days", "1")
+    chk(rc == 1 and "no pinned manifest key has the fingerprint" in out, "a false day signed by another key is refused: that key is not pinned", out[-400:])
+    rc, out = verify_dirs(v, "--manifest-pubkey", apem, "--retention-days", "1")
+    chk("the signature does not verify" not in out and "no pinned manifest key" not in out, "control: the forged signature object is well formed (the same day passes the signature checks given the attacker's key)", out[-400:])
+    # ---- a changed signature
+    v = copy_days(lab, dirs, "flip")
+    sf = next(v[-1].glob("manifest.*.sig"))
+    o = json.loads(sf.read_text())
+    sig = o["signature"]
+    o["signature"] = sig[:-6] + ("AAAA" if not sig[:-6].endswith("AAAA") else "BBBB") + sig[-2:]
+    sf.write_text(json.dumps(o) + "\n")
+    rc, out = verify_dirs(v, "--manifest-pubkey", pm, "--retention-days", "1")
+    chk(rc == 1 and "signature " in out, "a signature with a changed byte is refused", out[-400:])
+    # ---- the message changed under a good signature
+    v = copy_days(lab, dirs, "msg")
+    sf = next(v[-1].glob("manifest.*.sig"))
+    o = json.loads(sf.read_text())
+    import base64
+    m = base64.b64decode(o["message_b64"]).replace(b"installation=lab", b"installation=zzz")
+    o["message_b64"] = base64.b64encode(m).decode()
+    sf.write_text(json.dumps(o) + "\n")
+    rc, out = verify_dirs(v, "--manifest-pubkey", pm, "--retention-days", "1")
+    chk(rc == 1 and "signature " in out, "a message changed under its signature is refused", out[-400:])
+    # ---- another chain's or another installation's genuine day
+    rc, out = verify_dirs(dirs, "--manifest-pubkey", pm, "--chain-origin", "0" * 64, "--retention-days", "1")
+    chk(rc == 1 and "signed for another chain" in out, "a genuine signed day presented for another chain (another seal 1) is refused", out[-400:])
+    rc, out = verify_dirs(dirs, "--manifest-pubkey", pm, "--installation", "another", "--retention-days", "1")
+    chk(rc == 1 and "signed for installation" in out, "and for another installation", out[-400:])
+    # ---- a day with no signature at all
+    v = copy_days(lab, dirs, "nosig")
+    for f in v[-1].glob("manifest.*.sig"):
+        f.unlink()
+    rc, out = verify_dirs(v, "--manifest-pubkey", pm, "--retention-days", "1")
+    chk(rc == 1 and "no signature object" in out, "a day whose signature is missing is refused", out[-400:])
+    # ---- the heads
+    withheads = [d for d in dirs if (d / "checkpoints.jsonl").exists()]
+    if withheads:
+        v = copy_days(lab, dirs, "heads")
+        hd = [d for d in v if (d / "checkpoints.jsonl").exists()][0]
+        lines = (hd / "checkpoints.jsonl").read_text().splitlines()
+        first = json.loads(lines[0])
+        msg = base64.b64decode(first["message_b64"]).replace(b"row_count=", b"row_count=1")
+        first["message_b64"] = base64.b64encode(msg).decode()
+        lines[0] = json.dumps(first, separators=(",", ":"))
+        body = ("\n".join(lines) + "\n").encode()
+        (hd / "checkpoints.jsonl").write_bytes(body)
+        mm = json.loads((hd / "manifest.json").read_text())
+        for f in mm["files"]:
+            if f["name"] == "checkpoints.jsonl":
+                f["bytes"], f["sha256"] = len(body), hashlib.sha256(body).hexdigest()
+        (hd / "manifest.json").write_text(json.dumps(mm, separators=(",", ":")) + "\n")
+        rc, out = verify_dirs(v, "--head-pubkey", ph, "--retention-days", "1")
+        chk(rc == 1 and "signature " in out, "a head whose message was changed is refused (the manifest re-listed it, so only the head's own signature can see it)", out[-400:])
+        rc, out = verify_dirs(dirs, "--head-pubkey", ph, "--retention-days", "1")
+        chk(rc == 0, "control: the unchanged heads pass", out[-300:])
+        priv2, pub2, apem2 = attacker_key(lab, "attacker-head")
+        rc, out = verify_dirs(dirs, "--head-pubkey", apem2, "--retention-days", "1")
+        chk(rc == 1 and "no pinned head key has the fingerprint" in out, "heads checked against a key that did not sign them are refused", out[-300:])
+
+
+def s_signdown(lab, chk):
+    """The key service is cut off from the network: nothing blocks. The days are exported and locked unsigned and the run line says so; a late head for a day's last
+    seal appears (the file of heads is regenerated byte for byte all the same); when the key service is back a later run signs the LOCKED days, as objects of their
+    own, and never touches a manifest."""
+    lab.start_keyservice()
+    seals = fresh(lab, chain_lock())
+    ensure_cp_table(lab)
+    hfp = fp_of(lab.key_pem(HKEY))
+    lasts = {e["last_seal_seq"] for e in exp_days(seals)}
+    for s in seals:
+        if s["seal_seq"] not in lasts:  # the newest seal of each day is signed later, as it is in life
+            plant_head(lab, s, hfp)
+    origin = seals[0]["seal_hash"]
+    bucket = lab.bucket(lock=True)
+    vals = lab.values(bucket, "audit", top=lab.signing(alertAfterSeconds=600), lock=LOCK_ONE)
+    lab.bao_offline()
+    try:
+        r = lab.run_export(vals)
+        n = int(r.attr("days_exported") or 0)
+        chk(r.result() == "success" and n >= 3, "with the key service unreachable the export still writes and locks its days", (r.line, r.err))
+        chk(r.attr("signing").startswith("down:") and r.attr("signed_days") == "0" and r.attr("unsigned_days") == str(n), "the run line says signing=down:<reason> and counts the unsigned days", r.line)
+        chk(sig_objects(lab, bucket) == [], "no signature object exists", sig_objects(lab, bucket))
+        chk(r.attr("unsigned_late_days") == "0", "a day that has been unsigned for no time is not yet late (no alert)", r.line)
+        mans = [k for k in lab.keys(bucket, "audit") if k.endswith("/manifest.json")]
+        before = {k: [h for _, h in lab.list_versions(bucket, k)[k]] for k in mans}
+        chk(len(mans) == n and all(len(v) == 1 for v in before.values()), "every day has its manifest, once", before)
+        # age the days: a copy of each row, a day older, so that the first record of the day is older than alertAfterSeconds
+        lab.ch("INSERT INTO krateo_audit_export SELECT day, recorded_at - INTERVAL 1 DAY, kind, first_seal_seq, last_seal_seq, chain_in, chain_out, row_count, parts, manifest_sha256,"
+               " manifest_bytes, objects, lock_state, lock_mode, retain_until_ns, covers_until_ns, finding_at, readback FROM krateo_audit_export")
+        r2 = lab.run_export(vals)
+        chk(r2.result() in ("idle", "waiting", "success") and r2.attr("unsigned_late_days") == str(n) and r2.attr("signing").startswith("down:"), "a day unsigned for longer than the limit is counted late: the input of the Alert", r2.line)
+        # a late head for each day's last seal, written after the day was exported
+        for day in exp_days(seals):
+            if day["last_seal_seq"]:
+                plant_head(lab, seals[day["last_seal_seq"] - 1], hfp)
+    finally:
+        lab.bao_online()
+    time.sleep(2)
+    r3 = lab.run_export(vals)
+    chk(r3.result() == "success" and r3.attr("signing") == "ok" and r3.attr("signed_late_days") == str(n) and r3.attr("unsigned_days") == "0",
+        "back online, the next run signs every owed day (the regenerated manifest hashed as recorded: a late head changed nothing)", (r3.line, r3.err))
+    sigs = sig_objects(lab, bucket)
+    chk(len(sigs) == n, "one signature object per day, written to days that were already locked", sigs)
+    newest = sorted(sigs)[-1]
+    nm, nu = lock_of(lab, bucket, newest)
+    chk(nm == "GOVERNANCE" and nu, "the newest day is LOCKED, and its signature, which came later, carries that lock", (nm, nu))
+    after = {k: [h for _, h in lab.list_versions(bucket, k)[k]] for k in mans}
+    chk(after == before, "no manifest was touched: one version each, the same sha256", (before, after))
+    r4 = lab.run_export(vals)
+    chk(r4.attr("signed_days") == "0" and r4.attr("signed_late_days") == "0" and r4.attr("unsigned_days") == "0" and len(sig_objects(lab, bucket)) == n, "a further run signs nothing more", (r4.line, sig_objects(lab, bucket)))
+    dirs = lab.download(bucket, "audit")
+    pm, ph = pins(lab)
+    rc, out = verify_dirs(dirs, "--manifest-pubkey", pm, "--head-pubkey", ph, "--chain-origin", origin, "--installation", "lab", "--retention-days", "1")
+    chk(rc == 0 and "signed by a pinned key, with no database" in out, "the auditors' script proves the late-signed days from the pinned key and the bucket alone", out[-500:])
+    man_key = newest.rsplit("/", 1)[0] + "/manifest.json"
+    ms, mu = lock_of(lab, bucket, man_key)
+    chk(ms == nm and abs(mu - nu) <= 2 * 86400, "the signature's retention is the day's (same mode, the same date within the range guard)", (ms, mu, nm, nu))
+
+
+def exp_days(seals):
+    return [e for e in expect(seals) if e["kind"] == "windows"]
+
+
+def s_signrefused(lab, chk):
+    """Nothing that is not verified against the pin is ever uploaded, and a key service that cannot be used is a state, not a failure."""
+    lab.start_keyservice()
+    seals = fresh(lab, chain_lock())
+
+    def case(name, top_patch, token=None, want_sig="", want_files=0):
+        lab.reset_export()
+        bucket = lab.bucket(lock=True)
+        top = lab.signing()
+        top = deep_merge_all(top, top_patch)
+        lab.set_token(**(token or {}))
+        r = lab.run_export(lab.values(bucket, "audit", top=top, lock=LOCK_ONE))
+        n = int(r.attr("days_exported") or 0)
+        chk(r.result() == "success" and n >= 3, f"{name}: the export itself succeeds (the days are written)", (r.line, r.err))
+        chk(r.attr("signing").startswith(want_sig), f"{name}: the run line says signing={want_sig}...", r.line)
+        chk(len(sig_objects(lab, bucket)) == want_files, f"{name}: signature objects in the store: {want_files}", sig_objects(lab, bucket))
+        chk(r.attr("unsigned_days") == str(n - want_files), f"{name}: the unsigned days are counted", r.line)
+        lab.set_token()
+
+    # a pin that is another key's under the same key id
+    _, other_pub, _ = attacker_key(lab, "wrongpin")
+    case("a wrong pin", {"export": {"signing": {"publicKeys": [{"keyId": f"{MKEY}.v1", "pem": other_pub}]}}}, want_sig="refused")
+    # a role that may read the key and may not sign
+    case("a role without the sign path", {"export": {"signing": {"role": "nosign-role"}}}, token={"sub": "sa-nosign"}, want_sig="down:policy_denied")
+    # a token for another audience
+    case("a token of another audience", {}, token={"aud": "somewhere-else"}, want_sig="down:auth_failed")
+    # control: the right pin, role and token sign
+    case("control", {}, want_sig="ok", want_files=3)
+
+
+def deep_merge_all(a, b):
+    from exportlab import deep_merge
+    return deep_merge(a, b)
+
+
 SCENARIOS = {"boundaries": s_boundaries, "blocked": s_blocked, "resume": s_resume, "concurrent": s_concurrent, "storedown": s_storedown,
              "differs": s_differs, "lock": s_lock, "locklater": s_locklater, "restricted": s_restricted, "denied": s_denied_is_error, "verifier": s_verifier, "squat": s_squat, "future": s_future, "helperbound": s_helper_bound, "restore": s_restore, "ceiling": s_ceiling, "ignored": s_ignored, "nolock": s_nolock, "rangeguard": s_rangeguard,
              "versions": s_versions, "lifecycle": s_lifecycle, "secrets": s_secrets, "large": s_large,
-             "chaintamper": s_chaintamper}
+             "chaintamper": s_chaintamper, "signed": s_signed, "signdown": s_signdown, "signrefused": s_signrefused}
 MUTANTS = {
     "future-producer": ("export-produce.sh", lambda t: t.replace('[ "$_mx" -gt $((NOW_NS + CLOCK_SKEW_SECONDS * 1000000000)) ] || [ "$COVERS" -gt "$TODAY_END_NS" ]', "false"), s_future),
     "future-helper": ("export-ship.sh", lambda t: t.replace('[ "$want" -le $(($(date -u +%s) + (LOCK_DAYS + 2) * 86400)) ] ||', "true ||"), s_helper_bound),
@@ -1022,6 +1335,9 @@ MUTANTS = {
     "overwrite": ("export-ship.sh", lambda t: t.replace('else fail object_differs "$full is in the store with other content; it is never overwritten"; return; fi',
                                                         "else existed=0; fi").replace("--if-none-match '*'", ""), s_overwrite_guard),
     "retain": ("export-produce.sh", lambda t: t.replace("$1 + $LOCK_DAYS", "$NOW_NS + $LOCK_DAYS"), s_retain_exact),
+    "sigcheck": ("audit-verify-day.sh", lambda t: t.replace('openssl dgst -sha256 -verify "$3" -signature "$WORK/sig.der" "$1" >/dev/null 2>&1', "true"), s_signed),
+    "sigorigin": ("audit-verify-day.sh", lambda t: t.replace('if [ -n "$CHAIN_ORIGIN" ] && [ "$mor" != "$CHAIN_ORIGIN" ]; then', "if false; then"), s_signed),
+    "check": ("export-check.sh", lambda t: t.replace('openssl dgst -sha256 -verify "$_pem" -signature "$SQ/$_n.chk.der" "$_m" >/dev/null 2>&1 ||', "true ||").replace('[ "$_fp" = "$_kfp" ] ||', "true ||"), s_signrefused),
 }
 
 
@@ -1036,8 +1352,7 @@ def main():
         lab.start()
         if a.mutant:
             script, fn, scenario = MUTANTS[a.mutant]
-            probe = "export-produce.sh" if script == "export-produce.sh" else "export-ship.sh"
-            text = (CHART / "files" / probe).read_text()
+            text = (CHART / "files" / script).read_text()
             if fn(text) == text:
                 print(f"FAIL  the mutant {a.mutant} did not change {script}: it would prove nothing")
                 return 1
@@ -1046,6 +1361,11 @@ def main():
             clean_fails = chk.fails
             chk.fails = 0
             lab.mutate[script] = fn
+            if script == "audit-verify-day.sh":  # the auditors' script is run from the file, not from the ConfigMap: run the mutated copy
+                global VERIFY
+                mutated = lab.tmp / "audit-verify-day.mutant.sh"
+                mutated.write_text(fn(text))
+                VERIFY = mutated
             print(f"== the same scenario with the mutant {a.mutant}: it must FAIL ==", flush=True)
             scenario(lab, chk)
             caught = chk.fails > 0

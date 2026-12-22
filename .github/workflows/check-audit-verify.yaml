@@ -78,7 +78,7 @@ jobs:
       # its credentials apart, and the auditors' script on good days and on tampered ones.
       - name: shellcheck the export scripts and the auditors' script
         run: |
-          shellcheck -s sh charts/krateo-audit-worm/files/export-lib.sh charts/krateo-audit-worm/files/export-produce.sh charts/krateo-audit-worm/files/export-verify.sh
+          shellcheck -s sh charts/krateo-audit-worm/files/export-lib.sh charts/krateo-audit-worm/files/export-produce.sh charts/krateo-audit-worm/files/export-verify.sh charts/krateo-audit-worm/files/export-sign.sh charts/krateo-audit-worm/files/export-check.sh
           shellcheck -s bash charts/krateo-audit-worm/files/export-ship.sh charts/krateo-audit-worm/files/audit-verify-day.sh charts/krateo-audit-worm/tests/export-auditor.sh
       - name: The schema is closed and typed
         run: python3 charts/krateo-audit-worm/tests/schema-typed.py
@@ -146,12 +146,17 @@ jobs:
           - {name: lifecycle, args: "--only lifecycle"}
           - {name: secrets, args: "--only secrets"}
           - {name: large, args: "--only large"}
+          - {name: signed, args: "--only signed"}
+          - {name: signdown, args: "--only signdown,signrefused"}
           - {name: mutant-chain, args: "--mutant chain"}
           - {name: mutant-overwrite, args: "--mutant overwrite"}
           - {name: mutant-retain, args: "--mutant retain"}
           - {name: mutant-final412, args: "--mutant final412"}
           - {name: mutant-future-producer, args: "--mutant future-producer"}
           - {name: mutant-future-helper, args: "--mutant future-helper"}
+          - {name: mutant-sigcheck, args: "--mutant sigcheck"}
+          - {name: mutant-sigorigin, args: "--mutant sigorigin"}
+          - {name: mutant-check, args: "--mutant check"}
     steps:
       - uses: actions/checkout@v7
         with:
