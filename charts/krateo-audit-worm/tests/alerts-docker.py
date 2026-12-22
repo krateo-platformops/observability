@@ -54,7 +54,7 @@ def ch(q):
     return dk("exec", "-i", NAME, "clickhouse-client", "--user", "e2e", "--password", "e2e", "-q", q)
 
 
-SIGNED = ["-f", str(CHART / "ci" / "signed-export-values.yaml"), "--set", "export.verify.enabled=true"]
+SIGNED = ["-f", str(CHART / "ci" / "signed-export-values.yaml"), "--set", "export.verify.enabled=true", "--set", "export.verify.credentials.existingSecret.name=audit-export-reader-keys"]
 docs = helm(*SIGNED)
 fullname = next(d["metadata"]["name"] for d in docs if d["kind"] == "CronJob" and d["metadata"]["name"].endswith("-seal"))[: -len("-seal")]
 alerts = {d["metadata"]["name"][len(fullname) + 1:]: d["spec"] for d in docs if d["kind"] == "Alert"}

@@ -221,8 +221,8 @@ for label, args in (("default", []), ("export and its verifier", ENABLED), ("sig
 
 # ---- the service name the Alerts select on, and how often they look (HyperDX reads one whole interval aligned to UTC, so a long interval reports late)
 import re
-for label, args in (("default", []), ("signed export, verifier on", [*SIGNED, "--set", "export.verify.enabled=true"]),
-                    ("nameOverride and another release", ["--set", "nameOverride=audit-chain", *SIGNED, "--set", "export.verify.enabled=true"])):
+for label, args in (("default", []), ("signed export, verifier on", [*SIGNED, "--set", "export.verify.enabled=true", "--set", "export.verify.credentials.existingSecret.name=audit-export-reader-keys"]),
+                    ("nameOverride and another release", ["--set", "nameOverride=audit-chain", *SIGNED, "--set", "export.verify.enabled=true", "--set", "export.verify.credentials.existingSecret.name=audit-export-reader-keys"])):
     dd, err = render(*args)
     check(dd is not None, f"{label}: renders {err[:100]}")
     if not dd:
