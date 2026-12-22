@@ -55,6 +55,7 @@ alerting: {enabled: true, maxAge: 26h, failedWindow: 1d}   # failedWindow has no
 networkPolicy: {enabled: true, dnsPeers: [], clickhousePeers: [], egress: []}   # egress: [{cidr: 203.0.113.0/24, ports: [443]}]
 image: {clickhouse: {...}, s3cli: {...}, pullPolicy: IfNotPresent}
 pollSeconds: 10           # between two reads of system.backups
+timeZone: Etc/UTC         # the zone every set's `schedule` is read in (CronJob spec.timeZone, an IANA name)
 activeDeadlineSeconds: 21600
 ```
 
@@ -80,6 +81,8 @@ The refusals are guards in the templates (the schema holds no conditional and no
 built from it is sparse): a set with neither databases nor tables, without a schedule or `retentionDays`, a name used
 twice, a set with no endpoint, bucket or credentials, an ExternalSecret without its store and remote keys, and the
 NetworkPolicy enabled with sets but without `networkPolicy.clickhousePeers` and `networkPolicy.egress` (it would block every backup).
+
+**All times are in this time zone; the default is UTC** (`timeZone: Etc/UTC`, the CronJobs' `spec.timeZone`, Kubernetes 1.27 or later). Without it the clock of the control plane decides when `"0 2 * * *"` is.
 
 ## Address style
 
@@ -194,17 +197,17 @@ One JSON line on stdout per run, which the node collector ships to `otel_logs`:
 Before anything is started, the backup stage checks that every database and every table named by the set exists. If one does not, the run fails
 with the reason `table_missing`, **all** missing objects named in one line of the pod's log (`table default.krateo_audit_checkpoint doesn't exist; database foo doesn't exist`), and nothing is written to the store.
 `system.tables` lists only what the ClickHouse user may see, so an object the user has no grant on is reported the same way (the text says so). The usual cause is a set that names a table of a later release
-of another chart: the audit set below fails until `krateo-audit-worm` 0.2.0 is installed.
+of another chart: a set that names the checkpoint table fails until `krateo-audit-worm` 0.2.0 is installed **with `checkpoint.enabled: true`**.
 
 | table | created by | from release |
 |---|---|---|
 | `default.krateo_audit` | the audit exporter of `otel-collector-daemonset`, at its start | 0.1.11 |
 | `default.krateo_audit_worm` and its materialized view | `krateo-audit-worm` | 0.1.0 |
 | `default.krateo_audit_seal` | `krateo-audit-worm` | 0.1.0 |
-| `default.krateo_audit_checkpoint` | `krateo-audit-worm` | 0.2.0 |
+| `default.krateo_audit_checkpoint` | `krateo-audit-worm`, only when `checkpoint.enabled` is true (without it the seal script returns before it creates the table) | 0.2.0 with `checkpoint.enabled: true` |
 | the `showback` database (all its tables) | the showback program at its start (`MIGRATE=true`) | the first showback that has the table; see the version rule in the restore recipe |
 
-A set that is to survive an older audit-worm lists only the tables that exist there; add the checkpoint table when 0.2.0 is installed. A backup made without a table does not hold it, and the restore names only what the backup holds (step 5).
+A set that is to survive an older audit-worm lists only the tables that exist there; add the checkpoint table only when 0.2.0 is installed with `checkpoint.enabled: true`. **The default set of audit tables has three: `krateo_audit`, `_seal` and `_worm`**; copy a set with four only on an installation whose signed head is on, or it fails with `table_missing`. A backup made without a table does not hold it, and the restore names only what the backup holds (step 5).
 
 ## Store retries
 
@@ -464,7 +467,7 @@ Use it as `ch "SELECT 1"`; every command below is copyable as written. The suite
 Type the store key without the shell history: `read -r KEY; read -rs SECRET; SRC="'$KEY', '$SECRET'"` (`SRC` is used inside statements, which `ch` sends on stdin).
 **What is known and what is not:** krateo-observability's values say that the `default` user is closed to the network and open to the pod itself (`::1`, `127.0.0.1`) with `GRANT ALL`, its password in the Secret `clickhouse-default-password` (key `password`), once `global.clickhouseDefaultUser.closed` is true (the default since 0.1.112).
 **Not checked on a cluster:** that this Secret exists under that name in your release, that the pod's shell is `sh` with `read`, and whether the platform has a named admin besides `default`; use whichever login has GRANT ALL, the same way.
-The audit tables of the example set are `default.krateo_audit`, `_seal`, `_worm`, `_checkpoint` (write `platdb` for `default` on a test). **Which of them a backup holds depends on the audit-worm release that was installed when it was taken** (the table above: the checkpoint table exists from 0.2.0). The tables a backup holds are the keys of `tables` in its `metadata.json`: `aws s3 cp <backup url>/metadata.json - | jq -r '.tables | keys[]'`; steps 3, 4 and 5 name only those.
+The audit tables are `default.krateo_audit`, `_seal`, `_worm` and, with `krateo-audit-worm`'s `checkpoint.enabled: true`, `_checkpoint` (write `platdb` for `default` on a test). **Which of them a backup holds depends on the audit-worm release that was installed when it was taken** (the table above: the checkpoint table exists from 0.2.0 and only with `checkpoint.enabled: true`). The tables a backup holds are the keys of `tables` in its `metadata.json`: `aws s3 cp <backup url>/metadata.json - | jq -r '.tables | keys[]'`; steps 3, 4 and 5 name only those.
 
 1. **Choose the backups and write their URLs down.** The newest chain of a set is the greatest id under `<prefix>/<set>/`, its newest backup the
    greatest id with a `metadata.json`; read its `end_time` (`END`, a UTC time) from that file. `AUDIT=<endpoint>/<bucket>/<prefix>/audit/<chain>/<backup>`, `BILLING=<endpoint>/<bucket>/<prefix>/billing/<chain>/<backup>`,
@@ -500,7 +503,7 @@ The audit tables of the example set are `default.krateo_audit`, `_seal`, `_worm`
 4. **Remove the fresh platform's seals, and only those.** Run the step 3 guard **again, immediately before** this step: it must still print 0, which is what says that `krateo_audit_seal` is the fresh platform's and not the restored one. Then `ch "TRUNCATE TABLE default.krateo_audit_seal"`.
    This deletes seal rows, so what is lost and what is not: the fresh platform's seals only describe its own WORM rows, which **stay** and are sealed again in seal N+1 (step 7); nothing else is touched. If you want a record of them first, `SELECT * FROM default.krateo_audit_seal FORMAT CSV` into a file kept with the incident.
    The seal and the WORM table are one hash chain: the restored seals 1..N and the fresh platform's own seals 1..k cannot both stay (verify reports `tampered`, `sequence`/`linkage`, shown in the suite).
-5. **Restore the audit tables the backup holds** into the owners' tables (the four below, or the three of a backup taken before `krateo-audit-worm` 0.2.0: drop `TABLE default.krateo_audit_checkpoint` from the statement when the backup's `metadata.json` does not list it; naming a table the backup does not hold makes the RESTORE fail), after the guard a third time (the suite checks it before the TRUNCATE and before the restore):
+5. **Restore the audit tables the backup holds** into the owners' tables (the four below, or the three when the signed head isn't on, which is also every backup taken before `krateo-audit-worm` 0.2.0: drop `TABLE default.krateo_audit_checkpoint` from the statement when the backup's `metadata.json` does not list it; naming a table the backup does not hold makes the RESTORE fail), after the guard a third time (the suite checks it before the TRUNCATE and before the restore):
    `ch "RESTORE TABLE default.krateo_audit, TABLE default.krateo_audit_seal, TABLE default.krateo_audit_worm, TABLE default.krateo_audit_checkpoint FROM S3('$AUDIT', $SRC) SETTINGS create_table = 'must-exist', allow_different_table_def = 1, allow_non_empty_tables = 1"`.
    `must-exist` uses the table that is there. `allow_different_table_def = 1` is needed whenever the platform's definition is not identical to the old one (a different TTL, or a Replicated
    engine for a plain backup: without it ClickHouse refuses with "The table has a different definition", measured for both `must-exist` and `if-not-exists`); the **platform's definition is kept**

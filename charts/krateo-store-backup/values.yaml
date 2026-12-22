@@ -114,6 +114,8 @@ image:
     tag: "2.44.2"
   pullPolicy: IfNotPresent
 
+# The time zone every set's schedule is read in (the CronJob's spec.timeZone, an IANA name). Without one the clock of the control plane decides.
+timeZone: Etc/UTC
 concurrencyPolicy: Forbid
 # A backup of a large table takes a long time: the whole run, not one query.
 activeDeadlineSeconds: 21600
