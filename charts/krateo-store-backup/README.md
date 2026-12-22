@@ -65,6 +65,7 @@ sets:
   - name: audit               # lowercase, digits, '-'; at most 32 characters; unique
     databases: [mydb]         # whole databases
     tables: [otherdb.events]  # and/or single tables, database.table. At least one of the two.
+    exceptTables: [mydb.a_dictionary]   # left out of a whole database of `databases` (BACKUP ... EXCEPT TABLES); the database must be in `databases`
     schedule: "0 * * * *"
     mode: incremental         # full (default): every run is a full backup
     fullEvery: 7d             # incremental: a full when the latest full is older than this (m, h or d)
@@ -404,8 +405,16 @@ and the audit tables of the example set (`default.krateo_audit`, `_seal`, `_worm
    engine for a plain backup: without it ClickHouse refuses with "The table has a different definition", measured for both `must-exist` and `if-not-exists`); the **platform's definition is kept**
    (its TTL, its engine). `allow_non_empty_tables = 1` is needed because `krateo_audit` and the WORM table already hold the fresh platform's rows: they are **added**, each once.
    The restore does not run the WORM table's materialized view, so no row is mirrored twice.
-6. **Restore showback:** `ch -q "RESTORE DATABASE showback FROM S3('$BILLING', $SRC) SETTINGS create_table = 'must-exist', allow_different_table_def = 1, allow_non_empty_tables = 1"`. The
-   existing tables and views are used, the rows are added, and the target of a materialized view comes back with its own data (the totals of `usage_by_day` and `usage_records` agree).
+6. **Restore showback, whole.** With showback's Deployment and its writers at 0 (step 2; `cmp-usage-collector` too), first **check that the fresh database holds nothing**:
+   `ch -q "SELECT (SELECT count() FROM showback.showback_records) + (SELECT count() FROM showback.usage_records)"` must print **0**. Anything else means showback is in use or already restored, and the
+   recipe **stops**: the next command destroys the database. Then
+   `ch -q "DROP DATABASE showback SYNC"` and `ch -q "RESTORE DATABASE showback FROM S3('$BILLING', $SRC)"` (no settings). A fresh showback holds only what its start made (its tables, empty, and the chart's prices),
+   so dropping loses nothing, and the restore then brings everything as it was, with no second price list, no half-filled table and no table that must already exist. Measured with showback's real DDL (0.13.3):
+   every table and the total cost equal the backup's, so the materialized views (`mv_usage_to_showback`, `mv_usage_fence_candidates`) did **not** fire on the restore; the price list is the backup's alone;
+   the two refreshable views are scheduled again at once (every 5 minutes) and a refresh changes nothing (their daily tables came back with the backup, and the refresh derives the same numbers); the grants
+   that name the database survive the drop (a grant is by name); a Replicated database drops and restores with its Keeper path (removed by `DROP ... SYNC`, created again by the restore, twice in a row).
+   **The price dictionary is not in the backup** (see the next paragraph); showback's own start creates it. Then start showback: its DDL at start changes nothing.
+   The alternative (restore INTO the existing tables with `allow_non_empty_tables = 1`) leaves **both** prices valid together (measured), which is why this recipe drops.
 7. **Prove the chain, then let it continue**, with the chart's own scripts: `kubectl -n krateo-system create job --from=cronjob/<release>-krateo-audit-worm-verify restore-verify`
    must end `ok` with the old cluster's N seals checked and its head N (the fresh platform's rows wait, unsealed, past the last window). Then `... --from=cronjob/<release>-krateo-audit-worm-seal restore-seal`
    prints `sealed seq=N+1 rows=<the fresh platform's rows>`: sealing continues on the restored chain's last seal, and the verify job is `ok` again with N+1 seals. (`restore-verify` before the seal is `ok`,
@@ -418,10 +427,15 @@ and the audit tables of the example set (`default.krateo_audit`, `_seal`, `_worm
 10. **Compare:** a throwaway restore of that first backup (the section above) has the platform's counts; for the old cluster's rows compare with the `metadata.json` of the backup you restored from (`rows_after` of
     the four tables; `krateo_audit` is that number plus the fresh rows, minus the rows its TTL removed).
 
+**The price dictionary and its password.** showback creates `price_dict` with `SOURCE(CLICKHOUSE(... USER '<user>' PASSWORD '<password>'))`, and ClickHouse writes a dictionary's definition,
+password included and not masked, into the backup's metadata (measured: the object in the bucket carries it). A set that backs up showback therefore names the dictionary in `exceptTables`
+(the example above does: `exceptTables: [showback.price_dict]`), and the suite checks that no object of the backup holds the password. If a backup was made without it, rotate that user's password and delete the old
+chain.
+
 **Shown by the suite, not prevented:** (a) a restore **run twice** adds the backup's rows twice (`allow_non_empty_tables` has no memory): `krateo_audit` and the WORM table are doubled, and `verify.sh` says `tampered`
 (the segments of the seals no longer match). The guard of step 3 is what stops it. There is no cheap way back (not tested): the only clean state is the three audit tables truncated and the recipe run again from step 4, which
 loses the fresh platform's own audit rows since step 5. That is why the guard exists. (b) Step 4 skipped: `verify.sh` says `tampered`. (c) The same happens
-with every `allow_non_empty_tables` restore into a table that already holds the backup's rows. For showback, whose `usage_records` is a ReplacingMergeTree keyed by `record_id` on the platform (the suite's stand-in is a plain MergeTree), a doubled restore should dedupe on merge (read with `FINAL`); not tested.
+with every `allow_non_empty_tables` restore into a table that already holds the backup's rows. For showback step 6 drops first, so it cannot double.
 
 **Not covered:** the evidence-export tables (`krateo_audit_export`, `krateo_audit_export_verify`): they are not in the backup set until the export is on, and what the export does when it finds its own tables restored
 has not been tested; collectors writing during the restore (allowed, not run concurrently); a Replicated database with more than one replica; a platform whose `default` has a different name from the one in
