@@ -161,6 +161,37 @@ def collector_config(relay, kinds, endpoint):
             "service": {"pipelines": pipes}}
 
 
+def audit_table_matches_fixture(port):
+    """The table the REAL exporter (clickhouse/audit, create_schema) created is the one tests/fixtures/krateo_audit.sql describes, indexes included.
+
+    The fixture is what the other docker suites build krateo_audit from, and frontend's audit page needs the text index idx_log_attr_key on
+    mapKeys(LogAttributes); neither is true if the exporter's own DDL drifts (an upstream exporter upgrade). The fixture is created in a scratch
+    database of the same server and the two are compared column by column (name, type, codec), index by index (name, type, expression,
+    granularity) and by partition key, sorting key and primary key. The engine's TTL and settings are printed, not compared."""
+    ddl = (ROOT / "tests/fixtures/krateo_audit.sql").read_text()
+    chusers.ch(port, "CREATE DATABASE IF NOT EXISTS fixture_cmp")
+    ok, out = chusers.ch(port, ddl, database="fixture_cmp")
+    if not check(ok, f"the fixture tests/fixtures/krateo_audit.sql creates its table in a scratch database ({'ok' if ok else out})"):
+        return
+    q = {
+        "columns": "SELECT name, type, compression_codec FROM system.columns WHERE database = '{db}' AND table = 'krateo_audit' ORDER BY position FORMAT TSV",
+        "indexes": "SELECT name, type_full, expr, granularity FROM system.data_skipping_indices WHERE database = '{db}' AND table = 'krateo_audit' ORDER BY name FORMAT TSV",
+        "keys": "SELECT partition_key, sorting_key, primary_key FROM system.tables WHERE database = '{db}' AND name = 'krateo_audit' FORMAT TSV",
+    }
+    for what, sql in q.items():
+        _, real = chusers.ch(port, sql.format(db="default"))
+        _, fix = chusers.ch(port, sql.format(db="fixture_cmp"))
+        check(bool(real) and real == fix, f"krateo_audit {what}: the table the real exporter created equals the fixture's"
+              + ("" if real == fix else f"\n  exporter: {real!r}\n  fixture:  {fix!r}"))
+    _, real_idx = chusers.ch(port, q["indexes"].format(db="default"))
+    check("idx_log_attr_key" in real_idx and "mapKeys(LogAttributes)" in real_idx,
+          "krateo_audit has the text index idx_log_attr_key on mapKeys(LogAttributes), which frontend's audit page needs (tell them before it changes)")
+    for db in ("default", "fixture_cmp"):
+        _, eng = chusers.ch(port, f"SELECT engine_full FROM system.tables WHERE database = '{db}' AND name = 'krateo_audit' FORMAT TSV")
+        print(f"INFO krateo_audit engine ({db}): {eng[:300]}", flush=True)
+    chusers.ch(port, "DROP DATABASE IF EXISTS fixture_cmp")
+
+
 def a(k, v):
     return {"key": k, "value": {"stringValue": v}}
 
@@ -326,6 +357,8 @@ def main():
             check(all(v >= 1 for v in got.values()), f"{chart}: the rows arrive in ClickHouse with the generated login ({', '.join(f'{TABLES[k][0]}={v}' for k, v in got.items())})")
             if not all(v >= 1 for v in got.values()):
                 print(logs_of(cname)[-1500:].replace(env["CH_PASSWORD"], "<password>"))
+            if "audit" in kinds and all(v >= 1 for v in got.values()):
+                audit_table_matches_fixture(port)
 
             # CONTROLS: a published password, and a wrong generated one: the same collector writes nothing and says the login failed.
             for label, bad in (("a published default password", pub), ("a wrong generated password", secrets.token_urlsafe(24))):
