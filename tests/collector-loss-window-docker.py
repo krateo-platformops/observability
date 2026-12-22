@@ -26,7 +26,7 @@ import yaml
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
 CH_IMAGE = "clickhouse/clickhouse-server:26.10.3.7"
 fails = 0
-T0 = int(time.time())
+T_ZERO = int(time.time())
 
 
 def check(cond, msg):
@@ -67,7 +67,7 @@ def put(ch, metric, pod, reason, start_h, from_h, to_h, value, exporter="clickho
     n = int(round((from_h - to_h) * 6)) + 1
     # one StartTimeUnix per series, fixed for the whole run: now64() would differ between two puts of the same series
     q(ch, f"INSERT INTO otel_metrics_sum SELECT map('k8s.pod.name','{pod}'), 'otelcol', map('reason','{reason}','exporter','{exporter}','receiver','{receiver}'), "
-          f"toDateTime64({T0 - int(start_h * 3600)}, 9), now64(9) - toIntervalSecond({int(from_h * 3600)} - number * 600), '{metric}', {value} FROM numbers({n})")
+          f"toDateTime64({T_ZERO - int(start_h * 3600)}, 9), now64(9) - toIntervalSecond({int(from_h * 3600)} - number * 600), '{metric}', {value} FROM numbers({n})")
 
 
 def red(ch, metric, where, threshold):
