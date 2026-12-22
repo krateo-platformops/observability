@@ -109,14 +109,14 @@ def readme_sql(tag):
 
 
 def seed_open_rows(srv, hour0):
-    """Three tenants with an OPEN row each, as a backup holds them: ta, whose external feed last saw it 47.5 h before hour0 + 0 (so the outage starts there); tb, no feed row at all;
-    tc, a feed of another kind only. Inserted as the program itself would have written them."""
+    """Two tenants with an OPEN row each, as a backup holds them: ta, whose external feed last saw it 47.5 h before the hour (so the outage starts there), and tb, with no feed
+    row at all (never billed). Feed 'external' is the watermark of every row of resource_revisions (derive.go), so no other kind of feed is seeded."""
     def rev(tenant, comp, res):
         return (f"INSERT INTO showback.resource_revisions (tenant, org, composition_id, resource_id, type, blueprint, blueprint_version, metric, attributes, quantity, unit, started_at, ended_at, ended_estimated, revision_start, source) "
                 f"VALUES ('{tenant}', 'o', '{comp}', '{res}', 'managed-resource', 'bp', '', 'cpu', map(), 1, 'core-h', toDateTime64('{hour0}', 3, 'UTC') - INTERVAL 60 HOUR, NULL, 0, toDateTime64('{hour0}', 3, 'UTC') - INTERVAL 60 HOUR, 'external')")
-    for t in ("ta", "tb", "tc"):
+    for t in ("ta", "tb"):
         srv.ok(rev(t, "c1", "r-" + t))
-    for feed, tenant in (("external", "ta"), ("compute", "tc")):
+    for feed, tenant in (("external", "ta"),):
         srv.ok("INSERT INTO showback.feed_state (feed, tenant, last_observed_at, last_window_end, status, detail, first_seen_at) VALUES "
                f"('{feed}', '{tenant}', toDateTime64('{hour0}', 3, 'UTC') - INTERVAL 47 HOUR - INTERVAL 30 MINUTE, toDateTime64('{hour0}', 3, 'UTC') - INTERVAL 47 HOUR - INTERVAL 30 MINUTE, 'ok', '', toDateTime64('{hour0}', 3, 'UTC') - INTERVAL 60 HOUR)")
 
@@ -503,7 +503,7 @@ try:
         done, o = restore_showback(X, S("billing"))
         ok(done, f"{label}: the 0.13.3 backup is restored whole", o)
         rc, got = X.stdin_q(OPEN)
-        ok(rc == 0 and got.split() == ["ta", "1", "tb", "1", "tc", "1"], f"{label}: the README's check shows one open row for each of the three tenants before anything is done", (rc, got))
+        ok(rc == 0 and got.split() == ["ta", "1", "tb", "1"], f"{label}: the README's check shows one open row for each of the two tenants before anything is done", (rc, got))
         if step:
             rc, o = X.stdin_q(STEP)
             ok(rc == 0, f"{label}: the README's step runs", o)
@@ -513,14 +513,14 @@ try:
             rc, o = X.stdin_q(STEP)
             ok(rc == 0 and X.n("showback.resource_revisions") == phys, f"{label}: the step run a second time writes nothing (safe to run twice)", (rc, o, phys, X.n("showback.resource_revisions")))
             marks = X.ok(f"SELECT arraySort(groupArray(concat(tenant, ':', source, ':', toString(ended_estimated)))) FROM {LATEST}")
-            ok(marks == "['ta:restore-close:1','tb:restore-close:1','tc:restore-close:1']", f"{label}: every closed row is marked ended_estimated = 1 and source = 'restore-close'", marks)
+            ok(marks == "['ta:restore-close:1','tb:restore-close:1']", f"{label}: every closed row is marked ended_estimated = 1 and source = 'restore-close'", marks)
             ended = X.ok(f"SELECT groupArray(concat(tenant, '=', toString(ended_at = revision_start))) FROM {LATEST}")
-            print(f"INFO  {label}: ended at the row's own start? {ended} (ta has an external feed row; tb has none, tc only a feed of another kind)", flush=True)
+            print(f"INFO  {label}: ended at the row's own start? {ended} (ta has an external feed row; tb has none)", flush=True)
             ta_end = X.ok(f"SELECT toString(ended_at) FROM {LATEST} WHERE tenant = 'ta'")
             want = X.ok(f"SELECT toString({HOUR0} - INTERVAL 47 HOUR - INTERVAL 30 MINUTE)")
             ok(ta_end == want, f"{label}: ta is ended at the time its feed last saw it, not at the end of the backup and not now", (ta_end, want))
         # the tenants' feeds report again (the new cluster's first poll), then the real program derives
-        for tenant in ("ta", "tb", "tc"):
+        for tenant in ("ta", "tb"):
             X.ok("INSERT INTO showback.feed_state (feed, tenant, last_observed_at, last_window_end, status, detail, first_seen_at) VALUES "
                  f"('external', '{tenant}', now(), now(), 'ok', '', now() - INTERVAL 1 HOUR)")
         showback_derive(X, "0.15.0")
@@ -528,11 +528,11 @@ try:
         ta_total = X.ok("SELECT toString(round(sum(quantity), 4)) FROM showback.usage_records FINAL WHERE source = 'ledger' AND tenant = 'ta'")
         return X, after, ta_total
     X, after, ta_total = open_case("6d with the step", True)
-    ok(after == "[]", "6d with the step: no usage for the time of the outage (no ledger row from 47 hours before the backup on, for any of the three tenants)", after)
+    ok(after == "[]", "6d with the step: no usage for the time of the outage (no ledger row from 47 hours before the backup on, for either tenant)", after)
     ok(ta_total == "12.5", "6d with the step: ta's total is the 12 hours before its last report plus the half hour up to it, as if the outage never happened", ta_total)
     lab.sh("docker", "rm", "-f", "-v", X.name)
     X, after, ta_total = open_case("6d CONTROL without the step", False)
-    ok(all(t + ":" in after for t in ("ta", "tb", "tc")), "6d CONTROL without the step: usage for the outage APPEARS for every tenant, so the test above is not blind", after)
+    ok(all(t + ":" in after for t in ("ta", "tb")), "6d CONTROL without the step: usage for the outage APPEARS for both tenants, so the test above is not blind", after)
     lab.sh("docker", "rm", "-f", "-v", X.name)
     # Keeper paths: a Replicated showback database drops and restores with its path
     rw_key, rw_secret, _ = L.make_user("rw", ["s3:ListBucket", "s3:GetBucketLocation", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"])

@@ -466,7 +466,7 @@ INSERT INTO showback.resource_revisions (tenant, org, composition_id, resource_i
 ```
    Each statement is sent as `ch "<the statement>"`. **What it costs, measured by its author:** (1) usage between the feed's last complete report and the end of the backup is not billed (about 70 s with a healthy feed); (2) a resource outside the cluster that really kept running is not billed from the end until the new cluster's
    first report, and not twice either: nothing connects the old and the new cluster, so list such resources by hand; (3) the last partial hour before the backup is missing unless that hour is remetered. A later remeter does not bring the outage back.
-   A tenant with no `external` feed row, or only a feed of another kind, is ended at its own `revision_start` (an empty row). The suite shows this, and shows usage for the outage appearing when the step is left out.
+   Feed 'external' is the watermark of every row in this table (see derive.go); compositions included. A tenant without that entry was never billed, so ending its rows at their own `revision_start` (an empty row) is right. The suite shows this, and shows usage for the outage appearing when the step is left out.
    e. Then start showback: its DDL at start changes nothing.
 7. **Prove the chain, then let it continue**, with the chart's own scripts: `kubectl -n krateo-system create job --from=cronjob/<release>-krateo-audit-worm-verify restore-verify`
    must end `ok` with the old cluster's N seals checked and its head N (the fresh platform's rows wait, unsealed, past the last window). Then `... --from=cronjob/<release>-krateo-audit-worm-seal restore-seal`
