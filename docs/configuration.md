@@ -156,6 +156,11 @@ top-level `global` propagates into clickstack and all its subcharts
   the Secret at start) and happens once; an operator who sees a new ReplicaSet minutes after an install is seeing exactly this. The fingerprint is read when the collector chart is rendered, so a rotation by this chart reaches the
   pods at the collector chart's next reconcile; until then the old pods keep the old login, and the manual `rollout restart` above is
   the way to do it at once. `tests/collector-child-pss-kind.py` proves the annotation, a reconcile that changes nothing, and a roll on a changed password.
+  **Measured on a live cluster** (core-provider 2.13.182, collector charts 0.1.57 / 0.3.33 / 0.1.26): with the Secret missing the chart renders and the annotation is `unset`, no error;
+  when the Secret appears later each collector gets its fingerprint and ONE restart within about a minute, then it is stable; a changed password gives one restart within about a minute;
+  with the Secret there from the start there is no extra restart. core-provider derives `get`, `list` and `watch` on exactly that one Secret for the render (from which version is not known; 2.13.182
+  is the one tested). **Whoever renders with a restricted login of their own needs `get` on `otel-clickhouse-credentials`** (with `list` and `watch` as core-provider has them): without the right the
+  render stops with exit code 1, and there is no `unset` either, because `unset` is only the answer to a lookup that finds nothing, not to one that is refused.
 - **The `default` switch** (`0.1.68`): `global.clickhouseDefaultUser.closed`, `false` until `0.1.111`, **`true` from `0.1.112`**. OPEN
   (`false`): `default` as it has been, any host, all privileges, and it asks for no password (its hash is
   that of the empty string, so a client that sends a non-empty password is refused, 516). CLOSED (`true`):
