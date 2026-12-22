@@ -52,7 +52,11 @@ data:
         sealed_at      DateTime64(9)
     )
     ENGINE = MergeTree
-    ORDER BY seal_seq;
+    ORDER BY seal_seq
+    -- A seal's number is read and then inserted, so two sealers at once would write two seals with one number. seal.sh inserts each
+    -- seal with the token 'seal-<number>', and with this window the server drops the second insert of one token. Without the
+    -- setting seal.sh refuses to seal.
+    SETTINGS non_replicated_deduplication_window = 1000;
 
   # The whole chain in one statement. It used to be two clickhouse-client processes per seal,
   # about 0.45s a seal at the Job's CPU limit, which passed activeDeadlineSeconds at 264 seals:
@@ -359,6 +363,27 @@ data:
     HAD_MV=$(has {{ .Values.wormTable }}_mv)
     ensure_schema
 
+    # Sealing is decided by the server: each seal is inserted with a token of its number, and a second insert of one token is dropped
+    # (non_replicated_deduplication_window on the seal table). A table without the window (made by an earlier release) gets it here when
+    # this user may alter it; when not, nothing is sealed, because a second sealer at once would write a second seal with the same
+    # number and the chain could never recompute again.
+    dedup_window() {
+      CHQ -q "SELECT toUInt64OrZero(extract(engine_full, 'non_replicated_deduplication_window = ([0-9]+)')) FROM system.tables WHERE database = currentDatabase() AND name = '{{ .Values.sealTable }}'"
+    }
+    DEDUP=$(dedup_window) || DEDUP=""
+    case "$DEDUP" in ''|*[!0-9]*) DEDUP=0 ;; esac
+    if [ "$DEDUP" = "0" ]; then
+      CHQ -q "ALTER TABLE {{ .Values.sealTable }} MODIFY SETTING non_replicated_deduplication_window = 1000" >/dev/null 2>&1 || true
+      DEDUP=$(dedup_window) || DEDUP=""
+      case "$DEDUP" in ''|*[!0-9]*) DEDUP=0 ;; esac
+    fi
+    if [ "$DEDUP" = "0" ]; then
+      echo "seal table {{ .Values.sealTable }} has no non_replicated_deduplication_window and this user may not set it: nothing is sealed, so two sealers at once cannot write two seals with one number" >&2
+      emit krateo-audit-sealer seal_unsafe ERROR 17 "audit seal refused: the seal table has no deduplication window" ""
+      set_status seal fail seal_unsafe "the seal table has no deduplication window"
+      exit 1
+    fi
+
     SEALED_SEQ=0
     GENESIS=$(CHQ -q "SELECT lower(hex(SHA256('krateo-audit-genesis')))")
     PREV_SEQ=$(CHQ -q "SELECT ifNull(max(seal_seq),0) FROM {{ .Values.sealTable }}")
@@ -391,11 +416,26 @@ data:
       CNT=$(CHQ -q "SELECT count() FROM {{ .Values.wormTable }} WHERE ingested_at > '$PREV_END' AND ingested_at <= '$WM'")
       SEG=$(CHQ -q "SELECT lower(hex(SHA256(arrayStringConcat(arraySort(groupArray(row_hash)), '')))) FROM {{ .Values.wormTable }} WHERE ingested_at > '$PREV_END' AND ingested_at <= '$WM'")
       SEAL=$(CHQ -q "SELECT lower(hex(SHA256(concat('$SEG','$PREV_HASH'))))")
-      CHQ -q "INSERT INTO {{ .Values.sealTable }} (seal_seq,window_start,window_end,row_count,segment_hash,prev_seal_hash,seal_hash,sealed_at) VALUES ($NEXT,'$PREV_END','$WM',$CNT,'$SEG','$PREV_HASH','$SEAL',now64(9))"
-      echo "sealed seq=$NEXT rows=$CNT window_end=$WM"
-      SEALED_SEQ=$NEXT
-      # a time-stamped witness of the seal in the telemetry pipeline, before any checkpoint exists
-      EVENT=krateo.audit.seal emit krateo-audit-sealer ok INFO 9 "audit seal written" ",'krateo.audit.seal_seq','$NEXT','krateo.audit.seal_hash','$SEAL','krateo.audit.row_count','$CNT'"
+      CHQ --insert_deduplicate=1 --insert_deduplication_token="seal-$NEXT" -q "INSERT INTO {{ .Values.sealTable }} (seal_seq,window_start,window_end,row_count,segment_hash,prev_seal_hash,seal_hash,sealed_at) VALUES ($NEXT,'$PREV_END','$WM',$CNT,'$SEG','$PREV_HASH','$SEAL',now64(9))"
+      # The server drops the insert when another sealer wrote this number first. Read the number back: the seal is mine only if the row is.
+      HAVE=$(CHQ -q "SELECT count(), countIf(seal_hash = '$SEAL') FROM {{ .Values.sealTable }} WHERE seal_seq = $NEXT") || HAVE=""
+      case "$HAVE" in
+        "1	1")
+          echo "sealed seq=$NEXT rows=$CNT window_end=$WM"
+          SEALED_SEQ=$NEXT
+          # a time-stamped witness of the seal in the telemetry pipeline, before any checkpoint exists
+          EVENT=krateo.audit.seal emit krateo-audit-sealer ok INFO 9 "audit seal written" ",'krateo.audit.seal_seq','$NEXT','krateo.audit.seal_hash','$SEAL','krateo.audit.row_count','$CNT'" ;;
+        "1	0")
+          # another sealer was first: its seal stands, this run writes, signs and anchors nothing
+          echo "seal $NEXT was written by another sealer at the same time; nothing written by this run"
+          emit krateo-audit-sealer seal_race WARN 13 "audit seal $NEXT was written by another sealer at the same time; this run wrote nothing" ",'krateo.audit.seal_seq','$NEXT'"
+          exit 0 ;;
+        *)
+          echo "seal $NEXT read back as (count, mine) = ($HAVE): refusing to go on" >&2
+          emit krateo-audit-sealer seal_not_unique ERROR 17 "audit seal $NEXT is not exactly one row after the insert" ",'krateo.audit.seal_seq','$NEXT'"
+          set_status seal fail seal_not_unique "seal $NEXT is not one row after the insert"
+          exit 1 ;;
+      esac
     else
       echo "not sealing: watermark $WM has not passed the last window_end $PREV_END"
     fi
