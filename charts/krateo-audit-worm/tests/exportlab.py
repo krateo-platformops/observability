@@ -116,11 +116,14 @@ class Result:
 
 
 class Lab:
-    def __init__(self, tz="UTC"):
+    def __init__(self, tz="UTC", dash=False):
         tag = uuid.uuid4().hex[:8]
+        self.dash = dash  # the store users' secrets and the two database users' passwords start with "-", as a generated one may
         self.net, self.srv, self.s3 = f"ax-{tag}", f"ax-ch-{tag}", f"ax-s3-{tag}"
-        self.root_key, self.root_secret = "r" + secrets.token_hex(6), secrets.token_urlsafe(24)
+        self.root_key, self.root_secret = "r" + secrets.token_hex(6), "s" + secrets.token_urlsafe(24)  # a fixed first character: one in 64 of the bare value starts with "-", which `mc alias set` takes for an option
         self.admin_pw, self.exporter_pw, self.verifier_pw = secrets.token_hex(12), secrets.token_hex(12), secrets.token_hex(12)
+        if dash:
+            self.exporter_pw, self.verifier_pw = "-" + self.exporter_pw, "-" + self.verifier_pw
         self.tz = tz
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="ax-lab-"))
         self.tmp.chmod(0o755)
@@ -168,7 +171,7 @@ class Lab:
         self.ch("CREATE TABLE krateo_audit (Timestamp DateTime64(9), TraceId String, SpanId String, SeverityText LowCardinality(String),"
                 " ServiceName LowCardinality(String), Body String, ResourceAttributes Map(LowCardinality(String), String),"
                 " LogAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY Timestamp")
-        r = sh("docker", "exec", "-i", self.srv, "clickhouse-client", "--user", "admin", "--password", self.admin_pw, "--multiquery", input=schema, check=False)
+        r = sh("docker", "exec", "-i", self.srv, "clickhouse-client", "--user", "admin", f"--password={self.admin_pw}", "--multiquery", input=schema, check=False)
         if r.returncode != 0:
             raise RuntimeError("schema.sql: " + r.stderr[-400:])
         m = re.search(r"SHA256\((concat\(.*?\))\)\)\) AS row_hash", schema, re.S)
@@ -281,7 +284,7 @@ class Lab:
     # -- ClickHouse -----------------------------------------------------------------------------------------------------------
     def ch(self, q, user="admin", pw=None, check=True):
         pw = pw or {"admin": self.admin_pw, "audit_exporter": self.exporter_pw, "audit_export_verifier": self.verifier_pw}[user]
-        r = sh("docker", "exec", self.srv, "clickhouse-client", "--user", user, "--password", pw, "-q", q, check=False)
+        r = sh("docker", "exec", self.srv, "clickhouse-client", "--user", user, f"--password={pw}", "-q", q, check=False)
         if r.returncode != 0:
             if check:
                 raise RuntimeError(f"clickhouse: {r.stderr[-500:]}")
@@ -374,9 +377,9 @@ class Lab:
         pol = {"Version": "2012-10-17", "Statement": stmts}
         pname = name + uuid.uuid4().hex[:6]
         (self.tmp / f"{pname}.json").write_text(json.dumps(pol))
-        key, secret = "u" + secrets.token_hex(6), "s" + secrets.token_hex(16)
+        key, secret = "u" + secrets.token_hex(6), ("-" if self.dash else "") + "s" + secrets.token_hex(16)
         self.mc("admin", "policy", "create", "l", pname, f"/host/{pname}.json")
-        self.mc("admin", "user", "add", "l", key, secret)
+        self.mc("admin", "user", "add", "l", "--", key, secret) if self.dash else self.mc("admin", "user", "add", "l", key, secret)
         self.mc("admin", "policy", "attach", "l", pname, "--user", key)
         return key, secret, pol
 

@@ -1353,8 +1353,9 @@ def main():
     ap.add_argument("--only", default="")
     ap.add_argument("--mutant", default="")
     ap.add_argument("--tz", default="UTC")
+    ap.add_argument("--dash", action="store_true", help="store secrets and database passwords that start with a dash")
     a = ap.parse_args()
-    lab, chk = Lab(tz=a.tz), Checks()
+    lab, chk = Lab(tz=a.tz, dash=a.dash), Checks()
     try:
         lab.start()
         if a.mutant:
