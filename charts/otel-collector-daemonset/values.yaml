@@ -261,6 +261,101 @@ opentelemetry-collector:
     exportCollector:
       endpoint: ""
       auditEndpoint: ""
+    # ADDRESS MINIMISATION (0.1.59). This chart's own key, like krateoGateway: templates/_collector-config.tpl reads it and takes it
+    # out of the config. A visitor's address is personal data, so a PUBLIC address in the gateway's ordinary log rows and lines
+    # (client.address, src.addr, raw_peer_address, verified_client_address, source_xff, and `src.addr=<address>` in free text, port
+    # dropped) is written as the network it belongs to: IPv4 /24 (203.0.113.0/24), IPv6 /48 (2001:db8:1::/48). An internal address
+    # (internalRanges) stays whole; an IPv4-mapped IPv6 address counts as IPv4. An address that cannot be shortened with certainty is
+    # written as 0.0.0.0/0 (IPv4-looking) or ::/0: an address was here that could not be shortened with certainty.
+    # DEFAULT ON. A changed default: see "Before you upgrade" in docs/configuration.md, with the way back (enabled: false).
+    #   enabled           the ordinary rows and lines (transform/address-minimise-log, pipelines logs and logs/gateway).
+    #   ipv4Prefix        8, 16 or 24; ipv6Prefix 16, 32, 48 or 64 (other values fail the render: an address is cut on an octet
+    #                     or group boundary, because OTTL has no arithmetic to do it anywhere else).
+    #   textKeys          the KEYS that name an address in free text (a console line, an error line, a JSON line), recognised as
+    #                     key=address, key="address" and "key":"address" (a port after an IPv4 or a bracketed IPv6 address is dropped).
+    #                     A key is matched as lower-case text starting at a boundary (myipAddress= is not ipAddress=). Letters, digits,
+    #                     dot, underscore and hyphen only; anything else fails the render. Each key costs one more text search per line.
+    #   internalRanges    kept whole. In an attribute field (IsInCIDR) every CIDR is honoured; in free text only what a regular
+    #                     expression can say: any IPv4 range, ::1/128 and IPv6 ranges of 16 bits or fewer whose first group has four
+    #                     hex digits (fc00::/7, fe80::/10). Another IPv6 range is NOT an error: in free text its addresses are
+    #                     simply shortened too (the safe side).
+    addressMinimisation:
+      enabled: true
+      ipv4Prefix: 24
+      ipv6Prefix: 48
+      textKeys:
+        - src.addr
+        - client.address
+      internalRanges:
+        - 10.0.0.0/8
+        - 172.16.0.0/12
+        - 192.168.0.0/16
+        - 100.64.0.0/10
+        - 127.0.0.0/8
+        - 169.254.0.0/16
+        - ::1/128
+        - fc00::/7
+        - fe80::/10
+      # THE TRACES (transform/address-minimise-trace, in the traces pipeline right after `transform`, on span, resource and span event
+      # attributes): the tracing library sets client.address on every server span from the FIRST X-Forwarded-For value, so a visitor's address
+      # would stand in otel_traces. The keys below are shortened exactly like the ordinary logs, with NO exact exception (exact addresses exist
+      # only in the audit trail). On a span only when its kind is SERVER or CONSUMER, or it is a gateway span: the peer keys of a CLIENT span
+      # name the server that was called. span_metrics uses none of these keys as a dimension (http.route, http.response.status_code,
+      # krateo.sli.error, krateo.navigation.type, krateo.page.incomplete).
+      traces:
+        enabled: true
+        keys:
+          - client.address
+          - network.peer.address
+          - source.address
+          - http.client_ip
+          - net.peer.ip
+          - net.sock.peer.addr
+          - src.addr
+          - source_xff
+      # THE AUDIT RECORDS (every writer, in logs/audit and logs/gateway-audit, and so in the export copy): the exact client address
+      # (krateo.request.client_address, and the source_ips entries as they are) is kept for three conditions only, all on the projected
+      # record: (1) krateo.audit.outcome = denied (the old field `outcome` is not read; a refusal is often a second record beside an intent:
+      # the intent has no outcome=denied and loses the address, the result keeps it); (2) krateo.action is in exactAddress.actions, by exact
+      # name; (3) an entry of exactAddress.resources matches. Any other record loses krateo.request.client_address (removed, not shortened) and
+      # has the public entries of source_ips written as a network (internal ones whole). Runs after the projection, right before batch.
+      audit:
+        enabled: true
+        exactAddress:
+          actions:
+            - authn.login.basic
+            - authn.login.ldap
+            - authn.login.oidc
+            - authn.login.oauth
+            - authn.login.serviceaccount
+            - authn.stepup.oidc
+            - pam.request
+            - pam.stream
+            - pam.replay
+            - membership.join
+            - membership.leave
+            - grant.exchange
+            # an identity provider's own events (audit 0.27.0): sign-in and sign-out, an account's credential or profile changes, the
+            # administrator's changes of users, groups and clients. They keep the exact address by decision.
+            - idp.signin
+            - idp.signout
+            - idp.account.credential_set
+            - idp.account.credential_removed
+            - idp.account.reset_requested
+            - idp.account.email_changed
+            - idp.account.email_verified
+            - idp.account.profile_changed
+            - idp.account.setup_link_used
+            - idp.admin.create
+            - idp.admin.update
+            - idp.admin.delete
+            - idp.admin.action
+          # Entries {group, resource, subresource (optional), namespace (optional), verbs: [...]}, compared with krateo.audit.object_ref.api_group,
+          # .resource, .subresource, k8s.namespace.name (an exact name; missing = any namespace; a record without one never matches an entry
+          # that names one) and krateo.audit.verb. The core group is "" and matches a record whose api_group is missing or empty; an entry
+          # without a subresource matches only records without one. An entry without verbs, or with a wildcard anywhere, FAILS the render
+          # (nobody releases everything by mistake). krateo.audit.dry_run = true never counts. Empty by default; the installer sets entries.
+          resources: []
     # Receivers that listen: otlp only (upstream's default, deep-merged in), on ports otlp and
     # otlp-http above. A receiver added here that listens needs its port enabled there.
     receivers:
@@ -1029,6 +1124,10 @@ opentelemetry-collector:
       # own wording:
       #   user.name            the outermost actor: act.sub on a delegated token, else `user` (sub)
       #   user.roles           `team` split on ","
+      #                        KNOWN LIMIT: the gateway writes the caller's groups as text joined with commas, and a group's name may
+      #                        itself contain a comma. Such a group appears as two or more entries, one of which can look like a role
+      #                        the caller doesn't have. The access decision isn't affected (it reads the credential's own list), nor are
+      #                        records of other writers. A gateway version with a proper list follows; the collector then reads that.
       #   actor_class          `principal`, only one of human|agent|controller|service
       #   on_behalf_of.user.name / delegation   only on a delegated token (act present): the
       #                        subject, and the chain outermost first ending with the subject, each
@@ -1046,7 +1145,7 @@ opentelemetry-collector:
       #   server.address       `backend_host`, the matched route's CONFIGURED target (agentgateway-
       #                        policies >= 0.2.28), on every hop, so a refused hop names what it would
       #                        have reached and one route names one target; else the dialed `endpoint`
-      #   source_ips           x-forwarded-for entries, then the TCP peer (src.addr without port)
+      #   source_ips           x-forwarded-for entries, then the TCP peer (raw_peer_address when the line has it, else src.addr; without port)
       #   user_agent.original  cut at 1024 bytes + "...TRUNCATED"
       #   session.id           <- baggage_session, only if of format session_id (^[A-Za-z0-9._-]{1,128}$)
       #   gateway.route / gateway.mcp_tool / asserted.agent_host   route / tool / agent
@@ -1122,6 +1221,12 @@ opentelemetry-collector:
               - 'set(attributes["server.address"], attributes["backend_host"]) where attributes["backend_host"] != nil and attributes["backend_host"] != ""'
               - 'set(attributes["server.address"], attributes["endpoint"]) where attributes["server.address"] == nil and attributes["endpoint"] != nil and attributes["endpoint"] != ""'
               - 'set(cache["peer"], attributes["src.addr"]) where attributes["src.addr"] != nil'
+              # The last entry of source_ips must be the real TCP peer (the audit library's definition). Behind PROXY protocol src.addr
+              # is the VISITOR's address, or an invented one, so a line that carries the peer in its own field (`raw_peer_address`: one bare address, no port,
+              # present on every row while the gateway speaks PROXY protocol, missing when it does not) uses it, and src.addr is then not read at all. A line without the field
+              # (or with an empty one) takes src.addr as before. `verified_client_address` is never read: krateo.request.client_address
+              # is not written, and keep_keys below drops the field, like raw_peer_address, client.address and src.addr themselves.
+              - 'set(cache["peer"], attributes["raw_peer_address"]) where attributes["raw_peer_address"] != nil and attributes["raw_peer_address"] != ""'
               # The peer without its port: [v6]:port and v4:port lose the port, a bare address (what
               # agentgateway >= 1.6 sends as client.address, v4 or v6) is left whole. Stripping
               # ":[0-9]+$" unconditionally would cut a bare v6 address (fd00::5 -> fd00:).

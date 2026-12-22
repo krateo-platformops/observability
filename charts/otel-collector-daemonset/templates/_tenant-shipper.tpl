@@ -146,6 +146,7 @@ What is new here, and the reason each line exists:
 {{- $statements := ((($host.processors).transform).log_statements) }}
 {{- $batch := (($host.processors).batch) }}
 {{- $limiter := (($host.processors).memory_limiter) }}
+{{- $am := $host.addressMinimisation | default dict }}
 {{- if not (and $operators $statements $batch $limiter) }}
 {{- fail "tenantShipper reads the filelog operators, the transform log_statements, batch and memory_limiter from opentelemetry-collector.config, and one of them is missing there." }}
 {{- end -}}
@@ -198,6 +199,13 @@ processors:
     error_mode: ignore
     log_statements:
       {{- toYaml $statements | nindent 6 }}
+{{- if $am.enabled }}
+  {{- /* A visitor's public address in a child pod's line (the gateway's own error lines have this shape) is stored as its network, like on the node agent (0.1.59): the same statements, from the same definition. */}}
+  transform/address-minimise:
+    error_mode: ignore
+    log_statements:
+      {{- include "otel-collector-daemonset.addr.logGroups" (dict "cfg" $am) | fromYamlArray | toYaml | nindent 6 }}
+{{- end }}
   transform/tenant-names:
     error_mode: ignore
     log_statements:
@@ -245,6 +253,9 @@ service:
         - k8sattributes/tenant
         - filter/unmapped
         - transform
+{{- if $am.enabled }}
+        - transform/address-minimise
+{{- end }}
         - transform/tenant-names
         - batch
       exporters:

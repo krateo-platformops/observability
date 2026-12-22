@@ -247,6 +247,17 @@
       "type": "object",
       "additionalProperties": true
     },
+    "auditNamespaceSince": {
+      "type": "object",
+      "description": "A tenant sees audit records and events from the creation of its namespace onwards (sse-proxy 1.10.0). This map gives named namespaces another start: namespace name to a UTC time to the second, for example tenant-a: 2026-12-01T00:00:00Z. For a restored cluster or an exception. Never read from the namespace object. The entry applies to the name, whatever the namespace's creation time; remove it when the namespace is deleted. Default empty.",
+      "propertyNames": {
+        "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+      }
+    },
     "auditScoping": {
       "type": "object",
       "additionalProperties": false,

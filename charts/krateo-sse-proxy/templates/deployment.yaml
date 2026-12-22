@@ -133,6 +133,21 @@ spec:
             - name: AUDIT_SCOPING_APIGROUP
               value: {{ .Values.auditScoping.apiGroup | quote }}
             {{- end }}
+            {{- /* A tenant sees audit records and events from the creation of its namespace onwards;
+                   this gives named namespaces another start. Refused here, as the proxy refuses it at
+                   start, when a key is not a namespace name or a value is not a UTC time to the second. */}}
+            {{- with .Values.auditNamespaceSince }}
+            {{- range $ns, $at := . }}
+            {{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" (toString $ns)) }}
+            {{- fail (printf "auditNamespaceSince: %q is not a namespace name" (toString $ns)) }}
+            {{- end }}
+            {{- if not (regexMatch "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" (toString $at)) }}
+            {{- fail (printf "auditNamespaceSince: the time for %q must look like 2026-12-01T00:00:00Z, got %q" (toString $ns) (toString $at)) }}
+            {{- end }}
+            {{- end }}
+            - name: NAMESPACE_SINCE
+              value: {{ . | toJson | quote }}
+            {{- end }}
           {{- end }}
           # Lenient liveness tolerance (org standard): the Kubernetes defaults
           # (timeoutSeconds: 1, failureThreshold: 3) kill HEALTHY pods under CPU

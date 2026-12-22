@@ -394,4 +394,18 @@ def undo_url_masking(relay, statements=True, controller_job=True):
             for key in ("log_statements", "trace_statements"):
                 for block in tr.get(key) or []:
                     block["statements"] = [x for x in block.get("statements", []) if "<REDACTED>" not in x]
+    return undo_address_minimisation(cfg)
+
+
+def undo_address_minimisation(relay):
+    """0.1.59: the processors that shorten a visitor's address (and their place in the pipelines), and the gateway audit's
+    preference for raw_peer_address, are the declared change of that release. Undone; nothing else is touched."""
+    cfg = copy.deepcopy(relay)
+    procs = cfg.get("processors") or {}
+    for name in [n for n in procs if n.startswith("transform/address-minimise")]:
+        del procs[name]
+    for pipe in ((cfg.get("service") or {}).get("pipelines") or {}).values():
+        pipe["processors"] = [x for x in pipe.get("processors", []) if not x.startswith("transform/address-minimise")]
+    for block in (procs.get("transform/gateway-audit") or {}).get("log_statements") or []:
+        block["statements"] = [x for x in block.get("statements", []) if "raw_peer_address" not in x]
     return cfg

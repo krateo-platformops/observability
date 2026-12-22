@@ -39,6 +39,19 @@ tests:
           path: data["lib.sh"]
           pattern: (?i)amazonaws|googleapis|azure|storage\.cloud|us-east|europe-|eu-west|ovh|s3\.[a-z0-9-]+\.
 
+  - it: the backup stage checks the set's databases and tables exist before it starts, reason table_missing
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["backup.sh"]
+          pattern: SELECT name FROM system.databases WHERE name IN
+      - matchRegex:
+          path: data["backup.sh"]
+          pattern: fail table_missing
+      - matchRegex:
+          path: data["backup.sh"]
+          pattern: "(?s)fail table_missing.*secret_in_definition"
+
   - it: one CronJob per set, Forbid, never suspended unless asked
     set: &two
       s3: {endpoint: "http://store.example:9000", bucket: bk, prefix: /pre/}
