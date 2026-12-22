@@ -372,6 +372,7 @@
           "pattern": "^[1-9][0-9]*[mhd]$"
         },
         "failedWindow": {
+          "description": "No effect since 0.1.2, still accepted. The failed-run alert is evaluated every 15 minutes and looks back alerting.maxAge.",
           "type": "string",
           "enum": [
             "1h",

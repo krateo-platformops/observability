@@ -6,6 +6,7 @@
 #   audit-worm-e2e    charts/krateo-audit-worm/tests/e2e-kind.sh
 #   slo-rollup-e2e    charts/krateo-slo-rollup/tests/e2e-kind.sh
 #   store-backup-e2e  charts/krateo-store-backup/tests/e2e-kind.sh (the chart's CronJob against ClickHouse and MinIO)
+#   store-backup-alerts-kind  charts/krateo-store-backup/tests/alerts-through-collector-kind.py (a run's log line through the real node agent)
 #   clickstack-upgrade tests/clickstack-upgrade-kind.py (creates its own kind cluster; five old charts)
 #   slo-dashboard      tests/slo-dashboard-kind.py (creates its own kind cluster): the dashboard provisioner
 #                      upserts the chart's dashboard, a decoy ConfigMap is not read, invalid JSON is reported
@@ -27,6 +28,7 @@ on:
       - "tests/fixtures/old-subcharts/**"
       - "tests/clickstack-upgrade-kind.py"
       - "tests/slo-dashboard-kind.py"
+      - "tests/export-identity-kind.py"
       - "tests/slo_grid.py"
       - "tests/clickhouse_users_expected.py"
       - "charts/krateo-audit-worm/tests/**"
@@ -96,6 +98,29 @@ jobs:
         env:
           KUBECONFIG: /home/runner/.kube/config
         run: bash charts/krateo-slo-rollup/tests/e2e-kind.sh
+
+  # The alerts of krateo-store-backup through the REAL node agent (k8sattributes): which ServiceName a run's log line gets when the
+  # release has an ending, and that the alerts then find it (and do not without the pod annotation). Creates its own kind cluster.
+  store-backup-alerts-kind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Install kind
+        uses: ./.github/actions/install-kind
+      - name: A run's log line carries the service name the alerts look for
+        run: python3 charts/krateo-store-backup/tests/alerts-through-collector-kind.py .
 
   store-backup-e2e:
     runs-on: ubuntu-latest

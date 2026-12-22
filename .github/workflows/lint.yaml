@@ -62,6 +62,12 @@ jobs:
           python3 hack/check-schema-defaults.py --self-test
           python3 hack/check-schema-defaults.py
 
+      # HyperDX's `above` is value >= threshold and `below` is value < threshold: `above 0` is red for ever, `below 0` never fires.
+      - name: No Alert with a threshold that is always or never red
+        run: |
+          python3 hack/check-alert-thresholds.py --self-test
+          python3 hack/check-alert-thresholds.py
+
       - name: Install Helm
         uses: azure/setup-helm@v5
         with:

@@ -15,7 +15,8 @@ type: application
 # The ClickHouse user NEEDS krateo-observability 0.1.113 or later (its `backup` profile allows 8 concurrent queries for the user; 0.1.112 has 2).
 # 0.1.1: the set field `exceptTables` (a table of a whole database left out of its backup: showback's price dictionary holds a password in its
 # definition, which ClickHouse writes unmasked into the backup), the whole-cluster restore recipe (README, tested by tests/backup-restore-fresh-docker.py) and the tests.
-# 0.1.2: documentation and tests; the job itself is unchanged from 0.1.1: the planted-password search copies the prefix once and reads every file as bytes (and fails when it read none), and a database
+# 0.1.2: the alerts find a set's log lines when the release has another name than the chart (the job pod carries the annotation resource.opentelemetry.io/service.name),
+# and the failed alert is evaluated every 15 minutes with a threshold of 1 (alerting.failedWindow has no effect); the restore documentation; and the tests. The backup job itself is unchanged from 0.1.1. The planted-password search copies the prefix once and reads every file as bytes (and fails when it read none), and a database
 # made by showback 0.15.0 (no dictionary) is backed up without exceptTables.
 version: 0.1.2
 keywords:

@@ -51,7 +51,7 @@ clickhouse:
   credentialsSecret: {name: "", usernameKey: username, passwordKey: password}
 sets: []                  # a LIST, empty by default
 fullEvery: 7d             # what an incremental set uses when it has no fullEvery
-alerting: {enabled: true, maxAge: 26h, failedWindow: 1d}
+alerting: {enabled: true, maxAge: 26h, failedWindow: 1d}   # failedWindow has no effect since 0.1.2
 networkPolicy: {enabled: true, dnsPeers: [], clickhousePeers: [], egress: []}   # egress: [{cidr: 203.0.113.0/24, ports: [443]}]
 image: {clickhouse: {...}, s3cli: {...}, pullPolicy: IfNotPresent}
 pollSeconds: 10           # between two reads of system.backups
@@ -542,7 +542,8 @@ on the platform because its restore runs on its own server.
 Two per set that is not suspended, over the run line (container logs must reach `otel_logs`; the Alert CRD comes from
 alert-provider-crd, so install after it or set `alerting.enabled: false`):
 
-- `<set>-failed`: a `result=failed` line with no `success` line after it, in `alerting.failedWindow`. A later success clears it.
+- `<set>-failed`: a `result=failed` line, within `alerting.maxAge`, with no `success` line after it. Evaluated every 15 minutes; it stays red until a success follows and clears at the next evaluation. `alerting.failedWindow` is still accepted but has no effect since 0.1.2 (HyperDX evaluates once per full interval, so a 1d interval reported a failure up to a day late; the interval is now fixed at 15 minutes).
+- Both alerts find the run's log lines by the service name `krateo-store-backup` (the chart's name, or `nameOverride`). The job's pod carries the annotation `resource.opentelemetry.io/service.name` with that name, because the collector would otherwise take the service name from the release's instance label (`krateo-store-backup-<8 characters>` through core-provider).
 - `<set>-stale`: no `success` line within the set's `maxAge`, **including none ever and a job that never ran**.
 
 Why the second one is built the way it is. An alert that counts success lines (`below 1`) can only look as far back as its

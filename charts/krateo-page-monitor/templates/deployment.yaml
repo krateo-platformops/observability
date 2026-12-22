@@ -25,9 +25,12 @@ spec:
         {{- end }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
-        {{- with .Values.podAnnotations }}
-        {{- toYaml . | nindent 8 }}
-        {{- end }}
+        {{- /* The node collector's k8sattributes takes service.name from the label app.kubernetes.io/instance BEFORE
+               app.kubernetes.io/name, and through core-provider the instance is "<chart>-<8 characters>"; the Alert looks for
+               ServiceName = '<name>'. An annotation is applied AFTER the labels (contrib v0.158.0, k8sattributesprocessor
+               internal/kube/client.go) and the collector's preset sets otel_annotations: true. podAnnotations may override it. */}}
+        {{- $ann := merge (deepCopy (.Values.podAnnotations | default dict)) (dict "resource.opentelemetry.io/service.name" (include "krateo-page-monitor.name" .)) }}
+        {{- toYaml $ann | nindent 8 }}
     spec:
       serviceAccountName: {{ include "krateo-page-monitor.fullname" . }}
       automountServiceAccountToken: false
