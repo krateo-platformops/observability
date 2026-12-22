@@ -179,6 +179,16 @@
               "minimum": 2
             }
           }
+        },
+        "expiry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "retentionDays": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
         }
       }
     },

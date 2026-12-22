@@ -577,6 +577,40 @@ data:
     # batch and not by the table. fast: the seals of the last VERIFY_FAST_WINDOW_HOURS hours, starting from the STORED hash of the seal before them; whatever is older is
     # the full run's. Both read the same way (a range of seals, the rows of exactly those windows) and both rehash every row they read, plus every row after the last
     # seal. One line per run says which it was: a fast "ok" is "ok since the last clean full pass".
+    RETENTION_DAYS=${VERIFY_EXPIRY_RETENTION_DAYS:-0}
+    case "$RETENTION_DAYS" in ''|*[!0-9]*) echo "VERIFY_EXPIRY_RETENTION_DAYS '$RETENTION_DAYS' is not a number" >&2; exit 2 ;; esac
+    # front_check OLDEST: the chain begins at seal OLDEST, not at 1 (or the seal the run was carrying is gone). A missing front is the oldest evidence being DELETED unless an
+    # expiry is configured AND every missing window ended longer ago than the retention, by the database's clock AND by the time of the newest signed head when there is one
+    # (so a clock set forward does not open the door). Otherwise: front_missing, which is `tampered`. Either way the run goes on from the oldest seal left, from its stored
+    # values, so the rest of the chain is still verified. The end of the last missing window is the window_start of the oldest seal left.
+    front_check() {
+      _fo=$1
+      _fs=$(CHQ -q "SELECT toString(any(window_start)) FROM {{ .Values.sealTable }} WHERE seal_seq = $_fo")
+      PREV_SEQ=$((_fo - 1))
+      PREV_HASH=$(CHQ -q "SELECT any(prev_seal_hash) FROM {{ .Values.sealTable }} WHERE seal_seq = $_fo")
+      PREV_END=$_fs
+      LAST_END=$_fs
+      _allowed=0
+      if [ "$RETENTION_DAYS" -gt 0 ]; then
+        _allowed=$(CHQ -q "SELECT toUInt8(toDateTime64('$_fs', 9) < now64(9) - toIntervalDay($RETENTION_DAYS))")
+        if [ "$_allowed" = "1" ] && [ -r /work/svc/head.msg ]; then
+          _hns=$(msgf /work/svc/head.msg signed_at_ns)
+          case "$_hns" in
+            ''|*[!0-9]*) _allowed=0 ;;
+            *) _allowed=$(CHQ -q "SELECT toUInt8(toDateTime64('$_fs', 9) < fromUnixTimestamp64Nano(toInt64($_hns)) - toIntervalDay($RETENTION_DAYS))") ;;
+          esac
+        fi
+      fi
+      if [ "$_allowed" = "1" ]; then
+        EXPIRED_FROM=$_fo
+        echo "the chain begins at seal $_fo: the windows before it ended more than $RETENTION_DAYS days ago (expired)"
+      else
+        FRONT_MISSING=$_fo
+        CHAIN_PROBLEM_COUNT=$((CHAIN_PROBLEM_COUNT + 1))
+        PROBLEMS="$PROBLEMS front_missing:$_fo"
+        echo "the chain begins at seal $_fo and the seals before it are gone without an expiry that covers them"
+      fi
+    }
     MODE=${VERIFY_MODE:-full}
     BATCH=${VERIFY_BATCH_SEALS:-1000}
     FASTH=${VERIFY_FAST_WINDOW_HOURS:-26}
@@ -595,6 +629,7 @@ data:
     BATCHES=0
     CHAIN_FROM=0
     EXPIRED_FROM=0
+    FRONT_MISSING=0
     if [ "$HAS_WORM" = "1" ] && [ "$HAS_SEAL" = "1" ]; then
       AGE=$(CHQ -q "SELECT ifNull(toUInt64(dateDiff('second', max(sealed_at), now64(9))), 4294967295) FROM {{ .Values.sealTable }}")
       LAST_SEAL_AT=$(CHQ -q "SELECT ifNull(formatDateTime(max(sealed_at), '%Y-%m-%dT%H:%i:%SZ', 'UTC'), '') FROM {{ .Values.sealTable }}")
@@ -610,11 +645,6 @@ data:
           PREV_HASH=$(CHQ -q "SELECT ifNull(any(seal_hash), '') FROM {{ .Values.sealTable }} WHERE seal_seq = $PREV_SEQ")
           PREV_END=$(CHQ -q "SELECT toString(ifNull(maxIf(window_end, seal_seq = $PREV_SEQ), toDateTime64('1970-01-01 00:00:00', 9))) FROM {{ .Values.sealTable }} WHERE seal_seq = $PREV_SEQ")
           CHAIN_FROM=$FIRST
-          if [ -z "$PREV_HASH" ] && [ "$(CHQ -q "SELECT ifNull(min(seal_seq), 0) FROM {{ .Values.sealTable }}")" = "$FIRST" ]; then
-            # the seal before the window is gone because the oldest windows were expired (it is not a seal missing from the middle): start from the first seal's own stored values
-            PREV_HASH=$(CHQ -q "SELECT any(prev_seal_hash) FROM {{ .Values.sealTable }} WHERE seal_seq = $FIRST")
-            PREV_END=$(CHQ -q "SELECT toString(any(window_start)) FROM {{ .Values.sealTable }} WHERE seal_seq = $FIRST")
-          fi
         else
           CHAIN_FROM=1
         fi
@@ -622,20 +652,32 @@ data:
         CHAIN_FROM=1
       fi
       LAST_END=$PREV_END
+      # A chain that does not begin with seal 1 (both speeds): see front_check. In the fast run the seal before its window is then the oldest seal left only when the window begins there.
+      if [ "$MAXSEQ" != "0" ]; then
+        OLDEST=$(CHQ -q "SELECT ifNull(min(seal_seq), 0) FROM {{ .Values.sealTable }}")
+        if [ "$OLDEST" -gt 1 ]; then
+          if [ "$MODE" = "full" ] || [ "$PREV_SEQ" -lt "$OLDEST" ]; then
+            front_check "$OLDEST"
+            [ "$MODE" = "full" ] || CHAIN_FROM=$OLDEST
+          else
+            front_check "$OLDEST"
+            # only the question is asked in the fast run's window: the run itself keeps the base it computed above
+            PREV_SEQ=$((FIRST - 1)); PREV_HASH=$(CHQ -q "SELECT ifNull(any(seal_hash), '') FROM {{ .Values.sealTable }} WHERE seal_seq = $PREV_SEQ")
+            PREV_END=$(CHQ -q "SELECT toString(ifNull(maxIf(window_end, seal_seq = $PREV_SEQ), toDateTime64('1970-01-01 00:00:00', 9))) FROM {{ .Values.sealTable }} WHERE seal_seq = $PREV_SEQ")
+            LAST_END=$PREV_END
+          fi
+        fi
+      fi
       # Assigned first: set -e can't see a failure inside the here-document, and a failed query must fail the run, never report an empty chain as ok.
       while [ "$PREV_SEQ" -lt "$MAXSEQ" ]; do
         if [ "$BATCHES" -gt 0 ]; then
-          # The oldest sealed windows may be expired between two batches (the retention of the WORM copy removes whole sealed windows from the front). That is the seal we
-          # carried being gone with every older one: the chain then starts at the oldest seal left, from its stored values. A seal missing from the MIDDLE is not that
-          # (the carried seal is still there) and stays a `sequence` problem.
+          # The seal this run carries is gone, with every older one: the oldest windows were removed while it ran. That is an expiry only if front_check says so (a configured
+          # retention that covers every missing window); otherwise the oldest evidence was deleted: front_missing. A seal missing from the MIDDLE is not this (the carried seal is
+          # still there) and stays a `sequence` problem.
           if [ "$(CHQ -q "SELECT count() FROM {{ .Values.sealTable }} WHERE seal_seq = $PREV_SEQ")" = "0" ]; then
             OLDEST=$(CHQ -q "SELECT ifNull(min(seal_seq), 0) FROM {{ .Values.sealTable }}")
             if [ "$OLDEST" -gt "$PREV_SEQ" ]; then
-              EXPIRED_FROM=$OLDEST; PREV_SEQ=$((OLDEST - 1))
-              PREV_HASH=$(CHQ -q "SELECT any(prev_seal_hash) FROM {{ .Values.sealTable }} WHERE seal_seq = $OLDEST")
-              PREV_END=$(CHQ -q "SELECT toString(any(window_start)) FROM {{ .Values.sealTable }} WHERE seal_seq = $OLDEST")
-              LAST_END=$PREV_END
-              echo "the oldest windows were expired during the run: the chain is verified from seal $OLDEST"
+              front_check "$OLDEST"
             fi
           fi
         fi
@@ -788,7 +830,7 @@ data:
 
     # head_seal_seq/head_seal_hash put the chain head into the log stream on every
     # run: an out-of-band trail in which a full wipe shows as the head going back.
-    emit krateo-audit-verifier "$STATUS" "$SEV_TEXT" "$SEV_NUM" "audit seal chain $STATUS" ",'krateo.audit.verify.mode','$MODE','krateo.audit.verify.chain_from_seq','$CHAIN_FROM','krateo.audit.verify.batches','$BATCHES','krateo.audit.verify.expired_from_seq','$EXPIRED_FROM','krateo.audit.verify.duration_seconds','$DURATION','krateo.audit.checked_seals','$CHECKED','krateo.audit.problem_seals','$PROBLEMS_TRIM','krateo.audit.problem_seal_count','$CHAIN_PROBLEM_COUNT','krateo.audit.newest_seal_age_seconds','$AGE','krateo.audit.head_seal_seq','$HEAD_SEQ','krateo.audit.head_seal_hash','$HEAD_HASH','krateo.audit.unsealed_rows','$UNSEALED','krateo.audit.mismatched_rows','$MISMATCHED','krateo.audit.last_seal_at','$LAST_SEAL_AT','krateo.audit.checkpoints','$CHECKPOINTS','krateo.audit.checkpoint.signed','$CP_SIGNED','krateo.audit.checkpoint.head_seq','$H_SEQ','krateo.audit.checkpoint.head_key_id','$CP_HEAD_KEY','krateo.audit.checkpoint.behind','$CP_BEHIND','krateo.audit.checkpoint.pending','$CP_PENDING','krateo.audit.checkpoint.copies','$CP_COPIES','krateo.audit.checkpoint.copies_ignored','$CP_IGNORED','krateo.audit.checkpoint.mismatched','$CP_MISMATCH','krateo.audit.signer.reason','$SIGNER_REASON'${LABEL_DATABASE:+,'krateo.audit.location.database','$LABEL_DATABASE'}${LABEL_KEY_SERVICE:+,'krateo.audit.location.key_service','$LABEL_KEY_SERVICE'}"
+    emit krateo-audit-verifier "$STATUS" "$SEV_TEXT" "$SEV_NUM" "audit seal chain $STATUS" ",'krateo.audit.verify.mode','$MODE','krateo.audit.verify.chain_from_seq','$CHAIN_FROM','krateo.audit.verify.batches','$BATCHES','krateo.audit.verify.expired_from_seq','$EXPIRED_FROM','krateo.audit.verify.front_missing_seq','$FRONT_MISSING','krateo.audit.verify.duration_seconds','$DURATION','krateo.audit.checked_seals','$CHECKED','krateo.audit.problem_seals','$PROBLEMS_TRIM','krateo.audit.problem_seal_count','$CHAIN_PROBLEM_COUNT','krateo.audit.newest_seal_age_seconds','$AGE','krateo.audit.head_seal_seq','$HEAD_SEQ','krateo.audit.head_seal_hash','$HEAD_HASH','krateo.audit.unsealed_rows','$UNSEALED','krateo.audit.mismatched_rows','$MISMATCHED','krateo.audit.last_seal_at','$LAST_SEAL_AT','krateo.audit.checkpoints','$CHECKPOINTS','krateo.audit.checkpoint.signed','$CP_SIGNED','krateo.audit.checkpoint.head_seq','$H_SEQ','krateo.audit.checkpoint.head_key_id','$CP_HEAD_KEY','krateo.audit.checkpoint.behind','$CP_BEHIND','krateo.audit.checkpoint.pending','$CP_PENDING','krateo.audit.checkpoint.copies','$CP_COPIES','krateo.audit.checkpoint.copies_ignored','$CP_IGNORED','krateo.audit.checkpoint.mismatched','$CP_MISMATCH','krateo.audit.signer.reason','$SIGNER_REASON'${LABEL_DATABASE:+,'krateo.audit.location.database','$LABEL_DATABASE'}${LABEL_KEY_SERVICE:+,'krateo.audit.location.key_service','$LABEL_KEY_SERVICE'}"
 
     case "$STATUS" in ok|anchor_pending|signer_unavailable) exit 0 ;; *) exit 1 ;; esac
 

@@ -145,6 +145,12 @@ verify:
   batchSeals: 1000
   # Seconds to wait between two batches (0 = none): a throttle for a server that is busy at that hour.
   batchSleepSeconds: 0
+  # Expiry of the oldest sealed windows. The chart removes nothing itself; this tells the verifier that SOMETHING (a policy of yours) does. 0 = there is no expiry: a chain
+  # that does not begin with seal 1 is then `tampered` (front_missing), because the only way for the oldest seals to go is somebody deleting the oldest evidence. With a
+  # number of days, a missing front is accepted only when EVERY missing window ended longer ago than that, by the database's clock and by the time of the newest signed head
+  # (a clock set forward does not open it); a window removed earlier is still front_missing. Must be the retention your own expiry uses (see krateo-audit-worm's retention).
+  expiry:
+    retentionDays: 0
   full:
     # UTC, away from the backups (03:00).
     schedule: "30 4 * * *"

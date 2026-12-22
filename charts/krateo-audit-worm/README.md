@@ -214,8 +214,12 @@ the hash the previous batch **recomputed**, never from the stored one, so a seal
 What that means, plainly: **a row or a seal changed long ago is found by the next full run, within a day, not within the hour.** "ok" on an hourly line is "ok since the last clean full pass", and the
 Alert `verifier-full-pass-stale` (`verify.full.maxAgeHours`, 48) fires when there has been no full line with a clean chain for that long, which also covers a full run that was killed (it writes no
 `ok`). It opens nothing on a fresh install before its first window has passed. Whoever reads the line (a portal tile, an Alert, a person) must read `mode`: "fast ok" is not "everything ok".
-If the oldest sealed windows are removed while a full run is between two batches, the run goes on from the oldest seal that is left, from its stored values, and says so in `expired_from_seq`; a seal
-missing from the middle is still `tampered`. `verify.fastWindowHours` has to cover the longest gap between full runs: the chart refuses a once-a-day schedule with less than 25, and leaves
+**A chain that does not begin with seal 1 is `tampered` (`front_missing`, with the number it begins at), in both speeds and also when it happens between two batches of a run.** The chart removes
+nothing itself, so by default the only way the oldest seals can disappear is somebody deleting the oldest evidence. If a policy of yours expires the oldest sealed windows, say so with
+`verify.expiry.retentionDays` (default 0, meaning no expiry): a missing front is then accepted only when every missing window ended longer ago than that, by the database's clock **and** by the time of
+the newest signed head (so a clock set forward does not open it), and the line says `expired_from_seq`. A window removed earlier than that is still `front_missing`. The run goes on from the oldest seal
+left, from its stored values, so the rest of the chain is still verified. A seal missing from the middle is `tampered` as before.
+`verify.fastWindowHours` has to cover the longest gap between full runs: the chart refuses a once-a-day schedule with less than 25, and leaves
 any other schedule form to you. To run the first full pass at once: `kubectl create job --from=cronjob/<release>-krateo-audit-worm-verify-full first-full -n <namespace>`.
 
 ### Statuses and events

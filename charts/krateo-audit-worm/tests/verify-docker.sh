@@ -282,21 +282,42 @@ if mutated inclusive verify.sh "s/AND ingested_at <= toDateTime64('\$R_END', 9)/
   restore_script verify.sh
 fi
 mini
-# expiry between two batches: the oldest windows are removed while the verifier is waiting between batches 1 and 2; seal 1 (the carried one) and seal 2 are gone with their rows
-vstart() { docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 -e VERIFY_BATCH_SEALS=1 -e VERIFY_BATCH_SLEEP_SECONDS=6 "$NAME" sh /scripts/verify.sh >"$W/exp.out" 2>&1 & echo $! >"$W/exp.pid"; }
-run_expiry() {
-  mini; vstart
-  for _ in $(seq 1 40); do grep -q "^batch 1:" "$W/exp.out" 2>/dev/null && break; sleep 0.5; done
+# the front: with no expiry configured (the default) the oldest seal and its rows deleted is TAMPERED, before a run and between two batches; with a retention it is an expiry only
+# when every missing window ended longer ago than that, by the database's clock and by the time of the newest signed head
+vstart() { docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 -e VERIFY_BATCH_SEALS=1 -e VERIFY_BATCH_SLEEP_SECONDS=6 "$@" "$NAME" sh /scripts/verify.sh >"$W/exp.out" 2>&1 & echo $! >"$W/exp.pid"; }
+lastline() { grep '"krateo.audit.status"' "$1" | tail -1 | python3 -c 'import json,sys
+a=json.loads(sys.stdin.read())["attributes"]
+print(a["krateo.audit.status"], a["krateo.audit.verify.expired_from_seq"], a["krateo.audit.verify.front_missing_seq"], a["krateo.audit.problem_seals"] or "-")'; }
+drop_front() { # delete seals 1 and 2 and the rows of their windows (t1..t4)
   CH -q "ALTER TABLE krateo_audit_seal DELETE WHERE seal_seq <= 2 SETTINGS mutations_sync = 2"
   CH -q "ALTER TABLE krateo_audit_worm DELETE WHERE ingested_at <= toDateTime64('2026-01-01 00:00:04', 9) SETTINGS mutations_sync = 2"
-  wait "$(cat "$W/exp.pid")" 2>/dev/null
-  grep '"krateo.audit.status"' "$W/exp.out" | tail -1 | python3 -c 'import json,sys
-a=json.loads(sys.stdin.read())["attributes"]
-print(a["krateo.audit.status"], a["krateo.audit.verify.expired_from_seq"])'
 }
-expect "$(run_expiry)" "ok 3" "the oldest windows expired between two batches: not tampered, the chain is verified from seal 3 (the seal carried from batch 1 is gone with every older one)"
-if mutated noexpiry verify.sh 's/if \[ "\$OLDEST" -gt "\$PREV_SEQ" \]; then/if false; then/'; then
-  R=$(run_expiry); case "$R" in tampered*) pass "MUTATION without the expiry rule the same run is tampered (so the test above covers it)" ;; *) fail "MUTATION without the expiry rule: '$R'" ;; esac
+run_expiry() { # EXTRA-ENV...: the front is removed while the verifier waits between batch 1 and batch 2
+  mini; vstart "$@"
+  for _ in $(seq 1 40); do grep -q "^batch 1:" "$W/exp.out" 2>/dev/null && break; sleep 0.5; done
+  drop_front
+  wait "$(cat "$W/exp.pid")" 2>/dev/null
+  lastline "$W/exp.out"
+}
+run_before() { mini; drop_front; docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$@" "$NAME" sh /scripts/verify.sh >"$W/b.out" 2>&1; lastline "$W/b.out"; }
+# (a) the default: tampered, naming the seal the chain begins at
+expect "$(run_before)" "tampered 0 3 front_missing:3" "(a) the oldest seals and their rows deleted before the run, no expiry configured: tampered, front_missing:3"
+expect "$(run_before -e VERIFY_MODE=fast -e VERIFY_FAST_WINDOW_HOURS=1000000)" "tampered 0 3 front_missing:3" "(a) the same in the fast run"
+# (b) between two batches
+expect "$(run_expiry)" "tampered 0 3 front_missing:3" "(b) the same between two batches: tampered"
+# (c) a retention, and the windows (January 2026) are older than it: an expiry
+expect "$(run_before -e VERIFY_EXPIRY_RETENTION_DAYS=30)" "ok 3 0 -" "(c) retention 30 days and windows older than that: ok, expired_from_seq 3"
+expect "$(run_expiry -e VERIFY_EXPIRY_RETENTION_DAYS=30)" "ok 3 0 -" "(c) the same between two batches: ok, expired_from_seq 3"
+# (d) a retention longer than the age of the missing windows: tampered
+DAYS_OLD=$(CH -q "SELECT dateDiff('day', toDateTime64('2026-01-01 00:00:04', 9), now64(9))")
+expect "$(run_before -e VERIFY_EXPIRY_RETENTION_DAYS=$((DAYS_OLD + 10)))" "tampered 0 3 front_missing:3" "(d) retention longer than the age of the missing windows: tampered"
+# (e) a clock set forward: the newest signed head was made shortly after the windows, so by ITS time they are not old enough
+docker exec -u 0 "$NAME" sh -c "mkdir -p /work/svc && printf 'signed_at_ns=1767312000000000000\n' > /work/svc/head.msg"
+expect "$(run_before -e VERIFY_EXPIRY_RETENTION_DAYS=30)" "tampered 0 3 front_missing:3" "(e) the database's clock says old enough, the newest signed head says it is not: tampered"
+docker exec -u 0 "$NAME" rm -f /work/svc/head.msg
+# MUTATION: the rule removed (every missing front is accepted): (a) turns green
+if mutated nofront verify.sh 's/        FRONT_MISSING=\$_fo$/        EXPIRED_FROM=$_fo; return 0/'; then
+  expect "$(run_before | cut -d' ' -f1)" "ok" "MUTATION the front rule removed: (a) goes green (so (a) covers it)"
   restore_script verify.sh
 fi
 # a seal missing from the MIDDLE is not an expiry

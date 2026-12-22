@@ -130,6 +130,8 @@ spec:
                   value: {{ $.Values.verify.batchSeals | quote }}
                 - name: VERIFY_BATCH_SLEEP_SECONDS
                   value: {{ $.Values.verify.batchSleepSeconds | quote }}
+                - name: VERIFY_EXPIRY_RETENTION_DAYS
+                  value: {{ $.Values.verify.expiry.retentionDays | quote }}
                 - name: VERIFY_FAST_WINDOW_HOURS
                   value: {{ $.Values.verify.fastWindowHours | quote }}
                 {{- include "krateo-audit-worm.cpEnv" $ | nindent 16 }}
