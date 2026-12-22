@@ -835,6 +835,38 @@ opentelemetry-collector:
         metrics:
           metric:
             - 'IsMatch(name, "^k8s\\.volume\\.") and resource.attributes["k8s.volume.type"] != "persistentVolumeClaim"'
+      # PERCENT OF A CLAIM IN USE (0.1.60): k8s.volume.used_percent = (capacity - available) / capacity * 100, per claim, from the
+      # two metrics kubeletstats already reports on the same resource (the claim's namespace and name). Three steps, because
+      # metricsgeneration combines two metrics into one: used = capacity - available (k8s.volume.used, an intermediate),
+      # then used_percent = used / capacity * 100 (operation `percent`), then the intermediate is dropped again, so ONE new
+      # series per claim is stored. It runs after filter/pvc-volumes, so an emptyDir, a projected token or a configmap never
+      # gets one. The resource attributes are the point's own and unchanged (k8s.namespace.name,
+      # k8s.persistentvolumeclaim.name once k8sattributes has run); two claims of the same name in two namespaces are two series.
+      # WHAT THE PERCENT MEANS: the share of the volume that is NOT AVAILABLE TO THE WORKLOAD, as the kubelet reports it
+      # (statfs: capacity minus what a process may still write). It includes the blocks the file system reserves for itself,
+      # so it reads a little higher than `df`'s Use%: the safe side for a headroom alert.
+      metricsgeneration/volume-used:
+        rules:
+          - name: k8s.volume.used
+            unit: By
+            type: calculate
+            metric1: k8s.volume.capacity
+            metric2: k8s.volume.available
+            operation: subtract
+      metricsgeneration/volume-used-percent:
+        rules:
+          - name: k8s.volume.used_percent
+            unit: "%"
+            type: calculate
+            metric1: k8s.volume.used
+            metric2: k8s.volume.capacity
+            operation: percent
+      # DROPS the intermediate again. Only the exact name: capacity, available and used_percent stay.
+      filter/volume-used-intermediate:
+        error_mode: ignore
+        metrics:
+          metric:
+            - 'name == "k8s.volume.used"'
       # SLO SPAN METRICS: the spans the performance SLOs are computed from, and nothing else.
       # DROPS what matches (conditions are ORed). The first keeps only snowplow SERVER spans (the
       # API SLI) and krateo-frontend RUM spans re-exported by snowplow's rum-ingest (the UI SLIs);
@@ -1619,7 +1651,7 @@ opentelemetry-collector:
         # traces below, which are fed by otlp alone and get the transforms in place.
         metrics:
           receivers: [hostmetrics, kubeletstats, otlp]
-          processors: [memory_limiter, filter/pvc-volumes, k8sattributes, batch]
+          processors: [memory_limiter, filter/pvc-volumes, metricsgeneration/volume-used, metricsgeneration/volume-used-percent, filter/volume-used-intermediate, k8sattributes, batch]
           exporters: [clickhouse/metrics]
         # Issue #112, bug #1: wire OTLP traces -> ClickHouse. Apps/agents send OTLP spans to the
         # node-local agent (status.hostIP:4317 grpc / :4318 http, from chart-default otlp receiver);

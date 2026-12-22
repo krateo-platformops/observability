@@ -729,6 +729,17 @@ Wraps the same upstream chart in `daemonset` mode, stock
   `k8s.volume.available` and `k8s.volume.capacity` and turning the inode metrics off.
   `filter/pvc-volumes` keeps only PersistentVolumeClaims, because most pod volumes are
   configmaps, tokens and emptyDirs. Each point carries `k8s.persistentvolumeclaim.name`.
+- **Percent of a claim in use** (0.1.60): `k8s.volume.used_percent`, a gauge per PersistentVolumeClaim, made on the node from
+  `k8s.volume.capacity` and `k8s.volume.available` by two `metricsgeneration` processors (used = capacity minus available, then
+  used over capacity times 100) and a `filter` that drops the intermediate `k8s.volume.used`, so one new series per claim is stored.
+  It follows `filter/pvc-volumes`: an emptyDir, a token or a configmap has none. Resource attributes are the claim's own
+  (`k8s.namespace.name`, `k8s.persistentvolumeclaim.name`); two claims of one name in two namespaces are two series.
+  **What the percent means:** the share of the volume that is *not available to the workload*, as the kubelet reports it. That
+  includes the blocks the file system reserves for itself, so it reads slightly higher than `df`: the safe side. A claim whose
+  capacity is 0 gives no point (`tests/volume-used-percent-docker.py` runs the real collector on it). Read by the Metric
+  `volume-used-percent` of krateo-observability and its alerts `sre-volume-filling` and `sre-volume-almost-full`. The processors need
+  a collector image that compiles `metricsgeneration` (`tests/check-collector-components.py` fails the render otherwise). A child
+  cluster has no kubelet volume metrics, so it has none of this.
 - **ClickHouse disk metrics** (0.1.39): receiver `prometheus/clickhouse` scrapes ClickHouse's own
   Prometheus port (`prometheus`, 9363) and keeps `ClickHouseAsyncMetrics_FilesystemMainPathAvailableBytes`
   and `...TotalBytes`, through pipeline `metrics/clickhouse` to `otel_metrics_gauge`. The alert
