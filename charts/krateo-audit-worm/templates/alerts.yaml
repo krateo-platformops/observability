@@ -21,7 +21,7 @@ spec:
   displayName: "Audit chain failed verification"
   # the audit chain failed its integrity check, so the log may have been tampered with.
   severity: Critical
-  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') != 'ok'" $verifier | quote }}
+  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('tampered', 'unprotected', 'unsealed', 'stale')" $verifier | quote }}
   threshold: 1
   thresholdType: above
   interval: 1h
@@ -38,9 +38,98 @@ spec:
   displayName: "Audit chain not verified this hour"
   # the chain has gone an hour unverified, which is not the same as shown broken.
   severity: High
-  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') = 'ok'" $verifier | quote }}
+  where: {{ printf "%s" $verifier | quote }}
   threshold: 1
   thresholdType: below
   interval: 1h
   description: "The audit log has not been verified in the last hour."
+{{- if .Values.checkpoint.enabled }}
+{{- $sealer := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-sealer'" (include "krateo-audit-worm.name" .) }}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-checkpoint-invalid
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit signed head invalid, missing or contradicting the chain"
+  # the signed head does not verify, is gone, or contradicts the chain, or a signed copy of it does: the chain may have been rewritten.
+  severity: Critical
+  # The tamper-class statuses of BOTH jobs: the verifier's, and the sealer's own events (the seal pod is the first to see the signed head contradict the chain).
+  where: {{ printf "(%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('checkpoint_invalid', 'checkpoint_mismatch', 'checkpoint_key_changed', 'head_regression', 'head_missing', 'head_detached')) OR (%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('head_detached', 'head_regression', 'head_missing', 'sign_refused', 'signature_invalid'))" $verifier $sealer | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 1h
+  description: "The signed head of the audit log is invalid, is missing, or does not match the chain: the log may have been tampered with."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-checkpoint-key-unpinned
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit signed head made with a key that is not pinned"
+  # the head names a key version the release does not pin, usually after a key rotation: genuine (the key service vouches), not yet checkable offline.
+  severity: High
+  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') = 'checkpoint_key_unpinned'" $verifier | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 1h
+  description: "The audit signed head was made with a key version that is not in checkpoint.publicKeys, so it cannot be verified offline yet."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-signer-unavailable
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit chain not signed: the key service cannot be read"
+  # the verifier cannot read the key service (unreachable, or it refuses the verifier's token), so it cannot say what is signed. Not a sign of tampering.
+  severity: High
+  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') = 'signer_unavailable'" $verifier | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 1h
+  description: "The verifier cannot read the key service that signs the audit log (checkpoint.signer.transit), so it cannot say how far the log is signed. Restore the key service or check the verifier's role. This is not a sign of tampering."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-head-stale
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit signed head is behind the chain, or the chain was never signed"
+  # seals exist above the signed head past the lag and the grace (the signer is not keeping up), or checkpoints are on and the first head was never written.
+  severity: High
+  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('stale_head', 'anchor_overdue')" $verifier | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 1h
+  description: "The audit log is signed less far than it is sealed, or has never been signed: the seal job cannot sign (see its log), and what was sealed since is not yet attested by a signature. Not by itself a sign of tampering."
+{{- end }}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-store-unreachable
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit jobs cannot reach the audit database"
+  # the seal or the verify Job could not ask ClickHouse a question: nothing was sealed or verified. An outage, not tampering and not the key service.
+  severity: High
+  where: {{ printf "(ServiceName = '%s') AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') = 'store_unreachable'" (include "krateo-audit-worm.name" .) | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 1h
+  description: "The audit seal or verify Job could not reach the audit database (ClickHouse), so nothing was sealed or verified. This is an outage, not a sign of tampering; the next run that can connect catches up."
 {{- end }}

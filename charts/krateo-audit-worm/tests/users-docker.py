@@ -8,6 +8,7 @@ Run: python3 charts/krateo-audit-worm/tests/users-docker.py [repo-root]
 Needs docker, helm, PyYAML. Exit 0 = all passed.
 """
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -48,7 +49,7 @@ with tempfile.TemporaryDirectory() as tmp:
     tmp.chmod(0o755)
     out = sh("helm", "template", "t", str(CHART), "--set", "seal.lagSeconds=0").stdout
     docs = [d for d in yaml.safe_load_all(out) if d]
-    for n, body in next(d for d in docs if d["kind"] == "ConfigMap")["data"].items():
+    for n, body in next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-scripts"))["data"].items():
         (tmp / n).write_text(body)
         (tmp / n).chmod(0o644)
 
@@ -59,8 +60,14 @@ with tempfile.TemporaryDirectory() as tmp:
 
     check(secret_of("seal") == {"clickhouse-audit-sealer-credentials"}, "the sealer reads audit_sealer's Secret", secret_of("seal"))
     check(secret_of("verify") == {"clickhouse-audit-verifier-credentials"}, "the verifier reads audit_verifier's Secret", secret_of("verify"))
-    one = sh("helm", "template", "t", str(CHART), "--set", "clickhouse.credentialsSecret.name=mine").stdout
-    check(one.count('name: "mine"') == 4 and "clickhouse-audit-" not in one, "a named clickhouse.credentialsSecret overrides both jobs", one.count("mine"))
+    ON = ["--set", "checkpoint.enabled=true", "--set", "checkpoint.signer.transit.address=https://key-service.example:8200", "--set", "checkpoint.signer.transit.keyName=audit-checkpoint",
+          "--set", "checkpoint.signer.transit.auth.sealRole=seal", "--set", "checkpoint.signer.transit.auth.verifyRole=verify", "--set", "checkpoint.signer.transit.auth.audience=audit-worm"]
+    for label, extra in (("checkpoints off", []), ("checkpoints on", ON)):
+        one = sh("helm", "template", "t", str(CHART), "--set", "clickhouse.credentialsSecret.name=mine", *extra).stdout
+        pods = [d["spec"]["jobTemplate"]["spec"]["template"]["spec"] for d in yaml.safe_load_all(one) if d and d["kind"] == "CronJob"]
+        db_secrets = {e["valueFrom"]["secretKeyRef"]["name"] for pod in pods for c in pod.get("initContainers", []) + pod["containers"] for e in c.get("env", [])
+                      if e["name"] in ("CH_USER", "CH_PASSWORD") and "valueFrom" in e}
+        check(len(pods) == 2 and db_secrets == {"mine"} and "clickhouse-audit-" not in one, f"a named clickhouse.credentialsSecret overrides both jobs, every database step ({label})", db_secrets)
     users = {"audit_sealer": "sealer", "audit_verifier": "verifier"}
     (tmp / "users.yaml").write_text(yaml.safe_dump({
         "profiles": {p: PROFILES[p] for p in {USERS[u]["profile"] for u in users} if p in PROFILES},
@@ -116,6 +123,39 @@ with tempfile.TemporaryDirectory() as tmp:
         check(creates() == "3", "three seals on a complete schema sent no DDL (still 3 CREATEs in the query log)", creates())
         check(ch("SELECT sum(row_count) FROM krateo_audit_seal") == "5", "the seals cover the 5 rows", ch("SELECT sum(row_count) FROM krateo_audit_seal"))
         check(status() == (0, "ok"), "audit_verifier: ok", status())
+        # 0.2.0: the checkpoint tables and their steps, as the users that run them (the grants are krateo-observability 0.1.108's).
+        # Every directory the steps need is made here, by this process, before the first container touches /work, and the containers run as
+        # this process's uid: nothing in it is owned by a uid the host process cannot chmod, read or remove (on Linux a root-written directory
+        # is not, and a test that passes only where Docker maps ownership, as Docker Desktop does, is not a test).
+        work = tmp / "work"
+        for d in ("",):
+            (work / d).mkdir(exist_ok=True)
+            (work / d).chmod(0o777)
+
+        def step(name, user, pw, **env):
+            r = sh("docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}", "--network", net, "-v", f"{tmp}:/scripts:ro", "-v", f"{work}:/work", "--entrypoint", "sh", "-e", f"CH_HOST={srv}",
+                   "-e", "CH_PORT=9000", "-e", "CH_DB=default", "-e", f"CH_USER={user}", "-e", f"CH_PASSWORD={pw}", "-e", "LAG_SECONDS=0",
+                   *[x for k, v in env.items() for x in ("-e", f"{k}={v}")], CLIENT, f"/scripts/{name}.sh", check=False)
+            return r.returncode, r.stdout + r.stderr
+
+        cp = dict(CP_ENABLED="1", CP_GRACE_SECONDS="3600")
+        rc, o = step("seal", "audit_sealer", "sealer", **cp)
+        check(rc == 0 and "creating krateo_audit_checkpoint" in o,
+              "audit_sealer creates the checkpoint table after sealing", o[-300:])
+        check(ch("SELECT arrayStringConcat(arraySort(groupArray(name)), ',') FROM system.tables WHERE database = 'default' AND name LIKE 'krateo_audit%'")
+              == "krateo_audit,krateo_audit_checkpoint,krateo_audit_seal,krateo_audit_worm,krateo_audit_worm_mv", "the new table exists, and no signer-state table")
+        # a signed head as the steps before `copy` leave it (the signature is not checked here: the grants are what this proves)
+        fingerprint = "0123456789abcdef"
+        msg = ("krateo-audit-head/v1\nalg=ecdsa-p256-sha256\nkind=head\nkey" + "_id=k.v1\nkey" + "_fp=" + fingerprint + "\nseq=1\nsigned_at_ns=1700000000000000000\n"
+               "prev_head_seq=0\nprev_head_sha256=" + "0" * 64 + "\n")
+        (work / "head.msg").write_text(msg)
+        (work / "head.sig").write_text("vault:v1:AAAA")
+        rc, o = step("copy", "audit_verifier", "verifier", **cp)
+        check(rc != 0, "CONTROL the copy step as audit_verifier is refused (it cannot write)", o[-200:])
+        rc, o = step("copy", "audit_sealer", "sealer", **cp)
+        check(rc == 0 and ch("SELECT count() FROM krateo_audit_checkpoint") == "1", "audit_sealer copies a signed head", o[-300:])
+        rc, o = step("dump", "audit_verifier", "verifier", **cp)
+        check(rc == 0 and "dump: 1 copies" in o, "audit_verifier reads the copies and the seals it rebuilds their messages from", o[-300:])
         # What each must NOT be able to do.
         for u, pw, q in (("audit_sealer", "sealer", "ALTER TABLE krateo_audit_seal DELETE WHERE 1"), ("audit_sealer", "sealer", "TRUNCATE TABLE krateo_audit_worm"),
                          ("audit_sealer", "sealer", "DROP TABLE krateo_audit_seal"), ("audit_sealer", "sealer", "INSERT INTO krateo_audit (Body) VALUES ('x')"),

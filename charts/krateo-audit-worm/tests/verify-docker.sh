@@ -135,9 +135,12 @@ OUT=$(noport seal); RC=$?
 [ "$RC" != "0" ] && pass "seal, ClickHouse unreachable: the Job fails" || fail "seal, ClickHouse unreachable: the Job passed"
 echo "$OUT" | grep -q 'NETWORK_ERROR\|Connection refused' && pass "seal, ClickHouse unreachable: the log names the connection error" || fail "seal, ClickHouse unreachable: no connection error in the log ($OUT)"
 echo "$OUT" | grep -q 'does not exist yet' && fail "seal, ClickHouse unreachable: reported as a missing table" || pass "seal, ClickHouse unreachable: not reported as a missing table"
+echo "$OUT" | grep -q '"krateo.audit.status":"store_unreachable"' && echo "$OUT" | grep -q '"service.name":"krateo-audit-sealer"' && pass "seal, ClickHouse unreachable: its own status, store_unreachable, on the sealer's line" || fail "seal, ClickHouse unreachable: no store_unreachable line ($OUT)"
 OUT=$(noport verify); RC=$?
 [ "$RC" != "0" ] && pass "verify, ClickHouse unreachable: the Job fails" || fail "verify, ClickHouse unreachable: the Job passed"
-echo "$OUT" | grep -q '"krateo.audit.status"' && fail "verify, ClickHouse unreachable: a status line was written" || pass "verify, ClickHouse unreachable: no status line, so no false ok"
+LINE=$(echo "$OUT" | grep '"krateo.audit.status"' | tail -1)
+echo "$LINE" | grep -q '"krateo.audit.status":"store_unreachable"' && pass "verify, ClickHouse unreachable: its own status, store_unreachable (written without the database), never ok and never a tamper-class status" || fail "verify, ClickHouse unreachable: no store_unreachable line ($OUT)"
+echo "$LINE" | grep -q '"service.name":"krateo-audit-verifier"' && pass "verify, ClickHouse unreachable: the line is the verifier's" || fail "verify, ClickHouse unreachable: not the verifier's line"
 CH -q "CREATE DATABASE IF NOT EXISTS empty_db"
 OUT=$(docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=empty_db -e CH_USER=e2e -e CH_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh /scripts/seal.sh 2>&1); RC=$?
 [ "$RC" != "0" ] && echo "$OUT" | grep -q 'does not exist yet' && pass "seal, source table really absent: 'does not exist yet' (control)" || fail "seal, source table really absent: rc=$RC ($OUT)"

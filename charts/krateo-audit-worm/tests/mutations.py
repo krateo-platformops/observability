@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Breaks the properties of krateo-audit-worm's signed head that matter most, one at a time, in a COPY of the chart's scripts, and runs
+tests/checkpoints-docker.py against each copy. A property is covered when its own check goes red under its mutation: a test that stays green with the
+property broken tests nothing. With no argument it also runs the unmutated copy (`control`) first, which must be green (a control for the harness itself).
+
+Run: python3 charts/krateo-audit-worm/tests/mutations.py [control | NAME ...]     Needs docker, helm, PyYAML. One full docker suite per name (minutes each);
+through ~/krateo/heavy.sh when the machine is shared. Exit 0 = every mutation was caught by the check it names.
+"""
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+CHART = pathlib.Path(__file__).resolve().parent.parent
+
+# name: (what is broken, [(old, new)] in templates/configmap-scripts.yaml, a substring of the check that must go red)
+MUTATIONS = {
+    "owed-from-sealed-at": (
+        "the head is behind by sealed_at, not window_end",
+        [("seal_seq > $H_SEQ AND window_end < now64(9) - toIntervalSecond($((LAGS + G)))\")\n", "seal_seq > $H_SEQ AND sealed_at < now64(9) - toIntervalSecond($((LAGS + G)))\")\n")],
+        "stale_head (High)"),
+    "unchecked-signature-written": (
+        "a signature that fails the pinned-key check is written anyway",
+        [("echo \"check: $BAD\"; : > \"$W/stop\"; set_status check fail signature_invalid \"$BAD\"", "echo \"check: $BAD\"; : > \"$W/ok\"")],
+        "a wrong pin, run 1"),
+    "no-check-and-set": (
+        "the head is written without the version it was read at",
+        [("printf '{\"options\":{\"cas\":%s},\"data\":", "printf '{\"options\":{\"unchecked\":\"%.0s\"},\"data\":")],
+        "loses the check-and-set"),
+    "head-detached-ignored": (
+        "the seal at the head's number may have another hash",
+        [("if [ \"$DB_HASH\" != \"$H_HASH\" ]; then head_event head_detached", "if [ \"x\" != \"x\" ]; then head_event head_detached")],
+        "the seal pod says head_detached"),
+    "deleted-head-is-empty": (
+        "a head whose data is gone is read as no record at all (a new anchor)",
+        [("    missing)\n      head_event head_missing \"the signed head's data is gone from the key service (a deleted or destroyed version): nothing is signed or anchored\"\n      return 0 ;;\n",
+          "    missing)\n      KIND=anchor; PSEQ=0; PDIG=$ZEROS ;;\n")],
+        "a soft-deleted head (bao kv delete): the seal pod says head_missing"),
+    "junk-copies-trusted": (
+        "the verifier accepts a copy whose signature does not verify",
+        [("openssl dgst -sha256 -verify \"$_pem\" -signature \"$W/s.der\" \"$4\" >/dev/null 2>&1 || { echo invalid; return; }", "openssl dgst -sha256 -verify \"$_pem\" -signature \"$W/s.der\" \"$4\" >/dev/null 2>&1 || true")],
+        "junk and forged copies change no status"),
+}
+
+
+def indent4(t):
+    return "\n".join(("    " + l if l else l) for l in t.split("\n"))
+
+
+def run(copy_chart):
+    r = subprocess.run([sys.executable, str(copy_chart / "tests" / "checkpoints-docker.py")], capture_output=True, text=True)
+    return r.returncode, r.stdout + r.stderr
+
+
+names = sys.argv[1:] or ["control", *MUTATIONS]
+bad = 0
+with tempfile.TemporaryDirectory() as tmp:
+    for name in names:
+        dst = pathlib.Path(tmp) / name / "krateo-audit-worm"
+        shutil.copytree(CHART, dst)
+        if name != "control":
+            what, edits, want = MUTATIONS[name]
+            f = dst / "templates" / "configmap-scripts.yaml"
+            s = f.read_text()
+            for old, new in edits:
+                if s.count(old) != 1 and s.count(indent4(old)) != 1:
+                    print(f"FAIL  {name}: the text to break occurs {s.count(old)} times, the mutation is stale")
+                    bad += 1
+                    break
+                s = s.replace(old, new) if s.count(old) == 1 else s.replace(indent4(old), indent4(new))
+            else:
+                f.write_text(s)
+            if bad and s == f.read_text() and False:
+                continue
+        rc, out = run(dst)
+        red = [l for l in out.splitlines() if l.startswith("FAIL")]
+        if name == "control":
+            ok = rc == 0
+            print(f"{'PASS' if ok else 'FAIL'}  control (unmutated copy): {len(red)} failed")
+        else:
+            ok = any(want in l for l in red)
+            print(f"{'PASS' if ok else 'FAIL'}  {name} ({what}): {len(red)} checks red; the named check {'is red' if ok else 'is NOT red'}: {want!r}")
+        bad += not ok
+print(f"{bad} failed")
+sys.exit(1 if bad else 0)

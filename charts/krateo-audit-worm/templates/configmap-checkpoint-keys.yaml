@@ -1,0 +1,32 @@
+{{- /*
+  The trusted public keys of the signed checkpoints, as the release declares them. The verifier trusts these and nothing else: not
+  the database, and not the key service (which can trim old key versions away). One file <keyId>.pem per entry, and validity.tsv
+  with the epoch second after which an entry's key signs nothing valid (keyId, a tab, the second).
+*/ -}}
+{{- if .Values.checkpoint.enabled }}
+{{- /* Render guards, not schema `required` (a sparse custom resource must validate): checkpoints on need the key service named. */ -}}
+{{- $t := .Values.checkpoint.signer.transit }}
+{{- if not $t.address }}{{ fail "checkpoint.enabled is true but checkpoint.signer.transit.address is empty: name the key service, or leave checkpoint.enabled false" }}{{ end }}
+{{- if not $t.keyName }}{{ fail "checkpoint.enabled is true but checkpoint.signer.transit.keyName is empty: name the ECDSA P-256 key in the key service" }}{{ end }}
+{{- if not $t.auth.sealRole }}{{ fail "checkpoint.enabled is true but checkpoint.signer.transit.auth.sealRole is empty: the seal pod logs in to the key service as that role" }}{{ end }}
+{{- if not $t.auth.audience }}{{ fail "checkpoint.enabled is true but checkpoint.signer.transit.auth.audience is empty: a dedicated audience keeps the pods' service-account token from being accepted anywhere else; set it and bind the key service's roles to it" }}{{ end }}
+{{- if not $t.auth.verifyRole }}{{ fail "checkpoint.enabled is true but checkpoint.signer.transit.auth.verifyRole is empty: the verifier reads the signed head and the public keys itself, so it needs its own read-only role" }}{{ end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-checkpoint-keys
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+data:
+  validity.tsv: |
+    {{- range .Values.checkpoint.publicKeys }}
+    {{- if .validUntil }}
+    {{ .keyId }}	{{ (toDate "2006-01-02T15:04:05Z07:00" .validUntil).Unix }}
+    {{- end }}
+    {{- end }}
+  {{- range .Values.checkpoint.publicKeys }}
+  {{ .keyId }}.pem: |
+    {{- .pem | trim | nindent 4 }}
+  {{- end }}
+{{- end }}

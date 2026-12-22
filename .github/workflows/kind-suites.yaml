@@ -3,7 +3,7 @@
 # MongoDB and HyperDX) images and a full run takes about 12 minutes. One job per suite. Nothing here holds a credential: kind clusters are created on the
 # runner and deleted with it, and the workflow has read-only contents permission.
 #
-#   audit-worm-e2e    charts/krateo-audit-worm/tests/e2e-kind.sh
+#   audit-worm-e2e    charts/krateo-audit-worm/tests/e2e-kind.sh (also signs: an in-cluster OpenBao, its Kubernetes auth, the pods own projected token)
 #   slo-rollup-e2e    charts/krateo-slo-rollup/tests/e2e-kind.sh
 #   store-backup-e2e  charts/krateo-store-backup/tests/e2e-kind.sh (the chart's CronJob against ClickHouse and MinIO)
 #   clickstack-upgrade tests/clickstack-upgrade-kind.py (creates its own kind cluster; five old charts)
@@ -49,7 +49,7 @@ permissions:
 jobs:
   audit-worm-e2e:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
         with:
@@ -67,7 +67,7 @@ jobs:
           kind create cluster --name chart-testing --wait 60s \
             --image kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
           kubectl version --client
-      - name: Seal and verify against a real ClickHouse (clickhouse-server 24.8.14.39-alpine)
+      - name: Seal, verify and sign against a real ClickHouse (clickhouse-server 24.8.14.39-alpine) and a key service (OpenBao 2.7.3) with its Kubernetes auth
         env:
           KUBECONFIG: /home/runner/.kube/config
         run: bash charts/krateo-audit-worm/tests/e2e-kind.sh
