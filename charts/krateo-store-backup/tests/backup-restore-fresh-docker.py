@@ -227,7 +227,7 @@ def audit_scripts():
 def run_script(srv, name, db="platdb"):
     """The chart's own seal.sh or verify.sh, in the server image, against srv. Returns (exit code, output, the verifier's status line)."""
     r = lab.sh("docker", "run", "--rm", "--network", L.net, "-v", f"{SCRIPTS}:/scripts:ro", "-e", f"CH_HOST={srv.name}", "-e", "CH_PORT=9000", "-e", f"CH_DB={db}",
-               "-e", "CH_USER=admin", "-e", f"CH_PASSWORD={srv.pw}", "-e", "LAG_SECONDS=0", "--entrypoint", "sh", lab.CLIENT, f"/scripts/{name}.sh", check=False)
+               "-e", "CH_USER=admin", "-e", f"CH_PASSWORD={srv.pw}", "-e", "CLICKHOUSE_USER=admin", "-e", f"CLICKHOUSE_PASSWORD={srv.pw}", "-e", "LAG_SECONDS=0", "--entrypoint", "sh", lab.CLIENT, f"/scripts/{name}.sh", check=False)
     out = r.stdout + r.stderr
 
     def a(k):
