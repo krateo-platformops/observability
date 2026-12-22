@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Render tests of charts/krateo-page-monitor: what must be refused, and what the pod must look like.
+
+The chart has no default for the portal, its pages or the sign-in Secret, so a render without one is refused with a text
+that says which; a path that could leave the portal's origin is refused; the pod is one replica that is recreated, two
+containers of one pinned image, restricted, with no service account token, the credentials as files of a Secret and in no
+environment variable, and requests that add up to 0.4 CPU and 1 GiB; the NetworkPolicy allows DNS, the portal's PORT and,
+when set, the OTLP endpoint's port; the Alert and the NetworkPolicy are switches.
+
+Run: python3 hack/check-page-monitor-render.py [repo-root]     Needs helm and PyYAML.
+Exit 0 = every check passed.
+"""
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+import yaml
+
+ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+CHART = ROOT / "charts" / "krateo-page-monitor"
+fails = 0
+
+OK = {
+    "portalUrl": "https://portal.example.com",
+    "pages": [{"path": "/"}, {"path": "/dashboard?tab=1", "stay": 5}],
+    "signIn": {"existingSecret": {"name": "page-monitor-signin"}},
+}
+
+
+def check(what, ok, detail=""):
+    global fails
+    fails += not ok
+    print(f"{'PASS' if ok else 'FAIL'} {what}" + (f" -- {detail}" if not ok and detail else ""))
+
+
+def merge(a, b):
+    out = dict(a)
+    for k, v in b.items():
+        out[k] = merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def helm(values=None, base=OK):
+    vals = merge(base, values or {}) if base is not None else (values or {})
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        yaml.safe_dump(vals, f)
+    r = subprocess.run(["helm", "template", "pm", str(CHART), "-f", f.name], capture_output=True, text=True)
+    pathlib.Path(f.name).unlink()
+    docs = [d for d in yaml.safe_load_all(r.stdout) if d] if r.returncode == 0 else []
+    return r.returncode, docs, r.stderr
+
+
+def kind(docs, k):
+    return [d for d in docs if d["kind"] == k]
+
+
+def refused(what, values, phrase, base=OK):
+    # By the template's own text, or (a value the closed schema can already tell is wrong) by the schema's.
+    rc, _, err = helm(values, base)
+    ok = rc != 0 and (phrase in err or "values don't meet the specifications of the schema" in err)
+    check(f"refused: {what}", ok, err.strip()[-300:] if not ok else "")
+
+
+# ---- what is refused --------------------------------------------------------------------------------------------------
+
+rc, _, err = helm({}, None)
+check("refused: no values at all (no portal, no page, no Secret)", rc != 0 and "portalUrl is required" in err, err[-200:])
+refused("no portalUrl", {"portalUrl": ""}, "portalUrl is required")
+refused("a portalUrl with a path", {"portalUrl": "https://portal.example.com/app"}, "portalUrl")
+refused("a portalUrl with a trailing slash", {"portalUrl": "https://portal.example.com/"}, "portalUrl")
+refused("a portalUrl that is not http(s)", {"portalUrl": "ftp://portal.example.com"}, "portalUrl")
+refused("no pages", {"pages": []}, "pages is required")
+refused("a path without a leading slash", {"pages": [{"path": "dashboard"}]}, "must begin with a single")
+refused("a path that names another origin (//host)", {"pages": [{"path": "//evil.example/x"}]}, "must begin with a single")
+refused("a path with a space", {"pages": [{"path": "/a b"}]}, "must begin with a single")
+refused("a page that is not an object", {"pages": ["/"]}, "must be an object")
+refused("no sign-in Secret", {"signIn": {"existingSecret": {"name": ""}}}, "signIn.existingSecret.name is required")
+refused("an interval below 60", {"intervalSeconds": 30}, "intervalSeconds")
+refused("an empty backoff", {"signIn": {"backoffMinutes": []}}, "backoff")
+refused("an OTLP endpoint that is not a URL", {"otlp": {"endpoint": "collector:4318"}}, "otlp.endpoint")
+refused("a ready timeout above the limit", {"ready": {"timeoutSeconds": 500}}, "timeoutSeconds")
+refused("a value the closed schema does not know", {"nothingLikeThis": 1}, "nothingLikeThis")
+
+# ---- the pod ----------------------------------------------------------------------------------------------------------
+
+rc, docs, err = helm()
+check("the example values render", rc == 0, err[-300:])
+if rc == 0:
+    dep = kind(docs, "Deployment")[0]
+    spec = dep["spec"]
+    pod = spec["template"]["spec"]
+    cs = {c["name"]: c for c in pod["containers"]}
+    check("one replica, recreated (the browser stays open: one session)", spec["replicas"] == 1 and spec["strategy"]["type"] == "Recreate")
+    check("two containers of ONE image, pinned by tag and digest", set(cs) == {"browser", "monitor"}
+          and cs["browser"]["image"] == cs["monitor"]["image"] and "@sha256:" in cs["browser"]["image"]
+          and ":" in cs["browser"]["image"].split("@")[0].rsplit("/", 1)[-1], str({c["image"] for c in cs.values()}))
+    ann = yaml.safe_load((CHART / "Chart.yaml").read_text())["annotations"]["krateo.io/images"].split()
+    check("the image is declared in krateo.io/images (by tag)", cs["browser"]["image"].split("@")[0] in ann, f"{ann}")
+    check("no service account token, on the pod and on the account", pod["automountServiceAccountToken"] is False
+          and kind(docs, "ServiceAccount")[0]["automountServiceAccountToken"] is False)
+    psc = pod["securityContext"]
+    check("pod security: non-root, seccomp RuntimeDefault", psc["runAsNonRoot"] is True and psc["seccompProfile"]["type"] == "RuntimeDefault")
+    for n, c in cs.items():
+        sc = c["securityContext"]
+        check(f"{n}: no privilege escalation, no capability", sc["allowPrivilegeEscalation"] is False and sc["capabilities"]["drop"] == ["ALL"]
+              and not sc.get("privileged"))
+    check("the script container's root filesystem is read only", cs["monitor"]["securityContext"]["readOnlyRootFilesystem"] is True)
+    vols = {v["name"]: v for v in pod["volumes"]}
+    check("/dev/shm is a memory volume", vols["dshm"]["emptyDir"]["medium"] == "Memory")
+    check("the sign-in Secret is a volume of files", vols["signin"]["secret"]["secretName"] == "page-monitor-signin"
+          and {i["path"] for i in vols["signin"]["secret"]["items"]} == {"username", "password"})
+    check("the credentials are in no environment variable and no argument",
+          not cs["monitor"].get("env") and all(("secret" not in json.dumps(e).lower() and "password" not in json.dumps(e).lower())
+                                               for e in cs["browser"]["env"])
+          and "password" not in json.dumps(cs["monitor"]["command"]).lower().replace("--healthcheck", ""))
+
+    def milli(q):
+        q = str(q)
+        return int(q[:-1]) if q.endswith("m") else int(float(q) * 1000)
+
+    def mib(q):
+        q = str(q)
+        return int(q[:-2]) if q.endswith("Mi") else int(q[:-2]) * 1024
+
+    cpu = sum(milli(c["resources"]["requests"]["cpu"]) for c in cs.values())
+    mem = sum(mib(c["resources"]["requests"]["memory"]) for c in cs.values())
+    check("requests add up to 0.4 CPU and about 1 GiB", cpu == 400 and 1000 <= mem <= 1100, f"{cpu}m {mem}Mi")
+    check("the Deployment carries a config checksum", "checksum/config" in spec["template"]["metadata"]["annotations"])
+
+    cm = kind(docs, "ConfigMap")[0]["data"]
+    cfg = json.loads(cm["config.json"])
+    check("the script in the ConfigMap is files/monitor.py, byte for byte", cm["monitor.py"].rstrip("\n") == (CHART / "files" / "monitor.py").read_text().rstrip("\n"))
+    check("the configuration: portal, pages, the page's own stay", cfg["portalUrl"] == "https://portal.example.com"
+          and cfg["pages"] == [{"path": "/"}, {"path": "/dashboard?tab=1", "stay": 5}], str(cfg["pages"]))
+    check("the sign-in selectors default to general ones", cfg["signIn"]["selectors"] == {
+        "user": 'input[autocomplete="username"]', "password": 'input[type="password"]', "button": '[type="submit"]'})
+    check("defaults: interval 600, end wait 10, stay 2, ready 2 s quiet and 20 s limit, backoff 5/15/60",
+          (cfg["intervalSeconds"], cfg["endWaitSeconds"], cfg["staySeconds"], cfg["ready"]["quietSeconds"], cfg["ready"]["timeoutSeconds"],
+           cfg["signIn"]["backoffMinutes"]) == (600, 10, 2, 2, 20, [5, 15, 60]))
+    check("the configuration holds file paths and no credential", cfg["signIn"]["userFile"] == "/secrets/signin/username"
+          and cfg["signIn"]["passwordFile"] == "/secrets/signin/password")
+    check("no Alert by default", not kind(docs, "Alert"))
+
+    # the network policy: by port
+    np = kind(docs, "NetworkPolicy")[0]["spec"]
+    check("NetworkPolicy: ingress and egress, no ingress rule", set(np["policyTypes"]) == {"Ingress", "Egress"} and "ingress" not in np)
+    ports = [[(p["protocol"], p["port"]) for p in r["ports"]] for r in np["egress"]]
+    check("egress: DNS and the portal's port (443 for https), to any address", ports == [[("UDP", 53), ("TCP", 53)], [("TCP", 443)]]
+          and "to" not in np["egress"][1], str(ports))
+
+rc, docs, _ = helm({"portalUrl": "http://portal.example.com:8080", "networkPolicy": {"portalCidrs": ["203.0.113.0/24"]},
+                    "otlp": {"endpoint": "http://collector.example:4318", "otlpCidrs": []}})
+np = kind(docs, "NetworkPolicy")[0]["spec"]["egress"] if rc == 0 else []
+check("the portal's own port, narrowed by portalCidrs; the OTLP endpoint's port when set",
+      rc == 0 and len(np) == 3 and np[1]["ports"] == [{"protocol": "TCP", "port": 8080}]
+      and np[1]["to"] == [{"ipBlock": {"cidr": "203.0.113.0/24"}}] and np[2]["ports"] == [{"protocol": "TCP", "port": 4318}], str(np))
+rc, docs, _ = helm({"portalUrl": "http://portal.example.com"})
+np = kind(docs, "NetworkPolicy")[0]["spec"]["egress"] if rc == 0 else []
+check("http without a port is port 80", rc == 0 and np[1]["ports"] == [{"protocol": "TCP", "port": 80}], str(np))
+rc, docs, _ = helm({"networkPolicy": {"enabled": False}})
+check("networkPolicy.enabled=false renders none", rc == 0 and not kind(docs, "NetworkPolicy"))
+
+# ---- the alert --------------------------------------------------------------------------------------------------------
+
+rc, docs, err = helm({"alerting": {"enabled": True}, "intervalSeconds": 300})
+al = kind(docs, "Alert")
+check("alerting.enabled renders one Alert: no fully ready round in 3 intervals", rc == 0 and len(al) == 1
+      and al[0]["spec"]["thresholdType"] == "below" and al[0]["spec"]["threshold"] == 1
+      and "INTERVAL 900 SECOND" in al[0]["spec"]["where"] and "krateo.page.monitor.round" in al[0]["spec"]["where"]
+      and "JSONExtractUInt(Body, 'ready') = JSONExtractUInt(Body, 'pages')" in al[0]["spec"]["where"], err[-300:] or str(al))
+
+# ---- the chart's own files --------------------------------------------------------------------------------------------
+
+chart = yaml.safe_load((CHART / "Chart.yaml").read_text())
+check("the Chart calls itself a monitoring user", "monitoring user" in chart["description"].lower()
+      and "monitoring user" in chart["annotations"]["krateo.io/display-name"].lower())
+schema = json.loads((CHART / "values.schema.json").read_text())
+check("the schema is closed", schema["additionalProperties"] is False)
+
+print(f"{'FAILED' if fails else 'OK'}: {fails} failed check(s)")
+sys.exit(1 if fails else 0)

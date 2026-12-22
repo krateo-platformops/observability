@@ -1,0 +1,104 @@
+# krateo-page-monitor. A monitoring user that opens pages of a portal with a real browser, read only. Nothing here names a
+# portal, a page, an account or a cluster: portalUrl, pages and signIn.existingSecret.name are required and the render is
+# refused while one is missing (the checks are in the templates, not the schema, so a sparse custom resource stays valid).
+
+nameOverride: ""
+fullnameOverride: ""
+# The block the platform injects into every component chart. Accepted and unused here.
+global: {}
+
+# The portal: scheme, host and optional port, no path (https://portal.example.com). REQUIRED.
+portalUrl: ""
+
+# The pages to open, each a path on that portal (it begins with "/", same origin). A page may set its own `stay`
+# (seconds). REQUIRED, at least one. Example:
+#   pages:
+#     - path: /dashboard
+#     - path: /compositions
+#       stay: 5
+pages: []
+
+# Seconds from the start of one round to the start of the next (at least 60). A round never overlaps with the next: when a
+# round ran longer than this, the next one starts right after it.
+intervalSeconds: 600
+# Seconds to wait at the end of a round, on the last page, so that the browser sends its own telemetry before the page is left.
+endWaitSeconds: 10
+# Seconds to stay on a page after it is ready, before the next one is opened.
+staySeconds: 2
+
+# When a page is ready. Ready = the busy selector is gone AND (if set) the ready selector is there AND the page has loaded
+# no new resource for quietSeconds. A page that is not ready after timeoutSeconds is a timeout.
+ready:
+  busySelector: ""
+  readySelector: ""
+  quietSeconds: 2
+  timeoutSeconds: 20
+
+# Signing in, only on the portal's sign-in page (the path the portal sends the browser to when it has no session).
+signIn:
+  path: /login
+  # The Secret that holds the monitoring user's name and password; it is mounted as files and read at each sign-in.
+  # REQUIRED: name. The keys are the keys of that Secret.
+  existingSecret:
+    name: ""
+    userKey: username
+    passwordKey: password
+  # CSS selectors of the fields and the button on the sign-in page; general defaults.
+  selectors:
+    user: 'input[autocomplete="username"]'
+    password: 'input[type="password"]'
+    button: '[type="submit"]'
+  # After a failed sign-in: wait this many minutes before the next try. After the last wait one final try is made, and when
+  # that fails too no sign-in is tried again until the Secret changes, so that the account is not locked.
+  backoffMinutes: [5, 15, 60]
+
+# The result as OTLP logs over HTTP, besides the JSON lines on stdout. Empty = off. Example: http://collector.example:4318
+otlp:
+  endpoint: ""
+  serviceName: krateo-page-monitor
+
+# One Alert (the Alert kind from alert-provider-crd; install after it): no fully ready round for missedRounds intervals.
+alerting:
+  enabled: false
+  severity: High
+  missedRounds: 3
+  evaluationInterval: 15m
+
+# Egress of the pod: DNS, the portal's port and, when otlp.endpoint is set, its port, nothing else, and no ingress. The
+# portal is named by its address, which a NetworkPolicy cannot follow: the rule is by PORT. Name its addresses in
+# portalCidrs (and the collector's in otlpCidrs) to narrow it.
+networkPolicy:
+  enabled: true
+  dnsPeers: []
+  portalCidrs: []
+  otlpCidrs: []
+
+# The browser image, by tag and digest. Both containers run it.
+image:
+  repository: docker.io/selenium/standalone-chromium
+  tag: 156.0.8078.149-20261212
+  digest: sha256:d0e779c70b1a656007100111274aebef9e40075a24bb6c138de2025de092e1b3
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Requests add up to 0.4 CPU and 1 GiB.
+resources:
+  browser:
+    requests: {cpu: 300m, memory: 832Mi}
+    limits: {cpu: "1", memory: 1536Mi}
+  monitor:
+    requests: {cpu: 100m, memory: 192Mi}
+    limits: {cpu: 200m, memory: 256Mi}
+# /dev/shm of the browser, a memory volume.
+shm:
+  sizeLimit: 512Mi
+# The monitor's own liveness: it restarts when its loop has not ticked for this many seconds.
+liveness:
+  maxStaleSeconds: 180
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
