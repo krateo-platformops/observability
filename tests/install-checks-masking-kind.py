@@ -135,6 +135,11 @@ def main():
     sh("kubectl", "-n", CNS, "rollout", "status", ds, "--timeout=300s")
     # gateway down: the Service selects nothing
     k("patch", "svc", "krateo-gateway", "-p", '{"spec":{"selector":{"app":"nothing-selects-this"}}}')
+    for _ in range(40):  # the Job must start after the Service has lost its endpoints everywhere (kube-proxy lags on a busy node)
+        if not k("get", "endpoints", "krateo-gateway", "-o", "jsonpath={.subsets}").stdout.strip():
+            break
+        time.sleep(2)
+    time.sleep(15)
     t30, n30 = ik.copy_of(JOB, "nogw", lambda d: ik.set_env(d, "WAIT_SECONDS", "30"))
     ik.run_case("03-gateway-down", "gateway Service without endpoints, WAIT_SECONDS 30 in a copy", t30, n30, "UNKNOWN", "Failed", use_last=True,
                 extra_check=lambda r: "the gateway did not answer" in r["log"])
