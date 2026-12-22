@@ -52,6 +52,9 @@ tests:
           path: spec.concurrencyPolicy
           value: Forbid
       - equal:
+          path: spec.suspend
+          value: false
+      - equal:
           path: spec.jobTemplate.spec.template.spec.serviceAccountName
           value: krateo-llm-usage-writer
       - equal:
