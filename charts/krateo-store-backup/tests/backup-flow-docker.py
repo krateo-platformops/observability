@@ -56,7 +56,7 @@ try:
               "CREATE TABLE appdb.daily (d Date, c UInt64) ENGINE = SummingMergeTree ORDER BY d",
               "CREATE MATERIALIZED VIEW appdb.daily_mv TO appdb.daily AS SELECT toDate(ts) AS d, count() AS c FROM appdb.events GROUP BY d",
               "CREATE VIEW appdb.v AS SELECT k FROM appdb.events",
-              "CREATE DICTIONARY appdb.dict (k UInt32, v String) PRIMARY KEY k SOURCE(CLICKHOUSE(TABLE 'names' DB 'appdb' USER 'admin' PASSWORD '" + L.ch_admin_pw + "')) LAYOUT(FLAT()) LIFETIME(0)",
+              "CREATE DICTIONARY appdb.dict (k UInt32, v String DEFAULT 'n3') PRIMARY KEY k SOURCE(NULL()) LAYOUT(FLAT()) LIFETIME(0)",       # no credential in it: one that has one is refused (backup-failures)
               "CREATE TABLE appdb.names (k UInt32, v String) ENGINE = MergeTree ORDER BY k",
               "INSERT INTO appdb.names SELECT number, concat('n', toString(number)) FROM numbers(10)",
               "CREATE TABLE otherdb.t1 (a UInt64) ENGINE = MergeTree ORDER BY a",
