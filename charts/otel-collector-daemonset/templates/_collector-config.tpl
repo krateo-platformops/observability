@@ -75,6 +75,9 @@ upstream rendered the ConfigMap.
 {{- /* config.exportCollector is this chart's own key too: read it, take it out of the copy. */}}
 {{- $exp := $ctx.Values.config.exportCollector | default dict }}
 {{- $_ := unset $ctx.Values.config "exportCollector" }}
+{{- /* config.addressMinimisation is this chart's own key too: read it, take it out of the copy. */}}
+{{- $am := $ctx.Values.config.addressMinimisation | default dict }}
+{{- $_ := unset $ctx.Values.config "addressMinimisation" }}
 {{- $drops := include "otel-collector-daemonset.upstreamDefaultsNotRun" . | fromYamlArray }}
 {{- /* Pipelines first, so a receiver named only by a default pipeline left out here counts as
        unused; then receivers and extensions. */}}
@@ -169,6 +172,10 @@ upstream rendered the ConfigMap.
        are not the agent's senders and export is refused there. */}}
 {{- if and (eq $ctx.Values.mode "daemonset") (not $gw.forwardOnly) }}
 {{- $base = include "otel-collector-daemonset.withPushedIdentity" (dict "config" $base) }}
+{{- end }}
+{{- /* Visitors' addresses, shortened (0.1.59). Node agent only, like the pushed identity. */}}
+{{- if and (eq $ctx.Values.mode "daemonset") (not $gw.forwardOnly) $am.enabled }}
+{{- $base = include "otel-collector-daemonset.withAddressMinimisation" (dict "config" $base "am" $am) }}
 {{- end }}
 {{- if $exp.endpoint }}
 {{- $base = include "otel-collector-daemonset.withExportCollector" (dict "config" $base "ec" $exp) }}

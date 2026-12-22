@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""otel-collector-daemonset's shortening of visitors' addresses (0.1.59), through the REAL collector.
+
+The chart is rendered, the processor transform/address-minimise-log is taken from the rendered config as it is, and a collector
+with only that processor (otlp receiver in, file exporter out) is fed log records that carry addresses in every place a gateway
+row or line carries one: the attributes client.address, src.addr, raw_peer_address and verified_client_address, the list
+source_xff, and free text (`src.addr=<address>[:port]`, a connection error or a console line). What the collector writes is read
+back and checked against the answers of Python's `ipaddress` module, never against a hand-written table:
+
+  * a TABLE of fixed addresses (IPv4, IPv6 in many spellings, IPv4-mapped, internal and public, broken ones) and, per run, 200
+    random IPv4 and 200 random IPv6 addresses in different spellings (the seed is printed; SEED=<n> repeats a run);
+  * a supported public address becomes exactly the network Python computes (a different network is a FALSE statement and fails),
+    an unsupported spelling and a broken value become the placeholder (0.0.0.0/0 or ::/0), an internal address stays whole;
+  * the whole output row (attributes, body, resource, scope) is searched for every planted public address: found nowhere;
+  * one MUTATION per part (the attribute fields, the list, the free text): that part's statements removed, the same planted
+    addresses must then be FOUND, so the checks above can fail at all.
+
+Run: python3 tests/address-shortening-docker.py [repo-root]
+Needs docker and helm. Exit 0 = all passed.
+"""
+import copy
+import ipaddress
+import json
+import os
+import pathlib
+import random
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import uuid
+
+import yaml
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from vendored import require as require_vendored  # noqa: E402
+
+CHART = "charts/otel-collector-daemonset"
+PROC = "transform/address-minimise-log"
+V4P, V6P = 24, 48
+INTERNAL = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8",
+                                              "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10")]
+FAILS = []
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def sh(*args, check=True, **kw):
+    return subprocess.run(list(args), check=check, capture_output=True, text=True, **kw)
+
+
+def render(root):
+    require_vendored(str(root / CHART))
+    out = sh("helm", "template", "addr", str(root / CHART), "-n", "krateo-system").stdout
+    docs = [d for d in yaml.safe_load_all(out) if d]
+    cm = next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))
+    ds = next(d for d in docs if d["kind"] == "DaemonSet")
+    return yaml.safe_load(cm["data"]["relay"]), ds["spec"]["template"]["spec"]["containers"][0]["image"]
+
+
+# ----------------------------------------------------------------------------------- the oracle --
+def spellings_v6(ip, rng):
+    """Several textual forms of one IPv6 address: compressed, exploded, upper case, leading zeros stripped, and the zero
+    runs compressed differently (any run of one or more zero groups, which a library does not write but a header may carry)."""
+    groups = ip.exploded.split(":")
+    out = {ip.compressed, ip.exploded, ip.compressed.upper(), ip.exploded.upper(), ":".join(g.lstrip("0") or "0" for g in groups)}
+    runs = []
+    i = 0
+    while i < 8:
+        if int(groups[i], 16) == 0:
+            j = i
+            while j < 8 and int(groups[j], 16) == 0:
+                j += 1
+            for a in range(i, j):
+                for b in range(a + 1, j + 1):
+                    runs.append((a, b))
+            i = j
+        else:
+            i += 1
+    for a, b in rng.sample(runs, min(3, len(runs))):
+        left = ":".join(g.lstrip("0") or "0" for g in groups[:a])
+        right = ":".join(g.lstrip("0") or "0" for g in groups[b:])
+        out.add(f"{left}::{right}")
+    return sorted(out)
+
+
+def clean(text):
+    """The address a spelling stands for, or None: port, brackets and zone removed."""
+    t = text.strip()
+    m = re.match(r"^\[(.*)\]:\d+$", t) or re.match(r"^\[(.*)\]$", t) or re.match(r"^([0-9.]+):\d+$", t)
+    if m:
+        t = m.group(1)
+    t = t.split("%")[0]
+    try:
+        return ipaddress.ip_address(t)
+    except ValueError:
+        return None
+
+
+def v6_supported(text, n=V6P // 16):
+    """The shapes the chart enumerates: eight groups, or `::` with b groups before and a after, b >= n or a <= 8 - n."""
+    t = text.strip().lower().split("%")[0]
+    t = re.sub(r"^\[(.*)\](?::\d+)?$", r"\1", t)
+    if not re.fullmatch(r"[0-9a-f:]+", t) or t.count("::") > 1 or ":::" in t:
+        return False
+    if "::" not in t:
+        parts = t.split(":")
+        return len(parts) == 8 and all(1 <= len(p) <= 4 for p in parts)
+    left, right = t.split("::")
+    b = len(left.split(":")) if left else 0
+    a = len(right.split(":")) if right else 0
+    if any(not (1 <= len(p) <= 4) for p in (left.split(":") if left else []) + (right.split(":") if right else [])):
+        return False
+    if b + a > 7:
+        return False
+    return b >= n or a <= 8 - n
+
+
+def expected(text):
+    """('internal', ip) | ('net', network) | ('placeholder', '0.0.0.0/0' or '::/0'), as the chart must answer."""
+    ip = clean(text)
+    t = text.strip()
+    looks4 = re.fullmatch(r"[0-9.]+(?::[0-9]+)?", t) is not None
+    ph = "0.0.0.0/0" if looks4 else "::/0"
+    if ip is None:
+        return ("placeholder", ph)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None and re.fullmatch(r"(?i)::ffff:[0-9.]+", t.split("%")[0]):
+        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv4Address):
+        # leading zeros are refused (ambiguous)
+        if any(len(o) > 1 and o.startswith("0") for o in re.sub(r":\d+$", "", t).split(".")) and "." in t:
+            return ("placeholder", ph)
+        if any(ip in n for n in INTERNAL if n.version == 4):
+            return ("internal", ip)
+        return ("net", ipaddress.ip_network((ip, V4P), strict=False))
+    if not v6_supported(text) and not any(ip in n for n in INTERNAL if n.version == 6):
+        return ("placeholder", ph)
+    if any(ip in n for n in INTERNAL if n.version == 6):
+        return ("internal", ip)
+    return ("net", ipaddress.ip_network((ip, V6P), strict=False))
+
+
+def judge(kind, want, got):
+    """True when the chart's answer `got` is the right one: a placeholder, the same internal address, or exactly the network."""
+    g = got.strip()
+    if kind == "placeholder":
+        return g in ("0.0.0.0/0", "::/0")
+    if kind == "internal":
+        return clean(g) == want
+    try:
+        return ipaddress.ip_network(g, strict=True) == want
+    except ValueError:
+        return False
+
+
+# ----------------------------------------------------------------------------------- the inputs --
+FIXED = [
+    "203.0.113.9", "203.0.113.9:54162", "198.51.100.200", "8.8.8.8", "1.1.1.1:443", "255.255.255.255", "0.0.0.0",
+    "10.0.0.7", "10.255.255.255:8080", "172.16.5.4", "172.31.255.1", "172.32.0.1", "192.168.1.1", "100.64.0.1", "100.128.0.1",
+    "127.0.0.1", "169.254.169.254", "::1", "[::1]:8080",
+    "2001:db8::1", "2001:db8:1::5", "2001:db8:1:2:3:4:5:6", "[2001:db8::7]:54162", "2001:DB8::ABCD", "2001:0db8:0000:0000:0000:0000:0000:0001",
+    "::", "::2:3:4:5", "1::2:3:4:5:6:7", "1:2::3:4:5:6", "1:2:3::4", "1:2:3:4:5:6:7::", "1:2:3:4:5:6:7:8", "1::", "1:2::", "::1:2",
+    "fc00::1", "fd12:3456:789a::1", "fe80::1", "fe80::1%eth0", "febf::1", "fec0::1",
+    "::ffff:203.0.113.9", "::ffff:10.1.2.3", "::FFFF:198.51.100.7", "::ffff:cb00:7109",
+    "2001:db8::1.2.3.4",
+    "203.0.113.9:abc", "unknown", "", "[2001:db8::7", "2001:db8:::1", "999.1.1.1", "010.1.1.1", "1.2.3", "1.2.3.4.5",
+    "2001:db8:1:2:3:4:5:6:7", "gggg::1", "1" * 5000,
+]
+
+
+def random_inputs(rng):
+    out = []
+    for _ in range(200):
+        ip = ipaddress.IPv4Address(rng.getrandbits(32))
+        out.append(str(ip))
+        if rng.random() < 0.3:
+            out.append(f"{ip}:{rng.randint(1, 65535)}")
+    for _ in range(200):
+        bits = rng.getrandbits(128)
+        # sometimes zero out runs so that the compressed forms differ
+        if rng.random() < 0.6:
+            for g in rng.sample(range(8), rng.randint(1, 5)):
+                bits &= ~(0xFFFF << (16 * g))
+        ip = ipaddress.IPv6Address(bits)
+        out.extend(rng.sample(spellings_v6(ip, rng), 2))
+    return out
+
+
+# ------------------------------------------------------------------------------------ the run --
+def attr(k, v):
+    return {"key": k, "value": {"stringValue": v}}
+
+
+def record(tid, attrs, body=None):
+    lr = {"timeUnixNano": str(time.time_ns()), "severityText": "INFO", "attributes": [attr("t", tid)] + [attr(k, v) for k, v in attrs.items()]}
+    if body is not None:
+        lr["body"] = {"stringValue": body}
+    return {"resourceLogs": [{"resource": {"attributes": [attr("service.name", "addr-test")]},
+                              "scopeLogs": [{"scope": {"name": "request"}, "logRecords": [lr]}]}]}
+
+
+def run_collector(image, cfg, requests):
+    work = pathlib.Path(tempfile.mkdtemp(prefix="addrshort-"))
+    os.chmod(work, 0o755)
+    (work / "out").mkdir()
+    os.chmod(work / "out", 0o777)
+    (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+    os.chmod(work / "otel.yaml", 0o644)
+    name = "addrshort-" + uuid.uuid4().hex[:8]
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    try:
+        sh("docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{port}:4318", "-v", f"{work}:/cfg:ro", "-v", f"{work / 'out'}:/out",
+           image, "--config=/cfg/otel.yaml")
+        up = False
+        for _ in range(120):
+            try:
+                urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/logs", data=b"{}", headers={"content-type": "application/json"}), timeout=2).read()
+                up = True
+                break
+            except urllib.error.HTTPError:
+                up = True
+                break
+            except OSError:
+                time.sleep(0.5)
+        if not up:
+            raise SystemExit("collector never answered:\n" + sh("docker", "logs", "--tail", "60", name, check=False).stderr[-4000:])
+        for req in requests:
+            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/logs", data=json.dumps(req).encode(),
+                                                          headers={"content-type": "application/json"}, method="POST"), timeout=10).read()
+        time.sleep(6)
+        rows = {}
+        path = work / "out" / "logs.jsonl"
+        for line in path.read_text().splitlines() if path.exists() else []:
+            for rl in json.loads(line).get("resourceLogs", []):
+                for sl in rl.get("scopeLogs", []):
+                    for lr in sl.get("logRecords", []):
+                        a = {x["key"]: x["value"] for x in lr.get("attributes", [])}
+                        rows[a["t"]["stringValue"]] = (rl, sl, lr)
+        return rows
+    finally:
+        sh("docker", "rm", "-f", name, check=False)
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def collector_config(relay, drop=None):
+    proc = copy.deepcopy(relay["processors"][PROC])
+    if drop:
+        for g in proc["log_statements"]:
+            g["statements"] = [s for s in g["statements"] if not drop(s)]
+    return {"receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}},
+            "processors": {PROC: proc},
+            "exporters": {"file": {"path": "/out/logs.jsonl", "flush_interval": "1s"}},
+            "service": {"pipelines": {"logs": {"receivers": ["otlp"], "processors": [PROC], "exporters": ["file"]}}}}
+
+
+FIELDS = ("client.address", "src.addr", "raw_peer_address", "verified_client_address")
+
+
+def build(inputs):
+    """One record per (input, place). Ids: f:<field>:<i>, x:<i> (a source_xff of that one entry), l:<i> (a list of up to 12 entries), t:<i> (free text)."""
+    reqs, ids = [], []
+    for i, text in enumerate(inputs):
+        for f in FIELDS:
+            tid = f"f:{f}:{i}"
+            reqs.append(record(tid, {f: text}))
+            ids.append(tid)
+        tid = f"x:{i}"
+        reqs.append(record(tid, {"source_xff": f"203.0.113.250, {text}, 198.51.100.251"}))
+        ids.append(tid)
+        tid = f"t:{i}"
+        reqs.append(record(tid, {}, body=f"2026-12-22T03:46:34Z\tWARN\ttransport: failed to terminate TLS\tconnection.id=10 src.addr={text} extra=1"))
+        ids.append(tid)
+    # a long list: entries past the 8th are one placeholder, the last is kept and shortened
+    long_list = ", ".join(f"198.51.100.{i}" for i in range(1, 13)) + ", 203.0.113.77"
+    reqs.append(record("xlong", {"source_xff": long_list}))
+    return reqs, ids
+
+
+def serialise(row):
+    return json.dumps(row)
+
+
+def main():
+    root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+    seed = int(os.environ.get("SEED", random.SystemRandom().randrange(1 << 30)))
+    print(f"seed {seed} (SEED={seed} repeats this run)")
+    rng = random.Random(seed)
+    relay, image = render(root)
+    check(PROC in relay["processors"], f"the rendered config has {PROC}")
+    inputs = FIXED + random_inputs(rng)
+    reqs, ids = build(inputs)
+    rows = run_collector(image, collector_config(relay), reqs)
+    check(len(rows) >= len(ids), f"every record came out ({len(rows)} of {len(ids) + 1})")
+
+    def attrs(row):
+        return {x["key"]: next(iter(x["value"].values())) for x in row[2].get("attributes", [])}
+
+    bad = []
+    for i, text in enumerate(inputs):
+        kind, want = expected(text)
+        for f in FIELDS:
+            row = rows.get(f"f:{f}:{i}")
+            got = attrs(row).get(f) if row else None
+            if got is None or not judge(kind, want, got):
+                bad.append(f"{f} {text[:50]!r} -> {str(got)[:60]!r}, wanted {kind} {str(want)[:50]}")
+    check(not bad, f"the attribute fields: every one of {len(inputs) * len(FIELDS)} answers is the right one ({len(bad)} wrong): {bad[:6]}")
+
+    badx = []
+    for i, text in enumerate(inputs):
+        kind, want = expected(text)
+        row = rows.get(f"x:{i}")
+        got = attrs(row).get("source_xff") if row else None
+        parts = (got or "").split(",")
+        if got is None or len(parts) != 3 or parts[0] != "203.0.113.0/24" or parts[2] != "198.51.100.0/24" or not judge(kind, want, parts[1]):
+            badx.append(f"{text[:40]!r}: {str(got)[:100]!r}, wanted {kind} {str(want)[:50]}")
+    check(not badx, f"source_xff, three entries: each entry shortened on its own ({len(badx)} wrong): {badx[:6]}")
+
+    xl = attrs(rows["xlong"]).get("source_xff", "") if "xlong" in rows else ""
+    xp = xl.split(",")
+    check(len(xp) == 9 and xp[-1] == "203.0.113.0/24" and xp[8 - 1] in ("::/0", "0.0.0.0/0") and xp[0] == "198.51.100.0/24",
+          f"source_xff with 14 entries: eight entries, the 8th a placeholder for the rest, the last (the peer) kept ({xl[:120]!r})")
+
+    badt = []
+    for i, text in enumerate(inputs):
+        if text == "" or len(text) > 100:
+            continue
+        kind, want = expected(text)
+        row = rows.get(f"t:{i}")
+        body = next(iter(row[2]["body"].values())) if row else ""
+        m = re.search(r"src\.addr=(\S*) extra=1", body)
+        if not m:
+            badt.append(f"{text[:40]!r}: line {body[:120]!r}")
+            continue
+        token = m.group(1)
+        if kind == "internal":
+            ok = token == text
+        elif re.match(r"(?i)::ffff:", text):
+            ok = token in ("::/0", "0.0.0.0/0") or judge(kind, want, token)  # a mapped address in free text may take the placeholder
+        else:
+            ok = judge(kind, want, token)
+        if not ok:
+            badt.append(f"{text[:40]!r} -> {token[:60]!r}, wanted {kind} {str(want)[:50]}")
+    check(not badt, f"free text src.addr=<address>: each answer is the right one ({len(badt)} wrong): {badt[:6]}")
+
+    # no planted public address is in the whole output row, whichever way it was spelled
+    leaks = []
+    for i, text in enumerate(inputs):
+        kind, want = expected(text)
+        ip = clean(text)
+        if kind != "net" or ip is None or len(text) > 100 or ip == want.network_address:
+            continue
+        for tid in [f"f:{f}:{i}" for f in FIELDS] + [f"x:{i}", f"t:{i}"]:
+            row = rows.get(tid)
+            if row and str(ip) in serialise(row):
+                leaks.append((tid, str(ip)))
+    check(not leaks, f"the whole row (attributes, body, resource, scope) holds no planted public address ({len(leaks)} found): {leaks[:4]}")
+
+    # MUTATIONS: one per part; that part's statements removed, and the planted address is found in the output
+    small, small_ids = build(["203.0.113.9"])
+    mutants = [
+        ("the attribute fields", lambda st: any(f'attributes["{f}"]' in st for f in FIELDS),
+         lambda r: attrs(r["f:client.address:0"]).get("client.address") == "203.0.113.9"),
+        ("source_xff", lambda st: "source_xff" in st or 'cache["x' in st,
+         lambda r: "203.0.113.250" in attrs(r["x:0"]).get("source_xff", "")),
+        ("free text", lambda st: "body.string" in st,
+         lambda r: "src.addr=203.0.113.9 " in next(iter(r["t:0"][2]["body"].values()))),
+    ]
+    for name, drop, found in mutants:
+        r = run_collector(image, collector_config(relay, drop), small)
+        check(all(k in r for k in ("f:client.address:0", "x:0", "t:0")) and found(r),
+              f"MUTATION {name}: its statements removed, the planted address is written in full (so the checks above can fail)")
+    print(f"\n{len(FAILS)} failed")
+    sys.exit(1 if FAILS else 0)
+
+
+if __name__ == "__main__":
+    main()

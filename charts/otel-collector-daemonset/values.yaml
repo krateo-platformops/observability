@@ -261,6 +261,34 @@ opentelemetry-collector:
     exportCollector:
       endpoint: ""
       auditEndpoint: ""
+    # ADDRESS MINIMISATION (0.1.59). This chart's own key, like krateoGateway: templates/_collector-config.tpl reads it and takes it
+    # out of the config. A visitor's address is personal data, so a PUBLIC address in the gateway's ordinary log rows and lines
+    # (client.address, src.addr, raw_peer_address, verified_client_address, source_xff, and `src.addr=<address>` in free text, port
+    # dropped) is written as the network it belongs to: IPv4 /24 (203.0.113.0/24), IPv6 /48 (2001:db8:1::/48). An internal address
+    # (internalRanges) stays whole; an IPv4-mapped IPv6 address counts as IPv4. An address that cannot be shortened with certainty is
+    # written as 0.0.0.0/0 (IPv4-looking) or ::/0: an address was here that could not be shortened with certainty.
+    # DEFAULT ON. A changed default: see "Before you upgrade" in docs/configuration.md, with the way back (enabled: false).
+    #   enabled           the ordinary rows and lines (transform/address-minimise-log, pipelines logs and logs/gateway).
+    #   ipv4Prefix        8, 16 or 24; ipv6Prefix 16, 32, 48 or 64 (other values fail the render: an address is cut on an octet
+    #                     or group boundary, because OTTL has no arithmetic to do it anywhere else).
+    #   internalRanges    kept whole. In an attribute field (IsInCIDR) every CIDR is honoured; in free text only what a regular
+    #                     expression can say: any IPv4 range, ::1/128 and IPv6 ranges of 16 bits or fewer whose first group has four
+    #                     hex digits (fc00::/7, fe80::/10). Another IPv6 range is NOT an error: in free text its addresses are
+    #                     simply shortened too (the safe side).
+    addressMinimisation:
+      enabled: true
+      ipv4Prefix: 24
+      ipv6Prefix: 48
+      internalRanges:
+        - 10.0.0.0/8
+        - 172.16.0.0/12
+        - 192.168.0.0/16
+        - 100.64.0.0/10
+        - 127.0.0.0/8
+        - 169.254.0.0/16
+        - ::1/128
+        - fc00::/7
+        - fe80::/10
     # Receivers that listen: otlp only (upstream's default, deep-merged in), on ports otlp and
     # otlp-http above. A receiver added here that listens needs its port enabled there.
     receivers:

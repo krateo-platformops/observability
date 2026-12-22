@@ -1,0 +1,276 @@
+{{/*
+VISITORS' ADDRESSES, SHORTENED (0.1.59). One definition of the shortening, used by every place that writes an address:
+the ordinary gateway log rows and console lines (transform/address-minimise-log), the audit records
+(transform/address-minimise-audit), and the tenant shipper.
+
+THE RULE FOR ONE ADDRESS. An address that is internal (config.addressMinimisation.internalRanges) stays whole. A public IPv4
+address becomes its network (203.0.113.0/24), a public IPv6 address its network (2001:db8:1::/48); an IPv4-mapped IPv6 address
+(::ffff:a.b.c.d) counts as IPv4. A port and the brackets round an IPv6 address are dropped, a zone id is cut. An address that
+cannot be shortened with CERTAINTY is replaced as a whole, never let through: by 0.0.0.0/0 when it looks like IPv4 and by ::/0
+for the rest. The meaning of those two: an address was here that could not be shortened with certainty.
+
+HOW, WITH WHAT OTTL HAS (v0.158.0: IsInCIDR, replace_pattern, IsMatch; nothing parses an address or computes a network).
+The statements are written so that a statement that fails (error_mode: ignore skips it, and whatever was there stays) can only
+leave the PLACEHOLDER behind, never the original:
+  1. the result starts as the placeholder, set first and unconditionally;
+  2. it is overwritten only by a statement whose condition says "this is a well-formed internal address" (IsInCIDR, guarded by a
+     strict pattern) or "this has exactly this shape" (one regular expression per shape);
+  3. the original value is deleted unconditionally afterwards, in a statement that cannot fail, and the result is written back.
+The IPv6 shapes are enumerated, because "::" stands for ONE OR MORE zero groups and the first n groups (n = prefix / 16) of an
+address are known only when the zero run covers every position up to n. With b groups before "::" and a after it, b + a <= 7:
+  b < n  needs a <= 8 - n   (n = 3: "1::2:3:4:5:6:7" has ONE zero group and starts 1:0:2, so it is not 1::/48: placeholder);
+  b >= n always: the first n groups are written out.
+Spellings outside the enumerated shapes (an IPv4 tail after the groups, a mapped address written in hex) get the placeholder.
+Upper case is lower-cased first.
+
+Lists (source_ips, source_xff) are unrolled to 8 entries: no alpha function and no feature gate. Entries past the 8th are
+replaced by ONE placeholder entry, and the last entry (the peer) is always kept and shortened on its own.
+*/}}
+
+{{/* A strict IPv4 octet, and the whole address. Leading zeros are refused (ambiguous: octal). */}}
+{{- define "otel-collector-daemonset.addr.v4" -}}
+^(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(?:[.](?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$
+{{- end }}
+
+{{/*
+The IPv6 shapes for a prefix of .n groups (16 bits each), as a JSON list of {re, grp}: re is the pattern WITHOUT anchors and
+with the kept groups captured as group 1 (grp true) or no group (grp false: the kept groups are all zero); the network is
+"<group 1>::/<16 n>" or "::/<16 n>". Lower case only.
+*/}}
+{{- define "otel-collector-daemonset.addr.v6cases" -}}
+{{- $n := .n | int }}
+{{- $H := "[0-9a-f]{1,4}" }}
+{{- $cases := list }}
+{{- /* eight groups, no "::" */}}
+{{- $cases = append $cases (dict "re" (printf "(%s(?::%s){%d})(?::%s){%d}" $H $H (sub $n 1) $H (sub 8 $n)) "grp" true) }}
+{{- /* b < n groups before "::", at most 8 - n after it */}}
+{{- $after := printf "(?:%s(?::%s){0,%d})?" $H $H (sub 7 $n) }}
+{{- range $b := until $n }}
+  {{- if eq $b 0 }}
+    {{- $cases = append $cases (dict "re" (printf "::%s" $after) "grp" false) }}
+  {{- else }}
+    {{- $cases = append $cases (dict "re" (printf "(%s(?::%s){%d})::%s" $H $H (sub $b 1) $after) "grp" true) }}
+  {{- end }}
+{{- end }}
+{{- /* b >= n groups before "::": the first n are written out; at most 7 - b after it */}}
+{{- range $b := untilStep $n 8 1 }}
+  {{- $tail := "" }}
+  {{- if lt $b 7 }}{{ $tail = printf "(?:%s(?::%s){0,%d})?" $H $H (sub 6 $b) }}{{ end }}
+  {{- $cases = append $cases (dict "re" (printf "(%s(?::%s){%d})(?::%s){%d}::%s" $H $H (sub $n 1) $H (sub $b $n) $tail) "grp" true) }}
+{{- end }}
+{{- toJson $cases }}
+{{- end }}
+
+{{/*
+The v4 shape for a prefix of 8, 16 or 24 bits: {re, to} with the kept octets as group 1, anchored.
+*/}}
+{{- define "otel-collector-daemonset.addr.v4net" -}}
+{{- $p := .p | int }}
+{{- if eq $p 24 }}{{ dict "re" "^([0-9]+[.][0-9]+[.][0-9]+)[.][0-9]+$" "to" "$$1.0/24" | toJson }}
+{{- else if eq $p 16 }}{{ dict "re" "^([0-9]+[.][0-9]+)[.][0-9]+[.][0-9]+$" "to" "$$1.0.0/16" | toJson }}
+{{- else if eq $p 8 }}{{ dict "re" "^([0-9]+)(?:[.][0-9]+){3}$" "to" "$$1.0.0.0/8" | toJson }}
+{{- else }}{{ fail (printf "config.addressMinimisation.ipv4Prefix is %d: 8, 16 or 24 (a prefix that is not on an octet boundary needs arithmetic OTTL does not have)." $p) }}
+{{- end }}
+{{- end }}
+
+{{/*
+THE STATEMENTS FOR ONE ADDRESS VALUE. Arguments: k (a unique key prefix for this value in `cache`), in (an OTTL getter of the
+raw value), w (an OTTL condition that says the value is there), internal (list of CIDR strings), ipv4Prefix, ipv6Prefix.
+The result is left in cache["<k>o"]; a JSON list of statements.
+*/}}
+{{- define "otel-collector-daemonset.addr.entry" -}}
+{{- $k := .k }}
+{{- $T := printf "cache[\"%st\"]" $k }}
+{{- $O := printf "cache[\"%so\"]" $k }}
+{{- $D := printf "cache[\"%sd\"]" $k }}
+{{- $w := printf "(%s)" .w }}
+{{- $v4 := include "otel-collector-daemonset.addr.v4" . }}
+{{- $lb := "\\\\x5b" }}
+{{- $rb := "\\\\x5d" }}
+{{- $s := list }}
+{{- $s = append $s (printf "set(%s, String(%s)) where %s" $T .in $w) }}
+{{- $s = append $s (printf "set(%s, \"::/0\") where %s" $O $w) }}
+{{- $s = append $s (printf "set(%s, \"0.0.0.0/0\") where %s and IsMatch(%s, \"^[0-9.]+(?::[0-9]+)?$\")" $O $w $T) }}
+{{- /* clean: [v6]:port, [v6], v4:port, a zone id, upper case, the mapped form */}}
+{{- $s = append $s (printf "replace_pattern(%s, \"^%s([0-9a-fA-F:.]*)%s:[0-9]+$\", \"$$1\") where %s" $T $lb $rb $w) }}
+{{- $s = append $s (printf "replace_pattern(%s, \"^%s([0-9a-fA-F:.]*)%s$\", \"$$1\") where %s" $T $lb $rb $w) }}
+{{- $s = append $s (printf "replace_pattern(%s, \"^([0-9.]+):[0-9]+$\", \"$$1\") where %s" $T $w) }}
+{{- $s = append $s (print "replace_pattern(" $T ", \"%[^%]*$\", \"\") where " $w) }}
+{{- $s = append $s (printf "set(%s, ToLowerCase(%s)) where %s" $T $T $w) }}
+{{- $s = append $s (printf "replace_pattern(%s, \"^::ffff:([0-9.]+)$\", \"$$1\") where %s" $T $w) }}
+{{- /* internal: whole */}}
+{{- if .internal }}
+  {{- $list := toJson .internal }}
+  {{- $c4 := printf "%s and IsMatch(%s, \"%s\") and IsInCIDR(%s, %s)" $w $T $v4 $T $list }}
+  {{- $c6 := printf "%s and IsMatch(%s, \"^[0-9a-f]*:[0-9a-f:]*$\") and Len(%s) <= 39 and IsInCIDR(%s, %s)" $w $T $T $T $list }}
+  {{- range $c := list $c4 $c6 }}
+    {{- $s = append $s (printf "set(%s, %s) where %s" $O $T $c) }}
+    {{- $s = append $s (printf "set(%s, true) where %s" $D $c) }}
+  {{- end }}
+{{- end }}
+{{- /* public IPv4: its network */}}
+{{- $n4 := include "otel-collector-daemonset.addr.v4net" (dict "p" .ipv4Prefix) | fromYaml }}
+{{- $c := printf "%s and %s == nil and IsMatch(%s, \"%s\")" $w $D $T $v4 }}
+{{- $s = append $s (printf "set(%s, %s) where %s" $O $T $c) }}
+{{- $s = append $s (printf "replace_pattern(%s, \"%s\", \"%s\") where %s" $O $n4.re $n4.to $c) }}
+{{- $s = append $s (printf "set(%s, true) where %s" $D $c) }}
+{{- /* public IPv6: its network, one shape at a time */}}
+{{- $p6 := .ipv6Prefix | int }}
+{{- if or (lt $p6 16) (gt $p6 64) (ne (mod $p6 16) 0) }}{{ fail (printf "config.addressMinimisation.ipv6Prefix is %d: 16, 32, 48 or 64." $p6) }}{{ end }}
+{{- $n6 := div $p6 16 }}
+{{- range $cs := include "otel-collector-daemonset.addr.v6cases" (dict "n" $n6) | fromYamlArray }}
+  {{- $re := printf "^%s$" $cs.re }}
+  {{- $to := printf "::/%d" $p6 }}
+  {{- if $cs.grp }}{{ $to = printf "$$1::/%d" $p6 }}{{ end }}
+  {{- $c := printf "%s and %s == nil and IsMatch(%s, \"%s\")" $w $D $T $re }}
+  {{- $s = append $s (printf "set(%s, %s) where %s" $O $T $c) }}
+  {{- $s = append $s (printf "replace_pattern(%s, \"%s\", \"%s\") where %s" $O $re $to $c) }}
+  {{- $s = append $s (printf "set(%s, true) where %s" $D $c) }}
+{{- end }}
+{{- toJson $s }}
+{{- end }}
+
+{{/*
+INTERNAL RANGES AS REGULAR EXPRESSIONS, for FREE TEXT only (a console line or an error line cannot call IsInCIDR per match).
+Arguments: ranges (list of CIDR strings). Returns {v4, v6}: alternations (possibly empty strings). IPv4: any prefix length,
+the partial octet enumerated. IPv6: ::1/128, and prefixes of 16 bits or fewer whose first group is four hex digits (fc00::/7,
+fe80::/10, fd00::/8 ...). A range that is not one of those is NOT an error: in free text its addresses are simply shortened
+too (the safe side); the attribute fields use IsInCIDR and honour every range.
+*/}}
+{{- define "otel-collector-daemonset.addr.textInternal" -}}
+{{- $v4 := list }}
+{{- $v6 := list }}
+{{- range $r := .ranges }}
+  {{- $parts := splitList "/" $r }}
+  {{- if eq (len $parts) 2 }}
+  {{- $addr := index $parts 0 }}
+  {{- $p := index $parts 1 | int }}
+  {{- if contains ":" $addr }}
+    {{- if and (eq $addr "::1") (eq $p 128) }}{{ $v6 = append $v6 "::1" }}{{ end }}
+    {{- $first := index (splitList ":" $addr) 0 }}
+    {{- if and $first (le $p 16) (ge $p 1) (eq (len $first) 4) }}
+      {{- $h := int (printf "0x%s" $first) }}
+      {{- $n := 1 }}
+      {{- range $i := until (sub 16 $p) }}{{ $n = mul $n 2 }}{{ end }}
+      {{- $lo := mul (div $h $n) $n }}
+      {{- if ge $lo 4096 }}
+        {{- $alts := list }}
+        {{- range $i := until $n }}{{ $alts = append $alts (printf "%04x" (add $lo $i)) }}{{ end }}
+        {{- $v6 = append $v6 (printf "(?:%s)[0-9a-fA-F:.]*" (join "|" $alts)) }}
+      {{- end }}
+    {{- end }}
+  {{- else }}
+    {{- $o := splitList "." $addr }}
+    {{- if and (eq (len $o) 4) (ge $p 0) (le $p 32) }}
+      {{- $fixed := div $p 8 }}
+      {{- $rem := mod $p 8 }}
+      {{- $pieces := list }}
+      {{- range $i, $oct := $o }}
+        {{- if lt $i $fixed }}{{ $pieces = append $pieces (printf "%d" ($oct | int)) }}
+        {{- else if and (eq $i $fixed) (gt $rem 0) }}
+          {{- $n := 1 }}
+          {{- range $j := until (sub 8 $rem) }}{{ $n = mul $n 2 }}{{ end }}
+          {{- $lo := mul (div ($oct | int) $n) $n }}
+          {{- $alts := list }}
+          {{- range $j := until $n }}{{ $alts = append $alts (printf "%d" (add $lo $j)) }}{{ end }}
+          {{- $pieces = append $pieces (printf "(?:%s)" (join "|" $alts)) }}
+        {{- else }}{{ $pieces = append $pieces "[0-9]{1,3}" }}
+        {{- end }}
+      {{- end }}
+      {{- $v4 = append $v4 (join "[.]" $pieces) }}
+    {{- end }}
+  {{- end }}
+  {{- end }}
+{{- end }}
+{{- dict "v4" (join "|" $v4) "v6" (join "|" $v6) | toJson }}
+{{- end }}
+
+{{/*
+THE STATEMENTS OF THE ORDINARY LOG ROWS (transform/address-minimise-log): the fields client.address, src.addr, raw_peer_address
+and verified_client_address (each a whole address), source_xff (a comma list, unrolled to 8), and the free text (a console or
+error line carrying `src.addr=<address>[:port]` or `"src.addr":"<address>"`, also client.address), whose port is dropped as
+well. Arguments: cfg (the addressMinimisation values).
+Free text works by MARKERS: an address that is already handled gets `@@` right after its key, so a later rule that starts at
+the key and wants a digit or a bracket does not see it; the last rule turns anything still unmarked into `::/0`; the markers
+are removed at the end.
+*/}}
+{{- define "otel-collector-daemonset.addr.logStatements" -}}
+{{- $cfg := .cfg }}
+{{- $internal := $cfg.internalRanges | default list }}
+{{- $s := list }}
+{{- range $i, $f := list "client.address" "src.addr" "raw_peer_address" "verified_client_address" }}
+  {{- $w := printf "attributes[\"%s\"] != nil" $f }}
+  {{- $s = concat $s (include "otel-collector-daemonset.addr.entry" (dict "k" (printf "f%d" $i) "in" (printf "attributes[\"%s\"]" $f) "w" $w "internal" $internal "ipv4Prefix" $cfg.ipv4Prefix "ipv6Prefix" $cfg.ipv6Prefix) | fromYamlArray) }}
+  {{- $s = append $s (printf "delete_key(attributes, \"%s\") where %s" $f $w) }}
+  {{- $s = append $s (printf "set(attributes[\"%s\"], cache[\"f%do\"]) where cache[\"f%do\"] != nil" $f $i $i) }}
+{{- end }}
+{{- /* source_xff: a comma list */}}
+{{- $xw := "attributes[\"source_xff\"] != nil" }}
+{{- $s = append $s (printf "set(cache[\"xx\"], String(attributes[\"source_xff\"])) where %s" $xw) }}
+{{- $s = append $s "replace_pattern(cache[\"xx\"], \"\\\\s+\", \"\") where cache[\"xx\"] != nil" }}
+{{- $s = append $s "set(cache[\"xs\"], Split(cache[\"xx\"], \",\")) where cache[\"xx\"] != nil" }}
+{{- $s = append $s "set(cache[\"xacc\"], \"\") where cache[\"xx\"] != nil" }}
+{{- range $i := until 8 }}
+  {{- $w := printf "cache[\"xs\"] != nil and Len(cache[\"xs\"]) > %d" $i }}
+  {{- $s = concat $s (include "otel-collector-daemonset.addr.entry" (dict "k" (printf "x%d" $i) "in" (printf "cache[\"xs\"][%d]" $i) "w" $w "internal" $internal "ipv4Prefix" $cfg.ipv4Prefix "ipv6Prefix" $cfg.ipv6Prefix) | fromYamlArray) }}
+  {{- $s = append $s (printf "set(cache[\"xacc\"], Concat([cache[\"xacc\"], \",\", cache[\"x%do\"]], \"\")) where %s" $i $w) }}
+{{- end }}
+{{- $s = append $s "set(cache[\"xacc\"], Concat([cache[\"xacc\"], \",::/0\"], \"\")) where cache[\"xs\"] != nil and Len(cache[\"xs\"]) > 8" }}
+{{- $s = append $s "replace_pattern(cache[\"xacc\"], \"^,\", \"\") where cache[\"xacc\"] != nil" }}
+{{- $s = append $s (printf "delete_key(attributes, \"source_xff\") where %s" $xw) }}
+{{- $s = append $s "set(attributes[\"source_xff\"], cache[\"xacc\"]) where cache[\"xacc\"] != nil" }}
+{{- /* free text */}}
+{{- $q := "\\\\x22" }}
+{{- $sp := "\\\\s" }}
+{{- $lb := "\\\\x5b" }}
+{{- $rb := "\\\\x5d" }}
+{{- $key := printf "((?:src[.]addr|client[.]address)(?:=|%s%s*:%s*%s))" $q $sp $sp $q }}
+{{- $has := "IsMatch(body.string, \"(?i)(src[.]addr|client[.]address)\")" }}
+{{- $ti := include "otel-collector-daemonset.addr.textInternal" (dict "ranges" $internal) | fromYaml }}
+{{- $tail := printf "(%s?(?::[0-9]+)?)" $rb }}
+{{- $bound := "([^0-9a-fA-F:.]|$)" }}
+{{- if $ti.v4 }}
+  {{- $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(%s?)(%s)((?::[0-9]+)?)%s\", \"$$1@@$$2$$3$$4$$5\") where %s" $key $lb $ti.v4 $bound $has) }}
+{{- end }}
+{{- if $ti.v6 }}
+  {{- $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(%s?)(%s)%s%s\", \"$$1@@$$2$$3$$4$$5\") where %s" $key $lb $ti.v6 $tail $bound $has) }}
+{{- end }}
+{{- /* public IPv4 in text: its network, the port dropped */}}
+{{- $p4 := $cfg.ipv4Prefix | int }}
+{{- $o3 := "[0-9]{1,3}" }}
+{{- if eq $p4 24 }}{{ $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(%s[.]%s[.]%s)[.]%s(?::[0-9]+)?\", \"$$1@@$$2.0/24\") where %s" $key $o3 $o3 $o3 $o3 $has) }}
+{{- else if eq $p4 16 }}{{ $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(%s[.]%s)[.]%s[.]%s(?::[0-9]+)?\", \"$$1@@$$2.0.0/16\") where %s" $key $o3 $o3 $o3 $o3 $has) }}
+{{- else if eq $p4 8 }}{{ $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(%s)[.]%s[.]%s[.]%s(?::[0-9]+)?\", \"$$1@@$$2.0.0.0/8\") where %s" $key $o3 $o3 $o3 $o3 $has) }}
+{{- else }}{{ fail (printf "config.addressMinimisation.ipv4Prefix is %d: 8, 16 or 24." $p4) }}
+{{- end }}
+{{- $p6 := $cfg.ipv6Prefix | int }}
+{{- range $cs := include "otel-collector-daemonset.addr.v6cases" (dict "n" (div $p6 16)) | fromYamlArray }}
+  {{- if $cs.grp }}
+    {{- $s = append $s (printf "replace_pattern(body.string, \"(?i)%s%s?%s%s?(?::[0-9]+)?%s\", \"$$1@@$$2::/%d$$3\") where %s" $key $lb $cs.re $rb $bound $p6 $has) }}
+  {{- else }}
+    {{- $s = append $s (printf "replace_pattern(body.string, \"(?i)%s%s?%s%s?(?::[0-9]+)?%s\", \"$$1@@::/%d$$2\") where %s" $key $lb $cs.re $rb $bound $p6 $has) }}
+  {{- end }}
+{{- end }}
+{{- $s = append $s (printf "replace_pattern(body.string, \"(?i)%s[^@%s,;)%s\\\\x27][^%s,;)%s\\\\x27]*\", \"$$1@@::/0\") where %s" $key $sp $q $sp $q $has) }}
+{{- $s = append $s "replace_pattern(body.string, \"@@\", \"\") where IsMatch(body.string, \"@@\")" }}
+{{- toJson $s }}
+{{- end }}
+
+{{/*
+ADDRESS MINIMISATION IN THE COLLECTOR CONFIG (config.addressMinimisation, this chart's own key, read and removed in
+collectorConfig). Adds the processor transform/address-minimise-log while `enabled` (the ordinary rows and lines of the
+gateway), and the audit processor while `audit.enabled`. error_mode ignore, on purpose: the statements are written so that a
+skipped statement leaves the placeholder, never the original (see the header of this file).
+*/}}
+{{- define "otel-collector-daemonset.withAddressMinimisation" -}}
+{{- $cfg := .config | fromYaml }}
+{{- if hasKey $cfg "Error" }}{{ fail (printf "address minimisation: the collector config does not parse: %s" $cfg.Error) }}{{ end }}
+{{- $am := .am }}
+{{- $processors := $cfg.processors | default dict }}
+{{- if $am.enabled }}
+{{- $stmts := include "otel-collector-daemonset.addr.logStatements" (dict "cfg" $am) | fromYamlArray }}
+{{- $_ := set $processors "transform/address-minimise-log" (dict "error_mode" "ignore" "log_statements" (list (dict "context" "log" "statements" $stmts))) }}
+{{- end }}
+{{- $_ := set $cfg "processors" $processors }}
+{{- toYaml $cfg }}
+{{- end }}
