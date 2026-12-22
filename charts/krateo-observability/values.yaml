@@ -1385,6 +1385,16 @@ clickstack:
                 secretKeyRef:
                   name: clickhouse-audit-exporter-credentials
                   key: password_sha256_hex
+            - name: CLICKHOUSE_USER_AUDIT_EXPORT_VERIFIER_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-audit-export-verifier-credentials
+                  key: password_sha256_hex
+            - name: CLICKHOUSE_USER_AUDIT_EXPORT_READER_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-audit-export-reader-credentials
+                  key: password_sha256_hex
             # app and otelcollector (0.1.112) are upstream's users; their `password` key is the one thing a values file cannot
             # remove, so it reads the Secret's PLAIN password from the environment (the other users read a hash). The
             # ClickHouseCluster object holds neither.
@@ -1940,11 +1950,33 @@ clickstack:
                   - query: >-
                       GRANT SELECT ON default.krateo_audit_worm, SELECT ON default.krateo_audit_seal,
                       SELECT ON default.krateo_audit_checkpoint,
-                      SELECT, INSERT, CREATE TABLE ON default.krateo_audit_export
+                      SELECT, INSERT, CREATE TABLE ON default.krateo_audit_export,
+                      SELECT ON default.krateo_audit_export_verify
+              # audit_export_verifier (0.1.113): the independent check of the evidence export, a second identity from the exporter's. It reads
+              # what the exporter recorded (krateo_audit_export) and records what it found in its own table (krateo_audit_export_verify; CREATE
+              # TABLE because CREATE TABLE IF NOT EXISTS on an existing table still checks it). It cannot write the export table, which is
+              # the exporter's, nor the audit tables, and nobody can ALTER, DELETE, DROP or TRUNCATE. The exporter, for its part, cannot
+              # write the verify table: it only reads it (above).
+              audit_export_verifier:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_AUDIT_EXPORT_VERIFIER_SHA256
+                profile: default
+                grants:
+                  - query: >-
+                      GRANT SELECT ON default.krateo_audit_export,
+                      SELECT, INSERT, CREATE TABLE ON default.krateo_audit_export_verify
+              # audit_export_reader (0.1.113): for a check OUTSIDE this chart that compares the object-store bucket with the recorded hashes.
+              # Read-only profile like the audit verifier's, ONE grant: SELECT on krateo_audit_export. It reads no audit table, no verify table.
+              audit_export_reader:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_AUDIT_EXPORT_READER_SHA256
+                profile: audit_readonly
+                grants:
+                  - query: "GRANT SELECT ON default.krateo_audit_export"
               # backup (0.1.112): the one user that runs native BACKUP of the audit trail and of showback's database to an
               # object store. ONE grants item, one statement. BACKUP (with SELECT, which BACKUP of a table needs) on
-              # showback.* and on the four audit tables that krateo-audit-worm's schema makes (krateo_audit, krateo_audit_seal,
-              # krateo_audit_worm, krateo_audit_checkpoint; krateo_audit_signer_state and krateo_audit_export exist too and are
+              # showback.* and on the audit tables that krateo-audit-worm's schema makes (krateo_audit, krateo_audit_seal,
+              # krateo_audit_worm, krateo_audit_checkpoint; 0.1.113 adds krateo_audit_export and krateo_audit_export_verify; krateo_audit_signer_state exists too and is
               # NOT backed up by this grant), READ and WRITE on S3 (the storage the BACKUP writes to: with these two the user
               # may use the s3() table functions on ANY URL; the grant cannot name a bucket), and SELECT on system.backups, to read the
               # state of its own backup. It cannot INSERT, ALTER, DROP, CREATE or TRUNCATE anything, reads no other table
@@ -1958,8 +1990,9 @@ clickstack:
                   - query: >-
                       GRANT BACKUP, SELECT ON showback.*, BACKUP, SELECT ON default.krateo_audit,
                       BACKUP, SELECT ON default.krateo_audit_seal, BACKUP, SELECT ON default.krateo_audit_worm,
-                      BACKUP, SELECT ON default.krateo_audit_checkpoint, READ, WRITE ON S3,
-                      SELECT ON system.backups
+                      BACKUP, SELECT ON default.krateo_audit_checkpoint,
+                      BACKUP, SELECT ON default.krateo_audit_export, BACKUP, SELECT ON default.krateo_audit_export_verify,
+                      READ, WRITE ON S3, SELECT ON system.backups
               # otel_writer: the three collectors, in place of otelcollector. Per table:
               # - INSERT, the rows;
               # - CREATE TABLE, because CREATE TABLE IF NOT EXISTS on an existing table still checks it;

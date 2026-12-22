@@ -728,6 +728,11 @@ type: application
 # belong together. A BACKUP, sync or ASYNC, still running at 6 h is killed with code 159 (TIMEOUT_EXCEEDED). The server reloads users.d, so ClickHouse is not restarted by this alone; the
 # clickstack-upgrade suite's expect-change class backup-user (0.1.112) already names the `backup` user and profile, now with 8. tests/clickhouse-users-docker.py proves an async BACKUP plus three
 # parallel queries are not refused, that of 12 queries at once 8 run and the rest get code 202, and that the limit cannot be raised.
+# (2) ClickHouse grants for the evidence export, in ONE change (one restart): audit_exporter also reads krateo_audit_export_verify (its statement otherwise unchanged); a new user
+# audit_export_verifier (Secret clickhouse-audit-export-verifier-credentials, profile default: SELECT on krateo_audit_export; SELECT, INSERT, CREATE TABLE on krateo_audit_export_verify); a new
+# user audit_export_reader (Secret clickhouse-audit-export-reader-credentials, profile audit_readonly: exactly SELECT on krateo_audit_export, for a check outside this chart that compares the
+# bucket with the recorded hashes); and `backup` also gets BACKUP and SELECT on krateo_audit_export and krateo_audit_export_verify, which record which copy in the bucket is genuine. Nobody
+# gets ALTER, DELETE, DROP or TRUNCATE. The two new variables roll ClickHouse once: name the new expect-change class audit-export-users with the others.
 version: 0.1.113
 appVersion: "3.8.0"
 dependencies:
