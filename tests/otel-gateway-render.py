@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """otel-collector-gateway's rendered shape: the trust boundary in order, metrics only, the contracts, by `helm template` only.
 
-  1. one pipeline, metrics, and it is the only one; receivers otlp only (4317 gRPC, 4318 HTTP); exporter clickhouse with
+  1. one pipeline for the tenants' metrics, metrics (plus the collector's own three metrics/self-*, fed by a loopback receiver); receivers otlp for senders (4317 gRPC, 4318 HTTP); exporter clickhouse with
      create_schema false and the gateway-writer Secret as its login; no jaeger, zipkin, prometheus receiver, no logs or
      traces pipeline;
   2. processor ORDER: memory_limiter, transform/untrust, k8sattributes, transform/tenant, filter/drop-unattributed,
@@ -100,9 +100,15 @@ def main():
         return 1
     cfg = relay(docs)
     pipes = cfg["service"]["pipelines"]
-    check(list(pipes) == ["metrics"], f"exactly one pipeline, metrics ({list(pipes)})")
-    check(list(cfg["receivers"]) == ["otlp"] and set(cfg["receivers"]["otlp"]["protocols"]) == {"grpc", "http"},
-          "receivers: otlp (grpc and http) only")
+    own = {"metrics/self-audit", "metrics/self-loss", "metrics/self-queue"}
+    check(set(pipes) == {"metrics"} | own, f"one pipeline for the tenants' metrics, plus the collector's own three metrics/self-* ({list(pipes)})")
+    check(set(cfg["receivers"]) == {"otlp", "otlp/self"} and set(cfg["receivers"]["otlp"]["protocols"]) == {"grpc", "http"},
+          "receivers: otlp (grpc and http) for the senders, and otlp/self for the collector's own statistics")
+    check(cfg["receivers"]["otlp/self"]["protocols"] == {"grpc": {"endpoint": "127.0.0.1:4327"}},
+          "otlp/self listens on loopback only, so no sender can reach it")
+    check(all(pipes[p]["receivers"] == ["otlp/self"] and pipes[p]["exporters"] == ["clickhouse"] for p in own),
+          "the self pipelines take only otlp/self and write only to clickhouse")
+    check("otlp/self" not in pipes["metrics"]["receivers"], "the tenants' pipeline does not take the collector's own receiver")
     check(pipes["metrics"]["receivers"] == ["otlp"] and pipes["metrics"]["exporters"] == ["clickhouse"], "metrics: otlp in, clickhouse out")
     ex = cfg["exporters"]["clickhouse"]
     check(ex["create_schema"] is False and ex["database"] == "default", "clickhouse exporter: create_schema false, database default")

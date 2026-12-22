@@ -16,6 +16,10 @@ on:
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/otlp-log-routing-docker.py"
+      - "tests/collector-self-telemetry-docker.py"
+      - "tests/collector-loss-window-docker.py"
+      - "charts/otel-collector-*/**"
+      - "hack/templates/_self-telemetry.tpl"
       - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
       - "tests/agentgateway_access_log_v16.py"
@@ -27,6 +31,10 @@ on:
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/otlp-log-routing-docker.py"
+      - "tests/collector-self-telemetry-docker.py"
+      - "tests/collector-loss-window-docker.py"
+      - "charts/otel-collector-*/**"
+      - "hack/templates/_self-telemetry.tpl"
       - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
       - "tests/agentgateway_access_log_v16.py"
@@ -68,3 +76,9 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Route audit, gateway and controller OTLP logs and check each table
         run: python3 tests/otlp-log-routing-docker.py .
+      # The collectors' own loss statistics (one definition, four charts): a real collector and ClickHouse, an outage, the loss counted;
+      # then the alert's where over rows of known ages. A two minute outage here; the measured run is ten (--outage 600).
+      - name: Collector self-telemetry, the loss counted across a ClickHouse outage
+        run: python3 tests/collector-self-telemetry-docker.py . --outage 120
+      - name: The 24-hour rule of the collector loss alerts
+        run: python3 tests/collector-loss-window-docker.py .

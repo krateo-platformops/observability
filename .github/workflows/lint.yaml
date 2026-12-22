@@ -63,6 +63,10 @@ jobs:
           python3 hack/check-workflow-concurrency.py --self-test
           python3 hack/check-workflow-concurrency.py
 
+      # The collectors' own statistics have ONE definition (hack/templates/_self-telemetry.tpl); every collector chart carries a copy.
+      - name: Collector self-telemetry copies are in step with their source
+        run: python3 hack/sync-self-telemetry.py --check
+
       # kind and helm plugins come from pinned, sha256-verified downloads (.github/actions/install-*), never
       # from helm/kind-action or a plugin install hook, which failed intermittently on their checksum fetch.
       - name: No unpinned kind or helm-plugin install

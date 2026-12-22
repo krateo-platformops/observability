@@ -109,6 +109,17 @@ opentelemetry-collector:
     # the template.
     exportCollector:
       endpoint: ""
+    # THE COLLECTOR'S OWN STATISTICS. This chart's own key, read and removed by templates/_collector-config.tpl; the one definition is
+    # templates/_self-telemetry.tpl (hack/templates/ holds the source; see otel-collector-daemonset's values.yaml for the full note).
+    # The loss counters (krateo_collector_records_lost, queue size and capacity) are written to `sink` (empty: clickhouse/metrics when
+    # the config has it, else clickhouse); a config with neither is left as it is. enabled: false removes everything it adds.
+    selfTelemetry:
+      enabled: true
+      intervalSeconds: 60
+      sink: ""
+      auditExporters: []
+      auditReceivers: []
+      toExportCollector: false
     # OTLP/gRPC in, nothing else: upstream's default jaeger, prometheus and zipkin receivers and
     # otlp's http protocol are left out (templates/_collector-config.tpl).
     receivers:

@@ -261,6 +261,22 @@ opentelemetry-collector:
     exportCollector:
       endpoint: ""
       auditEndpoint: ""
+    # THE COLLECTOR'S OWN STATISTICS (0.1.60). This chart's own key, like krateoGateway: templates/_collector-config.tpl reads it and
+    # removes it before the collector config is built. templates/_self-telemetry.tpl is the ONE definition every collector chart
+    # shares (hack/templates/ holds the source). The SDK pushes the collector's own metrics over OTLP to a receiver of its own,
+    # `otlp/self` on 127.0.0.1:4327, and three pipelines keep ONLY: krateo_collector_audit_records_lost (an audit exporter's
+    # send_failed and enqueue_failed log records, an audit-only receiver's refusals), krateo_collector_records_lost (every other
+    # exporter's send_failed and enqueue_failed, every other receiver's refusals) and otelcol_exporter_queue_size / queue_capacity,
+    # at the metrics exporter named by `sink` (empty: clickhouse/metrics). Cumulative since the collector started: a restart resets
+    # them. The alerts that read them are sre-collector-audit-records-lost and sre-collector-losing-data (krateo-observability).
+    # enabled false removes all of it. toExportCollector sends the same three pipelines to the export collector too (off).
+    selfTelemetry:
+      enabled: true
+      intervalSeconds: 60
+      sink: ""
+      auditExporters: [clickhouse/audit]
+      auditReceivers: []
+      toExportCollector: false
     # ADDRESS MINIMISATION (0.1.59). This chart's own key, like krateoGateway: templates/_collector-config.tpl reads it and takes it
     # out of the config. A visitor's address is personal data, so a PUBLIC address in the gateway's ordinary log rows and lines
     # (client.address, src.addr, raw_peer_address, verified_client_address, source_xff, and `src.addr=<address>` in free text, port

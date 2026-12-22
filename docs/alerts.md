@@ -133,6 +133,8 @@ about whether your cluster has that problem.
 | `sre-gateway-config-skipped` | core | logs, the controller's "ADS: CONFIG WARNING" line, with a 24 h look-back gate | above 1 | 15m (1d until 0.1.115) | n/a (0.1.114) |
 | `sre-gateway-config-rejected-metric` | core, off by default | metric `agentgateway_xds_rejects_total`, increase | above 1 | 15m (1d until 0.1.115) | n/a (0.1.114, `defaultAlerts.gates.gatewayRejectsMetric`) |
 | `sre-gateway-config-skipped-metric` | core | metric `agentgateway_xds_warnings_total`, increase | above 1 | 15m (1d until 0.1.115) | n/a (0.1.114, needs otel-collector-daemonset 0.1.58) |
+| `sre-collector-audit-records-lost` | core | logs, a gate on `otel_metrics_sum`: a series of `krateo_collector_audit_records_lost` rose in the last 24 h | above 1 | 15m | n/a (needs otel-collector-daemonset 0.1.60) |
+| `sre-collector-losing-data` | core | logs, a gate on `otel_metrics_sum`: a series of `krateo_collector_records_lost` rose in the last 24 h | above 1 | 15m | n/a (needs otel-collector-daemonset 0.1.60) |
 | `sre-jwt-in-telemetry` | core | logs | above 1 | 15m | 0 (see below) |
 | `sre-jwt-in-traces` | core | traces | above 1 | 15m | 0 of 45,180 spans |
 | `sre-credential-header-in-traces` | core | traces | above 1 | 15m | 0 in 7 days (0.1.38) |
@@ -239,6 +241,8 @@ in `values.yaml` and in this table:
 | `sre-gateway-config-skipped` | core | Medium | the policy shows Accepted while part of it is skipped, so a protection may be missing. |
 | `sre-gateway-config-rejected-metric` | core | High | the same refusal, from the controller's counter. |
 | `sre-gateway-config-skipped-metric` | core | Medium | the same skip, from the controller's counter. |
+| `sre-collector-audit-records-lost` | core | Critical | audit records are gone (an audit exporter failed or its queue was full); the loss cannot be recovered. |
+| `sre-collector-losing-data` | core | High | a collector failed to send, queue or accept telemetry; ClickHouse or the memory limit is the usual cause. |
 | `sre-jwt-in-telemetry` | core | Critical | an access token is stored unredacted in the logs, a credential leak in progress that must be rotated now. |
 | `sre-jwt-in-traces` | core | Critical | an access token is stored unredacted in the traces, a credential leak in progress that must be rotated now. |
 | `sre-credential-header-in-traces` | core | Critical | a credential header got past redaction into the traces, a leak in progress that must be rotated now. |
@@ -295,6 +299,7 @@ without it. No Metric is dropped: none is read only by these rules. Pair `false`
 | `sre-incident-checks-unknown` | core | container-log | `incident-provider`'s own `reason=ChecksUnknown` stdout line, whose fields filelog leaves in `Body`; no `telemetry.source` predicate, classified by its signal, so the guard cannot see it and the marker is set by hand |
 | `sre-alert-refused` | core | container-log | alert-provider's own `[reconciler] Alert NAME refused: WHY` line (service `krateo-alert-provider`), `telemetry.source = ''`, with a 24 h look-back gate |
 | `sre-audit-export-failing` | core | container-log | a program's `audit records are not reaching the OTLP endpoint` line newer than its `audit records reach the OTLP endpoint again` line, compared per ServiceName and namespace, `telemetry.source = ''`, any service name |
+| `sre-collector-audit-records-lost`, `sre-collector-losing-data` | core | gate | a gate on `otel_metrics_sum` (a counter series rose in the last 24 h); the rows counted are any log rows. Marked `containerLogs` so that an install with no log collection (a child cluster) does not render them (and, with the marker, they carry the container-log `evidenceWhere`) |
 | `sre-rbac-denied-burst` | extended | container-log | permission-denied text in any container's stdout, and snowplow's `err` object with status 403 from a user's request (`work_origin` `customer`, 0.1.75), `telemetry.source = ''` |
 | `sre-upstream-timeouts` | extended | container-log | timeout text in any container's stdout, and snowplow's `err` object with status 504 or 429 (0.1.73), `telemetry.source = ''` |
 | `sre-snowplow-credential-refused` | extended | container-log | snowplow's `err` object with status 401 or 403 and `err.deny_by` `apiserver` on a non-`customer` `work_origin` (0.1.76); no `telemetry.source` predicate |
@@ -1288,3 +1293,14 @@ from one and two replicas, a pod replacement, a stop of 15 minutes, no rows at a
 `event.name`, and that it is not rendered with the switch off.
 
 The alerts are Alert and Metric CRs only; no ClickHouse CR change.
+
+## The collectors' own loss alerts
+
+`sre-collector-audit-records-lost` (Critical) and `sre-collector-losing-data` (High) read the loss counters the collectors write about themselves (`config.selfTelemetry`, one definition for the daemonset, deployment, gateway and tailsampling charts). The counters are cumulative since the collector started, so "max at or above 1" alone would stay red until that collector restarted and hide the next loss. They are LOG alerts with a look-back gate, the shape of the gateway config alerts: the `where` is one scalar subquery over `otel_metrics_sum`, true while some series ROSE, and the alert counts the window's log rows while it holds. A series is (pod, reason, exporter, receiver, the counter's start time, so a restart is a new series); it rose when its largest value in the last 24 hours is larger than its largest value before that (0 when it did not exist), looking back 48 hours. So the alert is red for 24 hours after the last loss and then off; a second loss turns it red again; a loss during a ClickHouse outage shows once the store is back, because the counter still holds it. Being log alerts they open an Incident. The rows HyperDX shows with the alert are not the cause: the first sentence of the description says so and the runbook holds the query that names the pod, reason, exporter and receiver, how many were lost and between which two readings; for audit records that is what belongs in the audit documents. `tests/collector-loss-window-docker.py` runs the `where` from values.yaml against rows of known ages in ClickHouse, and reports the rows the query reads.
+
+Limits, stated and tested:
+- A log alert counts log rows, so it cannot fire while no log row arrives in its window (log collection down). It reads `otel_metrics_sum` with an unqualified name, which the `hyperdx` user may select.
+- A loss right before a collector restarts during a ClickHouse outage is in no counter: the counter lives in the collector's memory and a collector cannot start while ClickHouse is away (its exporters create their tables at start). Records dropped in that window are visible only in the senders' own counters and in the audit WORM chain.
+- `otel-collector-deployment` ships with `selfTelemetry.enabled: false`: its default image (ghcr.io/krateo-platformops/otel-collector up to 1.0.11, core v0.118.0) compiles in no otlp receiver, and the render fails when it is turned on with that image.
+- `otel-collector-export` has no ClickHouse and writes only to outside destinations, so its own statistics stay on its port 8888 and are not collected by this.
+- While ClickHouse is away nothing is written, so the alerts are blind then and read the loss after recovery.

@@ -33,7 +33,7 @@ CONTAINER_LOG = {
     "sre-rest-controller-vendor-5xx-persistent", "sre-app-panic", "sre-app-out-of-memory",
     "sre-certificate-expiry-warning", "sre-incident-checks-unknown", "sre-rbac-denied-burst", "sre-upstream-timeouts",
     "sre-snowplow-credential-refused", "sre-gateway-config-rejected", "sre-gateway-config-skipped", "sre-alert-refused",
-    "sre-audit-export-failing",
+    "sre-audit-export-failing", "sre-collector-audit-records-lost", "sre-collector-losing-data",
 }
 FILELOG = "ResourceAttributes['telemetry.source'] = ''"
 failures = []

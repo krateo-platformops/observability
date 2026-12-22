@@ -179,6 +179,21 @@ opentelemetry-collector:
     # FAILS on those tags rather than start a collector that refuses its config.
     exportCollector:
       endpoint: ""
+    # THE COLLECTOR'S OWN STATISTICS. This chart's own key, read and removed by templates/_collector-config.tpl; the one definition is
+    # templates/_self-telemetry.tpl (hack/templates/ holds the source; see otel-collector-daemonset's values.yaml for the full note).
+    # The loss counters (krateo_collector_records_lost, queue size and capacity) are written to `sink` (empty: clickhouse/metrics when
+    # the config has it, else clickhouse); a config with neither is left as it is. enabled: false removes everything it adds.
+    # DEFAULT OFF in this chart: its default image, ghcr.io/krateo-platformops/otel-collector up to 1.0.11, is core v0.118.0 and
+    # compiles in no otlp receiver, and v0.118 does not take the SDK's `readers` list, so the collector would refuse the config at
+    # start (hack/check-collector-components.py names the receiver). The render FAILS when this is on with that image. Turn it on with
+    # an image of core >= 0.158 that lists the otlp receiver.
+    selfTelemetry:
+      enabled: false
+      intervalSeconds: 60
+      sink: ""
+      auditExporters: []
+      auditReceivers: []
+      toExportCollector: false
     receivers:
       # Upstream's default jaeger, otlp and zipkin receivers are not run: this collector receives
       # nothing over the network (templates/_collector-config.tpl leaves them out), and their ports

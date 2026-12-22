@@ -1044,6 +1044,38 @@ defaultAlerts:
       interval: 15m
       description: "The agentgateway controller's count of configuration warnings rose in the last 15 minutes: it left part of a configuration out while the policy still shows Accepted. The log alert sre-gateway-config-skipped has the row that names the policy."
       runbook: "Find the policy with the query in the runbook of sre-gateway-config-skipped (message key), or the Warning event AgentGatewayConfigWarning on the Gateway. Fix it. This Alert returns to OK 15 minutes after the rise whether or not it is fixed; the log alert holds the state for a day."
+    # The collectors' own statistics (otel-collector-daemonset 0.1.60 and the collector charts that carry config.selfTelemetry). Their
+    # counters are CUMULATIVE since the collector started, so "max >= 1" alone would stay red until that collector restarts and hide the
+    # next loss. These are LOG alerts with a look-back gate (the shape the gateway log alerts and krateo-store-backup's stale alert use): the
+    # where is ONE scalar subquery, true while some series ROSE in the last 24 h, and the alert counts the window's log rows while it holds.
+    # A series is (pod, reason, exporter, receiver, StartTimeUnix: a restart is a new series); it rose when its largest value in the last 24 h
+    # is larger than its largest value before that (0 when it did not exist), looking back 48 h. So the alert is red for 24 h after the LAST
+    # loss and then off, a second loss turns it red again, a loss during an outage shows after recovery (the counter still holds it), and,
+    # being a log alert, it opens an Incident (a metric alert does not). The rows HyperDX shows are not the cause; the runbook's query is.
+    # The subquery reads otel_metrics_sum with the table name unqualified, and filters by MetricName and TimeUnix first. The `hyperdx` user
+    # has SELECT on it (clickhouse users, below). It cannot fire while no log row arrives in the window (collection down).
+    - name: sre-collector-audit-records-lost
+      severity: Critical
+      tier: core
+      signal: containerLogs
+      displayName: Audit records were lost
+      where: '(SELECT count() FROM (SELECT 1 FROM otel_metrics_sum WHERE MetricName = ''krateo_collector_audit_records_lost'' AND TimeUnix > now() - INTERVAL 172800 SECOND GROUP BY ResourceAttributes[''k8s.pod.name''], Attributes[''reason''], Attributes[''exporter''], Attributes[''receiver''], StartTimeUnix HAVING maxIf(Value, TimeUnix > now() - INTERVAL 86400 SECOND) > maxIf(Value, TimeUnix <= now() - INTERVAL 86400 SECOND))) > 0'
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The query in this alert's where only checks that an audit exporter's lost-records counter rose in the last 24 hours, so the rows shown with it are not the cause; the evidence is the query in the runbook. An audit exporter of one of our collectors failed to send or could not queue audit records (or an audit-only receiver refused them): they are gone. Red for 24 hours after the last loss."
+      runbook: "The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); this query is: SELECT ResourceAttributes['k8s.pod.name'] AS pod, Attributes['reason'] AS reason, Attributes['exporter'] AS exporter, Attributes['receiver'] AS receiver, StartTimeUnix AS counter_started, maxIf(Value, TimeUnix <= now() - INTERVAL 86400 SECOND) AS before, max(Value) AS now_value, now_value - before AS lost, maxIf(TimeUnix, Value <= before) AS last_reading_at_old_value, minIf(TimeUnix, Value > before) AS first_reading_at_new_value FROM otel_metrics_sum WHERE MetricName = 'krateo_collector_audit_records_lost' AND TimeUnix > now() - INTERVAL 172800 SECOND GROUP BY pod, reason, exporter, receiver, counter_started HAVING now_value > before ORDER BY lost DESC. The loss happened between last_reading_at_old_value and first_reading_at_new_value (the counter is read every minute, so the span is the width of that gap, or of an outage); `lost` is the number of audit records missing, a lower bound (records dropped just before a collector restarted during a ClickHouse outage are in no counter). Put the count and that span in the audit documents: the records of that span, from that pod, are the ones to compare with the senders' own counts and the audit WORM chain. Reason: send_failed = ClickHouse was unreachable longer than the retry window (5 minutes); enqueue_failed = the exporter's queue was full; refused = an audit-only receiver refused the sender. Then: read the pod's log around last_reading_at_old_value (kubectl logs --previous if it restarted), check ClickHouse (sre-telemetry-pipeline-stalled, pod Ready, disk). The loss is not recoverable: record it in the incident log."
+    - name: sre-collector-losing-data
+      severity: High
+      tier: core
+      signal: containerLogs
+      displayName: A collector is losing data
+      where: '(SELECT count() FROM (SELECT 1 FROM otel_metrics_sum WHERE MetricName = ''krateo_collector_records_lost'' AND TimeUnix > now() - INTERVAL 172800 SECOND GROUP BY ResourceAttributes[''k8s.pod.name''], Attributes[''reason''], Attributes[''exporter''], Attributes[''receiver''], StartTimeUnix HAVING maxIf(Value, TimeUnix > now() - INTERVAL 86400 SECOND) > maxIf(Value, TimeUnix <= now() - INTERVAL 86400 SECOND))) > 0'
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The query in this alert's where only checks that a collector's lost-records counter rose in the last 24 hours, so the rows shown with it are not the cause; the evidence is the query in the runbook. A collector failed to send or could not queue records, spans or metric points, or its receivers refused them. Refusals are retried by most senders, so a refused row is a warning more than a loss."
+      runbook: "The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); this query is: SELECT ResourceAttributes['k8s.pod.name'] AS pod, Attributes['reason'] AS reason, Attributes['exporter'] AS exporter, Attributes['receiver'] AS receiver, StartTimeUnix AS counter_started, maxIf(Value, TimeUnix <= now() - INTERVAL 86400 SECOND) AS before, max(Value) AS now_value, now_value - before AS lost, maxIf(TimeUnix, Value <= before) AS last_reading_at_old_value, minIf(TimeUnix, Value > before) AS first_reading_at_new_value FROM otel_metrics_sum WHERE MetricName = 'krateo_collector_records_lost' AND TimeUnix > now() - INTERVAL 172800 SECOND GROUP BY pod, reason, exporter, receiver, counter_started HAVING now_value > before ORDER BY lost DESC. The exporter or receiver says where: send_failed or enqueue_failed on clickhouse* = ClickHouse unreachable or too slow; on otlp_grpc/export* = the export copy, not the primary write; refused on otlp = the memory limiter is shedding load (raise the collector's memory or reduce senders). Read the pod's log; otelcol_exporter_queue_size against otelcol_exporter_queue_capacity shows how close the queue is."
     # The redaction detector for installer#394. The collectors DO sweep JWTs out of log bodies
     # AND log attributes (transform/log_statements: replace_pattern on body.string, because a map
     # body ignores replace_pattern on body, and replace_all_patterns on attributes) — but that
