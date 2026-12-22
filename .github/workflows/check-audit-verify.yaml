@@ -111,6 +111,15 @@ jobs:
       - name: Run the verifier through each kind of damage
         if: ${{ !cancelled() }}
         run: charts/krateo-audit-worm/tests/verify-docker.sh
+      # Two sealers at once: each starts from the same seal number, and the server must let exactly one insert stand (the chart's pin, then the version krateo-observability pins).
+      - name: Two sealers at once on the chart's ClickHouse
+        if: ${{ !cancelled() }}
+        run: charts/krateo-audit-worm/tests/seal-race-docker.sh
+      - name: Two sealers at once on the newest ClickHouse the platform pins
+        if: ${{ !cancelled() }}
+        run: charts/krateo-audit-worm/tests/seal-race-docker.sh
+        env:
+          IMAGE: clickhouse/clickhouse-server:26.10.3.7-alpine
       # The first window starts at '1970-01-01 00:00:00' in the server's own time zone.
       - name: Again on a server that isn't on UTC
         if: ${{ !cancelled() }}
