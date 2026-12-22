@@ -129,20 +129,23 @@ about whether your cluster has that problem.
 | `sre-app-panic` | core | logs | above 0 | 15m | 0 |
 | `sre-app-out-of-memory` | core | logs | above 0 | 15m | 0 |
 | `sre-certificate-expiry-warning` | core | logs | above 0 | 1h | 7,434 |
-| `sre-gateway-config-rejected` | core | logs, the controller's "ADS: ACK ERROR" line | above 1 | 1d | n/a (0.1.114, no real line yet) |
-| `sre-gateway-config-skipped` | core | logs, the controller's "ADS: CONFIG WARNING" line | above 1 | 1d | n/a (0.1.114) |
-| `sre-gateway-config-rejected-metric` | core, off by default | metric `agentgateway_xds_rejects_total`, increase | above 1 | 1d | n/a (0.1.114, `defaultAlerts.gates.gatewayRejectsMetric`) |
-| `sre-gateway-config-skipped-metric` | core | metric `agentgateway_xds_warnings_total`, increase | above 1 | 1d | n/a (0.1.114, needs otel-collector-daemonset 0.1.58) |
+| `sre-gateway-config-rejected` | core | logs, the controller's "ADS: ACK ERROR" line, with a 24 h look-back gate | above 1 | 15m (1d until 0.1.115, which HyperDX looked at once a day) | n/a (0.1.114, no real line yet) |
+| `sre-gateway-config-skipped` | core | logs, the controller's "ADS: CONFIG WARNING" line, with a 24 h look-back gate | above 1 | 15m (1d until 0.1.115) | n/a (0.1.114) |
+| `sre-gateway-config-rejected-metric` | core, off by default | metric `agentgateway_xds_rejects_total`, increase | above 1 | 15m (1d until 0.1.115) | n/a (0.1.114, `defaultAlerts.gates.gatewayRejectsMetric`) |
+| `sre-gateway-config-skipped-metric` | core | metric `agentgateway_xds_warnings_total`, increase | above 1 | 15m (1d until 0.1.115) | n/a (0.1.114, needs otel-collector-daemonset 0.1.58) |
 | `sre-jwt-in-telemetry` | core | logs | above 1 | 15m | 0 (see below) |
 | `sre-jwt-in-traces` | core | traces | above 1 | 15m | 0 of 45,180 spans |
 | `sre-credential-header-in-traces` | core | traces | above 1 | 15m | 0 in 7 days (0.1.38) |
 | `sre-clickhouse-disk-headroom` | core | metric `ClickHouseAsyncMetrics_FilesystemMainPathAvailableBytes`, max | below 3 GiB | 15m | n/a (0.1.30; source changed in 0.1.60, max since 0.1.66) |
+| `sre-volume-filling` | core | metric `k8s.volume.used_percent`, min per namespace and claim | above 80 for 2 consecutive 15m windows | 15m | n/a (0.1.115, needs otel-collector-daemonset 0.1.60) |
+| `sre-volume-almost-full` | core | metric `k8s.volume.used_percent`, min per namespace and claim | above 90 | 15m | n/a (0.1.115, needs otel-collector-daemonset 0.1.60) |
+| `sre-alert-refused` | core | logs, alert-provider's refusal line, with a 24 h look-back gate | above 1 | 15m | n/a (0.1.115) |
 | `cmp-slo-api-p95` | core | metric `traces.span.metrics.duration` (snowplow), p95 | above 500 ms | 1h | n/a (0.1.52, see below) |
 | `cmp-slo-api-error-ratio` | core | metric `traces.span.metrics.calls` (snowplow), share with `krateo.sli.error` = "true" | above 0.001 | 1h | n/a (0.1.52) |
 | `cmp-slo-metrics-overflow` | core | metric `traces.span.metrics.calls`, overflow rows | above 1 | 1h | n/a (0.1.52) |
 | `sre-rbac-denied-burst` | extended | logs | above 20 | 15m | 3,240 text rows; the snowplow arm, 0 of 407 lines from a user (7 days, 0.1.75) |
 | `sre-upstream-timeouts` | extended | logs | above 50 | 15m | 1,217 |
-| `sre-snowplow-credential-refused` | extended | logs | above 0 | 15m | n/a (0.1.76, needs snowplow 1.12.91) |
+| `sre-snowplow-credential-refused` | extended | logs | above 1 (it was above 0 until 0.1.115, which alert-provider refuses as true for every window: the alert never existed on any platform) | 15m | n/a (0.1.76, needs snowplow 1.12.91) |
 | `sre-volume-resize-issue` | extended | events | above 0 | 1h | 4 |
 | `sre-krateo-external-resource-failure` | extended | events | above 200 | 15m | 57,567 |
 | `sre-kubernetes-warning-burst` | extended | events | above 100 | 15m | 71,291 |
@@ -238,6 +241,9 @@ in `values.yaml` and in this table:
 | `sre-jwt-in-traces` | core | Critical | an access token is stored unredacted in the traces, a credential leak in progress that must be rotated now. |
 | `sre-credential-header-in-traces` | core | Critical | a credential header got past redaction into the traces, a leak in progress that must be rotated now. |
 | `sre-incident-checks-unknown` | core | Medium | an incident cannot move on by itself and waits for a person; needs attention within a day. |
+| `sre-alert-refused` | core | Medium | an Alert object exists but nobody evaluates it, so what it watches is unwatched and looks healthy. |
+| `sre-volume-filling` | core | High | a volume is at least 80 percent full and is not yet full; growing it now is a planned change. |
+| `sre-volume-almost-full` | core | Critical | a volume is at least 90 percent full; writes fail soon after. |
 | `sre-clickhouse-disk-headroom` | core | Critical | the telemetry database's disk is about to fill, which stops ingestion. |
 | `sre-session-relay-metering-dropped` | core | Critical | billing records are being lost. |
 | `sre-session-relay-creditstate-missing` | core | Critical | without credit state a suspension cannot be enforced, so billing control is lost. |
@@ -283,6 +289,7 @@ without it. No Metric is dropped: none is read only by these rules. Pair `false`
 | `sre-gateway-config-rejected` | core | container-log | the controller's `ADS: ACK ERROR` JSON line, `telemetry.source = ''`, the exact `msg` |
 | `sre-gateway-config-skipped` | core | container-log | the controller's `ADS: CONFIG WARNING` JSON line, `telemetry.source = ''`, the exact `msg` |
 | `sre-incident-checks-unknown` | core | container-log | `incident-provider`'s own `reason=ChecksUnknown` stdout line, whose fields filelog leaves in `Body`; no `telemetry.source` predicate, classified by its signal, so the guard cannot see it and the marker is set by hand |
+| `sre-alert-refused` | core | container-log | alert-provider's own `[reconciler] Alert NAME refused: WHY` line (service `krateo-alert-provider`), `telemetry.source = ''`, with a 24 h look-back gate |
 | `sre-rbac-denied-burst` | extended | container-log | permission-denied text in any container's stdout, and snowplow's `err` object with status 403 from a user's request (`work_origin` `customer`, 0.1.75), `telemetry.source = ''` |
 | `sre-upstream-timeouts` | extended | container-log | timeout text in any container's stdout, and snowplow's `err` object with status 504 or 429 (0.1.73), `telemetry.source = ''` |
 | `sre-snowplow-credential-refused` | extended | container-log | snowplow's `err` object with status 401 or 403 and `err.deny_by` `apiserver` on a non-`customer` `work_origin` (0.1.76); no `telemetry.source` predicate |
@@ -347,6 +354,14 @@ rows, identical but for the threshold — **0 fired, 1 stayed OK** — and a thi
 a clause matching 2,538 rows fired correctly.
 
 A threshold is therefore **the smallest count that should fire**. `1` means "any occurrence".
+
+## How HyperDX evaluates an alert (0.1.115)
+
+HyperDX looks at an alert **once per full interval**, aligned to the clock, and not in between (`packages/api/src/tasks/checkAlerts/index.ts`, `shouldSkipAlertCheck`). An interval of `1d` is therefore
+looked at once a day, at midnight UTC: a line written just after it is seen up to a day later. Until 0.1.115 the two gateway log alerts and their metric variants had `interval: 1d` for that very reason
+(the line is written once, so a long window was chosen) and were evaluated only at midnight. Keep an interval at 1h or below unless there is a reason: a state that must outlive a one-off line is held by
+a look-back gate in the `where` (a subquery over the last 86400 seconds, as `sre-gateway-config-rejected`, `sre-gateway-config-skipped` and `sre-alert-refused` do, and `krateo-store-backup`'s stale alert,
+inverted), with a short interval.
 
 ## Reading an Alert's state
 
@@ -674,16 +689,46 @@ from `integer` to number-or-string. crdgen types a bare `number` as a string in 
 and collapses exactly this union to `string`, so in a composition's `spec` a threshold is written
 quoted (`"0.001"`). The template renders it as a number and refuses a string that isn't a plain decimal.
 
+## `sre-volume-filling` and `sre-volume-almost-full`: a volume that fills up (0.1.115)
+
+Occasion: a database's volume was 59 percent full and nothing would ever have said so. Every PersistentVolumeClaim the kubelet reports is covered, not only ClickHouse's
+(`sre-clickhouse-disk-headroom` stays: it reads ClickHouse's own free bytes and needs no kubelet).
+
+- **Source.** The Metric `volume-used-percent` (`k8s.volume.used_percent`, a gauge): otel-collector-daemonset 0.1.60 makes it on the node from the kubelet's `k8s.volume.capacity` and `k8s.volume.available`
+  (docs/configuration.md, "Percent of a claim in use"). One series per claim; the resource attributes are `k8s.namespace.name` and `k8s.persistentvolumeclaim.name`.
+- **What the percent means.** The share of the volume that is *not available to the workload*, as the kubelet reports it. It includes the blocks the file system reserves for itself, so it reads slightly higher than `df`:
+  the safe side.
+- **The alerts.** `sre-volume-filling` (High) above 80 and `sre-volume-almost-full` (Critical) above 90 (`above` is `>=`), interval 15m, aggregation `min`, grouped by namespace and claim. `min` over the window: one short
+  peak (a restore, a compaction) does not fire it, only a window whose lowest reading is over the threshold does. The 80 alert needs two such windows in a row (`consecutiveWindows: 2`, 30 minutes); the 90 alert needs one.
+  A window with no point does not fire (an `above` rule). The thresholds are the two entries' `threshold`: change them with `defaultAlerts.disabled` plus an `extraAlerts` entry (tested in `tests/volume-alerts-render.py`).
+- **The runbook** says how to grow a claim, and that a claim an operator owns is changed in the operator's object, not in the claim: CloudNativePG (`spec.storage.size` of the Cluster), ClickHouse (the storage request of the
+  ClickHouseInstallation's volume claim template; here through the Installer CR), MongoDB (the storage request of the MongoDB resource). If the storage class does not allow expansion (`allowVolumeExpansion` false) it says to create a
+  larger claim and copy, or restore a new instance from backup.
+- **A tenant's volumes show up on the main platform, under the host's names.** A customer's claim is a claim of the host cluster (it is synced there under a name the host gave it), so these alerts, and everything else that reads volumes
+  per namespace, see it: a platform administrator sees every tenant's claims. The alert and incident text name only the namespace and the claim.
+- **A child cluster has no kubelet volume metrics**, so it has none of this.
+- Tested by `tests/volume-used-percent-docker.py` (the real collector image: claims at 79, 81 and 91 percent, an emptyDir that must not appear, two claims of one name in two namespaces, a capacity of 0) and
+  `tests/volume-alerts-render.py` (what the default install renders).
+
+## `sre-alert-refused`: an Alert that nobody evaluates (0.1.115)
+
+alert-provider refuses an Alert whose spec cannot work (a threshold that is true for every window, a `metricRef` that names no Metric, an aggregation the metric cannot take) and leaves it in phase `Invalid`: it is not pushed to
+HyperDX, so it can never fire, and everything looks as if what it watches were healthy. `sre-snowplow-credential-refused` was such an Alert from its first release (threshold 0 with `above`, refused as true for every window), and
+no platform ever had it. alert-provider writes ONE log line when it refuses, `[reconciler] Alert NAME refused: WHY`, and does not repeat it while the same refusal stands, so the alert holds a look-back gate over the last 86400 seconds:
+Medium, core, container logs, interval 15m. It says: an Alert object exists but nobody evaluates it. After a day it returns to OK although the Alert may be refused still; the phase (`kubectl get alerts -A`) is the truth.
+**Not seen:** an Alert stuck in `Pending`, or one whose push to HyperDX fails: those write conditions and other lines, not this one. `tests/alert-refused-docker.py` reads the format string of the line from alert-provider's own source
+at a pinned commit, so the sentence is not copied by hand; a change of it fails that test.
+
 ## `sre-gateway-config-*`: a gateway that silently does without part of its configuration (0.1.114)
 
 The agentgateway controller hands each proxy its configuration over xDS. When it leaves something out it writes one JSON warn line, `{"msg":"ADS: CONFIG WARNING","component":"krtxds",
 "message":[{"key":"policy/backend/<namespace>/<name>:...","warn":"...; skipping"}]}`; when a proxy refuses a whole configuration, `"ADS: ACK ERROR"`. The policy still shows Accepted and
 Attached, so the line is the only trace of a guard that is not there. Four alerts: `sre-gateway-config-rejected` (High) and `sre-gateway-config-skipped` (Medium) count the exact `msg`
-over 1d; `sre-gateway-config-rejected-metric` and `sre-gateway-config-skipped-metric` read a rise of the controller's `agentgateway_xds_rejects_total` / `agentgateway_xds_warnings_total`
-over 1d (the controller is scraped from otel-collector-daemonset 0.1.58). `agentgateway_xds_warnings_total` is read from the controller's /metrics under exactly that name; `agentgateway_xds_rejects_total` is known from the source only, so `sre-gateway-config-rejected-metric` ships OFF (`defaultAlerts.gates.gatewayRejectsMetric`) until it is captured: an alert on a name that never appears sits at OK. A counter is missing until it first counts, which is not an error. In `ADS: ACK ERROR` the field `message` is a list of `{key, error}` or a plain text; with a text the policy cannot be named, the incident still opens and the runbook points to the Gateway's Warning events.
+over the last day, behind a look-back gate, every 15 minutes (0.1.115; until then `interval: 1d`, which HyperDX evaluates once a day at midnight UTC, see "How HyperDX evaluates an alert"); `sre-gateway-config-rejected-metric` and `sre-gateway-config-skipped-metric` read a rise of the controller's `agentgateway_xds_rejects_total` / `agentgateway_xds_warnings_total`
+over 15 minutes (the controller is scraped from otel-collector-daemonset 0.1.58). `agentgateway_xds_warnings_total` is read from the controller's /metrics under exactly that name; `agentgateway_xds_rejects_total` is known from the source only, so `sre-gateway-config-rejected-metric` ships OFF (`defaultAlerts.gates.gatewayRejectsMetric`) until it is captured: an alert on a name that never appears sits at OK. A counter is missing until it first counts, which is not an error. In `ADS: ACK ERROR` the field `message` is a list of `{key, error}` or a plain text; with a text the policy cannot be named, the incident still opens and the runbook points to the Gateway's Warning events.
 
-**The line is written once, and an Alert cannot be held in ALERT by silence.** An Alert is a count over its interval and the longest interval the CRD takes is 1d, so it returns to OK a day after
-the line whether or not the policy was repaired. What stays is the Incident a log Alert opens (open until a person or a fix closes it, and covering the Alert's later firings for
+**The line is written once, and an Alert cannot be held in ALERT by silence.** The log alerts hold their state with a look-back gate (a subquery that counts the exact line of the last 86400 seconds), so one line keeps the Alert
+firing for a day and it returns to OK a day after the line, whether or not the policy was repaired; a metric alert is a rise over 15 minutes and clears faster. What stays is the Incident a log Alert opens (open until a person or a fix closes it, and covering the Alert's later firings for
 `config.incidentCoverWindow`, 24 h); it carries the matched row, which names the policy. A metric Alert opens no incident, so the two `-metric` alerts are the notification only. A state that
 holds until repaired would need an alert-provider feature, or the Warning Events `AgentGatewayConfigWarning` / `AgentGatewayNackError` on the Gateway as a durable source.
 
@@ -1113,7 +1158,7 @@ credential was refused on background work: a missing RBAC grant, or a stale serv
 
 | Alert | where | threshold |
 |---|---|---|
-| `sre-snowplow-credential-refused` (extended, `containerLogs`) | `ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (401, 403) AND JSONExtractString(Body, 'err', 'deny_by') = 'apiserver' AND JSONExtractString(Body, 'work_origin') != 'customer'` | above 0 in 15m (any occurrence) |
+| `sre-snowplow-credential-refused` (extended, `containerLogs`) | `ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (401, 403) AND JSONExtractString(Body, 'err', 'deny_by') = 'apiserver' AND JSONExtractString(Body, 'work_origin') != 'customer'` | above 1 in 15m (any occurrence; above is >=, and 0 was refused by alert-provider as true for every window, until 0.1.115) |
 
 The runbook groups by `work_origin`, `err.status` and the line's `restaction_namespace`, `restaction_name` and `path`. It
 prints no error text: the lines carry only `msg_sha256`. A line without `deny_by` (snowplow before 1.12.91) is not

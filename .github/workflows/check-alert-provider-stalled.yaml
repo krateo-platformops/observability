@@ -13,6 +13,7 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/alert-provider-stalled-docker.py"
+      - "tests/alert-refused-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
       - ".github/workflows/check-alert-provider-stalled.yaml"
@@ -21,6 +22,7 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/alert-provider-stalled-docker.py"
+      - "tests/alert-refused-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
   workflow_dispatch:
@@ -59,3 +61,7 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Render the Alert and replay alert-provider's logs through its where
         run: python3 tests/alert-provider-stalled-docker.py .
+      # sre-alert-refused reads the line alert-provider writes when it refuses an Alert; the format string is read from alert-provider's
+      # own source at a pinned commit (the step needs the network), and the look-back gate is run in ClickHouse.
+      - name: sre-alert-refused over alert-provider's own refusal line
+        run: python3 tests/alert-refused-docker.py .

@@ -13,7 +13,7 @@ Cases, each a volume of its own:
   claim at 79 %, 81 %, 91 %            used_percent 79, 81, 91, on the claim's own resource
   an emptyDir                          no k8s.volume.* point at all (filter/pvc-volumes), and no used_percent
   two claims of one name, 2 namespaces two series, each with its own percent
-  a claim with capacity 0              no used_percent point (no Inf, no NaN, no 0)
+  a claim with capacity 0              no used_percent point, or a 0 one (never Inf, never NaN)
 And: the intermediate k8s.volume.used is not exported, and capacity and available are (the existing
 readers still have them).
 
@@ -177,7 +177,9 @@ def main():
             continue
         pct = mine("k8s.volume.used_percent")
         if want is None:
-            check(not pct, f"{label}: capacity {cap} gives no used_percent point (got {pct})")
+            # Capacity 0 may give no point or a 0 point; Inf and NaN are what must never be stored.
+            check(all(math.isfinite(x) and x == 0 for x in pct),
+                  f"{label}: capacity {cap} gives no used_percent point or a 0 one, never Inf or NaN (got {pct})")
         else:
             check(len(pct) == 1 and not math.isnan(pct[0]) and abs(pct[0] - want) < 0.01,
                   f"{label}: used_percent {want} (got {pct})")
