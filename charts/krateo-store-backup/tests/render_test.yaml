@@ -354,6 +354,29 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: neither databases nor tables
+  - it: refuses an exceptTables entry whose database is not one of the set's databases
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets: [{name: one, databases: [db1], tables: [db2.t1], exceptTables: [db2.dict], schedule: "0 1 * * *", retentionDays: 30}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: exceptTables entry
+  - it: exceptTables reaches the jobs as EXCEPT_TABLES
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets: [{name: one, databases: [db1], exceptTables: [db1.dict, db1.other], schedule: "0 1 * * *", retentionDays: 30}]
+    template: cronjob.yaml
+    asserts:
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.initContainers[1].env[?(@.name=="EXCEPT_TABLES")].value
+          pattern: ^db1\.dict,db1\.other$
   - it: refuses a virtual-hosted-style set whose bucket is not a DNS label
     set:
       s3: {endpoint: "https://s3.example.net", bucket: my.dotted.bucket, pathStyle: false}

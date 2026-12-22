@@ -158,7 +158,14 @@ data:
     # The set: whole databases and single tables, in one statement.
     items=""; dblist=""; tblist=""
     IFS=, read -r -a dbs <<< "${DATABASES:-}"; IFS=, read -r -a tbs <<< "${TABLES:-}"
-    for d in "${dbs[@]}"; do [ -n "$d" ] || continue; items="$items, DATABASE \`$d\`"; dblist="$dblist,'$d'"; done
+    IFS=, read -r -a exs <<< "${EXCEPT_TABLES:-}"; exlist=""
+    for d in "${dbs[@]}"; do
+      [ -n "$d" ] || continue; items="$items, DATABASE \`$d\`"; dblist="$dblist,'$d'"
+      # EXCEPT TABLES leaves single tables out of a whole database, e.g. a dictionary whose definition holds a password
+      exc=""; for x in "${exs[@]}"; do [ "${x%%.*}" = "$d" ] && exc="$exc, \`${x%%.*}\`.\`${x#*.}\`"; done
+      [ -n "$exc" ] && items="$items EXCEPT TABLES ${exc#, }"
+    done
+    for x in "${exs[@]}"; do [ -n "$x" ] && exlist="$exlist,'$x'"; done; exlist=${exlist#,}
     for t in "${tbs[@]}"; do [ -n "$t" ] || continue; items="$items, TABLE \`${t%%.*}\`.\`${t#*.}\`"; tblist="$tblist,'$t'"; done
     items=${items#, }; dblist=${dblist#,}; tblist=${tblist#,}
 
@@ -167,6 +174,7 @@ data:
     cond="0"
     [ -n "$dblist" ] && cond="database IN ($dblist)"
     [ -n "$tblist" ] && cond="$cond OR concat(database, '.', name) IN ($tblist)"
+    [ -n "$exlist" ] && cond="($cond) AND concat(database, '.', name) NOT IN ($exlist)"
     # A table-level row TTL is the clause `TTL <expr>` in engine_full (a column TTL does not drop rows).
     CHQ -q "SELECT concat(database, '.', name), engine, toUInt8(position(engine_full, ' TTL ') > 0) FROM system.tables WHERE ($cond) AND (engine LIKE '%MergeTree' OR engine LIKE '%Log') AND NOT startsWith(name, '.inner') ORDER BY 1 FORMAT TSV" > "$W/tables.txt" 2>"$W/ch.err" || fail_ch clickhouse_unreachable "$(cat "$W/ch.err")"
 
