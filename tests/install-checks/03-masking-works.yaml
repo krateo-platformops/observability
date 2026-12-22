@@ -5,9 +5,10 @@
 #   case 2  code=<a random value>                      a sign-in return (/cb?code=...&state=x)
 #   case 3  limit=20                                   harmless: its criterion is "the row with the marker is stored and its path is readable"
 #
-# >>> SETTING TO CHECK BEFORE YOU APPLY: the gateway's address, the first two env entries below. It is the in-cluster Service name and
-# >>> port of the gateway's normal entrance (the one a browser's request reaches), not an installation's host name. A 404 from the
-# >>> gateway is fine: the gateway logs the line for a request that matches no route too.
+# >>> SETTINGS TO CHECK BEFORE YOU APPLY, the first three env entries below: GATEWAY_HOST and GATEWAY_PORT, the in-cluster Service and port
+# >>> of the gateway's normal entrance (krateo-gateway, port 80), and GATEWAY_HOSTNAME, sent as the Host header: set it to one of the
+# >>> installation's public hostnames. A route bound to a hostname answers a plain-HTTP request with a 301 to HTTPS; a request that matches
+# >>> no route answers 404. Both are fine: the gateway writes its log line, with the whole path and query, for either.
 #
 #   PASS     the marker row is stored and the planted value is in no table (case 3: the row is stored and its path readable)
 #   FAIL     the marker row is stored AND the planted value is in a table (the line names the table, never the value)
@@ -39,6 +40,7 @@ spec:
           env:
             - {name: GATEWAY_HOST, value: krateo-gateway.krateo-system.svc}
             - {name: GATEWAY_PORT, value: "80"}
+            - {name: GATEWAY_HOSTNAME, value: portal.example.com}
             - {name: HOME, value: /tmp}
             - {name: CH_HOST, value: krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc}
             - {name: WAIT_SECONDS, value: "240"}
@@ -54,7 +56,7 @@ spec:
               b64u() { base64 -w0 | tr '+/' '-_' | tr -d '='; }
               # One request, on bash's own TCP: this image has no curl and no wget. Prints the status line, or fails.
               get() { exec 3<>"/dev/tcp/$GATEWAY_HOST/$GATEWAY_PORT" || return 1
-                      printf 'GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: install-check\r\nConnection: close\r\n\r\n' "$1" "$GATEWAY_HOST" >&3 || return 1
+                      printf 'GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: install-check\r\nConnection: close\r\n\r\n' "$1" "$GATEWAY_HOSTNAME" >&3 || return 1
                       read -r -t 10 line <&3 || return 1; printf '%s\n' "${line%$'\r'}"; }
               export -f get
               send() { timeout 20 bash -c 'get "$1"' _ "$1" 2>/dev/null; }

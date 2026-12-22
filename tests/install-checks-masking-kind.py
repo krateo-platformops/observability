@@ -43,10 +43,12 @@ class H(http.server.BaseHTTPRequestHandler):
         t = time.time()
         ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + ".%06dZ" % int((t % 1) * 1e6)
         ua = self.headers.get("User-Agent", "")
-        # the shape of agentgateway's console line for a request that matched no route
-        print(f"{ts}  info  request gateway=default/default listener=listener0 src.addr={self.client_address[0]}:{self.client_address[1]} "
+        # agentgateway v1.8.1's console line for a request that matched no route (captured from a real gateway; tab-separated
+        # timestamp, level and message; the key order is not fixed)
+        print(f"{ts}\terror\trequest gateway=krateo-system/krateo-agent-gateway listener=http src.addr={self.client_address[0]}:{self.client_address[1]} "
               f"http.method=GET http.host={self.headers.get('Host', '')} http.path={self.path} http.version=HTTP/1.1 http.status=404 "
-              f"protocol=http error=\"route not found\" reason=NotFound duration=1ms user_agent={ua}", flush=True)
+              f"trace.id=0af7651916cd43dd8448eb211c80319c span.id=b7ad6b7169203331 protocol=http error=\"route not found\" reason=NotFound duration=0ms "
+              f"user_agent=\"{ua}\"", flush=True)
         body = b"route not found"
         self.send_response(404)
         self.send_header("Content-Length", str(len(body)))
