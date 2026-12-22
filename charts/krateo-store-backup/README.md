@@ -380,7 +380,7 @@ A platform is installed fresh. It creates its own tables, empty (the collector's
 come back **into** them. Everything below was run by `tests/backup-restore-fresh-docker.py` against real servers: the real `seal.sh` and
 `verify.sh` of `charts/krateo-audit-worm`, this chart's own backup runs, MinIO, and a server with an embedded Keeper whose `platdb` database is
 Replicated (`default` on the platform) and whose `showback` is its own database. The `kubectl` lines are the exception: the suite has no cluster.
-**The section has not been run on a real cluster**; every ClickHouse statement in it has run against a real server, but not the `kubectl` lines, the names of the real cluster's Secrets and CronJobs, or the real platform's grants.
+Every ClickHouse statement in it has run against a real server; not run are the `kubectl` lines, the names of the real cluster's Secrets and CronJobs, or the real platform's grants.
 
 **What the restore needs.** A ClickHouse login that may INSERT, CREATE, DROP and TRUNCATE (the `backup` user cannot) and the **reader** store key.
 **Nothing secret goes into an argument**: a command line is visible in the process list, and the arguments of `kubectl exec` are in the API server's audit log. The function below takes the statement as ITS OWN argument (arguments of a shell function are not process arguments, and `printf` is a builtin);
