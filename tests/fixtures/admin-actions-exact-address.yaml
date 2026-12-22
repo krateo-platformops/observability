@@ -1,0 +1,32 @@
+# Resources whose writes count as administrators' actions (the exact address is kept): the list a platform operator would set in
+# audit.exactAddress.resources. A test fixture: it must render and each entry must match, and nothing else.
+# The configmaps entries are limited to two namespaces (customers write configmaps elsewhere).
+- {"group": "rbac.authorization.k8s.io", "resource": "roles", "verbs": ["create", "delete"]}
+- {"group": "rbac.authorization.k8s.io", "resource": "rolebindings", "verbs": ["create", "delete"]}
+- {"group": "", "resource": "secrets", "verbs": ["create"]}
+- {"group": "basic.authn.krateo.io", "resource": "users", "verbs": ["create"]}
+- {"group": "identity.krateo.io", "resource": "accessrequests", "verbs": ["update", "patch", "delete"]}
+- {"group": "breakglass.krateo.io", "resource": "grants", "verbs": ["create"]}
+- {"group": "breakglass.krateo.io", "resource": "grants", "verbs": ["patch"], "subresource": "status"}
+- {"group": "accessreview.krateo.io", "resource": "accessreviewcampaigns", "verbs": ["create"]}
+- {"group": "accessreview.krateo.io", "resource": "accessreviewdecisions", "verbs": ["create"]}
+- {"group": "policies.kyverno.io", "resource": "validatingpolicies", "verbs": ["create"]}
+- {"group": "agentgateway.dev", "resource": "agentgatewaypolicies", "verbs": ["create"]}
+- {"group": "core.krateo.io", "resource": "compositiondefinitions", "verbs": ["create", "patch", "delete"]}
+- {"group": "core.krateo.io", "resource": "kubernetestargets", "verbs": ["create", "patch", "delete"]}
+- {"group": "kagent.dev", "resource": "agents", "verbs": ["create", "patch", "delete"]}
+- {"group": "marketplace.krateo.io", "resource": "marketplaceregistries", "verbs": ["create", "update", "patch", "delete"]}
+- {"group": "marketplace.krateo.io", "resource": "registryprobes", "verbs": ["create", "update", "patch", "delete"]}
+- {"group": "observability.krateo.io", "resource": "alerts", "verbs": ["create", "patch", "delete"]}
+- {"group": "observability.krateo.io", "resource": "incidents", "verbs": ["patch", "delete"]}
+- {"group": "observability.krateo.io", "resource": "incidentapplies", "verbs": ["create"]}
+- {"group": "review.krateo.io", "resource": "proposals", "verbs": ["patch"]}
+- {"group": "selfservice.krateo.io", "resource": "announcements", "verbs": ["create", "update", "patch", "delete"]}
+- {"group": "showback.krateo.io", "resource": "charges", "verbs": ["create", "update", "patch", "delete"]}
+- {"group": "showback.krateo.io", "resource": "meterdefinitions", "verbs": ["create", "update", "patch", "delete"]}
+- {"group": "showback.krateo.io", "resource": "pricelists", "verbs": ["create", "update", "patch", "delete"]}
+- {"group": "templates.krateo.io", "resource": "restactions", "verbs": ["create"]}
+- {"group": "widgets.templates.krateo.io", "resource": "themes", "verbs": ["create", "update", "patch"]}
+- {"group": "apps", "resource": "deployments", "verbs": ["patch"]}
+- {"group": "", "resource": "configmaps", "namespace": "krateo-system", "verbs": ["create", "update", "patch"]}
+- {"group": "", "resource": "configmaps", "namespace": "krateo-custom-roles", "verbs": ["create", "update", "patch"]}

@@ -335,13 +335,16 @@ LISTED = ["authn.login.basic", "authn.login.ldap", "authn.login.oidc", "authn.lo
           "pam.request", "pam.stream", "pam.replay", "membership.join", "membership.leave", "grant.exchange",
           "idp.signin", "idp.signout", "idp.account.credential_set", "idp.account.credential_removed", "idp.account.reset_requested", "idp.account.email_changed", "idp.account.email_verified", "idp.account.profile_changed", "idp.account.setup_link_used", "idp.admin.create", "idp.admin.update", "idp.admin.delete", "idp.admin.action"]
 RESOURCES = [{"group": "", "resource": "secrets", "verbs": ["get"]},
-             {"group": "rbac.authorization.k8s.io", "resource": "roles", "subresource": "status", "verbs": ["update"]}]
+             {"group": "rbac.authorization.k8s.io", "resource": "roles", "subresource": "status", "verbs": ["update"]},
+             {"group": "", "resource": "configmaps", "namespace": "krateo-system", "verbs": ["create", "update"]}]
 OR = "krateo.audit.object_ref."
 # (id, action, outcome, extra attributes): the address stays
 EXACT_CASES = [(f"act:{a}", a, "success", {}) for a in LISTED] + [
     ("denied", "gateway.a2a", "denied", {}),
     ("res-core-missing", "kube.request", "success", {"krateo.audit.verb": "get", OR + "resource": "secrets"}),
     ("res-core-empty", "kube.request", "success", {"krateo.audit.verb": "get", OR + "resource": "secrets", OR + "api_group": ""}),
+    ("res-ns", "kube.request", "success", {"krateo.audit.verb": "create", OR + "resource": "configmaps", "k8s.namespace.name": "krateo-system"}),
+    ("res-ns-update", "kube.request", "success", {"krateo.audit.verb": "update", OR + "resource": "configmaps", "k8s.namespace.name": "krateo-system"}),
     ("res-sub", "kube.request", "success", {"krateo.audit.verb": "update", OR + "resource": "roles", OR + "api_group": "rbac.authorization.k8s.io", OR + "subresource": "status"}),
 ]
 # one control per kind: the nearest record that is NOT of it; the address goes
@@ -351,6 +354,10 @@ CONTROLS = [("loginx", "authn.login.saml", "success", {}), ("stepupx", "authn.st
             ("idpx", "idp.something", "success", {}), ("idp-prefix", "idp.signin.extra", "success", {}), ("idp-bare", "idp", "success", {}),
             ("old-outcome-field", "gateway.a2a", "failure", {"outcome": "denied"}),
             ("intent-no-outcome", "gateway.a2a", None, {}),
+            ("res-ns-other", "kube.request", "success", {"krateo.audit.verb": "create", OR + "resource": "configmaps", "k8s.namespace.name": "tenant-a"}),
+            ("res-ns-none", "kube.request", "success", {"krateo.audit.verb": "create", OR + "resource": "configmaps"}),
+            ("res-ns-prefix", "kube.request", "success", {"krateo.audit.verb": "create", OR + "resource": "configmaps", "k8s.namespace.name": "krateo-systemx"}),
+            ("res-ns-verb", "kube.request", "success", {"krateo.audit.verb": "delete", OR + "resource": "configmaps", "k8s.namespace.name": "krateo-system"}),
             ("res-verb", "kube.request", "success", {"krateo.audit.verb": "list", OR + "resource": "secrets"}),
             ("res-group", "kube.request", "success", {"krateo.audit.verb": "get", OR + "resource": "secrets", OR + "api_group": "apps"}),
             ("res-sub-extra", "kube.request", "success", {"krateo.audit.verb": "get", OR + "resource": "secrets", OR + "subresource": "log"}),
@@ -370,7 +377,9 @@ def audit_part(root, image, relay_default):
               f"pipeline {name}: {APROC} is followed by batch and nothing else, so no later processor can write an address field ({procs})")
     for label, val in (("no verbs", [{"group": "", "resource": "secrets"}]), ("empty verbs", [{"group": "", "resource": "secrets", "verbs": []}]),
                        ("a wildcard verb", [{"group": "", "resource": "secrets", "verbs": ["*"]}]),
-                       ("a wildcard resource", [{"group": "", "resource": "*", "verbs": ["get"]}])):
+                       ("a wildcard resource", [{"group": "", "resource": "*", "verbs": ["get"]}]),
+                       ("a wildcard namespace", [{"group": "", "resource": "configmaps", "namespace": "*", "verbs": ["get"]}]),
+                       ("a namespace prefix wildcard", [{"group": "", "resource": "configmaps", "namespace": "krateo-*", "verbs": ["get"]}])):
         r = sh("helm", "template", "addr", str(root / CHART), "-n", "krateo-system", "--set-json",
                "opentelemetry-collector.config.addressMinimisation.audit.exactAddress.resources=" + json.dumps(val), check=False)
         check(r.returncode != 0, f"a resources entry with {label} fails the render ({(r.stderr or '').strip().splitlines()[-1][:120] if r.stderr else 'rendered'})")
@@ -423,6 +432,53 @@ def audit_part(root, image, relay_default):
     for name, drop, found in muts:
         r = run_collector(image, audit_config(relay, drop), small)
         check(all(k in r for k in ("m:plain", "m:login")) and found(r), f"MUTATION {name}: the part removed, the planted address shows (so the checks above can fail)")
+
+
+def admin_fixture_part(root, image):
+    """A platform operator's real list of administrators' actions (tests/fixtures/admin-actions-exact-address.yaml, 29 entries, two of them
+    limited to a namespace): it renders, every (entry, verb) keeps the exact address, a verb that is not listed, another namespace and a
+    record without a namespace lose it."""
+    entries = yaml.safe_load((pathlib.Path(__file__).resolve().parent / "fixtures" / "admin-actions-exact-address.yaml").read_text())
+    relay, _ = render(root, "--set-json", "opentelemetry-collector.config.addressMinimisation.audit.exactAddress.resources=" + json.dumps(entries))
+    stmts = [x for g in relay["processors"][APROC]["log_statements"] for x in g["statements"] if x.startswith("set(cache[\"exact\"], true) where attributes[\"krateo.audit.verb\"]")]
+    check(len(stmts) == sum(len(e["verbs"]) for e in entries), f"the fixture list renders one statement per (entry, verb) ({len(stmts)})")
+
+    def rec(tid, e, verb, ns=None):
+        extra = {"krateo.audit.verb": verb, OR + "resource": e["resource"]}
+        if e["group"]:
+            extra[OR + "api_group"] = e["group"]
+        if e.get("subresource"):
+            extra[OR + "subresource"] = e["subresource"]
+        if ns:
+            extra["k8s.namespace.name"] = ns
+        return audit_record(tid, "kube.request", "success", PUB4, [PUB4], extra=extra)
+    reqs, keep, lose = [], [], []
+    for i, e in enumerate(entries):
+        for verb in e["verbs"]:
+            tid = f"k:{i}:{verb}"
+            reqs.append(rec(tid, e, verb, e.get("namespace")))
+            keep.append(tid)
+        tid = f"l:{i}:verb"
+        reqs.append(rec(tid, e, "list", e.get("namespace")))
+        lose.append(tid)
+        tid = f"l:{i}:sub"
+        e2 = dict(e, subresource="" if e.get("subresource") else "scale")
+        reqs.append(rec(tid, e2, e["verbs"][0], e.get("namespace")))
+        lose.append(tid)
+        if e.get("namespace"):
+            for tag, ns in (("other", "tenant-a"), ("none", None), ("prefix", e["namespace"] + "x")):
+                tid = f"l:{i}:ns-{tag}"
+                reqs.append(rec(tid, e, e["verbs"][0], ns))
+                lose.append(tid)
+    rows = run_collector(image, audit_config(relay), reqs)
+
+    def has_client(tid):
+        return any(x["key"] == "krateo.request.client_address" for x in rows[tid][2]["attributes"])
+    check(all(t in rows for t in keep + lose), f"every record of the fixture test came out ({len(rows)} of {len(keep) + len(lose)})")
+    bad_keep = [t for t in keep if not has_client(t)]
+    bad_lose = [t for t in lose if has_client(t)]
+    check(not bad_keep, f"the fixture list: every (entry, verb) of the {len(keep)} keeps the exact address ({len(bad_keep)} lost it): {bad_keep[:5]}")
+    check(not bad_lose, f"the fixture list: a verb that is not listed, a subresource that is not the entry's, another namespace, none, a longer name: all {len(lose)} lose it ({len(bad_lose)} kept it): {bad_lose[:5]}")
 
 
 # ------------------------------------------------------------------------------------------ traces --
@@ -683,6 +739,7 @@ def main():
               f"MUTATION {name}: its statements removed, the planted address is written in full (so the checks above can fail)")
     traces_part(image, relay)
     audit_part(root, image, relay)
+    admin_fixture_part(root, image)
     store_coverage("daemonset mode", relay)
     child, _ = render(root, "-f", str(root / "tests/fixtures/collector-child-values.yaml"))
     store_coverage("child mode (deployment)", child)

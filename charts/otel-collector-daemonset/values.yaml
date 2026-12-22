@@ -350,8 +350,9 @@ opentelemetry-collector:
             - idp.admin.update
             - idp.admin.delete
             - idp.admin.action
-          # Entries {group, resource, subresource (optional), verbs: [...]}, compared with krateo.audit.object_ref.api_group, .resource,
-          # .subresource and krateo.audit.verb. The core group is "" and matches a record whose api_group is missing or empty; an entry
+          # Entries {group, resource, subresource (optional), namespace (optional), verbs: [...]}, compared with krateo.audit.object_ref.api_group,
+          # .resource, .subresource, k8s.namespace.name (an exact name; missing = any namespace; a record without one never matches an entry
+          # that names one) and krateo.audit.verb. The core group is "" and matches a record whose api_group is missing or empty; an entry
           # without a subresource matches only records without one. An entry without verbs, or with a wildcard anywhere, FAILS the render
           # (nobody releases everything by mistake). krateo.audit.dry_run = true never counts. Empty by default; the installer sets entries.
           resources: []

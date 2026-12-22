@@ -567,7 +567,7 @@
                         "actions": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9._:-]+$"}, "description": "Exact krateo.action names (no prefix matching) whose records keep the exact address."},
                         "resources": {
                           "type": "array",
-                          "description": "Entries compared with krateo.audit.object_ref.api_group, .resource, .subresource and krateo.audit.verb. Group empty is the core group (a missing attribute matches). An entry without a subresource matches only records without one. No verbs or a wildcard fails the render. A dry run never counts.",
+                          "description": "Entries compared with krateo.audit.object_ref.api_group, .resource, .subresource and krateo.audit.verb. Group empty is the core group (a missing attribute matches). An entry without a subresource matches only records without one. An entry with a namespace matches only records of that namespace. No verbs or a wildcard fails the render. A dry run never counts.",
                           "items": {
                             "type": "object",
                             "additionalProperties": false,
@@ -576,6 +576,7 @@
                               "group": {"type": "string", "pattern": "^[A-Za-z0-9._-]*$"},
                               "resource": {"type": "string", "pattern": "^[A-Za-z0-9._-]+$"},
                               "subresource": {"type": "string", "pattern": "^[A-Za-z0-9._-]*$"},
+                              "namespace": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$", "description": "Optional. The object's namespace, an exact name compared with k8s.namespace.name (no wildcard). Missing: any namespace. A record without a namespace never matches an entry that names one."},
                               "verbs": {"type": "array", "minItems": 1, "items": {"type": "string", "pattern": "^[A-Za-z0-9._-]+$"}}
                             }
                           }

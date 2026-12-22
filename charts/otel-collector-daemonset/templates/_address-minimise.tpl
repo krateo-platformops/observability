@@ -326,7 +326,7 @@ are known) and before batch, in logs/audit and logs/gateway-audit, from this one
 export copy is an exporter of those pipelines and so gets the shortened record.
 An EXACT address stays (krateo.request.client_address and the source_ips entries) only for three conditions, nothing else:
 krateo.audit.outcome = denied; krateo.action in audit.exactAddress.actions (exact names); an entry of
-audit.exactAddress.resources (api group, resource, subresource, verbs) that the record matches, never on a dry run. Every other record loses krateo.request.client_address (removed, not shortened) and has
+audit.exactAddress.resources (api group, resource, subresource, namespace, verbs) that the record matches, never on a dry run. Every other record loses krateo.request.client_address (removed, not shortened) and has
 the public entries of krateo.request.source_ips written as a network (internal ones whole). A statement that fails leaves
 `exact` unset, which is the closed side.
 source_ips: the first 8 entries, one by one; with more than 8, one placeholder for the middle ones and the last entry (the peer)
@@ -355,11 +355,16 @@ on its own, found with ExtractPatterns on the list's JSON text.
   {{- if not $e.verbs }}{{ fail (printf "config.addressMinimisation.audit.exactAddress.resources: entry %s has no verbs; an entry without verbs would release every request on the resource." (toJson $e)) }}{{ end }}
   {{- $gc := printf "%s == %s" $g (toJson $e.group) }}
   {{- if not $e.group }}{{ $gc = printf "(%s == nil or %s == \"\")" $g $g }}{{ end }}
+  {{- if and $e.namespace (or (contains "*" (toString $e.namespace)) (not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" (toString $e.namespace)))) }}
+    {{- fail (printf "config.addressMinimisation.audit.exactAddress.resources: entry %s: namespace is an exact name, no wildcard." (toJson $e)) }}
+  {{- end }}
+  {{- $nc := "" }}
+  {{- if $e.namespace }}{{ $nc = printf " and attributes[\"k8s.namespace.name\"] == %s" (toJson $e.namespace) }}{{ end }}
   {{- $sc := printf "(%s == nil or %s == \"\")" $sub $sub }}
   {{- if $e.subresource }}{{ $sc = printf "%s == %s" $sub (toJson $e.subresource) }}{{ end }}
   {{- range $v := $e.verbs }}
     {{- if or (contains "*" $v) (eq $v "") }}{{ fail (printf "config.addressMinimisation.audit.exactAddress.resources: verb %q is not an exact verb." $v) }}{{ end }}
-    {{- $s = append $s (printf "set(cache[\"exact\"], true) where attributes[\"krateo.audit.verb\"] == %s and attributes[\"krateo.audit.object_ref.resource\"] == %s and %s and %s and attributes[\"krateo.audit.dry_run\"] != true and attributes[\"krateo.audit.dry_run\"] != \"true\"" (toJson $v) (toJson $e.resource) $gc $sc) }}
+    {{- $s = append $s (printf "set(cache[\"exact\"], true) where attributes[\"krateo.audit.verb\"] == %s and attributes[\"krateo.audit.object_ref.resource\"] == %s and %s and %s%s and attributes[\"krateo.audit.dry_run\"] != true and attributes[\"krateo.audit.dry_run\"] != \"true\"" (toJson $v) (toJson $e.resource) $gc $sc $nc) }}
   {{- end }}
 {{- end }}
 {{- $s = append $s "delete_key(attributes, \"krateo.request.client_address\") where cache[\"exact\"] == nil" }}
