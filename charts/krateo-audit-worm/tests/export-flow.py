@@ -19,6 +19,8 @@ Scenarios (each starts from a clean chain, bucket and bookkeeping table):
                version the database recorded (and says origin not proven without it)
   restore      a database older than the bucket: the rerun makes identical bytes and ends verified, in both modes
   ceiling      a squatter who plants after every repair: at most maxRepairsPerDay repairs, then repair_ceiling
+  future       a seal window ending in 2099 is refused (window_in_future) before anything is uploaded or locked, in both modes
+  helperbound  the store helper alone refuses a lock date beyond now + the days + 2 (put, repair put, retention call)
   ignored      a store that ignores If-None-Match (a proxy that strips it): detected by the probe, identical versions accepted, a different one an alarm
   secrets      no key or password in the logs or in any argument vector of the two containers
   large        a large day in parts with the containers' memory capped and the work volume watched
@@ -957,11 +959,64 @@ def s_ceiling(lab, chk):
     chk(lab.head(bucket, victim) is None, "and nothing is uploaded for it", "")
 
 
+def future_chain():
+    """A consistent chain whose LAST window ends in 2099 (a sealer with a wrong clock, or somebody with its login). Its window_start is in a closed day."""
+    b = today_ns() - 3 * DAY_NS
+    return [b + 6 * H, b + 12 * H, 4_070_908_800 * NS], [3, 0, 2]
+
+
+def lock_dates(lab, bucket):
+    """The latest retain-until of any object of the bucket, as epoch seconds (0 when none is locked)."""
+    top = 0
+    for k in lab.keys(bucket, ""):
+        m, u = lock_of(lab, bucket, k)
+        top = max(top, u or 0)
+    return top
+
+
+def s_future(lab, chk):
+    """A window that ends in the future must never pull a lock date with it: the producer refuses before anything of the day is uploaded, in either mode."""
+    for mode in ("GOVERNANCE", "COMPLIANCE"):
+        fresh(lab, future_chain())
+        bucket = lab.bucket(lock=True)
+        r = run(lab, bucket, "audit", lock=LOCK_ONE, env_patch={"LOCK_MODE": mode})
+        chk(r.result() == "failed" and r.reason() == "window_in_future", f"{mode}: a seal window ending in 2099 is refused with window_in_future", (r.line, r.err))
+        chk(lab.keys(bucket, "") == [], f"{mode}: nothing was uploaded", lab.keys(bucket, ""))
+        chk(lock_dates(lab, bucket) == 0, f"{mode}: nothing is locked", "")
+
+
+def s_helper_bound(lab, chk):
+    """The store helper alone, with its own clock: whatever covers and retain-until a task carries, a date beyond now + the days + 2 is refused, for a put,
+    a put without the condition (the repair) and a retention call. A control task with a date of today is accepted."""
+    bucket = lab.bucket(lock=True)
+    now = int(time.time())
+    iso = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cov_ok = (now // 86400 + 1) * 86400
+    cov_far = cov_ok + 30 * 86400  # a 30-day lie, consistent with the retain-until it carries: the producer's own range check cannot see it
+    vals = lab.values(bucket, "audit", lock=LOCK_ONE)
+    body = b"x" * 100
+    t = lambda key, covers, retain, **kw: dict(op="put", key=key, covers=str(covers * NS), retain=iso(retain), content=body, **kw)
+    # one container per case: after a refusal the helper answers "skipped_after_failure" to every later task, by design
+    r0 = lab.ship_alone(vals, [t("2026/12/01/ok.bin", cov_ok, cov_ok + 86400), dict(op="end")], work="a0")
+    r1 = lab.ship_alone(vals, [t("2026/12/01/far.bin", cov_far, cov_far + 86400), dict(op="end")], work="a1")
+    r2 = lab.ship_alone(vals, [t("2026/12/01/far2.bin", cov_far, cov_far + 86400, uncond="1"), dict(op="end")], work="a2")
+    r3 = lab.ship_alone(vals, [dict(op="retain", key="2026/12/01/ok.bin", bytes=str(len(body)), sha256=hashlib.sha256(body).hexdigest(), covers=str(cov_far * NS), retain=iso(cov_far + 86400)),
+                               dict(op="end")], work="a3")
+    res = [r0[0], r1[0], r2[0], r3[0]]
+    chk(res[0].get("status") == "ok", "control: a date of today is accepted", res[0])
+    chk(res[1].get("reason") == "lock_date_out_of_range", "a put with covers 30 days ahead is refused", res[1])
+    chk(res[2].get("reason") == "lock_date_out_of_range", "so is the repair's unconditional put", res[2])
+    chk(res[3].get("reason") == "lock_date_out_of_range", "and a retention call", res[3])
+    chk(lab.keys(bucket, "audit") == ["audit/2026/12/01/ok.bin"], "only the control object is in the store", lab.keys(bucket, "audit"))
+
+
 SCENARIOS = {"boundaries": s_boundaries, "blocked": s_blocked, "resume": s_resume, "concurrent": s_concurrent, "storedown": s_storedown,
-             "differs": s_differs, "lock": s_lock, "locklater": s_locklater, "restricted": s_restricted, "denied": s_denied_is_error, "verifier": s_verifier, "squat": s_squat, "restore": s_restore, "ceiling": s_ceiling, "ignored": s_ignored, "nolock": s_nolock, "rangeguard": s_rangeguard,
+             "differs": s_differs, "lock": s_lock, "locklater": s_locklater, "restricted": s_restricted, "denied": s_denied_is_error, "verifier": s_verifier, "squat": s_squat, "future": s_future, "helperbound": s_helper_bound, "restore": s_restore, "ceiling": s_ceiling, "ignored": s_ignored, "nolock": s_nolock, "rangeguard": s_rangeguard,
              "versions": s_versions, "lifecycle": s_lifecycle, "secrets": s_secrets, "large": s_large,
              "chaintamper": s_chaintamper}
 MUTANTS = {
+    "future-producer": ("export-produce.sh", lambda t: t.replace('[ "$_mx" -gt $((NOW_NS + CLOCK_SKEW_SECONDS * 1000000000)) ] || [ "$COVERS" -gt "$TODAY_END_NS" ]', "false"), s_future),
+    "future-helper": ("export-ship.sh", lambda t: t.replace('[ "$want" -le $(($(date -u +%s) + (LOCK_DAYS + 2) * 86400)) ] ||', "true ||"), s_helper_bound),
     "final412": ("export-ship.sh", lambda t: t.replace('{ [ "$COND_UNSUPPORTED" = 1 ] || [ "$uncond" = 1 ]; }', '{ [ "$COND_UNSUPPORTED" = 1 ]; }'), s_squat),
     "chain": ("export-produce.sh", lambda t: t.replace('[ "$SEG_NOW" = "$SEG" ] || die chain_broken', "true || die chain_broken"), s_chaintamper),
     "overwrite": ("export-ship.sh", lambda t: t.replace('else fail object_differs "$full is in the store with other content; it is never overwritten"; return; fi',

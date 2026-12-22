@@ -1,7 +1,7 @@
 # krateo-audit-worm — tamper-evidence for the audit trail.
 #
 # This chart adds NO new ingest path: it reads the krateo_audit table the OTel
-# collector already writes (event.name=="audit" pipeline, 365d TTL), copies each
+# collector already writes (event.name=="audit" pipeline, 730d TTL), copies each
 # row into an append-only WORM table stamped with its ingestion time, and
 # hash-chains sealed windows so any later edit or delete is detectable.
 
@@ -118,6 +118,8 @@ export:
   mode: readBack
   # Days exported without the lock that get their retention applied per run, once lock.enabled is on (oldest first).
   maxRetainPerRun: 60
+  # A seal window that ends later than now plus this many seconds is refused with window_in_future before anything is uploaded or locked.
+  clockSkewSeconds: 300
   # The newest exported days whose objects are read again every run (size and sha256 against what was recorded).
   recheckDays: 3
   # The bookkeeping table of exported days. The ClickHouse user audit_exporter (krateo-observability 0.1.108) may read and write only this one.
@@ -158,6 +160,7 @@ export:
     mode: GOVERNANCE
     # The retention in days after the covered instant (manifest covers_until_ns). The program refuses to send a date outside
     # retentionDays-1 .. retentionDays+2 days after it. A retention below 30 days needs allowShortRetention (a test switch).
+    # Raising it later extends the lock of EVERY day already exported (the catch-up); in COMPLIANCE that cannot be taken back.
     retentionDays: 730
     # COMPLIANCE only: the same number again, typed a second time on purpose; the render fails when it differs or is missing (0).
     confirmRetentionDays: 0

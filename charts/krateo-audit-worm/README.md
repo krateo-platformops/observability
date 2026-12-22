@@ -3,7 +3,7 @@
 Tamper-evidence (WORM) for the Krateo audit trail.
 
 The OTel collector already writes the canonical audit records (`event.name="audit"`)
-to the ClickHouse `krateo_audit` table with 365-day retention. That table is a
+to the ClickHouse `krateo_audit` table with 730-day retention. That table is a
 plain MergeTree, so its rows can be edited or deleted with no trace. This chart
 adds the missing property: a **hash-chained seal** that makes any retroactive
 edit or delete **detectable**.
@@ -260,6 +260,10 @@ With the lock on, every object of a day carries mode `lock.mode` and a retain-un
 travels **in the put request** (mode and retain-until headers; on S3 these need `s3:PutObjectRetention` as well, which is why the writer has it), so there is never an object without
 its lock, and a crash leaves an object either absent or locked. Before sending, the program checks that the date lies between `retentionDays - 1` and `retentionDays + 2` days after
 `covers_until` and refuses otherwise (`lock_date_out_of_range`): the store cannot restrict mode or date, so the program does. No retention number is coded; the bounds are relative.
+The date is also checked against the real time, twice and independently. The producer refuses (`window_in_future`, before anything of the day is uploaded or locked) when any seal window ends later than now plus
+`export.clockSkewSeconds` or when `covers_until` would lie after the end of the current UTC day: a seal written with a wrong clock, or by somebody holding the sealer's login, can never pull a lock years ahead. The
+store helper, with its own container's clock and whatever the producer said, refuses any retain-until later than now plus `retentionDays` plus two days (`lock_date_out_of_range`), for every put and every retention call.
+Both reasons fire the `export-object-differs` Alert. **Raising `lock.retentionDays` later extends the lock of every day already exported (the catch-up), and in COMPLIANCE that cannot be taken back.**
 
 COMPLIANCE needs `confirmRetentionDays` equal to `retentionDays` (the render fails otherwise), and a retention below 30 days needs `allowShortRetention` (a test switch), which the
 render refuses together with COMPLIANCE.

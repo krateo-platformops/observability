@@ -101,6 +101,7 @@ jobs:
           - {name: verifier, args: "--only verifier"}
           - {name: squat, args: "--only squat"}
           - {name: ignored, args: "--only ignored"}
+          - {name: future, args: "--only future,helperbound"}
           - {name: restore, args: "--only restore,ceiling"}
           - {name: nolock, args: "--only nolock,rangeguard"}
           - {name: versions, args: "--only versions"}
@@ -111,6 +112,8 @@ jobs:
           - {name: mutant-overwrite, args: "--mutant overwrite"}
           - {name: mutant-retain, args: "--mutant retain"}
           - {name: mutant-final412, args: "--mutant final412"}
+          - {name: mutant-future-producer, args: "--mutant future-producer"}
+          - {name: mutant-future-helper, args: "--mutant future-helper"}
     steps:
       - uses: actions/checkout@v7
         with:

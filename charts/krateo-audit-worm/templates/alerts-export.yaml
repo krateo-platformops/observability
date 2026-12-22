@@ -64,7 +64,7 @@ spec:
   displayName: "Audit export: an object in the store differs"
   # the evidence copy no longer matches what was written, or a key is held by other content: possible tampering with the store.
   severity: Critical
-  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.reason') IN ('object_differs', 'readback_mismatch', 'repair_ceiling', 'repair_mismatch') AND Timestamp > (SELECT max(Timestamp) FROM otel_logs WHERE %s)" $failed $healthy | quote }}
+  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.reason') IN ('object_differs', 'readback_mismatch', 'repair_ceiling', 'repair_mismatch', 'window_in_future', 'lock_date_out_of_range') AND Timestamp > (SELECT max(Timestamp) FROM otel_logs WHERE %s)" $failed $healthy | quote }}
   threshold: 0
   thresholdType: above
   interval: {{ $e.alerting.failedWindow }}

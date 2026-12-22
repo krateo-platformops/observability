@@ -7,7 +7,7 @@
 # It never holds a store key; the shipper never holds a database login.
 #
 # Environment (all from the chart): CH_HOST CH_PORT CH_DB, CLICKHOUSE_USER and CLICKHOUSE_PASSWORD (read by the client, never an argument),
-# WORM_TABLE SEAL_TABLE EXPORT_TABLE VERIFY_TABLE REPAIR_MAX S3_MODE (readBack|writeOnly) S3_CONDITIONAL, GRACE_SECONDS MAX_DAYS PART_MAX_BYTES RECHECK_DAYS MAX_RETAIN, LOCK_ENABLED (true|false) LOCK_MODE LOCK_DAYS.
+# WORM_TABLE SEAL_TABLE EXPORT_TABLE VERIFY_TABLE REPAIR_MAX CLOCK_SKEW_SECONDS S3_MODE (readBack|writeOnly) S3_CONDITIONAL, GRACE_SECONDS MAX_DAYS PART_MAX_BYTES RECHECK_DAYS MAX_RETAIN, LOCK_ENABLED (true|false) LOCK_MODE LOCK_DAYS.
 # One JSON line on stdout per run (export-lib.sh emit_line). Exit 0 unless the run failed.
 set -u
 . /scripts/export-lib.sh
@@ -167,6 +167,7 @@ q1 "SELECT toString(toUnixTimestamp64Nano(now64(9)))"; NOW_NS=$R
 dayname "$FIRST_DAY" || die clickhouse_unexpected_answer "first day"
 isint "$HEAD_END" || die clickhouse_unexpected_answer "head window_end"
 isnum "$NOW_NS" || die clickhouse_unexpected_answer "now"
+TODAY_END_NS=$(( (NOW_NS / 86400000000000 + 1) * 86400000000000 ))
 
 # day_bounds DAY -> DAY_START DAY_END (Unix ns, UTC) and DAY_NEXT (the day after)
 day_bounds() {
@@ -250,6 +251,11 @@ export_day() { # DAY
     isint "$_mx" || die clickhouse_unexpected_answer "the last window end of $DAY"
     _c=$(( (_mx + 86399999999999) / 86400000000000 * 86400000000000 ))
     [ "$_c" -le "$DAY_END" ] || COVERS=$_c
+    # A window cannot end in the future. One that does (a server clock that was wrong, or somebody holding the sealer's login) would put COVERS, and so
+    # the lock date, years ahead, and a COMPLIANCE lock cannot be undone: the run ends BEFORE anything of the day is uploaded or locked.
+    if [ "$_mx" -gt $((NOW_NS + CLOCK_SKEW_SECONDS * 1000000000)) ] || [ "$COVERS" -gt "$TODAY_END_NS" ]; then
+      die window_in_future "a window of $DAY ends after the present time (plus $CLOCK_SKEW_SECONDS s of skew): nothing is uploaded or locked"
+    fi
   fi
   retain_for "$COVERS"
   NSEALS=0 ROWS_TOTAL=0 FIRST_WS="" LAST_WE="" FIRST_SEQ="" LAST_SEQ="" CHAIN_IN="" CHAIN_OUT="" P_SEQ="" P_END="" P_HASH="" COVER_SEQ=""
@@ -458,6 +464,8 @@ if [ "$LOCK_ENABLED" = true ]; then
     [ -n "$PDAY" ] || continue
     dayname "$PDAY" && isnum "$PWANT" && isnum "$PCOV" && ishex "$PMSHA" || die clickhouse_unexpected_answer "a pending day"
     [ "$PMODE" = "$LOCK_MODE" ] || die clickhouse_unexpected_answer "a pending day's mode"
+    # the same bound for a covers recorded earlier: a lock is never extended from a date that lies after the present day
+    [ "$PCOV" -le "$TODAY_END_NS" ] || die window_in_future "the recorded covers_until of $PDAY lies after the present day: no lock is applied"
     [ "$SHIP_USED" = 1 ] || ship_ready
     SHIP_USED=1
     q1 "SELECT formatDateTime(fromUnixTimestamp64Nano(toInt64($PWANT)), '%Y-%m-%dT%H:%i:%SZ', 'UTC')"; PRET=$R

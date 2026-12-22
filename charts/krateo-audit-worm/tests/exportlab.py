@@ -519,6 +519,66 @@ class Lab:
                 break
         return res
 
+    def ship_alone(self, values, tasks, work="alone"):
+        """Only the STORE container of the export Job, fed hand-written tasks (so nothing the producer decides is in play). tasks: list of dicts of task
+        fields; a 'content' key is written as the task's file under /work. Returns the list of result dicts, in order."""
+        docs = self.render(values)
+        cj = next(d for d in docs if d["kind"] == "CronJob" and d["metadata"]["name"].endswith("-export"))
+        cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-export-scripts"))
+        sd = self.tmp / f"scripts-{work}"
+        shutil.rmtree(sd, ignore_errors=True)
+        sd.mkdir()
+        for n, body in cm["data"].items():
+            (sd / n).write_text(self.export_script(n, body))
+            (sd / n).chmod(0o644)
+        sd.chmod(0o755)
+        wd = self.tmp / work
+        if wd.exists():
+            sh("docker", "run", "--rm", "-v", f"{self.tmp}:/host", "--entrypoint", "rm", CLIENT, "-rf", f"/host/{work}")
+        (wd / "q").mkdir(parents=True)
+        wd.chmod(0o777)
+        (wd / "q").chmod(0o777)
+        c = next(c for c in cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"] if c["name"] == "ship")
+        lines = []
+        for e in c["env"]:
+            v = e["value"] if "value" in e else {"accessKeyId": self.write_key, "secretAccessKey": self.write_secret}[e["valueFrom"]["secretKeyRef"]["key"]]
+            lines.append(f"{e['name']}={v}")
+        envf = self.tmp / f"{work}.env"
+        envf.write_text("\n".join(lines) + "\n")
+        envf.chmod(0o600)
+        name = f"ax-alone-{uuid.uuid4().hex[:6]}"
+        self.created.append(("container", name))
+        cmd = ["docker", "run", "-d", "--name", name, "--network", self.net, "--env-file", str(envf), "-v", f"{sd}:/scripts:ro", "-v", f"{wd}:/work",
+               "--user", "65534:65534", "--read-only", "--cap-drop", "ALL", "--entrypoint", c["command"][0], c["image"], *c["command"][1:]]
+        sh(*cmd)
+        out = []
+        try:
+            for _ in range(600):
+                if (wd / "ship.ready").exists():
+                    break
+                time.sleep(0.2)
+            for i, t in enumerate(tasks, 1):
+                t = dict(t)
+                content = t.pop("content", None)
+                if content is not None:
+                    (wd / f"f{i}").write_bytes(content)
+                    (wd / f"f{i}").chmod(0o666)
+                    t.setdefault("file", f"/work/f{i}")
+                    t.setdefault("bytes", str(len(content)))
+                    t.setdefault("sha256", hashlib.sha256(content).hexdigest())
+                text = "".join(f"{k}={v}\n" for k, v in t.items())
+                (wd / "q" / f"{i:06d}.tmp").write_text(text)
+                (wd / "q" / f"{i:06d}.tmp").rename(wd / "q" / f"{i:06d}.task")
+                res = wd / "q" / f"{i:06d}.result"
+                for _ in range(600):
+                    if res.exists():
+                        break
+                    time.sleep(0.2)
+                out.append(dict(l.split("=", 1) for l in res.read_text().splitlines() if "=" in l) if res.exists() else {})
+        finally:
+            sh("docker", "rm", "-f", "-v", name, check=False)
+        return out
+
     def kill_after(self, count, names, ship_err):
         """Kill both containers once the store container has reported `count` objects written (its stderr has one line per object)."""
         for _ in range(6000):

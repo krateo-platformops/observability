@@ -133,6 +133,8 @@ check_retain_range() {
   cov=$(($2 / 1000000000))
   d=$((want - cov))
   if [ "$d" -lt $(((LOCK_DAYS - 1) * 86400)) ] || [ "$d" -gt $(((LOCK_DAYS + 2) * 86400)) ]; then AR_FAIL=lock_date_out_of_range; return 1; fi
+  # and, independent of anything the producer said (covers included), against THIS container's clock: never later than now + the days + 2
+  [ "$want" -le $(($(date -u +%s) + (LOCK_DAYS + 2) * 86400)) ] || { AR_FAIL=lock_date_out_of_range; return 1; }
   return 0
 }
 
