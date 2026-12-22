@@ -402,11 +402,19 @@ The audit tables of the example set are `default.krateo_audit`, `_seal`, `_worm`
    **The version rule:** the showback that is started at the end of step 6 must be **at least as new as the one that wrote the backup**; started the other way round (0.14.0 on a database that 0.15.0 has migrated) it does not start.
    How to find the version that wrote the backup: `metadata.json` does not carry it today (it has the ClickHouse version, not what the databases belong to). A set can be told to record it: **proposal, not built:** a free `labels` map on a set
    (`labels: {showback: "0.13.3"}`, set by whoever installs the set, copied into `metadata.json` as `labels`), general for any database or table. Until then the version is the one pinned by the installer on the day the backup was taken (its component pins); the backup itself does not say (the dictionary is left out of it by `exceptTables`, so its absence says nothing).
-2. **PLACE FOR HOW TO PAUSE (open): the CronJobs, showback's Deployment and the collectors belong to compositions, and the controller may put `suspend` and `replicas` back.** The right way to pause them
-   (and to keep them paused) is being asked of core-provider; until it is written here, step 2 below is only a first attempt, and the **rest check** that follows it is what the destructive steps (4, 5 and 6b) rely on.
-   **The rest check**, run immediately before each of steps 4, 5 and 6b, and the recipe stops if any line differs: the audit-worm and backup-set CronJobs all print `true` for `.spec.suspend`
+2. **Pause, in this order (read in core-provider's code, not rehearsed on a cluster; the rehearsal is the owner's):**
+   A. **Pause the compositions.** Put the annotation `krateo.io/paused: "true"` (exactly this; not `krateo.io/gracefully-paused`, not the controller scaled to 0) on each **composition** whose objects write or read these tables
+   (`composition.krateo.io/...`, not the CompositionDefinition, not the CronJob): audit-worm, store-backup, showback, the usage writers, and the collectors if they are to be still. It is not inherited: one annotation per composition. No installer change during the restore.
+   B. **Recognise that it took.** First check that the condition is **not** there yet, set the annotation, and wait (about 60 s) for it:
+   `kubectl get <kind> <name> -n <ns> -o json | jq -r '.status.conditions[]|select(.type=="Synced")|"\(.status) \(.reason)"'` must print `False ReconcilePaused` (Ready stays True).
+   C. **Only then** suspend and scale (below). `suspend` does not stop a running Job: check for active Jobs and terminating pods.
+   D. **To resume,** remove the annotation; the next pass puts back what the chart **renders**.
+   E. **The trap:** a field the chart does not render (`suspend`, `replicas`) KEEPS the manual value after the annotation is gone, and the job stays silently off. This chart renders `suspend` on every CronJob (from the set's `suspend`, default false), so it comes back by itself;
+   for a chart that does not, note the value beforehand and put it back by hand (the list of what was suspended and the old replica counts is part of the incident record).
+   F. **At the end:** every CronJob `suspend` false or absent, every Deployment at its old count, every composition `Synced=True`, and one successful run of each job.
+   **The rest check**, run immediately before each of steps 4, 5 and 6b, and the recipe stops if any line differs: the pause condition of B is still `False ReconcilePaused` on each composition, the audit-worm and backup-set CronJobs all print `true` for `.spec.suspend`
    (`kubectl -n krateo-system get cronjob -l app.kubernetes.io/component=audit-worm -o jsonpath='{range .items[*]}{.metadata.name}={.spec.suspend}{"\n"}{end}'`, and the same with `-l krateo.io/backup-set`), showback's Deployment has `.spec.replicas` 0
-   and no ready pod, and no job of the writers listed below is running (`kubectl -n krateo-system get job,pod`). Not run by the suite.
+   and no ready pod, and no Job is active and no pod terminating (`kubectl -n krateo-system get job,pod`). Not run by the suite.
    Suspend what writes or reads these tables, so that nothing seals, verifies, exports or backs up while the data is half back:
    `kubectl -n krateo-system get cronjob -l app.kubernetes.io/component=audit-worm -o name | xargs -I{} kubectl -n krateo-system patch {} -p '{"spec":{"suspend":true}}'`
    (the seal and the verify jobs), the same for `-l krateo.io/backup-set` (this chart's sets, so that no backup runs of the half-restored tables),
