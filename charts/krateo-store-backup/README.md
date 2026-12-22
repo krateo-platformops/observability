@@ -381,18 +381,24 @@ Replicated (`default` on the platform) and whose `showback` is its own database.
 **The section has not been run on a real cluster**; every ClickHouse statement in it has run against a real server, but not the `kubectl` lines, the names of the real cluster's Secrets and CronJobs, or the real platform's grants.
 
 **What the restore needs.** A ClickHouse login that may INSERT, CREATE, DROP and TRUNCATE (the `backup` user cannot) and the **reader** store key.
-**Nothing secret goes into an argument**: a command line is visible in the process list, and the arguments of `kubectl exec` are in the API server's audit log. The password and the statement go in through stdin,
-and the store key is inside the statement:
-`ch() { { kubectl -n krateo-system get secret clickhouse-default-password -o jsonpath='{.data.password}' | base64 -d; echo; cat; } | kubectl -n krateo-system exec -i "$POD" -- sh -c 'IFS= read -r CLICKHOUSE_PASSWORD; export CLICKHOUSE_PASSWORD; exec clickhouse-client --user default --multiquery'; }`
-used as `printf '%s;\n' "SELECT 1" | ch`; `printf` is a shell builtin, so what it prints never becomes an argument. The first line of stdin is the password, the rest is the SQL (the suite runs exactly this shape, `Srv.stdin_q`).
+**Nothing secret goes into an argument**: a command line is visible in the process list, and the arguments of `kubectl exec` are in the API server's audit log. The function below takes the statement as ITS OWN argument (arguments of a shell function are not process arguments, and `printf` is a builtin);
+the password and the statement travel on stdin, the first line being the password:
+
+```sh
+# BEGIN ch
+ch() { { kubectl -n krateo-system get secret clickhouse-default-password -o jsonpath='{.data.password}' | base64 -d; echo; printf '%s;\n' "$1"; } | kubectl -n krateo-system exec -i "$POD" -- sh -c 'IFS= read -r CLICKHOUSE_PASSWORD; export CLICKHOUSE_PASSWORD; exec clickhouse-client --user default --multiquery'; }
+# END ch
+```
+
+Use it as `ch "SELECT 1"`; every command below is copyable as written. The suite runs exactly this text (it cuts it out of this file and replaces only the `kubectl` parts, `docker exec` for the exec and the lab's login for `default`), so the text and the test cannot drift apart.
+Type the store key without the shell history: `read -r KEY; read -rs SECRET; SRC="'$KEY', '$SECRET'"` (`SRC` is used inside statements, which `ch` sends on stdin).
 **What is known and what is not:** krateo-observability's values say that the `default` user is closed to the network and open to the pod itself (`::1`, `127.0.0.1`) with `GRANT ALL`, its password in the Secret `clickhouse-default-password` (key `password`), once `global.clickhouseDefaultUser.closed` is true (the default since 0.1.112).
 **Not checked on a cluster:** that this Secret exists under that name in your release, that the pod's shell is `sh` with `read`, and whether the platform has a named admin besides `default`; use whichever login has GRANT ALL, the same way.
-The commands below are written as `ch -q "<statement>"` for brevity; with the function above the statement is `printf '%s;\n' "<statement>" | ch`, **never an argument**, and `$SRC` holds the store key and secret.
 The audit tables of the example set are `default.krateo_audit`, `_seal`, `_worm`, `_checkpoint` (write `platdb` for `default` on a test).
 
 1. **Choose the backups and write their URLs down.** The newest chain of a set is the greatest id under `<prefix>/<set>/`, its newest backup the
    greatest id with a `metadata.json`; read its `end_time` (`END`, a UTC time) from that file. `AUDIT=<endpoint>/<bucket>/<prefix>/audit/<chain>/<backup>`, `BILLING=<endpoint>/<bucket>/<prefix>/billing/<chain>/<backup>`,
-   and `SRC="'<reader key>', '<reader secret>'"`. Fresh platform, **before anything else is done to it.**
+   and `SRC` as above. Fresh platform, **before anything else is done to it.**
 2. **Suspend what writes or reads these tables**, so that nothing seals, verifies, exports or backs up while the data is half back:
    `kubectl -n krateo-system get cronjob -l app.kubernetes.io/component=audit-worm -o name | xargs -I{} kubectl -n krateo-system patch {} -p '{"spec":{"suspend":true}}'`
    (the seal and the verify jobs), the same for `-l krateo.io/backup-set` (this chart's sets, so that no backup runs of the half-restored tables),
@@ -400,30 +406,34 @@ The audit tables of the example set are `default.krateo_audit`, `_seal`, `_worm`
    collectors may keep writing `krateo_audit`: their rows are kept (step 5 adds, it never replaces). **A collector writing while the restore runs is allowed but was not run by the suite**; suspend the collectors too if you can afford the gap.
    The labels `app.kubernetes.io/component=audit-worm` (the seal, verify and export CronJobs of `krateo-audit-worm`) and `krateo.io/backup-set` (this chart's CronJobs) are set by those charts' templates.
 3. **Check that this is a fresh platform, and stop the merges.** The guard, computed from a time that comes from OUTSIDE the tables, the backup's own `END` (a fresh platform started after the backup ended):
-   `ch -q "SELECT (SELECT count() FROM default.krateo_audit_worm WHERE ingested_at <= parseDateTime64BestEffort('<END>', 9, 'UTC')) + (SELECT count() FROM default.krateo_audit_seal WHERE window_end <= parseDateTime64BestEffort('<END>', 9, 'UTC'))"`
-   must print **0**. Anything else means rows of the old cluster are already back (a second run), or the platform's clock is behind the backup's, and the recipe **stops here**: a second run doubles the rows. (An earlier version compared the table's own oldest row with itself and could never
-   fire; the suite keeps it as a mutation and shows it printing 0 on the second run.) Then, for each of the four tables, `SYSTEM STOP MERGES default.<table>`, and `SYSTEM STOP TTL MERGES default.krateo_audit`: with the TTL running, the first merge after the rows arrive
+   `ch "SELECT (SELECT count() FROM default.krateo_audit_worm WHERE ingested_at <= parseDateTime64BestEffort('<END>', 9, 'UTC')) + (SELECT count() FROM default.krateo_audit_seal WHERE window_end <= parseDateTime64BestEffort('<END>', 9, 'UTC'))"`
+   must print **0**. Anything else means rows of the old cluster are already back (a second run), or the platform's clock is behind the backup's, and the recipe **stops here**: a second run doubles the rows. Then, for each of the four tables, `SYSTEM STOP MERGES default.<table>`, and `SYSTEM STOP TTL MERGES default.krateo_audit`: with the TTL running, the first merge after the rows arrive
    removes every row older than the table's TTL, and the restored count is short by those rows.
-4. **Remove the fresh platform's seals, and only those.** Run the step 3 guard **again, immediately before** this step: it must still print 0, which is what says that `krateo_audit_seal` is the fresh platform's and not the restored one. Then `ch -q "TRUNCATE TABLE default.krateo_audit_seal"`.
+4. **Remove the fresh platform's seals, and only those.** Run the step 3 guard **again, immediately before** this step: it must still print 0, which is what says that `krateo_audit_seal` is the fresh platform's and not the restored one. Then `ch "TRUNCATE TABLE default.krateo_audit_seal"`.
    This deletes seal rows, so what is lost and what is not: the fresh platform's seals only describe its own WORM rows, which **stay** and are sealed again in seal N+1 (step 7); nothing else is touched. If you want a record of them first, `SELECT * FROM default.krateo_audit_seal FORMAT CSV` into a file kept with the incident.
    The seal and the WORM table are one hash chain: the restored seals 1..N and the fresh platform's own seals 1..k cannot both stay (verify reports `tampered`, `sequence`/`linkage`, shown in the suite).
 5. **Restore the four audit tables** into the owners' tables, after the guard a third time (the suite checks it before the TRUNCATE and before the restore):
-   `ch -q "RESTORE TABLE default.krateo_audit, TABLE default.krateo_audit_seal, TABLE default.krateo_audit_worm, TABLE default.krateo_audit_checkpoint FROM S3('$AUDIT', $SRC) SETTINGS create_table = 'must-exist', allow_different_table_def = 1, allow_non_empty_tables = 1"`.
+   `ch "RESTORE TABLE default.krateo_audit, TABLE default.krateo_audit_seal, TABLE default.krateo_audit_worm, TABLE default.krateo_audit_checkpoint FROM S3('$AUDIT', $SRC) SETTINGS create_table = 'must-exist', allow_different_table_def = 1, allow_non_empty_tables = 1"`.
    `must-exist` uses the table that is there. `allow_different_table_def = 1` is needed whenever the platform's definition is not identical to the old one (a different TTL, or a Replicated
    engine for a plain backup: without it ClickHouse refuses with "The table has a different definition", measured for both `must-exist` and `if-not-exists`); the **platform's definition is kept**
    (its TTL, its engine). `allow_non_empty_tables = 1` is needed because `krateo_audit` and the WORM table already hold the fresh platform's rows: they are **added**, each once.
    The restore does not run the WORM table's materialized view, so no row is mirrored twice.
-6. **Restore showback, whole.** With showback's Deployment and its writers at 0 (step 2; `cmp-usage-collector` too), first **check that the fresh database holds nothing**:
-   `ch -q "SELECT (SELECT count() FROM showback.showback_records) + (SELECT count() FROM showback.usage_records)"` must print **0**. Anything else means showback is in use or already restored, and the
-   recipe **stops**: the next command destroys the database. Then
-   `ch -q "DROP DATABASE showback SYNC"` and `ch -q "RESTORE DATABASE showback FROM S3('$BILLING', $SRC)"` (no settings). A fresh showback holds only what its start made (its tables, empty, and the chart's prices),
-   so dropping loses nothing, and the restore then brings everything as it was, with no second price list, no half-filled table and no table that must already exist. Measured with showback's real DDL (0.13.3):
+6. **Restore showback, whole. THE BILLING PART OF THIS RECIPE IS INCOMPLETE (see the STOP below).**
+   a. **First check that the fresh database holds nothing**, with showback's Deployment and its writers at 0 (step 2; `cmp-usage-collector` too):
+   `ch "SELECT (SELECT count() FROM showback.showback_records) + (SELECT count() FROM showback.usage_records)"` must print **0**, and **no Charge object may exist** (a charge is an object, `kubectl get charges.showback.krateo.io -A`,
+   and only its closed hours are rows of `usage_records`; not run by the suite). Anything else means showback is in use or already restored, and the recipe **stops**: the next command destroys the database.
+   The other tables (`feed_state`, `tenant_roster`, `resource_revisions`, `usage_observed`, the samples) come back with the backup or do not matter on a fresh platform.
+   b. `ch "DROP DATABASE showback SYNC"` and `ch "RESTORE DATABASE showback FROM S3('$BILLING', $SRC)"` (no settings). A fresh showback holds only what its start made (its tables, empty, and the prices of the PriceList objects), so dropping loses nothing, and the restore then brings everything as it was, with no second price list, no half-filled table and no table that must already exist. Measured with showback's DDL (0.13.3, copied into the suite's fixtures):
    every table and the total cost equal the backup's, so the materialized views (`mv_usage_to_showback`, `mv_usage_fence_candidates`) did **not** fire on the restore; the price list is the backup's alone;
-   the two refreshable views are scheduled again at once (every 5 minutes) and a refresh changes nothing (their daily tables came back with the backup, and the refresh derives the same numbers); the grants
-   that name the database survive the drop (a grant is by name); a Replicated database drops and restores with its Keeper path (removed by `DROP ... SYNC`, created again by the restore, twice in a row).
-   **A price dictionary is not in the backup** (see the paragraph below); a showback version that has one creates it at its start, a later version that has none drops the old one in its migration. The recipe is the
-   same for both: nothing in it names the dictionary. Then start showback: its DDL at start changes nothing.
+   the two refreshable views are scheduled again at once (every 5 minutes) and a refresh changes nothing; the grants that name the database survive the drop (a grant is by name); a Replicated database drops and restores with its Keeper path (removed by `DROP ... SYNC`, created again by the restore, twice in a row).
+   **A price dictionary is not in the backup** (see the paragraph below); a showback version that has one creates it at its start, a later version that has none drops the old one in its migration. The recipe is the same for both.
    The alternative (restore INTO the existing tables with `allow_non_empty_tables = 1`) leaves **both** prices valid together (measured), which is why this recipe drops.
+   c. **The prices.** showback reconciles its price list with the PriceList objects at every start and change and writes only the differences. So **before showback starts**: (i) see which price set was active in the backup:
+   `ch "SELECT price_list_id, blueprint, metric, class, unit_price, currency, valid_from, valid_to FROM showback.price_list FINAL WHERE valid_to > now() ORDER BY price_list_id, valid_from"`, and install **the same set** as PriceList objects;
+   (ii) the PriceList objects must exist **before** showback starts: otherwise it first closes every open period whose `price_list_id` starts with `pricelist/`, and usage stays unpriced until the objects are back.
+   d. **STOP: do not start showback before this step. As long as this place is empty, the billing part of this recipe is not complete.** `resource_revisions` comes back with rows that are still OPEN. When a tenant of the same name exists again, the reader ends them only at its first poll after the restore,
+   and showback derives hourly usage for the whole outage, hours in which nothing ran. What is missing here is a step that ends every open row at the time its feed last really saw it (to be supplied by the owner of showback, who is proving it).
+   e. Then start showback: its DDL at start changes nothing.
 7. **Prove the chain, then let it continue**, with the chart's own scripts: `kubectl -n krateo-system create job --from=cronjob/<release>-krateo-audit-worm-verify restore-verify`
    must end `ok` with the old cluster's N seals checked and its head N (the fresh platform's rows wait, unsealed, past the last window). Then `... --from=cronjob/<release>-krateo-audit-worm-seal restore-seal`
    prints `sealed seq=N+1 rows=<the fresh platform's rows>`: sealing continues on the restored chain's last seal, and the verify job is `ok` again with N+1 seals. (`restore-verify` before the seal is `ok`,

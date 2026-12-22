@@ -83,8 +83,32 @@ try:
     docs_x = L.render(L.sets_values([dict(SET, exceptTables=["appdb.pw_dict"])]))
     rc, outs, good = L.run(docs_x, "audit")
     ok(rc == 0 and good["result"] == "success", "exceptTables for that object lets the set through", (rc, good))
-    ok(not [k for k in L.keys("pre/audit/") if "pw_dict" in k] and not any("dictpw-never-stored" in L.get(k) for k in L.keys("pre/audit/") if k.endswith(".sql")), "and the backup holds neither the dictionary nor the password", "")
+    PLANTED = ["dictpw-never-stored"]
+
+    def planted_in_bucket(prefix=""):
+        """Every text object of the bucket (definitions, metadata, the backup's own files) searched for the planted passwords. Binary parts are skipped: a password sits in a definition."""
+        return [k for k in L.keys(prefix) if k.endswith((".sql", ".json", ".backup", ".xml", ".txt")) and any(w in L.get(k) for w in PLANTED)]
+    ok(not [k for k in L.keys("pre/audit/") if "pw_dict" in k] and not planted_in_bucket(), "and the backup holds neither the dictionary nor the password: the whole bucket searched for it", planted_in_bucket())
+    # MUTATION: without the guard (and without exceptTables) the same set stores the password; the test above would find it
+    import copy
+    docs_m = copy.deepcopy(L.render(L.sets_values([dict(SET, name="mut")])))
+    patched = 0
+    for d in docs_m:
+        if d.get("kind") == "ConfigMap" and "backup.sh" in d.get("data", {}):
+            body = d["data"]["backup.sh"]
+            patched += body.count("[ -s \"$W/hidden.txt\" ]")
+            d["data"]["backup.sh"] = body.replace("[ -s \"$W/hidden.txt\" ]", "false")
+    ok(patched == 1, "MUTATION the guard's condition is found exactly once in the rendered script and switched off", patched)
+    rc, outs, mut = L.run(docs_m, "mut")
+    found = planted_in_bucket("pre/mut/")
+    ok(rc == 0 and mut and mut["result"] == "success" and found, "MUTATION without the guard the run succeeds and the planted password IS in the bucket: the check above is not blind", (rc, mut, found))
+    for k in L.keys("pre/mut/"):
+        L.aws("s3api", "delete-object", "--bucket", lab.BUCKET, "--key", k)
     L.ch("DROP DICTIONARY appdb.pw_dict")
+    # exceptTables with an object that does not exist (a showback without its dictionary, say): what the README says about it is measured here
+    docs_n = L.render(L.sets_values([dict(SET, exceptTables=["appdb.no_such_object"])]))
+    rc, outs, good = L.run(docs_n, "audit")
+    ok(rc == 0 and good and good["result"] == "success", "exceptTables naming an object that does not exist: the backup still succeeds", (rc, good, [o[2][-300:] for o in outs]))
 
     # 2. the grants: each element is needed (measured with the statements themselves), and the statement is enough
     print("INFO  " + lab.grant_statement("<user>", ["appdb"], ["otherdb.t1"]), flush=True)

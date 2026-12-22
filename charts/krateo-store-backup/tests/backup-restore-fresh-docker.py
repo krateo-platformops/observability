@@ -21,6 +21,7 @@ showback_seed(srv, ...) build the real database; platform(srv, ttl) builds the a
 Run: python3 charts/krateo-store-backup/tests/backup-restore-fresh-docker.py        Needs docker, helm, PyYAML. Exit 0 = all passed.
 """
 import json
+import os
 import pathlib
 import re
 import sys
@@ -139,9 +140,8 @@ class Srv:
         return r.returncode, (r.stdout.strip() if r.returncode == 0 else " ".join(r.stderr.split())[:700])
 
     def stdin_q(self, sql):
-        """README's `ch`: the password and the statement go in through stdin, nothing secret in an argument (the process list, the exec audit trail)."""
-        r = lab.sh("docker", "exec", "-i", self.name, "sh", "-c", "IFS= read -r CLICKHOUSE_PASSWORD; export CLICKHOUSE_PASSWORD; exec clickhouse-client --user admin --multiquery",
-                   input=self.pw + "\n" + sql + "\n", check=False)
+        """README's `ch` function, the text cut out of the README (only the kubectl parts replaced), run as `ch "<statement>"`: the password and the statement travel on stdin."""
+        r = lab.sh("bash", "-c", ch_function() + '\nch "$STMT"', env={**os.environ, "POD": self.name, "CHPW": self.pw, "STMT": sql}, check=False)
         return r.returncode, (r.stdout.strip() if r.returncode == 0 else " ".join(r.stderr.split())[:700])
 
     def ok(self, sql):
@@ -190,6 +190,17 @@ def platform(srv, ttl, replicated=False):
     srv.ok(CHECKPOINT.format(db="platdb"))
     showback_create(srv, "dictpw-" + srv.name)
     seal(srv)
+
+
+def ch_function():
+    """The README's `ch` function, as written, with the kubectl parts replaced by what the lab has (docker exec, the lab's login, the password in $CHPW)."""
+    text = (ROOT / "charts/krateo-store-backup/README.md").read_text()
+    fn = text.split("# BEGIN ch\n", 1)[1].split("# END ch", 1)[0]
+    for old, new in (("kubectl -n krateo-system get secret clickhouse-default-password -o jsonpath='{.data.password}' | base64 -d", "printf '%s' \"$CHPW\""),
+                     ('kubectl -n krateo-system exec -i "$POD" --', 'docker exec -i "$POD"'), ("--user default", "--user admin")):
+        assert fn.count(old) == 1, old
+        fn = fn.replace(old, new)
+    return fn
 
 
 def audit_guard(srv, end):
@@ -358,6 +369,9 @@ try:
     ok(F.ok("SELECT groupArray(price_list_id) FROM showback.price_list FINAL") == "['pl-old']" and st["price_list"] == 1,
        "the price list is the backup's alone: the fresh platform's chart price is gone, none doubled", F.ok("SELECT groupArray(price_list_id) FROM showback.price_list FINAL"))
     ok(F.ok(f"SHOW GRANTS FOR {DICT_USER}") == grants and F.ok(f"SELECT count() FROM system.grants WHERE user_name = '{DICT_USER}'") != "0", "the grants that name the database survive the drop (a grant is by name)", grants)
+    pq = re.search(r'`ch "(SELECT price_list_id, blueprint[^`]*?)"`', (ROOT / "charts/krateo-store-backup/README.md").read_text()).group(1)
+    rc, o = F.stdin_q(pq)
+    ok(rc == 0 and "pl-old" in o and "pl-chart" not in o, "recipe step 6c: the README's query shows the price set that was active in the backup (read from the restored price_list)", (rc, o))
     views = F.ok("SELECT groupArray(concat(view, ':', status)) FROM system.view_refreshes WHERE database = 'showback'")
     ok("mv_showback_daily:Scheduled" in views and "mv_showback_daily_by_tag:Scheduled" in views, "the refreshable views are scheduled again right after the restore", views)
     F.ok("SYSTEM REFRESH VIEW showback.mv_showback_daily"); F.ok("SYSTEM WAIT VIEW showback.mv_showback_daily")
