@@ -183,6 +183,8 @@ opentelemetry-collector:
   enableConfigChecksumAnnotation: false
   podAnnotations:
     checksum/config: '{{ include "otel-collector-daemonset.configMap" . | sha256sum }}'
+    # A fingerprint of the ClickHouse login's Secret (templates/_credential-fingerprint.tpl): the pods roll when the password changes.
+    checksum/clickhouse-credentials: '{{ include "otel-collector-daemonset.credentialFingerprint" . }}'
 
   # PORTS AND RECEIVERS ARE KEPT TOGETHER. Upstream opens a container port, a hostPort on every node
   # and a Service port for each of its default receivers. This agent runs otlp (4317 gRPC, 4318 HTTP),
@@ -509,6 +511,53 @@ opentelemetry-collector:
               # or added later -- is caught without enumerating the key. Enumerating is what let
               # http.path through on the traces side for days (installer#396).
               - 'replace_all_patterns(attributes, "value", "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>")'
+              # CREDENTIALS IN URLS (0.1.57). The JWT sweeps above catch a JWT-shaped value and nothing else, but an HTTP client's error
+              # quotes the whole request URL ("Get \"https://user:pw@host/x?access_token=...\": dial tcp ..."), so a URL's userinfo or a
+              # credential-named query parameter was stored as sent, in otel_logs for 7 days and in krateo_audit for 730. (1) userinfo, in any
+              # scheme (https://, postgres://, mongodb://, clickhouse://, ...): `scheme://user:pw@host` becomes `scheme://<REDACTED>@host`; the
+              # userinfo is what sits between `://` and the last `@` before the first `/`, `?`, `#`, space or quote, so an email address, an
+              # `image@sha256:` digest (no `://` before it, and a `/` before the `@`) and a bare host:port are left alone. The pattern starts with the
+              # literal `://`, which the regexp engine finds by a plain substring search: written with the scheme in front it ran ~25x slower on a
+              # line with no URL, on every record of every node. For the same reason the query statements on a body and a status message carry a
+              # `where` that finds one of `?`, `&`, `;` or `\u0026` by substring search first: a line with none cannot hold a query string. (2) a query
+              # parameter whose NAME marks a credential (list below, case-insensitive, the whole name, after `?`, `&`, `;` or a JSON-escaped
+              # `\u0026`) keeps its name and loses its value up to the next `&`, `#`, `;`, space, quote, backslash, closing bracket or comma, and a trailing `.`, `!`, `?` or `:` is left as it was; in an attribute VALUE the parameter may also be the first thing in it (`url.query` holds `sig=...&b=2` with no `?`), so the sweep over attributes also accepts the start of the value as the delimiter, which a body or a status message does not; a percent-encoded value is
+              # one run of characters and goes whole. Generic names (key, id) are NOT in the list; `code` IS, since the browser's OIDC return (/cb?code=...&state=...) lands in the gateway's access log, with `code_verifier`, `SAMLResponse` and `assertion`. `code` is
+              # the one name that is an ordinary word, so it is masked after a separator only (and as the START of a `url.query` attribute, the one key that holds a query with no `?`): a whole attribute value
+              # `code=1`, `exit code=1` or `status code=200` is not a URL and stays, as do `zipcode=`, `code_name=` and `codec=`. `state` is not a credential by itself and stays. `$$` is the collector config's escape for
+              # `$`: the regexp replacement reads `$1`. Not retroactive: rows already stored keep what they hold. Names: access_token,
+              # refresh_token, id_token, token, api_key, apikey, api-key, client_secret, secret, password, passwd, sig, signature,
+              # X-Amz-Signature, X-Amz-Credential, X-Amz-Security-Token, X-Goog-Signature, code_verifier, SAMLResponse, assertion, code.
+              - 'replace_pattern(body.string, "(://)[^/?#\\s\\x22\\x27<>]+@", "$$1<REDACTED>@")'
+              - 'replace_pattern(body.string, "(\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature|code_verifier|SAMLResponse|assertion|client_assertion|code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where IsMatch(body.string, "\\?") or IsMatch(body.string, "&") or IsMatch(body.string, ";") or IsMatch(body.string, "\\\\u0026")'
+              - 'replace_all_patterns(attributes, "value", "(://)[^/?#\\s\\x22\\x27<>]+@", "$$1<REDACTED>@")'
+              - 'replace_all_patterns(attributes, "value", "(^|\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature|code_verifier|SAMLResponse|assertion|client_assertion))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
+              - 'replace_all_patterns(attributes, "value", "(\\?|&|;|\\\\u0026)((?i:code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
+              - 'replace_pattern(attributes["url.query"], "(^)((?i:code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where attributes["url.query"] != nil'
+              # THE AGENT GATEWAY'S OWN ROWS lose the whole query, because a list of parameter names keeps missing one (a sign-in code, an id_token_hint, a client_assertion, a
+              # signed `key=`): the gateway records the full path of every request, for every Gateway, so what is left is the path itself, readable, and `?<REDACTED>`. Two
+              # shapes, recognised by what the row IS and not by one installation's Gateway name. (1) The OTLP access-log record (scope `request`, or `agentgateway.access` from
+              # 1.6, with a `gateway` attribute, the identity transform/gateway-audit-classify uses): http.path (and a referer) lose everything from the first `?`, url.query (the 1.6
+              # key) is replaced whole. (2) The proxy's console line, which filelog takes in as a body of key=value text: recognised by its keys (`http.path=` with `http.status=`, or
+              # `url.query=` with `http.response.status_code=`), the same keys lose the same part and the rest of the line stays; another program's line with `?limit=20` has none of
+              # those keys and is untouched. The generic statements above still run first, so what a row holds is never less masked than before. The gateway-audit projection and its
+              # classification only DELETE these keys (keep_keys; transform/gateway-audit-classify), so nothing downstream reads them. A referer is the keys http.referer,
+              # http.request.header.referer and referer on a row, any key ending in referer/referrer on a console line.
+              - 'replace_pattern(attributes["http.path"], "\\?(?s:.+)", "?<REDACTED>") where (instrumentation_scope.name == "request" or instrumentation_scope.name == "agentgateway.access") and attributes["gateway"] != nil and attributes["http.path"] != nil'
+              - 'replace_pattern(attributes["http.referer"], "\\?(?s:.+)", "?<REDACTED>") where (instrumentation_scope.name == "request" or instrumentation_scope.name == "agentgateway.access") and attributes["gateway"] != nil and attributes["http.referer"] != nil'
+              - 'replace_pattern(attributes["http.request.header.referer"], "\\?(?s:.+)", "?<REDACTED>") where (instrumentation_scope.name == "request" or instrumentation_scope.name == "agentgateway.access") and attributes["gateway"] != nil and attributes["http.request.header.referer"] != nil'
+              - 'replace_pattern(attributes["referer"], "\\?(?s:.+)", "?<REDACTED>") where (instrumentation_scope.name == "request" or instrumentation_scope.name == "agentgateway.access") and attributes["gateway"] != nil and attributes["referer"] != nil'
+              - 'set(attributes["url.query"], "<REDACTED>") where (instrumentation_scope.name == "request" or instrumentation_scope.name == "agentgateway.access") and attributes["gateway"] != nil and attributes["url.query"] != nil and attributes["url.query"] != ""'
+              - 'replace_pattern(body.string, "((?:^|\\s)http\\.path=(?:[^\\s\\x22?][^\\s?]*)?)\\?[^\\s]*", "$$1?<REDACTED>") where IsMatch(body.string, "(^|\\s)request gateway=") or (IsMatch(body.string, "http\\.path=") and IsMatch(body.string, "http\\.status="))'
+              - 'replace_pattern(body.string, "((?:^|\\s)http\\.path=\\x22[^?\\x22]*)\\?[^\\x22]*", "$$1?<REDACTED>") where IsMatch(body.string, "(^|\\s)request gateway=") or (IsMatch(body.string, "http\\.path=") and IsMatch(body.string, "http\\.status="))'
+              - 'replace_pattern(body.string, "((?:^|\\s)url\\.query=)[^\\s\\x22][^\\s]*", "$$1<REDACTED>") where IsMatch(body.string, "(^|\\s)request gateway=") or (IsMatch(body.string, "url\\.query=") and IsMatch(body.string, "http\\.response\\.status_code="))'
+              - 'replace_pattern(body.string, "((?:^|\\s)url\\.query=\\x22)[^\\x22]+", "$$1<REDACTED>") where IsMatch(body.string, "(^|\\s)request gateway=") or (IsMatch(body.string, "url\\.query=") and IsMatch(body.string, "http\\.response\\.status_code="))'
+              - 'replace_pattern(body.string, "((?:^|\\s)[A-Za-z0-9_.-]*[Rr]eferr?er=(?:[^\\s\\x22?][^\\s?]*)?)\\?[^\\s]*", "$$1?<REDACTED>") where IsMatch(body.string, "(^|\\s)request gateway=") or IsMatch(body.string, "http\\.status=") or IsMatch(body.string, "http\\.response\\.status_code=")'
+              - 'replace_pattern(body.string, "((?:^|\\s)[A-Za-z0-9_.-]*[Rr]eferr?er=\\x22[^?\\x22]*)\\?[^\\x22]*", "$$1?<REDACTED>") where IsMatch(body.string, "(^|\\s)request gateway=") or IsMatch(body.string, "http\\.status=") or IsMatch(body.string, "http\\.response\\.status_code=")'
+              # The same for a JSON line (the console may write its fields as one JSON object): the value of "http.path" and of a referer key loses its query, the value of "url.query" goes whole.
+              - 'replace_pattern(body.string, "(\\x22http\\.path\\x22:\\s*\\x22[^?\\x22]*)\\?[^\\x22]*", "$$1?<REDACTED>") where (IsMatch(body.string, "\\x22scope\\x22:\\s*\\x22request\\x22") and IsMatch(body.string, "\\x22gateway\\x22:")) or (IsMatch(body.string, "\\x22http\\.path\\x22:") and IsMatch(body.string, "\\x22http\\.status\\x22:"))'
+              - 'replace_pattern(body.string, "(\\x22url\\.query\\x22:\\s*\\x22)[^\\x22]+", "$$1<REDACTED>") where (IsMatch(body.string, "\\x22scope\\x22:\\s*\\x22request\\x22") and IsMatch(body.string, "\\x22gateway\\x22:")) or (IsMatch(body.string, "\\x22url\\.query\\x22:") and IsMatch(body.string, "\\x22http\\.response\\.status_code\\x22:"))'
+              - 'replace_pattern(body.string, "(\\x22[A-Za-z0-9_.-]*[Rr]eferr?er\\x22:\\s*\\x22[^?\\x22]*)\\?[^\\x22]*", "$$1?<REDACTED>") where (IsMatch(body.string, "\\x22scope\\x22:\\s*\\x22request\\x22") and IsMatch(body.string, "\\x22gateway\\x22:")) or IsMatch(body.string, "\\x22http\\.status\\x22:") or IsMatch(body.string, "\\x22http\\.response\\.status_code\\x22:")'
               # 2026-11-09: drop any attribute whose KEY names a credential header, whatever its
               # value, in any naming (http.header.Authorization, http.request.header.authorization,
               # http.request.header.cookie, ...). The JWT sweep above only catches JWT-shaped values;
@@ -551,6 +600,14 @@ opentelemetry-collector:
               # browser sending it in a URL, where it also lands in any proxy or access log.
               - 'replace_all_patterns(attributes, "value", "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>")'
               - 'replace_pattern(status.message, "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>")'
+              # Credentials in URLs, as in the log statements above (0.1.57): url.full, url.query, http.url and every other attribute value,
+              # and the status message, which an HTTP client's error fills with the request URL.
+              - 'replace_all_patterns(attributes, "value", "(://)[^/?#\\s\\x22\\x27<>]+@", "$$1<REDACTED>@")'
+              - 'replace_all_patterns(attributes, "value", "(^|\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature|code_verifier|SAMLResponse|assertion|client_assertion))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
+              - 'replace_all_patterns(attributes, "value", "(\\?|&|;|\\\\u0026)((?i:code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
+              - 'replace_pattern(attributes["url.query"], "(^)((?i:code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where attributes["url.query"] != nil'
+              - 'replace_pattern(status.message, "(://)[^/?#\\s\\x22\\x27<>]+@", "$$1<REDACTED>@")'
+              - 'replace_pattern(status.message, "(\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature|code_verifier|SAMLResponse|assertion|client_assertion|code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where IsMatch(status.message, "\\?") or IsMatch(status.message, "&") or IsMatch(status.message, ";") or IsMatch(status.message, "\\\\u0026")'
               - 'replace_pattern(attributes["exception.message"], "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>") where attributes["exception.message"] != nil'
           - context: spanevent
             statements:
@@ -561,6 +618,11 @@ opentelemetry-collector:
               - 'replace_all_patterns(attributes, "value", "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>")'
               - 'replace_pattern(attributes["exception.message"], "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>") where attributes["exception.message"] != nil'
               - 'replace_pattern(attributes["error.message"], "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>") where attributes["error.message"] != nil'
+              # Credentials in URLs (0.1.57), as on spans.
+              - 'replace_all_patterns(attributes, "value", "(://)[^/?#\\s\\x22\\x27<>]+@", "$$1<REDACTED>@")'
+              - 'replace_all_patterns(attributes, "value", "(^|\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature|code_verifier|SAMLResponse|assertion|client_assertion))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
+              - 'replace_all_patterns(attributes, "value", "(\\?|&|;|\\\\u0026)((?i:code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
+              - 'replace_pattern(attributes["url.query"], "(^)((?i:code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where attributes["url.query"] != nil'
       # THE AUDIT TABLE HAS TWO PRODUCERS NOW, so the pipelines below partition the OTLP log
       # stream instead of letting both land in krateo_audit. The `logs/audit` comment below
       # anticipated exactly this: "If a second [OTLP log producer] ever appears, gate THIS

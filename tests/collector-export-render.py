@@ -12,6 +12,9 @@
      refused by the schema, and the chart renders no Secret. Controls: the same predicate fails on a leaky ConfigMap
   4. the NetworkPolicy (proof 7): ingress only on 4317 and 4319 from the allowed peers, egress only DNS plus the
      configured blocks, and with none configured only DNS; `networkPolicy.dnsPeers` adds peers to the DNS rule alone. Controls: the predicate fails on a policy with an open rule
+  5. `externalSecrets`: the ExternalSecrets rendered (shape, defaults, `property` left out when empty), each guard with a
+     control, a destination naming a Secret rendered here but a key it does not produce (header, CA, client certificate),
+     and with the empty list the render is byte-identical to the last release without the feature (BASELINE_REF)
 
 Run: python3 tests/collector-export-render.py [repo-root]    (needs helm and PyYAML; nothing is downloaded)
 """
@@ -26,6 +29,7 @@ import yaml
 
 CHART = "charts/otel-collector-export"
 FIXTURE = "charts/otel-collector-export/ci/default-values.yaml"
+BASELINE_REF = "3803214"  # origin/main before externalSecrets: chart 0.1.2
 failures = []
 
 
@@ -365,6 +369,103 @@ def main():
     check(nb["spec"]["egress"][1:] == np2["spec"]["egress"][1:] and nb["spec"]["ingress"] == np2["spec"]["ingress"],
           "dnsPeers does not change the destination egress entries or the ingress rules")
     check(not policy_ok(npd, [])[0], "CONTROL: the policy check fails on DNS peers nobody configured")
+
+    print("== 5. externalSecrets")
+    es_item = {"name": "export-credentials", "storeRef": {"name": "platform-store"},
+               "data": [{"secretKey": "authorization", "remoteRef": {"key": "export/primary", "property": "token"}}]}
+    es_base = {"destinations": [dest()], "externalSecrets": [copy.deepcopy(es_item)]}
+    res = render(root, es_base)
+    if check(res.returncode == 0, "a destination with its Secret created by an ExternalSecret renders" + ("" if res.returncode == 0 else f": {res.stderr[-300:]}")):
+        eds = kind(docs_of(res), "ExternalSecret")
+        check(len(eds) == 1, "one ExternalSecret per item")
+        e = eds[0]
+        check(e["apiVersion"] == "external-secrets.io/v1" and e["metadata"]["name"] == "export-credentials"
+              and e["metadata"]["namespace"] == "krateo-system" and e["spec"]["target"] == {"name": "export-credentials", "creationPolicy": "Owner"},
+              "apiVersion external-secrets.io/v1, the Secret's name, creationPolicy Owner")
+        check(e["spec"]["secretStoreRef"] == {"kind": "ClusterSecretStore", "name": "platform-store"} and e["spec"]["refreshInterval"] == "1h",
+              "defaults: kind ClusterSecretStore, refreshInterval 1h")
+        check(e["spec"]["data"] == [{"secretKey": "authorization", "remoteRef": {"key": "export/primary", "property": "token"}}], "data entry with its property")
+        check(not kind(docs_of(res), "Secret"), "the chart still renders no Secret")
+        check(not credential_leaks(docs_of(res), []), "no credential material in the ConfigMap")
+    two = copy.deepcopy(es_base)
+    two["externalSecrets"] = [{"name": "ca-bundle", "storeRef": {"name": "s", "kind": "SecretStore"}, "refreshInterval": "10m",
+                               "data": [{"secretKey": "ca.crt", "remoteRef": {"key": "export/ca"}}]}, copy.deepcopy(es_item)]
+    e2 = kind(docs_of(render(root, two)), "ExternalSecret")
+    check([x["metadata"]["name"] for x in e2] == ["ca-bundle", "export-credentials"], "two items, two ExternalSecrets, in order")
+    check(e2[0]["spec"]["secretStoreRef"]["kind"] == "SecretStore" and e2[0]["spec"]["refreshInterval"] == "10m", "kind and refreshInterval are honoured")
+    check(e2[0]["spec"]["data"] == [{"secretKey": "ca.crt", "remoteRef": {"key": "export/ca"}}], "property is left out when empty")
+
+    def es(fn):
+        v = copy.deepcopy(es_base)
+        fn(v)
+        return v
+
+    es_cases = [
+        ("an item without a name", lambda v: v["externalSecrets"][0].pop("name"), "externalSecrets[0].name"),
+        ("an item with an invalid name", lambda v: v["externalSecrets"][0].update(name="Export_Credentials"), "externalSecrets[0].name"),
+        ("an item without a store name", lambda v: v["externalSecrets"][0].update(storeRef={"kind": "SecretStore"}), "storeRef.name is required"),
+        ("an item without storeRef", lambda v: v["externalSecrets"][0].pop("storeRef"), "storeRef.name is required"),
+        ("an item without data", lambda v: v["externalSecrets"][0].pop("data"), "data is required"),
+        ("an item with an empty data list", lambda v: v["externalSecrets"][0].update(data=[]), "data is required"),
+        ("two items with the same name", lambda v: v["externalSecrets"].append(copy.deepcopy(es_item)), "used twice"),
+        ("a secretKey twice in one item",
+         lambda v: v["externalSecrets"][0]["data"].append({"secretKey": "authorization", "remoteRef": {"key": "other"}}), "listed twice in this item"),
+        ("a data entry without a remote key", lambda v: v["externalSecrets"][0]["data"][0].update(remoteRef={"property": "token"}), "remoteRef.key is required"),
+        ("a data entry with an empty remote key", lambda v: v["externalSecrets"][0]["data"][0].update(remoteRef={"key": ""}), "remoteRef.key is required"),
+        ("a data entry without a secretKey", lambda v: v["externalSecrets"][0]["data"][0].pop("secretKey"), "secretKey"),
+        ("a header naming a key the item does not produce",
+         lambda v: v["destinations"][0]["headers"][0]["secretKeyRef"].update(key="auth"), "which externalSecrets creates with the keys authorization only"),
+        ("a CA naming a key the item does not produce",
+         lambda v: v["destinations"][0].update(tls={"caSecretRef": {"name": "export-credentials", "key": "ca.crt"}}), "tls.caSecretRef names the key \"ca.crt\""),
+        ("a client certificate whose key file the item does not produce",
+         lambda v: (v["destinations"][0].update(tls={"clientCertSecretRef": {"name": "export-credentials", "certKey": "authorization"}})),
+         "tls.clientCertSecretRef.keyKey names the key \"tls.key\""),
+    ]
+    for what, fn, needle in es_cases:
+        r = render(root, es(fn))
+        check(r.returncode != 0 and needle in r.stderr, f"{what}: the render fails, saying `{needle}`" + ("" if r.returncode != 0 else " (IT RENDERED)"))
+    # Controls: the same references are accepted when the item does produce the key, or when the Secret is not ours.
+    ok_ca = es(lambda v: (v["destinations"][0].update(tls={"caSecretRef": {"name": "export-credentials", "key": "ca.crt"},
+                                                           "clientCertSecretRef": {"name": "export-credentials", "certKey": "c", "keyKey": "k"}}),
+                          v["externalSecrets"][0]["data"].extend({"secretKey": k, "remoteRef": {"key": "x/" + k}} for k in ("ca.crt", "c", "k"))))
+    check(render(root, ok_ca).returncode == 0, "CONTROL: header, CA and client certificate naming keys the item produces render")
+    other = es(lambda v: v["destinations"][0]["headers"][0]["secretKeyRef"].update(name="someone-elses", key="whatever"))
+    check(render(root, other).returncode == 0, "CONTROL: a reference to a Secret this chart does not render is not checked (the operator's own Secret)")
+
+    print("   byte-identity with the empty list")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp)
+        arch = subprocess.run(f"git -C {root} archive {BASELINE_REF} charts/otel-collector-export | tar -x -C {tmp}", shell=True, capture_output=True, text=True)
+        if arch.returncode != 0:
+            check(False, f"the baseline chart at {BASELINE_REF} is available (git history needed: fetch-depth 0): {arch.stderr.strip()[-200:]}")
+        else:
+            def norm(text, old):
+                # the version appears in the helm.sh/chart label, and the label feeds checksum/config
+                text = text.replace("otel-collector-export-" + old, "otel-collector-export-VERSION")
+                return "\n".join(l for l in text.splitlines() if "checksum/config" not in l)
+
+            def cm_text(text):
+                return [d["data"] for d in yaml.safe_load_all(text) if d and d["kind"] == "ConfigMap"]
+            for label, vals in (("destinations only", {"destinations": [dest(), grpc(signals=["audit"])]}),
+                                ("the CI fixture", fixture),
+                                ("scope and egress", {**base, "scope": {"namespaces": ["a-.*"], "exclude": [{"attribute": "x"}]},
+                                                      "networkPolicy": {"egress": [{"cidr": "203.0.113.0/24", "ports": [443]}]}})):
+                with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+                    yaml.safe_dump(vals, f)
+                try:
+                    old = subprocess.run(["helm", "template", "x", str(tmp / CHART), "-n", "krateo-system", "-f", f.name], capture_output=True, text=True)
+                    absent = render(root, vals)
+                    empty = render(root, {**vals, "externalSecrets": []})
+                finally:
+                    pathlib.Path(f.name).unlink()
+                check(old.returncode == 0 and absent.returncode == 0 and empty.returncode == 0, f"{label}: baseline, absent and empty render")
+                check(norm(old.stdout, "0.1.2") == norm(absent.stdout, "0.1.3") == norm(empty.stdout, "0.1.3") and old.stdout.count("\n---") == empty.stdout.count("\n---"),
+                      f"{label}: with externalSecrets absent or [] the render equals 0.1.2 except the version in the labels and checksum/config")
+                check(cm_text(old.stdout) == cm_text(empty.stdout), f"{label}: the ConfigMap is identical")
+                check(not kind(docs_of(empty), "ExternalSecret"), f"{label}: no ExternalSecret rendered")
+            ctl = subprocess.run(["helm", "template", "x", str(tmp / CHART), "-n", "krateo-system", "-f", str(root / FIXTURE)], capture_output=True, text=True)
+            withes = render(root, {**fixture, "externalSecrets": [es_item]})
+            check(norm(ctl.stdout, "0.1.2") != norm(withes.stdout, "0.1.3"), "CONTROL: the identity comparison fails once an item is set")
 
     print(f"{len(failures)} failure(s)")
     return 1 if failures else 0

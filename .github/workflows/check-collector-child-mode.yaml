@@ -27,6 +27,7 @@ on:
       - "tests/collector-child-render.py"
       - "tests/collector-gateway-render.py"
       - "tests/collector-priority-render.py"
+      - "tests/collector-masking-parity-render.py"
       - "tests/vendored.py"
       - "tests/collector-child-validate-docker.py"
       - "tests/collector-child-pss-kind.py"
@@ -49,6 +50,7 @@ on:
       - "tests/collector-child-render.py"
       - "tests/collector-gateway-render.py"
       - "tests/collector-priority-render.py"
+      - "tests/collector-masking-parity-render.py"
       - "tests/vendored.py"
       - "tests/collector-child-validate-docker.py"
       - "tests/collector-child-pss-kind.py"
@@ -95,6 +97,9 @@ jobs:
       - name: The node agent runs at its own PriorityClass; child mode creates none
         if: ${{ !cancelled() }}
         run: python3 tests/collector-priority-render.py .
+      - name: The deployment collector masks credentials in URLs with the node agent's statements
+        if: ${{ !cancelled() }}
+        run: python3 tests/collector-masking-parity-render.py .
       - name: The child config passes the pinned image's validate
         if: ${{ !cancelled() }}
         run: python3 tests/collector-child-validate-docker.py .

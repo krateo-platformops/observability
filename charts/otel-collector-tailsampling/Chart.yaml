@@ -86,7 +86,11 @@ type: application
 # 100-batch queue) from the traces pipeline, after tail_sampling. Unset: the rendered objects are byte-identical to 0.1.23's (the chart
 # label aside).
 # 0.1.25: the default collector image is the upstream project's own registry address, ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib (same tag, same image), not Docker Hub: anonymous Docker Hub pulls are rate-limited and every node pulls this image. An install that sets image.repository is unaffected.
-version: 0.1.25
+# 0.1.26: the pods carry an annotation, checksum/clickhouse-credentials, a 16-character fingerprint (sha256 over the Secret's uid and password value) of the Secret behind their ClickHouse login (CH_PASSWORD, otel-clickhouse-credentials), so that a
+# changed password rolls them: the login is read into the environment once, at container start, and 0.1.112 of krateo-observability rotates a password that was a published default. Computed by
+# templates/_credential-fingerprint.tpl from the Secret's uid and password value alone (not its resourceVersion; the uid keeps a chosen password from being guessable offline), so it is the same on every render until the password changes; with no cluster to ask
+# (helm template, a dry run) or no such Secret it is the constant "unset". It takes effect at THIS chart's next reconcile after a rotation. The pod template changes once on this upgrade, so the pods roll once.
+version: 0.1.26
 # The collector this chart renders: the upstream chart's own appVersion picks the image tag.
 # Keep equal to otel-collector-daemonset's appVersion, so both tiers run the same build.
 appVersion: "0.158.0"
