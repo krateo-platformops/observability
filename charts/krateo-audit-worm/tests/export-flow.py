@@ -546,7 +546,11 @@ def s_versions(lab, chk):
     rc, out = verify_dirs(dirs[-1:], "--retention-days", "1")
     chk(rc == 0, "the auditors' script accepts several identical versions", out[-400:])
     if multi:
-        k = sorted(x for x in multi if not x.endswith("manifest.json") and "/lock-" not in x and "/probe/" not in x)[0]
+        cands = sorted(x for x in multi if not x.endswith("manifest.json") and "/lock-" not in x and "/probe/" not in x)
+        if not cands:
+            chk(False, "an object other than the manifest has two versions to alter", sorted(multi))
+            return
+        k = cands[0]
         (lab.tmp / "other.bin").write_text("a different version")
         lab.aws("s3api", "put-object", "--bucket", bucket, "--key", k, "--body", "/host/other.bin")
         dirs = lab.download(bucket, "v", versions=True)
@@ -560,7 +564,8 @@ def s_lifecycle(lab, chk):
     unlocked version and leaves a locked one. Whether MinIO's scanner runs in the time of a test is measured, not assumed."""
     bucket = lab.bucket(lock=True)
     (lab.tmp / "o.bin").write_text("x")
-    until = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # the squatter locks as the real export will (covers_until + the one test day): a squatter's SHORTER lock on identical bytes is a `retention` finding of its own
+    until = datetime.datetime.fromtimestamp(int(m["covers_until_ns"]) // NS + 86400, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     lab.aws("s3api", "put-object", "--bucket", bucket, "--key", "p/locked", "--body", "/host/o.bin", "--object-lock-mode", "GOVERNANCE", "--object-lock-retain-until-date", until)
     lab.aws("s3api", "put-object", "--bucket", bucket, "--key", "p/free", "--body", "/host/o.bin")
     today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT00:00:00Z")
@@ -779,11 +784,6 @@ def s_verifier(lab, chk):
     chk(r3.attr("repaired_days") == "0" and lab.head(bucket, victim) is None, "without a new finding nothing is uploaded again (at most one upload per finding)", (r3.line, r3.err))
     # the verifier finds it again (a new finding) and the writer answers it once more
     lab.run_export(lab.values(bucket, "audit", **WO), key=rk, secret=rs, job="export-verify", work="vwork", env_patch={"VERIFY_RECHECK_SECONDS": "0"})
-    # a reader that cannot list versions or read retention: the verifier names the check
-    rk2, rs2, _ = lab.user("reader-min", ["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"], bucket)
-    v5 = lab.run_export(lab.values(bucket, "audit", **WO), key=rk2, secret=rs2, job="export-verify", work="vwork", env_patch={"VERIFY_RECHECK_SECONDS": "0"})
-    states = lab.ch("SELECT arrayStringConcat(not_checked, ',') FROM krateo_audit_export_verify WHERE recorded_at > now64(3) - INTERVAL 1 HOUR AND notEmpty(not_checked) LIMIT 1", user="audit_export_verifier", check=False)
-    chk("list_versions" in states or v5.attr("verify.incomplete") not in ("", "0"), "a reader without ListBucketVersions says which check it could not make, and the day is not `verified`", (states, v5.line))
 
 
 def plant(lab, bucket, ref, day):
@@ -861,6 +861,11 @@ def s_squat(lab, chk):
     chk(v2c.attr("verify.new_findings") == "1", "a second foreign version is new again", v2c.line)
     r3 = run(lab, bucket, "audit", key=wk, secret=ws, lock=LOCK_ONE, **WO)
     chk(r3.attr("repaired_days") == "0", "no further upload follows the answered finding", (r3.line, r3.err))
+    # a reader that may not read retention: the verifier names the check it could not make, and the day is not verified
+    rk3, rs3, _ = lab.user("reader-noret", [a for a in READER if a != "s3:GetObjectRetention"], bucket)
+    v4 = lab.run_export(lab.values(bucket, "audit", lock=LOCK_ONE, **WO), key=rk3, secret=rs3, job="export-verify", work="vwork", env_patch={"VERIFY_RECHECK_SECONDS": "0"})
+    chk(vrow(lab, day).startswith("incomplete|") and "retention" in vrow(lab, day), "a reader without GetObjectRetention: `incomplete`, naming retention", (vrow(lab, day), v4.line))
+    lab.run_export(lab.values(bucket, "audit", lock=LOCK_ONE, **WO), key=rk, secret=rs, job="export-verify", work="vwork", env_patch={"VERIFY_RECHECK_SECONDS": "0"})
     # the auditors' script
     dirs = [d for d in lab.download(bucket, "audit", versions=True) if d.name == day]
     rc, out = verify_dirs(dirs, "--manifest-sha256", recorded, "--retention-days", "1")
