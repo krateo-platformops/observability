@@ -168,7 +168,7 @@ def image_tag(chart_dir):
     return ((v.get("opentelemetry-collector") or {}).get("image") or {}).get("tag") or None
 
 
-def normalise(r, ver, undo, unmask=False):
+def normalise(r, ver, undo, unmask=False, job=False):
     """The render as objects: the chart version masked in the helm.sh/chart label, config checksums dropped (they follow the
     config), and, when `undo`, the pushed-identity change undone in every collector config."""
     out = []
@@ -178,7 +178,7 @@ def normalise(r, ver, undo, unmask=False):
         if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
             relay = yaml.safe_load(d["data"]["relay"])
             relay = L.undo_pushed_identity(relay) if undo else relay
-            d["data"]["relay"] = L.undo_url_masking(relay) if unmask else relay
+            d["data"]["relay"] = L.undo_url_masking(relay, statements=unmask, controller_job=job) if (unmask or job) else relay
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)
@@ -242,9 +242,17 @@ def off_by_default(base):
         # A DECLARED change (0.1.57): credentials in URLs are masked by the `transform` processor's statements. Undone in the new render
         # only, and only against a branch point that has no such statement; once the base has them nothing is undone.
         unmask = "<REDACTED>" in new.stdout and "<REDACTED>" not in old.stdout
-        got, want = normalise(new, nv, undo, unmask), normalise(old, ov, False)
+        # A DECLARED change (0.1.58): the scrape job of the agentgateway controller (the gateway's server-span statements write <REDACTED>
+        # and are undone with the rest above, or are in the base already). Undone only against a branch point without the job.
+        squash = lambda t: re.sub(r"\s+", "", t)  # a long statement is folded over lines in the ConfigMap's YAML
+        job = any(k in squash(new.stdout) and k not in squash(old.stdout) for k in ("agentgateway-controller", 'kind==SPAN_KIND_SERVERandattributes["http.path"]'))
+        # and the tenant shipper's annotation keys (0.1.58: object-name / object-namespace, which the syncer always overwrites), put back to the old keys
+        if "vcluster.loft.sh/object-name" in new.stdout and "vcluster.loft.sh/object-name" not in old.stdout:
+            new = types.SimpleNamespace(stdout=new.stdout.replace("vcluster.loft.sh/object-namespace", "vcluster.loft.sh/namespace").replace("vcluster.loft.sh/object-name", "vcluster.loft.sh/name"),
+                                        stderr=new.stderr, returncode=new.returncode)
+        got, want = normalise(new, nv, undo, unmask, job), normalise(old, ov, False)
         check(got == want, f"{chart} [{name}]: renders the branch point's objects" + (" with the pushed-identity change undone" if undo else ", byte for byte")
-              + (" with the URL-credential masking statements undone" if unmask else ""))
+              + (" with the URL-credential masking statements undone" if unmask else "") + (" with the controller scrape job undone" if job else ""))
         if name == "default":
             changed[chart] = normalise(shipped, nv, False) != want
         has = "transform/identity-claim" in new.stdout
