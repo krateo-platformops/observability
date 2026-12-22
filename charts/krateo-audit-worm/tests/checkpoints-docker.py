@@ -343,6 +343,13 @@ with tempfile.TemporaryDirectory() as tmp:
                 prev = seal
 
         def victim_in(seq):
+            """A row of seal `seq`'s window. The first seal of this lab is written on an EMPTY table, so seal 1 holds no row: asking for a row of an empty window is an error here, never an empty answer
+            (an edit of the row '' changes nothing, and the verifier then, rightly, finds nothing)."""
+            r = _victim_in(seq)
+            assert r, f"seal {seq} holds no row in its window"
+            return r
+
+        def _victim_in(seq):
             return q(f"SELECT row_hash FROM krateo_audit_worm WHERE ingested_at > (SELECT window_start FROM krateo_audit_seal WHERE seal_seq = {seq}) AND ingested_at <= (SELECT window_end FROM krateo_audit_seal WHERE seal_seq = {seq}) ORDER BY row_hash LIMIT 1")
 
         def chain_alone():
@@ -777,9 +784,12 @@ with tempfile.TemporaryDirectory() as tmp:
         # ===== the incremental check: a head after a head endorses what was added since the previous head =====================
         print("== a head after a head: the seals and rows since the previous head are checked, older rows are the verifier's ==", flush=True)
         sign_one("incremental: a clean head after a head")
-        old_row = victim_in(1)
+        old_row = victim_in(2)   # seal 1 is the seal of the empty table (see victim_in); seal 2 holds the first rows
         old_body = q(f"SELECT Body FROM krateo_audit_worm WHERE row_hash = '{old_row}'")
         q(f"ALTER TABLE krateo_audit_worm UPDATE Body = 'edited-old' WHERE row_hash = '{old_row}' SETTINGS mutations_sync = 2")
+        # CONTROL: the edit can be READ, and exactly one row no longer hashes, before anyone is asked about it
+        check(q("SELECT count() FROM krateo_audit_worm WHERE Body = 'edited-old'") == "1" and old_body not in ("", "edited-old"), "CONTROL the old row's edit took effect and can be read", (old_row, old_body))
+        check(q(f"SELECT countIf(row_hash != {ROWHASH}) FROM krateo_audit_worm") == "1", "CONTROL exactly one row of the table no longer hashes to its row_hash")
         sign_one("incremental: an old row edited (below the previous head) does not stop the signature, which names only what is new")
         out, a = verify_pod()
         check(out["rc"] != 0 and st(a) != "ok", "and the verifier's full pass still sees the old row", (out["rc"], st(a)))
