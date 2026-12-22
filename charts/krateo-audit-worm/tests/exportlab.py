@@ -161,12 +161,12 @@ class Result:
 class Lab:
     def __init__(self, tz="UTC", dash=False):
         tag = uuid.uuid4().hex[:8]
-        self.dash = dash  # the store users' secrets and the two database users' passwords start with "-", as a generated one may
+        self.dash = dash  # the store's root secret and the two database passwords start with "-", as a generated one may
         self.net, self.srv, self.s3 = f"ax-{tag}", f"ax-ch-{tag}", f"ax-s3-{tag}"
         self.root_key, self.root_secret = "r" + secrets.token_hex(6), "s" + secrets.token_urlsafe(24)  # a fixed first character: one in 64 of the bare value starts with "-", which `mc alias set` takes for an option
         self.admin_pw, self.exporter_pw, self.verifier_pw = secrets.token_hex(12), secrets.token_hex(12), secrets.token_hex(12)
-        if dash:
-            self.exporter_pw, self.verifier_pw = "-" + self.exporter_pw, "-" + self.verifier_pw
+        if dash:  # the store's root secret (the key the export and its verifier are given unless a scenario makes a user) and the two database passwords
+            self.exporter_pw, self.verifier_pw, self.root_secret = "-" + self.exporter_pw, "-" + self.verifier_pw, "-" + self.root_secret
         self.tz = tz
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="ax-lab-"))
         self.tmp.chmod(0o755)
@@ -374,23 +374,25 @@ class Lab:
         return sh(*cmd, check=check, input=stdin)
 
     def mc(self, *args, check=True):
+        """The store's admin client. The login is the environment form (MC_HOST_l), never an argument: a secret that starts with a dash would be read as an option."""
         env = self.tmp / "mc"
         env.mkdir(exist_ok=True)
         env.chmod(0o777)
-        base = ["docker", "run", "--rm", "-i", "--network", self.net, "-v", f"{env}:/mc", "-v", f"{self.tmp}:/host", "-e", "MC_CONFIG_DIR=/mc", MC]
-        if not getattr(self, "_mc_alias", False):
+        base = ["docker", "run", "--rm", "-i", "--network", self.net, "-v", f"{env}:/mc", "-v", f"{self.tmp}:/host", "-e", "MC_CONFIG_DIR=/mc",
+                "-e", f"MC_HOST_l=http://{self.root_key}:{self.root_secret}@{self.s3}:9000", MC]
+        if not getattr(self, "_mc_ready", False):
             err = ""
             for _ in range(30):  # the store may answer "ready" a moment before it takes a login
-                r = sh(*base, "alias", "set", "l", self.endpoint, self.root_key, self.root_secret, check=False)
+                r = sh(*base, "admin", "info", "l", check=False)
                 if r.returncode == 0:
-                    self._mc_alias = True
+                    self._mc_ready = True
                     break
                 err = (r.stderr or r.stdout)
                 time.sleep(1)
             else:
                 for secret in (self.root_key, self.root_secret):
                     err = err.replace(secret, "<redacted>")
-                raise RuntimeError("mc alias set did not succeed in 30 tries: " + err[-400:])
+                raise RuntimeError("the store did not take the admin login in 30 tries: " + err[-400:])
         return sh(*base, *args, check=check)
 
     def bucket(self, lock=False):
@@ -412,9 +414,9 @@ class Lab:
         pol = {"Version": "2012-10-17", "Statement": stmts}
         pname = name + uuid.uuid4().hex[:6]
         (self.tmp / f"{pname}.json").write_text(json.dumps(pol))
-        key, secret = "u" + secrets.token_hex(6), ("-" if self.dash else "") + "s" + secrets.token_hex(16)
+        key, secret = "u" + secrets.token_hex(6), "s" + secrets.token_hex(16)
         self.mc("admin", "policy", "create", "l", pname, f"/host/{pname}.json")
-        self.mc("admin", "user", "add", "l", "--", key, secret) if self.dash else self.mc("admin", "user", "add", "l", key, secret)
+        self.mc("admin", "user", "add", "l", key, secret)
         self.mc("admin", "policy", "attach", "l", pname, "--user", key)
         return key, secret, pol
 
@@ -448,10 +450,10 @@ class Lab:
 
     def trace_start(self):
         """Records every request the store sees (method, query, headers) until trace_stop: what the exporter really sent."""
-        self.mc("alias", "set", "l", self.endpoint, self.root_key, self.root_secret, check=False)
         self.trace_name = f"ax-trace-{uuid.uuid4().hex[:6]}"
         self.created.append(("container", self.trace_name))
-        sh("docker", "run", "-d", "--name", self.trace_name, "--network", self.net, "-v", f"{self.tmp}/mc:/mc", "-e", "MC_CONFIG_DIR=/mc", MC, "admin", "trace", "l", "--call", "s3", "--verbose", "--json")
+        sh("docker", "run", "-d", "--name", self.trace_name, "--network", self.net, "-v", f"{self.tmp}/mc:/mc", "-e", "MC_CONFIG_DIR=/mc",
+           "-e", f"MC_HOST_l=http://{self.root_key}:{self.root_secret}@{self.s3}:9000", MC, "admin", "trace", "l", "--call", "s3", "--verbose", "--json")
         time.sleep(4)
 
     def trace_stop(self):

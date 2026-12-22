@@ -155,7 +155,7 @@ jobs:
           - {name: secrets, args: "--only secrets"}
           - {name: large, args: "--only large"}
           - {name: signed, args: "--only signed"}
-          - {name: dashkeys, args: "--dash --only verifier"}
+          - {name: dashkeys, args: "--dash --only lock,verifier"}
           - {name: signdown, args: "--only signdown,signrefused"}
           - {name: mutant-chain, args: "--mutant chain"}
           - {name: mutant-overwrite, args: "--mutant overwrite"}

@@ -1174,7 +1174,7 @@ def s_signed(lab, chk):
     forge_sig(priv, pub, v[-1], origin)
     rc, out = verify_dirs(v, "--manifest-pubkey", pm, "--retention-days", "1")
     chk(rc == 1 and "no pinned manifest key has the fingerprint" in out, "a false day signed by another key is refused: that key is not pinned", out[-400:])
-    rc, out = verify_dirs(v, "--manifest-pubkey", apem, "--retention-days", "1")
+    rc, out = verify_dirs(v[-1:], "--manifest-pubkey", apem)
     chk("the signature does not verify" not in out and "no pinned manifest key" not in out, "control: the forged signature object is well formed (the same day passes the signature checks given the attacker's key)", problems(out))
     # ---- a changed signature
     v = copy_days(lab, dirs, "flip")

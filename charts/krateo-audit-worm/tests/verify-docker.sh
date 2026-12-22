@@ -159,7 +159,7 @@ expect "$(attr checked_seals)" "$LONG_CHAIN" "all $LONG_CHAIN seals checked"
 echo "== a database password that starts with a dash, and never an argument of the client =="
 if grep -n -e '--password' -e '--user' "$W"/scripts/*.sh "$W"/scripts/*.sql 2>/dev/null | grep -v '^[^:]*:[0-9]*: *#' | grep -q .; then fail "a script puts the login on the client's command line"; else pass "no script gives clickhouse-client --user or --password (it reads CLICKHOUSE_USER and CLICKHOUSE_PASSWORD)"; fi
 DASH_PW="-dash$(od -An -tx1 -N 6 /dev/urandom | tr -d ' \n')"
-CH -q "CREATE USER IF NOT EXISTS dashu IDENTIFIED WITH sha256_password BY '$DASH_PW'" && CH -q "GRANT ALL ON *.* TO dashu" && pass "a user whose password starts with a dash" || fail "could not create the dash user"
+CH -q "CREATE USER IF NOT EXISTS dashu IDENTIFIED WITH sha256_password BY '$DASH_PW'" && CH -q "GRANT CURRENT GRANTS ON *.* TO dashu" && pass "a user whose password starts with a dash" || fail "could not create the dash user"
 dash_script() { docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=dashu -e "CLICKHOUSE_PASSWORD=$DASH_PW" -e LAG_SECONDS=0 "$NAME" sh "/scripts/$1.sh" 2>&1; }
 insert 2; sleep 1.1
 dash_script seal >"$W/dash-seal.out"; expect "$?" "0" "seal.sh logs in with a password that starts with a dash"
