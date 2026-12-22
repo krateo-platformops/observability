@@ -7,7 +7,9 @@ A shim in front of the AWS CLI fails chosen calls, in the plan stage (a read) an
      metadata_failed for the put), and nothing in the store a later run could use
   3. a refusal (AccessDenied) and a key that is not there are final answers: no retry, store_retries 0, reason store_credentials
   4. in every other suite a run that needed a retry fails the suite (lab.run raises): a control here with a store that fails once
-  5. totals above 2^31: the sum of the row counts, as the chart's script computes it in the ClickHouse image (mawk), and the run line
+  5. the words for a refusal and for a missing key are matched in the CLI's own error form only: a connection error on a key
+     holding 0403 is retried and is store_unreachable; each command's real refusals (s3api, s3 cp, s3 rm, put) are 'refused'
+  6. totals above 2^31: the sum of the row counts, as the chart's script computes it in the ClickHouse image (mawk), and the run line
 Run: python3 charts/krateo-store-backup/tests/backup-retry-docker.py        Needs docker, helm, PyYAML. Exit 0 = all passed.
 """
 import json
@@ -77,6 +79,45 @@ try:
         ok(False, "CONTROL a run that needed a retry fails the suite")
     except RuntimeError as e:
         ok("store retries" in str(e), "CONTROL a run that needed a retry makes lab.run raise (every other suite fails on one)", str(e))
+
+    # 6. the words that mean "refused" or "not there" are matched only in the CLI's own error form, never in the text around it (a key or an id
+    #    may hold 403 or 404 anywhere: a backup id of 4 March, 20261222T040312Z, holds 0403)
+    key403 = f"{P}20261222T040312Z-4041403a/20261222T040312Z-4041403a/metadata.json"
+    conn = f"Could not connect to the endpoint URL: \"http://s3.example:9000/backups/{key403}\""
+    rc, outs, ln = L.run(docs, "audit", shims=shim(PUT, 1, conn), allow_retries=True)
+    ok(rc == 0 and ln and ln["result"] == "success" and ln["store_retries"] == 1, "a connection error on a key holding 0403 and 404 is retried (store_retries 1), not taken for a refusal", (rc, ln))
+    rc, outs, ln = L.run(docs, "audit", shims=shim(LIST, 99, conn), allow_retries=True)
+    ok(rc != 0 and ln and ln["reason"] == "store_unreachable" and ln["store_retries"] == 2, "and when it never recovers it is store_unreachable, not store_credentials", (rc, ln))
+    lib = next(d for d in docs if d["kind"] == "ConfigMap")["data"]["lib.sh"]
+    defs = "\n".join(x.strip() for x in lib.splitlines() if x.strip().startswith(("STORE_REFUSED=", "STORE_ABSENT=")))
+    ok("STORE_REFUSED" in defs and "STORE_ABSENT" in defs, "CONTROL both patterns were found in the chart's lib.sh", defs)
+
+    def cli_err(key, secret, *args):
+        env = ["-e", f"AWS_ACCESS_KEY_ID={key}", "-e", f"AWS_SECRET_ACCESS_KEY={secret}", "-e", "AWS_DEFAULT_REGION=us-east-1", "-e", "AWS_EC2_METADATA_DISABLED=true",
+               "-e", "AWS_REQUEST_CHECKSUM_CALCULATION=when_required", "-e", "AWS_RESPONSE_CHECKSUM_VALIDATION=when_required", "-e", "AWS_MAX_ATTEMPTS=1"]
+        r = lab.sh("docker", "run", "--rm", "--network", L.net, *env, "--entrypoint", "aws", lab.S3CLI, "--endpoint-url", L.endpoint, *args, check=False)
+        return r.returncode, (r.stdout + r.stderr)
+
+    def verdict(text):
+        script = defs + '\nif printf "%s" "$T" | grep -Eq "$STORE_REFUSED"; then echo refused; elif printf "%s" "$T" | grep -Eq "$STORE_ABSENT"; then echo absent; else echo other; fi'
+        return lab.sh("docker", "run", "--rm", "-e", f"T={text}", "--entrypoint", "sh", lab.CLIENT, "-c", script).stdout.strip()
+    ok(verdict(conn) == "other", "the connection error text with 0403 matches neither pattern", verdict(conn))
+    existing = next(k for k in L.keys(P) if k.endswith("metadata.json"))
+    nothing_key, nothing_secret, _ = L.make_user("nothing", ["s3:GetBucketLocation"])
+    cases = [
+        ("s3api list-objects-v2, no ListBucket", ("s3api", "list-objects-v2", "--bucket", L.bucket, "--prefix", P), nothing_key, nothing_secret, "refused"),
+        ("s3 cp, no GetObject", ("s3", "cp", f"s3://{L.bucket}/{existing}", "-"), nothing_key, nothing_secret, "refused"),
+        ("s3 rm, no DeleteObject", ("s3", "rm", f"s3://{L.bucket}/{existing}"), nothing_key, nothing_secret, "refused"),
+        ("s3api put-object, no PutObject", ("s3api", "put-object", "--bucket", L.bucket, "--key", "x/y", "--body", "/etc/hostname"), nothing_key, nothing_secret, "refused"),
+        ("an unknown access key", ("s3api", "list-objects-v2", "--bucket", L.bucket), "NOSUCHKEYID1234567", "x" * 30, "refused"),
+        ("a wrong secret key", ("s3api", "list-objects-v2", "--bucket", L.bucket), L.root_key, "w" * 30, "refused"),
+        ("s3 cp of a key that is not there", ("s3", "cp", f"s3://{L.bucket}/{P}no/such/0403/key", "-"), L.root_key, L.root_secret, "absent"),
+        ("s3api get-object of a key that is not there", ("s3api", "get-object", "--bucket", L.bucket, "--key", "no/such/0403", "/dev/null"), L.root_key, L.root_secret, "absent"),
+    ]
+    for what, args, k, sec, want in cases:
+        code, text = cli_err(k, sec, *args)
+        print("INFO  " + what + " ->", text.strip().replace("\n", " ")[:200], flush=True)
+        ok(code != 0 and verdict(text) == want, f"the CLI's real answer to {what} is '{want}'", (code, text[-200:], verdict(text)))
 
     # 5. totals above 2^31, with the chart's own line, in the server image
     cm = next(d for d in docs if d["kind"] == "ConfigMap")["data"]["backup.sh"]

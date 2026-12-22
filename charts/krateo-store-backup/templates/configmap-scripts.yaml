@@ -42,6 +42,12 @@ data:
     }
     AWS() { aws --endpoint-url "$S3_ENDPOINT" "$@"; }
 
+    # How the CLI says the store answered with a refusal, or that a key is not there: always "An error occurred (<code>) when calling ...",
+    # whether from s3api ("(AccessDenied)"), s3 cp ("fatal error: An error occurred (404) ..."), or s3 rm ("delete failed: ... (AccessDenied)").
+    # Only that form counts: the text around it holds object keys and ids, which may contain 403 or 404 anywhere.
+    STORE_REFUSED='An error occurred \((AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|Forbidden|403)\)'
+    STORE_ABSENT='An error occurred \((NoSuchKey|NoSuchBucket|404)\)'
+
     # AWSR: AWS with up to three attempts and growing pauses, for the reads of the plan and the write of metadata.json: a store hiccup
     # must not throw away a backup that took hours. Never retried: a refusal (AccessDenied and the like) and a key that is not there, which
     # are final answers. Every failed attempt is logged with its error, and counted in $W/store_retries (the run line's store_retries).
@@ -51,7 +57,7 @@ data:
       while :; do
         AWS "$@" >"$W/awsr.out" 2>"$W/aws.err"; rc=$?
         if [ "$rc" -eq 0 ]; then cat "$W/awsr.out"; return 0; fi
-        if [ "$i" -ge 3 ] || grep -Eq 'AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|Forbidden|403|NoSuchKey|NoSuchBucket|Not Found|404' "$W/aws.err" 2>/dev/null; then return "$rc"; fi
+        if [ "$i" -ge 3 ] || grep -Eq "$STORE_REFUSED|$STORE_ABSENT" "$W/aws.err" 2>/dev/null; then return "$rc"; fi
         log "store: attempt $i of 3 failed (exit $rc): $(head -c 300 "$W/aws.err" | tr '\n' ' '); trying again in ${pause}s"
         echo x >> "$W/store_retries"
         sleep "$pause"; pause=$((pause * 3)); i=$((i + 1))
@@ -74,7 +80,7 @@ data:
     get_key() { AWSR s3 cp "s3://$S3_BUCKET/$1" -; }
     # store_reason: why the last store call failed, as a closed word.
     store_reason() {
-      if grep -Eq 'AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|Forbidden|403' "$W/aws.err" 2>/dev/null; then echo store_credentials; else echo store_unreachable; fi
+      if grep -Eq "$STORE_REFUSED" "$W/aws.err" 2>/dev/null; then echo store_credentials; else echo store_unreachable; fi
     }
 
   plan.sh: |
@@ -299,7 +305,7 @@ data:
           *)    cp "$W/left.keys" "$W/left.sel" ;;
         esac
         [ -s "$W/left.sel" ] || return 0
-        if grep -Eq 'AccessDenied|Forbidden|403' "$err"; then return 1; fi
+        if grep -Eq "$STORE_REFUSED" "$err"; then return 1; fi
       done
       return 1
     }
