@@ -53,14 +53,31 @@ Every `intervalSeconds` (default 600, at least 60) a round opens each page in `p
 
 1. a **full load** (the driver's URL command), never a change inside the page;
 2. waits until the page is **ready**: the `ready.busySelector` element is gone, AND (if set) the `ready.readySelector`
-   element exists, AND the page requested no new resource for `ready.quietSeconds` (2) (from
-   `performance.getEntriesByType('resource')`). A page that is not ready after `ready.timeoutSeconds` (20) is a `timeout`;
+   element exists, AND the page has **no open data request** (fetch or XMLHttpRequest, counted from the call until the answer's headers are
+   there or it fails, so a stream that never ends does not block) AND requested no new resource for `ready.quietSeconds` (2)
+   (from `performance.getEntriesByType('resource')`, which lists only finished requests: hence the counter of open ones).
+   The counter is a small script the browser runs before the page's own scripts (`Page.addScriptToEvaluateOnNewDocument`); it
+   changes neither the arguments nor the results of those calls. If the browser refuses it, the rule is the resource timing alone
+   and one `krateo.page.monitor.session` line says `open_request_counter_unavailable`. A page that is not ready after `ready.timeoutSeconds` (20) is a `timeout`;
 3. stays `staySeconds` (2; a page may set its own `stay`) more, then opens the next page.
 
 `durationMs` is the time until the page was ready **without the quiet wait** (the later of the moment everything else held and
 the moment of its last resource), so that it compares with the portal's own measurement. A page that answers 200 with an error
 shown inside a single-page application is **not noticed**, unless `ready.errorSelector` names the element that shows it
 (then the result is `error`, detail `error_selector`).
+
+**The portal may say itself when it is ready.** `ready.userTimingMark` names a User Timing mark
+(`performance.mark(name, {detail: {outcome: "ready", errored: 0}})`). As soon as a mark of that name exists on the page load, the
+page is ready (no quiet wait). A `detail.outcome` other than `ready` makes the result `error` with detail `outcome_<text>`; a
+numeric `detail.errored` is written into the page's line as `portalErrored`.
+
+**Failed data requests.** The same script counts the answers of status 400 or more on the portal's own origin (optionally only
+paths holding `ready.failedRequestPath`) and writes `failedRequests` (a number) and `failedByStatus` (for example
+`{"404": 2}`, never an address) into the page's line. The page stays `ready`: it is information, not a verdict.
+
+**Selectors** (`ready.*`, `signIn.startSelector`, `signIn.selectors.*`) are CSS, or XPath when they start with `xpath=`
+(for example `xpath=//button[normalize-space()='Sign in with SSO']`, for a button that can only be told by its visible name).
+`browserLanguage` (default `en-US`) is the browser's `--lang` and Accept-Language.
 
 At the end of the round it waits `endWaitSeconds` (10) on the last page, so the browser sends its telemetry, and then opens
 a blank page. **Leaving a page early makes the portal's own measurement count it as abandoned and falsifies the
@@ -92,7 +109,10 @@ must type the password there, to prove it can see the difference.
 
 **Both on one page.** If `formOrigin` is not the portal's own, fields on the portal's sign-in page are ignored, always: there only
 `startSelector` counts. After the provider the browser may be on the sign-in path again while the portal exchanges the code
-(`/login?code=...`); that only means "wait", until it is left or `signIn.timeoutSeconds` is over.
+(`/login?code=...`); that only means "wait", until it is left or `signIn.timeoutSeconds` is over. When the portal returns
+to **another** path for the code exchange (for example `/auth?code=...`), set `signIn.callbackPath`: while the browser is
+there the monitor waits (it does not count as signed in), and if it is still there when `signIn.timeoutSeconds` is over the
+sign-in fails with the reason `callback_not_completed`. Without it, the sign-in counts once the browser has settled on the portal.
 
 **Slow forms and short errors.** A form on the portal itself that submits by script keeps its fields visible for a moment:
 "rejected" is decided only when the same fields are still there 5 s after the submit, and "needs attention" only after 5 s on
@@ -156,7 +176,7 @@ container logs or the OTLP export in the log store.
 * **NetworkPolicy** (default on): egress to DNS, to the **portal's port**, to the form origin's port when it differs, and when
   `otlp.endpoint` is set to its port; nothing else, and no ingress. A NetworkPolicy cannot follow a host name, so the rule is
   **by port, to any address**; name the addresses in `networkPolicy.portalCidrs`, `formOriginCidrs` and `otlpCidrs` to narrow it.
-* The user agent carries `KrateoPageMonitor/<chart version>` where the browser allows it (best effort), and the account is a
+* The user agent carries `userAgentSuffix` (default `KrateoPageMonitor/<chart version>`) where the browser allows it (best effort), and the account is a
   declared monitoring user: tell the portal's operator.
 
 ## Resources

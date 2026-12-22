@@ -112,14 +112,15 @@ conditional and no nested `required` (a custom resource built from it is sparse)
   "intervalSeconds" (int $v.intervalSeconds)
   "endWaitSeconds" (int $v.endWaitSeconds)
   "staySeconds" (int $v.staySeconds)
-  "ready" (dict "busySelector" ($v.ready.busySelector | default "") "readySelector" ($v.ready.readySelector | default "") "errorSelector" ($v.ready.errorSelector | default "") "quietSeconds" (int $v.ready.quietSeconds) "timeoutSeconds" (int $v.ready.timeoutSeconds))
-  "signIn" (dict "path" $s.path "startSelector" ($s.startSelector | default "") "formOrigin" ($form | default $v.portalUrl) "timeoutSeconds" (int $s.timeoutSeconds) "selectors" (dict "user" $s.selectors.user "password" $s.selectors.password "button" $s.selectors.button) "backoffMinutes" $s.backoffMinutes "userFile" "/secrets/signin/username" "passwordFile" "/secrets/signin/password")
+  "ready" (dict "busySelector" ($v.ready.busySelector | default "") "readySelector" ($v.ready.readySelector | default "") "errorSelector" ($v.ready.errorSelector | default "") "userTimingMark" ($v.ready.userTimingMark | default "") "failedRequestPath" ($v.ready.failedRequestPath | default "") "quietSeconds" (int $v.ready.quietSeconds) "timeoutSeconds" (int $v.ready.timeoutSeconds))
+  "signIn" (dict "path" $s.path "startSelector" ($s.startSelector | default "") "callbackPath" ($s.callbackPath | default "") "formOrigin" ($form | default $v.portalUrl) "timeoutSeconds" (int $s.timeoutSeconds) "selectors" (dict "user" $s.selectors.user "password" $s.selectors.password "button" $s.selectors.button) "backoffMinutes" $s.backoffMinutes "userFile" "/secrets/signin/username" "passwordFile" "/secrets/signin/password")
   "otlp" (dict "endpoint" ($v.otlp.endpoint | default "") "serviceName" $v.otlp.serviceName)
   "webdriverUrl" "http://127.0.0.1:4444"
   "chromeBinary" ($v.browser.binary | default "")
   "heartbeatFile" "/run/monitor/heartbeat"
   "livenessMaxStaleSeconds" (int $v.liveness.maxStaleSeconds)
-  "userAgentSuffix" (printf "KrateoPageMonitor/%s" .Chart.Version)
+  "userAgentSuffix" ($v.userAgentSuffix | default (printf "KrateoPageMonitor/%s" .Chart.Version))
+  "browserLanguage" ($v.browserLanguage | default "")
   "chromeArgs" (list "--headless=new" "--no-sandbox" "--disable-gpu" "--window-size=1366,900" "--disable-extensions" "--no-first-run")
 -}}
 {{- $cfg | toPrettyJson -}}

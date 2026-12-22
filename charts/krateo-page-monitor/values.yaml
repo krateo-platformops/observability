@@ -26,14 +26,21 @@ endWaitSeconds: 10
 # Seconds to stay on a page after it is ready, before the next one is opened.
 staySeconds: 2
 
+# Every selector below (and signIn's) is CSS, or XPath when it starts with xpath= (e.g. xpath=//button[normalize-space()='Log in']).
 # When a page is ready. Ready = the busy selector is gone AND (if set) the ready selector is there AND the page has loaded
-# no new resource for quietSeconds (the reported duration does not count that wait). A page that is not ready after timeoutSeconds is a timeout.
+# no open data request (fetch / XMLHttpRequest, until the answer's headers) and no new resource for quietSeconds (the reported duration does not count that wait). A page that is not ready after timeoutSeconds is a timeout.
 ready:
   busySelector: ""
   readySelector: ""
   # Optional: the element a single-page application shows for an error INSIDE the portal, which still answers 200. If it is
   # there the page is an error (detail error_selector). Without it such a page is not noticed.
   errorSelector: ""
+  # Optional: the name of a User Timing mark (performance.mark) the portal sets itself when it is ready. As soon as a mark of
+  # this name exists on the page the page is ready (no quiet wait). If the mark's detail.outcome is a text other than "ready"
+  # the page is an error with the detail outcome_<text>; a numeric detail.errored is written into the page's line.
+  userTimingMark: ""
+  # Only answers of the portal's own origin whose path holds this text are counted in failedRequests; empty = all of them.
+  failedRequestPath: ""
   quietSeconds: 2
   timeoutSeconds: 20
 
@@ -44,6 +51,10 @@ signIn:
   # Optional: the button on the portal's sign-in page that leads to an identity provider (single sign-on). It is the
   # second and last thing this program ever clicks (the first is the form's own button). Empty = the form is on the portal.
   startSelector: ""
+  # Optional: a path of the portal where the browser lands after the provider and where the portal exchanges the code and then
+  # goes on by itself (e.g. /auth). While the browser is there the monitor only waits; it is not a signed-in state. Still there
+  # when timeoutSeconds is over = failed sign-in, reason callback_not_completed. Empty = signed in once settled on the portal.
+  callbackPath: ""
   # The ONLY origin (scheme://host[:port]) at which the user name and the password may be typed; empty = the portal's own.
   # The browser's URL is compared with it, exactly, directly before EACH of the two fields is typed; anything else is not
   # typed (result unexpected_origin). During a sign-in the browser may be on the portal and on this origin, nowhere else.
@@ -97,6 +108,12 @@ image:
 imagePullSecrets: []
 
 # Requests add up to 0.4 CPU and 1 GiB; the browser may burst to 2 CPUs.
+# Language of the browser (Chromium --lang and Accept-Language).
+browserLanguage: en-US
+# Added to the browser's user agent so that the monitoring user can be recognised in the portal's and a proxy's logs.
+# Empty = KrateoPageMonitor/<chart version>.
+userAgentSuffix: ""
+
 resources:
   browser:
     requests: {cpu: 300m, memory: 832Mi}

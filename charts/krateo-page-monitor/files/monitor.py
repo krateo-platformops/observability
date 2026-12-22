@@ -28,6 +28,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import secrets
 import signal
 import sys
@@ -44,19 +45,86 @@ SESSION_LOST = {"invalid session id", "no such window", "session not created", "
 TRANSIENT = {"stale element reference", "element not interactable", "element click intercepted", "no such element",
              "no such frame", "javascript error", "unknown error"}
 
+# Counts the page's OPEN data requests (fetch and XMLHttpRequest), which the browser's resource timing does not list until they have
+# finished: a request that takes 4 s is invisible there, "two quiet seconds" are reached, and the page would be left early. It is
+# installed before the page's own scripts (Page.addScriptToEvaluateOnNewDocument) and changes neither arguments nor results. A request
+# counts as open from the call until the HEADERS of the answer are there (or it fails), so a stream that never ends does not block.
+# It also counts the answers with a status of 400 or more, by status, for the portal's own origin (optionally only paths holding a
+# given text).
+WRAP_JS = """
+(function () {
+  if (window.__pm) { return; }
+  var cfg = __PM_CFG__;
+  var pm = window.__pm = {open: 0, lastChange: performance.now(), failed: {}, failedN: 0};
+  function change(d) { pm.open += d; pm.lastChange = performance.now(); }
+  function rec(status, url) {
+    try {
+      if (!(status >= 400)) { return; }
+      var u = new URL(url, location.href);
+      if (u.origin !== location.origin) { return; }
+      if (cfg.path && u.pathname.indexOf(cfg.path) < 0) { return; }
+      pm.failed[status] = (pm.failed[status] || 0) + 1;
+      pm.failedN += 1;
+    } catch (e) {}
+  }
+  var of = window.fetch;
+  if (of) {
+    window.fetch = function () {
+      var c = {v: true}, url = '';
+      try { url = (arguments[0] && arguments[0].url) || String(arguments[0]); } catch (e) {}
+      change(1);
+      function done() { if (c.v) { c.v = false; change(-1); } }
+      var p;
+      try { p = of.apply(this, arguments); } catch (e) { done(); throw e; }
+      p.then(function (r) { done(); rec(r.status, url); }, function () { done(); });
+      return p;
+    };
+  }
+  var xo = XMLHttpRequest.prototype.open, xs = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (m, u) { try { this.__pmUrl = String(u); } catch (e) {} return xo.apply(this, arguments); };
+  XMLHttpRequest.prototype.send = function () {
+    var x = this, c = {v: true};
+    change(1);
+    function done() { if (c.v) { c.v = false; change(-1); } }
+    x.addEventListener('readystatechange', function () { if (x.readyState >= 2 && c.v) { done(); rec(x.status, x.__pmUrl || ''); } });
+    x.addEventListener('error', done); x.addEventListener('abort', done); x.addEventListener('timeout', done);
+    return xs.apply(this, arguments);
+  };
+})();
+"""
+
 POLL_JS = """
-var busySel = arguments[0], readySel = arguments[1], errSel = arguments[2];
+var busySel = arguments[0], readySel = arguments[1], errSel = arguments[2], markName = arguments[3];
+function q(s) {
+  if (!s) { return null; }
+  if (s.indexOf('xpath=') === 0) { return document.evaluate(s.slice(6), document, null, 9, null).singleNodeValue; }
+  return document.querySelector(s);
+}
 try { performance.setResourceTimingBufferSize(100000); } catch (e) {}
 var es = performance.getEntriesByType('resource'), last = 0;
 for (var i = 0; i < es.length; i++) { var t = es[i].responseEnd || es[i].startTime; if (t > last) { last = t; } }
 var nav = performance.getEntriesByType('navigation')[0];
+var pm = window.__pm, mark = null;
+if (markName) {
+  var ms = performance.getEntriesByName(markName, 'mark');
+  if (ms.length) {
+    var m = ms[ms.length - 1], d = m.detail;
+    mark = {t: m.startTime, outcome: (d && typeof d.outcome === 'string') ? d.outcome : null,
+            errored: (d && typeof d.errored === 'number') ? d.errored : null};
+  }
+}
 return {state: document.readyState,
-        busy: busySel ? !!document.querySelector(busySel) : false,
-        ready: readySel ? !!document.querySelector(readySel) : true,
-        error: errSel ? !!document.querySelector(errSel) : false,
+        busy: !!q(busySel),
+        ready: readySel ? !!q(readySel) : true,
+        error: errSel ? !!q(errSel) : false,
         idle: performance.now() - last,
-        status: (nav && nav.responseStatus) ? nav.responseStatus : 0};
+        status: (nav && nav.responseStatus) ? nav.responseStatus : 0,
+        open: pm ? pm.open : -1,
+        openIdle: pm ? performance.now() - pm.lastChange : -1,
+        mark: mark};
 """
+
+FAILED_JS = "var pm = window.__pm; return pm ? {n: pm.failedN, by: pm.failed} : null;"
 
 
 def scrub(text, limit=200):
@@ -135,6 +203,7 @@ class Driver:
         u = urllib.parse.urlsplit(base)
         self.host, self.port = u.hostname, u.port or 80
         self.sid = None
+        self.counter = False
         self.page_load_s = page_load_s
 
     def call(self, method, path, body=None, timeout=60):
@@ -166,10 +235,12 @@ class Driver:
             return False
         return isinstance(val, dict) and bool(val.get("ready"))
 
-    def start(self, chrome_args, suffix, binary=""):
+    def start(self, chrome_args, suffix, binary="", lang="", wrap=""):
         opts = {"args": chrome_args}
         if binary:
             opts["binary"] = binary
+        if lang:
+            opts["prefs"] = {"intl.accept_languages": lang}
         caps = {"capabilities": {"alwaysMatch": {
             "browserName": "chrome",
             "pageLoadStrategy": "normal",
@@ -181,12 +252,22 @@ class Driver:
         self.call("POST", f"/session/{self.sid}/timeouts",
                   {"pageLoad": int(self.page_load_s * 1000), "script": 10000, "implicit": 0})
         # Say what this is in the user agent where the browser allows it; best effort, never fatal.
-        try:
-            ua = self.execute("return navigator.userAgent;")
-            self.call("POST", f"/session/{self.sid}/goog/cdp/execute",
-                      {"cmd": "Network.setUserAgentOverride", "params": {"userAgent": f"{ua} {suffix}"}})
-        except WDError:
-            pass
+        if suffix:
+            try:
+                ua = self.execute("return navigator.userAgent;")
+                self.call("POST", f"/session/{self.sid}/goog/cdp/execute",
+                          {"cmd": "Network.setUserAgentOverride", "params": {"userAgent": f"{ua} {suffix}"}})
+            except WDError:
+                pass
+        # The counter of open requests, before the first page's own scripts; without it the rule is the resource timing alone.
+        self.counter = False
+        if wrap:
+            try:
+                self.call("POST", f"/session/{self.sid}/goog/cdp/execute",
+                          {"cmd": "Page.addScriptToEvaluateOnNewDocument", "params": {"source": wrap}})
+                self.counter = True
+            except WDError:
+                pass
 
     def stop(self):
         sid, self.sid = self.sid, None
@@ -210,8 +291,10 @@ class Driver:
     def execute(self, script, args=None):
         return self.call("POST", self._s("/execute/sync"), {"script": script, "args": args or []}, timeout=30)
 
-    def elements(self, css):
-        found = self.call("POST", self._s("/elements"), {"using": "css selector", "value": css}, timeout=20)
+    def elements(self, sel):
+        """Elements by a CSS selector, or by XPath when the selector starts with "xpath=" (a button known only by its name)."""
+        using, value = ("xpath", sel[6:]) if sel.startswith("xpath=") else ("css selector", sel)
+        found = self.call("POST", self._s("/elements"), {"using": using, "value": value}, timeout=20)
         return [next(iter(e.values())) for e in found]
 
     def clear(self, el):
@@ -241,6 +324,8 @@ class Monitor:
         self.stopped = False
         self.failed_hash = None
         self.cur_hash = None
+        self.counter_warned = False
+        self.extra = {}
 
     # ---- output ----------------------------------------------------------------------------------------
 
@@ -280,12 +365,18 @@ class Monitor:
         return (u.scheme, u.hostname, u.port or (443 if u.scheme == "https" else 80))
 
     def where(self, url):
-        """portal | sign-in (the portal's sign-in page) | form (the form origin, when it is not the portal) | other."""
+        """portal | sign-in (the portal's sign-in page) | callback (its code-exchange path) | form (the form origin, when it
+        is not the portal) | other."""
         o = self.origin_of(url)
         if o == self.origin:
             u = urllib.parse.urlsplit(url)
             sp = self.cfg["signIn"]["path"]
-            return "sign-in" if (u.path == sp or u.path.rstrip("/") == sp.rstrip("/")) else "portal"
+            if u.path == sp or u.path.rstrip("/") == sp.rstrip("/"):
+                return "sign-in"
+            cb = self.cfg["signIn"].get("callbackPath", "")
+            if cb and (u.path == cb or u.path.startswith(cb.rstrip("/") + "/")):
+                return "callback"  # the portal's own path where the provider's code is exchanged
+            return "portal"
         if o == self.form_origin:
             return "form"
         return "other"
@@ -395,7 +486,11 @@ class Monitor:
         for _ in range(40):
             nap(self.beat, 0.5)
             cur = self.drv.current_url()
-            if self.where(cur) != "portal":
+            w = self.where(cur)
+            if w == "callback":
+                last = None
+                continue
+            if w != "portal":
                 return False
             done = self.drv.execute("return document.readyState;") == "complete"
             if done and cur == last:
@@ -424,13 +519,16 @@ class Monitor:
         d = self.drv
         foreign = self.form_origin != self.origin
         deadline = time.monotonic() + si["timeoutSeconds"]
-        clicked_start = typed_user = typed_pw = pending_click = False
+        clicked_start = typed_user = typed_pw = pending_click = in_cb = False
         last_submit = None
         bare_url, bare_since = None, 0.0
         while time.monotonic() < deadline:
             nap(self.beat, 0.5)
             try:
                 where = self.where(d.current_url())
+                in_cb = where == "callback"
+                if where == "callback":
+                    continue  # the portal exchanges the code and goes on by itself: wait
                 if where == "other":  # ORIGIN-GUARD-IN-LOOP
                     raise SignInRefused("unexpected_origin", "")
                 if where == "portal":
@@ -489,7 +587,7 @@ class Monitor:
                 if e.code not in TRANSIENT:
                     return "failed", e.code
                 # a page changing under the script: go on until the time limit; what was submitted is not submitted twice
-        return "failed", "timeout"
+        return "failed", ("callback_not_completed" if in_cb else "timeout")
 
     def load(self, url, t0_holder):
         t0_holder[0] = time.monotonic()
@@ -538,7 +636,8 @@ class Monitor:
         while True:
             self.beat.tick()
             try:
-                p = self.drv.execute(POLL_JS, [rd["busySelector"], rd["readySelector"], rd.get("errorSelector", "")])
+                p = self.drv.execute(POLL_JS, [rd["busySelector"], rd["readySelector"], rd.get("errorSelector", ""),
+                                               rd.get("userTimingMark", "")])
             except WDError as e:
                 if e.code in SESSION_LOST:
                     raise
@@ -548,24 +647,61 @@ class Monitor:
                 return "error", ms(), f"http_{p['status']}"
             if p.get("error"):
                 return "error", ms(), "error_selector"
-            others = p.get("state") == "complete" and not p.get("busy") and p.get("ready")
+            mark = p.get("mark")
+            if mark:
+                # The portal says itself when it is ready (a User Timing mark): no quiet wait, its word counts.
+                self.collect_failed(mark.get("errored"))
+                if mark.get("outcome") not in (None, "ready"):
+                    return "error", ms(), "outcome_" + re.sub(r"[^A-Za-z0-9_.-]", "_", mark["outcome"])[:40]
+                dur = max(0, int((tp - t0[0]) * 1000))
+                nap(self.beat, page.get("stay", cfg["staySeconds"]))
+                self.collect_failed(mark.get("errored"))
+                return "ready", dur, None
+            others = p.get("state") == "complete" and not p.get("busy") and p.get("ready") and p.get("open", -1) <= 0
             other_since = (other_since or tp) if others else None
-            if others and p.get("idle", 0) >= rd["quietSeconds"] * 1000:
+            quiet_ms = rd["quietSeconds"] * 1000
+            if others and p.get("idle", 0) >= quiet_ms and (p.get("open", -1) < 0 or p.get("openIdle", 0) >= quiet_ms):
                 # The time the page was ready, not counting the quiet wait: the later of the moment everything else held and the
                 # moment of the last resource, so that it compares with the portal's own measurement.
-                ready_at = min(tp, max(other_since, tp - p.get("idle", 0) / 1000.0))
+                ready_at = min(tp, max(other_since, tp - p.get("idle", 0) / 1000.0, tp - max(p.get("openIdle", 0), 0) / 1000.0))
                 dur = max(0, int((ready_at - t0[0]) * 1000))
                 nap(self.beat, page.get("stay", cfg["staySeconds"]))
+                self.collect_failed(None)
                 return "ready", dur, None
             if time.monotonic() >= deadline:
                 return "timeout", ms(), None
             nap(self.beat, 0.5)
 
+    def collect_failed(self, errored):
+        """Answers of 400 or more seen on this page (by status, never an address), and what the portal's mark counted itself."""
+        try:
+            f = self.drv.execute(FAILED_JS)
+        except WDError:
+            f = None
+        if f and f.get("n"):
+            self.extra["failedRequests"] = f["n"]
+            self.extra["failedByStatus"] = {str(k): v for k, v in sorted(f["by"].items())}
+        elif f is not None:
+            self.extra["failedRequests"] = 0
+        if errored is not None:
+            self.extra["portalErrored"] = errored
+
+    def start_session(self):
+        cfg = self.cfg
+        lang = cfg.get("browserLanguage", "")
+        args = list(cfg["chromeArgs"]) + ([f"--lang={lang}"] if lang else [])
+        wrap = WRAP_JS.replace("__PM_CFG__", json.dumps({"path": cfg["ready"].get("failedRequestPath", "")}))
+        self.drv.start(args, cfg.get("userAgentSuffix", ""), cfg.get("chromeBinary", ""), lang, wrap)
+        if not self.drv.counter and not self.counter_warned:
+            self.counter_warned = True
+            self.emit("krateo.page.monitor.session", result="open_request_counter_unavailable",
+                      message="the browser refused the script that counts open requests: pages are ready by the resource timing alone")
+
     def visit(self, page):
         for attempt in (1, 2):
             try:
                 if not self.drv.sid:
-                    self.drv.start(self.cfg["chromeArgs"], self.cfg["userAgentSuffix"], self.cfg.get("chromeBinary", ""))
+                    self.start_session()
                 return self.visit_once(page)
             except WDError as e:
                 if e.code in SESSION_LOST and attempt == 1:
@@ -590,9 +726,11 @@ class Monitor:
                           signIn=self.signin_state())
         else:
             for p in pages:
+                self.extra = {}
                 result, dur, detail = self.visit(p)
                 opened = True
                 extra = {"detail": detail} if detail else {}
+                extra.update(self.extra)
                 self.emit("krateo.page.monitor.page", round=rid, path=p["path"], result=result, durationMs=dur, **extra)
                 ready += result == "ready"
             if opened:

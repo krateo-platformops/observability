@@ -450,6 +450,8 @@ def scenario_forget():
 def scenario_origin():
     password = "pw-" + secrets.token_hex(12)
 
+    hook_url = [""]
+
     def run(label, patch_script, bounce):
         portal, sink = Portal(USER, password), OtlpSink()
         real, third = Idp(USER, password), Idp(USER, password, accept=False)
@@ -459,6 +461,7 @@ def scenario_origin():
             portal.sso_target = real.url()
         else:  # the portal's button leads straight to the look-alike
             portal.sso_target = third.url()
+        hook_url[0] = real.url()
         vals = sso_values(port, oport, real, ["/p/a"])  # the form origin is the REAL provider
         vals["signIn"]["timeoutSeconds"] = 20
         pod = Pod(render(vals), secret_dir(USER, password), patch_script=patch_script, name=f"{TAG}-{label}")
@@ -472,14 +475,19 @@ def scenario_origin():
             real.stop()
             third.stop()
 
-    def pause(script):  # a test hook: a pause between the loop's look at the address and the lookup of the fields
+    def hook(script):  # a test hook between the loop's look at the address and the lookup of the fields: no waiting, no timer
+        # It asks the fake provider to bounce (a request to a control path) and reloads the page the loop just looked at; the
+        # provider then sends the browser to the look-alike. The loop has already seen the real address, so only the
+        # comparison directly before the field can still refuse.
         assert "# AFTER-LOOP-LOOK" in script, "the hook marker is not where the test looks for it"
-        return script.replace("# AFTER-LOOP-LOOK", "time.sleep(3)")
+        return script.replace("# AFTER-LOOP-LOOK", "urllib.request.urlopen(HOOK_URL + '/__control/bounce', timeout=10).read(); "
+                              "d.navigate(d.current_url()); where = self.where(d.current_url())", 1).replace(
+            "\nimport sys\n", "\nimport sys\nHOOK_URL = %r\n" % hook_url[0], 1)
 
     def no_field_guard(script):  # the comparison directly before each field removed; the loop's guard stays
         old = "if self.origin_of(cur) != self.form_origin:  # FORM-ORIGIN-COMPARISON"
         assert old in script, "the origin comparison is not where the test looks for it"
-        return pause(script).replace(old, "if False:  # MUTANT: no comparison")
+        return hook(script).replace(old, "if False:  # MUTANT: no comparison")
 
     pod, third, pages, sig = run("direct", None, False)
     check("a look-alike form at a third address: the page's result is unexpected_origin", bool(pages) and pages[0]["result"] == "unexpected_origin", str(pages[:1]))
@@ -489,7 +497,7 @@ def scenario_origin():
     pod.dump() if fails else None
     pod.remove()
 
-    pod, third, pages, sig = run("moved", pause, True)
+    pod, third, pages, sig = run("moved", hook, True)
     check("the page moved to the look-alike AFTER the loop's look: the comparison before the field refuses, nothing typed",
           bool(pages) and pages[0]["result"] == "unexpected_origin" and third.posts == [], str((pages[:1], third.posts)))
     pod.dump() if fails else None
@@ -502,9 +510,114 @@ def scenario_origin():
     return None
 
 
+def scenario_requests():
+    """Open data requests, failed data requests, XPath selectors and the browser's language, in one pod."""
+    password = "pw-" + secrets.token_hex(12)
+    portal, sink = Portal(USER, password), OtlpSink()
+    port, oport = portal.start(), sink.start()
+    vals = base_values(port, oport)
+    vals["pages"] = [{"path": p} for p in ("/p/fast", "/p/slowapi", "/p/stream", "/p/fail", "/p/xp")]
+    vals["ready"].update({"busySelector": "xpath=//*[@class='busy' or normalize-space(text())='Please wait']",
+                          "failedRequestPath": "/api/", "timeoutSeconds": 20})
+    vals["browserLanguage"] = "de-DE"
+    vals["userAgentSuffix"] = "PageMonitorTest/9"
+    pod = Pod(render(vals), secret_dir(USER, password))
+    try:
+        if not wait_for(lambda: len(pod.events("krateo.page.monitor.round")) >= 1, 300, "a round"):
+            return pod
+        time.sleep(4)
+        r = pod.events("krateo.page.monitor.round")[0]
+        pg = pages_of(r["round"], pod)
+        check("every page is ready, the endless event stream and the slow request included",
+              {p: pg[p]["result"] for p in pg} == {p: "ready" for p in ("/p/fast", "/p/slowapi", "/p/stream", "/p/fail", "/p/xp")}, str(pg))
+        check("the counter was available (no 'unavailable' line)",
+              not [x for x in pod.events("krateo.page.monitor.session") if x.get("result") == "open_request_counter_unavailable"])
+        check("a page with a 5 s data request is ready only after it (not left after 2 quiet seconds)",
+              pg.get("/p/slowapi", {}).get("durationMs", 0) >= 4800, str(pg.get("/p/slowapi")))
+        for p in ("/p/slowapi", "/p/stream", "/p/fast"):
+            tl = [x for x in portal.telemetry if x[1] == p]
+            check(f"{p}: the portal's own telemetry says complete, never abandoned", bool(tl) and all(x[2] == "complete" for x in tl),
+                  str([(x[1], x[2]) for x in tl]))
+        check("a page with an endless event stream became ready (it did not wait for the stream)",
+              pg.get("/p/stream", {}).get("durationMs", 99999) < 6000, str(pg.get("/p/stream")))
+        check("a busy marker known only by its text (XPath) is waited for (3 s)", pg.get("/p/xp", {}).get("durationMs", 0) >= 2800, str(pg.get("/p/xp")))
+        f = pg.get("/p/fail", {})
+        check("failed data requests are counted by status, no address; the page stays ready (/other/x is outside failedRequestPath)",
+              f.get("result") == "ready" and f.get("failedRequests") == 3 and f.get("failedByStatus") == {"404": 2, "500": 1}, str(f))
+        check("a page without failures says 0", pg.get("/p/fast", {}).get("failedRequests") == 0, str(pg.get("/p/fast")))
+        check("the page's line carries no address of a failed request", "missing" not in json.dumps(f) and "boom" not in json.dumps(f), str(f))
+        check("the browser's language is the value", bool(portal.languages) and all(l.startswith("de-DE") for l in portal.languages if l),
+              str(portal.languages))
+        check("the user agent carries the text of the value", any("PageMonitorTest/9" in u for u in portal.user_agents), str(portal.user_agents))
+        check("nothing but GETs (and the sign-in and telemetry POSTs)", portal.violations() == [], str(portal.violations()[:5]))
+    finally:
+        portal.stop()
+        sink.stop()
+    return pod
+
+
+def scenario_mark():
+    password = "pw-" + secrets.token_hex(12)
+    portal, sink = Portal(USER, password), OtlpSink()
+    port, oport = portal.start(), sink.start()
+    vals = base_values(port, oport)
+    vals["pages"] = [{"path": p} for p in ("/p/mark", "/p/markerr", "/p/fast")]
+    vals["ready"]["userTimingMark"] = "portal-ready"
+    pod = Pod(render(vals), secret_dir(USER, password))
+    try:
+        if not wait_for(lambda: len(pod.events("krateo.page.monitor.round")) >= 1, 300, "a round"):
+            return pod
+        pg = pages_of(pod.events("krateo.page.monitor.round")[0]["round"], pod)
+        m, e = pg.get("/p/mark", {}), pg.get("/p/markerr", {})
+        check("a page with the portal's mark (outcome ready) is ready when the mark exists (set after 3 s)",
+              m.get("result") == "ready" and 2800 <= m.get("durationMs", 0) < 6000, str(m))
+        check("its numeric detail.errored is written into the line", m.get("portalErrored") == 2, str(m))
+        check("a mark whose outcome is not ready is an error with the outcome as detail",
+              e.get("result") == "error" and e.get("detail") == "outcome_denied", str(e))
+        check("a page that never sets the mark is not ready (timeout), the quiet rule is not used with a mark",
+              pg.get("/p/fast", {}).get("result") == "timeout", str(pg.get("/p/fast")))
+    finally:
+        portal.stop()
+        sink.stop()
+    return pod
+
+
+def scenario_callback():
+    password = "pw-" + secrets.token_hex(12)
+
+    def run(label, work):
+        portal, sink, idp = Portal(USER, password), OtlpSink(), Idp(USER, password)
+        port, oport, _ = portal.start(), sink.start(), idp.start()
+        portal.sso_target = idp.url()
+        portal.callback_path, portal.callback_work = "/auth", work
+        vals = sso_values(port, oport, idp, ["/p/a"])
+        vals["signIn"].update({"callbackPath": "/auth", "timeoutSeconds": 15})
+        pod = Pod(render(vals), secret_dir(USER, password), name=f"{TAG}-{label}")
+        try:
+            wait_for(lambda: len(pod.events("krateo.page.monitor.round")) >= 1, 240, f"a round ({label})")
+            return pod, pod.events("krateo.page.monitor.page"), pod.events("krateo.page.monitor.signin")
+        finally:
+            portal.stop()
+            sink.stop()
+            idp.stop()
+
+    pod, pages, sig = run("works", 3)
+    check("a callback page that works for 3 s and then goes on: the sign-in is ok and the page ready",
+          bool(sig) and sig[0]["result"] == "ok" and bool(pages) and pages[0]["result"] == "ready", str((sig[:1], pages[:1])))
+    pod.dump() if fails else None
+    pod.remove()
+    pod, pages, sig = run("stays", None)
+    check("a callback page that never goes on: failed sign-in, reason callback_not_completed",
+          bool(sig) and sig[0]["result"] == "failed" and "callback_not_completed" in json.dumps(sig[0]), str(sig[:1]))
+    pod.dump() if fails else None
+    pod.remove()
+    return None
+
+
 def main():
     pod = {"rounds": scenario_rounds, "expiry": scenario_expiry, "password": scenario_password, "sso": scenario_sso,
-           "attention": scenario_attention, "origin": scenario_origin, "script": scenario_script, "forget": scenario_forget}[SCENARIO]()
+           "attention": scenario_attention, "origin": scenario_origin, "script": scenario_script, "forget": scenario_forget,
+           "requests": scenario_requests, "mark": scenario_mark, "callback": scenario_callback}[SCENARIO]()
     if fails and pod:
         pod.dump()
     if pod:

@@ -71,15 +71,15 @@
       "properties": {
         "busySelector": {
           "type": "string",
-          "description": "CSS selector of the element the portal shows while it is still loading data. The page is not ready while it exists. Empty = not used."
+          "description": "CSS selector (or XPath after the prefix xpath=) of the element the portal shows while it is still loading data. The page is not ready while it exists. Empty = not used."
         },
         "readySelector": {
           "type": "string",
-          "description": "CSS selector of an element that exists once the page is shown. If set, the page is not ready before it exists. Empty = not used."
+          "description": "CSS selector (or XPath after the prefix xpath=) of an element that exists once the page is shown. If set, the page is not ready before it exists. Empty = not used."
         },
         "errorSelector": {
           "type": "string",
-          "description": "CSS selector of the element a single-page application shows for an error inside the portal while the page still answers 200. If it exists the page is an error (detail error_selector). Empty = not used, and such a page is not noticed."
+          "description": "CSS selector (or XPath after the prefix xpath=) of the element a single-page application shows for an error inside the portal while the page still answers 200. If it exists the page is an error (detail error_selector). Empty = not used, and such a page is not noticed."
         },
         "quietSeconds": {
           "type": "integer",
@@ -92,6 +92,15 @@
           "minimum": 5,
           "maximum": 120,
           "description": "A page that is not ready after this many seconds is a timeout; it is also the limit of a page load and of a sign-in."
+        },
+        "userTimingMark": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Name of a User Timing mark the portal sets when it is ready. The page is ready as soon as a mark of this name exists; a detail.outcome other than \"ready\" makes it an error (outcome_<text>); a numeric detail.errored is written into the page's line. Empty = not used."
+        },
+        "failedRequestPath": {
+          "type": "string",
+          "description": "Only answers of 400 or more of the portal's own origin whose path holds this text are counted in failedRequests. Empty = all of them."
         }
       },
       "description": "When a page counts as ready: the busy selector is gone AND (if set) the ready selector is there AND no new resource was requested for quietSeconds."
@@ -107,7 +116,7 @@
         },
         "startSelector": {
           "type": "string",
-          "description": "CSS selector of the button on the portal's sign-in page that leads to an identity provider (single sign-on). It is the second and last thing the monitor ever clicks (the first is the form's own button). Empty = the form is on the portal itself."
+          "description": "CSS selector (or XPath after the prefix xpath=) of the button on the portal's sign-in page that leads to an identity provider (single sign-on). It is the second and last thing the monitor ever clicks (the first is the form's own button). Empty = the form is on the portal itself."
         },
         "formOrigin": {
           "type": "string",
@@ -166,6 +175,11 @@
             "minimum": 0.05
           },
           "description": "After a failed sign-in, the minutes to wait before the next try, one entry per failure. After the last wait one final try is made; when that fails too no sign-in is tried again until the Secret changes, so that the account is not locked and the audit trail does not fill. Keep entries of a minute or more for a real account."
+        },
+        "callbackPath": {
+          "type": "string",
+          "pattern": "^(/[^\\s?#]*)?$",
+          "description": "A path of the portal where the browser returns after the provider and where the portal exchanges the code and goes on by itself. The monitor only waits while it is there; still there when timeoutSeconds is over = failed sign-in, reason callback_not_completed. Empty = signed in once settled on the portal."
         }
       },
       "description": "Signing in, only through the portal's own sign-in page."
@@ -442,6 +456,17 @@
           "description": "Path of the Chromium binary inside the image. Empty = the driver's own search."
         }
       }
+    },
+    "browserLanguage": {
+      "type": "string",
+      "pattern": "^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$",
+      "description": "Language of the browser (Chromium --lang and Accept-Language)."
+    },
+    "userAgentSuffix": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._/ -]*$",
+      "maxLength": 100,
+      "description": "Added to the browser's user agent so the monitoring user can be recognised. Empty = KrateoPageMonitor/<chart version>."
     }
   }
 }

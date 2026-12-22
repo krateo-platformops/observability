@@ -148,6 +148,9 @@ if rc == 0:
     check("the error selector is empty by default and reaches the script", cfg["ready"]["errorSelector"] == "")
     check("the form origin defaults to the portal's own, with no start button",
           cfg["signIn"]["formOrigin"] == "https://portal.example.com" and cfg["signIn"]["startSelector"] == "")
+    check("new values default as documented: no mark, no failed-request path, no callback path, en-US, user agent with the chart version",
+          cfg["ready"]["userTimingMark"] == "" and cfg["ready"]["failedRequestPath"] == "" and cfg["signIn"]["callbackPath"] == ""
+          and cfg["browserLanguage"] == "en-US" and cfg["userAgentSuffix"] == "KrateoPageMonitor/" + cfg["chartVersion"], str(cfg))
     check("the browser may burst to 2 CPUs, the script to 200m", cs["browser"]["resources"]["limits"]["cpu"] == "2"
           and cs["monitor"]["resources"]["limits"]["cpu"] == "200m")
     check("the configuration holds file paths and no credential", cfg["signIn"]["userFile"] == "/secrets/signin/username"
@@ -175,6 +178,14 @@ check("a form origin on another port: its port too, narrowed by formOriginCidrs;
       rc == 0 and len(np) == 3 and np[2]["ports"] == [{"protocol": "TCP", "port": 8443}]
       and np[2]["to"] == [{"ipBlock": {"cidr": "198.51.100.0/24"}}]
       and cfg2["signIn"]["formOrigin"] == "https://idp.example.com:8443" and cfg2["signIn"]["startSelector"] == "#sso", str(np))
+rc, docs, _ = helm({"ready": {"userTimingMark": "portal-ready", "failedRequestPath": "/api/"}, "signIn": {"callbackPath": "/auth"},
+                    "browserLanguage": "de-DE", "userAgentSuffix": "Mon/1"})
+cfg3 = json.loads(kind(docs, "ConfigMap")[0]["data"]["config.json"]) if rc == 0 else {}
+check("mark, failed-request path, callback path, language and user agent reach the script",
+      rc == 0 and cfg3["ready"]["userTimingMark"] == "portal-ready" and cfg3["ready"]["failedRequestPath"] == "/api/"
+      and cfg3["signIn"]["callbackPath"] == "/auth" and cfg3["browserLanguage"] == "de-DE" and cfg3["userAgentSuffix"] == "Mon/1", str(cfg3))
+refused("a callback path with a query", {"signIn": {"callbackPath": "/auth?x=1"}}, "callbackPath")
+refused("a language that is not a language tag", {"browserLanguage": "en US;x"}, "browserLanguage")
 rc, docs, _ = helm({"portalUrl": "http://portal.example.com"})
 np = kind(docs, "NetworkPolicy")[0]["spec"]["egress"] if rc == 0 else []
 check("http without a port is port 80", rc == 0 and np[1]["ports"] == [{"protocol": "TCP", "port": 80}], str(np))

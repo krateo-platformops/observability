@@ -126,6 +126,7 @@ def _mk(owner):
                 owner.requests.append((time.time(), self.command, self.path))
                 if hasattr(owner, "user_agents"):
                     owner.user_agents.add(self.headers.get("User-Agent", ""))
+                    owner.languages.add(self.headers.get("Accept-Language", ""))
 
         def do_GET(self):
             self.record()
@@ -149,6 +150,9 @@ class Portal(_Server):
         self.callbacks = []  # (time, ok): single-sign-on returns
         self.telemetry = []  # (time, path, state, readyAt, hideAt)
         self.user_agents = set()
+        self.languages = set()  # Accept-Language values seen
+        self.callback_path = ""  # after the provider the portal returns here (a page that works for callback_work seconds)
+        self.callback_work = None  # seconds of work, then it moves on by itself; None = it never does
         self.expire_on = None  # a path: the first request for it ends every session, once
         self.sso_target = None  # a base URL: the sign-in page is a button that leads there
         self.both = False  # the sign-in page shows its own form AND the button
@@ -187,7 +191,8 @@ class Portal(_Server):
                 if ok and not self.forget:
                     self.sessions.add(sid)
             if ok:
-                return h.redirect("/login?code=done" if self.slow_return else "/", [("Set-Cookie", f"sid={sid}; Path=/; HttpOnly")])
+                to = f"{self.callback_path}?code=done" if self.callback_path else ("/login?code=done" if self.slow_return else "/")
+                return h.redirect(to, [("Set-Cookie", f"sid={sid}; Path=/; HttpOnly")])
             return h.redirect("/login")
         if u.path.startswith("/__"):
             return h.send_page(404, "no")
@@ -200,7 +205,61 @@ class Portal(_Server):
             return h.redirect("/login?next=" + urllib.parse.quote(u.path))
         self.page(h, u.path)
 
+    def stream(self, h, content_type, first, chunk):
+        h.send_response(200)
+        h.send_header("Content-Type", content_type)
+        h.send_header("Transfer-Encoding", "chunked")
+        h.end_headers()
+        try:
+            h.wfile.write(f"{len(first):x}\r\n{first}\r\n".encode())
+            h.wfile.flush()
+            while not self._stop.is_set():
+                time.sleep(1)
+                h.wfile.write(f"{len(chunk):x}\r\n{chunk}\r\n".encode())
+                h.wfile.flush()
+        except OSError:
+            pass
+        h.close_connection = True
+
     def page(self, h, path):
+        if path == "/auth":  # the callback: the code is exchanged (some work), then the page goes on by itself
+            js = "" if self.callback_work is None else f"setTimeout(function () {{ location.replace('/'); }}, {int(self.callback_work * 1000)});"
+            return h.send_page(200, HEAD.format(title="auth") + f"<body><h1>Signing you in</h1><script>{js}</script></body></html>")
+        if path == "/api/slow":
+            time.sleep(5)
+            return h.send_page(200, "{}", "application/json")
+        if path == "/api/stream":  # headers at once, the body never ends
+            return self.stream(h, "text/event-stream", "data: hello\n\n", "data: tick\n\n")
+        if path.startswith("/api/missing") or path == "/other/x":
+            return h.send_page(404, "no", "text/plain")
+        if path == "/api/boom":
+            return h.send_page(500, "no", "text/plain")
+        if path == "/p/slowapi":  # the content depends on a data request that takes 5 s: resource timing lists it only when done
+            body = (HEAD.format(title="slowapi") + "<body><h1>Slow</h1><p id='content'>content</p><script>"
+                    "fetch('/api/slow').then(function () { markReady(); });</script></body></html>")
+            return h.send_page(200, body)
+        if path == "/p/stream":  # an event stream that never ends: it must not hold the page back
+            body = (HEAD.format(title="stream") + "<body><h1>Stream</h1><p id='content'>content</p><script>"
+                    "fetch('/api/stream').then(function (r) { var rd = r.body.getReader();"
+                    " (function pump() { rd.read().then(function (x) { if (!x.done) { pump(); } }); })(); });"
+                    "markReady();</script></body></html>")
+            return h.send_page(200, body)
+        if path == "/p/fail":  # failed data requests: the page is still shown
+            body = (HEAD.format(title="fail") + "<body><h1>Fail</h1><p id='content'>content</p><script>"
+                    "var x = new XMLHttpRequest(); x.open('GET', '/api/missing2'); x.send();"
+                    "Promise.all([fetch('/api/missing'), fetch('/api/boom'), fetch('/other/x')])"
+                    ".then(function () { markReady(); });</script></body></html>")
+            return h.send_page(200, body)
+        if path == "/p/xp":  # the busy marker is a plain element, known only by its text
+            body = (HEAD.format(title="xp") + "<body><h1>Xp</h1><div>Please wait</div><p id='content'>content</p><script>"
+                    "setTimeout(function () { document.querySelector('div').remove(); markReady(); }, 3000);</script></body></html>")
+            return h.send_page(200, body)
+        if path in ("/p/mark", "/p/markerr"):  # the portal says itself when it is ready
+            out = "ready" if path == "/p/mark" else "denied"
+            body = (HEAD.format(title="mark") + "<body><h1>Mark</h1><div class='busy'>loading</div><p id='content'>content</p><script>"
+                    "setTimeout(function () { performance.mark('portal-ready', {detail: {outcome: '" + out + "', errored: 2}}); markReady(); }, 3000);"
+                    "</script></body></html>")
+            return h.send_page(200, body)
         if path == "/p/never":
             # The head (with the telemetry script) arrives, the body never ends: the load event never fires.
             h.send_response(200)
@@ -263,7 +322,8 @@ class Idp(_Server):
 
     def __init__(self, user, password, two_step=False, terms=False, accept=True, bounce_to=None):
         super().__init__()
-        self.bounce_to = bounce_to  # a base URL: the form page moves there by script, a moment after it was shown
+        self.bounce_to = bounce_to  # a base URL: once armed, /authorize sends the browser there instead of showing the form
+        self.armed = False  # set by a request to /__control/bounce (the test's hook); no timing is involved
         self.user, self.password = user, password
         self.two_step, self.terms, self.accept = two_step, terms, accept
         self.sessions = set()
@@ -299,10 +359,12 @@ class Idp(_Server):
             ru, state = q.get("redirect_uri", [""])[0], q.get("state", [""])[0]
             if self.accept and h.cookie(self.cookie_name) in self.sessions:
                 return self.back(h, ru, state)  # the provider still knows the person: no form
-            page = self.form_page(ru, state, "user")
-            if self.bounce_to:
-                page = page.replace("</body>", "<script>setTimeout(function () { location.replace('%s/authorize' + location.search); }, 1500);</script></body>" % self.bounce_to)
-            return h.send_page(200, page)
+            if self.bounce_to and self.armed:
+                return h.redirect(f"{self.bounce_to}/authorize?" + u.query)
+            return h.send_page(200, self.form_page(ru, state, "user"))
+        if u.path == "/__control/bounce":
+            self.armed = True
+            return h.send_page(200, "armed")
         if u.path == "/idp/terms":
             return h.send_page(200, "<!doctype html><html><body><h1>New terms</h1><p>Please read them.</p></body></html>")
         h.send_page(404, "no")
