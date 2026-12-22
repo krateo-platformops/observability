@@ -1237,6 +1237,7 @@ reference: [the chart's README](../charts/krateo-store-backup/README.md).
   `metadata.json` exists.
 - **Counts for a restore check.** `exact: true` means the table was not written during the backup and a restore holds exactly
   `rows_after`; `exact: false` means a restore holds a number from `rows_before` to `rows_after`, inclusive, for a table only appended to.
+- **Store retries.** The plan's reads and the write of `metadata.json` are tried up to three times (pauses 2 s, 6 s), never after a refusal or for a missing key; each failed attempt is logged with its error and counted in the run line's `store_retries`.
 - **Retention** is a recovery window (35 days in the examples), not the data's own retention: a backup is a full copy, so a row removed by its TTL after N days can live N + M days (M the backups' retention) plus one chain; long-term evidence belongs in a separate write-once export.
 - **Pruning** deletes whole chains only, when the chain's newest backup is older than `retentionDays`, never the newest complete
   chain; a delete the store refuses is logged and does not fail the run.
