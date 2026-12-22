@@ -280,8 +280,9 @@ PROFILES = {
     "hyperdx": caps(60),
     "audit_readonly": {"readonly": 2},
     "exec_reader": caps(30, 4, 8, 4 * GiB, ro=0, cancel=False),
-    # backup (0.1.112): 6 h, so a long BACKUP is not killed at an interactive profile's seconds; 2 GiB, 4 threads, 2 at a time
-    "backup": caps(21600, 4, 2, 2 * GiB, ro=0, cancel=False),
+    # backup (0.1.112, 8 at a time from 0.1.113): 6 h, so a long BACKUP is not killed at an interactive profile's seconds; 2 GiB, 4 threads.
+    # While a set runs, the job polls system.backups and counts rows, and an hourly and a nightly set can overlap.
+    "backup": caps(21600, 4, 8, 2 * GiB, ro=0, cancel=False),
     # gateway-writer's profile (0.1.85): `default` plus one setting. otel_writer stays on `default`: it also feeds
     # the audit and trace views, whose failure must fail the insert.
     "ingest": {"profile": "default", "materialized_views_ignore_errors": 1},
@@ -1329,6 +1330,19 @@ def check_backup_user(port, k):
         bid = r[1].split("\t")[0]
         q2 = "SELECT status, substring(error, 1, 160) FROM system.backups WHERE id = '" + bid + "' FORMAT TSV"
         print(f"FINDING backup (that ASYNC backup, 3 s later, status and error): {ch(port, q2, u, k)}", flush=True)
+    # 0.1.113: eight queries at a time, constant. An async BACKUP and three parallel queries (the job's polls and counts, two sets overlapping)
+    # must not meet TOO_MANY_SIMULTANEOUS_QUERIES (202); the ninth running at once does, and the limit cannot be raised.
+    import concurrent.futures as cf
+    ch(port, "BACKUP TABLE default.krateo_audit TO Null ASYNC", u, k)
+    with cf.ThreadPoolExecutor(8) as ex:
+        three = list(ex.map(lambda _: ch(port, "SELECT sleep(2)", u, k), range(3)))
+    check(all(r[0] for r in three), f"[ch] {u}: an async BACKUP and three parallel queries are not refused ({three})")
+    with cf.ThreadPoolExecutor(12) as ex:
+        nine = list(ex.map(lambda _: ch(port, "SELECT sleep(2)", u, k), range(12)))
+    ok_n = sum(1 for r in nine if r[0])
+    check(ok_n == 8 and all(r == (False, "202") for r in nine if not r[0]),
+          f"[ch] {u}: of 12 queries at once, 8 run and the rest are refused with 202 ({ok_n} ran, {[r for r in nine if not r[0]][:2]})")
+    check(ch(port, "SELECT 1 SETTINGS max_concurrent_queries_for_user = 9", u, k)[0] is False, f"[ch] {u}: the concurrency limit cannot be raised")
     check(ch(port, "SELECT getSetting('max_execution_time')", u, k) == (True, "21600"), f"[ch] {u}: max_execution_time 21600")
     check(ch(port, "SELECT getSetting('max_execution_time')", u, k) == (True, "21600")
           and ch(port, "SELECT 1 SETTINGS max_execution_time=21601", u, k)[0] is False, f"[ch] {u}: max_execution_time cannot be raised above 6 h")

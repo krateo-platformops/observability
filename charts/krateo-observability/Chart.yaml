@@ -723,7 +723,12 @@ type: application
 # that nothing connects as `default` from the network (docs/configuration.md has the query); the way back is --set global.clickhouseDefaultUser.closed=false (a users.d reload).
 # ClickHouse restarts once (two new variables), and THE COLLECTORS MUST BE RESTARTED after the upgrade: they read the new password at start; until then ClickHouse refuses them (516) and
 # their exporters retry for 300 s (no persistent queue). Expect-change class published-passwords (name it with the others). New test: tests/no-published-passwords.py (every chart, every Secret).
-version: 0.1.112
+# 0.1.113: (1) the ClickHouse profile `backup` allows 8 queries at a time for its user (was 2), still constant. While a backup set runs the job polls system.backups and later counts rows, and an
+# hourly and a nightly set can overlap, so two slots were too few. max_execution_time stays 21600 (6 h) and max_memory_usage 2 GiB: the 6 h limit and the backup Job's activeDeadlineSeconds
+# belong together. A BACKUP, sync or ASYNC, still running at 6 h is killed with code 159 (TIMEOUT_EXCEEDED). The server reloads users.d, so ClickHouse is not restarted by this alone; the
+# clickstack-upgrade suite's expect-change class backup-user (0.1.112) already names the `backup` user and profile, now with 8. tests/clickhouse-users-docker.py proves an async BACKUP plus three
+# parallel queries are not refused, that of 12 queries at once 8 run and the rest get code 202, and that the limit cannot be raised.
+version: 0.1.113
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

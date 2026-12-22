@@ -152,7 +152,7 @@ After the upgrade it checks:
                      default, and the HyperDX connection stored in MongoDB holds the new one;
        backup-user   ClickHouse (0.1.112, from any release): the env variable CLICKHOUSE_USER_BACKUP_SHA256 (Secret clickhouse-backup-credentials), the
                      user backup (`@from_env`, profile backup, ONE grants item that is exactly the statement tests/fixtures/clickhouse-users-grants.json
-                     holds for it) and the settings profile backup (6 h, 2 GiB, 4 threads, 2 queries) are added; nothing else changes. The new
+                     holds for it) and the settings profile backup (6 h, 2 GiB, 4 threads, 8 queries) are added; nothing else changes. The new
                      variable rolls ClickHouse once. It adds no startup script, so it is independent of the order of the other names;
        analyst-slo-grants
                      ClickHouse (0.1.112, from a release with analyst): analyst's one grants item gains, at its end, `, SELECT ON
@@ -1511,14 +1511,14 @@ def _strip_published_passwords(old, new):
 
 BK_ENV = "CLICKHOUSE_USER_BACKUP_SHA256"
 BK_SECRET = "clickhouse-backup-credentials"
-BK_PROFILE = {"readonly": 0, "max_execution_time": 21600, "max_threads": 4, "max_concurrent_queries_for_user": 2, "max_memory_usage": 2147483648,
+BK_PROFILE = {"readonly": 0, "max_execution_time": 21600, "max_threads": 4, "max_concurrent_queries_for_user": 8, "max_memory_usage": 2147483648,
               "constraints": {"max_execution_time": {"max": 21600}, "max_threads": {"max": 4}, "max_concurrent_queries_for_user": {"const": True},
                               "max_memory_usage": {"max": 2147483648}}}
 
 
 def _strip_backup_user(old, new):
     """0.1.112 (from any release). ClickHouse gains the user backup, its password variable (Secret clickhouse-backup-credentials, key
-    password_sha256_hex) and its settings profile `backup` (BACKUP_PROFILE: 6 h, 2 GiB, 4 threads, 2 queries); the user is `@from_env`, profile
+    password_sha256_hex) and its settings profile `backup` (BACKUP_PROFILE: 6 h, 2 GiB, 4 threads, 8 queries); the user is `@from_env`, profile
     backup, ONE grants item that is exactly the statement tests/fixtures/clickhouse-users-grants.json holds for it. Nothing else changes. The new
     variable rolls ClickHouse once."""
     problems = []

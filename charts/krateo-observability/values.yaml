@@ -1718,13 +1718,16 @@ clickstack:
               # backup (0.1.112): the profile of the `backup` user. A BACKUP of the audit trail and of showback can take hours on a
               # large table, so max_execution_time is 6 h (21600 s, not raisable) and a long run is not killed at the
               # 8 to 60 s the interactive profiles allow; max_memory_usage 2 GiB (a backup streams parts, it does not hold the
-              # data), 4 threads (the server's CPU limit), 2 queries at a time for the user. readonly is 0 (BACKUP writes to the
-              # destination); the grants are the limit.
+              # data), 4 threads (the server's CPU limit), 8 queries at a time for the user (0.1.113; was 2): while a set runs the
+              # job polls system.backups and later counts rows, and an hourly and a nightly set can overlap. The 6 h limit and the
+              # backup Job's activeDeadlineSeconds belong together: raise or lower one, change the other. A BACKUP over 6 h, sync
+              # or ASYNC, is killed with code 159 (TIMEOUT_EXCEEDED). readonly is 0 (BACKUP writes to the destination); the
+              # grants are the limit.
               backup:
                 readonly: 0
                 max_execution_time: 21600
                 max_threads: 4
-                max_concurrent_queries_for_user: 2
+                max_concurrent_queries_for_user: 8
                 max_memory_usage: 2147483648
                 constraints:
                   max_execution_time:
