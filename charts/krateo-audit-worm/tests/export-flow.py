@@ -1357,7 +1357,8 @@ def main():
     a = ap.parse_args()
     lab, chk = Lab(tz=a.tz, dash=a.dash), Checks()
     try:
-        lab.start()
+        wants = [a.mutant] if a.mutant else [n for n in a.only.split(",") if n] or list(SCENARIOS)
+        lab.start(keyservice=any(n in ("signed", "signdown", "signrefused", "sigcheck", "sigorigin", "check") for n in wants))
         if a.mutant:
             script, fn, scenario = MUTANTS[a.mutant]
             text = (CHART / "files" / script).read_text()

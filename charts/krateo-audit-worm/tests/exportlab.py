@@ -39,6 +39,49 @@ MKEY, HKEY = "audit-manifest", "audit-checkpoint"
 # MinIO upstream no longer publishes images to Docker Hub or quay.io; this is the same server, built by Chainguard (the digest krateo-store-backup's tests use).
 MINIO = "cgr.dev/chainguard/minio@sha256:c20251e189233dc49ed79646784d8ffa01ce5571f9a77754d2a53af0447ab904"
 MC = "cgr.dev/chainguard/minio-client@sha256:42e12600bb3c827e81f6d65edd19d1f627f781963c614061b8b00d4453b02a86"
+# The manifest digest of each tag the chart has used for the AWS CLI image, the same on public.ecr.aws and on Docker Hub (taken from krateo-store-backup's tests, which check it
+# against the registry). A new tag in values.yaml needs its line here, or a run that has to use the mirror stops.
+S3CLI_DIGESTS = {"2.44.2": "sha256:8e55a5c3781f1955396e0192a05385a2f654796a17f77dee5180ea34a7dac315"}
+
+
+def pull_images(images, attempts=6):
+    """Every image of a scenario, pulled ONCE, before anything else, with a limited retry. A refusal stops the run here, naming the image and the registry's own words,
+    not in the middle of a test. An image already present is not pulled. The AWS CLI image is the one with a second source: ONLY for a data-limit refusal the same image is
+    pulled from its Docker Hub mirror and tagged with the chart's name, after both manifests are shown to have the same digest.
+    Which registries limit anonymous pulls, and which images have no second source: public.ecr.aws (the AWS CLI: mirror above); Docker Hub (the ClickHouse server and
+    client image, which is one repository, and the OpenSSL image: no second source); quay.io (the key service image) and cgr.dev (MinIO, mc: pinned by digest): none known."""
+    for img in images:
+        if subprocess.run(["docker", "image", "inspect", img], capture_output=True).returncode == 0:
+            continue
+        err = ""
+        for attempt in range(attempts):
+            r = subprocess.run(["docker", "pull", "-q", img], capture_output=True, text=True)
+            if r.returncode == 0:
+                break
+            err = (r.stderr or "") + (r.stdout or "")
+            if "data limit exceeded" in err.lower() and img == S3CLI:
+                break
+            time.sleep(10 * (attempt + 1))
+        else:
+            raise RuntimeError(f"could not pull {img} in {attempts} tries: {err[-400:]}")
+        if r.returncode == 0:
+            continue
+        if img != S3CLI:
+            raise RuntimeError(f"pulling {img} failed: {err[-400:]}")
+        tag = img.rsplit(":", 1)[1]
+        mirror = "docker.io/amazon/aws-cli:" + tag
+
+        def digest(ref):
+            out = subprocess.run(["docker", "buildx", "imagetools", "inspect", ref, "--format", "{{.Manifest.Digest}}"], capture_output=True, text=True)
+            return out.stdout.strip() if out.returncode == 0 else None
+        d_chart, d_mirror = digest(img) or S3CLI_DIGESTS.get(tag), digest(mirror)
+        print(f"INFO  {img} refused for a data limit; digests: chart image {d_chart}, mirror {d_mirror}", flush=True)
+        if not d_chart or d_chart != d_mirror:
+            raise RuntimeError(f"cannot use the mirror: its digest ({d_mirror}) is not the chart image's ({d_chart})")
+        sh("docker", "pull", "--quiet", mirror)
+        sh("docker", "tag", mirror, img)
+
+
 NS = 1_000_000_000
 DAY_NS = 86400 * NS
 H = 3600 * NS
@@ -137,12 +180,8 @@ class Lab:
         self.read_key, self.read_secret = self.root_key, self.root_secret  # the key the verifier's store container is given
 
     # -- lifecycle ------------------------------------------------------------------------------------------------------------
-    def start(self):
-        for img in (S3CLI, CLIENT, SERVER, MINIO, MC):  # public registries limit anonymous pulls: try again a few times
-            for attempt in range(8):
-                if subprocess.run(["docker", "pull", "-q", img], capture_output=True).returncode == 0:
-                    break
-                time.sleep(15 * (attempt + 1))
+    def start(self, keyservice=False):
+        pull_images([S3CLI, CLIENT, SERVER, MINIO, MC, *([BAO_IMAGE, SSL_IMAGE] if keyservice else [])])
         sh("docker", "network", "create", self.net)
         self.created.append(("network", self.net))
         sh("docker", "run", "-d", "--name", self.s3, "--network", self.net, "-p", "127.0.0.1::9000", "--tmpfs", "/data",
@@ -188,11 +227,7 @@ class Lab:
         that one on kind). The token file the pod mounts is written by set_token()."""
         if self.bao_name:
             return
-        for img in (BAO_IMAGE, SSL_IMAGE):
-            for attempt in range(8):
-                if subprocess.run(["docker", "pull", "-q", img], capture_output=True).returncode == 0:
-                    break
-                time.sleep(15 * (attempt + 1))
+        pull_images([BAO_IMAGE, SSL_IMAGE])  # already there when the scenario was started with keyservice=True
         tag = uuid.uuid4().hex[:6]
         self.bao_name, self.bao_root = f"ax-bao-{tag}", "root-" + secrets.token_hex(8)
         sh("docker", "run", "-d", "--name", self.bao_name, "--network", self.net, "--cap-add", "IPC_LOCK", "-e", f"BAO_DEV_ROOT_TOKEN_ID={self.bao_root}",
