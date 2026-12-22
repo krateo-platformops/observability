@@ -17,7 +17,8 @@ ClickHouse (the version the chart family pins):
   6. (otel-collector-deployment 0.3.33) the Krateo build's own collector, the one image the docker login test cannot feed (it has only the
      receivers k8sobjects and k8s_cluster), installed beside it with the same generated Secret: it writes rows read by the k8s_cluster receiver
      into otel_metrics_gauge, and after the Secret's password is changed (a password ClickHouse does not hold) its pod rolls by the fingerprint and
-     the new pod's log holds ClickHouse's refusal of its login. The wrong-password control of the login test, here on a real cluster.
+     the new pod's log holds ClickHouse's refusal of its login. An Event quoting a URL with userinfo and token= arrives masked and its secret is in
+     no row (0.3.33). The wrong-password control of the login test, here on a real cluster.
   5. (0.1.57) the pod template carries checksum/clickhouse-credentials, the fingerprint of the Secret's password: a second
      reconcile with the same Secret changes nothing, a changed password changes it and rolls the Deployment.
 CONTROL, so a pass is not a namespace that enforces nothing: the chart installed with its defaults
@@ -244,6 +245,29 @@ def main():
         check(more > rows, f"{DEPL}: and they keep coming ({rows} -> {more})")
         dlogs = kc("logs", "-l", f"app.kubernetes.io/instance={DEPL}", "--tail=400", check=False)
         check("Authentication failed" not in dlogs and "code: 516" not in dlogs, f"{DEPL}: no authentication failure in its log with the right password")
+
+        # The masking (0.3.33) on the real image: an Event whose message quotes a URL with userinfo and a credential-named query parameter, as a failed pull or a
+        # webhook call does. The k8sobjects receiver watches events; the row must hold the URL with both values replaced and the generated secret in NO row.
+        mark, leak = "mask-" + secrets.token_hex(4), "pw" + secrets.token_hex(8)
+        kc("create", "-f", "-", input=json.dumps({
+            "apiVersion": "v1", "kind": "Event", "metadata": {"name": mark, "namespace": NS},
+            "involvedObject": {"kind": "Pod", "name": mark, "namespace": NS}, "reason": "MaskTest", "type": "Warning",
+            "message": f"{mark}: Get \"https://user:{leak}@masked.example/path?token={leak}&a=1\": dial tcp: lookup masked.example: no such host"}))
+        want = "https://<REDACTED>@masked.example/path?token=<REDACTED>&a=1"
+        got = 0
+        for _ in range(40):
+            try:
+                got = int(ch(f"SELECT count() FROM default.otel_logs WHERE position(Body, '{mark}') > 0 AND position(Body, '{want}') > 0"))
+            except SystemExit:
+                got = 0
+            if got:
+                break
+            time.sleep(3)
+        check(got >= 1, f"{DEPL}: the Event that quotes a URL with userinfo and token= arrives in otel_logs with both values masked ({got} row)")
+        seen = int(ch(f"SELECT count() FROM default.otel_logs WHERE position(Body, '{mark}') > 0"))
+        leaked = int(ch(f"SELECT count() FROM default.otel_logs WHERE position(Body, '{leak}') > 0 OR position(toString(LogAttributes), '{leak}') > 0 "
+                        f"OR position(toString(ResourceAttributes), '{leak}') > 0"))
+        check(seen >= 1 and leaked == 0, f"{DEPL}: the generated secret is in no otel_logs row ({seen} row(s) carry the Event, {leaked} carry the secret)")
 
         # 0.1.57: the pod template carries a fingerprint of the Secret behind the login, so a changed password rolls the pods. Last, because
         # the new password is one ClickHouse does not hold and the pod will not be well after it.
