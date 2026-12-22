@@ -92,6 +92,9 @@ def showback_create(srv, version="0.13.3"):
     srv.ok(f"GRANT SELECT ON showback.* TO {PROBE_USER}")
 
 
+FINGERPRINT = ("SELECT toUInt8(position(create_table_query, 'dictGet') > 0) FROM system.tables WHERE database = 'showback' AND name = 'mv_usage_to_showback'")
+
+
 def has_dictionary(srv):
     return srv.ok("SELECT count() FROM system.tables WHERE database = 'showback' AND name = 'price_dict'") == "1"
 
@@ -415,13 +418,15 @@ try:
     ok(rc == 0 and "pl-chart" in prices and "pl-old" in prices, "CONTROL restoring INTO a showback that has its own price: two prices are valid together (the reason step 6 drops first)", prices)
     lab.sh("docker", "rm", "-f", "-v", INTO.name)
     # ---- 6, the versions: a backup of showback 0.13.3 restored under a fresh 0.15.0 and then started as 0.15.0 (the real upgrade), and a backup of 0.15.0 without exceptTables
-    def scenario(label, fresh_version, url, expect, start_version, dictionary):
+    def scenario(label, fresh_version, url, expect, start_version, dictionary, fp_restored):
         X = Srv()
         showback_create(X, fresh_version)
         X.ok("INSERT INTO showback.price_list (price_list_id, blueprint, metric, class, unit, unit_price, currency, valid_from) VALUES ('pl-chart', 'bp', 'cpu', '', 'core-h', 0.10, 'EUR', toDateTime('2020-01-01'))")
         done, o = restore_showback(X, url)
         ok(done and sb_state(X) == expect, f"{label}: restored whole into a fresh {fresh_version}: every table and the total cost as in the backup", (done, o, sb_state(X), expect))
+        ok(X.ok(FINGERPRINT) == str(fp_restored), f"{label}: the version fingerprint on the restored database, before showback starts: the rating view {'still' if fp_restored else 'no longer'} looks prices up in a dictionary", X.ok(FINGERPRINT))
         showback_start(X, start_version)
+        ok(X.ok(FINGERPRINT) == ("1" if start_version == "0.13.3" else "0"), f"{label}: and after the start of {start_version} it matches that version", X.ok(FINGERPRINT))
         ok(sb_state(X) == expect, f"{label}: after showback {start_version} started on it (its migration ran): counts and total cost still as in the backup", (sb_state(X), expect))
         ok(has_dictionary(X) == dictionary, f"{label}: the price dictionary {'exists' if dictionary else 'does not exist'} after the start", has_dictionary(X))
         X.ok("INSERT INTO showback.usage_records (record_id, org, tenant, blueprint, resource_id, metric, quantity, unit, window_start, window_end, tags, source) "
@@ -429,9 +434,9 @@ try:
         got = X.ok("SELECT concat(toString(cost), ' ', price_list_id) FROM showback.showback_records WHERE record_id = 'rnew'")
         ok(got == "0.5 pl-old", f"{label}: a new usage row is rated with the restored price (2 x 0.25)", got)
         return X
-    X = scenario("0.13.3 backup, started as 0.13.3", "0.13.3", U["billing"], sb_old, "0.13.3", True)
+    X = scenario("0.13.3 backup, started as 0.13.3", "0.13.3", S("billing"), sb_old, "0.13.3", True, 1)
     lab.sh("docker", "rm", "-f", "-v", X.name)
-    X = scenario("0.13.3 backup, started as 0.15.0", "0.15.0", S("billing"), sb_old, "0.15.0", False)
+    X = scenario("0.13.3 backup, started as 0.15.0", "0.15.0", S("billing"), sb_old, "0.15.0", False, 1)
     back = showback_start(X, "0.13.3", wait=60, must=False)
     print(f"INFO  showback 0.13.3 started on the database that 0.15.0 migrated: ready={back} (the recipe says: the started version must be at least as new as the one that wrote the backup)", flush=True)
     lab.sh("docker", "rm", "-f", "-v", X.name)
@@ -444,7 +449,7 @@ try:
     rc, outs, ln = L.run(docs15, "billing15")
     ok(rc == 0 and ln and ln["result"] == "success", "a showback 0.15.0 database is backed up without exceptTables (no credential in any definition)", (rc, ln))
     sb_old15 = sb_state(old)
-    X = scenario("0.15.0 backup, started as 0.15.0", "0.15.0", "S3('%s/%s/pre/billing15/%s/%s', '%s', '%s')" % (L.endpoint, lab.BUCKET, *newest("billing15"), ro_key, ro_secret), sb_old15, "0.15.0", False)
+    X = scenario("0.15.0 backup, started as 0.15.0", "0.15.0", "S3('%s/%s/pre/billing15/%s/%s', '%s', '%s')" % (L.endpoint, lab.BUCKET, *newest("billing15"), ro_key, ro_secret), sb_old15, "0.15.0", False, 0)
     lab.sh("docker", "rm", "-f", "-v", X.name)
     # Keeper paths: a Replicated showback database drops and restores with its path
     rw_key, rw_secret, _ = L.make_user("rw", ["s3:ListBucket", "s3:GetBucketLocation", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"])
