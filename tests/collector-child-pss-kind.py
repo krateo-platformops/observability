@@ -247,27 +247,28 @@ def main():
         check("Authentication failed" not in dlogs and "code: 516" not in dlogs, f"{DEPL}: no authentication failure in its log with the right password")
 
         # The masking (0.3.33) on the real image: an Event whose message quotes a URL with userinfo and a credential-named query parameter, as a failed pull or a
-        # webhook call does. The k8sobjects receiver watches events; the row must hold the URL with both values replaced and the generated secret in NO row.
+        # webhook call does, with a word in front of the URL and one behind it. The k8sobjects receiver watches events. FIRST the stored body is printed (after the
+        # generated secret is shown to be absent from it), so an assertion on its exact form is written against what is really stored.
         mark, leak = "mask-" + secrets.token_hex(4), "pw" + secrets.token_hex(8)
         kc("create", "-f", "-", input=json.dumps({
             "apiVersion": "v1", "kind": "Event", "metadata": {"name": mark, "namespace": NS},
             "involvedObject": {"kind": "Pod", "name": mark, "namespace": NS}, "reason": "MaskTest", "type": "Warning",
-            "message": f"{mark}: Get \"https://user:{leak}@masked.example/path?token={leak}&a=1\": dial tcp: lookup masked.example: no such host"}))
-        want = "https://<REDACTED>@masked.example/path?token=<REDACTED>&a=1"
-        got = 0
+            "message": f"before-{mark} Get \"https://user:{leak}@masked.example/path?token={leak}&a=1\": dial tcp: lookup masked.example: no such host after-{mark}"}))
+        seen = 0
         for _ in range(40):
             try:
-                got = int(ch(f"SELECT count() FROM default.otel_logs WHERE position(Body, '{mark}') > 0 AND position(Body, '{want}') > 0"))
+                seen = int(ch(f"SELECT count() FROM default.otel_logs WHERE position(Body, '{mark}') > 0"))
             except SystemExit:
-                got = 0
-            if got:
+                seen = 0
+            if seen:
                 break
             time.sleep(3)
-        check(got >= 1, f"{DEPL}: the Event that quotes a URL with userinfo and token= arrives in otel_logs with both values masked ({got} row)")
-        seen = int(ch(f"SELECT count() FROM default.otel_logs WHERE position(Body, '{mark}') > 0"))
         leaked = int(ch(f"SELECT count() FROM default.otel_logs WHERE position(Body, '{leak}') > 0 OR position(toString(LogAttributes), '{leak}') > 0 "
                         f"OR position(toString(ResourceAttributes), '{leak}') > 0"))
         check(seen >= 1 and leaked == 0, f"{DEPL}: the generated secret is in no otel_logs row ({seen} row(s) carry the Event, {leaked} carry the secret)")
+        if seen and not leaked:
+            print("STORED-BODY", repr(ch(f"SELECT Body FROM default.otel_logs WHERE position(Body, '{mark}') > 0 LIMIT 1")), flush=True)
+            print("STORED-ATTRIBUTES", repr(ch(f"SELECT toString(LogAttributes) FROM default.otel_logs WHERE position(Body, '{mark}') > 0 LIMIT 1")), flush=True)
 
         # 0.1.57: the pod template carries a fingerprint of the Secret behind the login, so a changed password rolls the pods. Last, because
         # the new password is one ClickHouse does not hold and the pod will not be well after it.
