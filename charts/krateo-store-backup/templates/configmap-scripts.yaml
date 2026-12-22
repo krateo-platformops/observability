@@ -223,6 +223,10 @@ data:
     ended=$(now_epoch)
     if [ "$status" != "BACKUP_CREATED" ]; then
       err=$(CHQ -q "SELECT error FROM system.backups WHERE id = '$BACKUP_ID'" 2>/dev/null)
+      # The user's profile may carry its own max_execution_time, which stops an async backup too (code 159): say so, not "failed".
+      case "$err" in
+        *TIMEOUT_EXCEEDED*|*"Code: 159"*) fail backup_timeout "the ClickHouse user's profile (max_execution_time) stopped the backup: status $status: $err" ;;
+      esac
       fail backup_failed "status $status: $err"
     fi
     bytes=$(CHQ -q "SELECT total_size FROM system.backups WHERE id = '$BACKUP_ID'" 2>/dev/null) || bytes=0

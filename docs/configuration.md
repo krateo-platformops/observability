@@ -1188,7 +1188,7 @@ reference: [the chart's README](../charts/krateo-store-backup/README.md).
   (`existingSecret`, or `externalSecret` rendered at `external-secrets.io/v1`: `storeRef{name,kind}`, `accessKeyId.remoteRef{key,property}`, `secretAccessKey.remoteRef{key,property}`), `clickhouse` (`host`, `port`, `user`, `credentialsSecret`), `sets` (a list: `name`, `databases` and/or `tables`,
   `schedule`, `mode` `full` or `incremental`, `fullEvery`, `retentionDays`, `maxAge`, `suspend`, and optional `s3` and
   `credentials`), `alerting` (`enabled`, `maxAge`, `failedWindow`) and `networkPolicy`.
-- **Limits and counts.** `backupTimeoutSeconds` (chart or set; by default `activeDeadlineSeconds` minus 1800) cancels a backup that does not finish and logs reason `backup_timeout`; `alerting.logRetention` (default 7d) is the log table's TTL, and a `maxAge` that is not shorter than it is refused; `counts.maxSeconds`, `counts.maxMemoryBytes` and `counts.finalMaxRows` (a set: `finalCountMaxRows`, `dayColumns`) bound the row counts in `metadata.json`, which also carry the engine, whether the table merges rows away or has a row TTL, and `count() FINAL` for the merging engines.
+- **Limits and counts.** `backupTimeoutSeconds` (chart or set; by default `activeDeadlineSeconds` minus 1800) cancels a backup that does not finish and logs reason `backup_timeout` (as does a `max_execution_time` of the ClickHouse user's profile, code 159, with the profile named in the detail); `alerting.logRetention` (default 7d) is the log table's TTL, and a `maxAge` that is not shorter than it is refused; `counts.maxSeconds`, `counts.maxMemoryBytes` and `counts.finalMaxRows` (a set: `finalCountMaxRows`, `dayColumns`) bound the row counts in `metadata.json`, which also carry the engine, whether the table merges rows away or has a row TTL, and `count() FINAL` for the merging engines.
 - **One CronJob per set**, `concurrencyPolicy: Forbid`, three containers: plan, backup, finalize. An incremental's base is the
   latest FULL only; a chain is one full and its incrementals. Objects are `<prefix>/<set>/<chain>/<backup>/`, with a
   `metadata.json` written beside each good backup (set, chain, id, kind, times, ClickHouse version, size, and per table
@@ -1196,6 +1196,7 @@ reference: [the chart's README](../charts/krateo-store-backup/README.md).
   `metadata.json` exists.
 - **Counts for a restore check.** `exact: true` means the table was not written during the backup and a restore holds exactly
   `rows_after`; `exact: false` means a restore holds a number from `rows_before` to `rows_after`, inclusive, for a table only appended to.
+- **Retention** is a recovery window (35 days in the examples), not the data's own retention: a backup is a full copy, so a row removed by its TTL after N days can live N + M days (M the backups' retention) plus one chain; long-term evidence belongs in a separate write-once export.
 - **Pruning** deletes whole chains only, when the chain's newest backup is older than `retentionDays`, never the newest complete
   chain; a delete the store refuses is logged and does not fail the run.
 - **The run line**, one per run: `{"event":"krateo.backup.run","set","result","reason","kind","backup_id","rows","bytes","duration_seconds"}`.

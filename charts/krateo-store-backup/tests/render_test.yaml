@@ -138,7 +138,7 @@ tests:
           databases: [d]
           schedule: "0 1 * * *"
           retentionDays: 30
-          s3: {endpoint: "https://elsewhere.example", bucket: ob, prefix: x, pathStyle: false}
+          s3: {endpoint: "https://elsewhere.example", bucket: obk, prefix: x, pathStyle: false}
           credentials: {existingSecret: {name: other-keys, accessKeyIdKey: id, secretAccessKeyKey: sec}}
     template: cronjob.yaml
     asserts:
@@ -147,7 +147,7 @@ tests:
           content: {name: S3_ENDPOINT, value: "https://elsewhere.example"}
       - contains:
           path: spec.jobTemplate.spec.template.spec.initContainers[0].env
-          content: {name: S3_BUCKET, value: ob}
+          content: {name: S3_BUCKET, value: obk}
       - contains:
           path: spec.jobTemplate.spec.template.spec.initContainers[0].env
           content: {name: S3_PATH_STYLE, value: "false"}
@@ -354,6 +354,17 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: neither databases nor tables
+  - it: refuses a virtual-hosted-style set whose bucket is not a DNS label
+    set:
+      s3: {endpoint: "https://s3.example.net", bucket: my.dotted.bucket, pathStyle: false}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets: [{name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: must be a DNS label
   - it: refuses a set without retentionDays
     set:
       s3: {endpoint: "http://store.example:9000", bucket: bk}

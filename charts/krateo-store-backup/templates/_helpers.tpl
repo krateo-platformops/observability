@@ -70,6 +70,9 @@ conditional and no nested `required` (a custom resource built from it is sparse)
 {{- if not $bucket -}}
 {{- fail (printf "krateo-store-backup: set %q has no bucket (s3.bucket, or the set's own s3.bucket)" $name) -}}
 {{- end -}}
+{{- if and (not $pathStyle) (not (regexMatch "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$" (toString $bucket))) -}}
+{{- fail (printf "krateo-store-backup: set %q: with pathStyle false the bucket %q must be a DNS label (lowercase letters, digits and '-', 3 to 63 characters, no dot): the AWS CLI falls back to path style for any other name while ClickHouse keeps the bucket in the host name, so the two would address different objects" $name $bucket) -}}
+{{- end -}}
 {{- $deadline := int $root.Values.activeDeadlineSeconds -}}
 {{- $bt := int ($set.backupTimeoutSeconds | default $root.Values.backupTimeoutSeconds) -}}
 {{- if eq $bt 0 -}}{{- $bt = sub $deadline 1800 | int -}}{{- end -}}

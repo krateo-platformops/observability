@@ -35,7 +35,7 @@ s3:                       # the object store; every key may be overridden per se
   bucket: ""
   prefix: ""              # objects are <prefix>/<set>/<chain>/<backup>/
   region: ""              # only for a store that wants one in the request signature
-  pathStyle: true         # <endpoint>/<bucket>/<key>; false = <bucket>.<host>/<key>
+  pathStyle: true         # <endpoint>/<bucket>/<key>; false = <bucket>.<host>/<key> (bucket must be a DNS label)
 credentials:              # the key pair: never inline
   existingSecret: {name: "", accessKeyIdKey: accessKeyId, secretAccessKeyKey: secretAccessKey}
   externalSecret:         # a Secret <fullname>-s3 (external-secrets.io/v1); property is left out when empty
@@ -68,7 +68,7 @@ sets:
     schedule: "0 * * * *"
     mode: incremental         # full (default): every run is a full backup
     fullEvery: 7d             # incremental: a full when the latest full is older than this (m, h or d)
-    retentionDays: 730        # required
+    retentionDays: 35         # required; a recovery window, see "How long to keep backups"
     maxAge: 2h                # the stale alert's age; default alerting.maxAge
     suspend: false
     s3: {bucket: other, prefix: other}                          # any subset of the s3 block
@@ -79,6 +79,16 @@ The refusals are guards in the templates (the schema holds no conditional and no
 built from it is sparse): a set with neither databases nor tables, without a schedule or `retentionDays`, a name used
 twice, a set with no endpoint, bucket or credentials, an ExternalSecret without its store and remote keys, and the
 NetworkPolicy enabled with sets but without `networkPolicy.clickhousePeers` and `networkPolicy.egress` (it would block every backup).
+
+## Address style
+
+`pathStyle: true` (the default) addresses an object as `<endpoint>/<bucket>/<key>` and suits MinIO and most self-hosted stores. A
+virtual-hosted-style store (`<bucket>.<host>/<key>`) needs `pathStyle: false`, per chart or per set. Two programs address the
+store, and the chart gives both the same style: ClickHouse is given the URL (`<scheme>://<bucket>.<host>/<key>`), and the AWS CLI
+is configured with `addressing_style = virtual`. They could still disagree on one thing: the CLI falls back to path style for a
+bucket name that is not a DNS label (a dot, an upper-case letter, an underscore, under three characters), while ClickHouse
+keeps the bucket in the host name. The render therefore **refuses `pathStyle: false` with such a bucket**. Tested without a
+cluster in `tests/pathstyle-render.py`: for each style the URL ClickHouse is given is the request line the CLI sends.
 
 ## Object layout, chains and what makes a backup good
 
@@ -167,9 +177,14 @@ One JSON line on stdout per run, which the node collector ships to `otel_logs`:
 ```
 
 `result` is `success` or `failed`. `reason` is empty on success and on failure one of `store_unreachable`,
-`store_credentials`, `clickhouse_unreachable`, `backup_failed`, `metadata_failed`. `rows` and `bytes` are 0 on a failure.
+`store_credentials`, `clickhouse_unreachable`, `backup_failed`, `backup_timeout`, `metadata_failed`. `rows` and `bytes` are 0 on a failure.
 
 ## Time limit
+
+Two limits can stop a backup. The chart's own, below, logs `backup_timeout`. The ClickHouse user's profile may carry a
+`max_execution_time` too, and the server stops even an `async` backup with it (code 159, `TIMEOUT_EXCEEDED`); that also logs
+`backup_timeout`, and the detail of the failed line says that the user's profile stopped it, so the fix is the profile and not the
+store. The platform's `backup` profile allows 6 hours.
 
 The backup stage has its own limit, `backupTimeoutSeconds` (chart level, or per set; by default `activeDeadlineSeconds` minus 1800).
 The server's S3 client retries a store it cannot reach, or whose certificate it does not trust, for a very long time: such a
@@ -183,6 +198,16 @@ finalize stage still ends at the deadline with no line.
 
 `clickhouse.host` may be a headless service that answers with every replica, while `system.backups` is per server. The backup
 stage resolves the name once, at its start, and uses that one address for every call of the run.
+
+## How long to keep backups
+
+Keep backups for a **short recovery window** (35 days in the examples), not as long as the data. A backup is a full copy of the
+table, so a row deleted from the table by its row TTL after N days is still in every backup taken before that, for as long as the
+backup is kept (M days): a row can live up to **N + M days, plus one chain** (the chain is pruned whole, when its newest backup
+is older than `retentionDays`). A long `retentionDays`, or a bucket lock for as long as the data's own retention, therefore does not
+shorten anything, it lengthens how long data that should be gone can still be read. Long-term evidence belongs in a separate
+write-once export of the rows themselves, not in backups. Choose `retentionDays` for the longest time back you would restore to
+(plus `fullEvery`, because a chain is only pruned whole), and lock a bucket, if at all, for that time.
 
 ## One destination per set
 
@@ -395,6 +420,14 @@ the server does not trust shows up there, as a backup that stays in `CREATING_BA
 
 The stale alert looks back `maxAge` in `otel_logs`. A `maxAge` that is not shorter than `alerting.logRetention` (default 7d, keep it
 equal to the real table TTL) would fire for ever on a healthy set, so the render refuses it for every set that is not suspended.
+
+## Keys an installation through the platform's installer cannot set
+
+The installer's schema for this chart leaves some keys out, so a custom resource cannot carry them and they keep the chart's
+default: `image` (and so `image.pullPolicy`), `podSecurityContext`, `containerSecurityContext`, `nameOverride`, `fullnameOverride`,
+`successfulJobsHistoryLimit`, `failedJobsHistoryLimit`, `concurrencyPolicy`, `pollSeconds`, a set's own `credentials` (every set
+uses the chart-level credentials; the set's own `s3` block is available), and `matchExpressions` in the network peers (use
+`matchLabels`). They are values of the chart when it is installed with Helm directly.
 
 ## Not covered by this release
 

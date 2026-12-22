@@ -42,6 +42,14 @@ def grant_statement(user=None, databases=(), tables=()):
 
 BUCKET = "backups"
 
+# The profile of the platform's `backup` user (krateo-observability values, users.backup and profiles.backup): the tests run as a
+# user with exactly this profile and its constraints, so a clash with it shows up in CI and not on a cluster at night.
+BACKUP_PROFILE = {
+    "readonly": 0, "max_execution_time": 21600, "max_threads": 4, "max_concurrent_queries_for_user": 8, "max_memory_usage": 2147483648,
+    "constraints": {"max_execution_time": {"max": 21600}, "max_threads": {"max": 4}, "max_concurrent_queries_for_user": {"const": True},
+                    "max_memory_usage": {"max": 2147483648}},
+}
+
 
 # One-node Keeper inside the server and the macros a Replicated database needs: what a single-replica test server needs.
 KEEPER_XML = """<clickhouse>
@@ -69,6 +77,32 @@ def sh(*a, check=True, input=None, **k):
     return r
 
 
+def ensure_s3cli():
+    """Pull the chart's AWS CLI image. The registry it comes from (public.ecr.aws) refuses an anonymous client over a data limit
+    ("Data limit exceeded"), which CI runners sometimes hit. ONLY for that refusal the same image is pulled from its mirror on
+    Docker Hub and tagged with the chart's name, after both manifests are shown to have the same digest. Any other error fails.
+    One attempt each: no retry loop. The chart still renders the public.ecr.aws name."""
+    if sh("docker", "image", "inspect", S3CLI, check=False).returncode == 0:
+        return
+    r = sh("docker", "pull", "--quiet", S3CLI, check=False)
+    if r.returncode == 0:
+        return
+    err = (r.stderr or "") + (r.stdout or "")
+    if "data limit exceeded" not in err.lower():
+        raise RuntimeError(f"pulling {S3CLI} failed, and not for a data limit: {err[-400:]}")
+    mirror = "docker.io/amazon/aws-cli:" + S3CLI.rsplit(":", 1)[1]
+
+    def digest(ref):
+        out = sh("docker", "buildx", "imagetools", "inspect", ref, "--format", "{{.Manifest.Digest}}", check=False)
+        return out.stdout.strip() if out.returncode == 0 else None
+    d_chart, d_mirror = digest(S3CLI), digest(mirror)
+    print(f"INFO  {S3CLI} refused for a data limit; digests: chart image {d_chart}, mirror {d_mirror}", flush=True)
+    if not d_chart or d_chart != d_mirror:
+        raise RuntimeError(f"cannot use the mirror: its digest ({d_mirror}) is not the chart image's ({d_chart})")
+    sh("docker", "pull", "--quiet", mirror)
+    sh("docker", "tag", mirror, S3CLI)
+
+
 class Checks:
     def __init__(self):
         self.fails = 0
@@ -83,7 +117,7 @@ class Checks:
 
 
 class Lab:
-    def __init__(self, databases=("appdb",), tables=(), user="backup_user", store=True, replicated=False):
+    def __init__(self, databases=("appdb",), tables=(), user="backup_user", store=True, replicated=False, profile=None):
         tag = uuid.uuid4().hex[:8]
         self.net, self.srv, self.s3 = f"sb-{tag}", f"sb-ch-{tag}", f"sb-s3-{tag}"
         self.root_key, self.root_secret = "r" + secrets.token_hex(6), secrets.token_urlsafe(24)
@@ -91,6 +125,7 @@ class Lab:
         self.user, self.user_pw = user, secrets.token_hex(12)
         self.databases, self.tables, self.store = list(databases), list(tables), store
         self.replicated, self.bucket = replicated, BUCKET
+        self.profile = {**BACKUP_PROFILE, **(profile or {})}
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="sb-lab-"))
         self.tmp.chmod(0o755)
         self.created = []
@@ -99,6 +134,7 @@ class Lab:
 
     # -- lifecycle ---------------------------------------------------------------------------------------------------
     def start(self, grants=True):
+        ensure_s3cli()
         sh("docker", "network", "create", self.net)
         self.created.append(("network", self.net))
         if self.store:
@@ -108,7 +144,8 @@ class Lab:
         # The backup user is defined the way krateo-observability defines its users: in users.d, with ONE grants item.
         import hashlib
         usersd = self.tmp / "users.yaml"
-        usersd.write_text(yaml.safe_dump({"users": {self.user: {"password_sha256_hex": hashlib.sha256(self.user_pw.encode()).hexdigest(), "profile": "default",
+        usersd.write_text(yaml.safe_dump({"profiles": {"backup_profile": self.profile},
+                                          "users": {self.user: {"password_sha256_hex": hashlib.sha256(self.user_pw.encode()).hexdigest(), "profile": "backup_profile",
                           "grants": [{"query": grant_statement(None, self.databases, self.tables)}] if grants else []}}}))
         usersd.chmod(0o644)
         extra = []
@@ -141,6 +178,8 @@ class Lab:
                 sh("docker", "rm", "-f", "-v", name, check=False)
             else:
                 sh("docker", "network", "rm", name, check=False)
+        if self.tmp.exists():
+            sh("docker", "run", "--rm", "-v", f"{self.tmp}:/host", "--entrypoint", "sh", CLIENT, "-c", "rm -rf /host/work-* 2>/dev/null; true", check=False)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     # -- ClickHouse and the store ------------------------------------------------------------------------------------
@@ -233,18 +272,17 @@ class Lab:
         (the secrets test records every argument vector of clickhouse-client and aws with them)."""
         cj = next(d for d in docs if d["kind"] == "CronJob" and d["metadata"]["labels"].get("krateo.io/backup-set") == set_name)
         cm = next(d for d in docs if d["kind"] == "ConfigMap")
-        sd = self.tmp / "scripts"
-        shutil.rmtree(sd, ignore_errors=True)
+        tag = uuid.uuid4().hex[:6]
+        sd = self.tmp / f"scripts-{tag}"
         sd.mkdir()
         for n, body in cm["data"].items():
             (sd / n).write_text(body)
         sd.chmod(0o755)
         for f in sd.iterdir():
             f.chmod(0o644)
-        work = self.tmp / "work"
-        if work.exists():
-            # The stages run as another user (65534): on Linux the files they leave are not ours to delete, so root removes them.
-            sh("docker", "run", "--rm", "-v", f"{self.tmp}:/host", "--entrypoint", "rm", CLIENT, "-rf", "/host/work")
+        # One work directory per call (two sets may run at once). The stages run as another user (65534): on Linux the files they
+        # leave are not ours to delete, so the lab's teardown removes the directories as root.
+        work = self.tmp / f"work-{tag}"
         work.mkdir()
         work.chmod(0o777)
         pod = cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]
@@ -252,7 +290,7 @@ class Lab:
                       "chcreds": {"username": self.user, "password": ch_pw or self.user_pw}}
         outs, rc = [], 0
         for c in pod["initContainers"] + pod["containers"]:
-            envf = self.tmp / f"{c['name']}.env"
+            envf = self.tmp / f"{tag}-{c['name']}.env"
             lines = []
             for e in c["env"]:
                 if "value" in e:
