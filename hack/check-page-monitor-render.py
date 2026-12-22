@@ -42,11 +42,11 @@ def merge(a, b):
     return out
 
 
-def helm(values=None, base=OK):
+def helm(values=None, base=OK, release="pm"):
     vals = merge(base, values or {}) if base is not None else (values or {})
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
         yaml.safe_dump(vals, f)
-    r = subprocess.run(["helm", "template", "pm", str(CHART), "-f", f.name], capture_output=True, text=True)
+    r = subprocess.run(["helm", "template", release, str(CHART), "-f", f.name], capture_output=True, text=True)
     pathlib.Path(f.name).unlink()
     docs = [d for d in yaml.safe_load_all(r.stdout) if d] if r.returncode == 0 else []
     return r.returncode, docs, r.stderr
@@ -205,6 +205,27 @@ check("alerting.enabled renders one Alert: no fully ready round in 3 intervals",
       and al[0]["spec"]["thresholdType"] == "below" and al[0]["spec"]["threshold"] == 1
       and "INTERVAL 900 SECOND" in al[0]["spec"]["where"] and "krateo.page.monitor.round" in al[0]["spec"]["where"]
       and "JSONExtractUInt(Body, 'ready') = JSONExtractUInt(Body, 'pages')" in al[0]["spec"]["where"], err[-300:] or str(al))
+
+# The service name the alert looks for must be what the pod's annotation gives the collector: its k8sattributes takes service.name
+# from the label app.kubernetes.io/instance BEFORE app.kubernetes.io/name, and through core-provider the instance is
+# "<chart>-<8 characters>", so the annotation (applied after the labels) is what makes the two agree. Release name and nameOverride vary.
+ANN = "resource.opentelemetry.io/service.name"
+for label, vals, rel, want in (("default", {}, "pm", "krateo-page-monitor"),
+                               ("nameOverride", {"nameOverride": "pagemon"}, "pm", "pagemon"),
+                               ("a release name with an ending", {}, "krateo-page-monitor-a1b2c3d4", "krateo-page-monitor")):
+    rc, docs, err = helm(dict(vals, alerting={"enabled": True}), release=rel)
+    dep = kind(docs, "Deployment")[0] if rc == 0 else {}
+    al = kind(docs, "Alert")
+    ann = dep.get("spec", {}).get("template", {}).get("metadata", {}).get("annotations", {}).get(ANN)
+    check(f"{label}: the pod annotation {ANN} is {want!r} and the Alert's where names it", rc == 0 and ann == want and len(al) == 1
+          and f"ServiceName IN ('{want}'," in al[0]["spec"]["where"], f"{ann!r} {err[-200:]}")
+rc, docs, err = helm({"podAnnotations": {ANN: "mine"}})
+check("podAnnotations may override the service name annotation", rc == 0
+      and kind(docs, "Deployment")[0]["spec"]["template"]["metadata"]["annotations"].get(ANN) == "mine", err[-200:])
+rc, docs, err = helm({"alerting": {"enabled": True}})
+al = kind(docs, "Alert")
+check("the Alert's interval is 15 minutes and `below 1` (HyperDX evaluates once per full interval; below is value < threshold)",
+      rc == 0 and al[0]["spec"]["interval"] == "15m" and al[0]["spec"]["thresholdType"] == "below" and al[0]["spec"]["threshold"] == 1, err[-200:])
 
 # ---- the chart's own files --------------------------------------------------------------------------------------------
 
