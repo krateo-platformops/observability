@@ -9,6 +9,7 @@ charts:
   - krateo-audit-worm
   - krateo-llm-usage-writer
   - krateo-observability
+  - krateo-page-monitor
   - krateo-portal-rollup
   - krateo-slo-rollup
   - krateo-sse-proxy
