@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """krateo-page-monitor: an openly declared monitoring user that opens portal pages with a real browser.
 
-It speaks the W3C WebDriver protocol over HTTP to the browser's driver on localhost and uses the Python
+It speaks the W3C WebDriver protocol over HTTP to the browser's driver (chromedriver itself, no Selenium Grid) on localhost and uses the Python
 standard library only. What it does, in order:
 
   * keeps ONE browser session open and reuses it until it ends (one sign-in per session, not per round);
@@ -159,12 +159,15 @@ class Driver:
             return False
         return isinstance(val, dict) and bool(val.get("ready"))
 
-    def start(self, chrome_args, suffix):
+    def start(self, chrome_args, suffix, binary=""):
+        opts = {"args": chrome_args}
+        if binary:
+            opts["binary"] = binary
         caps = {"capabilities": {"alwaysMatch": {
             "browserName": "chrome",
             "pageLoadStrategy": "normal",
             "unhandledPromptBehavior": "dismiss",
-            "goog:chromeOptions": {"args": chrome_args},
+            "goog:chromeOptions": opts,
         }}}
         val = self.call("POST", "/session", caps, timeout=120)
         self.sid = val["sessionId"]
@@ -498,7 +501,7 @@ class Monitor:
         for attempt in (1, 2):
             try:
                 if not self.drv.sid:
-                    self.drv.start(self.cfg["chromeArgs"], self.cfg["userAgentSuffix"])
+                    self.drv.start(self.cfg["chromeArgs"], self.cfg["userAgentSuffix"], self.cfg.get("chromeBinary", ""))
                 return self.visit_once(page)
             except WDError as e:
                 if e.code in SESSION_LOST and attempt == 1:

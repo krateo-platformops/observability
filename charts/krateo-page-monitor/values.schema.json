@@ -427,6 +427,17 @@
     "priorityClassName": {
       "type": "string",
       "description": "Priority class of the pod."
+    },
+    "browser": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The browser the driver starts.",
+      "properties": {
+        "binary": {
+          "type": "string",
+          "description": "Path of the Chromium binary inside the image. Empty = the driver's own search."
+        }
+      }
     }
   }
 }

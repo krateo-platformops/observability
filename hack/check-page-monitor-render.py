@@ -114,9 +114,12 @@ if rc == 0:
     check("/dev/shm is a memory volume", vols["dshm"]["emptyDir"]["medium"] == "Memory")
     check("the sign-in Secret is a volume of files", vols["signin"]["secret"]["secretName"] == "page-monitor-signin"
           and {i["path"] for i in vols["signin"]["secret"]["items"]} == {"username", "password"})
+    check("the browser container runs chromedriver ALONE (no Grid, no Java), its log off, and its probes run inside the container",
+          cs["browser"]["command"][0] == "/usr/bin/chromedriver" and "--log-level=OFF" in cs["browser"]["command"]
+          and "httpGet" not in cs["browser"]["readinessProbe"] and "httpGet" not in cs["browser"]["livenessProbe"], str(cs["browser"].get("command")))
     check("the credentials are in no environment variable and no argument",
           not cs["monitor"].get("env") and all(("secret" not in json.dumps(e).lower() and "password" not in json.dumps(e).lower())
-                                               for e in cs["browser"]["env"])
+                                               for e in cs["browser"].get("env", []))
           and "password" not in json.dumps(cs["monitor"]["command"]).lower().replace("--healthcheck", ""))
 
     def milli(q):

@@ -105,6 +105,9 @@ resources:
 # /dev/shm of the browser, a memory volume.
 shm:
   sizeLimit: 512Mi
+# The browser. The image's chromedriver is started alone (no Grid); this is the Chromium it drives.
+browser:
+  binary: /usr/bin/chromium
 # The monitor's own liveness: it restarts when its loop has not ticked for this many seconds.
 liveness:
   maxStaleSeconds: 180

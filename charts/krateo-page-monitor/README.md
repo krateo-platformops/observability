@@ -42,8 +42,9 @@ origin); anything else is refused.
 One Deployment, **one replica, strategy Recreate**, and not a CronJob: the browser stays open, so one session is reused
 until it ends. That is one sign-in per session, not one per round.
 
-The pod has two containers of the **same** image (no image of our own): `browser`, the Selenium standalone Chromium image
-with its WebDriver on `localhost:4444`, and `monitor`, which runs the script of this chart's ConfigMap (`files/monitor.py`,
+The pod has two containers of the **same** image (no image of our own): `browser`, the image's own **chromedriver started alone**
+on `localhost:4444` (the Selenium Grid and its Java process, which the image starts by default, are not run: less memory, a faster
+start, and nothing between the script and the driver that could log what is typed; the driver's log is off), and `monitor`, which runs the script of this chart's ConfigMap (`files/monitor.py`,
 Python standard library only, WebDriver over HTTP) on the image's own `python3`. The image is pinned by tag and digest.
 
 ## A round
@@ -128,7 +129,7 @@ container logs or the OTLP export in the log store.
 
 * **Restricted pod**: non-root (uid 1200, the image's user), no privilege escalation, all capabilities dropped, seccomp
   `RuntimeDefault`; the script container's root filesystem is read only. The browser's own filesystem is not (the image
-  writes its home and its supervisor's files), `/dev/shm` is a memory volume (`shm.sizeLimit`).
+  writes its home and a temporary profile), `/dev/shm` is a memory volume (`shm.sizeLimit`).
 * **Chromium runs with `--no-sandbox`.** Its sandbox needs privileges (user namespaces or `CAP_SYS_ADMIN`) that a restricted
   pod does not have. This is acceptable here because the browser only opens the configured portal's pages, as a read only
   user, never a link it is given; and the pod has **no service account token** (`automountServiceAccountToken: false`, no

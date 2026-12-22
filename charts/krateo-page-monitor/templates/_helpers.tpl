@@ -116,6 +116,7 @@ conditional and no nested `required` (a custom resource built from it is sparse)
   "signIn" (dict "path" $s.path "startSelector" ($s.startSelector | default "") "formOrigin" ($form | default $v.portalUrl) "timeoutSeconds" (int $s.timeoutSeconds) "selectors" (dict "user" $s.selectors.user "password" $s.selectors.password "button" $s.selectors.button) "backoffMinutes" $s.backoffMinutes "userFile" "/secrets/signin/username" "passwordFile" "/secrets/signin/password")
   "otlp" (dict "endpoint" ($v.otlp.endpoint | default "") "serviceName" $v.otlp.serviceName)
   "webdriverUrl" "http://127.0.0.1:4444"
+  "chromeBinary" ($v.browser.binary | default "")
   "heartbeatFile" "/run/monitor/heartbeat"
   "livenessMaxStaleSeconds" (int $v.liveness.maxStaleSeconds)
   "userAgentSuffix" (printf "KrateoPageMonitor/%s" .Chart.Version)

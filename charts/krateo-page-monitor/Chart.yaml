@@ -6,7 +6,8 @@ description: >-
   response-time measurement with data. One browser session is reused until it ends. It writes its own
   result as JSON lines and, optionally, as OTLP logs.
 type: application
-# No appVersion: no image of our own. The browser is the Selenium standalone image (the driver is on localhost) and
+# No appVersion: no image of our own. The browser is the Selenium standalone image, of which only chromedriver and Chromium are run
+# (the driver is on localhost, started alone: no Grid, no Java) and
 # the script, which runs in a second container of the SAME image on its python3, is this chart's ConfigMap.
 # 0.1.0: first release.
 version: 0.1.0

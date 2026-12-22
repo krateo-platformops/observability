@@ -81,10 +81,10 @@ class Pod:
         cs = {c["name"]: c for c in deploy["spec"]["template"]["spec"]["containers"]}
         self.image = cs["browser"]["image"]
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="pm-"))
-        scripts, run = self.tmp / "scripts", self.tmp / "run"
+        scripts, run_dir = self.tmp / "scripts", self.tmp / "run"
         scripts.mkdir()
-        run.mkdir()
-        run.chmod(0o777)
+        run_dir.mkdir()
+        run_dir.chmod(0o777)
         cfg = json.loads(cm["data"]["config.json"])
         if patch_config:
             patch_config(cfg)
@@ -97,15 +97,15 @@ class Pod:
             p.chmod(0o644)
         scripts.chmod(0o755)
         self.browser, self.monitor = f"{name}-browser", f"{name}-monitor"
-        env = []
-        for e in cs["browser"]["env"]:
-            env += ["-e", f"{e['name']}={e['value']}"]
-        sh("docker", "run", "-d", "--name", self.browser, "--user", "1200", "--shm-size=512m", "--cap-drop=ALL",
-           "--security-opt=no-new-privileges", "--add-host", "host.docker.internal:host-gateway", *env, self.image)
-        sh("docker", "run", "-d", "--name", self.monitor, "--user", "1200", "--cap-drop=ALL", "--read-only",
-           "--security-opt=no-new-privileges", f"--network=container:{self.browser}",
-           "-v", f"{scripts}:/scripts:ro", "-v", f"{secret_dir}:/secrets/signin:ro", "-v", f"{run}:/run/monitor",
-           self.image, *cs["monitor"]["command"])
+        # The pod's command REPLACES the image's entrypoint, as a container's `command` does: --entrypoint, then the rest.
+        def run(name, cname, extra):
+            cmd = cs[cname]["command"]
+            sh("docker", "run", "-d", "--name", name, "--user", "1200", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+               *extra, "--entrypoint", cmd[0], self.image, *cmd[1:], *cs[cname].get("args", []))
+
+        run(self.browser, "browser", ["--shm-size=512m", "--add-host", "host.docker.internal:host-gateway"])
+        run(self.monitor, "monitor", ["--read-only", f"--network=container:{self.browser}",
+                                      "-v", f"{scripts}:/scripts:ro", "-v", f"{secret_dir}:/secrets/signin:ro", "-v", f"{run_dir}:/run/monitor"])
 
     def logs(self, name):
         r = sh("docker", "logs", name, ok=False)
