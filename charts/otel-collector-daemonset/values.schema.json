@@ -547,19 +547,28 @@
                 "audit": {
                   "type": "object",
                   "additionalProperties": false,
+                  "description": "The audit records of every writer: the exact client address is kept only for outcome denied, an action of exactAddress.actions, or a resource entry; other records lose krateo.request.client_address and have public source_ips entries written as a network.",
                   "properties": {
                     "enabled": {"type": "boolean"},
-                    "exactClientAddressActions": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9._:-]+$"}},
-                    "exactClientAddressWriters": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["in", "value"],
-                        "properties": {
-                          "in": {"type": "string", "enum": ["resource", "attribute", "scope"]},
-                          "key": {"type": "string", "pattern": "^[A-Za-z0-9._:-]+$"},
-                          "value": {"type": "string", "pattern": "^[A-Za-z0-9._:/-]+$"}
+                    "exactAddress": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "actions": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9._:-]+$"}, "description": "Exact krateo.action names (no prefix matching) whose records keep the exact address."},
+                        "resources": {
+                          "type": "array",
+                          "description": "Entries compared with krateo.audit.object_ref.api_group, .resource, .subresource and krateo.audit.verb. Group empty is the core group (a missing attribute matches). An entry without a subresource matches only records without one. No verbs or a wildcard fails the render. A dry run never counts.",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["resource", "verbs"],
+                            "properties": {
+                              "group": {"type": "string", "pattern": "^[A-Za-z0-9._-]*$"},
+                              "resource": {"type": "string", "pattern": "^[A-Za-z0-9._-]+$"},
+                              "subresource": {"type": "string", "pattern": "^[A-Za-z0-9._-]*$"},
+                              "verbs": {"type": "array", "minItems": 1, "items": {"type": "string", "pattern": "^[A-Za-z0-9._-]+$"}}
+                            }
+                          }
                         }
                       }
                     }

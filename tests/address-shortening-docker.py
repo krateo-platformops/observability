@@ -293,15 +293,18 @@ def serialise(row):
 
 # ------------------------------------------------------------------------------------ the audit records --
 APROC = "transform/address-minimise-audit"
-WRITER_SCOPE = "writer-pam-test"
 
 
 def alist(k, values):
     return {"key": k, "value": {"arrayValue": {"values": [{"stringValue": v} for v in values]}}}
 
 
-def audit_record(tid, action, outcome, client, ips, scope="github.com/example/audit"):
-    attrs = [attr("t", tid), attr("event.name", "audit"), attr("krateo.action", action), attr("krateo.audit.outcome", outcome)]
+def audit_record(tid, action, outcome, client, ips, scope="github.com/example/audit", extra=None):
+    attrs = [attr("t", tid), attr("event.name", "audit"), attr("krateo.action", action)]
+    if outcome is not None:
+        attrs.append(attr("krateo.audit.outcome", outcome))
+    for k, v in (extra or {}).items():
+        attrs.append({"key": k, "value": {"boolValue": v}} if isinstance(v, bool) else attr(k, v))
     if client is not None:
         attrs.append(attr("krateo.request.client_address", client))
     if ips is not None:
@@ -324,39 +327,54 @@ def audit_config(relay, drop=None):
 
 PUB4, PUB6, INT4, INT6 = "203.0.113.9", "2001:db8:1::5", "10.1.2.3", "fd00::5"
 PUBLIC_NEEDLES = (PUB4, "2001:db8:1::5", "198.51.100.77", "2001:db8:ffff::9")
-EXACT_CASES = (  # (id, action, outcome, scope, why)
-    ("login", "authn.login.password", "success", "github.com/example/audit"),
-    ("stepup", "authn.stepup.oidc", "success", "github.com/example/audit"),
-    ("denied", "gateway.a2a", "denied", "github.com/example/audit"),
-    ("action", "membership.join", "success", "github.com/example/audit"),
-    ("action2", "membership.leave", "success", "github.com/example/audit"),
-    ("writer", "pam.session.open", "success", WRITER_SCOPE),
-)
-CONTROLS = (  # one control per kind: the nearest record that is NOT of that kind
-    ("login", "authn.loginx.password", "success", "github.com/example/audit"),
-    ("stepup", "authn.stepup.oidcx", "success", "github.com/example/audit"),
-    ("denied", "gateway.a2a", "failure", "github.com/example/audit"),
-    ("action", "membership.joinx", "success", "github.com/example/audit"),
-    ("writer", "pam.session.open", "success", "github.com/example/audit"),
-    ("plain", "gateway.mcp", "success", "github.com/example/audit"),
-)
+LISTED = ["authn.login.basic", "authn.login.ldap", "authn.login.oidc", "authn.login.oauth", "authn.login.serviceaccount", "authn.stepup.oidc",
+          "pam.request", "pam.stream", "pam.replay", "membership.join", "membership.leave", "grant.exchange"]
+RESOURCES = [{"group": "", "resource": "secrets", "verbs": ["get"]},
+             {"group": "rbac.authorization.k8s.io", "resource": "roles", "subresource": "status", "verbs": ["update"]}]
+OR = "krateo.audit.object_ref."
+# (id, action, outcome, extra attributes): the address stays
+EXACT_CASES = [(f"act:{a}", a, "success", {}) for a in LISTED] + [
+    ("denied", "gateway.a2a", "denied", {}),
+    ("res-core-missing", "kube.request", "success", {"krateo.audit.verb": "get", OR + "resource": "secrets"}),
+    ("res-core-empty", "kube.request", "success", {"krateo.audit.verb": "get", OR + "resource": "secrets", OR + "api_group": ""}),
+    ("res-sub", "kube.request", "success", {"krateo.audit.verb": "update", OR + "resource": "roles", OR + "api_group": "rbac.authorization.k8s.io", OR + "subresource": "status"}),
+]
+# one control per kind: the nearest record that is NOT of it; the address goes
+CONTROLS = [("loginx", "authn.login.saml", "success", {}), ("stepupx", "authn.stepup.other", "success", {}), ("pamx", "pam.other", "success", {}),
+            ("joinx", "membership.joinx", "success", {}), ("grantx", "grant.exchangex", "success", {}), ("plain", "gateway.mcp", "success", {}),
+            ("prefix", "authn.login.basic.extra", "success", {}),
+            ("old-outcome-field", "gateway.a2a", "failure", {"outcome": "denied"}),
+            ("intent-no-outcome", "gateway.a2a", None, {}),
+            ("res-verb", "kube.request", "success", {"krateo.audit.verb": "list", OR + "resource": "secrets"}),
+            ("res-group", "kube.request", "success", {"krateo.audit.verb": "get", OR + "resource": "secrets", OR + "api_group": "apps"}),
+            ("res-sub-extra", "kube.request", "success", {"krateo.audit.verb": "get", OR + "resource": "secrets", OR + "subresource": "log"}),
+            ("res-dry-run", "kube.request", "success", {"krateo.audit.verb": "get", OR + "resource": "secrets", "krateo.audit.dry_run": True}),
+            ("res-sub-missing", "kube.request", "success", {"krateo.audit.verb": "update", OR + "resource": "roles", OR + "api_group": "rbac.authorization.k8s.io"}),
+            ("res-sub-wrong", "kube.request", "success", {"krateo.audit.verb": "update", OR + "resource": "roles", OR + "api_group": "rbac.authorization.k8s.io", OR + "subresource": "scale"})]
 IPS = [PUB4, INT4, PUB6, INT6, "198.51.100.77", "bad value", "2001:db8:ffff::9"]
 
 
 def audit_part(root, image, relay_default):
-    relay, _ = render(root, "--set-json", 'opentelemetry-collector.config.addressMinimisation.audit.exactClientAddressWriters=[{"in":"scope","value":"%s"}]' % WRITER_SCOPE)
+    relay, _ = render(root, "--set-json", "opentelemetry-collector.config.addressMinimisation.audit.exactAddress.resources=" + json.dumps(RESOURCES))
     check(APROC in relay["processors"], f"the rendered config has {APROC}")
     pipes = relay["service"]["pipelines"]
     for name in ("logs/audit", "logs/gateway-audit"):
         procs = pipes[name]["processors"]
-        check(APROC in procs and procs.index(APROC) == procs.index("batch") - 1, f"pipeline {name}: {APROC} runs right before batch ({procs})")
+        check(APROC in procs and procs[procs.index(APROC):] == [APROC, "batch"],
+              f"pipeline {name}: {APROC} is followed by batch and nothing else, so no later processor can write an address field ({procs})")
+    for label, val in (("no verbs", [{"group": "", "resource": "secrets"}]), ("empty verbs", [{"group": "", "resource": "secrets", "verbs": []}]),
+                       ("a wildcard verb", [{"group": "", "resource": "secrets", "verbs": ["*"]}]),
+                       ("a wildcard resource", [{"group": "", "resource": "*", "verbs": ["get"]}])):
+        r = sh("helm", "template", "addr", str(root / CHART), "-n", "krateo-system", "--set-json",
+               "opentelemetry-collector.config.addressMinimisation.audit.exactAddress.resources=" + json.dumps(val), check=False)
+        check(r.returncode != 0, f"a resources entry with {label} fails the render ({(r.stderr or '').strip().splitlines()[-1][:120] if r.stderr else 'rendered'})")
     check(pipes["logs/audit"]["processors"].count(APROC) == 1 and relay["processors"][APROC] is not None,
           "both audit pipelines name the one definition")
     reqs = []
-    for tid, action, outcome, scope in EXACT_CASES:
-        reqs.append(audit_record("e:" + tid, action, outcome, PUB4, IPS, scope))
-    for tid, action, outcome, scope in CONTROLS:
-        reqs.append(audit_record("c:" + tid, action, outcome, PUB4, IPS, scope))
+    for tid, action, outcome, extra in EXACT_CASES:
+        reqs.append(audit_record("e:" + tid, action, outcome, PUB4, IPS, extra=extra))
+    for tid, action, outcome, extra in CONTROLS:
+        reqs.append(audit_record("c:" + tid, action, outcome, PUB4, IPS, extra=extra))
     reqs.append(audit_record("long", "gateway.mcp", "success", None, [f"198.51.100.{i}" for i in range(1, 13)] + ["203.0.113.77"]))
     reqs.append(audit_record("noips", "gateway.mcp", "success", PUB4, None))
     rows = run_collector(image, audit_config(relay), reqs)
@@ -387,7 +405,7 @@ def audit_part(root, image, relay_default):
           "audit, a record without source_ips: nothing invented, the client address removed")
 
     # MUTATIONS, one per part
-    small = [audit_record("m:plain", "gateway.mcp", "success", PUB4, [PUB4]), audit_record("m:login", "authn.login.x", "success", PUB4, [PUB4])]
+    small = [audit_record("m:plain", "gateway.mcp", "success", PUB4, [PUB4]), audit_record("m:login", "authn.login.basic", "success", PUB4, [PUB4])]
     muts = (
         ("the client address removal", lambda st: st.startswith("delete_key(attributes, \"krateo.request.client_address\")"),
          lambda r: a_of(r["m:plain"]).get("krateo.request.client_address") == PUB4),
