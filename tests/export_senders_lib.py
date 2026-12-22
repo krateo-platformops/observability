@@ -371,3 +371,16 @@ def undo_pushed_identity(relay):
         else:
             pipes["metrics"] = o
     return cfg
+
+
+def undo_url_masking(relay):
+    """The node agent's config with 0.1.57's masking of credentials in URLs undone: the log, span and span-event statements of the
+    `transform` processor that write <REDACTED> (the userinfo and credential-named query parameter patterns) are removed, and
+    nothing else is touched. What is left must equal the config of a revision without the change."""
+    cfg = copy.deepcopy(relay)
+    tr = (cfg.get("processors") or {}).get("transform")
+    if tr:
+        for key in ("log_statements", "trace_statements"):
+            for block in tr.get(key) or []:
+                block["statements"] = [x for x in block.get("statements", []) if "<REDACTED>" not in x]
+    return cfg

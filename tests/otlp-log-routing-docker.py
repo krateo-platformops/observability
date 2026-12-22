@@ -41,6 +41,7 @@ import copy
 import json
 import os
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
@@ -348,12 +349,402 @@ def test_created_ttl(root):
         shutil.rmtree(work, ignore_errors=True)
 
 
+# ------------------------------------------------------------------ credentials in URLs (0.1.57) --
+import secrets  # noqa: E402
+
+CRED_NAMES = ["access_token", "refresh_token", "id_token", "token", "api_key", "apikey", "api-key", "client_secret", "secret",
+              "password", "passwd", "sig", "signature", "X-Amz-Signature", "X-Amz-Credential", "X-Amz-Security-Token", "X-Goog-Signature"]
+SHA = "sha256:" + "ab12" * 16
+
+
+def mask_cases(S):
+    """(id, body, attrs, kind, expected_body): kind 'mask' = S must not be stored and the body must be exactly expected_body; 'clean' = the
+    stored row must equal what a collector without the masking stores, byte for byte. S is a secret generated at run time."""
+    R = "<REDACTED>"
+    c = []
+
+    def add(i, body, kind, want=None, attrs=None):
+        c.append((i, body, attrs or {}, kind, want))
+    add("ui-https", f'Get "https://svc:{S}@api.example.com/v1/x?a=1": dial tcp 10.0.0.1:443: i/o timeout', "mask",
+        f'Get "https://{R}@api.example.com/v1/x?a=1": dial tcp 10.0.0.1:443: i/o timeout')
+    add("ui-postgres", f"connect postgres://app:{S}@db.internal:5432/app?sslmode=disable failed", "mask",
+        f"connect postgres://{R}@db.internal:5432/app?sslmode=disable failed")
+    add("ui-mongodb", f"mongodb://root:{S}@mongo-0.mongo:27017,mongo-1.mongo:27017/?replicaSet=rs0", "mask",
+        f"mongodb://{R}@mongo-0.mongo:27017,mongo-1.mongo:27017/?replicaSet=rs0")
+    add("ui-clickhouse", f"dsn=clickhouse://default:{S}@ch:9000/default, retrying", "mask", f"dsn=clickhouse://{R}@ch:9000/default, retrying")
+    add("ui-token-only", f"git fetch https://{S}@github.com/org/repo.git", "mask", f"git fetch https://{R}@github.com/org/repo.git")
+    add("ui-at-in-password", f"redis://u:p@{S}@cache:6379/0", "mask", f"redis://{R}@cache:6379/0")
+    add("ui-end-punct", f"(see https://u:{S}@host.example.com.)", "mask", f"(see https://{R}@host.example.com.)")
+    add("ui-json-body", f'{{"level":"error","msg":"dial","url":"https://u:{S}@h.example.com","email":"a@b.example"}}', "mask",
+        f'{{"level":"error","msg":"dial","url":"https://{R}@h.example.com","email":"a@b.example"}}')
+    for n in CRED_NAMES:
+        add(f"q-{n}", f"GET https://h.example.com/p?a=1&{n}={S}&b=2 returned 401", "mask", f"GET https://h.example.com/p?a=1&{n}={R}&b=2 returned 401")
+        add(f"q-{n}-case", f"GET /p?{n.upper()}={S}", "mask", f"GET /p?{n.upper()}={R}")
+    add("q-first", f"https://h/p?token={S}", "mask", f"https://h/p?token={R}")
+    add("q-percent", f"https://h/p?client_secret=a%2Fb%3D{S}%26z&x=1", "mask", f"https://h/p?client_secret={R}&x=1")
+    add("q-fragment", f"https://h/cb?sig={S}#frag", "mask", f"https://h/cb?sig={R}#frag")
+    add("q-quoted", f'url="https://h/p?password={S}" next', "mask", f'url="https://h/p?password={R}" next')
+    add("q-trailing", f"(failed: https://h/p?x=1&api_key={S}). Retrying.", "mask", f"(failed: https://h/p?x=1&api_key={R}). Retrying.")
+    add("q-semicolon", f"https://h/p?a=1;secret={S};b=2", "mask", f"https://h/p?a=1;secret={R};b=2")
+    add("q-json-escaped-amp", f'{{"url":"https://h/p?a=1\\u0026access_token={S}\\u0026b=2"}}', "mask",
+        f'{{"url":"https://h/p?a=1\\u0026access_token={R}\\u0026b=2"}}')
+    add("q-html-amp", f"https://h/p?a=1&amp;access_token={S}&amp;b=2", "mask", f"https://h/p?a=1&amp;access_token={R}&amp;b=2")
+    add("q-html-amp-only", f"a=1&amp;token={S}", "mask", f"a=1&amp;token={R}")
+    add("q-multi", f"https://h/p?token={S}&password={S}&sig={S}", "mask", f"https://h/p?token={R}&password={R}&sig={R}")
+    add("both", f"https://u:{S}@h/p?token={S}", "mask", f"https://{R}@h/p?token={R}")
+    add("attr-url", "request failed", "mask", "request failed",
+        {"url.full": f"https://u:{S}@h.example.com/x?access_token={S}", "http.url": f"https://h/p?refresh_token={S}", "note": "plain",
+         "url.query": f"page=1&sig={S}", "first": f"password={S}", "t2": "token_type=bearer&key=v"})
+    # NOT COVERED, on purpose and documented (docs/configuration.md): a separator that is itself percent-encoded, and a URL nested inside another
+    # URL's parameter. Stored as received, the same as 0.1.56 stores them; if a later release covers them this pins the change.
+    add("gap-pct-amp", f"https://h/p?a=1%26token={S}", "gap")
+    add("gap-pct-question", f"https://h/r%3Ftoken={S}", "gap")
+    add("gap-nested", f"https://h/r?next=https%3A%2F%2Fa.example%2Fp%3Ftoken%3D{S}", "gap")
+    # NEGATIVES: nothing here is a credential, and each stored row must equal the unmasked collector's.
+    add("n-email", "contact alice@example.com or bob.smith+tag@mail.example.org", "clean")
+    add("n-digest", f"pulled registry.example.com/team/app@{SHA} and oci://ghcr.io/org/img@{SHA}", "clean")
+    add("n-names", "https://h/p?key=v&code=123&id=9&tokens=ab&mytoken=ab&x_sig=1&token_type=bearer&secrets=1&passwordless=1&design=2", "clean")
+    add("n-plain-url", "https://example.com:8443/a/b?x=1&y=2#top and http://10.0.0.1/", "clean")
+    add("n-at-in-path", "https://example.com/users/@me/profile?next=/a@b", "clean")
+    add("n-empty-value", "https://h/p?token=&x=1", "clean")
+    add("n-no-url", "password=hunter2 token: abc secret@host", "clean")
+    add("n-attrs", "ok", "clean", None, {"http.url": "https://h/p?key=v", "mail": "alice@example.com", "image": f"app@{SHA}"})
+    return c
+
+
+def ottl_unquote(lit):
+    """An OTTL string literal's content as the regular expression it is: a backslash escapes the next character."""
+    return re.sub(r"\\(.)", r"\1", lit)
+
+
+def url_statements(relay):
+    """(context, target, pattern, guards) of every statement of the chart's transform processor that masks a query-string credential. guards
+    is the list of the where-clause's IsMatch patterns (an `or` of them), [] when the statement has no where clause."""
+    out = []
+    tr = relay["processors"]["transform"]
+    for key in ("log_statements", "trace_statements"):
+        for block in tr.get(key) or []:
+            for st in block["statements"]:
+                m = re.match(r'replace(?:_all)?_patterns?\(([^,]+), (?:"value", )?"((?:[^"\\]|\\.)*)", "\$\$1\$\$2=<REDACTED>"\)(?: where (.*))?$', st)
+                if not m:
+                    continue
+                guards = [ottl_unquote(g) for g in re.findall(r'IsMatch\([^,]+, "((?:[^"\\]|\\.)*)"\)', m.group(3) or "")]
+                if m.group(3):
+                    assert re.fullmatch(r'IsMatch\([^,]+, "(?:[^"\\]|\\.)*"\)(?: or IsMatch\([^,]+, "(?:[^"\\]|\\.)*"\))*', m.group(3)), f"unexpected where clause: {m.group(3)}"
+                out.append((block["context"], m.group(1), re.compile(ottl_unquote(m.group(2))), [re.compile(g) for g in guards]))
+    return out
+
+
+def test_guard_coverage(relay):
+    """The `where IsMatch(...)` guard in front of each query-string statement is only a speed-up (it skips the regular expression on a body that cannot
+    hold a separator): it must never skip a body the pattern would mask. Checked three ways, with Python's re on the very patterns in the rendered
+    config (the same expressions in RE2): every separator form covered passes BOTH the guard and the pattern, for every credential name and its upper
+    case; no body the pattern matches fails the guard (all the masking cases' bodies, and every form crossed with prefixes and suffixes); and the forms
+    the patterns do NOT cover are the ones documented."""
+    print("--- the where guard never skips a body the pattern masks")
+    S = secrets.token_hex(12)
+    stmts = url_statements(relay)
+    guarded = [x for x in stmts if x[3]]
+    check(len(stmts) == 5 and len(guarded) == 2, f"{len(stmts)} query-string statements found, {len(guarded)} guarded (log body, span status message)")
+    forms = {"?": "https://h/p?{n}={S}", "&": "https://h/p?a=1&{n}={S}", ";": "https://h/p?a=1;{n}={S}", "&amp;": "https://h/p?a=1&amp;{n}={S}&amp;b=2",
+             "\\u0026 (JSON)": 'https://h/p?a=1\\u0026{n}={S}\\u0026b=2',
+             # the same separators with no `?` anywhere in the text: only the separator itself can let the guard through
+             "bare &": "x=1&{n}={S}", "bare ;": "x=1;{n}={S}", "bare &amp;": "x=1&amp;{n}={S}", "bare \\u0026": 'x=1\\u0026{n}={S}'}
+    for ctx, tgt, pat, guards in stmts:
+        for fname, tmpl in forms.items():
+            for n in CRED_NAMES:
+                for name in (n, n.upper()):
+                    body = tmpl.format(n=name, S=S)
+                    if not pat.search(body):
+                        check(False, f"{ctx} {tgt}: pattern does not mask {fname} / {name}")
+                    elif guards and not any(g.search(body) for g in guards):
+                        check(False, f"{ctx} {tgt}: the guard SKIPS {fname} / {name}")
+        if guards:
+            check(True, f"{ctx} {tgt}: every covered form x {len(CRED_NAMES) * 2} names passes the guard and is masked by the pattern")
+    # Property: wherever the pattern matches, the guard matches. Over the masking cases' own bodies and a cross product of forms with context.
+    bodies = [body for i, body, attrs, kind, want in mask_cases(S) if kind in ("mask", "gap", "clean")]
+    ctxs = ["", "Get \"", "(see ", "{\"url\":\"", "x\ny ", "[", "<a href=\""]
+    ends = ["", "\"", ")", ".", "&b=2", "#f", " next", "}"]
+    for fname, tmpl in forms.items():
+        for n in CRED_NAMES[:6]:
+            for c in ctxs:
+                for e in ends:
+                    bodies.append(c + tmpl.format(n=n, S=S) + e)
+    for ctx, tgt, pat, guards in guarded:
+        skipped = [b for b in bodies if pat.search(b) and not any(g.search(b) for g in guards)]
+        check(not skipped, f"{ctx} {tgt}: {len(bodies)} bodies, none the pattern masks that the guard skips" + ("" if not skipped else f" (SKIPPED: {skipped[:2]})"))
+    # What is NOT covered, as documented: a percent-encoded separator, and a URL nested in a parameter.
+    gaps = {"%26 before the name": f"https://h/p?a=1%26token={S}", "%3F before the name": f"https://h/r%3Ftoken={S}",
+            "nested, %3D after the name": f"https://h/r?next=https%3A%2F%2Fa.example%2Fp%3Ftoken%3D{S}"}
+    for label, body in gaps.items():
+        hit = [ctx for ctx, tgt, pat, guards in stmts if pat.search(body)]
+        check(not hit, f"documented gap, not masked: {label}")
+
+
+def mask_record(i, body, attrs, audit=False):
+    at = [kv("t", i)] + [kv(k, v) for k, v in attrs.items()]
+    lr = {"timeUnixNano": now_ns(), "observedTimeUnixNano": now_ns(), "severityNumber": 9, "severityText": "INFO", "body": s(body), "attributes": at}
+    if audit:
+        lr["attributes"] += [kv("event.name", "audit"), kv("schema.version", "1"), kv("krateo.audit.action", "helm.upgrade")]
+        lr["eventName"] = "audit"
+    return wrap("masktest", "github.com/krateo-platformops/core-provider" if audit else "masktest", lr)
+
+
+def masked_config(relay, ch, suffix, drop_masking):
+    """The chart's own `transform` processor and its own clickhouse / clickhouse/audit exporters, over a logs pipeline each, writing
+    tables named with `suffix`. drop_masking removes the statements that mask URLs: what 0.1.56 ran (the diff of 0.1.57 is those)."""
+    tr = copy.deepcopy(relay["processors"]["transform"])
+    if drop_masking:
+        for key in ("log_statements", "trace_statements"):
+            for block in tr.get(key) or []:
+                block["statements"] = [x for x in block["statements"] if "<REDACTED>" not in x]
+    exps = {}
+    for name, table in (("clickhouse", "otel_logs"), ("clickhouse/audit", "krateo_audit")):
+        e = copy.deepcopy(relay["exporters"][name])
+        e["endpoint"] = f"tcp://{ch['host']}:9000"
+        e["username"], e["password"] = "ttl", ch["pw"]
+        (e.get("sending_queue") or {}).pop("storage", None)
+        e["logs_table_name"] = table + suffix
+        if "traces_table_name" in e:
+            e["traces_table_name"] = e["traces_table_name"] + suffix
+        exps[name] = e
+    return {"receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}}, "processors": {"transform": tr},
+            "exporters": exps,
+            "service": {"pipelines": {"logs": {"receivers": ["otlp"], "processors": ["transform"], "exporters": ["clickhouse"]},
+                                      "logs/audit": {"receivers": ["otlp"], "processors": ["transform"], "exporters": ["clickhouse/audit"]},
+                                      "traces": {"receivers": ["otlp"], "processors": ["transform"], "exporters": ["clickhouse"]}}}}
+
+
+def ch_query(ch, q):
+    return sh("docker", "exec", ch["name"], "clickhouse-client", "--user", "ttl", f"--password={ch['pw']}", "-q", q, check=False).stdout
+
+
+def start_ch(net):
+    ch = {"name": "maskch-" + uuid.uuid4().hex[:6], "pw": uuid.uuid4().hex}
+    ch["host"] = ch["name"]
+    sh("docker", "run", "-d", "--name", ch["name"], "--network", net, "-e", "CLICKHOUSE_USER=ttl", "-e", f"CLICKHOUSE_PASSWORD={ch['pw']}", CH_IMAGE)
+    for _ in range(90):
+        if ch_query(ch, "SELECT 1").strip() == "1":
+            return ch
+        time.sleep(1)
+    raise SystemExit("ClickHouse never answered")
+
+
+def start_collector(net, image, cfg, work, name):
+    work.mkdir(exist_ok=True); os.chmod(work, 0o755)
+    (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False)); os.chmod(work / "otel.yaml", 0o644)
+    s_ = socket.socket(); s_.bind(("127.0.0.1", 0)); port = s_.getsockname()[1]; s_.close()
+    sh("docker", "run", "-d", "--name", name, "--network", net, "-p", f"127.0.0.1:{port}:4318", "-v", f"{work}:/cfg:ro", image, "--config=/cfg/otel.yaml")
+    ip = f"127.0.0.1:{port}"
+    for _ in range(120):
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"http://{ip}/v1/logs", data=b"{}", headers={"content-type": "application/json"}), timeout=2).read()
+            return ip
+        except urllib.error.HTTPError:
+            return ip
+        except OSError:
+            time.sleep(0.5)
+    raise SystemExit("collector never answered:\n" + sh("docker", "logs", "--tail", "40", name, check=False).stderr[-3000:])
+
+
+def post(ip, req):
+    urllib.request.urlopen(urllib.request.Request(f"http://{ip}/v1/logs", data=json.dumps(req).encode(),
+                           headers={"content-type": "application/json"}, method="POST"), timeout=20).read()
+
+
+def test_url_masking(root):
+    """Credentials inside URLs are masked before storage, through the real collector into a real ClickHouse (the chart's own transform
+    processor and exporters). A second collector runs the same config without the masking statements, which is 0.1.56's, and writes beside
+    it: the same records leak there, and the rows of everything that holds no credential are byte for byte the same in both."""
+    print("--- credentials in URLs: through the collector into ClickHouse, before (0.1.56's statements) and after")
+    relay, image = render(root, False)
+    S = secrets.token_hex(12)  # generated here, never written to the repository
+    cases = mask_cases(S)
+    net = "masknet-" + uuid.uuid4().hex[:6]
+    work = pathlib.Path(tempfile.mkdtemp(prefix="mask-"))
+    os.chmod(work, 0o755)
+    names = []
+    sh("docker", "network", "create", net)
+    try:
+        ch = start_ch(net)
+        names.append(ch["name"])
+        ips = {}
+        for tag, suffix, drop in (("after", "", False), ("before", "_before", True)):
+            nm = f"mask{tag}-" + uuid.uuid4().hex[:6]
+            names.append(nm)
+            ips[tag] = start_collector(net, image, masked_config(relay, ch, suffix, drop), work / tag, nm)
+        for tag, ip in ips.items():
+            for i, body, attrs, kind, want in cases:
+                post(ip, mask_record(i, body, attrs))
+            # the audit record: governed attributes, event.name and scope, with no credential in it
+            post(ip, mask_record("audit-clean", "helm.upgrade composition", {}, audit=True))
+            post(ip, mask_record("audit-leak", f"helm upgrade failed: https://u:{S}@repo.example.com/charts?access_token={S}", {}, audit=True))
+        for tag, ip in ips.items():  # spans: url.full / http.url / url.query attributes, the status message, and a span event
+            tid = uuid.uuid4().hex
+            span = {"traceId": tid, "spanId": uuid.uuid4().hex[:16], "name": "GET upstream", "kind": 3, "startTimeUnixNano": now_ns(), "endTimeUnixNano": now_ns(),
+                    "attributes": [kv("url.full", f"https://u:{S}@api.example.com/v1/x?access_token={S}&a=1"), kv("url.query", f"sig={S}&b=2"),
+                                   kv("http.url", "https://api.example.com/p?key=v&code=1"), kv("peer", "alice@example.com")],
+                    "status": {"code": 2, "message": f'Get "https://svc:{S}@h.example.com/y?password={S}": dial tcp: timeout'},
+                    "events": [{"timeUnixNano": now_ns(), "name": "exception", "attributes": [kv("exception.message", f"postgres://app:{S}@db:5432/x"), kv("exception.type", "error")]}]}
+            req = {"resourceSpans": [{"resource": {"attributes": [kv("service.name", "masktest")]}, "scopeSpans": [{"scope": {"name": "masktest"}, "spans": [span]}]}]}
+            urllib.request.urlopen(urllib.request.Request(f"http://{ip}/v1/traces", data=json.dumps(req).encode(),
+                                   headers={"content-type": "application/json"}, method="POST"), timeout=20).read()
+        want_rows = len(cases) + 2
+        rows = {}
+        for _ in range(60):
+            rows = {}
+            for tag, suffix in (("after", ""), ("before", "_before")):
+                for table in ("otel_logs", "krateo_audit"):
+                    out = ch_query(ch, f"SELECT LogAttributes['t'], Body, toJSONString(LogAttributes), ScopeName, SeverityText, "
+                                       f"toJSONString(ResourceAttributes) FROM default.{table}{suffix} ORDER BY LogAttributes['t'] FORMAT TSVRaw")
+                    rows[(tag, table)] = {l.split("\t")[0]: l.split("\t") for l in out.splitlines() if l}
+            if all(len(r) >= want_rows for r in rows.values()):
+                break
+            time.sleep(1)
+        for key, r in rows.items():
+            check(len(r) >= want_rows, f"{key[0]} {key[1]}: every record arrived ({len(r)}/{want_rows})")
+        for table in ("otel_logs", "krateo_audit"):
+            a, b = rows[("after", table)], rows[("before", table)]
+            for i, body, attrs, kind, want in cases + [("audit-clean", "", {}, "clean", None), ("audit-leak", "", {}, "mask", None)]:
+                ra, rb = a.get(i), b.get(i)
+                if ra is None or rb is None:
+                    check(False, f"{table} {i}: row missing"); continue
+                if kind == "mask":
+                    check(S not in "\t".join(ra[1:]), f"{table} {i}: the secret is not stored once masking is on")
+                    check(S in "\t".join(rb[1:]), f"{table} {i}: the same record leaks the secret on 0.1.56's statements (the control)")
+                    if want is not None:
+                        check(ra[1] == want, f"{table} {i}: the body is exactly the masked one ({ra[1][:110]!r})")
+                elif kind == "gap":
+                    check(ra == rb and S in "\t".join(ra[1:]), f"{table} {i}: NOT covered (documented): stored as received, the same as without masking")
+                else:
+                    check(ra == rb, f"{table} {i}: stored byte for byte as without masking (body, attributes, scope, severity, resource)")
+        spans = {}
+        for tag, suffix in (("after", ""), ("before", "_before")):
+            for _ in range(60):
+                out = ch_query(ch, f"SELECT toJSONString(SpanAttributes), StatusMessage, toJSONString(Events.Attributes) FROM default.otel_traces{suffix} FORMAT TSVRaw")
+                if out.strip():
+                    break
+                time.sleep(1)
+            spans[tag] = out.strip().split("\t")
+        check(len(spans["after"]) == 3 and len(spans["before"]) == 3, "spans arrived on both collectors")
+        if len(spans["after"]) == 3 and len(spans["before"]) == 3:
+            check(S not in "".join(spans["after"]), "spans: the secret is stored nowhere (attributes, status message, event attributes) once masking is on")
+            check(all(S in x for x in spans["before"]), f"spans: all three places leak on 0.1.56's statements (the control): {[(S in x, x[:90]) for x in spans['before']]}")
+            sa = json.loads(spans["after"][0])
+            check(sa.get("url.full") == "https://<REDACTED>@api.example.com/v1/x?access_token=<REDACTED>&a=1" and sa.get("url.query") == "sig=<REDACTED>&b=2"
+                  and sa.get("http.url") == "https://api.example.com/p?key=v&code=1" and sa.get("peer") == "alice@example.com", f"spans: masked values exact, others kept ({sa})")
+        # the attribute case: only the credential-bearing values change, the other attribute stays
+        ra = rows[("after", "otel_logs")]["attr-url"]
+        la = json.loads(ra[2])
+        check(la.get("url.full") == "https://<REDACTED>@h.example.com/x?access_token=<REDACTED>" and la.get("http.url") == "https://h/p?refresh_token=<REDACTED>"
+              and la.get("note") == "plain" and la.get("url.query") == "page=1&sig=<REDACTED>" and la.get("first") == "password=<REDACTED>"
+              and la.get("t2") == "token_type=bearer&key=v", f"attribute values masked (a query string without its `?` too), the others kept ({la})")
+        ra = rows[("after", "krateo_audit")]["audit-clean"]
+        check(ra[3] == "github.com/krateo-platformops/core-provider" and json.loads(ra[2]).get("event.name") == "audit"
+              and json.loads(ra[2]).get("krateo.audit.action") == "helm.upgrade", "audit record: scope, event.name and governed attributes unchanged")
+    finally:
+        sh("docker", "rm", "-f", *names, check=False)
+        sh("docker", "network", "rm", net, check=False)
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ------------------------------------------------------------------------- CPU cost of the masking --
+def bench_masking(root, records=200_000, per_post=1000, repeats=3):
+    """CPU seconds the collector spends (its own otelcol_process_cpu_seconds) on `records` log records through otlp -> the chart's
+    `transform` -> nop, with and without the URL-masking statements, interleaved so machine noise lands on both. Two loads: pod-log
+    lines of a few hundred bytes of which 3% quote a URL (query string, no credential), and the worst case, every line quoting one
+    with credentials. Run: ONLY=bench python3 tests/otlp-log-routing-docker.py. Not part of CI."""
+    print("--- CPU cost of the URL-credential statements")
+    print("TSV\tload\trun\trecords\tcpu_s_without\tcpu_s_with\tus_per_record_added")
+    relay, image = render(root, False)
+    line = ('{"level":"info","ts":"2026-12-21T10:00:00.123Z","logger":"controller.composition","msg":"reconcile finished",'
+            '"namespace":"tenant-a","name":"web-%d","generation":7,"durationMs":%d,"requeueAfter":"30s","result":"ok"}')
+    url = ('{"level":"error","ts":"2026-12-21T10:00:00.123Z","logger":"client","msg":"Get \\"https://svc:%s@api.example.com/v1/items?page=%d&access_token=%s&sort=asc\\": '
+           'dial tcp 10.0.0.%d:443: i/o timeout","attempt":%d}')
+    secret = secrets.token_hex(12)
+
+    def batch(mix, n0):
+        recs = []
+        for k in range(per_post):
+            i = n0 + k
+            body = (url % (secret, i, secret, i % 250, i % 7)) if (mix == "all" or (mix == "3pct" and i % 33 == 0)) else (line % (i, i % 900))
+            recs.append({"timeUnixNano": now_ns(), "severityNumber": 9, "body": s(body), "attributes": [kv("logger", "controller")]})
+        return {"resourceLogs": [{"resource": {"attributes": [kv("service.name", "bench")]}, "scopeLogs": [{"scope": {"name": "b"}, "logRecords": recs}]}]}
+
+    def cpu(port):
+        text = urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5).read().decode()
+        for l in text.splitlines():
+            if l.startswith(("otelcol_process_cpu_seconds ", "otelcol_process_cpu_seconds{")):
+                return float(l.split()[-1])
+        raise SystemExit("no otelcol_process_cpu_seconds in the collector's metrics")
+
+    def one(drop, mix):
+        tr = copy.deepcopy(relay["processors"]["transform"])
+        if drop:
+            tr["log_statements"][0]["statements"] = [x for x in tr["log_statements"][0]["statements"] if "REDACTED>" not in x]
+        ports = []
+        for _ in range(2):
+            s_ = socket.socket(); s_.bind(("127.0.0.1", 0)); ports.append(s_.getsockname()[1]); s_.close()
+        cfg = {"receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}}, "processors": {"transform": tr}, "exporters": {"nop": {}},
+               "service": {"telemetry": {"metrics": {"level": "normal", "readers": [{"pull": {"exporter": {"prometheus": {"host": "0.0.0.0", "port": 8888}}}}]}},
+                           "pipelines": {"logs": {"receivers": ["otlp"], "processors": ["transform"], "exporters": ["nop"]}}}}
+        work = pathlib.Path(tempfile.mkdtemp(prefix="bench-")); os.chmod(work, 0o755)
+        (work / "otel.yaml").write_text(yaml.safe_dump(cfg)); os.chmod(work / "otel.yaml", 0o644)
+        name = "maskbench-" + uuid.uuid4().hex[:6]
+        try:
+            sh("docker", "run", "-d", "--name", name, "--cpus=2", "-p", f"127.0.0.1:{ports[0]}:4318", "-p", f"127.0.0.1:{ports[1]}:8888",
+               "-v", f"{work}:/cfg:ro", image, "--config=/cfg/otel.yaml")
+            for _ in range(120):
+                try:
+                    cpu(ports[1]); break
+                except OSError:
+                    time.sleep(0.5)
+            ip = f"127.0.0.1:{ports[0]}"
+            for n in range(20):  # warm-up: JIT-free, but the regexps compile and the heap settles
+                post(ip, batch(mix, n * per_post))
+            time.sleep(2)
+            c0 = cpu(ports[1])
+            for n in range(records // per_post):
+                post(ip, batch(mix, n * per_post))
+            time.sleep(2)
+            return cpu(ports[1]) - c0
+        finally:
+            sh("docker", "rm", "-f", name, check=False)
+            shutil.rmtree(work, ignore_errors=True)
+
+    for mix in ("3pct", "all"):
+        res = {"before": [], "after": []}
+        for _ in range(repeats):
+            for tag, drop in (("before", True), ("after", False)):
+                res[tag].append(one(drop, mix))
+        b, a = sorted(res["before"])[len(res["before"]) // 2], sorted(res["after"])[len(res["after"]) // 2]
+        for k, (rb, ra) in enumerate(zip(res["before"], res["after"]), 1):  # one TSV row per paired run, for measure-url-masking-cost.sh
+            print(f"TSV\t{mix}\trun{k}\t{records}\t{rb:.3f}\t{ra:.3f}\t{(ra - rb) / records * 1e6:.2f}")
+        print(f"TSV\t{mix}\tmedian\t{records}\t{b:.3f}\t{a:.3f}\t{(a - b) / records * 1e6:.2f}")
+        print(f"BENCH {mix}: {records} records; collector CPU seconds, median of {repeats}: before {b:.2f} (runs {[round(x, 2) for x in res['before']]}), "
+              f"after {a:.2f} (runs {[round(x, 2) for x in res['after']]}); +{(a / b - 1) * 100:.1f}%  (+{(a - b) / records * 1e6:.2f} us per record)")
+
+
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+    if os.environ.get("ONLY") == "bench":
+        bench_masking(root)
+        sys.exit(0)
+    if os.environ.get("ONLY") == "guard":  # no docker: the guard-coverage property alone
+        test_guard_coverage(render(root, False)[0])
+        print(f"\n{len(FAILS)} failed")
+        sys.exit(1 if FAILS else 0)
+    if os.environ.get("ONLY") == "masking":  # the URL-credential suite alone (used for mutation checks)
+        test_guard_coverage(render(root, False)[0])
+        test_url_masking(root)
+        print(f"\n{len(FAILS)} failed")
+        sys.exit(1 if FAILS else 0)
     for child in (False, True):
         run(root, child)
     run(root, False, sources=True)
     test_created_ttl(root)
+    test_guard_coverage(render(root, False)[0])
+    test_url_masking(root)
     print(f"\n{len(FAILS)} failed")
     sys.exit(1 if FAILS else 0)
 

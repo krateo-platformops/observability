@@ -839,6 +839,29 @@ Wraps the same upstream chart in `daemonset` mode, stock
   copy the raw Authorization header into spans when tracing is on. krateo-observability's
   `sre-credential-header-in-traces` fires if one ever gets through. Tested by
   `tests/credential-keys-docker.py` (workflow `check-credential-keys`).
+- **Credentials inside URLs** (0.1.57): the same `transform` masks them in log bodies and attribute values and in span and
+  span-event attribute values and the span status message. An HTTP client's error quotes the whole request URL, so the
+  JWT sweep alone left `scheme://user:password@host` and `?access_token=...` in `otel_logs` (7 days) and `krateo_audit` (730).
+  (1) Userinfo, in any scheme (`https`, `postgres`, `mongodb`, `clickhouse`, ...): the text between `://` and the last `@` before the
+  first `/`, `?`, `#`, space or quote becomes `<REDACTED>`, scheme and host kept. (2) A query parameter, after `?`, `&`, `;` or a
+  JSON-escaped `\u0026`, whose name is one of `access_token`, `refresh_token`, `id_token`, `token`, `api_key`, `apikey`, `api-key`,
+  `client_secret`, `secret`, `password`, `passwd`, `sig`, `signature`, `X-Amz-Signature`, `X-Amz-Credential`,
+  `X-Amz-Security-Token`, `X-Goog-Signature` (case-insensitive, the whole name): the name stays and the value, up to the next `&`,
+  `#`, `;`, space, quote, backslash, closing bracket or comma (a trailing `.`, `!`, `?` or `:` stays), is replaced by `<REDACTED>`.
+  Generic names (`key`, `code`, `id`) are not in the list, and an email address or an `image@sha256:` digest is not a URL
+  userinfo. A map-bodied log record that matches is stored as its string form, as the JWT statement already does. A hostile
+  password with a raw `/`, `?` or `#` in it is not valid URL syntax and is only partly caught. **Not retroactive:** rows stored
+  before the upgrade keep what they hold; removing them is a separate, deliberate `ALTER TABLE ... UPDATE`. Tested by
+  `tests/otlp-log-routing-docker.py` (the real collector into ClickHouse, the 0.1.56 statements beside it as the leak control).
+  **Not covered, and stored as received:** a separator that is itself percent-encoded (`%26token=...`, `%3Ftoken=...`), a
+  URL nested inside another URL's parameter (`?next=https%3A%2F%2Fa%2Fp%3Ftoken%3D...`). An HTML-escaped `&amp;` IS covered (the `;`
+  before the name is a separator), and the tests say so. The test pins each of
+  these gaps, so a later release that closes one has to change the test. The query-string statements on bodies carry a
+  `where IsMatch(...)` guard (`?`, `&`, `;`, `\u0026`) that only skips the regular expression on text with no separator;
+  `tests/otlp-log-routing-docker.py` checks, for every separator form and every credential name, that the guard never skips a body the
+  pattern masks. **Cost, provisional:** about 0.05 to 2 microseconds of CPU per record for ordinary pod logs and about 22 microseconds
+  per record when every line quotes a URL with a credential, measured once on a laptop's docker VM with large noise (runs differ by
+  30 percent); run `./measure-url-masking-cost.sh > cost.tsv` on an idle machine for a figure to rely on.
 - **Browser resources** (0.1.23, installer#405): browser spans arrive from snowplow's rum-ingest, so
   `k8sattributes` matches them by connection to snowplow's pod and stamps snowplow's `k8s.*`, pod
   labels and `service.version` on them. `transform/browser-resource`, right after it in `traces`,
