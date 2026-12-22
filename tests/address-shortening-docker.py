@@ -62,7 +62,7 @@ def render(root, *extra):
     out = sh("helm", "template", "addr", str(root / CHART), "-n", "krateo-system", *extra).stdout
     docs = [d for d in yaml.safe_load_all(out) if d]
     cm = next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))
-    ds = next(d for d in docs if d["kind"] == "DaemonSet")
+    ds = next(d for d in docs if d["kind"] in ("DaemonSet", "Deployment"))
     return yaml.safe_load(cm["data"]["relay"]), ds["spec"]["template"]["spec"]["containers"][0]["image"]
 
 
@@ -207,7 +207,7 @@ def record(tid, attrs, body=None):
                               "scopeLogs": [{"scope": {"name": "request"}, "logRecords": [lr]}]}]}
 
 
-def run_collector(image, cfg, requests):
+def run_collector(image, cfg, requests, signal="logs"):
     work = pathlib.Path(tempfile.mkdtemp(prefix="addrshort-"))
     os.chmod(work, 0o755)
     (work / "out").mkdir()
@@ -225,7 +225,7 @@ def run_collector(image, cfg, requests):
         up = False
         for _ in range(120):
             try:
-                urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/logs", data=b"{}", headers={"content-type": "application/json"}), timeout=2).read()
+                urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/{signal}", data=b"{}", headers={"content-type": "application/json"}), timeout=2).read()
                 up = True
                 break
             except urllib.error.HTTPError:
@@ -236,7 +236,7 @@ def run_collector(image, cfg, requests):
         if not up:
             raise SystemExit("collector never answered:\n" + sh("docker", "logs", "--tail", "60", name, check=False).stderr[-4000:])
         for req in requests:
-            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/logs", data=json.dumps(req).encode(),
+            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/{signal}", data=json.dumps(req).encode(),
                                                           headers={"content-type": "application/json"}, method="POST"), timeout=10).read()
         time.sleep(6)
         rows = {}
@@ -247,6 +247,10 @@ def run_collector(image, cfg, requests):
                     for lr in sl.get("logRecords", []):
                         a = {x["key"]: x["value"] for x in lr.get("attributes", [])}
                         rows[a["t"]["stringValue"]] = (rl, sl, lr)
+            for rs in json.loads(line).get("resourceSpans", []):
+                for ss in rs.get("scopeSpans", []):
+                    for sp in ss.get("spans", []):
+                        rows[sp["name"]] = (rs, ss, sp)
         return rows
     finally:
         sh("docker", "rm", "-f", name, check=False)
@@ -419,6 +423,92 @@ def audit_part(root, image, relay_default):
         check(all(k in r for k in ("m:plain", "m:login")) and found(r), f"MUTATION {name}: the part removed, the planted address shows (so the checks above can fail)")
 
 
+# ------------------------------------------------------------------------------------------ traces --
+TPROC = "transform/address-minimise-trace"
+TKEYS = ("client.address", "network.peer.address", "source.address", "http.client_ip", "net.peer.ip", "net.sock.peer.addr", "src.addr")
+SERVER, CLIENT, CONSUMER = 2, 3, 5
+
+
+def span_request(name, kind, attrs, res_attrs=None, event_attrs=None):
+    sp = {"traceId": uuid.uuid4().hex, "spanId": uuid.uuid4().hex[:16], "name": name, "kind": kind,
+          "startTimeUnixNano": str(time.time_ns()), "endTimeUnixNano": str(time.time_ns() + 1000),
+          "attributes": [attr(k, v) for k, v in attrs.items()]}
+    if event_attrs:
+        sp["events"] = [{"name": "e", "timeUnixNano": str(time.time_ns()), "attributes": [attr(k, v) for k, v in event_attrs.items()]}]
+    return {"resourceSpans": [{"resource": {"attributes": [attr(k, v) for k, v in (res_attrs or {"service.name": "trace-test"}).items()]},
+                               "scopeSpans": [{"scope": {"name": "otelhttp"}, "spans": [sp]}]}]}
+
+
+def trace_config(relay, drop=None):
+    proc = copy.deepcopy(relay["processors"][TPROC])
+    if drop:
+        for g in proc["trace_statements"]:
+            if drop(g):
+                g["statements"] = []
+    return {"receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}},
+            "processors": {TPROC: proc},
+            "exporters": {"file": {"path": "/out/logs.jsonl", "flush_interval": "1s"}},
+            "service": {"pipelines": {"traces": {"receivers": ["otlp"], "processors": [TPROC], "exporters": ["file"]}}}}
+
+
+def traces_part(image, relay):
+    check(TPROC in relay["processors"], f"the rendered config has {TPROC}")
+    procs = relay["service"]["pipelines"]["traces"]["processors"]
+    check(procs.index(TPROC) == procs.index("transform") + 1, f"pipeline traces: {TPROC} runs right after transform ({procs})")
+    planted = {k: PUB4 for k in TKEYS}
+    planted["source_xff"] = "203.0.113.250, 198.51.100.7"
+    res = {"service.name": "trace-test", "client.address": "198.51.100.200"}
+    ev = {"source.address": "198.51.100.201", "http.client_ip": PUB6}
+    reqs = [span_request("srv", SERVER, planted, res, ev), span_request("cons", CONSUMER, planted, res),
+            span_request("gw", CLIENT, {**planted, "gateway": "default/edge"}, res),
+            span_request("cli", CLIENT, {"network.peer.address": PUB4, "net.peer.ip": PUB4}, res),
+            span_request("int", SERVER, {"client.address": INT4, "source.address": INT6}, {"service.name": "trace-test"}),
+            span_request("v6", SERVER, {"client.address": PUB6}, {"service.name": "trace-test"})]
+    rows = run_collector(image, trace_config(relay), reqs, signal="traces")
+    check(all(k in rows for k in ("srv", "cons", "gw", "cli", "int", "v6")), f"every span came out ({sorted(rows)})")
+
+    def sa(row):
+        return {x["key"]: next(iter(x["value"].values())) for x in row[2].get("attributes", [])}
+
+    needles = (PUB4, "203.0.113.250", "198.51.100.7", "198.51.100.200", "198.51.100.201", PUB6)
+    for name in ("srv", "cons", "gw"):
+        blob = serialise(rows[name])
+        check(not any(n in blob for n in needles), f"span {name}: the whole span row (span, resource, events) holds no planted public address")
+        a = sa(rows[name])
+        check(all(a.get(k) == "203.0.113.0/24" for k in TKEYS) and a.get("source_xff") == "203.0.113.0/24,198.51.100.0/24",
+              f"span {name}: every key is the network ({ {k: a.get(k) for k in TKEYS[:3]} }, {a.get('source_xff')})")
+    rs = {x["key"]: next(iter(x["value"].values())) for x in rows["srv"][0]["resource"]["attributes"]}
+    check(rs.get("client.address") == "198.51.100.0/24", f"span srv: the resource attribute is shortened ({rs.get('client.address')})")
+    evs = {x["key"]: next(iter(x["value"].values())) for x in rows["srv"][2]["events"][0]["attributes"]}
+    check(evs == {"source.address": "198.51.100.0/24", "http.client_ip": "2001:db8:1::/48"}, f"span srv: the span event's attributes are shortened ({evs})")
+    a = sa(rows["cli"])
+    check(a.get("network.peer.address") == PUB4 and a.get("net.peer.ip") == PUB4,
+          f"a CLIENT span keeps the address of the server it called (the destination) ({a.get('network.peer.address')})")
+    rc = {x["key"]: next(iter(x["value"].values())) for x in rows["cli"][0]["resource"]["attributes"]}
+    check(rc.get("client.address") == "198.51.100.0/24", "span cli: its resource attribute is shortened all the same")
+    a = sa(rows["int"])
+    check(a.get("client.address") == INT4 and a.get("source.address") == INT6, f"internal addresses stay whole on a server span ({a})")
+    check(sa(rows["v6"]).get("client.address") == "2001:db8:1::/48", "an IPv6 address on a server span is its /48")
+    r = run_collector(image, trace_config(relay, lambda g: g["context"] == "span"), reqs[:1], signal="traces")
+    check("srv" in r and PUB4 in serialise(r["srv"]), "MUTATION the span statements removed: the planted address is written in full (so the checks above can fail)")
+    r = run_collector(image, trace_config(relay, lambda g: g["context"] == "resource"), reqs[:1], signal="traces")
+    check("srv" in r and "198.51.100.200" in serialise(r["srv"]), "MUTATION the resource statements removed: the planted address is written in full")
+
+
+def store_coverage(label, relay):
+    """Every pipeline of this mode that writes logs or traces to a store runs the processor that fits it."""
+    bad = []
+    for name, p in relay["service"]["pipelines"].items():
+        if not (name.startswith("logs") or name.startswith("traces")):
+            continue
+        if all(e.split("/")[0] in ("count", "span_metrics", "spanmetrics", "debug") for e in p.get("exporters", [])):
+            continue  # a counter or a connector, not a store
+        want = APROC if name in ("logs/audit", "logs/gateway-audit") else (TPROC if name.startswith("traces") else PROC)
+        if want not in p.get("processors", []):
+            bad.append(f"{name} lacks {want} ({p.get('processors')})")
+    check(not bad, f"{label}: every pipeline that writes logs or traces to a store runs its shortening processor ({bad})")
+
+
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     seed = int(os.environ.get("SEED", random.SystemRandom().randrange(1 << 30)))
@@ -517,7 +607,11 @@ def main():
         r = run_collector(image, collector_config(relay, drop), small)
         check(all(k in r for k in ("f:client.address:0", "x:0", "t:0")) and found(r),
               f"MUTATION {name}: its statements removed, the planted address is written in full (so the checks above can fail)")
+    traces_part(image, relay)
     audit_part(root, image, relay)
+    store_coverage("daemonset mode", relay)
+    child, _ = render(root, "-f", str(root / "tests/fixtures/collector-child-values.yaml"))
+    store_coverage("child mode (deployment)", child)
     print(f"\n{len(FAILS)} failed")
     sys.exit(1 if FAILS else 0)
 

@@ -174,7 +174,7 @@ upstream rendered the ConfigMap.
 {{- $base = include "otel-collector-daemonset.withPushedIdentity" (dict "config" $base) }}
 {{- end }}
 {{- /* Visitors' addresses, shortened (0.1.59). Node agent only, like the pushed identity. */}}
-{{- if and (eq $ctx.Values.mode "daemonset") (not $gw.forwardOnly) $am.enabled }}
+{{- if and (or (eq $ctx.Values.mode "daemonset") (eq $ctx.Values.mode "deployment")) (not $gw.forwardOnly) (or $am.enabled (($am.audit | default dict).enabled) (($am.traces | default dict).enabled)) }}
 {{- $base = include "otel-collector-daemonset.withAddressMinimisation" (dict "config" $base "am" $am) }}
 {{- end }}
 {{- if $exp.endpoint }}

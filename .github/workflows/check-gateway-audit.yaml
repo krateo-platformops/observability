@@ -16,6 +16,7 @@ on:
       - "charts/otel-collector-daemonset/**"
       - "tests/gateway-audit-docker.py"
       - "tests/address-shortening-docker.py"
+      - "tests/address-shortening-cost-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
       - "tests/agentgateway_access_log_v16.py"
@@ -26,6 +27,7 @@ on:
       - "charts/otel-collector-daemonset/**"
       - "tests/gateway-audit-docker.py"
       - "tests/address-shortening-docker.py"
+      - "tests/address-shortening-cost-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
       - "tests/agentgateway_access_log_v16.py"
@@ -63,3 +65,5 @@ jobs:
         run: python3 tests/gateway-audit-docker.py .
       - name: Shorten visitors' addresses with the real collector, against Python's ipaddress
         run: python3 tests/address-shortening-docker.py .
+      - name: Cost of the shortening on lines without an address (printed, not a gate)
+        run: python3 tests/address-shortening-cost-docker.py .

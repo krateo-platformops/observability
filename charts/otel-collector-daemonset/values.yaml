@@ -289,6 +289,23 @@ opentelemetry-collector:
         - ::1/128
         - fc00::/7
         - fe80::/10
+      # THE TRACES (transform/address-minimise-trace, in the traces pipeline right after `transform`, on span, resource and span event
+      # attributes): the tracing library sets client.address on every server span from the FIRST X-Forwarded-For value, so a visitor's address
+      # would stand in otel_traces. The keys below are shortened exactly like the ordinary logs, with NO exact exception (exact addresses exist
+      # only in the audit trail). On a span only when its kind is SERVER or CONSUMER, or it is a gateway span: the peer keys of a CLIENT span
+      # name the server that was called. span_metrics uses none of these keys as a dimension (http.route, http.response.status_code,
+      # krateo.sli.error, krateo.navigation.type, krateo.page.incomplete).
+      traces:
+        enabled: true
+        keys:
+          - client.address
+          - network.peer.address
+          - source.address
+          - http.client_ip
+          - net.peer.ip
+          - net.sock.peer.addr
+          - src.addr
+          - source_xff
       # THE AUDIT RECORDS (every writer, in logs/audit and logs/gateway-audit, and so in the export copy): the exact client address
       # (krateo.request.client_address, and the source_ips entries as they are) is kept for three conditions only, all on the projected
       # record: (1) krateo.audit.outcome = denied (the old field `outcome` is not read; a refusal is often a second record beside an intent:

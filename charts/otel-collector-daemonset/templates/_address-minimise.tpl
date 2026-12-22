@@ -186,26 +186,25 @@ too (the safe side); the attribute fields use IsInCIDR and honour every range.
 {{- end }}
 
 {{/*
-THE STATEMENTS OF THE ORDINARY LOG ROWS (transform/address-minimise-log): the fields client.address, src.addr, raw_peer_address
-and verified_client_address (each a whole address), source_xff (a comma list, unrolled to 8), and the free text (a console or
-error line carrying `src.addr=<address>[:port]` or `"src.addr":"<address>"`, also client.address), whose port is dropped as
-well. Arguments: cfg (the addressMinimisation values).
-Free text works by MARKERS: an address that is already handled gets `@@` right after its key, so a later rule that starts at
-the key and wants a digit or a bracket does not see it; the last rule turns anything still unmarked into `::/0`; the markers
-are removed at the end.
+THE ATTRIBUTE FIELDS: the keys .keys, each a whole address, and `source_xff` (when it is among them) as a comma list, unrolled to
+8 entries. .extra is an OTTL condition followed by " and " (or empty) that every statement also needs (the span kind, for traces).
+The statements go in one statement group: they share `cache`.
 */}}
-{{- define "otel-collector-daemonset.addr.logStatements" -}}
+{{- define "otel-collector-daemonset.addr.fieldStatements" -}}
 {{- $cfg := .cfg }}
+{{- $keys := .keys }}
+{{- $extra := .extra | default "" }}
 {{- $internal := $cfg.internalRanges | default list }}
 {{- $s := list }}
-{{- range $i, $f := list "client.address" "src.addr" "raw_peer_address" "verified_client_address" }}
-  {{- $w := printf "attributes[\"%s\"] != nil" $f }}
+{{- range $i, $f := without $keys "source_xff" }}
+  {{- $w := printf "%sattributes[\"%s\"] != nil" $extra $f }}
   {{- $s = concat $s (include "otel-collector-daemonset.addr.entry" (dict "k" (printf "f%d" $i) "in" (printf "attributes[\"%s\"]" $f) "w" $w "internal" $internal "ipv4Prefix" $cfg.ipv4Prefix "ipv6Prefix" $cfg.ipv6Prefix) | fromYamlArray) }}
   {{- $s = append $s (printf "delete_key(attributes, \"%s\") where %s" $f $w) }}
   {{- $s = append $s (printf "set(attributes[\"%s\"], cache[\"f%do\"]) where cache[\"f%do\"] != nil" $f $i $i) }}
 {{- end }}
 {{- /* source_xff: a comma list */}}
-{{- $xw := "attributes[\"source_xff\"] != nil" }}
+{{- if has "source_xff" $keys }}
+{{- $xw := printf "%sattributes[\"source_xff\"] != nil" $extra }}
 {{- $s = append $s (printf "set(cache[\"xx\"], String(attributes[\"source_xff\"])) where %s" $xw) }}
 {{- $s = append $s "replace_pattern(cache[\"xx\"], \"\\\\s+\", \"\") where cache[\"xx\"] != nil" }}
 {{- $s = append $s "set(cache[\"xs\"], Split(cache[\"xx\"], \",\")) where cache[\"xx\"] != nil" }}
@@ -224,6 +223,24 @@ are removed at the end.
 {{- $s = append $s "replace_pattern(cache[\"xacc\"], \"^,\", \"\") where cache[\"xacc\"] != nil" }}
 {{- $s = append $s (printf "delete_key(attributes, \"source_xff\") where %s" $xw) }}
 {{- $s = append $s "set(attributes[\"source_xff\"], cache[\"xacc\"]) where cache[\"xacc\"] != nil" }}
+{{- end }}
+{{- toJson $s }}
+{{- end }}
+
+{{/*
+THE STATEMENTS OF THE ORDINARY LOG ROWS (transform/address-minimise-log): the fields client.address, src.addr, raw_peer_address
+and verified_client_address (each a whole address), source_xff (a comma list, unrolled to 8), and the free text (a console or
+error line carrying `src.addr=<address>[:port]` or `"src.addr":"<address>"`, also client.address), whose port is dropped as
+well. Arguments: cfg (the addressMinimisation values).
+Free text works by MARKERS: an address that is already handled gets `@@` right after its key, so a later rule that starts at
+the key and wants a digit or a bracket does not see it; the last rule turns anything still unmarked into `::/0`; the markers
+are removed at the end.
+*/}}
+{{- define "otel-collector-daemonset.addr.logStatements" -}}
+{{- $cfg := .cfg }}
+{{- $internal := $cfg.internalRanges | default list }}
+{{- $s := list }}
+{{- $s = concat $s (include "otel-collector-daemonset.addr.fieldStatements" (dict "cfg" $cfg "keys" (list "client.address" "src.addr" "raw_peer_address" "verified_client_address" "source_xff") "extra" "") | fromYamlArray) }}
 {{- /* free text */}}
 {{- $q := "\\\\x22" }}
 {{- $sp := "\\\\s" }}
@@ -321,6 +338,24 @@ on its own, found with ExtractPatterns on the list's JSON text.
 {{- end }}
 
 {{/*
+THE STATEMENTS OF THE TRACES (transform/address-minimise-trace): the tracing library sets client.address on every server span from
+the FIRST X-Forwarded-For value, so a visitor's address would stand in otel_traces. The keys in addressMinimisation.traces.keys
+(client.address, network.peer.address, source.address, http.client_ip, net.peer.ip, net.sock.peer.addr, src.addr, source_xff) are
+shortened on span attributes, resource attributes and span event attributes. No exact exception: exact addresses exist only in the
+audit trail. On a span only when its kind is SERVER or CONSUMER, or it is a gateway span (a `gateway` attribute): the peer keys of a
+CLIENT span name the server that was called, and shortening them would lose the destination for nothing. Resource and event
+attributes are shortened whatever the span.
+*/}}
+{{- define "otel-collector-daemonset.addr.traceStatements" -}}
+{{- $cfg := .cfg }}
+{{- $keys := (($cfg.traces | default dict).keys | default list) }}
+{{- $kind := "(kind == SPAN_KIND_SERVER or kind == SPAN_KIND_CONSUMER or attributes[\"gateway\"] != nil) and " }}
+{{- $span := include "otel-collector-daemonset.addr.fieldStatements" (dict "cfg" $cfg "keys" $keys "extra" $kind) | fromYamlArray }}
+{{- $plain := include "otel-collector-daemonset.addr.fieldStatements" (dict "cfg" $cfg "keys" $keys "extra" "") | fromYamlArray }}
+{{- toJson (list (dict "context" "span" "statements" $span) (dict "context" "resource" "statements" $plain) (dict "context" "spanevent" "statements" $plain)) }}
+{{- end }}
+
+{{/*
 ADDRESS MINIMISATION IN THE COLLECTOR CONFIG (config.addressMinimisation, this chart's own key, read and removed in
 collectorConfig). Adds the processor transform/address-minimise-log while `enabled` (the ordinary rows and lines of the
 gateway), and the audit processor while `audit.enabled`. error_mode ignore, on purpose: the statements are written so that a
@@ -335,6 +370,9 @@ skipped statement leaves the placeholder, never the original (see the header of 
 {{- $stmts := include "otel-collector-daemonset.addr.logStatements" (dict "cfg" $am) | fromYamlArray }}
 {{- $_ := set $processors "transform/address-minimise-log" (dict "error_mode" "ignore" "log_statements" (list (dict "context" "log" "statements" $stmts))) }}
 {{- end }}
+{{- if (($am.traces) | default dict).enabled }}
+{{- $_ := set $processors "transform/address-minimise-trace" (dict "error_mode" "ignore" "trace_statements" (include "otel-collector-daemonset.addr.traceStatements" (dict "cfg" $am) | fromYamlArray)) }}
+{{- end }}
 {{- if (($am.audit) | default dict).enabled }}
 {{- $astmts := include "otel-collector-daemonset.addr.auditStatements" (dict "cfg" $am) | fromYamlArray }}
 {{- $_ := set $processors "transform/address-minimise-audit" (dict "error_mode" "ignore" "log_statements" (list (dict "context" "log" "statements" $astmts))) }}
@@ -346,13 +384,26 @@ skipped statement leaves the placeholder, never the original (see the header of 
        configured, is an exporter of a pipeline and so runs after every processor of that pipeline. */}}
 {{- $pipelines := $cfg.service.pipelines | default dict }}
 {{- if $am.enabled }}
-{{- range $name := list "logs" "logs/gateway" }}
+{{- range $name := list "logs" "logs/gateway" "logs/otlp-pods" "logs/otlp-sources" }}
   {{- if hasKey $pipelines $name }}
   {{- $p := index $pipelines $name }}
   {{- $new := list }}
   {{- range $x := ($p.processors | default list) }}
     {{- $new = append $new $x }}
     {{- if eq $x "transform" }}{{ $new = append $new "transform/address-minimise-log" }}{{ end }}
+  {{- end }}
+  {{- $_ := set $p "processors" $new }}
+  {{- end }}
+{{- end }}
+{{- end }}
+{{- if (($am.traces) | default dict).enabled }}
+{{- range $name := list "traces" }}
+  {{- if hasKey $pipelines $name }}
+  {{- $p := index $pipelines $name }}
+  {{- $new := list }}
+  {{- range $x := ($p.processors | default list) }}
+    {{- $new = append $new $x }}
+    {{- if eq $x "transform" }}{{ $new = append $new "transform/address-minimise-trace" }}{{ end }}
   {{- end }}
   {{- $_ := set $p "processors" $new }}
   {{- end }}

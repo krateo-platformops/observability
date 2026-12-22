@@ -424,7 +424,7 @@ type: application
 # Also in 0.1.59: A VISITOR'S PUBLIC ADDRESS IS WRITTEN AS A NETWORK (IPv4 /24, IPv6 /48; internal ranges whole; an address that cannot be shortened with certainty as 0.0.0.0/0 or ::/0) in the gateway's ordinary rows
 # and lines (transform/address-minimise-log, in logs and logs/gateway, and in the tenant shipper) and in the audit records of every writer (transform/address-minimise-audit, before batch in logs/audit and logs/gateway-audit; the exact
 # client address stays only for outcome denied, an action of audit.exactAddress.actions (exact names) and an entry of audit.exactAddress.resources). Default ON: a changed default, docs/configuration.md "Before you upgrade". New value
-# path: opentelemetry-collector.config.addressMinimisation (enabled, ipv4Prefix, ipv6Prefix, internalRanges, audit.*). The node agent's config changes, so each agent rolls once. templates/_address-minimise.tpl.
+# path: opentelemetry-collector.config.addressMinimisation (enabled, ipv4Prefix, ipv6Prefix, internalRanges, traces.{enabled,keys}, audit.*). Traces: transform/address-minimise-trace in the traces pipeline (span, resource, span event attributes). Node agent and child (deployment) mode. The node agent's config changes, so each agent rolls once. templates/_address-minimise.tpl.
 version: 0.1.59
 appVersion: "0.158.0"
 dependencies:
