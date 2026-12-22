@@ -2,7 +2,7 @@
 """Time and peak memory of `SELECT count() FROM t FINAL` on a ReplacingMergeTree shaped like a usage table.
 
 The table: a window start, a composition id and a metric name in the sorting key, monthly partitions of the window start,
-a version column. Inserts do not collapse duplicates inside a block (optimize_on_insert = 0), as the platform's writers do not. About a tenth of the rows are a second, newer version of a key that already exists, so FINAL has
+a version column. Inserts do not collapse duplicates inside a block (optimize_on_insert = 0). About a tenth of the rows are a second, newer version of a key that already exists, so FINAL has
 something to collapse. For each size (default 10, 50 and 70 million rows) the script loads the table, lets background
 merges settle, then runs the count with and without `do_not_merge_across_partitions_select_final` (3 runs each by default,
 the two settings interleaved so that machine noise lands on both) and takes the server's own figures for each run from
