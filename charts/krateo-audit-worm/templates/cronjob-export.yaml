@@ -70,6 +70,8 @@ spec:
                   value: {{ $e.verify.table | quote }}
                 - name: S3_MODE
                   value: {{ $e.mode | quote }}
+                - name: REPAIR_MAX
+                  value: {{ $e.verify.maxRepairsPerDay | int64 | quote }}
                 - name: S3_CONDITIONAL
                   value: {{ $e.s3.conditionalWrite | quote }}
                 - name: GRACE_SECONDS

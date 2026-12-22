@@ -360,6 +360,7 @@ do_verify() {
 # ---------------------------------------------------------------- preflight
 COND_UNSUPPORTED=0
 [ "${S3_CONDITIONAL:-true}" = true ] || COND_UNSUPPORTED=1
+[ "$COND_UNSUPPORTED" = 0 ] || echo "ship: conditional writes are switched off (export.s3.conditionalWrite=false): a second put of an object makes a second version" >&2
 preflight() {
   # a write-only key sends nothing but puts: no head, no list, no lock-configuration read, not even here
   if [ "${S3_MODE:-readBack}" = writeOnly ]; then printf 'status=ok\n'; return; fi

@@ -136,7 +136,7 @@ def write_days(out, seals, part_rows=1000):
         manifest["files"] = files
         text = (json.dumps(manifest, indent=1) + "\n").encode()
         open(os.path.join(dd, "manifest.json"), "wb").write(text)
-        prev = dict(day=d.isoformat(), chain_out=manifest["chain_out"], manifest_sha256=sha(text))
+        prev = dict(day=d.isoformat(), chain_out=manifest["chain_out"], manifest_sha256=sha(text), covers_until_ns=manifest["covers_until_ns"])
         names.append(d.isoformat())
         d += datetime.timedelta(days=1)
     return names

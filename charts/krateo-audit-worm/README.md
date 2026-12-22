@@ -221,6 +221,16 @@ The rule is that the database, not the bucket, is the authority: the sha256 of e
 records `differs`, the next export run regenerates the day (it must come out byte for byte as recorded, else `repair_mismatch`) and uploads only the missing objects **without** the condition, with the lock,
 as one further version. At most one such upload per finding; none for `unreadable`, `foreign` or `retention`. The squatter's versions stay (nothing is deleted) and the day is `foreign`.
 
+**A squatter who plants again after each repair** is answered once per verifier finding, and at most `export.verify.maxRepairsPerDay` times per day (default 3); beyond that the export run fails with the reason
+`repair_ceiling` (the `export-object-differs` Alert reads it).
+
+**Both tables belong in the backup set** (`export.table` and `export.verify.table`): the database is the authority on which version of an object is genuine, and that must survive the loss of the database. A
+restored database can be *older* than the bucket (days exist there that it does not know). The rerun regenerates byte-identical files, so every conditional put is refused as "exists" and every read-back matches: no further
+version appears and the verifier ends with `verified`; a restore never makes days "exported again" in the bucket. The manifest of a day also names the previous day's `covers_until_ns` (`previous_day`), which is how the
+auditors' script knows the real instant when the day before the oldest one present expired.
+
+**`probe/`.** A write-only run puts `<prefix>/probe/<UTC date>.txt` to test the condition. It is no evidence, it is not locked by this Job (a bucket with a default retention would lock it anyway), and every check ignores it.
+
 ### Which version counts
 
 A store with versions can hold several copies of `manifest.json` and of each file. Neither the newest nor the oldest is the evidence, because the hash chain has no key and can be recomputed by

@@ -7,7 +7,7 @@
 # It never holds a store key; the shipper never holds a database login.
 #
 # Environment (all from the chart): CH_HOST CH_PORT CH_DB, CLICKHOUSE_USER and CLICKHOUSE_PASSWORD (read by the client, never an argument),
-# WORM_TABLE SEAL_TABLE EXPORT_TABLE VERIFY_TABLE S3_MODE (readBack|writeOnly) S3_CONDITIONAL, GRACE_SECONDS MAX_DAYS PART_MAX_BYTES RECHECK_DAYS MAX_RETAIN, LOCK_ENABLED (true|false) LOCK_MODE LOCK_DAYS.
+# WORM_TABLE SEAL_TABLE EXPORT_TABLE VERIFY_TABLE REPAIR_MAX S3_MODE (readBack|writeOnly) S3_CONDITIONAL, GRACE_SECONDS MAX_DAYS PART_MAX_BYTES RECHECK_DAYS MAX_RETAIN, LOCK_ENABLED (true|false) LOCK_MODE LOCK_DAYS.
 # One JSON line on stdout per run (export-lib.sh emit_line). Exit 0 unless the run failed.
 set -u
 . /scripts/export-lib.sh
@@ -22,7 +22,7 @@ mkdir -p "$Q" "$OUT"
 
 CHQ() { clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB" --history_file=/dev/null "$@" 2>"$W/ch.err"; }
 
-DAYS_EXPORTED=0 RETAINED=0 CHECKED=0 LAST_DAY="" WAITING="" TASKN=0 FAIL_REASON="" FAIL_TEXT="" ENDED=0 SHIP_USED=0 RB=none RB_DAY=none REPAIR=0 REPAIR_MISSING="" REPAIRED=0 COND=unknown
+DAYS_EXPORTED=0 RETAINED=0 CHECKED=0 LAST_DAY="" WAITING="" TASKN=0 FAIL_REASON="" FAIL_TEXT="" ENDED=0 SHIP_USED=0 CEIL_DAYS="" RB=none RB_DAY=none REPAIR=0 REPAIR_MISSING="" REPAIRED=0 COND=unknown
 
 # ---------------------------------------------------------------- the line, the end
 finish() {
@@ -230,11 +230,11 @@ export_day() { # DAY
   PREV_LINE=null
   PREV_OUT=""
   if [ "$DAY" != "$FIRST_DAY" ]; then
-    _p=$(CHQ -q "SELECT concat(toString(day), ' ', argMax(chain_out, recorded_at), ' ', argMax(manifest_sha256, recorded_at)) FROM $EXPORT_TABLE WHERE day = toDate('$DAY') - 1 GROUP BY day") || chdie clickhouse_query_failed
+    _p=$(CHQ -q "SELECT concat(toString(day), ' ', argMax(chain_out, recorded_at), ' ', argMax(manifest_sha256, recorded_at), ' ', toString(argMax(covers_until_ns, recorded_at))) FROM $EXPORT_TABLE WHERE day = toDate('$DAY') - 1 GROUP BY day") || chdie clickhouse_query_failed
     [ -n "$_p" ] || die previous_day_missing "no record of the day before $DAY"
-    _pd=${_p%% *}; _r=${_p#* }; PREV_OUT=${_r%% *}; _pm=${_r#* }
-    ishex "$PREV_OUT" && ishex "$_pm" || die previous_day_malformed "the record of the day before $DAY"
-    PREV_LINE=$(printf '{"day":"%s","chain_out":"%s","manifest_sha256":"%s"}' "$_pd" "$PREV_OUT" "$_pm")
+    _pd=${_p%% *}; _r=${_p#* }; PREV_OUT=${_r%% *}; _pm=${_r#* }; _pc=${_pm#* }; _pm=${_pm%% *}
+    ishex "$PREV_OUT" && ishex "$_pm" && isint "$_pc" || die previous_day_malformed "the record of the day before $DAY"
+    PREV_LINE=$(printf '{"day":"%s","chain_out":"%s","manifest_sha256":"%s","covers_until_ns":"%s"}' "$_pd" "$PREV_OUT" "$_pm" "$_pc")
   fi
   _first=0
   [ "$DAY" = "$FIRST_DAY" ] && _first=1
@@ -403,15 +403,18 @@ fi
 # the export row that answers a finding names it (finding_at), and nothing but a `differs` finding ever starts one.
 has "$VERIFY_TABLE"; HAS_VER=$R
 if [ "$HAS_VER" = 1 ]; then
-  CHQ -q "SELECT toString(e.day), toString(v.vt), arrayStringConcat(v.vmissing, ';'), e.msha, arrayStringConcat(e.objs, ';') FROM
-            (SELECT day, argMax(manifest_sha256, recorded_at) AS msha, argMax(objects, recorded_at) AS objs, max(finding_at) AS answered FROM $EXPORT_TABLE GROUP BY day) e
+  CHQ -q "SELECT toString(e.day), toString(v.vt), arrayStringConcat(v.vmissing, ';'), e.msha, arrayStringConcat(e.objs, ';'), e.nrep FROM
+            (SELECT day, argMax(manifest_sha256, recorded_at) AS msha, argMax(objects, recorded_at) AS objs, max(finding_at) AS answered, uniqExactIf(finding_at, finding_at > toDateTime64(0, 3, 'UTC')) AS nrep FROM $EXPORT_TABLE GROUP BY day) e
           INNER JOIN
             (SELECT day, argMax(result, recorded_at) AS vr, argMax(manifest_sha256, recorded_at) AS vm, max(recorded_at) AS vt, argMax(missing, recorded_at) AS vmissing FROM $VERIFY_TABLE GROUP BY day) v
           ON e.day = v.day
           WHERE v.vr = 'differs' AND v.vm = e.msha AND v.vt > e.answered ORDER BY e.day LIMIT $MAX_DAYS FORMAT TSV" >"$W/findings.tsv" || chdie clickhouse_query_failed
-  while IFS="$TAB" read -r FDAY FAT FMISSING REC_MSHA FOBJS; do
+  while IFS="$TAB" read -r FDAY FAT FMISSING REC_MSHA FOBJS FNREP; do
     [ -n "$FDAY" ] || continue
     dayname "$FDAY" && ishex "$REC_MSHA" || die clickhouse_unexpected_answer "a finding"
+    isint "$FNREP" || die clickhouse_unexpected_answer "a finding count"
+    # a squatter who plants again after every repair would be answered for ever: a hard ceiling per day, and its own alert reason
+    if [ "$FNREP" -ge "${REPAIR_MAX:-3}" ]; then CEIL_DAYS="${CEIL_DAYS:+$CEIL_DAYS }$FDAY"; echo "repair: $FDAY already repaired $FNREP time(s), not again" >&2; continue; fi
     printf '%s' "$FOBJS" | tr ';' '\n' >"$W/rec.objs"
     REPAIR_MISSING=$FMISSING
     REPAIR_FINDING="toDateTime64('$FAT', 3, 'UTC')"
@@ -506,4 +509,5 @@ if [ "$RECHECK_DAYS" -gt 0 ] && [ "${S3_MODE:-readBack}" != writeOnly ]; then
   done <"$W/recheck.tsv"
 fi
 
+[ -z "$CEIL_DAYS" ] || die repair_ceiling "the days $CEIL_DAYS were repaired the maximum number of times and are still found not as recorded"
 finish

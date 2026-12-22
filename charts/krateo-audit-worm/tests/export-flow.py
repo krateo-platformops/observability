@@ -17,6 +17,8 @@ Scenarios (each starts from a clean chain, bucket and bookkeeping table):
                users cannot write each other's table, a reader that cannot list versions says which check it could not make
   squat        a full, consistent fake day planted before the real export: alarm, the real day as a further version, the auditors' script picks the
                version the database recorded (and says origin not proven without it)
+  restore      a database older than the bucket: the rerun makes identical bytes and ends verified, in both modes
+  ceiling      a squatter who plants after every repair: at most maxRepairsPerDay repairs, then repair_ceiling
   ignored      a store that ignores If-None-Match (a proxy that strips it): detected by the probe, identical versions accepted, a different one an alarm
   secrets      no key or password in the logs or in any argument vector of the two containers
   large        a large day in parts with the containers' memory capped and the work volume watched
@@ -870,8 +872,57 @@ def s_ignored(lab, chk):
 
 
 
+def s_restore(lab, chk):
+    """After a restore the database can be OLDER than the bucket: days exist there that the database does not know. The rerun makes identical bytes,
+    so the end is `verified`, with no further version and no incident -- in both modes."""
+    seals = fresh(lab, chain_lock())
+    exp = expect(seals)
+    for mode in ("writeOnly", "readBack"):
+        lab.reset_export()
+        bucket = lab.bucket(lock=True)
+        wk, ws, _ = lab.user("writer", WRITER if mode == "writeOnly" else [*WRITER, "s3:GetObject", "s3:ListBucket"], bucket)
+        rk, rs, _ = lab.user("reader", READER, bucket)
+        extra = WO if mode == "writeOnly" else {"verify": VERON}
+        r = run(lab, bucket, "audit", key=wk, secret=ws, lock=LOCK_ONE, **extra)
+        chk(r.result() == "success", f"{mode}: the first export", (r.line, r.err))
+        v = verify_run(lab, bucket, "audit", rk, rs, lock=LOCK_ONE, **extra)
+        chk(v.attr("verify.verified") == str(len(exp)), f"{mode}: every day verified", (v.line, v.err))
+        before = {k: len(x) for k, x in lab.list_versions(bucket, "audit").items() if "/lock-" not in k}
+        # the database is restored from before: it knows nothing of these days
+        lab.reset_export()
+        r2 = run(lab, bucket, "audit", key=wk, secret=ws, lock=LOCK_ONE, **extra)
+        chk(r2.result() == "success" and r2.attr("days_exported") == str(len(exp)), f"{mode}: the rerun exports the days again without failing", (r2.line, r2.err))
+        after = {k: len(x) for k, x in lab.list_versions(bucket, "audit").items() if "/lock-" not in k}
+        chk(before == after, f"{mode}: and adds no version of any object (the bytes are the same)", (before, after))
+        v2 = verify_run(lab, bucket, "audit", rk, rs, lock=LOCK_ONE, **extra)
+        chk(v2.attr("verify.verified") == str(len(exp)) and v2.attr("verify.findings") == "0", f"{mode}: the verifier ends with every day verified and no finding", (v2.line, v2.err))
+
+
+def s_ceiling(lab, chk):
+    """A squatter who plants again after each repair: one upload per finding, and at most maxRepairsPerDay of them, then repair_ceiling."""
+    seals = fresh(lab, chain_lock())
+    exp = expect(seals)
+    bucket = lab.bucket(lock=True)
+    wk, ws, _ = lab.user("writer", WRITER, bucket)
+    rk, rs, _ = lab.user("reader", READER, bucket)
+    ver = {**VERON, "maxRepairsPerDay": 2}
+    run(lab, bucket, "audit", key=wk, secret=ws, mode="writeOnly", verify=ver)
+    day = next(e["day"] for e in exp if e["row_count"] > 0)
+    victim = day_key("audit", day, "seals.jsonl")
+    outcomes = []
+    for n in range(3):
+        vid = lab.head(bucket, victim)["VersionId"]
+        lab.aws("s3api", "delete-object", "--bucket", bucket, "--key", victim, "--version-id", vid)
+        lab.run_export(lab.values(bucket, "audit", mode="writeOnly", verify=ver), key=rk, secret=rs, job="export-verify", work="vwork", env_patch={"VERIFY_RECHECK_SECONDS": "0"})
+        r = run(lab, bucket, "audit", key=wk, secret=ws, mode="writeOnly", verify=ver)
+        outcomes.append((r.result(), r.reason(), r.attr("repaired_days")))
+    chk(outcomes[0][0] == "success" and outcomes[0][2] == "1" and outcomes[1][0] == "success" and outcomes[1][2] == "1", "the first two findings are answered", outcomes)
+    chk(outcomes[2][0] == "failed" and outcomes[2][1] == "repair_ceiling", "the third is refused with repair_ceiling", outcomes)
+    chk(lab.head(bucket, victim) is None, "and nothing is uploaded for it", "")
+
+
 SCENARIOS = {"boundaries": s_boundaries, "blocked": s_blocked, "resume": s_resume, "concurrent": s_concurrent, "storedown": s_storedown,
-             "differs": s_differs, "lock": s_lock, "locklater": s_locklater, "restricted": s_restricted, "denied": s_denied_is_error, "verifier": s_verifier, "squat": s_squat, "ignored": s_ignored, "nolock": s_nolock, "rangeguard": s_rangeguard,
+             "differs": s_differs, "lock": s_lock, "locklater": s_locklater, "restricted": s_restricted, "denied": s_denied_is_error, "verifier": s_verifier, "squat": s_squat, "restore": s_restore, "ceiling": s_ceiling, "ignored": s_ignored, "nolock": s_nolock, "rangeguard": s_rangeguard,
              "versions": s_versions, "lifecycle": s_lifecycle, "secrets": s_secrets, "large": s_large,
              "chaintamper": s_chaintamper}
 MUTANTS = {

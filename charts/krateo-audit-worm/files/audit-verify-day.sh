@@ -86,7 +86,7 @@ decompress() {
 }
 GENESIS=$(sha_text krateo-audit-genesis)
 
-PREV_DAY="" PREV_START="" PREV_OUT="" PREV_MANIFEST_SHA="" FIRST_GIVEN="" FIRST_GIVEN_FIRSTDAY=""
+PREV_COVERS="" PREV_DAY="" PREV_START="" PREV_OUT="" PREV_MANIFEST_SHA="" FIRST_GIVEN="" FIRST_GIVEN_FIRSTDAY=""
 
 # verify_day DIR: with a recorded hash, builds a view of the directory made of the versions that count, and checks that; the rest is reported.
 verify_day() {
@@ -154,11 +154,11 @@ verify_day_dir() {
     bad manifest "$label" "manifest.json is not valid JSON"
     return
   fi
-  local schema day kind first_day seal_count first_seq last_seq chain_in chain_out row_count start_ns end_ns covers ev_min ev_max prev_day_day prev_day_out prev_day_sha
-  IFS=$'\t' read -r schema day kind first_day seal_count first_seq last_seq chain_in chain_out row_count start_ns end_ns covers ev_min ev_max prev_day_day prev_day_out prev_day_sha < <(
+  local schema day kind first_day seal_count first_seq last_seq chain_in chain_out row_count start_ns end_ns covers ev_min ev_max prev_day_day prev_day_out prev_day_sha prev_day_cov
+  IFS=$'\t' read -r schema day kind first_day seal_count first_seq last_seq chain_in chain_out row_count start_ns end_ns covers ev_min ev_max prev_day_day prev_day_out prev_day_sha prev_day_cov < <(
     jq -r '[.schema, .day, .kind, (.first_day // false), .seal_count, (.first_seal_seq // "null"), (.last_seal_seq // "null"),
             .chain_in, .chain_out, .row_count, .day_start_ns, .day_end_ns, (.covers_until_ns // "absent"), (.event_time_min_ns // "null"), (.event_time_max_ns // "null"),
-            (.previous_day.day // "none"), (.previous_day.chain_out // "none"), (.previous_day.manifest_sha256 // "none")] | map(tostring) | @tsv' "$m") || true
+            (.previous_day.day // "none"), (.previous_day.chain_out // "none"), (.previous_day.manifest_sha256 // "none"), (.previous_day.covers_until_ns // "absent")] | map(tostring) | @tsv' "$m") || true
   label="$day"
   if [ "$schema" != "krateo-audit-export/v1" ]; then bad manifest "$label" "unknown schema '$schema'"; return; fi
   [[ "$day" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { bad manifest "$d" "day '$day' is not YYYY-MM-DD"; return; }
@@ -220,14 +220,14 @@ verify_day_dir() {
     [ "$row_count" = 0 ] || bad count "$label" "a no_window day has row_count $row_count"
     [ "$chain_in" = "$chain_out" ] || bad chain_link "$label" "a no_window day must have chain_in equal to chain_out"
     [ "${#listed[@]}" = 0 ] || bad file "$label" "a no_window day lists files"
-    chain_across "$d" "$day" "$start_ns" "$chain_in" "$chain_out" "$prev_day_day" "$prev_day_out" "$prev_day_sha"
+    chain_across "$d" "$day" "$start_ns" "$chain_in" "$chain_out" "$prev_day_day" "$prev_day_out" "$prev_day_sha" "$prev_day_cov" "$covers"
     return
   fi
 
   # 2. seals: contiguous, hashed, chained
   if [ -z "${listed[seals.jsonl]:-}" ] || [ ! -f "$d/seals.jsonl" ]; then
     bad seal "$label" "seals.jsonl is missing"
-    chain_across "$d" "$day" "$start_ns" "$chain_in" "$chain_out" "$prev_day_day" "$prev_day_out" "$prev_day_sha"
+    chain_across "$d" "$day" "$start_ns" "$chain_in" "$chain_out" "$prev_day_day" "$prev_day_out" "$prev_day_sha" "$prev_day_cov" "$covers"
     return
   fi
   declare -A s_rows=() s_seg=()
@@ -325,7 +325,7 @@ verify_day_dir() {
       done < <(decompress "$part" "$d/$part")
     done
   fi
-  chain_across "$d" "$day" "$start_ns" "$chain_in" "$chain_out" "$prev_day_day" "$prev_day_out" "$prev_day_sha"
+  chain_across "$d" "$day" "$start_ns" "$chain_in" "$chain_out" "$prev_day_day" "$prev_day_out" "$prev_day_sha" "$prev_day_cov" "$covers"
 }
 
 # check_locks DIR LABEL COVERS FILES...: the lock records of a day. They document what was asked and when; the store's own answer
@@ -358,7 +358,7 @@ check_locks() {
 
 # chain_across DIR DAY START_NS CHAIN_IN CHAIN_OUT PREV_DAY PREV_OUT PREV_MANIFEST_SHA: the link to the directory checked before
 chain_across() {
-  local d="$1" day="$2" start="$3" cin="$4" cout="$5" pday="$6" pout="$7" psha="$8"
+  local d="$1" day="$2" start="$3" cin="$4" cout="$5" pday="$6" pout="$7" psha="$8" pcov="${9:-absent}" mycov="${10:-0}"
   if [ -n "$PREV_DAY" ]; then
     local gap
     if [[ "$start" =~ ^[0-9]+$ && "$PREV_START" =~ ^[0-9]+$ ]]; then
@@ -370,11 +370,15 @@ chain_across() {
     if [ "$pday" != none ]; then
       [ "$pday" = "$PREV_DAY" ] || bad chain_link "$day" "the manifest names $pday as the day before, the directory before it is $PREV_DAY"
       [ "$pout" = "$PREV_OUT" ] || bad chain_link "$day" "previous_day.chain_out is not the chain_out of $PREV_DAY"
+      if [ "$pcov" != absent ] && [ "$pcov" != "$PREV_COVERS" ]; then bad chain_link "$day" "previous_day.covers_until_ns is not the covers_until_ns of $PREV_DAY"; fi
       [ "$psha" = "$PREV_MANIFEST_SHA" ] || bad chain_link "$day" "previous_day.manifest_sha256 is not the sha256 of $PREV_DAY's manifest.json"
     fi
   elif [ "$pday" != none ]; then
     if [ -n "$RETENTION" ]; then
-      if [ "$start" -ge 0 ] && [ $((start / 1000000000 + RETENTION * 86400)) -le "$NOW" ]; then
+      # the retention of the day before ran from ITS covers_until (the manifest names it), not from this day's start
+      local basis=$start
+      [[ "$pcov" =~ ^[0-9]+$ ]] && basis=$pcov
+      if [ "$basis" -ge 0 ] && [ $((basis / 1000000000 + RETENTION * 86400)) -le "$NOW" ]; then
         echo "expired $pday: older than $RETENTION days, removed by policy, not missing; chain verified from $day"
       else
         bad missing_day "$pday" "the day before $day is not here and its retention of $RETENTION days has not passed"
@@ -383,7 +387,7 @@ chain_across() {
       echo "note $day: the day before ($pday, chain_out $pout) was not given, so the link to it is not checked"
     fi
   fi
-  PREV_DAY=$day; PREV_START=$start; PREV_OUT=$cout
+  PREV_DAY=$day; PREV_START=$start; PREV_OUT=$cout; PREV_COVERS=$mycov
   PREV_MANIFEST_SHA=$(sha_file "$d/manifest.json")
 }
 

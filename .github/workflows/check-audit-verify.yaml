@@ -101,6 +101,7 @@ jobs:
           - {name: verifier, args: "--only verifier"}
           - {name: squat, args: "--only squat"}
           - {name: ignored, args: "--only ignored"}
+          - {name: restore, args: "--only restore,ceiling"}
           - {name: nolock, args: "--only nolock,rangeguard"}
           - {name: versions, args: "--only versions"}
           - {name: lifecycle, args: "--only lifecycle"}

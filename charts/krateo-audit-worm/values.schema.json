@@ -784,6 +784,11 @@
             "workVolumeSizeLimit": {
               "type": "string",
               "minLength": 1
+            },
+            "maxRepairsPerDay": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
             }
           }
         }

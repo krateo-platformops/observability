@@ -178,6 +178,9 @@ export:
     withinSeconds: 172800
     # Checks the store may be unable to answer and that the operator accepts leaving out: retention, list_versions. Empty = every check is required.
     allowUnchecked: []
+    # A day the verifier keeps finding not as recorded is put again once per finding, at most this many times (a squatter who plants after every repair
+    # would otherwise be answered for ever). Beyond it the export run fails with the reason repair_ceiling (an Alert).
+    maxRepairsPerDay: 3
     table: krateo_audit_export_verify
     clickhouseCredentialsSecret: clickhouse-audit-export-verifier-credentials
     credentials:

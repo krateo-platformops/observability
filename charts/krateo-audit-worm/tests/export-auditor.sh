@@ -152,6 +152,7 @@ variant "a whole day missing from the sequence" missing_day "rm -r 2026-12-03" 2
 variant "a day from another chain in its place (links do not fit)" chain_link \
   "CHAIN_SALT=other python3 $HERE/gen-day.py other >/dev/null; rm -r 2026-12-03; cp -R other/2026-12-03 2026-12-03"
 variant "a no_window day that claims files" count "jq '.seal_count = 2' 2026-12-04/manifest.json > m && mv m 2026-12-04/manifest.json"
+variant "manifest: previous_day.covers_until_ns is not the day before's" chain_link "jq '.previous_day.covers_until_ns = \"1\"' 2026-12-03/manifest.json > m && mv m 2026-12-03/manifest.json"
 variant "first_day dropped from the first day" manifest "jq '.first_day = false' 2026-12-01/manifest.json > m && mv m 2026-12-01/manifest.json"
 
 variant "manifest: covers_until_ns is not the end of the day holding the last window" manifest "jq '.covers_until_ns = .day_end_ns' 2026-12-02/manifest.json > m && mv m 2026-12-02/manifest.json"
