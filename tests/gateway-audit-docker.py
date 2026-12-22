@@ -197,17 +197,18 @@ def build_cases(base):
     # bare form would cut it to "fd00:").
     lr = add("ipv6-peer", a2a, "projected"); set_attr(lr, "src.addr", "[fd00::5]:41234")
     set_attr(lr, "source_xff", None); set_attr(lr, "user_agent", "facts-test/ipv6-peer")
-    # The real TCP peer in its own field (working name tcp_peer). src.addr is then the visitor's address (PROXY protocol, or an
-    # invented one) and must appear NOWHERE in the audit row; verified_client_address must not either, in any form.
-    for tid, peer, extra in (("peer-v4", "10.0.0.7:41000", "peer-v4"), ("peer-v6-port", "[fd00::7]:4000", "peer-v6-port"),
-                             ("peer-v6-bare", "fd00::8", "peer-v6-bare")):
-        lr = add(tid, a2a, "projected"); set_attr(lr, "src.addr", VISITOR_SRC); set_attr(lr, "tcp_peer", peer)
+    # The real TCP peer in its own field, raw_peer_address (one bare address). The visitor's address is planted in src.addr, in
+    # client.address (the key the 1.6 shape overwrites; the converter turns src.addr into it, and for the < 1.6 shape a stray one is
+    # planted too) and in verified_client_address: in the audit row only the internal peer may appear.
+    for tid, peer in (("peer-v4", "10.0.0.7"), ("peer-v6", "fd00::7")):
+        lr = add(tid, a2a, "projected"); set_attr(lr, "src.addr", VISITOR_SRC); set_attr(lr, "client.address", VISITOR_SRC.split(":")[0])
+        set_attr(lr, "raw_peer_address", peer)
         set_attr(lr, "verified_client_address", VISITOR_VERIFIED); set_attr(lr, "source_xff", None)
-        set_attr(lr, "user_agent", f"facts-test/{extra}")
-    # tcp_peer present but empty: src.addr, as for a line without the field.
-    lr = add("peer-empty", a2a, "projected"); set_attr(lr, "src.addr", "10.0.0.9:41001"); set_attr(lr, "tcp_peer", "")
+        set_attr(lr, "user_agent", f"facts-test/{tid}")
+    # raw_peer_address present but empty: src.addr, as for a line without the field.
+    lr = add("peer-empty", a2a, "projected"); set_attr(lr, "src.addr", "10.0.0.9:41001"); set_attr(lr, "raw_peer_address", "")
     set_attr(lr, "source_xff", None); set_attr(lr, "user_agent", "facts-test/peer-empty")
-    # verified_client_address on a line WITHOUT tcp_peer: the address still reaches nothing.
+    # verified_client_address on a line WITHOUT raw_peer_address: the address still reaches nothing.
     lr = add("verified-only", a2a, "projected"); set_attr(lr, "verified_client_address", VISITOR_VERIFIED)
     set_attr(lr, "source_xff", None); set_attr(lr, "user_agent", "facts-test/verified-only")
     # A refused-before-dial hop: no endpoint, so server.address is the route's configured target.
@@ -312,13 +313,13 @@ def main():
     check(old_counts == new_counts and sum(old_counts.values()) > 0,
           f"the 1.6+ shape counts exactly the excluded hops the < 1.6 shape does, per protocol, route and method "
           f"({sum(old_counts.values())} vs {sum(new_counts.values())})")
-    # MUTATION: the statement that prefers tcp_peer removed from the rendered config. The peer cases must then go red (the last
+    # MUTATION: the statement that prefers raw_peer_address removed from the rendered config. The peer cases must then go red (the last
     # entry is the visitor's src.addr), so the checks above can fail at all.
     mut = copy.deepcopy(cfg)
     stmts = mut["processors"]["transform/gateway-audit"]["log_statements"][0]["statements"]
-    kept = [x for x in stmts if 'attributes["tcp_peer"]' not in x]
-    check(len(kept) == len(stmts) - 1, f"the mutation removes exactly the tcp_peer preference ({len(stmts) - len(kept)} statement)")
-    peer_cases = [c for c in cases if c[0] in ("peer-v4", "peer-v6-port", "peer-v6-bare")]
+    kept = [x for x in stmts if 'attributes["raw_peer_address"]' not in x]
+    check(len(kept) == len(stmts) - 1, f"the mutation removes exactly the raw_peer_address preference ({len(stmts) - len(kept)} statement)")
+    peer_cases = [c for c in cases if c[0] in ("peer-v4", "peer-v6")]
     mut["processors"]["transform/gateway-audit"]["log_statements"][0]["statements"] = kept
 
     def mutant_verify(work, cases_, binary_, logs_):
@@ -328,9 +329,9 @@ def main():
             if (a.get("user_agent.original") or "").startswith("facts-test/peer-v"):
                 got.append(["%s" % v["stringValue"] for v in a["krateo.request.source_ips"]["values"]])
         return got
-    LABEL = "mutation: tcp_peer preference removed"
+    LABEL = "mutation: raw_peer_address preference removed"
     got = run(image, mut, peer_cases, binary, verifier=mutant_verify)
-    check(len(got) == 3 and all(g == ["198.51.100.77"] for g in got),
+    check(len(got) == 2 and all(g == ["198.51.100.77"] for g in got),
           f"mutation: without the preference the last entry is the visitor's src.addr, so the peer checks above would be red ({got})")
     print(f"\n{len(FAILS)} failed")
     sys.exit(1 if FAILS else 0)
@@ -388,7 +389,7 @@ def verify(work, cases, binary, logs):
                         "source_xff", "user_agent", "route", "tool", "agent", "tokens_in", "mcp.session.id", "jwt.sub", "t",
                         "krateo.gateway_audit.class", "guardrail_detail", "http.method", "http.status", "protocol", "reason",
                         "src.addr", "http.host", "http.path", "http.version", "client.address", "server.port", "url.path",
-                        "url.query", "url.scheme", "network.protocol.version", "tcp_peer", "verified_client_address"}
+                        "url.query", "url.scheme", "network.protocol.version", "raw_peer_address", "verified_client_address"}
     check(not leaked, f"closed set: no access-log key survives the projection ({sorted(leaked)})")
     blob = json.dumps([lr for _, _, lr in out])
     check("eyJ" not in blob, "no JWT-shaped value in any projected record")
@@ -461,18 +462,17 @@ def verify(work, cases, binary, logs):
     def ips_of(ua):
         return [[v["stringValue"] for v in a["krateo.request.source_ips"]["values"]] for a in recs(lambda a: a.get("user_agent.original") == ua)
                 if a.get("krateo.request.source_ips")]
-    check(ips_of("facts-test/peer-v4") == [["10.0.0.7"]], f"tcp_peer: the last (only) source_ips entry is the real peer, port removed ({ips_of('facts-test/peer-v4')})")
-    check(ips_of("facts-test/peer-v6-port") == [["fd00::7"]], f"tcp_peer, IPv6 with a port: bare address ({ips_of('facts-test/peer-v6-port')})")
-    check(ips_of("facts-test/peer-v6-bare") == [["fd00::8"]], f"tcp_peer, IPv6 without a port: whole address, not cut at its last colon ({ips_of('facts-test/peer-v6-bare')})")
-    check(ips_of("facts-test/peer-empty") == [["10.0.0.9"]], f"an empty tcp_peer falls back to src.addr ({ips_of('facts-test/peer-empty')})")
+    check(ips_of("facts-test/peer-v4") == [["10.0.0.7"]], f"raw_peer_address: the last (only) source_ips entry is the real peer ({ips_of('facts-test/peer-v4')})")
+    check(ips_of("facts-test/peer-v6") == [["fd00::7"]], f"raw_peer_address, IPv6: the whole address, not cut at its last colon ({ips_of('facts-test/peer-v6')})")
+    check(ips_of("facts-test/peer-empty") == [["10.0.0.9"]], f"an empty raw_peer_address falls back to src.addr ({ips_of('facts-test/peer-empty')})")
     # The whole row (resource, scope, every field of the record, attributes and body), as text, for the addresses that must not be in it.
     rows = {}
     for res, sc, lr in out:
         rows.setdefault(attrs_of(lr).get("user_agent.original"), []).append(json.dumps([res, sc, lr]))
-    for ua in ("facts-test/peer-v4", "facts-test/peer-v6-port", "facts-test/peer-v6-bare"):
+    for ua in ("facts-test/peer-v4", "facts-test/peer-v6"):
         blob = "".join(rows.get(ua, []))
         check(bool(blob) and "198.51.100.77" not in blob, f"{ua}: src.addr (the visitor's address) is nowhere in the audit row")
-    for ua in ("facts-test/peer-v4", "facts-test/peer-v6-port", "facts-test/peer-v6-bare", "facts-test/verified-only"):
+    for ua in ("facts-test/peer-v4", "facts-test/peer-v6", "facts-test/verified-only"):
         blob = "".join(rows.get(ua, []))
         check(bool(blob) and "203.0.113.99" not in blob, f"{ua}: verified_client_address is nowhere in the audit row, in any form")
     check(not any("krateo.request.client_address" in json.dumps(lr) for _, _, lr in out), "krateo.request.client_address is written by no record")

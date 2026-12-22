@@ -39,8 +39,11 @@ def peer_ip(addr):
 def convert_record(lr):
     lr = copy.deepcopy(lr)
     out = []
+    has_src = any(a["key"] == "src.addr" for a in lr.get("attributes", []))
     for a in lr.get("attributes", []):
         k, v = a["key"], a.get("value")
+        if k == "client.address" and has_src:
+            continue  # a stray client.address planted next to src.addr: the gateway writes one or the other
         if k in RENAME:
             out.append({"key": RENAME[k], "value": v})
         elif k == "src.addr":
