@@ -4,8 +4,8 @@
 200,000 log records WITHOUT `src.addr` or `client.address` (the common case: every statement is gated on the line mentioning one) go
 through the rendered `logs` pipeline (the masking `transform`, then the file exporter), twice with the shortening processor and twice
 without, alternating. Printed: the wall time until the last record is written and, where the host exposes the container's cgroup
-(Linux, cgroup v2), the CPU seconds it used. The test does not fail on a number: a difference above 5 percent is printed as a FINDING
-for a person to read.
+(Linux, cgroup v2), the CPU seconds it used. A difference above 5 percent is printed as a FINDING
+for a person to read. Above 15 percent it FAILS: that is the gate (0.1.59 measured about 5 percent with statement groups; without them 336).
 
 Run: python3 tests/address-shortening-cost-docker.py [repo-root]
 """
@@ -134,8 +134,14 @@ def main():
         print(f"cpu: {min(cb):.1f} s without, {min(cw):.1f} s with ({(min(cw) / min(cb) - 1) * 100:+.1f} percent)")
         if min(cw) / min(cb) > 1.05:
             print("FINDING: more than 5 percent extra CPU on lines without an address; tell the owner before going on")
+        if min(cw) / min(cb) > 1.15:
+            print("FAIL more than 15 percent extra CPU on lines without an address")
+            ok = False
     elif withp / base > 1.05:
         print("FINDING: more than 5 percent extra wall time on lines without an address; tell the owner before going on")
+        if withp / base > 1.15:
+            print("FAIL more than 15 percent extra wall time on lines without an address")
+            ok = False
     # for information only: every line WITH an address (in the body and in client.address): what the work itself costs
     bodies2 = [request(i, addr=True) for i in range(RECORDS // PER_REQUEST)]
     for with_proc in (False, True):

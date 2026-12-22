@@ -174,7 +174,7 @@ too (the safe side); the attribute fields use IsInCIDR and honour every range.
           {{- $alts := list }}
           {{- range $j := until (int $n) }}{{ $alts = append $alts (printf "%d" (add $lo $j)) }}{{ end }}
           {{- $pieces = append $pieces (printf "(?:%s)" (join "|" $alts)) }}
-        {{- else }}{{ $pieces = append $pieces "[0-9]{1,3}" }}
+        {{- else }}{{ $pieces = append $pieces "(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" }}
         {{- end }}
       {{- end }}
       {{- $v4 = append $v4 (join "[.]" $pieces) }}
@@ -272,7 +272,8 @@ address, not `::1` and a port. Arguments: cfg (the addressMinimisation values). 
 {{- end }}
 {{- /* public IPv4 in text: its network, the port dropped; the address must end at a boundary (203.0.113.9:abc is not an address plus a port) */}}
 {{- $p4 := $cfg.ipv4Prefix | int }}
-{{- $o3 := "[0-9]{1,3}" }}
+{{- /* a STRICT octet (0-255, no leading zero), like addr.v4: 999.1.1.1 and 010.1.1.1 are not addresses and fall to the last rule */}}
+{{- $o3 := "(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" }}
 {{- if eq $p4 24 }}{{ $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(%s[.]%s[.]%s)[.]%s(?::[0-9]+)?%s\", \"$$1@@$$2.0/24$$3\")" $key $o3 $o3 $o3 $o3 $bound) }}
 {{- else if eq $p4 16 }}{{ $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(%s[.]%s)[.]%s[.]%s(?::[0-9]+)?%s\", \"$$1@@$$2.0.0/16$$3\")" $key $o3 $o3 $o3 $o3 $bound) }}
 {{- else if eq $p4 8 }}{{ $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(%s)[.]%s[.]%s[.]%s(?::[0-9]+)?%s\", \"$$1@@$$2.0.0.0/8$$3\")" $key $o3 $o3 $o3 $o3 $bound) }}
