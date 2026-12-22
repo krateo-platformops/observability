@@ -324,6 +324,12 @@ def main():
              lambda t: [span(t, "krateo-frontend", "krateo.widget.fetch", {"http.response.status_code": 500})]
              + portal_trace(t, gw_status="500", sp_status=500, status=2))
 
+        # the portal stopped a widget's request loop (snowplow#1913): status ERROR and no HTTP status. The
+        # error-status policy keeps it, so sre-widget-request-loop (which reads otel_traces) can see it.
+        case("portal request loop stopped (krateo.widget.read.loop, ERROR, no HTTP status)", True,
+             lambda t: [span(t, "krateo-frontend", "krateo.widget.read.loop",
+                             {"http.route": "/call", "krateo.read_loop.changes": 25}, status=2)])
+
         case("audited write (krateo.audit.recorded=true)", True,
              lambda t: portal_trace(t, attrs={"krateo.audit.recorded": True}))
         case("snowplow call not audited (krateo.audit.recorded=false)", "sampled",

@@ -15,7 +15,9 @@ Proves, each against a positive control in the same run:
     has no krateo.navigation.type key);
   * an abandoned krateo.page.ready produces no row (its twin without the flag does);
   * krateo.page.load and a snowplow server span keep exactly the row keys they had before;
-  * krateo.page.widgets and krateo.page.widgets_errored are on no row.
+  * krateo.page.widgets and krateo.page.widgets_errored are on no row;
+  * krateo.widget.read.loop (ERROR, no HTTP status) makes no point in either span metric, a real ERROR
+    span without an HTTP status still does, and the loop span still reaches the `traces` pipeline.
 
 Second phase, same run: the metrics pipeline ALSO exports through the chart's own clickhouse/metrics
 exporter (only the endpoint and credentials are replaced) to a real ClickHouse, and the checks read
@@ -67,10 +69,10 @@ def val(v):
 SEQ = [0]
 
 
-def span(name, ms, kind=1, **attrs):
+def span(name, ms, kind=1, error=False, **attrs):
     SEQ[0] += 1
     end = time.time_ns()
-    return {"traceId": "%032x" % (end + SEQ[0]), "spanId": "%016x" % (end + SEQ[0]), "name": name, "kind": kind,
+    return {**({"status": {"code": 2, "message": "stopped"}} if error else {}), "traceId": "%032x" % (end + SEQ[0]), "spanId": "%016x" % (end + SEQ[0]), "name": name, "kind": kind,
             "startTimeUnixNano": str(end - ms * 1_000_000), "endTimeUnixNano": str(end),
             "attributes": [{"key": k.replace("__", "."), "value": val(v)} for k, v in attrs.items()]}
 
@@ -94,6 +96,12 @@ def spans():
         ready("/twin", 200, "hard", krateo__interaction__abandoned=True),
         ready("/abandoned-only", 200, "hard", krateo__interaction__abandoned=True),
         span("krateo.page.load", 900, http__route="/dashboard"),
+        # a request loop the portal stopped: status ERROR, no HTTP status. A guard that did its job is
+        # not a failed call, so it makes no point in either span metric (but reaches otel_traces).
+        span("krateo.widget.read.loop", 5, error=True, http__route="/call", krateo__widget__resource="widgets",
+             krateo__widget__namespace="demo", krateo__widget__name="w1", krateo__read_loop__changes=25),
+        # control: a real error span without an HTTP status still counts
+        span("krateo.widget.fetch", 40, error=True, http__route="/call"),
     ]
     sp = [span("GET /call", 30, kind=2, http__route="/call", http__response__status_code=200)]
     return [rs("krateo-frontend", "snowplow/rum-ingest", fe), rs("snowplow", "snowplow.server", sp)]
@@ -125,6 +133,10 @@ def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     relay, image = render(root)
     pipe = relay["service"]["pipelines"]["traces/slo"]
+    # The `traces` pipeline's own processors, less k8sattributes (it needs the API server): the copy of
+    # every span that goes on to otel_traces. The test's file exporter stands in for the load balancer.
+    keep_procs = [p for p in relay["service"]["pipelines"]["traces"]["processors"] if p != "k8sattributes" and p not in pipe["processors"]]
+    keep_all = [p for p in relay["service"]["pipelines"]["traces"]["processors"] if p != "k8sattributes"]
     conn = json.loads(json.dumps(relay["connectors"]["span_metrics"]))
     conn["metrics_flush_interval"] = "2s"
     ch_exporter = json.loads(json.dumps(relay["exporters"]["clickhouse/metrics"]))
@@ -139,11 +151,12 @@ def main():
         time.sleep(1)
     cfg = {
         "receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}},
-        "processors": {p: relay["processors"][p] for p in pipe["processors"]},
+        "processors": {p: relay["processors"][p] for p in [*pipe["processors"], *keep_procs]},
         "connectors": {"span_metrics": conn},
-        "exporters": {"file": {"path": "/out/metrics.json"}, "clickhouse/metrics": ch_exporter},
+        "exporters": {"file": {"path": "/out/metrics.json"}, "file/traces": {"path": "/out/traces.json"}, "clickhouse/metrics": ch_exporter},
         "service": {"pipelines": {
             "traces/slo": {"receivers": ["otlp"], "processors": pipe["processors"], "exporters": ["span_metrics"]},
+            "traces": {"receivers": ["otlp"], "processors": keep_all, "exporters": ["file/traces"]},
             "metrics/slo": {"receivers": ["span_metrics"], "exporters": ["file", "clickhouse/metrics"]}}},
     }
     work = pathlib.Path(tempfile.mkdtemp(prefix="spanmetrics-"))
@@ -243,6 +256,17 @@ def main():
     check(len(snow) == 1 and set(snow[0]["attrs"]) == BASE_KEYS | {"http.route", "http.response.status_code"},
           f"the snowplow server span keeps its row keys: {sorted(snow[0]['attrs']) if snow else snow}")
     leak = [k for r in rows.values() for k in r["attrs"] if k.startswith("krateo.page.widgets")]
+    # The request loop: no point in either span metric; the real error span without an HTTP status counts.
+    loop_rows = [r for r in rows.values() if sv(r, "span.name") == "krateo.widget.read.loop"]
+    check(not loop_rows, f"krateo.widget.read.loop makes no point in either span metric ({len(loop_rows)} rows)")
+    fetch_rows = [r for (m, _), r in rows.items() if m.endswith("calls") and sv(r, "span.name") == "krateo.widget.fetch"]
+    check(len(fetch_rows) == 1 and fetch_rows[0]["count"] == 1 and "ERROR" in (sv(fetch_rows[0], "status.code") or ""),
+          f"control: an ERROR span without an HTTP status still counts ({[(sv(r, 'status.code'), r['count']) for r in fetch_rows]})")
+    check(len(hist(span__name="krateo.widget.fetch")) == 1, "control: the same span is in the duration histogram too")
+    traces_out = (work / "out" / "traces.json").read_text() if (work / "out" / "traces.json").exists() else ""
+    check("krateo.widget.read.loop" in traces_out and "krateo.widget.fetch" in traces_out,
+          "the loop span still reaches the traces pipeline (otel_traces), next to the control")
+    check("filter/slo-spans" not in relay["service"]["pipelines"]["traces"]["processors"], "the traces pipeline has no SLO filter")
     check(not leak and len(rows) > 0, f"krateo.page.widgets and krateo.page.widgets_errored are on no row ({len(rows)} rows read)")
     print("ClickHouse page.ready rows:", cols)
     r = {(c[0], c[1], c[2]): c for c in tsv(cols)} if not cols.startswith("ERROR") else {}

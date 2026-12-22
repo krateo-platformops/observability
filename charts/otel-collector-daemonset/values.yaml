@@ -890,6 +890,13 @@ opentelemetry-collector:
       # krateo.page.publish; it drops false, strings, numbers and arrays. The comparison is against
       # the BOOL true, so it matches exactly what snowplow forwards. Until that release no span
       # carries the key and this rule matches nothing, which is harmless.
+      # The fourth: the span the portal writes when it stops a widget's request loop (krateo.widget.read.loop,
+      # service krateo-frontend, status ERROR, no HTTP status), excluded by its exact name. A guard that did
+      # its job is not a failed call: counting it would make the portal's p95 and error share worse for
+      # the very protection that keeps a looping widget from flooding the API. The loop has its own alert
+      # (sre-widget-request-loop in krateo-observability, which reads otel_traces). The span still reaches
+      # otel_traces: this pipeline gets its own copy of each span, and the `traces` pipeline above has no
+      # filter. A real error span without an HTTP status (any other name) is still counted.
       # error_mode ignore: these conditions only compare fields and cannot error in practice; if one
       # ever did, the span would be KEPT, and the connector's aggregation_cardinality_limit below
       # still caps what that can cost.
@@ -903,6 +910,7 @@ opentelemetry-collector:
               and instrumentation_scope.name == "snowplow/rum-ingest"))
             - 'attributes["http.route"] == "/refreshes" or attributes["http.route"] == "/telemetry/v1/traces"'
             - 'attributes["krateo.interaction.abandoned"] == true'
+            - 'name == "krateo.widget.read.loop"'
       # Resource attributes are copied onto every span_metrics output by default in contrib
       # 0.158.0 (the connector.spanmetrics.excludeResourceMetrics gate is alpha, i.e. off), and the
       # connector also KEYS its aggregation on the full resource. Left alone, every pod restart and
