@@ -14,6 +14,8 @@ ClickHouse (the version the chart family pins):
   3. ClickHouse has table krateo_audit, which only this chart's clickhouse/audit exporter creates:
      the audit card of a child needs it;
   4. no pod of the Deployment was refused.
+  5. (0.1.57) the pod template carries checksum/clickhouse-credentials, the fingerprint of the Secret's password: a second
+     reconcile with the same Secret changes nothing, a changed password changes it and rolls the Deployment.
 CONTROL, so a pass is not a namespace that enforces nothing: the chart installed with its defaults
 (the daemonset) in the same namespace creates no pod, and the DaemonSet's events carry the API
 server's refusal, naming the baseline standard and hostPath.
@@ -23,6 +25,8 @@ Not covered: vcluster itself (its syncer, DNS, fake nodes). Run once on a real c
 Run: python3 tests/collector-child-pss-kind.py [repo-root] [--keep]
 Needs docker, kind, kubectl, helm. Uses its own kubeconfig; never the caller's. Exit 0 = passed.
 """
+import base64
+import hashlib
 import json
 import os
 import pathlib
@@ -140,7 +144,8 @@ def main():
         labels = kc("get", "ns", NS, "-o", "jsonpath={.metadata.labels}", ns="default")
         check("pod-security.kubernetes.io/enforce" in labels and "baseline" in labels, f"namespace {NS} enforces baseline ({labels})")
         # The ClickHouse must itself be admitted: it is not under test, and a refusal here would read as the chart's.
-        kc("apply", "-f", "-", input=manifests(secrets.token_hex(12)))
+        pw = secrets.token_hex(12)
+        kc("apply", "-f", "-", input=manifests(pw))
         kc("rollout", "status", "deploy/ch", "--timeout=180s")
 
         # 1-4. The child.
@@ -183,6 +188,35 @@ def main():
         ds_ready = sum(d["status"].get("numberReady", 0) + d["status"].get("currentNumberScheduled", 0) for d in ds)
         check(len(ds) == 1 and ds_ready == 0, f"CONTROL: the daemonset has no pod under baseline ({len(ds)} DaemonSet, {ds_ready} scheduled or ready)")
         check(bool(msg), f"CONTROL: the API server refuses it, naming the baseline standard and hostPath ({msg[:200] or 'no such event'})")
+
+        # 0.1.57: the pod template carries a fingerprint of the Secret behind the login, so a changed password rolls the pods. Last, because
+        # the new password is one ClickHouse does not hold and the pod will not be well after it.
+        dep = f"deploy/{REL}-opentelemetry-collector"
+
+        def fingerprint():
+            d = json.loads(kc("get", dep, "-o", "json"))
+            return d["spec"]["template"]["metadata"]["annotations"].get("checksum/clickhouse-credentials"), d["metadata"]["generation"]
+
+        uid = kc("get", "secret", "otel-clickhouse-credentials", "-o", "jsonpath={.metadata.uid}").strip()
+
+        def expect(password):
+            b64 = base64.b64encode(password.encode()).decode()
+            return hashlib.sha256(f"otel-credentials:{uid}:{b64}".encode()).hexdigest()[:16]
+        fp0, gen0 = fingerprint()
+        check(fp0 == expect(pw), f"the child's pod template carries the fingerprint of the Secret's password ({fp0}; want {expect(pw)})")
+        check(fp0 != "unset" and pw not in fp0 and hashlib.sha256(f"otel-credentials:{base64.b64encode(pw.encode()).decode()}".encode()).hexdigest()[:16] != fp0,
+              "the fingerprint is not the placeholder, does not carry the password, and is NOT the bare hash of it (the uid is mixed in)")
+        helm("upgrade", REL, str(root / CHART), "-f", str(root / CHILD_VALUES))
+        fp1, gen1 = fingerprint()
+        check(fp1 == fp0 and gen1 == gen0, f"a second reconcile with the same Secret changes nothing (fingerprint {fp1}, generation {gen0} -> {gen1})")
+        pw2 = secrets.token_hex(12)
+        kc("patch", "secret", "otel-clickhouse-credentials", "-p", json.dumps({"stringData": {"password": pw2}}))
+        helm("upgrade", REL, str(root / CHART), "-f", str(root / CHILD_VALUES))
+        fp2, gen2 = fingerprint()
+        check(fp2 == expect(pw2) and fp2 != fp0 and gen2 > gen1, f"a changed password changes the fingerprint and rolls the Deployment ({fp0} -> {fp2}, generation {gen1} -> {gen2})")
+        helm("upgrade", REL, str(root / CHART), "-f", str(root / CHILD_VALUES))
+        fp3, gen3 = fingerprint()
+        check(fp3 == fp2 and gen3 == gen2, f"and a reconcile after that changes nothing again ({fp3}, generation {gen3})")
     finally:
         if "--keep" not in sys.argv:
             sh("kind", "delete", "cluster", "--name", CLUSTER, "--kubeconfig", KC, check=False)

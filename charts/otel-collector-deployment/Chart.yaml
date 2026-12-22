@@ -146,7 +146,11 @@ type: application
 # Krateo collector build up to 1.0.10 has none, so the render fails on those tags with the key set. The image moves to 1.0.11, which
 # has it (its `components` list was read from the published image) and also raises golang.org/x/net to v0.64.0; nothing else in the
 # image changed. Unset: the rendered objects differ from 0.3.31's only by the image tag (and the chart label).
-version: 0.3.32
+# 0.3.33: the pods carry an annotation, checksum/clickhouse-credentials, a 16-character fingerprint (sha256 over the Secret's uid and password value) of the Secret behind their ClickHouse login (CH_PASSWORD, otel-clickhouse-credentials), so that a
+# changed password rolls them: the login is read into the environment once, at container start, and 0.1.112 of krateo-observability rotates a password that was a published default. Computed by
+# templates/_credential-fingerprint.tpl from the Secret's uid and password value alone (not its resourceVersion; the uid keeps a chosen password from being guessable offline), so it is the same on every render until the password changes; with no cluster to ask
+# (helm template, a dry run) or no such Secret it is the constant "unset". It takes effect at THIS chart's next reconcile after a rotation. The pod template changes once on this upgrade, so the pods roll once.
+version: 0.3.33
 appVersion: "1.0.11"
 dependencies:
   - name: opentelemetry-collector

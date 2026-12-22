@@ -218,9 +218,15 @@ def without_pushed_identity(text, undo=True):
 # The render changes this revision INTENDS against its base, declared here and nowhere else. INTENDED_ADDED / INTENDED_REMOVED are the exact
 # multisets of lines the diff may ADD / REMOVE for a render; nothing else may differ. An entry is the declaration of one change, not a switch:
 # once the base has the change the diff is empty and the entry is dead text to delete (the 0.1.55 and 0.1.56 entries are gone for that
-# reason). None is declared now: this revision's one change (0.1.57, credentials in URLs masked by the `transform` statements) is undone in
-# the new render by without_url_masking below, and the config checksums that follow from it are dropped with it.
-INTENDED_ADDED, INTENDED_REMOVED = {}, {}
+# reason). Declared now (0.1.57): the pod templates' annotation checksum/clickhouse-credentials, the fingerprint of the Secret behind the ClickHouse login
+# ("unset" in a render with no cluster to ask): one line per pod template that reads the login (the node agent or the child's Deployment, and the audit
+# collector when it is on; the tenant shipper reads its own Secret and carries none). The other 0.1.57 change (credentials in URLs masked by the `transform`
+# statements) is undone in the new render by without_url_masking below, and the config checksums that follow from it are dropped with it.
+# (the render is compared as sorted YAML, so a template's empty `annotations: {}` becomes `annotations:` plus the one line)
+FP_ADD = ["      annotations:", "        checksum/clickhouse-credentials: unset"]
+FP_DEL = ["      annotations: {}"]
+INTENDED_ADDED = {"default values": FP_ADD, "auditCollector on": FP_ADD * 2, "child mode": FP_ADD}
+INTENDED_REMOVED = {"default values": FP_DEL, "auditCollector on": FP_DEL * 2, "child mode": FP_DEL}
 
 
 def without_url_masking(text):

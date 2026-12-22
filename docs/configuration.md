@@ -140,6 +140,15 @@ top-level `global` propagates into clickstack and all its subcharts
   is still restarting loses nothing that fits in that window, and older data is dropped. The way back for `default` is
   `--set global.clickhouseDefaultUser.closed=false` (a users.d reload, no restart). A value that must not be rotated is kept by setting
   `otelCredentials.password` yourself.
+  **Collector pods roll by themselves on a changed login (otel-collector-daemonset `0.1.57`, otel-collector-deployment `0.3.33`,
+  otel-collector-tailsampling `0.1.26`):** the pod template carries `checksum/clickhouse-credentials`, 16 hex characters of
+  sha256 over `otel-credentials:`, the Secret's uid and its `password` value as the API serves it (the audit collector of the node-agent chart
+  too). It depends on the uid and that value alone, not on the Secret's resourceVersion or other keys, so it is the same on every reconcile until the password
+  changes (the uid keeps a password an operator chose from being guessable offline from a pod; a deleted and recreated Secret rolls the pods once). `lookup` answers nothing in `helm template`, a dry run or a diff without a cluster, and nothing before the Secret exists:
+  the annotation is then the constant `unset`, so an offline render is stable; a reconcile with a cluster after one without changes it once
+  (the pods roll once). The fingerprint is read when the collector chart is rendered, so a rotation by this chart reaches the
+  pods at the collector chart's next reconcile; until then the old pods keep the old login, and the manual `rollout restart` above is
+  the way to do it at once. `tests/collector-child-pss-kind.py` proves the annotation, a reconcile that changes nothing, and a roll on a changed password.
 - **The `default` switch** (`0.1.68`): `global.clickhouseDefaultUser.closed`, `false` until `0.1.111`, **`true` from `0.1.112`**. OPEN
   (`false`): `default` as it has been, any host, all privileges, and it asks for no password (its hash is
   that of the empty string, so a client that sends a non-empty password is refused, 516). CLOSED (`true`):

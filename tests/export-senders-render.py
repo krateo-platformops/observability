@@ -226,6 +226,15 @@ def off_by_default(base):
         if by_name in old.stdout and by_ip in new.stdout:
             check(new.stdout.count(by_ip) == old.stdout.count(by_name) == 1, f"{chart} [{name}]: the one kubelet endpoint moved from the node name to the node IP")
             new = types.SimpleNamespace(stdout=new.stdout.replace(by_ip, by_name), stderr=new.stderr, returncode=new.returncode)
+        # DECLARED change (0.1.57 / 0.3.33 / 0.1.26): the pod templates' annotation checksum/clickhouse-credentials, a fingerprint of the Secret
+        # behind the ClickHouse login ("unset" where there is no cluster to ask, as in this render). One line per pod template that reads the
+        # login: every Deployment and DaemonSet here. Undone in the new render only, and only against a branch point that lacks it.
+        fp = re.compile(r"^ +checksum/clickhouse-credentials: ['\"]unset['\"]\n", re.M)
+        if "checksum/clickhouse-credentials" not in old.stdout and "checksum/clickhouse-credentials" in new.stdout:
+            workloads = len(re.findall(r"^kind: (?:Deployment|DaemonSet)$", new.stdout, re.M))
+            check(len(fp.findall(new.stdout)) == workloads == new.stdout.count("checksum/clickhouse-credentials") and workloads >= 1,
+                  f"{chart} [{name}]: every pod template ({workloads}) gained the one annotation checksum/clickhouse-credentials: unset")
+            new = types.SimpleNamespace(stdout=fp.sub("", new.stdout), stderr=new.stderr, returncode=new.returncode)
         # The pushed-identity change is a declared difference only against a branch point that does not have it yet. Once
         # the base carries the transforms (every pull request after the one that introduced them), nothing is undone and
         # the comparison is byte for byte again, so this section keeps guarding "the key unset changes nothing".

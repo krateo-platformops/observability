@@ -402,6 +402,10 @@ type: application
 # Cost, PROVISIONAL (one laptop docker VM run, 200000 records, runs vary by 30 percent): about 0.05 to 2 microseconds of CPU per record for ordinary pod logs, about 22 microseconds per record
 # when every line quotes a URL with a credential. ./measure-url-masking-cost.sh prints the figures as TSV for a quiet machine.
 # The node agent's pod template changes (config checksum), so each agent rolls once; the tenant shipper reads the same statements. tests/otlp-log-routing-docker.py.
+# Also in 0.1.57 (one release with the masking above, so the node agent rolls once): the pods carry an annotation, checksum/clickhouse-credentials, a 16-character fingerprint (sha256 over the Secret's uid and password value) of the Secret behind their ClickHouse login (CH_PASSWORD, otel-clickhouse-credentials), so that a
+# changed password rolls them: the login is read into the environment once, at container start, and 0.1.112 of krateo-observability rotates a password that was a published default. Computed by
+# templates/_credential-fingerprint.tpl from the Secret's uid and password value alone (not its resourceVersion; the uid keeps a chosen password from being guessable offline), so it is the same on every render until the password changes; with no cluster to ask
+# (helm template, a dry run) or no such Secret it is the constant "unset". It takes effect at THIS chart's next reconcile after a rotation. The pod template changes once on this upgrade, so the pods roll once.
 version: 0.1.57
 appVersion: "0.158.0"
 dependencies:
