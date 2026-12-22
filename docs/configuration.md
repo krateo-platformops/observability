@@ -1251,7 +1251,7 @@ made at the gateway: agentgateway decides sampling when a request arrives, befor
   doesn't compile the policies' OTTL, so the test runs the pinned image with the chart's own
   policies and checks which traces it keeps.
 
-## `charts/otel-collector-export` — the egress collector (`0.1.0`)
+## `charts/otel-collector-export` — the egress collector (`0.1.3`)
 
 Publishes the platform's telemetry to external OTLP endpoints. Full page: [export.md](export.md).
 
@@ -1261,6 +1261,12 @@ Publishes the platform's telemetry to external OTLP endpoints. Full page: [expor
 - **Required.** `destinations` (list; the render fails while it is empty). Each entry: `name`, `endpoint`, `protocol`
   (`http` or `grpc`), `signals` (subset of logs, metrics, traces, audit; audit is opt-in), `headers` (values from Secrets,
   as environment variables, never in the ConfigMap), `tls` (CA and client certificate from Secrets), `compression`, `timeout`.
+- **Credentials from a secret store.** `externalSecrets` (list, default empty): each item renders an ExternalSecret
+  (`external-secrets.io/v1`, `creationPolicy: Owner`) that creates the Secret `name`; `storeRef` (`name` required, `kind`
+  default `ClusterSecretStore`), `refreshInterval` (default `1h`), `data` (`secretKey`, `remoteRef.key`, optional
+  `remoteRef.property`). A destination keeps naming the Secret in `secretKeyRef`, `caSecretRef` or `clientCertSecretRef`; a
+  key the item does not produce fails the render. The pod waits (`CreateContainerConfigError`) until the Secret is synced;
+  a rotated value is read after a restart.
 - **Scope.** `scope.namespaces` (full-match RE2 patterns; empty = the release namespace), `scope.exclude` (`{attribute, matches}`:
   a resource carrying the attribute never leaves; wins over everything) and `scope.unscoped` (telemetry with no
   `k8s.namespace.name`); anything else is dropped before the exporters.

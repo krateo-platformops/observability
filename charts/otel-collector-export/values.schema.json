@@ -71,6 +71,44 @@
         }
       }
     },
+    "externalSecrets": {
+      "type": "array",
+      "description": "ExternalSecrets (external-secrets.io/v1) this chart renders, each creating the Secret `name` that a destination's secretKeyRef, caSecretRef or clientCertSecretRef points at. Checked by the render (name, storeRef.name and data are required; names and secretKeys unique; remoteRef.key per entry), not here, so a sparse custom resource stays valid.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string", "description": "The Secret the ExternalSecret creates."},
+          "storeRef": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {"type": "string"},
+              "kind": {"type": "string", "description": "Default ClusterSecretStore."}
+            }
+          },
+          "refreshInterval": {"type": "string", "description": "Default 1h."},
+          "data": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "secretKey": {"type": "string"},
+                "remoteRef": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "key": {"type": "string"},
+                    "property": {"type": "string"}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "scope": {
       "type": "object",
       "additionalProperties": false,
