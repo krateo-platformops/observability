@@ -355,7 +355,7 @@ import secrets  # noqa: E402
 CRED_NAMES = ["access_token", "refresh_token", "id_token", "token", "api_key", "apikey", "api-key", "client_secret", "secret",
               "password", "passwd", "sig", "signature", "X-Amz-Signature", "X-Amz-Credential", "X-Amz-Security-Token", "X-Goog-Signature",
               # sign-in codes (0.1.57): the browser's OIDC or SAML return lands in an access log as /cb?code=...&state=...
-              "code_verifier", "SAMLResponse", "assertion", "code"]
+              "code_verifier", "SAMLResponse", "assertion", "client_assertion", "code"]
 SHA = "sha256:" + "ab12" * 16
 
 
@@ -397,11 +397,38 @@ def mask_cases(S):
     # SIGN-IN CODES. The agent gateway writes one console line per request with the whole path, so the browser's OIDC return lands in otel_logs. The
     # line is modelled on the keys of the real access-log fixture (tests/fixtures/gateway-access-log.otlp.jsonl: gateway, listener, src.addr, http.*,
     # duration), written as key=value text: no captured console line exists in the repository. `state` is not a credential and stays.
-    add("gw-console", f"2026-12-01T10:00:00.000000Z info request gateway=default/default listener=listener0 src.addr=10.0.0.1:50122 http.method=GET "
-        f"http.host=app.example.com http.path=/cb?code={S}&state=x http.version=HTTP/1.1 http.status=302 duration=2ms", "mask",
-        f"2026-12-01T10:00:00.000000Z info request gateway=default/default listener=listener0 src.addr=10.0.0.1:50122 http.method=GET "
-        f"http.host=app.example.com http.path=/cb?code={R}&state=x http.version=HTTP/1.1 http.status=302 duration=2ms")
-    add("gw-console-last", f"http.path=/cb?state=x&code={S} http.status=302", "mask", f"http.path=/cb?state=x&code={R} http.status=302")
+    # THE AGENT GATEWAY'S OWN ROWS lose the whole query (a list of names keeps missing one), the path stays. The console line's keys are those of the real
+    # access-log fixture (tests/fixtures/gateway-access-log.otlp.jsonl: gateway, listener, src.addr, http.*, duration), written as key=value text: no captured
+    # console line exists in the repository. A line is the gateway's by its keys (http.path= with http.status=, or url.query= with http.response.status_code=).
+    pre = "2026-12-01T10:00:00.000000Z info request gateway=default/default listener=listener0 src.addr=10.0.0.1:50122 http.method=GET http.host=app.example.com"
+    add("gwl-code", f"{pre} http.path=/cb?code={S}&state=y http.version=HTTP/1.1 http.status=302 duration=2ms", "mask",
+        f"{pre} http.path=/cb?{R} http.version=HTTP/1.1 http.status=302 duration=2ms")
+    add("gwl-code-last", f"http.path=/cb?state=x&code={S} http.status=302", "mask", f"http.path=/cb?{R} http.status=302")
+    add("gwl-id-token-hint", f"{pre} http.path=/logout?id_token_hint={S}&post_logout_redirect_uri=https%3A%2F%2Fa.example http.status=302", "mask",
+        f"{pre} http.path=/logout?{R} http.status=302")
+    add("gwl-unnamed", f"{pre} http.path=/x?z{S}=1&other=2 http.status=200", "mask", f"{pre} http.path=/x?{R} http.status=200")
+    add("gwl-quoted", f'{pre} http.path="/cb?code={S}&state=y" http.status=302', "mask", f'{pre} http.path="/cb?{R}" http.status=302')
+    add("gwl-referer", f"{pre} http.path=/p?x=1 http.status=200 referer=https://app.example.com/login?code={S}&state=y duration=1ms", "mask",
+        f"{pre} http.path=/p?{R} http.status=200 referer=https://app.example.com/login?{R} duration=1ms")
+    add("gwl-v16", f"{pre} url.path=/cb url.query=code={S}&state=y http.response.status_code=302 duration=2ms", "mask",
+        f"{pre} url.path=/cb url.query={R} http.response.status_code=302 duration=2ms")
+    add("gwl-no-query", f"{pre} http.path=/ready-probe http.status=404 duration=22ms", "clean")
+    add("gwl-other-program", "GET /items?limit=20 HTTP/1.1 200 5ms and service=api path=/items?limit=20 status=200 page=2", "clean")
+    # a signed token (key=eyJ...) is caught by the JWT rule alone, on a line that is NOT the gateway's (and the gateway's whole-query rule takes it on its own)
+    add("jwt-key-not-gateway", f"GET /events?key=eyJ{S} HTTP/1.1 200", "jwt", f"GET /events?key=<REDACTED-JWT> HTTP/1.1 200")
+    add("gwl-jwt-key", f"{pre} http.path=/events?key=eyJ{S} http.status=200", "jwt", f"{pre} http.path=/events?{R} http.status=200")
+    # the OTLP access-log record (scope request, or agentgateway.access from 1.6, with a `gateway` attribute)
+    gw = {"gateway": "default/default", "listener": "listener0"}
+    add("gwr-v15", "access", "mask", "access", {"__scope__": "request", **gw, "src.addr": "10.0.0.1:50122", "http.status": "302",
+                                                 "http.path": f"/cb?code={S}&state=y", "http.referer": f"https://app.example.com/login?next=/a&token={S}"})
+    add("gwr-v16", "access", "mask", "access", {"__scope__": "agentgateway.access", **gw, "client.address": "10.0.0.1", "http.response.status_code": "302",
+                                                 "url.path": "/cb", "url.query": f"code={S}&state=y", "http.request.header.referer": f"https://a.example/x?y={S}"})
+    add("gwr-id-token-hint", "access", "mask", "access", {"__scope__": "request", **gw, "http.path": f"/logout?id_token_hint={S}&post_logout_redirect_uri=x"})
+    add("gwr-jwt-key", "access", "jwt", "access", {"__scope__": "request", **gw, "http.path": f"/events?key=eyJ{S}"})
+    add("gwr-no-query", "access", "clean", None, {"__scope__": "request", **gw, "http.path": "/ready-probe", "http.status": "404"})
+    add("gwr-v16-no-query", "access", "clean", None, {"__scope__": "agentgateway.access", **gw, "url.path": "/ready-probe", "url.query": ""})
+    add("gwr-other-scope", "access", "clean", None, {"__scope__": "masktest", **gw, "http.path": "/items?limit=20", "url.query": "limit=20"})
+    add("gwr-no-gateway-key", "access", "clean", None, {"__scope__": "request", "http.path": "/items?limit=20", "url.query": "limit=20"})
     add("saml-post", f"POST /acs?RelayState=r&SAMLResponse={S} HTTP/1.1", "mask", f"POST /acs?RelayState=r&SAMLResponse={R} HTTP/1.1")
     add("pkce", f"POST /token?grant_type=authorization_code&code_verifier={S}&redirect_uri=x", "mask",
         f"POST /token?grant_type=authorization_code&code_verifier={R}&redirect_uri=x")
@@ -504,7 +531,7 @@ def test_guard_coverage(relay):
             check(bool(pat.search(f"code={S}&state=x")) and not pat.search("exit code=1") and not pat.search("state=x&code=1") and not pat.search("codec=1")
                   and not pat.search("code_name=x"), f"{ctx} {tgt}: starts at the value's start, whole name `code`")
     # Property: wherever the pattern matches, the guard matches. Over the masking cases' own bodies and a cross product of forms with context.
-    bodies = [body for i, body, attrs, kind, want in mask_cases(S) if kind in ("mask", "gap", "clean")]
+    bodies = [body for i, body, attrs, kind, want in mask_cases(S) if kind in ("mask", "gap", "clean", "jwt")]
     ctxs = ["", "Get \"", "(see ", "{\"url\":\"", "x\ny ", "[", "<a href=\""]
     ends = ["", "\"", ")", ".", "&b=2", "#f", " next", "}"]
     for fname, tmpl in forms.items():
@@ -524,12 +551,13 @@ def test_guard_coverage(relay):
 
 
 def mask_record(i, body, attrs, audit=False):
-    at = [kv("t", i)] + [kv(k, v) for k, v in attrs.items()]
+    scope = attrs.get("__scope__")  # the scope of an access-log row (request, agentgateway.access); the others use their own
+    at = [kv("t", i)] + [kv(k, v) for k, v in attrs.items() if k != "__scope__"]
     lr = {"timeUnixNano": now_ns(), "observedTimeUnixNano": now_ns(), "severityNumber": 9, "severityText": "INFO", "body": s(body), "attributes": at}
     if audit:
         lr["attributes"] += [kv("event.name", "audit"), kv("schema.version", "1"), kv("krateo.audit.action", "helm.upgrade")]
         lr["eventName"] = "audit"
-    return wrap("masktest", "github.com/krateo-platformops/core-provider" if audit else "masktest", lr)
+    return wrap("masktest", scope or ("github.com/krateo-platformops/core-provider" if audit else "masktest"), lr)
 
 
 def masked_config(relay, ch, suffix, drop_masking):
@@ -658,6 +686,12 @@ def test_url_masking(root):
                     check(S in "\t".join(rb[1:]), f"{table} {i}: the same record leaks the secret on 0.1.56's statements (the control)")
                     if want is not None:
                         check(ra[1] == want, f"{table} {i}: the body is exactly the masked one ({ra[1][:110]!r})")
+                elif kind == "jwt":
+                    # a signed token is caught by the JWT rule, which 0.1.56 already had: neither collector stores it, and the gateway rule adds the rest of the query
+                    check(S not in "\t".join(ra[1:]) and S not in "\t".join(rb[1:]),
+                          f"{table} {i}: a signed token (eyJ...) is stored by neither collector: the JWT rule alone catches it")
+                    if want is not None:
+                        check(ra[1] == want, f"{table} {i}: the body is exactly the expected one ({ra[1][:110]!r})")
                 elif kind == "gap":
                     check(ra == rb and S in "\t".join(ra[1:]), f"{table} {i}: NOT covered (documented): stored as received, the same as without masking")
                 else:
@@ -686,6 +720,16 @@ def test_url_masking(root):
         check(la.get("url.full") == "https://<REDACTED>@h.example.com/x?access_token=<REDACTED>" and la.get("http.url") == "https://h/p?refresh_token=<REDACTED>"
               and la.get("note") == "plain" and la.get("url.query") == "page=1&sig=<REDACTED>" and la.get("first") == "password=<REDACTED>"
               and la.get("t2") == "token_type=bearer&key=v", f"attribute values masked (a query string without its `?` too), the others kept ({la})")
+        gwrow = lambda i: json.loads(rows[("after", "otel_logs")][i][2])
+        g15, g16, gh, gj = gwrow("gwr-v15"), gwrow("gwr-v16"), gwrow("gwr-id-token-hint"), gwrow("gwr-jwt-key")
+        check(g15.get("http.path") == "/cb?<REDACTED>" and g15.get("http.referer") == "https://app.example.com/login?<REDACTED>"
+              and g15.get("http.status") == "302" and g15.get("src.addr") == "10.0.0.1:50122" and g15.get("gateway") == "default/default",
+              f"gateway row (scope request): the whole query of http.path and of the referer is gone, the path, the host and every other attribute stay ({g15})")
+        check(g16.get("url.query") == "<REDACTED>" and g16.get("url.path") == "/cb" and g16.get("http.request.header.referer") == "https://a.example/x?<REDACTED>"
+              and g16.get("http.response.status_code") == "302" and g16.get("client.address") == "10.0.0.1",
+              f"gateway row (scope agentgateway.access, 1.6 keys): url.query is replaced whole, url.path and the rest stay ({g16})")
+        check(gh.get("http.path") == "/logout?<REDACTED>" and gj.get("http.path") == "/events?<REDACTED>",
+              f"gateway row: id_token_hint and a signed key= go with the rest of the query ({gh.get('http.path')}, {gj.get('http.path')})")
         lc = json.loads(rows[("after", "otel_logs")]["attr-code"][2])
         check(lc.get("http.path") == "/cb?code=<REDACTED>&state=x" and lc.get("url.query") == "code=<REDACTED>&state=x"
               and lc.get("saml") == "SAMLResponse=<REDACTED>&RelayState=r" and lc.get("exit") == "code=1" and lc.get("note") == "status code=200"

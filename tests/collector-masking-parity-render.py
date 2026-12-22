@@ -46,8 +46,16 @@ def log_statements(cfg, processor):
     return out
 
 
+GATEWAY_MARKS = ("instrumentation_scope.name", r"http\\.status=", r"http\\.response\\.status_code=", r"url\\.query=")  # as written in the statements (two backslashes)
+
+
+def is_gateway(stmt):
+    """A statement for the agent gateway's own rows and console lines (the node agent only): they drop the whole query, they are not the URL list."""
+    return any(m in stmt for m in GATEWAY_MARKS)
+
+
 def url_statements(stmts):
-    return [s for s in stmts if "<REDACTED>" in s]
+    return [s for s in stmts if "<REDACTED>" in s and not is_gateway(s)]
 
 
 def main():
@@ -56,7 +64,11 @@ def main():
     check(len(ds) == 6 and sum("replace_pattern(body.string" in s for s in ds) == 2 and sum("replace_all_patterns(attributes" in s for s in ds) == 3
           and sum('replace_pattern(attributes["url.query"]' in s for s in ds) == 1,
           f"the node agent's transform holds the six URL statements: userinfo and query on the body, userinfo, query and `code` sweeps on attribute values, `^code=` on url.query ({len(ds)})")
+    gw = [x for x in log_statements(relay(root, DS), "transform") if "<REDACTED>" in x and is_gateway(x)]
+    check(len(gw) == 8, f"the node agent's transform also holds the eight statements for the gateway's own rows and console lines ({len(gw)})")
     dep = relay(root, DEP)
+    check(not [x for x in log_statements(dep, "transform") + log_statements(dep, "transform/definitions") if is_gateway(x)],
+          "the deployment collector holds none of them (it reads Kubernetes events and objects, not the gateway's access log)")
     for proc in ("transform", "transform/definitions"):
         st = log_statements(dep, proc)
         got = url_statements(st)

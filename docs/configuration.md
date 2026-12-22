@@ -860,7 +860,7 @@ Wraps the same upstream chart in `daemonset` mode, stock
   first `/`, `?`, `#`, space or quote becomes `<REDACTED>`, scheme and host kept. (2) A query parameter, after `?`, `&`, `;` or a
   JSON-escaped `\u0026`, whose name is one of `access_token`, `refresh_token`, `id_token`, `token`, `api_key`, `apikey`, `api-key`,
   `client_secret`, `secret`, `password`, `passwd`, `sig`, `signature`, `X-Amz-Signature`, `X-Amz-Credential`,
-  `X-Amz-Security-Token`, `X-Goog-Signature` and the sign-in parameters `code`, `code_verifier`, `SAMLResponse`, `assertion` (case-insensitive, the whole name; the agent gateway writes the
+  `X-Amz-Security-Token`, `X-Goog-Signature` and the sign-in parameters `code`, `code_verifier`, `SAMLResponse`, `assertion`, `client_assertion` (case-insensitive, the whole name; the agent gateway writes the
   whole path of every request into its access log, so a browser's OIDC return `/cb?code=...&state=...` was stored in `otel_logs` until now, and **a URL's `code` value is no longer readable in logs**; `state` stays, it is not a credential by itself. `code` is the one name that is an ordinary
   word, so it is masked only after `?`, `&`, `;` or `\u0026`, or as the start of the `url.query` attribute (`code=...&state=x`); a whole attribute value `code=1`, `exit code=1`, `status code=200`, `zipcode=20100`, `code_name=x` and `codec=1` are left alone. A `code=` as the start of any OTHER attribute's whole value is not masked): the name stays and the value, up to the next `&`,
   `#`, `;`, space, quote, backslash, closing bracket or comma (a trailing `.`, `!`, `?` or `:` stays), is replaced by `<REDACTED>`.
@@ -870,6 +870,17 @@ Wraps the same upstream chart in `daemonset` mode, stock
   password with a raw `/`, `?` or `#` in it is not valid URL syntax and is only partly caught. **Not retroactive:** rows stored
   before the upgrade keep what they hold; removing them is a separate, deliberate `ALTER TABLE ... UPDATE`. Tested by
   `tests/otlp-log-routing-docker.py` (the real collector into ClickHouse, the 0.1.56 statements beside it as the leak control).
+  **The agent gateway's own rows lose the WHOLE query** (node agent `0.1.57`, so the tenant shipper too), because a list of names keeps missing one and the
+  gateway writes the full path of every request, for every Gateway: `/cb?code=x&state=y` is stored as `/cb?<REDACTED>`, the path itself stays readable. Two
+  shapes, recognised by what the row is and not by a Gateway's name. (1) The OTLP access-log record (scope `request`, or `agentgateway.access` from 1.6, with a
+  `gateway` attribute): `http.path`, and a referer in `http.referer`, `http.request.header.referer` or `referer`, lose everything from the first `?`; `url.query`
+  (the 1.6 key) is replaced whole by `<REDACTED>` and `url.path` stays. (2) The proxy's console line, which filelog takes in as key=value text: a line that carries
+  `http.path=` together with `http.status=` (or `url.query=` with `http.response.status_code=`) loses the query after `http.path=`, the value of `url.query=`, and the
+  query of any key ending in `referer` or `referrer`, the rest of the line stays. Another program's line (`GET /items?limit=20`) has none of those keys and is untouched;
+  a line of another program that happens to print both `http.path=` and `http.status=` would be masked too. The generic statements above still run first. The
+  gateway-audit projection and its classification only DELETE these keys (`keep_keys`, `transform/gateway-audit-classify`), the export collector receives what the
+  node agent sends, and the tenant shipper runs the same `transform`, so nothing downstream reads a query. No values key. The deployment collector does not carry these
+  statements: it reads Kubernetes events and objects, not the gateway's access log. A signed token (`key=eyJ...`) is also caught by the JWT rule alone, which is older.
   **Not covered, and stored as received:** a separator that is itself percent-encoded (`%26token=...`, `%3Ftoken=...`), a
   URL nested inside another URL's parameter (`?next=https%3A%2F%2Fa%2Fp%3Ftoken%3D...`). An HTML-escaped `&amp;` IS covered (the `;`
   before the name is a separator), and the tests say so. The test pins each of
