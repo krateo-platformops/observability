@@ -115,13 +115,13 @@ def main():
     no_token = lambda r: "eyJ" not in r["log"]
     time.sleep(45)  # the agent's filelog is up; the check itself waits for rows
 
-    ik.run_case("03-old-rules", "OLD rules (no code= masking): the Job unchanged", text, NAME, "FAIL", "Failed", use_last=True,
+    ik.run_case("03-old-rules", "OLD rules (published 0.1.56, no code= masking): the Job unchanged", text, NAME, "FAIL", "Failed", use_last=True,
                 extra_check=lambda r: no_token(r) and "PASS key=<signed token>" in r["log"] and "FAIL code=<random value>" in r["log"]
                 and "PASS limit=20" in r["log"])
     stored("old rules")
     collector(NEW, "NEW rules")
     time.sleep(45)
-    ik.run_case("03-new-rules", "NEW rules: the Job unchanged", text, NAME, "PASS", "Complete", use_last=True,
+    ik.run_case("03-new-rules", "NEW rules (published 0.1.57): the Job unchanged", text, NAME, "PASS", "Complete", use_last=True,
                 extra_check=lambda r: no_token(r) and r["log"].count("PASS ") == 3)
     stored("new rules")
     # collector stopped: the DaemonSet matches no node
