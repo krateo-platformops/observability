@@ -162,6 +162,25 @@ def collector_config(relay, kinds, endpoint):
             "service": {"pipelines": pipes}}
 
 
+def apply_worm_schema(port, otel_pw):
+    """The krateo-audit-worm chart's own schema.sql (the WORM table, the view that copies krateo_audit into it, the seal table), applied as the
+    default user, then the proof that the collectors' login cannot insert into the sealing or WORM tables (refused for the grant: 497, or 164)."""
+    out = subprocess.run(["helm", "template", "w", str(ROOT / "charts/krateo-audit-worm"), "-n", "krateo-system"], capture_output=True, text=True)
+    if not check(out.returncode == 0, f"krateo-audit-worm renders ({out.stderr.strip()[-200:] or 'ok'})"):
+        return
+    cm = next((d for d in yaml.safe_load_all(out.stdout) if d and d.get("kind") == "ConfigMap" and "schema.sql" in (d.get("data") or {})), None)
+    if not check(cm is not None, "krateo-audit-worm renders a ConfigMap with schema.sql"):
+        return
+    text = "\n".join(l for l in cm["data"]["schema.sql"].splitlines() if not l.strip().startswith("--"))
+    stmts = [x.strip() for x in text.split(";") if x.strip()]
+    for st in stmts:
+        ok, res = chusers.ch(port, st)
+        check(ok, f"krateo-audit-worm schema: {st.split(chr(10))[0][:70]} ({'ok' if ok else res})")
+    for t in ("krateo_audit_seal", "krateo_audit_worm"):
+        got = chusers.ch(port, f"INSERT INTO default.{t} SELECT * FROM default.{t} WHERE 0", "otel_writer", otel_pw)
+        check(got[0] is False and got[1] in ("497", "164"), f"otel_writer's INSERT into default.{t} is refused ({got})")
+
+
 def audit_table_matches_fixture(port):
     """The table the REAL exporter (clickhouse/audit, create_schema) created is the one tests/fixtures/krateo_audit.sql describes, indexes included.
 
@@ -318,12 +337,12 @@ def main():
         for t in ("krateo_audit_seal", "krateo_audit_worm"):
             got = chusers.ch(port, f"CHECK GRANT INSERT ON default.{t}", "otel_writer", otel_pw)
             check(got == (True, "0"), f"otel_writer has no INSERT on default.{t} ({got})")
-            got = chusers.ch(port, f"INSERT INTO default.{t} SELECT * FROM default.{t} WHERE 0", "otel_writer", otel_pw)
-            check(got[0] is False and got[1] in ("497", "164"), f"otel_writer's INSERT into default.{t} is refused ({got})")
         def n(table):
             ok_, v_ = chusers.ch(port, f"SELECT count() FROM default.{table}")
             return int(v_) if ok_ and v_.isdigit() else -1
-        views_before = {t: n(t) for t in ("krateo_audit_worm", "otel_traces_trace_id_ts")}
+        # krateo_audit_worm, krateo_audit_seal and the view into the worm table belong to the krateo-audit-worm chart, and the view reads krateo_audit, which the
+        # real exporter creates when the daemonset collector starts: so the chart's own schema.sql is applied (as the default user) right after that, below.
+        views_before = {"otel_traces_trace_id_ts": n("otel_traces_trace_id_ts")}  # -1 until tailsampling's exporter creates it (and its view)
 
         pub = sorted(pubs)[0]
         not_proven = []
@@ -364,6 +383,9 @@ def main():
             if not check(wait_collector(cname, cport), f"{chart}: the collector starts with the generated login (its exporters create or check their tables at start)"):
                 print(logs_of(cname)[-1500:].replace(env["CH_PASSWORD"], "<password>"))
                 continue
+            if "audit" in kinds:
+                apply_worm_schema(port, otel_pw)
+                views_before["krateo_audit_worm"] = n("krateo_audit_worm")
             send(cport, kinds, marker)
             got = {}
             for _ in range(60):
@@ -399,7 +421,7 @@ def main():
             if chart in not_proven:
                 continue
             after = n(t)
-            check(after > views_before[t] >= 0, f"the view that feeds default.{t} took the collector's rows with otel_writer's login ({views_before[t]} -> {after})")
+            check(after > max(views_before[t], 0), f"the view that feeds default.{t} took the collector's rows with otel_writer's login ({views_before[t]} -> {after})")
         # The transition: collector pods that have not restarted still hold otelcollector's login, which still works for one release.
         lg = relay_of(helm("otel-collector-daemonset"))
         lcfg = collector_config(lg, ("logs",), "tcp://login-ch:9000")
