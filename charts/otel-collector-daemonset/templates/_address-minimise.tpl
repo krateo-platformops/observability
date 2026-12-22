@@ -151,11 +151,11 @@ too (the safe side); the attribute fields use IsInCIDR and honour every range.
     {{- if and $first (le $p 16) (ge $p 1) (eq (len $first) 4) }}
       {{- $h := int (printf "0x%s" $first) }}
       {{- $n := 1 }}
-      {{- range $i := until (sub 16 $p) }}{{ $n = mul $n 2 }}{{ end }}
+      {{- range $i := until (int (sub 16 $p)) }}{{ $n = mul $n 2 }}{{ end }}
       {{- $lo := mul (div $h $n) $n }}
       {{- if ge $lo 4096 }}
         {{- $alts := list }}
-        {{- range $i := until $n }}{{ $alts = append $alts (printf "%04x" (add $lo $i)) }}{{ end }}
+        {{- range $i := until (int $n) }}{{ $alts = append $alts (printf "%04x" (add $lo $i)) }}{{ end }}
         {{- $v6 = append $v6 (printf "(?:%s)[0-9a-fA-F:.]*" (join "|" $alts)) }}
       {{- end }}
     {{- end }}
@@ -169,10 +169,10 @@ too (the safe side); the attribute fields use IsInCIDR and honour every range.
         {{- if lt $i $fixed }}{{ $pieces = append $pieces (printf "%d" ($oct | int)) }}
         {{- else if and (eq $i $fixed) (gt $rem 0) }}
           {{- $n := 1 }}
-          {{- range $j := until (sub 8 $rem) }}{{ $n = mul $n 2 }}{{ end }}
+          {{- range $j := until (int (sub 8 $rem)) }}{{ $n = mul $n 2 }}{{ end }}
           {{- $lo := mul (div ($oct | int) $n) $n }}
           {{- $alts := list }}
-          {{- range $j := until $n }}{{ $alts = append $alts (printf "%d" (add $lo $j)) }}{{ end }}
+          {{- range $j := until (int $n) }}{{ $alts = append $alts (printf "%d" (add $lo $j)) }}{{ end }}
           {{- $pieces = append $pieces (printf "(?:%s)" (join "|" $alts)) }}
         {{- else }}{{ $pieces = append $pieces "[0-9]{1,3}" }}
         {{- end }}
