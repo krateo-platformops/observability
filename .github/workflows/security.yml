@@ -13,6 +13,13 @@ permissions:
   actions: read
   pull-requests: read
 
+# One run per pull request: a new push cancels the one in flight. Only for pull requests; a push to main, a schedule,
+# a dispatch and a call from release-candidate.yaml (where github.workflow is the CALLER's name) each get their own group.
+# The group starts with this file's literal name, never github.workflow: hack/check-workflow-concurrency.py holds that.
+concurrency:
+  group: security.yml-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   security:
     uses: krateo-platformops/.github/.github/workflows/security.yml@2be040f314ed41a61699a6af4b7cc3d401d8845a # 3.10.2

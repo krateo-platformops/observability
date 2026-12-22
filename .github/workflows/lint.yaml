@@ -19,6 +19,13 @@ on:
 permissions:
   contents: read
 
+# One run per pull request: a new push cancels the one in flight. Only for pull requests; a push to main, a schedule,
+# a dispatch and a call from release-candidate.yaml (where github.workflow is the CALLER's name) each get their own group.
+# The group starts with this file's literal name, never github.workflow: hack/check-workflow-concurrency.py holds that.
+concurrency:
+  group: lint.yaml-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # Krateo Documentation Standard conformance (shared org workflow): the invariant
   # docs/ file set, frontmatter, link integrity, banned dead-org strings, examples
@@ -49,6 +56,13 @@ jobs:
           python3 hack/check-release-candidate-coverage.py --self-test
           python3 hack/check-release-candidate-coverage.py
 
+      # A pull_request workflow cancels only its own superseded pull-request runs, in a group named after its
+      # file (not github.workflow, which is the caller's name when release-candidate.yaml calls it).
+      - name: Pull-request concurrency groups
+        run: |
+          python3 hack/check-workflow-concurrency.py --self-test
+          python3 hack/check-workflow-concurrency.py
+
       # kind and helm plugins come from pinned, sha256-verified downloads (.github/actions/install-*), never
       # from helm/kind-action or a plugin install hook, which failed intermittently on their checksum fetch.
       - name: No unpinned kind or helm-plugin install
@@ -62,6 +76,12 @@ jobs:
           python3 hack/check-schema-defaults.py --self-test
           python3 hack/check-schema-defaults.py
 
+      # HyperDX's `above` is value >= threshold and `below` is value < threshold: `above 0` is red for ever, `below 0` never fires.
+      - name: No Alert with a threshold that is always or never red
+        run: |
+          python3 hack/check-alert-thresholds.py --self-test
+          python3 hack/check-alert-thresholds.py
+
       - name: Install Helm
         uses: azure/setup-helm@v5
         with:
@@ -70,8 +90,8 @@ jobs:
       - name: Lint, validate schema, render
         run: |
           set -euo pipefail
-          # measured 2026-12-21: 14 chart(s) (clickhouse-operator, krateo-audit-worm, krateo-llm-usage-writer, krateo-observability, krateo-portal-rollup, krateo-slo-rollup, krateo-sse-proxy, krateo-store-backup, mongodb-operator, otel-collector-daemonset, otel-collector-deployment, otel-collector-export, otel-collector-gateway, otel-collector-tailsampling); lower only when a chart is deliberately removed
-          MIN_CHARTS=14
+          # measured 2026-12-22: 15 chart(s) (clickhouse-operator, krateo-audit-worm, krateo-llm-usage-writer, krateo-observability, krateo-page-monitor, krateo-portal-rollup, krateo-slo-rollup, krateo-sse-proxy, krateo-store-backup, mongodb-operator, otel-collector-daemonset, otel-collector-deployment, otel-collector-export, otel-collector-gateway, otel-collector-tailsampling); lower only when a chart is deliberately removed
+          MIN_CHARTS=15
           # All first-class charts (chart/, crd-chart/, charts/*). Vendored dependency
           # charts live at depth >=4 (e.g. charts/x/charts/dep), so -maxdepth 3 excludes them.
           mapfile -t dirs < <(find . -maxdepth 3 -name Chart.yaml -printf '%h\n' | sort -u)

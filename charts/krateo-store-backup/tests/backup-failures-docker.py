@@ -18,7 +18,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import lab  # noqa: E402
 
 ok = lab.Checks()
-L = lab.Lab(databases=["appdb"], tables=["otherdb.t1"])
+L = lab.Lab(databases=["appdb", "sb15"], tables=["otherdb.t1"])
 SET = {"name": "audit", "databases": ["appdb"], "tables": ["otherdb.t1"], "schedule": "0 * * * *", "mode": "incremental",
        "fullEvery": "7d", "retentionDays": 30}
 
@@ -72,6 +72,64 @@ try:
     docs_g = L.render(L.sets_values([dict(other, tables=["otherdb.t1"])]))
     rc, outs, good = L.run(docs_g, "fresh")
     ok(rc == 0 and good["kind"] == "full", "and the next run is a full", good)
+
+    # A definition that carries a credential (a dictionary's PASSWORD) is refused with a reason of its own; only exceptTables gets past it
+    L.ch("CREATE DICTIONARY appdb.pw_dict (k UInt64, v UInt64) PRIMARY KEY k SOURCE(CLICKHOUSE(DB 'otherdb' TABLE 't1' USER 'default' PASSWORD 'dictpw-never-stored')) LAYOUT(FLAT()) LIFETIME(0)")
+    keys_before = sorted(L.keys("pre/audit/"))
+    rc, outs, bad = L.run(docs, "audit")
+    ok(rc != 0 and bad and bad["result"] == "failed" and bad["reason"] == "secret_in_definition", "a definition with a credential: non-zero, reason secret_in_definition", (rc, bad))
+    ok(any("appdb.pw_dict" in o[2] for o in outs) and not any("dictpw-never-stored" in o[2] for o in outs), "the log names the object and never the credential", [o[2][-300:] for o in outs])
+    ok(sorted(L.keys("pre/audit/")) == keys_before, "and nothing was written to the store")
+    docs_x = L.render(L.sets_values([dict(SET, exceptTables=["appdb.pw_dict"])]))
+    rc, outs, good = L.run(docs_x, "audit")
+    ok(rc == 0 and good["result"] == "success", "exceptTables for that object lets the set through", (rc, good))
+    PLANTED = ["dictpw-never-stored"]
+
+    scans = []
+
+    def planted_in_bucket(prefix=""):
+        """The prefix copied ONCE into a directory of the lab and every file in it searched as bytes for the planted passwords. Returns the files that hold one; fails when it read none
+        (an empty copy would look like 'no password found')."""
+        d = L.tmp / f"work-scan{len(scans)}"
+        scans.append(d)
+        L.aws("s3", "cp", "--recursive", "--quiet", f"s3://{L.bucket}/{prefix}", f"/host/{d.name}/")
+        lab.sh("docker", "run", "--rm", "-v", f"{L.tmp}:/host", "--entrypoint", "sh", lab.S3CLI, "-c", f"chmod -R a+rX /host/{d.name}")
+        files = [f for f in d.rglob("*") if f.is_file()]
+        if not files:
+            raise RuntimeError(f"the search read no file under {prefix!r}: an empty copy proves nothing")
+        print(f"INFO  searched {len(files)} files under {prefix!r} for {len(PLANTED)} planted password(s)", flush=True)
+        return [str(f.relative_to(d)) for f in files if any(w.encode() in f.read_bytes() for w in PLANTED)]
+    ok(not [k for k in L.keys("pre/audit/") if "pw_dict" in k] and not planted_in_bucket(), "and the backup holds neither the dictionary nor the password: the whole bucket searched for it", planted_in_bucket())
+    # MUTATION: without the guard (and without exceptTables) the same set stores the password; the test above would find it
+    import copy
+    docs_m = copy.deepcopy(L.render(L.sets_values([dict(SET, name="mut")])))
+    patched = 0
+    for d in docs_m:
+        if d.get("kind") == "ConfigMap" and "backup.sh" in d.get("data", {}):
+            body = d["data"]["backup.sh"]
+            patched += body.count("[ -s \"$W/hidden.txt\" ]")
+            d["data"]["backup.sh"] = body.replace("[ -s \"$W/hidden.txt\" ]", "false")
+    ok(patched == 1, "MUTATION the guard's condition is found exactly once in the rendered script and switched off", patched)
+    rc, outs, mut = L.run(docs_m, "mut")
+    found = planted_in_bucket("pre/mut/")
+    ok(rc == 0 and mut and mut["result"] == "success" and found, "MUTATION without the guard the run succeeds and the planted password IS in the bucket: the check above is not blind", (rc, mut, found))
+    for k in L.keys("pre/mut/"):
+        L.aws("s3api", "delete-object", "--bucket", lab.BUCKET, "--key", k)
+    L.ch("DROP DICTIONARY appdb.pw_dict")
+    # exceptTables with an object that does not exist (a showback without its dictionary, say): what the README says about it is measured here
+    docs_n = L.render(L.sets_values([dict(SET, exceptTables=["appdb.no_such_object"])]))
+    rc, outs, good = L.run(docs_n, "audit")
+    ok(rc == 0 and good and good["result"] == "success", "exceptTables naming an object that does not exist: the backup still succeeds", (rc, good, [o[2][-300:] for o in outs]))
+
+    # showback 0.15.0 and later have no dictionary: its database passes the check with no exceptTables, and a backup of it holds nothing planted
+    fx = pathlib.Path(__file__).resolve().parent / "fixtures" / "showback-ddl-0.15.0"
+    L.ch("CREATE DATABASE sb15")
+    for f in sorted(fx.glob("*.sql")):
+        sql = "\n".join(l for l in f.read_text().splitlines() if not l.strip().startswith("--"))
+        L.ch(sql.replace("{{database}}", "sb15").replace("{{raw_months}}", "13").replace("{{zero_price_tenants}}", "[]").strip().rstrip(";"))
+    docs_s = L.render(L.sets_values([dict(SET, name="sb15", databases=["sb15"], tables=[])]))
+    rc, outs, good = L.run(docs_s, "sb15")
+    ok(rc == 0 and good and good["result"] == "success", "a database made by showback 0.15.0 (no dictionary) is backed up with no exceptTables: the check does not fire", (rc, good))
 
     # 2. the grants: each element is needed (measured with the statements themselves), and the statement is enough
     print("INFO  " + lab.grant_statement("<user>", ["appdb"], ["otherdb.t1"]), flush=True)

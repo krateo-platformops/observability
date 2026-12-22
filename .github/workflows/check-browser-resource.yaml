@@ -9,6 +9,10 @@
 # their keys) through the rendered traces/slo processors and connector, into a real ClickHouse. It lives here and not
 # in a workflow of its own because release-candidate.yaml may reference at most 50 workflows.
 #
+# Two more jobs test charts/krateo-page-monitor (the monitoring user that opens portal pages with a real browser), here for the
+# same reason: `page-monitor-render` renders the chart (what is refused, what the pod looks like) and `page-monitor` runs the
+# rendered pod's two containers, the REAL browser image, against a fake portal, one scenario per matrix entry.
+#
 # A separate workflow, like check-tailsampling: lint.yaml is the org-wide canonical chart lint.
 
 name: check-browser-resource
@@ -17,6 +21,10 @@ on:
   pull_request:
     paths:
       - "charts/otel-collector-daemonset/**"
+      - "charts/krateo-page-monitor/**"
+      - "hack/check-page-monitor-render.py"
+      - "tests/page-monitor-docker.py"
+      - "tests/page_monitor_portal.py"
       - "tests/browser-resource-docker.py"
       - "tests/span-metrics-dimensions-docker.py"
       - "tests/vendored.py"
@@ -25,6 +33,10 @@ on:
     branches: [main]
     paths:
       - "charts/otel-collector-daemonset/**"
+      - "charts/krateo-page-monitor/**"
+      - "hack/check-page-monitor-render.py"
+      - "tests/page-monitor-docker.py"
+      - "tests/page_monitor_portal.py"
       - "tests/browser-resource-docker.py"
       - "tests/span-metrics-dimensions-docker.py"
       - "tests/vendored.py"
@@ -38,6 +50,13 @@ on:
 
 permissions:
   contents: read
+
+# One run per pull request: a new push cancels the one in flight. Only for pull requests; a push to main, a schedule,
+# a dispatch and a call from release-candidate.yaml (where github.workflow is the CALLER's name) each get their own group.
+# The group starts with this file's literal name, never github.workflow: hack/check-workflow-concurrency.py holds that.
+concurrency:
+  group: check-browser-resource.yaml-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   resource:
@@ -75,3 +94,44 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Run the chart's span metrics on page-ready, page-load and snowplow spans
         run: python3 tests/span-metrics-dimensions-docker.py .
+
+  page-monitor-render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Render the monitoring user chart, with what it must refuse
+        run: python3 hack/check-page-monitor-render.py .
+
+  page-monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [rounds, expiry, password, sso, attention, origin, script, forget, requests, mark, callback, retry, notkept]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Run the monitoring user, the real browser image, against a fake portal (${{ matrix.scenario }})
+        run: python3 tests/page-monitor-docker.py . ${{ matrix.scenario }}

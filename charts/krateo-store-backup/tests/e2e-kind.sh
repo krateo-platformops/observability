@@ -124,6 +124,19 @@ spec:
 YAML
 k rollout status deploy/clickhouse --timeout=300s >/dev/null && k rollout status deploy/minio --timeout=300s >/dev/null && k wait --for=condition=Ready pod/s3cli --timeout=300s >/dev/null \
   && pass "clickhouse, minio and the CLI pod are up" || { fail "services"; exit 1; }
+# A ready pod is not a programmed Service address: wait (60 s) until the store answers THROUGH ITS SERVICE NAME, from the CLI pod, and print the last error if it never does.
+last=""; up=""
+for _ in $(seq 1 30); do
+  if last=$(S3 s3api list-buckets 2>&1 >/dev/null); then up=1; break; fi
+  sleep 2
+done
+[ -n "$up" ] || { echo "the object store did not answer through its Service within 60 s: $last" >&2; fail "store service"; exit 1; }
+last=""; up=""
+for _ in $(seq 1 30); do
+  if last=$(CH "SELECT 1" 2>&1 >/dev/null); then up=1; break; fi
+  sleep 2
+done
+[ -n "$up" ] || { echo "ClickHouse did not answer within 60 s: $last" >&2; fail "clickhouse service"; exit 1; }
 S3 s3api create-bucket --bucket $BUCKET >/dev/null && pass "bucket created" || { fail "bucket"; exit 1; }
 CH "CREATE DATABASE appdb" && CH "CREATE TABLE appdb.events (ts DateTime, k UInt32) ENGINE = MergeTree ORDER BY ts" \
   && CH "INSERT INTO appdb.events SELECT now(), number FROM numbers(1000)" && pass "fixture: appdb.events, 1000 rows"
