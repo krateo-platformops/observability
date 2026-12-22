@@ -450,6 +450,9 @@ class Lab:
 
     def trace_start(self):
         """Records every request the store sees (method, query, headers) until trace_stop: what the exporter really sent."""
+        (self.tmp / "mc").mkdir(exist_ok=True)  # the client runs as another user: its config directory must be writable (mc() makes it the same way)
+        (self.tmp / "mc").chmod(0o777)
+        self.mc("admin", "info", "l")  # the store takes the login, and the trace does not start into an error
         self.trace_name = f"ax-trace-{uuid.uuid4().hex[:6]}"
         self.created.append(("container", self.trace_name))
         sh("docker", "run", "-d", "--name", self.trace_name, "--network", self.net, "-v", f"{self.tmp}/mc:/mc", "-e", "MC_CONFIG_DIR=/mc",

@@ -178,7 +178,8 @@ CH -q "ALTER TABLE krateo_audit_seal UPDATE seal_hash = '' WHERE 1 SETTINGS muta
 expect "$(verify | cut -d' ' -f1,2)" "1 tampered" "the status survives"
 OUT=$(script verify | grep '"krateo.audit.status"' | tail -1)
 [ "${#OUT}" -le 102400 ] && pass "line is ${#OUT} bytes, under the collector's max_log_size" || fail "line is ${#OUT} bytes"
-expect "$(attr problem_seal_count)" "$((LONG_CHAIN * 3 - 1))" "the count isn't capped"
+SEALS_NOW=$(CH -q "SELECT count() FROM krateo_audit_seal")
+expect "$(attr problem_seal_count)" "$((SEALS_NOW * 3 - 1))" "the count isn't capped (every one of the $SEALS_NOW seals damaged)"
 
 echo
 [ "$FAILS" -gt 0 ] && { echo "$FAILS check(s) failed"; exit 1; }
