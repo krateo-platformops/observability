@@ -12,6 +12,7 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/certificate-expiry-alert-docker.py"
+      - "tests/gateway-config-alerts-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
       - ".github/workflows/check-certificate-expiry-alert.yaml"
@@ -20,6 +21,7 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/certificate-expiry-alert-docker.py"
+      - "tests/gateway-config-alerts-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
   workflow_dispatch:
@@ -51,3 +53,5 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Render the Alert and run its where over cert-manager and other services' lines
         run: python3 tests/certificate-expiry-alert-docker.py .
+      - name: Render the gateway configuration Alerts and run their where over the controller's xDS lines
+        run: python3 tests/gateway-config-alerts-docker.py .
