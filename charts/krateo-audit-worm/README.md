@@ -219,6 +219,8 @@ nothing itself, so by default the only way the oldest seals can disappear is som
 `verify.expiry.retentionDays` (default 0, meaning no expiry): a missing front is then accepted only when every missing window ended longer ago than that, by the database's clock **and** by the time of
 the newest signed head (so a clock set forward does not open it), and the line says `expired_from_seq`. A window removed earlier than that is still `front_missing`. The run goes on from the oldest seal
 left, from its stored values, so the rest of the chain is still verified. A seal missing from the middle is `tampered` as before.
+With checkpoints on, the database clock never decides alone: a signed head verified in that run must also say the windows are old, and without one (the key service unreadable, the record missing or
+its signature invalid) the status is `unknown` with `unknown_reason` `head_unavailable`: not `ok`, not an expiry. With checkpoints off the database's clock decides alone, which is weaker.
 `verify.fastWindowHours` has to cover the longest gap between full runs: the chart refuses a once-a-day schedule with less than 25, and leaves
 any other schedule form to you. To run the first full pass at once: `kubectl create job --from=cronjob/<release>-krateo-audit-worm-verify-full first-full -n <namespace>`.
 

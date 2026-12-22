@@ -29,7 +29,7 @@ spec:
   displayName: "Audit chain failed verification"
   # the audit chain failed its integrity check, so the log may have been tampered with.
   severity: Critical
-  where: {{ printf "%s IN ('tampered', 'unprotected', 'unsealed', 'stale')" $vNow | quote }}
+  where: {{ printf "%s IN ('tampered', 'unprotected', 'unsealed', 'stale', 'unknown')" $vNow | quote }}
   threshold: 1
   thresholdType: above
   interval: 15m

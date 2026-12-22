@@ -315,6 +315,14 @@ expect "$(run_before -e VERIFY_EXPIRY_RETENTION_DAYS=$((DAYS_OLD + 10)))" "tampe
 docker exec -u 0 "$NAME" sh -c "mkdir -p /work/svc && printf 'signed_at_ns=1767312000000000000\n' > /work/svc/head.msg"
 expect "$(run_before -e VERIFY_EXPIRY_RETENTION_DAYS=30)" "tampered 0 3 front_missing:3" "(e) the database's clock says old enough, the newest signed head says it is not: tampered"
 docker exec -u 0 "$NAME" rm -f /work/svc/head.msg
+# checkpoints ON (CP_ENABLED=1) and no verified head: the clock alone never accepts the front: unknown, head_unavailable (not ok)
+cpl() { run_before -e CP_ENABLED=1 "$@"; }
+expect "$(cpl -e VERIFY_EXPIRY_RETENTION_DAYS=30)" "unknown 0 3 -" "(f) checkpoints on, expiry configured, no head file at all: unknown, not ok and not expired"
+grep -q '"krateo.audit.verify.unknown_reason":"head_unavailable"' "$W/b.out" && pass "(f) the reason on the line is head_unavailable" || fail "(f) no head_unavailable reason on the line"
+# a head file that is there, with a signature that does not verify
+docker exec -u 0 "$NAME" sh -c "mkdir -p /work/svc && printf 'signed_at_ns=1893456000000000000\nseq=6\nseal_hash=aa\n' > /work/svc/head.msg && printf 'HEAD_STATE=exists\n' > /work/svc/head.env && printf 'ok\n' > /work/crosscheck.status && printf 'head\tinvalid\t0\n' > /work/sig.tsv"
+R=$(cpl -e VERIFY_EXPIRY_RETENTION_DAYS=30); case "$R" in ok*|*expired*) fail "(f) a head whose signature does not verify: '$R'" ;; *) pass "(f) a head with an invalid signature: not ok ('${R%% *}')" ;; esac
+docker exec -u 0 "$NAME" rm -rf /work/svc /work/crosscheck.status /work/sig.tsv
 # MUTATION: the rule removed (every missing front is accepted): (a) turns green
 if mutated nofront verify.sh 's/        FRONT_MISSING=\$_fo$/        EXPIRED_FROM=$_fo; return 0/'; then
   expect "$(run_before | cut -d' ' -f1)" "ok" "MUTATION the front rule removed: (a) goes green (so (a) covers it)"

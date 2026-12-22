@@ -593,19 +593,31 @@ data:
       [ -n "$_fs" ] && [ -n "$PREV_HASH" ] || { echo "front_check: seal $_fo has no readable window_start or prev_seal_hash" >&2; exit 2; }
       PREV_END=$_fs
       LAST_END=$_fs
-      _allowed=0
+      _allowed=0; _unknown=0
       if [ "$RETENTION_DAYS" -gt 0 ]; then
         _allowed=$(CHQ -q "SELECT toUInt8(toDateTime64('$_fs', 9) < now64(9) - toIntervalDay($RETENTION_DAYS))")
         need_num "expiry (database clock)" "$_allowed"
+        if [ "$_allowed" = "1" ] && [ "${CP_ENABLED:-0}" = "1" ]; then
+          # With checkpoints on the database clock alone never accepts a missing front: a signed head, verified in THIS run (the key service read ok, a record that exists, its
+          # signature ok against a pinned key), must also say the windows are old. No such head (key service down, record unreadable or invalid): not ok and not expired.
+          _hv=$(awk -F'\t' '$1 == "head" { print $2 }' /work/sig.tsv 2>/dev/null || true)
+          if [ "$(sed -n 1p /work/crosscheck.status 2>/dev/null || true)" != "ok" ] || [ "$(sed -n 's/^HEAD_STATE=//p' /work/svc/head.env 2>/dev/null || true)" != "exists" ] || [ ! -r /work/svc/head.msg ] || [ "$_hv" != "ok" ]; then
+            _allowed=0; _unknown=1
+          fi
+        fi
         if [ "$_allowed" = "1" ] && [ -r /work/svc/head.msg ]; then
           _hns=$(msgf /work/svc/head.msg signed_at_ns)
           case "$_hns" in
-            ''|*[!0-9]*) _allowed=0 ;;
+            ''|*[!0-9]*) _allowed=0; _unknown=1 ;;
             *) _allowed=$(CHQ -q "SELECT toUInt8(toDateTime64('$_fs', 9) < fromUnixTimestamp64Nano(toInt64($_hns)) - toIntervalDay($RETENTION_DAYS))"); need_num "expiry (signed head)" "$_allowed" ;;
           esac
         fi
       fi
-      if [ "$_allowed" = "1" ]; then
+      if [ "$_unknown" = "1" ]; then
+        # the windows are old enough by the database clock, but no verified signed head backs it: neither ok nor expired
+        UNKNOWN_REASON=head_unavailable; FRONT_MISSING=$_fo
+        echo "the chain begins at seal $_fo; an expiry is configured but no verified signed head confirms it: unknown (head_unavailable)"
+      elif [ "$_allowed" = "1" ]; then
         EXPIRED_FROM=$_fo
         echo "the chain begins at seal $_fo: the windows before it ended more than $RETENTION_DAYS days ago (expired)"
       else
@@ -634,6 +646,7 @@ data:
     CHAIN_FROM=0
     EXPIRED_FROM=0
     FRONT_MISSING=0
+    UNKNOWN_REASON=""
     if [ "$HAS_WORM" = "1" ] && [ "$HAS_SEAL" = "1" ]; then
       AGE=$(CHQ -q "SELECT ifNull(toUInt64(dateDiff('second', max(sealed_at), now64(9))), 4294967295) FROM {{ .Values.sealTable }}")
       LAST_SEAL_AT=$(CHQ -q "SELECT ifNull(formatDateTime(max(sealed_at), '%Y-%m-%dT%H:%i:%SZ', 'UTC'), '') FROM {{ .Values.sealTable }}")
@@ -823,6 +836,8 @@ data:
       STATUS=unprotected; SEV_TEXT=ERROR; SEV_NUM=17   # mirroring is off: new audit rows are not being sealed
     elif [ "$UNSEALED" != "0" ]; then
       STATUS=unsealed; SEV_TEXT=ERROR; SEV_NUM=17      # old rows outside every seal: sealing stopped or seals were removed
+    elif [ -n "$UNKNOWN_REASON" ]; then
+      STATUS=unknown; SEV_TEXT=ERROR; SEV_NUM=17       # a missing front that only the clock calls an expiry: not ok, not expired, not proven tampered
     elif [ "$CP_MID" = "1" ]; then
       STATUS=$CP_STATUS; SEV_TEXT=ERROR; SEV_NUM=17
     elif [ "$CHECKED" = "0" ]; then
@@ -838,7 +853,7 @@ data:
 
     # head_seal_seq/head_seal_hash put the chain head into the log stream on every
     # run: an out-of-band trail in which a full wipe shows as the head going back.
-    emit krateo-audit-verifier "$STATUS" "$SEV_TEXT" "$SEV_NUM" "audit seal chain $STATUS" ",'krateo.audit.verify.mode','$MODE','krateo.audit.verify.chain_from_seq','$CHAIN_FROM','krateo.audit.verify.batches','$BATCHES','krateo.audit.verify.expired_from_seq','$EXPIRED_FROM','krateo.audit.verify.front_missing_seq','$FRONT_MISSING','krateo.audit.verify.duration_seconds','$DURATION','krateo.audit.checked_seals','$CHECKED','krateo.audit.problem_seals','$PROBLEMS_TRIM','krateo.audit.problem_seal_count','$CHAIN_PROBLEM_COUNT','krateo.audit.newest_seal_age_seconds','$AGE','krateo.audit.head_seal_seq','$HEAD_SEQ','krateo.audit.head_seal_hash','$HEAD_HASH','krateo.audit.unsealed_rows','$UNSEALED','krateo.audit.mismatched_rows','$MISMATCHED','krateo.audit.last_seal_at','$LAST_SEAL_AT','krateo.audit.checkpoints','$CHECKPOINTS','krateo.audit.checkpoint.signed','$CP_SIGNED','krateo.audit.checkpoint.head_seq','$H_SEQ','krateo.audit.checkpoint.head_key_id','$CP_HEAD_KEY','krateo.audit.checkpoint.behind','$CP_BEHIND','krateo.audit.checkpoint.pending','$CP_PENDING','krateo.audit.checkpoint.copies','$CP_COPIES','krateo.audit.checkpoint.copies_ignored','$CP_IGNORED','krateo.audit.checkpoint.mismatched','$CP_MISMATCH','krateo.audit.signer.reason','$SIGNER_REASON'${LABEL_DATABASE:+,'krateo.audit.location.database','$LABEL_DATABASE'}${LABEL_KEY_SERVICE:+,'krateo.audit.location.key_service','$LABEL_KEY_SERVICE'}"
+    emit krateo-audit-verifier "$STATUS" "$SEV_TEXT" "$SEV_NUM" "audit seal chain $STATUS" ",'krateo.audit.verify.mode','$MODE','krateo.audit.verify.chain_from_seq','$CHAIN_FROM','krateo.audit.verify.batches','$BATCHES','krateo.audit.verify.expired_from_seq','$EXPIRED_FROM','krateo.audit.verify.front_missing_seq','$FRONT_MISSING','krateo.audit.verify.unknown_reason','$UNKNOWN_REASON','krateo.audit.verify.duration_seconds','$DURATION','krateo.audit.checked_seals','$CHECKED','krateo.audit.problem_seals','$PROBLEMS_TRIM','krateo.audit.problem_seal_count','$CHAIN_PROBLEM_COUNT','krateo.audit.newest_seal_age_seconds','$AGE','krateo.audit.head_seal_seq','$HEAD_SEQ','krateo.audit.head_seal_hash','$HEAD_HASH','krateo.audit.unsealed_rows','$UNSEALED','krateo.audit.mismatched_rows','$MISMATCHED','krateo.audit.last_seal_at','$LAST_SEAL_AT','krateo.audit.checkpoints','$CHECKPOINTS','krateo.audit.checkpoint.signed','$CP_SIGNED','krateo.audit.checkpoint.head_seq','$H_SEQ','krateo.audit.checkpoint.head_key_id','$CP_HEAD_KEY','krateo.audit.checkpoint.behind','$CP_BEHIND','krateo.audit.checkpoint.pending','$CP_PENDING','krateo.audit.checkpoint.copies','$CP_COPIES','krateo.audit.checkpoint.copies_ignored','$CP_IGNORED','krateo.audit.checkpoint.mismatched','$CP_MISMATCH','krateo.audit.signer.reason','$SIGNER_REASON'${LABEL_DATABASE:+,'krateo.audit.location.database','$LABEL_DATABASE'}${LABEL_KEY_SERVICE:+,'krateo.audit.location.key_service','$LABEL_KEY_SERVICE'}"
 
     case "$STATUS" in ok|anchor_pending|signer_unavailable) exit 0 ;; *) exit 1 ;; esac
 
