@@ -79,7 +79,7 @@ jobs:
       - name: shellcheck the export scripts and the auditors' script
         run: |
           shellcheck -s sh charts/krateo-audit-worm/files/export-lib.sh charts/krateo-audit-worm/files/export-produce.sh charts/krateo-audit-worm/files/export-verify.sh
-          shellcheck -s bash charts/krateo-audit-worm/files/export-ship.sh charts/krateo-audit-worm/files/audit-verify-day.sh charts/krateo-audit-worm/tests/export-auditor.sh
+          shellcheck -s bash charts/krateo-audit-worm/files/export-ship.sh charts/krateo-audit-worm/tests/verifier-cost.sh charts/krateo-audit-worm/files/audit-verify-day.sh charts/krateo-audit-worm/tests/export-auditor.sh
       - name: The schema is closed and typed
         run: python3 charts/krateo-audit-worm/tests/schema-typed.py
       - name: The export renders only when asked, and with its credentials apart
@@ -149,6 +149,26 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Run the export scenario
         run: python3 -u charts/krateo-audit-worm/tests/export-flow.py ${{ matrix.args }}
+
+  # What the verifier's full pass costs as the table grows (generated rows; the numbers are printed, and asserted only to exist).
+  verifier-cost:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Peak memory and duration of the verifier's two table-wide statements at 1M, 2M and 4M rows
+        run: charts/krateo-audit-worm/tests/verifier-cost.sh
 
   store-backup-unit:
     runs-on: ubuntu-latest
