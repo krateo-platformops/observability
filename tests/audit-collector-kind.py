@@ -172,6 +172,15 @@ def render(root):
                                                       "logs/gateway-refused-hop", "metrics/gateway-refused-hop",
                                                       "metrics/self-audit", "metrics/self-loss", "metrics/self-queue"}  # the last three: its own statistics (0.1.60)
           and all(audit["service"]["pipelines"][n] == agent["service"]["pipelines"][n] for n in audit["service"]["pipelines"]), "its pipelines are the agents' own")
+    # Its own statistics (0.1.60): losses count most precisely here. The three pipelines read the loopback receiver otlp/self and end at an
+    # exporter this collector has, and krateo_collector_audit_records_lost keeps the counters of the audit exporter clickhouse/audit.
+    pl = audit["service"]["pipelines"]
+    check(all(pl[n]["receivers"] == ["otlp/self"] and pl[n]["exporters"] and all(e in audit["exporters"] for e in pl[n]["exporters"])
+              for n in ("metrics/self-audit", "metrics/self-loss", "metrics/self-queue"))
+          and audit["receivers"]["otlp/self"]["protocols"]["grpc"]["endpoint"].startswith("127.0.0.1:")
+          and "clickhouse/audit" in json.dumps(audit["processors"]["filter/self-audit"])
+          and "clickhouse/audit" in audit["exporters"],
+          "its own statistics: three pipelines from the loopback receiver to an exporter it has, the audit one keeps clickhouse/audit's counters")
     diff = [(kind, n) for kind in ("receivers", "processors", "exporters", "connectors") for n in audit[kind] if audit[kind][n] != agent[kind][n]]
     check(diff == [("processors", "k8sattributes")] and "filter" not in audit["processors"]["k8sattributes"]
           and {k_: v for k_, v in agent["processors"]["k8sattributes"].items() if k_ != "filter"} == audit["processors"]["k8sattributes"],

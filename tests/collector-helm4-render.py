@@ -286,6 +286,24 @@ def listeners(relay):
     return required, optional, problems
 
 
+def loopback_listeners(relay):
+    """{(port, protocol)} of the receivers bound to the loopback (127.0.0.1 / localhost) that a pipeline starts: the collector's own
+    statistics (otlp/self). They are reachable from no other pod, so they must have NO container port and be on NO Service."""
+    out = set()
+    service = relay.get("service") or {}
+    started = {r for p in (service.get("pipelines") or {}).values() for r in p.get("receivers") or []}
+    for rid in sorted(started):
+        rtype = rid.split("/")[0]
+        conf = (relay.get("receivers") or {}).get(rid) or {}
+        if rtype not in LISTENING:
+            continue
+        for proto, (default, l4) in LISTENING[rtype].items():
+            ep = conf.get("endpoint") if proto is None else ((conf.get("protocols") or {}).get(proto) or {}).get("endpoint")
+            if str(ep or "").startswith(("127.0.0.1:", "localhost:")):
+                out.add((port_of(ep, default), l4))
+    return out
+
+
 def rendered_ports(docs, kind):
     """({(port, protocol): [where]}, {Service name: {(target port, protocol)}}): the workload's container ports
     and hostPorts, and every rendered Service's target ports."""
@@ -321,6 +339,8 @@ def check_ports(tag, relay, docs, kind):
     for (port, l4), where in sorted(dead.items()):
         print(f"      no listener on {port}/{l4}: {', '.join(where)}")
     check(not dead, f"{tag}: every rendered port has a started listener ({len(dead)} without)")
+    loop = loopback_listeners(relay)
+    check(not (loop & set(found)), f"{tag}: a listener on the loopback ({sorted(loop)}) has no container port and is on no Service ({sorted(loop & set(found))} exposed)")
     container = {key for key, where in found.items() if any(w.startswith("containerPort") for w in where)}
     no_port = sorted(required - container)
     no_service = sorted(required - set().union(*services.values())) if services else []
