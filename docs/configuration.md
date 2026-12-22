@@ -755,7 +755,7 @@ Wraps the same upstream chart in `daemonset` mode, stock
   match `tenant-ab`), starts at the beginning of each file, and keeps its position in
   `/var/lib/otelcol-tenant/<compositionId>` on the node (one DNS-label segment, unique per composition
   incarnation, so a recreated child starts fresh). k8sattributes watches that one
-  namespace and reads exactly two pod annotations, `vcluster.loft.sh/name` and `vcluster.loft.sh/namespace`;
+  namespace and reads exactly two pod annotations, `vcluster.loft.sh/object-name` and `vcluster.loft.sh/object-namespace` (`0.1.58`; before, `vcluster.loft.sh/name` and `/namespace`, which the syncer fills only when empty, so a pod inside a child could set them and appear under another pod's name; the object-* ones it always overwrites; there is no fallback to the old ones: a pod without them is dropped, not trusted);
   the child then sees its own pod and namespace names (the host pod name is kept as `host.pod.name`), a
   pod without them is dropped, and only `k8s.pod.name`, `k8s.namespace.name`, `k8s.container.name`,
   `k8s.container.restart_count` and `host.pod.name` leave the node. The agent's own redaction applies. It

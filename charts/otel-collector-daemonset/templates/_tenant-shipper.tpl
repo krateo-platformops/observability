@@ -126,7 +126,11 @@ its values here; its templates are not loaded, so nothing of the subchart is inc
 What is new here, and the reason each line exists:
 - include: the ONE glob. `_` ends the namespace, so tenant-a_ does not match tenant-ab.
 - k8sattributes/tenant: one namespace watched (a Role suffices, no ClusterRole), the pod found by
-  uid (the container parser takes it from the file path), and EXACTLY two annotations extracted:
+  uid (the container parser takes it from the file path), and EXACTLY two annotations extracted,
+  vcluster.loft.sh/object-name and object-namespace (0.1.58; before, vcluster.loft.sh/name and /namespace): the syncer always
+  overwrites the object-* ones, while it fills name and namespace only when EMPTY, so a pod inside a child could set them and
+  have its lines stored under another pod's name. There is NO fallback to the old ones, which would open the gap again: a pod
+  without the object-* annotations is dropped by filter/unmapped (fail closed), never stored under a name it chose:
   never key_regex, so the vcluster.loft.sh/token-* annotations are not read into the pipeline.
 - filter/unmapped: fail closed. A line from a pod the syncer did not make (no annotation) is dropped.
 - transform/tenant-names: the child sees its own names; the host pod name is kept as host.pod.name;
@@ -180,10 +184,10 @@ processors:
         - k8s.pod.name
       annotations:
         - from: pod
-          key: vcluster.loft.sh/name
+          key: vcluster.loft.sh/object-name
           tag_name: vcluster.pod.name
         - from: pod
-          key: vcluster.loft.sh/namespace
+          key: vcluster.loft.sh/object-namespace
           tag_name: vcluster.namespace
   filter/unmapped:
     error_mode: ignore

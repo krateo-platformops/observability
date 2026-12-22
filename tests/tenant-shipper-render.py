@@ -75,7 +75,7 @@ SHIPPER = {
                       "endpoint": "ada-clickhouse.tenant-ada.svc:9000", "secretName": "ada-chlog-writer"},
 }
 # The allowlist of resource keys that leave the node, and the annotations read; the render must say so.
-ANNOTATIONS = {"vcluster.loft.sh/name", "vcluster.loft.sh/namespace"}
+ANNOTATIONS = {"vcluster.loft.sh/object-name", "vcluster.loft.sh/object-namespace"}  # always overwritten by the syncer; name/namespace are filled only when empty, so a tenant can set them
 
 failures = []
 counts = {"objects walked": 0, "refusals": 0, "mutations": 0}
@@ -246,6 +246,30 @@ def without_url_masking(text):
     return out
 
 
+def without_gateway_0158(text, undo=True):
+    """The render as objects, minus the 0.1.58 additions to the node agent's config: the scrape job agentgateway-controller and the `transform`
+    span statements that name SPAN_KIND_SERVER, and the config checksums. undo=False only drops the checksums (the base side)."""
+    out = []
+    for d in yaml.safe_load_all(text):
+        if not d:
+            continue
+        if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
+            cfg = yaml.safe_load(d["data"]["relay"])
+            rec = (cfg.get("receivers") or {}).get("prometheus/agentgateway") if undo else None
+            if rec:
+                rec["config"]["scrape_configs"] = [j for j in rec["config"]["scrape_configs"] if j.get("job_name") != "agentgateway-controller"]
+            for name in ("transform", "transform/definitions") if undo else ():
+                tr = (cfg.get("processors") or {}).get(name)
+                for block in (tr or {}).get("trace_statements") or []:
+                    block["statements"] = [x for x in block.get("statements", []) if "SPAN_KIND_SERVER" not in x]
+            d["data"]["relay"] = cfg
+        ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
+        if ann:
+            ann.pop("checksum/config", None)
+        out.append(d)
+    return out
+
+
 def test_identity(root, new, tmp):
     import difflib
     base = base_chart(root, tmp)
@@ -272,6 +296,11 @@ def test_identity(root, new, tmp):
             # This revision's intended change (0.1.57), undone on the new side only: the base lacks it. Any other difference still shows.
             al = yaml.safe_dump_all(without_url_masking(a.stdout.replace(str(base.path), "X")), sort_keys=True).splitlines()
             bl = yaml.safe_dump_all(without_url_masking(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()
+        if rendered and "agentgateway-controller" not in a.stdout and "agentgateway-controller" in b.stdout:
+            # This revision's intended change (0.1.58): the controller's scrape job and the gateway's server-span statements, undone on the new
+            # side only: the base lacks them. The config checksums that follow from them are dropped with them. Any other difference still shows.
+            al = yaml.safe_dump_all(without_gateway_0158(a.stdout.replace(str(base.path), "X"), undo=False), sort_keys=True).splitlines()
+            bl = yaml.safe_dump_all(without_gateway_0158(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()
         diff = [l for l in difflib.unified_diff(al, bl, lineterm="", n=0) if not l.startswith(("---", "+++", "@@"))] if rendered else []
         # diff lines are "+text" / "-text"; the file headers were dropped above, so a real added "---" is "+---".
         added, removed = [l[1:] for l in diff if l[0] == "+"], [l[1:] for l in diff if l[0] == "-"]
