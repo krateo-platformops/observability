@@ -824,7 +824,7 @@ def main():
         # The first-apply scenario below is a server on which the collectors have not made the metric tables yet. The default window makes
         # them (the Job creates the collector tables itself), so the views would exist at the first apply; window 0 skips those steps and
         # gives the old first start. tests/otel-dedup-window-docker.py holds the default (tables, and the views, at the first apply).
-        docs0 = render(root, "--set", "global.otelDedup.window=0")
+        docs0 = render(root, "--set", "global.otelDedup.window=0", "--set", "global.clickhouseDefaultUser.closed=false")
         chc = next(x for x in docs0 if x["kind"] == "ClickHouseCluster")
         cm = schema_cm(docs0)
         scripts = steps_of(cm)
