@@ -223,7 +223,8 @@ class Driver:
         except ValueError:
             raise WDError("bad_response", f"http {status}")
         val = data.get("value") if isinstance(data, dict) else None
-        if status >= 400 or (isinstance(val, dict) and "error" in val):
+        # A WebDriver error is an answer of 4xx/5xx; a script's own result may well hold a key called "error".
+        if status >= 400:
             err = val if isinstance(val, dict) else {}
             raise WDError(str(err.get("error", f"http_{status}")), str(err.get("message", "")))
         return val

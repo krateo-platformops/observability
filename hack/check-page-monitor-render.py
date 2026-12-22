@@ -165,7 +165,7 @@ if rc == 0:
           and "to" not in np["egress"][1], str(ports))
 
 rc, docs, _ = helm({"portalUrl": "http://portal.example.com:8080", "networkPolicy": {"portalCidrs": ["203.0.113.0/24"]},
-                    "otlp": {"endpoint": "http://collector.example:4318", "otlpCidrs": []}})
+                    "otlp": {"endpoint": "http://collector.example:4318"}})
 np = kind(docs, "NetworkPolicy")[0]["spec"]["egress"] if rc == 0 else []
 check("the portal's own port, narrowed by portalCidrs; the OTLP endpoint's port when set",
       rc == 0 and len(np) == 3 and np[1]["ports"] == [{"protocol": "TCP", "port": 8080}]
