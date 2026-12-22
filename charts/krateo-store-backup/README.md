@@ -373,6 +373,8 @@ into an empty target (`RESTORE DATABASE appdb`).
 
 ## The whole cluster is gone
 
+**Every database statement runs in CI; the `kubectl` lines and the pausing of compositions have not been rehearsed on a cluster yet.**
+
 A platform is installed fresh. It creates its own tables, empty (the collector's exporter makes `krateo_audit` with its TTL;
 `krateo-audit-worm` makes the WORM table, its view and the seal table; the platform makes `showback`), and the backup of the old cluster has to
 come back **into** them. Everything below was run by `tests/backup-restore-fresh-docker.py` against real servers: the real `seal.sh` and
