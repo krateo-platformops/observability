@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Render-level properties of the export that helm-unittest cannot say. Needs helm and PyYAML.
 
-  * nothing of the export renders unless export.enabled; the default render is the seal, verify, scripts and two Alerts, as before
+  * nothing of the export renders unless export.enabled; the default render is the seal, verify, scripts and three Alerts, as before
   * the database container and the store container hold apart: the first has no store variable, the second no database one
   * no Secret value is inline anywhere in the render, and no command or argument carries one
   * the pre-image the export streams is the one the chart's row_hash hashes
@@ -35,7 +35,7 @@ ENABLED = ["-f", str(CHART / "ci" / "enabled-values.yaml")]
 
 docs, _ = render()
 names = sorted(f"{d['kind']}/{d['metadata']['name']}" for d in docs)
-check(names == ["Alert/krateo-audit-worm-chain-not-ok", "Alert/krateo-audit-worm-verifier-silent", "ConfigMap/krateo-audit-worm-scripts",
+check(names == ["Alert/krateo-audit-worm-chain-not-ok", "Alert/krateo-audit-worm-store-unreachable", "Alert/krateo-audit-worm-verifier-silent", "ConfigMap/krateo-audit-worm-scripts",
                 "CronJob/krateo-audit-worm-seal", "CronJob/krateo-audit-worm-verify"], f"the default render is the seal, verify, scripts and two Alerts: {names}")
 check(not any("export" in n for n in names), "nothing named export in the default render")
 

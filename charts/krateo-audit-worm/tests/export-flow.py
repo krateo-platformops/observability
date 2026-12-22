@@ -1090,6 +1090,8 @@ def base64_of(b):
 
 def refake(day_dir):
     """The squatter's consistent false day: the real files re-serialised (so the manifest and seals.jsonl have other sha256), every listing and count still true."""
+    for stale in day_dir.glob("manifest.*.sig"):  # a squatter has no signature of the genuine manifest that names the new one
+        stale.unlink()
     seals = (day_dir / "seals.jsonl").read_text().splitlines()
     (day_dir / "seals.jsonl").write_text("".join(json.dumps(json.loads(x), separators=(", ", ": ")) + "\n" for x in seals))
     m = json.loads((day_dir / "manifest.json").read_text())
