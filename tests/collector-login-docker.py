@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """The collectors' ClickHouse login, end to end: the REAL collector image, the chart's own exporters, the chart's GENERATED Secret, the
-chart's real ClickHouse users (0.1.113).
+chart's real ClickHouse users (0.1.115).
 
-What this closes. The collectors log in as the user `otelcollector` with the password of Secret otel-clickhouse-credentials, which
-krateo-observability generates (0.1.112 replaced upstream's published password). Every other test either renders that Secret or runs a collector
+What this closes. The collectors log in with the Secret otel-clickhouse-credentials, which krateo-observability generates: the login of the
+ClickHouse user otel_writer since 0.1.115 (the user `otelcollector`, upstream's, until 0.1.112; it stays one release with a Secret of its own,
+clickhouse-otelcollector-credentials, and a legacy run below proves it still works). Every other test either renders that Secret or runs a collector
 against a ClickHouse the test configured itself. Nothing proved that the password the CHART generates is the one the SERVER accepts from the
 REAL collectors of all three collector charts, writing the rows each one writes. Here:
 
@@ -279,14 +280,18 @@ def main():
     schema = next(d for d in obs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("krateo-observability-clickhouse-schema-"))["data"]
     otel_pw = secret_value(obs, "otel-clickhouse-credentials", "password")
     otel_user = secret_value(obs, "otel-clickhouse-credentials", "username")
+    legacy_pw = secret_value(obs, "clickhouse-otelcollector-credentials", "password")
+    check(otel_user == "otel_writer" and otel_pw == secret_value(obs, "clickhouse-otel-writer-credentials", "password"),
+          "the collectors' Secret is otel_writer's login: its user name and the password of that user's own Secret")
     app_pw = secret_value(obs, "clickhouse-app-credentials", "password")
     check(bool(otel_pw) and bool(otel_user) and bool(app_pw), "the chart renders generated Secrets for otelcollector's and app's login")
     pubs = {v for k, v in published_secrets(ROOT / OBS).items() if k != "HYPERDX_API_KEY"}
     check(otel_pw not in pubs, "the generated password is not a published default")
     check(euc["users"]["otelcollector"]["password"] == {"@from_env": "CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD"}, "the server reads otelcollector's password from its environment, not from the CR")
+    check(bool(legacy_pw) and legacy_pw != otel_pw, "otelcollector has a Secret and a password of its own, not the collectors' login")
 
     pws = chusers.all_passwords()
-    pws["otelcollector"], pws["app"] = otel_pw, app_pw
+    pws["otelcollector"], pws["app"], pws["otel_writer"] = legacy_pw, app_pw, otel_pw
     work = pathlib.Path(tempfile.mkdtemp(prefix="collector-login-"))
     os.chmod(work, 0o755)
     usersd, envfile = work / "users.yaml", work / "env"
@@ -307,6 +312,18 @@ def main():
         check(rc == 0, f"the schema applier (the schema Job) exits 0, so the collector tables exist as in a cluster ({log.strip().splitlines()[-1:] if rc else 'ok'})")
         ok, grants = chusers.ch(port, "SHOW GRANTS FOR otelcollector")
         print(f"FINDING otelcollector SHOW GRANTS: {grants.replace(chr(10), ' | ')}", flush=True)
+        ok, grants = chusers.ch(port, "SHOW GRANTS FOR otel_writer")
+        print(f"FINDING otel_writer SHOW GRANTS: {grants.replace(chr(10), ' | ')}", flush=True)
+        # A stolen collector login must not write into the audit evidence: the sealing and WORM tables take no INSERT from it.
+        for t in ("krateo_audit_seal", "krateo_audit_worm"):
+            got = chusers.ch(port, f"CHECK GRANT INSERT ON default.{t}", "otel_writer", otel_pw)
+            check(got == (True, "0"), f"otel_writer has no INSERT on default.{t} ({got})")
+            got = chusers.ch(port, f"INSERT INTO default.{t} SELECT * FROM default.{t} WHERE 0", "otel_writer", otel_pw)
+            check(got[0] is False and got[1] in ("497", "164"), f"otel_writer's INSERT into default.{t} is refused ({got})")
+        def n(table):
+            ok_, v_ = chusers.ch(port, f"SELECT count() FROM default.{table}")
+            return int(v_) if ok_ and v_.isdigit() else -1
+        views_before = {t: n(t) for t in ("krateo_audit_worm", "otel_traces_trace_id_ts")}
 
         pub = sorted(pubs)[0]
         not_proven = []
@@ -377,6 +394,27 @@ def main():
                 check(all(v == 0 for v in cnt.values()), f"CONTROL {chart}: with {label} no row is written ({cnt})")
                 check(re.search(r"authentication|AUTHENTICATION|code: 516|Code: 516|\b516\b|password", lg) is not None,
                       f"CONTROL {chart}: with {label} the collector says the login failed ({'logged' if lg else 'no log'})")
+        # The views the login feeds without a grant of its own: tailsampling's trace-id table and the audit WORM table.
+        for t, chart in (("otel_traces_trace_id_ts", "otel-collector-tailsampling"), ("krateo_audit_worm", "otel-collector-daemonset")):
+            if chart in not_proven:
+                continue
+            after = n(t)
+            check(after > views_before[t] >= 0, f"the view that feeds default.{t} took the collector's rows with otel_writer's login ({views_before[t]} -> {after})")
+        # The transition: collector pods that have not restarted still hold otelcollector's login, which still works for one release.
+        lg = relay_of(helm("otel-collector-daemonset"))
+        lcfg = collector_config(lg, ("logs",), "tcp://login-ch:9000")
+        lenv = {"CH_USERNAME": "otelcollector", "CH_PASSWORD": legacy_pw}
+        lname, lport = run_collector("legacy", collector_container(helm("otel-collector-daemonset"))["image"], lcfg, lenv, work)
+        started.append(lname)
+        if check(wait_collector(lname, lport), "LEGACY: a collector still holding the otelcollector login starts (one release of overlap)"):
+            send(lport, ("logs",), f"login-legacy-{RUN}")
+            c = {}
+            for _ in range(60):
+                c = counts(port, ("logs",), f"login-legacy-{RUN}")
+                if c["logs"] >= 1:
+                    break
+                time.sleep(1)
+            check(c.get("logs", 0) >= 1, f"LEGACY: its rows arrive ({c})")
         if not_proven:
             print(f"\nNOT PROVEN by this test: {not_proven}", flush=True)
     finally:

@@ -103,12 +103,16 @@ top-level `global` propagates into clickstack and all its subcharts
   default's or is repeated, and a disabled name that matches no default, fail the render. See
   [Customising the alert set](./alerts.md#customising-the-alert-set-0198).
 - `otelCredentials` → the `otel-clickhouse-credentials` Secret: `secretName`,
-  `username: otelcollector`, `password` (empty since `0.1.112`: generated, 32 characters, kept on upgrade; a value
-  set here is used as it is, and a published default is refused). It is the ClickHouse `otelcollector` user's own
-  Secret (keys `username`, `password`, `password_sha256_hex`): the server reads that user's password from the key
-  `password` through an environment variable, so the two cannot differ, and the Secret is rendered whenever the chart is
-  (`otelCredentials.enabled` no longer switches it off). Created in the release namespace (the collectors' namespace),
-  so no cross-namespace replication. The collectors read it into their environment: after a rotation they must be restarted.
+  `username: otel_writer` (`0.1.115`; `otelcollector` before, and still accepted as the way back; no other value), `password` (empty since `0.1.112`: generated, 32 characters,
+  kept on upgrade; a value set here is that user's password, used as it is, and a published default is refused). It is the login of the
+  ClickHouse user named by `username` (keys `username`, `password`, `password_sha256_hex`), written in the same render from the same password as
+  that user's own Secret, so the two cannot differ, and the Secret is rendered whenever the chart is (`otelCredentials.enabled` no longer switches it off).
+  **From `0.1.115` the collectors log in as `otel_writer`**: per-table grants, none on `krateo_audit_seal` or `krateo_audit_worm`, so a stolen collector
+  login cannot write into the audit evidence (upstream's `otelcollector` holds `INSERT` on all of `default.*`). The user `otelcollector` stays for one
+  release with its own Secret `clickhouse-otelcollector-credentials`, whose password is the one `otel-clickhouse-credentials` held at the upgrade
+  (unless it was a published default), so a collector pod that has not restarted keeps working. ClickHouse restarts once (the environment variable of
+  `otelcollector` reads its new Secret). **Upgrading:** nothing to do by hand when the collector charts are at otel-collector-daemonset `0.1.57`, otel-collector-deployment `0.3.33` and otel-collector-tailsampling `0.1.26` or later: their pods carry a fingerprint of the Secret and roll at the collector chart's next reconcile (see below). Until a pod has rolled it uses `otelcollector`'s login, which works for this one release; with older collector charts, restart them. The way back is `--set otelCredentials.username=otelcollector`. Created in the release namespace (the collectors' namespace),
+  so no cross-namespace replication. The collectors read it into their environment at start; the fingerprint annotation (see below) rolls them after a rotation, at the collector chart's next reconcile.
 - **Disk-full operator** (`0.1.59`): ClickHouse user `chops`, for
   [clickhouse-disk-full.md](clickhouse-disk-full.md). Its password is in Secret `clickhouse-chops-credentials`
   (`username`, `password`), generated once and kept. Do not set `users.chops.password_sha256_hex` in
@@ -1402,9 +1406,9 @@ reference: [the chart's README](../charts/krateo-store-backup/README.md).
   collectors' clickhouse exporter (`0.3.3`/`0.1.5`). `ttl` applies only at table CREATION
   (`CREATE … IF NOT EXISTS`); pre-existing tables need a live `ALTER TABLE … MODIFY TTL`.
 - **sse-proxy is single-replica on purpose** (above).
-- **otel credentials are the ClickHouse user's.** Since `0.1.112` `otel-clickhouse-credentials` IS the `otelcollector`
-  user's Secret (the server reads its password from the same key), so they cannot differ; a collector that
-  started before a rotation keeps the old value until it restarts.
+- **otel credentials are the ClickHouse user's.** Since `0.1.115` `otel-clickhouse-credentials` is `otel_writer`'s login, written in the
+  same render from the same password as that user's own Secret (`clickhouse-otel-writer-credentials`), so they cannot differ; up to
+  `0.1.112` it was the `otelcollector` user's own Secret. A collector that started before a rotation keeps the old value until it restarts, which the collector charts' fingerprint annotation does at their next reconcile.
 - **Keep the bundled otel-collector disabled.** Re-enabling `clickstack.otel-collector`
   brings back the crashlooping OpAMP collector and duplicates ingestion without
   `krateo.io/composition-id`.
