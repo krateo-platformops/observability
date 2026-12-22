@@ -85,6 +85,16 @@ def run(lab, bucket, prefix, key=None, secret=None, **export):
     return lab.run_export(lab.values(bucket, prefix, **export), key=key, secret=secret)
 
 
+def proc_args(name):
+    """The argument vector of every process of a running container, read from its /proc (docker top is not available on every runner)."""
+    return sh("docker", "exec", name, "sh", "-c", "for f in /proc/[0-9]*/cmdline; do tr '\\000' ' ' <$f 2>/dev/null; echo; done", check=False)
+
+
+def quiet(r):
+    """Nothing exported, nothing locked, not failed: the state of a run that finds everything closed already done (the open day is waiting)."""
+    return r.rc.get("produce") == 0 and r.result() in ("idle", "waiting") and r.attr("days_exported") == "0" and r.attr("retained_days") == "0"
+
+
 def lock_of(lab, bucket, key):
     h = lab.head(bucket, key)
     if not h:
@@ -158,7 +168,7 @@ def s_boundaries(lab, chk):
     # a second run has nothing to do
     n = len(lab.keys(bucket, prefix))
     r2 = run(lab, bucket, prefix)
-    chk(r2.rc.get("produce") == 0 and r2.result() == "idle" and r2.attr("days_exported") == "0" and len(lab.keys(bucket, prefix)) == n, "a second run is idle and writes nothing", r2.line)
+    chk(r2.rc.get("produce") == 0 and quiet(r2) and len(lab.keys(bucket, prefix)) == n, "a second run has nothing to do (waiting for the open day) and writes nothing", r2.line)
     chk(len(table_days(lab)) == len(exp), "one bookkeeping row per day", table_days(lab))
     chk(lab.ch("SELECT count() FROM krateo_audit_seal", user="audit_exporter") != "", "audit_exporter reads the seal table")
     chk(lab.ch("INSERT INTO krateo_audit_seal SELECT * FROM krateo_audit_seal LIMIT 0", user="audit_exporter", check=False).startswith("ERR 497"), "and cannot write it (grants of krateo-observability 0.1.108)")
@@ -204,7 +214,7 @@ def s_resume(lab, chk):
         chk(ok, f"killed after {k} object(s): no manifest without its files ({len(have)} objects there, run: {r.rc})", have)
         chk(len(table_days(lab)) <= len([x for x in have if x.endswith("manifest.json")]), "and no day recorded without its manifest", table_days(lab))
         r2 = lab.run_export(lab.values(bucket, prefix))
-        chk(r2.rc.get("produce") == 0 and r2.result() in ("success", "idle"), f"after {k}: the run again completes", (r2.line, r2.err))
+        chk(r2.rc.get("produce") == 0 and r2.result() in ("success", "idle", "waiting"), f"after {k}: the run again completes", (r2.line, r2.err))
         chk(rel(lab.sha_map(bucket, prefix), prefix) == ref, f"after {k}: the objects are those of a clean run, byte for byte")
         chk(len(table_days(lab)) == len(expect(seals)), "and every day is recorded once", table_days(lab))
 
@@ -334,7 +344,7 @@ def _locked_run(lab, chk, mode):
     chk(s.returncode != 0 and lock_of(lab, bucket, k) == (mode, want), "and its retention cannot be shortened", lock_of(lab, bucket, k))
     # a second run: nothing to do, nothing changed
     r2 = run(lab, bucket, "audit", lock={"enabled": True, "mode": mode, "days": 1})
-    chk(r2.result() == "idle" and lock_of(lab, bucket, k) == (mode, want), "a second run is idle and the lock is as it was", r2.line)
+    chk(quiet(r2) and lock_of(lab, bucket, k) == (mode, want), "a second run has nothing to do and the lock is as it was", r2.line)
     return r
 
 
@@ -366,7 +376,7 @@ def s_locklater(lab, chk):
     chk(all(lock_of(lab, bucket, k)[0] == "GOVERNANCE" for k in keys), "every object is locked now")
     before = {k: lock_of(lab, bucket, k) for k in keys}
     r = run(lab, bucket, "audit", lock={"enabled": True, "mode": "GOVERNANCE", "days": 1})
-    chk(r.result() == "idle" and {k: lock_of(lab, bucket, k) for k in keys} == before, "a shorter retention asked for later changes nothing: never shortened", r.line)
+    chk(quiet(r) and {k: lock_of(lab, bucket, k) for k in keys} == before, "a shorter retention asked for later changes nothing: never shortened", r.line)
     # a bucket without Object Lock is refused, and nothing is written
     plain = lab.bucket(lock=False)
     lab.reset_export()
@@ -417,7 +427,7 @@ def s_secrets(lab, chk):
     def watch(_names, _err):
         while not stop.is_set():
             for n in names.values():
-                r = sh("docker", "top", n, "-eo", "args", check=False)
+                r = proc_args(n)
                 if r.returncode == 0:
                     seen.append(r.stdout)
             time.sleep(0.05)
@@ -441,13 +451,13 @@ def s_secrets(lab, chk):
     c = subprocess.Popen(["docker", "run", "--rm", "--name", "ax-ctl", "--entrypoint", "sleep", CLIENT, "30"])
     top = ""
     for _ in range(60):
-        top = sh("docker", "top", "ax-ctl", "-eo", "args", check=False).stdout
+        top = proc_args("ax-ctl").stdout
         if "sleep 30" in top:
             break
         time.sleep(0.5)
     sh("docker", "rm", "-f", "ax-ctl", check=False)
     c.wait()
-    chk("sleep 30" in top, "control: docker top shows the arguments of a process (so their absence above means something)", top)
+    chk("sleep 30" in top, "control: the sampler shows the arguments of a process (so their absence above means something)", top)
 
 
 def s_large(lab, chk):

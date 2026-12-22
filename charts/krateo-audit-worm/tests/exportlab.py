@@ -111,6 +111,11 @@ class Lab:
 
     # -- lifecycle ------------------------------------------------------------------------------------------------------------
     def start(self):
+        for img in (S3CLI, CLIENT, SERVER, MINIO, MC):  # public registries limit anonymous pulls: try again a few times
+            for attempt in range(8):
+                if subprocess.run(["docker", "pull", "-q", img], capture_output=True).returncode == 0:
+                    break
+                time.sleep(15 * (attempt + 1))
         sh("docker", "network", "create", self.net)
         self.created.append(("network", self.net))
         sh("docker", "run", "-d", "--name", self.s3, "--network", self.net, "-p", "127.0.0.1::9000", "--tmpfs", "/data",

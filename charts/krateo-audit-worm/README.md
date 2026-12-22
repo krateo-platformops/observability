@@ -208,9 +208,18 @@ The Job has two containers that talk through files on the work volume: `produce`
 writer's key pair and no database login. Neither key is ever an argument: they are environment variables of their own container, from a Secret
 (`export.credentials.existingSecret`) or from an ExternalSecret this chart renders (`export.credentials.externalSecret`).
 
-The writer needs `s3:PutObject` and `s3:PutObjectRetention` on `<prefix>/*`, plus `s3:ListBucket` on the bucket and `s3:GetObject` and `s3:GetObjectRetention` on
-`<prefix>/*` for the read-back, and nothing else: no delete, no `s3:BypassGovernanceRetention`, no bucket configuration. (The exact minimal policy, measured on MinIO, is in
-the pull request that introduced this.) An auditor's read-only key needs `s3:ListBucket`, `s3:GetObject` and `s3:GetObjectRetention`.
+The writer's policy, measured by removing one action at a time on MinIO (the export fails without each of the five, and succeeds with exactly these), is:
+
+```json
+{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": ["arn:aws:s3:::BUCKET"]},
+  {"Effect": "Allow", "Action": ["s3:PutObject", "s3:PutObjectRetention", "s3:GetObject", "s3:GetObjectRetention"], "Resource": ["arn:aws:s3:::BUCKET/PREFIX/*"]}
+]}
+```
+
+No delete, no `s3:BypassGovernanceRetention`, no bucket configuration, and not `s3:GetBucketObjectLockConfiguration` (the Job tolerates being refused it). `s3:GetObject`
+is what a head request needs on S3, and `s3:ListBucket` lets the Job tell a missing object from a refused one. Other S3 implementations may check more; a refusal is reported as
+`store_denied`. An auditor's read-only key needs `s3:ListBucket`, `s3:GetObject` and `s3:GetObjectRetention`.
 
 ### Checking a day (for auditors)
 
