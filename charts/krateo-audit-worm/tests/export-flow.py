@@ -50,10 +50,10 @@ def chain_long():
 
 
 def chain_lock():
-    """Two closed days, the newest ending exactly now-ish at today 00:00, so ONE day of retention is still in the future for it only."""
-    b = today_ns() - 2 * DAY_NS
+    """Three closed days, windows ending at midnights: the two older days' retention of ONE day has passed (lapsed), the newest day's has not."""
+    b = today_ns() - 3 * DAY_NS
     d = DAY_NS
-    return [b + 6 * H, b + 12 * H, b + 20 * H, b + d + 6 * H, b + d + 12 * H, b + d + 22 * H, b + 2 * d], [3, 0, 2, 4, 0, 7, 2]
+    return [b + 6 * H, b + 12 * H, b + d, b + d + 12 * H, b + 2 * d, b + 2 * d + 6 * H, b + 3 * d], [3, 0, 2, 4, 0, 7, 2]
 
 
 def expect(seals):
@@ -65,11 +65,12 @@ def expect(seals):
         e = s + DAY_NS
         mine = [x for x in seals if (x["window_start_ns"] < e if s == first else s <= x["window_start_ns"] < e)]
         if mine:
-            out.append(dict(day=day_name(s), kind="windows", seal_count=len(mine), first_seal_seq=mine[0]["seal_seq"], last_seal_seq=mine[-1]["seal_seq"],
+            last_end = max(x["window_end_ns"] for x in mine)
+            out.append(dict(day=day_name(s), covers_until_ns=str(max(e, -(-last_end // DAY_NS) * DAY_NS)), kind="windows", seal_count=len(mine), first_seal_seq=mine[0]["seal_seq"], last_seal_seq=mine[-1]["seal_seq"],
                             chain_in=mine[0]["prev_seal_hash"], chain_out=mine[-1]["seal_hash"], row_count=sum(x["row_count"] for x in mine)))
         else:
             cover = [x for x in seals if x["window_start_ns"] < s][-1]
-            out.append(dict(day=day_name(s), kind="no_window", seal_count=0, first_seal_seq=None, last_seal_seq=None, chain_in=cover["seal_hash"],
+            out.append(dict(day=day_name(s), covers_until_ns=str(e), kind="no_window", seal_count=0, first_seal_seq=None, last_seal_seq=None, chain_in=cover["seal_hash"],
                             chain_out=cover["seal_hash"], row_count=0))
         s = e
     return out
@@ -81,8 +82,8 @@ def verify_dirs(dirs, *flags):
     return r.returncode, r.stdout + r.stderr
 
 
-def run(lab, bucket, prefix, key=None, secret=None, **export):
-    return lab.run_export(lab.values(bucket, prefix, **export), key=key, secret=secret)
+def run(lab, bucket, prefix, key=None, secret=None, env_patch=None, **export):
+    return lab.run_export(lab.values(bucket, prefix, **export), key=key, secret=secret, env_patch=env_patch)
 
 
 def proc_args(name):
@@ -151,6 +152,13 @@ def s_boundaries(lab, chk):
         m = json.loads((d / "manifest.json").read_text())
         got = {k: m.get(k) for k in e}
         chk(got == e, f"{e['day']}: manifest says {e['kind']}, seals {e['first_seal_seq']}..{e['last_seal_seq']}, {e['row_count']} rows", (got, e))
+        if e["row_count"] > 0:
+            mine = [x for x in seals if e["first_seal_seq"] <= x["seal_seq"] <= e["last_seal_seq"]]
+            lo = lab.ch(f"SELECT toString(toUnixTimestamp64Nano(min(ingested_at)) - 5000000000) || ' ' || toString(toUnixTimestamp64Nano(max(ingested_at)) - 5000000000) FROM krateo_audit_worm "
+                        f"WHERE ingested_at > fromUnixTimestamp64Nano({mine[0]['window_start_ns']}) AND ingested_at <= fromUnixTimestamp64Nano({mine[-1]['window_end_ns']})")
+            chk(f"{m['event_time_min_ns']} {m['event_time_max_ns']}" == lo, f"{e['day']}: event_time_min/max are the day's earliest and latest event", (m["event_time_min_ns"], m["event_time_max_ns"], lo))
+        else:
+            chk(m["event_time_min_ns"] is None and m["event_time_max_ns"] is None, f"{e['day']}: no rows, no event times")
         kinds.append((m["kind"], m["row_count"], sorted(f["name"] for f in m["files"])))
     chk(("no_window", 0, []) in kinds, "a day no window starts in has a manifest of its own and no files", kinds)
     chk(any(k == "windows" and rc == 0 and f == ["seals.jsonl"] for k, rc, f in kinds), "a day with windows and no rows is not a missing day: seals.jsonl, row_count 0", kinds)
@@ -319,17 +327,31 @@ def _locked_run(lab, chk, mode):
     exp = expect(seals)
     newest = exp[-1]
     bucket = lab.bucket(lock=True)
-    r = run(lab, bucket, "audit", lock={"enabled": True, "mode": mode, "days": 1})
+    # the render refuses a one-day COMPLIANCE lock (as it should); the program itself is tested with a one-day lock of either mode by
+    # setting the mode in the containers' environment after the render
+    r = run(lab, bucket, "audit", lock={"enabled": True, "mode": "GOVERNANCE", "retentionDays": 1, "allowShortRetention": True}, env_patch={"LOCK_MODE": mode})
     chk(r.rc.get("produce") == 0 and r.rc.get("ship") == 0 and r.result() == "success", f"{mode}, one day: the export succeeds", (r.line, r.err))
     chk(r.attr("lock") == "locked", "the run line says locked", r.line)
-    day_end = int(json.loads(lab.aws("s3", "cp", f"s3://{bucket}/{day_key('audit', newest['day'], 'manifest.json')}", "-").stdout)["day_end_ns"]) // NS
-    want = day_end + 86400
+    man = json.loads(lab.aws("s3", "cp", f"s3://{bucket}/{day_key('audit', newest['day'], 'manifest.json')}", "-").stdout)
+    covers = int(man["covers_until_ns"]) // NS
+    want = covers + 86400
     keys = day_keys(lab, bucket, "audit", newest["day"])
     chk(len(keys) >= 3, f"the newest day has {len(keys)} objects", keys)
     got = {k: lock_of(lab, bucket, k) for k in keys}
-    chk(all(v == (mode, want) for v in got.values()), f"every object: {mode} until day end + 1 day ({want}), not from the upload time", got)
+    chk(all(v == (mode, want) for v in got.values()), f"every object, the lock record included: {mode} until covers_until + 1 day ({want}), not from the upload time", got)
     older = [k for k in lab.keys(bucket, "audit") if k not in keys]
     chk(older and all(lock_of(lab, bucket, k)[0] is None for k in older), "the older day, whose one day has already passed, has no lock (it lapsed, it is not locked into the past)", [lock_of(lab, bucket, k) for k in older])
+    recs = [k for k in keys if "/lock-" in k]
+    chk(len(recs) == 1, "the newest day has exactly one lock record", keys)
+    if recs:
+        rec = json.loads(lab.aws("s3", "cp", f"s3://{bucket}/{recs[0]}", "-").stdout)
+        mk = day_key('audit', newest['day'], 'manifest.json')
+        msha = lab.sha_map(bucket, mk)[mk]
+        chk(rec["mode"] == mode and int(rec["retain_until_ns"]) // NS == want and rec["retention_days"] == 1 and rec["manifest_sha256"] == msha,
+            "the lock record says mode, retain-until, days and the manifest it belongs to", rec)
+    dl = lab.download(bucket, "audit")
+    rc, out = verify_dirs(dl[-1:], "--retention-days", "1")
+    chk(rc == 0 and "locked since" in out, "the auditors' script reads the lock record and says ok", out[-500:])
     chk(any(x.endswith(":lapsed") for x in table_days(lab)) and table_days(lab)[-1].endswith(":locked"), "the bookkeeping says lapsed and locked", table_days(lab))
     # nothing can delete or shorten a locked object, root included (GOVERNANCE: not without the bypass right; COMPLIANCE: not even with it)
     k = keys[0]
@@ -343,7 +365,7 @@ def _locked_run(lab, chk, mode):
     s = lab.aws("s3api", "put-object-retention", "--bucket", bucket, "--key", k, "--retention", f"Mode={mode},RetainUntilDate={earlier}", check=False)
     chk(s.returncode != 0 and lock_of(lab, bucket, k) == (mode, want), "and its retention cannot be shortened", lock_of(lab, bucket, k))
     # a second run: nothing to do, nothing changed
-    r2 = run(lab, bucket, "audit", lock={"enabled": True, "mode": mode, "days": 1})
+    r2 = run(lab, bucket, "audit", lock={"enabled": True, "mode": mode, "retentionDays": 1, "allowShortRetention": True})
     chk(quiet(r2) and lock_of(lab, bucket, k) == (mode, want), "a second run has nothing to do and the lock is as it was", r2.line)
     return r
 
@@ -358,64 +380,182 @@ def s_locklater(lab, chk):
     seals = fresh(lab, chain_lock())
     exp = expect(seals)
     bucket = lab.bucket(lock=True)
-    r = run(lab, bucket, "audit", lock={"days": 2})
+    LOCK_FIVE = {"enabled": True, "mode": "GOVERNANCE", "retentionDays": 5, "allowShortRetention": True}
+    r = run(lab, bucket, "audit", lock={"retentionDays": 5, "allowShortRetention": True})
     chk(r.result() == "success" and r.attr("lock") == "unlocked", "exported with the lock off: unlocked", r.line)
     keys = lab.keys(bucket, "audit")
     chk(all(lock_of(lab, bucket, k)[0] is None for k in keys), "every object is written once and carries no lock", [lock_of(lab, bucket, k) for k in keys][:3])
+    chk(not [k for k in keys if "/lock-" in k], "and there is no lock record: never locked")
     chk(all(x.endswith(":unlocked") for x in table_days(lab)), "the bookkeeping says unlocked", table_days(lab))
     # the lock turned on, bounded to one day per run, oldest first
-    r = run(lab, bucket, "audit", lock={"enabled": True, "mode": "GOVERNANCE", "days": 2}, maxRetainPerRun=1)
+    r = run(lab, bucket, "audit", lock=LOCK_FIVE, maxRetainPerRun=1)
     chk(r.rc.get("produce") == 0 and r.attr("retained_days") == "1" and r.attr("days_exported") == "0", "the lock turned on: one day locked this run, none exported", (r.line, r.err))
     oldest = day_keys(lab, bucket, "audit", exp[0]["day"])
     newest = [k for k in keys if k not in oldest]
-    first_end = int(json.loads(lab.aws("s3", "cp", f"s3://{bucket}/{day_key('audit', exp[0]['day'], 'manifest.json')}", "-").stdout)["day_end_ns"]) // NS
-    chk(all(lock_of(lab, bucket, k) == ("GOVERNANCE", first_end + 2 * 86400) for k in oldest), "the oldest day first, until its end + 2 days", [lock_of(lab, bucket, k) for k in oldest])
-    chk(all(lock_of(lab, bucket, k)[0] is None for k in newest), "the newer day is not yet locked")
-    r = run(lab, bucket, "audit", lock={"enabled": True, "mode": "GOVERNANCE", "days": 2}, maxRetainPerRun=1)
+    covers0 = int(json.loads(lab.aws("s3", "cp", f"s3://{bucket}/{day_key('audit', exp[0]['day'], 'manifest.json')}", "-").stdout)["covers_until_ns"]) // NS
+    chk(all(lock_of(lab, bucket, k) == ("GOVERNANCE", covers0 + 5 * 86400) for k in oldest), "the oldest day first, until covers_until + 5 days", [lock_of(lab, bucket, k) for k in oldest])
+    chk(len([k for k in oldest if "/lock-" in k]) == 1, "with one lock record beside it, written after the lock was applied", oldest)
+    chk(all(lock_of(lab, bucket, k)[0] is None for k in newest), "the newer days are not yet locked")
+    r = run(lab, bucket, "audit", lock=LOCK_FIVE, maxRetainPerRun=1)
     chk(r.attr("retained_days") == "1", "the next run locks the next", r.line)
-    chk(all(lock_of(lab, bucket, k)[0] == "GOVERNANCE" for k in keys), "every object is locked now")
+    r = run(lab, bucket, "audit", lock=LOCK_FIVE, maxRetainPerRun=1)
+    keys = lab.keys(bucket, "audit")
+    chk(all(lock_of(lab, bucket, k)[0] == "GOVERNANCE" for k in keys), "every object is locked after three bounded runs, lock records included")
     before = {k: lock_of(lab, bucket, k) for k in keys}
-    r = run(lab, bucket, "audit", lock={"enabled": True, "mode": "GOVERNANCE", "days": 1})
+    r = run(lab, bucket, "audit", lock={"enabled": True, "mode": "GOVERNANCE", "retentionDays": 1, "allowShortRetention": True})
     chk(quiet(r) and {k: lock_of(lab, bucket, k) for k in keys} == before, "a shorter retention asked for later changes nothing: never shortened", r.line)
     # a bucket without Object Lock is refused, and nothing is written
     plain = lab.bucket(lock=False)
     lab.reset_export()
-    r = run(lab, plain, "audit", lock={"enabled": True, "mode": "GOVERNANCE", "days": 1})
+    r = run(lab, plain, "audit", lock={"enabled": True, "mode": "GOVERNANCE", "retentionDays": 1, "allowShortRetention": True})
     chk(r.rc.get("produce") == 1 and r.reason() == "bucket_without_lock" and lab.keys(plain) == [], "the lock on a bucket without Object Lock: failed/bucket_without_lock, nothing written", (r.line, lab.keys(plain)))
 
 
-ACTIONS = ["s3:PutObject", "s3:PutObjectRetention", "s3:GetObject", "s3:GetObjectRetention", "s3:ListBucket", "s3:GetBucketObjectLockConfiguration"]
+WRITER = ["s3:PutObject", "s3:PutObjectRetention"]
+LOCK_ONE = {"enabled": True, "mode": "GOVERNANCE", "retentionDays": 1, "allowShortRetention": True}
 
 
 def s_restricted(lab, chk):
+    """The writer's key holds PutObject and PutObjectRetention and nothing else: no list, no get, no head. The whole suite of one run, with it."""
     seals = fresh(lab, chain_lock())
+    exp = expect(seals)
     measured = {}
-    for drop in [None] + ACTIONS:
+    for drop in [None, *WRITER]:
         lab.reset_export()
         bucket = lab.bucket(lock=True)
-        actions = [a for a in ACTIONS if a != drop]
+        actions = [a for a in WRITER if a != drop]
         key, secret, pol = lab.user("writer", actions, bucket)
-        r = run(lab, bucket, "audit", key=key, secret=secret, lock={"enabled": True, "mode": "GOVERNANCE", "days": 1})
+        r = run(lab, bucket, "audit", key=key, secret=secret, lock=LOCK_ONE)
         ok = r.rc.get("produce") == 0 and r.result() == "success"
-        measured[drop or "(all)"] = (ok, r.reason())
+        measured[drop or "(both)"] = (ok, r.reason())
         if drop is None:
-            chk(ok, "the writer with exactly these actions can export, lock and read back", (r.line, r.err))
+            chk(ok, "the writer with only PutObject and PutObjectRetention exports, locks every object and finishes", (r.line, r.err))
+            chk(r.attr("readback") == "not_verified", "and says so: readback not_verified (the key cannot head)", r.line)
             print("POLICY " + json.dumps(pol), flush=True)
-            # and nothing more: no delete, no bypass, no bucket configuration, no retention shortening
+            dirs = lab.download(bucket, "audit")
+            rc, out = verify_dirs(dirs[-1:], "--retention-days", "1")
+            chk(rc == 0, "the reader's check (the auditors' script, a key that may read) says ok on what was written", out[-400:])
+            newest = day_keys(lab, bucket, "audit", exp[-1]["day"])
+            chk(newest and all(lock_of(lab, bucket, k)[0] == "GOVERNANCE" for k in newest), "every object of the newest day carries its lock (set by the put itself)", [lock_of(lab, bucket, k) for k in newest])
+            # the second run, the writer still unable to read: nothing to do, nothing asked of the store that it may not do
+            r2 = run(lab, bucket, "audit", key=key, secret=secret, lock=LOCK_ONE)
+            chk(quiet(r2), "a second run with the same key is quiet", (r2.line, r2.err))
             k = lab.keys(bucket, "audit")[0]
             vid = lab.head(bucket, k)["VersionId"]
             for args, what in ((["delete-object", "--bucket", bucket, "--key", k, "--version-id", vid, "--bypass-governance-retention"], "delete with bypass"),
                                (["delete-object", "--bucket", bucket, "--key", k], "delete"),
+                               (["get-object", "--bucket", bucket, "--key", k, "/dev/null"], "read"),
+                               (["head-object", "--bucket", bucket, "--key", k], "head"),
+                               (["list-objects-v2", "--bucket", bucket], "list"),
                                (["put-bucket-versioning", "--bucket", bucket, "--versioning-configuration", "Status=Suspended"], "change versioning"),
                                (["put-object-lock-configuration", "--bucket", bucket, "--object-lock-configuration", "ObjectLockEnabled=Enabled"], "change the lock configuration"),
                                (["delete-bucket", "--bucket", bucket], "delete the bucket")):
                 x = lab.aws("s3api", *args, key=key, secret=secret, check=False)
                 chk(x.returncode != 0, f"the writer's key cannot {what}", x.stdout[-200:])
     print("MEASURED (action dropped -> export ok?): " + json.dumps(measured), flush=True)
-    for a in ("s3:PutObject", "s3:GetObject", "s3:ListBucket"):
+    for a in WRITER:
         chk(measured[a][0] is False, f"without {a} the export fails (so it is needed)", measured[a])
-    for a in ("s3:PutObjectRetention", "s3:GetObjectRetention", "s3:GetBucketObjectLockConfiguration"):
-        print(f"MEASURED  {a}: {'NOT needed (the export still succeeds without it)' if measured[a][0] else 'needed (the export fails: ' + measured[a][1] + ')'}", flush=True)
+    # the same key with reading allowed: the read-back is done, and a different object is found
+    lab.reset_export()
+    bucket = lab.bucket(lock=True)
+    key, secret, pol = lab.user("reader-writer", [*WRITER, "s3:GetObject", "s3:ListBucket"], bucket)
+    r = run(lab, bucket, "audit", key=key, secret=secret, lock=LOCK_ONE)
+    chk(r.result() == "success" and r.attr("readback") == "verified", "with GetObject and ListBucket as well the same run reads everything back: readback verified", r.line)
+
+
+def s_nolock(lab, chk):
+    """With lock.enabled false no lock header and no retention call is sent; tested on the requests the store saw, not on the setting."""
+    seals = fresh(lab, chain_lock())
+    bucket = lab.bucket(lock=True)
+    lab.trace_start()
+    r = run(lab, bucket, "off", lock={"enabled": False, "retentionDays": 1, "allowShortRetention": True})
+    off = lab.trace_stop()
+    chk(r.result() == "success" and r.attr("lock") == "unlocked", "the export with the lock off succeeds", (r.line, r.err))
+    chk(off["puts"] > 5, f"the trace saw the puts ({off['puts']})", off)
+    chk(off["lock_headers"] == 0 and off["retention_calls"] == 0, "no lock header and no retention call in any request", off)
+    lab.reset_export()
+    lab.trace_start()
+    r = run(lab, bucket, "on", lock=LOCK_ONE)
+    on = lab.trace_stop()
+    chk(on["lock_headers"] > 0, f"control: with the lock on the same trace shows the lock headers ({on['lock_headers']})", on)
+    chk(on["retention_calls"] == 0, "and the lock rides in the put: no separate retention call for a fresh day", on)
+
+
+def s_rangeguard(lab, chk):
+    """A date outside retentionDays-1 .. +2 after the covered instant is refused before anything is sent. The producer is made to ask for a
+    date nine days too far (a wrong unit or a wrong clock); the store's container must stop it."""
+    seals = fresh(lab, chain_lock())
+    bucket = lab.bucket(lock=True)
+    lab.mutate["export-produce.sh"] = lambda t: t.replace("$LOCK_DAYS * 86400 * 1000000000", "($LOCK_DAYS + 9) * 86400 * 1000000000")
+    if lab.mutate["export-produce.sh"]("$LOCK_DAYS * 86400 * 1000000000") == "$LOCK_DAYS * 86400 * 1000000000":
+        chk(False, "the test's own change did not apply")
+    lab.trace_start()
+    r = run(lab, bucket, "audit", lock=LOCK_ONE)
+    t = lab.trace_stop()
+    lab.mutate.pop("export-produce.sh", None)
+    chk(r.rc.get("produce") == 1 and r.reason() == "lock_date_out_of_range", "a date outside the allowed range: failed/lock_date_out_of_range", (r.line, r.err))
+    chk(t["puts"] == 0 and lab.keys(bucket) == [], "nothing was sent to the store and nothing is there", t)
+
+
+def s_versions(lab, chk):
+    """No conditional write on this store (conditionalWrite false) and a writer that cannot read: a crash between the upload and the database
+    row makes the rerun upload the same objects again, as a second VERSION. The bytes are identical, and the verifier accepts that and refuses a
+    version that differs."""
+    seals = fresh(lab, chain_lock())
+    bucket = lab.bucket(lock=True)
+    key, secret, pol = lab.user("writer", WRITER, bucket)
+    ref = reference(lab, bucket, seals, {"s3": {"conditionalWrite": False}, "lock": LOCK_ONE})
+    lab.reset_export()
+    r = lab.run_export(lab.values(bucket, "v", s3={"conditionalWrite": False}, lock=LOCK_ONE), key=key, secret=secret, on_start=lambda names, err: lab.kill_after(3, names, err))
+    r2 = lab.run_export(lab.values(bucket, "v", s3={"conditionalWrite": False}, lock=LOCK_ONE), key=key, secret=secret)
+    chk(r2.rc.get("produce") == 0 and r2.result() == "success", "killed after 3 objects and run again with the read-less writer: completes", (r2.line, r2.err))
+    versions = lab.list_versions(bucket, "v/")
+    multi = {k: v for k, v in versions.items() if len(v) > 1}
+    chk(multi, "some objects now have two versions (what the lead's consequence predicts)", {k: len(v) for k, v in versions.items()})
+    chk(all(len(set(x[1] for x in v)) == 1 for v in versions.values()), "and the versions of each object have identical bytes (sha256)", versions)
+    cur = {k: v for k, v in rel(lab.sha_map(bucket, "v"), "v").items() if "/lock-" not in k}
+    chk(cur == {k: v for k, v in ref.items() if "/lock-" not in k}, "the current objects (lock records apart: they carry a time) are those of a clean run")
+    dirs = lab.download(bucket, "v", versions=True)
+    rc, out = verify_dirs(dirs[-1:], "--retention-days", "1")
+    chk(rc == 0, "the auditors' script accepts several identical versions", out[-400:])
+    if multi:
+        k = sorted(multi)[0]
+        (lab.tmp / "other.bin").write_text("a different version")
+        lab.aws("s3api", "put-object", "--bucket", bucket, "--key", k, "--body", "/host/other.bin")
+        dirs = lab.download(bucket, "v", versions=True)
+        dayname = "-".join(k.split("/")[1:4])
+        rc, out = verify_dirs([d for d in dirs if d.name == dayname], "--retention-days", "1")
+        chk(rc == 1 and "version_differs" in out, "a version that differs is refused as version_differs", out[-400:])
+
+
+def s_lifecycle(lab, chk):
+    """The bucket's lifecycle is what deletes after the retention, since the writer cannot. On MinIO: a rule that is already due removes an
+    unlocked version and leaves a locked one. Whether MinIO's scanner runs in the time of a test is measured, not assumed."""
+    bucket = lab.bucket(lock=True)
+    (lab.tmp / "o.bin").write_text("x")
+    until = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    lab.aws("s3api", "put-object", "--bucket", bucket, "--key", "p/locked", "--body", "/host/o.bin", "--object-lock-mode", "GOVERNANCE", "--object-lock-retain-until-date", until)
+    lab.aws("s3api", "put-object", "--bucket", bucket, "--key", "p/free", "--body", "/host/o.bin")
+    today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT00:00:00Z")
+    rule = {"Rules": [{"ID": "due", "Status": "Enabled", "Filter": {"Prefix": "p/"}, "Expiration": {"Date": today}, "NoncurrentVersionExpiration": {"NoncurrentDays": 1}},
+                      {"ID": "markers", "Status": "Enabled", "Filter": {"Prefix": "p/"}, "Expiration": {"ExpiredObjectDeleteMarker": True}}]}
+    (lab.tmp / "lc.json").write_text(json.dumps(rule))
+    x = lab.aws("s3api", "put-bucket-lifecycle-configuration", "--bucket", bucket, "--lifecycle-configuration", "file:///host/lc.json", check=False)
+    chk(x.returncode == 0, "the store accepts the lifecycle rule", x.stdout[-300:] + x.stderr[-300:] if hasattr(x, "stderr") else "")
+    lab.mc("admin", "config", "set", "l", "scanner", "speed=fastest", check=False)
+    marked = False
+    for _ in range(36):
+        time.sleep(10)
+        if any(m["Key"] == "p/free" for m in lab.versions_json(bucket, "p/").get("DeleteMarkers", [])):
+            marked = True
+            break
+    vs = lab.versions_json(bucket, "p/")
+    locked_there = any(v["Key"] == "p/locked" for v in vs.get("Versions", []))
+    chk(locked_there, "the locked version is still there after the lifecycle ran", vs)
+    if marked:
+        chk(True, "the due rule acted: the unlocked object got its delete marker")
+    print("INFO  lifecycle on MinIO: " + ("the scanner ran the rule within the test (delete marker made)" if marked else "NOT MEASURED, the scanner did not run the rule within 6 minutes") +
+          "; removal of noncurrent versions counts whole days and is to be measured on the real store with a one-day lock", flush=True)
 
 
 def s_secrets(lab, chk):
@@ -532,15 +672,16 @@ def s_retain_exact(lab, chk):
     seals = fresh(lab, chain_lock())
     exp = expect(seals)
     bucket = lab.bucket(lock=True)
-    r = run(lab, bucket, "audit", lock={"enabled": True, "mode": "GOVERNANCE", "days": 1})
+    r = run(lab, bucket, "audit", lock=LOCK_ONE)
     key = day_key("audit", exp[-1]["day"], "manifest.json")
-    day_end = int(json.loads(lab.aws("s3", "cp", f"s3://{bucket}/{key}", "-").stdout)["day_end_ns"]) // NS
+    covers = int(json.loads(lab.aws("s3", "cp", f"s3://{bucket}/{key}", "-").stdout)["covers_until_ns"]) // NS
     got = lock_of(lab, bucket, key)
-    chk(got == ("GOVERNANCE", day_end + 86400), "retain-until = day end + 1 day, to the second", (got, day_end + 86400, r.line))
+    chk(got == ("GOVERNANCE", covers + 86400), "retain-until = covers_until + 1 day, to the second", (got, covers + 86400, r.line))
 
 
 SCENARIOS = {"boundaries": s_boundaries, "blocked": s_blocked, "resume": s_resume, "concurrent": s_concurrent, "storedown": s_storedown,
-             "differs": s_differs, "lock": s_lock, "locklater": s_locklater, "restricted": s_restricted, "secrets": s_secrets, "large": s_large,
+             "differs": s_differs, "lock": s_lock, "locklater": s_locklater, "restricted": s_restricted, "nolock": s_nolock, "rangeguard": s_rangeguard,
+             "versions": s_versions, "lifecycle": s_lifecycle, "secrets": s_secrets, "large": s_large,
              "chaintamper": s_chaintamper}
 MUTANTS = {
     "chain": ("export-produce.sh", lambda t: t.replace('[ "$SEG_NOW" = "$SEG" ] || die chain_broken', "true || die chain_broken"), s_chaintamper),

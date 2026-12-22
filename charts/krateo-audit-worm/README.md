@@ -162,45 +162,85 @@ Under `<export.s3.prefix>/<YYYY>/<MM>/<DD>/`:
 |---|---|
 | `rows-0001.jsonl.gz`, `rows-0002.jsonl.gz`, ... | one JSON line per row: `{"seal_seq":N,"row_hash":"<64 hex>","preimage":"<exact string>"}`, sorted by `seal_seq`, then `row_hash` bytewise (the order the segment hash needs), gzip with no timestamp so the bytes are stable. A part holds whole seals and is closed at the first seal boundary at or after `export.partMaxBytes` of uncompressed rows. A pre-image that is not valid UTF-8 is carried as `preimage_b64`. |
 | `seals.jsonl` | one line per seal of the day: `seal_seq`, `window_start_ns`, `window_end_ns` (Unix ns, UTC, as strings), `row_count`, `segment_hash`, `prev_seal_hash`, `seal_hash`, `sealed_at_ns` |
-| `manifest.json` | written **last**: a day without it is incomplete |
+| `manifest.json` | written after the files it lists: a day without it is incomplete |
+| `lock-<YYYYMMDDTHHMMSSZ>.json` | one per **application of a lock** (the first one at export time included), written after the lock is on: `mode`, `retain_until`, `retain_until_ns`, `covers_until_ns`, `retention_days`, `applied_at`, `manifest_sha256`. No such file means the day was never locked by this export. Not listed in the manifest. |
 
-`manifest.json` (`"schema":"krateo-audit-export/v1"`) carries `day`, `day_start_ns`, `day_end_ns`, `kind`, `first_day`, `seal_count`,
+`manifest.json` (`"schema":"krateo-audit-export/v1"`) carries `day`, `day_start_ns`, `day_end_ns`, `covers_until_ns`, `kind`, `first_day`, `seal_count`,
 `first_seal_seq`, `last_seal_seq`, `chain_in` (the first seal's `prev_seal_hash`), `chain_out` (the last seal's `seal_hash`), `row_count`,
-`covered_by_seal_seq`, `previous_day` (`day`, `chain_out`, `manifest_sha256` of the day before) and `files` (each object's `name`, `bytes`, `sha256`; parts add
-`rows`, `first_seal_seq`, `last_seal_seq`). It holds nothing about the lock, the time of the export or the chart version, so a rerun writes identical bytes.
+`event_time_min_ns` and `event_time_max_ns` (the rows' own `Timestamp`; null for a day without rows), `covered_by_seal_seq`, `previous_day` (`day`, `chain_out`,
+`manifest_sha256` of the day before) and `files` (each object's `name`, `bytes`, `sha256`; parts add `rows`, `first_seal_seq`, `last_seal_seq`). It holds nothing
+about the lock, the time of the export or the chart version, so a rerun writes identical bytes.
+
+`covers_until_ns` is the end of the UTC day that holds the last window of the day's files, and never before the day's own end. A window that starts in a day
+can run past midnight, and after a seal outage one window can hold the rows of several days, so "the end of the day" alone would release those rows too early. The
+retention, the lifecycle rule below and the verifier all count from this number.
 
 **A day with nothing is still written down.** Every UTC day from the first one to the newest closed one has a manifest. A day with windows and no rows has
 `row_count` 0 and only `seals.jsonl`. A day in which no window starts (one long window spans it) has `kind` `no_window`, no files, and `covered_by_seal_seq`.
 So an **absent** manifest is a missing day, never an empty one, and day N+1's `chain_in` must equal day N's `chain_out`.
 
-### Never overwritten, never deleted
+### Never overwritten, never deleted, and a writer that can only put
 
-Each object is written once. The Job heads it first; an existing object with the same sha256 is success (so a run killed after any object resumes where it was),
-one with another sha256 is a loud failure (`object_differs`, and an Alert), never an overwrite. The write is conditional (`If-None-Match: *`) where the store takes
-it, and the head is the check where it does not. **No delete is ever issued**, and the writer's key never needs a delete right. After the upload every object is read
-back (size, sha256, and with the lock on mode and retain-until, all as the store reports them) and only then is the day recorded in the bookkeeping table
-`export.table` (ClickHouse user `audit_exporter`, which may read the worm and seal tables and read and write only that one). Before it writes anything the Job recomputes
-every seal of the day from the rows it is about to export (each row's `sha256(pre-image)`, each `segment_hash`, each `seal_hash`, the windows, the links to the
-seal before and the day before) and stops with `chain_broken` when something differs.
+Each object is put once with `If-None-Match: *` (switch off with `export.s3.conditionalWrite=false` for a store that does not take it; the Job also falls back by itself
+on a "not implemented" answer). A copy that is already there is left alone. **No delete is ever issued.** The writer's key needs only `s3:PutObject` and
+`s3:PutObjectRetention`: no list, get or head. Which days are done comes only from the database table `export.table` (ClickHouse user `audit_exporter`, which may read the worm and seal
+tables and read and write only that one). The upload carries a SHA-256 that the store checks, so a damaged upload is refused by the store itself.
+
+When the key may also read (add `s3:GetObject` and `s3:ListBucket`), the Job heads each object first and reads it back (size, sha256, and with the lock on mode and retain-until):
+an object that is there with another sha256 is `object_differs` (and an Alert), never an overwrite; a different mode or date is `lock_not_in_force`. When the store answers
+AccessDenied the run line says `readback=not_verified` and the **verifier, with the reader's key, is the check** (below).
+
+After a crash between an upload and the database row, the rerun uploads again. With the conditional put the store refuses the second copy; without it a versioned bucket
+(Object Lock needs versioning) gets a second **version**. The output is deterministic (sorted rows, gzip without a timestamp, nothing time-dependent in a listed file), so the
+bytes are identical, and the verifier accepts several identical versions and fails (`version_differs`) on versions that differ.
+
+Before it writes anything the Job recomputes every seal of the day from the rows it is about to export (each row's `sha256(pre-image)`, each `segment_hash`, each
+`seal_hash`, the windows, the links to the seal before and the day before) and stops with `chain_broken` when something differs.
 
 ### The lock
 
 ```yaml
 export:
   lock:
-    enabled: false      # default
-    mode: GOVERNANCE    # or COMPLIANCE
-    days: 730
+    enabled: false          # default: NO lock header and NO retention call is sent at all
+    mode: GOVERNANCE        # or COMPLIANCE
+    retentionDays: 730
+    confirmRetentionDays: 0 # COMPLIANCE only: the same number again
+    allowShortRetention: false
 ```
 
-With the lock on, every object of a day carries mode `lock.mode` and a retain-until of **the end of that day plus `lock.days`** (not the time of the upload).
-The bucket must have been created with Object Lock by whoever owns it; the chart never creates a bucket or changes its configuration. With the lock off the
-objects are still written once and the status and the log line say `unlocked`. Turning the lock on later applies the right retain-until to the days already
-exported, oldest first, `export.maxRetainPerRun` days per run; it checks first that the object is the one that was written, it **never shortens** a retention and never
-weakens a mode. A day whose retain-until has already passed is recorded as `lapsed`, not locked into the past.
+With the lock on, every object of a day carries mode `lock.mode` and a retain-until of **`covers_until_ns` plus `lock.retentionDays`** (not the time of the upload). The lock
+travels **in the put request** (mode and retain-until headers; on S3 these need `s3:PutObjectRetention` as well, which is why the writer has it), so there is never an object without
+its lock, and a crash leaves an object either absent or locked. Before sending, the program checks that the date lies between `retentionDays - 1` and `retentionDays + 2` days after
+`covers_until` and refuses otherwise (`lock_date_out_of_range`): the store cannot restrict mode or date, so the program does. No retention number is coded; the bounds are relative.
 
-> **COMPLIANCE cannot be undone.** Nobody, the store's root account included, can delete an object or shorten its retention before the date. A wrong `lock.days`
+COMPLIANCE needs `confirmRetentionDays` equal to `retentionDays` (the render fails otherwise), and a retention below 30 days needs `allowShortRetention` (a test switch), which the
+render refuses together with COMPLIANCE.
+
+The bucket must have been created with Object Lock by whoever owns it; the chart never creates a bucket or changes its configuration. With the lock off the objects are still
+written once and the status and the log line say `unlocked`. Turning the lock on later applies the right retain-until to the days already exported, oldest first,
+`export.maxRetainPerRun` days per run, with a separate retention call and a new `lock-*.json` per day. It never shortens a retention: the store refuses (`lock_refused`).
+A day whose retain-until has already passed is recorded as `lapsed`, not locked into the past.
+
+> **COMPLIANCE cannot be undone.** Nobody, the store's root account included, can delete an object or shorten its retention before the date. A wrong `lock.retentionDays`
 > or a wrong day is permanent for that long. Use GOVERNANCE until the setup has been proven.
+
+### Deleting after the retention (a bucket rule you set)
+
+The writer cannot delete, so the **bucket** must expire the objects. The chart never sets bucket rules. For `lock.retentionDays = N` the rule is (S3 lifecycle, `PREFIX` as in `export.s3.prefix`):
+
+```json
+{"Rules": [
+  {"ID": "audit-export-expire", "Status": "Enabled", "Filter": {"Prefix": "PREFIX/"},
+   "Expiration": {"Days": N+1}, "NoncurrentVersionExpiration": {"NoncurrentDays": 1},
+   "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7}},
+  {"ID": "audit-export-markers", "Status": "Enabled", "Filter": {"Prefix": "PREFIX/"}, "Expiration": {"ExpiredObjectDeleteMarker": true}}
+]}
+```
+
+With N = 730 write `"Days": 731`. **Why N + 1 and not N:** a lifecycle rule counts from the object's creation and rounds to the next UTC midnight, while the retain-until counts from
+`covers_until`, which can be up to a day after the object was created. `N` days from creation could fall before the retain-until; `N + 1` never does. Locked versions are left alone by
+the lifecycle until their date has passed, and are removed afterwards. The verifier takes the retention (`--retention-days`) so that days the bucket has removed are reported as `expired`, not `missing_day`.
 
 ### Keys and rights
 
@@ -208,18 +248,18 @@ The Job has two containers that talk through files on the work volume: `produce`
 writer's key pair and no database login. Neither key is ever an argument: they are environment variables of their own container, from a Secret
 (`export.credentials.existingSecret`) or from an ExternalSecret this chart renders (`export.credentials.externalSecret`).
 
-The writer's policy, measured by removing one action at a time on MinIO (the export fails without each of the five, and succeeds with exactly these), is:
+The writer's policy, measured on MinIO by removing one action at a time (the export fails without either; the CI suite runs with exactly this policy), is:
 
 ```json
 {"Version": "2012-10-17", "Statement": [
-  {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": ["arn:aws:s3:::BUCKET"]},
-  {"Effect": "Allow", "Action": ["s3:PutObject", "s3:PutObjectRetention", "s3:GetObject", "s3:GetObjectRetention"], "Resource": ["arn:aws:s3:::BUCKET/PREFIX/*"]}
+  {"Effect": "Allow", "Action": ["s3:PutObject", "s3:PutObjectRetention"], "Resource": ["arn:aws:s3:::BUCKET/PREFIX/*"]}
 ]}
 ```
 
-No delete, no `s3:BypassGovernanceRetention`, no bucket configuration, and not `s3:GetBucketObjectLockConfiguration` (the Job tolerates being refused it). `s3:GetObject`
-is what a head request needs on S3, and `s3:ListBucket` lets the Job tell a missing object from a refused one. Other S3 implementations may check more; a refusal is reported as
-`store_denied`. An auditor's read-only key needs `s3:ListBucket`, `s3:GetObject` and `s3:GetObjectRetention`.
+No delete, no `s3:BypassGovernanceRetention`, no bucket configuration, no list, no get. An auditor's read-only key needs `s3:ListBucket`, `s3:ListBucketVersions`, `s3:GetObject`,
+`s3:GetObjectVersion` and `s3:GetObjectRetention`. Other S3 implementations may check more; a refusal is reported as `store_denied`.
+
+**The rows hold personal data** (user names, addresses). The bucket needs encryption at rest and a short list of readers.
 
 ### Checking a day (for auditors)
 
@@ -227,21 +267,34 @@ is what a head request needs on S3, and `s3:ListBucket` lets the Job tell a miss
 
 ```sh
 aws s3 cp --recursive s3://BUCKET/PREFIX/2026/12/21/ day-21/ && aws s3 cp --recursive s3://BUCKET/PREFIX/2026/12/22/ day-22/
-bash audit-verify-day.sh day-21 day-22              # in this order; --sample N hashes every Nth pre-image, --sample 0 none
+bash audit-verify-day.sh --retention-days 730 day-21 day-22   # in this order; --sample N hashes every Nth pre-image, --sample 0 none
 ```
 
-It checks the manifest, every file's size and sha256, that no file is unlisted, each seal's `seal_hash` and its link to the one before, each part's rows (sorted, counted,
-their `sha256(row_hash...)` equal to the seal's `segment_hash`, each pre-image to its `row_hash`) and the links between the directories given. It prints one line per problem, each starting with its class
-(`manifest`, `file`, `seal`, `segment`, `row`, `count`, `chain_link`, `missing_day`), and ends with `ok` or `FAILED`.
+It checks the manifest (including `covers_until_ns` and the event times), every file's size and sha256, that no file is unlisted (lock records and other versions of a listed file,
+downloaded as `<name>.v-<versionId>`, are allowed; a version that differs is `version_differs`), each seal's `seal_hash` and its link to the one before, each part's rows (sorted, counted,
+their `sha256(row_hash...)` equal to the seal's `segment_hash`, each pre-image to its `row_hash`), the lock records, and the links between the directories given. It prints one line per problem, each starting with its class
+(`manifest`, `file`, `seal`, `segment`, `row`, `count`, `lock`, `chain_link`, `missing_day`, `version_differs`), and ends with `ok` or `FAILED`.
+
+With `--retention-days N`, a day before the oldest directory given whose retention has passed is `expired` (removed by the lifecycle, which is correct), not `missing_day`, and the output says
+`chain verified from <day>`: the chain cannot start at the genesis any more once the first days are gone. A hole after a present day is always `missing_day`. For each day the script prints
+`locked since <applied_at of the first lock record>, retained until ...` or `no lock record: never locked by this export`. The store's own answer (`aws s3api get-object-retention`, with the reader's key) stays
+the authority; the files only document it, and when a day was *written* is the objects' `LastModified` in the store, because the manifest deliberately holds no time.
+
+### Finding a record by event time
+
+Days go by arrival, not by event time. To find the record of an event at time `t`: start at the day of `t` and read the manifests of that day and of **every later day**; a day can hold the
+record only if `event_time_min_ns <= t <= event_time_max_ns`. Manifests are small. How late can a record arrive? The collectors retry a failed send for 300 seconds per hop and then drop it
+(`max_elapsed_time`), so normal lateness is minutes; but there is **no guaranteed bound**: a collector that was down and replays its log files, or a long outage of the database, delivers
+arbitrarily old events. Do not assume a day.
 
 ### The Job's line and its Alerts
 
 One JSON line per run on stdout (`event.name=krateo.audit.export`): `krateo.audit.export.result` (`success`, `idle`, `waiting`, `failed`), `.reason`, `.days_exported`, `.last_day`, `.retained_days`,
-`.rechecked_objects`, `.lock` (`locked` or `unlocked`), `.unlocked_days`. With `alerts.enabled` three Alerts read it: `export-failed` (High: the last run failed and none has been healthy since), `export-stale`
-(High: no new day exported within `export.alerting.maxAgeSeconds`, **also when none ever was**) and `export-object-differs` (Critical).
+`.rechecked_objects`, `.lock` (`locked` or `unlocked`), `.readback` (`verified`, `not_verified` or `none`), `.unlocked_days`. With `alerts.enabled` three Alerts read it: `export-failed` (High: the last run failed and none has been healthy since), `export-stale`
+(High: no new day exported within `export.alerting.maxAgeSeconds`, **also when none ever was**) and `export-object-differs` (Critical; it can only fire when the writer's key may read, otherwise the verifier is the check).
 
-Failure reasons: `chain_broken`, `chain_gap`, `chain_link_broken`, `object_differs`, `readback_mismatch`, `lock_not_in_force`, `bucket_without_lock`, `bucket_missing`, `store_unreachable`, `store_denied`,
-`upload_digest_mismatch`, `clickhouse_*`, `store_timeout`. A day stuck on `object_differs` means the store holds an object under a key this export wants, with other content: look at the object, do not
+Failure reasons: `chain_broken`, `chain_gap`, `chain_link_broken`, `object_differs`, `readback_mismatch`, `lock_not_in_force`, `lock_not_applied`, `lock_refused`, `lock_date_out_of_range`, `bucket_without_lock`, `bucket_missing`,
+`store_unreachable`, `store_denied`, `upload_digest_mismatch`, `clickhouse_*`, `store_timeout`. A day stuck on `object_differs` means the store holds an object under a key this export wants, with other content: look at the object, do not
 delete it blindly. Do not change `export.partMaxBytes` while a day is half written (the parts would differ from the ones already there).
 
 ## Values

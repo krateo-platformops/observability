@@ -155,13 +155,14 @@ tests:
             name: LOCK_DAYS
             value: "730"
 
-  - it: lock on, COMPLIANCE, one day
+  - it: lock on, COMPLIANCE, 40 days confirmed
     values:
       - ../ci/enabled-values.yaml
     set:
       export.lock.enabled: true
       export.lock.mode: COMPLIANCE
-      export.lock.days: 1
+      export.lock.retentionDays: 40
+      export.lock.confirmRetentionDays: 40
     template: templates/cronjob-export.yaml
     asserts:
       - contains:
@@ -178,7 +179,7 @@ tests:
           path: spec.jobTemplate.spec.template.spec.containers[0].env
           content:
             name: LOCK_DAYS
-            value: "1"
+            value: "40"
 
   - it: the scripts ConfigMap carries the auditors' verifier and the export scripts
     values:

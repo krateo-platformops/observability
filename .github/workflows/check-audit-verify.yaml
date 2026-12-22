@@ -98,6 +98,9 @@ jobs:
           - {name: lock, args: "--only lock"}
           - {name: locklater, args: "--only locklater"}
           - {name: restricted, args: "--only restricted"}
+          - {name: nolock, args: "--only nolock,rangeguard"}
+          - {name: versions, args: "--only versions"}
+          - {name: lifecycle, args: "--only lifecycle"}
           - {name: secrets, args: "--only secrets"}
           - {name: large, args: "--only large"}
           - {name: mutant-chain, args: "--mutant chain"}

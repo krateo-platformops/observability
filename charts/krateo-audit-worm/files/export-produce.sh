@@ -3,7 +3,8 @@
 # The export Job's database half (ClickHouse image). It decides which UTC days are due, recomputes each day's chain from the rows it is
 # about to export, writes the day's files into /work one at a time, and hands each to export-ship.sh (the store half, another container
 # with the store's key) through /work/q. Only after the shipper has read every object of a day back does it record the day in the
-# bookkeeping table. It never holds a store key; the shipper never holds a database login.
+# bookkeeping table (the shipper holds only PutObject and PutObjectRetention rights, so read-back happens only where the store allows it).
+# It never holds a store key; the shipper never holds a database login.
 #
 # Environment (all from the chart): CH_HOST CH_PORT CH_DB, CLICKHOUSE_USER and CLICKHOUSE_PASSWORD (read by the client, never an argument),
 # WORM_TABLE SEAL_TABLE EXPORT_TABLE, GRACE_SECONDS MAX_DAYS PART_MAX_BYTES RECHECK_DAYS MAX_RETAIN, LOCK_ENABLED (true|false) LOCK_MODE LOCK_DAYS.
@@ -21,7 +22,7 @@ mkdir -p "$Q" "$OUT"
 
 CHQ() { clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB" --history_file=/dev/null "$@" 2>"$W/ch.err"; }
 
-DAYS_EXPORTED=0 RETAINED=0 CHECKED=0 LAST_DAY="" WAITING="" TASKN=0 FAIL_REASON="" FAIL_TEXT="" ENDED=0 SHIP_USED=0
+DAYS_EXPORTED=0 RETAINED=0 CHECKED=0 LAST_DAY="" WAITING="" TASKN=0 FAIL_REASON="" FAIL_TEXT="" ENDED=0 SHIP_USED=0 RB=none
 
 # ---------------------------------------------------------------- the line, the end
 finish() {
@@ -36,8 +37,8 @@ finish() {
   case "$_unl" in '' | *[!0-9]*) _unl=unknown ;; esac
   _lock=unlocked
   [ "$LOCK_ENABLED" = true ] && _lock=locked
-  _extra=$(printf ',"krateo.audit.export.days_exported":"%s","krateo.audit.export.last_day":"%s","krateo.audit.export.retained_days":"%s","krateo.audit.export.rechecked_objects":"%s","krateo.audit.export.lock":"%s","krateo.audit.export.unlocked_days":"%s","krateo.audit.export.waiting":"%s"' \
-    "$DAYS_EXPORTED" "$LAST_DAY" "$RETAINED" "$CHECKED" "$_lock" "$_unl" "$WAITING")
+  _extra=$(printf ',"krateo.audit.export.days_exported":"%s","krateo.audit.export.last_day":"%s","krateo.audit.export.retained_days":"%s","krateo.audit.export.rechecked_objects":"%s","krateo.audit.export.lock":"%s","krateo.audit.export.unlocked_days":"%s","krateo.audit.export.waiting":"%s","krateo.audit.export.readback":"%s"' \
+    "$DAYS_EXPORTED" "$LAST_DAY" "$RETAINED" "$CHECKED" "$_lock" "$_unl" "$WAITING" "$RB")
   if [ -n "$FAIL_REASON" ]; then
     emit_line ERROR failed "$FAIL_REASON" "$FAIL_TEXT" "$_extra"
     exit 1
@@ -78,6 +79,10 @@ wait_task() {
   done
   _st=$(result_of "$1" status)
   if [ "$_st" != ok ]; then die "$(result_of "$1" reason)" "$(result_of "$1" text)"; fi
+  case "$(result_of "$1" readback)" in
+    not_verified) RB=not_verified ;;
+    verified) [ "$RB" = not_verified ] || RB=verified ;;
+  esac
   # an uploaded and read-back part is not needed on disk any more: this is what keeps the work volume small on a large day
   _f=$(sed -n 's/^file=//p' "$Q/$_w.task" | head -1)
   case "$_f" in "$OUT"/*) rm -f "$_f" ;; esac
@@ -89,11 +94,12 @@ drain() {
   _k=1
   while [ "$_k" -le "$_upto" ]; do wait_task "$_k"; _k=$((_k + 1)); done
 }
-# put_task KEY FILE RETAIN -> sets LAST_BYTES LAST_SHA LAST_TASK
+# put_task KEY FILE RETAIN COVERS -> sets LAST_BYTES LAST_SHA LAST_TASK. RETAIN is empty when the lock is off or lapsed: then the task carries
+# no date and the shipper builds no lock header at all.
 put_task() {
   LAST_BYTES=$(wc -c <"$2" | tr -d ' ')
   LAST_SHA=$(sha256sum "$2" | cut -c1-64)
-  mktask 'op=put\nkey=%s\nfile=%s\nbytes=%s\nsha256=%s\nretain=%s\n' "$1" "$2" "$LAST_BYTES" "$LAST_SHA" "$3"
+  mktask 'op=put\nkey=%s\nfile=%s\nbytes=%s\nsha256=%s\nretain=%s\ncovers=%s\n' "$1" "$2" "$LAST_BYTES" "$LAST_SHA" "$3" "$4"
   LAST_TASK=$TASKN
 }
 ship_ready() {
@@ -135,7 +141,7 @@ if [ "$HAS_EXP" = 0 ]; then
       day Date, recorded_at DateTime64(3, 'UTC'), kind LowCardinality(String),
       first_seal_seq UInt64, last_seal_seq UInt64, chain_in String, chain_out String,
       row_count UInt64, parts UInt32, manifest_sha256 String, manifest_bytes UInt64, objects Array(String),
-      lock_state LowCardinality(String), lock_mode LowCardinality(String), retain_until_ns UInt64
+      lock_state LowCardinality(String), lock_mode LowCardinality(String), retain_until_ns UInt64, covers_until_ns UInt64
     ) ENGINE = MergeTree ORDER BY (day, recorded_at)" || chdie export_table_not_created
   echo "created $EXPORT_TABLE" >&2
 fi
@@ -165,7 +171,7 @@ next_day() { # -> ND
 }
 
 # ---------------------------------------------------------------- one day
-retain_for() { # DAY_END -> RETAIN (ISO, UTC), RETAIN_NS, RETAIN_STATE: locked, lapsed (its date has passed) or unlocked (the lock is off)
+retain_for() { # COVERS -> RETAIN (ISO, UTC), RETAIN_NS, RETAIN_STATE: locked, lapsed (its date has passed) or unlocked (the lock is off)
   RETAIN=""; RETAIN_STATE=unlocked; RETAIN_NS=0
   [ "$LOCK_ENABLED" = true ] || return 0
   _u=$(CHQ -q "SELECT concat(toString($1 + $LOCK_DAYS * 86400 * 1000000000), ' ', formatDateTime(fromUnixTimestamp64Nano(toInt64($1 + $LOCK_DAYS * 86400 * 1000000000)), '%Y-%m-%dT%H:%i:%SZ', 'UTC'))") || chdie clickhouse_query_failed
@@ -179,10 +185,22 @@ PART_N=0 PART_FILE="" PART_BYTES=0 PART_ROWS=0 PART_FIRST="" PART_LAST=""
 close_part() {
   [ -n "$PART_FILE" ] || return 0
   _name=${PART_FILE##*/}
-  put_task "$DAYPATH/$_name" "$PART_FILE" "$RETAIN"
+  put_task "$DAYPATH/$_name" "$PART_FILE" "$RETAIN" "$COVERS"
   printf '%s|%s|%s|%s|%s|%s\n' "$_name" "$LAST_BYTES" "$LAST_SHA" "$PART_ROWS" "$PART_FIRST" "$PART_LAST" >>"$W/day.parts"
   printf '%s|%s|%s\n' "$DAYPATH/$_name" "$LAST_BYTES" "$LAST_SHA" >>"$W/day.objects"
   PART_FILE=""
+}
+
+# lock_record DAY RETAIN RETAIN_NS COVERS MANIFEST_SHA DAYPATH: writes lock-<UTC time>.json (write-once, beside the day) and waits for it. The store's own
+# retention answer stays the authority; this file documents when and what was asked. No such file for a day means it was never locked.
+lock_record() {
+  _lt=$(date -u +%Y%m%dT%H%M%SZ); _la=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  _lf="$W/lock-$1.json"
+  printf '{\n"schema":"krateo-audit-export-lock/v1",\n"day":"%s",\n"mode":"%s",\n"retain_until":"%s",\n"retain_until_ns":"%s",\n"covers_until_ns":"%s",\n"retention_days":%s,\n"applied_at":"%s",\n"manifest_sha256":"%s"\n}\n' \
+    "$1" "$LOCK_MODE" "$2" "$3" "$4" "$LOCK_DAYS" "$_la" "$5" >"$_lf"
+  put_task "$6/lock-$_lt.json" "$_lf" "$2" "$4"
+  wait_task "$LAST_TASK"
+  rm -f "$_lf"
 }
 
 clear_out() { rm -f "${OUT:?}"/*; }
@@ -192,7 +210,6 @@ export_day() { # DAY
   day_bounds "$DAY"
   _Y=${DAY%%-*}; _M=${DAY#*-}; _M=${_M%%-*}; _D=${DAY##*-}
   DAYPATH="$_Y/$_M/$_D"
-  retain_for "$DAY_END"
   DAY_FIRST_TASK=$((TASKN + 1))
   : >"$W/day.parts"; : >"$W/day.objects"; : >"$W/seals.jsonl"; clear_out
   PART_N=0; PART_FILE=""; PART_BYTES=0; PART_ROWS=0
@@ -211,7 +228,17 @@ export_day() { # DAY
   CHQ -q "SELECT seal_seq, toUnixTimestamp64Nano(window_start), toUnixTimestamp64Nano(window_end), row_count, segment_hash, prev_seal_hash, seal_hash, toUnixTimestamp64Nano(sealed_at)
           FROM $SEAL_TABLE WHERE toUnixTimestamp64Nano(window_start) < $DAY_END AND ($_first = 1 OR toUnixTimestamp64Nano(window_start) >= $DAY_START) ORDER BY seal_seq FORMAT TSV" >"$W/seals.tsv" || chdie clickhouse_query_failed
 
-  NSEALS=0 ROWS_TOTAL=0 FIRST_SEQ="" LAST_SEQ="" CHAIN_IN="" CHAIN_OUT="" P_SEQ="" P_END="" P_HASH="" COVER_SEQ=""
+  # covers_until: the end of the UTC day that holds the last window of the day's files (never before the day's own end). A window that starts in
+  # the day can run past midnight, and after a seal outage it can hold rows of several days: the retention counts from here.
+  COVERS=$DAY_END
+  if [ -s "$W/seals.tsv" ]; then
+    _mx=$(cut -f3 "$W/seals.tsv" | sort -n | tail -1)
+    isint "$_mx" || die clickhouse_unexpected_answer "the last window end of $DAY"
+    _c=$(( (_mx + 86399999999999) / 86400000000000 * 86400000000000 ))
+    [ "$_c" -le "$DAY_END" ] || COVERS=$_c
+  fi
+  retain_for "$COVERS"
+  NSEALS=0 ROWS_TOTAL=0 FIRST_WS="" LAST_WE="" FIRST_SEQ="" LAST_SEQ="" CHAIN_IN="" CHAIN_OUT="" P_SEQ="" P_END="" P_HASH="" COVER_SEQ=""
   KIND=windows
   if [ ! -s "$W/seals.tsv" ]; then
     KIND=no_window
@@ -281,6 +308,8 @@ export_day() { # DAY
       printf '{"seal_seq":%s,"window_start_ns":"%s","window_end_ns":"%s","row_count":%s,"segment_hash":"%s","prev_seal_hash":"%s","seal_hash":"%s","sealed_at_ns":"%s"}\n' \
         "$SEQ" "$WS" "$WE" "$RC" "$SEG" "$PRV" "$SH" "$SA" >>"$W/seals.jsonl"
       NSEALS=$((NSEALS + 1)); ROWS_TOTAL=$((ROWS_TOTAL + RC)); LAST_SEQ=$SEQ; CHAIN_OUT=$SH
+      [ -n "$FIRST_WS" ] || FIRST_WS=$WS
+      LAST_WE=$WE
       P_SEQ=$SEQ; P_END=$WE; P_HASH=$SH
     done <"$W/seals.tsv"
     close_part
@@ -289,7 +318,7 @@ export_day() { # DAY
   # seals.jsonl, then the manifest, last
   FILES_JSON=""
   if [ "$KIND" = windows ]; then
-    put_task "$DAYPATH/seals.jsonl" "$W/seals.jsonl" "$RETAIN"
+    put_task "$DAYPATH/seals.jsonl" "$W/seals.jsonl" "$RETAIN" "$COVERS"
     printf '%s|%s|%s\n' "$DAYPATH/seals.jsonl" "$LAST_BYTES" "$LAST_SHA" >>"$W/day.objects"
     FILES_JSON=$(printf '{"name":"seals.jsonl","bytes":%s,"sha256":"%s"}' "$LAST_BYTES" "$LAST_SHA")
     while IFS='|' read -r _pn _pb _ps _pr _pf _pl; do
@@ -297,15 +326,23 @@ export_day() { # DAY
     done <"$W/day.parts"
     _fs=false
     [ "$FIRST_SEQ" = 1 ] && _fs=true
-    printf '{\n"schema":"krateo-audit-export/v1",\n"day":"%s",\n"day_start_ns":"%s",\n"day_end_ns":"%s",\n"kind":"windows",\n"first_day":%s,\n"seal_count":%s,\n"first_seal_seq":%s,\n"last_seal_seq":%s,\n"chain_in":"%s",\n"chain_out":"%s",\n"row_count":%s,\n"covered_by_seal_seq":null,\n"previous_day":%s,\n"files":[%s]\n}\n' \
-      "$DAY" "$DAY_START" "$DAY_END" "$_fs" "$NSEALS" "$FIRST_SEQ" "$LAST_SEQ" "$CHAIN_IN" "$CHAIN_OUT" "$ROWS_TOTAL" "$PREV_LINE" "$FILES_JSON" >"$W/manifest.json"
+    # the earliest and latest event time of the day's rows (their own Timestamp), so a record can be found by event time
+    EV_MIN=null; EV_MAX=null
+    if [ "$ROWS_TOTAL" -gt 0 ]; then
+      _ev=$(CHQ -q "SELECT concat(toString(toUnixTimestamp64Nano(min(Timestamp))), ' ', toString(toUnixTimestamp64Nano(max(Timestamp)))) FROM $WORM_TABLE WHERE ingested_at > fromUnixTimestamp64Nano($FIRST_WS) AND ingested_at <= fromUnixTimestamp64Nano($LAST_WE)") || chdie clickhouse_query_failed
+      _e1=${_ev%% *}; _e2=${_ev#* }
+      isint "$_e1" && isint "$_e2" || die clickhouse_unexpected_answer "the event times of $DAY"
+      EV_MIN="\"$_e1\""; EV_MAX="\"$_e2\""
+    fi
+    printf '{\n"schema":"krateo-audit-export/v1",\n"day":"%s",\n"day_start_ns":"%s",\n"day_end_ns":"%s",\n"covers_until_ns":"%s",\n"kind":"windows",\n"first_day":%s,\n"seal_count":%s,\n"first_seal_seq":%s,\n"last_seal_seq":%s,\n"chain_in":"%s",\n"chain_out":"%s",\n"row_count":%s,\n"event_time_min_ns":%s,\n"event_time_max_ns":%s,\n"covered_by_seal_seq":null,\n"previous_day":%s,\n"files":[%s]\n}\n' \
+      "$DAY" "$DAY_START" "$DAY_END" "$COVERS" "$_fs" "$NSEALS" "$FIRST_SEQ" "$LAST_SEQ" "$CHAIN_IN" "$CHAIN_OUT" "$ROWS_TOTAL" "$EV_MIN" "$EV_MAX" "$PREV_LINE" "$FILES_JSON" >"$W/manifest.json"
   else
-    printf '{\n"schema":"krateo-audit-export/v1",\n"day":"%s",\n"day_start_ns":"%s",\n"day_end_ns":"%s",\n"kind":"no_window",\n"first_day":false,\n"seal_count":0,\n"first_seal_seq":null,\n"last_seal_seq":null,\n"chain_in":"%s",\n"chain_out":"%s",\n"row_count":0,\n"covered_by_seal_seq":%s,\n"previous_day":%s,\n"files":[]\n}\n' \
-      "$DAY" "$DAY_START" "$DAY_END" "$CHAIN_IN" "$CHAIN_OUT" "$COVER_SEQ" "$PREV_LINE" >"$W/manifest.json"
+    printf '{\n"schema":"krateo-audit-export/v1",\n"day":"%s",\n"day_start_ns":"%s",\n"day_end_ns":"%s",\n"covers_until_ns":"%s",\n"kind":"no_window",\n"first_day":false,\n"seal_count":0,\n"first_seal_seq":null,\n"last_seal_seq":null,\n"chain_in":"%s",\n"chain_out":"%s",\n"row_count":0,\n"event_time_min_ns":null,\n"event_time_max_ns":null,\n"covered_by_seal_seq":%s,\n"previous_day":%s,\n"files":[]\n}\n' \
+      "$DAY" "$DAY_START" "$DAY_END" "$COVERS" "$CHAIN_IN" "$CHAIN_OUT" "$COVER_SEQ" "$PREV_LINE" >"$W/manifest.json"
   fi
   # the manifest only after every earlier object is answered and read back
   drain 0
-  put_task "$DAYPATH/manifest.json" "$W/manifest.json" "$RETAIN"
+  put_task "$DAYPATH/manifest.json" "$W/manifest.json" "$RETAIN" "$COVERS"
   printf '%s|%s|%s\n' "$DAYPATH/manifest.json" "$LAST_BYTES" "$LAST_SHA" >>"$W/day.objects"
   MAN_BYTES=$LAST_BYTES MAN_SHA=$LAST_SHA
   wait_task "$LAST_TASK"
@@ -320,13 +357,14 @@ export_day() { # DAY
       if isnum "$_rr" && [ "$_rr" -lt "$RETAIN_REC" ]; then RETAIN_REC=$_rr; fi
       _k=$((_k + 1))
     done
-    [ "$RETAIN_REC" -gt 0 ] || die lock_not_in_force "the store reported no retain-until for $DAY"
+    # a lock record for this application, written once, after the lock is on: mode, date, when, and the manifest it belongs to
+    lock_record "$DAY" "$RETAIN" "$RETAIN_NS" "$COVERS" "$MAN_SHA" "$DAYPATH"
   elif [ "$RETAIN_STATE" = lapsed ]; then
     LOCK_STATE=lapsed
   fi
   _objs=$(awk 'BEGIN{printf "["} {printf "%s'"'"'%s'"'"'", (NR>1?",":""), $0} END{printf "]"}' "$W/day.objects")
   _np=$(wc -l <"$W/day.parts" | tr -d ' ')
-  CHQ -q "INSERT INTO $EXPORT_TABLE (day, recorded_at, kind, first_seal_seq, last_seal_seq, chain_in, chain_out, row_count, parts, manifest_sha256, manifest_bytes, objects, lock_state, lock_mode, retain_until_ns) VALUES (toDate('$DAY'), now64(3, 'UTC'), '$KIND', ${FIRST_SEQ:-0}, ${LAST_SEQ:-0}, '$CHAIN_IN', '$CHAIN_OUT', $ROWS_TOTAL, $_np, '$MAN_SHA', $MAN_BYTES, $_objs, '$LOCK_STATE', '$LOCK_MODE_REC', $RETAIN_REC)" || chdie bookkeeping_failed
+  CHQ -q "INSERT INTO $EXPORT_TABLE (day, recorded_at, kind, first_seal_seq, last_seal_seq, chain_in, chain_out, row_count, parts, manifest_sha256, manifest_bytes, objects, lock_state, lock_mode, retain_until_ns, covers_until_ns) VALUES (toDate('$DAY'), now64(3, 'UTC'), '$KIND', ${FIRST_SEQ:-0}, ${LAST_SEQ:-0}, '$CHAIN_IN', '$CHAIN_OUT', $ROWS_TOTAL, $_np, '$MAN_SHA', $MAN_BYTES, $_objs, '$LOCK_STATE', '$LOCK_MODE_REC', $RETAIN_REC, $COVERS)" || chdie bookkeeping_failed
   DAYS_EXPORTED=$((DAYS_EXPORTED + 1))
   LAST_DAY=$DAY
   clear_out
@@ -349,17 +387,19 @@ done
 if [ "$DAYS_EXPORTED" -gt 0 ]; then WAITING=""; fi
 
 if [ "$LOCK_ENABLED" = true ]; then
-  # days exported earlier whose objects are not yet locked as configured (never shortened: a longer retention already there is left)
-  CHQ -q "SELECT toString(day), toString(want), mode, objs FROM (
+  # days exported earlier whose objects are not yet locked as configured. The date is counted from the day's covers_until, as at export time.
+  # Never shortened: a longer retention already there is left, and the store refuses a shorter one.
+  CHQ -q "SELECT toString(day), toString(want), mode, objs, msha, toString(cu) FROM (
             SELECT day, argMax(lock_state, recorded_at) AS ls, argMax(lock_mode, recorded_at) AS lm, argMax(retain_until_ns, recorded_at) AS ru,
-                   arrayStringConcat(argMax(objects, recorded_at), ';') AS objs,
-                   toUnixTimestamp64Nano(toDateTime64(day, 9, 'UTC')) + 86400000000000 * (1 + $LOCK_DAYS) AS want, '$LOCK_MODE' AS mode
+                   arrayStringConcat(argMax(objects, recorded_at), ';') AS objs, argMax(manifest_sha256, recorded_at) AS msha,
+                   argMax(covers_until_ns, recorded_at) AS cu,
+                   cu + 86400000000000 * $LOCK_DAYS AS want, '$LOCK_MODE' AS mode
             FROM $EXPORT_TABLE GROUP BY day)
           WHERE want > $NOW_NS AND (ls != 'locked' OR ru < want OR (lm = 'GOVERNANCE' AND mode = 'COMPLIANCE'))
           ORDER BY day LIMIT $MAX_RETAIN FORMAT TSV" >"$W/pending.tsv" || chdie clickhouse_query_failed
-  while IFS="$TAB" read -r PDAY PWANT PMODE POBJS; do
+  while IFS="$TAB" read -r PDAY PWANT PMODE POBJS PMSHA PCOV; do
     [ -n "$PDAY" ] || continue
-    dayname "$PDAY" && isnum "$PWANT" || die clickhouse_unexpected_answer "a pending day"
+    dayname "$PDAY" && isnum "$PWANT" && isnum "$PCOV" && ishex "$PMSHA" || die clickhouse_unexpected_answer "a pending day"
     [ "$PMODE" = "$LOCK_MODE" ] || die clickhouse_unexpected_answer "a pending day's mode"
     [ "$SHIP_USED" = 1 ] || ship_ready
     SHIP_USED=1
@@ -371,13 +411,13 @@ if [ "$LOCK_ENABLED" = true ]; then
       IFS=$OLDIFS
       _k=${_o%%|*}; _r=${_o#*|}; _b=${_r%%|*}; _s=${_r#*|}
       ishex "$_s" && isnum "$_b" || die bookkeeping_malformed "an object of $PDAY"
-      mktask 'op=retain\nkey=%s\nbytes=%s\nsha256=%s\nretain=%s\n' "$_k" "$_b" "$_s" "$PRET"
+      mktask 'op=retain\nkey=%s\nbytes=%s\nsha256=%s\nretain=%s\ncovers=%s\n' "$_k" "$_b" "$_s" "$PRET" "$PCOV"
       _first_task=${_first_task:-$TASKN}
       IFS=';'
     done
     IFS=$OLDIFS
     drain 0
-    # every object answered ok: the day is locked as configured; the store's own retain-until is the smallest reported
+    # every object answered ok: the day is locked as configured; the store's own retain-until is the smallest reported (when it may be read)
     _min=$PWANT
     _k=$_first_task
     while [ "$_k" -le "$TASKN" ]; do
@@ -385,7 +425,9 @@ if [ "$LOCK_ENABLED" = true ]; then
       if isnum "$_rr" && [ "$_rr" -lt "$_min" ]; then _min=$_rr; fi
       _k=$((_k + 1))
     done
-    CHQ -q "INSERT INTO $EXPORT_TABLE SELECT day, now64(3, 'UTC'), argMax(kind, recorded_at), argMax(first_seal_seq, recorded_at), argMax(last_seal_seq, recorded_at), argMax(chain_in, recorded_at), argMax(chain_out, recorded_at), argMax(row_count, recorded_at), argMax(parts, recorded_at), argMax(manifest_sha256, recorded_at), argMax(manifest_bytes, recorded_at), argMax(objects, recorded_at), 'locked', '$LOCK_MODE', $_min FROM $EXPORT_TABLE WHERE day = toDate('$PDAY') GROUP BY day" || chdie bookkeeping_failed
+    _py=${PDAY%%-*}; _pm=${PDAY#*-}; _pm=${_pm%%-*}; _pd=${PDAY##*-}
+    lock_record "$PDAY" "$PRET" "$PWANT" "$PCOV" "$PMSHA" "$_py/$_pm/$_pd"
+    CHQ -q "INSERT INTO $EXPORT_TABLE SELECT day, now64(3, 'UTC'), argMax(kind, recorded_at), argMax(first_seal_seq, recorded_at), argMax(last_seal_seq, recorded_at), argMax(chain_in, recorded_at), argMax(chain_out, recorded_at), argMax(row_count, recorded_at), argMax(parts, recorded_at), argMax(manifest_sha256, recorded_at), argMax(manifest_bytes, recorded_at), argMax(objects, recorded_at), 'locked', '$LOCK_MODE', $_min, argMax(covers_until_ns, recorded_at) FROM $EXPORT_TABLE WHERE day = toDate('$PDAY') GROUP BY day" || chdie bookkeeping_failed
     RETAINED=$((RETAINED + 1))
   done <"$W/pending.tsv"
 fi

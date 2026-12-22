@@ -93,7 +93,7 @@ def write_days(out, seals, part_rows=1000):
         mine = [x for x in seals if (x["window_start_ns"] < e if d == first_day else s <= x["window_start_ns"] < e)]
         dd = os.path.join(out, d.isoformat())
         os.makedirs(dd, exist_ok=True)
-        files, manifest = [], dict(schema="krateo-audit-export/v1", day=d.isoformat(), day_start_ns=str(s), day_end_ns=str(e))
+        files, manifest = [], dict(schema="krateo-audit-export/v1", day=d.isoformat(), day_start_ns=str(s), day_end_ns=str(e), covers_until_ns=str(e))
         if mine:
             lines = "".join(json.dumps({k: (str(v) if k.endswith("_ns") else v) for k, v in x.items() if k != "rows"}, separators=(",", ":")) + "\n" for x in mine)
             blob = lines.encode()
@@ -120,11 +120,16 @@ def write_days(out, seals, part_rows=1000):
                     last_seq = x["seal_seq"]
             flush()
             files += parts
+            last_end = max(x["window_end_ns"] for x in mine)
+            manifest["covers_until_ns"] = str(max(e, -(-last_end // DAY_NS) * DAY_NS))
+            evs = [x["window_end_ns"] - 5 * NS for x in mine if x["rows"]]
+            manifest.update(event_time_min_ns=str(min(evs)) if evs else None, event_time_max_ns=str(max(evs)) if evs else None)
             manifest.update(kind="windows", first_day=(d == first_day and mine[0]["seal_seq"] == 1), seal_count=len(mine),
                             first_seal_seq=mine[0]["seal_seq"], last_seal_seq=mine[-1]["seal_seq"], chain_in=mine[0]["prev_seal_hash"],
                             chain_out=mine[-1]["seal_hash"], row_count=sum(x["row_count"] for x in mine), covered_by_seal_seq=None)
         else:
             cover = [x for x in seals if x["window_start_ns"] < s][-1]
+            manifest.update(event_time_min_ns=None, event_time_max_ns=None)
             manifest.update(kind="no_window", first_day=False, seal_count=0, first_seal_seq=None, last_seal_seq=None, chain_in=cover["seal_hash"],
                             chain_out=cover["seal_hash"], row_count=0, covered_by_seal_seq=cover["seal_seq"])
         manifest["previous_day"] = prev

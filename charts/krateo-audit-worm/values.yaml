@@ -95,7 +95,8 @@ fullnameOverride: ""
 #
 # For each CLOSED UTC day the Job writes that day's sealed records once to an S3-compatible bucket, under
 # <prefix>/<YYYY>/<MM>/<DD>/: rows-0001.jsonl.gz ... (each row's exact pre-image and row_hash), seals.jsonl, and manifest.json LAST.
-# With lock.enabled each object also carries a retain-until date of the day's END plus lock.days. A day is exported only when every
+# With lock.enabled each object also carries a retain-until date: the end of the UTC day that holds the last window of the day's files,
+# plus lock.retentionDays. A day is exported only when every
 # window starting in it is sealed and graceSeconds have passed. See the README, "The export".
 export:
   enabled: false
@@ -125,6 +126,9 @@ export:
     region: ""
     # true: <endpoint>/<bucket>/<key> (MinIO, most self-hosted stores); false: <bucket>.<host>/<key>.
     pathStyle: true
+    # true: each object is put with If-None-Match: *, so a second copy is refused by the store. false: for a store that does not take it
+    # (the program also falls back by itself on a "not implemented" answer); a rerun after a crash then adds an identical VERSION.
+    conditionalWrite: true
     # A CA bundle for a store behind a private CA: a Secret holding the PEM under `key`.
     caSecret: {name: "", key: ca.crt}
   # The WRITER's key pair, never inline: an existing Secret, or an ExternalSecret this chart renders (external-secrets.io/v1) into
@@ -144,7 +148,13 @@ export:
   lock:
     enabled: false
     mode: GOVERNANCE
-    days: 730
+    # The retention in days after the covered instant (manifest covers_until_ns). The program refuses to send a date outside
+    # retentionDays-1 .. retentionDays+2 days after it. A retention below 30 days needs allowShortRetention (a test switch).
+    retentionDays: 730
+    # COMPLIANCE only: the same number again, typed a second time on purpose; the render fails when it differs or is missing (0).
+    confirmRetentionDays: 0
+    # Allows a retention below 30 days. Refused together with COMPLIANCE.
+    allowShortRetention: false
   # Alerts: the last run failed; no new day exported within maxAgeSeconds (also when none ever was); an object that differs.
   # Rendered only with the top-level alerts.enabled. The stale alert looks back maxAgeSeconds in otel_logs, so it must stay below how
   # long that table keeps lines (logRetentionSeconds, keep equal to the real TTL); the render refuses otherwise.

@@ -81,7 +81,7 @@ spec:
                 - name: LOCK_MODE
                   value: {{ $e.lock.mode | quote }}
                 - name: LOCK_DAYS
-                  value: {{ $e.lock.days | int64 | quote }}
+                  value: {{ $e.lock.retentionDays | int64 | quote }}
               volumeMounts:
                 - {name: scripts, mountPath: /scripts, readOnly: true}
                 - {name: work, mountPath: /work}
@@ -106,10 +106,14 @@ spec:
                   value: {{ $e.s3.region | quote }}
                 - name: S3_PATH_STYLE
                   value: {{ $e.s3.pathStyle | quote }}
+                - name: S3_CONDITIONAL
+                  value: {{ $e.s3.conditionalWrite | quote }}
                 - name: LOCK_ENABLED
                   value: {{ $e.lock.enabled | quote }}
                 - name: LOCK_MODE
                   value: {{ $e.lock.mode | quote }}
+                - name: LOCK_DAYS
+                  value: {{ $e.lock.retentionDays | int64 | quote }}
                 # the store's key pair: environment of this container only, never an argument
                 - name: AWS_ACCESS_KEY_ID
                   valueFrom:

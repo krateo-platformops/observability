@@ -19,7 +19,7 @@ python3 "$HERE/gen-day.py" "$GOOD" >/dev/null
 DAYS=(2026-12-01 2026-12-02 2026-12-03 2026-12-04 2026-12-05)
 
 OUT=$(bash "$V" "${DAYS[@]/#/$GOOD/}" 2>&1); RC=$?
-if [ "$RC" = 0 ] && [[ "$OUT" == ok:* ]]; then pass "five good days, in order: $OUT"; else fail "five good days: rc=$RC $OUT"; fi
+if [ "$RC" = 0 ] && [[ "$(tail -1 <<<"$OUT")" == ok:* ]]; then pass "five good days, in order: $OUT"; else fail "five good days: rc=$RC $OUT"; fi
 OUT=$(bash "$V" "$GOOD/2026-12-02" 2>&1); RC=$?
 if [ "$RC" = 0 ] && [[ "$OUT" == *"was not given"* ]]; then pass "one day alone: ok, and says the link to the day before was not checked"; else fail "one day alone: rc=$RC $OUT"; fi
 OUT=$(bash "$V" --sample 3 "$GOOD/2026-12-01" 2>&1); RC=$?
@@ -153,6 +153,57 @@ variant "a day from another chain in its place (links do not fit)" chain_link \
   "CHAIN_SALT=other python3 $HERE/gen-day.py other >/dev/null; rm -r 2026-12-03; cp -R other/2026-12-03 2026-12-03"
 variant "a no_window day that claims files" count "jq '.seal_count = 2' 2026-12-04/manifest.json > m && mv m 2026-12-04/manifest.json"
 variant "first_day dropped from the first day" manifest "jq '.first_day = false' 2026-12-01/manifest.json > m && mv m 2026-12-01/manifest.json"
+
+variant "manifest: covers_until_ns is not the end of the day holding the last window" manifest "jq '.covers_until_ns = .day_end_ns' 2026-12-02/manifest.json > m && mv m 2026-12-02/manifest.json"
+variant "manifest: event_time_min after event_time_max" manifest "jq '.event_time_min_ns = \"1999999999999999999\"' 2026-12-02/manifest.json > m && mv m 2026-12-02/manifest.json"
+variant "manifest: a day with rows and no event times" manifest "jq '.event_time_min_ns = null | .event_time_max_ns = null' 2026-12-02/manifest.json > m && mv m 2026-12-02/manifest.json"
+
+# lock records, versions, expiry: invocations with their own options
+# expect NAME WANT_RC PATTERN -- COMMAND...: the command's output must match
+expect() {
+  local name="$1" want="$2" pat="$3"; shift 4
+  local out rc; out=$("$@" 2>&1); rc=$?
+  if [ "$rc" = "$want" ] && grep -Eq "$pat" <<<"$out"; then pass "$name"; else fail "$name: rc=$rc wanted $want / $pat; got: $(tail -4 <<<"$out" | tr '\n' ' ')"; fi
+}
+mklock() { # DIR RETENTION_DAYS [manifest_sha override] [retain_until_ns offset in days override]
+  python3 - "$1" "$2" "${3:-}" "${4:-}" <<'PY'
+import hashlib, json, sys
+d, n, shaov, offov = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+m = json.load(open(d + "/manifest.json"))
+msha = shaov or hashlib.sha256(open(d + "/manifest.json", "rb").read()).hexdigest()
+cov = int(m["covers_until_ns"])
+until = cov + (int(offov) if offov else n) * 86400 * 10**9
+rec = dict(schema="krateo-audit-export-lock/v1", day=m["day"], mode="GOVERNANCE", retain_until="2030-01-01T00:00:00Z", retain_until_ns=str(until),
+           covers_until_ns=m["covers_until_ns"], retention_days=n, applied_at="2026-12-22T01:02:03Z", manifest_sha256=msha)
+open(d + "/lock-20261222T010203Z.json", "w").write(json.dumps(rec, indent=1) + "\n")
+PY
+}
+NOW_FAR=$(date -u -d "2032-01-01" +%s 2>/dev/null || date -u -j -f '%Y-%m-%d' 2032-01-01 +%s)
+NOW_LATE=$(date -u -d "2027-12-01" +%s 2>/dev/null || date -u -j -f '%Y-%m-%d' 2027-12-01 +%s)
+NOW_SOON=$(date -u -d "2026-12-03 12:00:00 UTC" +%s 2>/dev/null || date -u -j -f '%Y-%m-%d %H:%M:%S' "2026-12-03 12:00:00" +%s)
+T="$W/l"; rm -rf "$T"; cp -R "$GOOD" "$T"; mklock "$T/2026-12-02" 730
+expect "a good lock record is reported (locked since, retained until)" 0 "locked since 2026-12-22T01:02:03Z" -- bash "$V" --retention-days 730 --now "$NOW_FAR" "$T/2026-12-02"
+expect "a day with no lock record says so (never locked)" 0 "no lock record: never locked" -- bash "$V" "$T/2026-12-03"
+rm -rf "$T"; cp -R "$GOOD" "$T"; mklock "$T/2026-12-02" 730 "$(printf '%064d' 7)"
+expect "a lock record for another manifest is refused" 1 "^lock " -- bash "$V" "$T/2026-12-02"
+rm -rf "$T"; cp -R "$GOOD" "$T"; mklock "$T/2026-12-02" 30
+expect "a lock record shorter than the configured retention is refused" 1 "^lock " -- bash "$V" --retention-days 730 --now "$NOW_FAR" "$T/2026-12-02"
+rm -rf "$T"; cp -R "$GOOD" "$T"; mklock "$T/2026-12-02" 730 "" -3
+expect "a lock record that ends before the covered instant is refused" 1 "^lock " -- bash "$V" "$T/2026-12-02"
+rm -rf "$T"; cp -R "$GOOD" "$T"; cp "$T/2026-12-02/manifest.json" "$T/2026-12-02/manifest.json.v-abc"; cp "$T/2026-12-02/seals.jsonl" "$T/2026-12-02/seals.jsonl.v-0001"
+expect "identical versions of a file are accepted" 0 "^ok" -- bash "$V" "$T/2026-12-02"
+echo x >> "$T/2026-12-02/seals.jsonl.v-0001"
+expect "a version that differs is refused as version_differs" 1 "^version_differs " -- bash "$V" "$T/2026-12-02"
+# expiry: the oldest days removed by the lifecycle are not missing; the chain is verified from the oldest day left
+expect "days older than the retention are expired, not missing, and the chain starts at the oldest left" 0 "chain verified from 2026-12-03" -- \
+  bash "$V" --retention-days 30 --now "$NOW_LATE" "$GOOD/2026-12-03" "$GOOD/2026-12-04" "$GOOD/2026-12-05"
+expect "the day before the oldest is reported as expired" 0 "^expired 2026-12-02" -- \
+  bash "$V" --retention-days 30 --now "$NOW_LATE" "$GOOD/2026-12-03" "$GOOD/2026-12-04" "$GOOD/2026-12-05"
+expect "a day before the retention has passed is missing, not expired" 1 "^missing_day " -- \
+  bash "$V" --retention-days 30 --now "$NOW_SOON" "$GOOD/2026-12-03" "$GOOD/2026-12-04" "$GOOD/2026-12-05"
+expect "a hole after a present day is missing even when old" 1 "^missing_day " -- \
+  bash "$V" --retention-days 30 --now "$NOW_LATE" "$GOOD/2026-12-03" "$GOOD/2026-12-05"
+expect "without the retention the oldest day's predecessor is only noted" 0 "was not given" -- bash "$V" "$GOOD/2026-12-03"
 
 # Mutation check of this very test: a copy of the script with the segment comparison removed must let the segment variant through.
 MUT="$W/mut.sh"

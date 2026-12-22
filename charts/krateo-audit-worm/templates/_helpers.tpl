@@ -66,6 +66,9 @@ endpoint, bucket, prefix or key Secret is a failed render, not a Job that fails 
 {{- if not $e.credentials.externalSecret.secretAccessKey.remoteRef.key }}{{ fail "export.credentials.externalSecret needs secretAccessKey.remoteRef.key" }}{{ end -}}
 {{- end }}
 {{- if and $e.networkPolicy.enabled (or (not $e.networkPolicy.clickhousePeers) (not $e.networkPolicy.egress)) }}{{ fail "export.networkPolicy.enabled needs clickhousePeers and egress (where ClickHouse and the object store are), or set it false: a policy with no entry would block every run" }}{{ end -}}
+{{- if and $e.lock.allowShortRetention (eq $e.lock.mode "COMPLIANCE") }}{{ fail "export.lock.allowShortRetention is a test switch and is refused together with mode COMPLIANCE: a short COMPLIANCE lock cannot be undone" }}{{ end -}}
+{{- if and $e.lock.enabled (eq $e.lock.mode "COMPLIANCE") (ne (int $e.lock.confirmRetentionDays) (int $e.lock.retentionDays)) }}{{ fail "export.lock.mode COMPLIANCE needs export.lock.confirmRetentionDays equal to export.lock.retentionDays: it cannot be undone, so the number is asked for twice" }}{{ end -}}
+{{- if and $e.lock.enabled (lt (int $e.lock.retentionDays) 30) (not $e.lock.allowShortRetention) }}{{ fail "export.lock.retentionDays is below the 30-day floor: a short retention needs export.lock.allowShortRetention (a test switch, refused with COMPLIANCE)" }}{{ end -}}
 {{- if and .Values.alerts.enabled (ge (int $e.alerting.maxAgeSeconds) (int $e.alerting.logRetentionSeconds)) }}{{ fail "export.alerting.maxAgeSeconds must be below export.alerting.logRetentionSeconds, or the stale alert would fire for ever on a healthy export" }}{{ end -}}
 {{- end -}}
 

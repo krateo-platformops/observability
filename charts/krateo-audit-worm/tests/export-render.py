@@ -75,9 +75,21 @@ for c in (produce, ship):
     check(c["image"] in declared, f"{c['image']} is declared in krateo.io/images")
 
 # the schema refuses what it should
-for bad, what in (("export.bogus=1", "an unknown key"), ("export.lock.mode=WORM", "an unknown lock mode"), ("export.lock.days=0", "zero days"),
+for bad, what in (("export.bogus=1", "an unknown key"), ("export.lock.mode=WORM", "an unknown lock mode"), ("export.lock.retentionDays=0", "zero days"),
                   ("export.s3=oops", "a string where an object belongs")):
     docs2, err = render(*ENABLED, "--set", bad)
     check(docs2 is None, f"the schema refuses {what} ({bad})")
+
+# the lock's guards are render-time refusals
+for flags, what in ((["export.lock.enabled=true", "export.lock.mode=COMPLIANCE", "export.lock.retentionDays=40"], "COMPLIANCE without the days repeated"),
+                    (["export.lock.enabled=true", "export.lock.mode=COMPLIANCE", "export.lock.retentionDays=40", "export.lock.confirmRetentionDays=41"], "COMPLIANCE with other days repeated"),
+                    (["export.lock.enabled=true", "export.lock.retentionDays=5"], "a short retention without the test switch"),
+                    (["export.lock.enabled=true", "export.lock.mode=COMPLIANCE", "export.lock.retentionDays=5", "export.lock.confirmRetentionDays=5", "export.lock.allowShortRetention=true"], "the test switch together with COMPLIANCE")):
+    docs2, err = render(*ENABLED, *sum((["--set", f] for f in flags), []))
+    check(docs2 is None, f"the render refuses {what}")
+docs2, err = render(*ENABLED, "--set", "export.lock.enabled=true", "--set", "export.lock.retentionDays=1", "--set", "export.lock.allowShortRetention=true")
+check(docs2 is not None, "a one-day GOVERNANCE lock renders with the test switch")
+docs2, err = render(*ENABLED, "--set", "export.lock.enabled=true", "--set", "export.lock.mode=COMPLIANCE", "--set", "export.lock.retentionDays=40", "--set", "export.lock.confirmRetentionDays=40")
+check(docs2 is not None, "COMPLIANCE renders when the days are repeated")
 
 sys.exit(1 if FAILS else 0)

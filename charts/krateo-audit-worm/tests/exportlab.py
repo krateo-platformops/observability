@@ -76,6 +76,23 @@ def deep_merge(a, b):
     return out
 
 
+def find_request(node):
+    """The first dict in a trace record that looks like an HTTP request (it has a method and headers); the layout of the record is the store's."""
+    if isinstance(node, dict):
+        if "method" in node and "headers" in node and isinstance(node["headers"], dict):
+            return node
+        for v in node.values():
+            r = find_request(v)
+            if r:
+                return r
+    elif isinstance(node, list):
+        for v in node:
+            r = find_request(v)
+            if r:
+                return r
+    return None
+
+
 class Result:
     def __init__(self):
         self.rc = {}
@@ -218,7 +235,7 @@ class Lab:
         env.write_text(f"AWS_ACCESS_KEY_ID={key}\nAWS_SECRET_ACCESS_KEY={secret}\nAWS_EC2_METADATA_DISABLED=true\nAWS_DEFAULT_REGION=us-east-1\n"
                        "AWS_REQUEST_CHECKSUM_CALCULATION=when_required\nAWS_RESPONSE_CHECKSUM_VALIDATION=when_required\n")
         env.chmod(0o600)
-        cmd = ["docker", "run", "--rm", "-i", "--network", self.net, "--env-file", str(env), "-v", f"{self.tmp}:/host", *mounts, S3CLI,
+        cmd = ["docker", "run", "--rm", "-i", "--network", self.net, "--env-file", str(env), "-v", f"{self.tmp}:/host", "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp", *mounts, S3CLI,
                "--endpoint-url", self.endpoint, *args]
         return sh(*cmd, check=check, input=stdin)
 
@@ -271,7 +288,50 @@ class Lab:
             out[k] = hashlib.sha256(data).hexdigest()
         return out
 
-    def download(self, bucket, prefix):
+    def versions_json(self, bucket, prefix):
+        r = self.aws("s3api", "list-object-versions", "--bucket", bucket, "--prefix", prefix, "--output", "json")
+        return json.loads(r.stdout or "{}") or {}
+
+    def list_versions(self, bucket, prefix):
+        """key -> [(versionId, sha256 hex)] of every version under the prefix (each read through the store)."""
+        out = {}
+        for v in self.versions_json(bucket, prefix).get("Versions", []):
+            self.aws("s3api", "get-object", "--bucket", bucket, "--key", v["Key"], "--version-id", v["VersionId"], "/host/ver.bin")
+            out.setdefault(v["Key"], []).append((v["VersionId"], hashlib.sha256((self.tmp / "ver.bin").read_bytes()).hexdigest()))
+        return out
+
+    def trace_start(self):
+        """Records every request the store sees (method, query, headers) until trace_stop: what the exporter really sent."""
+        self.mc("alias", "set", "l", self.endpoint, self.root_key, self.root_secret, check=False)
+        self.trace_name = f"ax-trace-{uuid.uuid4().hex[:6]}"
+        self.created.append(("container", self.trace_name))
+        sh("docker", "run", "-d", "--name", self.trace_name, "--network", self.net, "-v", f"{self.tmp}/mc:/mc", "-e", "MC_CONFIG_DIR=/mc", MC, "admin", "trace", "l", "--call", "s3", "--verbose", "--json")
+        time.sleep(4)
+
+    def trace_stop(self):
+        time.sleep(3)
+        out = sh("docker", "logs", self.trace_name, check=False)
+        sh("docker", "rm", "-f", self.trace_name, check=False)
+        res = dict(puts=0, lock_headers=0, retention_calls=0)
+        for line in (out.stdout + out.stderr).splitlines():
+            try:
+                t = json.loads(line)
+            except ValueError:
+                continue
+            req = find_request(t)
+            if not req:
+                continue
+            method, query = req.get("method", ""), (req.get("rawQuery") or req.get("query") or "")
+            heads = {k.lower(): v for k, v in (req.get("headers") or {}).items()}
+            if method == "PUT" and not query and "x-amz-copy-source" not in heads and (req.get("path") or "").count("/") >= 2:
+                res["puts"] += 1
+            if any(k.startswith("x-amz-object-lock") for k in heads):
+                res["lock_headers"] += 1
+            if "retention" in query.lower():
+                res["retention_calls"] += 1
+        return res
+
+    def download(self, bucket, prefix, versions=False):
         """The day directories under prefix, downloaded to dl/<YYYY-MM-DD>/. Returns the sorted list of paths."""
         dl = self.tmp / "dl"
         sh("docker", "run", "--rm", "-v", f"{self.tmp}:/host", "--entrypoint", "rm", CLIENT, "-rf", "/host/dl", check=False)
@@ -279,6 +339,17 @@ class Lab:
         dl.chmod(0o777)
         self.aws("s3", "cp", f"s3://{bucket}/{prefix}/", "/host/dl/raw/", "--recursive")
         raw = dl / "raw"
+        if versions:
+            vs = self.versions_json(bucket, prefix)
+            latest = {v["Key"]: v["VersionId"] for v in vs.get("Versions", []) if v.get("IsLatest")}
+            for v in vs.get("Versions", []):
+                if v.get("IsLatest"):
+                    continue
+                rest = v["Key"][len(prefix):].lstrip("/")
+                target = raw / f"{rest}.v-{v['VersionId']}"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                self.aws("s3api", "get-object", "--bucket", bucket, "--key", v["Key"], "--version-id", v["VersionId"], f"/host/dl/raw/{rest}.v-{v['VersionId']}")
+            del latest
         days = []
         for p in sorted(raw.glob("*/*/*")):
             target = dl / f"{p.parts[-3]}-{p.parts[-2]}-{p.parts[-1]}"
@@ -306,7 +377,7 @@ class Lab:
         """A mutation hook: a function from script text to script text, applied to that script of the rendered ConfigMap."""
         return self.mutate.get(name, lambda t: t)(body)
 
-    def run_export(self, values, key=None, secret=None, work="work", memory=None, on_start=None, container_names=None, user_pw=None):
+    def run_export(self, values, key=None, secret=None, work="work", memory=None, on_start=None, container_names=None, user_pw=None, env_patch=None):
         """Run the export CronJob of the render as two containers at once. Returns a Result. on_start(names) is called with the two
         container names right after they start (watchers run in threads of their own)."""
         self.runs += 1
@@ -338,6 +409,8 @@ class Lab:
             for e in c["env"]:
                 v = e["value"] if "value" in e else secrets_by[(e["valueFrom"]["secretKeyRef"]["name"], e["valueFrom"]["secretKeyRef"]["key"])]
                 lines.append(f"{e['name']}={v}")
+            for k, v in (env_patch or {}).items():
+                lines = [x for x in lines if not x.startswith(k + "=")] + [f"{k}={v}"] if any(x.startswith(k + "=") for x in lines) else lines
             envf = self.tmp / f"{work}-{c['name']}.env"
             envf.write_text("\n".join(lines) + "\n")
             envf.chmod(0o600)

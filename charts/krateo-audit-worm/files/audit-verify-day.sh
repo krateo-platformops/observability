@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
 # Checks downloaded days of the audit export against the hash chain, with no database and no cluster.
 #
-#   audit-verify-day.sh [--sample N] DAYDIR [DAYDIR ...]
+#   audit-verify-day.sh [--sample N] [--retention-days N] [--now EPOCH_SECONDS] DAYDIR [DAYDIR ...]
 #
 # DAYDIR is a directory with the files of one UTC day (manifest.json, seals.jsonl, rows-0001.jsonl.gz, ...), as
 # downloaded from <prefix>/<YYYY>/<MM>/<DD>/. Several directories are checked in the order given, and the links between
 # consecutive days too (a missing day shows as `missing_day`).
+#
+# --retention-days N  the retention the export was configured with. Days older than the oldest directory given whose retention has passed
+#             are `expired` (the bucket's lifecycle removes them, which is correct), not `missing_day`, and the chain is then verified
+#             from the oldest directory given ("chain verified from <day>"). Without it, a missing earlier day is only noted.
+#             Lock records (lock-*.json) are checked against it too. --now is for tests: the clock to use.
+# Files beside the manifest's own list that are allowed: lock-<UTC time>.json (one per application of a lock) and other VERSIONS of a listed
+# file, downloaded as <name>.v-<versionId>: identical versions are fine, a version that differs is `version_differs`.
 #
 # Needs bash 4 or later, jq, sha256sum and gzip (zstd for .zst parts), and the usual wc, base64 and date. Nothing else.
 # --sample N  hashes the pre-image of every Nth row (default 1: every row; 0: none, which checks everything else only).
@@ -13,17 +20,27 @@
 #             the other checks read the files once.
 #
 # Prints one line per problem, each starting with its class
-#   manifest  file  seal  segment  row  count  chain_link  missing_day
+#   manifest  file  seal  segment  row  count  lock  chain_link  missing_day  version_differs
+# (`info` and `expired` lines are not problems.)
 # and ends with `ok ...` (exit 0) or `FAILED ...` (exit 1). Exit 2: a tool is missing or the arguments are wrong.
 export LC_ALL=C
 set -u
 
-SAMPLE=1
-case "${1:-}" in
-  --sample) SAMPLE="${2:-}"; shift 2 2>/dev/null || { echo "usage: $0 [--sample N] DAYDIR..." >&2; exit 2; } ;;
-esac
+SAMPLE=1 RETENTION="" NOW=""
+USAGE="usage: $0 [--sample N] [--retention-days N] [--now EPOCH] DAYDIR..."
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --sample) SAMPLE="${2:-}"; shift 2 2>/dev/null || { echo "$USAGE" >&2; exit 2; } ;;
+    --retention-days) RETENTION="${2:-}"; shift 2 2>/dev/null || { echo "$USAGE" >&2; exit 2; } ;;
+    --now) NOW="${2:-}"; shift 2 2>/dev/null || { echo "$USAGE" >&2; exit 2; } ;;
+    *) break ;;
+  esac
+done
 case "$SAMPLE" in '' | *[!0-9]*) echo "--sample takes a number" >&2; exit 2 ;; esac
-[ "$#" -ge 1 ] || { echo "usage: $0 [--sample N] DAYDIR..." >&2; exit 2; }
+case "$RETENTION" in *[!0-9]*) echo "--retention-days takes a number" >&2; exit 2 ;; esac
+case "$NOW" in *[!0-9]*) echo "--now takes seconds since the epoch" >&2; exit 2 ;; esac
+[ -n "$NOW" ] || NOW=$(date -u +%s)
+[ "$#" -ge 1 ] || { echo "$USAGE" >&2; exit 2; }
 for t in jq sha256sum gzip wc base64; do
   command -v "$t" >/dev/null 2>&1 || { echo "missing tool: $t" >&2; exit 2; }
 done
@@ -53,7 +70,7 @@ decompress() {
 }
 GENESIS=$(sha_text krateo-audit-genesis)
 
-PREV_DAY="" PREV_START="" PREV_OUT="" PREV_MANIFEST_SHA=""
+PREV_DAY="" PREV_START="" PREV_OUT="" PREV_MANIFEST_SHA="" FIRST_GIVEN="" FIRST_GIVEN_FIRSTDAY=""
 
 verify_day() {
   local d="$1" m="$1/manifest.json" label="$1"
@@ -65,10 +82,10 @@ verify_day() {
     bad manifest "$label" "manifest.json is not valid JSON"
     return
   fi
-  local schema day kind first_day seal_count first_seq last_seq chain_in chain_out row_count start_ns end_ns prev_day_day prev_day_out prev_day_sha
-  IFS=$'\t' read -r schema day kind first_day seal_count first_seq last_seq chain_in chain_out row_count start_ns end_ns prev_day_day prev_day_out prev_day_sha < <(
+  local schema day kind first_day seal_count first_seq last_seq chain_in chain_out row_count start_ns end_ns covers ev_min ev_max prev_day_day prev_day_out prev_day_sha
+  IFS=$'\t' read -r schema day kind first_day seal_count first_seq last_seq chain_in chain_out row_count start_ns end_ns covers ev_min ev_max prev_day_day prev_day_out prev_day_sha < <(
     jq -r '[.schema, .day, .kind, (.first_day // false), .seal_count, (.first_seal_seq // "null"), (.last_seal_seq // "null"),
-            .chain_in, .chain_out, .row_count, .day_start_ns, .day_end_ns,
+            .chain_in, .chain_out, .row_count, .day_start_ns, .day_end_ns, (.covers_until_ns // "absent"), (.event_time_min_ns // "null"), (.event_time_max_ns // "null"),
             (.previous_day.day // "none"), (.previous_day.chain_out // "none"), (.previous_day.manifest_sha256 // "none")] | map(tostring) | @tsv' "$m") || true
   label="$day"
   if [ "$schema" != "krateo-audit-export/v1" ]; then bad manifest "$label" "unknown schema '$schema'"; return; fi
@@ -82,8 +99,17 @@ verify_day() {
   local want
   want=$(date -u -d "${day} 00:00:00 UTC" +%s 2>/dev/null || date -u -j -f '%Y-%m-%d %H:%M:%S' "${day} 00:00:00" +%s 2>/dev/null || true)
   if [ -n "$want" ] && [ "${want}000000000" != "$start_ns" ]; then bad manifest "$label" "day_start_ns does not belong to day $day"; fi
+  if ! [[ "$covers" =~ ^[0-9]+$ ]]; then bad manifest "$label" "covers_until_ns is missing or not a number"; covers=$end_ns
+  elif [ "$covers" -lt "$end_ns" ] || [ $((covers % NS_DAY)) -ne 0 ]; then bad manifest "$label" "covers_until_ns is not a UTC midnight at or after the day's end"; fi
+  if [ "$row_count" = 0 ]; then
+    { [ "$ev_min" = null ] && [ "$ev_max" = null ]; } || bad manifest "$label" "a day without rows has event times"
+  else
+    if ! [[ "$ev_min" =~ ^-?[0-9]+$ && "$ev_max" =~ ^-?[0-9]+$ ]]; then bad manifest "$label" "a day with rows has no event_time_min_ns/event_time_max_ns"
+    elif [ "$ev_min" -gt "$ev_max" ]; then bad manifest "$label" "event_time_min_ns is after event_time_max_ns"; fi
+  fi
   local expect_dir="${d%/}"; expect_dir="${expect_dir##*/}"
   DAYS=$((DAYS + 1))
+  if [ -z "$FIRST_GIVEN" ]; then FIRST_GIVEN=$day; FIRST_GIVEN_FIRSTDAY=$first_day; fi
 
   # 1. files: listed ones exist with their size and sha256; nothing unlisted
   declare -A listed=()
@@ -99,12 +125,23 @@ verify_day() {
     [ "$got_sha" = "$sha" ] || bad file "$label" "$name has sha256 $got_sha, the manifest says $sha"
   done < <(jq -r '.files[]? | [.name, .bytes, .sha256] | map(tostring) | @tsv' "$m")
   local f
+  local locks=() base
   for f in "$d"/*; do
     [ -e "$f" ] || continue
     f="${f##*/}"
     [ "$f" = manifest.json ] && continue
+    if [[ "$f" =~ ^lock-[0-9]{8}T[0-9]{6}Z\.json$ ]]; then locks+=("$f"); continue; fi
+    if [[ "$f" =~ ^(.+)\.v-[A-Za-z0-9._~-]+$ ]]; then
+      # another VERSION of a file: it must be the same bytes as the file it is a version of
+      base="${BASH_REMATCH[1]}"
+      if [ -f "$d/$base" ] && { [ "$base" = manifest.json ] || [ -n "${listed[$base]:-}" ]; }; then
+        [ "$(sha_file "$d/$f")" = "$(sha_file "$d/$base")" ] || bad version_differs "$label" "$f is another version of $base with different content"
+        continue
+      fi
+    fi
     [ -n "${listed[$f]:-}" ] || bad file "$label" "$f is in the directory and not in the manifest"
   done
+  check_locks "$d" "$label" "$covers" "${locks[@]}"
 
   if [ "$kind" = no_window ]; then
     [ "$seal_count" = 0 ] || bad count "$label" "a no_window day has seal_count $seal_count"
@@ -152,6 +189,9 @@ verify_day() {
   [ "$prev_hash" = "$chain_out" ] || bad chain_link "$label" "the last seal's seal_hash is not the manifest's chain_out"
   [ "$sum_rows" = "$row_count" ] || bad count "$label" "the seals hold $sum_rows rows, the manifest says $row_count"
   unset first_seq_seen
+  local want_cov=$(((${prev_end:-0} + NS_DAY - 1) / NS_DAY * NS_DAY))
+  [ "$want_cov" -ge "$end_ns" ] || want_cov=$end_ns
+  [ "$covers" = "$want_cov" ] || bad manifest "$label" "covers_until_ns $covers is not the end of the UTC day holding the last window ($want_cov)"
   if [ "$first_seq" = 1 ] && [ "$first_day" != true ]; then bad manifest "$label" "it starts at seal 1 and does not say first_day"; fi
   if [ "$first_seq" != 1 ] && [ "$first_day" = true ]; then bad manifest "$label" "it says first_day and does not start at seal 1"; fi
 
@@ -216,6 +256,33 @@ verify_day() {
   chain_across "$d" "$day" "$start_ns" "$chain_in" "$chain_out" "$prev_day_day" "$prev_day_out" "$prev_day_sha"
 }
 
+# check_locks DIR LABEL COVERS FILES...: the lock records of a day. They document what was asked and when; the store's own answer
+# (get-object-retention with the reader's key) stays the authority. The manifest holds no time (so a rerun is byte-identical), so when the
+# day was WRITTEN is the store's LastModified of its objects, not something in these files.
+check_locks() {
+  local d="$1" label="$2" cov="$3" f n=0 first_at="" last_until="" msha
+  shift 3
+  msha=$(sha_file "$d/manifest.json")
+  for f in "$@"; do
+    if ! jq -e '.schema == "krateo-audit-export-lock/v1"' "$d/$f" >/dev/null 2>&1; then bad lock "$label" "$f is not a lock record of this export"; continue; fi
+    local rday mode until_ns rcov rdays at ms
+    IFS=$'\t' read -r rday mode until_ns rcov rdays at ms < <(jq -r '[.day, .mode, .retain_until_ns, .covers_until_ns, .retention_days, .applied_at, .manifest_sha256] | map(tostring) | @tsv' "$d/$f")
+    [ "$rday" = "$label" ] || bad lock "$label" "$f is for day $rday"
+    [[ "$rdays" =~ ^[0-9]+$ ]] || bad lock "$label" "$f: retention_days is not a number"
+    case "$mode" in COMPLIANCE | GOVERNANCE) ;; *) bad lock "$label" "$f: mode '$mode' is neither COMPLIANCE nor GOVERNANCE" ;; esac
+    [ "$ms" = "$msha" ] || bad lock "$label" "$f: manifest_sha256 is not the sha256 of this day's manifest.json"
+    if ! [[ "$until_ns" =~ ^[0-9]+$ && "$rcov" =~ ^[0-9]+$ ]]; then bad lock "$label" "$f: retain_until_ns or covers_until_ns is not a number"; continue; fi
+    [ "$rcov" = "$cov" ] || bad lock "$label" "$f: covers_until_ns is not the manifest's"
+    if [ "$until_ns" -le "$cov" ]; then bad lock "$label" "$f: the retain-until is not after the covered instant"
+    elif [ -n "$RETENTION" ] && [ "$until_ns" -lt $((cov + (RETENTION - 1) * NS_DAY)) ]; then bad lock "$label" "$f: the retention is shorter than the configured $RETENTION days"; fi
+    n=$((n + 1))
+    if [ -z "$first_at" ] || [[ "$at" < "$first_at" ]]; then first_at=$at; fi
+    if [ -z "$last_until" ] || [ "$until_ns" -gt "$last_until" ]; then last_until=$until_ns; fi
+  done
+  if [ "$n" = 0 ]; then echo "info $label: no lock record: never locked by this export"
+  else echo "info $label: locked since $first_at, retained until ns $last_until ($n record(s)); written-at is the store's LastModified, not in the files"; fi
+}
+
 # chain_across DIR DAY START_NS CHAIN_IN CHAIN_OUT PREV_DAY PREV_OUT PREV_MANIFEST_SHA: the link to the directory checked before
 chain_across() {
   local d="$1" day="$2" start="$3" cin="$4" cout="$5" pday="$6" pout="$7" psha="$8"
@@ -233,7 +300,15 @@ chain_across() {
       [ "$psha" = "$PREV_MANIFEST_SHA" ] || bad chain_link "$day" "previous_day.manifest_sha256 is not the sha256 of $PREV_DAY's manifest.json"
     fi
   elif [ "$pday" != none ]; then
-    echo "note $day: the day before ($pday, chain_out $pout) was not given, so the link to it is not checked"
+    if [ -n "$RETENTION" ]; then
+      if [ "$start" -ge 0 ] && [ $((start / 1000000000 + RETENTION * 86400)) -le "$NOW" ]; then
+        echo "expired $pday: older than $RETENTION days, removed by policy, not missing; chain verified from $day"
+      else
+        bad missing_day "$pday" "the day before $day is not here and its retention of $RETENTION days has not passed"
+      fi
+    else
+      echo "note $day: the day before ($pday, chain_out $pout) was not given, so the link to it is not checked"
+    fi
   fi
   PREV_DAY=$day; PREV_START=$start; PREV_OUT=$cout
   PREV_MANIFEST_SHA=$(sha_file "$d/manifest.json")
@@ -245,6 +320,9 @@ for dir in "$@"; do
 done
 
 if [ "$PROBLEMS" = 0 ]; then
+  if [ -n "$FIRST_GIVEN" ]; then
+    if [ "$FIRST_GIVEN_FIRSTDAY" = true ]; then echo "chain verified from genesis (day $FIRST_GIVEN)"; else echo "chain verified from $FIRST_GIVEN"; fi
+  fi
   echo "ok: $DAYS day(s), $TOTAL_ROWS rows"
   exit 0
 fi
