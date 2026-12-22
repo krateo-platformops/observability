@@ -42,20 +42,36 @@ data:
     }
     AWS() { aws --endpoint-url "$S3_ENDPOINT" "$@"; }
 
+    # AWSR: AWS with up to three attempts and growing pauses, for the reads of the plan and the write of metadata.json: a store hiccup
+    # must not throw away a backup that took hours. Never retried: a refusal (AccessDenied and the like) and a key that is not there, which
+    # are final answers. Every failed attempt is logged with its error, and counted in $W/store_retries (the run line's store_retries).
+    # Standard output comes through only from the attempt that succeeded; standard error of the last attempt stays in $W/aws.err.
+    AWSR() {
+      local i=1 rc pause="${STORE_RETRY_PAUSE:-2}"
+      while :; do
+        AWS "$@" >"$W/awsr.out" 2>"$W/aws.err"; rc=$?
+        if [ "$rc" -eq 0 ]; then cat "$W/awsr.out"; return 0; fi
+        if [ "$i" -ge 3 ] || grep -Eq 'AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|Forbidden|403|NoSuchKey|NoSuchBucket|Not Found|404' "$W/aws.err" 2>/dev/null; then return "$rc"; fi
+        log "store: attempt $i of 3 failed (exit $rc): $(head -c 300 "$W/aws.err" | tr '\n' ' '); trying again in ${pause}s"
+        echo x >> "$W/store_retries"
+        sleep "$pause"; pause=$((pause * 3)); i=$((i + 1))
+      done
+    }
+
     # list_dirs <prefix ending in /> -> the names one level below it, sorted. Returns 1 when the store does not answer.
     list_dirs() {
       local out
-      out=$(AWS s3api list-objects-v2 --bucket "$S3_BUCKET" --prefix "$1" --delimiter / --output json --query 'CommonPrefixes[].Prefix' 2>"$W/aws.err") || return 1
+      out=$(AWSR s3api list-objects-v2 --bucket "$S3_BUCKET" --prefix "$1" --delimiter / --output json --query 'CommonPrefixes[].Prefix') || return 1
       printf '%s\n' "$out" | jq -r '.[]? | rtrimstr("/") | split("/") | last' | sort
     }
     # have_key <key> -> 0 present, 1 absent, 2 the store did not answer.
     have_key() {
       local n
-      n=$(AWS s3api list-objects-v2 --bucket "$S3_BUCKET" --prefix "$1" --max-keys 1 --query 'length(Contents || `[]`)' --output text 2>"$W/aws.err") || return 2
+      n=$(AWSR s3api list-objects-v2 --bucket "$S3_BUCKET" --prefix "$1" --max-keys 1 --query 'length(Contents || `[]`)' --output text) || return 2
       [ "$n" -ge 1 ] 2>/dev/null && return 0
       return 1
     }
-    get_key() { AWS s3 cp "s3://$S3_BUCKET/$1" - 2>"$W/aws.err"; }
+    get_key() { AWSR s3 cp "s3://$S3_BUCKET/$1" -; }
     # store_reason: why the last store call failed, as a closed word.
     store_reason() {
       if grep -Eq 'AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|Forbidden|403' "$W/aws.err" 2>/dev/null; then echo store_credentials; else echo store_unreachable; fi
@@ -241,7 +257,8 @@ data:
     count_all "$W/rows.after"
     # table, engine, row ttl, plain before and after, final before and after, day count before and after, why a count is missing
     paste "$W/tables.txt" "$W/rows.before" "$W/rows.after" | awk -F'\t' 'BEGIN {OFS="\t"} {w = ($8 != "") ? $8 : $13; print $1, $2, $3, $5, $10, $6, $11, $7, $12, w}' > "$W/rows.tsv"
-    rows=$(awk -F'\t' '{s+=$2} END {print s+0}' "$W/rows.after")
+    # printf, not print: mawk prints a sum above 2^31 as 2.14748e+09
+    rows=$(awk -F'\t' '{s+=$2} END {printf "%.0f\n", s}' "$W/rows.after")
     put RESULT success "$W/result.env"; put BYTES "${bytes:-0}" "$W/result.env"; put ROWS "$rows" "$W/result.env"
     put BACKUP_END_EPOCH "$ended" "$W/result.env"
 
@@ -302,6 +319,8 @@ data:
     }
 
     if [ "$RESULT" = "success" ]; then
+      # Fresh files: whatever an earlier step left in them must not end up in this step's detail.
+      : > "$W/jq.err"; : > "$W/aws.err"; rm -f "$W/metadata.json"
       tables=$(jq -Rn --arg day "${DAY:-}" '
         def n($x): if $x == "-" or $x == "" then null else ($x | tonumber) end;
         [inputs | split("\t") | . as $f
@@ -314,8 +333,9 @@ data:
              rows_final_before: (if $merging then $fb else null end), rows_final_after: (if $merging then $fa else null end),
              final_exact: (if $merging and $fb != null and $fa != null then ($fb == $fa and ($ttl | not)) else null end),
              note: (if ($f[9] // "") == "" then null else $f[9] end)
-           } + (if $db != null or $da != null then {day: $day, rows_day_before: $db, rows_day_after: $da, day_comparable: (if $db != null and $da != null then ($db == $da) else null end)} else {} end))}] | from_entries' < "$W/rows.tsv" 2>"$W/jq.err")
-      jq -n --arg set "$SET_NAME" --arg chain "$CHAIN" --arg id "$BACKUP_ID" --arg kind "$KIND" --arg base "$BASE_ID" \
+           } + (if $db != null or $da != null then {day: $day, rows_day_before: $db, rows_day_after: $da, day_comparable: (if $db != null and $da != null then ($db == $da) else null end)} else {} end))}] | from_entries' < "$W/rows.tsv" 2>"$W/jq.err") || tables=""
+      [ -n "$tables" ] && \
+        jq -n --arg set "$SET_NAME" --arg chain "$CHAIN" --arg id "$BACKUP_ID" --arg kind "$KIND" --arg base "$BASE_ID" \
         --arg st "$(iso "$BACKUP_START_EPOCH")" --arg en "$(iso "$BACKUP_END_EPOCH")" --arg ver "$CH_VERSION" \
         --argjson bytes "${BYTES:-0}" --argjson rows "${ROWS:-0}" --argjson tables "$tables" \
         '{set: $set, chain: $chain, id: $id, kind: $kind, base: (if $base == "" then null else $base end),
@@ -330,11 +350,13 @@ data:
             rows_final: "null for an engine where FINAL means nothing, or when the count was skipped or failed (note says which). It is skipped above finalCountMaxRows rows.",
             day: "optional, set by dayColumns (a time column of the table): the UTC day before the last complete one (rows can still arrive for yesterday), with count() (FINAL for a merging engine) of the rows of that day before and after the backup. day_comparable is true when the two are equal; false means rows arrived during this backup, so the day count is not comparable for this run (never a failure).",
           },
-          tables: $tables}' > "$W/metadata.json" 2>"$W/aws.err" && \
-        AWS s3api put-object --bucket "$S3_BUCKET" --key "$SETP/$CHAIN/$BACKUP_ID/metadata.json" --body "$W/metadata.json" --content-type application/json >/dev/null 2>"$W/aws.err" \
+          tables: $tables}' > "$W/metadata.json" 2>>"$W/jq.err" && \
+        AWSR s3api put-object --bucket "$S3_BUCKET" --key "$SETP/$CHAIN/$BACKUP_ID/metadata.json" --body "$W/metadata.json" --content-type application/json >/dev/null \
         || { RESULT=failed; REASON=metadata_failed
-             # Say which step failed: building the file (jq) or writing it (the store), and what the program said.
-             { if [ -s "$W/metadata.json" ]; then echo "writing metadata.json to the store failed:"; else echo "building metadata.json failed (jq):"; fi; cat "$W/aws.err" "$W/jq.err" 2>/dev/null; } > "$W/detail.txt"; }
+             # Say which step failed and what that program said (the two files were emptied above, so nothing here is from an earlier step).
+             if [ -z "$tables" ]; then { echo "building the table list for metadata.json failed (jq):"; cat "$W/jq.err"; } > "$W/detail.txt"
+             elif [ ! -s "$W/metadata.json" ]; then { echo "building metadata.json failed (jq):"; cat "$W/jq.err"; } > "$W/detail.txt"
+             else { echo "writing metadata.json to the store failed:"; cat "$W/aws.err"; } > "$W/detail.txt"; fi; }
     fi
 
     if [ "$RESULT" = "failed" ] && [ -n "${BACKUP_ID:-}" ] && [ -z "${STAGE_FAIL:-}" ]; then
@@ -395,5 +417,6 @@ data:
     jq -nc --arg set "$SET_NAME" --arg result "$RESULT" --arg reason "$([ "$RESULT" = success ] && echo '' || echo "$REASON")" \
       --arg kind "${KIND:-}" --arg id "${BACKUP_ID:-}" --argjson rows "$([ "$RESULT" = success ] && echo "${ROWS:-0}" || echo 0)" \
       --argjson bytes "$([ "$RESULT" = success ] && echo "${BYTES:-0}" || echo 0)" --argjson d "$(( end - START_EPOCH ))" \
-      '{event: "krateo.backup.run", set: $set, result: $result, reason: $reason, kind: $kind, backup_id: $id, rows: $rows, bytes: $bytes, duration_seconds: $d}'
+      --argjson retries "$({ cat "$W/store_retries" 2>/dev/null || true; } | wc -l | tr -d ' ')" \
+      '{event: "krateo.backup.run", set: $set, result: $result, reason: $reason, kind: $kind, backup_id: $id, rows: $rows, bytes: $bytes, duration_seconds: $d, store_retries: $retries}'
     [ "$RESULT" = "success" ]

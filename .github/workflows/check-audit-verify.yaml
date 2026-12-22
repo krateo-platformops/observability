@@ -22,6 +22,7 @@
 #   store-backup-stage     the backup time limit against an unreachable store, one server behind a name that answers with two
 #   store-backup-replicated  a DatabaseReplicated database: backup, incremental, restore into a standalone server with a read-only store key
 #   store-backup-secrets   no secret in any log, argument, query log or object, with a positive control per sink
+#   store-backup-retry     the store retry (visible, bounded, never on a refusal) and totals above 2^31
 #   store-backup-profile   the platform's backup-user profile (6 h limit, 2 GiB, 4 threads), two sets at once, and a profile timeout
 #   store-backup-alerts    both Alerts' where, run in ClickHouse, including a set that never succeeded
 
@@ -291,3 +292,22 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Two sets at once under the backup profile, and its time limit
         run: python3 charts/krateo-store-backup/tests/backup-profile-docker.py
+
+  store-backup-retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: The store retry, and totals above 2^31
+        run: python3 charts/krateo-store-backup/tests/backup-retry-docker.py

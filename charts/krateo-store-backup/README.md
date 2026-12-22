@@ -173,11 +173,20 @@ this run, which is recorded and never a failure. A table without a `dayColumns` 
 One JSON line on stdout per run, which the node collector ships to `otel_logs`:
 
 ```json
-{"event":"krateo.backup.run","set":"audit","result":"success","reason":"","kind":"incremental","backup_id":"...","rows":1750,"bytes":123456,"duration_seconds":14}
+{"event":"krateo.backup.run","set":"audit","result":"success","reason":"","kind":"incremental","backup_id":"...","rows":1750,"bytes":123456,"duration_seconds":14,"store_retries":0}
 ```
 
 `result` is `success` or `failed`. `reason` is empty on success and on failure one of `store_unreachable`,
-`store_credentials`, `clickhouse_unreachable`, `backup_failed`, `backup_timeout`, `query_limit`, `metadata_failed`. `rows` and `bytes` are 0 on a failure.
+`store_credentials`, `clickhouse_unreachable`, `backup_failed`, `backup_timeout`, `query_limit`, `metadata_failed`. `rows` and `bytes` are 0 on a failure. `store_retries` is how many times a store call was repeated (see below); it is 0 on a healthy run.
+
+## Store retries
+
+The plan stage's reads of the store and the write of `metadata.json` are tried up to three times, with pauses of 2 s and then 6 s: one
+hiccup of the store must not throw away a backup that took hours. A refusal (`AccessDenied`, an invalid key, a bad signature) and a key that is not
+there are final answers and are never repeated. Every failed attempt is logged with its error (`store: attempt 1 of 3 failed (exit 255): ...`),
+and the run line's `store_retries` counts them, so a store that needs its retries is visible in the log and can be alerted on. When
+every attempt fails the reason is the same as without a retry (`store_unreachable`, or `metadata_failed` for the put). The ClickHouse
+calls and the prune are not retried. `tests/backup-retry-docker.py` fails the calls of a shimmed client; in every other suite a run that needed a retry fails the suite.
 
 ## Time limit
 

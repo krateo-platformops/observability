@@ -266,7 +266,7 @@ class Lab:
             v[k] = val
         return v
 
-    def run(self, docs, set_name, key=None, secret=None, ch_pw=None, env_extra=None, watch=None, shims=None, stage_env=None):
+    def run(self, docs, set_name, key=None, secret=None, ch_pw=None, env_extra=None, watch=None, shims=None, stage_env=None, allow_retries=False):
         """Run one CronJob of the render as three containers. Returns (exit code of the last, the three outputs, the run line or None).
         watch(stage, container name, process) is called while a stage runs. shims: a directory of wrapper scripts put first on PATH
         (the secrets test records every argument vector of clickhouse-client and aws with them)."""
@@ -299,6 +299,8 @@ class Lab:
                     ref = e["valueFrom"]["secretKeyRef"]
                     v = secrets_by[ref["name"]][ref["key"]]
                 lines.append(f"{e['name']}={v}")
+            # short pauses between the chart's store attempts, so a retrying run does not slow a suite
+            lines.append("STORE_RETRY_PAUSE=1")
             for k, v in {**(env_extra or {}), **((stage_env or {}).get(c["name"]) or {})}.items():
                 lines.append(f"{k}={v}")
             if shims:
@@ -325,6 +327,14 @@ class Lab:
             if ln.startswith('{"event":"krateo.backup.run"'):
                 line = json.loads(ln)
         self.last_work = work
+        if line and line.get("store_retries", 0) > 0 and not allow_retries:
+            # A run that needed the chart's store retry is a defect to be explained, even though it succeeded: fail the suite, with the evidence.
+            print(f"DIAG  set {set_name}: store_retries={line['store_retries']}: {line}", flush=True)
+            for n, code, o in outs:
+                print(f"DIAG  stage {n} exit {code}: {o[-2500:]!r}", flush=True)
+            if self.store:
+                print("DIAG  store log:", sh("docker", "logs", "--tail", "60", self.s3, check=False).stderr[-3000:], flush=True)
+            raise RuntimeError(f"set {set_name}: the run needed {line['store_retries']} store retries on a store that was not made to fail")
         if line and line.get("result") == "failed" and line.get("reason") in ("store_unreachable", "clickhouse_unreachable", "metadata_failed", "store_credentials"):
             # A run that could not reach a server is a defect until its cause is known: keep every stage's output and the store's log.
             print(f"DIAG  set {set_name}: {line}", flush=True)

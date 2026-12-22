@@ -74,7 +74,7 @@ try:
     # 1. the first run is a full backup
     rc, outs, line = L.run(docs, "audit")
     ok(rc == 0 and line and line["result"] == "success", "run 1 succeeds", outs[-1][2][-500:] + str(outs))
-    ok(set(line) == {"event", "set", "result", "reason", "kind", "backup_id", "rows", "bytes", "duration_seconds"}
+    ok(set(line) == {"event", "set", "result", "reason", "kind", "backup_id", "rows", "bytes", "duration_seconds", "store_retries"}
        and line["kind"] == "full" and line["set"] == "audit" and line["reason"] == "" and line["bytes"] > 0,
        "the run line has exactly the documented fields", line)
     full_id = line["backup_id"]
