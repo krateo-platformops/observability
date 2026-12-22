@@ -370,6 +370,64 @@ into an empty target (`RESTORE DATABASE appdb`).
   scratch database only the tables a check needs, or `DROP VIEW` such views before anything writes to it.
 - A dictionary restores with its database and answers (measured); one with a `SOURCE` that names a live table reads the live table.
 
+## The whole cluster is gone
+
+A platform is installed fresh. It creates its own tables, empty (the collector's exporter makes `krateo_audit` with its TTL;
+`krateo-audit-worm` makes the WORM table, its view and the seal table; the platform makes `showback`), and the backup of the old cluster has to
+come back **into** them. Everything below was run by `tests/backup-restore-fresh-docker.py` against real servers: the real `seal.sh` and
+`verify.sh` of `charts/krateo-audit-worm`, this chart's own backup runs, MinIO, and a server with an embedded Keeper whose `platdb` database is
+Replicated (`default` on the platform) and whose `showback` is its own database. The `kubectl` lines are the exception: the suite has no cluster.
+
+**What the restore needs.** The platform's ClickHouse **admin** (the `backup` user cannot INSERT, CREATE or TRUNCATE) and the **reader** store key.
+Commands below use `ch() { kubectl -n krateo-system exec -i "$POD" -- clickhouse-client --user admin --password "$ADMIN_PASSWORD" "$@"; }`
+and the audit tables of the example set (`default.krateo_audit`, `_seal`, `_worm`, `_checkpoint`; write `platdb` for `default` on a test).
+
+1. **Choose the backups and write their URLs down.** The newest chain of a set is the greatest id under `<prefix>/<set>/`, its newest backup the
+   greatest id with a `metadata.json`. `AUDIT=<endpoint>/<bucket>/<prefix>/audit/<chain>/<backup>`, `BILLING=<endpoint>/<bucket>/<prefix>/billing/<chain>/<backup>`,
+   and `SRC="'<reader key>', '<reader secret>'"`. Fresh platform, **before anything else is done to it.**
+2. **Suspend what writes or reads these tables**, so that nothing seals, verifies, exports or backs up while the data is half back:
+   `kubectl -n krateo-system get cronjob -l app.kubernetes.io/component=audit-worm -o name | xargs -I{} kubectl -n krateo-system patch {} -p '{"spec":{"suspend":true}}'`
+   (the seal and the verify jobs), the same for `-l krateo.io/backup-set` (this chart's sets, so that no backup runs of the half-restored tables),
+   the evidence export if it is switched on, and showback's writers (`krateo-llm-usage-writer` and the other jobs that insert into `showback`). The
+   collectors may keep writing `krateo_audit`: their rows are kept (step 5 adds, it never replaces).
+3. **Note the platform's first audit row, and stop the merges.** `ch -q "SELECT if(count() = 0, now64(9), min(ingested_at)) FROM default.krateo_audit_worm"` is the platform's start (call it `FIRST`): the
+   time of the platform's first audit row. The guard `ch -q "SELECT count() FROM default.krateo_audit_worm WHERE ingested_at < toDateTime64('<FIRST>', 9)"` must
+   print **0**; anything else means rows of the old cluster are already back, and the recipe stops here (a second run doubles them, see below). Then, for each of
+   the four tables, `SYSTEM STOP MERGES default.<table>`, and `SYSTEM STOP TTL MERGES default.krateo_audit`: with the TTL running, the first merge after the rows arrive
+   removes every row older than the table's TTL, and the restored count is short by those rows.
+4. **Remove the fresh platform's seals, and only those:** `ch -q "TRUNCATE TABLE default.krateo_audit_seal"`. The seal and the WORM table are one hash chain: the restored
+   seals 1..N and the fresh platform's own seals 1..k cannot both stay (verify reports `tampered`, `sequence`/`linkage`, shown in the suite). The
+   fresh platform's WORM rows stay; they are sealed in seal N+1 below.
+5. **Restore the four audit tables** into the owners' tables:
+   `ch -q "RESTORE TABLE default.krateo_audit, TABLE default.krateo_audit_seal, TABLE default.krateo_audit_worm, TABLE default.krateo_audit_checkpoint FROM S3('$AUDIT', $SRC) SETTINGS create_table = 'must-exist', allow_different_table_def = 1, allow_non_empty_tables = 1"`.
+   `must-exist` uses the table that is there. `allow_different_table_def = 1` is needed whenever the platform's definition is not identical to the old one (a different TTL, or a Replicated
+   engine for a plain backup: without it ClickHouse refuses with "The table has a different definition", measured for both `must-exist` and `if-not-exists`); the **platform's definition is kept**
+   (its TTL, its engine). `allow_non_empty_tables = 1` is needed because `krateo_audit` and the WORM table already hold the fresh platform's rows: they are **added**, each once.
+   The restore does not run the WORM table's materialized view, so no row is mirrored twice.
+6. **Restore showback:** `ch -q "RESTORE DATABASE showback FROM S3('$BILLING', $SRC) SETTINGS create_table = 'must-exist', allow_different_table_def = 1, allow_non_empty_tables = 1"`. The
+   existing tables and views are used, the rows are added, and the target of a materialized view comes back with its own data (the totals of `usage_by_day` and `usage_records` agree).
+7. **Prove the chain, then let it continue**, with the chart's own scripts: `kubectl -n krateo-system create job --from=cronjob/<release>-krateo-audit-worm-verify restore-verify`
+   must end `ok` with the old cluster's N seals checked and its head N (the fresh platform's rows wait, unsealed, past the last window). Then `... --from=cronjob/<release>-krateo-audit-worm-seal restore-seal`
+   prints `sealed seq=N+1 rows=<the fresh platform's rows>`: sealing continues on the restored chain's last seal, and the verify job is `ok` again with N+1 seals. (`restore-verify` before the seal is `ok`,
+   not `unsealed`, only while the fresh rows are younger than `verify.staleAfterSeconds`: do not wait.)
+8. **Start the merges again:** `SYSTEM START MERGES default.<table>` for the four tables and `SYSTEM START TTL MERGES default.krateo_audit`. From here `krateo_audit`'s own TTL removes the rows older than its TTL (measured: exactly the
+   five rows older than it); the WORM table has no TTL and keeps them, and the chain still verifies.
+9. **Resume the jobs** (`"suspend":false` for everything step 2 suspended) and run each set once: `kubectl -n krateo-system create job --from=cronjob/<set cronjob> restore-first-backup`. The chart finds the old chain
+   in the bucket. If the old full is younger than `fullEvery` the run is an **incremental** on it (measured: it succeeds, and a restore of it holds exactly the platform's rows); otherwise it is a full in a new chain. Either way
+   **the old objects are never touched** (every ETag in the bucket was the same afterwards). To force a full (measured: a new chain, the old one untouched), give the set `fullEvery: 1m` for that one run and set it back.
+10. **Compare:** a throwaway restore of that first backup (the section above) has the platform's counts; for the old cluster's rows compare with the `metadata.json` of the backup you restored from (`rows_after` of
+    the four tables; `krateo_audit` is that number plus the fresh rows, minus the rows its TTL removed).
+
+**Shown by the suite, not prevented:** (a) a restore **run twice** adds the backup's rows twice (`allow_non_empty_tables` has no memory): `krateo_audit` and the WORM table are doubled, and `verify.sh` says `tampered`
+(the segments of the seals no longer match). The guard of step 3 is what stops it. There is no cheap way back (not tested): the only clean state is the three audit tables truncated and the recipe run again from step 4, which
+loses the fresh platform's own audit rows since step 5. That is why the guard exists. (b) Step 4 skipped: `verify.sh` says `tampered`. (c) The same happens
+with every `allow_non_empty_tables` restore into a table that already holds the backup's rows. For showback, whose `usage_records` is a ReplacingMergeTree keyed by `record_id` on the platform (the suite's stand-in is a plain MergeTree), a doubled restore should dedupe on merge (read with `FINAL`); not tested.
+
+**Not covered:** the evidence-export tables (`krateo_audit_export`, `krateo_audit_export_verify`): they are not in the backup set until the export is on, and what the export does when it finds its own tables restored
+has not been tested; collectors writing during the restore (allowed, not run concurrently); a Replicated database with more than one replica; a platform whose `default` has a different name from the one in
+the backup (use `RESTORE TABLE a.t AS b.t`). This is also an admin action on audit tables: the restore itself, the `TRUNCATE` of the fresh seals, and the head of the chain going back are visible in the
+verifier's log (`head_seal_seq`); write them into the incident record.
+
 ## The object-store users
 
 Both policies are written for the bucket and prefix of a set and were measured on MinIO (`tests/backup-buckets-docker.py`): each action was
