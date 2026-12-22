@@ -297,6 +297,7 @@ def scenario_password():
     vals["pages"] = [{"path": "/p/a"}]
     vals["ready"]["timeoutSeconds"] = 5
     vals["signIn"]["backoffMinutes"] = [0.05, 0.05]
+    vals["signIn"]["retryAfterMinutes"] = 0  # these tests are about the stop; the slow retry has its own scenario
 
     def patch(cfg):  # only the pace: the chart's own guard (at least 60) is a render test
         cfg["intervalSeconds"] = 10
@@ -434,6 +435,7 @@ def scenario_forget():
     vals["pages"] = [{"path": "/p/a"}, {"path": "/p/b"}]
     vals["ready"]["timeoutSeconds"] = 5
     vals["signIn"]["backoffMinutes"] = [0.05, 0.05]
+    vals["signIn"]["retryAfterMinutes"] = 0
 
     def patch(cfg):
         cfg["intervalSeconds"] = 10
@@ -647,7 +649,7 @@ def scenario_notkept():
             return pod
         sig = [(x["result"], x.get("attempts"), x.get("reason")) for x in pod.events("krateo.page.monitor.signin") if x["result"] != "ok"]
         check("a sign-in that went through but is not kept is session_not_kept, with its waits, and then stops",
-              sig[:3] == [("failed", 1, "session_not_kept"), ("failed", 2, "session_not_kept"), ("stopped", 3, None)], str(sig))
+              sig[:3] == [("failed", 1, "session_not_kept"), ("failed", 2, "session_not_kept"), ("stopped", 3, "session_not_kept")], str(sig))
         check("three sign-ins in all: not one per page, round or retry", len(portal.logins) == 3, str(portal.logins))
         pg = pod.events("krateo.page.monitor.page")
         check("the pages of the failed rounds are signed_out, not errors", bool(pg) and all(x["result"] == "signed_out" for x in pg), str(pg[:3]))
