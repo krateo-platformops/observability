@@ -427,7 +427,7 @@ def test_config_and_pod(new, root):
     pipes = cfg["service"]["pipelines"]
     check(list(pipes) == ["logs"] and pipes["logs"]["receivers"] == ["filelog"] and pipes["logs"]["exporters"] == ["clickhouse"],
           f"config: one pipeline, logs, filelog to clickhouse ({list(pipes)})")
-    check(pipes["logs"]["processors"] == ["memory_limiter", "k8sattributes/tenant", "filter/unmapped", "transform", "transform/tenant-names", "batch"],
+    check(pipes["logs"]["processors"] == ["memory_limiter", "k8sattributes/tenant", "filter/unmapped", "transform", "transform/address-minimise", "transform/tenant-names", "batch"],
           f"config: processors in order ({pipes['logs']['processors']})")
     check(not ({"hostmetrics", "kubeletstats", "otlp", "prometheus"} & set(cfg["receivers"])) and "connectors" not in cfg
           and set(cfg["service"]["extensions"]) == {"health_check", "file_storage"},

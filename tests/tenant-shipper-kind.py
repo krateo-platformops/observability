@@ -320,7 +320,7 @@ spec:
     - name: w
       image: {BUSY}
       imagePullPolicy: IfNotPresent
-      command: [sh, -c, 'i=0; while true; do i=$((i+1)); echo "{{\\"tag\\":\\"FORGE\\",\\"n\\":$i}}"; sleep 0.2; done']
+      command: [sh, -c, 'i=0; while true; do i=$((i+1)); echo "{{\\"tag\\":\\"FORGE\\",\\"n\\":$i}}"; echo "transport: failed to terminate TLS connection.id=$i src.addr=203.0.113.9:54162"; sleep 0.2; done']
 """
 
 
@@ -465,6 +465,22 @@ def sec_isolation_names_sentinel_insert_only():
         check(out == f"forger\t{a['vns']}", f"2b. the forger's lines are stored under its own name, not the forged one ({out!r})")
     else:
         check(out == f"logger\t{a['vns']}", f"2b. KNOWN GAP of the published {SHIPPER_VERSION}: its lines are stored under the forged name ({out!r}); the checkout and 0.1.58 must not")
+    # 2c. a visitor's public address in a line a pod of the child wrote (the gateway's own error line has this shape): from 0.1.59 the shipper
+    # stores the network, never the address or its port. The published artifact below 0.1.59 is held to the opposite (a known gap).
+    shortens = bool(SHIPPER_CHART) or tuple(int(x) for x in SHIPPER_VERSION.split(".")) >= (0, 1, 59)
+    wait(lambda: chq(a, "SELECT count() FROM default.otel_logs WHERE Body LIKE '%failed to terminate TLS%' FORMAT TSV")[1] not in ("", "0"), "the planted line to be shipped", 120, 5)
+    for c in (a, b):
+        rc, n_line, err = chq(c, "SELECT count() FROM default.otel_logs WHERE Body LIKE '%failed to terminate TLS%' FORMAT TSV")
+        rc, n_full, err = chq(c, "SELECT count() FROM default.otel_logs WHERE Body LIKE '%203.0.113.9%' OR Body LIKE '%54162%' FORMAT TSV")
+        rc, n_net, err = chq(c, "SELECT count() FROM default.otel_logs WHERE Body LIKE '%src.addr=203.0.113.0/24%' FORMAT TSV")
+        if c is a:
+            check(n_line not in ("", "0"), f"2c. CONTROL the planted line is stored ({n_line} rows)")
+            if shortens:
+                check(n_full == "0" and n_net not in ("", "0"), f"2c. the visitor's address and port are stored nowhere, the network is ({n_full} rows with the address, {n_net} with the network)")
+            else:
+                check(n_full not in ("", "0"), f"2c. KNOWN GAP of the published {SHIPPER_VERSION}: the address is stored in full ({n_full} rows); the checkout and 0.1.59 must not")
+        else:
+            check(n_full == "0" or not shortens or n_line in ("", "0"), f"2c. child {c['name']}: nothing of the visitor's address is stored ({n_full})")
     # 3. the sentinel on a REAL host pod, then lines written after it.
     sentinel = "SENT" + secrets.token_hex(10)
     for c in (a, b):
