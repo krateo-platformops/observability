@@ -175,4 +175,61 @@ try:
 finally:
     urllib.request.urlopen = real
 
+# 8. A registry that does not ANSWER (429, 5xx, timeout) is not a missing reference: retried with a limit,
+# Retry-After honoured, then reported as NOT CHECKED. 404 and 401 stay answers, never retried.
+import email.message  # noqa: E402
+
+
+def http_error(code, **headers):
+    h = email.message.Message()
+    for k, v in headers.items():
+        h[k.replace("_", "-")] = v
+    return urllib.error.HTTPError("https://r/v2/x", code, "x", h, io.BytesIO(b""))
+
+
+def run_get(script):
+    calls, sleeps = [], []
+
+    def fake(req, timeout=None):
+        calls.append(req)
+        step = script[min(len(calls) - 1, len(script) - 1)]
+        if isinstance(step, BaseException):
+            raise step
+        return step
+    real_open, real_sleep = urllib.request.urlopen, pf.time.sleep
+    urllib.request.urlopen, pf.time.sleep = fake, sleeps.append
+    try:
+        return pf.registry_get("reg.example", "o/img", "1.0.0"), calls, sleeps
+    finally:
+        urllib.request.urlopen, pf.time.sleep = real_open, real_sleep
+
+
+code, calls, sleeps = run_get([http_error(429), FakeResp(b"{}")])
+check("429 then 200 resolves", code == 200 and len(calls) == 2, repr(code))
+code, calls, sleeps = run_get([http_error(429, Retry_After="7"), FakeResp(b"{}")])
+check("Retry-After 7 waits 7 seconds", sleeps == [7], repr(sleeps))
+code, calls, sleeps = run_get([http_error(429, Retry_After="3600"), FakeResp(b"{}")])
+check("Retry-After is capped", sleeps == [pf.MAX_WAIT], repr(sleeps))
+code, calls, sleeps = run_get([http_error(429)])
+check("always 429: ATTEMPTS tries, then 'did not answer'", pf.unanswered(code) and len(calls) == pf.ATTEMPTS, "%r %d" % (code, len(calls)))
+code, calls, sleeps = run_get([http_error(503), OSError("timed out")])
+check("5xx and a timeout are the same", pf.unanswered(code) and len(calls) == pf.ATTEMPTS, repr(code))
+for want in (404, 401):
+    code, calls, sleeps = run_get([http_error(want)])
+    check("%d is final on the first try" % want, code == want and len(calls) == 1 and not pf.unanswered(code), repr(code))
+code, calls, sleeps = run_get([http_error(401, WWW_Authenticate='Bearer realm="https://tok.example/token",service="r"'), http_error(429)])
+check("a token service that answers 429 is not a 401", pf.unanswered(code), repr(code))
+
+out = io.StringIO()
+real_stdout = sys.stdout
+sys.stdout = out
+try:
+    bad, no_answer = pf.check_all([("reg.example", "o/chart", "1.0.0", "a.yaml", 3)],
+                                  [("reg.example", "o/img", "1.0.0", "b.yaml", 4)],
+                                  get=lambda h, p, v: 429 if p == "o/img" else 404)
+finally:
+    sys.stdout = real_stdout
+check("404 is bad, 429 is not checked", len(bad) == 1 and bad[0][0] == "chart" and len(no_answer) == 1 and no_answer[0][0] == "image")
+check("the listing marks the unchecked one SKIP", "SKIP " in out.getvalue() and "FAIL" in out.getvalue(), out.getvalue())
+
 sys.exit(1 if failures else 0)
