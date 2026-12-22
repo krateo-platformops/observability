@@ -697,7 +697,8 @@ def test_url_masking(root):
             rows = {}
             for tag, suffix in (("after", ""), ("before", "_before")):
                 for table in ("otel_logs", "krateo_audit"):
-                    out = ch_query(ch, f"SELECT LogAttributes['t'], Body, toJSONString(LogAttributes), ScopeName, SeverityText, "
+                    # a real console line holds TABs, which are the column separator here: the body is read with each TAB as <TAB>
+                    out = ch_query(ch, f"SELECT LogAttributes['t'], replaceAll(Body, char(9), '<TAB>'), toJSONString(LogAttributes), ScopeName, SeverityText, "
                                        f"toJSONString(ResourceAttributes) FROM default.{table}{suffix} ORDER BY LogAttributes['t'] FORMAT TSVRaw")
                     rows[(tag, table)] = {l.split("\t")[0]: l.split("\t") for l in out.splitlines() if l}
             if all(len(r) >= want_rows for r in rows.values()):
@@ -715,13 +716,13 @@ def test_url_masking(root):
                     check(S not in "\t".join(ra[1:]), f"{table} {i}: the secret is not stored once masking is on")
                     check(S in "\t".join(rb[1:]), f"{table} {i}: the same record leaks the secret on 0.1.56's statements (the control)")
                     if want is not None:
-                        check(ra[1] == want, f"{table} {i}: the body is exactly the masked one ({ra[1][:110]!r})")
+                        check(ra[1] == want.replace("\t", "<TAB>"), f"{table} {i}: the body is exactly the masked one ({ra[1][:110]!r})")
                 elif kind == "jwt":
                     # a signed token is caught by the JWT rule, which 0.1.56 already had: neither collector stores it, and the gateway rule adds the rest of the query
                     check(S not in "\t".join(ra[1:]) and S not in "\t".join(rb[1:]),
                           f"{table} {i}: a signed token (eyJ...) is stored by neither collector: the JWT rule alone catches it")
                     if want is not None:
-                        check(ra[1] == want, f"{table} {i}: the body is exactly the expected one ({ra[1][:110]!r})")
+                        check(ra[1] == want.replace("\t", "<TAB>"), f"{table} {i}: the body is exactly the expected one ({ra[1][:110]!r})")
                 elif kind == "gap":
                     check(ra == rb and S in "\t".join(ra[1:]), f"{table} {i}: NOT covered (documented): stored as received, the same as without masking")
                 else:
