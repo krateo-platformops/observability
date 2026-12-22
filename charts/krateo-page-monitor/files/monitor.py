@@ -408,8 +408,12 @@ class Monitor:
         return hashlib.sha256((user + "\0" + pw).encode()).hexdigest()
 
     def signin_state(self):
+        """ok | waiting (in one of the backoffMinutes waits) | slow_retry (the waits are used up; one try every
+        retryAfterMinutes) | stopped (no more tries until the Secret changes)."""
         if self.stopped:
             return "stopped"
+        if self.failures > len(self.cfg["signIn"]["backoffMinutes"]):
+            return "slow_retry"
         return "waiting" if self.failures else "ok"
 
     def blocked(self):
@@ -458,14 +462,21 @@ class Monitor:
         return self.fail_sign_in(code, detail)
 
     def fail_sign_in(self, code, detail):
-        """One failed sign-in: the browser leaves the provider's page, the waits apply, and after the last one no sign-in is
-        tried until the Secret changes. Returns the page's result."""
+        """One failed sign-in: the browser leaves the provider's page, the waits apply, and after the last one a try every
+        signIn.retryAfterMinutes (0 = none until the Secret changes). Returns the page's result."""
         self.leave()
         self.failures += 1
         self.failed_hash = self.cur_hash
         extra = {"path": detail} if code == "sign_in_needs_attention" else ({"reason": detail} if detail else {})
         waits = self.cfg["signIn"]["backoffMinutes"]
-        if self.failures > len(waits):
+        slow = self.cfg["signIn"].get("retryAfterMinutes", 0)
+        if self.failures > len(waits) and slow > 0:
+            # The account's password renews itself and the provider may follow later: one try per step, never several in a
+            # round (next_try is in the future for the rest of the round), and a changed Secret is tried at once.
+            self.next_try = time.monotonic() + slow * 60
+            self.emit("krateo.page.monitor.signin", result="slow_retry", attempts=self.failures, last=code, waitMinutes=slow, **extra,
+                      message="the waits are used up: one more try every retryAfterMinutes, until it works or the Secret changes")
+        elif self.failures > len(waits):
             self.stopped = True
             self.emit("krateo.page.monitor.signin", result="stopped", attempts=self.failures, last=code, **extra,
                       message="no further sign-in is tried until the Secret changes")

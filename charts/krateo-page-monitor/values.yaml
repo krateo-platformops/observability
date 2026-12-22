@@ -76,6 +76,11 @@ signIn:
   # that fails too no sign-in is tried again until the Secret changes, so that the account is not locked. Two waits make
   # three attempts in all.
   backoffMinutes: [5, 15]
+  # After the waits above are used up: one further try every this many minutes, without end (never more than one per
+  # round), until it works or the Secret changes (then at once). For an account whose password renews itself, the identity
+  # provider following the Secret some minutes later: stopping for good would end the measurement. 0 = stop instead, until
+  # the Secret changes. 0 or at least 15, so that the account is not locked (see the README).
+  retryAfterMinutes: 60
 
 # The result as OTLP logs over HTTP, besides the JSON lines on stdout. Empty = off. Example: http://collector.example:4318
 otlp:

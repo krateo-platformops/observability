@@ -28,7 +28,10 @@ Scenarios (python3 tests/page-monitor-docker.py <repo-root> <scenario>):
             address (a pause is injected at that point): the comparison directly before the field refuses. A mutant without that
             comparison alone (the loop's guard stays) must type the password there, which proves the guard and the test.
   script    a sign-in form on the portal that sends by script and keeps its fields for a moment: no false refusal, one POST.
-  forget    a portal that forgets the session at once: a sign-in that is not kept counts as failed, with the waits.
+  forget    a portal that forgets the session at once: a sign-in that is not kept counts as failed, with the waits, and with
+            retryAfterMinutes 0 it stops.
+  retry     the slow retry: a Secret that changes while the provider refuses it twice; refused for good (one try per step);
+            a Secret that changes during the slow phase is tried at once.
 
 Needs docker, helm and PyYAML. Exit 0 = every check passed.
 """
@@ -372,6 +375,7 @@ def scenario_attention():
     vals = sso_values(port, oport, idp, ["/p/a"])
     vals["ready"]["timeoutSeconds"] = 5
     vals["signIn"]["backoffMinutes"] = [0.05, 0.05]
+    vals["signIn"]["retryAfterMinutes"] = 0  # the stricter behaviour: stop until the Secret changes
 
     def patch(cfg):
         cfg["intervalSeconds"] = 10
@@ -441,7 +445,11 @@ def scenario_forget():
         check("a sign-in that is not kept counts as failed, with its waits, and then stops",
               [(r, n) for r, n, _ in sig[:3]] == [("failed", 1), ("failed", 2), ("stopped", 3)]
               and all(x[2] in ("session_not_kept", "rejected") for x in sig[:2]), str(sig))
-        check("three sign-ins in all, not one per page and round", len(portal.logins) == 3, str(portal.logins))
+        check("three sign-ins in all, not one per page and round, and none later (retryAfterMinutes 0 keeps the stop)",
+              len(portal.logins) == 3, str(portal.logins))
+        check("the round line says stopped", any(r["signIn"] == "stopped" for r in pod.events("krateo.page.monitor.round")),
+              str([r["signIn"] for r in pod.events("krateo.page.monitor.round")]))
+        check("and no slow_retry was ever written", not [x for x in pod.events("krateo.page.monitor.signin") if x["result"] == "slow_retry"])
     finally:
         portal.stop()
         sink.stop()
@@ -615,10 +623,100 @@ def scenario_callback():
     return None
 
 
+def scenario_retry():
+    """The account's password renews itself: the Secret changes first, the provider follows later. Short minutes stand in for
+    a clock: backoffMinutes 0.05 (3 s) and retryAfterMinutes 0.1 to 0.2 (6 to 12 s) are set in the script's own configuration, which the
+    chart's guard (0 or at least 15) would refuse in a render."""
+    password = "pw-" + secrets.token_hex(12)
+
+    def start(label, retry, wrong=False):
+        portal, sink = Portal(USER, password), OtlpSink()
+        port, oport = portal.start(), sink.start()
+        vals = base_values(port, oport)
+        vals["pages"] = [{"path": "/p/a"}, {"path": "/p/b"}]
+        vals["ready"]["timeoutSeconds"] = 5
+        vals["signIn"]["backoffMinutes"] = [0.05, 0.05]
+        sd = secret_dir(USER, "wrong-" + secrets.token_hex(6) if wrong else password)
+
+        def patch(cfg):
+            cfg["intervalSeconds"] = 10
+            cfg["signIn"]["retryAfterMinutes"] = retry
+
+        return portal, sink, sd, Pod(render(vals), sd, patch, name=f"{TAG}-{label}")
+
+    def rounds(pod, n, what):
+        return wait_for(lambda: len(pod.events("krateo.page.monitor.round")) >= n, 300, what)
+
+    def states(pod):
+        return [r["signIn"] for r in pod.events("krateo.page.monitor.round")]
+
+    # (1) the Secret changes; the provider refuses the new password twice and then takes it
+    portal, sink, sd, pod = start("a", 0.1)
+    try:
+        if rounds(pod, 1, "a first round"):
+            portal.password = password + "-new"
+            portal.refuse_good = 2
+            (sd / "password").write_text(portal.password, encoding="utf-8")
+            portal.sessions.clear()
+            if rounds(pod, 6, "six rounds"):
+                oks = [ok for _, ok in portal.logins]
+                check("(1) the new password is refused twice, then accepted at the third try, and nothing was tried in between",
+                      oks == [True, False, False, True], str(oks))
+                check("(1) signed in again: the later rounds have every page ready",
+                      all(r["ready"] == 2 for r in pod.events("krateo.page.monitor.round")[-1:]), str(pod.events("krateo.page.monitor.round")[-1:]))
+    finally:
+        portal.stop()
+        sink.stop()
+    pod.dump() if fails else None
+    pod.remove()
+
+    # (2) refused for good: three attempts, then exactly one per retryAfterMinutes, never two in a round
+    portal, sink, sd, pod = start("b", 0.2, wrong=True)
+    try:
+        if wait_for(lambda: len(portal.logins) >= 6, 300, "six attempts"):
+            t = [x for x, _ in portal.logins]
+            gaps = [round(b - a, 1) for a, b in zip(t[2:], t[3:])]
+            check("(2) after the third attempt, one per retryAfterMinutes (12 s): none closer than that", all(g >= 11.5 for g in gaps), str(gaps))
+            check("(2) and none much later (a round is 10 s)", all(g <= 30 for g in gaps), str(gaps))
+            sig = pod.events("krateo.page.monitor.signin")
+            slow = [x for x in sig if x["result"] == "slow_retry"]
+            check("(2) the third failure is written slow_retry with attempts, last and waitMinutes, not stopped",
+                  bool(slow) and slow[0].get("attempts") == 3 and "last" in slow[0] and slow[0].get("waitMinutes") == 0.2
+                  and not [x for x in sig if x["result"] == "stopped"], str(sig[:5]))
+            check("(2) the round line says slow_retry", "slow_retry" in states(pod), str(states(pod)))
+            rl = pod.events("krateo.page.monitor.round")
+            check("(2) never more than one attempt per round", len(portal.logins) <= len(rl) + 1, str((len(portal.logins), len(rl))))
+    finally:
+        portal.stop()
+        sink.stop()
+    pod.dump() if fails else None
+    pod.remove()
+
+    # (4) a Secret that changes during the slow phase is tried at once, long before the slow wait is over (30 minutes here)
+    portal, sink, sd, pod = start("c", 30, wrong=True)
+    try:
+        if wait_for(lambda: "slow_retry" in states(pod), 300, "the slow phase"):
+            n = len(portal.logins)
+            (sd / "password").write_text(password, encoding="utf-8")
+            wait_for(lambda: len(portal.logins) > n, 60, "a try after the change")
+            check("(4) the changed Secret was tried at once and the sign-in worked", [ok for _, ok in portal.logins][n:][:1] == [True],
+                  str(portal.logins))
+            rounds(pod, len(pod.events("krateo.page.monitor.round")) + 1, "one more round")
+            check("(4) the next round is signed in again", pod.events("krateo.page.monitor.round")[-1]["signIn"] == "ok",
+                  str(states(pod)))
+    finally:
+        portal.stop()
+        sink.stop()
+    pod.dump() if fails else None
+    pod.remove()
+    return None
+
+
 def main():
     pod = {"rounds": scenario_rounds, "expiry": scenario_expiry, "password": scenario_password, "sso": scenario_sso,
            "attention": scenario_attention, "origin": scenario_origin, "script": scenario_script, "forget": scenario_forget,
-           "requests": scenario_requests, "mark": scenario_mark, "callback": scenario_callback}[SCENARIO]()
+           "requests": scenario_requests, "mark": scenario_mark, "callback": scenario_callback,
+           "retry": scenario_retry}[SCENARIO]()
     if fails and pod:
         pod.dump()
     if pod:

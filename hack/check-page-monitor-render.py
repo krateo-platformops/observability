@@ -81,6 +81,10 @@ refused("an interval below 60", {"intervalSeconds": 30}, "intervalSeconds")
 refused("a formOrigin with a path", {"signIn": {"formOrigin": "https://idp.example.com/realm"}}, "formOrigin")
 refused("a formOrigin that is not http(s)", {"signIn": {"formOrigin": "idp.example.com"}}, "formOrigin")
 refused("a sign-in timeout below 10", {"signIn": {"timeoutSeconds": 3}}, "timeoutSeconds")
+refused("a slow retry under 15 minutes", {"signIn": {"retryAfterMinutes": 10}}, "retryAfterMinutes")
+refused("a slow retry that is not a whole number", {"signIn": {"retryAfterMinutes": 20.5}}, "retryAfterMinutes")
+rc0, docs0, err0 = helm({"signIn": {"retryAfterMinutes": 0}})
+check("a slow retry of 0 (stop) and one of 15 are accepted", rc0 == 0 and helm({"signIn": {"retryAfterMinutes": 15}})[0] == 0, err0[-200:])
 refused("an empty backoff", {"signIn": {"backoffMinutes": []}}, "backoff")
 refused("an OTLP endpoint that is not a URL", {"otlp": {"endpoint": "collector:4318"}}, "otlp.endpoint")
 refused("a ready timeout above the limit", {"ready": {"timeoutSeconds": 500}}, "timeoutSeconds")
@@ -155,6 +159,7 @@ if rc == 0:
           and cs["monitor"]["resources"]["limits"]["cpu"] == "200m")
     check("the configuration holds file paths and no credential", cfg["signIn"]["userFile"] == "/secrets/signin/username"
           and cfg["signIn"]["passwordFile"] == "/secrets/signin/password")
+    check("the slow retry defaults to 60 minutes and reaches the script", cfg["signIn"]["retryAfterMinutes"] == 60, str(cfg["signIn"]))
     check("no Alert by default", not kind(docs, "Alert"))
 
     # the network policy: by port

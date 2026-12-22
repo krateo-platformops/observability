@@ -158,6 +158,7 @@ class Portal(_Server):
         self.both = False  # the sign-in page shows its own form AND the button
         self.slow_return = 0  # seconds the sign-in path is shown again after the provider, while the code is exchanged
         self.script_form = False  # the portal's form sends by script and keeps its fields for a moment
+        self.refuse_good = 0  # the next N sign-ins with the RIGHT password are refused
         self.forget = False  # the portal forgets every session at once
 
     def make_handler(self):
@@ -305,6 +306,9 @@ class Portal(_Server):
             return h.send_page(204, "")
         if u.path == "/login" and (not self.sso_target or self.both):
             ok = form.get("u", [""])[0] == self.user and form.get("p", [""])[0] == self.password
+            if ok and self.refuse_good > 0:  # the provider has not yet followed the renewed password
+                self.refuse_good -= 1
+                ok = False
             with self.lock:
                 self.logins.append((time.time(), ok))
                 sid = secrets.token_hex(8)

@@ -174,12 +174,18 @@
             "type": "number",
             "minimum": 0.05
           },
-          "description": "After a failed sign-in, the minutes to wait before the next try, one entry per failure. After the last wait one final try is made; when that fails too no sign-in is tried again until the Secret changes, so that the account is not locked and the audit trail does not fill. Keep entries of a minute or more for a real account."
+          "description": "After a failed sign-in, the minutes to wait before the next try, one entry per failure. After the last wait one further try is made; when that fails too, retryAfterMinutes applies. Keep entries of a minute or more for a real account."
         },
         "callbackPath": {
           "type": "string",
           "pattern": "^(/[^\\s?#]*)?$",
           "description": "A path of the portal where the browser returns after the provider and where the portal exchanges the code and goes on by itself. The monitor only waits while it is there; still there when timeoutSeconds is over = failed sign-in, reason callback_not_completed. Empty = signed in once settled on the portal."
+        },
+        "retryAfterMinutes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10080,
+          "description": "After the waits in backoffMinutes are used up: one further try every this many minutes, without end, never more than one per round, until it works or the Secret changes (then at once). 0 = stop instead, until the Secret changes; otherwise at least 15 (the render is refused below), so that the account is not locked."
         }
       },
       "description": "Signing in, only through the portal's own sign-in page."

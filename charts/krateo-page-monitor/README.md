@@ -132,9 +132,21 @@ environment variable, an argument, a log line or an error text; the test searche
 line and environment, `docker inspect` and the OTLP output for the password.
 
 **After a failed sign-in** it waits `signIn.backoffMinutes` (default 5 and 15 minutes) before the next try, one wait after each
-failure; after the last wait it makes one final try (three attempts in all), and when that fails too it **stops trying until
-the Secret changes** (the result says `signIn: stopped`). Otherwise the account would be locked and the audit trail would fill
-with refusals. While it waits or is stopped, a round opens no page and reports every page as `signed_out`.
+failure; after the last wait it makes one final try (three attempts in all). Then `signIn.retryAfterMinutes` (default 60)
+applies: **one further try every that many minutes, without end**, never more than one per round, and the result says
+`slow_retry` (the first time with `attempts`, `last` and `waitMinutes`); the round's line carries `signIn: slow_retry`, so that
+"waiting for a sign-in" is told from "the page is broken" (`waiting` is one of the first waits, `ok` a working session). This is
+for an account whose password renews itself and whose identity provider follows the Secret some minutes later: stopping for good
+after the third failure would end the measurement. A **changed Secret is tried at once**, whatever the wait. `0` keeps the
+stricter behaviour: after the third failure it **stops until the Secret changes** (`signIn: stopped`). The value is 0 or at least
+15 (the render is refused below that). While it waits, a round opens no page and reports every page as `signed_out`.
+
+**Compare it with the provider's lock limits** before you shorten anything: the number of wrong attempts that locks an account
+(often 5 to 10, in some providers 30), the window in which they are counted, and how long the lock lasts. Within that window
+this monitor adds `1 + len(backoffMinutes)` attempts at once and then one per `retryAfterMinutes`, so over a window of W minutes
+about `1 + len(backoffMinutes) + W / retryAfterMinutes`. With the defaults that is 3 attempts in the first 20 minutes and one
+more each hour; a provider that counts failures for 12 hours sees up to 15 of them. If that is above the threshold, raise
+`retryAfterMinutes`, use fewer `backoffMinutes`, or set 0 and let the Secret's change be the only trigger.
 
 ## Read only
 

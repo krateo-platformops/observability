@@ -90,6 +90,9 @@ conditional and no nested `required` (a custom resource built from it is sparse)
 {{- if not $s.backoffMinutes -}}
 {{- fail (printf "%s: signIn.backoffMinutes needs at least one wait: a monitor that retries a refused sign-in at once locks the account" $p) -}}
 {{- end -}}
+{{- if and (ne (int $s.retryAfterMinutes) 0) (lt (int $s.retryAfterMinutes) 15) -}}
+{{- fail (printf "%s: signIn.retryAfterMinutes must be 0 (stop) or at least 15, so that the account is not locked" $p) -}}
+{{- end -}}
 {{- range $w := $s.backoffMinutes -}}
 {{- if le (float64 $w) 0.0 -}}{{ fail (printf "%s: signIn.backoffMinutes entries must be positive" $p) }}{{- end -}}
 {{- end -}}
@@ -113,7 +116,7 @@ conditional and no nested `required` (a custom resource built from it is sparse)
   "endWaitSeconds" (int $v.endWaitSeconds)
   "staySeconds" (int $v.staySeconds)
   "ready" (dict "busySelector" ($v.ready.busySelector | default "") "readySelector" ($v.ready.readySelector | default "") "errorSelector" ($v.ready.errorSelector | default "") "userTimingMark" ($v.ready.userTimingMark | default "") "failedRequestPath" ($v.ready.failedRequestPath | default "") "quietSeconds" (int $v.ready.quietSeconds) "timeoutSeconds" (int $v.ready.timeoutSeconds))
-  "signIn" (dict "path" $s.path "startSelector" ($s.startSelector | default "") "callbackPath" ($s.callbackPath | default "") "formOrigin" ($form | default $v.portalUrl) "timeoutSeconds" (int $s.timeoutSeconds) "selectors" (dict "user" $s.selectors.user "password" $s.selectors.password "button" $s.selectors.button) "backoffMinutes" $s.backoffMinutes "userFile" "/secrets/signin/username" "passwordFile" "/secrets/signin/password")
+  "signIn" (dict "path" $s.path "startSelector" ($s.startSelector | default "") "callbackPath" ($s.callbackPath | default "") "formOrigin" ($form | default $v.portalUrl) "timeoutSeconds" (int $s.timeoutSeconds) "selectors" (dict "user" $s.selectors.user "password" $s.selectors.password "button" $s.selectors.button) "backoffMinutes" $s.backoffMinutes "retryAfterMinutes" (int $s.retryAfterMinutes) "userFile" "/secrets/signin/username" "passwordFile" "/secrets/signin/password")
   "otlp" (dict "endpoint" ($v.otlp.endpoint | default "") "serviceName" $v.otlp.serviceName)
   "webdriverUrl" "http://127.0.0.1:4444"
   "chromeBinary" ($v.browser.binary | default "")
