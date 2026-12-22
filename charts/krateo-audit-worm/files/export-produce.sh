@@ -156,7 +156,9 @@ day_bounds() {
 }
 # The day to export next: the first day from FIRST_DAY with no bookkeeping row. A hole in the middle is filled before anything newer.
 next_day() { # -> ND
-  ND=$(CHQ -q "SELECT toString(min(d)) FROM (SELECT addDays(toDate('$FIRST_DAY'), number) AS d FROM numbers(dateDiff('day', toDate('$FIRST_DAY'), greatest(toDate('$FIRST_DAY'), (SELECT max(day) FROM $EXPORT_TABLE))) + 2)) WHERE d NOT IN (SELECT day FROM $EXPORT_TABLE)") || chdie clickhouse_query_failed
+  q1 "SELECT toString(greatest(toDate('$FIRST_DAY'), ifNull(max(day), toDate('1970-01-01')))) FROM $EXPORT_TABLE" bookkeeping_unreadable; _last=$R
+  dayname "$_last" || die clickhouse_unexpected_answer "last recorded day"
+  ND=$(CHQ -q "SELECT toString(min(d)) FROM (SELECT addDays(toDate('$FIRST_DAY'), toUInt32(number)) AS d FROM numbers(toUInt64(dateDiff('day', toDate('$FIRST_DAY'), toDate('$_last')) + 2))) WHERE d NOT IN (SELECT day FROM $EXPORT_TABLE)") || chdie clickhouse_query_failed
   dayname "$ND" || die clickhouse_unexpected_answer "next day"
 }
 

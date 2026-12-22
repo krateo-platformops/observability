@@ -438,7 +438,7 @@ def s_secrets(lab, chk):
     spec = json.dumps(lab.render(lab.values(bucket, "audit")))
     chk(all(v not in spec for v in sentinels.values()), "and in no rendered object")
     # control: the sampler sees arguments at all (a command the test itself starts with a marker in its arguments)
-    c = subprocess.Popen(["docker", "run", "--rm", "--name", "ax-ctl", "--entrypoint", "sleep", CLIENT, "30", "MARKER-IN-ARGS"])
+    c = subprocess.Popen(["docker", "run", "--rm", "--name", "ax-ctl", "--entrypoint", "sleep", CLIENT, "30"])
     time.sleep(3)
     top = sh("docker", "top", "ax-ctl", "-eo", "args", check=False).stdout
     sh("docker", "rm", "-f", "ax-ctl", check=False)
@@ -488,9 +488,10 @@ def s_chaintamper(lab, chk, bucket=None):
     seals = fresh(lab, chain_long())
     # a consistent rewrite: one row's content AND its row_hash, so every row still hashes to its own row_hash and only the segment can tell
     victim = lab.ch(f"SELECT min(row_hash) FROM krateo_audit_worm WHERE ingested_at > fromUnixTimestamp64Nano({seals[3]['window_start_ns']}) AND ingested_at <= fromUnixTimestamp64Nano({seals[3]['window_end_ns']})")
-    lab.ch("ALTER TABLE krateo_audit_worm UPDATE Body = 'rewritten', row_hash = lower(hex(SHA256(concat(toString(Timestamp), '|', TraceId, '|', SpanId, '|', toString(SeverityText), '|', "
-           "toString(ServiceName), '|', 'rewritten', '|', toString(mapSort(ResourceAttributes)), '|', toString(mapSort(LogAttributes)))))) "
-           f"WHERE row_hash = '{victim}' SETTINGS mutations_sync = 2")
+    pre = lab.preimage.replace("Body", "'rewritten'")
+    lab.ch(f"INSERT INTO krateo_audit_worm SELECT ingested_at, Timestamp, TraceId, SpanId, SeverityText, ServiceName, 'rewritten' AS Body, ResourceAttributes, LogAttributes, "
+           f"lower(hex(SHA256({pre}))) AS row_hash FROM krateo_audit_worm WHERE row_hash = '{victim}'")
+    lab.ch(f"ALTER TABLE krateo_audit_worm DELETE WHERE row_hash = '{victim}' SETTINGS mutations_sync = 2")
     bucket = bucket or lab.bucket()
     r = run(lab, bucket, "audit")
     chk(r.rc.get("produce") == 1 and r.result() == "failed" and r.reason() == "chain_broken", "a consistently rewritten row: refused as chain_broken", (r.line, r.err))
@@ -528,7 +529,7 @@ SCENARIOS = {"boundaries": s_boundaries, "blocked": s_blocked, "resume": s_resum
              "differs": s_differs, "lock": s_lock, "locklater": s_locklater, "restricted": s_restricted, "secrets": s_secrets, "large": s_large,
              "chaintamper": s_chaintamper}
 MUTANTS = {
-    "chain": ("export-produce.sh", lambda t: t.replace('[ "$SEG_NOW" = "$SEG" ] ||', "true ||"), s_chaintamper),
+    "chain": ("export-produce.sh", lambda t: t.replace('[ "$SEG_NOW" = "$SEG" ] || die chain_broken', "true || die chain_broken"), s_chaintamper),
     "overwrite": ("export-ship.sh", lambda t: t.replace('else fail object_differs "$full is in the store with other content; it is never overwritten"; return; fi',
                                                         "else existed=0; fi").replace("--if-none-match '*'", ""), s_overwrite_guard),
     "retain": ("export-produce.sh", lambda t: t.replace("$1 + $LOCK_DAYS", "$NOW_NS + $LOCK_DAYS"), s_retain_exact),
