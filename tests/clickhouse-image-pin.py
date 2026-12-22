@@ -76,6 +76,14 @@ def check_store_backup(root, server_tag):
         good = bool(EXACT.match(tag)) and (tag == server_tag or "clickhouse" not in i)
         print(f"{'ok  ' if good else 'FAIL'} krateo-store-backup: {i}" + ("" if good else f" (needs an exact version tag; the ClickHouse one the server's, {server_tag})"))
         fails += not good
+    # The CI fallback for a registry limit compares the mirror's digest with a recorded one: the chart's tag must be in that table.
+    lab_src = (chart / "tests" / "lab.py").read_text()
+    for i in imgs:
+        if "aws-cli" in i:
+            tag = i.rsplit(":", 1)[1]
+            good = f'"{tag}": "sha256:' in lab_src
+            print(f"{'ok  ' if good else 'FAIL'} krateo-store-backup: the digest of {i} is in tests/lab.py S3CLI_DIGESTS" + ("" if good else " (add the tag and its digest)"))
+            fails += not good
     return fails
 
 

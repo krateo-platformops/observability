@@ -77,6 +77,11 @@ def sh(*a, check=True, input=None, **k):
     return r
 
 
+# The manifest digest of each tag the chart has used for the AWS CLI image, the same on public.ecr.aws and on Docker Hub. A new tag
+# in values.yaml needs its line here, or a run that has to use the mirror stops (the mirror's digest is then compared with nothing).
+S3CLI_DIGESTS = {"2.44.2": "sha256:8e55a5c3781f1955396e0192a05385a2f654796a17f77dee5180ea34a7dac315"}
+
+
 def ensure_s3cli():
     """Pull the chart's AWS CLI image. The registry it comes from (public.ecr.aws) refuses an anonymous client over a data limit
     ("Data limit exceeded"), which CI runners sometimes hit. ONLY for that refusal the same image is pulled from its mirror on
@@ -95,7 +100,9 @@ def ensure_s3cli():
     def digest(ref):
         out = sh("docker", "buildx", "imagetools", "inspect", ref, "--format", "{{.Manifest.Digest}}", check=False)
         return out.stdout.strip() if out.returncode == 0 else None
-    d_chart, d_mirror = digest(S3CLI), digest(mirror)
+    # While the registry refuses, it refuses the manifest too, so the chart image's digest is read live when it can be and
+    # otherwise taken from the table above (the digest of that tag, checked against the registry when it was written).
+    d_chart, d_mirror = digest(S3CLI) or S3CLI_DIGESTS.get(S3CLI.rsplit(":", 1)[1]), digest(mirror)
     print(f"INFO  {S3CLI} refused for a data limit; digests: chart image {d_chart}, mirror {d_mirror}", flush=True)
     if not d_chart or d_chart != d_mirror:
         raise RuntimeError(f"cannot use the mirror: its digest ({d_mirror}) is not the chart image's ({d_chart})")
