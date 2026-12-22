@@ -40,12 +40,12 @@ nproc
 CH -q "CREATE TABLE krateo_audit (Timestamp DateTime64(9), TraceId String, SpanId String, SeverityText LowCardinality(String), ServiceName LowCardinality(String), Body String, ResourceAttributes Map(LowCardinality(String), String), LogAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY Timestamp"
 docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CH_USER=e2e -e CH_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh /scripts/seal.sh >/dev/null 2>&1 || { echo "FAIL  seal.sh (creating the schema)"; FAILS=1; }
 ROWHASH=$(cat "$W/rowhash.sql")
-BASE=1767225600000000000   # 2026-01-01T00:00:00Z in ns
+BASE=1767225600000000000   # 2026-01-01STARTED0:00:00Z in ns
 
 for N in $SIZES; do
   echo "== $N rows =="
   CH -q "TRUNCATE TABLE krateo_audit_worm"; CH -q "TRUNCATE TABLE krateo_audit_seal"
-  T0=$(date +%s)
+  STARTED=$(date +%s)
   # one row a millisecond; row i belongs to window i/PER_SEAL, whose bounds are (start, end] in whole milliseconds
   for part in $(seq 0 $(( (N / 1000000) + (N % 1000000 > 0 ? 1 : 0) - 1 ))); do
     CH -q "INSERT INTO krateo_audit_worm SELECT ingested_at, Timestamp, TraceId, SpanId, SeverityText, ServiceName, Body, ResourceAttributes, LogAttributes, $ROWHASH AS row_hash FROM (
@@ -72,7 +72,7 @@ for line in open(f"{w}/segs.tsv"):
     prev = seal
 PY
   CH -q "INSERT INTO krateo_audit_seal SELECT seq, fromUnixTimestamp64Nano(ws), fromUnixTimestamp64Nano(we), rc, seg, prev, seal, fromUnixTimestamp64Nano(we) FROM input('seq UInt64, ws Int64, we Int64, rc UInt64, seg String, prev String, seal String') FORMAT TSV" < "$W/seals.tsv"
-  echo "generated $N rows and $(CH -q 'SELECT count() FROM krateo_audit_seal') seals in $(( $(date +%s) - T0 )) s; table $(CH -q "SELECT formatReadableSize(sum(data_uncompressed_bytes)) FROM system.columns WHERE table = 'krateo_audit_worm'") uncompressed"
+  echo "generated $N rows and $(CH -q 'SELECT count() FROM krateo_audit_seal') seals in $(( $(date +%s) - STARTED )) s; table $(CH -q "SELECT formatReadableSize(sum(data_uncompressed_bytes)) FROM system.columns WHERE table = 'krateo_audit_worm'") uncompressed"
   CHAIN=$(CH --log_comment="vcost-$N-chain" --queries-file "$W/scripts/verify-chain.sql" 2>&1); echo "verify-chain.sql: $(echo "$CHAIN" | cut -c1-200)"
   MM=$(CH --log_comment="vcost-$N-rowhash" -q "SELECT countIf(row_hash != $ROWHASH) FROM krateo_audit_worm" 2>&1); echo "row-hash mismatches: $(echo "$MM" | cut -c1-200)"
   # the chain must be clean, or the measurement is of a failing path
