@@ -65,6 +65,8 @@ jobs:
       # replicas behind the Service's hostname: every kept trace must land whole on one replica.
       # This is what caught the dns resolver's `port` having to be a string.
       - name: Route traces from two agents to two sampler replicas
+        if: ${{ !cancelled() }}
         run: python3 tests/tailsampling-route-docker.py .
       - name: The decision waits (the 35s trace is kept, the control drops it)
+        if: ${{ !cancelled() }}
         run: python3 tests/tailsampling-wait-docker.py .

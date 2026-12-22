@@ -20,6 +20,9 @@ on:
       - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
       - "tests/fixtures/agentgateway-0.8.29-edge-samples.txt"
+      - "tests/fixtures/agentgateway-0.8.30-groups-samples.txt"
+      - "tests/fixtures/agentgateway-0.8.30-groups-otlp-samples.txt"
+      - "tests/gateway-audit-groups-clickhouse-docker.py"
       - "tests/agentgateway_access_log_v16.py"
       - ".github/workflows/check-gateway-audit.yaml"
   push:
@@ -32,6 +35,9 @@ on:
       - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
       - "tests/fixtures/agentgateway-0.8.29-edge-samples.txt"
+      - "tests/fixtures/agentgateway-0.8.30-groups-samples.txt"
+      - "tests/fixtures/agentgateway-0.8.30-groups-otlp-samples.txt"
+      - "tests/gateway-audit-groups-clickhouse-docker.py"
       - "tests/agentgateway_access_log_v16.py"
   workflow_dispatch:
   workflow_call:
@@ -76,3 +82,5 @@ jobs:
         run: python3 tests/address-shortening-docker.py .
       - name: Cost of the shortening on lines without an address (printed, not a gate)
         run: python3 tests/address-shortening-cost-docker.py .
+      - name: The audit row of a caller with 200 groups reaches krateo_audit whole (a real ClickHouse)
+        run: python3 tests/gateway-audit-groups-clickhouse-docker.py .
