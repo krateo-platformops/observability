@@ -57,6 +57,12 @@ def render(root, *args):
             {d["metadata"]["name"] for d in docs if d["kind"] == "Metric"})
 
 
+def render_specs(root, *args):
+    out = subprocess.run(["helm", "template", "obs", str(root / CHART), "-n", "krateo-system", *args],
+                         check=True, capture_output=True, text=True).stdout
+    return {d["metadata"]["name"]: d["spec"] for d in yaml.safe_load_all(out) if d and d["kind"] == "Alert"}
+
+
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
     values = yaml.safe_load((root / CHART / "values.yaml").read_text())
@@ -99,6 +105,24 @@ def main():
     on, _ = render(root, *args)
     off, _ = render(root, *args, "--set", "defaultAlerts.containerLogs=false")
     check(on == {"x-marked", "x-plain"} and off == {"x-plain"}, f"a new marked rule is dropped with the flag false, an unmarked one is not ({sorted(on)} -> {sorted(off)})")
+
+    print("\n== 5. evidenceWhere: the rows that prove collection of the alert's own stream")
+    # alert-provider closes an incident of a recovered alert only with rows that match this in every piece of
+    # the recovery time: container logs arrive through the node collectors, events through another collector,
+    # so "any row" would let events vouch for container logs. From `signal`; never from the alert's own where.
+    specs = render_specs(root, "--set", "defaultAlerts.extended=true")
+    marked_specs = {n: sp for n, sp in specs.items() if n in CONTAINER_LOG - {a["name"] for a in da["alerts"] if a.get("gate")}}
+    check(marked_specs and all(sp.get("evidenceWhere") == FILELOG for sp in marked_specs.values()),
+          f"every container-log rule renders evidenceWhere = {FILELOG!r} ({sorted(n for n, sp in marked_specs.items() if sp.get('evidenceWhere') != FILELOG)})")
+    others = sorted(n for n, sp in specs.items() if n not in CONTAINER_LOG and "evidenceWhere" in sp)
+    check(not others, f"no other rule renders it ({others})")
+    check(all("evidenceWhere" not in sp for sp in specs.values() if sp.get("metricRef")), "a metric alert never renders it (alert-provider refuses it there)")
+    mine = {"name": "x-own", "signal": "containerLogs", "where": "1", "evidenceWhere": "ServiceName = 'x'", "threshold": 1, "thresholdType": "above", "interval": "15m"}
+    metric = {"name": "x-metric", "signal": "containerLogs", "metricRef": "volume-used-percent", "aggregation": "max", "threshold": 1, "thresholdType": "above", "interval": "15m"}
+    got = render_specs(root, "--set-json", "defaultAlerts.alerts=" + json.dumps([mine]))
+    check(got.get("x-own", {}).get("evidenceWhere") == "ServiceName = 'x'", "an entry's own evidenceWhere is kept")
+    got = render_specs(root, "--set-json", "defaultAlerts.alerts=" + json.dumps([metric]))
+    check("evidenceWhere" not in got.get("x-metric", {"evidenceWhere": 1}), "a metric entry marked containerLogs gets none")
 
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0

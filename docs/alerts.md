@@ -366,6 +366,10 @@ looked at once a day, at midnight UTC: a line written just after it is seen up t
 a look-back gate in the `where` (a subquery over the last 86400 seconds, as `sre-gateway-config-rejected`, `sre-gateway-config-skipped` and `sre-alert-refused` do, and `krateo-store-backup`'s stale alert,
 inverted), with a short interval.
 
+## `evidenceWhere`: what proves an alert's own stream is collected (0.1.115)
+
+An Alert that reads OK may be one nobody is measuring: when collection stops, an `above` rule reads the empty window as 0. alert-provider therefore closes the incident of a recovered alert only when data arrived in every 15-minute piece of the recovery time (at most the last hour), and it asks for rows that match `spec.evidenceWhere`, never for the alert's own `where` (no matching rows is the healthy case there). The log table holds several streams that arrive by different ways: container logs through the node collectors, Kubernetes events and object states through the deployment collector, OTLP logs straight from programs. With no `evidenceWhere` every row counts, so events that still arrive would vouch for container logs that have stopped. Every rule with `signal: containerLogs` therefore renders `evidenceWhere: ResourceAttributes['telemetry.source'] = ''` (the filelog stream); an entry may set its own, and a metric alert has none (its evidence is the points of its own metric; alert-provider refuses the field there). `tests/container-logs-gate.py` checks the render. **The limit:** if only ONE node's collector fails, the other nodes' rows still match, and an incident may close. An alert-provider whose CRD does not have the field prunes it and closes nothing on this account, so there is no floor.
+
 ## Reading an Alert's state
 
 alert-provider writes these four fields on each `Alert`'s `.status`. They answer different
