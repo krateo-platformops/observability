@@ -113,6 +113,7 @@ put_task() {
   LAST_TASK=$TASKN
 }
 ship_ready() {
+  SHIP_USED=1 # from here the helper is running: a run that ends below must tell it to end too
   _i=0
   while [ ! -f "$W/ship.ready" ]; do
     [ ! -f "$W/ship.exited" ] || die store_helper_exited "the store helper ended before it was ready"

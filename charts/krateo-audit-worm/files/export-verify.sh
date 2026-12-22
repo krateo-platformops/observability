@@ -31,7 +31,8 @@ CHQ() { clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB
 N_NEW=0 N_FVER=0 N_DAYS=0 N_VERIFIED=0 N_DIFFERS=0 N_FOREIGN=0 N_RETENTION=0 N_UNREADABLE=0 N_INCOMPLETE=0 FAIL_REASON="" FAIL_TEXT="" ENDED=0 SHIP_USED=0 TASKN=0 WAITING=""
 
 finish() {
-  if [ "$ENDED" = 0 ] && [ "$SHIP_USED" = 1 ]; then
+  # the store container is running whether or not a day needed it: it is always told to end
+  if [ "$ENDED" = 0 ]; then
     ENDED=1
     mktask 'op=end\n'
     _i=0
@@ -77,6 +78,7 @@ wait_result() { # N: block until the task is answered (a verify task is always a
   [ "$(result_of "$1" status)" = ok ] || die "$(result_of "$1" reason)" "$(result_of "$1" text)"
 }
 ship_ready() {
+  SHIP_USED=1 # from here the helper is running: a run that ends below must tell it to end too
   _i=0
   while [ ! -f "$W/ship.ready" ]; do
     [ ! -f "$W/ship.exited" ] || die store_helper_exited "the store helper ended before it was ready"
@@ -150,7 +152,7 @@ while IFS="$TAB" read -r DAY MSHA OBJS _LSTATE LMODE RET; do
     _un=$(result_of "$_k" unreadable)
     if [ -n "$_un" ]; then RES=unreadable; DETAIL="$_key: $_un"; IFS=';'; _k=$((_k + 1)); continue; fi
     _m=$(result_of "$_k" matching); _f=$(result_of "$_k" foreign); _v=$(result_of "$_k" versions)
-    _re=$(result_of "$_k" ret_early); _rl=$(result_of "$_k" ret_late); _rn=$(result_of "$_k" ret_none); _rw=$(result_of "$_k" ret_weak); _uc=$(result_of "$_k" unchecked)
+    _re=$(result_of "$_k" ret_early); _rl=$(result_of "$_k" ret_late); _rn=$(result_of "$_k" ret_none); _rw=$(result_of "$_k" ret_weak); _rok=$(result_of "$_k" ret_ok); _uc=$(result_of "$_k" unchecked)
     NVER=$((NVER + _v)); NFOR=$((NFOR + _f))
     _fi=$(result_of "$_k" foreign_ids)
     [ -z "$_fi" ] || FIDS="${FIDS:+$FIDS,}$_fi"
@@ -158,7 +160,8 @@ while IFS="$TAB" read -r DAY MSHA OBJS _LSTATE LMODE RET; do
     if [ "$_m" = 0 ]; then
       MISSING="${MISSING:+$MISSING;}$_key"
       [ "$RES" = unreadable ] || RES=differs
-    elif [ "$((_re + _rl + _rn + _rw))" -gt 0 ]; then
+    elif [ "$((_re + _rl + _rn + _rw))" -gt 0 ] && [ "${_rok:-0}" = 0 ]; then
+      # (an extra identical version with another lock does not matter while one version has the recorded lock: that one is the evidence)
       DETAIL="${DETAIL:+$DETAIL, }$_key retain early $_re later $_rl none $_rn weaker $_rw"
       [ "$RES" = verified ] || [ "$RES" = foreign ] || [ "$RES" = incomplete ] && RES=retention
     elif [ "$_f" -gt 0 ]; then
