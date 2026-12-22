@@ -268,7 +268,9 @@ address, not `::1` and a port. Arguments: cfg (the addressMinimisation values). 
   {{- $alts = append $alts (replace "." "[.]" $k) }}
 {{- end }}
 {{- /* the key must start at a boundary (so myipAddress= is not ipAddress=), and is followed by =address, ="address" or ":"address" */}}
-{{- $key := printf "((?:^|[^A-Za-z0-9_.\\\\x2d])(?:%s)(?:=%s?|%s%s*:%s*%s))" (join "|" $alts) $q $q $sp $sp $q }}
+{{- $bs := "\\\\x5c" }}
+{{- /* a quote may carry a backslash before it: the line of one program logged inside the JSON string of another (\"src.addr\":\"203.0.113.9\") */}}
+{{- $key := printf "((?:^|[^A-Za-z0-9_.\\\\x2d])(?:%s)(?:=%s?%s?|%s?%s%s*:%s*%s?%s))" (join "|" $alts) $bs $q $bs $q $sp $sp $bs $q }}
 {{- $ti := include "otel-collector-daemonset.addr.textInternal" (dict "ranges" $internal) | fromYaml }}
 {{- $bound := "([^0-9a-fA-F:.]|$)" }}
 {{- if $ti.v4 }}
@@ -295,7 +297,7 @@ address, not `::1` and a port. Arguments: cfg (the addressMinimisation values). 
     {{- $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(?:%s%s%s(?::[0-9]+)?|%s)%s\", \"$$1@@::/%d$$2\")" $key $lb $cs.re $rb $cs.re $bound $p6) }}
   {{- end }}
 {{- end }}
-{{- $s = append $s (printf "replace_pattern(body.string, \"(?i)%s[^@%s,;)%s\\\\x27][^%s,;)%s\\\\x27]*\", \"$$1@@::/0\")" $key $sp $q $sp $q) }}
+{{- $s = append $s (printf "replace_pattern(body.string, \"(?i)%s[^@%s,;)%s%s\\\\x27][^%s,;)%s%s\\\\x27]*\", \"$$1@@::/0\")" $key $sp $q $bs $sp $q $bs) }}
 {{- $s = append $s "replace_pattern(body.string, \"@@\", \"\")" }}
 {{- toJson $s }}
 {{- end }}

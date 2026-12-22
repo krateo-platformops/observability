@@ -335,6 +335,21 @@ opentelemetry-collector:
             - membership.join
             - membership.leave
             - grant.exchange
+            # an identity provider's own events (audit 0.27.0): sign-in and sign-out, an account's credential or profile changes, the
+            # administrator's changes of users, groups and clients. They keep the exact address by decision.
+            - idp.signin
+            - idp.signout
+            - idp.account.credential_set
+            - idp.account.credential_removed
+            - idp.account.reset_requested
+            - idp.account.email_changed
+            - idp.account.email_verified
+            - idp.account.profile_changed
+            - idp.account.setup_link_used
+            - idp.admin.create
+            - idp.admin.update
+            - idp.admin.delete
+            - idp.admin.action
           # Entries {group, resource, subresource (optional), verbs: [...]}, compared with krateo.audit.object_ref.api_group, .resource,
           # .subresource and krateo.audit.verb. The core group is "" and matches a record whose api_group is missing or empty; an entry
           # without a subresource matches only records without one. An entry without verbs, or with a wildcard anywhere, FAILS the render

@@ -332,7 +332,8 @@ def audit_config(relay, drop=None):
 PUB4, PUB6, INT4, INT6 = "203.0.113.9", "2001:db8:1::5", "10.1.2.3", "fd00::5"
 PUBLIC_NEEDLES = (PUB4, "2001:db8:1::5", "198.51.100.77", "2001:db8:ffff::9")
 LISTED = ["authn.login.basic", "authn.login.ldap", "authn.login.oidc", "authn.login.oauth", "authn.login.serviceaccount", "authn.stepup.oidc",
-          "pam.request", "pam.stream", "pam.replay", "membership.join", "membership.leave", "grant.exchange"]
+          "pam.request", "pam.stream", "pam.replay", "membership.join", "membership.leave", "grant.exchange",
+          "idp.signin", "idp.signout", "idp.account.credential_set", "idp.account.credential_removed", "idp.account.reset_requested", "idp.account.email_changed", "idp.account.email_verified", "idp.account.profile_changed", "idp.account.setup_link_used", "idp.admin.create", "idp.admin.update", "idp.admin.delete", "idp.admin.action"]
 RESOURCES = [{"group": "", "resource": "secrets", "verbs": ["get"]},
              {"group": "rbac.authorization.k8s.io", "resource": "roles", "subresource": "status", "verbs": ["update"]}]
 OR = "krateo.audit.object_ref."
@@ -347,6 +348,7 @@ EXACT_CASES = [(f"act:{a}", a, "success", {}) for a in LISTED] + [
 CONTROLS = [("loginx", "authn.login.saml", "success", {}), ("stepupx", "authn.stepup.other", "success", {}), ("pamx", "pam.other", "success", {}),
             ("joinx", "membership.joinx", "success", {}), ("grantx", "grant.exchangex", "success", {}), ("plain", "gateway.mcp", "success", {}),
             ("prefix", "authn.login.basic.extra", "success", {}),
+            ("idpx", "idp.something", "success", {}), ("idp-prefix", "idp.signin.extra", "success", {}), ("idp-bare", "idp", "success", {}),
             ("old-outcome-field", "gateway.a2a", "failure", {"outcome": "denied"}),
             ("intent-no-outcome", "gateway.a2a", None, {}),
             ("res-verb", "kube.request", "success", {"krateo.audit.verb": "list", OR + "resource": "secrets"}),
@@ -465,6 +467,14 @@ def textkeys_part(root, image, relay_default):
         for fi, (f, g) in enumerate(forms):
             for ai, (a, n) in enumerate(addrs):
                 cases.append((f"k{ki}f{fi}a{ai}", "ts=1 info login " + f.format(k=key, a=a) + " user=x", "ts=1 info login " + g.format(k=key, n=n) + " user=x", key))
+    # the line of one program logged inside the JSON string of another: a backslash before each quote (\\"src.addr\\":\\"203.0.113.9\\")
+    BS = chr(92)
+    esc_addrs = addrs + [("abc", "::/0"), ("203.0.113.9:abc", "::/0")]
+    for ki, key in enumerate(("src.addr", "ipAddress")):
+        for fi, mk in enumerate((lambda k, a: f'{k}={BS}"{a}{BS}"', lambda k, a: f'{BS}"{k}{BS}":{BS}"{a}{BS}"',
+                                 lambda k, a: '{"msg":"{' + f'{BS}"{k}{BS}":{BS}"{a}{BS}"' + '}"}')):
+            for ai, (a, n) in enumerate(esc_addrs):
+                cases.append((f"e{ki}f{fi}a{ai}", "ts=1 info " + mk(key, a) + " user=x", "ts=1 info " + mk(key, n) + " user=x", key + " (escaped quotes)"))
     # a key that only ends like a listed one, and a listed key's near miss, are not touched, listed or not
     for ai, (a, _) in enumerate(addrs[:4]):
         for ki, key in enumerate(("myipAddress", "ipAddressX", "x.src.addr")):
