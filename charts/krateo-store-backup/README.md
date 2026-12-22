@@ -1,0 +1,460 @@
+# krateo-store-backup
+
+Native backups of named sets of ClickHouse tables or databases to any S3-compatible object store, with ClickHouse's own
+`BACKUP ... TO S3`. This release covers ClickHouse. Nothing in the chart names a cloud, a region, an endpoint, a bucket
+or a storage class: with `sets: []` (the default) it renders one ConfigMap and nothing that runs, so it installs on any
+cluster and does nothing. `audit` and `showback` below are only example set names; no logic depends on a name.
+
+## What it deploys
+
+| object | purpose |
+|---|---|
+| `...-scripts` ConfigMap | the three stage scripts and their library |
+| `...-<set>` CronJob, one per set | a run of three containers in one pod (`concurrencyPolicy: Forbid`, `backoffLimit: 0`) |
+| `...-s3`, `...-<set>-s3` ExternalSecret | only when `credentials.externalSecret.enabled`, or a set has its own: syncs the key pair into a Secret |
+| `...` NetworkPolicy | egress for DNS, ClickHouse and the object store, nothing else; no ingress |
+| `...-<set>-failed`, `...-<set>-stale` Alerts | per set that is not suspended, `alerting.enabled` (default true) |
+
+A run is three containers that share an `emptyDir` at `/work`:
+
+- **plan** (AWS CLI image) reads the store and chooses a full backup, or an incremental against the latest FULL.
+- **backup** (ClickHouse image, the server version `krateo-observability` pins) counts the set's tables, runs `BACKUP`,
+   waits until `system.backups` says `BACKUP_CREATED`, counts again.
+- **finalize** (AWS CLI image) writes `metadata.json`, prunes expired chains, logs the run's JSON line, and exits non-zero
+   unless the run succeeded.
+
+The plan and backup containers never exit non-zero: a failure is a word in a file, so finalize always runs, always logs the line, and is
+what fails the Job. The AWS CLI is used because it is the one tool that lists, reads, writes and deletes objects the same
+way on every S3-compatible store; ClickHouse can write them but cannot delete one.
+
+## Values
+
+```yaml
+s3:                       # the object store; every key may be overridden per set
+  endpoint: ""            # scheme and host: https://s3.example.net  or  http://minio.minio.svc:9000
+  bucket: ""
+  prefix: ""              # objects are <prefix>/<set>/<chain>/<backup>/
+  region: ""              # only for a store that wants one in the request signature
+  pathStyle: true         # <endpoint>/<bucket>/<key>; false = <bucket>.<host>/<key> (bucket must be a DNS label)
+credentials:              # the key pair: never inline
+  existingSecret: {name: "", accessKeyIdKey: accessKeyId, secretAccessKeyKey: secretAccessKey}
+  externalSecret:         # a Secret <fullname>-s3 (external-secrets.io/v1); property is left out when empty
+    enabled: false
+    storeRef: {name: "", kind: ClusterSecretStore}
+    refreshInterval: 1h
+    accessKeyId: {remoteRef: {key: "", property: ""}}
+    secretAccessKey: {remoteRef: {key: "", property: ""}}
+clickhouse:
+  host: ...clickhouse-headless.krateo-system.svc
+  port: 9000              # the native port
+  user: ""                # a name here is used as it is and only the password comes from the Secret
+  credentialsSecret: {name: "", usernameKey: username, passwordKey: password}
+sets: []                  # a LIST, empty by default
+fullEvery: 7d             # what an incremental set uses when it has no fullEvery
+alerting: {enabled: true, maxAge: 26h, failedWindow: 1d}
+networkPolicy: {enabled: true, dnsPeers: [], clickhousePeers: [], egress: []}   # egress: [{cidr: 203.0.113.0/24, ports: [443]}]
+image: {clickhouse: {...}, s3cli: {...}, pullPolicy: IfNotPresent}
+pollSeconds: 10           # between two reads of system.backups
+activeDeadlineSeconds: 21600
+```
+
+A set:
+
+```yaml
+sets:
+  - name: audit               # lowercase, digits, '-'; at most 32 characters; unique
+    databases: [mydb]         # whole databases
+    tables: [otherdb.events]  # and/or single tables, database.table. At least one of the two.
+    schedule: "0 * * * *"
+    mode: incremental         # full (default): every run is a full backup
+    fullEvery: 7d             # incremental: a full when the latest full is older than this (m, h or d)
+    retentionDays: 35         # required; a recovery window, see "How long to keep backups"
+    maxAge: 2h                # the stale alert's age; default alerting.maxAge
+    suspend: false
+    s3: {bucket: other, prefix: other}                          # any subset of the s3 block
+    credentials: {existingSecret: {name: other-keys}}           # or an externalSecret block
+```
+
+The refusals are guards in the templates (the schema holds no conditional and no nested `required`, because a custom resource
+built from it is sparse): a set with neither databases nor tables, without a schedule or `retentionDays`, a name used
+twice, a set with no endpoint, bucket or credentials, an ExternalSecret without its store and remote keys, and the
+NetworkPolicy enabled with sets but without `networkPolicy.clickhousePeers` and `networkPolicy.egress` (it would block every backup).
+
+## Address style
+
+`pathStyle: true` (the default) addresses an object as `<endpoint>/<bucket>/<key>` and suits MinIO and most self-hosted stores. A
+virtual-hosted-style store (`<bucket>.<host>/<key>`) needs `pathStyle: false`, per chart or per set. Two programs address the
+store, and the chart gives both the same style: ClickHouse is given the URL (`<scheme>://<bucket>.<host>/<key>`), and the AWS CLI
+is configured with `addressing_style = virtual`. They could still disagree on one thing: the CLI falls back to path style for a
+bucket name that is not a DNS label (a dot, an upper-case letter, an underscore, under three characters), while ClickHouse
+keeps the bucket in the host name. The render therefore **refuses `pathStyle: false` with such a bucket**. Tested without a
+cluster in `tests/pathstyle-render.py`: for each style the URL ClickHouse is given is the request line the CLI sends.
+
+## Object layout, chains and what makes a backup good
+
+```
+<prefix>/<set>/<chain>/<backup>/   the backup's files, written by ClickHouse, and metadata.json written after it
+```
+
+A **chain** is one full backup and the incrementals taken on it. An incremental's `base_backup` is the latest FULL only,
+never the previous incremental, so any one backup restores with two reads at most, and losing an incremental loses only
+the incrementals after it. Ids sort in time order; a full's chain id is its own backup id.
+
+A backup counts as good when `system.backups` says `BACKUP_CREATED` **and** its `metadata.json` was written. Only a
+backup with a `metadata.json` is ever a base. A failed backup exits non-zero, has its partial objects removed (best
+effort: a bucket lock may refuse), and the next run ignores whatever it left. `error` from `system.backups` is printed.
+
+## `metadata.json`
+
+A real one, written by `tests/backup-replicated-docker.py` for an incremental backup of two ReplicatedMergeTree tables in a
+DatabaseReplicated database (the `count_semantics` object, which defines every field in words, is left out here; it is in the file):
+
+```json
+{
+  "set": "audit",
+  "chain": "20261221T225807Z-3fa108ba",
+  "id": "20261221T225812Z-2aa262be",
+  "kind": "incremental",
+  "base": "20261221T225807Z-3fa108ba",
+  "start_time": "2026-12-21T22:58:13Z",
+  "end_time": "2026-12-21T22:58:13Z",
+  "clickhouse_version": "26.10.3.7",
+  "size_bytes": 17961,
+  "rows": 775,
+  "tables": {
+    "rdb.events": {"engine": "ReplicatedMergeTree", "row_ttl": false, "merges_rows": false,
+                   "rows_before": 750, "rows_after": 750, "exact": true,
+                   "rows_final_before": null, "rows_final_after": null, "final_exact": null, "note": null},
+    "rdb.names":  {"engine": "ReplicatedMergeTree", "row_ttl": false, "merges_rows": false,
+                   "rows_before": 25, "rows_after": 25, "exact": true,
+                   "rows_final_before": null, "rows_final_after": null, "final_exact": null, "note": null}
+  }
+}
+```
+
+A backup is not one instant: each table is snapshotted when the backup reaches it, and a table still being written keeps changing.
+So no single count can be compared with a restore, and the chart takes two, `count()` of every MergeTree-family and Log-family
+table of the set just before the backup and just after it. A table of a merging engine, or with a row TTL, changes its own row
+count when a merge runs, so a plain count is not comparable either. What a verifier may assert, per table, in this order:
+
+| the table | assert | measured in |
+|---|---|---|
+| `exact: true` (MergeTree, Log and Replicated forms; no row TTL; the two counts equal) | the restore holds **exactly** `rows_after` | flow, replicated |
+| `exact: false`, `merges_rows: false`, `row_ttl: false` (written during the backup) | `rows_before <= restored <= rows_after`, only if the table was only appended to meanwhile; never equality | flow |
+| `merges_rows: true` (Replacing, Summing, Aggregating, Collapsing, VersionedCollapsing, and their Replicated and Shared forms) | `count() FINAL` of the restore equals `rows_final_after` when `final_exact` is true, else lies from `rows_final_before` to `rows_final_after`; the plain count only if merges are stopped (below) | counts |
+| `row_ttl: true` | no count is exact while TTL merges can run; with `SYSTEM STOP TTL MERGES` before the restore the plain count equals `rows_after` | counts |
+| any count `null` | nothing: `note` says why (a count failed, or FINAL was skipped above `finalCountMaxRows`) | counts |
+
+`exact` is **false** for every merging engine and every table with a row TTL, even when the two counts are equal, because a merge can
+change the number on the source or on a restored copy at any time. `final_exact` is true only where both FINAL counts exist and are
+equal, and the table has no row TTL. The `engine` and `row_ttl` fields tell the verifier which row of the table applies without
+looking at the server. `rows_final_*` is `null` for engines where FINAL means nothing.
+
+**Stop merges first, on the tables.** Nothing may merge between the restore and the count. A `SYSTEM STOP MERGES` with no table, run on the
+empty throwaway server, did NOT hold in CI (an AggregatingMergeTree came back with its merged 40 rows instead of 80: it only reaches tables that
+exist when it runs, and RESTORE creates them afterwards). The way that holds, measured (`tests/backup-counts-docker.py`): create the tables
+first (the source's `SHOW CREATE TABLE`), run `SYSTEM STOP MERGES db.t` for each (it also stops the TTL merges of a row-TTL table; add
+`SYSTEM STOP TTL MERGES db.t` to be sure), then restore each with `SETTINGS create_table = 'must-exist'` (add `allow_different_table_def = 1` if the
+engine differs, as for a Replicated table on a server without Keeper). With that, a ReplacingMergeTree with 3 duplicate parts, an
+AggregatingMergeTree and a table with expired TTL rows restore to exactly the recorded `rows_after` (300, 80, 50) and their FINAL counts equal
+`rows_final_after` (100, 40). Without the stop an `OPTIMIZE` on the restored Replacing table brings the plain count from 300 to 100.
+
+**Bounds.** Each count runs with its own `max_execution_time` (`counts.maxSeconds`) and `max_memory_usage` (`counts.maxMemoryBytes`),
+so it cannot hurt the server, and a count that fails is `null` with a `note`, never a failed backup. `count() FINAL` is skipped above
+`counts.finalMaxRows` rows (a set may set `finalCountMaxRows`; 0 never counts FINAL). The default, 10,000,000, is a provisional bound and
+not a measurement: how long FINAL takes and how much memory it needs at 10, 50 and 70 million rows has not been measured yet. For a table
+too large to FINAL, a set can name a time column, `dayColumns: {db.table: column}` (a time column of that table); the metadata then also carries `day` (the UTC day BEFORE the last complete one, because
+rows can still arrive for yesterday) with `rows_day_before`, `rows_day_after` (count of that day's rows, FINAL for a merging engine) and
+`day_comparable`, true when the two are equal. If they differ, rows arrived for that day during this backup: the day count is not comparable for
+this run, which is recorded and never a failure. A table without a `dayColumns` entry gets the FINAL count of the whole table, within `finalMaxRows`.
+
+## The run line
+
+One JSON line on stdout per run, which the node collector ships to `otel_logs`:
+
+```json
+{"event":"krateo.backup.run","set":"audit","result":"success","reason":"","kind":"incremental","backup_id":"...","rows":1750,"bytes":123456,"duration_seconds":14,"store_retries":0}
+```
+
+`result` is `success` or `failed`. `reason` is empty on success and on failure one of `store_unreachable`,
+`store_credentials`, `clickhouse_unreachable`, `backup_failed`, `backup_timeout`, `query_limit`, `metadata_failed`. `rows` and `bytes` are 0 on a failure. `store_retries` is how many times a store call was repeated (see below); it is 0 on a healthy run.
+
+## Store retries
+
+The plan stage's reads of the store and the write of `metadata.json` are tried up to three times, with pauses of 2 s and then 6 s: one
+hiccup of the store must not throw away a backup that took hours. A refusal (`AccessDenied`, an invalid key, a bad signature) and a key that is not
+there are final answers and are never repeated. Every failed attempt is logged with its error (`store: attempt 1 of 3 failed (exit 255): ...`),
+and the run line's `store_retries` counts them, so a store that needs its retries is visible in the log and can be alerted on. When
+every attempt fails the reason is the same as without a retry (`store_unreachable`, or `metadata_failed` for the put). The ClickHouse
+calls and the prune are not retried. `tests/backup-retry-docker.py` fails the calls of a shimmed client; in every other suite a run that needed a retry fails the suite.
+
+## Time limit
+
+Two limits can stop a backup. The chart's own, below, logs `backup_timeout`. The ClickHouse user's profile may carry a
+`max_execution_time` too, and the server stops even an `async` backup with it (code 159, `TIMEOUT_EXCEEDED`); that also logs
+`backup_timeout`, and the detail of the failed line says that the user's profile stopped it, so the fix is the profile and not the
+store. The platform's `backup` profile allows 6 hours.
+
+The backup stage has its own limit, `backupTimeoutSeconds` (chart level, or per set; by default `activeDeadlineSeconds` minus 1800).
+The server's S3 client retries a store it cannot reach, or whose certificate it does not trust, for a very long time: such a
+backup does not fail, it stays in `CREATING_BACKUP`. Past the limit the stage cancels it on the server (`KILL QUERY` with the
+backup's id, then reads `system.backups` once more and logs what it says), and the run logs a failed line with reason
+`backup_timeout` and exits non-zero, so the failed alert fires. `activeDeadlineSeconds` stays as the last resort (it kills the pod
+before a line can be written), so the render refuses a limit within 900 s of it. Not every stage is bounded: a hung plan or
+finalize stage still ends at the deadline with no line.
+
+## One server per run
+
+`clickhouse.host` may be a headless service that answers with every replica, while `system.backups` is per server. The backup
+stage resolves the name once, at its start, and uses that one address for every call of the run.
+
+## How long to keep backups
+
+Keep backups for a **short recovery window** (35 days in the examples), not as long as the data. A backup is a full copy of the
+table, so a row deleted from the table by its row TTL after N days is still in every backup taken before that, for as long as the
+backup is kept (M days): a row can live up to **N + M days, plus one chain** (the chain is pruned whole, when its newest backup
+is older than `retentionDays`). A long `retentionDays`, or a bucket lock for as long as the data's own retention, therefore does not
+shorten anything, it lengthens how long data that should be gone can still be read. Long-term evidence belongs in a separate
+write-once export of the rows themselves, not in backups. Choose `retentionDays` for the longest time back you would restore to
+(plus `fullEvery`, because a chain is only pruned whole), and lock a bucket, if at all, for that time.
+
+## One destination per set
+
+A set writes to one object store, one bucket and one prefix. There is deliberately no second destination, replica or region setting.
+
+## Pruning
+
+At the end of a successful run, oldest chain first: a chain is deleted, whole, only when its **newest** backup's `end_time`
+is older than `retentionDays`; its data first and `metadata.json` last, so a chain that could not be fully deleted still
+looks like a chain. The newest complete chain is never deleted, whatever its age. Objects of other sets and other
+prefixes are never listed. Leftovers of a failed full (a chain with no `metadata.json` at all) go after two days.
+
+A chain is deleted by one `aws s3 rm --recursive` process (a plain DeleteObject per key, as every S3-compatible store has it;
+no multi-delete, no version id, never a governance bypass), data first and then the `metadata.json` files. The CLI's exit status
+is not trusted (it exits 255 on some client-side errors): the listing afterwards decides, and what is left is deleted again, three times at most.
+
+A store may refuse a delete (a bucket retention lock answers 403): that is logged
+(`prune: chain <id>: a delete was refused ...`), the run still succeeds, the chain is left as it was, and the next run tries again.
+
+**Versioned buckets and Object Lock.** On a versioned bucket (every Object Lock bucket is one) a delete without a version id
+succeeds by writing a delete marker, and the version, with its space, stays. The key is no longer listed, so the planner and the
+pruner treat the chain as gone, and ClickHouse itself leaves one marker per backup (it deletes its own lock file). The prune line
+therefore says `objects no longer listed` and not `freed`, and reports `versions_kept=<n>`: the noncurrent versions still stored
+under the chain (`unknown` if the writer may not list versions). The space comes back only when the bucket has a lifecycle
+rule that expires noncurrent versions, and for a locked bucket that rule has to expire them after the lock period ends: a chain
+deleted at `retentionDays` and locked for the same time is released by the rule some days later. Set the rule's age to the lock
+period, never below `retentionDays` plus the full interval. The chart never lists or deletes by version, so the writer needs
+neither `s3:DeleteObjectVersion` nor `s3:BypassGovernanceRetention`.
+
+Measured on MinIO (`tests/backup-buckets-docker.py`) on a plain bucket, a versioned bucket and buckets with Object Lock and a one-day default retention, GOVERNANCE and COMPLIANCE, with the writer policy below and not the root key: ClickHouse's own writes succeed on all four (full and incremental), a restore with the read-only
+key works on all three, pruning leaves 0 listed keys, and on the versioned and locked buckets reports the kept versions (48 and 52 in the test) and the
+planner's next run is an incremental on the newest real chain, not on the hidden one. Other stores (a managed one, a different MinIO version) are not tested.
+
+## Secrets
+
+Credentials come from an existing Secret by reference, or from an ExternalSecret the chart renders from values (a store reference
+and two remote entries with an optional property each, `apiVersion: external-secrets.io/v1`). They reach a container as environment variables only.
+
+- **To ClickHouse:** the BACKUP statement carries the keys, `S3('url', 'key', 'secret')`, and goes to the client on standard
+  input, written by shell builtins. The client reads its user and password from `CLICKHOUSE_USER` and
+  `CLICKHOUSE_PASSWORD`. No key is ever an argument.
+- **Named collection, not used.** A named collection would keep the keys out of the statement, but a collection comes
+  from server configuration this chart does not own, or from `CREATE NAMED COLLECTION`, which stores the keys on the server's disk.
+  Keys in the statement are used instead because ClickHouse masks them, and the masking is measured:
+  `tests/backup-secrets-docker.py` finds `'<access key id>', '[HIDDEN]'` in `system.query_log`, finds the secret key and the
+  ClickHouse password nowhere (stage output, the server's stdout and log files, every `system` table including `query_log`,
+  `text_log`, `backups`, `backup_log`, every object in the bucket, and the argument vector of every `clickhouse-client` and
+  `aws` call), including the wrong ones given to the failing runs, and finds a planted string in each of those places so a
+  silent scan cannot pass. Only the secret key is masked. The access key **id** is not: it appears in clear in `system.query_log`,
+  in `system.backups` and in error messages (the error text of a failed backup is logged by the run); it cannot authenticate alone.
+- **A named collection later:** if the server is given one (for example `backup_s3`), the statement becomes `S3(backup_s3, ...)`
+  and the keys leave the statement altogether; that is a change to the chart that owns ClickHouse's configuration.
+
+## The ClickHouse user
+
+**Prerequisite: `krateo-observability` 0.1.113 or later.** That release gives the `backup` user's profile a
+`max_concurrent_queries_for_user` of 8 (0.1.112 has 2, which allows one running set at a time). Sets that overlap on a user at its limit
+fail with reason `query_limit` (ClickHouse code 202, `TOO_MANY_SIMULTANEOUS_QUERIES`), and the detail names the setting: stagger the
+schedules or raise the limit. Tested with the platform's profile, two sets at once, in `tests/backup-profile-docker.py`.
+
+The user holds exactly this, one statement (a `users.d` user reads one `grants` item), shown for a set with one database and one
+table. Repeat the `BACKUP, SELECT ON ...` pair for each database and table of every set:
+
+```sql
+GRANT BACKUP, SELECT ON mydb.*, BACKUP, SELECT ON otherdb.events,
+      READ, WRITE ON S3, SELECT ON system.backups
+```
+
+Measured on ClickHouse 26.10.3.7 (`tests/backup-failures-docker.py`, a `users.d` user loaded the way `krateo-observability`
+defines its users, then one SQL user per missing element):
+
+| element | why | without it |
+|---|---|---|
+| `BACKUP ON <db>.*` or `<db>.<table>` | the backup of that object | refused (ACCESS_DENIED) |
+| `WRITE ON S3` | `BACKUP ... TO S3` | refused: `it's necessary to have the grant WRITE ON S3` |
+| `READ ON S3` | an incremental reads its `base_backup` | an incremental is refused; a full works |
+| `SELECT ON system.backups` | the run reads its own backup's status | the status cannot be read |
+| `SELECT ON <db>.*` or the table | this chart's row counts | `count()` is refused; **`BACKUP` itself does not need it** |
+
+It cannot drop, insert into or alter anything (tested). Measured on a `DatabaseReplicated` database with one replica and an embedded Keeper (`tests/backup-replicated-docker.py`): the same
+statement is enough for a full and an incremental backup of its Replicated tables. Not measured: a Replicated database with more than one
+replica.
+
+## Restore
+
+Pick the backup: the newest chain is the greatest id under `<prefix>/<set>/`; its newest backup is the greatest id under that which has a
+`metadata.json`. The backup's `<url>` is `<endpoint>/<bucket>/<prefix>/<set>/<chain>/<backup>`. An incremental restores the full
+state in ONE `RESTORE` (ClickHouse reads its base itself, so the store key needs to read both); never restore the full and then the
+incrementals on top of it. A restore needs only a store key that can **list and read** (the policy below); it was measured with such a key.
+
+The restore the weekly check does is on its OWN throwaway server, never the platform's. Two cases, both measured
+(`tests/backup-replicated-docker.py`, ClickHouse 26.10.3.7) on tables of a DatabaseReplicated database with Replicated engines:
+
+**1. A bare server without Keeper (and without macros)** cannot create a Replicated table or database: `RESTORE DATABASE` and
+`RESTORE TABLE` fail with "No macro 'shard' in config". It works if the tables exist first, with a plain engine and the same columns,
+and the restore is told to use them and to accept the different engine:
+
+```sql
+CREATE DATABASE rdb;
+CREATE TABLE rdb.events (ts DateTime, k UInt32, v String) ENGINE = MergeTree ORDER BY ts;   -- the source's columns and ORDER BY
+SYSTEM STOP MERGES rdb.events;                                                              -- before the data arrives
+RESTORE TABLE rdb.events FROM S3('<url>', '<read key>', '<read secret>')
+  SETTINGS create_table = 'must-exist', allow_different_table_def = 1;
+```
+
+Without `allow_different_table_def` the restore stops with "The table has a different definition". The restored table is a plain
+MergeTree with the source's data (full and incremental both measured, counts equal). The column list and ORDER BY come from the source
+(`SHOW CREATE TABLE` on the source, or the backup's own definition file, see below); the restore check has to carry them. A table with
+`PARTITION BY toDate(ts)` was restored this way with the same partitions and rows (`tests/backup-counts-docker.py`); a different primary key
+than the one you give was not tested.
+
+**The definition file lies in the backup that first contained it.** A backup holds each table's definition as
+`<url>/metadata/<db>/<table>.sql`, but an incremental has that file only when the definition changed since its base: for the others it
+is further down the chain, and reading it from the increment gives a 404. (`RESTORE` itself is not affected: it reads the chain.) Measured on a chain of one full and two increments (the table unchanged): `metadata/<db>/<table>.sql` was in the full only, and the two commands below found it from the last increment. So a restore
+that creates the tables first looks in the base, which the increment's `metadata.json` names:
+
+```sh
+base=$(aws s3 cp s3://<bucket>/<prefix>/<set>/<chain>/<backup>/metadata.json - | jq -r .base)       # a full backup has no base: it is the id itself
+aws s3 cp s3://<bucket>/<prefix>/<set>/<chain>/$base/metadata/<db>/<table>.sql -                    # not there: look in the later increments of the chain, newest first
+```
+
+**2. A server with an embedded Keeper** (`<keeper_server>` and `<zookeeper>` on localhost in `config.d`, and the `shard` and `replica` macros) can
+restore the Replicated tables as they were:
+
+```sql
+RESTORE DATABASE rdb FROM S3('<url>', '<read key>', '<read secret>');          -- measured: the tables keep ReplicatedMergeTree
+RESTORE DATABASE rdb AS scratch FROM S3('<url>', '<read key>', '<read secret>');   -- measured
+```
+
+A server with the macros but **no** Keeper fails with "Can't create replicated database without ZooKeeper" for `RESTORE DATABASE`, and works
+only with the plain-tables-first form of case 1.
+
+**On the platform's own server** (a person restoring by hand): `RESTORE DATABASE rdb AS rdb_copy` of a Replicated database FAILS with
+"Replica r1 of shard 01 of replicated database at /clickhouse/databases/rdb already exists": it would join the source's replica set. Restore
+table by table into an Atomic scratch database instead (measured, the source untouched):
+
+```sql
+CREATE DATABASE scratch;
+RESTORE TABLE rdb.events AS scratch.events FROM S3('<url>', '<read key>', '<read secret>');
+```
+
+For a set of a plain (non-Replicated) database, the same two statements work for a whole database (`RESTORE DATABASE appdb AS scratch`) and
+into an empty target (`RESTORE DATABASE appdb`).
+
+- **Restoring again on top appends.** `allow_non_empty_tables = 1` adds the backup's rows to what is there, so a second restore of the
+  same backup doubles them (measured). Restore into a database that does not exist, or drop it first.
+- **Materialized views must not fire on restored data, and a view must not write to a live table.** `RESTORE` writes parts,
+  it does not insert, so restored rows are not run through a view (measured). `RESTORE DATABASE a AS b` rewrites a view whose `TO`
+  table is in the same database to point at `b`'s table (measured). A view whose `TO` table is in ANOTHER database keeps pointing at the
+  live one, so any later insert into the restored source table in the scratch database lands in a live table (measured). Restore into a
+  scratch database only the tables a check needs, or `DROP VIEW` such views before anything writes to it.
+- A dictionary restores with its database and answers (measured); one with a `SOURCE` that names a live table reads the live table.
+
+## The object-store users
+
+Both policies are written for the bucket and prefix of a set and were measured on MinIO (`tests/backup-buckets-docker.py`): each action was
+taken away in turn and the run observed.
+
+**The writer** (the chart's Jobs and the ClickHouse server act with this key). Both policies were measured **on MinIO** (a real S3 store may
+differ), by taking each action away in turn and watching the run. Four actions are required: remove any one and the run fails
+(`s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`). The three multipart actions are not required on the test data, although
+the test checks that ClickHouse really uploaded a 40 MB part file in parts; they are in the policy because a store, or a failed large upload that
+has to be aborted, will want them. The writer has neither `s3:DeleteObjectVersion` nor `s3:BypassGovernanceRetention`, and never needs them.
+
+```json
+{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Action": ["s3:ListBucket", "s3:GetBucketLocation", "s3:ListBucketMultipartUploads"], "Resource": ["arn:aws:s3:::<bucket>"]},
+  {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"],
+   "Resource": ["arn:aws:s3:::<bucket>/<prefix>/*"]}
+]}
+```
+
+`s3:DeleteObject` is needed twice over: the chart prunes with it, and ClickHouse removes its own lock file at the end of every BACKUP (on a
+versioned bucket that leaves one delete marker per backup). Measured not needed on the test data: `s3:GetBucketLocation`,
+`s3:ListBucketMultipartUploads`, `s3:AbortMultipartUpload`, `s3:ListMultipartUploadParts`. For the pruning line to report the versions a locked or
+versioned bucket keeps, add `s3:ListBucketVersions` and `s3:GetBucketVersioning` to the bucket statement; without them it says `versions_kept=unknown`.
+
+**The reader** (a restore, here the weekly check's throwaway server): list and read only. Measured: a RESTORE with this key works, and a
+write with it is refused.
+
+```json
+{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Action": ["s3:ListBucket", "s3:GetBucketLocation"], "Resource": ["arn:aws:s3:::<bucket>"]},
+  {"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": ["arn:aws:s3:::<bucket>/<prefix>/*"]}
+]}
+```
+
+The ClickHouse user a person needs for a manual restore on the platform's server is not part of this chart; the weekly check needs none
+on the platform because its restore runs on its own server.
+
+## The alerts
+
+Two per set that is not suspended, over the run line (container logs must reach `otel_logs`; the Alert CRD comes from
+alert-provider-crd, so install after it or set `alerting.enabled: false`):
+
+- `<set>-failed`: a `result=failed` line with no `success` line after it, in `alerting.failedWindow`. A later success clears it.
+- `<set>-stale`: no `success` line within the set's `maxAge`, **including none ever and a job that never ran**.
+
+Why the second one is built the way it is. An alert that counts success lines (`below 1`) can only look as far back as its
+HyperDX interval, which is at most a day, so a `maxAge` of 26 hours or three days cannot be expressed that way. And it must
+fire when no line has ever existed, which a rule that waits for a line to go missing cannot do. So the Alert counts the log
+pipeline's own rows (`below 1`, 15 minutes), gated by one sentence in its `where`: "a success line of this set exists in the
+last `maxAge`":
+
+```
+(SELECT count() FROM otel_logs WHERE <this set's success line> AND Timestamp >= now() - INTERVAL <maxAge> SECOND) > 0
+```
+
+With such a line the gate is true, the rows count, and the alert is quiet. With none, however it came about (the job never
+ran, its pod never started, every run failed, the CronJob is suspended, deleted or was never installed), the gate is false,
+the count is 0 and `below 1` fires. HyperDX reads a window with no rows as 0 (docs/alerts.md, "No data"), which is what
+turns the empty window into the alarm. `tests/backup-alerts-docker.py` runs both `where`s in ClickHouse over an empty table, a table
+with the pipeline's other rows, one with only failed runs, a success older and younger than `maxAge`, another set's success,
+another service's line, and a `maxAge` of three days. Limits: the same rows are absent when the log pipeline itself is down,
+and then every `stale` alert fires together with `sre-telemetry-pipeline-stalled`, as every `below` rule on logs does;
+the `where` matches `ServiceName` to the chart's name label as the sibling charts do and that is not verified against a live
+collector here.
+
+## Network
+
+The object store is reached by the ClickHouse **server**, not only by the Job: the BACKUP and RESTORE statements run there. Egress
+from the ClickHouse pods to the store must be allowed too (this chart's NetworkPolicy covers the Job pods only), and a certificate
+the server does not trust shows up there, as a backup that stays in `CREATING_BACKUP` until the time limit cancels it.
+
+## Alert limits on log retention
+
+The stale alert looks back `maxAge` in `otel_logs`. A `maxAge` that is not shorter than `alerting.logRetention` (default 7d, keep it
+equal to the real table TTL) would fire for ever on a healthy set, so the render refuses it for every set that is not suspended.
+
+## Keys an installation through the platform's installer cannot set
+
+The installer's schema for this chart leaves some keys out, so a custom resource cannot carry them and they keep the chart's
+default: `image` (and so `image.pullPolicy`), `podSecurityContext`, `containerSecurityContext`, `nameOverride`, `fullnameOverride`,
+`successfulJobsHistoryLimit`, `failedJobsHistoryLimit`, `concurrencyPolicy`, `pollSeconds`, a set's own `credentials` (every set
+uses the chart-level credentials; the set's own `s3` block is available), and `matchExpressions` in the network peers (use
+`matchLabels`). They are values of the chart when it is installed with Helm directly.
+
+## Not covered by this release
+
+MongoDB dumps, the security-log table, the retention change of the audit table, and the restore check. The ClickHouse user
+and the TTL of the tables belong to `krateo-observability`: the grant above is documented, not created.
