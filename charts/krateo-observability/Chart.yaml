@@ -740,7 +740,20 @@ type: application
 # counters (sre-gateway-config-rejected-metric, sre-gateway-config-skipped-metric, a rise over 1d), with two Metrics (agentgateway-xds-rejects, agentgateway-xds-warnings), which
 # need otel-collector-daemonset >= 0.1.58 (without it they sit at OK with no data, not firing). agentgateway_xds_warnings_total is measured on the controller; the rejects one is from the source only, so sre-gateway-config-rejected-metric is OFF by default (defaultAlerts.gates.gatewayRejectsMetric, a new gate: `gate: gates.<name>` on an entry). defaultAlerts.alerts gains four entries
 # (a values file that sets `alerts` wholesale does not get them) and defaultMetrics two. No value renamed or removed.
-version: 0.1.114
+# 0.1.115: (1) VOLUME ALERTS. A Metric volume-used-percent (k8s.volume.used_percent, a gauge per PersistentVolumeClaim, made on the node by otel-collector-daemonset >= 0.1.60) and two
+# Alerts over it, grouped by namespace and claim, aggregation min over a 15m window: sre-volume-filling (High, above 80, two windows in a row) and sre-volume-almost-full (Critical, above 90).
+# Every claim the kubelet reports is covered; sre-clickhouse-disk-headroom stays. The percent is the share not available to the workload, so a little above df. Without collector 0.1.60 the
+# metric has no points and the alerts stay OK (an `above` rule on an empty window does not fire). (2) sre-alert-refused (Medium, core, container logs): alert-provider writes ONE log line
+# when it refuses an Alert ("[reconciler] Alert NAME refused: WHY"), and an Alert it refuses is never evaluated; the alert holds a 24 h look-back gate. (3) THE FOUR DAILY ALERTS: sre-gateway-config-rejected,
+# sre-gateway-config-skipped and the two -metric variants had interval 1d, which HyperDX evaluates once per full interval, at midnight UTC. They are 15m now; the two log ones hold a look-back gate
+# (a subquery over the last 86400 seconds), so one line keeps them firing for a day; the metric ones are a rise over 15m. (4) sre-snowplow-credential-refused: threshold 1, was 0 with `above`,
+# which alert-provider refuses as true for every window, so the alert never existed on any platform. Added value paths: defaultMetrics one entry; defaultAlerts.alerts three entries. Changed:
+# four intervals, two `where`, one threshold. No value renamed or removed. After the upgrade the Alert objects of sre-gateway-config-* and sre-snowplow-credential-refused are updated in place.
+# 0.1.115: (5) sre-audit-export-failing (High, core, container logs, 15m): fires while a program's ERROR "audit records are not reaching the OTLP endpoint" line of the last 2 hours is newer than the latest "audit records reach the OTLP endpoint again" line of the SAME ServiceName in the SAME namespace (core-provider 2.13.185 and every composition controller write them). Not tied to a service name. Silent until those programs are on 2.13.185, so there is no floor: this chart does not install them. One alert added, no value renamed or removed.
+# 0.1.115: (6) every Alert with signal: containerLogs renders spec.evidenceWhere ResourceAttributes['telemetry.source'] = '' (default-alerts.yaml): the rows alert-provider asks for before it closes the incident of a recovered alert, so events from another collector cannot vouch for container logs that stopped. No value renamed or removed; an alert-provider whose CRD lacks the field prunes it, so there is no floor.
+# 0.1.115: (7) sre-widget-request-loop (Medium, core, source traces, 15m, above 1): the portal stopped a widget's request loop (span krateo.widget.read.loop of krateo-frontend, snowplow#1913). A plain count; the runbook's query groups by route and the widget's three names. Silent until the portal and snowplow that write the span are installed. One alert added, no value renamed or removed.
+# 0.1.115: (8) two default LOG alerts for the collectors' own loss counters (otel-collector-daemonset 0.1.60 and the collector charts that carry config.selfTelemetry): sre-collector-audit-records-lost (Critical, a gate: a series of krateo_collector_audit_records_lost rose in the last 24 h, so red for 24 h after the last loss) and sre-collector-losing-data (High, krateo_collector_records_lost). Until a collector chart that sends these is installed the gate is false and the alerts stay OK. Being log alerts they open an Incident. The annotation krateo.io/requires-alert-provider-reason now says "fire falsely" where it said "open false incidents": a metric alert opens no incident at all.
+version: 0.1.115
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack
@@ -764,9 +777,11 @@ annotations:
   krateo.io/category: observability
   krateo.io/maturity: beta
   krateo.io/requires-alert-provider: ">= 0.2.90"
-  krateo.io/requires-alert-provider-reason: "Below 0.2.90 alert-provider evaluates below-threshold alerts on empty windows as firing, so sre-clickhouse-disk-headroom and sre-container-not-ready open false incidents when no data arrives. Nothing is pruned."
+  krateo.io/requires-alert-provider-reason: "Below 0.2.90 alert-provider evaluates below-threshold alerts on empty windows as firing, so sre-clickhouse-disk-headroom and sre-container-not-ready fire falsely when no data arrives. Nothing is pruned."
   krateo.io/requires-core-provider: ">= 2.13.153"
   krateo.io/requires-core-provider-reason: "Below 2.13.153 core-provider logs no `definition refused` line for the observe-only CreateWithheldByPolicy error (and none at all below 2.13.146), so sre-krateo-composition-reconcile-error counts those refused reconciles and duplicates sre-krateo-definition-not-ready. Duplicate alerts, not errors; nothing is pruned."
+  krateo.io/requires-otel-collector-daemonset: ">= 0.1.60"
+  krateo.io/requires-otel-collector-daemonset-reason: "Below 0.1.60 the collector does not compute k8s.volume.used_percent, so sre-volume-filling and sre-volume-almost-full find no data and never fire. Nothing is pruned."
   krateo.io/requires-snowplow: ">= 1.12.91"
   krateo.io/requires-snowplow-reason: "Below 1.12.91 snowplow logs no err.deny_by, so sre-snowplow-credential-refused silently counts 0. Below 1.12.88 there is no structured err object at all, so the snowplow arms of sre-rbac-denied-burst and sre-upstream-timeouts also count 0. Missed alerts, not errors; nothing is pruned."
   krateoSupportedVersion: ">= 2.5.1"
