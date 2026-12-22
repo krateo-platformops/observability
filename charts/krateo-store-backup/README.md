@@ -315,8 +315,19 @@ RESTORE TABLE rdb.events FROM S3('<url>', '<read key>', '<read secret>')
 
 Without `allow_different_table_def` the restore stops with "The table has a different definition". The restored table is a plain
 MergeTree with the source's data (full and incremental both measured, counts equal). The column list and ORDER BY come from the source
-(`SHOW CREATE TABLE`); the restore check has to carry them. Tables with a PARTITION BY
-or a different primary key than the one you give were not tested.
+(`SHOW CREATE TABLE` on the source, or the backup's own definition file, see below); the restore check has to carry them. A table with
+`PARTITION BY toDate(ts)` was restored this way with the same partitions and rows (`tests/backup-counts-docker.py`); a different primary key
+than the one you give was not tested.
+
+**The definition file lies in the backup that first contained it.** A backup holds each table's definition as
+`<url>/metadata/<db>/<table>.sql`, but an incremental has that file only when the definition changed since its base: for the others it
+is further down the chain, and reading it from the increment gives a 404. (`RESTORE` itself is not affected: it reads the chain.) So a restore
+that creates the tables first looks in the base, which the increment's `metadata.json` names:
+
+```sh
+base=$(aws s3 cp s3://<bucket>/<prefix>/<set>/<chain>/<backup>/metadata.json - | jq -r .base)       # a full backup has no base: it is the id itself
+aws s3 cp s3://<bucket>/<prefix>/<set>/<chain>/$base/metadata/<db>/<table>.sql -                    # not there: look in the later increments of the chain, newest first
+```
 
 **2. A server with an embedded Keeper** (`<keeper_server>` and `<zookeeper>` on localhost in `config.d`, and the `shard` and `replica` macros) can
 restore the Replicated tables as they were:
