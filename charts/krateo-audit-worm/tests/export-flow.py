@@ -372,7 +372,7 @@ def _locked_run(lab, chk, mode):
     s = lab.aws("s3api", "put-object-retention", "--bucket", bucket, "--key", k, "--retention", f"Mode={mode},RetainUntilDate={earlier}", check=False)
     chk(s.returncode != 0 and lock_of(lab, bucket, k) == (mode, want), "and its retention cannot be shortened", lock_of(lab, bucket, k))
     # a second run: nothing to do, nothing changed
-    r2 = run(lab, bucket, "audit", lock={"enabled": True, "mode": mode, "retentionDays": 1, "allowShortRetention": True})
+    r2 = run(lab, bucket, "audit", lock={"enabled": True, "mode": "GOVERNANCE", "retentionDays": 1, "allowShortRetention": True}, env_patch={"LOCK_MODE": mode})
     chk(quiet(r2) and lock_of(lab, bucket, k) == (mode, want), "a second run has nothing to do and the lock is as it was", r2.line)
     return r
 
@@ -472,7 +472,7 @@ def s_restricted(lab, chk):
     # the same key with reading allowed: the read-back is done, and a different object is found
     lab.reset_export()
     bucket = lab.bucket(lock=True)
-    key, secret, pol = lab.user("reader-writer", [*WRITER, "s3:GetObject", "s3:ListBucket"], bucket)
+    key, secret, pol = lab.user("reader-writer", [*WRITER, "s3:GetObject", "s3:ListBucket", "s3:GetObjectRetention"], bucket)
     r = run(lab, bucket, "audit", key=key, secret=secret, lock=LOCK_ONE)  # the default mode: it reads back
     chk(r.result() == "success" and r.attr("readback") == "verified", "with GetObject and ListBucket as well the same run reads everything back: readback verified", r.line)
 
@@ -527,10 +527,14 @@ def s_versions(lab, chk):
     seals = fresh(lab, chain_lock())
     bucket = lab.bucket(lock=True)
     key, secret, pol = lab.user("writer", WRITER, bucket)
-    ref = reference(lab, bucket, seals, {"s3": {"conditionalWrite": False}, "lock": LOCK_ONE})
+    ref = reference(lab, bucket, seals, {"lock": LOCK_ONE})
     lab.reset_export()
-    r = lab.run_export(lab.values(bucket, "v", s3={"conditionalWrite": False}, lock=LOCK_ONE), key=key, secret=secret, on_start=lambda names, err: lab.kill_after(3, names, err))
-    r2 = lab.run_export(lab.values(bucket, "v", s3={"conditionalWrite": False}, lock=LOCK_ONE), key=key, secret=secret)
+    # a store that ignores the condition (the proxy strips it) and a writer that cannot read: a crash between the upload and the database row makes the
+    # rerun put the same objects again, and the store keeps both as versions
+    proxy = lab.strip_proxy("If-None-Match", key, secret)
+    vals = lambda: lab.values(bucket, "v", s3={"endpoint": proxy}, lock=LOCK_ONE, **WO)
+    r = lab.run_export(vals(), key=key, secret=secret, on_start=lambda names, err: lab.kill_after(3, names, err))
+    r2 = lab.run_export(vals(), key=key, secret=secret)
     chk(r2.rc.get("produce") == 0 and r2.result() == "success", "killed after 3 objects and run again with the read-less writer: completes", (r2.line, r2.err))
     versions = lab.list_versions(bucket, "v/")
     multi = {k: v for k, v in versions.items() if len(v) > 1}
@@ -697,7 +701,11 @@ def s_retain_exact(lab, chk):
     bucket = lab.bucket(lock=True)
     r = run(lab, bucket, "audit", lock=LOCK_ONE)
     key = day_key("audit", exp[-1]["day"], "manifest.json")
-    covers = int(json.loads(lab.aws("s3", "cp", f"s3://{bucket}/{key}", "-").stdout)["covers_until_ns"]) // NS
+    x = lab.aws("s3", "cp", f"s3://{bucket}/{key}", "-", check=False)
+    if x.returncode != 0:
+        chk(False, "the newest day's manifest is in the store (the run was refused before it)", (r.reason(), r.line))
+        return
+    covers = int(json.loads(x.stdout)["covers_until_ns"]) // NS
     got = lock_of(lab, bucket, key)
     chk(got == ("GOVERNANCE", covers + 86400), "retain-until = covers_until + 1 day, to the second", (got, covers + 86400, r.line))
 
@@ -872,7 +880,7 @@ def s_ignored(lab, chk):
     bucket = lab.bucket(lock=True)
     wk, ws, _ = lab.user("writer", WRITER, bucket)
     rk, rs, _ = lab.user("reader", READER, bucket)
-    proxy = lab.strip_proxy("If-None-Match")
+    proxy = lab.strip_proxy("If-None-Match", wk, ws)
     r = lab.run_export(lab.values(bucket, "audit", **WO, s3={"endpoint": proxy}), key=wk, secret=ws)
     chk(r.result() == "success" and r.attr("conditional") == "ignored", "the probe says the condition is ignored", (r.line, r.err))
     r2 = lab.run_export(lab.values(bucket, "audit", **WO, s3={"endpoint": proxy}), key=wk, secret=ws)
@@ -903,7 +911,7 @@ def s_restore(lab, chk):
     for mode in ("writeOnly", "readBack"):
         lab.reset_export()
         bucket = lab.bucket(lock=True)
-        wk, ws, _ = lab.user("writer", WRITER if mode == "writeOnly" else [*WRITER, "s3:GetObject", "s3:ListBucket"], bucket)
+        wk, ws, _ = lab.user("writer", WRITER if mode == "writeOnly" else [*WRITER, "s3:GetObject", "s3:ListBucket", "s3:GetObjectRetention"], bucket)
         rk, rs, _ = lab.user("reader", READER, bucket)
         extra = WO if mode == "writeOnly" else {"verify": VERON}
         r = run(lab, bucket, "audit", key=wk, secret=ws, lock=LOCK_ONE, **extra)

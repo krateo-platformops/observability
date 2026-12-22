@@ -20,7 +20,7 @@ EMPTY_SHA=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 GENESIS=$(printf '%s' krateo-audit-genesis | sha256sum | cut -c1-64)
 mkdir -p "$Q" "$OUT"
 
-CHQ() { clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB" --history_file=/dev/null "$@" 2>"$W/ch.err"; }
+CHQ() { clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB" --history_file=/dev/null "$@" </dev/null 2>"$W/ch.err"; }
 
 DAYS_EXPORTED=0 RETAINED=0 CHECKED=0 LAST_DAY="" WAITING="" TASKN=0 FAIL_REASON="" FAIL_TEXT="" ENDED=0 SHIP_USED=0 CEIL_DAYS="" RB=none RB_DAY=none REPAIR=0 REPAIR_MISSING="" REPAIRED=0 COND=unknown
 

@@ -26,7 +26,7 @@ Q=$W/q
 TAB=$(printf '\t')
 mkdir -p "$Q"
 
-CHQ() { clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB" --history_file=/dev/null "$@" 2>"$W/ch.err"; }
+CHQ() { clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB" --history_file=/dev/null "$@" </dev/null 2>"$W/ch.err"; }
 
 N_NEW=0 N_FVER=0 N_DAYS=0 N_VERIFIED=0 N_DIFFERS=0 N_FOREIGN=0 N_RETENTION=0 N_UNREADABLE=0 N_INCOMPLETE=0 FAIL_REASON="" FAIL_TEXT="" ENDED=0 SHIP_USED=0 TASKN=0 WAITING=""
 
