@@ -166,16 +166,22 @@ class Lab:
         self.created.append(("container", self.srv))
         if self.store:
             self.port = sh("docker", "port", self.s3, "9000/tcp").stdout.split(":")[-1].strip()
+            last = ""
             for _ in range(120):
                 try:
                     if urllib.request.urlopen(f"http://127.0.0.1:{self.port}/minio/health/ready", timeout=2).status == 200:
                         break
-                except Exception:
+                except Exception as e:
+                    last = str(e)[:200]
                     time.sleep(1)
+            else:
+                raise RuntimeError(f"the object store was not ready after 120 s: {last}")
         for _ in range(120):
             if self.ch("SELECT 1", check=False) == "1":
                 break
             time.sleep(1)
+        else:
+            raise RuntimeError("ClickHouse did not answer SELECT 1 within 120 s")
         if self.store:
             self.aws("s3api", "create-bucket", "--bucket", BUCKET)
 
@@ -216,7 +222,16 @@ class Lab:
         env.mkdir(exist_ok=True)
         env.chmod(0o777)
         base = ["docker", "run", "--rm", "-i", "--network", self.net, "-v", f"{env}:/mc", "-v", f"{self.tmp}:/host", "-e", "MC_CONFIG_DIR=/mc", MC]
-        sh(*base, *script, check=False)
+        # The alias must exist before anything else runs: wait for it, and fail with ITS error (never the key or the secret).
+        last = ""
+        for _ in range(30):
+            r = sh(*base, *script, check=False)
+            if r.returncode == 0:
+                break
+            last = " ".join((r.stderr or r.stdout).split()).replace(self.root_secret, "[secret]").replace(self.root_key, "[key]")[-400:]
+            time.sleep(1)
+        else:
+            raise RuntimeError(f"mc alias set did not succeed in 30 s: {last}")
         return sh(*base, *args, check=check, input=stdin)
 
     def make_user(self, name, actions, bucket=None, prefix="*"):

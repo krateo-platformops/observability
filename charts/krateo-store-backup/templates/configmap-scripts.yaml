@@ -158,8 +158,21 @@ data:
     # The set: whole databases and single tables, in one statement.
     items=""; dblist=""; tblist=""
     IFS=, read -r -a dbs <<< "${DATABASES:-}"; IFS=, read -r -a tbs <<< "${TABLES:-}"
-    for d in "${dbs[@]}"; do [ -n "$d" ] || continue; items="$items, DATABASE \`$d\`"; dblist="$dblist,'$d'"; done
+    IFS=, read -r -a exs <<< "${EXCEPT_TABLES:-}"; exlist=""
+    # A database with an EXCEPT TABLES list goes LAST: the list is comma-separated, and a table named after it would be read as one more table to leave out.
+    for d in "${dbs[@]}"; do [ -n "$d" ] || continue; dblist="$dblist,'$d'"; done
     for t in "${tbs[@]}"; do [ -n "$t" ] || continue; items="$items, TABLE \`${t%%.*}\`.\`${t#*.}\`"; tblist="$tblist,'$t'"; done
+    for d in "${dbs[@]}"; do
+      [ -n "$d" ] || continue
+      exc=""; for x in "${exs[@]}"; do [ "${x%%.*}" = "$d" ] && exc="$exc, \`${x%%.*}\`.\`${x#*.}\`"; done
+      [ -z "$exc" ] && items="$items, DATABASE \`$d\`"
+    done
+    for d in "${dbs[@]}"; do
+      [ -n "$d" ] || continue
+      exc=""; for x in "${exs[@]}"; do [ "${x%%.*}" = "$d" ] && exc="$exc, \`${x%%.*}\`.\`${x#*.}\`"; done
+      [ -n "$exc" ] && items="$items, DATABASE \`$d\` EXCEPT TABLES ${exc#, }"
+    done
+    for x in "${exs[@]}"; do [ -n "$x" ] && exlist="$exlist,'$x'"; done; exlist=${exlist#,}
     items=${items#, }; dblist=${dblist#,}; tblist=${tblist#,}
 
     # The tables whose rows are counted: MergeTree and Log families of the set, not an inner table of a view.
@@ -167,6 +180,13 @@ data:
     cond="0"
     [ -n "$dblist" ] && cond="database IN ($dblist)"
     [ -n "$tblist" ] && cond="$cond OR concat(database, '.', name) IN ($tblist)"
+    [ -n "$exlist" ] && cond="($cond) AND concat(database, '.', name) NOT IN ($exlist)"
+    # A definition that carries a credential is written into the backup's metadata as it is: ClickHouse shows it as [HIDDEN] in system.tables
+    # and not in the backup (a dictionary's PASSWORD, measured). Such a set is refused, naming the objects; exceptTables is the only way past.
+    CHQ -q "SELECT concat(database, '.', name) FROM system.tables WHERE ($cond) AND position(create_table_query, '[HIDDEN]') > 0 ORDER BY 1 FORMAT TSV" > "$W/hidden.txt" 2>"$W/ch.err" || fail_ch clickhouse_unreachable "$(cat "$W/ch.err")"
+    if [ -s "$W/hidden.txt" ]; then
+      fail secret_in_definition "the definition of $(tr '\n' ' ' < "$W/hidden.txt")carries a credential that the backup would store in clear: name it in exceptTables for this set, or move the credential out of the definition"
+    fi
     # A table-level row TTL is the clause `TTL <expr>` in engine_full (a column TTL does not drop rows).
     CHQ -q "SELECT concat(database, '.', name), engine, toUInt8(position(engine_full, ' TTL ') > 0) FROM system.tables WHERE ($cond) AND (engine LIKE '%MergeTree' OR engine LIKE '%Log') AND NOT startsWith(name, '.inner') ORDER BY 1 FORMAT TSV" > "$W/tables.txt" 2>"$W/ch.err" || fail_ch clickhouse_unreachable "$(cat "$W/ch.err")"
 

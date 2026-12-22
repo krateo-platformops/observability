@@ -49,6 +49,7 @@ clickhouse:
 #   - name: audit                # lowercase, digits and '-', unique; it is a path segment and a label
 #     databases: [mydb]          # whole databases, tables, views, dictionaries and all (a table of the set's `tables` may be in one)
 #     tables: [otherdb.events]   # and/or single tables, database.table. At least one of the two.
+#     exceptTables: [mydb.dict]  # left out of a whole database of `databases` (a dictionary whose definition holds a password, say)
 #     schedule: "0 * * * *"
 #     mode: incremental          # full: every run is a full backup. incremental: a full when the latest full is older
 #     fullEvery: 7d              #   than fullEvery, otherwise an incremental against that full ONLY (m, h or d)

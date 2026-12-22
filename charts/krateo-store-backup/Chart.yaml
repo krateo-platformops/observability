@@ -13,7 +13,9 @@ type: application
 # 0.1.0: first release. ClickHouse sets only; MongoDB, the security-log table and the restore check are other work. The Alerts
 # (alerting.enabled) NEED alert-provider-crd 0.2.94 or later: an older CRD drops spec.severity and spec.description.
 # The ClickHouse user NEEDS krateo-observability 0.1.113 or later (its `backup` profile allows 8 concurrent queries for the user; 0.1.112 has 2).
-version: 0.1.0
+# 0.1.1: the set field `exceptTables` (a table of a whole database left out of its backup: showback's price dictionary holds a password in its
+# definition, which ClickHouse writes unmasked into the backup), the whole-cluster restore recipe (README, tested by tests/backup-restore-fresh-docker.py) and the tests.
+version: 0.1.1
 keywords:
   - backup
   - clickhouse
