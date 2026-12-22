@@ -108,6 +108,14 @@ data:
     : > "$W/result.env"
     if [ -n "${STAGE_FAIL:-}" ]; then exit 0; fi
     fail() { put RESULT failed "$W/result.env"; put REASON "$1" "$W/result.env"; [ -n "${2:-}" ] && printf '%s\n' "$2" > "$W/detail.txt"; exit 0; }
+    # A ClickHouse refusal with a reason of its own: the user's limit on concurrent queries (code 202) is not a failed backup.
+    # fail_ch <reason when it is another error> <what ClickHouse said>
+    fail_ch() {
+      case "$2" in
+        *TOO_MANY_SIMULTANEOUS_QUERIES*|*"Code: 202"*) fail query_limit "the ClickHouse user is at its limit of concurrent queries (max_concurrent_queries_for_user), probably other sets running at the same time: $2" ;;
+      esac
+      fail "$1" "$2"
+    }
     # One server for the whole stage. The host name may be a headless service that answers with every replica, while
     # system.backups is per server: a backup submitted to one and polled on another would look like it vanished.
     HOST=$CH_HOST
@@ -116,7 +124,7 @@ data:
     log "backup: using ClickHouse server $HOST for the whole run"
     CHQ() { clickhouse-client --host "$HOST" --port "$CH_PORT" --history_file=/dev/null "$@"; }
 
-    ver=$(CHQ -q "SELECT version()" 2>"$W/ch.err") || fail clickhouse_unreachable "$(cat "$W/ch.err")"
+    ver=$(CHQ -q "SELECT version()" 2>"$W/ch.err") || fail_ch clickhouse_unreachable "$(cat "$W/ch.err")"
     put CH_VERSION "$ver" "$W/result.env"
     # The server may have been upgraded since the full backup this one would build on. That mix is not tested: start a new chain.
     if [ "$KIND" = "incremental" ] && [ -n "${BASE_VERSION:-}" ] && [ "$BASE_VERSION" != "$ver" ]; then
@@ -138,7 +146,7 @@ data:
     [ -n "$dblist" ] && cond="database IN ($dblist)"
     [ -n "$tblist" ] && cond="$cond OR concat(database, '.', name) IN ($tblist)"
     # A table-level row TTL is the clause `TTL <expr>` in engine_full (a column TTL does not drop rows).
-    CHQ -q "SELECT concat(database, '.', name), engine, toUInt8(position(engine_full, ' TTL ') > 0) FROM system.tables WHERE ($cond) AND (engine LIKE '%MergeTree' OR engine LIKE '%Log') AND NOT startsWith(name, '.inner') ORDER BY 1 FORMAT TSV" > "$W/tables.txt" 2>"$W/ch.err" || fail clickhouse_unreachable "$(cat "$W/ch.err")"
+    CHQ -q "SELECT concat(database, '.', name), engine, toUInt8(position(engine_full, ' TTL ') > 0) FROM system.tables WHERE ($cond) AND (engine LIKE '%MergeTree' OR engine LIKE '%Log') AND NOT startsWith(name, '.inner') ORDER BY 1 FORMAT TSV" > "$W/tables.txt" 2>"$W/ch.err" || fail_ch clickhouse_unreachable "$(cat "$W/ch.err")"
 
     # Counts BEFORE and AFTER the backup. A backup is not one instant (each table is snapshotted when the backup reaches it, and a
     # table still being written keeps changing), so no single count can be compared with a restore. Three things the plain
@@ -192,7 +200,7 @@ data:
     if [ -n "$BASE_ID" ]; then base_clause=", base_backup = S3('$(s3_url "$SETP/$BASE_ID/$BASE_ID")', '$AK', '$SK')"; fi
     started=$(now_epoch); put BACKUP_START_EPOCH "$started" "$W/result.env"
     # The statement is written to the client's stdin by shell builtins only.
-    CHQ --query_id "$BACKUP_ID" >"$W/submit.out" 2>"$W/ch.err" <<EOF || fail backup_failed "$(cat "$W/ch.err")"
+    CHQ --query_id "$BACKUP_ID" >"$W/submit.out" 2>"$W/ch.err" <<EOF || fail_ch backup_failed "$(cat "$W/ch.err")"
     BACKUP $items TO S3('$url', '$AK', '$SK') SETTINGS id = '$BACKUP_ID'$base_clause, async = 1
     EOF
 
@@ -227,7 +235,7 @@ data:
       case "$err" in
         *TIMEOUT_EXCEEDED*|*"Code: 159"*) fail backup_timeout "the ClickHouse user's profile (max_execution_time) stopped the backup: status $status: $err" ;;
       esac
-      fail backup_failed "status $status: $err"
+      fail_ch backup_failed "status $status: $err"
     fi
     bytes=$(CHQ -q "SELECT total_size FROM system.backups WHERE id = '$BACKUP_ID'" 2>/dev/null) || bytes=0
     count_all "$W/rows.after"

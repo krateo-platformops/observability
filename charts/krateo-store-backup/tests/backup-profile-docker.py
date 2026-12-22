@@ -7,6 +7,7 @@ max_memory_usage 2 GiB, max_threads 4, readonly 0, max_concurrent_queries_for_us
   2. A TIMEOUT FROM THE PROFILE: a user whose profile says max_execution_time 5 and a store that never answers. The server stops the
      async backup itself (code 159) before the chart's own limit, and the run must say backup_timeout, with the profile named in the
      detail, not a generic failure.
+  3. A USER AT ITS LIMIT of concurrent queries (code 202): reason query_limit, not clickhouse_unreachable.
 Needs docker, helm, PyYAML. Run through ~/krateo/heavy.sh.
 """
 import json
@@ -71,6 +72,29 @@ try:
     bo = "\n".join(o[2] for o in outs)
     ok(rc != 0 and ln and ln["result"] == "failed" and ln["reason"] == "backup_timeout", "the profile's max_execution_time stops the backup: reason backup_timeout, non-zero exit", (rc, ln, bo[-500:]))
     ok("profile" in bo and ("TIMEOUT_EXCEEDED" in bo or "159" in bo), "and the detail names the ClickHouse profile and the code", bo[-500:])
+finally:
+    L.stop()
+
+# 3. the user's limit on concurrent queries (the platform's first release had 2): overlapping work fails with a reason of its own
+import subprocess  # noqa: E402
+import time  # noqa: E402
+L = lab.Lab(databases=["appdb"], profile={"max_concurrent_queries_for_user": 2})
+try:
+    L.start()
+    L.ch("CREATE DATABASE appdb")
+    L.ch("CREATE TABLE appdb.events (ts DateTime, k UInt32) ENGINE = MergeTree ORDER BY ts")
+    L.ch("INSERT INTO appdb.events SELECT now() - number, number FROM numbers(100)")
+    docs = L.render(L.sets_values([A]))
+    busy = [subprocess.Popen(["docker", "exec", L.srv, "clickhouse-client", "--user", L.user, "--password", L.user_pw, "-q",
+                              "SELECT sleepEachRow(1) FROM numbers(90) SETTINGS max_block_size = 1 FORMAT Null"]) for _ in range(2)]
+    time.sleep(3)
+    try:
+        rc, outs, ln = L.run(docs, "alpha")
+    finally:
+        [b.kill() for b in busy]
+    bo = "\n".join(o[2] for o in outs)
+    ok(rc != 0 and ln and ln["result"] == "failed" and ln["reason"] == "query_limit", "a user at its limit of concurrent queries: reason query_limit, not clickhouse_unreachable", (rc, ln, bo[-400:]))
+    ok("max_concurrent_queries_for_user" in bo, "and the detail names the setting", bo[-400:])
 finally:
     L.stop()
 

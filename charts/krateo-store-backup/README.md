@@ -177,7 +177,7 @@ One JSON line on stdout per run, which the node collector ships to `otel_logs`:
 ```
 
 `result` is `success` or `failed`. `reason` is empty on success and on failure one of `store_unreachable`,
-`store_credentials`, `clickhouse_unreachable`, `backup_failed`, `backup_timeout`, `metadata_failed`. `rows` and `bytes` are 0 on a failure.
+`store_credentials`, `clickhouse_unreachable`, `backup_failed`, `backup_timeout`, `query_limit`, `metadata_failed`. `rows` and `bytes` are 0 on a failure.
 
 ## Time limit
 
@@ -262,6 +262,11 @@ and two remote entries with an optional property each, `apiVersion: external-sec
   and the keys leave the statement altogether; that is a change to the chart that owns ClickHouse's configuration.
 
 ## The ClickHouse user
+
+**Prerequisite: `krateo-observability` 0.1.113 or later.** That release gives the `backup` user's profile a
+`max_concurrent_queries_for_user` of 8 (0.1.112 has 2, which allows one running set at a time). Sets that overlap on a user at its limit
+fail with reason `query_limit` (ClickHouse code 202, `TOO_MANY_SIMULTANEOUS_QUERIES`), and the detail names the setting: stagger the
+schedules or raise the limit. Tested with the platform's profile, two sets at once, in `tests/backup-profile-docker.py`.
 
 The user holds exactly this, one statement (a `users.d` user reads one `grants` item), shown for a set with one database and one
 table. Repeat the `BACKUP, SELECT ON ...` pair for each database and table of every set:

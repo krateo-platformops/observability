@@ -17,3 +17,4 @@ alerting.enabled is false, so nothing watches those lines: a set that stops back
 
 The ClickHouse user needs the grants in the README ("The ClickHouse user").
 {{- end }}
+The ClickHouse user needs the grants in the README, and, on the platform's krateo-observability, release 0.1.113 or later (the backup profile's limit of 8 concurrent queries; 0.1.112 has 2).
