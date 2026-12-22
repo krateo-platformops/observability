@@ -314,7 +314,7 @@ data:
              rows_final_before: (if $merging then $fb else null end), rows_final_after: (if $merging then $fa else null end),
              final_exact: (if $merging and $fb != null and $fa != null then ($fb == $fa and ($ttl | not)) else null end),
              note: (if ($f[9] // "") == "" then null else $f[9] end)
-           } + (if $db != null or $da != null then {day: $day, rows_day_before: $db, rows_day_after: $da, day_comparable: (if $db != null and $da != null then ($db == $da) else null end)} else {} end))}] | from_entries' < "$W/rows.tsv")
+           } + (if $db != null or $da != null then {day: $day, rows_day_before: $db, rows_day_after: $da, day_comparable: (if $db != null and $da != null then ($db == $da) else null end)} else {} end))}] | from_entries' < "$W/rows.tsv" 2>"$W/jq.err")
       jq -n --arg set "$SET_NAME" --arg chain "$CHAIN" --arg id "$BACKUP_ID" --arg kind "$KIND" --arg base "$BASE_ID" \
         --arg st "$(iso "$BACKUP_START_EPOCH")" --arg en "$(iso "$BACKUP_END_EPOCH")" --arg ver "$CH_VERSION" \
         --argjson bytes "${BYTES:-0}" --argjson rows "${ROWS:-0}" --argjson tables "$tables" \
@@ -330,9 +330,11 @@ data:
             rows_final: "null for an engine where FINAL means nothing, or when the count was skipped or failed (note says which). It is skipped above finalCountMaxRows rows.",
             day: "optional, set by dayColumns (a time column of the table): the UTC day before the last complete one (rows can still arrive for yesterday), with count() (FINAL for a merging engine) of the rows of that day before and after the backup. day_comparable is true when the two are equal; false means rows arrived during this backup, so the day count is not comparable for this run (never a failure).",
           },
-          tables: $tables}' > "$W/metadata.json" && \
+          tables: $tables}' > "$W/metadata.json" 2>"$W/aws.err" && \
         AWS s3api put-object --bucket "$S3_BUCKET" --key "$SETP/$CHAIN/$BACKUP_ID/metadata.json" --body "$W/metadata.json" --content-type application/json >/dev/null 2>"$W/aws.err" \
-        || { RESULT=failed; REASON=metadata_failed; cp "$W/aws.err" "$W/detail.txt"; }
+        || { RESULT=failed; REASON=metadata_failed
+             # Say which step failed: building the file (jq) or writing it (the store), and what the program said.
+             { if [ -s "$W/metadata.json" ]; then echo "writing metadata.json to the store failed:"; else echo "building metadata.json failed (jq):"; fi; cat "$W/aws.err" "$W/jq.err" 2>/dev/null; } > "$W/detail.txt"; }
     fi
 
     if [ "$RESULT" = "failed" ] && [ -n "${BACKUP_ID:-}" ] && [ -z "${STAGE_FAIL:-}" ]; then

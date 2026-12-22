@@ -321,7 +321,7 @@ than the one you give was not tested.
 
 **The definition file lies in the backup that first contained it.** A backup holds each table's definition as
 `<url>/metadata/<db>/<table>.sql`, but an incremental has that file only when the definition changed since its base: for the others it
-is further down the chain, and reading it from the increment gives a 404. (`RESTORE` itself is not affected: it reads the chain.) So a restore
+is further down the chain, and reading it from the increment gives a 404. (`RESTORE` itself is not affected: it reads the chain.) Measured on a chain of one full and two increments (the table unchanged): `metadata/<db>/<table>.sql` was in the full only, and the two commands below found it from the last increment. So a restore
 that creates the tables first looks in the base, which the increment's `metadata.json` names:
 
 ```sh

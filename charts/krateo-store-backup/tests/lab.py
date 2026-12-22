@@ -325,4 +325,13 @@ class Lab:
             if ln.startswith('{"event":"krateo.backup.run"'):
                 line = json.loads(ln)
         self.last_work = work
+        if line and line.get("result") == "failed" and line.get("reason") in ("store_unreachable", "clickhouse_unreachable", "metadata_failed", "store_credentials"):
+            # A run that could not reach a server is a defect until its cause is known: keep every stage's output and the store's log.
+            print(f"DIAG  set {set_name}: {line}", flush=True)
+            for n, code, o in outs:
+                print(f"DIAG  stage {n} exit {code}: {o[-1500:]!r}", flush=True)
+            dl = work / "detail.txt"
+            print(f"DIAG  detail.txt: {dl.read_text()[-1500:]!r}" if dl.exists() else "DIAG  no detail.txt", flush=True)
+            if self.store:
+                print("DIAG  store log:", sh("docker", "logs", "--tail", "40", self.s3, check=False).stderr[-2500:], flush=True)
         return rc, outs, line
