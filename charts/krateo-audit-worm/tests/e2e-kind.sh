@@ -121,7 +121,7 @@ expect "$(run verify v-unsealed)" "Failed unsealed" "rows older than staleAfterS
 expect "$(attr v-unsealed unsealed_rows)" "2" "unsealed_rows = 2"
 
 step "E. Signed checkpoints: the pods' own token, the key service's Kubernetes auth, the documented minimal role and policy"
-BAO_IMAGE="openbao/openbao:$(awk '/^images:/{f=1} f && /keyService:/{k=1} k && /tag:/{gsub(/"/,"",$2); print $2; exit}' "$CHART/values.yaml")"
+BAO_IMAGE="quay.io/openbao/openbao:$(awk '/^images:/{f=1} f && /keyService:/{k=1} k && /tag:/{gsub(/"/,"",$2); print $2; exit}' "$CHART/values.yaml")"
 BAO_ROOT="root-$(openssl rand -hex 8)"
 AUD=openbao-e2e
 KEYN=audit-checkpoint

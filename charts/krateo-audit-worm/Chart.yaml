@@ -75,5 +75,5 @@ annotations:
   krateo.io/images: |
     clickhouse/clickhouse-server:24.8.14.39-alpine
     public.ecr.aws/aws-cli/aws-cli:2.44.2
-    openbao/openbao:2.7.3
+    quay.io/openbao/openbao:2.7.3
     alpine/openssl:3.5.10

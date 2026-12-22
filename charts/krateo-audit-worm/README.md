@@ -134,8 +134,14 @@ The verifier **always reads the key service itself**: the head, and the public k
    is `head_missing`, never "empty".
 2. Head present: the chain's seal at the head's number must still have the head's hash (`head_detached`; `head_regression` if the number is gone). If the
    newest seal is the head: nothing to do.
-3. Newer seals exist, and the whole chain verifies (`sign_refused` otherwise): build the message of the **newest** seal only, naming the previous head's number
-   and digest, sign it, check it, write the head.
+3. Newer seals exist, and what is new verifies (`sign_refused` otherwise): build the message of the **newest** seal only, naming the previous head's number
+   and digest, sign it, check it, write the head. "What is new" is incremental, and the only behaviour (no value switches it): the previous head's seal is still in
+   the table with the hash that head names (step 2), the seals after it are walked (contiguous numbers, each window starting where the one before ended, each link,
+   each segment hash recomputed from the rows of exactly its window, each seal hash), and the rows ingested after that seal are rehashed and checked to lie in time.
+   **The weaker claim, stated plainly:** a head endorses what was added since the previous head, and the previous head endorsed the rest; a row *below* the previous
+   head that was changed after it was signed does not stop the next signature, because the sealer no longer rereads the history on every run. It is found by
+   the verifier's full pass (which rehashes everything, every run) and by the signed heads themselves (the seal the previous head names must still have its hash). The
+   first anchor is the one signature that follows a full check of the whole chain.
 4. No record: if the database holds copies of heads, `head_missing` (a record deleted for good); with none, the **first anchor** over the newest seal, only if
    the whole chain verifies.
 5. Copy the head into the database (a failed or missing copy is repaired by the next run from the key service's record).
@@ -157,7 +163,7 @@ The verifier **always reads the key service itself**: the head, and the public k
     prev_seal_hash=<64 hex>
     seal_hash=<64 hex>
     sealed_at_ns=<Unix nanoseconds>
-    signed_at_ns=<Unix nanoseconds>
+    signed_at_ns=<Unix nanoseconds: the DATABASE's clock at the sealing step; claimed, not proven (the key service does not vouch for it)>
     prev_head_seq=<number of the head before this one; 0 for the anchor>
     prev_head_sha256=<64 hex: sha256 of the previous head's message; zeros for the anchor>
 
@@ -629,7 +635,7 @@ object cannot be taken back. The signature object is `{"schema":"krateo-audit-ex
 `manifest.<sha256 of the manifest>.<first 16 hex of its own sha256>.sig`: nothing that took a name before can block it, and a repeated attempt adds an object and overwrites none. It is
 written beside the day with the day's lock and recorded in the bookkeeping table with the day's other objects, so the verifier checks that it is in place.
 
-**The chain's identity.** `chain_origin` is the `seal_hash` of seal 1, which an auditor sees in the first day's `seals.jsonl`; it binds a genuine day to its own chain, so that a signed day of
+**The chain's identity.** After a restore the recipe brings the old seals back, so the origin (the `seal_hash` of seal 1) is the same and the earlier signatures still name the right chain. `chain_origin` is the `seal_hash` of seal 1, which an auditor sees in the first day's `seals.jsonl`; it binds a genuine day to its own chain, so that a signed day of
 one platform cannot be presented as another's when both use the same key service. `installationId` is an optional second label with the same effect. The auditors' script compares both
 across the days it is given, and with `--chain-origin` and `--installation` when the auditor knows them.
 
@@ -648,7 +654,7 @@ the whole day. The two are independent evidence.
 **What the signature proves, and what it does not.** That the export job, with access to the key service, made this manifest, at the latest at the time in the message (never before
 the day's end). An auditor with the pinned public key and the bucket alone can tell it from a false day written by someone who can write to the bucket, whatever the database says. Whoever
 controls that job **and** the database can sign false days from then on; they cannot change a day that is already locked, nor make an earlier signature say something else. The time in the message is
-that container's clock, not a time the key service vouches for. The key service's own operator can sign anything with the key: the pin names a key, not a person.
+that container's clock: claimed, not proven. The auditors' script checks only that it is not before the end of the day it signs; it does not make it a trusted time. The key service's own operator can sign anything with the key: the pin names a key, not a person.
 
 **For auditors**, with the public key from your own pinned copy (`bao read -field=keys -format=json transit/keys/<keyName>`, or `transit/export/public-key/<keyName>/<N>`):
 
@@ -676,6 +682,12 @@ One JSON line per run on stdout (`event.name=krateo.audit.export`): `krateo.audi
 Failure reasons: `chain_broken`, `chain_gap`, `chain_link_broken`, `object_differs`, `readback_mismatch`, `lock_not_in_force`, `lock_not_applied`, `lock_refused`, `lock_date_out_of_range`, `bucket_without_lock`, `bucket_missing`,
 `store_unreachable`, `store_denied`, `upload_digest_mismatch`, `clickhouse_*`, `store_timeout`. A day stuck on `object_differs` means the store holds an object under a key this export wants, with other content: look at the object, do not
 delete it blindly. Do not change `export.partMaxBytes` while a day is half written (the parts would differ from the ones already there).
+
+## Where the images come from
+
+`images.keyService` (the key service's CLI) is pulled from `quay.io/openbao/openbao` (also published at `ghcr.io/openbao/openbao`). `images.openssl` is `alpine/openssl`,
+which is published on Docker Hub only: a cluster that must avoid Docker Hub's pull limit mirrors it and sets `images.openssl.repository` (any image with `openssl` on its PATH
+will do). Neither image is referenced by any Job unless `checkpoint.enabled` (the seal and verify pods) or `export.signing.enabled` (the two extra containers of the export pod) is on.
 
 ## What a container scanner says about the Jobs
 

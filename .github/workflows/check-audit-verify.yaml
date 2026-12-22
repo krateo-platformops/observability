@@ -79,11 +79,13 @@ jobs:
       - name: shellcheck the export scripts and the auditors' script
         run: |
           shellcheck -s sh charts/krateo-audit-worm/files/export-lib.sh charts/krateo-audit-worm/files/export-produce.sh charts/krateo-audit-worm/files/export-verify.sh charts/krateo-audit-worm/files/export-sign.sh charts/krateo-audit-worm/files/export-check.sh
-          shellcheck -s bash charts/krateo-audit-worm/files/export-ship.sh charts/krateo-audit-worm/files/audit-verify-day.sh charts/krateo-audit-worm/tests/export-auditor.sh
+          shellcheck -s bash charts/krateo-audit-worm/files/export-ship.sh charts/krateo-audit-worm/files/audit-verify-day.sh charts/krateo-audit-worm/tests/export-auditor.sh charts/krateo-audit-worm/tests/keyread-parse.sh
       - name: The schema is closed and typed
         run: python3 charts/krateo-audit-worm/tests/schema-typed.py
       - name: The export renders only when asked, and with its credentials apart
         run: python3 charts/krateo-audit-worm/tests/export-render.py
+      - name: The key service's JSON is read fail-closed
+        run: charts/krateo-audit-worm/tests/keyread-parse.sh
       - name: The auditors' script on good days and on tampered ones
         run: charts/krateo-audit-worm/tests/export-auditor.sh
       - name: Run the verifier through each kind of damage

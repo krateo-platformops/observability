@@ -43,7 +43,7 @@ image:
 # Any image with the same commands on its PATH can be substituted.
 images:
   keyService:
-    repository: openbao/openbao
+    repository: quay.io/openbao/openbao
     tag: "2.7.3"
     pullPolicy: IfNotPresent
   openssl:

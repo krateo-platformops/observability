@@ -32,6 +32,10 @@ MUTATIONS = {
         "the seal at the head's number may have another hash",
         [("if [ \"$DB_HASH\" != \"$H_HASH\" ]; then head_event head_detached", "if [ \"x\" != \"x\" ]; then head_event head_detached")],
         "the seal pod says head_detached"),
+    "incremental-skips-rows": (
+        "a head after a head is signed without rehashing the rows added since the previous head",
+        [("SELECT countIf(row_hash != {{ include \"krateo-audit-worm.rowHash\" . }}) FROM {{ .Values.wormTable }} WHERE ingested_at > toDateTime64('$_be', 9)", "SELECT 0")],
+        "a row of the NEW window that does not hash is not endorsed"),
     "deleted-head-is-empty": (
         "a head whose data is gone is read as no record at all (a new anchor)",
         [("    missing)\n      head_event head_missing \"the signed head's data is gone from the key service (a deleted or destroyed version): nothing is signed or anchored\"\n      return 0 ;;\n",

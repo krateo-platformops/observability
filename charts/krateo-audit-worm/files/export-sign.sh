@@ -44,7 +44,13 @@ login() {
   BAO_TOKEN=$(bao write -field=token "auth/$BAO_AUTH_MOUNT/login" role="$BAO_ROLE" jwt=@"$JWT_FILE" 2>"$ERRF") || return 1
   export BAO_TOKEN
 }
-json_field() { printf '%s\n' "$KJ" | sed -n "s/^ *\"$1\": *\"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}\$/\1/p" | head -1; }
+# json_field NAME: the scalar value of "NAME" at exactly 4 spaces (a field of "data" in `bao read -format=json`), and only if there is exactly ONE such line. A missing field, a
+# name that appears twice at that depth or output of another shape gives an empty answer, which read_key refuses: it never takes the first match it finds.
+json_field() {
+  _jm=$(printf '%s\n' "$KJ" | sed -n "s/^ \{4\}\"$1\": *\"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}\$/\1/p")
+  if [ "$(printf '%s\n' "$_jm" | grep -c .)" = "1" ]; then printf '%s\n' "$_jm"; fi
+  return 0
+}
 pem_of() {
   printf '%s\n' "$KJ" | awk -v v="$1" '
     match($0, /^ *"[0-9]+": *\{/) { cur=$0; gsub(/[^0-9]/, "", cur); next }

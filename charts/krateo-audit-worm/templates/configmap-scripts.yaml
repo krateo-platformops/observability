@@ -208,6 +208,43 @@ data:
       [ "$_n" = "0" ] && [ "$_mm" = "0" ] && [ "$_im" = "0" ]
     }
 
+    # chain_clean_since SEQ: the incremental form, for a head that follows a head. The caller has already checked that seal SEQ (the previous signed head's) is still in the
+    # table with the hash that head names. This walks the seals AFTER it (contiguous numbers, each window starting where the one before ended, each prev_seal_hash the
+    # one before's seal_hash, each segment_hash recomputed from the rows of exactly its window, each seal_hash recomputed) and rehashes the rows of exactly those windows
+    # (and any row ingested after the previous head's window, which no seal covers yet). Rows older than that are the verifier's job (its full pass): a signature made
+    # here endorses what was added since the last head, and the one before already endorsed the rest. 0 when clean, 1 when not, 2 when the query failed.
+    chain_clean_since() {
+      _p=$1
+      _be=$(CHQ -q "SELECT toString(window_end) FROM {{ .Values.sealTable }} WHERE seal_seq = $_p") || return 2
+      case "$_be" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]\ [0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9]*) ;; *) return 2 ;; esac
+      _bad=$(CHQ --param_p="$_p" -q "
+        WITH
+          sl AS (
+            SELECT seal_seq, window_start, window_end, segment_hash, prev_seal_hash, seal_hash,
+              lagInFrame(seal_seq, 1, toUInt64(0)) OVER w AS ps, lagInFrame(seal_hash, 1, '') OVER w AS ph,
+              lagInFrame(window_end, 1, toDateTime64('1970-01-01 00:00:00', 9)) OVER w AS pe
+            FROM {{ .Values.sealTable }} WHERE seal_seq >= {p:UInt64}
+            WINDOW w AS (ORDER BY seal_seq ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+          ),
+          seg AS (
+            SELECT s.seal_seq AS seal_seq, arrayStringConcat(arraySort(groupArray(w.row_hash)), '') AS row_hashes
+            FROM (SELECT 0 AS k, ingested_at, row_hash FROM {{ .Values.wormTable }} WHERE ingested_at > toDateTime64('$_be', 9)) AS w
+            ASOF INNER JOIN (SELECT 0 AS k, seal_seq, window_start, window_end FROM {{ .Values.sealTable }} WHERE seal_seq > {p:UInt64}) AS s
+              ON w.k = s.k AND w.ingested_at > s.window_start
+            WHERE w.ingested_at <= s.window_end
+            GROUP BY s.seal_seq
+          )
+        SELECT
+          (SELECT countIf(seal_seq > {p:UInt64} AND (seal_seq != ps + 1 OR window_start != pe OR window_end < window_start OR prev_seal_hash != ph
+              OR lower(hex(SHA256(ifNull(row_hashes, '')))) != segment_hash OR lower(hex(SHA256(concat(segment_hash, prev_seal_hash)))) != seal_hash))
+             FROM sl LEFT JOIN seg USING (seal_seq))
+          + (SELECT countIf(row_hash != {{ include "krateo-audit-worm.rowHash" . }}) FROM {{ .Values.wormTable }} WHERE ingested_at > toDateTime64('$_be', 9))
+          + (SELECT count() FROM {{ .Values.wormTable }} WHERE ingested_at > toDateTime64('$_be', 9) AND ingested_at > now64(9))
+          + (SELECT toUInt64(count() != 1) FROM {{ .Values.sealTable }} WHERE seal_seq = {p:UInt64})") || return 2
+      case "$_bad" in ''|*[!0-9]*) return 2 ;; esac
+      [ "$_bad" = "0" ]
+    }
+
 
 
     # finalize: the EXIT trap of seal.sh and verify.sh. A job that ends non-zero because the database went away AFTER its first query (a restart in the middle of a
@@ -242,7 +279,9 @@ data:
     #     newest seal, and only if the whole chain verifies.
     #   - a record whose data is gone (deleted or destroyed version) or that is not a well-formed message: head_missing, head_detached. Never "empty".
     #   - the chain's seal at the head's number must still have the head's hash (head_detached); the head's number must be a seal (head_regression).
-    #   - the head's number is the newest seal: nothing to sign. Otherwise the newest seal is signed, if the whole chain verifies (sign_refused).
+    #   - the head's number is the newest seal: nothing to sign. Otherwise the newest seal is signed (sign_refused if the check fails): an anchor after the whole chain
+    #     verifies, a head after the seals SINCE the previous head verify (chain_clean_since: the previous head's seal is still there with its hash, the chain from it to the
+    #     newest seal is walked and the rows of exactly those windows are rehashed). Older rows are the verifier's full pass.
     prepare_head() {
       [ "${CP_ENABLED:-0}" = "1" ] || return 0
       mkdir -p /work/out
@@ -287,7 +326,7 @@ data:
         *) echo "unexpected head state '$HEAD_STATE'"; return 0 ;;
       esac
       CLEAN=0
-      chain_clean || CLEAN=$?
+      if [ "$KIND" = "head" ]; then chain_clean_since "$PSEQ" || CLEAN=$?; else chain_clean || CLEAN=$?; fi
       if [ "$CLEAN" = "2" ]; then echo "the chain check could not run" >&2; return 2; fi
       if [ "$CLEAN" != "0" ]; then head_event sign_refused "the chain does not verify, so the newest seal is not signed and the history is not endorsed"; return 0; fi
       NOW_NS=$(CHQ -q "SELECT toUnixTimestamp64Nano(now64(9))")
@@ -614,9 +653,15 @@ data:
       export BAO_TOKEN
     }
 
-    # json_field NAME: the first scalar value of "NAME" in the key read's JSON.
+    # json_field NAME [INDENT]: the scalar value of "NAME" at exactly INDENT spaces (default 4: a field of "data" in `bao read -format=json`; 6 for a field of a
+    # key-value record), and only if there is exactly ONE such line. A field that is missing, a name that appears twice at that depth (a nested "version", a value
+    # that carries a field of the same name) or output of another shape (one line, other indentation) gives an EMPTY answer, which every caller refuses: the parse
+    # fails closed and never takes the first match it finds. tests/keyread-parse.sh feeds it each of these.
     json_field() {
-      printf '%s\n' "$KJ" | sed -n "s/^ *\"$1\": *\"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}\$/\1/p" | head -1
+      _ind=${2:-4}
+      _jm=$(printf '%s\n' "$KJ" | sed -n "s/^ \{$_ind\}\"$1\": *\"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}\$/\1/p")
+      if [ "$(printf '%s\n' "$_jm" | grep -c .)" = "1" ]; then printf '%s\n' "$_jm"; fi
+      return 0
     }
 
     # pem_of VERSION: the public key of that version out of the key read's JSON ("N": { ... "public_key": "...\n...", ... }).
@@ -643,12 +688,12 @@ data:
       KJ=$HJ
       : > "$2/head.msg"; : > "$2/head.sig"
       if printf '%s\n' "$HJ" | grep -q '"data": null'; then
-        printf 'HEAD_STATE=missing\nHEAD_VERSION=%s\nHEAD_KEY_ID=\n' "$(json_field version)" > "$2/head.env"
+        printf 'HEAD_STATE=missing\nHEAD_VERSION=%s\nHEAD_KEY_ID=\n' "$(json_field version 6)" > "$2/head.env"
         return 0
       fi
-      printf 'HEAD_STATE=exists\nHEAD_VERSION=%s\nHEAD_KEY_ID=%s\n' "$(json_field version)" "$(json_field key_id)" > "$2/head.env"
-      json_field message_b64 | base64 -d > "$2/head.msg" 2>/dev/null || : > "$2/head.msg"
-      json_field signature > "$2/head.sig"
+      printf 'HEAD_STATE=exists\nHEAD_VERSION=%s\nHEAD_KEY_ID=%s\n' "$(json_field version 6)" "$(json_field key_id 6)" > "$2/head.env"
+      json_field message_b64 6 | base64 -d > "$2/head.msg" 2>/dev/null || : > "$2/head.msg"
+      json_field signature 6 > "$2/head.sig"
     }
 
     # fp_of FILE: the first 16 hex of the SHA-256 of the DER SubjectPublicKeyInfo, with nothing but sed, base64 and sha256sum.
@@ -785,6 +830,7 @@ data:
     SEQ=$(msgf "$W/msg" seq); SH=$(msgf "$W/msg" seal_hash); KID=$(msgf "$W/msg" key_id); SNS=$(msgf "$W/msg" signed_at_ns)
     ENC=$(base64 < "$W/msg" | tr -d '\n'); SIG=$(cat "$W/out/sig")
     HV=$(sed -n 's/^HEAD_VERSION=//p' "$W/head.env")
+    case "$HV" in ''|*[!0-9]*) set_status put fail unexpected "the record's version was not read unambiguously: nothing written"; echo "put: unexpected: no unambiguous version"; exit 0 ;; esac
     bao_login put "$BAO_ROLE"
     printf '{"options":{"cas":%s},"data":{"seq":"%s","seal_hash":"%s","key_id":"%s","at":"%s","message_b64":"%s","signature":"%s"}}' "$HV" "$SEQ" "$SH" "$KID" "$SNS" "$ENC" "$SIG" > "$W/head.json"
     if bao write -format=json "$HEAD_MOUNT/data/$HEAD_PATH" @"$W/head.json" >/dev/null 2>"$ERRF"; then
