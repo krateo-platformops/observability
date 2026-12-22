@@ -18,6 +18,7 @@ metadata:
     {{- include "krateo-audit-worm.labels" . | nindent 4 }}
 spec:
   schedule: {{ $v.schedule | quote }}
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: {{ .Values.successfulJobsHistoryLimit }}
   failedJobsHistoryLimit: {{ .Values.failedJobsHistoryLimit }}

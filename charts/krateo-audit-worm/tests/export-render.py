@@ -213,4 +213,10 @@ for bad_args, why in ((["--set", "export.signing.keyName=audit-checkpoint"], "th
     check(xd is None and xe, f"refused: {why}")
 
 
+# ---- suspend: false is RENDERED on every CronJob (a restore that pauses the composition by hand resumes only the fields the chart renders)
+for label, args in (("default", []), ("export and its verifier", ENABLED), ("signed", SIGNED)):
+    dd, _ = render(*args)
+    cjs = [d for d in (dd or []) if d["kind"] == "CronJob"]
+    check(bool(cjs) and all(d["spec"].get("suspend") is False for d in cjs), f"{label}: every CronJob renders suspend: false explicitly ({[d['metadata']['name'] for d in cjs if d['spec'].get('suspend') is not False]} do not)")
+
 sys.exit(1 if FAILS else 0)
