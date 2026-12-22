@@ -436,7 +436,7 @@ The audit tables of the example set are `default.krateo_audit`, `_seal`, `_worm`
    engine for a plain backup: without it ClickHouse refuses with "The table has a different definition", measured for both `must-exist` and `if-not-exists`); the **platform's definition is kept**
    (its TTL, its engine). `allow_non_empty_tables = 1` is needed because `krateo_audit` and the WORM table already hold the fresh platform's rows: they are **added**, each once.
    The restore does not run the WORM table's materialized view, so no row is mirrored twice.
-6. **Restore showback, whole. THE BILLING PART OF THIS RECIPE IS INCOMPLETE (see the STOP below).**
+6. **Restore showback, whole.** Every ClickHouse step is run by the suite on the real showback program; the `kubectl` lines (Charge objects, PriceList objects, pause and resume) are not rehearsed on a cluster.
    a. **First check that the fresh database holds nothing**, with showback's Deployment and its writers at 0 (step 2; `cmp-usage-collector` too):
    `ch "SELECT (SELECT count() FROM showback.showback_records) + (SELECT count() FROM showback.usage_records)"` must print **0**, and **no Charge object may exist** (a charge is an object, `kubectl get charges.showback.krateo.io -A`,
    and only its closed hours are rows of `usage_records`; not run by the suite). Anything else means showback is in use or already restored, and the recipe **stops**: the next command destroys the database.
