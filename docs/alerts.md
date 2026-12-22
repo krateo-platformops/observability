@@ -140,6 +140,7 @@ about whether your cluster has that problem.
 | `sre-volume-filling` | core | metric `k8s.volume.used_percent`, min per namespace and claim | above 80 for 2 consecutive 15m windows | 15m | n/a (0.1.115, needs otel-collector-daemonset 0.1.60) |
 | `sre-volume-almost-full` | core | metric `k8s.volume.used_percent`, min per namespace and claim | above 90 | 15m | n/a (0.1.115, needs otel-collector-daemonset 0.1.60) |
 | `sre-alert-refused` | core | logs, alert-provider's refusal line, with a 24 h look-back gate | above 1 | 15m | n/a (0.1.115) |
+| `sre-audit-export-failing` | core | logs, a program's failure line newer than its recovery line (per service, last 2 h) | above 1 | 15m | n/a (0.1.115, silent until core-provider 2.13.185) |
 | `cmp-slo-api-p95` | core | metric `traces.span.metrics.duration` (snowplow), p95 | above 500 ms | 1h | n/a (0.1.52, see below) |
 | `cmp-slo-api-error-ratio` | core | metric `traces.span.metrics.calls` (snowplow), share with `krateo.sli.error` = "true" | above 0.001 | 1h | n/a (0.1.52) |
 | `cmp-slo-metrics-overflow` | core | metric `traces.span.metrics.calls`, overflow rows | above 1 | 1h | n/a (0.1.52) |
@@ -242,6 +243,7 @@ in `values.yaml` and in this table:
 | `sre-credential-header-in-traces` | core | Critical | a credential header got past redaction into the traces, a leak in progress that must be rotated now. |
 | `sre-incident-checks-unknown` | core | Medium | an incident cannot move on by itself and waits for a person; needs attention within a day. |
 | `sre-alert-refused` | core | Medium | an Alert object exists but nobody evaluates it, so what it watches is unwatched and looks healthy. |
+| `sre-audit-export-failing` | core | High | a program's audit records do not reach the OTLP endpoint and the records of that time are lost for good. |
 | `sre-volume-filling` | core | High | a volume is at least 80 percent full and is not yet full; growing it now is a planned change. |
 | `sre-volume-almost-full` | core | Critical | a volume is at least 90 percent full; writes fail soon after. |
 | `sre-clickhouse-disk-headroom` | core | Critical | the telemetry database's disk is about to fill, which stops ingestion. |
@@ -290,6 +292,7 @@ without it. No Metric is dropped: none is read only by these rules. Pair `false`
 | `sre-gateway-config-skipped` | core | container-log | the controller's `ADS: CONFIG WARNING` JSON line, `telemetry.source = ''`, the exact `msg` |
 | `sre-incident-checks-unknown` | core | container-log | `incident-provider`'s own `reason=ChecksUnknown` stdout line, whose fields filelog leaves in `Body`; no `telemetry.source` predicate, classified by its signal, so the guard cannot see it and the marker is set by hand |
 | `sre-alert-refused` | core | container-log | alert-provider's own `[reconciler] Alert NAME refused: WHY` line (service `krateo-alert-provider`), `telemetry.source = ''`, with a 24 h look-back gate |
+| `sre-audit-export-failing` | core | container-log | a program's `audit records are not reaching the OTLP endpoint` line newer than its `audit records reach the OTLP endpoint again` line, compared per ServiceName and namespace, `telemetry.source = ''`, any service name |
 | `sre-rbac-denied-burst` | extended | container-log | permission-denied text in any container's stdout, and snowplow's `err` object with status 403 from a user's request (`work_origin` `customer`, 0.1.75), `telemetry.source = ''` |
 | `sre-upstream-timeouts` | extended | container-log | timeout text in any container's stdout, and snowplow's `err` object with status 504 or 429 (0.1.73), `telemetry.source = ''` |
 | `sre-snowplow-credential-refused` | extended | container-log | snowplow's `err` object with status 401 or 403 and `err.deny_by` `apiserver` on a non-`customer` `work_origin` (0.1.76); no `telemetry.source` predicate |
@@ -718,6 +721,18 @@ no platform ever had it. alert-provider writes ONE log line when it refuses, `[r
 Medium, core, container logs, interval 15m. It says: an Alert object exists but nobody evaluates it. After a day it returns to OK although the Alert may be refused still; the phase (`kubectl get alerts -A`) is the truth.
 **Not seen:** an Alert stuck in `Pending`, or one whose push to HyperDX fails: those write conditions and other lines, not this one. `tests/alert-refused-docker.py` reads the format string of the line from alert-provider's own source
 at a pinned commit, so the sentence is not copied by hand; a change of it fails that test.
+
+## `sre-audit-export-failing`: a program whose audit records do not arrive (0.1.115)
+
+A program whose audit records cannot reach the OTLP endpoint used to say nothing: the records of a whole program were missing for days before anyone saw it. From core-provider 2.13.185 (core-provider#998), in core-provider itself
+and in every composition controller, the program writes ERROR `audit records are not reaching the OTLP endpoint` (fields `endpoint`, `error`, `since`) when the failure starts and then at most once an hour while it lasts, and INFO
+`audit records reach the OTLP endpoint again` (`endpoint`, `since`, `failedExports`) when it ends. The alert (High, core, container logs, interval 15m) fires while a failure line of the last 2 hours is NEWER than the latest recovery line of
+the SAME service in the SAME namespace: the `where` takes, per `ServiceName` and `k8s.namespace.name`, the newest of each line (`maxIf`) and keeps those whose failure is newer, so one program's recovery does not hide another's failure, and the main platform's recovery does not hide a tenant's (a tenant's platform runs a core-provider of the same name, and its logs land in the same store under another namespace). It is not tied to a service name (the
+controllers' names are hashed and other programs may write the same texts later); the sentence alone is matched, and our own rows (`telemetry.source`) are left out. Two hours is longer than the hourly repeat, so a failure that lasts never
+lets go, and a failure that has ended without a recovery line (the program was restarted) clears 2 hours after its last line. The rows HyperDX shows with the alert are not the cause (it counts every log row while the condition holds); the runbook
+carries the query that names service, namespace, endpoint and `since`. **The records written from `since` until the recovery line are lost for good and have to be named in the audit documents.**
+**Until core-provider 2.13.185 is installed the programs write neither line and the alert stays silent;** this is stated here and not as a chart floor, because this chart does not install them. `tests/audit-export-failing-docker.py` runs the `where` in ClickHouse over
+failing only, failing then recovered, two services with one recovered, a failure line 3 hours old, the same service in two namespaces with one recovered, the hourly repeat, recovered then failed again, and the lines on another source.
 
 ## `sre-gateway-config-*`: a gateway that silently does without part of its configuration (0.1.114)
 
