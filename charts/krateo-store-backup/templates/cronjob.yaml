@@ -1,0 +1,115 @@
+{{- /*
+  One CronJob per set. A run is three containers in one pod, in order, sharing /work:
+    plan      (AWS CLI)    reads the store and decides full or incremental; never fails
+    backup    (ClickHouse) BACKUP, and the row counts; never fails
+    finalize  (AWS CLI)    metadata.json, pruning, the run's JSON line, and the exit status of the whole run
+  A failed stage is a word in a file, so the finalize container always runs, always logs the line, and is what fails the Job.
+  The object-store keys are environment variables of the stages that need them (plan, backup, finalize), by secretKeyRef.
+*/ -}}
+{{- $sets := include "krateo-store-backup.sets" . | fromJsonArray }}
+{{- range $s := $sets }}
+{{- $fn := include "krateo-store-backup.fullname" $ }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ printf "%s-%s" $fn $s.name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "krateo-store-backup.labels" $ | nindent 4 }}
+    krateo.io/backup-set: {{ $s.name }}
+spec:
+  schedule: {{ $s.schedule | quote }}
+  suspend: {{ $s.suspend }}
+  concurrencyPolicy: {{ $.Values.concurrencyPolicy }}
+  successfulJobsHistoryLimit: {{ $.Values.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ $.Values.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: {{ $.Values.activeDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            {{- include "krateo-store-backup.labels" $ | nindent 12 }}
+            krateo.io/backup-set: {{ $s.name }}
+        spec:
+          restartPolicy: Never
+          {{- with $.Values.podSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          initContainers:
+            - name: plan
+              image: "{{ $.Values.image.s3cli.repository }}:{{ $.Values.image.s3cli.tag }}"
+              imagePullPolicy: {{ $.Values.image.pullPolicy }}
+              command: [bash, /scripts/plan.sh]
+              env:
+                {{- include "krateo-store-backup.env" (dict "root" $ "s" $s) | nindent 16 }}
+                {{- include "krateo-store-backup.keysEnv" (dict "s" $s) | nindent 16 }}
+              volumeMounts:
+                {{- include "krateo-store-backup.mounts" $ | nindent 16 }}
+              resources:
+                {{- toYaml $.Values.resources | nindent 16 }}
+              {{- with $.Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+            - name: backup
+              image: "{{ $.Values.image.clickhouse.repository }}:{{ $.Values.image.clickhouse.tag }}"
+              imagePullPolicy: {{ $.Values.image.pullPolicy }}
+              command: [bash, /scripts/backup.sh]
+              env:
+                {{- include "krateo-store-backup.env" (dict "root" $ "s" $s) | nindent 16 }}
+                {{- include "krateo-store-backup.keysEnv" (dict "s" $s) | nindent 16 }}
+                - name: CH_HOST
+                  value: {{ $.Values.clickhouse.host | quote }}
+                - name: CH_PORT
+                  value: {{ $.Values.clickhouse.port | quote }}
+                - name: CLICKHOUSE_USER
+                  {{- if $.Values.clickhouse.user }}
+                  value: {{ $.Values.clickhouse.user | quote }}
+                  {{- else }}
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $.Values.clickhouse.credentialsSecret.name | quote }}
+                      key: {{ $.Values.clickhouse.credentialsSecret.usernameKey | quote }}
+                  {{- end }}
+                - name: CLICKHOUSE_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $.Values.clickhouse.credentialsSecret.name | quote }}
+                      key: {{ $.Values.clickhouse.credentialsSecret.passwordKey | quote }}
+              volumeMounts:
+                {{- include "krateo-store-backup.mounts" $ | nindent 16 }}
+              resources:
+                {{- toYaml $.Values.resources | nindent 16 }}
+              {{- with $.Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+          containers:
+            - name: finalize
+              image: "{{ $.Values.image.s3cli.repository }}:{{ $.Values.image.s3cli.tag }}"
+              imagePullPolicy: {{ $.Values.image.pullPolicy }}
+              command: [bash, /scripts/finalize.sh]
+              env:
+                {{- include "krateo-store-backup.env" (dict "root" $ "s" $s) | nindent 16 }}
+                {{- include "krateo-store-backup.keysEnv" (dict "s" $s) | nindent 16 }}
+              volumeMounts:
+                {{- include "krateo-store-backup.mounts" $ | nindent 16 }}
+              resources:
+                {{- toYaml $.Values.resources | nindent 16 }}
+              {{- with $.Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+          volumes:
+            - name: scripts
+              configMap:
+                name: {{ $fn }}-scripts
+                defaultMode: 0555
+            - name: work
+              emptyDir:
+                sizeLimit: 256Mi
+{{- end }}

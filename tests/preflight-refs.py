@@ -128,4 +128,51 @@ check("this repo meets the floor", not pf.floor_errors(charts, images), "%d char
 check("this repo: krateo-slo-rollup's split-key image is counted",
       any(i[3] == "charts/krateo-slo-rollup/values.yaml" and i[1] == "clickhouse/clickhouse-server" for i in images))
 
+# 7. A registry that answers 401 with a Bearer challenge hands out an anonymous token: followed once, no credentials, https only.
+import io, urllib.error, urllib.request  # noqa: E402
+
+
+class FakeResp(io.BytesIO):
+    def __init__(self, body, status=200):
+        super().__init__(body)
+        self.status = status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def fake_urlopen(challenge, known_tags, seen):
+    def op(req, timeout=None):
+        url = req if isinstance(req, str) else req.full_url
+        hdrs = {} if isinstance(req, str) else {k.lower(): v for k, v in req.header_items()}
+        seen.append((url, hdrs))
+        if url.startswith("https://tok.example/token"):
+            return FakeResp(b'{"token": "anon"}')
+        if hdrs.get("authorization") == "Bearer anon":
+            if url.rsplit("/", 1)[1] in known_tags:
+                return FakeResp(b"{}")
+            raise urllib.error.HTTPError(url, 404, "not found", {}, None)
+        raise urllib.error.HTTPError(url, 401, "unauthorized", {"WWW-Authenticate": challenge}, None)
+    return op
+
+
+real = urllib.request.urlopen
+CH = 'Bearer realm="https://tok.example/token/",service="reg.example",scope="aws"'
+try:
+    seen = []
+    urllib.request.urlopen = fake_urlopen(CH, {"1.0.0"}, seen)
+    check("a 401 with a Bearer challenge is followed anonymously and the public tag resolves", pf.registry_get_once("reg.example", "o/img", "1.0.0") == 200)
+    check("the token was asked for with the challenge's service and scope, and no credentials were sent",
+          any("service=reg.example" in u and "scope=aws" in u for u, _ in seen) and not any("basic" in h.get("authorization", "").lower() for _, h in seen))
+    check("a tag the registry does not have still fails (404)", pf.registry_get_once("reg.example", "o/img", "9.9.9") == 404)
+    urllib.request.urlopen = fake_urlopen('Bearer realm="http://tok.example/token/",service="reg.example"', {"1.0.0"}, [])
+    check("a challenge whose realm is not https is not followed (401 stays)", pf.registry_get_once("reg.example", "o/img", "1.0.0") == 401)
+    urllib.request.urlopen = fake_urlopen('Basic realm="x"', {"1.0.0"}, [])
+    check("a challenge that is not Bearer is not followed (401 stays)", pf.registry_get_once("reg.example", "o/img", "1.0.0") == 401)
+finally:
+    urllib.request.urlopen = real
+
 sys.exit(1 if failures else 0)

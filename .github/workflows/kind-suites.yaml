@@ -5,6 +5,7 @@
 #
 #   audit-worm-e2e    charts/krateo-audit-worm/tests/e2e-kind.sh
 #   slo-rollup-e2e    charts/krateo-slo-rollup/tests/e2e-kind.sh
+#   store-backup-e2e  charts/krateo-store-backup/tests/e2e-kind.sh (the chart's CronJob against ClickHouse and MinIO)
 #   clickstack-upgrade tests/clickstack-upgrade-kind.py (creates its own kind cluster; five old charts)
 #   slo-dashboard      tests/slo-dashboard-kind.py (creates its own kind cluster): the dashboard provisioner
 #                      upserts the chart's dashboard, a decoy ConfigMap is not read, invalid JSON is reported
@@ -30,6 +31,7 @@ on:
       - "tests/clickhouse_users_expected.py"
       - "charts/krateo-audit-worm/tests/**"
       - "charts/krateo-slo-rollup/tests/**"
+      - "charts/krateo-store-backup/tests/**"
       - "ops/slo-alert/sli-span-metrics.sql"
   schedule:
     - cron: "17 4 * * 1" # Mondays 04:17 UTC
@@ -94,6 +96,31 @@ jobs:
         env:
           KUBECONFIG: /home/runner/.kube/config
         run: bash charts/krateo-slo-rollup/tests/e2e-kind.sh
+
+  store-backup-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install kind
+        uses: ./.github/actions/install-kind
+      - name: Create a kind cluster
+        # What helm/kind-action did: cluster chart-testing, default config, node image v1.35.0 (kind
+        # v0.31.0's default), wait 60s; the kubeconfig goes to ~/.kube/config. kubectl is the runner's own.
+        run: |
+          kind create cluster --name chart-testing --wait 60s \
+            --image kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
+          kubectl version --client
+      - name: Back up and restore against a real ClickHouse (clickhouse-server 26.10.3.7) and MinIO
+        env:
+          KUBECONFIG: /home/runner/.kube/config
+        run: bash charts/krateo-store-backup/tests/e2e-kind.sh
 
   slo-dashboard:
     runs-on: ubuntu-latest

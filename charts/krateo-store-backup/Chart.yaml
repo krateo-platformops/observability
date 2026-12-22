@@ -1,0 +1,28 @@
+apiVersion: v2
+name: krateo-store-backup
+description: >-
+  Native backups of named sets of ClickHouse tables or databases to any S3-compatible object store.
+  One CronJob per set takes a full backup, or an incremental one against the latest full, writes a
+  metadata.json beside it, prunes whole expired chains, and logs one JSON line per run. Optional
+  Alerts fire on a failed run and on a set with no successful backup within its maximum age.
+type: application
+# No appVersion: this chart ships no first-party image. The logic lives in the chart's own ConfigMap and
+# runs on two upstream images, the ClickHouse client (the server image krateo-observability pins, because BACKUP
+# and RESTORE are server features whose syntax moves between versions) and the AWS CLI (the one tool that
+# lists, reads and deletes objects on any S3-compatible store: ClickHouse can write them but cannot delete one).
+# 0.1.0: first release. ClickHouse sets only; MongoDB, the security-log table and the restore check are other work. The Alerts
+# (alerting.enabled) NEED alert-provider-crd 0.2.94 or later: an older CRD drops spec.severity and spec.description.
+# The ClickHouse user NEEDS krateo-observability 0.1.113 or later (its `backup` profile allows 8 concurrent queries for the user; 0.1.112 has 2).
+version: 0.1.0
+keywords:
+  - backup
+  - clickhouse
+  - s3
+  - observability
+sources:
+  - https://github.com/krateo-platformops/observability
+annotations:
+  org.opencontainers.image.source: https://github.com/krateo-platformops/observability
+  krateo.io/images: |
+    public.ecr.aws/aws-cli/aws-cli:2.44.2
+    clickhouse/clickhouse-server:26.10.3.7
