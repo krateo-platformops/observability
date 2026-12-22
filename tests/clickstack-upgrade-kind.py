@@ -2851,7 +2851,12 @@ def main():
               "app container: MONGO_URI from secretKeyRef mongodb-hyperdx-credentials/uri")
         refs = sorted({e["valueFrom"]["secretKeyRef"]["name"] for c in p["spec"]["containers"] + p["spec"]["initContainers"]
                        for e in c.get("env", []) if "secretKeyRef" in e.get("valueFrom", {})})
-        check(refs == ["mongodb-hyperdx-credentials"], f"the pod's only secretKeyRef is mongodb-hyperdx-credentials ({refs})")
+        # 0.1.112 adds hyperdx-clickhouse-connections (DEFAULT_CONNECTIONS and the init container that rewrites the stored connection).
+        check(refs == ["hyperdx-clickhouse-connections", "mongodb-hyperdx-credentials"],
+              f"the pod's only secretKeyRefs are mongodb-hyperdx-credentials and hyperdx-clickhouse-connections ({refs})")
+        check(env.get("DEFAULT_CONNECTIONS", {}).get("valueFrom") == {"secretKeyRef": {"name": "hyperdx-clickhouse-connections", "key": "connections.json"}}
+              and not any("password" in (e.get("value") or "").lower() for e in p["spec"]["containers"][0].get("env", [])),
+              "app container: DEFAULT_CONNECTIONS from secretKeyRef hyperdx-clickhouse-connections/connections.json, and no literal password in the pod's env")
         cm = cm_after = kube.json("get", "configmap", "clickstack-config")["data"]
         check(not cm.get("MONGO_URI"), "clickstack-config still has no MONGO_URI value (absent, or empty from 0.1.54)")
 
@@ -2931,6 +2936,9 @@ def main():
         for u in want_users:
             got = after["grants"].get(u, "").splitlines()
             if u in want_grants:
+                if u == "default":
+                    # The fixture holds the OPEN grant; 0.1.112 closes it by default (no WITH GRANT OPTION).
+                    want_grants = {**want_grants, u: [l.replace(" WITH GRANT OPTION", "") for l in want_grants[u]]}
                 ok = sorted(got) == sorted(want_grants[u])
                 check(ok, f"SHOW GRANTS FOR {u}: equals the checkout's fixture ({len(want_grants[u])} lines)"
                       + ("" if ok else f" (got {got}, want {want_grants[u]})"))

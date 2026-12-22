@@ -310,7 +310,7 @@ def check_render(root, docs, default):
           "HyperDX pod template carries the Secret's credential generation")
     inits = {c["name"]: c for c in tpl["spec"].get("initContainers") or []}
     app = tpl["spec"]["containers"][0]
-    check(list(inits) == ["wait-for-mongodb", INIT], f"init containers: wait-for-mongodb, then {INIT}")
+    check(list(inits) == ["wait-for-mongodb", INIT, "wait-for-clickhouse-connection"], f"init containers: wait-for-mongodb, then {INIT}, then wait-for-clickhouse-connection (0.1.112)")
     check(inits.get(INIT, {}).get("image") == app["image"], f"{INIT} runs the app container's image ({app['image']})")
 
     # (a) No live consumer uses the default: resolve every reference to the rendered Secret it names.
