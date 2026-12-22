@@ -57,17 +57,29 @@ def chc_of(docs):
     return next(d for d in docs if d["kind"] == "ClickHouseCluster")
 
 
-def ddl():
-    logs = (ROOT / "tests/fixtures/otel_logs.sql").read_text()
-    metrics = (ROOT / "charts/krateo-slo-rollup/tests/otel-metrics-tables.sql").read_text()
+def logs_ddl():
     import re
-    logs = re.sub(r"^TTL .*\n", "", logs, flags=re.M)
+    logs = (ROOT / "tests/fixtures/otel_logs.sql").read_text()  # a production cluster's own DDL
+    return re.sub(r"^TTL .*\n", "", logs, flags=re.M).rstrip().rstrip(";") + ";\n"
+
+
+def gauge_ddl(variant):
+    """The gauge table as the exporter creates it. "chart": the DDL the chart's render yields (TimeUnix DateTime64(9));
+    "datetime": derived from the slo-rollup fixture, the table as an older exporter created it (TimeUnix DateTime)."""
+    import re
+    if variant == "chart":
+        text = (ROOT / "tests/fixtures/sandbox-verdict-clickhouse/ddl.sql").read_text()
+        text = "\n".join(l for l in text.splitlines() if not l.startswith("#"))
+        return [p for p in text.split(";") if "CREATE TABLE default.otel_metrics_gauge" in p][0].replace("default.", "", 1) + ";\n"
+    metrics = (ROOT / "charts/krateo-slo-rollup/tests/otel-metrics-tables.sql").read_text()
     metrics = re.sub(r"^TTL .*\n", "", metrics, flags=re.M)
-    parts = [p for p in metrics.split(";") if "CREATE TABLE" in p]
-    sumt = [p for p in parts if "CREATE TABLE IF NOT EXISTS otel_metrics_sum" in p][0]
+    sumt = [p for p in metrics.split(";") if "CREATE TABLE IF NOT EXISTS otel_metrics_sum" in p][0]
     gauge = sumt.replace("otel_metrics_sum", "otel_metrics_gauge")
-    gauge = "\n".join(l for l in gauge.splitlines() if "AggregationTemporality" not in l and "IsMonotonic" not in l)
-    return logs.rstrip().rstrip(";") + ";\n" + gauge + ";\n"
+    return "\n".join(l for l in gauge.splitlines() if "AggregationTemporality" not in l and "IsMonotonic" not in l) + ";\n"
+
+
+def ddl():
+    return logs_ddl() + gauge_ddl("chart")
 
 
 def setup():
@@ -117,6 +129,9 @@ def setup():
     ch(ddl(), multi=True)
     ok, out = ch("SELECT name FROM system.tables WHERE database = 'default' AND name LIKE 'otel%' ORDER BY name FORMAT TSV")
     say("tables:", out.replace("\n", " "))
+    for t, cols in (("otel_logs", "'Timestamp'"), ("otel_metrics_gauge", "'TimeUnix','MetricName','ResourceAttributes'")):
+        okc, outc = ch(f"SELECT name, type FROM system.columns WHERE database='default' AND table='{t}' AND name IN ({cols}) ORDER BY name FORMAT TSV")
+        say(f"columns of {t}: " + outc.replace("\n", " | ").replace("\t", " "))
     return open_users
 
 
@@ -283,6 +298,30 @@ def main():
     run_case("02-empty-tables", "empty tables, WAIT_SECONDS 20", text, name, "FAIL", "Failed",
              extra_check=lambda r: "0 rows in the last 10 minutes" in r["log"] and "command not found" not in r["log"] and "syntax error" not in r["log"])
     w.stop = True
+
+    # ---- the tables as an older exporter created them (TimeUnix DateTime), then tables that do not exist yet
+    gauge_data = ("INSERT INTO otel_metrics_gauge (ResourceAttributes, ServiceName, MetricName, TimeUnix, StartTimeUnix, Value) "
+                  "SELECT map('k8s.node.name', concat('node-', toString(number))), 'proof', 'k8s.node.cpu.usage', now(), now(), 1 FROM numbers(3)")
+    ch("DROP TABLE otel_metrics_gauge")
+    ch(gauge_ddl("datetime"), multi=True)
+    ok, out = ch("SELECT type FROM system.columns WHERE database='default' AND table='otel_metrics_gauge' AND name='TimeUnix'")
+    say(f"\ngauge recreated with the older definition, TimeUnix is {out}")
+    ch(gauge_data)
+    w2 = Writer(); w2.on.set(); w2.start()
+    text, name = copy_of(f2, "dt", wait20)
+    run_case("02-gauge-datetime", "rows arriving, gauge with TimeUnix DateTime (older exporter), WAIT_SECONDS 20", text, name, "PASS", "Complete",
+             extra_check=lambda r: "nodes that sent metrics in 10 minutes: 3" in r["log"])
+    w2.on.clear(); w2.stop = True
+    ch("DROP TABLE otel_logs")
+    text, name = copy_of(f2, "nologs", wait20)
+    run_case("02-missing-logs", "otel_logs does not exist, WAIT_SECONDS 20", text, name, "UNKNOWN", "Failed",
+             extra_check=lambda r: "UNKNOWN_TABLE" in r["log"] or "doesn't exist" in r["log"] or "Code: 60" in r["log"])
+    ch(logs_ddl(), multi=True)
+    ch("DROP TABLE otel_metrics_gauge")
+    text, name = copy_of(f2, "nogauge", wait20)
+    run_case("02-missing-gauge", "otel_metrics_gauge does not exist, otel_logs does, WAIT_SECONDS 20", text, name, "UNKNOWN", "Failed",
+             extra_check=lambda r: "UNKNOWN_TABLE" in r["log"] or "doesn't exist" in r["log"] or "Code: 60" in r["log"])
+    ch(gauge_ddl("chart"), multi=True)
 
     # ---- the image and the pod spec
     def probe(d):
