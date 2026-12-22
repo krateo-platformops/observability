@@ -73,8 +73,7 @@ signIn:
     password: 'input[type="password"]'
     button: '[type="submit"]'
   # After a failed sign-in: wait this many minutes before the next try. After the last wait one final try is made, and when
-  # that fails too no sign-in is tried again until the Secret changes, so that the account is not locked. Two waits make
-  # three attempts in all.
+  # that fails too retryAfterMinutes (below) applies. Two waits make three attempts in all.
   backoffMinutes: [5, 15]
   # After the waits above are used up: one further try every this many minutes, without end (never more than one per
   # round), until it works or the Secret changes (then at once). For an account whose password renews itself, the identity
