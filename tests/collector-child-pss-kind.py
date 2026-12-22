@@ -266,9 +266,14 @@ def main():
         leaked = int(ch(f"SELECT count() FROM default.otel_logs WHERE position(Body, '{leak}') > 0 OR position(toString(LogAttributes), '{leak}') > 0 "
                         f"OR position(toString(ResourceAttributes), '{leak}') > 0"))
         check(seen >= 1 and leaked == 0, f"{DEPL}: the generated secret is in no otel_logs row ({seen} row(s) carry the Event, {leaked} carry the secret)")
-        if seen and not leaked:
-            print("STORED-BODY", repr(ch(f"SELECT Body FROM default.otel_logs WHERE position(Body, '{mark}') > 0 LIMIT 1")), flush=True)
-            print("STORED-ATTRIBUTES", repr(ch(f"SELECT toString(LogAttributes) FROM default.otel_logs WHERE position(Body, '{mark}') > 0 LIMIT 1")), flush=True)
+        # The stored body is the Event as JSON (read as raw bytes here: no escaping to undo). The collector's JSON writes `&` as \u0026 and a quote inside the
+        # message as \", and leaves `<` and `>` alone; what is asserted is the WHOLE message, so the text before and after the URL, the host and the path are
+        # shown complete, and exactly the userinfo and the token's value are replaced (two <REDACTED>, none elsewhere in the row).
+        body = ch(f"SELECT Body FROM default.otel_logs WHERE position(Body, '{mark}') > 0 LIMIT 1 FORMAT RawBLOB") if seen and not leaked else ""
+        msg = json.loads(body)["object"]["message"] if body.startswith("{") else ""
+        exact = f'before-{mark} Get "https://<REDACTED>@masked.example/path?token=<REDACTED>&a=1": dial tcp: lookup masked.example: no such host after-{mark}'
+        check(msg == exact and body.count("<REDACTED>") == 2 and '\\u0026a=1' in body,
+              f"{DEPL}: the Event's message is stored whole, with only the userinfo and the token's value replaced (got {msg[:200]!r})")
 
         # 0.1.57: the pod template carries a fingerprint of the Secret behind the login, so a changed password rolls the pods. Last, because
         # the new password is one ClickHouse does not hold and the pod will not be well after it.
