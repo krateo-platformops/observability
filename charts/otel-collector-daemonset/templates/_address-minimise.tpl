@@ -261,7 +261,14 @@ address, not `::1` and a port. Arguments: cfg (the addressMinimisation values). 
 {{- $sp := "\\\\s" }}
 {{- $lb := "\\\\x5b" }}
 {{- $rb := "\\\\x5d" }}
-{{- $key := printf "((?:src[.]addr|client[.]address)(?:=|%s%s*:%s*%s))" $q $sp $sp $q }}
+{{- $tk := $cfg.textKeys | default (list "src.addr" "client.address") }}
+{{- $alts := list }}
+{{- range $k := $tk }}
+  {{- if not (regexMatch "^[A-Za-z0-9._-]+$" (toString $k)) }}{{ fail (printf "config.addressMinimisation.textKeys: %q is not a key (letters, digits, dot, underscore and hyphen only)." (toString $k)) }}{{ end }}
+  {{- $alts = append $alts (replace "." "[.]" $k) }}
+{{- end }}
+{{- /* the key must start at a boundary (so myipAddress= is not ipAddress=), and is followed by =address, ="address" or ":"address" */}}
+{{- $key := printf "((?:^|[^A-Za-z0-9_.\\\\x2d])(?:%s)(?:=%s?|%s%s*:%s*%s))" (join "|" $alts) $q $q $sp $sp $q }}
 {{- $ti := include "otel-collector-daemonset.addr.textInternal" (dict "ranges" $internal) | fromYaml }}
 {{- $bound := "([^0-9a-fA-F:.]|$)" }}
 {{- if $ti.v4 }}
@@ -299,7 +306,15 @@ address, not `::1` and a port. Arguments: cfg (the addressMinimisation values). 
 {{- $groups := list }}
 {{- $groups = append $groups (dict "context" "log" "conditions" (list (include "otel-collector-daemonset.addr.anyOf" (dict "keys" $keys "extra" ""))) "statements" (include "otel-collector-daemonset.addr.scalarStatements" (dict "cfg" $cfg "keys" $keys "extra" "") | fromYamlArray)) }}
 {{- $groups = append $groups (dict "context" "log" "conditions" (list "attributes[\"source_xff\"] != nil") "statements" (include "otel-collector-daemonset.addr.xffStatements" (dict "cfg" $cfg "extra" "") | fromYamlArray)) }}
-{{- $groups = append $groups (dict "context" "log" "conditions" (list "IsMatch(body.string, \"src\\\\.addr\")" "IsMatch(body.string, \"client\\\\.address\")") "statements" (include "otel-collector-daemonset.addr.textStatements" (dict "cfg" $cfg) | fromYamlArray)) }}
+{{- $tk := $cfg.textKeys | default (list "src.addr" "client.address") }}
+{{- $conds := list }}
+{{- range $k := $tk }}
+  {{- if not (regexMatch "^[A-Za-z0-9._-]+$" (toString $k)) }}{{ fail (printf "config.addressMinimisation.textKeys: %q is not a key (letters, digits, dot, underscore and hyphen only)." (toString $k)) }}{{ end }}
+  {{- $conds = append $conds (printf "IsMatch(body.string, \"%s\")" (replace "." "\\\\." $k)) }}
+{{- end }}
+{{- if $conds }}
+{{- $groups = append $groups (dict "context" "log" "conditions" $conds "statements" (include "otel-collector-daemonset.addr.textStatements" (dict "cfg" $cfg) | fromYamlArray)) }}
+{{- end }}
 {{- toJson $groups }}
 {{- end }}
 

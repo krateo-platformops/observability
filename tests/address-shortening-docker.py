@@ -453,6 +453,43 @@ def fixture_part(image, relay):
     check(not bad, f"the fixture: no planted address stays in full, and every other byte of every line is unchanged ({len(bad)} wrong): {bad[:3]}")
 
 
+def textkeys_part(root, image, relay_default):
+    """config.addressMinimisation.textKeys: a third key (ipAddress) in all three forms, IPv4 and IPv6; a key that only ends like a listed one
+    (myipAddress=) is not touched; the same lines are untouched while the key is not listed; a key with a character outside the set is refused."""
+    relay, _ = render(root, "--set-json", 'opentelemetry-collector.config.addressMinimisation.textKeys=["src.addr","client.address","ipAddress"]')
+    forms = [("{k}={a}", "{k}={n}"), ('{k}="{a}"', '{k}="{n}"'), ('{{"{k}":"{a}"}}', '{{"{k}":"{n}"}}')]
+    addrs = [("203.0.113.9", "203.0.113.0/24"), ("203.0.113.9:4000", "203.0.113.0/24"), ("[2001:db8::7]:443", "2001:db8::/48"), ("2001:db8::7", "2001:db8::/48"),
+             ("10.1.2.3", "10.1.2.3")]
+    cases = []
+    for ki, key in enumerate(("ipAddress", "src.addr", "client.address")):
+        for fi, (f, g) in enumerate(forms):
+            for ai, (a, n) in enumerate(addrs):
+                cases.append((f"k{ki}f{fi}a{ai}", "ts=1 info login " + f.format(k=key, a=a) + " user=x", "ts=1 info login " + g.format(k=key, n=n) + " user=x", key))
+    # a key that only ends like a listed one, and a listed key's near miss, are not touched, listed or not
+    for ai, (a, _) in enumerate(addrs[:4]):
+        for ki, key in enumerate(("myipAddress", "ipAddressX", "x.src.addr")):
+            line = f"ts=1 info {key}={a} user=x"
+            cases.append((f"m{ki}a{ai}", line, line, key))
+    reqs = [record(c[0], {}, body=c[1]) for c in cases]
+    rows = run_collector(image, collector_config(relay), reqs)
+    bad = []
+    for tid, line, want, key in cases:
+        row = rows.get(tid)
+        got = next(iter(row[2]["body"].values())) if row else None
+        if got != want:
+            bad.append(f"{key}: {line!r} -> {str(got)!r}, wanted {want!r}")
+    check(not bad, f"textKeys with ipAddress added: all three forms, IPv4 and IPv6, shortened; a key that only ends like a listed one is untouched ({len(bad)} wrong of {len(cases)}): {bad[:8]}")
+    # not listed: the third key is left alone (the default list is src.addr and client.address)
+    reqs = [record(f"d{i}", {}, body=f"ts=1 info ipAddress={a} user=x") for i, (a, _) in enumerate(addrs[:4])]
+    rows = run_collector(image, collector_config(relay_default), reqs)
+    got = [next(iter(rows[f"d{i}"][2]["body"].values())) if f"d{i}" in rows else None for i in range(4)]
+    check(got == [f"ts=1 info ipAddress={a} user=x" for a, _ in addrs[:4]], f"textKeys: ipAddress is not touched while it is not listed ({got})")
+    for label, val in (("a space", "a b"), ("a quote", 'a"b'), ("a bracket", "a[b"), ("a backslash", "a\\b"), ("an empty key", "")):
+        r = sh("helm", "template", "addr", str(root / CHART), "-n", "krateo-system", "--set-json",
+               "opentelemetry-collector.config.addressMinimisation.textKeys=" + json.dumps([val]), check=False)
+        check(r.returncode != 0, f"render refused: textKeys with {label}")
+
+
 def span_request(name, kind, attrs, res_attrs=None, event_attrs=None):
     sp = {"traceId": uuid.uuid4().hex, "spanId": uuid.uuid4().hex[:16], "name": name, "kind": kind,
           "startTimeUnixNano": str(time.time_ns()), "endTimeUnixNano": str(time.time_ns() + 1000),
@@ -605,6 +642,7 @@ def main():
     check(not badt, f"free text src.addr=<address>: each answer is the right one ({len(badt)} wrong): {badt}")
 
     fixture_part(image, relay)
+    textkeys_part(root, image, relay)
 
     # no planted public address is in the whole output row, whichever way it was spelled
     leaks = []

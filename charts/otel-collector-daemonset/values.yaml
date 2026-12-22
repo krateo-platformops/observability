@@ -271,6 +271,10 @@ opentelemetry-collector:
     #   enabled           the ordinary rows and lines (transform/address-minimise-log, pipelines logs and logs/gateway).
     #   ipv4Prefix        8, 16 or 24; ipv6Prefix 16, 32, 48 or 64 (other values fail the render: an address is cut on an octet
     #                     or group boundary, because OTTL has no arithmetic to do it anywhere else).
+    #   textKeys          the KEYS that name an address in free text (a console line, an error line, a JSON line), recognised as
+    #                     key=address, key="address" and "key":"address" (a port after an IPv4 or a bracketed IPv6 address is dropped).
+    #                     A key is matched as lower-case text starting at a boundary (myipAddress= is not ipAddress=). Letters, digits,
+    #                     dot, underscore and hyphen only; anything else fails the render. Each key costs one more text search per line.
     #   internalRanges    kept whole. In an attribute field (IsInCIDR) every CIDR is honoured; in free text only what a regular
     #                     expression can say: any IPv4 range, ::1/128 and IPv6 ranges of 16 bits or fewer whose first group has four
     #                     hex digits (fc00::/7, fe80::/10). Another IPv6 range is NOT an error: in free text its addresses are
@@ -279,6 +283,9 @@ opentelemetry-collector:
       enabled: true
       ipv4Prefix: 24
       ipv6Prefix: 48
+      textKeys:
+        - src.addr
+        - client.address
       internalRanges:
         - 10.0.0.0/8
         - 172.16.0.0/12

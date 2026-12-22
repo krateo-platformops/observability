@@ -38,7 +38,8 @@ def sh(*args, check=True):
 
 def render(root):
     require_vendored(str(root / CHART))
-    out = sh("helm", "template", "cost", str(root / CHART), "-n", "krateo-system").stdout
+    out = sh("helm", "template", "cost", str(root / CHART), "-n", "krateo-system", "--set-json",
+             'opentelemetry-collector.config.addressMinimisation.textKeys=["src.addr","client.address","ipAddress"]').stdout  # three keys: one text search each
     docs = [d for d in yaml.safe_load_all(out) if d]
     cm = next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))
     ds = next(d for d in docs if d["kind"] == "DaemonSet")
