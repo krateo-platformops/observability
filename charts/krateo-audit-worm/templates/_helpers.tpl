@@ -112,6 +112,8 @@ endpoint, bucket, prefix or key Secret is a failed render, not a Job that fails 
 {{- else -}}
 {{- printf "%s-export-s3" (include "krateo-audit-worm.fullname" .) -}}
 {{- end -}}
+{{- end -}}
+
 {{/* The checkpoint settings every step reads. */}}
 {{- define "krateo-audit-worm.cpEnv" -}}
 - name: CP_ENABLED
