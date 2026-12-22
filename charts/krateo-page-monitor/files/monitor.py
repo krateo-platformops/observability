@@ -659,6 +659,8 @@ class Monitor:
                 self.collect_failed(mark.get("errored"))
                 return "ready", dur, None
             others = p.get("state") == "complete" and not p.get("busy") and p.get("ready") and p.get("open", -1) <= 0
+            if rd.get("userTimingMark"):
+                others = False  # with a mark named, only the portal's own word makes the page ready
             other_since = (other_since or tp) if others else None
             quiet_ms = rd["quietSeconds"] * 1000
             if others and p.get("idle", 0) >= quiet_ms and (p.get("open", -1) < 0 or p.get("openIdle", 0) >= quiet_ms):

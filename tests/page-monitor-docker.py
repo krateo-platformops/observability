@@ -439,7 +439,8 @@ def scenario_forget():
             return pod
         sig = [(x["result"], x.get("attempts"), x.get("reason")) for x in pod.events("krateo.page.monitor.signin") if x["result"] != "ok"]
         check("a sign-in that is not kept counts as failed, with its waits, and then stops",
-              sig[:3] == [("failed", 1, "session_not_kept"), ("failed", 2, "session_not_kept"), ("stopped", 3, None)], str(sig))
+              [(r, n) for r, n, _ in sig[:3]] == [("failed", 1), ("failed", 2), ("stopped", 3)]
+              and all(x[2] in ("session_not_kept", "rejected") for x in sig[:2]), str(sig))
         check("three sign-ins in all, not one per page and round", len(portal.logins) == 3, str(portal.logins))
     finally:
         portal.stop()

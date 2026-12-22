@@ -36,7 +36,7 @@ ready:
   # there the page is an error (detail error_selector). Without it such a page is not noticed.
   errorSelector: ""
   # Optional: the name of a User Timing mark (performance.mark) the portal sets itself when it is ready. As soon as a mark of
-  # this name exists on the page the page is ready (no quiet wait). If the mark's detail.outcome is a text other than "ready"
+  # this name exists on the page the page is ready (no quiet wait); with a mark named, a page that never sets it is a timeout. If the mark's detail.outcome is a text other than "ready"
   # the page is an error with the detail outcome_<text>; a numeric detail.errored is written into the page's line.
   userTimingMark: ""
   # Only answers of the portal's own origin whose path holds this text are counted in failedRequests; empty = all of them.
