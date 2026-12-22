@@ -564,8 +564,7 @@ def s_lifecycle(lab, chk):
     unlocked version and leaves a locked one. Whether MinIO's scanner runs in the time of a test is measured, not assumed."""
     bucket = lab.bucket(lock=True)
     (lab.tmp / "o.bin").write_text("x")
-    # the squatter locks as the real export will (covers_until + the one test day): a squatter's SHORTER lock on identical bytes is a `retention` finding of its own
-    until = datetime.datetime.fromtimestamp(int(m["covers_until_ns"]) // NS + 86400, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    until = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     lab.aws("s3api", "put-object", "--bucket", bucket, "--key", "p/locked", "--body", "/host/o.bin", "--object-lock-mode", "GOVERNANCE", "--object-lock-retain-until-date", until)
     lab.aws("s3api", "put-object", "--bucket", bucket, "--key", "p/free", "--body", "/host/o.bin")
     today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT00:00:00Z")
@@ -802,7 +801,8 @@ def plant(lab, bucket, ref, day):
             data = (dl / "seals.jsonl").read_bytes()
             f["bytes"], f["sha256"] = len(data), hashlib.sha256(data).hexdigest()
     (dl / "manifest.json").write_text(json.dumps(m, separators=(",", ":")) + "\n")
-    until = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # the squatter locks as the real export will (covers_until + the one test day): a squatter's SHORTER lock on identical bytes is a `retention` finding of its own
+    until = datetime.datetime.fromtimestamp(int(m["covers_until_ns"]) // NS + 86400, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     for f in sorted(p.name for p in dl.iterdir() if not p.name.startswith("lock-")):
         lab.aws("s3api", "put-object", "--bucket", bucket, "--key", day_key("audit", day, f), "--body", f"/host/plant/{f}",
                 "--object-lock-mode", "GOVERNANCE", "--object-lock-retain-until-date", until)
