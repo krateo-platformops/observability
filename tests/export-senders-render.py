@@ -168,7 +168,7 @@ def image_tag(chart_dir):
     return ((v.get("opentelemetry-collector") or {}).get("image") or {}).get("tag") or None
 
 
-def normalise(r, ver, undo, unmask=False, job=False):
+def normalise(r, ver, undo, unmask=False, job=False, addr=False):
     """The render as objects: the chart version masked in the helm.sh/chart label, config checksums dropped (they follow the
     config), and, when `undo`, the pushed-identity change undone in every collector config."""
     out = []
@@ -179,6 +179,8 @@ def normalise(r, ver, undo, unmask=False, job=False):
             relay = yaml.safe_load(d["data"]["relay"])
             relay = L.undo_pushed_identity(relay) if undo else relay
             d["data"]["relay"] = L.undo_url_masking(relay, statements=unmask, controller_job=job) if (unmask or job) else relay
+            if addr:
+                d["data"]["relay"] = L.undo_address_minimisation(d["data"]["relay"])
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)
@@ -250,9 +252,12 @@ def off_by_default(base):
         if "vcluster.loft.sh/object-name" in new.stdout and "vcluster.loft.sh/object-name" not in old.stdout:
             new = types.SimpleNamespace(stdout=new.stdout.replace("vcluster.loft.sh/object-namespace", "vcluster.loft.sh/namespace").replace("vcluster.loft.sh/object-name", "vcluster.loft.sh/name"),
                                         stderr=new.stderr, returncode=new.returncode)
-        got, want = normalise(new, nv, undo, unmask, job), normalise(old, ov, False)
+        # A DECLARED change (0.1.59): the processors that shorten a visitor's address. Undone in the new render only, and only against a
+        # branch point that has none.
+        addr = any(k in new.stdout and k not in old.stdout for k in ("transform/address-minimise", "raw_peer_address"))
+        got, want = normalise(new, nv, undo, unmask, job, addr), normalise(old, ov, False)
         check(got == want, f"{chart} [{name}]: renders the branch point's objects" + (" with the pushed-identity change undone" if undo else ", byte for byte")
-              + (" with the URL-credential masking statements undone" if unmask else "") + (" with the controller scrape job undone" if job else ""))
+              + (" with the URL-credential masking statements undone" if unmask else "") + (" with the controller scrape job undone" if job else "") + (" with the address shortening undone" if addr else ""))
         if name == "default":
             changed[chart] = normalise(shipped, nv, False) != want
         has = "transform/identity-claim" in new.stdout

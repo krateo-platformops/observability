@@ -15,8 +15,11 @@ on:
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/gateway-audit-docker.py"
+      - "tests/address-shortening-docker.py"
+      - "tests/address-shortening-cost-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
+      - "tests/fixtures/agentgateway-0.8.29-edge-samples.txt"
       - "tests/agentgateway_access_log_v16.py"
       - ".github/workflows/check-gateway-audit.yaml"
   push:
@@ -24,8 +27,11 @@ on:
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/gateway-audit-docker.py"
+      - "tests/address-shortening-docker.py"
+      - "tests/address-shortening-cost-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
+      - "tests/fixtures/agentgateway-0.8.29-edge-samples.txt"
       - "tests/agentgateway_access_log_v16.py"
   workflow_dispatch:
   workflow_call:
@@ -66,3 +72,7 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Project the real proxy's access log and check it with auditschema
         run: python3 tests/gateway-audit-docker.py .
+      - name: Shorten visitors' addresses with the real collector, against Python's ipaddress
+        run: python3 tests/address-shortening-docker.py .
+      - name: Cost of the shortening on lines without an address (printed, not a gate)
+        run: python3 tests/address-shortening-cost-docker.py .

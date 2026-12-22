@@ -52,7 +52,7 @@ try:
     ok(sorted(L.keys("pre/audit/")) == before, "neither wrote anything to the store")
     docs_bad = L.render(L.sets_values([dict(SET, tables=["otherdb.t1", "otherdb.nosuch"])]))
     rc, outs, bad = L.run(docs_bad, "audit")
-    ok(rc != 0 and bad and bad["result"] == "failed" and bad["reason"] == "backup_failed" and bad["rows"] == 0, "a backup ClickHouse refuses (a table that does not exist): non-zero, failed, backup_failed", (rc, bad, outs[1][2][-300:]))
+    ok(rc != 0 and bad and bad["result"] == "failed" and bad["reason"] == "table_missing" and bad["rows"] == 0, "a table that does not exist: non-zero, failed, table_missing (refused before the backup starts, since 0.1.3)", (rc, bad, outs[1][2][-300:]))
     after = sorted(L.keys("pre/audit/"))
     ok(after == before, "the failed backup left no object behind (its partial files were removed) and wrote no metadata.json", set(after) ^ set(before))
     rc, outs, ok5 = L.run(docs, "audit")
@@ -69,6 +69,28 @@ try:
     docs_f = L.render(L.sets_values([other]))
     rc, outs, bad = L.run(docs_f, "fresh")
     ok(rc != 0 and not [k for k in L.keys("pre/fresh/")], "a first run that fails leaves nothing in the store", L.keys("pre/fresh/"))
+    ok(bad and bad["reason"] == "table_missing" and any("table otherdb.nosuch doesn't exist" in o[2] for o in outs) and not any("otherdb.t1 doesn't" in o[2] for o in outs),
+       "a table that does not exist: reason table_missing, the log names it (and only it)", (bad, [o[2][-300:] for o in outs]))
+    # several missing objects are all named, a database too, in one line, before anything is written
+    many = dict(other, name="many", databases=["nodb"], tables=["otherdb.t1", "otherdb.nosuch", "otherdb.nosuch2"])
+    rc, outs, bad = L.run(L.render(L.sets_values([many])), "many")
+    ok(rc != 0 and bad and bad["reason"] == "table_missing" and any(all(x in o[2] for x in ("database nodb doesn't exist", "table otherdb.nosuch doesn't exist", "table otherdb.nosuch2 doesn't exist")) for o in outs)
+       and not [k for k in L.keys("pre/many/")], "three missing objects, a database among them: all named, nothing written", (bad, [o[2][-300:] for o in outs]))
+    # A refusal of ClickHouse that stays backup_failed: a user who can SEE and read the table but has no BACKUP grant (code 497, ACCESS_DENIED).
+    # The existence check passes (system.tables lists the table), BACKUP is refused, and nothing in the store counts as a base.
+    for q in ["CREATE DATABASE nogrant", "CREATE TABLE nogrant.t (x UInt64) ENGINE = MergeTree ORDER BY x", "INSERT INTO nogrant.t SELECT number FROM numbers(50)",
+              "CREATE USER nobackup IDENTIFIED BY 'nobackup-pw-0123456789'",
+              "GRANT SELECT ON nogrant.t, SELECT ON system.backups, READ, WRITE ON S3 TO nobackup"]:
+        L.ch(q)
+    nb = dict(SET, name="nogrant", databases=[], tables=["nogrant.t"])
+    docs_n = L.render(L.sets_values([nb], clickhouse={"host": L.srv, "user": "nobackup", "credentialsSecret": {"name": "chcreds"}}))
+    rc, outs, bad = L.run(docs_n, "nogrant", ch_pw="nobackup-pw-0123456789")
+    ok(rc != 0 and bad and bad["result"] == "failed" and bad["reason"] == "backup_failed", "a user with SELECT on the table but no BACKUP grant: the table is visible, BACKUP is refused: backup_failed", (rc, bad, [o[2][-300:] for o in outs]))
+    ok(any(("Not enough privileges" in o[2] or "ACCESS_DENIED" in o[2] or "Code: 497" in o[2]) and "BACKUP" in o[2] for o in outs), "the log names the missing grant", [o[2][-400:] for o in outs])
+    ok(not [k for k in L.keys("pre/nogrant/")], "nothing was left in the store, so nothing can count as a base", L.keys("pre/nogrant/"))
+    L.ch("GRANT BACKUP ON nogrant.t TO nobackup")
+    rc, outs, good = L.run(docs_n, "nogrant", ch_pw="nobackup-pw-0123456789")
+    ok(rc == 0 and good and good["result"] == "success" and good["kind"] == "full", "CONTROL with the grant added the same set backs up, as a full", (rc, good, [o[2][-300:] for o in outs]))
     docs_g = L.render(L.sets_values([dict(other, tables=["otherdb.t1"])]))
     rc, outs, good = L.run(docs_g, "fresh")
     ok(rc == 0 and good["kind"] == "full", "and the next run is a full", good)

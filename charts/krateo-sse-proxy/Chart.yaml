@@ -118,8 +118,13 @@ type: application
 # credentials, now needs the same token as the data routes: an anonymous request answers 401 and only
 # /health is open. Where one route forwards every path of the service's hostname, the document was
 # reachable by anyone who could reach that hostname. No template, value or schema change here.
-version: 0.1.37
-appVersion: "1.9.0"
+# 0.1.38: bump the sse-proxy image to 1.10.0. A tenant sees audit records and events from the creation of
+# its namespace onwards, on /audit, /events and /notifications. New value auditNamespaceSince (default {}):
+# another start for named namespaces, rendered as NAMESPACE_SINCE with rbacScoping.enabled; a key that is
+# not a namespace name or a time that is not UTC to the second is refused when the chart renders. The entry applies to the name,
+# whatever the namespace's creation time; remove it when the namespace is deleted.
+version: 0.1.38
+appVersion: "1.10.0"
 home: https://krateo.io
 icon: https://github.com/krateoplatformops/krateo/blob/main/docs/media/logo.svg
 keywords:
@@ -133,4 +138,4 @@ sources:
 annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
-    ghcr.io/krateo-platformops/sse-proxy:1.9.0
+    ghcr.io/krateo-platformops/sse-proxy:1.10.0

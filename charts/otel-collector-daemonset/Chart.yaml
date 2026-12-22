@@ -418,7 +418,14 @@ type: application
 # overwrites, and not from vcluster.loft.sh/name and /namespace, which it fills only when empty: a pod inside a child could set those and have its lines stored under another pod's name in the same child
 # (no effect across children). There is no fallback to the old annotations (it would open the gap again): a pod without the object-* ones is dropped by filter/unmapped, as one without any was. The gateway's server spans also lose the
 # whole query (six statements in the span context of `transform`). Added/changed value paths: the shipper's k8sattributes/tenant annotation keys (_tenant-shipper.tpl).
-version: 0.1.58
+# 0.1.59: transform/gateway-audit reads the TCP peer for the last entry of krateo.request.source_ips from the line's own field `raw_peer_address` when it has one, else src.addr as before. Behind PROXY protocol
+# src.addr is the visitor's address, or an invented one, and the audit library defines the last entry as the real peer. The line's verified_client_address is never copied (krateo.request.client_address is not
+# written; keep_keys drops the field). A line without raw_peer_address renders and projects exactly as before. The node agent's config changes, so each agent rolls once. No new value path.
+# Also in 0.1.59: A VISITOR'S PUBLIC ADDRESS IS WRITTEN AS A NETWORK (IPv4 /24, IPv6 /48; internal ranges whole; an address that cannot be shortened with certainty as 0.0.0.0/0 or ::/0) in the gateway's ordinary rows
+# and lines (transform/address-minimise-log, in logs and logs/gateway, and in the tenant shipper) and in the audit records of every writer (transform/address-minimise-audit, before batch in logs/audit and logs/gateway-audit; the exact
+# client address stays only for outcome denied, an action of audit.exactAddress.actions (exact names) and an entry of audit.exactAddress.resources). Default ON: a changed default, docs/configuration.md "Before you upgrade". New value
+# path: opentelemetry-collector.config.addressMinimisation (enabled, ipv4Prefix, ipv6Prefix, internalRanges, traces.{enabled,keys}, audit.*). Traces: transform/address-minimise-trace in the traces pipeline (span, resource, span event attributes). Node agent and child (deployment) mode. The node agent's config changes, so each agent rolls once. templates/_address-minimise.tpl.
+version: 0.1.59
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector

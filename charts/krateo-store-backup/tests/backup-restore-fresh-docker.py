@@ -39,7 +39,7 @@ NAMES = [t.split(".")[1] for t in TABLES]
 SETS = [{"name": "audit", "tables": TABLES, "schedule": "0 2 * * *", "mode": "incremental", "fullEvery": "7d", "retentionDays": 35},
         {"name": "billing", "databases": ["showback"], "schedule": "30 2 * * *", "mode": "incremental", "fullEvery": "7d", "retentionDays": 35,
          "exceptTables": ["showback.price_dict"]}]
-L = lab.Lab(databases=["showback"], tables=TABLES, replicated=True)
+L = lab.Lab(databases=["showback", "chk"], tables=TABLES, replicated=True)   # chk: the table of the changed-byte case
 RDB = "ENGINE = Replicated('/clickhouse/databases/{db}', '{{shard}}', '{{replica}}')"
 COLS = ("Timestamp DateTime64(9), TraceId String, SpanId String, SeverityText LowCardinality(String), ServiceName LowCardinality(String), Body String, "
         "ResourceAttributes Map(LowCardinality(String), String), LogAttributes Map(LowCardinality(String), String)")
@@ -603,6 +603,70 @@ try:
     rc, o = T.q("RESTORE " + ", ".join(f"TABLE platdb.{t}" for t in NAMES) + " FROM S3('%s', '%s', '%s')" % (url2, ro_key, ro_secret))
     got_t = {t: T.n(t) for t in TABLES} if rc == 0 else None
     ok(rc == 0 and got_t == counts_f, "a restore of that backup on a throwaway server holds exactly the platform's rows (old and new, sealed and not)", (rc, short(o), got_t, counts_f))
+
+
+    # ---- 6. A RESTORE THAT SAYS SUCCESS IS NOT PROOF: one changed byte in the store, and the recipe's step after the restore
+    # (README "After a restore: prove the data can be read"; its two statements are cut out of the README, as for step 6d).
+    import time as _t
+    CHECK, READ = readme_sql("verify-check"), readme_sql("verify-read")
+    def verify(srv, label):
+        """The two statements of the README on db chk, table t. Returns (parts, bad_parts, check_s, read_result, read_s)."""
+        t0 = _t.time()
+        rc, o = srv.q(CHECK.replace("<db>.<table>", "chk.t"))
+        t1 = _t.time()
+        rc2, o2 = srv.q(READ.replace("<db>.<table>", "chk.t"))
+        t2 = _t.time()
+        rows = [r.split("\t") for r in o.splitlines()] if rc == 0 else []
+        bad = [r for r in rows if len(r) > 1 and r[1] != "1"]
+        size = srv.q("SELECT sum(bytes_on_disk) FROM system.parts WHERE database = 'chk' AND table = 't' AND active")[1]
+        print(f"INFO  {label}: table {size} bytes; CHECK TABLE rc={rc} parts={len(rows)} not passed={len(bad)} in {t1 - t0:.1f}s; full read rc={rc2} in {t2 - t1:.1f}s; "
+              f"{'' if rc == 0 else o[:160]} {o2[:160]}", flush=True)
+        return rc, rows, bad, t1 - t0, rc2, o2, t2 - t1
+    old.ok("CREATE DATABASE chk")
+    old.ok("CREATE TABLE chk.t (id UInt64, v String CODEC(NONE)) ENGINE = MergeTree ORDER BY id")
+    old.ok("INSERT INTO chk.t SELECT number, concat('row-', hex(randomString(40))) FROM numbers(1000000)")
+    want = old.ok("SELECT concat(toString(count()), ' ', toString(sum(cityHash64(*)))) FROM chk.t")
+    rc, outs, lc = L.run(L.render(L.sets_values([{"name": "chk", "databases": ["chk"], "schedule": "0 3 * * *", "mode": "incremental", "fullEvery": "7d", "retentionDays": 35}])), "chk")
+    ok(rc == 0 and lc and lc["result"] == "success", "the set of the table to be damaged backs up", (rc, lc))
+    chk_chain, chk_id = newest("chk")
+    CU = "%s/%s/pre/chk/%s/%s" % (L.endpoint, lab.BUCKET, chk_chain, chk_id)
+    good = Srv()
+    good.ok("CREATE DATABASE chk")
+    rc, o = good.q(f"RESTORE TABLE chk.t FROM S3('{CU}', '{ro_key}', '{ro_secret}')")
+    ok(rc == 0, "CONTROL the untouched backup restores", o)
+    rc, rows, bad, _, rc2, o2, _ = verify(good, "CONTROL untouched")
+    ok(rc == 0 and rows and not bad and rc2 == 0 and o2.split("\t")[0] == want.split()[0], "CONTROL the recipe's step on the untouched restore: every part passes, the full read gives the count", (rc, rows, bad, o2))
+    # one byte of the largest object of the backup, flipped in the store itself
+    objs = json.loads(L.aws("s3api", "list-objects-v2", "--bucket", L.bucket, "--prefix", f"pre/chk/{chk_chain}/{chk_id}/", "--query", "Contents[].[Key,Size]", "--output", "json").stdout)
+    big = max(objs, key=lambda o: o[1])
+    L.aws("s3api", "get-object", "--bucket", L.bucket, "--key", big[0], "/host/tamper-in")
+    data = bytearray((L.tmp / "tamper-in").read_bytes())
+    data[len(data) // 2] ^= 0x01
+    (L.tmp / "tamper-out").write_bytes(bytes(data))
+    L.aws("s3api", "put-object", "--bucket", L.bucket, "--key", big[0], "--body", "/host/tamper-out")
+    dmg = Srv()
+    dmg.ok("CREATE DATABASE chk")
+    rc, o = dmg.q(f"RESTORE TABLE chk.t FROM S3('{CU}', '{ro_key}', '{ro_secret}')")
+    ok(rc == 0, "ONE CHANGED BYTE in the store: RESTORE says success (this is why the recipe has a step after it)", o)
+    rc, rows, bad, _, rc2, o2, _ = verify(dmg, "after one changed byte")
+    found_check, found_read = bool(bad) or rc != 0, rc2 != 0
+    cnt = dmg.q("SELECT count() FROM chk.t")
+    ok(cnt[0] == 0 and cnt[1] == want.split()[0], "the plain COUNT does not see the changed byte (it equals metadata.json's)", cnt)
+    ok(found_read, "the full read of every column finds it (CHECKSUM_DOESNT_MATCH)", o2)
+    print(f"INFO  the changed byte is found by: CHECK TABLE {found_check}, full read {found_read}", flush=True)
+    # THE SOURCE: does the backup job notice a table that is already damaged? One byte of the live part, then the chart's own run.
+    rc, path = old.q("SELECT concat(path, 'v.bin') FROM system.parts WHERE database = 'chk' AND table = 't' AND active LIMIT 1")
+    sz = int(lab.sh("docker", "exec", "--user", "0", old.name, "stat", "-c", "%s", path).stdout)
+    lab.sh("docker", "exec", "--user", "0", old.name, "sh", "-c", f"printf '\\377\\377\\377' | dd of={path} bs=1 seek={sz // 2} conv=notrunc 2>/dev/null")
+    t0 = _t.time()
+    rcs, ocs = old.q(CHECK.replace("<db>.<table>", "chk.t"))
+    cs = _t.time() - t0
+    print(f"INFO  SOURCE damaged: CHECK TABLE on the live table rc={rcs} in {cs:.1f}s: {ocs[:200]}", flush=True)
+    t0 = _t.time()
+    rc, outs, ls = L.run(L.render(L.sets_values([{"name": "chk", "databases": ["chk"], "schedule": "0 3 * * *", "mode": "incremental", "fullEvery": "1m", "retentionDays": 35}])), "chk")
+    print(f"INFO  SOURCE damaged: the chart's backup run rc={rc} result={ls and ls.get('result')} reason={ls and ls.get('reason')} in {_t.time() - t0:.1f}s", flush=True)
+    SOURCE_BACKED_UP = rc == 0
+    print(f"INFO  the backup job {'DID' if SOURCE_BACKED_UP else 'did NOT'} back up a damaged source table", flush=True)
 
     # ---- the two mistakes, shown: no TRUNCATE of the fresh seals; the recipe run twice
     FNOSEAL = Srv()

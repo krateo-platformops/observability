@@ -19,7 +19,7 @@ image:
   # repository so a mirror/air-gap relocation only swaps the host and preserves the repo path.
   registry: ghcr.io
   repository: krateo-platformops/sse-proxy
-  tag: "1.9.0"
+  tag: "1.10.0"
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -157,6 +157,17 @@ auditScoping:
   verb: list
   resource: auditrecords
   apiGroup: audit.krateo.io
+
+# A tenant sees audit records and events from the creation of its namespace onwards (sse-proxy >= 1.10.0).
+# This value gives a namespace another start: a map from namespace name to a UTC time to the second,
+# for a restored cluster or an exception, for example
+#   auditNamespaceSince:
+#     tenant-a: "2026-12-01T00:00:00Z"
+# It is the only source of such a date; it is never read from the namespace object. The entry applies to the name,
+# whatever the namespace's creation time; remove it when the namespace is deleted. The proxy logs each entry at start. A key that is not a
+# namespace name, a value that is not such a time, or a time still to come is refused by the proxy at start
+# (the chart refuses the first two when it renders). Rendered only with rbacScoping.enabled, like the rest of the scoping.
+auditNamespaceSince: {}
 resources:
   limits:
     cpu: 200m
