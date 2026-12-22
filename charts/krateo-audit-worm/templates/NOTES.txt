@@ -16,3 +16,8 @@ alerts.enabled is false, so nothing watches this line. A verifier that stops wil
 
 Note: the seal CronJob creates the WORM objects on its first run (no Helm hook).
 Rows written to {{ .Values.sourceTable }} before that run are not sealed.
+{{- if .Values.export.enabled }}
+
+Daily export: {{ .Values.export.schedule }} to bucket {{ .Values.export.s3.bucket }} under {{ .Values.export.s3.prefix }}/ ({{ if .Values.export.lock.enabled }}locked {{ .Values.export.lock.mode }} for {{ .Values.export.lock.days }} days after each day's end{{ else }}unlocked: the objects are written once, with no retention{{ end }}).
+The auditors' verifier is in the ConfigMap {{ include "krateo-audit-worm.fullname" . }}-export-scripts (key audit-verify-day.sh).
+{{- end }}
