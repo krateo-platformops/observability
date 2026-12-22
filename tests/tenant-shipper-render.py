@@ -219,34 +219,14 @@ def without_pushed_identity(text, undo=True):
 # is the exact multiset of lines the diff may ADD (INTENDED_REMOVED: REMOVE) for that render; nothing else may
 # differ, so any other drift still fails. An entry is the declaration of one change, not a switch: once the base
 # has the change, the diff is empty, the identity holds again, and the entry is dead text to delete. Declared now
-# (0.1.56): the node agent's toleration (the DaemonSet's pod spec only; child mode has none), the audit exporter's ttl
-# 8760h -> 17520h (every config that carries clickhouse/audit: the node agent, the audit collector, the child), and the pod
-# templates' config checksums, the collector image's registry (0.1.56), which are hashes of the rendered configs and so change with them. The 0.1.55 entry
-# (kubeletstats endpoint) is deleted: the base has it.
-SUMS = {  # label -> [(base checksum line, new checksum line)], one per config the change touches
-    "default values": [("54ed7165802d74a28070c4287794c94f14159be7cc9d3692d3dca0734d1ca5e1", "bb530ae0853a9c439b979ee355abeaf8ac81030e51f55a284c24e4654c02721e")],
-    "auditCollector on": [("54ed7165802d74a28070c4287794c94f14159be7cc9d3692d3dca0734d1ca5e1", "bb530ae0853a9c439b979ee355abeaf8ac81030e51f55a284c24e4654c02721e"),
-                          ("18cee5288fc69d96f7e67a46f32ecbe9124418ddce8332b260c5a41bbe912a3d", "e1cdf1413e33a7e5e2383d96ee841acb7098fdc94be96e2af46180d8d8aa8b92")],
-    "child mode": [("84fd58a43c3e59579bf4b236da66cded5657b478cf4d06e5e2f270f882856eee", "d89b51d1b2bc32d8a5f7adc87cac0c491b56122731556336a337e6b4eb825f6f")],
-}
-TTL_LINES = {"default values": 1, "auditCollector on": 2, "child mode": 1}  # clickhouse/audit exporters rendered
-NODE_AGENT = ("default values", "auditCollector on")
-
-
-def _sum_line(h):
-    # the audit collector's checksum is an unquoted string; every other pod template's is quoted
-    return f"        checksum/config: {h}" if h in AUDIT_SUMS else f"        checksum/config: '{h}'"
-
-
-AUDIT_SUMS = {"18cee5288fc69d96f7e67a46f32ecbe9124418ddce8332b260c5a41bbe912a3d", "e1cdf1413e33a7e5e2383d96ee841acb7098fdc94be96e2af46180d8d8aa8b92"}
-
-IMG_OLD = '          image: "otel/opentelemetry-collector-contrib:0.158.0"'
-IMG_NEW = '          image: "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0"'
-# the collector image moved from Docker Hub to the upstream registry on GHCR (same tag): one line per container that runs it
-IMG_LINES = {"default values": 1, "auditCollector on": 2, "child mode": 1}
-INTENDED_ADDED = {k: ["        ttl: 17520h"] * TTL_LINES[k] + [IMG_NEW] * IMG_LINES[k] + [_sum_line(n) for _, n in SUMS[k]]
-                  + (["      tolerations:", "        - operator: Exists"] if k in NODE_AGENT else []) for k in SUMS}
-INTENDED_REMOVED = {k: ["        ttl: 8760h"] * TTL_LINES[k] + [IMG_OLD] * IMG_LINES[k] + [_sum_line(o) for o, _ in SUMS[k]] for k in SUMS}
+# (0.1.57): the pod templates' annotation checksum/clickhouse-credentials, the fingerprint of the Secret behind the ClickHouse login
+# ("unset" in a render with no cluster to ask): one line per pod template that reads the login (the node agent or the child's
+# Deployment, and the audit collector when it is on; the tenant shipper reads its own Secret and carries none). The 0.1.56 entries (the
+# toleration, the audit ttl, the image registry, their config checksums) are deleted: the base has them.
+FP_AGENT = "        checksum/clickhouse-credentials: 'unset'"
+FP_AUDIT = '        checksum/clickhouse-credentials: "unset"'
+INTENDED_ADDED = {"default values": [FP_AGENT], "auditCollector on": [FP_AGENT, FP_AUDIT], "child mode": [FP_AGENT]}
+INTENDED_REMOVED = {k: [] for k in INTENDED_ADDED}
 
 
 def test_identity(root, new, tmp):

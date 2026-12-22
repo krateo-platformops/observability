@@ -183,6 +183,8 @@ opentelemetry-collector:
   enableConfigChecksumAnnotation: false
   podAnnotations:
     checksum/config: '{{ include "otel-collector-daemonset.configMap" . | sha256sum }}'
+    # A fingerprint of the ClickHouse login's Secret (templates/_credential-fingerprint.tpl): the pods roll when the password changes.
+    checksum/clickhouse-credentials: '{{ include "otel-collector-daemonset.credentialFingerprint" . }}'
 
   # PORTS AND RECEIVERS ARE KEPT TOGETHER. Upstream opens a container port, a hostPort on every node
   # and a Service port for each of its default receivers. This agent runs otlp (4317 gRPC, 4318 HTTP),
