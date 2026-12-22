@@ -153,12 +153,18 @@ def showback_seed(srv, n, price_id, price, tenant):
 SB_TABLES = ("usage_records", "showback_records", "fence_candidates", "price_list", "showback_daily", "showback_daily_by_tag", "usage_samples_1m", "tenant_roster")
 
 
+def fence_rows(srv):
+    """The PHYSICAL row count of the fence table. Merges are stopped on it (old cluster and restored table), so a view that fired on the restore shows as more rows."""
+    return int(srv.ok("SELECT count() FROM showback.fence_candidates"))
+
+
 def sb_state(srv):
     present = set(srv.ok("SELECT groupArray(name) FROM system.tables WHERE database = 'showback'").strip("[]").replace("'", "").split(","))
     st = {t: srv.n(f"showback.{t}") for t in SB_TABLES if t in present}
     st["price_list"] = int(srv.ok("SELECT count() FROM showback.price_list FINAL"))      # a row written twice is one row once merged; the parts' merge state is not the point
-    if "fence_candidates" in present:      # an AggregatingMergeTree: the same key inserted twice is one row only after a background merge, so count the keys
-        st["fence_candidates"] = int(srv.ok("SELECT count() FROM (SELECT 1 FROM showback.fence_candidates GROUP BY source, piece_lease, window_start)"))
+    if "fence_candidates" in present:      # an AggregatingMergeTree: the same key inserted twice is one row only after a background merge, so compare the merged CONTENT
+        st["fence_candidates"] = srv.ok("SELECT concat(toString(count()), ':', toString(cityHash64(groupArray((source, piece_lease, window_start, lo, hi))))) FROM "
+                                        "(SELECT source, piece_lease, window_start, min(lo) AS lo, max(hi) AS hi FROM showback.fence_candidates GROUP BY source, piece_lease, window_start ORDER BY source, piece_lease, window_start)")
     st["cost"] = srv.ok("SELECT sum(cost) FROM showback.showback_records")
     return st
 
@@ -286,6 +292,7 @@ try:
     # ---- 0. the old cluster
     platform(old, 365)
     old.ok("SYSTEM STOP TTL MERGES platdb.krateo_audit")
+    old.ok("SYSTEM STOP MERGES showback.fence_candidates")      # every insert stays its own part: the physical row count can then show a view that fires twice
     showback_seed(old, 30, "pl-old", 0.25, "t1")
     hour0 = old.ok("SELECT toString(toStartOfHour(now()))")
     seed_open_rows(old, hour0)
@@ -309,9 +316,14 @@ try:
         ok(rc == 0 and ln and ln["kind"] == "incremental", f"the old cluster's set {n}: then an incremental", (rc, ln))
     src = {t: old.n(t) for t in TABLES}
     sb_old = sb_state(old)
+    fence_old = fence_rows(old)
     rc, out, v = run_script(old, "verify")
     ok(rc == 0 and v["status"] == "ok" and v["checked"] == "5", "CONTROL the old cluster's chain verifies (real verify.sh): 5 seals", (rc, v))
     print("INFO  the old cluster:", src, flush=True)
+    # CONTROL for the physical count: one more fenced usage row on the old cluster makes the view insert one more row
+    old.ok("INSERT INTO showback.usage_records (record_id, org, tenant, blueprint, resource_id, metric, quantity, unit, window_start, window_end, tags, source, piece_start, piece_end, piece_epoch, piece_lease, piece_lease_at) "
+           "VALUES ('ctl', 'o', 'ctl', 'bp', 'res', 'cpu', 1, 'core-h', toDateTime('2020-02-01 00:00:00'), toDateTime('2020-02-01 01:00:00'), map(), 'adapter', toDateTime('2020-02-01 00:00:00'), toDateTime('2020-02-01 01:00:00'), 1, 'lease-ctl', 1)")
+    ok(fence_rows(old) == fence_old + 1, "CONTROL the physical count is not blind: one more fenced usage row adds one row to the fence table", (fence_rows(old), fence_old))
 
     def newest(n):
         chain = sorted({k.split("/")[2] for k in L.keys(f"pre/{n}/")})[-1]
@@ -429,9 +441,12 @@ try:
     grants = F.ok(f"SHOW GRANTS FOR {PROBE_USER}")
     done, o = restore_showback(F, S("billing"))
     ok(done, "recipe step 6: DROP DATABASE showback SYNC, then RESTORE DATABASE showback as a whole, with the reader key", o)
+    F.ok("SYSTEM STOP MERGES showback.fence_candidates")
+    fence_new = fence_rows(F)
     st = sb_state(F)
+    ok(fence_old > 0 and fence_new == fence_old, "the fence table's view did NOT fire on the restore: the physical row count (merges stopped) is the backup's", (fence_new, fence_old))
     ok(st == sb_old, "every table and the total cost equal the backup: the materialized views did NOT fire on the restore (nothing rated twice)", (st, sb_old))
-    ok(st["fence_candidates"] > 0 and st["fence_candidates"] == sb_old["fence_candidates"], "including the fence table the other materialized view fills", st["fence_candidates"])
+    ok(not st["fence_candidates"].startswith("0:") and st["fence_candidates"] == sb_old["fence_candidates"], "including the content of the fence table the other materialized view fills (count of keys and a hash over their merged values)", st["fence_candidates"])
     ok(F.ok("SELECT groupArray(price_list_id) FROM showback.price_list FINAL") == "['pl-old']" and st["price_list"] == 1,
        "the price list is the backup's alone: the fresh platform's chart price is gone, none doubled", F.ok("SELECT groupArray(price_list_id) FROM showback.price_list FINAL"))
     ok(F.ok(f"SHOW GRANTS FOR {PROBE_USER}") == grants and F.ok(f"SELECT count() FROM system.grants WHERE user_name = '{PROBE_USER}'") != "0", "the grants that name the database survive the drop (a grant is by name)", grants)
