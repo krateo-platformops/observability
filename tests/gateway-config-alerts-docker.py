@@ -5,6 +5,8 @@ The agentgateway controller writes ONE JSON warn line per xDS answer when it lea
 ("ADS: CONFIG WARNING", the policy named in message[].key) and one when a proxy refuses a configuration ("ADS: ACK
 ERROR"). The policy keeps its Accepted status, so the line is the only trace of a missing guard.
 
+   The "message" field is either a list of {key, error|warn} or a plain text; both forms must open the alert (the text form cannot name the
+   policy, the runbook says what to read instead).
 1. Render. Both in the core tier, above 1 over 1d (the longest window an Alert takes; the line is not repeated),
    severity High for the refusal and Medium for the skip, a plain count of log rows on the filelog source.
 2. Run. A throwaway ClickHouse, otel_logs from a production cluster's own DDL, one row per case.
@@ -41,10 +43,17 @@ WARN = {"level": "warn", "msg": "ADS: CONFIG WARNING", "component": "krtxds", "t
         "message": [{"key": "policy/backend/krateo-system/jwt-guard:default", "warn": "unsupported claim rule; skipping"}]}
 ACK = {"level": "error", "msg": "ADS: ACK ERROR", "component": "krtxds", "type": "RDS", "connection": CONN,
        "message": [{"key": "policy/backend/krateo-system/jwt-guard:default", "error": "invalid configuration"}]}
+# the same refusal when the controller gives a plain text instead of a list: the policy cannot be named, the row must still count
+ACK_TEXT = {"level": "error", "msg": "ADS: ACK ERROR", "component": "krtxds", "type": "RDS", "connection": CONN, "code": 3,
+            "message": "invalid configuration: route has no backend"}
+ACK_CODE = {**ACK, "code": 3}
 # (case id, ServiceName, Body, telemetry.source, alert that must count it or None)
 CASES = [
     ("warn-line", "agentgateway", json.dumps(WARN), "", "sre-gateway-config-skipped"),
     ("ack-line", "agentgateway", json.dumps(ACK), "", "sre-gateway-config-rejected"),
+    ("ack-line-with-code", "agentgateway", json.dumps(ACK_CODE), "", "sre-gateway-config-rejected"),
+    ("ack-line-text-message", "agentgateway", json.dumps(ACK_TEXT), "", "sre-gateway-config-rejected"),
+    ("warn-line-text-message", "agentgateway", json.dumps({**WARN, "message": "route skipped; skipping"}), "", "sre-gateway-config-skipped"),
     ("echoed-in-other-message", "krateo-alert-provider",
      json.dumps({"level": "info", "msg": "query", "sql": "... JSONExtractString(Body, 'msg') = 'ADS: CONFIG WARNING' ..."}), "", None),
     ("same-words-in-text", "payments-api", "the docs say ADS: ACK ERROR is logged when a proxy refuses a config", "", None),

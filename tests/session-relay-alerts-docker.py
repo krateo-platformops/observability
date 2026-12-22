@@ -255,7 +255,7 @@ def main():
         check(spec.get("labels") == {"service.name": DEFAULT_SERVICE},
               f"{name}: labels = {spec.get('labels')!r}, want the default service name only")
         check(bool(spec.get("runbook")) and "{{" not in spec["runbook"], f"{name}: has a runbook HyperDX accepts")
-    check(len(alerts) == 44 and len(metrics) == 10, f"the default render has 44 Alerts and 10 Metrics ({len(alerts)}, {len(metrics)})")
+    check(len(alerts) == 43 and len(metrics) == 10, f"the default render has 43 Alerts and 10 Metrics ({len(alerts)}, {len(metrics)})")
 
     alerts2, _, text2 = render(root, f"defaultAlerts.sessionRelay.serviceName={OTHER_SERVICE}")
     check(all(alerts2[n].get("labels") == {"service.name": OTHER_SERVICE} for n in WANT),

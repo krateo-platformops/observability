@@ -131,7 +131,7 @@ about whether your cluster has that problem.
 | `sre-certificate-expiry-warning` | core | logs | above 0 | 1h | 7,434 |
 | `sre-gateway-config-rejected` | core | logs, the controller's "ADS: ACK ERROR" line | above 1 | 1d | n/a (0.1.114, no real line yet) |
 | `sre-gateway-config-skipped` | core | logs, the controller's "ADS: CONFIG WARNING" line | above 1 | 1d | n/a (0.1.114) |
-| `sre-gateway-config-rejected-metric` | core | metric `agentgateway_xds_rejects_total`, increase | above 1 | 1d | n/a (0.1.114, needs otel-collector-daemonset 0.1.58) |
+| `sre-gateway-config-rejected-metric` | core, off by default | metric `agentgateway_xds_rejects_total`, increase | above 1 | 1d | n/a (0.1.114, `defaultAlerts.gates.gatewayRejectsMetric`) |
 | `sre-gateway-config-skipped-metric` | core | metric `agentgateway_xds_warnings_total`, increase | above 1 | 1d | n/a (0.1.114, needs otel-collector-daemonset 0.1.58) |
 | `sre-jwt-in-telemetry` | core | logs | above 1 | 15m | 0 (see below) |
 | `sre-jwt-in-traces` | core | traces | above 1 | 15m | 0 of 45,180 spans |
@@ -680,7 +680,7 @@ The agentgateway controller hands each proxy its configuration over xDS. When it
 "message":[{"key":"policy/backend/<namespace>/<name>:...","warn":"...; skipping"}]}`; when a proxy refuses a whole configuration, `"ADS: ACK ERROR"`. The policy still shows Accepted and
 Attached, so the line is the only trace of a guard that is not there. Four alerts: `sre-gateway-config-rejected` (High) and `sre-gateway-config-skipped` (Medium) count the exact `msg`
 over 1d; `sre-gateway-config-rejected-metric` and `sre-gateway-config-skipped-metric` read a rise of the controller's `agentgateway_xds_rejects_total` / `agentgateway_xds_warnings_total`
-over 1d (the controller is scraped from otel-collector-daemonset 0.1.58; the stored names are not yet read from a live series).
+over 1d (the controller is scraped from otel-collector-daemonset 0.1.58). `agentgateway_xds_warnings_total` is read from the controller's /metrics under exactly that name; `agentgateway_xds_rejects_total` is known from the source only, so `sre-gateway-config-rejected-metric` ships OFF (`defaultAlerts.gates.gatewayRejectsMetric`) until it is captured: an alert on a name that never appears sits at OK. A counter is missing until it first counts, which is not an error. In `ADS: ACK ERROR` the field `message` is a list of `{key, error}` or a plain text; with a text the policy cannot be named, the incident still opens and the runbook points to the Gateway's Warning events.
 
 **The line is written once, and an Alert cannot be held in ALERT by silence.** An Alert is a count over its interval and the longest interval the CRD takes is 1d, so it returns to OK a day after
 the line whether or not the policy was repaired. What stays is the Incident a log Alert opens (open until a person or a fix closes it, and covering the Alert's later firings for

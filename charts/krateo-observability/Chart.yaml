@@ -738,7 +738,7 @@ type: application
 # ("ADS: CONFIG WARNING", Medium; the policy keeps its Accepted status, the line names it), both a count of the exact msg over 1d, the longest
 # window an Alert takes; the Alert returns to OK a day after the line and the Incident it opens is what stays. And the same two events from the controller's
 # counters (sre-gateway-config-rejected-metric, sre-gateway-config-skipped-metric, a rise over 1d), with two Metrics (agentgateway-xds-rejects, agentgateway-xds-warnings), which
-# need otel-collector-daemonset >= 0.1.58 (the controller was not scraped before; without it these two sit at OK with no data, not firing). defaultAlerts.alerts gains four entries
+# need otel-collector-daemonset >= 0.1.58 (without it they sit at OK with no data, not firing). agentgateway_xds_warnings_total is measured on the controller; the rejects one is from the source only, so sre-gateway-config-rejected-metric is OFF by default (defaultAlerts.gates.gatewayRejectsMetric, a new gate: `gate: gates.<name>` on an entry). defaultAlerts.alerts gains four entries
 # (a values file that sets `alerts` wholesale does not get them) and defaultMetrics two. No value renamed or removed.
 version: 0.1.114
 appVersion: "3.8.0"

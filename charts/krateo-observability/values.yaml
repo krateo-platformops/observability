@@ -203,7 +203,8 @@ defaultMetrics:
   # agentgateway-controller of prometheus/agentgateway; service.name agentgateway). Cumulative counters as the
   # controller exposes them: warnings are configuration it left out, rejects are configurations a proxy refused.
   # The stored name keeps the exposition's _total suffix, as the proxies' agentgateway_requests_total does
-  # (docs/configuration.md). NOT yet read from a live series: the controller was not scraped before 0.1.58.
+  # (docs/configuration.md). agentgateway_xds_warnings_total is read from the controller's /metrics (exactly that name); agentgateway_xds_rejects_total is
+  # from the source only. A counter is missing until it first counts, which is not an error.
   - name: agentgateway-xds-warnings
     metricName: agentgateway_xds_warnings_total
     type: sum
@@ -297,6 +298,13 @@ defaultAlerts:
     # would fire forever. Turn it on with the relay's first roll. The other four relay alerts are always on:
     # no data does not fire them.
     enabled: false
+
+  # Switches for single alerts that ship OFF: an entry with `gate: gates.<name>` renders only when defaultAlerts.gates.<name> is true.
+  #   gatewayRejectsMetric: sre-gateway-config-rejected-metric. The controller's counter name agentgateway_xds_rejects_total is known from the
+  #     source only, not yet read from a live /metrics page (agentgateway_xds_warnings_total was); an alert on a name that never appears sits at OK
+  #     and reads as a healthy gateway. Turn it on once the name is confirmed. The log alert sre-gateway-config-rejected needs no switch.
+  gates:
+    gatewayRejectsMetric: false
 
   # Ship the default alert set. Requires the Alert and Metric CRDs from alert-provider-crd; set
   # false when installing this chart standalone without them.
@@ -936,7 +944,7 @@ defaultAlerts:
       thresholdType: above
       interval: 1d
       description: An agentgateway proxy refused the configuration the controller sent it (ADS ACK ERROR). It keeps the one it had, so the change is not in force. The log line is written once.
-      runbook: "Open the matched row: its message names the policy or route (key) and why it was refused. Fix that object; the line is not repeated, so this Alert returns to OK after a day whether or not it is fixed. The incident it opens is what stays until the object is repaired."
+      runbook: "Open the matched row: its message names the policy or route (key) and why it was refused. When message is plain text and not a list, the controller did not say which object: read the Gateway's Warning events (AgentGatewayNackError) and the controller log around the row. Fix that object; the line is not repeated, so this Alert returns to OK after a day whether or not it is fixed. The incident it opens is what stays until the object is repaired."
     - name: sre-gateway-config-skipped
       # a policy shows Accepted but the proxy skips part of it, so a protection the policy promises is missing.
       severity: Medium
@@ -953,9 +961,10 @@ defaultAlerts:
     # metric alert opens no incident, so these are the notification, and the two log alerts above are the incident; the
     # metric still counts when the log pipeline is down, and the log line names the policy where the counter does not.
     - name: sre-gateway-config-rejected-metric
-      # the same refusal as sre-gateway-config-rejected, from the controller's counter.
+      # the same refusal as sre-gateway-config-rejected, from the controller's counter. OFF by default (defaultAlerts.gates.gatewayRejectsMetric).
       severity: High
       tier: core
+      gate: gates.gatewayRejectsMetric
       displayName: Gateway refused a configuration (xDS rejects counter rose)
       metricRef: agentgateway-xds-rejects
       aggregation: increase
