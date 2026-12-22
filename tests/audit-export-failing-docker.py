@@ -5,6 +5,9 @@ From core-provider 2.13.185 (and every composition controller) a program whose a
 writes ERROR "audit records are not reaching the OTLP endpoint" (endpoint, error, since) when it starts and at most once an
 hour while it lasts, and INFO "audit records reach the OTLP endpoint again" (endpoint, since, failedExports) when it ends.
 The alert fires while a failure line of the last 2 hours is NEWER than the latest recovery line of the SAME service.
+A second vocabulary (authn 0.84.0): JSON lines "OTLP export failed" / "OTLP export works again" (only signal audit counts, compared per
+service, namespace and signal) and "audit records dropped: the export queue was full" (red for 24 hours). The runbook's two sum queries
+are run too: recordsLost is the total of the whole outage (highest per outage, never added), recordsDropped is added up.
 
 1. Render: core tier, signal containerLogs, High, above 1 over 15m, a runbook HyperDX accepts, a description that starts by
    saying the evidence is the runbook query.
@@ -69,8 +72,8 @@ def render(root):
     check(not any(k in spec for k in ("groupBy", "metricRef", "aggregation", "value", "source", "consecutiveWindows")),
           f"{NAME}: a plain count of log rows")
     where = spec.get("where", "")
-    check(where.startswith("(SELECT count() FROM (SELECT ServiceName, ResourceAttributes['k8s.namespace.name'] AS namespace, maxIf(") and where.endswith("GROUP BY ServiceName, namespace HAVING failing_at > again_at)) > 0"),
-          f"{NAME}: the where compares the two lines per ServiceName and namespace")
+    check(where.startswith("((SELECT count() FROM (SELECT ServiceName, ResourceAttributes['k8s.namespace.name'] AS namespace, maxIf(") and "HAVING failing_at > again_at)) > 0 OR (SELECT count() FROM otel_logs WHERE" in where and where.endswith("INTERVAL 86400 SECOND) > 0)"),
+          f"{NAME}: the where compares the lines per ServiceName, namespace and signal, and counts the dropped lines of a day")
     check("ResourceAttributes['telemetry.source'] = ''" in where, f"{NAME}: the where reads the filelog source")
     check("ServiceName =" not in where, f"{NAME}: not tied to one service name")
     check("INTERVAL 7200 SECOND" in where, f"{NAME}: the window is 2 hours")
@@ -81,7 +84,10 @@ def render(root):
           f"{NAME}: the description starts by saying the evidence is the runbook query")
     m = re.search(r"(SELECT Timestamp, ServiceName, .*? LIMIT 20) \.", rb)
     check(m is not None, f"{NAME}: the runbook carries a ready-to-paste query")
-    return spec, (m.group(1) if m else None)
+    lost = re.search(r"(SELECT ServiceName, namespace, sum\(lost\).*?) \. ", rb)
+    drop = re.search(r"(SELECT ServiceName, ResourceAttributes\['k8s.namespace.name'\] AS namespace, sum\(JSONExtractUInt\(Body, 'recordsDropped'\).*?) \. ", rb)
+    check(lost is not None and drop is not None, f"{NAME}: the runbook carries the two queries that add the records up")
+    return spec, (m.group(1) if m else None), (lost.group(1) if lost else None), (drop.group(1) if drop else None)
 
 
 def free_port():
@@ -97,9 +103,9 @@ def ch(port, sql, data=None):
         return r.read().decode()
 
 
-def row(ts, msg, service, source="", namespace=NS, **fields):
+def row(ts, msg, service, source="", namespace=NS, pod="pod-1", **fields):
     body = {"timestamp": ts.strftime("%Y-%m-%dT%H:%M:%S.%fZ"), "level": "INFO", "msg": msg, **fields}
-    res = {"k8s.namespace.name": namespace, "service.name": service, "telemetry.source": source}
+    res = {"k8s.namespace.name": namespace, "service.name": service, "telemetry.source": source, "k8s.pod.name": pod}
     return {"Timestamp": ts.strftime("%Y-%m-%d %H:%M:%S.%f"), "ServiceName": service, "Body": json.dumps(body),
             "ResourceAttributes": res, "SeverityText": "", "LogAttributes": {}}
 
@@ -134,7 +140,7 @@ def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     got = render(root)
     if got:
-        spec, query = got
+        spec, query, q_lost, q_drop = got
         where = spec["where"]
         port, name = start(root)
         if port is None:
@@ -147,6 +153,14 @@ def main():
                     ts, BAD, svc, src, ns, endpoint=ep, error="connection refused", since=ts.strftime("%Y-%m-%dT%H:%M:%SZ"))
                 ok = lambda ts, svc, src="", ns=NS: row(ts, OK, svc, src, ns, endpoint="https://collector.example:4318",
                                                   since=ts.strftime("%Y-%m-%dT%H:%M:%SZ"), failedExports=7)
+                axf = lambda ts, lost, signal="audit", ns=NS, svc="authn": row(
+                    ts, "OTLP export failed", svc, "", ns, signal=signal, endpoint="https://collector.example:4318",
+                    errorClass="connection", failures=3, recordsLost=lost, recordsRejected=0)
+                axo = lambda ts, lost, signal="audit", ns=NS, svc="authn": row(
+                    ts, "OTLP export works again", svc, "", ns, signal=signal, endpoint="https://collector.example:4318",
+                    downFor="30m", recordsLost=lost)
+                drop = lambda ts, n, src="", ns=NS, svc="authn": row(
+                    ts, "audit records dropped: the export queue was full", svc, src, ns, recordsDropped=n)
                 cases = [
                     ("only failing", [fail(ago(minutes=10), "ctrl-a")], True),
                     ("failing, then recovered", [fail(ago(minutes=40), "ctrl-a"), ok(ago(minutes=10), "ctrl-a")], False),
@@ -166,6 +180,18 @@ def main():
                     ("the same text on another source", [fail(ago(minutes=10), "ctrl-a", src="k8s-events")], False),
                     ("a different sentence", [row(ago(minutes=10), "audit records are being sent", "ctrl-a")], False),
                     ("nothing at all", [], False),
+                    # the second vocabulary (authn): "OTLP export failed" / "OTLP export works again" / "dropped: the export queue was full"
+                    ("authn: the audit export fails", [axf(ago(minutes=10), 10)], True),
+                    ("authn: the audit export failed and works again", [axf(ago(minutes=40), 10), axo(ago(minutes=10), 10)], False),
+                    ("authn: only the traces export fails", [axf(ago(minutes=10), 10, signal="traces")], False),
+                    ("authn: the traces export fails, the audit one works again", [axf(ago(minutes=40), 10), axo(ago(minutes=30), 10),
+                                                                                  axf(ago(minutes=10), 10, signal="traces")], False),
+                    ("authn: the traces recovery does not close an audit failure", [axf(ago(minutes=40), 10), axo(ago(minutes=10), 10, signal="traces")], True),
+                    ("authn: a failure line of another namespace stays open", [axf(ago(minutes=40), 10, ns="tenant-a"), axo(ago(minutes=10), 10)], True),
+                    ("dropped lines: the queue was full", [drop(ago(minutes=10), 5)], True),
+                    ("dropped lines: 23 hours ago still fires", [drop(ago(hours=23), 5)], True),
+                    ("dropped lines: 25 hours ago does not fire", [drop(ago(hours=25), 5)], False),
+                    ("dropped lines: the same text on another source", [drop(ago(minutes=10), 5, src="k8s-events")], False),
                 ]
                 for label, rows, want in cases:
                     check(fires(port, where, rows) == want, f"{label}: {'fires' if want else 'does not fire'}")
@@ -176,6 +202,35 @@ def main():
                     out = ch(port, query + " FORMAT TSV").strip().split("\n")
                     check(len(out) == 1 and "ctrl-a" in out[0] and "tenant-a" in out[0] and "https://collector.example:4318" in out[0]
                           and "connection refused" in out[0], f"the runbook query names the failing service, namespace, endpoint and error ({out})")
+                if q_lost and q_drop:
+                    def table(sql):
+                        return [r.split("\t") for r in ch(port, sql + " FORMAT TSV").strip().split("\n") if r]
+                    ch(port, "TRUNCATE TABLE otel_logs")
+                    rows = [axf(ago(minutes=50), 10), axf(ago(minutes=49), 25), axf(ago(minutes=48), 40), axo(ago(minutes=47), 40)]
+                    ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow", "\n".join(json.dumps(r) for r in rows))
+                    got_rows = table(q_lost)
+                    check(got_rows == [["authn", NS, "40"]], f"one outage, three failed lines (10, 25, 40) and works again (40): {got_rows}, not 115")
+                    rows += [axf(ago(minutes=30), 7), axf(ago(minutes=29), 9), axo(ago(minutes=28), 9)]
+                    ch(port, "TRUNCATE TABLE otel_logs")
+                    ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow", "\n".join(json.dumps(r) for r in rows))
+                    got_rows = table(q_lost)
+                    check(got_rows == [["authn", NS, "49"]], f"two outages (40 and 9) add up to 49: {got_rows}")
+                    rows = [axf(ago(minutes=30), 7), axf(ago(minutes=29), 12, signal="traces")]
+                    ch(port, "TRUNCATE TABLE otel_logs")
+                    ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow", "\n".join(json.dumps(r) for r in rows))
+                    got_rows = table(q_lost)
+                    check(got_rows == [["authn", NS, "7"]], f"an outage with no works-again line counts its last value, and a traces line not at all: {got_rows}")
+                    rows = [axf(ago(minutes=30), 7, svc="authn"), axf(ago(minutes=20), 3)]
+                    rows[1]["ResourceAttributes"]["k8s.pod.name"] = "pod-2"
+                    ch(port, "TRUNCATE TABLE otel_logs")
+                    ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow", "\n".join(json.dumps(r) for r in rows))
+                    got_rows = table(q_lost)
+                    check(got_rows == [["authn", NS, "10"]], f"a pod that ended in an outage and its successor's outage add up (7 + 3): {got_rows}")
+                    rows = [drop(ago(minutes=30), 5), drop(ago(minutes=20), 7), drop(ago(hours=30), 100), drop(ago(minutes=10), 1, src="k8s-events")]
+                    ch(port, "TRUNCATE TABLE otel_logs")
+                    ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow", "\n".join(json.dumps(r) for r in rows))
+                    got_rows = table(q_drop)
+                    check(got_rows == [["authn", NS, "12"]], f"two dropped lines (5, 7) add up to 12, not the old one or the other source: {got_rows}")
             finally:
                 subprocess.run(["docker", "rm", "-f", name], capture_output=True)
     print(f"\n{FAILS} failure(s)")
