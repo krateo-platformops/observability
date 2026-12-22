@@ -127,4 +127,44 @@ for bad_args, why in ((["--set", "export.verify.enabled=false"], "writeOnly with
     extra_docs, extra_err = render(*WO, *bad_args)
     check(extra_docs is None and extra_err, f"refused: {why}")
 
+# Every container and init container of every CronJob, in the default render and with the export and the signed head on, runs with the runtime's default
+# seccomp profile, a group above 10000, a read-only root, no privilege escalation and no capability; the pod sets the profile too.
+def hardening(docs):
+    bad = []
+    for d in docs:
+        if d["kind"] != "CronJob":
+            continue
+        pod = d["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+        if (pod.get("securityContext") or {}).get("seccompProfile", {}).get("type") != "RuntimeDefault":
+            bad.append(d["metadata"]["name"] + ": pod seccomp")
+        for c in pod.get("initContainers", []) + pod["containers"]:
+            sc = c.get("securityContext") or {}
+            if sc.get("seccompProfile", {}).get("type") != "RuntimeDefault":
+                bad.append(f"{d['metadata']['name']}/{c['name']}: seccomp")
+            if not (sc.get("runAsGroup", 0) > 10000 and sc.get("runAsUser", 0) > 10000):
+                bad.append(f"{d['metadata']['name']}/{c['name']}: ids")
+            if sc.get("readOnlyRootFilesystem") is not True or sc.get("allowPrivilegeEscalation") is not False or sc.get("capabilities", {}).get("drop") != ["ALL"]:
+                bad.append(f"{d['metadata']['name']}/{c['name']}: root, escalation or capabilities")
+    return bad
+
+
+CP_ON = ["--set", "checkpoint.enabled=true", "--set", "checkpoint.signer.transit.address=https://key-service.example:8200", "--set", "checkpoint.signer.transit.keyName=audit-checkpoint",
+         "--set", "checkpoint.signer.transit.auth.sealRole=seal", "--set", "checkpoint.signer.transit.auth.verifyRole=verify", "--set", "checkpoint.signer.transit.auth.audience=audit-worm"]
+for label, args in (("default", []), ("export and signed head on", [*ENABLED, *CP_ON])):
+    hd, he = render(*args)
+    check(hd is not None, f"the {label} render works {he[:200]}")
+    if hd is not None:
+        n = sum(len(d["spec"]["jobTemplate"]["spec"]["template"]["spec"].get("initContainers", [])) + len(d["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"]) for d in hd if d["kind"] == "CronJob")
+        check(n >= 2 and not hardening(hd), f"the {label} render: {n} containers all run hardened {hardening(hd)}")
+        if label != "default":
+            planted = [d for d in hd]
+            import copy as _c
+            pl = _c.deepcopy(planted)
+            for d in pl:
+                if d["kind"] == "CronJob":
+                    d["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["securityContext"].pop("seccompProfile")
+                    break
+            check(bool(hardening(pl)), "a container without the seccomp profile is seen by the check")
+
+
 sys.exit(1 if FAILS else 0)

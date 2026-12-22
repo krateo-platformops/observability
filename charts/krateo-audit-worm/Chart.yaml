@@ -56,6 +56,7 @@ type: application
 # chain verifies. NEEDS krateo-observability 0.1.108 or later live first (the grants on the copy table; its signer-state grants are not used by this chart), and a
 # key, a policy, two roles and a head path in the key service (the README lists them). New values: images, workVolume, checkpoint (checkpoint.signer.transit.head
 # names the signed head), status, checkpointTable; activeDeadlineSeconds is 300. No `required` on a key the chart defaults: a sparse custom resource validates.
+# Every container of every Job runs with seccompProfile RuntimeDefault and runAsGroup 65534 (podSecurityContext / containerSecurityContext defaults): a values default change, no template change.
 version: 0.2.0
 keywords:
   - audit

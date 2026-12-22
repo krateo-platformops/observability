@@ -616,6 +616,14 @@ Failure reasons: `chain_broken`, `chain_gap`, `chain_link_broken`, `object_diffe
 `store_unreachable`, `store_denied`, `upload_digest_mismatch`, `clickhouse_*`, `store_timeout`. A day stuck on `object_differs` means the store holds an object under a key this export wants, with other content: look at the object, do not
 delete it blindly. Do not change `export.partMaxBytes` while a day is half written (the parts would differ from the ones already there).
 
+## What a container scanner says about the Jobs
+
+Every container of the seal, verify, export and export-verify pods runs with the runtime's default seccomp profile (pod and container), user and group 65534,
+a read-only root, no capability and no privilege escalation (`podSecurityContext`, `containerSecurityContext`; a render test reads every container of every
+CronJob). One hint stays by choice: "restrict container images to trusted registries". The images are values (`image`, `images.*`, `export.images.*`), pinned
+by tag, and an operator mirrors them into a registry of their own; the chart cannot know which registry that is, and a fixed list in the chart would break
+an air-gapped install. Set the registry in those values and dismiss the hint for the registries you trust.
+
 ## Values
 
 See `values.yaml`. Key knobs: `export.*` (the daily export, above), `clickhouse.*` (connection + the credentials

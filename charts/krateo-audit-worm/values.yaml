@@ -151,13 +151,20 @@ resources:
     memory: 64Mi
 
 # Hardened by default (mirrors the budget-evaluator pattern).
+# Every container of every Job (the seal and verify pods, the export and its verifier) takes these: the runtime's default seccomp profile, and a user and a
+# group above 10000, so a scanner that wants either finds both.
 podSecurityContext:
   runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
 containerSecurityContext:
   readOnlyRootFilesystem: true
   runAsNonRoot: true
   runAsUser: 65534
+  runAsGroup: 65534
   allowPrivilegeEscalation: false
+  seccompProfile:
+    type: RuntimeDefault
   capabilities:
     drop: [ALL]
 
