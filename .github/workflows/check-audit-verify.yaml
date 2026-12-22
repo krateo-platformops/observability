@@ -81,55 +81,70 @@ jobs:
         uses: ./.github/actions/install-helm-unittest
       # Both Alerts carry a severity in the CRD's enum.
       - name: helm unittest
+        if: ${{ !cancelled() }}
         run: helm unittest charts/krateo-audit-worm
       # The daily export (0.1.16): what needs no store. shellcheck on the scripts as they are in files/, the typed closed schema, the render with
       # its credentials apart, and the auditors' script on good days and on tampered ones.
       - name: shellcheck the export scripts and the auditors' script
+        if: ${{ !cancelled() }}
         run: |
           shellcheck -s sh charts/krateo-audit-worm/files/export-lib.sh charts/krateo-audit-worm/files/export-produce.sh charts/krateo-audit-worm/files/export-verify.sh charts/krateo-audit-worm/files/export-sign.sh charts/krateo-audit-worm/files/export-check.sh
           shellcheck -s bash charts/krateo-audit-worm/files/export-ship.sh charts/krateo-audit-worm/files/audit-verify-day.sh charts/krateo-audit-worm/tests/export-auditor.sh charts/krateo-audit-worm/tests/keyread-parse.sh
       - name: The schema is closed and typed
+        if: ${{ !cancelled() }}
         run: python3 charts/krateo-audit-worm/tests/schema-typed.py
       - name: The export renders only when asked, and with its credentials apart
+        if: ${{ !cancelled() }}
         run: python3 charts/krateo-audit-worm/tests/export-render.py
       - name: The key service's JSON is read fail-closed
+        if: ${{ !cancelled() }}
         run: charts/krateo-audit-worm/tests/keyread-parse.sh
       - name: Does the AWS CLI image the export already uses contain openssl
+        if: ${{ !cancelled() }}
         run: |
           img="$(awk '/public.ecr.aws\/aws-cli/{print $1}' charts/krateo-audit-worm/Chart.yaml | head -1)"
           echo "image: $img"
           docker run --rm --entrypoint sh "$img" -c 'command -v openssl && openssl version' || echo "no openssl in $img"
       - name: The auditors' script on good days and on tampered ones
+        if: ${{ !cancelled() }}
         run: charts/krateo-audit-worm/tests/export-auditor.sh
       - name: Run the verifier through each kind of damage
+        if: ${{ !cancelled() }}
         run: charts/krateo-audit-worm/tests/verify-docker.sh
       # The first window starts at '1970-01-01 00:00:00' in the server's own time zone.
       - name: Again on a server that isn't on UTC
+        if: ${{ !cancelled() }}
         run: charts/krateo-audit-worm/tests/verify-docker.sh
         env:
           SERVER_TZ: Europe/Rome
       # Both scripts as the users they log in as, against the server version krateo-observability pins.
       - name: Run both scripts as audit_sealer and audit_verifier
+        if: ${{ !cancelled() }}
         run: python3 charts/krateo-audit-worm/tests/users-docker.py
       # The schema on sparse documents: a custom resource that sets only the key service address, or one pinned key, is valid.
       - name: Validate sparse documents against the schema
+        if: ${{ !cancelled() }}
         run: python3 charts/krateo-audit-worm/tests/schema-sparse.py
       # The credential split of every pod, from the render: the key-service steps hold the token and no database credential, the
       # database steps hold no token, the OpenSSL steps hold nothing; each violation, planted, is seen.
       - name: Check which credentials each step of each pod holds
+        if: ${{ !cancelled() }}
         run: python3 charts/krateo-audit-worm/tests/render-isolation.py
       # Every Alert's rendered `where`, EXECUTED in a real ClickHouse over planted otel_logs lines made by the scripts' own emit functions, with HyperDX's rule
       # (above fires at >= threshold, below at < threshold): quiet, firing, the way back, the edges of the look-back, no line at all. An Alert without a case fails.
       - name: Run every Alert's condition against real log lines
+        if: ${{ !cancelled() }}
         run: python3 charts/krateo-audit-worm/tests/alerts-docker.py
       # Signed checkpoints through the pod's real steps, each in its own image (read-only root, uid 65534), against a real OpenBao dev
       # server with a Transit engine: a signature made by the key service verifies offline with openssl; a consistent rewrite of rows and
       # seals is caught; every checkpoint status; the key service down, unconfigured or refusing never blocks a seal and the owed
       # checkpoints are back-filled as late; the anchor on an existing chain; the verifier with the key service stopped.
       - name: Run the signed checkpoints through the pod's steps
+        if: ${{ !cancelled() }}
         run: python3 charts/krateo-audit-worm/tests/checkpoints-docker.py
       # The first window starts at the epoch in the server's own time zone, which is in the signed message.
       - name: Again on a server that isn't on UTC
+        if: ${{ !cancelled() }}
         run: python3 charts/krateo-audit-worm/tests/checkpoints-docker.py
         env:
           SERVER_TZ: Europe/Rome

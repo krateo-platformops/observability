@@ -333,6 +333,9 @@ with tempfile.TemporaryDirectory() as tmp:
               f"{ROWHASH} FROM (SELECT ingested_at, Timestamp, TraceId, SpanId, SeverityText, ServiceName, '{body}' AS Body, ResourceAttributes, LogAttributes "
               f"FROM krateo_audit_worm WHERE row_hash = '{victim}')")
             q(f"ALTER TABLE krateo_audit_worm DELETE WHERE row_hash = '{victim}' SETTINGS mutations_sync = 2")
+            # CONTROL: the rewrite took effect and can be read (the old row is gone, the new one is there and hashes), before any verdict is asked
+            check(q(f"SELECT count() FROM krateo_audit_worm WHERE row_hash = '{victim}'") == "0" and q(f"SELECT count() FROM krateo_audit_worm WHERE Body = '{body}'") == "1"
+                  and q(f"SELECT countIf(row_hash != {ROWHASH}) FROM krateo_audit_worm") == "0", f"CONTROL the rewrite ({body}) took effect: the old row is gone, the new one is there and still hashes")
             prev = hashlib.sha256(b"krateo-audit-genesis").hexdigest()
             for seq in range(1, top() + 1):
                 rows = q(f"SELECT arrayStringConcat(arraySort(groupArray(row_hash)), '') FROM krateo_audit_worm WHERE ingested_at > (SELECT window_start FROM krateo_audit_seal WHERE seal_seq = {seq}) "
@@ -385,6 +388,7 @@ with tempfile.TemporaryDirectory() as tmp:
         q("CREATE TABLE worm_keep AS krateo_audit_worm")
         q("INSERT INTO worm_keep SELECT * FROM krateo_audit_worm")
         q("ALTER TABLE krateo_audit_worm UPDATE Body = 'edited' WHERE row_hash = (SELECT min(row_hash) FROM krateo_audit_worm) SETTINGS mutations_sync = 2")
+        check(q("SELECT count() FROM krateo_audit_worm WHERE Body = 'edited'") == "1" and q(f"SELECT countIf(row_hash != {ROWHASH}) FROM krateo_audit_worm") == "1", "CONTROL one row was edited and no longer hashes, before the seal is asked to sign")
         time.sleep(1.1)
         p = seal_pod()
         check(p["rc"] != 0 and "sign_refused" in txt(p), "CONTROL a chain that does not verify is not endorsed: sign_refused, and the Job fails", (p["rc"], txt(p)[-300:]))
@@ -454,6 +458,7 @@ with tempfile.TemporaryDirectory() as tmp:
         check(head()["version"] == h0["version"] and ncopies() == 1 and ncopies(h0["seq"]) == 1, "nothing was signed: the head did not move, and the only copy is the repair of the head's own", (head()["version"], h0["version"], cps()))
         # the same with sealed_at bumped to now (the first review's attack): the verdict does not read sealed_at
         q("ALTER TABLE krateo_audit_seal UPDATE sealed_at = now64(9) SETTINGS mutations_sync = 2")
+        check(q("SELECT count() FROM krateo_audit_seal WHERE sealed_at > now64(9) - INTERVAL 30 SECOND") == str(top()), "CONTROL every seal's sealed_at is now")
         out, a = verify_pod()
         check(out["rc"] != 0 and st(a) in ("head_detached", "checkpoint_mismatch"), "sealed_at bumped to now on every seal: still a tamper-class status, never ok", (out["rc"], st(a)))
         restore_all()
@@ -560,6 +565,7 @@ with tempfile.TemporaryDirectory() as tmp:
         check(out["rc"] == 0 and st(a) == "ok" and a.get("krateo.audit.checkpoint.pending") == "2", "CONTROL two seals above the head inside the grace are pending, not a failure", (out["rc"], st(a), a.get("krateo.audit.checkpoint.pending")))
         time.sleep(62)
         q("ALTER TABLE krateo_audit_seal UPDATE sealed_at = now64(9) WHERE seal_seq > " + str(head()["seq"]) + " SETTINGS mutations_sync = 2")
+        check(q("SELECT count() FROM krateo_audit_seal WHERE sealed_at > now64(9) - INTERVAL 30 SECOND") == str(top() - head()["seq"]), "CONTROL the seals above the head have sealed_at now, the others do not")
         out, a = verify_pod(grace="60")
         check(out["rc"] != 0 and st(a) == "stale_head" and a.get("krateo.audit.checkpoint.behind") == "2", "past their window, the lag and the grace, with sealed_at just set to now: stale_head (High), the Job fails", (out["rc"], st(a), a.get("krateo.audit.checkpoint.behind")))
         p = seal_pod()
@@ -802,6 +808,7 @@ with tempfile.TemporaryDirectory() as tmp:
         new_row = q("SELECT row_hash FROM krateo_audit_worm ORDER BY ingested_at DESC LIMIT 1")
         new_body = q(f"SELECT Body FROM krateo_audit_worm WHERE row_hash = '{new_row}'")
         q(f"ALTER TABLE krateo_audit_worm UPDATE Body = 'edited-new' WHERE row_hash = '{new_row}' SETTINGS mutations_sync = 2")
+        check(q("SELECT count() FROM krateo_audit_worm WHERE Body = 'edited-new'") == "1" and q(f"SELECT countIf(row_hash != {ROWHASH}) FROM krateo_audit_worm") == "1", "CONTROL the new row's edit took effect and exactly one row no longer hashes")
         p = seal_pod()
         check(p["rc"] != 0 and "sign_refused" in txt(p) and head()["seq"] == h_before, "a row of the NEW window that does not hash is not endorsed: sign_refused, the head stays", (p["rc"], txt(p)[-300:]))
         q(f"ALTER TABLE krateo_audit_worm UPDATE Body = '{new_body}' WHERE row_hash = '{new_row}' SETTINGS mutations_sync = 2")
