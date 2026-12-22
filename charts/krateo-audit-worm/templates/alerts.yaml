@@ -46,8 +46,9 @@ spec:
   displayName: "Audit chain not verified this hour"
   # the chain has gone an hour unverified, which is not the same as shown broken.
   severity: High
-  # Fires when no verifier line has come for verify.silentAfterSeconds (a gate, so it does not wait for an hour to end), and clears at the first line after that.
-  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND) > 0" $verifier (int .Values.verify.silentAfterSeconds) | quote }}
+  # Fires when no FAST verifier line has come for verify.silentAfterSeconds (a gate, so it does not wait for an hour to end), and clears at the first line after that.
+  # Only the fast run's lines count: the hourly run is the one whose silence matters within the hour (a daily full line must not hide it); the full run has its own Alert.
+  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') = 'fast' AND Timestamp >= now() - INTERVAL %d SECOND) > 0" $verifier (int .Values.verify.silentAfterSeconds) | quote }}
   threshold: 1
   thresholdType: below
   interval: 15m

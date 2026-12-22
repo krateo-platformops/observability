@@ -333,6 +333,29 @@ mini
 CH -q "ALTER TABLE krateo_audit_seal DELETE WHERE seal_seq = 2 SETTINGS mutations_sync = 2"
 for B in 1 3; do expect "$(vrun -e VERIFY_BATCH_SEALS=$B | cut -d' ' -f1-2)" "1 tampered" "a seal removed from the middle is tampered, batches of $B (it is not an expiry)"; done
 
+# a query that FAILS must end the run: never ok, never an expiry. A user whose settings profile makes the big queries throw (more rows than it may read), for each speed and for the front case
+CH -q "CREATE USER IF NOT EXISTS limu IDENTIFIED WITH sha256_password BY 'limpw' SETTINGS max_rows_to_read = 4, read_overflow_mode = 'throw'" && CH -q "GRANT CURRENT GRANTS ON *.* TO limu" || fail "could not create the limited user"
+limrun() { # ENV...: the verifier as the limited user, output in $W/lim.out; prints "<exit> <lines with a status>"
+  docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=limu -e CLICKHOUSE_PASSWORD=limpw -e LAG_SECONDS=0 -e VERIFY_BATCH_SEALS=2 "$@" "$NAME" sh /scripts/verify.sh >"$W/lim.out" 2>&1
+  echo "$? $(grep -c '"krateo.audit.status"' "$W/lim.out")"
+}
+mini
+expect "$(limrun -e VERIFY_MODE=full)" "1 0" "a failing query in the full run: the Job fails, no status line (so no ok)"
+expect "$(limrun -e VERIFY_MODE=fast -e VERIFY_FAST_WINDOW_HOURS=1000000)" "1 0" "a failing query in the fast run: the Job fails, no status line"
+mini; drop_front
+expect "$(limrun -e VERIFY_EXPIRY_RETENTION_DAYS=30)" "1 0" "a failing query where the front is missing and an expiry is configured: no status line, so never expired"
+# an answer that is EMPTY (the query ran, said nothing): simulated by emptying the value the verifier reads at the start; need_num must stop the run, and without it the run reads ok
+mini
+if mutated empty verify.sh 's/^        OLDEST=\$(CHQ.*; need_num OLDEST "\$OLDEST"$/        OLDEST=""; need_num OLDEST "$OLDEST"/'; then
+  R=$(vrun); expect "${R%% *}" "2" "an empty answer for the oldest seal: the run stops with exit 2"
+  case "$R" in *" ok "*) fail "an empty answer read as ok: '$R'" ;; *) pass "an empty answer is never ok" ;; esac
+  restore_script verify.sh
+fi
+if mutated emptynonum verify.sh 's/^        OLDEST=\$(CHQ.*; need_num OLDEST "\$OLDEST"$/        OLDEST=""; need_num OLDEST "$OLDEST"/;s/^    need_num() {.*$/    need_num() { :; }/'; then
+  R=$(vrun); case "$R" in "0 ok "*) pass "MUTATION need_num a no-op: the empty answer reads ok (so the test above covers it)" ;; *) fail "MUTATION need_num a no-op: '$R'" ;; esac
+  restore_script verify.sh
+fi
+
 echo
 [ "$FAILS" -gt 0 ] && { echo "$FAILS check(s) failed"; exit 1; }
 echo "all verify checks passed"
