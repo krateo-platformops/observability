@@ -219,4 +219,22 @@ for label, args in (("default", []), ("export and its verifier", ENABLED), ("sig
     cjs = [d for d in (dd or []) if d["kind"] == "CronJob"]
     check(bool(cjs) and all(d["spec"].get("suspend") is False for d in cjs), f"{label}: every CronJob renders suspend: false explicitly ({[d['metadata']['name'] for d in cjs if d['spec'].get('suspend') is not False]} do not)")
 
+# ---- the service name the Alerts select on, and how often they look (HyperDX reads one whole interval aligned to UTC, so a long interval reports late)
+import re
+for label, args in (("default", []), ("signed export, verifier on", [*SIGNED, "--set", "export.verify.enabled=true"]),
+                    ("nameOverride and another release", ["--set", "nameOverride=audit-chain", *SIGNED, "--set", "export.verify.enabled=true"])):
+    dd, err = render(*args)
+    check(dd is not None, f"{label}: renders {err[:100]}")
+    if not dd:
+        continue
+    cjs = [d for d in dd if d["kind"] == "CronJob"]
+    alerts = [d for d in dd if d["kind"] == "Alert"]
+    svc = "audit-chain" if "nameOverride=audit-chain" in args else "krateo-audit-worm"
+    check(len(cjs) == (4 if label != "default" else 2), f"{label}: {len(cjs)} CronJobs")
+    got = {d["metadata"]["name"]: d["spec"]["jobTemplate"]["spec"]["template"]["metadata"].get("annotations", {}).get("resource.opentelemetry.io/service.name") for d in cjs}
+    check(bool(cjs) and all(v == svc for v in got.values()), f"{label}: every pod template (seal, verify, export...) carries the service-name annotation '{svc}': {got}")
+    names = {m for d in alerts for m in re.findall(r"ServiceName = '([^']*)'", d["spec"]["where"])}
+    check(names == {svc}, f"{label}: every ServiceName in every Alert's where is the annotation's value: {names}")
+    check(all(d["spec"]["interval"] == "15m" for d in alerts), f"{label}: every Alert is evaluated every 15m: {sorted({d['spec']['interval'] for d in alerts})}")
+
 sys.exit(1 if FAILS else 0)

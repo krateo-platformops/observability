@@ -145,6 +145,10 @@
         "staleAfterSeconds": {
           "type": "integer",
           "minimum": 1
+        },
+        "silentAfterSeconds": {
+          "type": "integer",
+          "minimum": 900
         }
       }
     },

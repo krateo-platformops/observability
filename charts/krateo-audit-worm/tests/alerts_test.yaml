@@ -145,3 +145,43 @@ tests:
           path: spec.description
           pattern: "was tampered|may have been tampered"
         documentIndex: 4
+  - it: every Alert is evaluated every 15 minutes (a long interval reports late, HyperDX reads one whole interval aligned to UTC)
+    asserts:
+      - equal:
+          path: spec.interval
+          value: 15m
+        documentIndex: 0
+      - equal:
+          path: spec.interval
+          value: 15m
+        documentIndex: 1
+      - equal:
+          path: spec.interval
+          value: 15m
+        documentIndex: 2
+      - equal:
+          path: spec.interval
+          value: 15m
+        documentIndex: 3
+      - equal:
+          path: spec.interval
+          value: 15m
+        documentIndex: 4
+      - equal:
+          path: spec.interval
+          value: 15m
+        documentIndex: 5
+      - equal:
+          path: spec.interval
+          value: 15m
+        documentIndex: 6
+  - it: the state Alerts read the newest line of the job within a day, not the lines of one window
+    asserts:
+      - matchRegex:
+          path: spec.where
+          pattern: "^\\(SELECT argMax\\(JSONExtractString\\(Body, 'attributes', 'krateo.audit.status'\\), Timestamp\\) FROM otel_logs WHERE .* INTERVAL 86400 SECOND\\) IN"
+        documentIndex: 0
+      - matchRegex:
+          path: spec.where
+          pattern: "^\\(SELECT count\\(\\) FROM otel_logs WHERE .* INTERVAL 5400 SECOND\\) > 0$"
+        documentIndex: 1

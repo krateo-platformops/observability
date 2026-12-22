@@ -669,7 +669,8 @@ signature names, and no recorded hash is needed; with both, it must be both. The
 Days go by arrival, not by event time. To find the record of an event at time `t`: start at the day of `t` and read the manifests of that day and of **every later day**; a day can hold the
 record only if `event_time_min_ns <= t <= event_time_max_ns`. Manifests are small. How late can a record arrive? The collectors retry a failed send for 300 seconds per hop and then drop it
 (`max_elapsed_time`), so normal lateness is minutes; but there is **no guaranteed bound**: a collector that was down and replays its log files, or a long outage of the database, delivers
-arbitrarily old events. Do not assume a day.
+arbitrarily old events. A reader that fetches events from another system's store (an identity provider's, for example) can bring in records as old as that store's retention; days go by arrival, so
+nothing changes for the chain, but the event time of such a record can be far older than the day it is in. Do not assume a day.
 
 ### The Job's line and its Alerts
 
@@ -678,6 +679,21 @@ One JSON line per run on stdout (`event.name=krateo.audit.export`): `krateo.audi
 (`event.name=krateo.audit.export.verify`) with `.verify.days`, `.verified`, `.differs`, `.foreign`, `.retention`, `.unreadable`, `.incomplete`, `.findings`, `.late`; with `verify.enabled` three more Alerts read it: `export-verify-findings` (Critical),
 `export-unverified` (High: an uploaded day not verified within `export.verify.withinSeconds`) and `export-verifier-stale` (High: the verifier has not run healthy in that time, **also when it never ran**). With `alerts.enabled` three Alerts read the writer's line: `export-failed` (High: the last run failed and none has been healthy since), `export-stale`
 (High: no new day exported within `export.alerting.maxAgeSeconds`, **also when none ever was**) and `export-object-differs` (Critical; it can only fire when the writer's key may read, otherwise the verifier is the check).
+
+### When the Alerts fire and clear
+
+Every Alert is evaluated **every 15 minutes**: HyperDX looks at one whole interval, aligned to UTC, so an interval of an hour or a day would report a problem only when it ends. What an Alert holds
+is a gate in its condition, not its interval. The Alerts select on `ServiceName`, which every pod template of this chart sets with the annotation `resource.opentelemetry.io/service.name`
+(the release's own name in `nameOverride`): the collector names a service from the pod's `app.kubernetes.io/instance` label before `app.kubernetes.io/name`, and under an operator that instance can carry a suffix, but an
+annotation is read after the labels and wins (this needs the collector's pod-metadata extraction to read that annotation). Lateness is counted from the line the job writes; add the schedule's gap for the time between the damage and the job that sees it.
+
+| Alert | fires | worst delay after the line | clears |
+|---|---|---|---|
+| `chain-not-ok`, `checkpoint-invalid`, `checkpoint-key-unpinned`, `signer-unavailable`, `head-stale`, `store-unreachable` | the newest line of the job (within a day) has a status in the Alert's set | 15 min | 15 min after a newer line with another status (the seal runs every 15 minutes, the verifier every hour) |
+| `verifier-silent` | no verifier line for `verify.silentAfterSeconds` (5400) | 15 min after the 90th minute of silence | 15 min after the next line |
+| `export-failed`, `export-object-differs`, `export-unsigned`, `export-verify-findings`, `export-unverified` | a line of that kind in the last `export.alerting.failedWindow` (a look-back, 1d) that no healthy line follows | 15 min | 15 min after the next healthy line, or when the look-back passes |
+| `export-stale` | no day exported for `export.alerting.maxAgeSeconds` | 15 min | 15 min after the next day is exported |
+| `export-verifier-stale` | no healthy verifier run for `export.verify.withinSeconds` | 15 min | 15 min after the next healthy run |
 
 Failure reasons: `chain_broken`, `chain_gap`, `chain_link_broken`, `object_differs`, `readback_mismatch`, `lock_not_in_force`, `lock_not_applied`, `lock_refused`, `lock_date_out_of_range`, `bucket_without_lock`, `bucket_missing`,
 `store_unreachable`, `store_denied`, `upload_digest_mismatch`, `clickhouse_*`, `store_timeout`. A day stuck on `object_differs` means the store holds an object under a key this export wants, with other content: look at the object, do not

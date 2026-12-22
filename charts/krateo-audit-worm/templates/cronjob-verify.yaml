@@ -32,6 +32,10 @@ spec:
       activeDeadlineSeconds: {{ .Values.activeDeadlineSeconds }}
       template:
         metadata:
+          # The collector names the service from the pod's labels, and app.kubernetes.io/instance (the release name, which under an operator can carry a suffix) comes before
+          # app.kubernetes.io/name; an annotation comes after the labels and wins. The Alerts below select on this name.
+          annotations:
+            resource.opentelemetry.io/service.name: {{ include "krateo-audit-worm.name" . | quote }}
           labels:
             app: {{ $name }}-verify
             {{- include "krateo-audit-worm.labels" . | nindent 12 }}
