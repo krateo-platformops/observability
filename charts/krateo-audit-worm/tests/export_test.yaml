@@ -58,7 +58,7 @@ tests:
           value: ship
       - equal:
           path: spec.jobTemplate.spec.template.spec.containers[1].image
-          value: public.ecr.aws/aws-cli/aws-cli:2.44.2
+          value: docker.io/amazon/aws-cli:2.44.2
       - equal:
           path: spec.jobTemplate.spec.template.spec.containers[0].image
           value: clickhouse/clickhouse-server:24.8.14.39-alpine

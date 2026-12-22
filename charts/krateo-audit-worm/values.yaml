@@ -165,7 +165,7 @@ export:
   activeDeadlineSeconds: 14400
   # Upstream AWS CLI: it lists, reads and writes objects on every S3-compatible store with the same commands.
   image:
-    repository: public.ecr.aws/aws-cli/aws-cli
+    repository: docker.io/amazon/aws-cli
     tag: "2.44.2"
     pullPolicy: IfNotPresent
   resources:

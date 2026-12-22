@@ -50,4 +50,4 @@ annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
     clickhouse/clickhouse-server:24.8.14.39-alpine
-    public.ecr.aws/aws-cli/aws-cli:2.44.2
+    docker.io/amazon/aws-cli:2.44.2
