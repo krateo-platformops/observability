@@ -140,12 +140,9 @@ class Lab:
            "-e", f"MINIO_ROOT_USER={self.root_key}", "-e", f"MINIO_ROOT_PASSWORD={self.root_secret}", MINIO, "server", "/data")
         self.created.append(("container", self.s3))
         users = {"admin": {"password": self.admin_pw, "profile": "default", "quota": "default", "access_management": 1},
-                 # the grants krateo-observability gives audit_exporter, plus the two this chart's revision needs (two users, two tables: the writer
-                 # cannot write the verifier's table). The statement is one item, as the users.d file reads one.
-                 "audit_exporter": {"password": self.exporter_pw, "profile": USERS["audit_exporter"]["profile"],
-                                    "grants": [{"query": USERS["audit_exporter"]["grants"][0]["query"] + ", SELECT ON default.krateo_audit_export_verify"}]},
-                 "audit_export_verifier": {"password": self.verifier_pw, "profile": "default", "grants": [
-                     {"query": "GRANT SELECT ON default.krateo_audit_export, SELECT, INSERT, CREATE TABLE ON default.krateo_audit_export_verify"}]}}
+                 # the grants krateo-observability defines, as they are (one statement per user)
+                 "audit_exporter": {"password": self.exporter_pw, "profile": USERS["audit_exporter"]["profile"], "grants": USERS["audit_exporter"]["grants"]},
+                 "audit_export_verifier": {"password": self.verifier_pw, "profile": USERS["audit_export_verifier"]["profile"], "grants": USERS["audit_export_verifier"]["grants"]}}
         (self.tmp / "users.yaml").write_text(yaml.safe_dump({"users": users}))
         (self.tmp / "users.yaml").chmod(0o644)
         sh("docker", "run", "-d", "--name", self.srv, "--network", self.net, "-e", f"TZ={self.tz}",
