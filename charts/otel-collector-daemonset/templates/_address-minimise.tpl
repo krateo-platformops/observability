@@ -274,7 +274,7 @@ are removed at the end.
   {{- end }}
 {{- end }}
 {{- $s = append $s (printf "replace_pattern(body.string, \"(?i)%s[^@%s,;)%s\\\\x27][^%s,;)%s\\\\x27]*\", \"$$1@@::/0\") where %s" $key $sp $q $sp $q $has) }}
-{{- $s = append $s "replace_pattern(body.string, \"@@\", \"\") where IsMatch(body.string, \"@@\")" }}
+{{- $s = append $s (printf "replace_pattern(body.string, \"@@\", \"\") where %s and IsMatch(body.string, \"@@\")" $has) }}
 {{- toJson $s }}
 {{- end }}
 
