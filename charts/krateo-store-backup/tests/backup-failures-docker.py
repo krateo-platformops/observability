@@ -86,8 +86,13 @@ try:
     PLANTED = ["dictpw-never-stored"]
 
     def planted_in_bucket(prefix=""):
-        """Every text object of the bucket (definitions, metadata, the backup's own files) searched for the planted passwords. Binary parts are skipped: a password sits in a definition."""
-        return [k for k in L.keys(prefix) if k.endswith((".sql", ".json", ".backup", ".xml", ".txt")) and any(w in L.get(k) for w in PLANTED)]
+        """Every text object of the bucket (definitions, metadata, the backup's own files) searched for the planted passwords. An object that is not text is skipped."""
+        def text(k):
+            try:
+                return L.get(k)
+            except UnicodeDecodeError:          # a binary object (a compressed part, say) is not a definition
+                return ""
+        return [k for k in L.keys(prefix) if any(w in text(k) for w in PLANTED)]
     ok(not [k for k in L.keys("pre/audit/") if "pw_dict" in k] and not planted_in_bucket(), "and the backup holds neither the dictionary nor the password: the whole bucket searched for it", planted_in_bucket())
     # MUTATION: without the guard (and without exceptTables) the same set stores the password; the test above would find it
     import copy
