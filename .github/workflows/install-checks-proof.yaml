@@ -1,0 +1,35 @@
+# Proof of the two post-install check Jobs (tests/install-checks) on a throwaway kind cluster: tests/install-checks-kind.py.
+# Runs on a push to the branch test/install-checks only; one job on one runner.
+name: install-checks-proof
+
+on:
+  push:
+    branches: [test/install-checks]
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Install kind
+        uses: ./.github/actions/install-kind
+      - name: Create a kind cluster
+        run: |
+          kind create cluster --name chart-testing --wait 120s
+          kubectl version --client
+          kubectl get nodes
+      - name: The two Jobs, every case
+        run: python3 tests/install-checks-kind.py

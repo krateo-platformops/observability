@@ -1,0 +1,36 @@
+# Is ClickHouse's admin user `default` refused from another pod? One Job, no Secret, no password: that is the point of the check.
+#   PASS     the server answered and refused the login (Code: 516)
+#   FAIL     the login worked: the admin user is OPEN
+#   UNKNOWN  no answer from the server (name, port, network rule, not started): proves nothing either way
+apiVersion: batch/v1
+kind: Job
+metadata: {name: check-default-user-refused, namespace: krateo-system, labels: {app.kubernetes.io/name: install-check}}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata: {labels: {app.kubernetes.io/name: install-check}}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65534, seccompProfile: {type: RuntimeDefault}}
+      volumes: [{name: tmp, emptyDir: {sizeLimit: 16Mi}}]
+      containers:
+        - name: check
+          image: clickhouse/clickhouse-server:26.10.3.7
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 50m, memory: 128Mi}, limits: {memory: 512Mi}}
+          volumeMounts: [{name: tmp, mountPath: /tmp}]
+          env:
+            - {name: HOME, value: /tmp}
+            - {name: CH_HOST, value: krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc}
+          command: [bash, -c]
+          args:
+            - |
+              out=$(clickhouse-client --host "$CH_HOST" --port 9000 --connect_timeout 15 --history_file=/dev/null --user default --password '' -q 'SELECT currentUser()' 2>&1 </dev/null); rc=$?
+              if [ "$rc" = 0 ]; then echo "FAIL: OPEN. The user default logged in from another pod without a password (server says: $out)"; exit 1; fi
+              case "$out" in
+                *"Code: 516"*) echo "PASS: the user default is refused from another pod (Code: 516, client exit $rc)"; exit 0 ;;
+                *) echo "UNKNOWN: no login and no refusal (client exit $rc): $(printf '%s' "$out" | tr '\n' ' ' | head -c 400)"; exit 2 ;;
+              esac

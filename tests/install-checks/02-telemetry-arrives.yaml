@@ -1,0 +1,45 @@
+# Does telemetry arrive? One Job that reads otel_logs twice, three minutes apart, as the read-only user `analyst`. The login comes
+# from the Secret into the container's environment: never in a command, a history or an API audit entry (only the Secret's NAME is there).
+#   PASS     log rows of the last 10 minutes exist, and the newest one is newer at the second read; nodes with metrics are counted too
+#   FAIL     the login works, but no rows, or nothing new in three minutes
+#   UNKNOWN  no login or no answer
+apiVersion: batch/v1
+kind: Job
+metadata: {name: check-telemetry-arrives, namespace: krateo-system, labels: {app.kubernetes.io/name: install-check}}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata: {labels: {app.kubernetes.io/name: install-check}}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65534, seccompProfile: {type: RuntimeDefault}}
+      volumes: [{name: tmp, emptyDir: {sizeLimit: 16Mi}}]
+      containers:
+        - name: check
+          image: clickhouse/clickhouse-server:26.10.3.7
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 50m, memory: 128Mi}, limits: {memory: 512Mi}}
+          volumeMounts: [{name: tmp, mountPath: /tmp}]
+          env:
+            - {name: HOME, value: /tmp}
+            - {name: CH_HOST, value: krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc}
+            - {name: WAIT_SECONDS, value: "180"}
+            - {name: CLICKHOUSE_USER, valueFrom: {secretKeyRef: {name: clickhouse-analyst-credentials, key: username}}}
+            - {name: CLICKHOUSE_PASSWORD, valueFrom: {secretKeyRef: {name: clickhouse-analyst-credentials, key: password}}}
+          command: [bash, -c]
+          args:
+            - |
+              q() { clickhouse-client --host "$CH_HOST" --port 9000 --connect_timeout 15 --history_file=/dev/null -q "$1" 2>/tmp/err </dev/null; }
+              read_logs() { q "SELECT count(), toUnixTimestamp64Milli(max(Timestamp)), toString(max(Timestamp)) FROM otel_logs WHERE Timestamp > now() - INTERVAL 10 MINUTE FORMAT TSV"; }
+              unknown() { echo "UNKNOWN: $(tr '\n' ' ' < /tmp/err | head -c 400)"; exit 2; }
+              a=$(read_logs) || unknown; echo "first read:  rows and newest in 10 minutes: $a"
+              sleep "$WAIT_SECONDS"
+              b=$(read_logs) || unknown; echo "second read: rows and newest in 10 minutes: $b"
+              n=$(q "SELECT uniqExact(ResourceAttributes['k8s.node.name']) FROM otel_metrics_gauge WHERE MetricName = 'k8s.node.cpu.usage' AND TimeUnix > now() - INTERVAL 10 MINUTE") || unknown
+              echo "nodes that sent metrics in 10 minutes: $n (compare with: kubectl get nodes)"
+              ca=$(printf '%s' "$a" | cut -f1); ta=$(printf '%s' "$a" | cut -f2); cb=$(printf '%s' "$b" | cut -f1); tb=$(printf '%s' "$b" | cut -f2)
+              if [ "$cb" -gt 0 ] && [ "$tb" -gt "$ta" ]; then echo "PASS: telemetry arrives"; exit 0; fi
+              echo "FAIL: $cb rows in the last 10 minutes, newest moved: $([ "$tb" -gt "$ta" ] && echo yes || echo no)"; exit 1
