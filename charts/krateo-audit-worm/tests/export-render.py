@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Render-level properties of the export that helm-unittest cannot say. Needs helm and PyYAML.
 
-  * nothing of the export renders unless export.enabled; the default render is the seal, verify, scripts and two Alerts, as before
+  * nothing of the export renders unless export.enabled; the default render is the seal, verify, scripts and three Alerts, as before
   * the database container and the store container hold apart: the first has no store variable, the second no database one
   * no Secret value is inline anywhere in the render, and no command or argument carries one
   * the pre-image the export streams is the one the chart's row_hash hashes
@@ -35,7 +35,7 @@ ENABLED = ["-f", str(CHART / "ci" / "enabled-values.yaml")]
 
 docs, _ = render()
 names = sorted(f"{d['kind']}/{d['metadata']['name']}" for d in docs)
-check(names == ["Alert/krateo-audit-worm-chain-not-ok", "Alert/krateo-audit-worm-verifier-silent", "ConfigMap/krateo-audit-worm-scripts",
+check(names == ["Alert/krateo-audit-worm-chain-not-ok", "Alert/krateo-audit-worm-store-unreachable", "Alert/krateo-audit-worm-verifier-silent", "ConfigMap/krateo-audit-worm-scripts",
                 "CronJob/krateo-audit-worm-seal", "CronJob/krateo-audit-worm-verify"], f"the default render is the seal, verify, scripts and two Alerts: {names}")
 check(not any("export" in n for n in names), "nothing named export in the default render")
 
@@ -126,5 +126,134 @@ for bad_args, why in ((["--set", "export.verify.enabled=false"], "writeOnly with
                       (["--set", "export.verify.credentials.existingSecret.name=audit-export-writer-keys"], "the reader's key being the writer's Secret")):
     extra_docs, extra_err = render(*WO, *bad_args)
     check(extra_docs is None and extra_err, f"refused: {why}")
+
+# Every container and init container of every CronJob, in the default render and with the export and the signed head on, runs with the runtime's default
+# seccomp profile, a group above 10000, a read-only root, no privilege escalation and no capability; the pod sets the profile too.
+def hardening(docs):
+    bad = []
+    for d in docs:
+        if d["kind"] != "CronJob":
+            continue
+        pod = d["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+        if (pod.get("securityContext") or {}).get("seccompProfile", {}).get("type") != "RuntimeDefault":
+            bad.append(d["metadata"]["name"] + ": pod seccomp")
+        for c in pod.get("initContainers", []) + pod["containers"]:
+            sc = c.get("securityContext") or {}
+            if sc.get("seccompProfile", {}).get("type") != "RuntimeDefault":
+                bad.append(f"{d['metadata']['name']}/{c['name']}: seccomp")
+            if not (sc.get("runAsGroup", 0) > 10000 and sc.get("runAsUser", 0) > 10000):
+                bad.append(f"{d['metadata']['name']}/{c['name']}: ids")
+            if sc.get("readOnlyRootFilesystem") is not True or sc.get("allowPrivilegeEscalation") is not False or sc.get("capabilities", {}).get("drop") != ["ALL"]:
+                bad.append(f"{d['metadata']['name']}/{c['name']}: root, escalation or capabilities")
+    return bad
+
+
+CP_ON = ["--set", "checkpoint.enabled=true", "--set", "checkpoint.signer.transit.address=https://key-service.example:8200", "--set", "checkpoint.signer.transit.keyName=audit-checkpoint",
+         "--set", "checkpoint.signer.transit.auth.sealRole=seal", "--set", "checkpoint.signer.transit.auth.verifyRole=verify", "--set", "checkpoint.signer.transit.auth.audience=audit-worm"]
+for label, args in (("default", []), ("export and signed head on", [*ENABLED, *CP_ON])):
+    hd, he = render(*args)
+    check(hd is not None, f"the {label} render works {he[:200]}")
+    if hd is not None:
+        n = sum(len(d["spec"]["jobTemplate"]["spec"]["template"]["spec"].get("initContainers", [])) + len(d["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"]) for d in hd if d["kind"] == "CronJob")
+        check(n >= 2 and not hardening(hd), f"the {label} render: {n} containers all run hardened {hardening(hd)}")
+        if label != "default":
+            planted = [d for d in hd]
+            import copy as _c
+            pl = _c.deepcopy(planted)
+            for d in pl:
+                if d["kind"] == "CronJob":
+                    d["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["securityContext"].pop("seccompProfile")
+                    break
+            check(bool(hardening(pl)), "a container without the seccomp profile is seen by the check")
+
+
+# ---- the signature of the export (export.signing): off by default, and when on the three kinds of credential stay apart
+SIGNED = ["-f", str(CHART / "ci" / "signed-export-values.yaml")]
+dsign, _ = render(*ENABLED)
+pod0 = next(d for d in dsign if d["kind"] == "CronJob" and d["metadata"]["name"].endswith("-export"))["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+check([c["name"] for c in pod0["containers"]] == ["produce", "ship"], f"signing off: the export pod is the two containers it was: {[c['name'] for c in pod0['containers']]}")
+check(not any(d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-export-keys") for d in dsign) and not any(d["kind"] == "Alert" and d["metadata"]["name"].endswith("export-unsigned") for d in dsign),
+      "signing off: no pinned-keys ConfigMap and no unsigned-day Alert")
+check("serviceAccountName" not in pod0, "signing off: the pod has no ServiceAccount of its own")
+env0 = {c["name"]: {e["name"]: e.get("value", "") for e in c.get("env", [])} for c in pod0["containers"]}
+check(env0["produce"].get("SIGN_ENABLED") == "0", "signing off: SIGN_ENABLED=0 in the producer")
+dsg, esg = render(*SIGNED)
+check(dsg is not None, f"the signed render works {esg[:300]}")
+if dsg is not None:
+    pod = next(d for d in dsg if d["kind"] == "CronJob" and d["metadata"]["name"].endswith("-export"))["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+    byname = {c["name"]: c for c in pod["containers"]}
+    check(list(byname) == ["produce", "ship", "sign", "check"], f"signing on: produce, ship, sign and check: {list(byname)}")
+    en = {n: {e["name"]: e for e in c.get("env", [])} for n, c in byname.items()}
+    mt = {n: {m["name"] for m in c.get("volumeMounts", [])} for n, c in byname.items()}
+    check(not any(k.startswith(("BAO_", "JWT")) for k in en["produce"]) and "token" not in mt["produce"], "the database container has no key service setting and no token")
+    check(not any(k.startswith(("BAO_", "JWT", "CH_", "CLICKHOUSE_")) for k in en["ship"]) and "token" not in mt["ship"], "the store container has no key service setting, no database variable, no token")
+    check(not any(k.startswith(("CH_", "CLICKHOUSE_", "AWS_")) for k in en["sign"]) and not any("valueFrom" in e for e in en["sign"].values()) and "token" in mt["sign"] and "keys" not in mt["sign"],
+          "the signing step holds the token and no Secret at all: no database login, no store key")
+    check(en["check"] == {} and "token" not in mt["check"] and mt["check"] == {"scripts", "work", "keys"}, f"the check step holds no environment and no token, only the pinned keys: {mt['check']}")
+    check(en["produce"]["SIGN_ENABLED"]["value"] == "1" and en["produce"]["HEADS_TABLE"]["value"] == "krateo_audit_checkpoint", "the producer is told to sign and where the signed heads are")
+    check(en["sign"]["KEY_NAME"]["value"] == "audit-manifest" and en["sign"]["BAO_ROLE"]["value"] == "audit-export" and en["sign"]["KEY_NAME"]["value"] != "audit-checkpoint", "the signing step uses the export's own key and role, not the heads'")
+    check(pod.get("serviceAccountName", "").endswith("-export") and pod.get("automountServiceAccountToken") is False, "its own ServiceAccount, and the automatic token off")
+    tok = next(v for v in pod["volumes"] if v["name"] == "token")["projected"]["sources"][0]["serviceAccountToken"]
+    check(tok["audience"] == "audit-worm" and tok["expirationSeconds"] <= 600, f"the projected token has the dedicated audience and a short life: {tok}")
+    check(any(d["kind"] == "ServiceAccount" and d["metadata"]["name"].endswith("-export") for d in dsg), "the ServiceAccount is rendered")
+    km = next(d for d in dsg if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-export-keys"))
+    check("audit-manifest.v1.pem" in km["data"] and "BEGIN PUBLIC KEY" in km["data"]["audit-manifest.v1.pem"] and "PRIVATE" not in str(km["data"]), "the pinned public key is in the keys ConfigMap, and no private key")
+    check(any(d["kind"] == "Alert" and d["metadata"]["name"].endswith("export-unsigned") for d in dsg), "the unsigned-day Alert exists once signing is configured")
+    cm = next(d for d in dsg if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("export-scripts"))
+    check("export-sign.sh" in cm["data"] and "export-check.sh" in cm["data"], "the two scripts are in the scripts ConfigMap")
+    check(not any("PRIVATE KEY" in str(d) for d in dsg), "no private key anywhere in the render")
+for bad_args, why in ((["--set", "export.signing.keyName=audit-checkpoint"], "the manifest key being the heads' key"),
+                      (["--set", "export.signing.role="], "signing without a role"),
+                      (["--set", "export.signing.keyName="], "signing without a key name"),
+                      (["--set", "export.signing.publicKeys=null"], "signing without a pinned key"),
+                      (["--set", "checkpoint.signer.transit.auth.audience="], "signing without a dedicated audience"),
+                      (["--set", "checkpoint.signer.transit.address="], "signing without the key service's address"),
+                      (["--set", "export.signing.keyName=another-key"], "a pinned key that is not a version of the named key")):
+    xd, xe = render(*SIGNED, *bad_args)
+    check(xd is None and xe, f"refused: {why}")
+
+
+# ---- suspend: false is RENDERED on every CronJob (a restore that pauses the composition by hand resumes only the fields the chart renders)
+for label, args in (("default", []), ("export and its verifier", ENABLED), ("signed", SIGNED)):
+    dd, _ = render(*args)
+    cjs = [d for d in (dd or []) if d["kind"] == "CronJob"]
+    check(bool(cjs) and all(d["spec"].get("suspend") is False for d in cjs), f"{label}: every CronJob renders suspend: false explicitly ({[d['metadata']['name'] for d in cjs if d['spec'].get('suspend') is not False]} do not)")
+
+# ---- the service name the Alerts select on, and how often they look (HyperDX reads one whole interval aligned to UTC, so a long interval reports late)
+import re
+for label, args in (("default", []), ("signed export, verifier on", [*SIGNED, "--set", "export.verify.enabled=true", "--set", "export.verify.credentials.existingSecret.name=audit-export-reader-keys"]),
+                    ("nameOverride and another release", ["--set", "nameOverride=audit-chain", *SIGNED, "--set", "export.verify.enabled=true", "--set", "export.verify.credentials.existingSecret.name=audit-export-reader-keys"])):
+    dd, err = render(*args)
+    check(dd is not None, f"{label}: renders {err[:100]}")
+    if not dd:
+        continue
+    cjs = [d for d in dd if d["kind"] == "CronJob"]
+    alerts = [d for d in dd if d["kind"] == "Alert"]
+    svc = "audit-chain" if "nameOverride=audit-chain" in args else "krateo-audit-worm"
+    check(len(cjs) == (4 if label != "default" else 2), f"{label}: {len(cjs)} CronJobs")
+    got = {d["metadata"]["name"]: d["spec"]["jobTemplate"]["spec"]["template"]["metadata"].get("annotations", {}).get("resource.opentelemetry.io/service.name") for d in cjs}
+    check(bool(cjs) and all(v == svc for v in got.values()), f"{label}: every pod template (seal, verify, export...) carries the service-name annotation '{svc}': {got}")
+    names = {m for d in alerts for m in re.findall(r"ServiceName = '([^']*)'", d["spec"]["where"])}
+    check(names == {svc}, f"{label}: every ServiceName in every Alert's where is the annotation's value: {names}")
+    check(all(d["spec"]["interval"] == "15m" for d in alerts), f"{label}: every Alert is evaluated every 15m: {sorted({d['spec']['interval'] for d in alerts})}")
+    # HyperDX fires an "above" alert at value >= threshold and a "below" alert at value < threshold. The where of every Alert is either a plain filter or a gate (a subquery over the whole table):
+    # a quiet case has no matching row (value 0) and a firing case has many (a gate that holds counts every row of the window). Over those two cases the Alert must be quiet, then fire.
+    def fires(d, value):
+        thr = d["spec"]["threshold"]
+        return value >= thr if d["spec"]["thresholdType"] == "above" else value < thr
+    for d in alerts:
+        w, below = d["spec"]["where"], d["spec"]["thresholdType"] == "below"
+        # an "above" Alert is quiet at 0 rows and fires at many; a "below" Alert is the other way round
+        quiet, firing = (1000, 0) if below else (0, 1000)
+        check(not fires(d, quiet) and fires(d, firing) and d["spec"]["threshold"] == 1,
+              f"{label}: {d['metadata']['name']} is quiet at {quiet} rows and fires at {firing} (threshold {d['spec']['threshold']} {d['spec']['thresholdType']}, must be 1)")
+
+# the look-back of the export Alerts must be longer than a day when a job runs daily
+xd, xe = render(*ENABLED, "--set", "export.alerting.failedWindow=1d")
+check(xd is None and "failedWindow" in (xe or ""), "failedWindow 1d with a daily export is refused")
+xd, xe = render(*ENABLED, "--set", "export.alerting.failedWindow=1d", "--set", "export.schedule=17 */6 * * *")
+check(xd is not None, "failedWindow 1d with a schedule that is not once a day is not refused")
+xd, xe = render(*ENABLED)
+check(xd is not None and any("INTERVAL 172800 SECOND" in d["spec"]["where"] for d in xd if d["kind"] == "Alert"), "the default look-back is 2 days")
 
 sys.exit(1 if FAILS else 0)

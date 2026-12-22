@@ -20,7 +20,6 @@ import sys
 
 # file (relative to the repo root) -> number of existing violations. Do not add to this list: fix the alert (threshold 1 with `above`).
 KNOWN = {
-    "charts/krateo-audit-worm/templates/alerts-export.yaml": 4,
     "charts/krateo-observability/values.yaml": 1,
 }
 

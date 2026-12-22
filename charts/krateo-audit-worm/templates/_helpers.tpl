@@ -27,12 +27,12 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
   value: {{ .root.Values.clickhouse.port | quote }}
 - name: CH_DB
   value: {{ .root.Values.clickhouse.database | quote }}
-- name: CH_USER
+- name: CLICKHOUSE_USER
   valueFrom:
     secretKeyRef:
       name: {{ .root.Values.clickhouse.credentialsSecret.name | default .secret | quote }}
       key: {{ .root.Values.clickhouse.credentialsSecret.usernameKey | quote }}
-- name: CH_PASSWORD
+- name: CLICKHOUSE_PASSWORD
   valueFrom:
     secretKeyRef:
       name: {{ .root.Values.clickhouse.credentialsSecret.name | default .secret | quote }}
@@ -80,6 +80,19 @@ endpoint, bucket, prefix or key Secret is a failed render, not a Job that fails 
 {{- end }}
 {{- if and $e.credentials.existingSecret.name (eq $e.credentials.existingSecret.name $e.verify.credentials.existingSecret.name) }}{{ fail "export.verify.credentials must name another Secret than the writer's: the reader's key and the writer's are never the same key" }}{{ end -}}
 {{- end }}
+{{- if $e.signing.enabled }}
+{{- $t := .Values.checkpoint.signer.transit }}
+{{- if not $t.address }}{{ fail "export.signing.enabled needs checkpoint.signer.transit.address: the export signs with the key service named there" }}{{ end -}}
+{{- if not $t.auth.audience }}{{ fail "export.signing.enabled needs checkpoint.signer.transit.auth.audience: a dedicated audience keeps the pod's token from being accepted anywhere else" }}{{ end -}}
+{{- if not $e.signing.keyName }}{{ fail "export.signing.enabled needs export.signing.keyName: the ECDSA P-256 key that signs the manifests" }}{{ end -}}
+{{- if not $e.signing.role }}{{ fail "export.signing.enabled needs export.signing.role: the role the export pod logs in as" }}{{ end -}}
+{{- if eq $e.signing.keyName $t.keyName }}{{ fail "export.signing.keyName is the key that signs the heads: use a second key, so that nobody who can ask the manifest key to sign can have it sign a head" }}{{ end -}}
+{{- if not $e.signing.publicKeys }}{{ fail "export.signing.enabled needs export.signing.publicKeys: the pinned public key of every version of the manifest key (the check step trusts those and nothing else)" }}{{ end -}}
+{{- range $e.signing.publicKeys }}
+{{- if not (and .keyId .pem) }}{{ fail "every export.signing.publicKeys entry needs keyId and pem" }}{{ end -}}
+{{- if not (hasPrefix (printf "%s.v" $e.signing.keyName) .keyId) }}{{ fail (printf "export.signing.publicKeys keyId %s is not a version of export.signing.keyName (%s.v<N>)" .keyId $e.signing.keyName) }}{{ end -}}
+{{- end }}
+{{- end }}
 {{- if and .Values.alerts.enabled (ge (int $e.alerting.maxAgeSeconds) (int $e.alerting.logRetentionSeconds)) }}{{ fail "export.alerting.maxAgeSeconds must be below export.alerting.logRetentionSeconds, or the stale alert would fire for ever on a healthy export" }}{{ end -}}
 {{- end -}}
 
@@ -99,4 +112,124 @@ endpoint, bucket, prefix or key Secret is a failed render, not a Job that fails 
 {{- else -}}
 {{- printf "%s-export-s3" (include "krateo-audit-worm.fullname" .) -}}
 {{- end -}}
+{{- end -}}
+
+{{/* The checkpoint settings every step reads. */}}
+{{- define "krateo-audit-worm.cpEnv" -}}
+- name: CP_ENABLED
+  value: {{ ternary "1" "0" .Values.checkpoint.enabled | quote }}
+- name: CP_GRACE_SECONDS
+  value: {{ .Values.checkpoint.graceSeconds | quote }}
+{{- end -}}
+
+{{/* The key service connection of one step: (dict "root" $ "role" <the job's role>). No credential: the service-account token is a file. */}}
+{{- define "krateo-audit-worm.baoEnv" -}}
+{{- $t := .root.Values.checkpoint.signer.transit }}
+- name: BAO_ADDR
+  value: {{ $t.address | quote }}
+- name: BAO_CLIENT_TIMEOUT
+  value: {{ printf "%ds" (int .root.Values.checkpoint.signer.timeoutSeconds) | quote }}
+- name: KEY_NAME
+  value: {{ $t.keyName | quote }}
+- name: HEAD_MOUNT
+  value: {{ $t.head.mountPath | quote }}
+- name: HEAD_PATH
+  value: {{ $t.head.path | quote }}
+- name: BAO_MOUNT
+  value: {{ $t.mountPath | quote }}
+- name: BAO_AUTH_MOUNT
+  value: {{ $t.auth.mountPath | quote }}
+- name: BAO_ROLE
+  value: {{ .role | quote }}
+- name: JWT_FILE
+  value: /var/run/audit-token/token
+{{- if $t.namespace }}
+- name: BAO_NAMESPACE
+  value: {{ $t.namespace | quote }}
+{{- end }}
+{{- if $t.tls.caConfigMapName }}
+- name: BAO_CACERT
+  value: /var/run/audit-ca/{{ $t.tls.caKey }}
+{{- end }}
+{{- if $t.tls.serverName }}
+- name: BAO_TLS_SERVER_NAME
+  value: {{ $t.tls.serverName | quote }}
+{{- end }}
+{{- end -}}
+
+{{/* The volumes of a pod with checkpoint steps. (dict "root" $ "token" <bool: mount the service-account token>) */}}
+{{- define "krateo-audit-worm.cpVolumes" -}}
+- name: work
+  emptyDir:
+    medium: Memory
+    sizeLimit: {{ .root.Values.workVolume.sizeLimit | quote }}
+- name: keys
+  configMap:
+    name: {{ include "krateo-audit-worm.fullname" .root }}-checkpoint-keys
+{{- if .token }}
+- name: token
+  projected:
+    sources:
+      - serviceAccountToken:
+          path: token
+          expirationSeconds: 600
+          {{- with .root.Values.checkpoint.signer.transit.auth.audience }}
+          audience: {{ . | quote }}
+          {{- end }}
+{{- end }}
+{{- with .root.Values.checkpoint.signer.transit.tls.caConfigMapName }}
+- name: ca
+  configMap:
+    name: {{ . | quote }}
+{{- end }}
+{{- end -}}
+
+{{/* The mounts of a key-service step. */}}
+{{- define "krateo-audit-worm.baoMounts" -}}
+- name: scripts
+  mountPath: /scripts
+  readOnly: true
+- name: work
+  mountPath: /work
+- name: token
+  mountPath: /var/run/audit-token
+  readOnly: true
+{{- if .Values.checkpoint.signer.transit.tls.caConfigMapName }}
+- name: ca
+  mountPath: /var/run/audit-ca
+  readOnly: true
+{{- end }}
+{{- end -}}
+
+{{/* The key service connection of the export's signing step: the service named by checkpoint.signer.transit, with the export's own key and role. No credential: the token is a file. */}}
+{{- define "krateo-audit-worm.exportSignEnv" -}}
+{{- $t := .Values.checkpoint.signer.transit }}
+- name: BAO_ADDR
+  value: {{ $t.address | quote }}
+- name: BAO_CLIENT_TIMEOUT
+  value: {{ printf "%ds" (int .Values.export.signing.timeoutSeconds) | quote }}
+- name: KEY_NAME
+  value: {{ .Values.export.signing.keyName | quote }}
+- name: BAO_MOUNT
+  value: {{ $t.mountPath | quote }}
+- name: BAO_AUTH_MOUNT
+  value: {{ $t.auth.mountPath | quote }}
+- name: BAO_ROLE
+  value: {{ .Values.export.signing.role | quote }}
+- name: JWT_FILE
+  value: /var/run/audit-token/token
+- name: INSTALLATION_ID
+  value: {{ .Values.export.signing.installationId | quote }}
+{{- if $t.namespace }}
+- name: BAO_NAMESPACE
+  value: {{ $t.namespace | quote }}
+{{- end }}
+{{- if $t.tls.caConfigMapName }}
+- name: BAO_CACERT
+  value: /var/run/audit-ca/{{ $t.tls.caKey }}
+{{- end }}
+{{- if $t.tls.serverName }}
+- name: BAO_TLS_SERVER_NAME
+  value: {{ $t.tls.serverName | quote }}
+{{- end }}
 {{- end -}}

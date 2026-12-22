@@ -8,7 +8,15 @@
   set alerts.enabled=false.
 */ -}}
 {{- if .Values.alerts.enabled }}
+{{- /* Every Alert evaluates every 15 minutes (HyperDX looks at one WHOLE interval, aligned to UTC, so an hour-long interval would report a problem when the hour ends and forget it at the next
+   one). The state is a gate in the where instead: the newest line of the job, within a day, has a status in the bad set; it holds until a newer line says otherwise. */ -}}
+{{- /* NOTE: where the condition is a subquery over the whole table, once it is true EVERY row of the window counts, so the number in an incident is the number of log lines, not of errors. A fire is value >= 1. */ -}}
+{{- $status := "JSONExtractString(Body, 'attributes', 'krateo.audit.status')" }}
+{{- $lookSeconds := 86400 }}
 {{- $verifier := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-verifier'" (include "krateo-audit-worm.name" .) }}
+{{- $sealer := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-sealer'" (include "krateo-audit-worm.name" .) }}
+{{- $vNow := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND)" $status $verifier $lookSeconds }}
+{{- $sNow := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND)" $status $sealer $lookSeconds }}
 ---
 apiVersion: observability.krateo.io/v1alpha1
 kind: Alert
@@ -21,10 +29,10 @@ spec:
   displayName: "Audit chain failed verification"
   # the audit chain failed its integrity check, so the log may have been tampered with.
   severity: Critical
-  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') != 'ok'" $verifier | quote }}
+  where: {{ printf "%s IN ('tampered', 'unprotected', 'unsealed', 'stale')" $vNow | quote }}
   threshold: 1
   thresholdType: above
-  interval: 1h
+  interval: 15m
   description: "The audit log failed its integrity check, for example because it was tampered with or not sealed."
 ---
 apiVersion: observability.krateo.io/v1alpha1
@@ -38,9 +46,98 @@ spec:
   displayName: "Audit chain not verified this hour"
   # the chain has gone an hour unverified, which is not the same as shown broken.
   severity: High
-  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') = 'ok'" $verifier | quote }}
+  # Fires when no verifier line has come for verify.silentAfterSeconds (a gate, so it does not wait for an hour to end), and clears at the first line after that.
+  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND) > 0" $verifier (int .Values.verify.silentAfterSeconds) | quote }}
   threshold: 1
   thresholdType: below
-  interval: 1h
+  interval: 15m
   description: "The audit log has not been verified in the last hour."
+{{- if .Values.checkpoint.enabled }}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-checkpoint-invalid
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit signed head invalid, missing or contradicting the chain"
+  # the signed head does not verify, is gone, or contradicts the chain, or a signed copy of it does: the chain may have been rewritten.
+  severity: Critical
+  # The tamper-class statuses of BOTH jobs: the verifier's, and the sealer's own events (the seal pod is the first to see the signed head contradict the chain).
+  where: {{ printf "%s IN ('checkpoint_invalid', 'checkpoint_mismatch', 'checkpoint_key_changed', 'head_regression', 'head_missing', 'head_detached') OR %s IN ('head_detached', 'head_regression', 'head_missing', 'sign_refused', 'signature_invalid')" $vNow $sNow | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 15m
+  description: "The signed head of the audit log is invalid, is missing, or does not match the chain: the log may have been tampered with."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-checkpoint-key-unpinned
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit signed head made with a key that is not pinned"
+  # the head names a key version the release does not pin, usually after a key rotation: genuine (the key service vouches), not yet checkable offline.
+  severity: High
+  where: {{ printf "%s = 'checkpoint_key_unpinned'" $vNow | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 15m
+  description: "The audit signed head was made with a key version that is not in checkpoint.publicKeys, so it cannot be verified offline yet."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-signer-unavailable
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit chain not signed: the key service cannot be read"
+  # the verifier cannot read the key service (unreachable, or it refuses the verifier's token), so it cannot say what is signed. Not a sign of tampering.
+  severity: High
+  where: {{ printf "%s = 'signer_unavailable'" $vNow | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 15m
+  description: "The verifier cannot read the key service that signs the audit log (checkpoint.signer.transit), so it cannot say how far the log is signed. Restore the key service or check the verifier's role. This is not a sign of tampering."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-head-stale
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit signed head is behind the chain, or the chain was never signed"
+  # seals exist above the signed head past the lag and the grace (the signer is not keeping up), or checkpoints are on and the first head was never written.
+  severity: High
+  where: {{ printf "%s IN ('stale_head', 'anchor_overdue')" $vNow | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 15m
+  description: "The audit log is signed less far than it is sealed, or has never been signed: the seal job cannot sign (see its log), and what was sealed since is not yet attested by a signature. Not by itself a sign of tampering."
+{{- end }}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-store-unreachable
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit jobs cannot reach the audit database"
+  # the seal or the verify Job could not ask ClickHouse a question: nothing was sealed or verified. An outage, not tampering and not the key service.
+  severity: High
+  where: {{ printf "%s = 'store_unreachable' OR %s = 'store_unreachable'" $vNow $sNow | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 15m
+  description: "The audit seal or verify Job could not reach the audit database (ClickHouse), so nothing was sealed or verified. This is an outage, not a sign of tampering; the next run that can connect catches up."
 {{- end }}

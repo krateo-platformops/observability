@@ -23,6 +23,8 @@ clickhouse:
 sourceTable: krateo_audit
 wormTable: krateo_audit_worm
 sealTable: krateo_audit_seal
+# Created by this chart's seal job after it has sealed (so a missing grant never blocks sealing): the signed checkpoints.
+checkpointTable: krateo_audit_checkpoint
 
 # PINNED BY AN EXACT VERSION TAG (0.1.7). `24.8-alpine` floats: each new 24.8 build is pulled on the
 # next Job pod, unannounced. 24.8.14.39-alpine is the build `24.8-alpine` resolved to on 2026-11-11
@@ -33,6 +35,79 @@ image:
   repository: clickhouse/clickhouse-server
   tag: "24.8.14.39-alpine"
   pullPolicy: IfNotPresent
+
+# The two upstream images the checkpoint steps run (exact tags; each step runs in the image that has the tool it needs, and no step holds
+# more credentials than its job):
+#   keyService  the key service's own CLI (`bao`), for login, key read and signing. Holds the pod's service-account token and nothing else.
+#   openssl     OpenSSL, for checking every signature against the pinned public keys. Holds no credential.
+# Any image with the same commands on its PATH can be substituted.
+images:
+  keyService:
+    repository: quay.io/openbao/openbao
+    tag: "2.7.3"
+    pullPolicy: IfNotPresent
+  openssl:
+    repository: alpine/openssl
+    tag: "3.5.10"
+    pullPolicy: IfNotPresent
+
+# The in-memory volume the pod's steps hand each other files through (messages to sign, signatures, results). Nothing in it survives the pod.
+workVolume:
+  sizeLimit: 64Mi
+
+# The signed head: a signature over the newest seal (its number, window, hashes and times), made by a key that is NOT in the database and is never in
+# the cluster, so a rewrite of the database tables cannot produce a valid one. The seals are a hash chain, so it attests every seal before it. The signer is a Transit-compatible signing API at the address
+# below (an ECDSA P-256 key, created by whoever runs the key service; see the README for the exact objects and the minimal policy). Nothing is ever
+# signed locally. Off by default; turning it on needs the address, the key and both roles (the render says which is missing). With the key service not
+# reachable the seal still happens, the head is signed later, and the verifier (which reads the key service itself) reports it.
+checkpoint:
+  # Off by default: the chart seals and verifies the chain as it always did, no key service is referenced, no checkpoint Alert exists, every Job is green,
+  # and the status line says `checkpoints=off`. ON needs the key service's address, the key, both roles; a render without them fails with the key named.
+  enabled: false
+  # Seals newer than the signed head are pending until their window ended this long (plus seal.lagSeconds) ago; after that the head is stale_head (High, not tamper), and a
+  # chain that has never been anchored is anchor_overdue.
+  graceSeconds: 3600
+  signer:
+    source: transit
+    # Seconds a call to the key service may take.
+    timeoutSeconds: 10
+    transit:
+      # https://host[:port] of the key service. Required when checkpoint.enabled.
+      address: ""
+      # The Transit secrets engine mount, and the name of the key in it (type ecdsa-p256, not exportable).
+      mountPath: transit
+      keyName: ""
+      # Sent as X-Vault-Namespace when the service uses namespaces.
+      namespace: ""
+      # The SIGNED HEAD: ONE record in the key service's versioned key-value engine (version 2): the signed message of the newest seal that was signed, its
+      # signature, its number and hash. It is written in one check-and-set write, after the signature was checked against the pinned key, and it is all the signer
+      # remembers: what is signed is decided from it, never from the database. Use a path of its own per install: two installs on one path would fight over it.
+      head:
+        mountPath: secret
+        path: audit-worm/head
+      auth:
+        # The Kubernetes auth method's mount; the role the seal job logs in as; the role the verifier logs in as (REQUIRED when enabled: the verifier
+        # reads the signed head and the public keys itself); the audience of the projected service-account token (REQUIRED when enabled: the render fails without it).
+        mountPath: kubernetes
+        sealRole: ""
+        verifyRole: ""
+        audience: ""
+      tls:
+        # A ConfigMap holding the CA bundle that signed the service's certificate (public), and the key in it.
+        caConfigMapName: ""
+        caKey: ca.crt
+        serverName: ""
+  # The trusted public keys, copied here by the operator (never read from the database or from the service when verifying): one entry
+  # per key version a checkpoint may name. Keep every old one: the key service can trim old versions away. Each entry is
+  # {keyId: "<keyName>.v<N>", pem: "<PEM public key>", validUntil: "<RFC 3339 time, optional>"}: a checkpoint signed with that key
+  # after validUntil is invalid.
+  publicKeys: []
+
+# Declared labels, shown on the status line as given (never verified).
+status:
+  labels:
+    database: ""
+    keyService: ""
 
 # Sealing: seal rows whose ingestion time is older than lagSeconds (a watermark
 # that lets late/retried/post-outage rows settle before their window is sealed).
@@ -52,6 +127,8 @@ verify:
   # Flag the chain stale if the newest seal is older than this (a stopped or
   # erroring sealer leaves rows unsealed — invisible without this check).
   staleAfterSeconds: 5400
+  # The Alert for a verifier that has gone quiet fires when no line has come for this long (the verifier runs hourly, so keep it above the schedule's gap).
+  silentAfterSeconds: 5400
   # ClickHouse user audit_verifier (krateo-observability 0.1.42 and later): reads the three audit tables.
   credentialsSecret: clickhouse-audit-verifier-credentials
 
@@ -63,7 +140,7 @@ alerts:
 # A failed seal/verify run should surface as the workload being unhealthy, so the
 # reconciler (installer pin) reports it — not vanish silently.
 concurrencyPolicy: Forbid
-activeDeadlineSeconds: 120
+activeDeadlineSeconds: 300
 successfulJobsHistoryLimit: 1
 failedJobsHistoryLimit: 3
 
@@ -76,13 +153,20 @@ resources:
     memory: 64Mi
 
 # Hardened by default (mirrors the budget-evaluator pattern).
+# Every container of every Job (the seal and verify pods, the export and its verifier) takes these: the runtime's default seccomp profile, and a user and a
+# group above 10000, so a scanner that wants either finds both.
 podSecurityContext:
   runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
 containerSecurityContext:
   readOnlyRootFilesystem: true
   runAsNonRoot: true
   runAsUser: 65534
+  runAsGroup: 65534
   allowPrivilegeEscalation: false
+  seccompProfile:
+    type: RuntimeDefault
   capabilities:
     drop: [ALL]
 
@@ -202,7 +286,8 @@ export:
   alerting:
     maxAgeSeconds: 129600
     logRetentionSeconds: 604800
-    failedWindow: 1d
+    # How long a failed state is still reported when no healthy line has followed. The Alerts themselves are evaluated every 15 minutes; this is a look-back, not an interval, and it must be LONGER than the distance between two runs of the job (daily: 2d; the chart refuses 1d or less with a daily schedule).
+    failedWindow: 2d
   # Egress of the Job pod: DNS, ClickHouse, the object store, nothing else. With a CNI that does not enforce NetworkPolicy this is documentation only.
   networkPolicy:
     enabled: true
@@ -211,6 +296,28 @@ export:
     clickhousePeers: []
     # Where the object store is, as {cidr, ports}.
     egress: []
+  # The signature of the export. OFF by default: the export is then written and locked exactly as before, the run line says `signing=disabled`, and NOTES says the
+  # days are UNSIGNED. On, each day's manifest is signed by a SECOND key held in the key service named by checkpoint.signer.transit (the same address, auth mount,
+  # audience, namespace and CA; the key, the role and the pinned public keys are this block's own), so that an auditor with the pinned public key and the bucket
+  # alone can tell which manifest is genuine, without the database. The signature is its own object, manifest.<sha256 of the manifest>.<sha256 of the signature, 16 hex>.sig,
+  # written beside the day with the day's lock. The key service being down never blocks an export: the day is written unsigned, the run line says so, and a
+  # later run signs it (the regenerated manifest must hash as the database recorded it) as one more object, which a locked day allows. No key is ever in the cluster
+  # or in a value: only names and public keys.
+  signing:
+    enabled: false
+    # The name of the key (ecdsa-p256, not exportable) in the same Transit engine, and the role the export pod logs in as. NOT the key that signs the heads: a key that
+    # signs both could be made to sign a forged head by whoever can ask it to sign.
+    keyName: ""
+    role: ""
+    # An optional label every signed message carries (the auditor's script compares it); the chain's own origin (the hash of seal 1) is always carried.
+    installationId: ""
+    # How far back a later run looks for an unsigned day to sign, in days, and how long a day may stay unsigned before the Alert fires, in seconds.
+    backfillDays: 14
+    alertAfterSeconds: 14400
+    # Seconds the export waits for the key service on each signature, and a run's wait for it to be usable at all.
+    timeoutSeconds: 30
+    # The pinned public keys of the manifest key, as checkpoint.publicKeys: {keyId: "<keyName>.v<N>", pem: "<PEM>", validUntil: "<RFC 3339, optional>"}.
+    publicKeys: []
   # A day of rows is written in parts, a part at a time, so the volume is bounded by the parts and not by the day. Disk, not memory.
   workVolumeSizeLimit: 2Gi
   activeDeadlineSeconds: 14400

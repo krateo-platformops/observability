@@ -7,9 +7,9 @@ Tamper-evidence for the audit trail is now active:
   - verify every {{ .Values.verify.schedule }} (stale after {{ .Values.verify.staleAfterSeconds }}s)
 
 The verifier emits one OTel-shaped JSON line per run to stdout
-(event.name=krateo.audit.integrity, krateo.audit.status=ok|tampered|unprotected|unsealed|stale).
+(event.name=krateo.audit.integrity, krateo.audit.status=ok|tampered|unprotected|unsealed|stale, and the signed-head statuses).
 {{- if .Values.alerts.enabled }}
-Two Alerts watch it: a status other than ok, and an hour with no ok line.
+{{ if .Values.checkpoint.enabled }}Seven{{ else }}Three{{ end }} Alerts watch it: a damaged chain, an hour with no verifier line, the audit database unreachable{{ if .Values.checkpoint.enabled }}, and the signed head (tamper-class problems; a key that is not pinned; a key service the verifier cannot read; a head that is behind the chain){{ end }}.
 {{- else }}
 alerts.enabled is false, so nothing watches this line. A verifier that stops will be silent.
 {{- end }}
@@ -18,6 +18,23 @@ Note: the seal CronJob creates the WORM objects on its first run (no Helm hook).
 Rows written to {{ .Values.sourceTable }} before that run are not sealed.
 {{- if .Values.export.enabled }}
 
-Daily export: {{ .Values.export.schedule }} to bucket {{ .Values.export.s3.bucket }} under {{ .Values.export.s3.prefix }}/ ({{ if .Values.export.lock.enabled }}locked {{ .Values.export.lock.mode }} for {{ .Values.export.lock.days }} days after each day's end{{ else }}unlocked: the objects are written once, with no retention{{ end }}).
+Daily export: {{ .Values.export.schedule }} to bucket {{ .Values.export.s3.bucket }} under {{ .Values.export.s3.prefix }}/ ({{ if .Values.export.lock.enabled }}locked {{ .Values.export.lock.mode }} for {{ .Values.export.lock.retentionDays }} days after each day's end{{ else }}unlocked: the objects are written once, with no retention{{ end }}).
 The auditors' verifier is in the ConfigMap {{ include "krateo-audit-worm.fullname" . }}-export-scripts (key audit-verify-day.sh).
+{{- if .Values.export.signing.enabled }}
+Each day's manifest is SIGNED by the key {{ .Values.export.signing.keyName }} (the key service at {{ .Values.checkpoint.signer.transit.address }}, role {{ .Values.export.signing.role }}): manifest.<sha256>.<signature sha256>.sig beside the day. An auditor needs the bucket and the pinned public key (audit-verify-day.sh --manifest-pubkey).
+A day exported while the key service was down is signed by a later run; the Alert export-unsigned fires when one stays unsigned for {{ .Values.export.signing.alertAfterSeconds }} seconds. The key service's egress must be allowed in export.networkPolicy.egress.
+{{- else }}
+The export is NOT SIGNED (export.signing.enabled is false, the default): its manifests prove nothing to an auditor who has only the bucket; they match the database's record or they do not. The run line says signing=disabled.
+{{- end }}
+{{- end }}
+{{- if .Values.checkpoint.enabled }}
+
+The signed head is ON: the newest seal is signed by the key {{ .Values.checkpoint.signer.transit.keyName }} in the key service at {{ .Values.checkpoint.signer.transit.address }}.
+The head (what was last signed) is the record {{ .Values.checkpoint.signer.transit.head.mountPath }}/{{ .Values.checkpoint.signer.transit.head.path }} there; the verifier reads it as role {{ .Values.checkpoint.signer.transit.auth.verifyRole }}. A head that is lost is restored by hand (README, Recovery of a lost head).
+{{- if not .Values.checkpoint.publicKeys }}
+  checkpoint.publicKeys is empty: the head is written but reported checkpoint_key_unpinned until its key version's public key is pinned there.
+{{- end }}
+{{- else }}
+
+checkpoint.enabled is false (the default): the chain is NOT signed. Set checkpoint.signer.transit (address, keyName, auth.sealRole, auth.verifyRole) and checkpoint.enabled to sign it.
 {{- end }}

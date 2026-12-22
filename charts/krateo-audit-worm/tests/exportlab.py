@@ -5,6 +5,7 @@ the CronJob's own security context). Nothing here is a test by itself: export-fl
 Everything is throwaway: keys are generated at run time and never printed, buckets live in a tmpfs, and any retention a test sets is ONE
 day. Needs docker, helm, PyYAML (and bash 4, jq and gzip for the auditors' script).
 """
+import base64
 import copy
 import datetime
 import hashlib
@@ -31,9 +32,56 @@ USERS = OBS["settings"]["extraUsersConfig"]["users"]
 SERVER = "clickhouse/clickhouse-server:" + OBS["containerTemplate"]["image"]["tag"]
 CLIENT = f"{VALUES['image']['repository']}:{VALUES['image']['tag']}"
 S3CLI = f"{VALUES['export']['image']['repository']}:{VALUES['export']['image']['tag']}"
+BAO_IMAGE = "{repository}:{tag}".format(**VALUES["images"]["keyService"])
+SSL_IMAGE = "{repository}:{tag}".format(**VALUES["images"]["openssl"])
+AUD = "audit-test"
+MKEY, HKEY = "audit-manifest", "audit-checkpoint"
 # MinIO upstream no longer publishes images to Docker Hub or quay.io; this is the same server, built by Chainguard (the digest krateo-store-backup's tests use).
 MINIO = "cgr.dev/chainguard/minio@sha256:c20251e189233dc49ed79646784d8ffa01ce5571f9a77754d2a53af0447ab904"
 MC = "cgr.dev/chainguard/minio-client@sha256:42e12600bb3c827e81f6d65edd19d1f627f781963c614061b8b00d4453b02a86"
+# The manifest digest of each tag the chart has used for the AWS CLI image, the same on public.ecr.aws and on Docker Hub (taken from krateo-store-backup's tests, which check it
+# against the registry). A new tag in values.yaml needs its line here, or a run that has to use the mirror stops.
+S3CLI_DIGESTS = {"2.44.2": "sha256:8e55a5c3781f1955396e0192a05385a2f654796a17f77dee5180ea34a7dac315"}
+
+
+def pull_images(images, attempts=6):
+    """Every image of a scenario, pulled ONCE, before anything else, with a limited retry. A refusal stops the run here, naming the image and the registry's own words,
+    not in the middle of a test. An image already present is not pulled. The AWS CLI image is the one with a second source: ONLY for a data-limit refusal the same image is
+    pulled from its Docker Hub mirror and tagged with the chart's name, after both manifests are shown to have the same digest.
+    Which registries limit anonymous pulls, and which images have no second source: public.ecr.aws (the AWS CLI: mirror above); Docker Hub (the ClickHouse server and
+    client image, which is one repository, and the OpenSSL image: no second source); quay.io (the key service image) and cgr.dev (MinIO, mc: pinned by digest): none known."""
+    for img in images:
+        if subprocess.run(["docker", "image", "inspect", img], capture_output=True).returncode == 0:
+            continue
+        err = ""
+        for attempt in range(attempts):
+            r = subprocess.run(["docker", "pull", "-q", img], capture_output=True, text=True)
+            if r.returncode == 0:
+                break
+            err = (r.stderr or "") + (r.stdout or "")
+            if "data limit exceeded" in err.lower() and img == S3CLI:
+                break
+            time.sleep(10 * (attempt + 1))
+        else:
+            raise RuntimeError(f"could not pull {img} in {attempts} tries: {err[-400:]}")
+        if r.returncode == 0:
+            continue
+        if img != S3CLI:
+            raise RuntimeError(f"pulling {img} failed: {err[-400:]}")
+        tag = img.rsplit(":", 1)[1]
+        mirror = "docker.io/amazon/aws-cli:" + tag
+
+        def digest(ref):
+            out = subprocess.run(["docker", "buildx", "imagetools", "inspect", ref, "--format", "{{.Manifest.Digest}}"], capture_output=True, text=True)
+            return out.stdout.strip() if out.returncode == 0 else None
+        d_chart, d_mirror = digest(img) or S3CLI_DIGESTS.get(tag), digest(mirror)
+        print(f"INFO  {img} refused for a data limit; digests: chart image {d_chart}, mirror {d_mirror}", flush=True)
+        if not d_chart or d_chart != d_mirror:
+            raise RuntimeError(f"cannot use the mirror: its digest ({d_mirror}) is not the chart image's ({d_chart})")
+        sh("docker", "pull", "--quiet", mirror)
+        sh("docker", "tag", mirror, img)
+
+
 NS = 1_000_000_000
 DAY_NS = 86400 * NS
 H = 3600 * NS
@@ -111,11 +159,14 @@ class Result:
 
 
 class Lab:
-    def __init__(self, tz="UTC"):
+    def __init__(self, tz="UTC", dash=False):
         tag = uuid.uuid4().hex[:8]
+        self.dash = dash  # the store's root secret and the two database passwords start with "-", as a generated one may
         self.net, self.srv, self.s3 = f"ax-{tag}", f"ax-ch-{tag}", f"ax-s3-{tag}"
-        self.root_key, self.root_secret = "r" + secrets.token_hex(6), secrets.token_urlsafe(24)
+        self.root_key, self.root_secret = "r" + secrets.token_hex(6), "s" + secrets.token_urlsafe(24)  # a fixed first character: one in 64 of the bare value starts with "-", which `mc alias set` takes for an option
         self.admin_pw, self.exporter_pw, self.verifier_pw = secrets.token_hex(12), secrets.token_hex(12), secrets.token_hex(12)
+        if dash:  # the store's root secret (the key the export and its verifier are given unless a scenario makes a user) and the two database passwords
+            self.exporter_pw, self.verifier_pw, self.root_secret = "-" + self.exporter_pw, "-" + self.verifier_pw, "-" + self.root_secret
         self.tz = tz
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="ax-lab-"))
         self.tmp.chmod(0o755)
@@ -124,16 +175,13 @@ class Lab:
         self.endpoint = f"http://{self.s3}:9000"
         self.runs = 0
         self.mutate = {}
+        self.bao_name = None
         self.write_key, self.write_secret = self.root_key, self.root_secret  # the key the export's store container is given
         self.read_key, self.read_secret = self.root_key, self.root_secret  # the key the verifier's store container is given
 
     # -- lifecycle ------------------------------------------------------------------------------------------------------------
-    def start(self):
-        for img in (S3CLI, CLIENT, SERVER, MINIO, MC):  # public registries limit anonymous pulls: try again a few times
-            for attempt in range(8):
-                if subprocess.run(["docker", "pull", "-q", img], capture_output=True).returncode == 0:
-                    break
-                time.sleep(15 * (attempt + 1))
+    def start(self, keyservice=False):
+        pull_images([S3CLI, CLIENT, SERVER, MINIO, MC, *([BAO_IMAGE, SSL_IMAGE] if keyservice else [])])
         sh("docker", "network", "create", self.net)
         self.created.append(("network", self.net))
         sh("docker", "run", "-d", "--name", self.s3, "--network", self.net, "-p", "127.0.0.1::9000", "--tmpfs", "/data",
@@ -154,17 +202,99 @@ class Lab:
             if self.ch("SELECT 1", check=False) == "1":
                 break
             time.sleep(1)
+        else:
+            raise RuntimeError("the ClickHouse server did not answer SELECT 1 in 120 s: " + sh("docker", "logs", "--tail", "20", self.srv, check=False).stderr[-400:])
         # the audit tables, as the chart's own schema.sql defines them (and the source table the collector would have made)
         docs = self.render({})
         schema = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-scripts") and "schema.sql" in d["data"])["data"]["schema.sql"]
         self.ch("CREATE TABLE krateo_audit (Timestamp DateTime64(9), TraceId String, SpanId String, SeverityText LowCardinality(String),"
                 " ServiceName LowCardinality(String), Body String, ResourceAttributes Map(LowCardinality(String), String),"
                 " LogAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY Timestamp")
-        r = sh("docker", "exec", "-i", self.srv, "clickhouse-client", "--user", "admin", "--password", self.admin_pw, "--multiquery", input=schema, check=False)
+        r = sh("docker", "exec", "-i", self.srv, "clickhouse-client", "--user", "admin", f"--password={self.admin_pw}", "--multiquery", input=schema, check=False)
         if r.returncode != 0:
             raise RuntimeError("schema.sql: " + r.stderr[-400:])
         m = re.search(r"SHA256\((concat\(.*?\))\)\)\) AS row_hash", schema, re.S)
         self.preimage = re.sub(r"\s+", " ", m.group(1))
+
+    # -- the key service (a real OpenBao dev server) -------------------------------------------------------------------------------
+    def bao(self, *args, token=None, inp=None, check=True):
+        r = sh("docker", "exec", "-i", "-e", "BAO_ADDR=http://127.0.0.1:8200", "-e", f"BAO_TOKEN={token or self.bao_root}", self.bao_name, "bao", *args, input=inp, check=check)
+        return r.stdout.strip()
+
+    def start_keyservice(self):
+        """A Transit engine with the manifest key and the head key (both ecdsa-p256, not exportable), the export role's policy (sign with the manifest key, read it, nothing
+        else), and the login method at the Kubernetes path: the JWT method with a throwaway RSA key, because a Kubernetes login needs a real API server (tests/e2e-kind.sh proves
+        that one on kind). The token file the pod mounts is written by set_token()."""
+        if self.bao_name:
+            return
+        pull_images([BAO_IMAGE, SSL_IMAGE])  # already there when the scenario was started with keyservice=True
+        tag = uuid.uuid4().hex[:6]
+        self.bao_name, self.bao_root = f"ax-bao-{tag}", "root-" + secrets.token_hex(8)
+        sh("docker", "run", "-d", "--name", self.bao_name, "--network", self.net, "--cap-add", "IPC_LOCK", "-e", f"BAO_DEV_ROOT_TOKEN_ID={self.bao_root}",
+           "-e", "BAO_DEV_LISTEN_ADDRESS=0.0.0.0:8200", BAO_IMAGE, "server", "-dev")
+        self.created.append(("container", self.bao_name))
+        for _ in range(90):
+            if subprocess.run(["docker", "exec", "-e", "BAO_ADDR=http://127.0.0.1:8200", self.bao_name, "bao", "status"], capture_output=True).returncode == 0:
+                break
+            time.sleep(1)
+        self.bao("secrets", "enable", "-path=transit", "transit")
+        for k in (MKEY, HKEY):
+            self.bao("write", "-f", f"transit/keys/{k}", "type=ecdsa-p256", "exportable=false", "allow_plaintext_backup=false")
+        self.bao("policy", "write", "export-sign", "-", inp=f'path "transit/sign/{MKEY}" {{ capabilities = ["update"] }}\npath "transit/sign/{MKEY}/*" {{ capabilities = ["update"] }}\n'
+                                                           f'path "transit/keys/{MKEY}" {{ capabilities = ["read"] }}\n')
+        # a policy that may read the key and not sign: the role the pod would have if the operator forgot the sign path
+        self.bao("policy", "write", "export-nosign", "-", inp=f'path "transit/keys/{MKEY}" {{ capabilities = ["read"] }}\n')
+        pub = self.tmp / "pub"
+        pub.mkdir(exist_ok=True)
+        pub.chmod(0o777)
+        sh("docker", "run", "--rm", "-v", f"{pub}:/pub", "--user", f"{os.getuid()}:{os.getgid()}", SSL_IMAGE, "genrsa", "-out", "/pub/jwt.key", "2048")
+        sh("docker", "run", "--rm", "-v", f"{pub}:/pub", "--user", f"{os.getuid()}:{os.getgid()}", SSL_IMAGE, "rsa", "-in", "/pub/jwt.key", "-pubout", "-out", "/pub/jwt.pub")
+        self.bao("auth", "enable", "-path=kubernetes", "jwt")
+        self.bao("write", "auth/kubernetes/config", "jwt_validation_pubkeys=-", inp=(pub / "jwt.pub").read_text())
+        for role, sub, pol in (("export-role", "sa-export", "export-sign"), ("nosign-role", "sa-nosign", "export-nosign")):
+            self.bao("write", f"auth/kubernetes/role/{role}", "role_type=jwt", f"bound_audiences={AUD}", "user_claim=sub", f"bound_subject={sub}", f"token_policies={pol}", "token_ttl=5m")
+        (self.tmp / "tok").mkdir(exist_ok=True)
+        (self.tmp / "tok").chmod(0o755)
+        self.set_token()
+
+    def make_jwt(self, sub="sa-export", aud=AUD, exp_in=3000):
+        def b64u(b):
+            return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+        head = b64u(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
+        body = b64u(json.dumps({"aud": aud, "sub": sub, "iss": "audit-test", "exp": int(time.time()) + exp_in, "iat": int(time.time())}).encode())
+        pub = self.tmp / "pub"
+        (pub / "signing_input").write_text(f"{head}.{body}")
+        sh("docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{pub}:/pub", SSL_IMAGE, "dgst", "-sha256", "-sign", "/pub/jwt.key", "-out", "/pub/jwt.sig", "/pub/signing_input")
+        return f"{head}.{body}." + b64u((pub / "jwt.sig").read_bytes())
+
+    def set_token(self, **kw):
+        (self.tmp / "tok" / "token").write_text(self.make_jwt(**kw))  # no newline: that is how the projected token file is
+
+    def key_pem(self, key, version=1):
+        out = self.bao("read", "-format=json", f"transit/export/public-key/{key}/{version}")
+        return json.loads(out)["data"]["keys"][str(version)]
+
+    def bao_sign(self, key, message: bytes):
+        """What the sealer's key service would sign for a head: used by the tests to make heads (the root token stands in for the seal role)."""
+        enc = base64.b64encode(message).decode()
+        return self.bao("write", "-field=signature", f"transit/sign/{key}/sha2-256", f"input={enc}", "marshaling_algorithm=asn1")
+
+    def bao_offline(self):
+        """Cut the key service off the network (state kept: a dev server loses its keys when restarted), and bring it back."""
+        sh("docker", "network", "disconnect", self.net, self.bao_name)
+
+    def bao_online(self):
+        sh("docker", "network", "connect", "--alias", self.bao_name, self.net, self.bao_name)
+
+    def signing(self, **extra):
+        """The values of a signed export: the key service's connection (the chart's checkpoint.signer.transit), the manifest key and its pin, and the head pin."""
+        pem = self.key_pem(MKEY)
+        sig = {"enabled": True, "keyName": MKEY, "role": "export-role", "installationId": "lab", "publicKeys": [{"keyId": f"{MKEY}.v1", "pem": pem}], "timeoutSeconds": 20}
+        sig.update(extra)
+        return {"checkpoint": {"enabled": True, "graceSeconds": 3600,
+                               "signer": {"transit": {"address": f"http://{self.bao_name}:8200", "keyName": HKEY, "auth": {"sealRole": "seal-role", "verifyRole": "verify-role", "audience": AUD}}},
+                               "publicKeys": [{"keyId": f"{HKEY}.v1", "pem": self.key_pem(HKEY)}]},
+                "export": {"signing": sig}}
 
     def wait_store(self):
         for _ in range(120):
@@ -189,7 +319,7 @@ class Lab:
     # -- ClickHouse -----------------------------------------------------------------------------------------------------------
     def ch(self, q, user="admin", pw=None, check=True):
         pw = pw or {"admin": self.admin_pw, "audit_exporter": self.exporter_pw, "audit_export_verifier": self.verifier_pw}[user]
-        r = sh("docker", "exec", self.srv, "clickhouse-client", "--user", user, "--password", pw, "-q", q, check=False)
+        r = sh("docker", "exec", self.srv, "clickhouse-client", "--user", user, f"--password={pw}", "-q", q, check=False)
         if r.returncode != 0:
             if check:
                 raise RuntimeError(f"clickhouse: {r.stderr[-500:]}")
@@ -453,14 +583,14 @@ class Lab:
         out = sh("helm", "template", "t", str(CHART), "-f", str(vf)).stdout
         return [d for d in yaml.safe_load_all(out) if d]
 
-    def values(self, bucket, prefix, **export):
+    def values(self, bucket, prefix, top=None, **export):
         base = {"export": {"enabled": True, "graceSeconds": 0, "maxDaysPerRun": 50, "recheckDays": 3,
                            "s3": {"endpoint": self.endpoint, "bucket": bucket, "prefix": prefix},
                            "credentials": {"existingSecret": {"name": "s3keys"}},
                            "networkPolicy": {"enabled": False}, "alerting": {"maxAgeSeconds": 3600, "logRetentionSeconds": 7200}},
                 "clickhouse": {"host": self.srv}}
         base["export"] = deep_merge(base["export"], export)
-        return base
+        return deep_merge(base, top) if top else base
 
     def export_script(self, name, body):
         """A mutation hook: a function from script text to script text, applied to that script of the rendered ConfigMap."""
@@ -485,6 +615,16 @@ class Lab:
             sh("docker", "run", "--rm", "-v", f"{self.tmp}:/host", "--entrypoint", "rm", CLIENT, "-rf", f"/host/{work}")
         wd.mkdir()
         wd.chmod(0o777)
+        # the pinned manifest keys, as the pod mounts them (the chart's own ConfigMap)
+        kd = self.tmp / f"keys-{work}"
+        shutil.rmtree(kd, ignore_errors=True)
+        kd.mkdir()
+        kd.chmod(0o755)
+        for d in docs:
+            if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-export-keys"):
+                for n, body in d["data"].items():
+                    (kd / n).write_text(body)
+                    (kd / n).chmod(0o644)
         pod = cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]
         secrets_by = {("clickhouse-audit-exporter-credentials", "username"): "audit_exporter",
                       ("clickhouse-audit-exporter-credentials", "password"): user_pw or self.exporter_pw,
@@ -498,7 +638,7 @@ class Lab:
             name = (container_names or {}).get(c["name"]) or f"ax-{c['name']}-{uuid.uuid4().hex[:6]}"
             names[c["name"]] = name
             lines = []
-            for e in c["env"]:
+            for e in c.get("env", []):
                 v = e["value"] if "value" in e else secrets_by[(e["valueFrom"]["secretKeyRef"]["name"], e["valueFrom"]["secretKeyRef"]["key"])]
                 lines.append(f"{e['name']}={v}")
             for k, v in (env_patch or {}).items():
@@ -506,8 +646,13 @@ class Lab:
             envf = self.tmp / f"{work}-{c['name']}.env"
             envf.write_text("\n".join(lines) + "\n")
             envf.chmod(0o600)
-            cmd = ["docker", "run", "--name", name, "--network", self.net, "--env-file", str(envf), "-v", f"{sd}:/scripts:ro", "-v", f"{wd}:/work",
-                   "--user", "65534:65534", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
+            cmd = ["docker", "run", "--name", name, "--network", self.net, "--env-file", str(envf), "-v", f"{sd}:/scripts:ro", "-v", f"{wd}:/work"]
+            for vm in c.get("volumeMounts", []):  # what the pod mounts besides the scripts and the work volume: the pinned keys, the service-account token
+                if vm["name"] == "keys":
+                    cmd += ["-v", f"{kd}:{vm['mountPath']}:ro"]
+                elif vm["name"] == "token":
+                    cmd += ["-v", f"{self.tmp}/tok:{vm['mountPath']}:ro"]
+            cmd += ["--user", "65534:65534", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
             if memory:
                 cmd += ["--memory", memory, "--memory-swap", memory]
             cmd += ["--entrypoint", c["command"][0], c["image"], *c["command"][1:]]

@@ -1,12 +1,29 @@
+{{- /*
+  The seal pod. With checkpoints on it runs, in order, each step in the image that has the tool it needs and holding only the credentials its job needs;
+  they hand each other files through the in-memory volume `work`:
+    keyinfo         key service CLI   service-account token   login, preflight, read the key and the signed head
+    seal            ClickHouse client sealer credentials       seal.sh, then decides whether the newest seal is to be signed and builds the one message
+    sign            key service CLI   service-account token   sign it
+    check           OpenSSL           nothing                  check the signature against the pinned public key
+    put             key service CLI   service-account token   write the signed head: ONE check-and-set write that already holds the checked signature
+    copy            ClickHouse client sealer credentials       keep a copy of the head in the database
+    finish          ClickHouse client sealer credentials       the pod's exit (the main container)
+  A step that talks to the key service never fails the pod; it records why in work/<step>.status and a failed step stops the later ones. With
+  checkpoints off the pod is the single seal container it always was.
+*/ -}}
+{{- $name := include "krateo-audit-worm.fullname" . }}
+{{- $image := printf "%s:%s" .Values.image.repository .Values.image.tag }}
+{{- $cp := .Values.checkpoint.enabled }}
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: {{ include "krateo-audit-worm.fullname" . }}-seal
+  name: {{ $name }}-seal
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "krateo-audit-worm.labels" . | nindent 4 }}
 spec:
   schedule: {{ .Values.seal.schedule | quote }}
+  suspend: false
   concurrencyPolicy: {{ .Values.concurrencyPolicy }}
   successfulJobsHistoryLimit: {{ .Values.successfulJobsHistoryLimit }}
   failedJobsHistoryLimit: {{ .Values.failedJobsHistoryLimit }}
@@ -16,23 +33,171 @@ spec:
       activeDeadlineSeconds: {{ .Values.activeDeadlineSeconds }}
       template:
         metadata:
+          # The collector names the service from the pod's labels, and app.kubernetes.io/instance (the release name, which under an operator can carry a suffix) comes before
+          # app.kubernetes.io/name; an annotation comes after the labels and wins. The Alerts below select on this name.
+          annotations:
+            resource.opentelemetry.io/service.name: {{ include "krateo-audit-worm.name" . | quote }}
           labels:
-            app: {{ include "krateo-audit-worm.fullname" . }}-seal
+            app: {{ $name }}-seal
             {{- include "krateo-audit-worm.labels" . | nindent 12 }}
         spec:
           restartPolicy: Never
+          {{- if $cp }}
+          serviceAccountName: {{ $name }}-seal
+          automountServiceAccountToken: false
+          {{- end }}
           {{- with .Values.podSecurityContext }}
           securityContext:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          containers:
+          {{- if $cp }}
+          initContainers:
+            - name: keyinfo
+              image: "{{ .Values.images.keyService.repository }}:{{ .Values.images.keyService.tag }}"
+              imagePullPolicy: {{ .Values.images.keyService.pullPolicy }}
+              command: [sh, /scripts/keyinfo.sh]
+              env:
+                {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
+                {{- include "krateo-audit-worm.baoEnv" (dict "root" . "role" .Values.checkpoint.signer.transit.auth.sealRole) | nindent 16 }}
+              volumeMounts:
+                {{- include "krateo-audit-worm.baoMounts" . | nindent 16 }}
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
             - name: seal
-              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+              image: {{ $image | quote }}
               imagePullPolicy: {{ .Values.image.pullPolicy }}
               command: [sh, /scripts/seal.sh]
               env:
                 - name: LAG_SECONDS
                   value: {{ .Values.seal.lagSeconds | quote }}
+                {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
+                {{- include "krateo-audit-worm.chEnv" (dict "root" . "secret" .Values.seal.credentialsSecret) | nindent 16 }}
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: work
+                  mountPath: /work
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+            - name: sign
+              image: "{{ .Values.images.keyService.repository }}:{{ .Values.images.keyService.tag }}"
+              imagePullPolicy: {{ .Values.images.keyService.pullPolicy }}
+              command: [sh, /scripts/sign.sh]
+              env:
+                {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
+                {{- include "krateo-audit-worm.baoEnv" (dict "root" . "role" .Values.checkpoint.signer.transit.auth.sealRole) | nindent 16 }}
+              volumeMounts:
+                {{- include "krateo-audit-worm.baoMounts" . | nindent 16 }}
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+            - name: check
+              image: "{{ .Values.images.openssl.repository }}:{{ .Values.images.openssl.tag }}"
+              imagePullPolicy: {{ .Values.images.openssl.pullPolicy }}
+              command: [sh, /scripts/check.sh]
+              env:
+                {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: work
+                  mountPath: /work
+                - name: keys
+                  mountPath: /keys
+                  readOnly: true
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+            - name: put
+              image: "{{ .Values.images.keyService.repository }}:{{ .Values.images.keyService.tag }}"
+              imagePullPolicy: {{ .Values.images.keyService.pullPolicy }}
+              command: [sh, /scripts/put.sh]
+              env:
+                {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
+                {{- include "krateo-audit-worm.baoEnv" (dict "root" . "role" .Values.checkpoint.signer.transit.auth.sealRole) | nindent 16 }}
+              volumeMounts:
+                {{- include "krateo-audit-worm.baoMounts" . | nindent 16 }}
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+            - name: copy
+              image: {{ $image | quote }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: [sh, /scripts/copy.sh]
+              env:
+                {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
+                {{- include "krateo-audit-worm.chEnv" (dict "root" . "secret" .Values.seal.credentialsSecret) | nindent 16 }}
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: work
+                  mountPath: /work
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+          containers:
+            - name: finish
+              image: {{ $image | quote }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: [sh, /scripts/finish.sh]
+              env:
+                {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
+                {{- include "krateo-audit-worm.chEnv" (dict "root" . "secret" .Values.seal.credentialsSecret) | nindent 16 }}
+                {{- with .Values.status.labels.keyService }}
+                - name: LABEL_KEY_SERVICE
+                  value: {{ . | quote }}
+                {{- end }}
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: work
+                  mountPath: /work
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+          volumes:
+            - name: scripts
+              configMap:
+                name: {{ $name }}-scripts
+                defaultMode: 0555
+            {{- include "krateo-audit-worm.cpVolumes" (dict "root" . "token" true) | nindent 12 }}
+          {{- else }}
+          containers:
+            - name: seal
+              image: {{ $image | quote }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: [sh, /scripts/seal.sh]
+              env:
+                - name: LAG_SECONDS
+                  value: {{ .Values.seal.lagSeconds | quote }}
+                {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
                 {{- include "krateo-audit-worm.chEnv" (dict "root" . "secret" .Values.seal.credentialsSecret) | nindent 16 }}
               volumeMounts:
                 - name: scripts
@@ -47,5 +212,6 @@ spec:
           volumes:
             - name: scripts
               configMap:
-                name: {{ include "krateo-audit-worm.fullname" . }}-scripts
+                name: {{ $name }}-scripts
                 defaultMode: 0555
+          {{- end }}

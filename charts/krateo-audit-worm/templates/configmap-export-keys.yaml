@@ -1,0 +1,24 @@
+{{- if and .Values.export.enabled .Values.export.signing.enabled }}
+{{- /*
+  The pinned public keys of the manifest key, as the release declares them: one <keyId>.pem per entry, and validity.tsv with the epoch second after
+  which a key signs nothing valid. The check step trusts these and nothing else: not the database, and not the key service.
+*/ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-export-keys
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+data:
+  validity.tsv: |
+    {{- range .Values.export.signing.publicKeys }}
+    {{- if .validUntil }}
+    {{ .keyId }}	{{ (toDate "2006-01-02T15:04:05Z07:00" .validUntil).Unix }}
+    {{- end }}
+    {{- end }}
+  {{- range .Values.export.signing.publicKeys }}
+  {{ .keyId }}.pem: |
+    {{- .pem | trim | nindent 4 }}
+  {{- end }}
+{{- end }}

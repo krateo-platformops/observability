@@ -6,6 +6,9 @@
     ship    (AWS CLI image)            holds the store's writer key and no database login
   produce decides what is due, recomputes the chain from the rows it writes, and asks ship, task by task, to write, lock and read back.
   Its own CronJob and its own Job: sealing and verifying never wait for the store.
+  With export.signing.enabled two more containers join, and the three kinds of credential stay apart:
+    sign     (key service image)  holds the pod's service-account token, the projected one, and no database login and no store key
+    check    (OpenSSL image)      holds nothing: it verifies each signature against the pinned public keys before anything is uploaded
 */ -}}
 {{- $e := .Values.export }}
 {{- $fn := include "krateo-audit-worm.fullname" . }}
@@ -18,6 +21,7 @@ metadata:
     {{- include "krateo-audit-worm.labels" . | nindent 4 }}
 spec:
   schedule: {{ $e.schedule | quote }}
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: {{ .Values.successfulJobsHistoryLimit }}
   failedJobsHistoryLimit: {{ .Values.failedJobsHistoryLimit }}
@@ -27,12 +31,20 @@ spec:
       activeDeadlineSeconds: {{ $e.activeDeadlineSeconds }}
       template:
         metadata:
+          # The collector names the service from the pod's labels, and app.kubernetes.io/instance (the release name, which under an operator can carry a suffix) comes before
+          # app.kubernetes.io/name; an annotation comes after the labels and wins. The Alerts below select on this name.
+          annotations:
+            resource.opentelemetry.io/service.name: {{ include "krateo-audit-worm.name" . | quote }}
           labels:
             app: {{ $fn }}-export
             krateo.io/audit-job: export
             {{- include "krateo-audit-worm.labels" . | nindent 12 }}
         spec:
           restartPolicy: Never
+          {{- if $e.signing.enabled }}
+          serviceAccountName: {{ $fn }}-export
+          automountServiceAccountToken: false
+          {{- end }}
           {{- with .Values.podSecurityContext }}
           securityContext:
             {{- toYaml . | nindent 12 }}
@@ -92,6 +104,18 @@ spec:
                   value: {{ $e.lock.mode | quote }}
                 - name: LOCK_DAYS
                   value: {{ $e.lock.retentionDays | int64 | quote }}
+                - name: SIGN_ENABLED
+                  value: {{ ternary "1" "0" $e.signing.enabled | quote }}
+                - name: SIGN_BACKFILL_DAYS
+                  value: {{ $e.signing.backfillDays | int64 | quote }}
+                - name: SIGN_ALERT_AFTER
+                  value: {{ $e.signing.alertAfterSeconds | int64 | quote }}
+                - name: SIGN_WAIT
+                  value: {{ $e.signing.timeoutSeconds | int64 | quote }}
+                {{- if .Values.checkpoint.enabled }}
+                - name: HEADS_TABLE
+                  value: {{ .Values.checkpointTable | quote }}
+                {{- end }}
               volumeMounts:
                 - {name: scripts, mountPath: /scripts, readOnly: true}
                 - {name: work, mountPath: /work}
@@ -153,6 +177,41 @@ spec:
               securityContext:
                 {{- toYaml . | nindent 16 }}
               {{- end }}
+            {{- if $e.signing.enabled }}
+            - name: sign
+              image: "{{ .Values.images.keyService.repository }}:{{ .Values.images.keyService.tag }}"
+              imagePullPolicy: {{ .Values.images.keyService.pullPolicy }}
+              command: [sh, /scripts/export-sign.sh]
+              env:
+                {{- include "krateo-audit-worm.exportSignEnv" . | nindent 16 }}
+              volumeMounts:
+                - {name: scripts, mountPath: /scripts, readOnly: true}
+                - {name: work, mountPath: /work}
+                - {name: token, mountPath: /var/run/audit-token, readOnly: true}
+                {{- if .Values.checkpoint.signer.transit.tls.caConfigMapName }}
+                - {name: ca, mountPath: /var/run/audit-ca, readOnly: true}
+                {{- end }}
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+            - name: check
+              image: "{{ .Values.images.openssl.repository }}:{{ .Values.images.openssl.tag }}"
+              imagePullPolicy: {{ .Values.images.openssl.pullPolicy }}
+              command: [sh, /scripts/export-check.sh]
+              volumeMounts:
+                - {name: scripts, mountPath: /scripts, readOnly: true}
+                - {name: work, mountPath: /work}
+                - {name: keys, mountPath: /keys, readOnly: true}
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+            {{- end }}
           volumes:
             - name: scripts
               configMap:
@@ -165,5 +224,22 @@ spec:
             - name: store-ca
               secret:
                 secretName: {{ $e.s3.caSecret.name | quote }}
+            {{- end }}
+            {{- if $e.signing.enabled }}
+            - name: keys
+              configMap:
+                name: {{ $fn }}-export-keys
+            - name: token
+              projected:
+                sources:
+                  - serviceAccountToken:
+                      path: token
+                      expirationSeconds: 600
+                      audience: {{ .Values.checkpoint.signer.transit.auth.audience | quote }}
+            {{- with .Values.checkpoint.signer.transit.tls.caConfigMapName }}
+            - name: ca
+              configMap:
+                name: {{ . | quote }}
+            {{- end }}
             {{- end }}
 {{- end }}

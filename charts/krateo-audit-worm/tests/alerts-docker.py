@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Every Alert of krateo-audit-worm, EXECUTED: its rendered `where` run in a real ClickHouse over planted otel_logs rows, the way HyperDX runs an alert,
+
+    SELECT count() FROM otel_logs WHERE Timestamp >= now() - INTERVAL <interval> AND (<where>)
+
+and the count compared with the rendered threshold and type by HyperDX's rule: `above` fires at count >= threshold, `below` fires at count < threshold.
+(A window with no rows is the value 0: an `above` Alert is quiet, a `below` one fires.)
+
+The planted lines are the scripts' REAL output: the envelope comes from `emit` (seal/verify scripts, lib.sh) and `emit_line` (export scripts, export-lib.sh), run
+inside the ClickHouse image, so a renamed key or event name turns this red. The few extra keys an Alert reads are built here and each is checked to still be in
+the script that writes it.
+
+For every rendered Alert, a case below: quiet, firing, the way back to quiet; a line just inside and just outside the gate's look-back; a line of another job or
+another kind that must not count; and (for each Alert) no line at all. An Alert with no case fails the test, so nobody adds one without it.
+
+Run: python3 charts/krateo-audit-worm/tests/alerts-docker.py        Needs docker, helm, PyYAML. Exit 0 = all passed.
+"""
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+import yaml
+
+CHART = pathlib.Path(__file__).resolve().parents[1]
+NAME = f"audit-alerts-{int(time.time())}"
+FAILS = []
+CACHE = {}
+
+
+def check(cond, what):
+    print(("PASS  " if cond else "FAIL  ") + what)
+    if not cond:
+        FAILS.append(what)
+
+
+def helm(*args):
+    out = subprocess.run(["helm", "template", "audit", str(CHART), "--namespace", "obs", *args], capture_output=True, text=True)
+    if out.returncode != 0:
+        sys.exit(f"helm template failed: {out.stderr}")
+    return [d for d in yaml.safe_load_all(out.stdout) if d]
+
+
+def dk(*args, check_rc=True, stdin=None):
+    r = subprocess.run(["docker", *args], capture_output=True, text=True, input=stdin)
+    if check_rc and r.returncode != 0:
+        sys.exit(f"docker {' '.join(args[:3])} failed: {r.stderr}{r.stdout}")
+    return r.stdout.strip()
+
+
+def ch(q):
+    return dk("exec", "-i", NAME, "clickhouse-client", "--user", "e2e", "--password", "e2e", "-q", q)
+
+
+SIGNED = ["-f", str(CHART / "ci" / "signed-export-values.yaml"), "--set", "export.verify.enabled=true", "--set", "export.verify.credentials.existingSecret.name=audit-export-reader-keys"]
+docs = helm(*SIGNED)
+fullname = next(d["metadata"]["name"] for d in docs if d["kind"] == "CronJob" and d["metadata"]["name"].endswith("-seal"))[: -len("-seal")]
+alerts = {d["metadata"]["name"][len(fullname) + 1:]: d["spec"] for d in docs if d["kind"] == "Alert"}
+SVC = next(d for d in docs if d["kind"] == "CronJob")["spec"]["jobTemplate"]["spec"]["template"]["metadata"]["annotations"]["resource.opentelemetry.io/service.name"]
+values = yaml.safe_load((CHART / "values.yaml").read_text())
+MAX_AGE = values["export"]["alerting"]["maxAgeSeconds"]
+WITHIN = values["export"]["verify"]["withinSeconds"]
+LOOK_FAILED = {"1h": 3600, "6h": 21600, "12h": 43200, "1d": 86400, "2d": 172800}[values["export"]["alerting"]["failedWindow"]]
+SILENT = values["verify"]["silentAfterSeconds"]
+DAY = 86400
+
+tmp = pathlib.Path(tempfile.mkdtemp())
+(tmp / "scripts").mkdir()
+(tmp / "export").mkdir()
+for d in docs:
+    if d["kind"] == "ConfigMap" and d["metadata"]["name"] == f"{fullname}-scripts":
+        for k, v in d["data"].items():
+            (tmp / "scripts" / k).write_text(v)
+    if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("export-scripts"):
+        for k, v in d["data"].items():
+            (tmp / "export" / k).write_text(v)
+
+try:
+    dk("run", "-d", "--name", NAME, "-e", "CLICKHOUSE_USER=e2e", "-e", "CLICKHOUSE_PASSWORD=e2e", "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1",
+       "-v", f"{tmp}/scripts:/scripts:ro", "-v", f"{tmp}/export:/export:ro", f"{values['image']['repository']}:{values['image']['tag']}")
+    for _ in range(90):
+        if subprocess.run(["docker", "exec", NAME, "clickhouse-client", "--user", "e2e", "--password", "e2e", "-q", "SELECT 1"], capture_output=True).returncode == 0:
+            break
+        time.sleep(1)
+    DDL = ("CREATE TABLE otel_logs (Timestamp DateTime64(9), TraceId String, SpanId String, SeverityText LowCardinality(String), SeverityNumber UInt8, "
+           "ServiceName LowCardinality(String), Body String, ResourceAttributes Map(LowCardinality(String), String), LogAttributes Map(LowCardinality(String), String)) "
+           "ENGINE = MergeTree ORDER BY (ServiceName, Timestamp)")
+
+    ENVV = ["-e", "CH_HOST=127.0.0.1", "-e", "CH_PORT=9000", "-e", "CH_DB=default", "-e", "CLICKHOUSE_USER=e2e", "-e", "CLICKHOUSE_PASSWORD=e2e"]
+
+    def real(script):
+        """One real line: `script` runs in the image with the scripts' own functions sourced."""
+        if script not in CACHE:
+            CACHE[script] = dk("exec", *ENVV, NAME, "sh", "-c", script)
+            assert CACHE[script].startswith("{"), CACHE[script]
+        return CACHE[script]
+
+    def q(s):
+        return "'" + s.replace("'", "'\\''") + "'"
+
+    def job_line(service, status, event=None, extra=""):
+        """emit() of lib.sh: the verifier's and the sealer's line."""
+        ev = f"EVENT={event} " if event else ""
+        return real(f". /scripts/lib.sh; {ev}emit {service} {status} ERROR 17 {q('t')} {q(extra)}")
+
+    def verifier(status, mode="fast"):
+        return job_line("krateo-audit-verifier", status, extra=f",'krateo.audit.verify.mode','{mode}'")
+
+    def sealer(status, event="krateo.audit.checkpoint"):
+        return job_line("krateo-audit-sealer", status, event)
+
+    def local_line(service, status):
+        return real(f". /scripts/lib.sh; emit_local {service} {status} ERROR 17 {q('t')} {q('')}")
+
+    def export(result, reason="", extra="", event="krateo.audit.export"):
+        """emit_line() of export-lib.sh: the export's and its verifier's line."""
+        return real(f". /export/export-lib.sh; EVENT_NAME={event} emit_line INFO {result} {q(reason)} {q('t')} {q(extra)}")
+
+    def ex_key(k, v):
+        return f',"krateo.audit.export.{k}":"{v}"'
+
+    # a key an Alert reads must still be written by the script that writes it (the extras above are built here)
+    for fn, keys in (("export-produce.sh", ["days_exported", "unsigned_late_days"]),
+                     ("export-verify.sh", ["verify.new_findings", "verify.late"])):
+        text = (CHART / "files" / fn).read_text()
+        for k in keys:
+            check(f"krateo.audit.export.{k}" in text, f"{fn} still writes krateo.audit.export.{k}")
+
+    def reset(heartbeat=True):
+        ch("DROP TABLE IF EXISTS otel_logs")
+        ch(DDL)
+        if heartbeat:
+            plant(60, "unrelated pipeline row", "somebody-else")
+
+    def plant(ago, body, svc=None):
+        svc = svc or SVC
+        ch(f"INSERT INTO otel_logs (Timestamp, ServiceName, Body) VALUES (now64(9) - INTERVAL {int(ago)} SECOND, '{svc}', '{body.replace(chr(39), chr(39) * 2)}')")
+
+    def count(spec):
+        assert spec["interval"] == "15m", spec["interval"]
+        return int(ch(f"SELECT count() FROM otel_logs WHERE Timestamp >= now() - INTERVAL 15 MINUTE AND ({spec['where']})"))
+
+    def fires(name):
+        spec = alerts[name]
+        n = count(spec)
+        return n >= spec["threshold"] if spec["thresholdType"] == "above" else n < spec["threshold"]
+
+    # ---- the cases. A state Alert: each (BAD, CLEAR) pair is a bad line and the healthy line of the SAME job that puts it back; LOOK is the gate's look-back in seconds;
+    # OTHER lines alone must not fire it; KEEP lines, newer than a bad one, must not clear it. An absence Alert (below): GOOD keeps it quiet while younger than LOOK; OTHER must not.
+    CASES = {}
+
+    def state(name, look, pairs, other=(), keep=()):
+        CASES[name] = {"kind": "state", "look": look, "pairs": pairs, "other": list(other), "keep": list(keep)}
+
+    def absence(name, look, good, other=()):
+        CASES[name] = {"kind": "absence", "look": look, "good": good, "other": list(other)}
+
+    V_BAD = lambda s: (lambda: verifier(s))  # noqa: E731
+    V_OK = lambda: verifier("ok")  # noqa: E731
+    S_OK = lambda: sealer("ok")  # noqa: E731
+    state("chain-not-ok", DAY, [(V_BAD("tampered"), V_OK)], other=[lambda: sealer("head_detached"), V_BAD("checkpoint_key_unpinned")], keep=[S_OK])
+    state("checkpoint-invalid", DAY, [(V_BAD("checkpoint_invalid"), V_OK), (lambda: sealer("head_detached"), S_OK)],
+          other=[V_BAD("tampered"), S_OK, V_OK], keep=[lambda: export("success", extra=ex_key("days_exported", 1))])
+    state("checkpoint-key-unpinned", DAY, [(V_BAD("checkpoint_key_unpinned"), V_OK)], other=[V_BAD("checkpoint_invalid"), S_OK], keep=[S_OK])
+    state("signer-unavailable", DAY, [(V_BAD("signer_unavailable"), V_OK)], other=[V_BAD("checkpoint_invalid"), S_OK], keep=[S_OK])
+    state("head-stale", DAY, [(V_BAD("stale_head"), V_OK), (V_BAD("anchor_overdue"), V_OK)], other=[V_BAD("signer_unavailable"), S_OK], keep=[S_OK])
+    state("store-unreachable", DAY, [(lambda: local_line("krateo-audit-verifier", "store_unreachable"), V_OK), (lambda: local_line("krateo-audit-sealer", "store_unreachable"), S_OK)],
+          other=[V_BAD("tampered")], keep=[])
+    absence("verifier-silent", SILENT, V_OK, other=[S_OK, lambda: export("success", extra=ex_key("days_exported", 1))])
+    FAILED = lambda: export("failed", "store_unreachable")  # noqa: E731
+    OKRUN = lambda: export("success", extra=ex_key("days_exported", 0))  # noqa: E731
+    state("export-failed", LOOK_FAILED, [(FAILED, OKRUN)], other=[V_BAD("tampered"), OKRUN], keep=[V_OK])
+    state("export-object-differs", LOOK_FAILED, [(lambda: export("failed", "object_differs"), OKRUN)], other=[FAILED, lambda: export("failed", "store_denied")], keep=[V_OK])
+    state("export-unsigned", LOOK_FAILED, [(lambda: export("success", extra=ex_key("unsigned_late_days", 2)), lambda: export("success", extra=ex_key("unsigned_late_days", 0)))],
+          other=[lambda: export("success", extra=ex_key("unsigned_late_days", 0))], keep=[V_OK])
+    EV = "krateo.audit.export.verify"
+    state("export-verify-findings", LOOK_FAILED, [(lambda: export("success", extra=ex_key("verify.new_findings", 2), event=EV), lambda: export("success", extra=ex_key("verify.new_findings", 0), event=EV))],
+          other=[lambda: export("success", extra=ex_key("verify.new_findings", 2)), lambda: export("success", extra=ex_key("verify.new_findings", 0), event=EV)], keep=[V_OK])
+    state("export-unverified", LOOK_FAILED, [(lambda: export("success", extra=ex_key("verify.late", 3), event=EV), lambda: export("success", extra=ex_key("verify.late", 0), event=EV))],
+          other=[lambda: export("success", extra=ex_key("verify.late", 3))], keep=[V_OK])
+    absence("export-stale", MAX_AGE, lambda: export("success", extra=ex_key("days_exported", 1)),
+            other=[lambda: export("success", extra=ex_key("days_exported", 0)), FAILED])
+    absence("export-verifier-stale", WITHIN, lambda: export("success", event=EV), other=[lambda: export("success"), V_OK])
+
+    check(sorted(alerts) == sorted(CASES), f"every rendered Alert has a case, and every case an Alert: missing={sorted(set(alerts) - set(CASES))} extra={sorted(set(CASES) - set(alerts))}")
+    for name, spec in alerts.items():
+        check(spec["threshold"] == 1 and spec["interval"] == "15m", f"{name}: threshold 1, interval 15m ({spec['threshold']} {spec['thresholdType']} {spec['interval']})")
+
+    for name, c in CASES.items():
+        if name not in alerts:
+            continue
+        print(f"\n== {name} ({alerts[name]['thresholdType']}) ==")
+        look = c["look"]
+        if c["kind"] == "state":
+            reset(heartbeat=False)
+            check(not fires(name), f"{name}: no line at all, nothing at all in the table: quiet (max()/argMax of nothing)")
+            reset()
+            check(not fires(name), f"{name}: only another service's row: quiet")
+            for bad_fn, clear_fn in c["pairs"]:
+                b, ok_line = bad_fn(), clear_fn()
+                reset()   # each pair starts from a clean table: the other pair's leftover lines would keep an Alert with two parts (verifier OR sealer) firing
+                plant(100, b)
+                check(fires(name), f"{name}: a bad line 100 s ago fires")
+                plant(50, ok_line)
+                check(not fires(name), f"{name}: a newer healthy line of the same job puts it back to quiet")
+                plant(20, b)
+                check(fires(name), f"{name}: a newer bad line fires again")
+                reset()
+                plant(look - 600, b)
+                check(fires(name), f"{name}: a bad line just inside the look-back ({look - 600} s ago) fires")
+                reset()
+                plant(look + 600, b)
+                check(not fires(name), f"{name}: a bad line just outside the look-back ({look + 600} s ago) is forgotten")
+                reset()
+                plant(300, b)
+                plant(200, ok_line)
+                plant(100, b)
+                check(fires(name), f"{name}: bad, healthy, bad again in one window: fires (the newest decides)")
+                reset()
+                plant(100, b, "another-service")
+                check(not fires(name), f"{name}: the same bad line from another service does not count")
+                for k in c["keep"]:
+                    reset()
+                    plant(300, b)
+                    plant(100, k())
+                    check(fires(name), f"{name}: a newer line of another job does not clear it")
+            for o in c["other"]:
+                reset()
+                plant(100, o())
+                check(not fires(name), f"{name}: a line of another kind or job, alone, does not fire it")
+        else:
+            reset(heartbeat=False)
+            check(fires(name), f"{name}: no line at all, an empty table: fires (an empty window is the value 0)")
+            reset()
+            check(fires(name), f"{name}: no line, the pipeline has other rows: fires")
+            g = c["good"]()
+            plant(look - 600, g)
+            check(not fires(name), f"{name}: a line {look - 600} s ago (just inside {look} s): quiet")
+            reset()
+            plant(look + 600, g)
+            check(fires(name), f"{name}: a line {look + 600} s ago (just outside): fires")
+            reset()
+            plant(100, g)
+            check(not fires(name), f"{name}: a line 100 s ago: quiet")
+            reset()
+            plant(100, g, "another-service")
+            check(fires(name), f"{name}: the same line from another service does not count")
+            for o in c["other"]:
+                reset()
+                plant(100, o())
+                check(fires(name), f"{name}: a line of another kind or job does not keep it quiet")
+            reset()
+            plant(look + 600, g)
+            plant(100, g)
+            check(not fires(name), f"{name}: an old line and a new one: quiet; the way back after a fire")
+finally:
+    dk("rm", "-f", NAME, check_rc=False)
+
+print(f"\n{'ALL PASSED' if not FAILS else str(len(FAILS)) + ' FAILED'}")
+sys.exit(1 if FAILS else 0)

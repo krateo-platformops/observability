@@ -2,7 +2,8 @@
 # Checks downloaded days of the audit export against the hash chain, with no database and no cluster.
 #
 #   audit-verify-day.sh [--sample N] [--retention-days N] [--now EPOCH_SECONDS]
-#                       [--manifest-sha256 HASH | --recorded FILE] DAYDIR [DAYDIR ...]
+#                       [--manifest-sha256 HASH | --recorded FILE]
+#                       [--manifest-pubkey PEM ...] [--head-pubkey PEM ...] [--chain-origin HASH] [--installation ID] DAYDIR [DAYDIR ...]
 #
 # DAYDIR is a directory with the files of one UTC day (manifest.json, seals.jsonl, rows-0001.jsonl.gz, ...), as
 # downloaded from <prefix>/<YYYY>/<MM>/<DD>/. Several directories are checked in the order given, and the links between
@@ -24,20 +25,32 @@
 # Files beside the manifest's own list that are allowed: lock-<UTC time>.json (one per application of a lock) and other VERSIONS of a listed
 # file, downloaded as <name>.v-<versionId>: identical versions are fine, a version that differs is `version_differs`.
 #
-# Needs bash 4 or later, jq, sha256sum and gzip (zstd for .zst parts), and the usual wc, base64 and date. Nothing else.
+# THE SIGNATURE. An export written with export.signing has, beside each day, manifest.<sha256 of the manifest>.<16 hex>.sig: a signature, made by a key in a
+# key service that is not the database, over a short message that names the day, the manifest's sha256, the chain's origin (the seal_hash of seal 1) and an
+# optional installation label. With --manifest-pubkey (the PEM public key of that key, from YOUR pinned copy; repeat it for every version) this script checks
+# it offline with openssl, and then the manifest it names is the evidence: no database, no recorded hash. A day whose manifest has no signature that verifies
+# is `signature`, so a consistent false day written by someone who can write to the bucket fails. The script compares the chain origin across the days given
+# (and with --chain-origin HASH, the origin you know: the seal_hash of seal 1) and the installation label (--installation ID). What the signature proves: the
+# export job, with access to the key service, made this manifest at the latest on the time in the message, which is not before the day's end. Whoever controls that
+# job AND the database can sign false days from then on, and cannot change a day that is already locked.
+# --head-pubkey PEM (repeatable) checks checkpoints.jsonl, the signed heads the sealer wrote during the day (a different key): each head's signature, and that its
+# seal is the very seal of seals.jsonl. The newest seal of a day is covered by a head only in the NEXT day's file: the script says so, it is not a problem.
+#
+# Needs bash 4 or later, jq, sha256sum and gzip (zstd for .zst parts), and the usual wc, base64 and date; openssl with either pubkey option. Nothing else.
 # --sample N  hashes the pre-image of every Nth row (default 1: every row; 0: none, which checks everything else only).
 #             Each hashed row costs about three process starts, so a day of a million rows takes about an hour;
 #             the other checks read the files once.
 #
 # Prints one line per problem, each starting with its class
-#   manifest  file  seal  segment  row  count  lock  chain_link  missing_day  version_differs
+#   manifest  file  seal  segment  row  count  lock  chain_link  missing_day  version_differs  signature
 # (`info` and `expired` lines are not problems.)
 # and ends with `ok ...` (exit 0) or `FAILED ...` (exit 1). Exit 2: a tool is missing or the arguments are wrong.
 export LC_ALL=C
 set -u
 
-SAMPLE=1 RETENTION="" NOW="" EXPECT_SHA="" RECORDED=""
-USAGE="usage: $0 [--sample N] [--retention-days N] [--now EPOCH] [--manifest-sha256 HASH | --recorded FILE] DAYDIR..."
+SAMPLE=1 RETENTION="" NOW="" EXPECT_SHA="" RECORDED="" CHAIN_ORIGIN="" INSTALLATION=""
+MPUBKEYS=() HPUBKEYS=()
+USAGE="usage: $0 [--sample N] [--retention-days N] [--now EPOCH] [--manifest-sha256 HASH | --recorded FILE] [--manifest-pubkey PEM ...] [--head-pubkey PEM ...] [--chain-origin HASH] [--installation ID] DAYDIR..."
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --sample) SAMPLE="${2:-}"; shift 2 2>/dev/null || { echo "$USAGE" >&2; exit 2; } ;;
@@ -45,6 +58,10 @@ while [ "$#" -gt 0 ]; do
     --now) NOW="${2:-}"; shift 2 2>/dev/null || { echo "$USAGE" >&2; exit 2; } ;;
     --manifest-sha256) EXPECT_SHA="${2:-}"; shift 2 2>/dev/null || { echo "$USAGE" >&2; exit 2; } ;;
     --recorded) RECORDED="${2:-}"; shift 2 2>/dev/null || { echo "$USAGE" >&2; exit 2; } ;;
+    --manifest-pubkey) MPUBKEYS+=("${2:-}"); shift 2 2>/dev/null || { echo "$USAGE" >&2; exit 2; } ;;
+    --head-pubkey) HPUBKEYS+=("${2:-}"); shift 2 2>/dev/null || { echo "$USAGE" >&2; exit 2; } ;;
+    --chain-origin) CHAIN_ORIGIN="${2:-}"; shift 2 2>/dev/null || { echo "$USAGE" >&2; exit 2; } ;;
+    --installation) INSTALLATION="${2:-}"; shift 2 2>/dev/null || { echo "$USAGE" >&2; exit 2; } ;;
     *) break ;;
   esac
 done
@@ -56,13 +73,21 @@ if [ -n "$EXPECT_SHA" ] && ! [[ "$EXPECT_SHA" =~ ^[0-9a-f]{64}$ ]]; then echo "-
 if [ -n "$EXPECT_SHA" ] && [ -n "$RECORDED" ]; then echo "give --manifest-sha256 or --recorded, not both" >&2; exit 2; fi
 if [ -n "$RECORDED" ] && [ ! -r "$RECORDED" ]; then echo "--recorded: cannot read $RECORDED" >&2; exit 2; fi
 [ "$#" -ge 1 ] || { echo "$USAGE" >&2; exit 2; }
-for t in jq sha256sum gzip wc base64; do
+if [ -n "$CHAIN_ORIGIN" ] && ! [[ "$CHAIN_ORIGIN" =~ ^[0-9a-f]{64}$ ]]; then echo "--chain-origin takes 64 hex digits" >&2; exit 2; fi
+if [ -n "$INSTALLATION" ] && ! [[ "$INSTALLATION" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then echo "--installation takes letters, digits, '.', '_' and '-'" >&2; exit 2; fi
+for k in ${MPUBKEYS[@]+"${MPUBKEYS[@]}"} ${HPUBKEYS[@]+"${HPUBKEYS[@]}"}; do
+  [ -r "$k" ] || { echo "cannot read the public key file '$k'" >&2; exit 2; }
+done
+NEED_TOOLS="jq sha256sum gzip wc base64"
+if [ "${#MPUBKEYS[@]}" -gt 0 ] || [ "${#HPUBKEYS[@]}" -gt 0 ]; then NEED_TOOLS="$NEED_TOOLS openssl"; fi
+for t in $NEED_TOOLS; do
   command -v "$t" >/dev/null 2>&1 || { echo "missing tool: $t" >&2; exit 2; }
 done
 
 if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then echo "needs bash 4 or later (on macOS: brew install bash)" >&2; exit 2; fi
 PROBLEMS=0
-ORIGIN_PROVEN=0
+ORIGIN_DB=0 ORIGIN_SIG=0
+SIG_ORIGIN="" SIG_INSTALL="" SIG_WHY="" HEAD_MAX_SEQ=0 LAST_SEQ_ALL=0 SEAL1_HASH=""
 TOTAL_ROWS=0
 DAYS=0
 bad() { echo "$1 $2: $3"; PROBLEMS=$((PROBLEMS + 1)); }
@@ -86,26 +111,80 @@ decompress() {
 }
 GENESIS=$(sha_text krateo-audit-genesis)
 
+# ---- signatures (openssl, offline)
+# not the digest of nothing (e3b0c442...): a file that is no key hashes to that, and it must give no fingerprint
+fp_of_pem() { openssl pkey -pubin -in "$1" -outform DER 2>/dev/null | sha256sum | cut -c1-16 | grep -v '^e3b0c44298fc1c14$' || true; }
+msg_field() { sed -n "s/^$2=//p" "$1" | head -1; }
+# pem_for_fp FP FILES... -> the first public key file whose fingerprint (first 16 hex of the sha256 of its DER) is FP
+pem_for_fp() {
+  local fp="$1" k; shift
+  for k in "$@"; do
+    if [ "$(fp_of_pem "$k")" = "$fp" ]; then echo "$k"; return 0; fi
+  done
+  return 1
+}
+# sig_verifies MESSAGE_FILE SIGNATURE PEM: SIGNATURE is the key service's text, vault:v<N>:<base64 of a DER ECDSA signature>
+sig_verifies() {
+  [[ "$2" =~ ^vault:v[0-9]+:[A-Za-z0-9+/=]+$ ]] || return 1
+  printf '%s' "${2#vault:v*:}" | base64 -d >"$WORK/sig.der" 2>/dev/null || return 1
+  openssl dgst -sha256 -verify "$3" -signature "$WORK/sig.der" "$1" >/dev/null 2>&1
+}
+# sig_valid_for DIR MANIFEST_FILE HASH: is there, in DIR, a signature (any version of the object) that verifies against a pinned manifest key and names this very
+# manifest, this day, and the same chain origin and installation as the days before? One that verifies is enough; sets SIG_WHY to the last reason otherwise.
+sig_valid_for() {
+  local d="$1" mf="$2" h="$3" f day end_ns mday mh b64 sig mfp pem mor minst msat found=0
+  SIG_WHY="no signature object for manifest $h in the directory"
+  day=$(jq -r '.day // empty' "$mf" 2>/dev/null); end_ns=$(jq -r '.day_end_ns // empty' "$mf" 2>/dev/null)
+  for f in "$d"/manifest."$h".*.sig "$d"/manifest."$h".*.sig.v-*; do
+    [ -f "$f" ] || continue
+    if ! jq -e '.schema == "krateo-audit-export-sig/v1"' "$f" >/dev/null 2>&1; then SIG_WHY="${f##*/} is not a signature object of this export"; continue; fi
+    IFS=$'\t' read -r mday mh b64 sig < <(jq -r '[.day, .manifest_sha256, .message_b64, .signature] | map(tostring) | @tsv' "$f")
+    if ! printf '%s' "$b64" | base64 -d >"$WORK/m.txt" 2>/dev/null || [ "$(sed -n 1p "$WORK/m.txt")" != krateo-audit-manifest/v1 ]; then SIG_WHY="${f##*/}: the signed message is not a manifest message"; continue; fi
+    mfp=$(msg_field "$WORK/m.txt" key_fp); mor=$(msg_field "$WORK/m.txt" chain_origin); minst=$(msg_field "$WORK/m.txt" installation); msat=$(msg_field "$WORK/m.txt" signed_at_ns)
+    if [ "$(msg_field "$WORK/m.txt" day)" != "$day" ] || [ "$(msg_field "$WORK/m.txt" manifest_sha256)" != "$h" ] || [ "$mday" != "$day" ] || [ "$mh" != "$h" ]; then SIG_WHY="${f##*/}: the signed message names another day or another manifest"; continue; fi
+    if ! pem=$(pem_for_fp "$mfp" "${MPUBKEYS[@]}"); then SIG_WHY="${f##*/}: no pinned manifest key has the fingerprint $mfp (a key that was not pinned, or not this installation's)"; continue; fi
+    if ! sig_verifies "$WORK/m.txt" "$sig" "$pem"; then SIG_WHY="${f##*/}: the signature does not verify against the pinned key"; continue; fi
+    if ! [[ "$msat" =~ ^[0-9]+$ && "$end_ns" =~ ^[0-9]+$ ]] || [ "$msat" -lt "$end_ns" ]; then SIG_WHY="${f##*/}: signed before the day ended"; continue; fi
+    if ! [[ "$mor" =~ $HEX64 ]]; then SIG_WHY="${f##*/}: no chain origin in the signed message"; continue; fi
+    if [ -n "$CHAIN_ORIGIN" ] && [ "$mor" != "$CHAIN_ORIGIN" ]; then SIG_WHY="${f##*/}: signed for another chain (origin $mor, not the one given)"; continue; fi
+    if [ -n "$SIG_ORIGIN" ] && [ "$mor" != "$SIG_ORIGIN" ]; then SIG_WHY="${f##*/}: signed for another chain than the days before (origin $mor)"; continue; fi
+    if [ -n "$INSTALLATION" ] && [ "$minst" != "$INSTALLATION" ]; then SIG_WHY="${f##*/}: signed for installation '$minst', not '$INSTALLATION'"; continue; fi
+    if [ -n "$SIG_ORIGIN" ] && [ "$minst" != "$SIG_INSTALL" ]; then SIG_WHY="${f##*/}: signed for installation '$minst', the days before say '$SIG_INSTALL'"; continue; fi
+    SIG_ORIGIN=$mor; SIG_INSTALL=$minst; found=1
+    echo "info $day: ${f##*/} verifies against the pinned manifest key (signed at ns $msat, chain origin ${mor:0:16}..., installation ${minst})"
+    break
+  done
+  [ "$found" = 1 ]
+}
+# evidence_ok DIR MANIFEST_FILE HASH: the version of the manifest that counts: the recorded one, and/or the one a pinned key signed
+evidence_ok() {
+  if [ -n "$EXPECT_SHA$RECORDED" ]; then recorded_ok "$3" || return 1; fi
+  if [ "${#MPUBKEYS[@]}" -gt 0 ]; then sig_valid_for "$1" "$2" "$3" || return 1; fi
+  return 0
+}
+
 PREV_COVERS="" PREV_DAY="" PREV_START="" PREV_OUT="" PREV_MANIFEST_SHA="" FIRST_GIVEN="" FIRST_GIVEN_FIRSTDAY=""
 
 # verify_day DIR: with a recorded hash, builds a view of the directory made of the versions that count, and checks that; the rest is reported.
 verify_day() {
   local d="$1"
-  if [ -z "$EXPECT_SHA" ] && [ -z "$RECORDED" ]; then verify_day_dir "$d"; return; fi
-  ORIGIN_PROVEN=1
+  if [ -z "$EXPECT_SHA" ] && [ -z "$RECORDED" ] && [ "${#MPUBKEYS[@]}" = 0 ]; then verify_day_dir "$d"; return; fi
+  [ -z "$EXPECT_SHA$RECORDED" ] || ORIGIN_DB=1
+  [ "${#MPUBKEYS[@]}" = 0 ] || ORIGIN_SIG=1
   local view cand h chosen="" f name want found hh n
   view=$(mktemp -d "$WORK/view.XXXXXX")
   for cand in "$d"/manifest.json "$d"/manifest.json.v-*; do
     [ -f "$cand" ] || continue
     h=$(sha_file "$cand")
-    if recorded_ok "$h"; then chosen=$cand; break; fi
+    if evidence_ok "$d" "$cand" "$h"; then chosen=$cand; break; fi
   done
   if [ -z "$chosen" ]; then
-    bad manifest "$d" "no version of manifest.json has a sha256 the database recorded: this is not the evidence"
+    if [ "${#MPUBKEYS[@]}" -gt 0 ]; then bad signature "$d" "no version of manifest.json is signed by a pinned manifest key and, where a hash was given, recorded: this is not the evidence ($SIG_WHY)"
+    else bad manifest "$d" "no version of manifest.json has a sha256 the database recorded: this is not the evidence"; fi
     return
   fi
   ln -s "$(cd "$(dirname "$chosen")" && pwd)/$(basename "$chosen")" "$view/manifest.json"
-  echo "info $d: the evidence is ${chosen##*/} ($h), the version of the manifest the database recorded; any other version is an incident"
+  echo "info $d: the evidence is ${chosen##*/} ($h)$([ "$ORIGIN_DB" = 1 ] && echo ', the version of the manifest the database recorded')$([ "$ORIGIN_SIG" = 1 ] && echo ', signed by a pinned key'); any other version is an incident"
   local day_in_manifest
   day_in_manifest=$(jq -r '.day // empty' "$chosen" 2>/dev/null || true)
   if [ -n "$RECORDED" ] && ! grep -Fxq "$day_in_manifest $h" "$RECORDED"; then
@@ -122,7 +201,7 @@ verify_day() {
     done
     [ -z "$found" ] || ln -s "$(cd "$(dirname "$found")" && pwd)/$(basename "$found")" "$view/$name"
   done < <(jq -r '.files[]?.name' "$chosen")
-  for f in "$d"/lock-*.json; do [ -f "$f" ] && ln -s "$(cd "$d" && pwd)/${f##*/}" "$view/${f##*/}"; done
+  for f in "$d"/lock-*.json "$d"/manifest.*.sig "$d"/manifest.*.sig.v-*; do [ -f "$f" ] && ln -s "$(cd "$d" && pwd)/${f##*/}" "$view/${f##*/}"; done
   # every other version is an incident
   n=0
   for f in "$d"/manifest.json "$d"/manifest.json.v-*; do
@@ -188,7 +267,7 @@ verify_day_dir() {
   local name bytes sha
   while IFS=$'\t' read -r name bytes sha; do
     [ -n "$name" ] || continue
-    if ! [[ "$name" =~ ^(seals\.jsonl|rows-[0-9]{4}\.jsonl\.(gz|zst))$ ]]; then bad file "$label" "listed name '$name' is not an object of the export"; continue; fi
+    if ! [[ "$name" =~ ^(seals\.jsonl|checkpoints\.jsonl|rows-[0-9]{4}\.jsonl\.(gz|zst))$ ]]; then bad file "$label" "listed name '$name' is not an object of the export"; continue; fi
     listed[$name]=1
     if [ ! -f "$d/$name" ]; then bad file "$label" "$name is listed in the manifest and is missing"; continue; fi
     local got_bytes got_sha
@@ -203,6 +282,8 @@ verify_day_dir() {
     f="${f##*/}"
     [ "$f" = manifest.json ] && continue
     if [[ "$f" =~ ^lock-[0-9]{8}T[0-9]{6}Z\.json$ ]]; then locks+=("$f"); continue; fi
+    # a signature object (and another version of one): it names its manifest by sha256, and is checked against the pinned key when one is given
+    if [[ "$f" =~ ^manifest\.[0-9a-f]{64}\.[0-9a-f]{16}\.sig(\.v-[A-Za-z0-9._~-]+)?$ ]]; then continue; fi
     if [[ "$f" =~ ^(.+)\.v-[A-Za-z0-9._~-]+$ ]]; then
       # another VERSION of a file: it must be the same bytes as the file it is a version of
       base="${BASH_REMATCH[1]}"
@@ -230,7 +311,8 @@ verify_day_dir() {
     chain_across "$d" "$day" "$start_ns" "$chain_in" "$chain_out" "$prev_day_day" "$prev_day_out" "$prev_day_sha" "$prev_day_cov" "$covers"
     return
   fi
-  declare -A s_rows=() s_seg=()
+  declare -A s_rows=() s_seg=() s_prv=() s_sh=()
+  SEAL1_HASH=""
   local n=0 sum_rows=0 prev_seq="" prev_end="" prev_hash="" seq ws we rc seg prv sh_
   while IFS=$'\t' read -r seq ws we rc seg prv sh_; do
     n=$((n + 1))
@@ -238,7 +320,8 @@ verify_day_dir() {
       bad seal "$label" "seals.jsonl line $n is not well formed"
       continue
     fi
-    s_rows[$seq]=$rc; s_seg[$seq]=$seg
+    s_rows[$seq]=$rc; s_seg[$seq]=$seg; s_prv[$seq]=$prv; s_sh[$seq]=$sh_
+    if [ "$seq" = 1 ]; then SEAL1_HASH=$sh_; fi
     sum_rows=$((sum_rows + rc))
     if [ "$(sha_text "$seg$prv")" != "$sh_" ]; then bad seal "$label" "seal $seq: seal_hash is not sha256(segment_hash || prev_seal_hash)"; fi
     if [ "$n" = 1 ]; then
@@ -261,6 +344,10 @@ verify_day_dir() {
   [ "$prev_hash" = "$chain_out" ] || bad chain_link "$label" "the last seal's seal_hash is not the manifest's chain_out"
   [ "$sum_rows" = "$row_count" ] || bad count "$label" "the seals hold $sum_rows rows, the manifest says $row_count"
   unset first_seq_seen
+  [ "${prev_seq:-0}" -le "$LAST_SEQ_ALL" ] || LAST_SEQ_ALL=$prev_seq
+  # the chain origin a signature names is the seal_hash of seal 1: on the day that holds seal 1 the two must agree
+  if [ -n "$SEAL1_HASH" ] && [ -n "$SIG_ORIGIN" ] && [ "$SEAL1_HASH" != "$SIG_ORIGIN" ]; then bad signature "$label" "the signed chain origin is not the seal_hash of seal 1 in seals.jsonl"; fi
+  if [ -n "${listed[checkpoints.jsonl]:-}" ] && [ -f "$d/checkpoints.jsonl" ]; then check_heads "$d" "$label"; fi
   local want_cov=$(((${prev_end:-0} + NS_DAY - 1) / NS_DAY * NS_DAY))
   [ "$want_cov" -ge "$end_ns" ] || want_cov=$end_ns
   [ "$covers" = "$want_cov" ] || bad manifest "$label" "covers_until_ns $covers is not the end of the UTC day holding the last window ($want_cov)"
@@ -326,6 +413,32 @@ verify_day_dir() {
     done
   fi
   chain_across "$d" "$day" "$start_ns" "$chain_in" "$chain_out" "$prev_day_day" "$prev_day_out" "$prev_day_sha" "$prev_day_cov" "$covers"
+}
+
+# check_heads DIR LABEL: the signed heads of checkpoints.jsonl, against the pinned head keys and the seals of this day (s_sh, s_seg, s_prv and s_rows of the caller)
+check_heads() {
+  local d="$1" label="$2" n=0 ok=0 seq b64 sig mseq mfp pem
+  if [ "${#HPUBKEYS[@]}" = 0 ]; then
+    n=$(wc -l <"$d/checkpoints.jsonl" | tr -d '[:space:]')
+    echo "info $label: checkpoints.jsonl lists $n signed head(s), not checked (no --head-pubkey given)"
+    return
+  fi
+  while IFS=$'\t' read -r seq _ _ b64 sig; do
+    n=$((n + 1))
+    if ! printf '%s' "$b64" | base64 -d >"$WORK/h.txt" 2>/dev/null || [ "$(sed -n 1p "$WORK/h.txt")" != krateo-audit-head/v1 ]; then bad signature "$label" "head $n of checkpoints.jsonl is not a signed head message"; continue; fi
+    mseq=$(msg_field "$WORK/h.txt" seq); mfp=$(msg_field "$WORK/h.txt" key_fp)
+    if [ "$mseq" != "$seq" ]; then bad signature "$label" "head $n: the seal_seq of the line is not the seq of its message"; continue; fi
+    if ! pem=$(pem_for_fp "$mfp" "${HPUBKEYS[@]}"); then bad signature "$label" "head of seal $seq: no pinned head key has the fingerprint $mfp"; continue; fi
+    if ! sig_verifies "$WORK/h.txt" "$sig" "$pem"; then bad signature "$label" "head of seal $seq: the signature does not verify against the pinned head key"; continue; fi
+    if [ "$(msg_field "$WORK/h.txt" seal_hash)" != "${s_sh[$seq]:-none}" ] || [ "$(msg_field "$WORK/h.txt" segment_hash)" != "${s_seg[$seq]:-none}" ] \
+      || [ "$(msg_field "$WORK/h.txt" prev_seal_hash)" != "${s_prv[$seq]:-none}" ] || [ "$(msg_field "$WORK/h.txt" row_count)" != "${s_rows[$seq]:-none}" ]; then
+      bad signature "$label" "head of seal $seq: it is signed, and the seal it names is not the seal of seals.jsonl"
+      continue
+    fi
+    ok=$((ok + 1))
+    [ "$seq" -le "$HEAD_MAX_SEQ" ] || HEAD_MAX_SEQ=$seq
+  done < <(jq -r '[.seal_seq, .kind, .key_id, .message_b64, .signature] | map(tostring) | @tsv' "$d/checkpoints.jsonl")
+  echo "info $label: $ok of $n signed head(s) verified against the pinned head key(s) and the seals of the day"
 }
 
 # check_locks DIR LABEL COVERS FILES...: the lock records of a day. They document what was asked and when; the store's own answer
@@ -397,11 +510,16 @@ for dir in "$@"; do
 done
 
 if [ "$PROBLEMS" = 0 ]; then
+  if [ "${#HPUBKEYS[@]}" -gt 0 ] && [ "$LAST_SEQ_ALL" -gt 0 ]; then
+    echo "info: the signed heads cover the seals up to number $HEAD_MAX_SEQ; the newest seal given is $LAST_SEQ_ALL (a head for the newest seals is in the file of a later day)"
+  fi
   if [ -n "$FIRST_GIVEN" ]; then
     if [ "$FIRST_GIVEN_FIRSTDAY" = true ]; then echo "chain verified from genesis (day $FIRST_GIVEN)"; else echo "chain verified from $FIRST_GIVEN"; fi
   fi
-  if [ "$ORIGIN_PROVEN" = 1 ]; then echo "ok: $DAYS day(s), $TOTAL_ROWS rows; the manifest of each is the one the database recorded"
-  else echo "ok: $DAYS day(s), $TOTAL_ROWS rows; internally consistent, origin not proven (no --manifest-sha256 or --recorded given)"; fi
+  if [ "$ORIGIN_DB" = 1 ] && [ "$ORIGIN_SIG" = 1 ]; then echo "ok: $DAYS day(s), $TOTAL_ROWS rows; the manifest of each is the one the database recorded and is signed by a pinned key"
+  elif [ "$ORIGIN_SIG" = 1 ]; then echo "ok: $DAYS day(s), $TOTAL_ROWS rows; the manifest of each is signed by a pinned key, with no database"
+  elif [ "$ORIGIN_DB" = 1 ]; then echo "ok: $DAYS day(s), $TOTAL_ROWS rows; the manifest of each is the one the database recorded"
+  else echo "ok: $DAYS day(s), $TOTAL_ROWS rows; internally consistent, origin not proven (no --manifest-sha256, --recorded or --manifest-pubkey given)"; fi
   exit 0
 fi
 echo "FAILED: $PROBLEMS problem(s) in $DAYS day(s)"
