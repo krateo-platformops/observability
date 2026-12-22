@@ -150,9 +150,14 @@ After the upgrade it checks:
                      release has none: name default-user as well. The new variables roll ClickHouse once. After the upgrade the live checks read the
                      Secrets: the passwords are generated (never a published value), the old public ones are refused for app, otelcollector and
                      default, and the HyperDX connection stored in MongoDB holds the new one;
-       backup-user   ClickHouse (0.1.112, from any release): the env variable CLICKHOUSE_USER_BACKUP_SHA256 (Secret clickhouse-backup-credentials), the
+       audit-export-users
+                    ClickHouse (0.1.113, from any release): the variables CLICKHOUSE_USER_AUDIT_EXPORT_VERIFIER_SHA256 and
+                    CLICKHOUSE_USER_AUDIT_EXPORT_READER_SHA256 (Secrets clickhouse-audit-export-verifier-credentials and
+                    clickhouse-audit-export-reader-credentials) and the users audit_export_verifier and audit_export_reader (`@from_env`, each ONE grants
+                    item that is exactly the fixture's statement) are added; nothing else changes. The new variables roll ClickHouse once.
+      backup-user   ClickHouse (0.1.112, from any release): the env variable CLICKHOUSE_USER_BACKUP_SHA256 (Secret clickhouse-backup-credentials), the
                      user backup (`@from_env`, profile backup, ONE grants item that is exactly the statement tests/fixtures/clickhouse-users-grants.json
-                     holds for it) and the settings profile backup (6 h, 2 GiB, 4 threads, 2 queries) are added; nothing else changes. The new
+                     holds for it) and the settings profile backup (6 h, 2 GiB, 4 threads, 8 queries) are added; nothing else changes. The new
                      variable rolls ClickHouse once. It adds no startup script, so it is independent of the order of the other names;
        analyst-slo-grants
                      ClickHouse (0.1.112, from a release with analyst): analyst's one grants item gains, at its end, `, SELECT ON
@@ -1466,6 +1471,36 @@ def _strip_audit_immutability(old, new):
     return problems
 
 
+AEU = {"audit_export_verifier": ("CLICKHOUSE_USER_AUDIT_EXPORT_VERIFIER_SHA256", "clickhouse-audit-export-verifier-credentials", "default"),
+       "audit_export_reader": ("CLICKHOUSE_USER_AUDIT_EXPORT_READER_SHA256", "clickhouse-audit-export-reader-credentials", "audit_readonly")}
+
+
+def _strip_audit_export_users(old, new):
+    """0.1.113 (from any release). ClickHouse gains the users audit_export_verifier (profile default) and audit_export_reader (profile
+    audit_readonly), each with its password variable (Secret clickhouse-audit-export-<verifier|reader>-credentials, key password_sha256_hex),
+    `@from_env`, ONE grants item that is exactly the statement tests/fixtures/clickhouse-users-grants.json holds for it. Nothing else changes (the
+    grants of audit_exporter and backup change too, but those are the audit-immutability and backup-user classes' statements: the fixture).
+    The new variables roll ClickHouse once."""
+    problems = []
+    for user, (env, secret, profile) in AEU.items():
+        for e in (new.get("containerTemplate") or {}).get("env") or []:
+            ref = ((e.get("valueFrom") or {}).get("secretKeyRef") or {})
+            if e.get("name") == env and (ref.get("name"), ref.get("key")) != (secret, "password_sha256_hex"):
+                problems.append(f"{env} reads {ref.get('name')}/{ref.get('key')}, want {secret}/password_sha256_hex")
+        _strip_env(old, new, [env], problems)
+        u = (((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}).get(user)
+        if u is not None and not any(env in p for p in problems):
+            if u.get("password_sha256_hex") != {"@from_env": env} or u.get("profile") != profile:
+                problems.append(f"users.{user} password/profile is {json.dumps({k: u.get(k) for k in ('password_sha256_hex', 'profile')})}, want {profile}")
+            want = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"].get(user)
+            if u.get("grants") != want or not want or len(want) != 1:
+                problems.append(f"users.{user}.grants is {json.dumps(u.get('grants'))[:300]}, want the fixture's one item")
+            if set(u) - {"password_sha256_hex", "profile", "grants"}:
+                problems.append(f"users.{user} has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants'})}")
+        _strip_users(old, new, [user], problems)
+    return problems
+
+
 PP_APP_ENV, PP_APP_SECRET = "CLICKHOUSE_USER_APP_PASSWORD", "clickhouse-app-credentials"
 PP_OTEL_ENV, PP_OTEL_SECRET = "CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD", "otel-clickhouse-credentials"
 PP_DEFAULT_CLOSED = {"@replace": "replace", "password_sha256_hex": {"@from_env": "CLICKHOUSE_USER_DEFAULT_SHA256"}, "networks": {"ip": ["::1", "127.0.0.1"]},
@@ -1511,14 +1546,14 @@ def _strip_published_passwords(old, new):
 
 BK_ENV = "CLICKHOUSE_USER_BACKUP_SHA256"
 BK_SECRET = "clickhouse-backup-credentials"
-BK_PROFILE = {"readonly": 0, "max_execution_time": 21600, "max_threads": 4, "max_concurrent_queries_for_user": 2, "max_memory_usage": 2147483648,
+BK_PROFILE = {"readonly": 0, "max_execution_time": 21600, "max_threads": 4, "max_concurrent_queries_for_user": 8, "max_memory_usage": 2147483648,
               "constraints": {"max_execution_time": {"max": 21600}, "max_threads": {"max": 4}, "max_concurrent_queries_for_user": {"const": True},
                               "max_memory_usage": {"max": 2147483648}}}
 
 
 def _strip_backup_user(old, new):
     """0.1.112 (from any release). ClickHouse gains the user backup, its password variable (Secret clickhouse-backup-credentials, key
-    password_sha256_hex) and its settings profile `backup` (BACKUP_PROFILE: 6 h, 2 GiB, 4 threads, 2 queries); the user is `@from_env`, profile
+    password_sha256_hex) and its settings profile `backup` (BACKUP_PROFILE: 6 h, 2 GiB, 4 threads, 8 queries); the user is `@from_env`, profile
     backup, ONE grants item that is exactly the statement tests/fixtures/clickhouse-users-grants.json holds for it. Nothing else changes. The new
     variable rolls ClickHouse once."""
     problems = []
@@ -1732,6 +1767,7 @@ CHANGES = {
     "slo-maintenance-grants": ("clickhouse", _strip_slo_maintenance_grants),
     "analyst-slo-grants": ("clickhouse", _strip_analyst_slo_grants),
     "backup-user": ("clickhouse", _strip_backup_user),
+    "audit-export-users": ("clickhouse", _strip_audit_export_users),
     "published-passwords": ("clickhouse", _strip_published_passwords),
     "usage-collector": ("clickhouse", _strip_usage_collector),
     "ops-users": ("clickhouse", _strip_ops_users),
@@ -2042,6 +2078,21 @@ def self_test():
             bk_euc(n).setdefault("profiles", {})["backup"] = copy.deepcopy(BK_PROFILE)
         fn(n)
         return n
+    AEX = ["audit-export-users"]
+    aex_users = lambda n: n["settings"]["extraUsersConfig"]["users"]
+    aex_fx = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"]
+
+    def with_aex(fn=lambda n: None, base=None, env=True, user=True, only=None):
+        n = copy.deepcopy(base or ch47)
+        for who, (e_, s_, p_) in AEU.items():
+            if only and who != only:
+                continue
+            if env:
+                n["containerTemplate"]["env"].append({"name": e_, "valueFrom": {"secretKeyRef": {"name": s_, "key": "password_sha256_hex"}}})
+            if user:
+                aex_users(n)[who] = {"password_sha256_hex": {"@from_env": e_}, "profile": p_, "grants": copy.deepcopy(aex_fx[who])}
+        fn(n)
+        return n
     ASG = ["analyst-slo-grants"]
     asg_users = lambda n: n["settings"]["extraUsersConfig"]["users"]
 
@@ -2347,6 +2398,23 @@ def self_test():
         ("published-passwords: otelcollector's profile changed as well", "clickhouse", pp_old, with_pp(fn=lambda n: pp_euc(n)["users"]["otelcollector"].update({"profile": "ingest"})), PP, False),
         ("published-passwords: another user as well", "clickhouse", pp_old, with_pp(fn=lambda n: pp_euc(n)["users"].update({"evil": {}})), PP, False),
         ("published-passwords: an unrelated field changed", "clickhouse", pp_old, with_pp(fn=lambda n: n.update({"replicas": 2})), PP, False),
+        ("audit-export-users: exactly its changes", "clickhouse", ch47, with_aex(), AEX, True),
+        ("audit-export-users: beside backup-user", "clickhouse", ch47, with_bk(base=with_aex()), AEX + BK, True),
+        ("audit-export-users: changed, not named", "clickhouse", ch47, with_aex(), [], False),
+        ("audit-export-users: named, no change", "clickhouse", ch47, ch47, AEX, False),
+        ("audit-export-users: only the verifier is added", "clickhouse", ch47, with_aex(only="audit_export_verifier"), AEX, False),
+        ("audit-export-users: the old spec already has them", "clickhouse", with_aex(), with_aex(), AEX, False),
+        ("audit-export-users: no env entries", "clickhouse", ch47, with_aex(env=False), AEX, False),
+        ("audit-export-users: no users", "clickhouse", ch47, with_aex(user=False), AEX, False),
+        ("audit-export-users: the reader's env entry reads another Secret", "clickhouse", ch47, with_aex(fn=lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "clickhouse-backup-credentials"})), AEX, False),
+        ("audit-export-users: the reader also reads krateo_audit", "clickhouse", ch47, with_aex(fn=lambda n: aex_users(n)["audit_export_reader"]["grants"][0].update({"query": aex_fx["audit_export_reader"][0]["query"] + ", SELECT ON default.krateo_audit"})), AEX, False),
+        ("audit-export-users: the reader has a second grants item", "clickhouse", ch47, with_aex(fn=lambda n: aex_users(n)["audit_export_reader"]["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), AEX, False),
+        ("audit-export-users: the verifier may write the export table", "clickhouse", ch47, with_aex(fn=lambda n: aex_users(n)["audit_export_verifier"]["grants"][0].update({"query": aex_fx["audit_export_verifier"][0]["query"] + ", INSERT ON default.krateo_audit_export"})), AEX, False),
+        ("audit-export-users: the verifier has ALTER", "clickhouse", ch47, with_aex(fn=lambda n: aex_users(n)["audit_export_verifier"]["grants"][0].update({"query": aex_fx["audit_export_verifier"][0]["query"] + ", ALTER ON default.krateo_audit_export_verify"})), AEX, False),
+        ("audit-export-users: the reader has another profile", "clickhouse", ch47, with_aex(fn=lambda n: aex_users(n)["audit_export_reader"].update({"profile": "default"})), AEX, False),
+        ("audit-export-users: an inline hash instead of @from_env", "clickhouse", ch47, with_aex(fn=lambda n: aex_users(n)["audit_export_verifier"].update({"password_sha256_hex": "abc"})), AEX, False),
+        ("audit-export-users: another user as well", "clickhouse", ch47, with_aex(fn=lambda n: aex_users(n).update({"evil": {}})), AEX, False),
+        ("audit-export-users: an unrelated field changed", "clickhouse", ch47, with_aex(fn=lambda n: n.update({"replicas": 2})), AEX, False),
         ("backup-user: exactly its changes", "clickhouse", ch47, with_bk(), BK, True),
         ("backup-user: beside gateway-writer", "clickhouse", ch47, with_gateway(with_bk()), BK + GW, True),
         ("backup-user: changed, not named", "clickhouse", ch47, with_bk(), [], False),
@@ -2967,6 +3035,10 @@ def main():
             exp_pw = user_secret(kube, "audit_exporter")
             check(bool(exp_pw) and login_as(kube, "audit_exporter", exp_pw),
                   "audit_exporter: logs in with the password in Secret clickhouse-audit-exporter-credentials")
+        if "audit-export-users" in a.expect_change:
+            for who, (_e, secret, _p) in AEU.items():
+                pw_ = user_secret(kube, who)
+                check(bool(pw_) and login_as(kube, who, pw_), f"{who}: logs in with the password in Secret {secret}")
         if "published-passwords" in a.expect_change:
             pub = {k: v for k, v in published_secrets(root / "charts/krateo-observability").items() if k != "HYPERDX_API_KEY"}
             words = sorted(set(pub.values()))

@@ -126,11 +126,17 @@ USERS = {
                             "krateo_audit_signer_state", "krateo_audit_export"),
                         "default.krateo_audit_worm_mv": "SHOW TABLES"}),
     "audit_exporter": ("CLICKHOUSE_USER_AUDIT_EXPORTER_SHA256", "clickhouse-audit-exporter-credentials", "default",
-                       {**d("krateo_audit_worm", "krateo_audit_seal", "krateo_audit_checkpoint"),
+                       {**d("krateo_audit_worm", "krateo_audit_seal", "krateo_audit_checkpoint", "krateo_audit_export_verify"),
                         "default.krateo_audit_export": "SELECT, INSERT, CREATE TABLE"}),
+    # 0.1.113: the export's independent check (reads the export table, writes only its own verify table) and a one-table reader.
+    "audit_export_verifier": ("CLICKHOUSE_USER_AUDIT_EXPORT_VERIFIER_SHA256", "clickhouse-audit-export-verifier-credentials", "default",
+                              {"default.krateo_audit_export": "SELECT", "default.krateo_audit_export_verify": "SELECT, INSERT, CREATE TABLE"}),
+    "audit_export_reader": ("CLICKHOUSE_USER_AUDIT_EXPORT_READER_SHA256", "clickhouse-audit-export-reader-credentials", "audit_readonly",
+                            d("krateo_audit_export")),
     # backup (0.1.112): BACKUP and SELECT on showback.* and four audit tables, READ and WRITE on S3, SELECT on system.backups.
     "backup": ("CLICKHOUSE_USER_BACKUP_SHA256", "clickhouse-backup-credentials", "backup",
-               {**{f"default.{t}": "BACKUP, SELECT" for t in ("krateo_audit", "krateo_audit_seal", "krateo_audit_worm", "krateo_audit_checkpoint")},
+               {**{f"default.{t}": "BACKUP, SELECT" for t in ("krateo_audit", "krateo_audit_seal", "krateo_audit_worm", "krateo_audit_checkpoint",
+                                                              "krateo_audit_export", "krateo_audit_export_verify")},
                 "showback.*": "BACKUP, SELECT", "S3": "READ, WRITE", "system.backups": "SELECT"}),
     "otel_writer": ("CLICKHOUSE_USER_OTEL_WRITER_SHA256", "clickhouse-otel-writer-credentials", "default",
                     {**d(*OTEL_TABLES, privs="SELECT, INSERT, CREATE TABLE"),
@@ -280,8 +286,9 @@ PROFILES = {
     "hyperdx": caps(60),
     "audit_readonly": {"readonly": 2},
     "exec_reader": caps(30, 4, 8, 4 * GiB, ro=0, cancel=False),
-    # backup (0.1.112): 6 h, so a long BACKUP is not killed at an interactive profile's seconds; 2 GiB, 4 threads, 2 at a time
-    "backup": caps(21600, 4, 2, 2 * GiB, ro=0, cancel=False),
+    # backup (0.1.112, 8 at a time from 0.1.113): 6 h, so a long BACKUP is not killed at an interactive profile's seconds; 2 GiB, 4 threads.
+    # While a set runs, the job polls system.backups and counts rows, and an hourly and a nightly set can overlap.
+    "backup": caps(21600, 4, 8, 2 * GiB, ro=0, cancel=False),
     # gateway-writer's profile (0.1.85): `default` plus one setting. otel_writer stays on `default`: it also feeds
     # the audit and trace views, whose failure must fail the insert.
     "ingest": {"profile": "default", "materialized_views_ignore_errors": 1},
@@ -1283,6 +1290,42 @@ def check_published_refused(port, pws):
           "[ch] otelcollector inserts into default.otel_logs")
 
 
+def check_audit_export_users(port, pws):
+    """0.1.113: the evidence export's independent check. audit_exporter writes krateo_audit_export and only reads krateo_audit_export_verify;
+    audit_export_verifier reads the export table and writes only the verify table; audit_export_reader reads the export table and nothing else.
+    None of the three can ALTER, DELETE, DROP or TRUNCATE; backup can BACKUP both tables."""
+    refused = lambda r: r[0] is False and r[1] in ("497", "164")
+    exporter, verifier, reader = [(u, pws[u]) for u in ("audit_exporter", "audit_export_verifier", "audit_export_reader")]
+    ddl = "(seal_seq UInt64, note String) ENGINE = MergeTree ORDER BY seal_seq"
+    for t in ("krateo_audit", "krateo_audit_worm"):
+        check(ch(port, f"CREATE TABLE IF NOT EXISTS default.{t} {ddl}")[0], f"[ch] (setup) default.{t} exists, so a refusal below is ACCESS_DENIED")
+    check(ch(port, f"CREATE TABLE IF NOT EXISTS default.krateo_audit_export {ddl}", *exporter)[0], "[ch] audit_exporter creates krateo_audit_export")
+    check(ch(port, "INSERT INTO default.krateo_audit_export VALUES (7, 'o')", *exporter)[0], "[ch] audit_exporter inserts into krateo_audit_export")
+    check(ch(port, f"CREATE TABLE IF NOT EXISTS default.krateo_audit_export_verify {ddl}", *verifier)[0], "[ch] audit_export_verifier creates krateo_audit_export_verify")
+    check(ch(port, "INSERT INTO default.krateo_audit_export_verify VALUES (7, 'v')", *verifier)[0], "[ch] audit_export_verifier inserts into krateo_audit_export_verify")
+    check(ch(port, "SELECT count() FROM default.krateo_audit_export", *verifier)[0], "[ch] audit_export_verifier reads krateo_audit_export")
+    check(ch(port, "SELECT count() FROM default.krateo_audit_export_verify", *exporter)[0], "[ch] audit_exporter reads krateo_audit_export_verify")
+    check(ch(port, "SELECT count() FROM default.krateo_audit_export", *reader) == ch(port, "SELECT count() FROM default.krateo_audit_export", *verifier),
+          "[ch] audit_export_reader reads krateo_audit_export (the same rows as the verifier)")
+    check(refused(ch(port, "INSERT INTO default.krateo_audit_export_verify VALUES (9, 'x')", *exporter)), "[ch] audit_exporter cannot insert into krateo_audit_export_verify")
+    check(refused(ch(port, "INSERT INTO default.krateo_audit_export VALUES (9, 'x')", *verifier)), "[ch] audit_export_verifier cannot insert into krateo_audit_export")
+    check(refused(ch(port, "INSERT INTO default.krateo_audit_export VALUES (9, 'x')", *reader)), "[ch] audit_export_reader cannot insert into krateo_audit_export")
+    check(refused(ch(port, "INSERT INTO default.krateo_audit_export_verify VALUES (9, 'x')", *reader)), "[ch] audit_export_reader cannot insert into krateo_audit_export_verify")
+    for t in ("krateo_audit", "krateo_audit_worm", "krateo_audit_export_verify"):
+        check(refused(ch(port, f"SELECT count() FROM default.{t}", *reader)), f"[ch] audit_export_reader cannot read {t}")
+    for t in ("krateo_audit", "krateo_audit_worm"):
+        check(refused(ch(port, f"SELECT count() FROM default.{t}", *verifier)), f"[ch] audit_export_verifier cannot read {t}")
+    for who, cred in (("audit_exporter", exporter), ("audit_export_verifier", verifier), ("audit_export_reader", reader)):
+        for t in ("krateo_audit_export", "krateo_audit_export_verify"):
+            for what, sql in (("TRUNCATE", f"TRUNCATE TABLE default.{t}"), ("ALTER DELETE", f"ALTER TABLE default.{t} DELETE WHERE 1"),
+                              ("ALTER ADD COLUMN", f"ALTER TABLE default.{t} ADD COLUMN z UInt8"), ("DROP", f"DROP TABLE default.{t}")):
+                check(refused(ch(port, sql, *cred)), f"[ch] {who} cannot {what} {t}")
+    check(refused(ch(port, "CREATE TABLE default.krateo_audit_elsewhere (x UInt8) ENGINE = MergeTree ORDER BY x", *reader)), "[ch] audit_export_reader cannot create another table")
+    check(refused(ch(port, "CREATE TABLE default.krateo_audit_elsewhere (x UInt8) ENGINE = MergeTree ORDER BY x", *verifier)), "[ch] audit_export_verifier cannot create another table")
+    for t in ("krateo_audit_export", "krateo_audit_export_verify"):
+        check(ch(port, f"CHECK GRANT BACKUP ON default.{t}", "backup", pws["backup"]) == (True, "1"), f"[ch] backup: CHECK GRANT BACKUP ON {t} = 1")
+
+
 def check_backup_user(port, k):
     """backup (0.1.112): BACKUP and SELECT on showback.* and four audit tables, READ and WRITE on S3, SELECT on system.backups, and nothing
     else: it cannot write, alter, drop or create, cannot read otel_logs or any other table, and cannot BACKUP another table. The grant is valid
@@ -1293,15 +1336,18 @@ def check_backup_user(port, k):
                        ("BACKUP ON showback.usage_records", True), ("SELECT ON showback.usage_records", True),
                        ("READ ON S3", True), ("WRITE ON S3", True), ("SELECT ON system.backups", True),
                        # the other audit tables, and every other table
-                       ("BACKUP ON default.krateo_audit_signer_state", False), ("BACKUP ON default.krateo_audit_export", False),
-                       ("SELECT ON default.krateo_audit_signer_state", False), ("SELECT ON default.krateo_audit_export", False),
+                       ("BACKUP ON default.krateo_audit_signer_state", False),
+                       ("SELECT ON default.krateo_audit_signer_state", False),
+                       ("SELECT ON default.krateo_audit_export", True), ("BACKUP ON default.krateo_audit_export", True),
+                       ("SELECT ON default.krateo_audit_export_verify", True), ("BACKUP ON default.krateo_audit_export_verify", True),
                        ("BACKUP ON default.otel_logs", False), ("SELECT ON default.otel_logs", False), ("SELECT ON default.otel_traces", False),
                        ("BACKUP ON default.krateo_slo_daily", False), ("SELECT ON cmp.health_records", False), ("BACKUP ON cmp.health_records", False),
                        ("SELECT ON system.query_log", False), ("BACKUP ON system.backups", False),
                        ("INSERT ON system.backups", False), ("SELECT ON *.*", False), ("BACKUP ON *.*", False), ("SELECT ON default.*", False),
                        # no write of any kind
                        *[(f"{p} ON {t}", False) for t in ("default.krateo_audit", "default.krateo_audit_seal", "default.krateo_audit_worm",
-                                                          "default.krateo_audit_checkpoint", "showback.usage_records")
+                                                          "default.krateo_audit_checkpoint", "default.krateo_audit_export", "default.krateo_audit_export_verify",
+                                                          "showback.usage_records")
                          for p in ("INSERT", "ALTER", "ALTER DELETE", "ALTER UPDATE", "DROP TABLE", "TRUNCATE", "CREATE TABLE", "OPTIMIZE")],
                        ("CREATE DATABASE ON showback.*", False), ("DROP DATABASE ON showback.*", False)):
         check(ch(port, f"CHECK GRANT {g}", u, k) == (True, "1" if allowed else "0"), f"[ch] {u}: CHECK GRANT {g} = {int(allowed)}")
@@ -1329,6 +1375,19 @@ def check_backup_user(port, k):
         bid = r[1].split("\t")[0]
         q2 = "SELECT status, substring(error, 1, 160) FROM system.backups WHERE id = '" + bid + "' FORMAT TSV"
         print(f"FINDING backup (that ASYNC backup, 3 s later, status and error): {ch(port, q2, u, k)}", flush=True)
+    # 0.1.113: eight queries at a time, constant. An async BACKUP and three parallel queries (the job's polls and counts, two sets overlapping)
+    # must not meet TOO_MANY_SIMULTANEOUS_QUERIES (202); the ninth running at once does, and the limit cannot be raised.
+    import concurrent.futures as cf
+    ch(port, "BACKUP TABLE default.krateo_audit TO Null ASYNC", u, k)
+    with cf.ThreadPoolExecutor(8) as ex:
+        three = list(ex.map(lambda _: ch(port, "SELECT sleep(2)", u, k), range(3)))
+    check(all(r[0] for r in three), f"[ch] {u}: an async BACKUP and three parallel queries are not refused ({three})")
+    with cf.ThreadPoolExecutor(12) as ex:
+        nine = list(ex.map(lambda _: ch(port, "SELECT sleep(2)", u, k), range(12)))
+    ok_n = sum(1 for r in nine if r[0])
+    check(ok_n == 8 and all(r == (False, "202") for r in nine if not r[0]),
+          f"[ch] {u}: of 12 queries at once, 8 run and the rest are refused with 202 ({ok_n} ran, {[r for r in nine if not r[0]][:2]})")
+    check(ch(port, "SELECT 1 SETTINGS max_concurrent_queries_for_user = 9", u, k)[0] is False, f"[ch] {u}: the concurrency limit cannot be raised")
     check(ch(port, "SELECT getSetting('max_execution_time')", u, k) == (True, "21600"), f"[ch] {u}: max_execution_time 21600")
     check(ch(port, "SELECT getSetting('max_execution_time')", u, k) == (True, "21600")
           and ch(port, "SELECT 1 SETTINGS max_execution_time=21601", u, k)[0] is False, f"[ch] {u}: max_execution_time cannot be raised above 6 h")
@@ -1363,6 +1422,7 @@ def check_clickhouse(euc, schema_data):
         check_analyst_contract(port, name, pws["analyst"])
         check_showback_app(port, pws["showback_app"])
         check_audit_immutability(port, pws)
+        check_audit_export_users(port, pws)
         check_backup_user(port, pws["backup"])
         check_published_refused(port, pws)
         # upstream's app and otelcollector log in with the password in the rendered config.
@@ -1385,7 +1445,12 @@ def check_clickhouse(euc, schema_data):
                                ("INSERT ON default.krateo_audit_signer_state", user == "audit_sealer"),
                                ("INSERT ON default.krateo_audit_export", user == "audit_exporter"),
                                ("SELECT ON default.krateo_audit_checkpoint", user in ("audit_sealer", "audit_verifier", "audit_exporter", "backup")),
-                               ("SELECT ON default.krateo_audit_export", user in ("audit_verifier", "audit_exporter")),
+                               ("SELECT ON default.krateo_audit_export", user in ("audit_verifier", "audit_exporter", "audit_export_verifier", "audit_export_reader", "backup")),
+                               ("SELECT ON default.krateo_audit_export_verify", user in ("audit_exporter", "audit_export_verifier", "backup")),
+                               ("INSERT ON default.krateo_audit_export_verify", user == "audit_export_verifier"),
+                               ("ALTER DELETE ON default.krateo_audit_export_verify", False),
+                               ("DROP TABLE ON default.krateo_audit_export_verify", False),
+                               ("TRUNCATE ON default.krateo_audit_export_verify", False),
                                ("ALTER DELETE ON default.krateo_audit_checkpoint", False),
                                ("ALTER DELETE ON default.krateo_audit_export", False),
                                ("DROP TABLE ON default.krateo_audit_checkpoint", False),
