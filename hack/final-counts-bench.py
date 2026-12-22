@@ -2,7 +2,7 @@
 """Time and peak memory of `SELECT count() FROM t FINAL` on a ReplacingMergeTree shaped like a usage table.
 
 The table: a window start, a composition id and a metric name in the sorting key, monthly partitions of the window start,
-a version column. About a tenth of the rows are a second, newer version of a key that already exists, so FINAL has
+a version column. Inserts do not collapse duplicates inside a block (optimize_on_insert = 0), as the platform's writers do not. About a tenth of the rows are a second, newer version of a key that already exists, so FINAL has
 something to collapse. For each size (default 10, 50 and 70 million rows) the script loads the table, lets background
 merges settle, then runs the count with and without `do_not_merge_across_partitions_select_final` (3 runs each by default,
 the two settings interleaved so that machine noise lands on both) and takes the server's own figures for each run from
@@ -92,7 +92,7 @@ def load(srv, rows, stop_merges):
                     toFloat64(cityHash64(k, 4) % 100000) / 10 AS value,
                     n AS version
                   FROM (SELECT number + {done} AS n, (number + {done}) % {unique} AS k FROM numbers({n}))
-                  SETTINGS max_insert_threads = 4, max_partitions_per_insert_block = 100""")
+                  SETTINGS max_insert_threads = 4, max_partitions_per_insert_block = 100, optimize_on_insert = 0""")
         done += n
     # let background merges settle: no merge running and the part count unchanged for 20 s (at most 15 minutes)
     last, stable, deadline = None, 0, time.time() + 900
