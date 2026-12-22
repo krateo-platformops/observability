@@ -32,6 +32,7 @@ try:
     ro_key, ro_secret, _ = L.make_user("ro", ["s3:ListBucket", "s3:GetBucketLocation", "s3:GetObject"])
     L.ch("CREATE DATABASE appdb")
     L.ch("CREATE TABLE appdb.plain (k UInt32) ENGINE = MergeTree ORDER BY k")
+    L.ch("CREATE TABLE appdb.part (ts DateTime, k UInt32) ENGINE = MergeTree PARTITION BY toDate(ts) ORDER BY k")
     L.ch("CREATE TABLE appdb.rep (k UInt32, ts DateTime) ENGINE = ReplacingMergeTree ORDER BY k")
     L.ch("CREATE TABLE appdb.agg (k UInt32, c AggregateFunction(count)) ENGINE = AggregatingMergeTree ORDER BY k")
     L.ch("CREATE TABLE appdb.ttl (ts DateTime, k UInt32) ENGINE = MergeTree ORDER BY ts TTL ts + INTERVAL 1 DAY")
@@ -40,12 +41,14 @@ try:
         L.ch(f"SYSTEM STOP MERGES appdb.{t}")
     L.ch("SYSTEM STOP TTL MERGES appdb.ttl")
     L.ch("INSERT INTO appdb.plain SELECT number FROM numbers(100)")
+    for d in range(3):
+        L.ch(f"INSERT INTO appdb.part SELECT toStartOfDay(now('UTC')) - INTERVAL {d + 2} DAY + number, number FROM numbers(30)")
     for _ in range(3):
         L.ch("INSERT INTO appdb.rep SELECT number, toStartOfDay(now('UTC')) - INTERVAL 36 HOUR FROM numbers(100)")
     for _ in range(2):
         L.ch("INSERT INTO appdb.agg SELECT number, countState() FROM numbers(40) GROUP BY number")
     L.ch("INSERT INTO appdb.ttl SELECT now() - INTERVAL 10 DAY - number, number FROM numbers(50)")
-    print("INFO  source plain counts:", {t: L.ch(f"SELECT count() FROM appdb.{t}") for t in ("plain", "rep", "agg", "ttl")}, flush=True)
+    print("INFO  source plain counts:", {t: L.ch(f"SELECT count() FROM appdb.{t}") for t in ("plain", "rep", "agg", "ttl", "part")}, flush=True)
 
     docs = L.render(L.sets_values([SET]))
     rc, outs, l1 = L.run(docs, "audit")
@@ -75,7 +78,7 @@ try:
     chain = l1["backup_id"]
     url = f"{L.endpoint}/{L.bucket}/{P}{chain}/{chain}"
 
-    ddl = {x: L.ch(f"SHOW CREATE TABLE appdb.{x} FORMAT TSVRaw") for x in ("plain", "rep", "agg", "ttl")}
+    ddl = {x: L.ch(f"SHOW CREATE TABLE appdb.{x} FORMAT TSVRaw") for x in ("plain", "rep", "agg", "ttl", "part")}
 
     def target(mode):
         """mode: "none" (restore straight away), "global" (SYSTEM STOP MERGES with no table, then RESTORE creates the tables),
@@ -99,13 +102,13 @@ try:
             return name, q, q(f"RESTORE DATABASE appdb FROM {src}")
         if mode == "tables":
             q("CREATE DATABASE appdb")
-            for x in ("plain", "rep", "agg", "ttl"):
+            for x in ("plain", "rep", "agg", "ttl", "part"):
                 r = q(ddl[x])
                 if r.startswith("ERR"):
                     return name, q, r
                 q(f"SYSTEM STOP MERGES appdb.{x}")
             q("SYSTEM STOP TTL MERGES appdb.ttl")
-            for x in ("plain", "rep", "agg", "ttl"):
+            for x in ("plain", "rep", "agg", "ttl", "part"):
                 r = q(f"RESTORE TABLE appdb.{x} FROM {src} SETTINGS create_table = 'must-exist', allow_different_table_def = 1")
                 if r.startswith("ERR"):
                     return name, q, r
@@ -115,9 +118,12 @@ try:
     name, q, r = target("tables")
     try:
         ok(not r.startswith("ERR"), "the tables created first, merges stopped on each, RESTORE ... create_table = 'must-exist' with a list-and-get key", r)
-        got = {x: q(f"SELECT count() FROM appdb.{x}") for x in ("plain", "rep", "agg", "ttl")}
+        got = {x: q(f"SELECT count() FROM appdb.{x}") for x in ("plain", "rep", "agg", "ttl", "part")}
         print("INFO  restored plain counts:", got, flush=True)
-        ok(got == {"plain": "100", "rep": "300", "agg": "80", "ttl": "50"}, "the restored PLAIN counts equal the recorded rows_after, for every engine, the TTL table included", got)
+        ok(got == {"plain": "100", "rep": "300", "agg": "80", "ttl": "50", "part": "90"}, "the restored PLAIN counts equal the recorded rows_after, for every engine, the TTL table included", got)
+        parts = q("SELECT partition, sum(rows) FROM system.parts WHERE database = 'appdb' AND table = 'part' AND active GROUP BY partition ORDER BY partition")
+        src_parts = L.ch("SELECT partition, sum(rows) FROM system.parts WHERE database = 'appdb' AND table = 'part' AND active GROUP BY partition ORDER BY partition")
+        ok(parts == src_parts and parts.count("\n") == 2, "a PARTITION BY toDate(ts) table restored into a bare server: the same three partitions with the same rows", (parts, src_parts))
         fin = {x: q(f"SELECT count() FROM appdb.{x} FINAL") for x in ("rep", "agg")}
         ok(fin == {"rep": "100", "agg": "40"}, "and the FINAL counts equal rows_final_after", fin)
     finally:
@@ -126,7 +132,7 @@ try:
     # MEASURED, not asserted: a global SYSTEM STOP MERGES on an empty server does not reach tables the RESTORE creates afterwards
     name, q, r = target("global")
     try:
-        print("INFO  after a global SYSTEM STOP MERGES and a RESTORE that creates the tables:", {x: q(f"SELECT count() FROM appdb.{x}") for x in ("plain", "rep", "agg", "ttl")},
+        print("INFO  after a global SYSTEM STOP MERGES and a RESTORE that creates the tables:", {x: q(f"SELECT count() FROM appdb.{x}") for x in ("plain", "rep", "agg", "ttl", "part")},
               "(recorded rows_after: plain 100, rep 300, agg 80, ttl 50)", flush=True)
     finally:
         lab.sh("docker", "rm", "-f", "-v", name, check=False)
