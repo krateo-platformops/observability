@@ -124,7 +124,7 @@ if docs:
 for bad_args, why in ((["--set", "export.verify.enabled=false"], "writeOnly without the verifier"),
                       (["--set", "export.s3.conditionalWrite=false"], "writeOnly without the conditional write"),
                       (["--set", "export.verify.credentials.existingSecret.name=audit-export-writer-keys"], "the reader's key being the writer's Secret")):
-    d2, e2 = render(*WO, *bad_args)
-    check(d2 is None and e2, f"refused: {why}")
+    extra_docs, extra_err = render(*WO, *bad_args)
+    check(extra_docs is None and extra_err, f"refused: {why}")
 
 sys.exit(1 if FAILS else 0)
