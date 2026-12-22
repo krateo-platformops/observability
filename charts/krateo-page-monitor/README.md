@@ -68,7 +68,7 @@ shown inside a single-page application is **not noticed**, unless `ready.errorSe
 
 **The portal may say itself when it is ready.** `ready.userTimingMark` names a User Timing mark
 (`performance.mark(name, {detail: {outcome: "ready", errored: 0}})`). As soon as a mark of that name exists on the page load, the
-page is ready (no quiet wait); with a mark named, a page that never sets it is a `timeout`. A `detail.outcome` other than `ready` makes the result `error` with detail `outcome_<text>`; a
+page is ready (no quiet wait); with a mark named, a page that never sets it is a `timeout` (there is no fallback: it would quietly measure something else), so name a mark only when the portal's version sets it. A `detail.outcome` other than `ready` makes the result `error` with detail `outcome_<text>`; a
 numeric `detail.errored` is written into the page's line as `portalErrored`.
 
 **Failed data requests.** The same script counts the answers of status 400 or more on the portal's own origin (optionally only

@@ -112,7 +112,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [rounds, expiry, password, sso, attention, origin, script, forget, requests, mark, callback, retry]
+        scenario: [rounds, expiry, password, sso, attention, origin, script, forget, requests, mark, callback, retry, notkept]
     steps:
       - uses: actions/checkout@v7
         with:

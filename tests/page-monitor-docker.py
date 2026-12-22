@@ -30,6 +30,7 @@ Scenarios (python3 tests/page-monitor-docker.py <repo-root> <scenario>):
   script    a sign-in form on the portal that sends by script and keeps its fields for a moment: no false refusal, one POST.
   forget    a portal that forgets the session at once: a sign-in that is not kept counts as failed, with the waits, and with
             retryAfterMinutes 0 it stops.
+  notkept   a sign-in that goes through but keeps no session: session_not_kept, with its waits.
   retry     the slow retry: a Secret that changes while the provider refuses it twice; refused for good (one try per step);
             a Secret that changes during the slow phase is tried at once.
 
@@ -623,6 +624,39 @@ def scenario_callback():
     return None
 
 
+def scenario_notkept():
+    """The portal accepts the sign-in and lands on a public page, but keeps no session: the first protected page asks again.
+    That is a failed sign-in of its own (session_not_kept), with its waits, and it must not repeat once per page."""
+    password = "pw-" + secrets.token_hex(12)
+    portal, sink = Portal(USER, password), OtlpSink()
+    port, oport = portal.start(), sink.start()
+    portal.forget = True
+    portal.public_root = True
+    vals = base_values(port, oport)
+    vals["pages"] = [{"path": "/p/a"}, {"path": "/p/b"}]
+    vals["ready"]["timeoutSeconds"] = 5
+    vals["signIn"]["backoffMinutes"] = [0.05, 0.05]
+    vals["signIn"]["retryAfterMinutes"] = 0
+
+    def patch(cfg):
+        cfg["intervalSeconds"] = 10
+
+    pod = Pod(render(vals), secret_dir(USER, password), patch)
+    try:
+        if not wait_for(lambda: len(pod.events("krateo.page.monitor.round")) >= 6, 420, "six rounds"):
+            return pod
+        sig = [(x["result"], x.get("attempts"), x.get("reason")) for x in pod.events("krateo.page.monitor.signin") if x["result"] != "ok"]
+        check("a sign-in that went through but is not kept is session_not_kept, with its waits, and then stops",
+              sig[:3] == [("failed", 1, "session_not_kept"), ("failed", 2, "session_not_kept"), ("stopped", 3, None)], str(sig))
+        check("three sign-ins in all: not one per page, round or retry", len(portal.logins) == 3, str(portal.logins))
+        pg = pod.events("krateo.page.monitor.page")
+        check("the pages of the failed rounds are signed_out, not errors", bool(pg) and all(x["result"] == "signed_out" for x in pg), str(pg[:3]))
+    finally:
+        portal.stop()
+        sink.stop()
+    return pod
+
+
 def scenario_retry():
     """The account's password renews itself: the Secret changes first, the provider follows later. Short minutes stand in for
     a clock: backoffMinutes 0.05 (3 s) and retryAfterMinutes 0.1 to 0.2 (6 to 12 s) are set in the script's own configuration, which the
@@ -716,7 +750,7 @@ def main():
     pod = {"rounds": scenario_rounds, "expiry": scenario_expiry, "password": scenario_password, "sso": scenario_sso,
            "attention": scenario_attention, "origin": scenario_origin, "script": scenario_script, "forget": scenario_forget,
            "requests": scenario_requests, "mark": scenario_mark, "callback": scenario_callback,
-           "retry": scenario_retry}[SCENARIO]()
+           "retry": scenario_retry, "notkept": scenario_notkept}[SCENARIO]()
     if fails and pod:
         pod.dump()
     if pod:

@@ -158,6 +158,7 @@ class Portal(_Server):
         self.both = False  # the sign-in page shows its own form AND the button
         self.slow_return = 0  # seconds the sign-in path is shown again after the provider, while the code is exchanged
         self.script_form = False  # the portal's form sends by script and keeps its fields for a moment
+        self.public_root = False  # "/" is a public page: the sign-in ends there, and the first protected page asks again
         self.refuse_good = 0  # the next N sign-ins with the RIGHT password are refused
         self.forget = False  # the portal forgets every session at once
 
@@ -197,6 +198,8 @@ class Portal(_Server):
             return h.redirect("/login")
         if u.path.startswith("/__"):
             return h.send_page(404, "no")
+        if self.public_root and u.path == "/":
+            return h.send_page(200, HEAD.format(title="home") + "<body><h1>Welcome</h1></body></html>")
         with self.lock:
             if self.expire_on and u.path == self.expire_on:
                 self.sessions.clear()
