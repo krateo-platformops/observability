@@ -483,6 +483,22 @@ def mask_cases(S):
     add("n-empty-value", "https://h/p?token=&x=1", "clean")
     add("n-no-url", "password=hunter2 token: abc secret@host", "clean")
     add("n-attrs", "ok", "clean", None, {"http.url": "https://h/p?key=v", "mail": "alice@example.com", "image": f"app@{SHA}"})
+    # THE REAL LINES: what an agentgateway v1.8.1 proxy printed for a request with a planted credential in the query, taken out of a chart copy that did not remove it
+    # (sections CTL, console format, and CTLJSON, JSON format; FIX is the same requests after the removal and needs no case here). Planted values are replaced by this
+    # run's own secret. A line with a query must come out with `?<REDACTED>` after the path and nothing else changed; a line without one is stored as it came.
+    sect = None
+    for ln in (pathlib.Path(__file__).parent / "fixtures" / "gateway-console-lines-v1.8.1.txt").read_text().split("\n"):
+        if ln.startswith("### "):
+            sect = ln[4:].split(" ::")[0] + "-" + ln.split(" :: ", 1)[1].split(",")[0].split(" (")[0].replace(" ", "-")
+            continue
+        if not ln or ln.startswith("#") or ln.startswith("(no line)") or not sect or not sect.startswith("CTL"):
+            continue
+        body = re.sub(r"PLANTED[A-Za-z0-9]*", S, ln)
+        if "PLANTED" in ln:
+            want = re.sub(r'(http\.path=[^\s?]*|"http\.path":"[^"?]*)\?[^\s"]*', lambda m: m.group(1) + "?<REDACTED>", body)
+            add("fx-" + sect, body, "mask", want)
+        else:
+            add("fx-" + sect, body, "clean")
     return c
 
 
