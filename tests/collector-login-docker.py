@@ -20,6 +20,8 @@ REAL collectors of all three collector charts, writing the rows each one writes.
        deployment: a log (otel_logs), a gauge metric (otel_metrics_gauge)
        tailsampling: a span (otel_traces)
      and each row is read back from ClickHouse.
+  3b. A chart whose OWN image lacks the OTLP receiver or batch processor this test puts in front of the exporters is printed as NOT PROVEN, is
+     not run in another image and is not counted as a pass; the run still exits 0 for it, and the line is what to read.
   4. CONTROLS, so a pass is not a server that lets everyone in: the same collector with a published password (read from the vendored clickstack
      chart at run time, no literal here) and with a wrong generated one writes nothing, and its log says the login failed; the Secret's password
      is not any published value; the otelcollector user's SHOW GRANTS is printed.
@@ -233,13 +235,6 @@ def wait_collector(cname, port):
     return False
 
 
-COLLECTORS_IMAGE_FALLBACK = "otel-collector-daemonset"
-
-
-def relay_image(chart):
-    return collector_container(helm(chart))["image"]
-
-
 def logs_of(cname):
     r = sh("docker", "logs", cname, check_rc=False)
     return r.stdout + r.stderr
@@ -283,6 +278,7 @@ def main():
         print(f"FINDING otelcollector SHOW GRANTS: {grants.replace(chr(10), ' | ')}", flush=True)
 
         pub = sorted(pubs)[0]
+        not_proven = []
         for chart, kinds in COLLECTORS.items():
             docs = helm(chart)
             relay = relay_of(docs)
@@ -297,14 +293,14 @@ def main():
             image = c["image"]
             cname, cport = run_collector(name, image, cfg, env, work)
             started.append(cname)
-            if not wait_collector(cname, cport) and re.search(r"unknown type|unsupported|is not supported|not a valid component", logs_of(cname)):
-                # A Krateo build of the collector (otel-collector-deployment) that lacks the OTLP receiver or the batch processor this test puts in front of the
-                # chart's exporters: the exporters, the login and the SQL are the contrib build's. Printed, never silent.
-                image = relay_image(COLLECTORS_IMAGE_FALLBACK)
-                print(f"FINDING {chart}: its own image has no component of the test's front end; the contrib image {image} runs the chart's exporters instead", flush=True)
-                sh("docker", "rm", "-f", cname, check_rc=False)
-                cname, cport = run_collector(name + "-contrib", image, cfg, env, work)
-                started.append(cname)
+            up = wait_collector(cname, cport)
+            if not up and re.search(r"unknown type|unsupported|is not supported|not a valid component", logs_of(cname)):
+                # This chart's own image (a Krateo build of the collector) lacks a component the test puts in front of the chart's exporters
+                # (the OTLP receiver or the batch processor). NOT a pass and NOT silently run in another image: the chart is reported as NOT PROVEN.
+                not_proven.append(chart)
+                print(f"NOT PROVEN {chart}: its own image has no component of the test's front end ({logs_of(cname).strip().splitlines()[-1][:200]}); "
+                      "its login is not exercised by this test", flush=True)
+                continue
             if not check(wait_collector(cname, cport), f"{chart}: the collector starts with the generated login (its exporters create or check their tables at start)"):
                 print(logs_of(cname)[-1500:].replace(env["CH_PASSWORD"], "<password>"))
                 continue
@@ -336,6 +332,8 @@ def main():
                 check(all(v == 0 for v in cnt.values()), f"CONTROL {chart}: with {label} no row is written ({cnt})")
                 check(re.search(r"authentication|AUTHENTICATION|code: 516|Code: 516|\b516\b|password", lg) is not None,
                       f"CONTROL {chart}: with {label} the collector says the login failed ({'logged' if lg else 'no log'})")
+        if not_proven:
+            print(f"\nNOT PROVEN by this test: {not_proven}", flush=True)
     finally:
         sh("docker", "rm", "-f", CH_NAME, *started, check_rc=False)
         sh("docker", "network", "rm", NET, check_rc=False)
