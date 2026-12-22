@@ -378,9 +378,11 @@ def undo_url_masking(relay):
     `transform` processor that write <REDACTED> (the userinfo and credential-named query parameter patterns) are removed, and
     nothing else is touched. What is left must equal the config of a revision without the change."""
     cfg = copy.deepcopy(relay)
-    tr = (cfg.get("processors") or {}).get("transform")
-    if tr:
-        for key in ("log_statements", "trace_statements"):
-            for block in tr.get(key) or []:
-                block["statements"] = [x for x in block.get("statements", []) if "<REDACTED>" not in x]
+    # `transform/definitions` is the deployment collector's second one (0.3.33 gives it the same statements)
+    for name in ("transform", "transform/definitions"):
+        tr = (cfg.get("processors") or {}).get(name)
+        if tr:
+            for key in ("log_statements", "trace_statements"):
+                for block in tr.get(key) or []:
+                    block["statements"] = [x for x in block.get("statements", []) if "<REDACTED>" not in x]
     return cfg

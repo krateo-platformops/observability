@@ -150,6 +150,10 @@ type: application
 # changed password rolls them: the login is read into the environment once, at container start, and 0.1.112 of krateo-observability rotates a password that was a published default. Computed by
 # templates/_credential-fingerprint.tpl from the Secret's uid and password value alone (not its resourceVersion; the uid keeps a chosen password from being guessable offline), so it is the same on every render until the password changes; with no cluster to ask
 # (helm template, a dry run) or no such Secret it is the constant "unset". It takes effect at THIS chart's next reconcile after a rotation. The pod template changes once on this upgrade, so the pods roll once.
+# Also in 0.3.33 (so the pods roll once for both): credentials inside URLs are masked, with the four statements of otel-collector-daemonset 0.1.57 (userinfo of any scheme, and credential-named query
+# parameters) appended to the `transform` and `transform/definitions` log statements. Kubernetes events and object status quote URLs (a failed pull, a webhook call, a git source). The transform
+# processor, replace_pattern, replace_all_patterns and (for the guard) IsMatch are what the JWT statements already used or what OTTL always has; tests/collector-masking-parity-render.py keeps the
+# statements identical to the node agent's and tests/collector-child-pss-kind.py starts this chart's own image with them. Not retroactive; the gaps listed for the node agent apply.
 version: 0.3.33
 appVersion: "1.0.11"
 dependencies:
