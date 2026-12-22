@@ -66,7 +66,7 @@ def main():
           and sum('replace_pattern(attributes["url.query"]' in s for s in ds) == 1,
           f"the node agent's transform holds the six URL statements: userinfo and query on the body, userinfo, query and `code` sweeps on attribute values, `^code=` on url.query ({len(ds)})")
     gw = [x for x in log_statements(relay(root, DS), "transform") if "<REDACTED>" in x and is_gateway(x)]
-    check(len(gw) == 11, f"the node agent's transform also holds the eleven statements for the gateway's own rows and console lines ({len(gw)})")
+    check(len(gw) == 14, f"the node agent's transform also holds the fourteen statements for the gateway's own rows and console lines ({len(gw)})")
     dep = relay(root, DEP)
     check(not [x for x in log_statements(dep, "transform") + log_statements(dep, "transform/definitions") if is_gateway(x)],
           "the deployment collector holds none of them (it reads Kubernetes events and objects, not the gateway's access log)")

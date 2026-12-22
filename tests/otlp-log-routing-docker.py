@@ -421,6 +421,27 @@ def mask_cases(S):
         '{"url.path":"/cb","url.query":"' + R + '","http.response.status_code":302,"http.request.header.referer":"https://a.example/l?' + R + '"}')
     add("gwl-json-no-query", '{"gateway":"default/default","http.path":"/ready-probe","http.status":404}', "clean")
     add("gwl-json-other-program", '{"msg":"list","path":"/items?limit=20","status":200}', "clean")
+    # REAL LINES (agentgateway v1.8.1, console: time, level, message separated by TAB). The first two were written by the proxy; the planted codes are generated
+    # here. The others are the same line with no http.status (the visitor disconnected before the answer: the status is missing, the path is not) and with an
+    # unknown parameter name, and a raw quote inside an unquoted value, which ends at whitespace and not at the quote.
+    rl = "2026-12-22T03:46:34.553906Z\tinfo\trequest gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:46018 http.method=GET http.host=portal.example.com"
+    tl = 'protocol=http duration=0ms user="" team="" tenant="" owner="" path="/portal/ok" user_agent="Python-urllib/3.1"'
+    add("real-edge", f"{rl} http.path=/portal/ok?code={S}&state=s http.version=HTTP/1.1 http.status=200 {tl}", "mask",
+        f"{rl} http.path=/portal/ok?{R} http.version=HTTP/1.1 http.status=200 {tl}")
+    add("real-agent-404", f'2026-12-22T03:46:34.565529Z\terror\trequest gateway=krateo-system/krateo-agent-gateway listener=http src.addr=127.0.0.1:48208 http.method=GET http.host=127.0.0.1 http.path=/nothing?code={S} http.version=HTTP/1.1 http.status=404 protocol=http error="route not found" reason=NotFound duration=0ms', "mask",
+        f'2026-12-22T03:46:34.565529Z\terror\trequest gateway=krateo-system/krateo-agent-gateway listener=http src.addr=127.0.0.1:48208 http.method=GET http.host=127.0.0.1 http.path=/nothing?{R} http.version=HTTP/1.1 http.status=404 protocol=http error="route not found" reason=NotFound duration=0ms')
+    add("real-no-status", f"{rl} http.path=/portal/ok?code={S}&state=s http.version=HTTP/1.1 protocol=http duration=0ms", "mask",
+        f"{rl} http.path=/portal/ok?{R} http.version=HTTP/1.1 protocol=http duration=0ms")
+    add("real-unknown-name", f"{rl} http.path=/portal/ok?zz_{S}=1&state=s http.version=HTTP/1.1 http.status=200 {tl}", "mask",
+        f"{rl} http.path=/portal/ok?{R} http.version=HTTP/1.1 http.status=200 {tl}")
+    add("real-raw-quote", f'{rl} http.path=/x?a="b&c={S}&d=e http.version=HTTP/1.1 http.status=200 {tl}', "mask",
+        f"{rl} http.path=/x?{R} http.version=HTTP/1.1 http.status=200 {tl}")
+    add("real-quoted-no-status", f'{rl} http.path="/x?a=1&code={S}" http.version=HTTP/1.1 protocol=http', "mask", f'{rl} http.path="/x?{R}" http.version=HTTP/1.1 protocol=http')
+    add("real-referer-no-status", f"{rl} http.path=/p?x=1 referer=https://app.example.com/l?code={S}&state=y duration=1ms", "mask",
+        f"{rl} http.path=/p?{R} referer=https://app.example.com/l?{R} duration=1ms")
+    add("real-other-no-query", f"{rl} http.path=/portal/ok http.version=HTTP/1.1 http.status=200 {tl}", "clean")
+    add("gwl-json-no-status", '{"scope":"request","gateway":"default/default","http.path":"/cb?code=' + S + '&state=y","duration":"2ms"}', "mask",
+        '{"scope":"request","gateway":"default/default","http.path":"/cb?' + R + '","duration":"2ms"}')
     add("gwl-no-query", f"{pre} http.path=/ready-probe http.status=404 duration=22ms", "clean")
     add("gwl-other-program", "GET /items?limit=20 HTTP/1.1 200 5ms and service=api path=/items?limit=20 status=200 page=2", "clean")
     # a signed token (key=eyJ...) is caught by the JWT rule alone, on a line that is NOT the gateway's (and the gateway's whole-query rule takes it on its own)
