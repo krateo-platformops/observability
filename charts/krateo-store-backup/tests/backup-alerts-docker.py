@@ -3,7 +3,8 @@
 
     SELECT count() FROM otel_logs WHERE Timestamp >= now() - INTERVAL <interval> AND (<where>)
 
-and the count compared with the threshold (`below 1` fires on 0; `above 0` fires on 1 or more). HyperDX reads a window with no
+and the count compared with the threshold by HyperDX's OWN rule (doesExceedThreshold, packages/api/src/tasks/checkAlerts/index.ts): `above` is
+value >= threshold, `below` is value < threshold. So `above 0` would be red for ever (0 >= 0): the failed alert's threshold is 1. HyperDX reads a window with no
 rows as the value 0 (docs/alerts.md, "No data": its checker has no no-data option), so an empty result is an alarm for `below`.
 
 The case this exists for: no backup has EVER succeeded, including when the job never ran at all (the buckets sat empty for
@@ -48,7 +49,9 @@ try:
     ok(sorted(alerts) == ["krateo-store-backup-audit-failed", "krateo-store-backup-audit-stale", "krateo-store-backup-billing-failed", "krateo-store-backup-billing-stale"],
        "two Alerts per set", sorted(alerts))
     stale, failed = alerts["krateo-store-backup-audit-stale"], alerts["krateo-store-backup-audit-failed"]
-    ok(stale["thresholdType"] == "below" and stale["threshold"] == 1 and failed["thresholdType"] == "above" and failed["threshold"] == 0, "stale is below 1, failed is above 0")
+    ok(stale["thresholdType"] == "below" and stale["threshold"] == 1 and failed["thresholdType"] == "above" and failed["threshold"] == 1,
+       "stale is below 1, failed is above 1 (not 0: above is value >= threshold)")
+    ok(failed["interval"] == "15m" and stale["interval"] == "15m", "both alerts are evaluated every 15 minutes (HyperDX evaluates once per full interval: a 1d interval is up to a day late)", (failed["interval"], stale["interval"]))
     interval = {"15m": "15 MINUTE", "1d": "1 DAY"}
 
     def count(spec):
@@ -57,7 +60,7 @@ try:
 
     def fires(spec):
         n = count(spec)
-        return n < spec["threshold"] if spec["thresholdType"] == "below" else n > spec["threshold"]
+        return n < spec["threshold"] if spec["thresholdType"] == "below" else n >= spec["threshold"]      # HyperDX: above is >=, below is <
 
     def reset():
         L.ch("DROP TABLE IF EXISTS otel_logs")
@@ -94,21 +97,37 @@ try:
     L.ch(row(4 * 86400, line("audit", "success")))
     ok(fires(st3), "and one 4 days ago does not")
 
-    # the failed alert: failed with no later success
+    # the failed alert: a failure in the last maxAge (2h here) with no later success; the window is 15 minutes
     reset()
+    ok(not fires(failed), "an EMPTY table: failed is quiet (no rows, count 0, below the threshold 1)")
     L.ch(heartbeat)
-    ok(not fires(failed), "no failed line: quiet")
-    L.ch(row(600, line("audit", "failed")))
-    ok(fires(failed), "a failed run and no success ever: failed fires")
+    ok(not fires(failed), "no failed line: quiet (this is the check that a threshold of 0 would fail: 0 >= 0)")
+    L.ch(row(20 * 60, line("audit", "failed")))
+    ok(fires(failed), "a failure 20 minutes ago, no success ever, in a 15-minute window: failed fires (the failure itself is outside the window)")
     L.ch(row(300, line("audit", "success")))
     ok(not fires(failed), "a later success clears it")
     L.ch(row(100, line("audit", "failed")))
     ok(fires(failed), "a newer failure fires again")
+    ok(count(failed) > 0, "CONTROL red means a count at or above the threshold", count(failed))
+    reset()
+    L.ch(heartbeat)
+    L.ch(row(3 * 3600, line("audit", "failed")))
+    ok(not fires(failed), "a failure older than maxAge with no success since: failed is quiet (stale's case)")
+    ok(fires(stale), "... and stale fires for it")
     L.ch("TRUNCATE TABLE otel_logs")
+    L.ch(heartbeat)
     L.ch(row(100, line("billing", "failed")))
     ok(not fires(failed), "another set's failure does not fire this set's alert")
     L.ch(row(100, line("audit", "failed"), "another-service"))
     ok(not fires(failed), "nor does a line from another service")
+    L.ch(row(900, line("audit", "failed")))
+    L.ch(row(1000, line("audit", "success"), "another-service"))
+    ok(fires(failed), "a success of another service does not clear it")
+    # the rendered annotation is the name both wheres look for
+    cron = next(d for d in docs if d["kind"] == "CronJob")
+    svc = cron["spec"]["jobTemplate"]["spec"]["template"]["metadata"]["annotations"]["resource.opentelemetry.io/service.name"]
+    ok(svc == SVC and all(f"ServiceName = '{svc}'" in sp["where"] for sp in alerts.values()),
+       "the pod's service.name annotation is the name both alerts' wheres look for", svc)
 finally:
     L.stop()
 

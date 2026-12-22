@@ -259,7 +259,7 @@ tests:
       - matchRegex:
           path: spec.where
           pattern: ^\(SELECT count\(\) FROM otel_logs WHERE .*'result'\) = 'success' AND Timestamp >= now\(\) - INTERVAL 7200 SECOND\) > 0$
-  - it: the failed alert is above 0, over failed lines with no later success, in the configured window
+  - it: the failed alert is above 1 (HyperDX's above is value >= threshold, so 0 would be red for ever), every 15 minutes, gated on an unresolved failure in the last maxAge
     set: *two
     template: alerts.yaml
     documentIndex: 0
@@ -268,11 +268,87 @@ tests:
           path: spec.thresholdType
           value: above
       - equal:
+          path: spec.threshold
+          value: 1
+      - equal:
           path: spec.interval
-          value: 1d
+          value: 15m
       - matchRegex:
           path: spec.where
-          pattern: 'JSONExtractString\(Body, ''result''\) = ''failed'' AND Timestamp > \(SELECT max\(Timestamp\) FROM otel_logs WHERE .*''success''\)'
+          pattern: ^\(SELECT count\(\) FROM otel_logs WHERE .*'result'\) = 'failed' AND Timestamp > \(SELECT max\(Timestamp\) FROM otel_logs WHERE .*'success'\) AND Timestamp >= now\(\) - INTERVAL 7200 SECOND\) > 0$
+  - it: alerting.failedWindow is still accepted and has no effect
+    set:
+      <<: *two
+      alerting: {failedWindow: 6h}
+    template: alerts.yaml
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.interval
+          value: 15m
+  - it: the job pod carries the service name the alerts look for, with the chart's name
+    set: *two
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.metadata.annotations["resource.opentelemetry.io/service.name"]
+          value: krateo-store-backup
+        template: cronjob.yaml
+        documentIndex: 0
+      - matchRegex:
+          path: spec.where
+          pattern: ServiceName = 'krateo-store-backup' AND
+        template: alerts.yaml
+        documentIndex: 0
+      - matchRegex:
+          path: spec.where
+          pattern: ServiceName = 'krateo-store-backup' AND
+        template: alerts.yaml
+        documentIndex: 1
+  - it: ... with nameOverride the annotation and both wheres carry the overridden name
+    set:
+      <<: *two
+      nameOverride: backups
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.metadata.annotations["resource.opentelemetry.io/service.name"]
+          value: backups
+        template: cronjob.yaml
+        documentIndex: 0
+      - matchRegex:
+          path: spec.where
+          pattern: ServiceName = 'backups' AND
+        template: alerts.yaml
+        documentIndex: 0
+      - matchRegex:
+          path: spec.where
+          pattern: ServiceName = 'backups' AND
+        template: alerts.yaml
+        documentIndex: 1
+  - it: ... with a release name that has an ending (core-provider's) the annotation is still the chart's name, not the release
+    release:
+      name: krateo-store-backup-a1b2c3d4
+    set: *two
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.metadata.annotations["resource.opentelemetry.io/service.name"]
+          value: krateo-store-backup
+        template: cronjob.yaml
+        documentIndex: 0
+      - equal:
+          path: spec.jobTemplate.spec.template.metadata.labels["app.kubernetes.io/instance"]
+          value: krateo-store-backup-a1b2c3d4
+        template: cronjob.yaml
+        documentIndex: 0
+      - matchRegex:
+          path: spec.where
+          pattern: ServiceName = 'krateo-store-backup' AND
+        template: alerts.yaml
+        documentIndex: 0
+      - matchRegex:
+          path: spec.where
+          pattern: ServiceName = 'krateo-store-backup' AND
+        template: alerts.yaml
+        documentIndex: 1
   - it: alerting.enabled=false renders no Alert
     set:
       alerting: {enabled: false}

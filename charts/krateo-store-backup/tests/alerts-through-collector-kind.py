@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""The backup alerts find a run's log lines when they come through the REAL node agent, on kind.
+
+Why this exists: backup-alerts-docker.py puts rows into otel_logs by hand with ServiceName = 'krateo-store-backup'. On a real platform the
+node agent (otel-collector-daemonset, k8sattributes) takes service.name from the label app.kubernetes.io/instance BEFORE
+app.kubernetes.io/name, and through core-provider the instance is "krateo-store-backup-<8 characters>", so the alerts looked for a name no row
+had. Nothing checked what ServiceName a pod really gets. This does.
+
+kind, one node. Installed: ClickHouse and the export stand-in (the helpers of tests/export-identity-kind.py), the node agent (this checkout,
+real filelog and k8sattributes), then krateo-store-backup as release "krateo-store-backup-a1b2c3d4" (alerting rendered with helm template: the
+Alert CRD is not installed here) with a set whose object store does not exist. Asserted, over otel_logs and the RENDERED alerts, evaluated by
+HyperDX's rule (count of rows in the interval where the `where` holds; above is >= threshold, below is < threshold):
+
+  CONTROL  a pod with the release's labels and WITHOUT the annotation prints a failed run line: ServiceName is the release name with its ending,
+           and the `failed` alert does NOT fire (this is the fault, and it shows the test can see it);
+  1. the real Job of the set fails by itself (store unreachable): its krateo.backup.run line with result failed is stored under ServiceName
+     krateo-store-backup, and `failed` FIRES;
+  2. a pod with the same labels and annotation prints the success line of a run: `failed` clears and `stale` is quiet.
+
+Run: python3 charts/krateo-store-backup/tests/alerts-through-collector-kind.py [repo-root] [--keep]     Needs docker, kind, kubectl, helm, PyYAML.
+Exit 0 = all passed.
+"""
+import importlib.util
+import json
+import pathlib
+import secrets
+import subprocess
+import sys
+import time
+import uuid
+
+import yaml
+
+ROOT = pathlib.Path(next((a for a in sys.argv[1:] if not a.startswith("--")), pathlib.Path(__file__).resolve().parents[3])).resolve()
+sys.path.insert(0, str(ROOT / "tests"))
+spec = importlib.util.spec_from_file_location("eik", ROOT / "tests" / "export-identity-kind.py")
+eik = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(eik)
+eik.CLUSTER = "abk-" + uuid.uuid4().hex[:6]
+NS, BK = eik.NS, "bk"
+REL, REL_CONTROL = "krateo-store-backup-a1b2c3d4", "krateo-store-backup-e5f6a7b8"
+CHART = ROOT / "charts" / "krateo-store-backup"
+ANN = "resource.opentelemetry.io/service.name"
+SVC = "krateo-store-backup"
+FAILS = []
+
+
+def check(ok, msg, detail=""):
+    print(("PASS " if ok else "FAIL ") + msg + ("" if ok or not detail else f"  [{detail}]"), flush=True)
+    if not ok:
+        FAILS.append(msg)
+
+
+def values(**extra):
+    v = {"s3": {"endpoint": f"http://store.{BK}.svc:9000", "bucket": "bk", "prefix": "pre"},
+         "credentials": {"existingSecret": {"name": "s3keys"}},
+         "clickhouse": {"host": f"ch.{NS}.svc", "credentialsSecret": {"name": "chcreds"}},
+         "networkPolicy": {"enabled": False}, "pollSeconds": 1,
+         "sets": [{"name": "audit", "databases": ["default"], "schedule": "0 * * * *", "retentionDays": 30, "maxAge": "2h"}]}
+    v.update(extra)
+    return v
+
+
+def render(release, **extra):
+    f = eik.WORK / f"values-{release}.yaml"
+    f.write_text(yaml.safe_dump(values(**extra)))
+    out = eik.sh("helm", "template", release, str(CHART), "-n", BK, "-f", str(f))
+    return [d for d in yaml.safe_load_all(out) if d]
+
+
+def kbk(*a, **kw):
+    return eik.kc(*a, ns=BK, **kw)
+
+
+def line(result):
+    return json.dumps({"event": "krateo.backup.run", "set": "audit", "result": result, "reason": "" if result == "success" else "backup_failed",
+                       "kind": "full", "backup_id": "x", "rows": 1, "bytes": 1, "duration_seconds": 1}, separators=(",", ":"))
+
+
+def printer_pod(name, tmpl_meta, text, annotated):
+    meta = {"name": name, "namespace": BK, "labels": dict(tmpl_meta["labels"])}
+    if annotated:
+        meta["annotations"] = dict(tmpl_meta["annotations"])
+    return {"apiVersion": "v1", "kind": "Pod", "metadata": meta,
+            "spec": {"restartPolicy": "Never", "containers": [{
+                "name": "p", "image": eik.PY, "imagePullPolicy": "IfNotPresent", "env": [{"name": "LINE", "value": text}],
+                "command": ["python3", "-c", "import os,time; print(os.environ['LINE'], flush=True); time.sleep(120)"]}]}}
+
+
+def service_names(result):
+    q = ("SELECT DISTINCT ServiceName AS s FROM default.otel_logs WHERE position(Body, 'krateo.backup.run') > 0 "
+         f"AND position(Body, '\"result\":\"{result}\"') > 0 AND position(Body, '\"event\"') > 0")
+    return sorted(r["s"] for r in eik.ch_rows(q) if not r["s"].startswith("krateo-llm"))
+
+
+def wait_names(result, want_any, timeout=240):
+    end = time.time() + timeout
+    got = []
+    while time.time() < end:
+        got = service_names(result)
+        if want_any(got):
+            return got
+        time.sleep(5)
+    return got
+
+
+def fires(alert):
+    s = alert["spec"]
+    iv = {"15m": "15 MINUTE"}[s["interval"]]
+    n = int(eik.ch_rows(f"SELECT count() AS n FROM default.otel_logs WHERE Timestamp >= now() - INTERVAL {iv} AND ({s['where']})")[0]["n"])
+    return (n < s["threshold"] if s["thresholdType"] == "below" else n >= s["threshold"]), n
+
+
+def main():
+    keep = "--keep" in sys.argv
+    eik.require_vendored(str(ROOT / "charts" / "otel-collector-daemonset"))
+    for i in (eik.IMG, eik.CH, eik.PY):
+        if subprocess.run(["docker", "image", "inspect", i], capture_output=True).returncode:
+            eik.sh("docker", "pull", "-q", i)
+    pw = secrets.token_hex(12)
+    try:
+        eik.sh("kind", "create", "cluster", "--name", eik.CLUSTER, "--kubeconfig", eik.KC, "--wait", "120s")
+        for n, i in enumerate((eik.IMG, eik.CH, eik.PY)):
+            tar = str(eik.WORK / f"image-{n}.tar")
+            plat = eik.sh("docker", "image", "inspect", "-f", "{{.Os}}/{{.Architecture}}{{with .Variant}}/{{.}}{{end}}", i).strip()
+            eik.sh("docker", "save", "--platform", plat, "-o", tar, i)
+            eik.sh("kind", "load", "image-archive", "--name", eik.CLUSTER, tar)
+        for n in (NS, BK):
+            eik.sh("kubectl", "--kubeconfig", eik.KC, "--context", f"kind-{eik.CLUSTER}", "create", "ns", n)
+        eik.kc("apply", "-f", "-", input=eik.infra(pw))
+        eik.kc("rollout", "status", "deploy/ch", "--timeout=180s")
+        eik.kc("rollout", "status", "deploy/export", "--timeout=180s")
+        # the chart's own services: a ClickHouse Service by the short name the values use, the two Secrets
+        kbk("apply", "-f", "-", input=yaml.safe_dump_all([
+            {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "chcreds"}, "stringData": {"username": "otel_writer", "password": pw}},
+            {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "s3keys"}, "stringData": {"accessKeyId": "k", "secretAccessKey": "s"}}]))
+        eik.kc("apply", "-f", "-", input=yaml.safe_dump({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "ch"},
+                                                         "spec": {"selector": {"app": "ch"}, "ports": [{"port": 9000}]}}))
+        agent = {"opentelemetry-collector": {"config": {"exportCollector": {
+            "endpoint": f"krateo-otel-export.{NS}.svc:4317", "auditEndpoint": f"krateo-otel-export.{NS}.svc:4319"}}}}
+        (eik.WORK / "agent.yaml").write_text(yaml.safe_dump(agent))
+        eik.helm("install", eik.REL, str(ROOT / "charts/otel-collector-daemonset"), "-f", str(eik.WORK / "agent.yaml"))
+        eik.kc("rollout", "status", f"ds/{eik.REL}-opentelemetry-collector-agent", "--timeout=240s")
+
+        # what the chart renders for the two releases (alerting on: the where texts; the Alert CRD is not installed, so these are not applied)
+        docs = render(REL, alerting={"enabled": True, "maxAge": "2h"})
+        alerts = {d["metadata"]["name"]: d for d in docs if d["kind"] == "Alert"}
+        failed, stale = alerts["krateo-store-backup-audit-failed"], alerts["krateo-store-backup-audit-stale"]
+        cron = next(d for d in docs if d["kind"] == "CronJob")
+        meta = cron["spec"]["jobTemplate"]["spec"]["template"]["metadata"]
+        check(meta["annotations"].get(ANN) == SVC and meta["labels"]["app.kubernetes.io/instance"] == REL,
+              f"the rendered pod template of release {REL} carries the annotation {SVC!r} and the instance label {REL!r}", str(meta))
+        check(failed["spec"]["threshold"] == 1 and failed["spec"]["thresholdType"] == "above", "failed is above 1")
+
+        # ---- CONTROL: the release's labels, no annotation
+        print("--- control: no annotation", flush=True)
+        ctl = render(REL_CONTROL)
+        cmeta = next(d for d in ctl if d["kind"] == "CronJob")["spec"]["jobTemplate"]["spec"]["template"]["metadata"]
+        eik.kc("apply", "-f", "-", ns=BK, input=yaml.safe_dump(printer_pod("control-failed", cmeta, line("failed"), False)))
+        names = wait_names("failed", lambda g: bool(g))
+        check(names == [REL_CONTROL], f"CONTROL without the annotation the stored ServiceName is the release name with its ending ({REL_CONTROL})", str(names))
+        fire, n = fires(failed)
+        check(not fire, "CONTROL ... and the failed alert does NOT find the line (this is the fault)", f"count {n}")
+        kbk("delete", "pod", "control-failed", "--wait=false")
+
+        # ---- 1. the real Job fails by itself
+        print("--- the real job against a store that does not exist", flush=True)
+        eik.helm("install", REL, str(CHART), "-n", BK, "-f", str(eik.WORK / f"values-{REL}.yaml"), "--set", "alerting.enabled=false")
+        kbk("create", "job", "first", f"--from=cronjob/{cron['metadata']['name']}")
+        end = time.time() + 420
+        state = ""
+        while time.time() < end:
+            j = json.loads(kbk("get", "job", "first", "-o", "json"))
+            st = j.get("status", {})
+            if st.get("failed") or st.get("succeeded"):
+                state = "failed" if st.get("failed") else "succeeded"
+                break
+            time.sleep(5)
+        check(state == "failed", "the job of the set fails by itself (its store does not exist)", state or "no end within 420 s")
+        names = wait_names("failed", lambda g: SVC in g)
+        check(SVC in names and REL not in names, f"the job's failed run line is stored under ServiceName {SVC!r}, not the release name", str(names))
+        fire, n = fires(failed)
+        check(fire, "the failed alert FIRES on it (HyperDX's rule: count >= 1)", f"count {n}")
+
+        # ---- 2. a success after it
+        print("--- a success line of the same set, from a pod with the same labels and annotation", flush=True)
+        time.sleep(2)
+        eik.kc("apply", "-f", "-", ns=BK, input=yaml.safe_dump(printer_pod("success", meta, line("success"), True)))
+        end = time.time() + 240
+        seen = []
+        while time.time() < end:
+            seen = eik.ch_rows("SELECT DISTINCT ServiceName AS s FROM default.otel_logs WHERE position(Body, '\"result\":\"success\"') > 0 AND position(Body, 'krateo.backup.run') > 0")
+            if any(r["s"] == SVC for r in seen):
+                break
+            time.sleep(5)
+        check(any(r["s"] == SVC for r in seen), "the success line is stored under the same ServiceName", str(seen))
+        fire, n = fires(failed)
+        check(not fire, "failed clears once a later success exists", f"count {n}")
+        fire, n = fires(stale)
+        check(not fire and n > 0, "stale is quiet (a success within maxAge)", f"count {n}")
+    finally:
+        if not keep:
+            eik.sh("kind", "delete", "cluster", "--name", eik.CLUSTER, "--kubeconfig", eik.KC, check=False)
+            subprocess.run(["rm", "-rf", str(eik.WORK)])
+    print(f"{len(FAILS)} failed")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

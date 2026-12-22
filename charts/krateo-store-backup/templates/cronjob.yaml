@@ -33,6 +33,13 @@ spec:
           labels:
             {{- include "krateo-store-backup.labels" $ | nindent 12 }}
             krateo.io/backup-set: {{ $s.name }}
+          annotations:
+            {{- /* The node collector's k8sattributes takes service.name from the label app.kubernetes.io/instance BEFORE
+                   app.kubernetes.io/name, and through core-provider the instance is "<chart>-<8 characters>", so the log lines
+                   of a run would carry that and not the chart's name the alerts look for (ServiceName = '<name>'). An annotation
+                   is applied AFTER the labels (contrib v0.158.0, processor/k8sattributesprocessor/internal/kube/client.go,
+                   "Annotations are processed after labels") and the collector's preset sets otel_annotations: true. */}}
+            resource.opentelemetry.io/service.name: {{ include "krateo-store-backup.name" $ | quote }}
         spec:
           restartPolicy: Never
           {{- with $.Values.podSecurityContext }}
