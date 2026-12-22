@@ -101,7 +101,16 @@ A **chain** is one full backup and the incrementals taken on it. An incremental'
 never the previous incremental, so any one backup restores with two reads at most, and losing an incremental loses only
 the incrementals after it. Ids sort in time order; a full's chain id is its own backup id.
 
-A backup counts as good when `system.backups` says `BACKUP_CREATED` **and** its `metadata.json` was written. Only a
+A backup counts as good when `system.backups` says `BACKUP_CREATED` **and** its `metadata.json` was written.
+**What that proves, and what it does not.** It proves that ClickHouse wrote the backup and that the chart recorded it. It does **not** prove
+that every byte in the store is the byte that was written, or that the source table was undamaged when it was copied: the backup copies a
+table's files as they are, without reading them back, and a `RESTORE` that says success does not read them either (measured below). The proof that
+a backup can be read is the step "After a restore" in the next section. **The backup job does not check the source either:** a table with one damaged byte in its data
+file was backed up with `result: success` (measured, the same suite); `CHECK TABLE` on that live table does find it. **The backup job does not notice a damaged source, and no check runs before it:**
+that would read every table once more every night, and on a damaged table it would hang for minutes. What finds a damaged source instead is the weekly
+restore test, which restores every set and runs the step "After a restore" (`CHECK TABLE` and the full read) on each table, and for the audit tables the hourly verifier,
+which reads every row anyway. So a damaged source is found within a week, and **the retention of the backups must be longer than the time between two restore tests**:
+otherwise the last good backup can be pruned before the damage is found. Only a
 backup with a `metadata.json` is ever a base. A failed backup exits non-zero, has its partial objects removed (best
 effort: a bucket lock may refuse), and the next run ignores whatever it left. `error` from `system.backups` is printed.
 
@@ -178,7 +187,24 @@ One JSON line on stdout per run, which the node collector ships to `otel_logs`:
 ```
 
 `result` is `success` or `failed`. `reason` is empty on success and on failure one of `store_unreachable`,
-`store_credentials`, `clickhouse_unreachable`, `backup_failed`, `backup_timeout`, `query_limit`, `metadata_failed`, `secret_in_definition`. `rows` and `bytes` are 0 on a failure. `store_retries` is how many times a store call was repeated (see below); it is 0 on a healthy run.
+`store_credentials`, `clickhouse_unreachable`, `backup_failed`, `backup_timeout`, `query_limit`, `metadata_failed`, `secret_in_definition`, `table_missing`. `rows` and `bytes` are 0 on a failure. `store_retries` is how many times a store call was repeated (see below); it is 0 on a healthy run.
+
+## A table or database that is not there
+
+Before anything is started, the backup stage checks that every database and every table named by the set exists. If one does not, the run fails
+with the reason `table_missing`, **all** missing objects named in one line of the pod's log (`table default.krateo_audit_checkpoint doesn't exist; database foo doesn't exist`), and nothing is written to the store.
+`system.tables` lists only what the ClickHouse user may see, so an object the user has no grant on is reported the same way (the text says so). The usual cause is a set that names a table of a later release
+of another chart: the audit set below fails until `krateo-audit-worm` 0.2.0 is installed.
+
+| table | created by | from release |
+|---|---|---|
+| `default.krateo_audit` | the audit exporter of `otel-collector-daemonset`, at its start | 0.1.11 |
+| `default.krateo_audit_worm` and its materialized view | `krateo-audit-worm` | 0.1.0 |
+| `default.krateo_audit_seal` | `krateo-audit-worm` | 0.1.0 |
+| `default.krateo_audit_checkpoint` | `krateo-audit-worm` | 0.2.0 |
+| the `showback` database (all its tables) | the showback program at its start (`MIGRATE=true`) | the first showback that has the table; see the version rule in the restore recipe |
+
+A set that is to survive an older audit-worm lists only the tables that exist there; add the checkpoint table when 0.2.0 is installed. A backup made without a table does not hold it, and the restore names only what the backup holds (step 5).
 
 ## Store retries
 
@@ -301,6 +327,48 @@ It cannot drop, insert into or alter anything (tested). Measured on a `DatabaseR
 statement is enough for a full and an incremental backup of its Replicated tables. Not measured: a Replicated database with more than one
 replica.
 
+## After a restore: prove the data can be read
+
+`RESTORE` returning success is **not** proof. It writes the parts back; it does not read every column. A byte changed in the store
+(or damaged in the source before the backup) was restored without a word (measured, `tests/backup-restore-fresh-docker.py`, one byte flipped in
+the largest object of a backup in MinIO): `RESTORE` said success, `count()` equalled the number in `metadata.json`, and only a read of the column failed,
+with `CHECKSUM_DOESNT_MATCH`. So every restore, and the weekly automatic one above all, ends with these steps for **each restored table**:
+
+```sql
+-- BEGIN verify-check
+CHECK TABLE <db>.<table> SETTINGS check_query_single_value_result = 0
+-- END verify-check
+```
+```sql
+-- BEGIN verify-read
+SELECT count(), sum(cityHash64(*)) FROM <db>.<table>
+-- END verify-read
+```
+
+1. `CHECK TABLE ... SETTINGS check_query_single_value_result = 0` returns **one row per part** (`part_path`, `is_passed`, `message`); every `is_passed` must be 1.
+   A part that does not pass is the damaged one, named.
+2. The second statement reads **every column of every row** (`cityHash64(*)` hashes all of them), so a damaged block fails the statement; its `count()` is compared with `metadata.json`
+   under the table of the previous section (`exact`: equal to `rows_after`; the other kinds: within their bounds).
+3. The weekly check passes only if **both** end without an error and the count is the one `metadata.json` allows.
+
+What each one finds, measured on one flipped byte in the store (ClickHouse 26.10.3.7, MinIO; `tests/backup-restore-fresh-docker.py`):
+
+| step | finds the changed byte? | how it shows | time, 96 MB table, one part |
+|---|---|---|---|
+| `RESTORE` itself | no | says success | |
+| `count()` against `metadata.json` | **no** | the count is the same | |
+| `CHECK TABLE ... check_query_single_value_result = 0` | **yes** | the statement succeeds; the part's row has `is_passed` 0 and the checksum message | 0.2 s intact, 8.8 s with the damage |
+| the full read (`sum(cityHash64(*))`) | **yes** | the statement fails with code 40, "Checksum doesn't match: corrupted data" | 0.2 s intact, 8.6 s with the damage |
+
+The times are from a small test machine with the file in the page cache: about 2 s per GB for an intact table, which is a floor. A cold read goes at the disk's speed, and
+on damaged data ClickHouse retries the read, so a damaged table is much slower than an intact one (8.8 s for the 96 MB above; 235 s for `CHECK TABLE` on a damaged live table). Give both statements a
+`max_execution_time` (a throwaway server can take hours for a large table) and treat a timeout as a failure to investigate, not as a pass. Read the `is_passed` column: the `CHECK TABLE` statement itself does not fail when a part does not pass.
+
+
+A hash taken at backup time would also find a table that was restored intact but differs from the source; `metadata.json` carries counts, not
+hashes, so the read step cannot compare content with the source, only prove it can be read. What it cannot find: a change that keeps every checksum valid
+(someone who rewrites a block and its checksum), or rows that were never in the backup (the counts catch some of those).
+
 ## Restore
 
 Pick the backup: the newest chain is the greatest id under `<prefix>/<set>/`; its newest backup is the greatest id under that which has a
@@ -396,7 +464,7 @@ Use it as `ch "SELECT 1"`; every command below is copyable as written. The suite
 Type the store key without the shell history: `read -r KEY; read -rs SECRET; SRC="'$KEY', '$SECRET'"` (`SRC` is used inside statements, which `ch` sends on stdin).
 **What is known and what is not:** krateo-observability's values say that the `default` user is closed to the network and open to the pod itself (`::1`, `127.0.0.1`) with `GRANT ALL`, its password in the Secret `clickhouse-default-password` (key `password`), once `global.clickhouseDefaultUser.closed` is true (the default since 0.1.112).
 **Not checked on a cluster:** that this Secret exists under that name in your release, that the pod's shell is `sh` with `read`, and whether the platform has a named admin besides `default`; use whichever login has GRANT ALL, the same way.
-The audit tables of the example set are `default.krateo_audit`, `_seal`, `_worm`, `_checkpoint` (write `platdb` for `default` on a test).
+The audit tables of the example set are `default.krateo_audit`, `_seal`, `_worm`, `_checkpoint` (write `platdb` for `default` on a test). **Which of them a backup holds depends on the audit-worm release that was installed when it was taken** (the table above: the checkpoint table exists from 0.2.0). The tables a backup holds are the keys of `tables` in its `metadata.json`: `aws s3 cp <backup url>/metadata.json - | jq -r '.tables | keys[]'`; steps 3, 4 and 5 name only those.
 
 1. **Choose the backups and write their URLs down.** The newest chain of a set is the greatest id under `<prefix>/<set>/`, its newest backup the
    greatest id with a `metadata.json`; read its `end_time` (`END`, a UTC time) from that file. `AUDIT=<endpoint>/<bucket>/<prefix>/audit/<chain>/<backup>`, `BILLING=<endpoint>/<bucket>/<prefix>/billing/<chain>/<backup>`,
@@ -427,12 +495,12 @@ The audit tables of the example set are `default.krateo_audit`, `_seal`, `_worm`
    The labels `app.kubernetes.io/component=audit-worm` (the seal, verify and export CronJobs of `krateo-audit-worm`) and `krateo.io/backup-set` (this chart's CronJobs) are set by those charts' templates.
 3. **Check that this is a fresh platform, and stop the merges.** The guard, computed from a time that comes from OUTSIDE the tables, the backup's own `END` (a fresh platform started after the backup ended):
    `ch "SELECT (SELECT count() FROM default.krateo_audit_worm WHERE ingested_at <= parseDateTime64BestEffort('<END>', 9, 'UTC')) + (SELECT count() FROM default.krateo_audit_seal WHERE window_end <= parseDateTime64BestEffort('<END>', 9, 'UTC'))"`
-   must print **0**. Anything else means rows of the old cluster are already back (a second run), or the platform's clock is behind the backup's, and the recipe **stops here**: a second run doubles the rows. Then, for each of the four tables, `SYSTEM STOP MERGES default.<table>`, and `SYSTEM STOP TTL MERGES default.krateo_audit`: with the TTL running, the first merge after the rows arrive
+   must print **0**. Anything else means rows of the old cluster are already back (a second run), or the platform's clock is behind the backup's, and the recipe **stops here**: a second run doubles the rows. Then, for each audit table the backup holds, `SYSTEM STOP MERGES default.<table>`, and `SYSTEM STOP TTL MERGES default.krateo_audit`: with the TTL running, the first merge after the rows arrive
    removes every row older than the table's TTL, and the restored count is short by those rows.
 4. **Remove the fresh platform's seals, and only those.** Run the step 3 guard **again, immediately before** this step: it must still print 0, which is what says that `krateo_audit_seal` is the fresh platform's and not the restored one. Then `ch "TRUNCATE TABLE default.krateo_audit_seal"`.
    This deletes seal rows, so what is lost and what is not: the fresh platform's seals only describe its own WORM rows, which **stay** and are sealed again in seal N+1 (step 7); nothing else is touched. If you want a record of them first, `SELECT * FROM default.krateo_audit_seal FORMAT CSV` into a file kept with the incident.
    The seal and the WORM table are one hash chain: the restored seals 1..N and the fresh platform's own seals 1..k cannot both stay (verify reports `tampered`, `sequence`/`linkage`, shown in the suite).
-5. **Restore the four audit tables** into the owners' tables, after the guard a third time (the suite checks it before the TRUNCATE and before the restore):
+5. **Restore the audit tables the backup holds** into the owners' tables (the four below, or the three of a backup taken before `krateo-audit-worm` 0.2.0: drop `TABLE default.krateo_audit_checkpoint` from the statement when the backup's `metadata.json` does not list it; naming a table the backup does not hold makes the RESTORE fail), after the guard a third time (the suite checks it before the TRUNCATE and before the restore):
    `ch "RESTORE TABLE default.krateo_audit, TABLE default.krateo_audit_seal, TABLE default.krateo_audit_worm, TABLE default.krateo_audit_checkpoint FROM S3('$AUDIT', $SRC) SETTINGS create_table = 'must-exist', allow_different_table_def = 1, allow_non_empty_tables = 1"`.
    `must-exist` uses the table that is there. `allow_different_table_def = 1` is needed whenever the platform's definition is not identical to the old one (a different TTL, or a Replicated
    engine for a plain backup: without it ClickHouse refuses with "The table has a different definition", measured for both `must-exist` and `if-not-exists`); the **platform's definition is kept**
@@ -479,7 +547,8 @@ INSERT INTO showback.resource_revisions (tenant, org, composition_id, resource_i
 9. **Resume the jobs** (`"suspend":false` for everything step 2 suspended) and run each set once: `kubectl -n krateo-system create job --from=cronjob/<set cronjob> restore-first-backup`. The chart finds the old chain
    in the bucket. If the old full is younger than `fullEvery` the run is an **incremental** on it (measured: it succeeds, and a restore of it holds exactly the platform's rows); otherwise it is a full in a new chain. Either way
    **the old objects are never touched** (every ETag in the bucket was the same afterwards). To force a full (measured: a new chain, the old one untouched), give the set `fullEvery: 1m` for that one run and set it back.
-10. **Compare:** a throwaway restore of that first backup (the section above) has the platform's counts; for the old cluster's rows compare with the `metadata.json` of the backup you restored from (`rows_after` of
+10. **Prove the data can be read** (the section above): `CHECK TABLE` and the full read on every table the backup held, before the counts below mean anything.
+11. **Compare:** a throwaway restore of that first backup (the section above) has the platform's counts; for the old cluster's rows compare with the `metadata.json` of the backup you restored from (`rows_after` of
     the four tables; `krateo_audit` is that number plus the fresh rows, minus the rows its TTL removed).
 
 **A definition with a credential refuses the run.** Before it backs anything up, each run looks in `system.tables` for a definition of the set that ClickHouse shows with `[HIDDEN]` (a dictionary's `PASSWORD`,

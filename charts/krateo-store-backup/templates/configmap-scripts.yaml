@@ -181,6 +181,22 @@ data:
     [ -n "$dblist" ] && cond="database IN ($dblist)"
     [ -n "$tblist" ] && cond="$cond OR concat(database, '.', name) IN ($tblist)"
     [ -n "$exlist" ] && cond="($cond) AND concat(database, '.', name) NOT IN ($exlist)"
+    # Every database and table of the set must exist BEFORE anything is started: BACKUP would refuse the first missing one with a long
+    # ClickHouse error that names one object (the first run of a set on a platform whose audit-worm release predates a table failed on
+    # a table that only a later release creates). All missing objects are named, in one line. system.tables and system.databases list
+    # only what the ClickHouse user may see, so an object it has no grant on is reported the same way: the text says so.
+    missing=""
+    if [ -n "$dblist" ]; then
+      CHQ -q "SELECT name FROM system.databases WHERE name IN ($dblist) ORDER BY 1 FORMAT TSV" > "$W/have-db.txt" 2>"$W/ch.err" || fail_ch clickhouse_unreachable "$(cat "$W/ch.err")"
+      for d in "${dbs[@]}"; do [ -n "$d" ] || continue; grep -qxF -- "$d" "$W/have-db.txt" || missing="$missing; database $d doesn't exist"; done
+    fi
+    if [ -n "$tblist" ]; then
+      CHQ -q "SELECT concat(database, '.', name) FROM system.tables WHERE concat(database, '.', name) IN ($tblist) ORDER BY 1 FORMAT TSV" > "$W/have-tb.txt" 2>"$W/ch.err" || fail_ch clickhouse_unreachable "$(cat "$W/ch.err")"
+      for t in "${tbs[@]}"; do [ -n "$t" ] || continue; grep -qxF -- "$t" "$W/have-tb.txt" || missing="$missing; table $t doesn't exist"; done
+    fi
+    if [ -n "$missing" ]; then
+      fail table_missing "${missing#; } (or the ClickHouse user has no grant to see it). Nothing was written to the store. A set that names a table of a later release of its chart fails here until that release is installed (the README lists the release of each table)"
+    fi
     # A definition that carries a credential is written into the backup's metadata as it is: ClickHouse shows it as [HIDDEN] in system.tables
     # and not in the backup (a dictionary's PASSWORD, measured). Such a set is refused, naming the objects; exceptTables is the only way past.
     CHQ -q "SELECT concat(database, '.', name) FROM system.tables WHERE ($cond) AND position(create_table_query, '[HIDDEN]') > 0 ORDER BY 1 FORMAT TSV" > "$W/hidden.txt" 2>"$W/ch.err" || fail_ch clickhouse_unreachable "$(cat "$W/ch.err")"

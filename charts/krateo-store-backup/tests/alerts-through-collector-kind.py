@@ -22,6 +22,7 @@ Exit 0 = all passed.
 """
 import importlib.util
 import json
+import os
 import pathlib
 import secrets
 import subprocess
@@ -111,20 +112,80 @@ def fires(alert):
     return (n < s["threshold"] if s["thresholdType"] == "below" else n >= s["threshold"]), n
 
 
+def pull(image, tries=4):
+    """docker pull with a few tries (a registry that answers badly for a minute is not a failed test)."""
+    if subprocess.run(["docker", "image", "inspect", image], capture_output=True).returncode == 0:
+        return
+    for n in range(tries):
+        r = subprocess.run(["docker", "pull", "-q", image], capture_output=True, text=True)
+        if r.returncode == 0:
+            return
+        print(f"pull of {image} failed (try {n + 1} of {tries}): {(r.stderr or r.stdout).strip()[-200:]}", flush=True)
+        time.sleep(5 * (n + 1))
+    raise SystemExit(f"cannot pull {image}")
+
+
+def load(image, n):
+    """Into the kind node, as an archive of the node's platform (a multi-platform image does not load by name on every Docker)."""
+    tar = str(eik.WORK / f"image-{n}.tar")
+    plat = eik.sh("docker", "image", "inspect", "-f", "{{.Os}}/{{.Architecture}}{{with .Variant}}/{{.}}{{end}}", image).strip()
+    eik.sh("docker", "save", "--platform", plat, "-o", tar, image)
+    eik.sh("kind", "load", "image-archive", "--name", eik.CLUSTER, tar)
+
+
+def redact(text, *words):
+    for w in words:
+        if w:
+            text = text.replace(w, "***")
+    return text
+
+
+def diagnose(job, *secrets_):
+    """What a Job that does not end was waiting for: the pod's phase, each container's waiting/terminated reason and message, the last 20
+    events of the namespace, the last 40 log lines of every container. Test values only, redacted anyway."""
+    out = [f"--- diagnostics for job {job} ---"]
+    try:
+        pods = json.loads(kbk("get", "pods", "-l", f"job-name={job}", "-o", "json")).get("items", [])
+        out.append(f"{len(pods)} pod(s)")
+        for p in pods:
+            nm = p["metadata"]["name"]
+            out.append(f"pod {nm}: phase={p['status'].get('phase')} reason={p['status'].get('reason')} message={p['status'].get('message')}")
+            for c in p["status"].get("conditions", []):
+                if c.get("status") != "True":
+                    out.append(f"  condition {c['type']}={c['status']}: {c.get('reason')} {c.get('message')}")
+            for kind in ("initContainerStatuses", "containerStatuses"):
+                for cs in p["status"].get(kind, []):
+                    st = cs.get("state", {})
+                    w, t = st.get("waiting"), st.get("terminated")
+                    out.append(f"  {kind[:-8]} {cs['name']} image={cs.get('image')} ready={cs.get('ready')} restarts={cs.get('restartCount')} "
+                               + (f"waiting {w.get('reason')}: {w.get('message')}" if w else "") + (f"terminated {t.get('reason')} exit={t.get('exitCode')}: {t.get('message')}" if t else "")
+                               + ("running" if st.get("running") else ""))
+            names = [c["name"] for c in p["spec"].get("initContainers", [])] + [c["name"] for c in p["spec"]["containers"]]
+            for c in names:
+                r = subprocess.run(["kubectl", "--kubeconfig", eik.KC, "--context", f"kind-{eik.CLUSTER}", "-n", BK, "logs", nm, "-c", c, "--tail=40"],
+                                   capture_output=True, text=True)
+                out.append(f"  --- last 40 lines of {nm}/{c} (rc {r.returncode}) ---\n" + (r.stdout or r.stderr).rstrip())
+        out.append("--- last 20 events of the namespace ---")
+        out.append("\n".join(kbk("get", "events", "--sort-by=.lastTimestamp").strip().splitlines()[-20:]))
+    except BaseException as e:   # a diagnosis never hides the real failure
+        out.append(f"(diagnostics incomplete: {str(e)[-300:]})")
+    print(redact("\n".join(out), *secrets_), flush=True)
+
+
 def main():
     keep = "--keep" in sys.argv
     eik.require_vendored(str(ROOT / "charts" / "otel-collector-daemonset"))
-    for i in (eik.IMG, eik.CH, eik.PY):
-        if subprocess.run(["docker", "image", "inspect", i], capture_output=True).returncode:
-            eik.sh("docker", "pull", "-q", i)
+    # every image the Job's pod uses, read from what the chart renders (not written down a second time), and the test's own
+    probe = next(d for d in render(REL) if d["kind"] == "CronJob")["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+    chart_images = sorted({c["image"] for c in probe.get("initContainers", []) + probe["containers"]})
+    print("images loaded into the cluster beforehand:", ", ".join([eik.IMG, eik.CH, eik.PY] + chart_images), flush=True)
+    for i in [eik.IMG, eik.CH, eik.PY] + chart_images:
+        pull(i)
     pw = secrets.token_hex(12)
     try:
         eik.sh("kind", "create", "cluster", "--name", eik.CLUSTER, "--kubeconfig", eik.KC, "--wait", "120s")
-        for n, i in enumerate((eik.IMG, eik.CH, eik.PY)):
-            tar = str(eik.WORK / f"image-{n}.tar")
-            plat = eik.sh("docker", "image", "inspect", "-f", "{{.Os}}/{{.Architecture}}{{with .Variant}}/{{.}}{{end}}", i).strip()
-            eik.sh("docker", "save", "--platform", plat, "-o", tar, i)
-            eik.sh("kind", "load", "image-archive", "--name", eik.CLUSTER, tar)
+        for n, i in enumerate([eik.IMG, eik.CH, eik.PY] + chart_images):
+            load(i, n)
         for n in (NS, BK):
             eik.sh("kubectl", "--kubeconfig", eik.KC, "--context", f"kind-{eik.CLUSTER}", "create", "ns", n)
         eik.kc("apply", "-f", "-", input=eik.infra(pw))
@@ -176,6 +237,8 @@ def main():
                 state = "failed" if st.get("failed") else "succeeded"
                 break
             time.sleep(5)
+        if not state or os.environ.get("SHOW_DIAG"):   # SHOW_DIAG=1 prints it for a Job that did end too, to see its form
+            diagnose("first", pw)
         check(state == "failed", "the job of the set fails by itself (its store does not exist)", state or "no end within 420 s")
         names = wait_names("failed", lambda g: SVC in g)
         check(SVC in names and REL not in names, f"the job's failed run line is stored under ServiceName {SVC!r}, not the release name", str(names))

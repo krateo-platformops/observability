@@ -25,7 +25,14 @@ NS=store-backup-e2e; REL=krateo-store-backup
 CH_IMAGE="clickhouse/clickhouse-server:26.10.3.7"
 # MinIO upstream no longer publishes images; the same server, built by Chainguard, pinned by digest.
 MINIO_IMAGE="cgr.dev/chainguard/minio@sha256:c20251e189233dc49ed79646784d8ffa01ce5571f9a77754d2a53af0447ab904"
-S3CLI_IMAGE="public.ecr.aws/aws-cli/aws-cli:2.44.2"
+# The chart's own two images come from its values (never written down a second time); the ones below are the test's.
+CHART_IMAGES=$(python3 - "$CHART" <<'PY'
+import sys, yaml
+v = yaml.safe_load(open(sys.argv[1] + "/values.yaml"))["image"]
+print(" ".join(f"{v[k]['repository']}:{v[k]['tag']}" for k in ("s3cli", "clickhouse")))
+PY
+)
+S3CLI_IMAGE=$(echo "$CHART_IMAGES" | cut -d' ' -f1)
 BUCKET=backups
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
 export HELM_CONFIG_HOME="$W/helm/config" HELM_CACHE_HOME="$W/helm/cache" HELM_DATA_HOME="$W/helm/data"
@@ -36,6 +43,32 @@ fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
 expect() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (got '$1', want '$2')"; fi; }
 step() { echo; echo "== $* =="; }
 CH() { k exec deploy/clickhouse -- clickhouse-client --user admin --password "$CHPW" -q "$1"; }
+# preload <image>...: every image the test and the chart use is pulled on the runner (a few tries) and loaded into the node, so a
+# slow or refusing registry fails HERE, with its own message, and not as a pod that waits for an image inside the cluster.
+preload() {
+  local i n plat
+  for i in "$@"; do
+    for n in 1 2 3 4; do docker image inspect "$i" >/dev/null 2>&1 && break; docker pull -q "$i" >/dev/null && break; echo "pull of $i failed (try $n of 4)"; sleep $((5*n)); done
+    docker image inspect "$i" >/dev/null 2>&1 || { echo "FAIL  cannot pull $i"; exit 1; }
+    plat=$(docker image inspect -f '{{.Os}}/{{.Architecture}}{{with .Variant}}/{{.}}{{end}}' "$i")
+    docker save --platform "$plat" -o "$W/img.tar" "$i" && kind load image-archive --name "${CTX#kind-}" "$W/img.tar" >/dev/null || { echo "FAIL  cannot load $i into the cluster"; exit 1; }
+    rm -f "$W/img.tar"
+  done
+}
+# diag <job>: what a job that did not end was waiting for (pod phase, container waiting/terminated reason and message, the last 20
+# events, the last 40 log lines of every container). Test values only; the generated ones are redacted anyway. To stderr.
+diag() {
+  {
+    echo "--- diagnostics for job $1 ---"
+    k get pods -l job-name="$1" -o jsonpath='{range .items[*]}{.metadata.name}{" phase="}{.status.phase}{" reason="}{.status.reason}{" "}{.status.message}{"\n"}{range .status.initContainerStatuses[*]}{"  init "}{.name}{" image="}{.image}{" waiting="}{.state.waiting.reason}{": "}{.state.waiting.message}{" terminated="}{.state.terminated.reason}{" exit="}{.state.terminated.exitCode}{"\n"}{end}{range .status.containerStatuses[*]}{"  "}{.name}{" image="}{.image}{" waiting="}{.state.waiting.reason}{": "}{.state.waiting.message}{" terminated="}{.state.terminated.reason}{" exit="}{.state.terminated.exitCode}{"\n"}{end}{end}' 2>&1
+    echo "--- last 20 events ---"; k get events --sort-by=.lastTimestamp 2>&1 | tail -20
+    for p in $(k get pods -l job-name="$1" -o name 2>/dev/null); do
+      for c in $(k get "$p" -o jsonpath='{.spec.initContainers[*].name} {.spec.containers[*].name}' 2>/dev/null); do
+        echo "--- last 40 lines of $p/$c ---"; k logs "$p" -c "$c" --tail=40 2>&1
+      done
+    done
+  } 2>&1 | sed -e "s/$CHPW/***/g" -e "s/$BKPW/***/g" -e "s/$S3KEY/***/g" -e "s/$S3SECRET/***/g" >&2
+}
 # run <job>: trigger from the CronJob, wait for Complete or Failed, print it. The pod's logs go to $W/<job>.log.
 run() {
   k delete job "$1" --ignore-not-found >/dev/null 2>&1
@@ -46,6 +79,7 @@ run() {
     [ -n "$c" ] && break; sleep 2
   done
   k logs "job/$1" --all-containers --prefix >"$W/$1.log" 2>&1 || true
+  { [ -z "$c" ] || [ -n "${SHOW_DIAG:-}" ]; } && diag "$1"
   echo "${c:-Timeout}"
 }
 line() { grep -o '{"event":"krateo.backup.run".*}' "$W/$1.log" | tail -1; }
@@ -53,6 +87,8 @@ field() { line "$1" | sed -n "s/.*\"$2\":\"\{0,1\}\([^\",}]*\).*/\1/p"; }
 S3() { k exec pod/s3cli -- aws --endpoint-url http://minio:9000 "$@"; }
 
 step "0. ClickHouse, MinIO and a bucket"
+echo "images loaded into the cluster beforehand: $CH_IMAGE $MINIO_IMAGE $CHART_IMAGES"
+preload "$CH_IMAGE" "$MINIO_IMAGE" $CHART_IMAGES
 kubectl --context "$CTX" delete ns $NS --ignore-not-found --wait=true >/dev/null 2>&1
 kubectl --context "$CTX" create ns $NS >/dev/null
 CHPW="$(openssl rand -hex 12)"; BKPW="$(openssl rand -hex 12)"; S3KEY="e2e$(openssl rand -hex 4)"; S3SECRET="$(openssl rand -hex 16)"
