@@ -67,21 +67,21 @@ spec:
                 - name: EXPORT_TABLE
                   value: {{ $e.table | quote }}
                 - name: GRACE_SECONDS
-                  value: {{ $e.graceSeconds | quote }}
+                  value: {{ $e.graceSeconds | int64 | quote }}
                 - name: MAX_DAYS
-                  value: {{ $e.maxDaysPerRun | quote }}
+                  value: {{ $e.maxDaysPerRun | int64 | quote }}
                 - name: PART_MAX_BYTES
-                  value: {{ $e.partMaxBytes | quote }}
+                  value: {{ $e.partMaxBytes | int64 | quote }}
                 - name: MAX_RETAIN
-                  value: {{ $e.maxRetainPerRun | quote }}
+                  value: {{ $e.maxRetainPerRun | int64 | quote }}
                 - name: RECHECK_DAYS
-                  value: {{ $e.recheckDays | quote }}
+                  value: {{ $e.recheckDays | int64 | quote }}
                 - name: LOCK_ENABLED
                   value: {{ $e.lock.enabled | quote }}
                 - name: LOCK_MODE
                   value: {{ $e.lock.mode | quote }}
                 - name: LOCK_DAYS
-                  value: {{ $e.lock.days | quote }}
+                  value: {{ $e.lock.days | int64 | quote }}
               volumeMounts:
                 - {name: scripts, mountPath: /scripts, readOnly: true}
                 - {name: work, mountPath: /work}

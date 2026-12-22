@@ -69,6 +69,7 @@ result_of() { sed -n "s/^$2=//p" "$Q/$(printf '%06d' "$1").result" | head -1; }
 # wait_task N: block until task N has its result; a failed one ends the run with the shipper's reason
 wait_task() {
   _w=$(printf '%06d' "$1")
+  [ ! -f "$Q/$_w.seen" ] || return 0 # answered ok and cleaned up already: its file name may be in use again by a later day
   _i=0
   while [ ! -f "$Q/$_w.result" ]; do
     if [ -f "$W/ship.exited" ] && [ ! -f "$Q/$_w.result" ]; then die store_helper_exited "the store helper ended before task $1 was answered"; fi
@@ -80,6 +81,7 @@ wait_task() {
   # an uploaded and read-back part is not needed on disk any more: this is what keeps the work volume small on a large day
   _f=$(sed -n 's/^file=//p' "$Q/$_w.task" | head -1)
   case "$_f" in "$OUT"/*) rm -f "$_f" ;; esac
+  : >"$Q/$_w.seen"
 }
 # drain K: wait until at most K tasks are unanswered
 drain() {

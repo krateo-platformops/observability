@@ -439,8 +439,12 @@ def s_secrets(lab, chk):
     chk(all(v not in spec for v in sentinels.values()), "and in no rendered object")
     # control: the sampler sees arguments at all (a command the test itself starts with a marker in its arguments)
     c = subprocess.Popen(["docker", "run", "--rm", "--name", "ax-ctl", "--entrypoint", "sleep", CLIENT, "30"])
-    time.sleep(3)
-    top = sh("docker", "top", "ax-ctl", "-eo", "args", check=False).stdout
+    top = ""
+    for _ in range(60):
+        top = sh("docker", "top", "ax-ctl", "-eo", "args", check=False).stdout
+        if "sleep 30" in top:
+            break
+        time.sleep(0.5)
     sh("docker", "rm", "-f", "ax-ctl", check=False)
     c.wait()
     chk("sleep 30" in top, "control: docker top shows the arguments of a process (so their absence above means something)", top)
@@ -488,9 +492,9 @@ def s_chaintamper(lab, chk, bucket=None):
     seals = fresh(lab, chain_long())
     # a consistent rewrite: one row's content AND its row_hash, so every row still hashes to its own row_hash and only the segment can tell
     victim = lab.ch(f"SELECT min(row_hash) FROM krateo_audit_worm WHERE ingested_at > fromUnixTimestamp64Nano({seals[3]['window_start_ns']}) AND ingested_at <= fromUnixTimestamp64Nano({seals[3]['window_end_ns']})")
-    pre = lab.preimage.replace("Body", "'rewritten'")
-    lab.ch(f"INSERT INTO krateo_audit_worm SELECT ingested_at, Timestamp, TraceId, SpanId, SeverityText, ServiceName, 'rewritten' AS Body, ResourceAttributes, LogAttributes, "
-           f"lower(hex(SHA256({pre}))) AS row_hash FROM krateo_audit_worm WHERE row_hash = '{victim}'")
+    lab.ch("INSERT INTO krateo_audit_worm SELECT ingested_at, Timestamp, TraceId, SpanId, SeverityText, ServiceName, Body, ResourceAttributes, LogAttributes, "
+           f"lower(hex(SHA256({lab.preimage}))) AS row_hash FROM (SELECT ingested_at, Timestamp, TraceId, SpanId, SeverityText, ServiceName, 'rewritten' AS Body, "
+           f"ResourceAttributes, LogAttributes FROM krateo_audit_worm WHERE row_hash = '{victim}')")
     lab.ch(f"ALTER TABLE krateo_audit_worm DELETE WHERE row_hash = '{victim}' SETTINGS mutations_sync = 2")
     bucket = bucket or lab.bucket()
     r = run(lab, bucket, "audit")
