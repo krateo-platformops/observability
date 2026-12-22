@@ -57,6 +57,11 @@ Every `intervalSeconds` (default 600, at least 60) a round opens each page in `p
    `performance.getEntriesByType('resource')`). A page that is not ready after `ready.timeoutSeconds` (20) is a `timeout`;
 3. stays `staySeconds` (2; a page may set its own `stay`) more, then opens the next page.
 
+`durationMs` is the time until the page was ready **without the quiet wait** (the later of the moment everything else held and
+the moment of its last resource), so that it compares with the portal's own measurement. A page that answers 200 with an error
+shown inside a single-page application is **not noticed**, unless `ready.errorSelector` names the element that shows it
+(then the result is `error`, detail `error_selector`).
+
 At the end of the round it waits `endWaitSeconds` (10) on the last page, so the browser sends its telemetry, and then opens
 a blank page. **Leaving a page early makes the portal's own measurement count it as abandoned and falsifies the
 measurement**; that is why the monitor never moves on before the page is ready and has stayed. A round never overlaps with
@@ -84,6 +89,20 @@ two fields** is typed; anything else is not typed and the result is `unexpected_
 gets nothing). During a sign-in the browser may be on the portal and on that origin and nowhere else; afterwards only on the
 portal. The test serves the same form from a third address, and runs a mutant of the script without the comparisons, which
 must type the password there, to prove it can see the difference.
+
+**Both on one page.** If `formOrigin` is not the portal's own, fields on the portal's sign-in page are ignored, always: there only
+`startSelector` counts. After the provider the browser may be on the sign-in path again while the portal exchanges the code
+(`/login?code=...`); that only means "wait", until it is left or `signIn.timeoutSeconds` is over.
+
+**Slow forms and short errors.** A form on the portal itself that submits by script keeps its fields visible for a moment:
+"rejected" is decided only when the same fields are still there 5 s after the submit, and "needs attention" only after 5 s on
+the same address. Driver errors that are only a page changing under the script (a stale element, an element that cannot be
+clicked yet) do not fail the sign-in; the loop goes on until its time limit, and what was submitted is not submitted twice.
+When the element is looked up first, the origin is compared after the lookup and typing goes to THAT element: if the page changed
+in between, the driver answers "stale element reference" and nothing is typed.
+
+**A sign-in that is not kept.** If the sign-in page comes again right after a sign-in went through, that is a failed sign-in
+with its waits (`reason: session_not_kept`); the failures are reset only when a page of the portal has loaded after a sign-in.
 
 **An extra page after the sign-in** (terms, a new password, a second factor) is never filled in: the result is
 `sign_in_needs_attention` with that page's path and nothing of its content, and it counts as a failed sign-in.

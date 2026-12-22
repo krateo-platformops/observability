@@ -40,9 +40,12 @@ _SECRETS = set()
 
 # Driver error codes that mean the browser session is gone: a new one is started and the page tried once more.
 SESSION_LOST = {"invalid session id", "no such window", "session not created", "disconnected", "connection"}
+# Driver errors that are only a page changing under the script: during a sign-in the loop goes on until its time limit.
+TRANSIENT = {"stale element reference", "element not interactable", "element click intercepted", "no such element",
+             "no such frame", "javascript error", "unknown error"}
 
 POLL_JS = """
-var busySel = arguments[0], readySel = arguments[1];
+var busySel = arguments[0], readySel = arguments[1], errSel = arguments[2];
 try { performance.setResourceTimingBufferSize(100000); } catch (e) {}
 var es = performance.getEntriesByType('resource'), last = 0;
 for (var i = 0; i < es.length; i++) { var t = es[i].responseEnd || es[i].startTime; if (t > last) { last = t; } }
@@ -50,6 +53,7 @@ var nav = performance.getEntriesByType('navigation')[0];
 return {state: document.readyState,
         busy: busySel ? !!document.querySelector(busySel) : false,
         ready: readySel ? !!document.querySelector(readySel) : true,
+        error: errSel ? !!document.querySelector(errSel) : false,
         idle: performance.now() - last,
         status: (nav && nav.responseStatus) ? nav.responseStatus : 0};
 """
@@ -59,7 +63,10 @@ def scrub(text, limit=200):
     s = str(text)
     for v in _SECRETS:
         if v:
-            s = s.replace(v, "***")
+            # the raw value, and the forms it takes inside a JSON line (quotes and non-ASCII characters escaped)
+            for form in (v, json.dumps(v)[1:-1], json.dumps(v, ensure_ascii=False)[1:-1]):
+                if form:
+                    s = s.replace(form, "***")
     return s[:limit]
 
 
@@ -233,6 +240,7 @@ class Monitor:
         self.next_try = 0.0
         self.stopped = False
         self.failed_hash = None
+        self.cur_hash = None
 
     # ---- output ----------------------------------------------------------------------------------------
 
@@ -330,12 +338,15 @@ class Monitor:
             pass
 
     def ensure_signed_in(self):
-        """None when signed in; otherwise the page's result: signed_out, unexpected_origin or sign_in_needs_attention."""
+        """None when the sign-in went through; otherwise the page's result: signed_out, unexpected_origin or
+        sign_in_needs_attention. A sign-in that went through is only believed once a page of the portal has loaded
+        (confirm_signed_in); until then the failures stay."""
         creds = self.read_creds()
         if creds is None:
             self.emit("krateo.page.monitor.signin", result="no_credentials")
             return "signed_out"
         h = self.cred_hash(*creds)
+        self.cur_hash = h
         if self.failures and h != self.failed_hash:
             self.failures, self.stopped, self.next_try = 0, False, 0.0
             self.emit("krateo.page.monitor.signin", result="secret_changed")
@@ -350,12 +361,16 @@ class Monitor:
                 raise
             code, detail = "failed", e.code
         if code == "ok":
-            self.failures, self.stopped = 0, False
             self.emit("krateo.page.monitor.signin", result="ok")
             return None
+        return self.fail_sign_in(code, detail)
+
+    def fail_sign_in(self, code, detail):
+        """One failed sign-in: the browser leaves the provider's page, the waits apply, and after the last one no sign-in is
+        tried until the Secret changes. Returns the page's result."""
         self.leave()
         self.failures += 1
-        self.failed_hash = h
+        self.failed_hash = self.cur_hash
         extra = {"path": detail} if code == "sign_in_needs_attention" else ({"reason": detail} if detail else {})
         waits = self.cfg["signIn"]["backoffMinutes"]
         if self.failures > len(waits):
@@ -365,9 +380,13 @@ class Monitor:
         else:
             w = waits[self.failures - 1]
             self.next_try = time.monotonic() + w * 60
-            self.emit("krateo.page.monitor.signin", result=code if code != "failed" else "failed", attempts=self.failures,
-                      waitMinutes=w, **extra)
+            self.emit("krateo.page.monitor.signin", result=code, attempts=self.failures, waitMinutes=w, **extra)
         return code if code in ("unexpected_origin", "sign_in_needs_attention") else "signed_out"
+
+    def confirm_signed_in(self):
+        """A page of the portal loaded after a sign-in: it is real."""
+        if self.failures or self.stopped:
+            self.failures, self.stopped, self.next_try = 0, False, 0.0
 
     def stable_on_portal(self):
         """The browser is back on the portal (not its sign-in page): wait until the page settled, so a callback that
@@ -384,59 +403,92 @@ class Monitor:
             last = cur
         return True
 
+    def type_into(self, el, text):
+        """Types into an element that was looked up FIRST. The origin is compared after the lookup and directly before
+        the clear and again before the typing: if the page changed in between, the driver answers "stale element
+        reference" and nothing is typed."""
+        self.require_form_origin()
+        self.drv.clear(el)
+        self.require_form_origin()
+        self.drv.keys(el, text)
+
     def do_sign_in(self, user, pw):
         """Signs in through the portal's sign-in page. Returns (code, detail): ok, failed, unexpected_origin or
         sign_in_needs_attention. The portal's page may lead (signIn.startSelector, the second and last thing this program
         ever clicks) to an identity provider on the form origin and back; its form may take the user name on one page and
-        the password on the next. During the sign-in the browser is on the portal or on the form origin, nowhere else."""
+        the password on the next. During the sign-in the browser is on the portal or on the form origin, nowhere else.
+        With a form origin that is not the portal's, fields on the portal's own sign-in page are ignored: there only the
+        start button counts, and the sign-in page seen again after the provider means "wait"."""
         si = self.cfg["signIn"]
         sel = si["selectors"]
         d = self.drv
+        foreign = self.form_origin != self.origin
         deadline = time.monotonic() + si["timeoutSeconds"]
-        clicked_start = typed_user = typed_pw = submitted = False
-        bare = 0
+        clicked_start = typed_user = typed_pw = pending_click = False
+        last_submit = None
+        bare_url, bare_since = None, 0.0
         while time.monotonic() < deadline:
             nap(self.beat, 0.5)
-            where = self.where(d.current_url())
-            if where == "other":  # ORIGIN-GUARD-IN-LOOP
-                raise SignInRefused("unexpected_origin", "")
-            if where == "portal":
-                return ("ok", None) if self.stable_on_portal() else ("failed", "left_the_portal")
-            has_u = bool(d.elements(sel["user"]))
-            has_p = bool(d.elements(sel["password"]))
-            if where == "sign-in" and si["startSelector"] and not clicked_start and not (has_u or has_p):
-                start = d.elements(si["startSelector"])
-                if start:
-                    d.click(start[0])
-                    clicked_start = True
+            try:
+                where = self.where(d.current_url())
+                if where == "other":  # ORIGIN-GUARD-IN-LOOP
+                    raise SignInRefused("unexpected_origin", "")
+                if where == "portal":
+                    return ("ok", None) if self.stable_on_portal() else ("failed", "left_the_portal")
+                if where == "sign-in" and foreign:
+                    if si["startSelector"] and not clicked_start:
+                        start = d.elements(si["startSelector"])
+                        if start:
+                            d.click(start[0])
+                            clicked_start = True
+                    continue  # coming back from the provider, the sign-in page is only a page that waits
+                # AFTER-LOOP-LOOK
+                user_els = d.elements(sel["user"])
+                pw_els = d.elements(sel["password"])
+                if not (user_els or pw_els) and where == "sign-in" and si["startSelector"] and not clicked_start:
+                    start = d.elements(si["startSelector"])
+                    if start:
+                        d.click(start[0])
+                        clicked_start = True
+                        continue
+                if user_els or pw_els:
+                    bare_url = None
+                    waiting = typed_pw or (typed_user and user_els and not pw_els)
+                    if waiting:
+                        # The form is still there after it was submitted: a portal that sends it by script keeps the
+                        # fields for a moment. Only the same fields for 5 s after the submit are a refusal.
+                        if last_submit is not None and time.monotonic() - last_submit >= 5:
+                            return "failed", "rejected"
+                        continue
+                    if user_els and not typed_user:
+                        self.type_into(user_els[0], user)
+                        typed_user = pending_click = True
+                    if pw_els and not typed_pw:
+                        self.type_into(pw_els[0], pw)
+                        typed_pw = pending_click = True
+                    if pending_click:
+                        button = d.elements(sel["button"])
+                        if not button:
+                            return "failed", "button_not_found"
+                        d.click(button[0])
+                        pending_click = False
+                        last_submit = time.monotonic()
                     continue
-            if has_u or has_p:
-                bare = 0
-                if typed_pw or (typed_user and has_u and not has_p):
-                    return "failed", "rejected"
-                if has_u and not typed_user:
-                    self.require_form_origin()
-                    d.clear(d.elements(sel["user"])[0])
-                    d.keys(d.elements(sel["user"])[0], user)
-                    typed_user = True
-                if has_p:
-                    self.require_form_origin()
-                    d.clear(d.elements(sel["password"])[0])
-                    d.keys(d.elements(sel["password"])[0], pw)
-                    typed_pw = True
-                button = d.elements(sel["button"])
-                if not button:
-                    return "failed", "button_not_found"
-                d.click(button[0])
-                submitted = True
-                continue
-            # no field on this page
-            if submitted and d.execute("return document.readyState;") == "complete":
-                bare += 1
-                if bare >= 3:
-                    # An extra page after the sign-in (terms, a new password, a second factor) is never filled in: its
-                    # path is reported, nothing of its content.
-                    return "sign_in_needs_attention", urllib.parse.urlsplit(d.current_url()).path
+                # no field on this page
+                if last_submit is not None and d.execute("return document.readyState;") == "complete":
+                    cur = d.current_url()
+                    if cur != bare_url:
+                        bare_url, bare_since = cur, time.monotonic()
+                    elif time.monotonic() - bare_since >= 5:
+                        # An extra page after the sign-in (terms, a new password, a second factor) is never filled in: its
+                        # path is reported, nothing of its content.
+                        return "sign_in_needs_attention", urllib.parse.urlsplit(cur).path
+            except WDError as e:
+                if e.code in SESSION_LOST:
+                    raise
+                if e.code not in TRANSIENT:
+                    return "failed", e.code
+                # a page changing under the script: go on until the time limit; what was submitted is not submitted twice
         return "failed", "timeout"
 
     def load(self, url, t0_holder):
@@ -466,7 +518,9 @@ class Monitor:
                 return "error", ms(), "other_origin"
             if where == "sign-in" and page["path"].split("?")[0].rstrip("/") != cfg["signIn"]["path"].rstrip("/"):
                 if signed_in_here:
-                    return "signed_out", ms(), "sign-in page again after a sign-in"
+                    # A sign-in that went through, and the sign-in page again at once: the portal did not keep the session.
+                    # That is a failed sign-in, with its waits, or the next page would sign in again, round after round.
+                    return self.fail_sign_in("failed", "session_not_kept"), ms(), self.signin_state()
                 refused = self.ensure_signed_in()
                 if refused:
                     return refused, ms(), self.signin_state()
@@ -476,21 +530,31 @@ class Monitor:
                     return res, ms(), detail
                 continue
             break
+        if signed_in_here:
+            self.confirm_signed_in()
         rd = cfg["ready"]
         deadline = t0[0] + rd["timeoutSeconds"]
+        other_since = None
         while True:
             self.beat.tick()
             try:
-                p = self.drv.execute(POLL_JS, [rd["busySelector"], rd["readySelector"]])
+                p = self.drv.execute(POLL_JS, [rd["busySelector"], rd["readySelector"], rd.get("errorSelector", "")])
             except WDError as e:
                 if e.code in SESSION_LOST:
                     raise
                 return "error", ms(), e.code
+            tp = time.monotonic()
             if p.get("status", 0) >= 400:
                 return "error", ms(), f"http_{p['status']}"
-            if (p.get("state") == "complete" and not p.get("busy") and p.get("ready")
-                    and p.get("idle", 0) >= rd["quietSeconds"] * 1000):
-                dur = ms()
+            if p.get("error"):
+                return "error", ms(), "error_selector"
+            others = p.get("state") == "complete" and not p.get("busy") and p.get("ready")
+            other_since = (other_since or tp) if others else None
+            if others and p.get("idle", 0) >= rd["quietSeconds"] * 1000:
+                # The time the page was ready, not counting the quiet wait: the later of the moment everything else held and the
+                # moment of the last resource, so that it compares with the portal's own measurement.
+                ready_at = min(tp, max(other_since, tp - p.get("idle", 0) / 1000.0))
+                dur = max(0, int((ready_at - t0[0]) * 1000))
                 nap(self.beat, page.get("stay", cfg["staySeconds"]))
                 return "ready", dur, None
             if time.monotonic() >= deadline:

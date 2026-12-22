@@ -27,10 +27,13 @@ endWaitSeconds: 10
 staySeconds: 2
 
 # When a page is ready. Ready = the busy selector is gone AND (if set) the ready selector is there AND the page has loaded
-# no new resource for quietSeconds. A page that is not ready after timeoutSeconds is a timeout.
+# no new resource for quietSeconds (the reported duration does not count that wait). A page that is not ready after timeoutSeconds is a timeout.
 ready:
   busySelector: ""
   readySelector: ""
+  # Optional: the element a single-page application shows for an error INSIDE the portal, which still answers 200. If it is
+  # there the page is an error (detail error_selector). Without it such a page is not noticed.
+  errorSelector: ""
   quietSeconds: 2
   timeoutSeconds: 20
 

@@ -77,6 +77,10 @@
           "type": "string",
           "description": "CSS selector of an element that exists once the page is shown. If set, the page is not ready before it exists. Empty = not used."
         },
+        "errorSelector": {
+          "type": "string",
+          "description": "CSS selector of the element a single-page application shows for an error inside the portal while the page still answers 200. If it exists the page is an error (detail error_selector). Empty = not used, and such a page is not noticed."
+        },
         "quietSeconds": {
           "type": "integer",
           "minimum": 0,

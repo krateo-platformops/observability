@@ -145,6 +145,7 @@ if rc == 0:
     check("defaults: interval 600, end wait 10, stay 2, ready 2 s quiet and 20 s limit, backoff 5/15 (three attempts)",
           (cfg["intervalSeconds"], cfg["endWaitSeconds"], cfg["staySeconds"], cfg["ready"]["quietSeconds"], cfg["ready"]["timeoutSeconds"],
            cfg["signIn"]["backoffMinutes"]) == (600, 10, 2, 2, 20, [5, 15]))
+    check("the error selector is empty by default and reaches the script", cfg["ready"]["errorSelector"] == "")
     check("the form origin defaults to the portal's own, with no start button",
           cfg["signIn"]["formOrigin"] == "https://portal.example.com" and cfg["signIn"]["startSelector"] == "")
     check("the browser may burst to 2 CPUs, the script to 200m", cs["browser"]["resources"]["limits"]["cpu"] == "2"

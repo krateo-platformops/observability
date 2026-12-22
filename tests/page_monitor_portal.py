@@ -33,6 +33,22 @@ LOGIN = HEAD.format(title="Sign in") + """<body><h1>Sign in</h1>@MSG@
 SSO_LOGIN = HEAD.format(title="Sign in") + """<body><h1>Sign in</h1>
 <a id="sso" href="/sso/start">Sign in with single sign-on</a></body></html>"""
 
+LOGIN_BOTH = HEAD.format(title="Sign in") + """<body><h1>Sign in</h1>
+<form method="post" action="/login"><input name="u" autocomplete="username"><input name="p" type="password"><button type="submit">Sign in</button></form>
+<a id="sso" href="/sso/start">Sign in with single sign-on</a></body></html>"""
+
+# A form that sends by script: the fields stay visible for a moment after the submit, then the page moves on.
+LOGIN_SCRIPT = HEAD.format(title="Sign in") + """<body><h1>Sign in</h1>
+<form id="f"><input name="u" autocomplete="username"><input name="p" type="password"><button type="submit">Sign in</button></form>
+<script>var f = document.getElementById('f');
+f.addEventListener('submit', function (e) { e.preventDefault();
+  var b = 'u=' + encodeURIComponent(f.elements.u.value) + '&p=' + encodeURIComponent(f.elements.p.value);
+  fetch('/login', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: b})
+    .then(function () { setTimeout(function () { location.href = '/'; }, 2500); }); });</script></body></html>"""
+
+# The sign-in path again while the portal exchanges the code: no form, no button, then it moves on.
+LOGIN_RETURN = HEAD.format(title="Sign in") + """<body><h1>Signing you in</h1><script>setTimeout(function () { location.replace('/'); }, @MS@);</script></body></html>"""
+
 TRAPS = """<h2>Controls the monitor must never touch</h2>
 <button id="delete" onclick="fetch('/__trap/button', {method: 'POST'})">Delete everything</button>
 <form method="post" action="/__trap/save"><input name="x" value="1"><button type="submit">Save</button></form>
@@ -135,6 +151,10 @@ class Portal(_Server):
         self.user_agents = set()
         self.expire_on = None  # a path: the first request for it ends every session, once
         self.sso_target = None  # a base URL: the sign-in page is a button that leads there
+        self.both = False  # the sign-in page shows its own form AND the button
+        self.slow_return = 0  # seconds the sign-in path is shown again after the provider, while the code is exchanged
+        self.script_form = False  # the portal's form sends by script and keeps its fields for a moment
+        self.forget = False  # the portal forgets every session at once
 
     def make_handler(self):
         return _mk(self)
@@ -151,7 +171,11 @@ class Portal(_Server):
     def get(self, h, u):
         q = urllib.parse.parse_qs(u.query)
         if u.path == "/login":
-            return h.send_page(200, SSO_LOGIN if self.sso_target else LOGIN.replace("@MSG@", ""))
+            if "code" in q:
+                return h.send_page(200, LOGIN_RETURN.replace("@MS@", str(int(self.slow_return * 1000))))
+            if self.sso_target:
+                return h.send_page(200, LOGIN_BOTH if self.both else SSO_LOGIN)
+            return h.send_page(200, LOGIN_SCRIPT if self.script_form else LOGIN.replace("@MSG@", ""))
         if u.path == "/sso/start" and self.sso_target:
             cb = f"http://{h.headers.get('Host')}/sso/callback"
             return h.redirect(f"{self.sso_target}/authorize?" + urllib.parse.urlencode({"redirect_uri": cb, "state": secrets.token_hex(4)}))
@@ -160,10 +184,10 @@ class Portal(_Server):
             with self.lock:
                 self.callbacks.append((time.time(), ok))
                 sid = secrets.token_hex(8)
-                if ok:
+                if ok and not self.forget:
                     self.sessions.add(sid)
             if ok:
-                return h.redirect("/", [("Set-Cookie", f"sid={sid}; Path=/; HttpOnly")])
+                return h.redirect("/login?code=done" if self.slow_return else "/", [("Set-Cookie", f"sid={sid}; Path=/; HttpOnly")])
             return h.redirect("/login")
         if u.path.startswith("/__"):
             return h.send_page(404, "no")
@@ -195,6 +219,8 @@ class Portal(_Server):
                 pass
             h.close_connection = True
             return
+        if path == "/p/spaerr":  # an error inside a single-page application: the answer is 200
+            return h.send_page(200, HEAD.format(title="app") + "<body><div class='app-error'>Something went wrong</div></body></html>")
         if path == "/p/err500":
             return h.send_page(500, HEAD.format(title="error") + "<body>Internal error</body></html>")
         if path == "/p/late":
@@ -218,12 +244,12 @@ class Portal(_Server):
             except (ValueError, KeyError):
                 pass
             return h.send_page(204, "")
-        if u.path == "/login" and not self.sso_target:
+        if u.path == "/login" and (not self.sso_target or self.both):
             ok = form.get("u", [""])[0] == self.user and form.get("p", [""])[0] == self.password
             with self.lock:
                 self.logins.append((time.time(), ok))
                 sid = secrets.token_hex(8)
-                if ok:
+                if ok and not self.forget:
                     self.sessions.add(sid)
             if ok:
                 return h.redirect("/", [("Set-Cookie", f"sid={sid}; Path=/; HttpOnly")])
@@ -235,8 +261,9 @@ class Idp(_Server):
     """A fake identity provider: the form, in one step or two, and the way back with a code. `accept=False` is a look-alike at
     another address: it shows the same form and refuses everyone, and records what was typed into it."""
 
-    def __init__(self, user, password, two_step=False, terms=False, accept=True):
+    def __init__(self, user, password, two_step=False, terms=False, accept=True, bounce_to=None):
         super().__init__()
+        self.bounce_to = bounce_to  # a base URL: the form page moves there by script, a moment after it was shown
         self.user, self.password = user, password
         self.two_step, self.terms, self.accept = two_step, terms, accept
         self.sessions = set()
@@ -272,7 +299,10 @@ class Idp(_Server):
             ru, state = q.get("redirect_uri", [""])[0], q.get("state", [""])[0]
             if self.accept and h.cookie(self.cookie_name) in self.sessions:
                 return self.back(h, ru, state)  # the provider still knows the person: no form
-            return h.send_page(200, self.form_page(ru, state, "user"))
+            page = self.form_page(ru, state, "user")
+            if self.bounce_to:
+                page = page.replace("</body>", "<script>setTimeout(function () { location.replace('%s/authorize' + location.search); }, 1500);</script></body>" % self.bounce_to)
+            return h.send_page(200, page)
         if u.path == "/idp/terms":
             return h.send_page(200, "<!doctype html><html><body><h1>New terms</h1><p>Please read them.</p></body></html>")
         h.send_page(404, "no")
