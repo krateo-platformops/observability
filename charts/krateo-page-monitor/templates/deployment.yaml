@@ -1,0 +1,136 @@
+{{- /*
+  ONE pod, ONE replica, Recreate: the browser stays open, so one session is reused until it ends. Two containers of the SAME
+  image: the browser's driver (chromedriver, on localhost:4444), and the script (this chart's ConfigMap) on the image's python3.
+*/ -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "krateo-page-monitor.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-page-monitor.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "krateo-page-monitor.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "krateo-page-monitor.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "krateo-page-monitor.fullname" . }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1200
+        fsGroup: 1200
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: browser
+          image: {{ include "krateo-page-monitor.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # chromedriver ALONE, the image's own, with no Selenium Grid and no Java in between: less memory, a faster start, and
+          # nothing between the script and the driver that could log what is typed. Its own log is off.
+          command: ["/usr/bin/chromedriver", "--port=4444", "--log-level=OFF"]
+          ports:
+            - {name: webdriver, containerPort: 4444, protocol: TCP}
+          # The driver listens on localhost only: the probes run inside the container.
+          readinessProbe:
+            exec:
+              command: ["/usr/bin/python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:4444/status', timeout=5).read()"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 10
+            failureThreshold: 6
+          livenessProbe:
+            exec:
+              command: ["/usr/bin/python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:4444/status', timeout=5).read()"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
+          resources:
+            {{- toYaml .Values.resources.browser | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - {name: dshm, mountPath: /dev/shm}
+        - name: monitor
+          image: {{ include "krateo-page-monitor.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/usr/bin/python3", "-u", "/scripts/monitor.py", "--config", "/scripts/config.json"]
+          livenessProbe:
+            exec:
+              command: ["/usr/bin/python3", "/scripts/monitor.py", "--healthcheck", "--config", "/scripts/config.json"]
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.resources.monitor | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - {name: scripts, mountPath: /scripts, readOnly: true}
+            - {name: signin, mountPath: /secrets/signin, readOnly: true}
+            - {name: run, mountPath: /run/monitor}
+      volumes:
+        - name: scripts
+          configMap:
+            name: {{ include "krateo-page-monitor.fullname" . }}
+            defaultMode: 0444
+        # The user name and the password as FILES, never as environment variables: the script reads them at each sign-in.
+        - name: signin
+          secret:
+            secretName: {{ .Values.signIn.existingSecret.name | quote }}
+            defaultMode: 0440
+            items:
+              - {key: {{ .Values.signIn.existingSecret.userKey | quote }}, path: username}
+              - {key: {{ .Values.signIn.existingSecret.passwordKey | quote }}, path: password}
+        - name: run
+          emptyDir:
+            sizeLimit: 1Mi
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.shm.sizeLimit | quote }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

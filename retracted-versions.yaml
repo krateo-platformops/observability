@@ -30,3 +30,12 @@ retracted:
       Nothing visibly failed: the agent and the class both came up, and only a node with no room made
       the tie matter. 0.1.45 sets 999999999, one below gmp-critical, so Google's agent always ranks
       above ours. Never pinned on any cluster.
+  - version: 0.1.0
+    charts: [krateo-store-backup]
+    use: 0.1.1
+    reason: >-
+      A set that backs up a whole database writes every definition into the backup's metadata as it is, and ClickHouse does not mask the
+      password of a dictionary's source there. showback up to 0.14.0 creates its price dictionary with its own login in the definition, so
+      a backup of that database put the password into the bucket in clear. Nothing failed and nothing showed it. 0.1.1 refuses a run whose
+      set holds such a definition (secret_in_definition) and adds exceptTables to leave the object out. No installer version has a backup
+      set configured, so no such backup was made.

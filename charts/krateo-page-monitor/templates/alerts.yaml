@@ -1,0 +1,26 @@
+{{- if .Values.alerting.enabled }}
+{{- /*
+  One Alert over the `krateo.page.monitor.round` line each round writes (container stdout, so it needs the collector's
+  container logs, or otlp.endpoint to a collector; and the Alert kind from alert-provider-crd: install after it or set
+  alerting.enabled=false). It fires when no round in the last missedRounds intervals had every page ready, INCLUDING none
+  at all (a pod that is down, a sign-in that stopped): the count of fully ready rounds is 0 and `below 1` fires. The same
+  rows are absent when the log pipeline itself is down, and then this fires with every other `below` rule on logs.
+*/ -}}
+{{- $window := mul (int .Values.intervalSeconds) (int .Values.alerting.missedRounds) -}}
+{{- $names := printf "'%s', '%s'" (include "krateo-page-monitor.name" . | replace "'" "''") (.Values.otlp.serviceName | replace "'" "''") -}}
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ printf "%s-rounds" (include "krateo-page-monitor.fullname" .) }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-page-monitor.labels" . | nindent 4 }}
+spec:
+  displayName: "Page monitoring user: no fully ready round"
+  severity: {{ .Values.alerting.severity }}
+  where: {{ printf "(SELECT count() FROM otel_logs WHERE ServiceName IN (%s) AND JSONExtractString(Body, 'event') = 'krateo.page.monitor.round' AND JSONExtractUInt(Body, 'pages') > 0 AND JSONExtractUInt(Body, 'ready') = JSONExtractUInt(Body, 'pages') AND Timestamp >= now() - INTERVAL %d SECOND) > 0" $names (int $window) | quote }}
+  threshold: 1
+  thresholdType: below
+  interval: {{ .Values.alerting.evaluationInterval }}
+  description: {{ printf "No round of the page monitoring user had every page ready in the last %d seconds (%d intervals), or none ran: the pages are slow or failing, the sign-in stopped, or the monitor is down." (int $window) (int .Values.alerting.missedRounds) | quote }}
+{{- end }}
