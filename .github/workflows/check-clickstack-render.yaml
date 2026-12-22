@@ -6,6 +6,8 @@
 # (tests/clickstack-render.py --old still does, given a previous checkout); 0.1.99 adds the schema Job, so there is no unchanged-render
 # claim to hold and the step is gone.
 #
+# Also (0.1.112) tests/no-published-passwords.py: every chart's default render, scanned for the credentials the vendored dependencies publish.
+#
 # A separate workflow, like check-clickhouse-image-pin: lint.yaml is the org-wide canonical chart lint.
 
 name: check-clickstack-render
@@ -13,15 +15,17 @@ name: check-clickstack-render
 on:
   pull_request:
     paths:
-      - "charts/krateo-observability/**"
+      - "charts/**"
       - "tests/clickstack-render.py"
+      - "tests/no-published-passwords.py"
       - "tests/vendored.py"
       - ".github/workflows/check-clickstack-render.yaml"
   push:
     branches: [main]
     paths:
-      - "charts/krateo-observability/**"
+      - "charts/**"
       - "tests/clickstack-render.py"
+      - "tests/no-published-passwords.py"
       - "tests/vendored.py"
   workflow_dispatch:
   workflow_call:
@@ -53,3 +57,5 @@ jobs:
         run: pip install --quiet pyyaml
       - name: The chart's renders
         run: python3 tests/clickstack-render.py charts/krateo-observability
+      - name: No chart renders a published default credential (0.1.112)
+        run: python3 tests/no-published-passwords.py .

@@ -85,6 +85,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.sha }}
+          # tests/collector-export-render.py renders the chart at BASELINE_REF too (git archive), so it needs the history
+          fetch-depth: 0
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"

@@ -103,15 +103,56 @@ top-level `global` propagates into clickstack and all its subcharts
   default's or is repeated, and a disabled name that matches no default, fail the render. See
   [Customising the alert set](./alerts.md#customising-the-alert-set-0198).
 - `otelCredentials` → the `otel-clickhouse-credentials` Secret: `secretName`,
-  `username: otelcollector`, `password: otelcollectorpass`. **These MUST match the ClickStack
-  ClickHouse `otelcollector` user** (clickstack provisions it with the same password).
-  Created in the release namespace (the collectors' namespace), so no cross-namespace
-  replication.
+  `username: otelcollector`, `password` (empty since `0.1.112`: generated, 32 characters, kept on upgrade; a value
+  set here is used as it is, and a published default is refused). It is the ClickHouse `otelcollector` user's own
+  Secret (keys `username`, `password`, `password_sha256_hex`): the server reads that user's password from the key
+  `password` through an environment variable, so the two cannot differ, and the Secret is rendered whenever the chart is
+  (`otelCredentials.enabled` no longer switches it off). Created in the release namespace (the collectors' namespace),
+  so no cross-namespace replication. The collectors read it into their environment: after a rotation they must be restarted.
 - **Disk-full operator** (`0.1.59`): ClickHouse user `chops`, for
   [clickhouse-disk-full.md](clickhouse-disk-full.md). Its password is in Secret `clickhouse-chops-credentials`
   (`username`, `password`), generated once and kept. Do not set `users.chops.password_sha256_hex` in
   componentValues: the render fails on an inline hash for any chart user.
-- **The `default` switch** (`0.1.68`): `global.clickhouseDefaultUser.closed`, `false` unless set. OPEN
+- **No published passwords** (`0.1.112`). Upstream clickstack's defaults (`otelcollectorpass` for `otelcollector`, `hyperdx` for
+  `app` and for MongoDB's) were public, and `app` and `otelcollector` still carried them. Now: (1) both users read a generated
+  password from the pod's environment (`{"@from_env": ...}`), Secrets `clickhouse-app-credentials` and
+  `otel-clickhouse-credentials`, and the ClickHouseCluster object holds neither. Their upstream `password` key cannot be removed by a
+  values file (a `null` in a chart's own values.yaml is dropped under Helm 4 before the subchart's defaults merge in), and ClickHouse refuses
+  two kinds of password on one user, so the key is kept and made a reference; the variable carries the PLAIN password (every other user's
+  carries a hash). (2) `clickstack.hyperdx.secrets.CLICKHOUSE_PASSWORD` and `CLICKHOUSE_APP_PASSWORD` are empty: nothing reads them
+  (HyperDX gets its connection from Secret `hyperdx-clickhouse-connections`, the bundled collector is disabled, the check-alerts CronJob is
+  refused). `HYPERDX_API_KEY` stays upstream's placeholder: it is the key HyperDX's own telemetry SENDS in an OTLP header, no server in this stack
+  checks it, and it opens nothing. (3) HyperDX's default connection is that Secret (`DEFAULT_CONNECTIONS` from a Secret, `defaultConnections`
+  empty, because upstream renders it with the password into the pod spec). HyperDX creates connections only for a team that has none, so an
+  install that predates `0.1.112` stored `app`'s published password in MongoDB: the HyperDX pod's init container `wait-for-clickhouse-connection`
+  waits until ClickHouse accepts the generated password, then rewrites every stored connection that logs in as `app` to this ClickHouse service
+  (counts only, never a value), and runs on every start. (4) A password already stored in a chart-made Secret that hashes to a published default
+  (a hash list in `templates/_published-passwords.tpl`, checked against the vendored chart by `tests/no-published-passwords.py`) is REPLACED
+  by a generated one in the upgrade; any other is kept. (5) `global.clickhouseDefaultUser.closed` is `true` (below).
+  `tests/no-published-passwords.py` renders every chart with its defaults and fails on any published credential (kind, name, key printed,
+  never a value).
+  **Upgrading an install from before `0.1.112`:** ClickHouse restarts once (two new variables on the pod, the users config changes), and the
+  collectors' password changes in the same upgrade, so (a) before upgrading, check that nothing still connects as `default` from the network
+  (`SELECT address, count() FROM system.query_log WHERE user = 'default' AND type = 'QueryStart' AND event_time > now() - INTERVAL 3 DAY GROUP BY address`: anything but `::1` and `::ffff:127.0.0.1` is a network client, and stops
+  working; the chart keeps three days of `query_log`), and (b) right after the upgrade restart every collector workload (`kubectl rollout restart` of the node agent DaemonSet, the
+  deployment collector and the tail sampler): they read the Secret at start. Until they do, ClickHouse refuses them (516) and they retry;
+  the exporters keep 300 s of data in memory (`retry_on_failure.max_elapsed_time`, no persistent queue), so restarting them while ClickHouse
+  is still restarting loses nothing that fits in that window, and older data is dropped. The way back for `default` is
+  `--set global.clickhouseDefaultUser.closed=false` (a users.d reload, no restart). A value that must not be rotated is kept by setting
+  `otelCredentials.password` yourself.
+  **Collector pods roll by themselves on a changed login (otel-collector-daemonset `0.1.57`, otel-collector-deployment `0.3.33`,
+  otel-collector-tailsampling `0.1.26`):** the pod template carries `checksum/clickhouse-credentials`, 16 hex characters of
+  sha256 over `otel-credentials:`, the Secret's uid and the value of the key the collector's `CH_PASSWORD` entry names (`password` by default; another key of the same or another Secret is read as it is named, and a key the Secret lacks leaves `unset`) as the API serves it (the audit collector of the node-agent chart
+  too). It depends on the uid and that value alone, not on the Secret's resourceVersion or other keys, so it is the same on every reconcile until the password
+  changes (the uid keeps a password an operator chose from being guessable offline from a pod; a deleted and recreated Secret rolls the pods once). `lookup` answers nothing in `helm template`, a dry run or a diff without a cluster, and nothing before the Secret exists:
+  the annotation is then the constant `unset`, so an offline render is stable; a reconcile with a cluster after one without changes it once
+  (the pods roll once). **On a fresh install** the collector charts can render before this chart's Secret exists (the installer applies several
+  components in one pass), so the pods start with `unset` and roll once more at the collector chart's next reconcile, when the Secret is there and the
+  annotation becomes the real fingerprint. That second roll is harmless (the pods came up with the right login either way, because the login is read from
+  the Secret at start) and happens once; an operator who sees a new ReplicaSet minutes after an install is seeing exactly this. The fingerprint is read when the collector chart is rendered, so a rotation by this chart reaches the
+  pods at the collector chart's next reconcile; until then the old pods keep the old login, and the manual `rollout restart` above is
+  the way to do it at once. `tests/collector-child-pss-kind.py` proves the annotation, a reconcile that changes nothing, and a roll on a changed password.
+- **The `default` switch** (`0.1.68`): `global.clickhouseDefaultUser.closed`, `false` until `0.1.111`, **`true` from `0.1.112`**. OPEN
   (`false`): `default` as it has been, any host, all privileges, and it asks for no password (its hash is
   that of the empty string, so a client that sends a non-empty password is refused, 516). CLOSED (`true`):
   the password in Secret `clickhouse-default-password` (`username`, `password`, `password_sha256_hex`,
@@ -152,13 +193,16 @@ top-level `global` propagates into clickstack and all its subcharts
 
   | User | Profile | Grants |
   |---|---|---|
-  | `analyst` (ad-hoc queries) | `analyst`: readonly=2, 30 s, 4 threads, 4 GiB, 4 at a time | SELECT on the seven `otel_*` tables and `krateo_audit`; since `0.1.48` also `cmp.health_records` and `showback.usage_records` |
+  | `analyst` (ad-hoc queries) | `analyst`: readonly=2, 30 s, 4 threads, 4 GiB, 4 at a time | SELECT on the seven `otel_*` tables and `krateo_audit`; since `0.1.48` also `cmp.health_records` and `showback.usage_records`; since `0.1.112` also `krateo_slo_daily` and `krateo_maintenance_windows` |
   | `mcp_reader` (clickhouse-mcp-server) | `mcp_reader`: readonly=0 (the client sends readonly=1 per query), 30 s, 2 threads, 2 GiB, 4 at a time | SELECT on `otel_logs`, `otel_traces`, `otel_metrics_gauge/sum/histogram`, `krateo_audit` |
   | `nightly_reader` (nightly-review) | `batch_reader`: readonly=2, 60 s, 2 threads, 2 at a time | SELECT on `otel_logs` |
   | `audit_sealer` (audit-worm seal) | `default` | SELECT on `krateo_audit`; SELECT, INSERT, CREATE TABLE on `krateo_audit_worm`, `krateo_audit_seal` and (`0.1.108`) `krateo_audit_checkpoint` and `krateo_audit_signer_state`; CREATE VIEW on `krateo_audit_worm_mv` |
   | `audit_verifier` (audit-worm verify) | `audit_readonly`: readonly=2 | SELECT on the three audit tables and (`0.1.108`) on `krateo_audit_checkpoint`, `krateo_audit_signer_state` and `krateo_audit_export`; SHOW TABLES on `krateo_audit_worm_mv` |
-  | `audit_exporter` (audit-worm export, `0.1.108`) | `default` | SELECT on `krateo_audit_worm`, `krateo_audit_seal` and `krateo_audit_checkpoint`; SELECT, INSERT, CREATE TABLE on `krateo_audit_export`, its only writable table. Secret `clickhouse-audit-exporter-credentials`. Nothing on `krateo_audit`. Adding it rolls ClickHouse once |
+  | `audit_exporter` (audit-worm export, `0.1.108`) | `default` | SELECT on `krateo_audit_worm`, `krateo_audit_seal` and `krateo_audit_checkpoint`; SELECT, INSERT, CREATE TABLE on `krateo_audit_export`, its only writable table; since `0.1.113` also SELECT on `krateo_audit_export_verify`, which it reads and never writes. Secret `clickhouse-audit-exporter-credentials`. Nothing on `krateo_audit`. Adding it rolls ClickHouse once |
+  | `audit_export_verifier` (independent check of the export, `0.1.113`) | `default` | SELECT on `krateo_audit_export`; SELECT, INSERT, CREATE TABLE on `krateo_audit_export_verify`, its only writable table. Secret `clickhouse-audit-export-verifier-credentials`. It cannot write the export table or an audit table. Adding it rolls ClickHouse once |
+  | `audit_export_reader` (a check outside the chart, `0.1.113`) | `audit_readonly`: readonly=2 | exactly one grant: SELECT on `krateo_audit_export`. Secret `clickhouse-audit-export-reader-credentials`. It cannot read `krateo_audit`, `krateo_audit_worm` or `krateo_audit_export_verify` |
   | `maintenance_sync` (maintenance-window sync, `0.1.109`) | `default` | SELECT, INSERT on `krateo_maintenance_windows`, the one table it writes (created by `chart_ddl`). Secret `clickhouse-maintenance-sync-credentials`. Adding it rolls ClickHouse once. `hyperdx` also reads that table, and `chart_ddl` may CREATE it |
+  | `backup` (native BACKUP, `0.1.112`) | `backup`: readonly=0, 6 h (not raisable), 4 threads, 2 GiB, 8 at a time (2 in `0.1.112`) | BACKUP and SELECT on `showback.*` and on `krateo_audit`, `krateo_audit_seal`, `krateo_audit_worm` and `krateo_audit_checkpoint` and, since `0.1.113`, `krateo_audit_export` and `krateo_audit_export_verify` (the records that decide which copy in the bucket is genuine; not `krateo_audit_signer_state`); READ and WRITE on S3; SELECT on `system.backups`. Secret `clickhouse-backup-credentials`. Valid before `showback` exists. **READ, WRITE ON S3 cannot be limited to a bucket**: this user may use the `s3()` functions on any URL. It cannot INSERT, ALTER, DROP, CREATE or TRUNCATE, reads no other table and cannot BACKUP another one. Adding it rolls ClickHouse once. |
   | `otel_writer` (the collectors) | `default` | SELECT, INSERT, CREATE TABLE on the eight `otel_*` tables (with `otel_traces_trace_id_ts`) and `krateo_audit`; CREATE VIEW on `otel_traces_trace_id_ts_mv`. Nothing on `krateo_audit_worm`/`_seal` |
   | `hyperdx` (HyperDX UI and alerts) | `hyperdx`: readonly=2, 60 s | SELECT on the six tables `mcp_reader` reads, on `krateo_maintenance_windows` (`0.1.109`) and on `system.data_skipping_indices` |
   | `slo_rollup` (krateo-slo-rollup, off by default) | `default` | SELECT on `otel_metrics_sum/histogram`; SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL on `krateo_slo_daily`; CREATE VIEW on `krateo_slo_daily_mv`; since `0.1.110` also SELECT on `krateo_maintenance_windows`, ALTER ADD COLUMN and ALTER MODIFY ORDER BY on `krateo_slo_daily` (the one in-place migration of krateo-slo-rollup 0.1.9) and DROP VIEW on `krateo_slo_daily_mv` |
@@ -166,6 +210,13 @@ top-level `global` propagates into clickstack and all its subcharts
   | `llm_usage_writer` (krateo-llm-usage-writer, `0.1.83`, off by default) | `batch_reader`: readonly=2, 60 s, 2 threads, 2 at a time | ONE grant: SELECT on the view `llm_usage.gateway_cost` (three columns of the gateway's priced lines); nothing on `otel_logs`. See [llm-usage-writer](llm-usage-writer.md) |
   | `llm_usage_ddl` (the view's definer, `0.1.83`) | `default` | ONE statement: CREATE VIEW on `llm_usage.*` and SELECT on the columns `TimestampTime`, `ServiceName`, `ScopeName`, `LogAttributes`, `TraceId`, `SpanId` of `otel_logs` (`ScopeName` since 0.1.100); the writer chart's initContainer creates the view as it |
   | `showback_app` (the showback service, `0.1.84`) | `default` | ONE statement: CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, SELECT, INSERT, OPTIMIZE, ALTER MODIFY TTL, ALTER ADD COLUMN (`0.1.104`: showback 0.10.0 adds columns to the tables it already created, at startup), ALTER MODIFY ORDER BY and ALTER VIEW MODIFY QUERY (`0.1.111`: showback 0.13.x's startup migrations 019 and 016 on a database made by 0.12.x), dictGet and SYSTEM VIEWS on `showback.*`, and SYSTEM RELOAD DICTIONARY `ON *.*`: ClickHouse 26.10 refuses that one on a database (`INVALID_GRANT`, "cannot be granted on the database level"), so it cannot be scoped to `showback.*`. Nothing on `default.otel_logs`, `krateo_audit`, `llm_usage` or `system.*`. Secret `clickhouse-showback-credentials` (keys `username`, `password`, `password_sha256_hex`); the service stops using `default` once it reads it. Adding it rolls ClickHouse once |
+
+  **A BACKUP that runs longer than the `backup` profile's 6 hours is killed.** `max_execution_time` is 21600 and the profile does not let a
+  query raise it, and it bounds a `BACKUP` in both forms: a synchronous one fails with code 159 (`TIMEOUT_EXCEEDED`), and an `ASYNC` one
+  returns its id with `CREATING_BACKUP` and then ends as `BACKUP_FAILED` with code 159 in `system.backups.error` (measured against ClickHouse
+  26.10.3.7 with a 0.001 s limit by `tests/clickhouse-users-docker.py`, which prints both as `FINDING` lines). The limit and
+  the backup Job's `activeDeadlineSeconds` belong together: if one is changed the other changes with it. A backup that needs longer means
+  splitting the tables across runs, not raising the limit in a query.
 
   `otel_writer` needs SELECT on `otel_traces` and `krateo_audit`: the two materialized views have no
   definer and push with the inserter's rights, so without it the source row commits and the view's
@@ -221,6 +272,8 @@ top-level `global` propagates into clickstack and all its subcharts
 - **`analyst` reads the CMP contract tables** (`0.1.48`): its one GRANT statement adds
   `SELECT ON cmp.health_records` (cmp-usage-collector's health rows) and
   `SELECT ON showback.usage_records` (showback's usage), for ops reading per-tenant health and usage.
+  Since `0.1.112` the same statement also ends with `SELECT ON default.krateo_slo_daily, SELECT ON
+  default.krateo_maintenance_windows` (the SLO rollup and the declared maintenance windows; read only).
   Nothing else in `cmp` or `showback`, no sealing tables, no `system.query_log`. `showback` exists
   only where the showback component is installed: ClickHouse loads the grant without the database,
   and it applies once showback creates the table. Every user's grants, rendered and as `SHOW GRANTS`
@@ -439,7 +492,7 @@ Off, upstream renders no ServiceAccount, Role, RoleBinding, ClusterRole or sidec
 pod keeps the namespace's `default` ServiceAccount, as in `0.1.48`.
 
 For later, what upstream provides once on: a `dashboard-watcher` sidecar
-(`kiwigrid/k8s-sidecar:2.10.1`) copies the `*.json` keys of ConfigMaps labelled
+(`quay.io/kiwigrid/k8s-sidecar:2.10.1`, set as `clickstack.hyperdx.dashboards.sidecarImage` since 0.1.112; the subchart defaults to Docker Hub) copies the `*.json` keys of ConfigMaps labelled
 `hyperdx.io/dashboard: "true"` into an emptyDir at `/dashboards`, and HyperDX's `provision-dashboards`
 task, a process in the app container, upserts each by `name` into every team each minute
 (`DASHBOARD_PROVISIONER_ALL_TEAMS=true`; `DASHBOARD_PROVISIONER_TEAM_ID` in `deployment.env` would
@@ -702,7 +755,7 @@ Wraps the same upstream chart in `daemonset` mode, stock
   match `tenant-ab`), starts at the beginning of each file, and keeps its position in
   `/var/lib/otelcol-tenant/<compositionId>` on the node (one DNS-label segment, unique per composition
   incarnation, so a recreated child starts fresh). k8sattributes watches that one
-  namespace and reads exactly two pod annotations, `vcluster.loft.sh/name` and `vcluster.loft.sh/namespace`;
+  namespace and reads exactly two pod annotations, `vcluster.loft.sh/object-name` and `vcluster.loft.sh/object-namespace` (`0.1.58`; before, `vcluster.loft.sh/name` and `/namespace`, which the syncer fills only when empty, so a pod inside a child could set them and appear under another pod's name; the object-* ones it always overwrites; there is no fallback to the old ones: a pod without them is dropped, not trusted);
   the child then sees its own pod and namespace names (the host pod name is kept as `host.pod.name`), a
   pod without them is dropped, and only `k8s.pod.name`, `k8s.namespace.name`, `k8s.container.name`,
   `k8s.container.restart_count` and `host.pod.name` leave the node. The agent's own redaction applies. It
@@ -798,6 +851,51 @@ Wraps the same upstream chart in `daemonset` mode, stock
   copy the raw Authorization header into spans when tracing is on. krateo-observability's
   `sre-credential-header-in-traces` fires if one ever gets through. Tested by
   `tests/credential-keys-docker.py` (workflow `check-credential-keys`).
+- **Credentials inside URLs** (0.1.57; otel-collector-deployment `0.3.33` carries the same six statements in its `transform` and `transform/definitions`, which read Kubernetes
+  events and object status, where a failed pull or webhook call quotes a URL; `tests/collector-masking-parity-render.py` keeps the two charts' statements byte-identical, and the
+  deployment pod starting is what proves its image parses them): the same `transform` masks them in log bodies and attribute values and in span and
+  span-event attribute values and the span status message. An HTTP client's error quotes the whole request URL, so the
+  JWT sweep alone left `scheme://user:password@host` and `?access_token=...` in `otel_logs` (7 days) and `krateo_audit` (730).
+  (1) Userinfo, in any scheme (`https`, `postgres`, `mongodb`, `clickhouse`, ...): the text between `://` and the last `@` before the
+  first `/`, `?`, `#`, space or quote becomes `<REDACTED>`, scheme and host kept. (2) A query parameter, after `?`, `&`, `;` or a
+  JSON-escaped `\u0026`, whose name is one of `access_token`, `refresh_token`, `id_token`, `token`, `api_key`, `apikey`, `api-key`,
+  `client_secret`, `secret`, `password`, `passwd`, `sig`, `signature`, `X-Amz-Signature`, `X-Amz-Credential`,
+  `X-Amz-Security-Token`, `X-Goog-Signature` and the sign-in parameters `code`, `code_verifier`, `SAMLResponse`, `assertion`, `client_assertion` (case-insensitive, the whole name; the agent gateway writes the
+  whole path of every request into its access log, so a browser's OIDC return `/cb?code=...&state=...` was stored in `otel_logs` until now, and **a URL's `code` value is no longer readable in logs**; `state` stays, it is not a credential by itself. `code` is the one name that is an ordinary
+  word, so it is masked only after `?`, `&`, `;` or `\u0026`, or as the start of the `url.query` attribute (`code=...&state=x`); a whole attribute value `code=1`, `exit code=1`, `status code=200`, `zipcode=20100`, `code_name=x` and `codec=1` are left alone. A `code=` as the start of any OTHER attribute's whole value is not masked): the name stays and the value, up to the next `&`,
+  `#`, `;`, space, quote, backslash, closing bracket or comma (a trailing `.`, `!`, `?` or `:` stays), is replaced by `<REDACTED>`.
+  Generic names (`key`, `id`) are not in the list, and an email address or an `image@sha256:` digest is not a URL
+  userinfo. A bare user name with no password is userinfo too: `ssh://git@host` is stored as `ssh://<REDACTED>@host`, which is accepted (the
+  pattern cannot tell a user name from a password without the colon, and a user name in a URL is often the secret). A map-bodied log record that matches is stored as its string form, as the JWT statement already does. A hostile
+  password with a raw `/`, `?` or `#` in it is not valid URL syntax and is only partly caught. **Not retroactive:** rows stored
+  before the upgrade keep what they hold; removing them is a separate, deliberate `ALTER TABLE ... UPDATE`. Tested by
+  `tests/otlp-log-routing-docker.py` (the real collector into ClickHouse, the 0.1.56 statements beside it as the leak control).
+  **The agent gateway's own rows lose the WHOLE query** (node agent `0.1.57`, so the tenant shipper too), because a list of names keeps missing one and the
+  gateway writes the full path of every request, for every Gateway: `/cb?code=x&state=y` is stored as `/cb?<REDACTED>`, the path itself stays readable. Two
+  shapes, recognised by what the row is and not by a Gateway's name. (1) The OTLP access-log record (scope `request`, or `agentgateway.access` from 1.6, with a
+  `gateway` attribute): `http.path`, and a referer in `http.referer`, `http.request.header.referer` or `referer`, lose everything from the first `?`; `url.query`
+  (the 1.6 key) is replaced whole by `<REDACTED>` and `url.path` stays. (2) The proxy's console line, which filelog takes in as key=value text: a line is the gateway's if it starts its message with `request gateway=` (the proxy's real form,
+  `<time><TAB>info<TAB>request gateway=... http.path=...`; the status is MISSING when the visitor disconnects before the answer, which is an everyday case on a sign-in
+  return, so the status is not required), or, as before, if it carries `http.path=` together with `http.status=` (or `url.query=` with `http.response.status_code=`); a JSON line is the gateway's with `"scope":"request"` and a `"gateway"` key, or by the same keys. It loses the query after `http.path=`, the value of `url.query=`, and the
+  query of any key ending in `referer` or `referrer`, the rest of the line stays; a value in double quotes ends at its closing quote and an unquoted value ends at the next whitespace (a raw quote inside it is part of it), and the same keys are handled when the console writes the line as one JSON object (`"http.path":"/cb?<REDACTED>"`, `"url.query":"<REDACTED>"`). Another program's line (`GET /items?limit=20`) has none of those keys and is untouched;
+  a line of another program that happens to print both `http.path=` and `http.status=` would be masked too. The generic statements above still run first. The
+  gateway-audit projection and its classification only DELETE these keys (`keep_keys`, `transform/gateway-audit-classify`), the export collector receives what the
+  node agent sends, and the tenant shipper runs the same `transform`, so nothing downstream reads a query. No values key.
+  **The gateway's server spans** (node agent `0.1.58`) lose it as well: on a SERVER span, `http.path` (before 1.6; the key the gateway records the URL in) loses everything from the first `?`
+  whether or not the span carries a `gateway` attribute, and with the `gateway` attribute `url.query` (1.6) becomes `<REDACTED>` and `url.full` and a referer lose their query; `url.path` stays. A
+  client span, and another service's server span with a `url.query` and no `gateway` attribute, are untouched. NOT verified against a real gateway span (none was available when this was written): the
+  keys are the access log's, which the proxy's code shares with its spans, so if a real span lacks the `gateway` attribute the 1.6 form (`url.query`) gets only the name list until a real span says
+  otherwise. Tested by `tests/otlp-log-routing-docker.py` (six spans, with the 0.1.56 statements as the control). The deployment collector does not carry these
+  statements: it reads Kubernetes events and objects, not the gateway's access log. A signed token (`key=eyJ...`) is also caught by the JWT rule alone, which is older.
+  **Not covered, and stored as received:** a separator that is itself percent-encoded (`%26token=...`, `%3Ftoken=...`), a
+  URL nested inside another URL's parameter (`?next=https%3A%2F%2Fa%2Fp%3Ftoken%3D...`). An HTML-escaped `&amp;` IS covered (the `;`
+  before the name is a separator), and the tests say so. The test pins each of
+  these gaps, so a later release that closes one has to change the test. The query-string statements on bodies carry a
+  `where IsMatch(...)` guard (`?`, `&`, `;`, `\u0026`) that only skips the regular expression on text with no separator;
+  `tests/otlp-log-routing-docker.py` checks, for every separator form and every credential name, that the guard never skips a body the
+  pattern masks. **Cost, provisional:** about 0.05 to 2 microseconds of CPU per record for ordinary pod logs and about 22 microseconds
+  per record when every line quotes a URL with a credential, measured once on a laptop's docker VM with large noise (runs differ by
+  30 percent); run `hack/measure-url-masking-cost.sh > cost.tsv` on an idle machine for a figure to rely on.
 - **Browser resources** (0.1.23, installer#405): browser spans arrive from snowplow's rum-ingest, so
   `k8sattributes` matches them by connection to snowplow's pod and stamps snowplow's `k8s.*`, pod
   labels and `service.version` on them. `transform/browser-resource`, right after it in `traces`,
@@ -814,6 +912,10 @@ Wraps the same upstream chart in `daemonset` mode, stock
   gateway), `agentgateway_request_duration_seconds` and `agentgateway_gen_ai_client_token_usage`,
   about 2,100 series on a production cluster. They run in their own pipeline, `metrics/agentgateway`, without
   `k8sattributes`. Tested by `tests/agentgateway-scrape-docker.py` (workflow `check-agentgateway-scrape`).
+- **Gateway controller metrics** (0.1.58): a second job, `agentgateway-controller`, of the same receiver `prometheus/agentgateway` (so the same pipeline `metrics/agentgateway`) scrapes the
+  control plane that hands the proxies their configuration: pod label `app.kubernetes.io/name=agentgateway` and NOT `gateway.networking.k8s.io/gateway-class-name` (the proxies carry it, the controller does not,
+  so a proxy is never taken for the controller), port 9092 and path from its `prometheus.io` annotations (upstream agentgateway v1.8 chart, rendered from agentgateway-controller 0.8.27), on the agent's own node. It keeps only
+  `agentgateway_xds_*`; `service.name` is `agentgateway`. The two counters the alerts read are `agentgateway_xds_warnings_total` and `agentgateway_xds_rejects_total`. Tested by `tests/agentgateway-scrape-docker.py`.
 - **JSON log lines** (0.1.17, #54): `filelog` promotes a string `level` or `severity_text` to
   `SeverityText` (upper case) and `SeverityNumber`, and a 32-hex `trace_id` to `TraceId`, with a
   16-hex `span_id` to `SpanId` alongside it. `Body` stays the raw line and `LogAttributes` are unchanged.
@@ -1159,7 +1261,7 @@ made at the gateway: agentgateway decides sampling when a request arrives, befor
   doesn't compile the policies' OTTL, so the test runs the pinned image with the chart's own
   policies and checks which traces it keeps.
 
-## `charts/otel-collector-export` — the egress collector (`0.1.0`)
+## `charts/otel-collector-export` — the egress collector (`0.1.3`)
 
 Publishes the platform's telemetry to external OTLP endpoints. Full page: [export.md](export.md).
 
@@ -1169,6 +1271,12 @@ Publishes the platform's telemetry to external OTLP endpoints. Full page: [expor
 - **Required.** `destinations` (list; the render fails while it is empty). Each entry: `name`, `endpoint`, `protocol`
   (`http` or `grpc`), `signals` (subset of logs, metrics, traces, audit; audit is opt-in), `headers` (values from Secrets,
   as environment variables, never in the ConfigMap), `tls` (CA and client certificate from Secrets), `compression`, `timeout`.
+- **Credentials from a secret store.** `externalSecrets` (list, default empty): each item renders an ExternalSecret
+  (`external-secrets.io/v1`, `creationPolicy: Owner`) that creates the Secret `name`; `storeRef` (`name` required, `kind`
+  default `ClusterSecretStore`), `refreshInterval` (default `1h`), `data` (`secretKey`, `remoteRef.key`, optional
+  `remoteRef.property`). A destination keeps naming the Secret in `secretKeyRef`, `caSecretRef` or `clientCertSecretRef`; a
+  key the item does not produce fails the render. The pod waits (`CreateContainerConfigError`) until the Secret is synced;
+  a rotated value is read after a restart.
 - **Scope.** `scope.namespaces` (full-match RE2 patterns; empty = the release namespace), `scope.exclude` (`{attribute, matches}`:
   a resource carrying the attribute never leaves; wins over everything) and `scope.unscoped` (telemetry with no
   `k8s.namespace.name`); anything else is dropped before the exporters.
@@ -1177,6 +1285,45 @@ Publishes the platform's telemetry to external OTLP endpoints. Full page: [expor
 - **No upstream subchart**: the pod's env, Secret volumes and `checksum/config` derive from `destinations`.
 - **Tested** by `tests/collector-export-render.py` and `tests/export-docker.py` (workflow `check-export`).
 - Lint and the render gates need one valid destination: `charts/otel-collector-export/ci/default-values.yaml`.
+
+## `charts/krateo-store-backup` — ClickHouse backups to an S3-compatible store (`0.1.0`)
+
+Native `BACKUP ... TO S3` of named sets of databases and tables, to any object store that speaks the S3 API. Nothing in it
+names a cloud, a region, an endpoint, a bucket or a storage class, and with `sets: []` (the default) it runs nothing. Full
+reference: [the chart's README](../charts/krateo-store-backup/README.md).
+
+- **Values.** `s3` (`endpoint`, `bucket`, `prefix`, `region`, `pathStyle`; each overridable per set), `credentials`
+  (`existingSecret`, or `externalSecret` rendered at `external-secrets.io/v1`: `storeRef{name,kind}`, `accessKeyId.remoteRef{key,property}`, `secretAccessKey.remoteRef{key,property}`), `clickhouse` (`host`, `port`, `user`, `credentialsSecret`), `sets` (a list: `name`, `databases` and/or `tables`,
+  `schedule`, `mode` `full` or `incremental`, `fullEvery`, `retentionDays`, `maxAge`, `suspend`, and optional `s3` and
+  `credentials`), `alerting` (`enabled`, `maxAge`, `failedWindow`) and `networkPolicy`.
+- **Limits and counts.** `backupTimeoutSeconds` (chart or set; by default `activeDeadlineSeconds` minus 1800) cancels a backup that does not finish and logs reason `backup_timeout` (as does a `max_execution_time` of the ClickHouse user's profile, code 159, with the profile named in the detail); a user at its `max_concurrent_queries_for_user` (code 202) logs `query_limit`, and the chart needs `krateo-observability` 0.1.113 or later, whose backup profile allows 8; `alerting.logRetention` (default 7d) is the log table's TTL, and a `maxAge` that is not shorter than it is refused; `counts.maxSeconds`, `counts.maxMemoryBytes` and `counts.finalMaxRows` (a set: `finalCountMaxRows`, `dayColumns`) bound the row counts in `metadata.json`, which also carry the engine, whether the table merges rows away or has a row TTL, and `count() FINAL` for the merging engines.
+- **One CronJob per set**, `concurrencyPolicy: Forbid`, three containers: plan, backup, finalize. An incremental's base is the
+  latest FULL only; a chain is one full and its incrementals. Objects are `<prefix>/<set>/<chain>/<backup>/`, with a
+  `metadata.json` written beside each good backup (set, chain, id, kind, times, ClickHouse version, size, and per table
+  `rows_before`, `rows_after`, `exact`). A backup is a base only once `system.backups` says `BACKUP_CREATED` and its
+  `metadata.json` exists.
+- **Counts for a restore check.** `exact: true` means the table was not written during the backup and a restore holds exactly
+  `rows_after`; `exact: false` means a restore holds a number from `rows_before` to `rows_after`, inclusive, for a table only appended to.
+- **Store retries.** The plan's reads and the write of `metadata.json` are tried up to three times (pauses 2 s, 6 s), never after a refusal or for a missing key; each failed attempt is logged with its error and counted in the run line's `store_retries`.
+- **Retention** is a recovery window (35 days in the examples), not the data's own retention: a backup is a full copy, so a row removed by its TTL after N days can live N + M days (M the backups' retention) plus one chain; long-term evidence belongs in a separate write-once export.
+- **Pruning** deletes whole chains only, when the chain's newest backup is older than `retentionDays`, never the newest complete
+  chain; a delete the store refuses is logged and does not fail the run.
+- **The run line**, one per run: `{"event":"krateo.backup.run","set","result","reason","kind","backup_id","rows","bytes","duration_seconds"}`.
+- **Two Alerts per set**: the last run failed, and no successful backup within `maxAge`. The second fires too when no backup has
+  ever succeeded or the job never ran: it counts the log pipeline's rows and is gated on a success line in the last `maxAge`.
+- **The ClickHouse user** is not created by `krateo-observability` yet. The grants it needs, measured on 26.10.3.7, in the one
+  statement a `users.d` user reads (repeat the `BACKUP, SELECT` pair per database or table of the sets; `BACKUP` does not need
+  `SELECT`, the chart's row counts do):
+
+  ```
+  GRANT BACKUP, SELECT ON <db>.*, BACKUP, SELECT ON <db>.<table>, READ, WRITE ON S3, SELECT ON system.backups
+  ```
+
+  `WRITE ON S3` is the grant for `BACKUP ... TO S3`, `READ ON S3` is needed by an incremental (it reads its base), and
+  `SELECT ON system.backups` lets the run read its own status. Not measured on a `DatabaseReplicated` database.
+- **Secrets.** The keys go to ClickHouse in the BACKUP statement, on the client's standard input, and ClickHouse writes
+  `[HIDDEN]` for the secret key in `query_log`; the secret key and the ClickHouse password were found in no log, process
+  argument, system table or object (a positive control per place).
 
 ## `charts/krateo-sse-proxy`
 
@@ -1255,9 +1402,9 @@ Publishes the platform's telemetry to external OTLP endpoints. Full page: [expor
   collectors' clickhouse exporter (`0.3.3`/`0.1.5`). `ttl` applies only at table CREATION
   (`CREATE … IF NOT EXISTS`); pre-existing tables need a live `ALTER TABLE … MODIFY TTL`.
 - **sse-proxy is single-replica on purpose** (above).
-- **otel credentials must match the ClickHouse user.** `otelCredentials.username/password`
-  must equal the `otelcollector` user clickstack provisions; a mismatch silently fails
-  ClickHouse writes.
+- **otel credentials are the ClickHouse user's.** Since `0.1.112` `otel-clickhouse-credentials` IS the `otelcollector`
+  user's Secret (the server reads its password from the same key), so they cannot differ; a collector that
+  started before a rotation keeps the old value until it restarts.
 - **Keep the bundled otel-collector disabled.** Re-enabling `clickstack.otel-collector`
   brings back the crashlooping OpAMP collector and duplicates ingestion without
   `krateo.io/composition-id`.

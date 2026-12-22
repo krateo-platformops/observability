@@ -97,6 +97,7 @@ spec:
         app.kubernetes.io/part-of: krateo
       annotations:
         checksum/config: {{ $relay | sha256sum }}
+        checksum/clickhouse-credentials: {{ include "otel-collector-daemonset.credentialFingerprint" $sub | quote }}
     spec:
       serviceAccountName: {{ include "opentelemetry-collector.serviceAccountName" $sub }}
       # preStop, then the collector's own drain of its queues.

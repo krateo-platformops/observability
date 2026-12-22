@@ -9,12 +9,12 @@
 # class is set in the volume claim spec: clickstack.mongodb.spec, clickstack.clickhouse.keeper.spec
 # and clickstack.clickhouse.cluster.spec, each under dataVolumeClaimSpec / volumeClaimTemplates.
 global:
-  # clickhouseDefaultUser.closed: the switch that closes ClickHouse's `default` user (0.1.68).
-  #   false (the default), OPEN: `default` is as it has been, any host, no password (its hash is the
+  # clickhouseDefaultUser.closed: the switch that closes ClickHouse's `default` user (0.1.68). TRUE since 0.1.112.
+  #   false, OPEN: `default` is as it has been, any host, no password (its hash is the
   #     hash of the empty string), all privileges. The operator's no_password is replaced by an empty
   #     password: a client that sends a NON-empty password as `default` is now refused (516); none is
   #     known to.
-  #   true, CLOSED: `default` needs the password in Secret clickhouse-default-password (generated
+  #   true (the default), CLOSED: `default` needs the password in Secret clickhouse-default-password (generated
   #     once and kept, keys username, password, password_sha256_hex), only from localhost (::1 and
   #     127.0.0.1), with GRANT ALL ON *.* and no GRANT OPTION.
   # The installer turns it on only after system.query_log shows zero network `default` queries (a
@@ -26,7 +26,7 @@ global:
   # is a users.d change that ClickHouse hot-reloads: the pod template does not change, nothing
   # restarts.
   clickhouseDefaultUser:
-    closed: false
+    closed: true
 
   # otelDedup.window (0.1.87): DEDUPLICATION OF A RETRIED INSERT. A collector retries an insert whose reply it never saw; if
   # ClickHouse had committed it, the rows were stored twice (measured: 100 rows from 50 sent). The MergeTree table setting
@@ -87,13 +87,17 @@ global:
 # Credentials Secret for the OTel collectors (otel-clickhouse-credentials).
 # Created in THIS release's namespace (krateo-system) — the same namespace the
 # collector pods run in, so no cross-namespace replication is needed.
-# username/password must match the ClickStack ClickHouse `otelcollector` user
-# (clickstack provisions it via extraUsersConfig with this same password).
+# This Secret is also the ClickHouse `otelcollector` user's own (0.1.112, templates/clickhouse-user-credentials.yaml): the
+# server reads that user's password from its key `password`, so it is rendered whenever the chart is, and `enabled` no longer
+# switches it off. Keys username, password and password_sha256_hex.
+# password: EMPTY, the chart generates 32 characters once and keeps them. A value set here is used as it is (a published
+# default, upstream clickstack's or the empty string, is refused). Before 0.1.112 it was upstream's public default,
+# otelcollectorpass: an existing Secret that still holds it is replaced by a generated one in the upgrade.
 otelCredentials:
   enabled: true
   secretName: otel-clickhouse-credentials
   username: otelcollector
-  password: otelcollectorpass
+  password: ""
 
 # HyperDX external access. The upstream chart only emits a ClusterIP Service
 # (krateo-clickstack-app); enabling this renders an ADDITIONAL LoadBalancer Service
@@ -195,6 +199,22 @@ defaultMetrics:
     unit: By
     collectedBy: prometheusreceiver
     description: Bytes free on the filesystem holding ClickHouse's data, as ClickHouse reports it. otel-collector-daemonset scrapes it from ClickHouse's own Prometheus port.
+  # The agentgateway controller's xDS counters (0.1.114), scraped by otel-collector-daemonset >= 0.1.58 (job
+  # agentgateway-controller of prometheus/agentgateway; service.name agentgateway). Cumulative counters as the
+  # controller exposes them: warnings are configuration it left out, rejects are configurations a proxy refused.
+  # The stored name keeps the exposition's _total suffix, as the proxies' agentgateway_requests_total does
+  # (docs/configuration.md). agentgateway_xds_warnings_total is read from the controller's /metrics (exactly that name); agentgateway_xds_rejects_total is
+  # from the source only. A counter is missing until it first counts, which is not an error.
+  - name: agentgateway-xds-warnings
+    metricName: agentgateway_xds_warnings_total
+    type: sum
+    collectedBy: prometheusreceiver
+    description: Configuration warnings the agentgateway controller raised (it left part of a configuration out, "ADS CONFIG WARNING"), cumulative.
+  - name: agentgateway-xds-rejects
+    metricName: agentgateway_xds_rejects_total
+    type: sum
+    collectedBy: prometheusreceiver
+    description: Configurations an agentgateway proxy refused (ADS ACK ERROR), cumulative.
   - name: k8s-container-ready
     metricName: k8s.container.ready
     type: gauge
@@ -278,6 +298,13 @@ defaultAlerts:
     # would fire forever. Turn it on with the relay's first roll. The other four relay alerts are always on:
     # no data does not fire them.
     enabled: false
+
+  # Switches for single alerts that ship OFF: an entry with `gate: gates.<name>` renders only when defaultAlerts.gates.<name> is true.
+  #   gatewayRejectsMetric: sre-gateway-config-rejected-metric. The controller's counter name agentgateway_xds_rejects_total is known from the
+  #     source only, not yet read from a live /metrics page (agentgateway_xds_warnings_total was); an alert on a name that never appears sits at OK
+  #     and reads as a healthy gateway. Turn it on once the name is confirmed. The log alert sre-gateway-config-rejected needs no switch.
+  gates:
+    gatewayRejectsMetric: false
 
   # Ship the default alert set. Requires the Alert and Metric CRDs from alert-provider-crd; set
   # false when installing this chart standalone without them.
@@ -893,6 +920,75 @@ defaultAlerts:
       thresholdType: above
       interval: 1h
       description: Something logged an expired, expiring or untrusted TLS certificate.
+    # THE GATEWAY CONFIGURATION THAT DID NOT TAKE EFFECT (two alerts, from the agentgateway controller's xDS log).
+    # The controller hands each proxy its configuration over xDS and writes ONE warn line per answer when it
+    # leaves something out: {"level":"warn","msg":"ADS: CONFIG WARNING","component":"krtxds","type":"RDS",
+    # "connection":"agentgateway~<ip>~<pod>.<ns>~...","message":[{"key":"policy/backend/<ns>/<name>:...",
+    # "warn":"...; skipping"}]}. The policy keeps its Accepted/Attached status, so nothing else shows that a guard
+    # is missing; the line names it (`key`). "ADS: ACK ERROR" is the proxy refusing a whole configuration.
+    # THE LINE IS WRITTEN ONCE and is not repeated, so a quiet log is not a repair. The longest window an Alert
+    # takes is 1d, so both read 1d: the Alert returns to OK a day after the line, whether or not the gateway was
+    # fixed. What outlives that is the INCIDENT a log alert opens (it stays open until a person or a fix closes
+    # it, and keeps covering the Alert's later firings for config.incidentCoverWindow, 24h), and the incident
+    # names the policy. The where is the exact msg, not a text match: HyperDX's own query text, echoed into
+    # another service's log, never equals it.
+    - name: sre-gateway-config-rejected
+      # a proxy refused a whole configuration: it keeps running the previous one, so a change (a new route, a
+      # guard) is not in force; a degradation that becomes an outage on the next restart.
+      severity: High
+      tier: core
+      signal: containerLogs
+      displayName: Gateway refused a configuration (ADS ACK ERROR)
+      where: 'ResourceAttributes[''telemetry.source''] = '''' AND JSONExtractString(Body, ''msg'') = ''ADS: ACK ERROR'''
+      threshold: 1
+      thresholdType: above
+      interval: 1d
+      description: An agentgateway proxy refused the configuration the controller sent it (ADS ACK ERROR). It keeps the one it had, so the change is not in force. The log line is written once.
+      runbook: "Open the matched row: its message names the policy or route (key) and why it was refused. When message is plain text and not a list, the controller did not say which object: read the Gateway's Warning events (AgentGatewayNackError) and the controller log around the row. Fix that object; the line is not repeated, so this Alert returns to OK after a day whether or not it is fixed. The incident it opens is what stays until the object is repaired."
+    - name: sre-gateway-config-skipped
+      # a policy shows Accepted but the proxy skips part of it, so a protection the policy promises is missing.
+      severity: Medium
+      tier: core
+      signal: containerLogs
+      displayName: Gateway skipped part of a configuration (ADS CONFIG WARNING)
+      where: 'ResourceAttributes[''telemetry.source''] = '''' AND JSONExtractString(Body, ''msg'') = ''ADS: CONFIG WARNING'''
+      threshold: 1
+      thresholdType: above
+      interval: 1d
+      description: The agentgateway controller left part of a configuration out (ADS CONFIG WARNING). The policy still shows Accepted and Attached, so the protection it describes may be missing. The log line is written once.
+      runbook: "Open the matched row: message[].key names the policy (policy/backend/<namespace>/<name>) and warn says what was skipped. Fix that policy; the line is not repeated, so this Alert returns to OK after a day whether or not it is fixed. The incident it opens is what stays until the policy is repaired."
+    # The same two events from the controller's own counters (agentgateway-xds-rejects / -warnings, a rise over 1d). A
+    # metric alert opens no incident, so these are the notification, and the two log alerts above are the incident; the
+    # metric still counts when the log pipeline is down, and the log line names the policy where the counter does not.
+    - name: sre-gateway-config-rejected-metric
+      # the same refusal as sre-gateway-config-rejected, from the controller's counter. OFF by default (defaultAlerts.gates.gatewayRejectsMetric).
+      severity: High
+      tier: core
+      gate: gates.gatewayRejectsMetric
+      displayName: Gateway refused a configuration (xDS rejects counter rose)
+      metricRef: agentgateway-xds-rejects
+      aggregation: increase
+      labels:
+        service.name: agentgateway
+      threshold: 1
+      thresholdType: above
+      interval: 1d
+      description: "The agentgateway controller's count of refused configurations rose in the last day. The proxy keeps the configuration it had. The log alert sre-gateway-config-rejected has the row that names the policy."
+      runbook: "Find the refused object from the log row of sre-gateway-config-rejected (message key), or the Warning event AgentGatewayNackError on the Gateway. Fix it. This Alert returns to OK a day after the rise whether or not it is fixed."
+    - name: sre-gateway-config-skipped-metric
+      # the same skip as sre-gateway-config-skipped, from the controller's counter.
+      severity: Medium
+      tier: core
+      displayName: Gateway skipped part of a configuration (xDS warnings counter rose)
+      metricRef: agentgateway-xds-warnings
+      aggregation: increase
+      labels:
+        service.name: agentgateway
+      threshold: 1
+      thresholdType: above
+      interval: 1d
+      description: "The agentgateway controller's count of configuration warnings rose in the last day: it left part of a configuration out while the policy still shows Accepted. The log alert sre-gateway-config-skipped has the row that names the policy."
+      runbook: "Find the policy from the log row of sre-gateway-config-skipped (message key), or the Warning event AgentGatewayConfigWarning on the Gateway. Fix it. This Alert returns to OK a day after the rise whether or not it is fixed."
     # The redaction detector for installer#394. The collectors DO sweep JWTs out of log bodies
     # AND log attributes (transform/log_statements: replace_pattern on body.string, because a map
     # body ignores replace_pattern on body, and replace_all_patterns on attributes) — but that
@@ -1381,6 +1477,34 @@ clickstack:
                 secretKeyRef:
                   name: clickhouse-audit-exporter-credentials
                   key: password_sha256_hex
+            - name: CLICKHOUSE_USER_AUDIT_EXPORT_VERIFIER_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-audit-export-verifier-credentials
+                  key: password_sha256_hex
+            - name: CLICKHOUSE_USER_AUDIT_EXPORT_READER_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-audit-export-reader-credentials
+                  key: password_sha256_hex
+            # app and otelcollector (0.1.112) are upstream's users; their `password` key is the one thing a values file cannot
+            # remove, so it reads the Secret's PLAIN password from the environment (the other users read a hash). The
+            # ClickHouseCluster object holds neither.
+            - name: CLICKHOUSE_USER_APP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-app-credentials
+                  key: password
+            - name: CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: otel-clickhouse-credentials
+                  key: password
+            - name: CLICKHOUSE_USER_BACKUP_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-backup-credentials
+                  key: password_sha256_hex
             - name: CLICKHOUSE_USER_OTEL_WRITER_SHA256
               valueFrom:
                 secretKeyRef:
@@ -1693,6 +1817,29 @@ clickstack:
                     const: true
                   max_memory_usage:
                     max: 4294967296
+              # backup (0.1.112): the profile of the `backup` user. A BACKUP of the audit trail and of showback can take hours on a
+              # large table, so max_execution_time is 6 h (21600 s, not raisable) and a long run is not killed at the
+              # 8 to 60 s the interactive profiles allow; max_memory_usage 2 GiB (a backup streams parts, it does not hold the
+              # data), 4 threads (the server's CPU limit), 8 queries at a time for the user (0.1.113; was 2): while a set runs the
+              # job polls system.backups and later counts rows, and an hourly and a nightly set can overlap. The 6 h limit and the
+              # backup Job's activeDeadlineSeconds belong together: raise or lower one, change the other. A BACKUP over 6 h, sync
+              # or ASYNC, is killed with code 159 (TIMEOUT_EXCEEDED). readonly is 0 (BACKUP writes to the destination); the
+              # grants are the limit.
+              backup:
+                readonly: 0
+                max_execution_time: 21600
+                max_threads: 4
+                max_concurrent_queries_for_user: 8
+                max_memory_usage: 2147483648
+                constraints:
+                  max_execution_time:
+                    max: 21600
+                  max_threads:
+                    max: 4
+                  max_concurrent_queries_for_user:
+                    const: true
+                  max_memory_usage:
+                    max: 2147483648
               # analyst: people and agent sessions running ad-hoc queries (port-forward scripts,
               # in-cluster curl, `kubectl exec ... clickhouse-client --user analyst`). readonly=2 so
               # per-query settings (log_comment, max_block_size, ...) are accepted; a client that
@@ -1767,9 +1914,18 @@ clickstack:
               # would still widen `app` and change the ClickHouseCluster spec. This is the 3.5.0
               # statement, repeated whole (a list override replaces the list; users.d reads only the
               # first item). Only the grants key is set: the password and profile stay upstream's.
+              # Since 0.1.112 its password is a reference too: {"@from_env": CLICKHOUSE_USER_APP_PASSWORD}, Secret
+              # clickhouse-app-credentials (generated, kept). Upstream's value was the public default `hyperdx`.
               app:
+                password:
+                  "@from_env": CLICKHOUSE_USER_APP_PASSWORD
                 grants:
                   - query: "GRANT SHOW ON *.*, SELECT ON system.*, SELECT ON default.*"
+              # otelcollector (0.1.112): what the three collectors log in as (Secret otel-clickhouse-credentials). Only its password
+              # is set here; upstream's profile and grant stay (GRANT SELECT,INSERT,CREATE,SHOW ON default.*, wider than otel_writer's).
+              otelcollector:
+                password:
+                  "@from_env": CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD
               # Grants: ONE statement per user. users.d YAML applies only the FIRST `grants` item
               # and drops the rest without a word (docs/clickhouse-disk-full.md). Per table, never
               # ON default.* or ON system.*: default.* would reach krateo_audit's sealing tables.
@@ -1804,9 +1960,12 @@ clickstack:
                       SELECT ON default.krateo_portal_error_1m, SELECT ON default.krateo_portal_usage_1m,
                       SELECT ON default.krateo_portal_hist_1m, SELECT ON default.krateo_portal_log_stream,
                       SELECT ON default.krateo_portal_log_services, SELECT ON default.krateo_maintenance_windows
-              # analyst: every telemetry table, krateo_audit, and two CMP contract tables, for ops
+              # analyst: every telemetry table, krateo_audit, two CMP contract tables, and the two SLO tables, for ops
               # reading per-tenant health and usage: cmp.health_records (cmp-usage-collector's health
-              # rows) and showback.usage_records (showback's usage). Nothing else in cmp or showback,
+              # rows) and showback.usage_records (showback's usage); since 0.1.112 also krateo_slo_daily
+              # (the daily SLO rollup) and krateo_maintenance_windows (declared maintenance), SELECT only.
+              # users.d reads ONE grants item per user: a grant added later goes into this one statement.
+              # Nothing else in cmp or showback,
               # no sealing tables and no system.query_log (it holds every user's query text) unless
               # Diego adds them. `showback` exists only where the showback component is installed;
               # ClickHouse accepts the grant without it, and it applies once the table is created.
@@ -1823,7 +1982,8 @@ clickstack:
                       SELECT ON default.otel_metrics_histogram,
                       SELECT ON default.otel_metrics_exponential_histogram,
                       SELECT ON default.otel_metrics_summary, SELECT ON default.krateo_audit,
-                      SELECT ON cmp.health_records, SELECT ON showback.usage_records
+                      SELECT ON cmp.health_records, SELECT ON showback.usage_records,
+                      SELECT ON default.krateo_slo_daily, SELECT ON default.krateo_maintenance_windows
               # mcp_reader: clickhouse-mcp-server's run_query for clickstack-agent and incident-agent.
               mcp_reader:
                 password_sha256_hex:
@@ -1882,7 +2042,49 @@ clickstack:
                   - query: >-
                       GRANT SELECT ON default.krateo_audit_worm, SELECT ON default.krateo_audit_seal,
                       SELECT ON default.krateo_audit_checkpoint,
-                      SELECT, INSERT, CREATE TABLE ON default.krateo_audit_export
+                      SELECT, INSERT, CREATE TABLE ON default.krateo_audit_export,
+                      SELECT ON default.krateo_audit_export_verify
+              # audit_export_verifier (0.1.113): the independent check of the evidence export, a second identity from the exporter's. It reads
+              # what the exporter recorded (krateo_audit_export) and records what it found in its own table (krateo_audit_export_verify; CREATE
+              # TABLE because CREATE TABLE IF NOT EXISTS on an existing table still checks it). It cannot write the export table, which is
+              # the exporter's, nor the audit tables, and nobody can ALTER, DELETE, DROP or TRUNCATE. The exporter, for its part, cannot
+              # write the verify table: it only reads it (above).
+              audit_export_verifier:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_AUDIT_EXPORT_VERIFIER_SHA256
+                profile: default
+                grants:
+                  - query: >-
+                      GRANT SELECT ON default.krateo_audit_export,
+                      SELECT, INSERT, CREATE TABLE ON default.krateo_audit_export_verify
+              # audit_export_reader (0.1.113): for a check OUTSIDE this chart that compares the object-store bucket with the recorded hashes.
+              # Read-only profile like the audit verifier's, ONE grant: SELECT on krateo_audit_export. It reads no audit table, no verify table.
+              audit_export_reader:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_AUDIT_EXPORT_READER_SHA256
+                profile: audit_readonly
+                grants:
+                  - query: "GRANT SELECT ON default.krateo_audit_export"
+              # backup (0.1.112): the one user that runs native BACKUP of the audit trail and of showback's database to an
+              # object store. ONE grants item, one statement. BACKUP (with SELECT, which BACKUP of a table needs) on
+              # showback.* and on the audit tables that krateo-audit-worm's schema makes (krateo_audit, krateo_audit_seal,
+              # krateo_audit_worm, krateo_audit_checkpoint; 0.1.113 adds krateo_audit_export and krateo_audit_export_verify; krateo_audit_signer_state exists too and is
+              # NOT backed up by this grant), READ and WRITE on S3 (the storage the BACKUP writes to: with these two the user
+              # may use the s3() table functions on ANY URL; the grant cannot name a bucket), and SELECT on system.backups, to read the
+              # state of its own backup. It cannot INSERT, ALTER, DROP, CREATE or TRUNCATE anything, reads no other table
+              # (not otel_logs), and cannot BACKUP another table. Valid while showback or a table does not exist yet (a grant
+              # on a missing object is accepted and applies once it is created). Profile `backup`: see below.
+              backup:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_BACKUP_SHA256
+                profile: backup
+                grants:
+                  - query: >-
+                      GRANT BACKUP, SELECT ON showback.*, BACKUP, SELECT ON default.krateo_audit,
+                      BACKUP, SELECT ON default.krateo_audit_seal, BACKUP, SELECT ON default.krateo_audit_worm,
+                      BACKUP, SELECT ON default.krateo_audit_checkpoint,
+                      BACKUP, SELECT ON default.krateo_audit_export, BACKUP, SELECT ON default.krateo_audit_export_verify,
+                      READ, WRITE ON S3, SELECT ON system.backups
               # otel_writer: the three collectors, in place of otelcollector. Per table:
               # - INSERT, the rows;
               # - CREATE TABLE, because CREATE TABLE IF NOT EXISTS on an existing table still checks it;
@@ -2503,6 +2705,12 @@ clickstack:
     # 0.1.44). Upstream has no switch for its password Secret, so it stays, empty.
     secrets:
       MONGODB_PASSWORD: ""
+      # Emptied (0.1.112), like MONGODB_PASSWORD above: upstream's public defaults, rendered into clickstack-secret AND into the
+      # ClickHouseCluster's users. Both users read generated Secrets now (clickhouse-app-credentials, otel-clickhouse-credentials),
+      # and nothing reads these keys of clickstack-secret: HyperDX gets its connection from Secret hyperdx-clickhouse-connections,
+      # the bundled collector is disabled, and the check-alerts CronJob is refused. Empty, not null (see MONGO_URI).
+      CLICKHOUSE_PASSWORD: ""
+      CLICKHOUSE_APP_PASSWORD: ""
 
     # HyperDX's DASHBOARD PROVISIONER is ON (0.1.67), confined to ONE dedicated namespace. Until
     # clickstack 3.8.0 it could not be: upstream's effectiveNamespaces always added the release
@@ -2525,6 +2733,9 @@ clickstack:
     # container); a map override merges, so only limits.memory is stated here.
     dashboards:
       enabled: true
+      # The watcher sidecar, from its project's own registry: anonymous Docker Hub pulls are rate-limited. Same tag, same image
+      # as the subchart's kiwigrid/k8s-sidecar:2.10.1 default (set here, the vendored subchart is not edited).
+      sidecarImage: quay.io/kiwigrid/k8s-sidecar:2.10.1
       includeReleaseNamespace: false
       namespaces:
         - krateo-dashboards
@@ -2571,6 +2782,10 @@ clickstack:
     deployment:
       livenessProbe:
         failureThreshold: 10
+      # HyperDX's default connection comes from Secret hyperdx-clickhouse-connections (DEFAULT_CONNECTIONS, below), not from here:
+      # upstream renders this value with the `app` password into the pod spec. Empty disables upstream's entry; the template
+      # refuses a non-empty value.
+      defaultConnections: ""
       # Upstream ships `resources: {}`, so the pod lands in BestEffort QoS and is first to be evicted
       # under node pressure. Requests ONLY, deliberately. Measured steady state is 441Mi / 38m, and
       # the observed failure is a probe-budget failure, not a memory failure: a memory LIMIT would
@@ -2620,6 +2835,13 @@ clickstack:
             secretKeyRef:
               name: mongodb-hyperdx-credentials
               key: uri
+        # The default connection (0.1.112): ClickHouse's address and the generated `app` credential, from a Secret. HyperDX uses it
+        # only for a team that has no connection yet.
+        - name: DEFAULT_CONNECTIONS
+          valueFrom:
+            secretKeyRef:
+              name: hyperdx-clickhouse-connections
+              key: connections.json
       # The pod restart trigger for the MongoDB credential. Upstream templates podAnnotations with
       # toYaml, not tpl, so a checksum of the generated Secret cannot be put here; this number is the
       # equivalent. templates/mongodb-hyperdx-credentials.yaml keeps the Secret's password only while
@@ -2629,6 +2851,9 @@ clickstack:
       # that way reaches MongoDB but not the running HyperDX pod.
       podAnnotations:
         krateo.io/mongodb-credential-generation: "1"
+        # The same for the `app` credential (Secret clickhouse-app-credentials): raise it by one and upgrade to rotate it (delete the
+        # Secret first). The pod then rewrites the stored connection (wait-for-clickhouse-connection).
+        krateo.io/clickhouse-app-credential-generation: "1"
       # HyperDX 2.35.0 starts its HTTP server, then connects to MongoDB once (packages/api/src/server.ts).
       # If that connect is refused, it logs "Server start failed" and keeps running, /health still
       # answers 200 and mongoose does not retry an initial connect: a Ready pod with no database. The
@@ -2675,6 +2900,71 @@ clickstack:
                 secretKeyRef:
                   name: mongodb-hyperdx-credentials
                   key: uri
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+        # wait-for-clickhouse-connection (0.1.112): HyperDX stores its ClickHouse connection, password included, in MongoDB the first
+        # time it starts, and DEFAULT_CONNECTIONS is read only for a team that has none (packages/api/src/setupDefaults.ts). An
+        # install that predates 0.1.112 therefore holds the `app` user's public default password there. This waits until ClickHouse
+        # accepts the generated `app` password, then writes it into every stored connection that logs in as `app` to this chart's
+        # ClickHouse service (and only those), and then lets the app start. Idempotent: it runs on every start. It prints
+        # counts and never a value. Runs the app's image for the same reason as wait-for-mongodb-auth (the driver in /app/node_modules).
+        - name: wait-for-clickhouse-connection
+          image: docker.hyperdx.io/hyperdx/hyperdx:2.46.0
+          imagePullPolicy: IfNotPresent
+          workingDir: /app
+          command:
+            - node
+            - -e
+            - |
+              const http = require('http');
+              const { MongoClient } = require('mongodb');
+              const conn = JSON.parse(process.env.CONNECTIONS)[0];
+              const url = new URL(conn.host);
+              const auth = 'Basic ' + Buffer.from(conn.username + ':' + conn.password).toString('base64');
+              const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+              const accepts = () => new Promise((resolve) => {
+                const req = http.request({ host: url.hostname, port: url.port || 80, path: '/?query=SELECT%201', method: 'GET', headers: { authorization: auth }, timeout: 5000 },
+                  (res) => { res.resume(); resolve(res.statusCode === 200); });
+                req.on('error', () => resolve(false));
+                req.on('timeout', () => { req.destroy(); resolve(false); });
+                req.end();
+              });
+              (async () => {
+                while (!(await accepts())) {
+                  console.log('waiting for ClickHouse to accept the ' + conn.username + ' credential');
+                  await sleep(2000);
+                }
+                for (;;) {
+                  const client = new MongoClient(process.env.MONGO_URI, { serverSelectionTimeoutMS: 5000 });
+                  try {
+                    await client.connect();
+                    const host = '^https?://' + url.hostname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(:|/|$)';
+                    const stored = client.db().collection('connections');
+                    const matched = await stored.countDocuments({ username: conn.username, host: { $regex: host } });
+                    const r = await stored.updateMany({ username: conn.username, host: { $regex: host }, password: { $ne: conn.password } }, { $set: { password: conn.password } });
+                    console.log('HyperDX connections that log in as ' + conn.username + ': ' + matched + ', rewritten: ' + r.modifiedCount);
+                    await client.close();
+                    return;
+                  } catch (err) {
+                    console.log('waiting for MongoDB: ' + (err.codeName || err.name));
+                    await client.close().catch(() => {});
+                  }
+                  await sleep(2000);
+                }
+              })();
+          env:
+            - name: MONGO_URI
+              valueFrom:
+                secretKeyRef:
+                  name: mongodb-hyperdx-credentials
+                  key: uri
+            - name: CONNECTIONS
+              valueFrom:
+                secretKeyRef:
+                  name: hyperdx-clickhouse-connections
+                  key: connections.json
           resources:
             requests:
               cpu: 10m

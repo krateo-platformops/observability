@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# krateo-store-backup end-to-end on a disposable kind cluster: the chart's real CronJob (its three containers, as the kubelet
+# starts them: unprivileged, read-only root, the Secrets by secretKeyRef, the scripts from the ConfigMap) against a real
+# ClickHouse and a real S3 server (MinIO). Jobs are triggered by hand from the CronJob.
+#
+#   usage: KUBECONFIG=<disposable kind cluster> tests/e2e-kind.sh [chart-dir]
+#          (the current context must be kind-*; nothing is written otherwise)
+#
+# Proves:
+#   A. install with the Alerts and the NetworkPolicy off (the cluster has neither the Alert CRD nor a policy engine to prove it)
+#   B. a Job runs to Complete, logs one krateo.backup.run line with result success, and leaves <prefix>/<set>/<chain>/<id>/metadata.json
+#   C. a second Job is an incremental of the first; both are in one chain
+#   D. RESTORE of the incremental into a scratch database gives the counts metadata.json holds
+#   E. a Job with the wrong object-store keys fails (the Job, not only the line) and logs result failed, and the store is unchanged
+#   F. the pod specs that ran carry no key in an argument and the keys are read from the Secrets
+set -uo pipefail
+CHART="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
+: "${KUBECONFIG:?point KUBECONFIG at a disposable kind cluster}"
+CTX="$(kubectl config current-context 2>/dev/null)"
+case "$CTX" in
+  kind-*) ;;
+  *) echo "refusing: current context '$CTX' is not kind-*"; exit 1 ;;
+esac
+NS=store-backup-e2e; REL=krateo-store-backup
+CH_IMAGE="clickhouse/clickhouse-server:26.10.3.7"
+# MinIO upstream no longer publishes images; the same server, built by Chainguard, pinned by digest.
+MINIO_IMAGE="cgr.dev/chainguard/minio@sha256:c20251e189233dc49ed79646784d8ffa01ce5571f9a77754d2a53af0447ab904"
+S3CLI_IMAGE="public.ecr.aws/aws-cli/aws-cli:2.44.2"
+BUCKET=backups
+W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
+export HELM_CONFIG_HOME="$W/helm/config" HELM_CACHE_HOME="$W/helm/cache" HELM_DATA_HOME="$W/helm/data"
+k() { kubectl --context "$CTX" -n $NS "$@"; }
+FAILS=0
+pass() { echo "PASS  $*"; }
+fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
+expect() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (got '$1', want '$2')"; fi; }
+step() { echo; echo "== $* =="; }
+CH() { k exec deploy/clickhouse -- clickhouse-client --user admin --password "$CHPW" -q "$1"; }
+# run <job>: trigger from the CronJob, wait for Complete or Failed, print it. The pod's logs go to $W/<job>.log.
+run() {
+  k delete job "$1" --ignore-not-found >/dev/null 2>&1
+  k create job "$1" --from="cronjob/$REL-audit" >/dev/null
+  local c=""
+  for _ in $(seq 1 150); do
+    c=$(k get job "$1" -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{"\n"}{end}' 2>/dev/null | grep -E '^(Complete|Failed)$' | head -1)
+    [ -n "$c" ] && break; sleep 2
+  done
+  k logs "job/$1" --all-containers --prefix >"$W/$1.log" 2>&1 || true
+  echo "${c:-Timeout}"
+}
+line() { grep -o '{"event":"krateo.backup.run".*}' "$W/$1.log" | tail -1; }
+field() { line "$1" | sed -n "s/.*\"$2\":\"\{0,1\}\([^\",}]*\).*/\1/p"; }
+S3() { k exec pod/s3cli -- aws --endpoint-url http://minio:9000 "$@"; }
+
+step "0. ClickHouse, MinIO and a bucket"
+kubectl --context "$CTX" delete ns $NS --ignore-not-found --wait=true >/dev/null 2>&1
+kubectl --context "$CTX" create ns $NS >/dev/null
+CHPW="$(openssl rand -hex 12)"; BKPW="$(openssl rand -hex 12)"; S3KEY="e2e$(openssl rand -hex 4)"; S3SECRET="$(openssl rand -hex 16)"
+k create secret generic admin-credentials --from-literal=password="$CHPW" >/dev/null
+k create secret generic minio-root --from-literal=user="$S3KEY" --from-literal=password="$S3SECRET" >/dev/null
+k create secret generic backup-s3-keys --from-literal=accessKeyId="$S3KEY" --from-literal=secretAccessKey="$S3SECRET" >/dev/null
+k create secret generic backup-clickhouse --from-literal=username=backup_user --from-literal=password="$BKPW" >/dev/null
+k apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: clickhouse}
+spec:
+  selector: {matchLabels: {app: clickhouse}}
+  template:
+    metadata: {labels: {app: clickhouse}}
+    spec:
+      containers:
+        - name: clickhouse
+          image: $CH_IMAGE
+          env:
+            - {name: CLICKHOUSE_USER, value: admin}
+            - {name: CLICKHOUSE_PASSWORD, valueFrom: {secretKeyRef: {name: admin-credentials, key: password}}}
+            - {name: CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT, value: "1"}
+          ports: [{containerPort: 9000}]
+          readinessProbe: {tcpSocket: {port: 9000}, periodSeconds: 3}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: clickhouse}
+spec: {selector: {app: clickhouse}, ports: [{port: 9000, targetPort: 9000}]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: minio}
+spec:
+  selector: {matchLabels: {app: minio}}
+  template:
+    metadata: {labels: {app: minio}}
+    spec:
+      containers:
+        - name: minio
+          image: $MINIO_IMAGE
+          args: [server, /data]
+          env:
+            - {name: MINIO_ROOT_USER, valueFrom: {secretKeyRef: {name: minio-root, key: user}}}
+            - {name: MINIO_ROOT_PASSWORD, valueFrom: {secretKeyRef: {name: minio-root, key: password}}}
+          ports: [{containerPort: 9000}]
+          readinessProbe: {httpGet: {path: /minio/health/ready, port: 9000}, periodSeconds: 3}
+          volumeMounts: [{name: data, mountPath: /data}]
+      volumes: [{name: data, emptyDir: {}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: minio}
+spec: {selector: {app: minio}, ports: [{port: 9000, targetPort: 9000}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: s3cli}
+spec:
+  containers:
+    - name: aws
+      image: $S3CLI_IMAGE
+      command: [sleep, "3600"]
+      env:
+        - {name: AWS_ACCESS_KEY_ID, valueFrom: {secretKeyRef: {name: backup-s3-keys, key: accessKeyId}}}
+        - {name: AWS_SECRET_ACCESS_KEY, valueFrom: {secretKeyRef: {name: backup-s3-keys, key: secretAccessKey}}}
+        - {name: AWS_DEFAULT_REGION, value: us-east-1}
+YAML
+k rollout status deploy/clickhouse --timeout=300s >/dev/null && k rollout status deploy/minio --timeout=300s >/dev/null && k wait --for=condition=Ready pod/s3cli --timeout=300s >/dev/null \
+  && pass "clickhouse, minio and the CLI pod are up" || { fail "services"; exit 1; }
+# A ready pod is not a programmed Service address: wait (60 s) until the store answers THROUGH ITS SERVICE NAME, from the CLI pod, and print the last error if it never does.
+last=""; up=""
+for _ in $(seq 1 30); do
+  if last=$(S3 s3api list-buckets 2>&1 >/dev/null); then up=1; break; fi
+  sleep 2
+done
+[ -n "$up" ] || { echo "the object store did not answer through its Service within 60 s: $last" >&2; fail "store service"; exit 1; }
+last=""; up=""
+for _ in $(seq 1 30); do
+  if last=$(CH "SELECT 1" 2>&1 >/dev/null); then up=1; break; fi
+  sleep 2
+done
+[ -n "$up" ] || { echo "ClickHouse did not answer within 60 s: $last" >&2; fail "clickhouse service"; exit 1; }
+S3 s3api create-bucket --bucket $BUCKET >/dev/null && pass "bucket created" || { fail "bucket"; exit 1; }
+CH "CREATE DATABASE appdb" && CH "CREATE TABLE appdb.events (ts DateTime, k UInt32) ENGINE = MergeTree ORDER BY ts" \
+  && CH "INSERT INTO appdb.events SELECT now(), number FROM numbers(1000)" && pass "fixture: appdb.events, 1000 rows"
+CH "CREATE USER backup_user IDENTIFIED WITH sha256_password BY '$BKPW'" \
+  && CH "GRANT BACKUP, SELECT ON appdb.*, READ, WRITE ON S3, SELECT ON system.backups TO backup_user" && pass "the backup user, with the README's grants"
+
+step "A. The chart ($(grep '^version:' "$CHART/Chart.yaml" | awk '{print $2}'))"
+helm upgrade --install $REL "$CHART" -n $NS --wait \
+  --set s3.endpoint=http://minio:9000 --set s3.bucket=$BUCKET --set s3.prefix=e2e \
+  --set credentials.existingSecret.name=backup-s3-keys \
+  --set clickhouse.host=clickhouse.$NS.svc --set clickhouse.credentialsSecret.name=backup-clickhouse --set clickhouse.user= \
+  --set alerting.enabled=false --set networkPolicy.enabled=false --set pollSeconds=2 \
+  --set 'sets[0].name=audit' --set 'sets[0].databases[0]=appdb' --set 'sets[0].schedule=0 3 * * *' \
+  --set 'sets[0].mode=incremental' --set 'sets[0].retentionDays=30' >/dev/null 2>"$W/h.err" \
+  && pass "chart installed" || { fail "chart install"; cat "$W/h.err"; exit 1; }
+k patch cronjob "$REL-audit" -p '{"spec":{"suspend":true}}' >/dev/null
+expect "$(k get cronjob $REL-audit -o jsonpath='{.spec.concurrencyPolicy}')" "Forbid" "concurrencyPolicy Forbid"
+
+step "B. A first run: a full backup"
+expect "$(run b1)" "Complete" "the Job completes"
+expect "$(field b1 result)" "success" "the line says success"
+expect "$(field b1 kind)" "full" "and kind full"
+ID1="$(field b1 backup_id)"
+expect "$(S3 s3api list-objects-v2 --bucket $BUCKET --prefix "e2e/audit/$ID1/$ID1/metadata.json" --query 'length(Contents)' --output text)" "1" "metadata.json is at <prefix>/<set>/<chain>/<id>/"
+
+step "C. A second run: an incremental on the full"
+CH "INSERT INTO appdb.events SELECT now(), number FROM numbers(500)"
+expect "$(run b2)" "Complete" "the Job completes"
+expect "$(field b2 kind)" "incremental" "kind incremental"
+ID2="$(field b2 backup_id)"
+expect "$(S3 s3 cp "s3://$BUCKET/e2e/audit/$ID1/$ID2/metadata.json" - | sed -n 's/.*"base": *"\([^"]*\)".*/\1/p')" "$ID1" "its base is the full, in the full's chain"
+
+step "D. RESTORE of the incremental into a scratch database"
+CH "CREATE DATABASE scratch"
+CH "RESTORE DATABASE appdb AS scratch FROM S3('http://minio:9000/$BUCKET/e2e/audit/$ID1/$ID2', '$S3KEY', '$S3SECRET')" >/dev/null && pass "RESTORE ran"
+expect "$(CH "SELECT count() FROM scratch.events")" "1500" "the restored count equals metadata.json's rows_after (1500)"
+
+step "E. The wrong object-store keys"
+k create secret generic wrong-s3-keys --from-literal=accessKeyId=wrong --from-literal=secretAccessKey=wrongwrongwrongwrong >/dev/null
+BEFORE="$(S3 s3api list-objects-v2 --bucket $BUCKET --query 'length(Contents)' --output text)"
+helm upgrade $REL "$CHART" -n $NS --reuse-values --set credentials.existingSecret.name=wrong-s3-keys >/dev/null 2>&1
+k patch cronjob "$REL-audit" -p '{"spec":{"suspend":true}}' >/dev/null
+expect "$(run b3)" "Failed" "the Job FAILS (not only the line)"
+expect "$(field b3 result)" "failed" "the line says failed"
+expect "$(field b3 reason)" "store_credentials" "with the reason store_credentials"
+expect "$(S3 s3api list-objects-v2 --bucket $BUCKET --query 'length(Contents)' --output text)" "$BEFORE" "and the store is unchanged"
+
+step "F. No key in an argument"
+if k get cronjob $REL-audit -o json | grep -q "$S3SECRET"; then fail "the CronJob holds the secret key"; else pass "the CronJob object holds no secret key (by secretKeyRef only)"; fi
+if k get pod -l krateo.io/backup-set=audit -o json | grep -q "$S3SECRET"; then fail "a pod holds the secret key in its spec"; else pass "no pod spec holds the secret key"; fi
+
+echo
+[ "$FAILS" -gt 0 ] && { echo "$FAILS check(s) failed"; exit 1; }
+echo "all store-backup checks passed"

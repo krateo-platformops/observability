@@ -9,7 +9,10 @@ Prometheus text. The collector writes what it scraped to a file, and the test ch
   - a target whose prometheus.io/scrape is not "true" is dropped;
   - service.name is the pod's app.kubernetes.io/name, as on the gateway's traces;
   - every point's resource carries the pod's namespace and name (k8s.namespace.name, k8s.pod.name);
-  - request counters arrive under their Prometheus names.
+  - request counters arrive under their Prometheus names;
+  - the CONTROLLER job (agentgateway-controller): a stand-in control plane on :9092 with the xDS families
+    and others; only agentgateway_xds_* arrive, under service.name agentgateway, and the selector keeps a
+    proxy (gateway-class-name label) out.
 
 Run: python3 tests/agentgateway-scrape-docker.py [repo-root]
 Exit 0 = every check passed, 1 = at least one did not.
@@ -46,6 +49,20 @@ agentgateway_config_synchronized 1
 """
 
 
+# The control plane's own exposition, upstream agentgateway v1.8 names; synthetic values. Only the xds
+# families must reach ClickHouse; the other family is dropped by the job's metric_relabel_configs.
+CONTROLLER_METRICS = """# HELP agentgateway_xds_warnings The total number of xDS configuration warnings.
+# TYPE agentgateway_xds_warnings counter
+agentgateway_xds_warnings_total{type="RDS"} 2
+# HELP agentgateway_xds_rejects The total number of xDS configurations a proxy refused.
+# TYPE agentgateway_xds_rejects counter
+agentgateway_xds_rejects_total{type="RDS"} 1
+# HELP agentgateway_controller_other Another family the job does not keep.
+# TYPE agentgateway_controller_other gauge
+agentgateway_controller_other 7
+"""
+
+
 def docker(*args, check=True):
     return subprocess.run(["docker", *args], check=check, capture_output=True, text=True)
 
@@ -60,14 +77,14 @@ def render(root):
     return yaml.safe_load(cm["data"]["relay"]), ds["spec"]["template"]["spec"]["containers"][0]["image"]
 
 
-def target(host, scrape, name):
+def target(host, scrape, name, port="15020"):
     """A file_sd target carrying the labels Kubernetes pod discovery would give a gateway pod."""
     return {
-        "targets": [f"{host}:15020"],
+        "targets": [f"{host}:{port}"],
         "labels": {
             "__meta_kubernetes_pod_ip": host,
             "__meta_kubernetes_pod_annotation_prometheus_io_scrape": scrape,
-            "__meta_kubernetes_pod_annotation_prometheus_io_port": "15020",
+            "__meta_kubernetes_pod_annotation_prometheus_io_port": port,
             "__meta_kubernetes_pod_annotation_prometheus_io_path": "/metrics",
             "__meta_kubernetes_pod_label_app_kubernetes_io_name": name,
             "__meta_kubernetes_namespace": "krateo-system",
@@ -78,12 +95,21 @@ def target(host, scrape, name):
 
 def test_config(relay):
     """The chart's scrape job untouched except its discovery; a file exporter instead of ClickHouse."""
-    job = relay["receivers"][RECEIVER]["config"]["scrape_configs"][0]
+    jobs = {j["job_name"]: j for j in relay["receivers"][RECEIVER]["config"]["scrape_configs"]}
+    assert set(jobs) == {"agentgateway", "agentgateway-controller"}, sorted(jobs)
+    job = jobs["agentgateway"]
     assert job["kubernetes_sd_configs"][0]["selectors"][0]["label"] == \
         "gateway.networking.k8s.io/gateway-class-name=agentgateway", "the job must select the agentgateway class"
     job.pop("kubernetes_sd_configs")
     job["file_sd_configs"] = [{"files": ["/cfg/targets.json"]}]
     job["scrape_interval"] = "2s"
+    ctl = jobs["agentgateway-controller"]
+    assert ctl["kubernetes_sd_configs"][0]["selectors"][0]["label"] == \
+        "app.kubernetes.io/name=agentgateway,!gateway.networking.k8s.io/gateway-class-name", \
+        "the controller job must select the controller's label and exclude every proxy"
+    ctl.pop("kubernetes_sd_configs")
+    ctl["file_sd_configs"] = [{"files": ["/cfg/targets-controller.json"]}]
+    ctl["scrape_interval"] = "2s"
     pipeline = relay["service"]["pipelines"]["metrics/agentgateway"]
     assert pipeline["receivers"] == [RECEIVER], pipeline
     return {
@@ -129,8 +155,14 @@ def main():
         target(scraped, "true", "krateo-agent-gateway-platform"),
         target(dropped, "false", "not-scraped-gateway"),
     ]))
+    controller = f"{net}-ctl"
+    (work / "targets-controller.json").write_text(json.dumps([target(controller, "true", "agentgateway", "9092")]))
+    (work / "www-ctl").mkdir()
+    (work / "www-ctl" / "metrics").write_text(CONTROLLER_METRICS)
+    for p in (work / "www-ctl", work / "www-ctl" / "metrics"):
+        os.chmod(p, 0o755 if p.is_dir() else 0o644)
     (work / "relay.yaml").write_text(yaml.safe_dump(test_config(relay)))
-    for f in ("targets.json", "relay.yaml"):
+    for f in ("targets.json", "targets-controller.json", "relay.yaml"):
         os.chmod(work / f, 0o644)
 
     docker("network", "create", net)
@@ -140,6 +172,9 @@ def main():
             docker("run", "-d", "--name", n, "--network", net, "-v", f"{work / 'www'}:/srv:ro",
                    "python:3.12-alpine", "python3", "-m", "http.server", "15020", "--directory", "/srv")
             names.append(n)
+        docker("run", "-d", "--name", controller, "--network", net, "-v", f"{work / 'www-ctl'}:/srv:ro",
+               "python:3.12-alpine", "python3", "-m", "http.server", "9092", "--directory", "/srv")
+        names.append(controller)
         col = f"{net}-collector"
         docker("run", "-d", "--name", col, "--network", net, "-e", "MY_POD_IP=0.0.0.0",
                "-v", f"{work}:/cfg:ro", "-v", f"{work / 'out'}:/out", image, "--config=/cfg/relay.yaml")
@@ -151,7 +186,7 @@ def main():
                 print("FAIL collector exited:\n" + docker("logs", col, check=False).stderr[-3000:])
                 return 1
             got = read_points(work / "out" / "metrics.json")
-            if "krateo-agent-gateway-platform" in got:
+            if "krateo-agent-gateway-platform" in got and "agentgateway" in got:
                 time.sleep(4)
                 got = read_points(work / "out" / "metrics.json")
                 break
@@ -185,6 +220,15 @@ def main():
         check(not any(k.startswith("k8s_") for _, _, a in pts for k in a), "no duplicate k8s_* point attributes")
         check(attrs.get("status") in ("200", "503") and attrs.get("route") == "krateo-system/test-route",
               "request labels (route, status) kept as point attributes")
+    cpts = got.get("agentgateway", [])
+    cnames = sorted({m for m, _, _ in cpts})
+    print(f"info controller metric names: {cnames}")
+    check(any(m.startswith("agentgateway_xds_warnings") for m in cnames), "controller: the xDS warnings counter arrives")
+    check(any(m.startswith("agentgateway_xds_rejects") for m in cnames), "controller: the xDS rejects counter arrives")
+    check(not any(m.startswith("agentgateway_controller_other") for m in cnames),
+          "controller: a family outside agentgateway_xds_* is dropped")
+    check(all(r.get("k8s.pod.name", "").startswith("agentgateway-") for _, r, _ in cpts) and bool(cpts),
+          "controller: the resource names the controller's pod")
     return 1 if failed else 0
 
 

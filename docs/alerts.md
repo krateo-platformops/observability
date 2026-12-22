@@ -129,6 +129,10 @@ about whether your cluster has that problem.
 | `sre-app-panic` | core | logs | above 0 | 15m | 0 |
 | `sre-app-out-of-memory` | core | logs | above 0 | 15m | 0 |
 | `sre-certificate-expiry-warning` | core | logs | above 0 | 1h | 7,434 |
+| `sre-gateway-config-rejected` | core | logs, the controller's "ADS: ACK ERROR" line | above 1 | 1d | n/a (0.1.114, no real line yet) |
+| `sre-gateway-config-skipped` | core | logs, the controller's "ADS: CONFIG WARNING" line | above 1 | 1d | n/a (0.1.114) |
+| `sre-gateway-config-rejected-metric` | core, off by default | metric `agentgateway_xds_rejects_total`, increase | above 1 | 1d | n/a (0.1.114, `defaultAlerts.gates.gatewayRejectsMetric`) |
+| `sre-gateway-config-skipped-metric` | core | metric `agentgateway_xds_warnings_total`, increase | above 1 | 1d | n/a (0.1.114, needs otel-collector-daemonset 0.1.58) |
 | `sre-jwt-in-telemetry` | core | logs | above 1 | 15m | 0 (see below) |
 | `sre-jwt-in-traces` | core | traces | above 1 | 15m | 0 of 45,180 spans |
 | `sre-credential-header-in-traces` | core | traces | above 1 | 15m | 0 in 7 days (0.1.38) |
@@ -226,6 +230,10 @@ in `values.yaml` and in this table:
 | `sre-app-panic` | core | High | an application crashed on an unhandled error. |
 | `sre-app-out-of-memory` | core | High | an application ran out of memory, a degradation that becomes an outage. |
 | `sre-certificate-expiry-warning` | core | Medium | an expiring or untrusted certificate becomes an outage only when it lapses; fix within a day. |
+| `sre-gateway-config-rejected` | core | High | a proxy refused a configuration and keeps the one it had, so a change is not in force. |
+| `sre-gateway-config-skipped` | core | Medium | the policy shows Accepted while part of it is skipped, so a protection may be missing. |
+| `sre-gateway-config-rejected-metric` | core | High | the same refusal, from the controller's counter. |
+| `sre-gateway-config-skipped-metric` | core | Medium | the same skip, from the controller's counter. |
 | `sre-jwt-in-telemetry` | core | Critical | an access token is stored unredacted in the logs, a credential leak in progress that must be rotated now. |
 | `sre-jwt-in-traces` | core | Critical | an access token is stored unredacted in the traces, a credential leak in progress that must be rotated now. |
 | `sre-credential-header-in-traces` | core | Critical | a credential header got past redaction into the traces, a leak in progress that must be rotated now. |
@@ -272,6 +280,8 @@ without it. No Metric is dropped: none is read only by these rules. Pair `false`
 | `sre-app-panic` | core | container-log | panic and traceback text in any container's stdout, `telemetry.source = ''` |
 | `sre-app-out-of-memory` | core | container-log | out-of-memory text in any container's stdout, `telemetry.source = ''` |
 | `sre-certificate-expiry-warning` | core | container-log | TLS text in any container's stdout, `telemetry.source = ''`; cert-manager's routine "Certificate needs renewal" line (`dynamic_source.go`, its own webhook certificate renewing) is excluded, and so is GKE's netd Pod-object dump (`netlink_metrics.go`, "pods are:"); cert-manager's failure lines, netd's own errors and other services' expiry text still count |
+| `sre-gateway-config-rejected` | core | container-log | the controller's `ADS: ACK ERROR` JSON line, `telemetry.source = ''`, the exact `msg` |
+| `sre-gateway-config-skipped` | core | container-log | the controller's `ADS: CONFIG WARNING` JSON line, `telemetry.source = ''`, the exact `msg` |
 | `sre-incident-checks-unknown` | core | container-log | `incident-provider`'s own `reason=ChecksUnknown` stdout line, whose fields filelog leaves in `Body`; no `telemetry.source` predicate, classified by its signal, so the guard cannot see it and the marker is set by hand |
 | `sre-rbac-denied-burst` | extended | container-log | permission-denied text in any container's stdout, and snowplow's `err` object with status 403 from a user's request (`work_origin` `customer`, 0.1.75), `telemetry.source = ''` |
 | `sre-upstream-timeouts` | extended | container-log | timeout text in any container's stdout, and snowplow's `err` object with status 504 or 429 (0.1.73), `telemetry.source = ''` |
@@ -663,6 +673,22 @@ made 0.001 a 0: a whole number still renders as an integer, a fraction as itself
 from `integer` to number-or-string. crdgen types a bare `number` as a string in the composition CRD,
 and collapses exactly this union to `string`, so in a composition's `spec` a threshold is written
 quoted (`"0.001"`). The template renders it as a number and refuses a string that isn't a plain decimal.
+
+## `sre-gateway-config-*`: a gateway that silently does without part of its configuration (0.1.114)
+
+The agentgateway controller hands each proxy its configuration over xDS. When it leaves something out it writes one JSON warn line, `{"msg":"ADS: CONFIG WARNING","component":"krtxds",
+"message":[{"key":"policy/backend/<namespace>/<name>:...","warn":"...; skipping"}]}`; when a proxy refuses a whole configuration, `"ADS: ACK ERROR"`. The policy still shows Accepted and
+Attached, so the line is the only trace of a guard that is not there. Four alerts: `sre-gateway-config-rejected` (High) and `sre-gateway-config-skipped` (Medium) count the exact `msg`
+over 1d; `sre-gateway-config-rejected-metric` and `sre-gateway-config-skipped-metric` read a rise of the controller's `agentgateway_xds_rejects_total` / `agentgateway_xds_warnings_total`
+over 1d (the controller is scraped from otel-collector-daemonset 0.1.58). `agentgateway_xds_warnings_total` is read from the controller's /metrics under exactly that name; `agentgateway_xds_rejects_total` is known from the source only, so `sre-gateway-config-rejected-metric` ships OFF (`defaultAlerts.gates.gatewayRejectsMetric`) until it is captured: an alert on a name that never appears sits at OK. A counter is missing until it first counts, which is not an error. In `ADS: ACK ERROR` the field `message` is a list of `{key, error}` or a plain text; with a text the policy cannot be named, the incident still opens and the runbook points to the Gateway's Warning events.
+
+**The line is written once, and an Alert cannot be held in ALERT by silence.** An Alert is a count over its interval and the longest interval the CRD takes is 1d, so it returns to OK a day after
+the line whether or not the policy was repaired. What stays is the Incident a log Alert opens (open until a person or a fix closes it, and covering the Alert's later firings for
+`config.incidentCoverWindow`, 24 h); it carries the matched row, which names the policy. A metric Alert opens no incident, so the two `-metric` alerts are the notification only. A state that
+holds until repaired would need an alert-provider feature, or the Warning Events `AgentGatewayConfigWarning` / `AgentGatewayNackError` on the Gateway as a durable source.
+
+The `where` is the exact `msg`, not a text match, so HyperDX's own query text echoed into another service's log never counts. Tested by `tests/gateway-config-alerts-docker.py`. The real
+v1.8.1 console lines the masking tests use are in `tests/fixtures/gateway-console-lines-v1.8.1.txt`.
 
 ## `sre-credential-header-in-traces` (0.1.38)
 

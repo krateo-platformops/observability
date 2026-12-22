@@ -75,7 +75,7 @@ SHIPPER = {
                       "endpoint": "ada-clickhouse.tenant-ada.svc:9000", "secretName": "ada-chlog-writer"},
 }
 # The allowlist of resource keys that leave the node, and the annotations read; the render must say so.
-ANNOTATIONS = {"vcluster.loft.sh/name", "vcluster.loft.sh/namespace"}
+ANNOTATIONS = {"vcluster.loft.sh/object-name", "vcluster.loft.sh/object-namespace"}  # always overwritten by the syncer; name/namespace are filled only when empty, so a tenant can set them
 
 failures = []
 counts = {"objects walked": 0, "refusals": 0, "mutations": 0}
@@ -215,38 +215,35 @@ def without_pushed_identity(text, undo=True):
     return out
 
 
-# The render changes this revision INTENDS against its base, declared here and nowhere else. Each entry
-# is the exact multiset of lines the diff may ADD (INTENDED_REMOVED: REMOVE) for that render; nothing else may
-# differ, so any other drift still fails. An entry is the declaration of one change, not a switch: once the base
-# has the change, the diff is empty, the identity holds again, and the entry is dead text to delete. Declared now
-# (0.1.56): the node agent's toleration (the DaemonSet's pod spec only; child mode has none), the audit exporter's ttl
-# 8760h -> 17520h (every config that carries clickhouse/audit: the node agent, the audit collector, the child), and the pod
-# templates' config checksums, the collector image's registry (0.1.56), which are hashes of the rendered configs and so change with them. The 0.1.55 entry
-# (kubeletstats endpoint) is deleted: the base has it.
-SUMS = {  # label -> [(base checksum line, new checksum line)], one per config the change touches
-    "default values": [("54ed7165802d74a28070c4287794c94f14159be7cc9d3692d3dca0734d1ca5e1", "bb530ae0853a9c439b979ee355abeaf8ac81030e51f55a284c24e4654c02721e")],
-    "auditCollector on": [("54ed7165802d74a28070c4287794c94f14159be7cc9d3692d3dca0734d1ca5e1", "bb530ae0853a9c439b979ee355abeaf8ac81030e51f55a284c24e4654c02721e"),
-                          ("18cee5288fc69d96f7e67a46f32ecbe9124418ddce8332b260c5a41bbe912a3d", "e1cdf1413e33a7e5e2383d96ee841acb7098fdc94be96e2af46180d8d8aa8b92")],
-    "child mode": [("84fd58a43c3e59579bf4b236da66cded5657b478cf4d06e5e2f270f882856eee", "d89b51d1b2bc32d8a5f7adc87cac0c491b56122731556336a337e6b4eb825f6f")],
-}
-TTL_LINES = {"default values": 1, "auditCollector on": 2, "child mode": 1}  # clickhouse/audit exporters rendered
-NODE_AGENT = ("default values", "auditCollector on")
+# The render changes this revision INTENDS against its base, declared here and nowhere else. INTENDED_ADDED / INTENDED_REMOVED are the exact
+# multisets of lines the diff may ADD / REMOVE for a render; nothing else may differ. An entry is the declaration of one change, not a switch:
+# once the base has the change the diff is empty and the entry is dead text to delete (the 0.1.55 and 0.1.56 entries are gone for that
+# reason). Declared now (0.1.57): the pod templates' annotation checksum/clickhouse-credentials, the fingerprint of the Secret behind the ClickHouse login
+# ("unset" in a render with no cluster to ask): one line per pod template that reads the login (the node agent or the child's Deployment, and the audit
+# collector when it is on; the tenant shipper reads its own Secret and carries none). The other 0.1.57 change (credentials in URLs masked by the `transform`
+# statements) is undone in the new render by without_url_masking below, and the config checksums that follow from it are dropped with it.
+# (the render is compared as sorted YAML, so a template's empty `annotations: {}` becomes `annotations:` plus the one line)
+FP_ADD = ["      annotations:", "        checksum/clickhouse-credentials: unset"]
+FP_DEL = ["      annotations: {}"]
+INTENDED_ADDED = {"default values": FP_ADD, "auditCollector on": FP_ADD * 2, "child mode": FP_ADD}
+INTENDED_REMOVED = {"default values": FP_DEL, "auditCollector on": FP_DEL * 2, "child mode": FP_DEL}
 
 
-def _sum_line(h):
-    # the audit collector's checksum is an unquoted string; every other pod template's is quoted
-    return f"        checksum/config: {h}" if h in AUDIT_SUMS else f"        checksum/config: '{h}'"
-
-
-AUDIT_SUMS = {"18cee5288fc69d96f7e67a46f32ecbe9124418ddce8332b260c5a41bbe912a3d", "e1cdf1413e33a7e5e2383d96ee841acb7098fdc94be96e2af46180d8d8aa8b92"}
-
-IMG_OLD = '          image: "otel/opentelemetry-collector-contrib:0.158.0"'
-IMG_NEW = '          image: "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0"'
-# the collector image moved from Docker Hub to the upstream registry on GHCR (same tag): one line per container that runs it
-IMG_LINES = {"default values": 1, "auditCollector on": 2, "child mode": 1}
-INTENDED_ADDED = {k: ["        ttl: 17520h"] * TTL_LINES[k] + [IMG_NEW] * IMG_LINES[k] + [_sum_line(n) for _, n in SUMS[k]]
-                  + (["      tolerations:", "        - operator: Exists"] if k in NODE_AGENT else []) for k in SUMS}
-INTENDED_REMOVED = {k: ["        ttl: 8760h"] * TTL_LINES[k] + [IMG_OLD] * IMG_LINES[k] + [_sum_line(o) for o, _ in SUMS[k]] for k in SUMS}
+def without_url_masking(text):
+    """The render as objects, minus the statements of 0.1.57 that mask credentials in URLs (they write <REDACTED>; the gateway's server-span statements of 0.1.58 too), the controller's scrape job (0.1.58) and the config
+    checksums that follow from them. Nothing else is touched, so any other difference still shows."""
+    from export_senders_lib import undo_url_masking
+    out = []
+    for d in yaml.safe_load_all(text):
+        if not d:
+            continue
+        if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
+            d["data"]["relay"] = undo_url_masking(yaml.safe_load(d["data"]["relay"]))
+        ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
+        if ann:
+            ann.pop("checksum/config", None)
+        out.append(d)
+    return out
 
 
 def test_identity(root, new, tmp):
@@ -271,6 +268,10 @@ def test_identity(root, new, tmp):
             # only: the base lacks it. Any other difference still shows.
             al = yaml.safe_dump_all(without_pushed_identity(a.stdout.replace(str(base.path), "X"), undo=False), sort_keys=True).splitlines()
             bl = yaml.safe_dump_all(without_pushed_identity(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()
+        if rendered and ("<REDACTED>" not in a.stdout and "<REDACTED>" in b.stdout or "agentgateway-controller" not in a.stdout and "agentgateway-controller" in b.stdout):
+            # This revision's intended change (0.1.57), undone on the new side only: the base lacks it. Any other difference still shows.
+            al = yaml.safe_dump_all(without_url_masking(a.stdout.replace(str(base.path), "X")), sort_keys=True).splitlines()
+            bl = yaml.safe_dump_all(without_url_masking(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()
         diff = [l for l in difflib.unified_diff(al, bl, lineterm="", n=0) if not l.startswith(("---", "+++", "@@"))] if rendered else []
         # diff lines are "+text" / "-text"; the file headers were dropped above, so a real added "---" is "+---".
         added, removed = [l[1:] for l in diff if l[0] == "+"], [l[1:] for l in diff if l[0] == "-"]

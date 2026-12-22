@@ -36,6 +36,22 @@ global: {}
 # A Secret change is not seen until the pod restarts (the checksum/config annotation follows the ConfigMap only).
 destinations: []
 
+# ExternalSecrets this chart renders (external-secrets.io/v1), each creating the Secret `name` that a destination's
+# secretKeyRef, caSecretRef or clientCertSecretRef points at by name, so no credential is ever in values. Empty = none
+# rendered, and the Secrets are the operator's own. One item per Secret:
+#
+#   - name: export-credentials          # the Secret it creates (creationPolicy Owner). Required, unique.
+#     storeRef: {name: platform-store, kind: ClusterSecretStore}   # name required; kind default ClusterSecretStore
+#     refreshInterval: 1h               # default 1h
+#     data:                             # required, non-empty; a secretKey is listed once per item
+#       - secretKey: authorization
+#         remoteRef: {key: export/primary, property: token}   # key required; property is left out of the object when empty
+#
+# A destination keeps pointing at the Secret by name, whoever creates it. When it names a Secret rendered here but a key
+# the item does not produce, the render fails (the pod would never start). The pod waits (CreateContainerConfigError)
+# until the Secret has been synced, and a rotated value is only read after a restart, as for any Secret (see above).
+externalSecrets: []
+
 # BUILT IN, evaluated before everything below, not a value and not part of `exclude`: a resource that carries the
 # resource attribute krateo.identity.unverified (any value, "false" included: presence is the rule) never leaves, on
 # all four pipelines. The senders set it on telemetry whose source they could not identify from the connection: the

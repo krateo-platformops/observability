@@ -1,0 +1,592 @@
+"""A lab for the export's docker tests: a real ClickHouse server with the users krateo-observability defines, a real S3 server (MinIO),
+and the chart's own export CronJob run the way the cluster runs it (two containers, one shared /work, the CronJob's own environment,
+the CronJob's own security context). Nothing here is a test by itself: export-flow.py uses it.
+
+Everything is throwaway: keys are generated at run time and never printed, buckets live in a tmpfs, and any retention a test sets is ONE
+day. Needs docker, helm, PyYAML (and bash 4, jq and gzip for the auditors' script).
+"""
+import copy
+import datetime
+import hashlib
+import json
+import os
+import pathlib
+import re
+import secrets
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.request
+import uuid
+
+import yaml
+
+ROOT = pathlib.Path(__file__).resolve().parents[3]
+CHART = pathlib.Path(os.environ.get("AUDIT_CHART", ROOT / "charts/krateo-audit-worm"))
+VALUES = yaml.safe_load((CHART / "values.yaml").read_text())
+OBS = yaml.safe_load((ROOT / "charts/krateo-observability/values.yaml").read_text())["clickstack"]["clickhouse"]["cluster"]["spec"]
+USERS = OBS["settings"]["extraUsersConfig"]["users"]
+SERVER = "clickhouse/clickhouse-server:" + OBS["containerTemplate"]["image"]["tag"]
+CLIENT = f"{VALUES['image']['repository']}:{VALUES['image']['tag']}"
+S3CLI = f"{VALUES['export']['image']['repository']}:{VALUES['export']['image']['tag']}"
+# MinIO upstream no longer publishes images to Docker Hub or quay.io; this is the same server, built by Chainguard (the digest krateo-store-backup's tests use).
+MINIO = "cgr.dev/chainguard/minio@sha256:c20251e189233dc49ed79646784d8ffa01ce5571f9a77754d2a53af0447ab904"
+MC = "cgr.dev/chainguard/minio-client@sha256:42e12600bb3c827e81f6d65edd19d1f627f781963c614061b8b00d4453b02a86"
+NS = 1_000_000_000
+DAY_NS = 86400 * NS
+H = 3600 * NS
+GENESIS = hashlib.sha256(b"krateo-audit-genesis").hexdigest()
+EMPTY = hashlib.sha256(b"").hexdigest()
+
+
+def sh(*a, check=True, input=None, **k):
+    r = subprocess.run(list(a), capture_output=True, text=True, input=input, **k)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"{' '.join(a[:6])} failed ({r.returncode}): {(r.stderr or r.stdout)[-800:]}")
+    return r
+
+
+class Checks:
+    def __init__(self):
+        self.fails = 0
+        self.passes = 0
+
+    def __call__(self, ok, what, detail=""):
+        self.fails += not ok
+        self.passes += bool(ok)
+        print(f"{'PASS' if ok else 'FAIL'}  {what}{'' if ok else '  ' + str(detail)[:700]}", flush=True)
+        return ok
+
+
+def today_ns():
+    d = datetime.datetime.now(datetime.timezone.utc).date()
+    return int(datetime.datetime(d.year, d.month, d.day, tzinfo=datetime.timezone.utc).timestamp()) * NS
+
+
+def day_name(ns):
+    return datetime.datetime.fromtimestamp(ns // NS, datetime.timezone.utc).strftime("%Y-%m-%d")
+
+
+def deep_merge(a, b):
+    out = copy.deepcopy(a)
+    for k, v in b.items():
+        out[k] = deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else copy.deepcopy(v)
+    return out
+
+
+def find_request(node):
+    """The first dict in a trace record that looks like an HTTP request (it has a method and headers); the layout of the record is the store's."""
+    if isinstance(node, dict):
+        if "method" in node and "headers" in node and isinstance(node["headers"], dict):
+            return node
+        for v in node.values():
+            r = find_request(v)
+            if r:
+                return r
+    elif isinstance(node, list):
+        for v in node:
+            r = find_request(v)
+            if r:
+                return r
+    return None
+
+
+class Result:
+    def __init__(self):
+        self.rc = {}
+        self.out = {}
+        self.err = {}
+        self.line = None  # the attributes of the run line
+
+    def reason(self):
+        return (self.line or {}).get("krateo.audit.export.reason", "")
+
+    def result(self):
+        return (self.line or {}).get("krateo.audit.export.result", "")
+
+    def attr(self, name):
+        return (self.line or {}).get("krateo.audit.export." + name, "")
+
+
+class Lab:
+    def __init__(self, tz="UTC"):
+        tag = uuid.uuid4().hex[:8]
+        self.net, self.srv, self.s3 = f"ax-{tag}", f"ax-ch-{tag}", f"ax-s3-{tag}"
+        self.root_key, self.root_secret = "r" + secrets.token_hex(6), secrets.token_urlsafe(24)
+        self.admin_pw, self.exporter_pw, self.verifier_pw = secrets.token_hex(12), secrets.token_hex(12), secrets.token_hex(12)
+        self.tz = tz
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="ax-lab-"))
+        self.tmp.chmod(0o755)
+        self.created = []
+        self.port = None
+        self.endpoint = f"http://{self.s3}:9000"
+        self.runs = 0
+        self.mutate = {}
+        self.write_key, self.write_secret = self.root_key, self.root_secret  # the key the export's store container is given
+        self.read_key, self.read_secret = self.root_key, self.root_secret  # the key the verifier's store container is given
+
+    # -- lifecycle ------------------------------------------------------------------------------------------------------------
+    def start(self):
+        for img in (S3CLI, CLIENT, SERVER, MINIO, MC):  # public registries limit anonymous pulls: try again a few times
+            for attempt in range(8):
+                if subprocess.run(["docker", "pull", "-q", img], capture_output=True).returncode == 0:
+                    break
+                time.sleep(15 * (attempt + 1))
+        sh("docker", "network", "create", self.net)
+        self.created.append(("network", self.net))
+        sh("docker", "run", "-d", "--name", self.s3, "--network", self.net, "-p", "127.0.0.1::9000", "--tmpfs", "/data",
+           "-e", f"MINIO_ROOT_USER={self.root_key}", "-e", f"MINIO_ROOT_PASSWORD={self.root_secret}", MINIO, "server", "/data")
+        self.created.append(("container", self.s3))
+        users = {"admin": {"password": self.admin_pw, "profile": "default", "quota": "default", "access_management": 1},
+                 # the grants krateo-observability defines, as they are (one statement per user)
+                 "audit_exporter": {"password": self.exporter_pw, "profile": USERS["audit_exporter"]["profile"], "grants": USERS["audit_exporter"]["grants"]},
+                 "audit_export_verifier": {"password": self.verifier_pw, "profile": USERS["audit_export_verifier"]["profile"], "grants": USERS["audit_export_verifier"]["grants"]}}
+        (self.tmp / "users.yaml").write_text(yaml.safe_dump({"users": users}))
+        (self.tmp / "users.yaml").chmod(0o644)
+        sh("docker", "run", "-d", "--name", self.srv, "--network", self.net, "-e", f"TZ={self.tz}",
+           "-v", f"{self.tmp}/users.yaml:/etc/clickhouse-server/users.d/t.yaml:ro", SERVER)
+        self.created.append(("container", self.srv))
+        self.port = sh("docker", "port", self.s3, "9000/tcp").stdout.split(":")[-1].strip()
+        self.wait_store()
+        for _ in range(120):
+            if self.ch("SELECT 1", check=False) == "1":
+                break
+            time.sleep(1)
+        # the audit tables, as the chart's own schema.sql defines them (and the source table the collector would have made)
+        docs = self.render({})
+        schema = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-scripts") and "schema.sql" in d["data"])["data"]["schema.sql"]
+        self.ch("CREATE TABLE krateo_audit (Timestamp DateTime64(9), TraceId String, SpanId String, SeverityText LowCardinality(String),"
+                " ServiceName LowCardinality(String), Body String, ResourceAttributes Map(LowCardinality(String), String),"
+                " LogAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY Timestamp")
+        r = sh("docker", "exec", "-i", self.srv, "clickhouse-client", "--user", "admin", "--password", self.admin_pw, "--multiquery", input=schema, check=False)
+        if r.returncode != 0:
+            raise RuntimeError("schema.sql: " + r.stderr[-400:])
+        m = re.search(r"SHA256\((concat\(.*?\))\)\)\) AS row_hash", schema, re.S)
+        self.preimage = re.sub(r"\s+", " ", m.group(1))
+
+    def wait_store(self):
+        for _ in range(120):
+            try:
+                if urllib.request.urlopen(f"http://127.0.0.1:{self.port}/minio/health/ready", timeout=2).status == 200:
+                    return
+            except Exception:
+                pass
+            time.sleep(1)
+        raise RuntimeError("the store did not become ready")
+
+    def stop(self):
+        for kind, name in reversed(self.created):
+            if kind == "container":
+                sh("docker", "rm", "-f", "-v", name, check=False)
+            else:
+                sh("docker", "network", "rm", name, check=False)
+        # the files of the stages belong to another user: root removes them
+        sh("docker", "run", "--rm", "-v", f"{self.tmp}:/host", "--entrypoint", "rm", CLIENT, "-rf", "/host/work", "/host/dl", check=False)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # -- ClickHouse -----------------------------------------------------------------------------------------------------------
+    def ch(self, q, user="admin", pw=None, check=True):
+        pw = pw or {"admin": self.admin_pw, "audit_exporter": self.exporter_pw, "audit_export_verifier": self.verifier_pw}[user]
+        r = sh("docker", "exec", self.srv, "clickhouse-client", "--user", user, "--password", pw, "-q", q, check=False)
+        if r.returncode != 0:
+            if check:
+                raise RuntimeError(f"clickhouse: {r.stderr[-500:]}")
+            m = re.search(r"Code: (\d+)", r.stderr)
+            return "ERR " + (m.group(1) if m else r.stderr[:80])
+        return r.stdout.strip()
+
+    def reset_chain(self):
+        for t in ("krateo_audit_worm", "krateo_audit_seal"):
+            self.ch(f"TRUNCATE TABLE {t}")
+        self.reset_export()
+
+    def reset_export(self):
+        self.ch("DROP TABLE IF EXISTS krateo_audit_export SYNC")
+        self.ch("DROP TABLE IF EXISTS krateo_audit_export_verify SYNC")
+
+    def seed(self, ends, rows, after=None):
+        """Rows and a valid seal chain over them, the way seal.sh would have made them: window k is (end[k-1], end[k]] in Unix ns, with
+        rows[k] rows spread inside it and one more exactly on its end (which belongs to it, and is excluded from the next window).
+        Returns the seals as dicts."""
+        prev_end, prev_hash, seals = (after["window_end_ns"], after["seal_hash"], []) if after else (0, GENESIS, [])
+        big = os.environ.get("AX_BIG_BODY")
+        first_seq = after["seal_seq"] + 1 if after else 1
+        for seq, (end, n) in enumerate(zip(ends, rows), first_seq):
+            count = n + (1 if n else 0)
+            if n:
+                body = "concat('row ', toString(number), ' tab\\there \"q\" back\\\\slash nl\\nend \u00e9 ', randomPrintableASCII(200))" if big else \
+                    "multiIf(number % 11 = 5, concat('bad utf8 ', unhex('fffe'), ' ', toString(number)), concat('row ', toString(number), ' tab\\there \"q\" back\\\\slash nl\\nend \u00e9'))"
+                t = f"if(number = {n}, {end}, {prev_end} + intDiv({end} - {prev_end}, {n + 1}) * (number + 1))"
+                self.ch("INSERT INTO krateo_audit_worm SELECT ingested_at, Timestamp, TraceId, SpanId, SeverityText, ServiceName, Body, ResourceAttributes, LogAttributes, "
+                        f"lower(hex(SHA256({self.preimage}))) AS row_hash FROM (SELECT fromUnixTimestamp64Nano(toInt64({t})) AS ingested_at, "
+                        f"fromUnixTimestamp64Nano(toInt64({t}) - 5000000000) AS Timestamp, lower(hex(rand64())) AS TraceId, '' AS SpanId, 'INFO' AS SeverityText, 'audit' AS ServiceName, "
+                        f"{body} AS Body, map('a', '1') AS ResourceAttributes, map('b', '2') AS LogAttributes FROM numbers({count}))")
+            hashes = self.ch(f"SELECT row_hash FROM krateo_audit_worm WHERE ingested_at > fromUnixTimestamp64Nano({prev_end}) AND ingested_at <= fromUnixTimestamp64Nano({end}) ORDER BY row_hash").split()
+            segment = hashlib.sha256("".join(hashes).encode()).hexdigest()
+            seal = hashlib.sha256((segment + prev_hash).encode()).hexdigest()
+            self.ch("INSERT INTO krateo_audit_seal VALUES "
+                    f"({seq}, fromUnixTimestamp64Nano({prev_end}), fromUnixTimestamp64Nano({end}), {len(hashes)}, '{segment}', '{prev_hash}', '{seal}', fromUnixTimestamp64Nano({end} + 1000000000))")
+            seals.append(dict(seal_seq=seq, window_start_ns=prev_end, window_end_ns=end, row_count=len(hashes), segment_hash=segment, prev_seal_hash=prev_hash, seal_hash=seal))
+            prev_end, prev_hash = end, seal
+        return seals
+
+    # -- the store ------------------------------------------------------------------------------------------------------------
+    def aws(self, *args, key=None, secret=None, check=True, stdin=None, mounts=()):
+        key, secret = key or self.root_key, secret or self.root_secret
+        env = self.tmp / "aws.env"
+        env.write_text(f"AWS_ACCESS_KEY_ID={key}\nAWS_SECRET_ACCESS_KEY={secret}\nAWS_EC2_METADATA_DISABLED=true\nAWS_DEFAULT_REGION=us-east-1\n"
+                       "AWS_REQUEST_CHECKSUM_CALCULATION=when_required\nAWS_RESPONSE_CHECKSUM_VALIDATION=when_required\n")
+        env.chmod(0o600)
+        cmd = ["docker", "run", "--rm", "-i", "--network", self.net, "--env-file", str(env), "-v", f"{self.tmp}:/host", "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp", *mounts, S3CLI,
+               "--endpoint-url", self.endpoint, *args]
+        return sh(*cmd, check=check, input=stdin)
+
+    def mc(self, *args, check=True):
+        env = self.tmp / "mc"
+        env.mkdir(exist_ok=True)
+        env.chmod(0o777)
+        base = ["docker", "run", "--rm", "-i", "--network", self.net, "-v", f"{env}:/mc", "-v", f"{self.tmp}:/host", "-e", "MC_CONFIG_DIR=/mc", MC]
+        sh(*base, "alias", "set", "l", self.endpoint, self.root_key, self.root_secret, check=False)
+        return sh(*base, *args, check=check)
+
+    def bucket(self, lock=False):
+        name = "b" + uuid.uuid4().hex[:10]
+        args = ["s3api", "create-bucket", "--bucket", name]
+        if lock:
+            args.append("--object-lock-enabled-for-bucket")
+        self.aws(*args)
+        return name
+
+    def user(self, name, actions, bucket, prefix="*"):
+        """A store user with exactly these actions on the bucket (bucket-level ones) and on its objects. Returns (key, secret, policy)."""
+        bucket_level = {"s3:ListBucket", "s3:GetBucketLocation", "s3:ListBucketVersions", "s3:GetBucketObjectLockConfiguration", "s3:GetBucketVersioning"}
+        stmts, b, o = [], [a for a in actions if a in bucket_level], [a for a in actions if a not in bucket_level]
+        if b:
+            stmts.append({"Effect": "Allow", "Action": b, "Resource": [f"arn:aws:s3:::{bucket}"]})
+        if o:
+            stmts.append({"Effect": "Allow", "Action": o, "Resource": [f"arn:aws:s3:::{bucket}/{prefix}"]})
+        pol = {"Version": "2012-10-17", "Statement": stmts}
+        pname = name + uuid.uuid4().hex[:6]
+        (self.tmp / f"{pname}.json").write_text(json.dumps(pol))
+        key, secret = "u" + secrets.token_hex(6), "s" + secrets.token_hex(16)
+        self.mc("admin", "policy", "create", "l", pname, f"/host/{pname}.json")
+        self.mc("admin", "user", "add", "l", key, secret)
+        self.mc("admin", "policy", "attach", "l", pname, "--user", key)
+        return key, secret, pol
+
+    def keys(self, bucket, prefix=""):
+        r = self.aws("s3api", "list-objects-v2", "--bucket", bucket, "--prefix", prefix, "--query", "Contents[].Key", "--output", "json")
+        return sorted(json.loads(r.stdout or "null") or [])
+
+    def head(self, bucket, key, **kw):
+        r = self.aws("s3api", "head-object", "--bucket", bucket, "--key", key, "--checksum-mode", "ENABLED", check=False, **kw)
+        return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
+
+    def sha_map(self, bucket, prefix):
+        """key -> sha256 hex of every object under the prefix (read through the store)."""
+        out = {}
+        for k in self.keys(bucket, prefix):
+            data = self.aws("s3", "cp", f"s3://{bucket}/{k}", "/host/obj.bin", check=True) and (self.tmp / "obj.bin").read_bytes()
+            out[k] = hashlib.sha256(data).hexdigest()
+        return out
+
+    def versions_json(self, bucket, prefix):
+        r = self.aws("s3api", "list-object-versions", "--bucket", bucket, "--prefix", prefix, "--output", "json")
+        return json.loads(r.stdout or "{}") or {}
+
+    def list_versions(self, bucket, prefix):
+        """key -> [(versionId, sha256 hex)] of every version under the prefix (each read through the store)."""
+        out = {}
+        for v in self.versions_json(bucket, prefix).get("Versions", []):
+            self.aws("s3api", "get-object", "--bucket", bucket, "--key", v["Key"], "--version-id", v["VersionId"], "/host/ver.bin")
+            out.setdefault(v["Key"], []).append((v["VersionId"], hashlib.sha256((self.tmp / "ver.bin").read_bytes()).hexdigest()))
+        return out
+
+    def trace_start(self):
+        """Records every request the store sees (method, query, headers) until trace_stop: what the exporter really sent."""
+        self.mc("alias", "set", "l", self.endpoint, self.root_key, self.root_secret, check=False)
+        self.trace_name = f"ax-trace-{uuid.uuid4().hex[:6]}"
+        self.created.append(("container", self.trace_name))
+        sh("docker", "run", "-d", "--name", self.trace_name, "--network", self.net, "-v", f"{self.tmp}/mc:/mc", "-e", "MC_CONFIG_DIR=/mc", MC, "admin", "trace", "l", "--call", "s3", "--verbose", "--json")
+        time.sleep(4)
+
+    def trace_stop(self):
+        time.sleep(3)
+        out = sh("docker", "logs", self.trace_name, check=False)
+        sh("docker", "rm", "-f", self.trace_name, check=False)
+        res = dict(puts=0, lock_headers=0, retention_calls=0)
+        for line in (out.stdout + out.stderr).splitlines():
+            try:
+                t = json.loads(line)
+            except ValueError:
+                continue
+            req = find_request(t)
+            if not req:
+                continue
+            method, query = req.get("method", ""), (req.get("rawQuery") or req.get("query") or "")
+            heads = {k.lower(): v for k, v in (req.get("headers") or {}).items()}
+            if method == "PUT" and not query and "x-amz-copy-source" not in heads and (req.get("path") or "").count("/") >= 2:
+                res["puts"] += 1
+            if any(k.startswith("x-amz-object-lock") for k in heads):
+                res["lock_headers"] += 1
+            if "retention" in query.lower():
+                res["retention_calls"] += 1
+        return res
+
+    def download(self, bucket, prefix, versions=False):
+        """The day directories under prefix, downloaded to dl/<YYYY-MM-DD>/. Returns the sorted list of paths."""
+        dl = self.tmp / "dl"
+        sh("docker", "run", "--rm", "-v", f"{self.tmp}:/host", "--entrypoint", "rm", CLIENT, "-rf", "/host/dl", check=False)
+        dl.mkdir()
+        dl.chmod(0o777)
+        self.aws("s3", "cp", f"s3://{bucket}/{prefix}/", "/host/dl/raw/", "--recursive")
+        raw = dl / "raw"
+        if versions:
+            vs = self.versions_json(bucket, prefix)
+            latest = {v["Key"]: v["VersionId"] for v in vs.get("Versions", []) if v.get("IsLatest")}
+            for v in vs.get("Versions", []):
+                if v.get("IsLatest"):
+                    continue
+                rest = v["Key"][len(prefix):].lstrip("/")
+                target = raw / f"{rest}.v-{v['VersionId']}"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                self.aws("s3api", "get-object", "--bucket", bucket, "--key", v["Key"], "--version-id", v["VersionId"], f"/host/dl/raw/{rest}.v-{v['VersionId']}")
+            del latest
+        days = []
+        for p in sorted(raw.glob("*/*/*")):
+            target = dl / f"{p.parts[-3]}-{p.parts[-2]}-{p.parts[-1]}"
+            shutil.copytree(p, target)
+            days.append(target)
+        return days
+
+    def strip_proxy(self, header, key, secret):
+        """A store that IGNORES a request header (If-None-Match: a store that does not know conditional writes). A proxy on the host in front of MinIO:
+        it drops the header and signs the request again with the (throwaway) key it is given, which is the only way, since SigV4 signs that header.
+        Returns the endpoint the containers use (the lab network's gateway address)."""
+        import hmac
+        import http.client
+        import http.server
+        import urllib.parse
+        upstream = f"127.0.0.1:{self.port}"
+        drop = {header.lower(), "authorization", "host", "connection", "accept-encoding", "x-amz-security-token"}
+
+        def sign(method, rawpath, query, headers, payload_hash, scope_date, region):
+            signed = {"host": upstream}
+            for k, v in headers.items():
+                kl = k.lower()
+                if kl.startswith("x-amz-") or kl in ("content-type", "content-encoding", "content-md5"):
+                    signed[kl] = " ".join(v.split())
+            names = sorted(signed)
+            pairs = sorted((urllib.parse.quote(k, safe="-_.~"), urllib.parse.quote(v, safe="-_.~")) for k, v in urllib.parse.parse_qsl(query, keep_blank_values=True))
+            canon_q = "&".join(f"{k}={v}" for k, v in pairs)
+            canon = "\n".join([method, rawpath, canon_q, "".join(f"{n}:{signed[n]}\n" for n in names), ";".join(names), payload_hash])
+            amzdate = headers["x-amz-date"]
+            sts = "\n".join(["AWS4-HMAC-SHA256", amzdate, f"{scope_date}/{region}/s3/aws4_request", hashlib.sha256(canon.encode()).hexdigest()])
+
+            def h(k, m):
+                return hmac.new(k, m.encode(), hashlib.sha256).digest()
+            kk = h(h(h(h(("AWS4" + secret).encode(), scope_date), region), "s3"), "aws4_request")
+            sig = hmac.new(kk, sts.encode(), hashlib.sha256).hexdigest()
+            return f"AWS4-HMAC-SHA256 Credential={key}/{scope_date}/{region}/s3/aws4_request, SignedHeaders={';'.join(names)}, Signature={sig}"
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def handle_one(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n) if n else b""
+                hd = {k.lower(): v for k, v in self.headers.items()}
+                m = re.search(r"Credential=[^/]+/(\d{8})/([^/]+)/", hd.get("authorization", ""))
+                path, _, query = self.path.partition("?")
+                fwd = {k: v for k, v in self.headers.items() if k.lower() not in drop}
+                fwd["Host"] = upstream
+                if m:
+                    fwd["Authorization"] = sign(self.command, path, query, hd, hd.get("x-amz-content-sha256", "UNSIGNED-PAYLOAD"), m.group(1), m.group(2))
+                c = http.client.HTTPConnection("127.0.0.1", self.server.up_port, timeout=600)
+                c.request(self.command, self.path, body=body, headers=fwd)
+                r = c.getresponse()
+                data = r.read()
+                self.send_response(r.status)
+                for k, v in r.getheaders():
+                    if k.lower() not in ("transfer-encoding", "connection", "content-length"):
+                        self.send_header(k, v)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+                c.close()
+
+            do_GET = do_PUT = do_HEAD = do_POST = do_DELETE = handle_one
+
+        srv = http.server.ThreadingHTTPServer(("0.0.0.0", 0), H)
+        srv.up_port = int(self.port)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        gw = sh("docker", "network", "inspect", self.net, "--format", "{{(index .IPAM.Config 0).Gateway}}").stdout.strip()
+        return f"http://{gw}:{srv.server_address[1]}"
+
+    # -- the export, run the way the cluster runs it ----------------------------------------------------------------------------
+    def render(self, overrides):
+        vf = self.tmp / "values.yaml"
+        vf.write_text(yaml.safe_dump(overrides))
+        out = sh("helm", "template", "t", str(CHART), "-f", str(vf)).stdout
+        return [d for d in yaml.safe_load_all(out) if d]
+
+    def values(self, bucket, prefix, **export):
+        base = {"export": {"enabled": True, "graceSeconds": 0, "maxDaysPerRun": 50, "recheckDays": 3,
+                           "s3": {"endpoint": self.endpoint, "bucket": bucket, "prefix": prefix},
+                           "credentials": {"existingSecret": {"name": "s3keys"}},
+                           "networkPolicy": {"enabled": False}, "alerting": {"maxAgeSeconds": 3600, "logRetentionSeconds": 7200}},
+                "clickhouse": {"host": self.srv}}
+        base["export"] = deep_merge(base["export"], export)
+        return base
+
+    def export_script(self, name, body):
+        """A mutation hook: a function from script text to script text, applied to that script of the rendered ConfigMap."""
+        return self.mutate.get(name, lambda t: t)(body)
+
+    def run_export(self, values, key=None, secret=None, work="work", memory=None, on_start=None, container_names=None, user_pw=None, env_patch=None, job="export"):
+        """Run the export CronJob of the render as two containers at once. Returns a Result. on_start(names) is called with the two
+        container names right after they start (watchers run in threads of their own)."""
+        self.runs += 1
+        docs = self.render(values)
+        cj = next(d for d in docs if d["kind"] == "CronJob" and d["metadata"]["name"].endswith("-" + job))
+        cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-export-scripts"))
+        sd = self.tmp / f"scripts-{work}"
+        shutil.rmtree(sd, ignore_errors=True)
+        sd.mkdir()
+        for n, body in cm["data"].items():
+            (sd / n).write_text(self.export_script(n, body))
+            (sd / n).chmod(0o644)
+        sd.chmod(0o755)
+        wd = self.tmp / work
+        if wd.exists():
+            sh("docker", "run", "--rm", "-v", f"{self.tmp}:/host", "--entrypoint", "rm", CLIENT, "-rf", f"/host/{work}")
+        wd.mkdir()
+        wd.chmod(0o777)
+        pod = cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+        secrets_by = {("clickhouse-audit-exporter-credentials", "username"): "audit_exporter",
+                      ("clickhouse-audit-exporter-credentials", "password"): user_pw or self.exporter_pw,
+                      ("clickhouse-audit-export-verifier-credentials", "username"): "audit_export_verifier",
+                      ("clickhouse-audit-export-verifier-credentials", "password"): user_pw or self.verifier_pw,
+                      ("s3keys", "accessKeyId"): key or self.write_key, ("s3keys", "secretAccessKey"): secret or self.write_secret,
+                      ("rkeys", "accessKeyId"): key or self.read_key, ("rkeys", "secretAccessKey"): secret or self.read_secret}
+        names, procs, files = {}, {}, {}
+        res = Result()
+        for c in pod["containers"]:
+            name = (container_names or {}).get(c["name"]) or f"ax-{c['name']}-{uuid.uuid4().hex[:6]}"
+            names[c["name"]] = name
+            lines = []
+            for e in c["env"]:
+                v = e["value"] if "value" in e else secrets_by[(e["valueFrom"]["secretKeyRef"]["name"], e["valueFrom"]["secretKeyRef"]["key"])]
+                lines.append(f"{e['name']}={v}")
+            for k, v in (env_patch or {}).items():
+                lines = [x for x in lines if not x.startswith(k + "=")] + [f"{k}={v}"] if any(x.startswith(k + "=") for x in lines) else lines
+            envf = self.tmp / f"{work}-{c['name']}.env"
+            envf.write_text("\n".join(lines) + "\n")
+            envf.chmod(0o600)
+            cmd = ["docker", "run", "--name", name, "--network", self.net, "--env-file", str(envf), "-v", f"{sd}:/scripts:ro", "-v", f"{wd}:/work",
+                   "--user", "65534:65534", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
+            if memory:
+                cmd += ["--memory", memory, "--memory-swap", memory]
+            cmd += ["--entrypoint", c["command"][0], c["image"], *c["command"][1:]]
+            files[c["name"]] = (open(self.tmp / f"{work}-{c['name']}.out", "w"), open(self.tmp / f"{work}-{c['name']}.err", "w"))
+            procs[c["name"]] = (cmd, files[c["name"]])
+        self.created.extend(("container", n) for n in names.values())
+        running = {k: subprocess.Popen(cmd, stdout=f[0], stderr=f[1]) for k, (cmd, f) in procs.items()}
+        if on_start:
+            threading.Thread(target=on_start, args=(names, self.tmp / f"{work}-ship.err"), daemon=True).start()
+        for k, p in running.items():
+            try:
+                res.rc[k] = p.wait(timeout=1800)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                res.rc[k] = "timeout"
+        for k, f in files.items():
+            f[0].close()
+            f[1].close()
+            res.out[k] = (self.tmp / f"{work}-{k}.out").read_text()
+            res.err[k] = (self.tmp / f"{work}-{k}.err").read_text()
+        for n in names.values():
+            sh("docker", "rm", "-f", "-v", n, check=False)
+        for ln in reversed(res.out.get("produce" if job == "export" else "verify", "").splitlines()):
+            if ln.startswith("{") and "krateo.audit.export" in ln:
+                res.line = json.loads(ln)["attributes"]
+                break
+        return res
+
+    def ship_alone(self, values, tasks, work="alone"):
+        """Only the STORE container of the export Job, fed hand-written tasks (so nothing the producer decides is in play). tasks: list of dicts of task
+        fields; a 'content' key is written as the task's file under /work. Returns the list of result dicts, in order."""
+        docs = self.render(values)
+        cj = next(d for d in docs if d["kind"] == "CronJob" and d["metadata"]["name"].endswith("-export"))
+        cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-export-scripts"))
+        sd = self.tmp / f"scripts-{work}"
+        shutil.rmtree(sd, ignore_errors=True)
+        sd.mkdir()
+        for n, body in cm["data"].items():
+            (sd / n).write_text(self.export_script(n, body))
+            (sd / n).chmod(0o644)
+        sd.chmod(0o755)
+        wd = self.tmp / work
+        if wd.exists():
+            sh("docker", "run", "--rm", "-v", f"{self.tmp}:/host", "--entrypoint", "rm", CLIENT, "-rf", f"/host/{work}")
+        (wd / "q").mkdir(parents=True)
+        wd.chmod(0o777)
+        (wd / "q").chmod(0o777)
+        c = next(c for c in cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"] if c["name"] == "ship")
+        lines = []
+        for e in c["env"]:
+            v = e["value"] if "value" in e else {"accessKeyId": self.write_key, "secretAccessKey": self.write_secret}[e["valueFrom"]["secretKeyRef"]["key"]]
+            lines.append(f"{e['name']}={v}")
+        envf = self.tmp / f"{work}.env"
+        envf.write_text("\n".join(lines) + "\n")
+        envf.chmod(0o600)
+        name = f"ax-alone-{uuid.uuid4().hex[:6]}"
+        self.created.append(("container", name))
+        cmd = ["docker", "run", "-d", "--name", name, "--network", self.net, "--env-file", str(envf), "-v", f"{sd}:/scripts:ro", "-v", f"{wd}:/work",
+               "--user", "65534:65534", "--read-only", "--cap-drop", "ALL", "--entrypoint", c["command"][0], c["image"], *c["command"][1:]]
+        sh(*cmd)
+        out = []
+        try:
+            for _ in range(600):
+                if (wd / "ship.ready").exists():
+                    break
+                time.sleep(0.2)
+            for i, t in enumerate(tasks, 1):
+                t = dict(t)
+                content = t.pop("content", None)
+                if content is not None:
+                    (wd / f"f{i}").write_bytes(content)
+                    (wd / f"f{i}").chmod(0o666)
+                    t.setdefault("file", f"/work/f{i}")
+                    t.setdefault("bytes", str(len(content)))
+                    t.setdefault("sha256", hashlib.sha256(content).hexdigest())
+                text = "".join(f"{k}={v}\n" for k, v in t.items())
+                (wd / "q" / f"{i:06d}.tmp").write_text(text)
+                (wd / "q" / f"{i:06d}.tmp").rename(wd / "q" / f"{i:06d}.task")
+                res = wd / "q" / f"{i:06d}.result"
+                for _ in range(600):
+                    if res.exists():
+                        break
+                    time.sleep(0.2)
+                out.append(dict(l.split("=", 1) for l in res.read_text().splitlines() if "=" in l) if res.exists() else {})
+        finally:
+            sh("docker", "rm", "-f", "-v", name, check=False)
+        return out
+
+    def kill_after(self, count, names, ship_err):
+        """Kill both containers once the store container has reported `count` objects written (its stderr has one line per object)."""
+        for _ in range(6000):
+            try:
+                if ship_err.read_text().count("ship: put ") >= count:
+                    break
+            except FileNotFoundError:
+                pass
+            time.sleep(0.05)
+        for n in names.values():
+            sh("docker", "kill", n, check=False)

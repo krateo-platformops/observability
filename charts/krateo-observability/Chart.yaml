@@ -702,7 +702,45 @@ type: application
 # server reloads users.d; the clickstack-upgrade suite names the change (expect-change class showback-migrate-grants). New check: tests/showback-migration-docker.py (a job of
 # check-clickhouse-users) runs the next showback release's migration from the previous release's schema as showback_app with exactly this statement (the releases are in
 # tests/showback-migration.txt). No value, template or schema change.
-version: 0.1.111
+# 0.1.112: (1) the HyperDX dashboard watcher sidecar is pulled from its project's own registry, quay.io/kiwigrid/k8s-sidecar:2.10.1 (clickstack.hyperdx.dashboards.sidecarImage,
+# set here because the vendored subchart defaults to Docker Hub; same tag, same image), because anonymous Docker Hub pulls are rate-limited. The krateo.io/images annotation follows. The
+# HyperDX pod rolls once. (2) the read-only analyst user also reads default.krateo_slo_daily and default.krateo_maintenance_windows: SELECT only, appended to its one grants item
+# (users.d reads one item per user). The server reloads users.d, so ClickHouse is not restarted by this alone; the clickstack-upgrade suite names the change (expect-change class
+# analyst-slo-grants, named before usage-collector). tests/clickhouse-users-docker.py proves the user holds what it held plus those two and cannot write or read anything else new.
+# (3) a ClickHouse user `backup` for native BACKUP of the audit tables and showback's database to an object store: Secret clickhouse-backup-credentials (generated like every chart user's,
+# variable CLICKHOUSE_USER_BACKUP_SHA256), ONE grants item: BACKUP and SELECT on showback.* and on krateo_audit, krateo_audit_seal, krateo_audit_worm and krateo_audit_checkpoint, READ and WRITE on S3,
+# SELECT on system.backups. READ and WRITE on S3 cannot name a bucket, so the user may use the s3() functions on any URL (the grant is as wide as ClickHouse lets it be). It cannot INSERT, ALTER,
+# DROP, CREATE or TRUNCATE, reads no other table and cannot BACKUP another one. Profile `backup`: readonly 0, max_execution_time 21600 (6 h, not raisable), 2 GiB, 4 threads, 2 queries at a time.
+# The new variable rolls ClickHouse once; expect-change class backup-user. Name it with the other 0.1.112 classes.
+# (4) NO PUBLISHED CLICKHOUSE PASSWORD. upstream clickstack's public defaults were still the passwords of ClickHouse's `app` (HyperDX) and `otelcollector` (the collectors): in
+# clickstack-secret, in otel-clickhouse-credentials and in plain text in the ClickHouseCluster object. Now: both users read a GENERATED password from the pod's environment
+# ({"@from_env": CLICKHOUSE_USER_APP_PASSWORD / CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD}, Secrets clickhouse-app-credentials and otel-clickhouse-credentials, key password; the
+# ClickHouseCluster holds neither); clickstack.hyperdx.secrets.CLICKHOUSE_PASSWORD and CLICKHOUSE_APP_PASSWORD are empty; HyperDX's default connection is Secret
+# hyperdx-clickhouse-connections (defaultConnections is empty); the HyperDX init container wait-for-clickhouse-connection rewrites the `app` password HyperDX stored in MongoDB.
+# A chart-made Secret whose stored password hashes to a published default is REPLACED in the upgrade (hash list: templates/_published-passwords.tpl). otelCredentials.password is empty
+# (generated); a value set there is honoured. The Secret template otel-credentials-secret.yaml is gone (the user's Secret replaces it), and otelCredentials.enabled no longer switches the
+# Secret off. VALUES CHANGES FOR EXISTING INSTALLS: global.clickhouseDefaultUser.closed is TRUE (was false): `default` accepts only localhost, with its generated password; check first
+# that nothing connects as `default` from the network (docs/configuration.md has the query); the way back is --set global.clickhouseDefaultUser.closed=false (a users.d reload).
+# ClickHouse restarts once (two new variables), and THE COLLECTORS MUST BE RESTARTED after the upgrade: they read the new password at start; until then ClickHouse refuses them (516) and
+# their exporters retry for 300 s (no persistent queue). Expect-change class published-passwords (name it with the others). New test: tests/no-published-passwords.py (every chart, every Secret).
+# 0.1.113: (1) the ClickHouse profile `backup` allows 8 queries at a time for its user (was 2), still constant. While a backup set runs the job polls system.backups and later counts rows, and an
+# hourly and a nightly set can overlap, so two slots were too few. max_execution_time stays 21600 (6 h) and max_memory_usage 2 GiB: the 6 h limit and the backup Job's activeDeadlineSeconds
+# belong together. A BACKUP, sync or ASYNC, still running at 6 h is killed with code 159 (TIMEOUT_EXCEEDED). The server reloads users.d, so ClickHouse is not restarted by this alone; the
+# clickstack-upgrade suite's expect-change class backup-user (0.1.112) already names the `backup` user and profile, now with 8. tests/clickhouse-users-docker.py proves an async BACKUP plus three
+# parallel queries are not refused, that of 12 queries at once 8 run and the rest get code 202, and that the limit cannot be raised.
+# (2) ClickHouse grants for the evidence export, in ONE change (one restart): audit_exporter also reads krateo_audit_export_verify (its statement otherwise unchanged); a new user
+# audit_export_verifier (Secret clickhouse-audit-export-verifier-credentials, profile default: SELECT on krateo_audit_export; SELECT, INSERT, CREATE TABLE on krateo_audit_export_verify); a new
+# user audit_export_reader (Secret clickhouse-audit-export-reader-credentials, profile audit_readonly: exactly SELECT on krateo_audit_export, for a check outside this chart that compares the
+# bucket with the recorded hashes); and `backup` also gets BACKUP and SELECT on krateo_audit_export and krateo_audit_export_verify, which record which copy in the bucket is genuine. Nobody
+# gets ALTER, DELETE, DROP or TRUNCATE. The two new variables roll ClickHouse once: name the new expect-change class audit-export-users with the others.
+# 0.1.114: four default alerts for a gateway that silently does without part of its configuration. From the agentgateway controller's xDS
+# log (one JSON warn line per answer, written ONCE): sre-gateway-config-rejected ("ADS: ACK ERROR", High) and sre-gateway-config-skipped
+# ("ADS: CONFIG WARNING", Medium; the policy keeps its Accepted status, the line names it), both a count of the exact msg over 1d, the longest
+# window an Alert takes; the Alert returns to OK a day after the line and the Incident it opens is what stays. And the same two events from the controller's
+# counters (sre-gateway-config-rejected-metric, sre-gateway-config-skipped-metric, a rise over 1d), with two Metrics (agentgateway-xds-rejects, agentgateway-xds-warnings), which
+# need otel-collector-daemonset >= 0.1.58 (without it they sit at OK with no data, not firing). agentgateway_xds_warnings_total is measured on the controller; the rejects one is from the source only, so sre-gateway-config-rejected-metric is OFF by default (defaultAlerts.gates.gatewayRejectsMetric, a new gate: `gate: gates.<name>` on an entry). defaultAlerts.alerts gains four entries
+# (a values file that sets `alerts` wholesale does not get them) and defaultMetrics two. No value renamed or removed.
+version: 0.1.114
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack
@@ -721,7 +759,7 @@ annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
     docker.hyperdx.io/hyperdx/hyperdx:2.46.0
-    kiwigrid/k8s-sidecar:2.10.1
+    quay.io/kiwigrid/k8s-sidecar:2.10.1
     clickhouse/clickhouse-server:26.10.3.7
   krateo.io/category: observability
   krateo.io/maturity: beta

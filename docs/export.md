@@ -70,6 +70,11 @@ render itself checks everything the schema cannot (below).
 | `destinations[].tls.clientCertSecretRef.certKey` / `.keyKey` | string | `tls.crt` / `tls.key` | The Secret keys of the PEM certificate and private key. |
 | `destinations[].compression` | string | `gzip` | `gzip` or `none`. |
 | `destinations[].timeout` | string | `10s` | One export request. |
+| `externalSecrets` | list of objects | `[]` | ExternalSecrets (`external-secrets.io/v1`) this chart renders, each creating the Secret a destination's `secretKeyRef`, `caSecretRef` or `clientCertSecretRef` names. Empty: nothing is rendered and the Secrets are the operator's own. |
+| `externalSecrets[].name` | string | none | **Required**, unique. The Secret the ExternalSecret creates (`creationPolicy: Owner`); also the ExternalSecret's name. |
+| `externalSecrets[].storeRef.name` / `.kind` | string | none / `ClusterSecretStore` | **The name is required.** The secret store the values are read from. |
+| `externalSecrets[].refreshInterval` | string | `1h` | How often the store is read again. |
+| `externalSecrets[].data` | list of objects | none | **Required, non-empty.** One Secret key per entry: `secretKey` (unique within the item) and `remoteRef.key` (required) with an optional `remoteRef.property`, left out of the object when empty. |
 | `scope.namespaces` | list of strings | `[]` | Namespaces whose telemetry may leave. Each entry is a **full-match RE2 pattern** on `k8s.namespace.name`, anchored by the chart (`team-a` does not match `team-ab`). A plain name matches itself, so an exact list works; a prefix is `platform-.*`. Empty means **the release namespace only**. A pattern RE2 cannot parse fails the render. A dot is a regex dot (any character); namespace names have none, so it matches itself there. |
 | `scope.exclude` | list of objects | `[]` | Resources that **never leave**, whatever `namespaces` and `unscoped` say. |
 | `scope.exclude[].attribute` | string | none | **Required.** A resource attribute name; dots and slashes are fine (`example.com/third-party`). It is whatever the senders stamp as a resource attribute; for a pod label that is the label key itself (a pod labelled `example.com/third-party=true` carries the attribute `example.com/third-party`). |
@@ -99,7 +104,9 @@ user and password in a URL); `tls.insecure` on `http`; a CA or client certificat
 destination that sends in plaintext; **headers on a plaintext destination** (an `http://` URL, or `grpc` with
 `tls.insecure`): a header is a credential and does not travel in the clear; a header with no Secret reference or a
 repeated header name; an invalid compression or timeout; a scope or exclude pattern RE2 cannot parse (the message is Go's and names the pattern), an empty pattern, or an exclude with no `attribute`; an
-egress entry with no CIDR or no ports. A header value written in the values (`value:`) is refused by the schema: there is
+egress entry with no CIDR or no ports. With `externalSecrets`: an item with no name, no store name or no data; a name used twice; a
+`secretKey` twice in one item; a data entry with no remote key; and a destination that names a Secret rendered by an
+item but a key that item does not produce (a header, `caSecretRef`, `clientCertSecretRef`): the pod would never start. A header value written in the values (`value:`) is refused by the schema: there is
 no key for it.
 
 ## Unverified telemetry never leaves
@@ -117,8 +124,28 @@ rule. It is built in: not a value, not part of `scope.exclude`, and nothing in `
   so a receiver that wants `Bearer ...` needs that word in the Secret.
 - A **CA bundle and a client certificate/key** are mounted from their Secrets as files under
   `/etc/otel-export/<name>/ca/` and `/etc/otel-export/<name>/client/`; the config holds the file paths only.
-- The chart renders **no Secret**. The Secrets are the operator's: create them yourself, in the release namespace.
-  A missing Secret or key keeps the pod from starting, which is visible, rather than sending without a credential.
+- The chart renders **no Secret** with a value in it. The Secrets are the operator's: create them yourself, in the
+  release namespace, or have External Secrets create them with `externalSecrets` (below). A missing Secret or key keeps
+  the pod from starting, which is visible, rather than sending without a credential.
+- **`externalSecrets`** renders one ExternalSecret per item, which creates the Secret `name` from a secret store. The
+  destination keeps pointing at that Secret by name through its `secretKeyRef`, `caSecretRef` or `clientCertSecretRef`;
+  the chart only checks that every key a destination reads from a Secret it renders is one the item produces. Until the
+  Secret has been synced the pod waits (`CreateContainerConfigError`) and starts by itself once it exists. Same rule as
+  below: a rotated value is read after a restart.
+
+  ```yaml
+  externalSecrets:
+    - name: export-credentials
+      storeRef: {name: platform-store}            # kind defaults to ClusterSecretStore
+      data:
+        - secretKey: authorization
+          remoteRef: {key: export/primary, property: token}
+  destinations:
+    - name: primary
+      endpoint: https://otlp.example.com:4318
+      headers:
+        - {name: Authorization, secretKeyRef: {name: export-credentials, key: authorization}}
+  ```
 - A Secret that changes is **not seen until the pod restarts**: the pod's `checksum/config` follows the ConfigMap, and the
   Secret's values are not in it.
 
@@ -228,7 +255,8 @@ with the same image, port conventions and labels as its siblings.
 ## Tested by
 
 - `tests/collector-export-render.py` (`helm template` only): every render-guard case with a control, the config shape,
-  the scope filter, no credential in any ConfigMap, the NetworkPolicy.
+  the scope filter, no credential in any ConfigMap, the NetworkPolicy, and `externalSecrets` (the ExternalSecrets rendered, each
+  guard, a destination naming a key the item does not produce, and a render byte-identical to 0.1.2 with the list empty).
 - `tests/export-docker.py` (workflow `check-export`): the collector as rendered, in front of two stand-in receivers
   that need TLS (one a client certificate) and a header credential, made at run time. It proves delivery of all four
   signals, refusal of a missing or wrong credential, the scope both ways with a control in the same run (exact names, a prefix pattern, anchoring, a carve-out by namespace and one by a label attribute, for all four signals), audit by port

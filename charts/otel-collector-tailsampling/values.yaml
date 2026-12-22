@@ -95,6 +95,8 @@ opentelemetry-collector:
   enableConfigChecksumAnnotation: false
   podAnnotations:
     checksum/config: '{{ include "otel-collector-tailsampling.configMap" . | sha256sum }}'
+    # A fingerprint of the ClickHouse login's Secret (templates/_credential-fingerprint.tpl): the pods roll when the password changes.
+    checksum/clickhouse-credentials: '{{ include "otel-collector-tailsampling.credentialFingerprint" . }}'
   config:
     # EXPORT COLLECTOR (0.1.24). This chart's own key, not a collector setting: templates/_collector-config.tpl reads it
     # and removes it before the collector config is built. EMPTY endpoint = off, and the render is exactly what it was

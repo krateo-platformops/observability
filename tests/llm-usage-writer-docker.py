@@ -256,7 +256,7 @@ def main():
     base_env = {e["name"]: e["value"] for e in container["env"] if "value" in e}
     # Window 0: this test starts on a server with NO otel_logs (the collectors make it later). With the default window the schema Job
     # (0.1.87) makes the collector tables at the first apply; tests/otel-dedup-window-docker.py holds that.
-    obs = helm("charts/krateo-observability", "--set", "global.otelDedup.window=0")
+    obs = helm("charts/krateo-observability", "--set", "global.otelDedup.window=0", "--set", "global.clickhouseDefaultUser.closed=false")
     chc = next(d for d in obs if d["kind"] == "ClickHouseCluster")
     euc = chc["spec"]["settings"]["extraUsersConfig"]
     schema = next(d for d in obs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("krateo-observability-clickhouse-schema-"))["data"]
@@ -309,18 +309,13 @@ def main():
     ddl_script = cfg / "ddl.sh"
     ddl_script.write_text(cm["data"]["ddl.sh"])
     os.chmod(ddl_script, 0o755)
-    pws = {u: secrets.token_urlsafe(24) for u in chusers.USERS}
-    pws["default"] = secrets.token_urlsafe(24)
+    pws = {u: secrets.token_urlsafe(24) for u in [*chusers.USERS, *chusers.PLAIN, "default"]}
     usersd, envfile = cfg / "users.yaml", cfg / "env"
     usersd.write_text(yaml.safe_dump(euc, sort_keys=True))
     os.chmod(usersd, 0o644)
     fd = os.open(envfile, os.O_WRONLY | os.O_CREAT, 0o600)
     with os.fdopen(fd, "w") as f:
-        for u, (var, *_r) in chusers.USERS.items():
-            f.write(f"{var}={hashlib.sha256(pws[u].encode()).hexdigest()}\n")
-        f.write(f"{chusers.DEFAULT_PW[0]}={hashlib.sha256(pws['default'].encode()).hexdigest()}\n")
-        f.write(f"{chusers.DEFAULT_OPEN_VAR}={hashlib.sha256(b'').hexdigest()}\n")
-        f.write("CLICKHOUSE_SKIP_USER_SETUP=1\n")
+        f.write("\n".join(chusers.env_file_lines(pws)) + "\nCLICKHOUSE_SKIP_USER_SETUP=1\n")
     wenv = cfg / "writer.env"
     fd = os.open(wenv, os.O_WRONLY | os.O_CREAT, 0o644)
     with os.fdopen(fd, "w") as f:
@@ -453,8 +448,7 @@ def main():
         check(ch(port, "INSERT INTO default.otel_logs (Timestamp, ServiceName, ScopeName, SeverityText, Body, LogAttributes, TraceId, SpanId) FORMAT JSONEachRow\n"
                  + payload)[0], f"[ch] (setup) {len(ROWS)} gateway lines inserted")
 
-        all_users = {**{u: k for u, k in pws.items() if u != "default"}, "default": "",
-                     **{u: euc["users"][u]["password"] for u in ("app", "otelcollector")}}
+        all_users = {**{u: k for u, k in pws.items() if u != "default"}, "default": ""}
         pre = {u: u for u in all_users if u not in ("llm_usage_writer", "llm_usage_ddl")}
 
         def snapshot():

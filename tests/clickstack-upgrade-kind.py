@@ -141,6 +141,29 @@ After the upgrade it checks:
                      spec already has the user chart_ddl (0.1.99 and later; before that schema-job adds it whole), chart_ddl's becomes the old
                      statement plus `, CREATE TABLE ON default.krateo_maintenance_windows`; nothing else of either user changes. The new variable rolls
                      ClickHouse once. It adds no startup script, so it is independent of the order of the other names;
+       published-passwords
+                     ClickHouse (0.1.112, from any release): the users app and otelcollector, upstream's, read their password from the pod's environment
+                     ({"@from_env": CLICKHOUSE_USER_APP_PASSWORD} from Secret clickhouse-app-credentials, {"@from_env":
+                     CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD} from Secret otel-clickhouse-credentials, both key password) instead of upstream's published
+                     defaults; the two variables are added; nothing else of either user changes. When the old spec has `default` (0.1.68 and later) it
+                     was OPEN and is now exactly the CLOSED form (any network address refused, 127.0.0.1 and ::1 with the generated password); an older
+                     release has none: name default-user as well. The new variables roll ClickHouse once. After the upgrade the live checks read the
+                     Secrets: the passwords are generated (never a published value), the old public ones are refused for app, otelcollector and
+                     default, and the HyperDX connection stored in MongoDB holds the new one;
+       audit-export-users
+                    ClickHouse (0.1.113, from any release): the variables CLICKHOUSE_USER_AUDIT_EXPORT_VERIFIER_SHA256 and
+                    CLICKHOUSE_USER_AUDIT_EXPORT_READER_SHA256 (Secrets clickhouse-audit-export-verifier-credentials and
+                    clickhouse-audit-export-reader-credentials) and the users audit_export_verifier and audit_export_reader (`@from_env`, each ONE grants
+                    item that is exactly the fixture's statement) are added; nothing else changes. The new variables roll ClickHouse once.
+      backup-user   ClickHouse (0.1.112, from any release): the env variable CLICKHOUSE_USER_BACKUP_SHA256 (Secret clickhouse-backup-credentials), the
+                     user backup (`@from_env`, profile backup, ONE grants item that is exactly the statement tests/fixtures/clickhouse-users-grants.json
+                     holds for it) and the settings profile backup (6 h, 2 GiB, 4 threads, 8 queries) are added; nothing else changes. The new
+                     variable rolls ClickHouse once. It adds no startup script, so it is independent of the order of the other names;
+       analyst-slo-grants
+                     ClickHouse (0.1.112, from a release with analyst): analyst's one grants item gains, at its end, `, SELECT ON
+                     default.krateo_slo_daily, SELECT ON default.krateo_maintenance_windows`; nothing else of the user changes. It adds no env
+                     variable, so it rides another named change's restart (name both). Name it BEFORE usage-collector and ops-users, which
+                     also append to that statement: its suffix is the outermost;
        slo-maintenance-grants
                      ClickHouse (0.1.110, from a release that has slo_rollup and snowplow_reader): snowplow_reader's one grants item becomes the old
                      statement plus `, SELECT ON default.krateo_maintenance_windows`, and slo_rollup's one grants item becomes exactly its 0.1.109
@@ -200,7 +223,7 @@ import time
 import urllib.parse
 
 import clickhouse_users_expected as expected
-from vendored import require as require_vendored
+from vendored import published_secrets, require as require_vendored
 
 NS = "krateo-system"
 REL = "krateo-observability"
@@ -294,13 +317,32 @@ def hyperdx_pod(kube):
     return pods
 
 
+DEFAULT_PW = [None]  # the password of `default` once the release has CLOSED it (0.1.112: closed unless set otherwise)
+
+
 def ch(kube, sql, fmt="TSVRaw"):  # noqa: D401
-    """SQL through clickhouse-client in the server pod, as `default` (the operator's no_password)."""
-    r = kube.kn("exec", "-i", CH_POD, "-c", "clickhouse-server", "--", "clickhouse-client",
-                "--format", fmt, "--multiquery", input_=sql, check_=False)
-    if r.returncode != 0:
+    """SQL through clickhouse-client in the server pod, as `default`: with no password while the release has it OPEN (the operator's
+    no_password before 0.1.68, the empty hash after), with the password in Secret clickhouse-default-password once it is CLOSED
+    (0.1.112 and later; 127.0.0.1 inside the pod is the one address CLOSED accepts)."""
+    for attempt in (0, 1):
+        if DEFAULT_PW[0]:
+            r = kube.kn("exec", "-i", CH_POD, "-c", "clickhouse-server", "--", "sh", "-c",
+                        'clickhouse-client --user default --password "$0" --format "$1" --multiquery', DEFAULT_PW[0], fmt, input_=sql, check_=False)
+        else:
+            r = kube.kn("exec", "-i", CH_POD, "-c", "clickhouse-server", "--", "clickhouse-client",
+                        "--format", fmt, "--multiquery", input_=sql, check_=False)
+        if r.returncode == 0:
+            return r.stdout
+        if attempt == 0 and not DEFAULT_PW[0] and ("516" in r.stderr or "Authentication failed" in r.stderr or "password is incorrect" in r.stderr):
+            g = kube.kn("get", "secret", "clickhouse-default-password", "-o", "json", check_=False)
+            if g.returncode == 0:
+                DEFAULT_PW[0] = base64.b64decode(json.loads(g.stdout)["data"]["password"]).decode()
+                continue
+        if attempt == 0 and DEFAULT_PW[0] and ("516" in r.stderr or "Authentication failed" in r.stderr):
+            DEFAULT_PW[0] = None  # the Secret's password is not (yet) the server's: the old, OPEN server
+            continue
         raise RuntimeError(r.stderr.strip()[-600:])
-    return r.stdout
+    raise RuntimeError("unreachable")
 
 
 def free_port():
@@ -432,6 +474,38 @@ def user_secret(kube, user):
     if r.returncode != 0:
         return None
     return base64.b64decode(json.loads(r.stdout)["data"]["password"]).decode()
+
+
+def secret_password(kube, name):
+    """The `password` of a Secret, or None."""
+    r = kube.kn("get", "secret", name, "-o", "json", check_=False)
+    if r.returncode != 0:
+        return None
+    return base64.b64decode((json.loads(r.stdout).get("data") or {}).get("password", "")).decode() or None
+
+
+CONNECTIONS_SCRIPT = (
+    'const { MongoClient } = require("mongodb"); const crypto = require("crypto");'
+    "(async () => {"
+    ' const c = new MongoClient(process.env.MONGO_URI, { serverSelectionTimeoutMS: 15000 });'
+    ' try { await c.connect();'
+    '  const docs = await c.db().collection("connections").find({}).toArray();'
+    '  for (const d of docs) console.log("CONN " + d.username + " " + crypto.createHash("sha256").update(d.password || "").digest("hex"));'
+    ' } finally { await c.close().catch(() => {}); }'
+    '})().catch((e) => { console.log("ERR " + (e.codeName || e.name)); process.exit(1); });')
+assert "'" not in CONNECTIONS_SCRIPT
+
+
+def stored_connection_hashes(kube):
+    """{username: [sha256 of the password HyperDX stored in MongoDB for each connection]}: the hash, never the value."""
+    pod = hyperdx_pod(kube)[0]["metadata"]["name"]
+    r = kube.kn("exec", pod, "-c", "app", "--", "sh", "-c", f"cd /app && node -e '{CONNECTIONS_SCRIPT}'", check_=False)
+    if r.returncode != 0:
+        raise RuntimeError(f"connections probe failed: {(r.stdout + r.stderr).strip()[-300:]}")
+    out = {}
+    for m in re.finditer(r"(?m)^CONN (\S+) ([0-9a-f]{64})$", r.stdout):
+        out.setdefault(m.group(1), []).append(m.group(2))
+    return out
 
 
 def login_as(kube, user, password):
@@ -631,12 +705,38 @@ http.server.ThreadingHTTPServer(('0.0.0.0', 4318), H).serve_forever()
 """
 
 
+RECEIVER_IMAGE = "python:3.12-alpine"
+
+
+def preload_images(new_chart):
+    """The receiver's image and the sidecar the NEW chart asks for (clickstack.hyperdx.dashboards.sidecarImage in its values), read from
+    the chart and not written a second time here."""
+    import re
+    text = (pathlib.Path(new_chart) / "values.yaml").read_text()
+    m = re.search(r"^\s+sidecarImage:\s*(\S+)\s*$", text, re.M)
+    return [RECEIVER_IMAGE] + ([m.group(1).strip("\"'")] if m else [])
+
+
+def preload(img):
+    """Pull on the host (three tries) unless already there, then load into the kind node. A failed pull stays a warning: the node pulls
+    on its own, as before; but a pull that worked is never left to the node."""
+    for attempt in range(3):
+        if run("docker", "image", "inspect", img, check_=False).returncode == 0:
+            break
+        run("docker", "pull", img, check_=False, timeout=600)
+        time.sleep(5 * attempt)
+    else:
+        print(f"WARN  could not pull {img} on the host; the node will pull it itself", flush=True)
+        return
+    run("kind", "load", "docker-image", img, "--name", CLUSTER, check_=False, timeout=900)
+
+
 def start_receiver(kube):
     """A stand-in for the node-local collector on hostPort 4318: logs each OTLP POST, answers 200."""
     kube.k("apply", "-f", "-", input_=json.dumps({
         "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "otlp-receiver", "namespace": "default"},
         "spec": {"hostNetwork": True, "containers": [{
-            "name": "r", "image": "python:3.12-alpine", "command": ["python", "-u", "-c", RECEIVER_SCRIPT]}]}}))
+            "name": "r", "image": RECEIVER_IMAGE, "imagePullPolicy": "IfNotPresent", "command": ["python", "-u", "-c", RECEIVER_SCRIPT]}]}}))
     wait("the OTLP receiver listens", lambda: "listening" in kube.k("logs", "otlp-receiver", "-n", "default", check_=False).stdout,
          timeout=300)
 
@@ -1371,6 +1471,119 @@ def _strip_audit_immutability(old, new):
     return problems
 
 
+AEU = {"audit_export_verifier": ("CLICKHOUSE_USER_AUDIT_EXPORT_VERIFIER_SHA256", "clickhouse-audit-export-verifier-credentials", "default"),
+       "audit_export_reader": ("CLICKHOUSE_USER_AUDIT_EXPORT_READER_SHA256", "clickhouse-audit-export-reader-credentials", "audit_readonly")}
+
+
+def _strip_audit_export_users(old, new):
+    """0.1.113 (from any release). ClickHouse gains the users audit_export_verifier (profile default) and audit_export_reader (profile
+    audit_readonly), each with its password variable (Secret clickhouse-audit-export-<verifier|reader>-credentials, key password_sha256_hex),
+    `@from_env`, ONE grants item that is exactly the statement tests/fixtures/clickhouse-users-grants.json holds for it. Nothing else changes (the
+    grants of audit_exporter and backup change too, but those are the audit-immutability and backup-user classes' statements: the fixture).
+    The new variables roll ClickHouse once."""
+    problems = []
+    for user, (env, secret, profile) in AEU.items():
+        for e in (new.get("containerTemplate") or {}).get("env") or []:
+            ref = ((e.get("valueFrom") or {}).get("secretKeyRef") or {})
+            if e.get("name") == env and (ref.get("name"), ref.get("key")) != (secret, "password_sha256_hex"):
+                problems.append(f"{env} reads {ref.get('name')}/{ref.get('key')}, want {secret}/password_sha256_hex")
+        _strip_env(old, new, [env], problems)
+        u = (((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}).get(user)
+        if u is not None and not any(env in p for p in problems):
+            if u.get("password_sha256_hex") != {"@from_env": env} or u.get("profile") != profile:
+                problems.append(f"users.{user} password/profile is {json.dumps({k: u.get(k) for k in ('password_sha256_hex', 'profile')})}, want {profile}")
+            want = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"].get(user)
+            if u.get("grants") != want or not want or len(want) != 1:
+                problems.append(f"users.{user}.grants is {json.dumps(u.get('grants'))[:300]}, want the fixture's one item")
+            if set(u) - {"password_sha256_hex", "profile", "grants"}:
+                problems.append(f"users.{user} has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants'})}")
+        _strip_users(old, new, [user], problems)
+    return problems
+
+
+PP_APP_ENV, PP_APP_SECRET = "CLICKHOUSE_USER_APP_PASSWORD", "clickhouse-app-credentials"
+PP_OTEL_ENV, PP_OTEL_SECRET = "CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD", "otel-clickhouse-credentials"
+PP_DEFAULT_CLOSED = {"@replace": "replace", "password_sha256_hex": {"@from_env": "CLICKHOUSE_USER_DEFAULT_SHA256"}, "networks": {"ip": ["::1", "127.0.0.1"]},
+                     "profile": "default", "quota": "default", "grants": [{"query": "GRANT ALL ON *.*"}]}
+
+
+def _strip_published_passwords(old, new):
+    """0.1.112 (from any release). ClickHouse's users app and otelcollector, upstream's, stop carrying a literal password: each `password` becomes
+    {"@from_env": <variable>} (CLICKHOUSE_USER_APP_PASSWORD from Secret clickhouse-app-credentials, CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD from Secret
+    otel-clickhouse-credentials, both key `password`), and the two variables join containerTemplate.env; nothing else of either user changes. When
+    the old spec has the user `default` it is OPEN and the new one is exactly the CLOSED form (global.clickhouseDefaultUser.closed is true now). The
+    new variables roll ClickHouse once. An old release before 0.1.68 has no `default`: name default-user as well."""
+    problems = []
+    refs = {PP_APP_ENV: (PP_APP_SECRET, "password"), PP_OTEL_ENV: (PP_OTEL_SECRET, "password")}
+    for e in (new.get("containerTemplate") or {}).get("env") or []:
+        if e.get("name") in refs:
+            ref = ((e.get("valueFrom") or {}).get("secretKeyRef") or {})
+            if (ref.get("name"), ref.get("key")) != refs[e["name"]]:
+                problems.append(f"{e['name']} reads {ref.get('name')}/{ref.get('key')}, want {refs[e['name']][0]}/{refs[e['name']][1]}")
+    _strip_env(old, new, list(refs), problems)
+    old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    for user, var in (("app", PP_APP_ENV), ("otelcollector", PP_OTEL_ENV)):
+        o, n = old_users.get(user), new_users.get(user)
+        if o is None or n is None:
+            problems.append(f"user {user} missing (old {o is not None}, new {n is not None})")
+            continue
+        if not isinstance(o.get("password"), str) or not o["password"]:
+            problems.append(f"the old {user}.password is not a literal string ({type(o.get('password')).__name__})")
+        if n.get("password") != {"@from_env": var}:
+            problems.append(f"{user}.password is {json.dumps(n.get('password'))[:80]}, want {{\"@from_env\": \"{var}\"}}")
+        elif not problems:
+            n["password"] = o["password"]
+    if "default" in old_users:
+        if old_users["default"].get("password_sha256_hex") != {"@from_env": DEFAULT_USER_ENV}:
+            problems.append("the old default user is not the OPEN form (hash from the _OPEN variable)")
+        if new_users.get("default") != PP_DEFAULT_CLOSED:
+            problems.append(f"default is {json.dumps(new_users.get('default'))[:300]}, want exactly the CLOSED form")
+        elif not problems:
+            new_users["default"] = old_users["default"]
+    return problems
+
+
+BK_ENV = "CLICKHOUSE_USER_BACKUP_SHA256"
+BK_SECRET = "clickhouse-backup-credentials"
+BK_PROFILE = {"readonly": 0, "max_execution_time": 21600, "max_threads": 4, "max_concurrent_queries_for_user": 8, "max_memory_usage": 2147483648,
+              "constraints": {"max_execution_time": {"max": 21600}, "max_threads": {"max": 4}, "max_concurrent_queries_for_user": {"const": True},
+                              "max_memory_usage": {"max": 2147483648}}}
+
+
+def _strip_backup_user(old, new):
+    """0.1.112 (from any release). ClickHouse gains the user backup, its password variable (Secret clickhouse-backup-credentials, key
+    password_sha256_hex) and its settings profile `backup` (BACKUP_PROFILE: 6 h, 2 GiB, 4 threads, 8 queries); the user is `@from_env`, profile
+    backup, ONE grants item that is exactly the statement tests/fixtures/clickhouse-users-grants.json holds for it. Nothing else changes. The new
+    variable rolls ClickHouse once."""
+    problems = []
+    for e in (new.get("containerTemplate") or {}).get("env") or []:
+        ref = ((e.get("valueFrom") or {}).get("secretKeyRef") or {})
+        if e.get("name") == BK_ENV and (ref.get("name"), ref.get("key")) != (BK_SECRET, "password_sha256_hex"):
+            problems.append(f"{BK_ENV} reads {ref.get('name')}/{ref.get('key')}, want {BK_SECRET}/password_sha256_hex")
+    _strip_env(old, new, [BK_ENV], problems)
+    euc = (new.get("settings") or {}).get("extraUsersConfig") or {}
+    u = (euc.get("users") or {}).get("backup")
+    if u is not None and not any(BK_ENV in p for p in problems):
+        if u.get("password_sha256_hex") != {"@from_env": BK_ENV} or u.get("profile") != "backup":
+            problems.append(f"users.backup password/profile is {json.dumps({k: u.get(k) for k in ('password_sha256_hex', 'profile')})}")
+        want = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"].get("backup")
+        if u.get("grants") != want or not want or len(want) != 1:
+            problems.append(f"users.backup.grants is {json.dumps(u.get('grants'))[:300]}, want the fixture's one item")
+        if set(u) - {"password_sha256_hex", "profile", "grants"}:
+            problems.append(f"users.backup has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants'})}")
+    _strip_users(old, new, ["backup"], problems)
+    old_pr = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("profiles") or {}
+    new_pr = euc.get("profiles") or {}
+    if "backup" in old_pr or "backup" not in new_pr:
+        problems.append("profiles.backup must be absent before and present after")
+    elif new_pr["backup"] != BK_PROFILE:
+        problems.append(f"profiles.backup is {json.dumps(new_pr['backup'])[:300]}, want {json.dumps(BK_PROFILE)[:300]}")
+    if not problems:
+        del new_pr["backup"]
+    return problems
+
+
 MW_ENV = "CLICKHOUSE_USER_MAINTENANCE_SYNC_SHA256"
 MW_SECRET = "clickhouse-maintenance-sync-credentials"
 MW_HYPERDX_SUFFIX = ", SELECT ON default.krateo_maintenance_windows"
@@ -1441,6 +1654,44 @@ def _strip_slo_maintenance_grants(old, new):
         problems.append(f"the old slo_rollup.grants is {json.dumps((old_users.get('slo_rollup') or {}).get('grants'))[:300]}, want one item: {SLO_ROLLUP_OLD}")
     _appended_grants(old, new, "slo_rollup", SLO_ROLLUP_SUFFIX, problems)
     return problems
+
+
+# 0.1.112: analyst reads the two SLO tables. users.d holds ONE grants item per user, so the statement grows at its END; the suffix is
+# stripped from the end of the new statement (not compared with old + suffix), so this change composes with usage-collector, which also
+# appends to analyst's statement: name this one BEFORE it, its suffix is the outermost. A later change that appends to a user's one statement
+# at the end adds its (user, suffix) to a table like this one and a name to CHANGES; it does not touch this function.
+ANALYST_SLO_SUFFIX = ", SELECT ON default.krateo_slo_daily, SELECT ON default.krateo_maintenance_windows"
+ANALYST_SLO_GRANTS = {"analyst": ANALYST_SLO_SUFFIX}
+
+
+def _strip_end_suffix_grants(old, new, suffixes):
+    """For each user in suffixes: both specs have it, each with ONE grants item, the new statement ends with the suffix, the old one does not
+    already hold what the suffix grants, and nothing else of the user changes. The suffix is stripped from the new statement."""
+    problems = []
+    users = lambda x: ((x.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    for user, suffix in suffixes.items():
+        o, n = users(old).get(user), users(new).get(user)
+        if o is None or n is None:
+            problems.append(f"user {user} missing (old {o is not None}, new {n is not None})")
+            continue
+        og, ng = o.get("grants") or [], n.get("grants") or []
+        if len(og) != 1 or len(ng) != 1:
+            problems.append(f"{user} must have one GRANT statement on both sides")
+        elif any(t.strip() in og[0].get("query", "") for t in suffix.split(",") if t.strip()):
+            problems.append(f"the old {user} statement already holds part of {suffix!r}")
+        elif not ng[0].get("query", "").endswith(suffix):
+            problems.append(f"{user}.grants is {json.dumps(ng)[:200]}, want a statement that ends with {suffix!r}")
+        elif {k: v for k, v in o.items() if k != "grants"} != {k: v for k, v in n.items() if k != "grants"}:
+            problems.append(f"{user} differs beyond its grants")
+        else:
+            ng[0]["query"] = ng[0]["query"][:-len(suffix)]
+    return problems
+
+
+def _strip_analyst_slo_grants(old, new):
+    """0.1.112 (from a release with analyst). analyst's ONE grants item gains SELECT on krateo_slo_daily and krateo_maintenance_windows at its
+    end; nothing else of the user changes. No env variable changes, so ClickHouse rolls only because another named change rolls it."""
+    return _strip_end_suffix_grants(old, new, ANALYST_SLO_GRANTS)
 
 
 def _strip_ops_users(old, new):
@@ -1514,6 +1765,10 @@ CHANGES = {
     "audit-immutability": ("clickhouse", _strip_audit_immutability),
     "maintenance-windows": ("clickhouse", _strip_maintenance_windows),
     "slo-maintenance-grants": ("clickhouse", _strip_slo_maintenance_grants),
+    "analyst-slo-grants": ("clickhouse", _strip_analyst_slo_grants),
+    "backup-user": ("clickhouse", _strip_backup_user),
+    "audit-export-users": ("clickhouse", _strip_audit_export_users),
+    "published-passwords": ("clickhouse", _strip_published_passwords),
     "usage-collector": ("clickhouse", _strip_usage_collector),
     "ops-users": ("clickhouse", _strip_ops_users),
     "default-user": ("clickhouse", _strip_default_user),
@@ -1784,6 +2039,66 @@ def self_test():
             mw_users(n)["hyperdx"]["grants"][0]["query"] += MW_HYPERDX_SUFFIX
             if "chart_ddl" in mw_users(n):
                 mw_users(n)["chart_ddl"]["grants"][0]["query"] += MW_DDL_SUFFIX
+        fn(n)
+        return n
+    PP = ["published-passwords"]
+    pp_euc = lambda n: n["settings"]["extraUsersConfig"]
+
+    def with_pp(fn=lambda n: None, base=None, env=True, app=True, otel=True, closed=True):
+        n = copy.deepcopy(base or pp_old)
+        if env:
+            n["containerTemplate"]["env"] += [{"name": PP_APP_ENV, "valueFrom": {"secretKeyRef": {"name": PP_APP_SECRET, "key": "password"}}},
+                                              {"name": PP_OTEL_ENV, "valueFrom": {"secretKeyRef": {"name": PP_OTEL_SECRET, "key": "password"}}}]
+        if app:
+            pp_euc(n)["users"]["app"]["password"] = {"@from_env": PP_APP_ENV}
+        if otel:
+            pp_euc(n)["users"]["otelcollector"]["password"] = {"@from_env": PP_OTEL_ENV}
+        if closed and "default" in pp_euc(n)["users"]:
+            pp_euc(n)["users"]["default"] = copy.deepcopy(PP_DEFAULT_CLOSED)
+        fn(n)
+        return n
+    pp_old = copy.deepcopy(ch47)
+    pp_euc(pp_old)["users"].update({"app": {"password": "AAAA", "profile": "default", "grants": [{"query": "GRANT SHOW ON *.*"}]},
+                                    "otelcollector": {"password": "BBBB", "profile": "default", "grants": [{"query": "GRANT SELECT ON default.*"}]},
+                                    "default": {"@replace": "replace", "password_sha256_hex": {"@from_env": DEFAULT_USER_ENV}, "networks": {"ip": ["::/0", "::/0"]},
+                                                "profile": "default", "quota": "default", "grants": [{"query": "GRANT ALL ON *.* WITH GRANT OPTION"}]}})
+    pp_old_nodefault = copy.deepcopy(pp_old)
+    del pp_euc(pp_old_nodefault)["users"]["default"]
+    BK = ["backup-user"]
+    bk_euc = lambda n: n["settings"]["extraUsersConfig"]
+    bk_grants = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"]["backup"]
+
+    def with_bk(fn=lambda n: None, base=None, env=True, user=True, profile=True):
+        n = copy.deepcopy(base or ch47)
+        if env:
+            n["containerTemplate"]["env"].append({"name": BK_ENV, "valueFrom": {"secretKeyRef": {"name": BK_SECRET, "key": "password_sha256_hex"}}})
+        if user:
+            bk_euc(n)["users"]["backup"] = {"password_sha256_hex": {"@from_env": BK_ENV}, "profile": "backup", "grants": copy.deepcopy(bk_grants)}
+        if profile:
+            bk_euc(n).setdefault("profiles", {})["backup"] = copy.deepcopy(BK_PROFILE)
+        fn(n)
+        return n
+    AEX = ["audit-export-users"]
+    aex_users = lambda n: n["settings"]["extraUsersConfig"]["users"]
+    aex_fx = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"]
+
+    def with_aex(fn=lambda n: None, base=None, env=True, user=True, only=None):
+        n = copy.deepcopy(base or ch47)
+        for who, (e_, s_, p_) in AEU.items():
+            if only and who != only:
+                continue
+            if env:
+                n["containerTemplate"]["env"].append({"name": e_, "valueFrom": {"secretKeyRef": {"name": s_, "key": "password_sha256_hex"}}})
+            if user:
+                aex_users(n)[who] = {"password_sha256_hex": {"@from_env": e_}, "profile": p_, "grants": copy.deepcopy(aex_fx[who])}
+        fn(n)
+        return n
+    ASG = ["analyst-slo-grants"]
+    asg_users = lambda n: n["settings"]["extraUsersConfig"]["users"]
+
+    def with_asg(fn=lambda n: None, base=None):
+        n = copy.deepcopy(base or ch47)
+        asg_users(n)["analyst"]["grants"][0]["query"] += ANALYST_SLO_SUFFIX
         fn(n)
         return n
     SMG = ["slo-maintenance-grants"]
@@ -2067,6 +2382,66 @@ def self_test():
         ("usage-ddl-grant: the old spec has no llm_usage_ddl (with llm-usage-writer)", "clickhouse", ch47, with_ud(), UD, False),
         ("usage-ddl-grant: an unrelated field changed", "clickhouse", ud_old, with_ud(lambda n: n.update({"replicas": 2})), UD, False),
         ("slo-maintenance-grants: beside gateway-writer (the grants alone do not roll ClickHouse)", "clickhouse", smg_old, with_gateway(with_smg()), SMG + GW, True),
+        ("published-passwords: exactly its changes", "clickhouse", pp_old, with_pp(), PP, True),
+        ("published-passwords: from an old spec with no default user", "clickhouse", pp_old_nodefault, with_pp(base=pp_old_nodefault), PP, True),
+        ("published-passwords: beside backup-user", "clickhouse", pp_old, with_bk(base=with_pp()), PP + BK, True),
+        ("published-passwords: changed, not named", "clickhouse", pp_old, with_pp(), [], False),
+        ("published-passwords: named, no change", "clickhouse", pp_old, pp_old, PP, False),
+        ("published-passwords: no env entries", "clickhouse", pp_old, with_pp(env=False), PP, False),
+        ("published-passwords: app still has a literal password", "clickhouse", pp_old, with_pp(app=False), PP, False),
+        ("published-passwords: otelcollector still has a literal password", "clickhouse", pp_old, with_pp(otel=False), PP, False),
+        ("published-passwords: default left OPEN", "clickhouse", pp_old, with_pp(closed=False), PP, False),
+        ("published-passwords: default closed to another address list", "clickhouse", pp_old, with_pp(fn=lambda n: pp_euc(n)["users"]["default"]["networks"].update({"ip": ["::1"]})), PP, False),
+        ("published-passwords: an env entry reads another Secret", "clickhouse", pp_old, with_pp(fn=lambda n: n["containerTemplate"]["env"][-2]["valueFrom"]["secretKeyRef"].update({"name": "clickhouse-chops-credentials"})), PP, False),
+        ("published-passwords: an env entry reads the hash key", "clickhouse", pp_old, with_pp(fn=lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"key": "password_sha256_hex"})), PP, False),
+        ("published-passwords: app's grants widened as well", "clickhouse", pp_old, with_pp(fn=lambda n: pp_euc(n)["users"]["app"]["grants"][0].update({"query": "GRANT ALL ON *.*"})), PP, False),
+        ("published-passwords: otelcollector's profile changed as well", "clickhouse", pp_old, with_pp(fn=lambda n: pp_euc(n)["users"]["otelcollector"].update({"profile": "ingest"})), PP, False),
+        ("published-passwords: another user as well", "clickhouse", pp_old, with_pp(fn=lambda n: pp_euc(n)["users"].update({"evil": {}})), PP, False),
+        ("published-passwords: an unrelated field changed", "clickhouse", pp_old, with_pp(fn=lambda n: n.update({"replicas": 2})), PP, False),
+        ("audit-export-users: exactly its changes", "clickhouse", ch47, with_aex(), AEX, True),
+        ("audit-export-users: beside backup-user", "clickhouse", ch47, with_bk(base=with_aex()), AEX + BK, True),
+        ("audit-export-users: changed, not named", "clickhouse", ch47, with_aex(), [], False),
+        ("audit-export-users: named, no change", "clickhouse", ch47, ch47, AEX, False),
+        ("audit-export-users: only the verifier is added", "clickhouse", ch47, with_aex(only="audit_export_verifier"), AEX, False),
+        ("audit-export-users: the old spec already has them", "clickhouse", with_aex(), with_aex(), AEX, False),
+        ("audit-export-users: no env entries", "clickhouse", ch47, with_aex(env=False), AEX, False),
+        ("audit-export-users: no users", "clickhouse", ch47, with_aex(user=False), AEX, False),
+        ("audit-export-users: the reader's env entry reads another Secret", "clickhouse", ch47, with_aex(fn=lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "clickhouse-backup-credentials"})), AEX, False),
+        ("audit-export-users: the reader also reads krateo_audit", "clickhouse", ch47, with_aex(fn=lambda n: aex_users(n)["audit_export_reader"]["grants"][0].update({"query": aex_fx["audit_export_reader"][0]["query"] + ", SELECT ON default.krateo_audit"})), AEX, False),
+        ("audit-export-users: the reader has a second grants item", "clickhouse", ch47, with_aex(fn=lambda n: aex_users(n)["audit_export_reader"]["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), AEX, False),
+        ("audit-export-users: the verifier may write the export table", "clickhouse", ch47, with_aex(fn=lambda n: aex_users(n)["audit_export_verifier"]["grants"][0].update({"query": aex_fx["audit_export_verifier"][0]["query"] + ", INSERT ON default.krateo_audit_export"})), AEX, False),
+        ("audit-export-users: the verifier has ALTER", "clickhouse", ch47, with_aex(fn=lambda n: aex_users(n)["audit_export_verifier"]["grants"][0].update({"query": aex_fx["audit_export_verifier"][0]["query"] + ", ALTER ON default.krateo_audit_export_verify"})), AEX, False),
+        ("audit-export-users: the reader has another profile", "clickhouse", ch47, with_aex(fn=lambda n: aex_users(n)["audit_export_reader"].update({"profile": "default"})), AEX, False),
+        ("audit-export-users: an inline hash instead of @from_env", "clickhouse", ch47, with_aex(fn=lambda n: aex_users(n)["audit_export_verifier"].update({"password_sha256_hex": "abc"})), AEX, False),
+        ("audit-export-users: another user as well", "clickhouse", ch47, with_aex(fn=lambda n: aex_users(n).update({"evil": {}})), AEX, False),
+        ("audit-export-users: an unrelated field changed", "clickhouse", ch47, with_aex(fn=lambda n: n.update({"replicas": 2})), AEX, False),
+        ("backup-user: exactly its changes", "clickhouse", ch47, with_bk(), BK, True),
+        ("backup-user: beside gateway-writer", "clickhouse", ch47, with_gateway(with_bk()), BK + GW, True),
+        ("backup-user: changed, not named", "clickhouse", ch47, with_bk(), [], False),
+        ("backup-user: named, no change", "clickhouse", ch47, ch47, BK, False),
+        ("backup-user: the old spec already has it", "clickhouse", with_bk(), with_bk(), BK, False),
+        ("backup-user: no env entry", "clickhouse", ch47, with_bk(env=False), BK, False),
+        ("backup-user: no user", "clickhouse", ch47, with_bk(user=False), BK, False),
+        ("backup-user: no profile", "clickhouse", ch47, with_bk(profile=False), BK, False),
+        ("backup-user: the env entry reads another Secret", "clickhouse", ch47, with_bk(fn=lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "clickhouse-chops-credentials"})), BK, False),
+        ("backup-user: an inline hash instead of @from_env", "clickhouse", ch47, with_bk(fn=lambda n: bk_euc(n)["users"]["backup"].update({"password_sha256_hex": "abc"})), BK, False),
+        ("backup-user: a broader statement (INSERT)", "clickhouse", ch47, with_bk(fn=lambda n: bk_euc(n)["users"]["backup"]["grants"][0].update({"query": bk_grants[0]["query"] + ", INSERT ON default.otel_logs"})), BK, False),
+        ("backup-user: a second grants item", "clickhouse", ch47, with_bk(fn=lambda n: bk_euc(n)["users"]["backup"]["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), BK, False),
+        ("backup-user: another profile", "clickhouse", ch47, with_bk(fn=lambda n: bk_euc(n)["users"]["backup"].update({"profile": "default"})), BK, False),
+        ("backup-user: the profile has no time limit", "clickhouse", ch47, with_bk(fn=lambda n: bk_euc(n)["profiles"]["backup"].update({"max_execution_time": 0})), BK, False),
+        ("backup-user: another user as well", "clickhouse", ch47, with_bk(fn=lambda n: bk_euc(n)["users"].update({"evil": {}})), BK, False),
+        ("backup-user: an unrelated field changed", "clickhouse", ch47, with_bk(fn=lambda n: n.update({"replicas": 2})), BK, False),
+        ("analyst-slo-grants: beside gateway-writer (the grants alone do not roll ClickHouse)", "clickhouse", ch47, with_gateway(with_asg()), ASG + GW, True),
+        ("analyst-slo-grants: named before usage-collector's own suffix (from 0.1.45)", "clickhouse", ch45_old, with_asg(base=ch45_new(ops=False)), ASG + UC, True),
+        ("analyst-slo-grants: changed, not named", "clickhouse", ch47, with_asg(), [], False),
+        ("analyst-slo-grants: named, no change", "clickhouse", ch47, ch47, ASG, False),
+        ("analyst-slo-grants: the old spec already has them", "clickhouse", with_asg(), with_asg(), ASG, False),
+        ("analyst-slo-grants: only one of the two tables", "clickhouse", ch47, with_asg(lambda n: asg_users(n)["analyst"]["grants"][0].update({"query": asg_users(n)["analyst"]["grants"][0]["query"].replace(", SELECT ON default.krateo_maintenance_windows", "")})), ASG, False),
+        ("analyst-slo-grants: also INSERT", "clickhouse", ch47, with_asg(lambda n: asg_users(n)["analyst"]["grants"][0].update({"query": asg_users(n)["analyst"]["grants"][0]["query"] + ", INSERT ON default.krateo_slo_daily"})), ASG, False),
+        ("analyst-slo-grants: a second grants item", "clickhouse", ch47, with_asg(lambda n: asg_users(n)["analyst"]["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), ASG, False),
+        ("analyst-slo-grants: analyst changed beyond its grants", "clickhouse", ch47, with_asg(lambda n: asg_users(n)["analyst"].update({"profile": "other"})), ASG, False),
+        ("analyst-slo-grants: another user widened as well", "clickhouse", ch47, with_asg(lambda n: asg_users(n)["snowplow_reader"]["grants"][0].update({"query": asg_users(n)["snowplow_reader"]["grants"][0]["query"] + ", SELECT ON default.krateo_slo_daily"})), ASG, False),
+        ("analyst-slo-grants: the old spec has no analyst", "clickhouse", ch_old, with_asg(base=ch47), ASG, False),
         ("slo-maintenance-grants: changed, not named", "clickhouse", smg_old, with_smg(), [], False),
         ("slo-maintenance-grants: named, no change", "clickhouse", smg_old, smg_old, SMG, False),
         ("slo-maintenance-grants: the old spec already has them", "clickhouse", with_smg(), with_smg(), SMG, False),
@@ -2298,8 +2673,10 @@ def main():
             kube.helm("upgrade", "--install", op, str(root / "charts" / op), "-n", NS, "--wait", "--timeout", "10m")
         for c in (old, new):
             require_vendored(str(c))
-        run("docker", "pull", "python:3.12-alpine", check_=False, timeout=600)
-        run("kind", "load", "docker-image", "python:3.12-alpine", "--name", CLUSTER, check_=False, timeout=900)
+        # Images the pods use that are not the operators', loaded into the node the same way, so no pod depends on an anonymous pull from
+        # inside the cluster (those have been flaky): the stand-in OTLP receiver's, and the dashboard watcher sidecar's, read from the new chart.
+        for img in preload_images(new):
+            preload(img)
         start_receiver(kube)
 
         step(f"install the old chart ({old})")
@@ -2331,6 +2708,7 @@ def main():
                  "SELECT now64(9) - toIntervalSecond(number), 'audit', 'event ' || toString(number) FROM numbers(1000)")
         before = ch_snapshot(kube)
         pw_before = {u: user_secret(kube, u) for u in before["users"]}
+        otel_pw_before = secret_password(kube, "otel-clickhouse-credentials")
         if "usage-collector" in a.expect_change:  # an old chart before 0.1.47: no cmp database, no usage_collector user
             check(before["cmp"] == "" and "usage_collector" not in before["users"],
                   f"before: no database cmp and no user usage_collector, as before 0.1.47 ({before['cmp'] or 'no cmp'})")
@@ -2541,7 +2919,12 @@ def main():
               "app container: MONGO_URI from secretKeyRef mongodb-hyperdx-credentials/uri")
         refs = sorted({e["valueFrom"]["secretKeyRef"]["name"] for c in p["spec"]["containers"] + p["spec"]["initContainers"]
                        for e in c.get("env", []) if "secretKeyRef" in e.get("valueFrom", {})})
-        check(refs == ["mongodb-hyperdx-credentials"], f"the pod's only secretKeyRef is mongodb-hyperdx-credentials ({refs})")
+        # 0.1.112 adds hyperdx-clickhouse-connections (DEFAULT_CONNECTIONS and the init container that rewrites the stored connection).
+        check(refs == ["hyperdx-clickhouse-connections", "mongodb-hyperdx-credentials"],
+              f"the pod's only secretKeyRefs are mongodb-hyperdx-credentials and hyperdx-clickhouse-connections ({refs})")
+        check(env.get("DEFAULT_CONNECTIONS", {}).get("valueFrom") == {"secretKeyRef": {"name": "hyperdx-clickhouse-connections", "key": "connections.json"}}
+              and not any("password" in (e.get("value") or "").lower() for e in p["spec"]["containers"][0].get("env", [])),
+              "app container: DEFAULT_CONNECTIONS from secretKeyRef hyperdx-clickhouse-connections/connections.json, and no literal password in the pod's env")
         cm = cm_after = kube.json("get", "configmap", "clickstack-config")["data"]
         check(not cm.get("MONGO_URI"), "clickstack-config still has no MONGO_URI value (absent, or empty from 0.1.54)")
 
@@ -2621,11 +3004,19 @@ def main():
         for u in want_users:
             got = after["grants"].get(u, "").splitlines()
             if u in want_grants:
+                if u == "default":
+                    # The fixture holds the OPEN grant; 0.1.112 closes it by default (no WITH GRANT OPTION).
+                    want_grants = {**want_grants, u: [l.replace(" WITH GRANT OPTION", "") for l in want_grants[u]]}
                 ok = sorted(got) == sorted(want_grants[u])
                 check(ok, f"SHOW GRANTS FOR {u}: equals the checkout's fixture ({len(want_grants[u])} lines)"
                       + ("" if ok else f" (got {got}, want {want_grants[u]})"))
             elif u == "default" or u in OPERATOR_USERS:
                 # Not declared by the chart (the built-in, and the operator's own): they must not have moved.
+                if u == "default" and "published-passwords" in a.expect_change and "default" in before["users"]:
+                    # 0.1.112 CLOSES it: the grant loses WITH GRANT OPTION, nothing else.
+                    want_d = "\n".join(l.replace(" WITH GRANT OPTION", "") for l in before["grants"][u].splitlines())
+                    check(after["grants"][u] == want_d, "SHOW GRANTS FOR default: the same without WITH GRANT OPTION (CLOSED, 0.1.112)")
+                    continue
                 check(u in before["grants"] and after["grants"][u] == before["grants"][u],
                       f"SHOW GRANTS FOR {u}: unchanged (the chart declares no grants for it)")
             else:
@@ -2644,6 +3035,43 @@ def main():
             exp_pw = user_secret(kube, "audit_exporter")
             check(bool(exp_pw) and login_as(kube, "audit_exporter", exp_pw),
                   "audit_exporter: logs in with the password in Secret clickhouse-audit-exporter-credentials")
+        if "audit-export-users" in a.expect_change:
+            for who, (_e, secret, _p) in AEU.items():
+                pw_ = user_secret(kube, who)
+                check(bool(pw_) and login_as(kube, who, pw_), f"{who}: logs in with the password in Secret {secret}")
+        if "published-passwords" in a.expect_change:
+            pub = {k: v for k, v in published_secrets(root / "charts/krateo-observability").items() if k != "HYPERDX_API_KEY"}
+            words = sorted(set(pub.values()))
+            app_pw, otel_pw = secret_password(kube, "clickhouse-app-credentials"), secret_password(kube, "otel-clickhouse-credentials")
+            for who, pw in (("app", app_pw), ("otelcollector", otel_pw)):
+                check(bool(pw) and len(pw) == 32 and pw not in words, f"{who}: the Secret holds a generated password, not a published one")
+                check(bool(pw) and login_as(kube, who, pw), f"{who}: logs in with the password in its Secret")
+                bad = [k for k, w in sorted(pub.items()) if login_as(kube, who, w)]
+                check(not bad, f"{who}: every published default is refused" + ("" if not bad else f" (ACCEPTED: {bad})"))
+            if otel_pw_before in words:
+                check(otel_pw != otel_pw_before, "otel-clickhouse-credentials: the published password it held before the upgrade was ROTATED")
+            else:
+                check(otel_pw == otel_pw_before, "otel-clickhouse-credentials: a password that was not published is kept")
+            r = kube.kn("exec", CH_POD, "-c", "clickhouse-server", "--", "sh", "-c",
+                        'clickhouse-client --user default --password "$0" -q "SELECT 1"', "", check_=False)
+            check(r.returncode != 0, "default: the empty password is refused (CLOSED)")
+            r = kube.kn("exec", CH_POD, "-c", "clickhouse-server", "--", "sh", "-c", 'clickhouse-client --user default -q "SELECT 1"', check_=False)
+            check(r.returncode != 0, "default: no password is refused (CLOSED)")
+            # HyperDX's stored connection holds the new `app` password (rewritten by its init container; HyperDX created the connection
+            # with the published one before the upgrade). POST /api/v2/charts/series below queries through it.
+            conns = stored_connection_hashes(kube)
+            want_h = hashlib.sha256((app_pw or "").encode()).hexdigest()
+            check(bool(conns.get("app")) and set(conns["app"]) == {want_h}, f"HyperDX's stored connection(s) as app hold the new password ({len(conns.get('app', []))} found)")
+        if "backup-user" in a.expect_change:
+            bk_pw = user_secret(kube, "backup")
+            check(bool(bk_pw) and login_as(kube, "backup", bk_pw), "backup: logs in with the password in Secret clickhouse-backup-credentials")
+            r = kube.kn("exec", CH_POD, "-c", "clickhouse-server", "--", "sh", "-c",
+                        'clickhouse-client --user backup --password="$0" -q "SELECT getSetting(\'max_execution_time\'), (SELECT count() FROM system.backups) >= 0, '
+                        'hasColumnInTable(\'system\', \'backups\', \'status\') FORMAT TSV"', bk_pw or "", check_=False)
+            check(r.returncode == 0 and r.stdout.split() == ["21600", "1", "1"], "backup: profile backup applies (max_execution_time 21600) and system.backups is readable")
+            r = kube.kn("exec", CH_POD, "-c", "clickhouse-server", "--", "sh", "-c",
+                        'clickhouse-client --user backup --password="$0" -q "SELECT count() FROM default.otel_logs"', bk_pw or "", check_=False)
+            check(r.returncode != 0, "backup: cannot read otel_logs")
         # The schema Job's outcome, read from the server: the showback database and its table, and the views the sources allow.
         check(ch(kube, "SELECT count() FROM system.tables WHERE (database, name) IN (('showback', 'usage_records'), ('cmp', 'health_records'))").strip() == "2",
               "showback.usage_records and cmp.health_records exist (made by the schema Job)")

@@ -1,0 +1,448 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "krateo-store-backup.fullname" . }}-scripts
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-store-backup.labels" . | nindent 4 }}
+data:
+  lib.sh: |
+    # Shared by the three stages of a run. Never `set -x`, and never put a key into an argument: the object-store
+    # keys reach a command only through the environment, and reach ClickHouse only on the client's standard input.
+    W=${WORK:-/work}
+    now_epoch() { date -u +%s; }
+    iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
+    log() { echo "$*" >&2; }
+
+    # The key prefix of this set, without a trailing slash: [<prefix>/]<set>.
+    set_prefix() { if [ -n "${S3_PREFIX:-}" ]; then printf '%s/%s' "$S3_PREFIX" "$SET_NAME"; else printf '%s' "$SET_NAME"; fi; }
+
+    # The URL ClickHouse is given for a key. Path style: <endpoint>/<bucket>/<key>; else <scheme>://<bucket>.<host>/<key>.
+    s3_url() {
+      if [ "$S3_PATH_STYLE" = "true" ]; then printf '%s/%s/%s' "$S3_ENDPOINT" "$S3_BUCKET" "$1"
+      else printf '%s://%s.%s/%s' "${S3_ENDPOINT%%://*}" "$S3_BUCKET" "${S3_ENDPOINT#*://}" "$1"; fi
+    }
+
+    # Backup and chain ids sort in time order: 20261221T030000Z-1a2b3c4d.
+    new_id() { printf '%s-%s' "$(date -u +%Y%m%dT%H%M%SZ)" "$(od -An -N 4 -tx1 /dev/urandom | tr -d ' \n')"; }
+    id_epoch() { local t=${1%%-*}; date -u -d "${t:0:4}-${t:4:2}-${t:6:2} ${t:9:2}:${t:11:2}:${t:13:2}" +%s; }
+
+    # Shell-safe values only (reason words, ids, numbers) go into the .env files the stages source.
+    put() { printf '%s=%s\n' "$1" "$2" >> "$3"; }
+
+    init_aws() {
+      mkdir -p "$W/aws"
+      export AWS_CONFIG_FILE="$W/aws/config" AWS_SHARED_CREDENTIALS_FILE=/dev/null
+      export AWS_EC2_METADATA_DISABLED=true AWS_PAGER=
+      # Stores other than the original reject the default integrity checksums of a recent CLI.
+      export AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+      if [ "$S3_PATH_STYLE" = "true" ]; then printf '[default]\ns3 =\n    addressing_style = path\n' > "$AWS_CONFIG_FILE"
+      else printf '[default]\ns3 =\n    addressing_style = virtual\n' > "$AWS_CONFIG_FILE"; fi
+      if [ -n "${S3_REGION:-}" ]; then export AWS_DEFAULT_REGION="$S3_REGION"; fi
+    }
+    AWS() { aws --endpoint-url "$S3_ENDPOINT" "$@"; }
+
+    # How the CLI says the store answered with a refusal, or that a key is not there: always "An error occurred (<code>) when calling ...",
+    # whether from s3api ("(AccessDenied)"), s3 cp ("fatal error: An error occurred (404) ..."), or s3 rm ("delete failed: ... (AccessDenied)").
+    # Only that form counts: the text around it holds object keys and ids, which may contain 403 or 404 anywhere.
+    STORE_REFUSED='An error occurred \((AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|Forbidden|403)\)'
+    STORE_ABSENT='An error occurred \((NoSuchKey|NoSuchBucket|404)\)'
+
+    # AWSR: AWS with up to three attempts and growing pauses, for the reads of the plan and the write of metadata.json: a store hiccup
+    # must not throw away a backup that took hours. Never retried: a refusal (AccessDenied and the like) and a key that is not there, which
+    # are final answers. Every failed attempt is logged with its error, and counted in $W/store_retries (the run line's store_retries).
+    # Standard output comes through only from the attempt that succeeded; standard error of the last attempt stays in $W/aws.err.
+    AWSR() {
+      local i=1 rc pause="${STORE_RETRY_PAUSE:-2}"
+      while :; do
+        AWS "$@" >"$W/awsr.out" 2>"$W/aws.err"; rc=$?
+        if [ "$rc" -eq 0 ]; then cat "$W/awsr.out"; return 0; fi
+        if [ "$i" -ge 3 ] || grep -Eq "$STORE_REFUSED|$STORE_ABSENT" "$W/aws.err" 2>/dev/null; then return "$rc"; fi
+        log "store: attempt $i of 3 failed (exit $rc): $(head -c 300 "$W/aws.err" | tr '\n' ' '); trying again in ${pause}s"
+        echo x >> "$W/store_retries"
+        sleep "$pause"; pause=$((pause * 3)); i=$((i + 1))
+      done
+    }
+
+    # list_dirs <prefix ending in /> -> the names one level below it, sorted. Returns 1 when the store does not answer.
+    list_dirs() {
+      local out
+      out=$(AWSR s3api list-objects-v2 --bucket "$S3_BUCKET" --prefix "$1" --delimiter / --output json --query 'CommonPrefixes[].Prefix') || return 1
+      printf '%s\n' "$out" | jq -r '.[]? | rtrimstr("/") | split("/") | last' | sort
+    }
+    # have_key <key> -> 0 present, 1 absent, 2 the store did not answer.
+    have_key() {
+      local n
+      n=$(AWSR s3api list-objects-v2 --bucket "$S3_BUCKET" --prefix "$1" --max-keys 1 --query 'length(Contents || `[]`)' --output text) || return 2
+      [ "$n" -ge 1 ] 2>/dev/null && return 0
+      return 1
+    }
+    get_key() { AWSR s3 cp "s3://$S3_BUCKET/$1" -; }
+    # store_reason: why the last store call failed, as a closed word.
+    store_reason() {
+      if grep -Eq "$STORE_REFUSED" "$W/aws.err" 2>/dev/null; then echo store_credentials; else echo store_unreachable; fi
+    }
+
+  plan.sh: |
+    # The plan stage (the AWS CLI image). Reads the store and decides: a full backup, or an incremental against the latest FULL.
+    # It never exits non-zero: a failure is written for the finalize stage, which logs it and fails the Job.
+    set -u
+    . /scripts/lib.sh
+    init_aws
+    : > "$W/plan.env"
+    start=$(now_epoch); put START_EPOCH "$start" "$W/plan.env"
+    stage_fail() { put STAGE_FAIL "$1" "$W/plan.env"; cp "$W/aws.err" "$W/detail.txt" 2>/dev/null; exit 0; }
+
+    SETP=$(set_prefix)
+    chains=$(list_dirs "$SETP/") || stage_fail "$(store_reason)"
+
+    # The newest chain whose FULL has its metadata.json: only that proves the full completed.
+    latest=""
+    for c in $(printf '%s\n' "$chains" | sort -r); do
+      have_key "$SETP/$c/$c/metadata.json"; r=$?
+      if [ "$r" -eq 2 ]; then stage_fail "$(store_reason)"; fi
+      if [ "$r" -eq 0 ]; then latest=$c; break; fi
+    done
+
+    id=$(new_id)
+    kind=full; chain=$id; base=""
+    if [ "$MODE" = "incremental" ] && [ -n "$latest" ]; then
+      meta=$(get_key "$SETP/$latest/$latest/metadata.json") || stage_fail "$(store_reason)"
+      fe=$(printf '%s' "$meta" | jq -r '.end_time // empty')
+      bver=$(printf '%s' "$meta" | jq -r '.clickhouse_version // empty')
+      if [ -n "$fe" ]; then
+        age=$(( start - $(date -u -d "$fe" +%s) ))
+        if [ "$age" -lt "$FULL_EVERY_SECONDS" ]; then kind=incremental; chain=$latest; base=$latest; fi
+      fi
+    fi
+    put BASE_VERSION "${bver:-}" "$W/plan.env"
+    put KIND "$kind" "$W/plan.env"; put CHAIN "$chain" "$W/plan.env"; put BACKUP_ID "$id" "$W/plan.env"; put BASE_ID "$base" "$W/plan.env"
+    echo "plan: $kind backup $id in chain $chain${base:+ on base $base}" >&2
+
+  backup.sh: |
+    # The backup stage (the ClickHouse image). Counts the set's tables, runs BACKUP, waits for system.backups to say BACKUP_CREATED,
+    # counts again. It never exits non-zero (finalize does), and it never lets a key reach an argument: the client reads
+    # the user and password from CLICKHOUSE_USER and CLICKHOUSE_PASSWORD, and the BACKUP statement, which holds the
+    # object-store keys, goes in on standard input.
+    set -u
+    . /scripts/lib.sh
+    . "$W/plan.env"
+    : > "$W/result.env"
+    if [ -n "${STAGE_FAIL:-}" ]; then exit 0; fi
+    fail() { put RESULT failed "$W/result.env"; put REASON "$1" "$W/result.env"; [ -n "${2:-}" ] && printf '%s\n' "$2" > "$W/detail.txt"; exit 0; }
+    # A ClickHouse refusal with a reason of its own: the user's limit on concurrent queries (code 202) is not a failed backup.
+    # fail_ch <reason when it is another error> <what ClickHouse said>
+    fail_ch() {
+      case "$2" in
+        *TOO_MANY_SIMULTANEOUS_QUERIES*|*"Code: 202"*) fail query_limit "the ClickHouse user is at its limit of concurrent queries (max_concurrent_queries_for_user), probably other sets running at the same time: $2" ;;
+      esac
+      fail "$1" "$2"
+    }
+    # One server for the whole stage. The host name may be a headless service that answers with every replica, while
+    # system.backups is per server: a backup submitted to one and polled on another would look like it vanished.
+    HOST=$CH_HOST
+    ip=$(getent ahostsv4 "$CH_HOST" 2>/dev/null | awk 'NR==1 {print $1}')
+    if [ -n "$ip" ]; then HOST=$ip; fi
+    log "backup: using ClickHouse server $HOST for the whole run"
+    CHQ() { clickhouse-client --host "$HOST" --port "$CH_PORT" --history_file=/dev/null "$@"; }
+
+    ver=$(CHQ -q "SELECT version()" 2>"$W/ch.err") || fail_ch clickhouse_unreachable "$(cat "$W/ch.err")"
+    put CH_VERSION "$ver" "$W/result.env"
+    # The server may have been upgraded since the full backup this one would build on. That mix is not tested: start a new chain.
+    if [ "$KIND" = "incremental" ] && [ -n "${BASE_VERSION:-}" ] && [ "$BASE_VERSION" != "$ver" ]; then
+      log "backup: the server is $ver and the base backup was taken by $BASE_VERSION: a new full backup instead of an incremental"
+      KIND=full; CHAIN=$BACKUP_ID; BASE_ID=""
+      put KIND full "$W/result.env"; put CHAIN "$BACKUP_ID" "$W/result.env"; put BASE_ID "" "$W/result.env"
+    fi
+
+    # The set: whole databases and single tables, in one statement.
+    items=""; dblist=""; tblist=""
+    IFS=, read -r -a dbs <<< "${DATABASES:-}"; IFS=, read -r -a tbs <<< "${TABLES:-}"
+    IFS=, read -r -a exs <<< "${EXCEPT_TABLES:-}"; exlist=""
+    # A database with an EXCEPT TABLES list goes LAST: the list is comma-separated, and a table named after it would be read as one more table to leave out.
+    for d in "${dbs[@]}"; do [ -n "$d" ] || continue; dblist="$dblist,'$d'"; done
+    for t in "${tbs[@]}"; do [ -n "$t" ] || continue; items="$items, TABLE \`${t%%.*}\`.\`${t#*.}\`"; tblist="$tblist,'$t'"; done
+    for d in "${dbs[@]}"; do
+      [ -n "$d" ] || continue
+      exc=""; for x in "${exs[@]}"; do [ "${x%%.*}" = "$d" ] && exc="$exc, \`${x%%.*}\`.\`${x#*.}\`"; done
+      [ -z "$exc" ] && items="$items, DATABASE \`$d\`"
+    done
+    for d in "${dbs[@]}"; do
+      [ -n "$d" ] || continue
+      exc=""; for x in "${exs[@]}"; do [ "${x%%.*}" = "$d" ] && exc="$exc, \`${x%%.*}\`.\`${x#*.}\`"; done
+      [ -n "$exc" ] && items="$items, DATABASE \`$d\` EXCEPT TABLES ${exc#, }"
+    done
+    for x in "${exs[@]}"; do [ -n "$x" ] && exlist="$exlist,'$x'"; done; exlist=${exlist#,}
+    items=${items#, }; dblist=${dblist#,}; tblist=${tblist#,}
+
+    # The tables whose rows are counted: MergeTree and Log families of the set, not an inner table of a view.
+    # (Views, dictionaries and the like have no rows of their own; a `TO` table is counted as itself.)
+    cond="0"
+    [ -n "$dblist" ] && cond="database IN ($dblist)"
+    [ -n "$tblist" ] && cond="$cond OR concat(database, '.', name) IN ($tblist)"
+    [ -n "$exlist" ] && cond="($cond) AND concat(database, '.', name) NOT IN ($exlist)"
+    # A definition that carries a credential is written into the backup's metadata as it is: ClickHouse shows it as [HIDDEN] in system.tables
+    # and not in the backup (a dictionary's PASSWORD, measured). Such a set is refused, naming the objects; exceptTables is the only way past.
+    CHQ -q "SELECT concat(database, '.', name) FROM system.tables WHERE ($cond) AND position(create_table_query, '[HIDDEN]') > 0 ORDER BY 1 FORMAT TSV" > "$W/hidden.txt" 2>"$W/ch.err" || fail_ch clickhouse_unreachable "$(cat "$W/ch.err")"
+    if [ -s "$W/hidden.txt" ]; then
+      fail secret_in_definition "the definition of $(tr '\n' ' ' < "$W/hidden.txt")carries a credential that the backup would store in clear: name it in exceptTables for this set, or move the credential out of the definition"
+    fi
+    # A table-level row TTL is the clause `TTL <expr>` in engine_full (a column TTL does not drop rows).
+    CHQ -q "SELECT concat(database, '.', name), engine, toUInt8(position(engine_full, ' TTL ') > 0) FROM system.tables WHERE ($cond) AND (engine LIKE '%MergeTree' OR engine LIKE '%Log') AND NOT startsWith(name, '.inner') ORDER BY 1 FORMAT TSV" > "$W/tables.txt" 2>"$W/ch.err" || fail_ch clickhouse_unreachable "$(cat "$W/ch.err")"
+
+    # Counts BEFORE and AFTER the backup. A backup is not one instant (each table is snapshotted when the backup reaches it, and a
+    # table still being written keeps changing), so no single count can be compared with a restore. Three things the plain
+    # count() cannot promise, and what is recorded for them:
+    #  * an engine that merges rows away (Replacing, Summing, Aggregating, Collapsing, VersionedCollapsing, and their Replicated and
+    #    Shared forms) holds a different number of rows after a later merge, on the source and on a restored copy: count() FINAL
+    #    is the number a merge cannot change. It is bounded (FINAL_MAX_ROWS) and every count runs with its own time and memory
+    #    limit, so it can never hurt the server;
+    #  * a table with a row TTL loses rows when a TTL merge runs;
+    #  * a count that fails does not fail the backup: it is recorded as null with the reason.
+    # Optionally (DAY_COLUMNS, table=column pairs) the count FINAL of the UTC day before the last complete one is recorded too.
+    MERGING='^(Replicated|Shared)?(Replacing|Summing|Aggregating|Collapsing|VersionedCollapsing)MergeTree$'
+    # The day BEFORE the last complete UTC day: rows can still arrive for yesterday, much less for the day before it.
+    DAY=$(date -u -d "2 days ago" +%Y-%m-%d); DAY_END=$(date -u -d "1 day ago" +%Y-%m-%d)
+    put DAY "$DAY" "$W/result.env"
+    cnt() { CHQ --max_execution_time="${COUNT_MAX_SECONDS:-120}" --max_memory_usage="${COUNT_MAX_MEMORY:-1000000000}" -q "$1" 2>"$W/ch.err"; }
+    errtxt() { head -c 160 "$W/ch.err" | tr '\t\n' '  '; }
+    count_all() {
+      local f=$1 t eng ttl q plain final dayc why col pair
+      : > "$f"
+      while IFS=$'\t' read -r t eng ttl; do
+        [ -n "$t" ] || continue
+        q="\`${t%%.*}\`.\`${t#*.}\`"
+        why=""; final="-"; dayc="-"
+        plain=$(cnt "SELECT count() FROM $q") || { plain="-"; why="count failed: $(errtxt)"; }
+        if [[ $eng =~ $MERGING ]]; then
+          if grep -qxF "$t" "$W/final.skip" 2>/dev/null; then why="count FINAL skipped: more than ${FINAL_MAX_ROWS} rows (finalCountMaxRows)"
+          elif [ "${FINAL_MAX_ROWS:-0}" -le 0 ]; then why="count FINAL disabled (finalCountMaxRows 0)"
+          elif [ "$plain" != "-" ] && [ "$plain" -gt "${FINAL_MAX_ROWS:-0}" ] 2>/dev/null; then why="count FINAL skipped: $plain rows is more than ${FINAL_MAX_ROWS} (finalCountMaxRows)"; echo "$t" >> "$W/final.skip"
+          else final=$(cnt "SELECT count() FROM $q FINAL") || { final="-"; why="count FINAL failed: $(errtxt)"; }
+          fi
+        fi
+        col=""
+        IFS=, read -r -a pairs <<< "${DAY_COLUMNS:-}"
+        for pair in "${pairs[@]}"; do [ "${pair%%=*}" = "$t" ] && col=${pair#*=}; done
+        if [ -n "$col" ]; then
+          fin=""; [[ $eng =~ $MERGING ]] && fin=" FINAL"
+          dayc=$(cnt "SELECT count() FROM $q$fin WHERE \`$col\` >= toDateTime('$DAY 00:00:00', 'UTC') AND \`$col\` < toDateTime('$DAY_END 00:00:00', 'UTC')") || { dayc="-"; why="$why; count of day $DAY failed: $(errtxt)"; }
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\n' "$t" "$plain" "$final" "$dayc" "$why" >> "$f"
+      done < "$W/tables.txt"
+    }
+    : > "$W/final.skip"
+    count_all "$W/rows.before"
+
+    esc() { local s=${1//\\/\\\\}; printf '%s' "${s//\'/\\\'}"; }
+    AK=$(esc "$AWS_ACCESS_KEY_ID"); SK=$(esc "$AWS_SECRET_ACCESS_KEY")
+    SETP=$(set_prefix)
+    url=$(s3_url "$SETP/$CHAIN/$BACKUP_ID")
+    base_clause=""
+    if [ -n "$BASE_ID" ]; then base_clause=", base_backup = S3('$(s3_url "$SETP/$BASE_ID/$BASE_ID")', '$AK', '$SK')"; fi
+    started=$(now_epoch); put BACKUP_START_EPOCH "$started" "$W/result.env"
+    # The statement is written to the client's stdin by shell builtins only.
+    CHQ --query_id "$BACKUP_ID" >"$W/submit.out" 2>"$W/ch.err" <<EOF || fail_ch backup_failed "$(cat "$W/ch.err")"
+    BACKUP $items TO S3('$url', '$AK', '$SK') SETTINGS id = '$BACKUP_ID'$base_clause, async = 1
+    EOF
+
+    # The only thing that makes a backup good is system.backups saying BACKUP_CREATED.
+    gone=0; status=""
+    while :; do
+      status=$(CHQ -q "SELECT status FROM system.backups WHERE id = '$BACKUP_ID'" 2>"$W/ch.err") || status="?"
+      case "$status" in
+        CREATING_BACKUP|"?") [ "$status" = "?" ] && gone=$((gone+1)) || gone=0 ;;
+        "") gone=$((gone+1)) ;;
+        *) break ;;
+      esac
+      if [ "$gone" -ge 6 ]; then fail backup_failed "the backup $BACKUP_ID is not in system.backups any more (the server restarted?)"; fi
+      if [ $(( $(now_epoch) - started )) -ge "${BACKUP_TIMEOUT_SECONDS:-0}" ] && [ "${BACKUP_TIMEOUT_SECONDS:-0}" -gt 0 ]; then
+        # The S3 client of the server retries a store it cannot reach or trust for a very long time, so a backup can stay in
+        # CREATING_BACKUP for hours. Cancel it on the server, see what system.backups says, and fail with a word of its own.
+        CHQ -q "KILL QUERY WHERE query_id = '$BACKUP_ID' ASYNC" >/dev/null 2>&1 || true
+        for _ in 1 2 3 4 5 6; do
+          st=$(CHQ -q "SELECT status FROM system.backups WHERE id = '$BACKUP_ID'" 2>/dev/null) || st="?"
+          [ "$st" = "CREATING_BACKUP" ] || break
+          sleep 5
+        done
+        put CANCEL_STATUS "${st:-?}" "$W/result.env"
+        fail backup_timeout "the backup $BACKUP_ID did not finish in ${BACKUP_TIMEOUT_SECONDS} s; after the cancel system.backups says: ${st:-?}"
+      fi
+      sleep "${POLL_SECONDS:-10}"
+    done
+    ended=$(now_epoch)
+    if [ "$status" != "BACKUP_CREATED" ]; then
+      err=$(CHQ -q "SELECT error FROM system.backups WHERE id = '$BACKUP_ID'" 2>/dev/null)
+      # The user's profile may carry its own max_execution_time, which stops an async backup too (code 159): say so, not "failed".
+      case "$err" in
+        *TIMEOUT_EXCEEDED*|*"Code: 159"*) fail backup_timeout "the ClickHouse user's profile (max_execution_time) stopped the backup: status $status: $err" ;;
+      esac
+      fail_ch backup_failed "status $status: $err"
+    fi
+    bytes=$(CHQ -q "SELECT total_size FROM system.backups WHERE id = '$BACKUP_ID'" 2>/dev/null) || bytes=0
+    count_all "$W/rows.after"
+    # table, engine, row ttl, plain before and after, final before and after, day count before and after, why a count is missing
+    paste "$W/tables.txt" "$W/rows.before" "$W/rows.after" | awk -F'\t' 'BEGIN {OFS="\t"} {w = ($8 != "") ? $8 : $13; print $1, $2, $3, $5, $10, $6, $11, $7, $12, w}' > "$W/rows.tsv"
+    # printf, not print: mawk prints a sum above 2^31 as 2.14748e+09
+    rows=$(awk -F'\t' '{s+=$2} END {printf "%.0f\n", s}' "$W/rows.after")
+    put RESULT success "$W/result.env"; put BYTES "${bytes:-0}" "$W/result.env"; put ROWS "$rows" "$W/result.env"
+    put BACKUP_END_EPOCH "$ended" "$W/result.env"
+
+  finalize.sh: |
+    # The finalize stage (the AWS CLI image). On success: writes metadata.json beside the backup (only now is the backup a base
+    # for the next one), then prunes whole expired chains. On failure: removes what the failed backup left, so it never
+    # looks like one. Logs the run's one JSON line and exits non-zero unless the run succeeded.
+    set -u
+    . /scripts/lib.sh
+    init_aws
+    . "$W/plan.env"
+    START_EPOCH=${START_EPOCH:-$(now_epoch)}
+    if [ -f "$W/result.env" ]; then . "$W/result.env"; fi
+    RESULT=${RESULT:-failed}; REASON=${REASON:-}
+    if [ -n "${STAGE_FAIL:-}" ]; then RESULT=failed; REASON=$STAGE_FAIL; fi
+    if [ "$RESULT" = "failed" ] && [ -z "$REASON" ]; then REASON=backup_failed; fi
+    SETP=$(set_prefix)
+
+    # delete_tree <prefix> <error file> <data|meta|all> -> 0 when nothing of that kind is listed under the prefix any more, else 1.
+    # One `aws s3 rm --recursive` process (it deletes key by key with a plain DeleteObject, as every S3-compatible store has it:
+    # no DeleteObjects, no checksum header, never a version id, never a governance bypass). The CLI exits 255 on some
+    # client-side errors and 1 on a refused delete, so its exit status decides nothing: the listing afterwards does, and a
+    # leftover that is not a refusal is retried. On a versioned bucket the key stops being listed (a delete marker was
+    # written) while its version stays: delete_report says so.
+    delete_tree() {
+      local p=$1 err=$2 mode=$3 try
+      : > "$err"
+      for try in 1 2 3; do
+        case "$mode" in
+          data) AWS s3 rm "s3://$S3_BUCKET/$p" --recursive --exclude '*/metadata.json' >/dev/null 2>>"$err" ;;
+          meta) AWS s3 rm "s3://$S3_BUCKET/$p" --recursive --exclude '*' --include '*/metadata.json' >/dev/null 2>>"$err" ;;
+          *)    AWS s3 rm "s3://$S3_BUCKET/$p" --recursive >/dev/null 2>>"$err" ;;
+        esac
+        list_keys "$p" > "$W/left.keys" || return 1
+        case "$mode" in
+          data) grep -v '/metadata\.json$' "$W/left.keys" > "$W/left.sel" || true ;;
+          meta) grep '/metadata\.json$' "$W/left.keys" > "$W/left.sel" || true ;;
+          *)    cp "$W/left.keys" "$W/left.sel" ;;
+        esac
+        [ -s "$W/left.sel" ] || return 0
+        if grep -Eq "$STORE_REFUSED" "$err"; then return 1; fi
+      done
+      return 1
+    }
+    # delete_report <prefix> -> what is still stored under the prefix as a version after the deletes: a bucket with versioning
+    # (and every Object Lock bucket) answers a delete with a delete marker, and the version, with its space, stays until a lifecycle
+    # rule expires noncurrent versions. Needs s3:ListBucketVersions; without it the answer is "unknown". Prints one word-pair line.
+    delete_report() {
+      local n
+      n=$(AWS s3api list-object-versions --bucket "$S3_BUCKET" --prefix "$1" --output json --query 'length(Versions[?IsLatest==`false`] || `[]`)' 2>/dev/null) || { echo "versions_kept=unknown"; return 0; }
+      echo "versions_kept=$n"
+    }
+    # list_keys <prefix> -> every key under it, one per line; 1 when the store did not answer.
+    list_keys() {
+      local out
+      out=$(AWS s3api list-objects-v2 --bucket "$S3_BUCKET" --prefix "$1" --output json --query 'Contents[].Key' 2>"$W/aws.err") || return 1
+      printf '%s\n' "$out" | jq -r '.[]?'
+    }
+
+    if [ "$RESULT" = "success" ]; then
+      # Fresh files: whatever an earlier step left in them must not end up in this step's detail.
+      : > "$W/jq.err"; : > "$W/aws.err"; rm -f "$W/metadata.json"
+      tables=$(jq -Rn --arg day "${DAY:-}" '
+        def n($x): if $x == "-" or $x == "" then null else ($x | tonumber) end;
+        [inputs | split("\t") | . as $f
+         | ($f[1] | test("^(Replicated|Shared)?(Replacing|Summing|Aggregating|Collapsing|VersionedCollapsing)MergeTree$")) as $merging
+         | ($f[2] == "1") as $ttl | n($f[3]) as $pb | n($f[4]) as $pa | n($f[5]) as $fb | n($f[6]) as $fa | n($f[7]) as $db | n($f[8]) as $da
+         | {key: $f[0], value: ({
+             engine: $f[1], row_ttl: $ttl, merges_rows: $merging,
+             rows_before: $pb, rows_after: $pa,
+             exact: (if $pb == null or $pa == null then null else ($pb == $pa and ($merging | not) and ($ttl | not)) end),
+             rows_final_before: (if $merging then $fb else null end), rows_final_after: (if $merging then $fa else null end),
+             final_exact: (if $merging and $fb != null and $fa != null then ($fb == $fa and ($ttl | not)) else null end),
+             note: (if ($f[9] // "") == "" then null else $f[9] end)
+           } + (if $db != null or $da != null then {day: $day, rows_day_before: $db, rows_day_after: $da, day_comparable: (if $db != null and $da != null then ($db == $da) else null end)} else {} end))}] | from_entries' < "$W/rows.tsv" 2>"$W/jq.err") || tables=""
+      [ -n "$tables" ] && \
+        jq -n --arg set "$SET_NAME" --arg chain "$CHAIN" --arg id "$BACKUP_ID" --arg kind "$KIND" --arg base "$BASE_ID" \
+        --arg st "$(iso "$BACKUP_START_EPOCH")" --arg en "$(iso "$BACKUP_END_EPOCH")" --arg ver "$CH_VERSION" \
+        --argjson bytes "${BYTES:-0}" --argjson rows "${ROWS:-0}" --argjson tables "$tables" \
+        '{set: $set, chain: $chain, id: $id, kind: $kind, base: (if $base == "" then null else $base end),
+          start_time: $st, end_time: $en, clickhouse_version: $ver, size_bytes: $bytes, rows: $rows,
+          count_semantics: {
+            rows_before_after: "count() of the table just before and just after the backup; null when the count failed (see note).",
+            exact: "true only when rows_before equals rows_after AND the engine never merges rows away AND the table has no row TTL: a restore (with merges stopped) then holds exactly rows_after. false: compare as below. null: a count is missing.",
+            bracket: "when exact is false and the table is not a merging engine and has no row TTL, a restore holds a number from rows_before to rows_after inclusive if the table only grew or only shrank during the backup.",
+            merges_rows: "the engine merges rows away (Replacing, Summing, Aggregating, Collapsing, VersionedCollapsing, and their Replicated and Shared forms): plain counts of the source or of a restore can change when a merge runs, so compare rows_final_before and rows_final_after (count() FINAL) instead.",
+            final_exact: "true when the two FINAL counts are equal and the table has no row TTL: a restore must then have exactly rows_final_after rows with FINAL. false: it was written during the backup, compare the FINAL count of the restore with the bracket from rows_final_before to rows_final_after.",
+            row_ttl: "the table has a row TTL: a TTL merge can delete rows at any time, on the source and on a restore; no count is exact. Stop TTL merges (SYSTEM STOP TTL MERGES) on the throwaway server, or compare only rows that cannot expire.",
+            rows_final: "null for an engine where FINAL means nothing, or when the count was skipped or failed (note says which). It is skipped above finalCountMaxRows rows.",
+            day: "optional, set by dayColumns (a time column of the table): the UTC day before the last complete one (rows can still arrive for yesterday), with count() (FINAL for a merging engine) of the rows of that day before and after the backup. day_comparable is true when the two are equal; false means rows arrived during this backup, so the day count is not comparable for this run (never a failure).",
+          },
+          tables: $tables}' > "$W/metadata.json" 2>>"$W/jq.err" && \
+        AWSR s3api put-object --bucket "$S3_BUCKET" --key "$SETP/$CHAIN/$BACKUP_ID/metadata.json" --body "$W/metadata.json" --content-type application/json >/dev/null \
+        || { RESULT=failed; REASON=metadata_failed
+             # Say which step failed and what that program said (the two files were emptied above, so nothing here is from an earlier step).
+             if [ -z "$tables" ]; then { echo "building the table list for metadata.json failed (jq):"; cat "$W/jq.err"; } > "$W/detail.txt"
+             elif [ ! -s "$W/metadata.json" ]; then { echo "building metadata.json failed (jq):"; cat "$W/jq.err"; } > "$W/detail.txt"
+             else { echo "writing metadata.json to the store failed:"; cat "$W/aws.err"; } > "$W/detail.txt"; fi; }
+    fi
+
+    if [ "$RESULT" = "failed" ] && [ -n "${BACKUP_ID:-}" ] && [ -z "${STAGE_FAIL:-}" ]; then
+      # What a failed backup left. Not a base: no metadata.json, so plan.sh never picks it. A refused delete (a locked bucket) is logged and does not matter.
+      list_keys "$SETP/$CHAIN/$BACKUP_ID/" > "$W/partial.keys" || : > "$W/partial.keys"
+      if [ -s "$W/partial.keys" ]; then
+        delete_tree "$SETP/$CHAIN/$BACKUP_ID/" "$W/delete.err" all || log "cleanup: some of the failed backup's objects were not deleted (a bucket lock or a missing permission)"
+      fi
+    fi
+
+    # Pruning: whole chains, oldest first, only when the chain's NEWEST backup is older than the retention, and never
+    # the newest complete chain. A refused delete is logged and the run still succeeds.
+    prune() {
+      local now cutoff chains newest="" c m end members t_epoch
+      now=$(now_epoch); cutoff=$(( now - RETENTION_DAYS * 86400 ))
+      chains=$(list_dirs "$SETP/") || { log "prune: the store did not answer, nothing pruned"; return 0; }
+      for c in $(printf '%s\n' "$chains" | sort -r); do
+        have_key "$SETP/$c/$c/metadata.json"; r=$?
+        if [ "$r" -eq 2 ]; then log "prune: the store did not answer, nothing pruned"; return 0; fi
+        if [ "$r" -eq 0 ]; then newest=$c; break; fi
+      done
+      [ -n "$newest" ] || return 0
+      for c in $(printf '%s\n' "$chains" | sort); do
+        [ "$c" = "$newest" ] && break
+        members=$(list_dirs "$SETP/$c/") || { log "prune: listing chain $c failed"; return 0; }
+        end=""
+        for m in $(printf '%s\n' "$members" | sort -r); do
+          have_key "$SETP/$c/$m/metadata.json"; r=$?
+          if [ "$r" -eq 2 ]; then log "prune: the store did not answer, nothing pruned"; return 0; fi
+          if [ "$r" -eq 0 ]; then
+            e=$(get_key "$SETP/$c/$m/metadata.json" | jq -r '.end_time // empty') || e=""
+            [ -n "$e" ] && end=$(date -u -d "$e" +%s)
+            break
+          fi
+        done
+        if [ -z "$end" ]; then
+          # No backup of this chain completed: leftovers of a failed full, expired after two days.
+          t_epoch=$(id_epoch "$c" 2>/dev/null) || t_epoch=$now
+          [ "$t_epoch" -lt $(( now - 172800 )) ] || break
+        elif [ "$end" -ge "$cutoff" ]; then
+          break
+        fi
+        list_keys "$SETP/$c/" > "$W/chain.keys" || { log "prune: listing chain $c failed"; return 0; }
+        if delete_tree "$SETP/$c/" "$W/delete.err" data; then
+          if delete_tree "$SETP/$c/" "$W/delete.err" meta; then
+            log "prune: chain $c: $(wc -l < "$W/chain.keys" | tr -d ' ') objects no longer listed; $(delete_report "$SETP/$c/") (a kept version is a delete marker over a locked or versioned object: the space is freed when the store's lifecycle rule expires noncurrent versions)"
+          else log "prune: chain $c: a delete was refused, left as it is"; fi
+        else
+          log "prune: chain $c: a delete was refused ($(head -c 200 "$W/delete.err" | tr '\n' ' ')), left as it is, will retry"
+        fi
+      done
+      return 0
+    }
+    if [ "$RESULT" = "success" ]; then prune; fi
+
+    end=$(now_epoch)
+    if [ "$RESULT" = "failed" ] && [ -s "$W/detail.txt" ]; then log "failed ($REASON): $(head -c 1000 "$W/detail.txt" | tr '\n' ' ')"; fi
+    jq -nc --arg set "$SET_NAME" --arg result "$RESULT" --arg reason "$([ "$RESULT" = success ] && echo '' || echo "$REASON")" \
+      --arg kind "${KIND:-}" --arg id "${BACKUP_ID:-}" --argjson rows "$([ "$RESULT" = success ] && echo "${ROWS:-0}" || echo 0)" \
+      --argjson bytes "$([ "$RESULT" = success ] && echo "${BYTES:-0}" || echo 0)" --argjson d "$(( end - START_EPOCH ))" \
+      --argjson retries "$({ cat "$W/store_retries" 2>/dev/null || true; } | wc -l | tr -d ' ')" \
+      '{event: "krateo.backup.run", set: $set, result: $result, reason: $reason, kind: $kind, backup_id: $id, rows: $rows, bytes: $bytes, duration_seconds: $d, store_retries: $retries}'
+    [ "$RESULT" = "success" ]

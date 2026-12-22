@@ -8,6 +8,24 @@
 #
 # It is a separate workflow on purpose. lint.yaml is the org-wide canonical chart-repo lint,
 # identical across every krateo-* chart repo.
+#
+# It also holds the jobs of charts/krateo-store-backup (the ClickHouse backups to an S3-compatible store). They are
+# jobs here and not another workflow because release-candidate.yaml may call at most 50 workflows (GitHub's limit) and a
+# new workflow file would take it to the edge: check-release-candidate-coverage.py counts them. Each job runs one
+# test of that chart, against ClickHouse and MinIO in docker, in about a minute or two:
+#   store-backup-unit      helm unittest: the render, the refusals, the schema
+#   store-backup-flow      full, incremental, a table written during a backup, restore into a scratch and an empty database
+#   store-backup-failures  every failure, nothing a failed run leaves is ever a base, the grants element by element
+#   store-backup-prune     whole-chain pruning, a refused delete
+#   store-backup-buckets   a plain, a versioned and an Object Lock bucket with the minimal writer policy
+#   store-backup-counts    metadata.json counts for Replacing, Aggregating and TTL tables, the FINAL bound, a restore with merges stopped
+#   store-backup-stage     the backup time limit against an unreachable store, one server behind a name that answers with two
+#   store-backup-replicated  a DatabaseReplicated database: backup, incremental, restore into a standalone server with a read-only store key
+#   store-backup-secrets   no secret in any log, argument, query log or object, with a positive control per sink
+#   store-backup-restore-fresh  the whole cluster is gone: the backup restored into a freshly installed platform, with the real seal and verify scripts
+#   store-backup-retry     the store retry (visible, bounded, never on a refusal) and totals above 2^31
+#   store-backup-profile   the platform's backup-user profile (6 h limit, 2 GiB, 4 threads), two sets at once, and a profile timeout
+#   store-backup-alerts    both Alerts' where, run in ClickHouse, including a set that never succeeded
 
 name: check-audit-verify
 
@@ -15,13 +33,15 @@ on:
   pull_request:
     paths:
       - "charts/krateo-audit-worm/**"
-      # Its users' grants are tested as the jobs' own logins.
+      - "charts/krateo-store-backup/**"
+      # Its users' grants are tested as the jobs' own logins; the backup tests run the server image it pins.
       - "charts/krateo-observability/values.yaml"
       - ".github/workflows/check-audit-verify.yaml"
   push:
     branches: [main]
     paths:
       - "charts/krateo-audit-worm/**"
+      - "charts/krateo-store-backup/**"
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -54,6 +74,18 @@ jobs:
       # Both Alerts carry a severity in the CRD's enum.
       - name: helm unittest
         run: helm unittest charts/krateo-audit-worm
+      # The daily export (0.1.16): what needs no store. shellcheck on the scripts as they are in files/, the typed closed schema, the render with
+      # its credentials apart, and the auditors' script on good days and on tampered ones.
+      - name: shellcheck the export scripts and the auditors' script
+        run: |
+          shellcheck -s sh charts/krateo-audit-worm/files/export-lib.sh charts/krateo-audit-worm/files/export-produce.sh charts/krateo-audit-worm/files/export-verify.sh
+          shellcheck -s bash charts/krateo-audit-worm/files/export-ship.sh charts/krateo-audit-worm/files/audit-verify-day.sh charts/krateo-audit-worm/tests/export-auditor.sh
+      - name: The schema is closed and typed
+        run: python3 charts/krateo-audit-worm/tests/schema-typed.py
+      - name: The export renders only when asked, and with its credentials apart
+        run: python3 charts/krateo-audit-worm/tests/export-render.py
+      - name: The auditors' script on good days and on tampered ones
+        run: charts/krateo-audit-worm/tests/export-auditor.sh
       - name: Run the verifier through each kind of damage
         run: charts/krateo-audit-worm/tests/verify-docker.sh
       # The first window starts at '1970-01-01 00:00:00' in the server's own time zone.
@@ -64,3 +96,303 @@ jobs:
       # Both scripts as the users they log in as, against the server version krateo-observability pins.
       - name: Run both scripts as audit_sealer and audit_verifier
         run: python3 charts/krateo-audit-worm/tests/users-docker.py
+
+  # The export, end to end: the chart's own two containers against a real ClickHouse and a real S3 server (MinIO), one scenario a job.
+  # Every retention is ONE day on a throwaway store; no real bucket is ever touched. The mutant jobs run a scenario twice, with the script
+  # as it is (must pass) and with one guard cut out (must fail): the test for that guard is proven to cover it.
+  export:
+    name: export (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: boundaries, args: "--only boundaries"}
+          - {name: boundaries-non-utc, args: "--only boundaries --tz Europe/Rome"}
+          - {name: blocked, args: "--only blocked,chaintamper"}
+          - {name: resume, args: "--only resume"}
+          - {name: concurrent, args: "--only concurrent"}
+          - {name: storedown, args: "--only storedown"}
+          - {name: differs, args: "--only differs"}
+          - {name: lock, args: "--only lock"}
+          - {name: locklater, args: "--only locklater"}
+          - {name: restricted, args: "--only restricted,denied"}
+          - {name: verifier, args: "--only verifier"}
+          - {name: squat, args: "--only squat"}
+          - {name: ignored, args: "--only ignored"}
+          - {name: future, args: "--only future,helperbound"}
+          - {name: restore, args: "--only restore,ceiling"}
+          - {name: nolock, args: "--only nolock,rangeguard"}
+          - {name: versions, args: "--only versions"}
+          - {name: lifecycle, args: "--only lifecycle"}
+          - {name: secrets, args: "--only secrets"}
+          - {name: large, args: "--only large"}
+          - {name: mutant-chain, args: "--mutant chain"}
+          - {name: mutant-overwrite, args: "--mutant overwrite"}
+          - {name: mutant-retain, args: "--mutant retain"}
+          - {name: mutant-final412, args: "--mutant final412"}
+          - {name: mutant-future-producer, args: "--mutant future-producer"}
+          - {name: mutant-future-helper, args: "--mutant future-helper"}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Run the export scenario
+        run: python3 -u charts/krateo-audit-worm/tests/export-flow.py ${{ matrix.args }}
+
+  store-backup-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install helm-unittest
+        uses: ./.github/actions/install-helm-unittest
+      - name: helm unittest
+        run: helm unittest charts/krateo-store-backup
+      - name: No open object in the schema (the installer's CRD prunes what is not declared)
+        run: python3 charts/krateo-store-backup/tests/schema-typed.py
+      - name: ClickHouse and the AWS CLI address the same object (pathStyle false)
+        run: python3 charts/krateo-store-backup/tests/pathstyle-render.py
+
+  store-backup-flow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Backup, incremental, restore
+        run: python3 charts/krateo-store-backup/tests/backup-flow-docker.py
+
+  store-backup-failures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Every failure, and the grants
+        run: python3 charts/krateo-store-backup/tests/backup-failures-docker.py
+
+  store-backup-replicated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Replicated database, restore into a standalone server
+        run: python3 charts/krateo-store-backup/tests/backup-replicated-docker.py
+
+  store-backup-buckets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Three bucket types, minimal writer policy
+        run: python3 charts/krateo-store-backup/tests/backup-buckets-docker.py
+
+  store-backup-stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Time limit and one server
+        run: python3 charts/krateo-store-backup/tests/backup-stage-docker.py
+
+  store-backup-counts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Counts for merging engines
+        run: python3 charts/krateo-store-backup/tests/backup-counts-docker.py
+
+  store-backup-prune:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Pruning whole chains, and a refused delete
+        run: python3 charts/krateo-store-backup/tests/backup-prune-docker.py
+
+  store-backup-secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: No secret in any log, argument, query log, system table or object
+        run: python3 charts/krateo-store-backup/tests/backup-secrets-docker.py
+
+  store-backup-alerts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Both Alerts, including a set that never succeeded
+        run: python3 charts/krateo-store-backup/tests/backup-alerts-docker.py
+
+  store-backup-profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Two sets at once under the backup profile, and its time limit
+        run: python3 charts/krateo-store-backup/tests/backup-profile-docker.py
+
+  store-backup-retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: The store retry, and totals above 2^31
+        run: python3 charts/krateo-store-backup/tests/backup-retry-docker.py
+
+  store-backup-restore-fresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: The backup restored into a freshly installed platform (seal chain, TTL, first backup)
+        run: python3 charts/krateo-store-backup/tests/backup-restore-fresh-docker.py

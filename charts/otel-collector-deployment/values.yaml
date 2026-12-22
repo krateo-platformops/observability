@@ -136,6 +136,8 @@ opentelemetry-collector:
   enableConfigChecksumAnnotation: false
   podAnnotations:
     checksum/config: '{{ include "otel-collector-deployment.configMap" . | sha256sum }}'
+    # A fingerprint of the ClickHouse login's Secret (templates/_credential-fingerprint.tpl): the pods roll when the password changes.
+    checksum/clickhouse-credentials: '{{ include "otel-collector-deployment.credentialFingerprint" . }}'
 
   # PORTS AND RECEIVERS ARE KEPT TOGETHER. Upstream opens a container port and a Service port for
   # each of its default receivers (otlp 4317/4318, jaeger 6831/14250/14268, zipkin 9411), and this
@@ -365,6 +367,14 @@ opentelemetry-collector:
             statements:
               - 'replace_pattern(body.string, "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>")'
               - 'replace_all_patterns(attributes, "value", "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>")'
+              # Credentials inside URLs (0.3.33), the statements of otel-collector-daemonset 0.1.57 (its values.yaml explains them): an event message or an object's
+              # status quotes the URL a client called, userinfo and credential-named query parameters included. Not retroactive.
+              - 'replace_pattern(body.string, "(://)[^/?#\\s\\x22\\x27<>]+@", "$$1<REDACTED>@")'
+              - 'replace_pattern(body.string, "(\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature|code_verifier|SAMLResponse|assertion|client_assertion|code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where IsMatch(body.string, "\\?") or IsMatch(body.string, "&") or IsMatch(body.string, ";") or IsMatch(body.string, "\\\\u0026")'
+              - 'replace_all_patterns(attributes, "value", "(://)[^/?#\\s\\x22\\x27<>]+@", "$$1<REDACTED>@")'
+              - 'replace_all_patterns(attributes, "value", "(^|\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature|code_verifier|SAMLResponse|assertion|client_assertion))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
+              - 'replace_all_patterns(attributes, "value", "(\\?|&|;|\\\\u0026)((?i:code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
+              - 'replace_pattern(attributes["url.query"], "(^)((?i:code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where attributes["url.query"] != nil'
       batch:
         send_batch_size: 10000
         timeout: 5s
@@ -426,6 +436,14 @@ opentelemetry-collector:
               - 'keep_keys(body["status"], ["observedGeneration", "conditions"])'
               - 'replace_pattern(body.string, "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>")'
               - 'replace_all_patterns(attributes, "value", "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>")'
+              # Credentials inside URLs (0.3.33), the statements of otel-collector-daemonset 0.1.57 (its values.yaml explains them): an event message or an object's
+              # status quotes the URL a client called, userinfo and credential-named query parameters included. Not retroactive.
+              - 'replace_pattern(body.string, "(://)[^/?#\\s\\x22\\x27<>]+@", "$$1<REDACTED>@")'
+              - 'replace_pattern(body.string, "(\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature|code_verifier|SAMLResponse|assertion|client_assertion|code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where IsMatch(body.string, "\\?") or IsMatch(body.string, "&") or IsMatch(body.string, ";") or IsMatch(body.string, "\\\\u0026")'
+              - 'replace_all_patterns(attributes, "value", "(://)[^/?#\\s\\x22\\x27<>]+@", "$$1<REDACTED>@")'
+              - 'replace_all_patterns(attributes, "value", "(^|\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature|code_verifier|SAMLResponse|assertion|client_assertion))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
+              - 'replace_all_patterns(attributes, "value", "(\\?|&|;|\\\\u0026)((?i:code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
+              - 'replace_pattern(attributes["url.query"], "(^)((?i:code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where attributes["url.query"] != nil'
       compositionresolver:
         cache_ttl: 5m
         negative_cache_ttl: 30s

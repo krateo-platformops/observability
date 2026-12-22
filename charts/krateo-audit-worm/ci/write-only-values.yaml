@@ -1,0 +1,25 @@
+alerts:
+  enabled: true
+export:
+  enabled: true
+  mode: writeOnly
+  s3:
+    endpoint: https://s3.example.com
+    bucket: example-bucket
+    prefix: audit
+  credentials:
+    existingSecret:
+      name: audit-export-writer-keys
+  verify:
+    enabled: true
+    credentials:
+      existingSecret:
+        name: audit-export-reader-keys
+  networkPolicy:
+    clickhousePeers:
+      - podSelector:
+          matchLabels:
+            app.kubernetes.io/name: clickhouse
+    egress:
+      - cidr: 203.0.113.0/24
+        ports: [443]

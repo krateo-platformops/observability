@@ -68,7 +68,7 @@ import yaml
 
 CLUSTER = "tship-" + uuid.uuid4().hex[:6]
 OCI = "oci://ghcr.io/krateo-platformops/charts"
-SHIPPER_VERSION, OBS_VERSION, VCLUSTER_VERSION = "0.1.55", "0.1.63", "0.36.0"
+SHIPPER_VERSION, OBS_VERSION, VCLUSTER_VERSION = "0.1.57", "0.1.63", "0.36.0"
 # SHIPPER_VERSION is the newest published otel-collector-daemonset; tests/tenant-shipper-pin.py fails a pull request that leaves it behind.
 # The shipper chart: the published OCI artifact, or (SHIPPER_CHART=<dir>) this checkout's, which is what a pull request
 # that changes the chart runs against.
@@ -304,6 +304,26 @@ spec:
 """
 
 
+# A pod INSIDE the child that sets the syncer's name annotations to another pod's names: the syncer fills those only when they are empty, so
+# they reach the host pod as written; the shipper must not read them (it reads object-name and object-namespace, which the syncer always overwrites).
+FORGER = """
+apiVersion: v1
+kind: Pod
+metadata:
+  name: forger
+  namespace: {vns}
+  annotations:
+    vcluster.loft.sh/name: {pod}
+    vcluster.loft.sh/namespace: {vns}
+spec:
+  containers:
+    - name: w
+      image: {BUSY}
+      imagePullPolicy: IfNotPresent
+      command: [sh, -c, 'i=0; while true; do i=$((i+1)); echo "{{\\"tag\\":\\"FORGE\\",\\"n\\":$i}}"; sleep 0.2; done']
+"""
+
+
 def host_logger(ns, name, tag, annotations=None):
     ann = "".join(f"\n    {k}: {v}" for k, v in (annotations or {}).items())
     return f"""
@@ -406,7 +426,7 @@ def sec_isolation_names_sentinel_insert_only():
         check(n > 20, f"1. CONTROL the {tag} pod in {ns} writes ({n} lines so far), so its absence below is the shipper's")
     check(ta.get("A", 0) > 300 and tb.get("B", 0) > 300, f"1. CONTROL each table holds its own tenant (A:{ta.get('A', 0)} rows in A, B:{tb.get('B', 0)} in B)")
     # Lines with no tag are the child's own system pods (CoreDNS): legitimate, and listed by namespace below.
-    check(set(ta) - {""} == {"A"}, f"1. child A's otel_logs holds no line of tenant B, the decoy or the host-only pod ({sorted(ta)})")
+    check(set(ta) - {""} == {"A", "FORGE"}, f"1. child A's otel_logs holds no line of tenant B, the decoy or the host-only pod; its own forger pod writes tag FORGE ({sorted(ta)})")
     check(set(tb) - {""} == {"B"}, f"1. child B's otel_logs holds no line of tenant A, the decoy or the host-only pod ({sorted(tb)})")
     for c in (a, b):
         rc, out, err = chq(c, "SELECT arrayStringConcat(arraySort(groupUniqArray(ResourceAttributes['k8s.namespace.name'])), ',') FROM default.otel_logs FORMAT TSV")
@@ -416,8 +436,8 @@ def sec_isolation_names_sentinel_insert_only():
     for c in (a, b):
         hp = jget("get", "pod", host_pod_of(c), ns=c["ns"])
         ann = hp["metadata"].get("annotations", {})
-        check(ann.get("vcluster.loft.sh/name") == c["pod"] and ann.get("vcluster.loft.sh/namespace") == c["vns"],
-              f"2. the syncer annotated the host pod {host_pod_of(c)} with the virtual names ({ {k: v for k, v in ann.items() if k.startswith('vcluster.loft.sh/')} })")
+        check(ann.get("vcluster.loft.sh/object-name") == c["pod"] and ann.get("vcluster.loft.sh/object-namespace") == c["vns"],
+              f"2. the syncer annotated the host pod {host_pod_of(c)} with the virtual names, object-name and object-namespace ({ {k: v for k, v in ann.items() if k.startswith('vcluster.loft.sh/')} })")
         keys = {k for k in ann if k.startswith("vcluster.loft.sh/token")}
         info(f"{c['name']}: token annotations on the host pod with useSecretsForSATokens: {sorted(keys)}")
     # 2. names and the allowlist.
@@ -431,6 +451,20 @@ def sec_isolation_names_sentinel_insert_only():
         check(keys and keys <= ALLOWED, f"2. {c['name']}: resource keys inside the allowlist, no node name, pod uid or file path ({sorted(keys)})")
         rc, out, err = chq(c, "SELECT arrayStringConcat(arraySort(groupUniqArrayArray(mapKeys(LogAttributes))), ',') FROM default.otel_logs FORMAT TSV")
         check(set(out.split(",")) <= {"log.iostream", "logtag"}, f"2. {c['name']}: log attributes are the container parser's own ({out})")
+    # 2b. a forged name inside the child: the pod `forger` carries vcluster.loft.sh/name=logger and vcluster.loft.sh/namespace on its own spec.
+    wait(lambda: tags(a).get("FORGE", 0) > 20, "child A's forger pod to be shipped", 240, 5)
+    fh = jget("get", "pod", f"forger-x-{a['vns']}-x-{a['name']}", ns=a["ns"])["metadata"].get("annotations", {})
+    info(f"the forger's host annotations: { {k: v for k, v in fh.items() if k.startswith('vcluster.loft.sh/')} }")
+    check(fh.get("vcluster.loft.sh/name") == a["pod"], "2b. CONTROL the forged vcluster.loft.sh/name=logger really reached the host pod (the old reading would have trusted it)")
+    check(fh.get("vcluster.loft.sh/object-name") == "forger" and fh.get("vcluster.loft.sh/object-namespace") == a["vns"],
+          "2b. the object-name and object-namespace annotations of the forger are its real names (always overwritten)")
+    rc, out, err = chq(a, "SELECT DISTINCT ResourceAttributes['k8s.pod.name'], ResourceAttributes['k8s.namespace.name'] FROM default.otel_logs WHERE JSONExtractString(Body, 'tag') = 'FORGE' FORMAT TSV")
+    # The published artifact is only held to this from 0.1.58 (the release that reads object-name / object-namespace); the checkout always.
+    fixed = bool(SHIPPER_CHART) or tuple(int(x) for x in SHIPPER_VERSION.split(".")) >= (0, 1, 58)
+    if fixed:
+        check(out == f"forger\t{a['vns']}", f"2b. the forger's lines are stored under its own name, not the forged one ({out!r})")
+    else:
+        check(out == f"logger\t{a['vns']}", f"2b. KNOWN GAP of the published {SHIPPER_VERSION}: its lines are stored under the forged name ({out!r}); the checkout and 0.1.58 must not")
     # 3. the sentinel on a REAL host pod, then lines written after it.
     sentinel = "SENT" + secrets.token_hex(10)
     for c in (a, b):
@@ -674,6 +708,8 @@ def main():
         for c in (a, b):
             kcc(c, "create", "ns", c["vns"])
             kcc(c, "apply", "-f", "-", inp=LOGGER.format(pod=c["pod"], vns=c["vns"], BUSY=BUSY, tag=c["tag"]))
+            if c["name"] == "ca":
+                kcc(c, "apply", "-f", "-", inp=FORGER.format(pod=c["pod"], vns=c["vns"], BUSY=BUSY))
         # ClickHouse per child, the user as krateo-observability declares it.
         for c in (a, b):
             entry, ref, cred = chart_user()

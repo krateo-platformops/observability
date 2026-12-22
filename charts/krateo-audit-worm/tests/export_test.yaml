@@ -1,0 +1,410 @@
+suite: the daily export renders only when asked, and with its credentials apart
+templates:
+  - templates/cronjob-export.yaml
+  - templates/cronjob-export-verify.yaml
+  - templates/configmap-export-scripts.yaml
+  - templates/networkpolicy-export.yaml
+  - templates/externalsecret-export.yaml
+  - templates/alerts-export.yaml
+release:
+  name: audit
+  namespace: obs
+tests:
+  - it: renders nothing by default (the export is off)
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/cronjob-export.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/configmap-export-scripts.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/networkpolicy-export.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/externalsecret-export.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/alerts-export.yaml
+
+  - it: renders nothing with enabled=false even when everything else is set
+    set:
+      export.enabled: false
+      export.s3.endpoint: https://s3.example.com
+      export.lock.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/cronjob-export.yaml
+
+  - it: the CronJob is its own, with a produce container (database) and a ship container (store)
+    values:
+      - ../ci/enabled-values.yaml
+    template: templates/cronjob-export.yaml
+    asserts:
+      - isKind:
+          of: CronJob
+      - equal:
+          path: metadata.name
+          value: krateo-audit-worm-export
+      - equal:
+          path: spec.concurrencyPolicy
+          value: Forbid
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].name
+          value: produce
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[1].name
+          value: ship
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[1].image
+          value: public.ecr.aws/aws-cli/aws-cli:2.44.2
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].image
+          value: clickhouse/clickhouse-server:24.8.14.39-alpine
+      - equal:
+          path: spec.jobTemplate.spec.backoffLimit
+          value: 0
+
+  - it: credentials are apart; the database container has no store variable, the store container no database one
+    values:
+      - ../ci/enabled-values.yaml
+    template: templates/cronjob-export.yaml
+    asserts:
+      # produce: CLICKHOUSE_USER and CLICKHOUSE_PASSWORD from the audit_exporter Secret, nothing of the store's
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: CLICKHOUSE_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: clickhouse-audit-exporter-credentials
+                key: password
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: AWS_SECRET_ACCESS_KEY
+            valueFrom:
+              secretKeyRef:
+                name: audit-export-s3-keys
+                key: secretAccessKey
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[1].env
+          content:
+            name: AWS_SECRET_ACCESS_KEY
+            valueFrom:
+              secretKeyRef:
+                name: audit-export-s3-keys
+                key: secretAccessKey
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.containers[1].env
+          content:
+            name: CLICKHOUSE_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: clickhouse-audit-exporter-credentials
+                key: password
+
+  - it: no key or password is an argument or a literal anywhere in the pod
+    values:
+      - ../ci/enabled-values.yaml
+    template: templates/cronjob-export.yaml
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].command
+          value: [sh, /scripts/export-produce.sh]
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[1].command
+          value: [bash, /scripts/export-ship.sh]
+      - isNull:
+          path: spec.jobTemplate.spec.template.spec.containers[0].args
+      - isNull:
+          path: spec.jobTemplate.spec.template.spec.containers[1].args
+
+  - it: both containers are hardened and share only the scripts and the work volume
+    values:
+      - ../ci/enabled-values.yaml
+    template: templates/cronjob-export.yaml
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[1].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[1].securityContext.runAsUser
+          value: 65534
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.volumes[1].emptyDir.sizeLimit
+          value: 2Gi
+
+  - it: the lock is off by default and says so; turned on it carries the mode and the days
+    values:
+      - ../ci/enabled-values.yaml
+    template: templates/cronjob-export.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[1].env
+          content:
+            name: LOCK_ENABLED
+            value: "false"
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: LOCK_DAYS
+            value: "730"
+
+  - it: lock on, COMPLIANCE, 40 days confirmed
+    values:
+      - ../ci/enabled-values.yaml
+    set:
+      export.lock.enabled: true
+      export.lock.mode: COMPLIANCE
+      export.lock.retentionDays: 40
+      export.lock.confirmRetentionDays: 40
+    template: templates/cronjob-export.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[1].env
+          content:
+            name: LOCK_ENABLED
+            value: "true"
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[1].env
+          content:
+            name: LOCK_MODE
+            value: COMPLIANCE
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: LOCK_DAYS
+            value: "40"
+
+  - it: the scripts ConfigMap carries the auditors' verifier and the export scripts
+    values:
+      - ../ci/enabled-values.yaml
+    template: templates/configmap-export-scripts.yaml
+    asserts:
+      - isKind:
+          of: ConfigMap
+      - matchRegex:
+          path: data["audit-verify-day.sh"]
+          pattern: Checks downloaded days of the audit export
+      - matchRegex:
+          path: data["export-produce.sh"]
+          pattern: The export Job's database half
+      - matchRegex:
+          path: data["export-ship.sh"]
+          pattern: No delete is ever issued
+      - matchRegex:
+          path: data["export-stream.sql"]
+          pattern: ORDER BY row_hash
+
+  - it: the writer script issues no delete and no bypass, and the key never appears in an argument
+    values:
+      - ../ci/enabled-values.yaml
+    template: templates/configmap-export-scripts.yaml
+    asserts:
+      - notMatchRegex:
+          path: data["export-ship.sh"]
+          pattern: delete-object|rm-object|s3 rm|bypass-governance|--secret-access-key|--access-key
+      - notMatchRegex:
+          path: data["export-produce.sh"]
+          pattern: --password|--user
+
+  - it: a missing endpoint, bucket, prefix or key refuses the render
+    values:
+      - ../ci/enabled-values.yaml
+    set:
+      export.s3.endpoint: ""
+    template: templates/cronjob-export.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: export.s3.endpoint
+
+  - it: a prefix with a slash at an end is refused
+    values:
+      - ../ci/enabled-values.yaml
+    set:
+      export.s3.prefix: audit/
+    template: templates/cronjob-export.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: no slash at either end
+
+  - it: no writer key at all is refused
+    values:
+      - ../ci/enabled-values.yaml
+    set:
+      export.credentials.existingSecret.name: ""
+    template: templates/cronjob-export.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: writer's key pair
+
+  - it: a stale window as long as the log retention is refused
+    values:
+      - ../ci/enabled-values.yaml
+    set:
+      export.alerting.maxAgeSeconds: 604800
+    template: templates/cronjob-export.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: maxAgeSeconds must be below
+
+  - it: a network policy with nowhere to go is refused
+    values:
+      - ../ci/enabled-values.yaml
+    set:
+      export.networkPolicy.egress: []
+    template: templates/cronjob-export.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: clickhousePeers and egress
+
+  - it: the schema refuses an unknown key and an unknown lock mode
+    values:
+      - ../ci/enabled-values.yaml
+    set:
+      export.lock.mode: WORM
+    template: templates/cronjob-export.yaml
+    asserts:
+      - failedTemplate: {}
+
+  - it: the schema is closed under export
+    values:
+      - ../ci/enabled-values.yaml
+    set:
+      export.bogus: 1
+    template: templates/cronjob-export.yaml
+    asserts:
+      - failedTemplate: {}
+
+  - it: three Alerts with their severities, only with the export and the alerts on
+    values:
+      - ../ci/enabled-values.yaml
+    template: templates/alerts-export.yaml
+    asserts:
+      - hasDocuments:
+          count: 3
+      - equal:
+          path: metadata.name
+          value: krateo-audit-worm-export-failed
+        documentIndex: 0
+      - equal:
+          path: spec.severity
+          value: High
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: krateo-audit-worm-export-stale
+        documentIndex: 1
+      - equal:
+          path: spec.severity
+          value: High
+        documentIndex: 1
+      - equal:
+          path: spec.thresholdType
+          value: below
+        documentIndex: 1
+      - equal:
+          path: metadata.name
+          value: krateo-audit-worm-export-object-differs
+        documentIndex: 2
+      - equal:
+          path: spec.severity
+          value: Critical
+        documentIndex: 2
+
+  - it: the stale alert also fires when nothing has ever been exported
+    values:
+      - ../ci/enabled-values.yaml
+    template: templates/alerts-export.yaml
+    documentIndex: 1
+    asserts:
+      - matchRegex:
+          path: spec.where
+          pattern: ^\(SELECT count\(\) FROM otel_logs WHERE .*days_exported.* >= now\(\) - INTERVAL 129600 SECOND\) > 0$
+      - equal:
+          path: spec.threshold
+          value: 1
+
+  - it: no export Alerts when alerts.enabled is false
+    values:
+      - ../ci/enabled-values.yaml
+    set:
+      alerts.enabled: false
+    template: templates/alerts-export.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: the network policy selects only the export pod and allows ClickHouse, the store and DNS
+    values:
+      - ../ci/enabled-values.yaml
+    template: templates/networkpolicy-export.yaml
+    asserts:
+      - equal:
+          path: spec.podSelector.matchExpressions[0].values
+          value: [export, export-verify]
+      - equal:
+          path: spec.egress[2].to[0].ipBlock.cidr
+          value: 203.0.113.0/24
+      - equal:
+          path: spec.egress[2].ports[0].port
+          value: 443
+
+  - it: an ExternalSecret for the writer key, from remote entries, with no value inline
+    values:
+      - ../ci/enabled-values.yaml
+    set:
+      export.credentials.existingSecret.name: ""
+      export.credentials.externalSecret.enabled: true
+      export.credentials.externalSecret.storeRef.name: some-store
+      export.credentials.externalSecret.accessKeyId.remoteRef.key: audit-writer
+      export.credentials.externalSecret.accessKeyId.remoteRef.property: id
+      export.credentials.externalSecret.secretAccessKey.remoteRef.key: audit-writer
+      export.credentials.externalSecret.secretAccessKey.remoteRef.property: secret
+    template: templates/externalsecret-export.yaml
+    asserts:
+      - isKind:
+          of: ExternalSecret
+      - equal:
+          path: spec.target.name
+          value: krateo-audit-worm-export-s3
+      - equal:
+          path: spec.data[1].remoteRef.property
+          value: secret
+  - it: write-only mode renders the verifier CronJob with the reader's Secret and its own login
+    values:
+      - ../ci/write-only-values.yaml
+    template: templates/cronjob-export-verify.yaml
+    asserts:
+      - isKind:
+          of: CronJob
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[1].env[0].value
+          value: reader
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[3].valueFrom.secretKeyRef.name
+          value: clickhouse-audit-export-verifier-credentials
+  - it: write-only mode without the verifier is refused
+    values:
+      - ../ci/write-only-values.yaml
+    set:
+      export.verify.enabled: false
+    template: templates/cronjob-export.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "needs export.verify.enabled"
+  - it: the reader's key may not be the writer's Secret
+    values:
+      - ../ci/write-only-values.yaml
+    set:
+      export.verify.credentials.existingSecret.name: audit-export-writer-keys
+    template: templates/cronjob-export.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "another Secret than the writer"
