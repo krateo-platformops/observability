@@ -18,8 +18,14 @@ Note: the seal CronJob creates the WORM objects on its first run (no Helm hook).
 Rows written to {{ .Values.sourceTable }} before that run are not sealed.
 {{- if .Values.export.enabled }}
 
-Daily export: {{ .Values.export.schedule }} to bucket {{ .Values.export.s3.bucket }} under {{ .Values.export.s3.prefix }}/ ({{ if .Values.export.lock.enabled }}locked {{ .Values.export.lock.mode }} for {{ .Values.export.lock.days }} days after each day's end{{ else }}unlocked: the objects are written once, with no retention{{ end }}).
+Daily export: {{ .Values.export.schedule }} to bucket {{ .Values.export.s3.bucket }} under {{ .Values.export.s3.prefix }}/ ({{ if .Values.export.lock.enabled }}locked {{ .Values.export.lock.mode }} for {{ .Values.export.lock.retentionDays }} days after each day's end{{ else }}unlocked: the objects are written once, with no retention{{ end }}).
 The auditors' verifier is in the ConfigMap {{ include "krateo-audit-worm.fullname" . }}-export-scripts (key audit-verify-day.sh).
+{{- if .Values.export.signing.enabled }}
+Each day's manifest is SIGNED by the key {{ .Values.export.signing.keyName }} (the key service at {{ .Values.checkpoint.signer.transit.address }}, role {{ .Values.export.signing.role }}): manifest.<sha256>.<signature sha256>.sig beside the day. An auditor needs the bucket and the pinned public key (audit-verify-day.sh --manifest-pubkey).
+A day exported while the key service was down is signed by a later run; the Alert export-unsigned fires when one stays unsigned for {{ .Values.export.signing.alertAfterSeconds }} seconds. The key service's egress must be allowed in export.networkPolicy.egress.
+{{- else }}
+The export is NOT SIGNED (export.signing.enabled is false, the default): its manifests prove nothing to an auditor who has only the bucket; they match the database's record or they do not. The run line says signing=disabled.
+{{- end }}
 {{- end }}
 {{- if .Values.checkpoint.enabled }}
 

@@ -56,6 +56,12 @@ type: application
 # chain verifies. NEEDS krateo-observability 0.1.108 or later live first (the grants on the copy table; its signer-state grants are not used by this chart), and a
 # key, a policy, two roles and a head path in the key service (the README lists them). New values: images, workVolume, checkpoint (checkpoint.signer.transit.head
 # names the signed head), status, checkpointTable; activeDeadlineSeconds is 300. No `required` on a key the chart defaults: a sparse custom resource validates.
+# The export is signed (export.signing, off by default): each day's manifest is signed by a SECOND key in the key service checkpoint.signer.transit names, by a `sign` container
+# (the pod's token, nothing else) and verified against the pinned public key by a `check` container (no credential) before it is uploaded as manifest.<sha256>.<16 hex>.sig with the day's
+# lock; the message carries the day, the manifest's sha256 (computed from the file by the signing step), the chain origin (the seal_hash of seal 1) and an optional installation label.
+# A key service that is down never blocks an export: the day is written unsigned, the run line says so, and a later run signs it as an object of its own (the manifest of a locked day cannot
+# change). With checkpoint.enabled the day's signed heads go into checkpoints.jsonl, listed in the manifest. New values: export.signing. New templates: configmap-export-keys, the export's
+# ServiceAccount, the export-unsigned Alert. audit-verify-day.sh gains --manifest-pubkey, --head-pubkey, --chain-origin, --installation and the problem class `signature`.
 # Every container of every Job runs with seccompProfile RuntimeDefault and runAsGroup 65534 (podSecurityContext / containerSecurityContext defaults): a values default change, no template change.
 version: 0.2.0
 keywords:

@@ -1,0 +1,41 @@
+# The export signed by a second key, with the signed heads on: the render runs the key service and OpenSSL containers beside produce and ship, the export's own
+# ServiceAccount, the pinned-keys ConfigMap and the unsigned-day Alert. The public key is a throwaway made for this file; the key service address is a placeholder.
+checkpoint:
+  enabled: true
+  signer:
+    transit:
+      address: https://key-service.example:8200
+      keyName: audit-checkpoint
+      auth:
+        sealRole: audit-seal
+        verifyRole: audit-verify
+        audience: audit-worm
+export:
+  enabled: true
+  s3:
+    endpoint: https://s3.example.com
+    bucket: example-bucket
+    prefix: audit
+  credentials:
+    existingSecret:
+      name: audit-export-s3-keys
+  networkPolicy:
+    clickhousePeers:
+      - podSelector:
+          matchLabels:
+            app.kubernetes.io/name: clickhouse
+    egress:
+      - cidr: 203.0.113.0/24
+        ports: [443, 8200]
+  signing:
+    enabled: true
+    keyName: audit-manifest
+    role: audit-export
+    installationId: example
+    publicKeys:
+      - keyId: audit-manifest.v1
+        pem: |
+          -----BEGIN PUBLIC KEY-----
+          MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEnDEyUp2K344tkn94Xdo68TlX934O
+          uO8NWz9Ul5bG+9pXPjOj/4Ydz1HGpLMBl1mOEQatBu1yKLO0G+uGMxc4uA==
+          -----END PUBLIC KEY-----

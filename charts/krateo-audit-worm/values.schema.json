@@ -62,10 +62,22 @@
         }
       }
     },
-    "sourceTable": { "type": "string", "minLength": 1 },
-    "wormTable": { "type": "string", "minLength": 1 },
-    "sealTable": { "type": "string", "minLength": 1 },
-    "checkpointTable": { "type": "string", "minLength": 1 },
+    "sourceTable": {
+      "type": "string",
+      "minLength": 1
+    },
+    "wormTable": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sealTable": {
+      "type": "string",
+      "minLength": 1
+    },
+    "checkpointTable": {
+      "type": "string",
+      "minLength": 1
+    },
     "image": {
       "type": "object",
       "additionalProperties": false,
@@ -1013,6 +1025,61 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 3600
+        },
+        "signing": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "keyName": {
+              "type": "string",
+              "pattern": "^[a-z0-9._-]{0,64}$"
+            },
+            "role": {
+              "type": "string"
+            },
+            "installationId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._-]{0,64}$"
+            },
+            "backfillDays": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3650
+            },
+            "alertAfterSeconds": {
+              "type": "integer",
+              "minimum": 600
+            },
+            "timeoutSeconds": {
+              "type": "integer",
+              "minimum": 5,
+              "maximum": 300
+            },
+            "publicKeys": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "keyId": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9._-]{1,64}\\.v[0-9]+$"
+                  },
+                  "pem": {
+                    "type": "string",
+                    "pattern": "^-----BEGIN PUBLIC KEY-----"
+                  },
+                  "validUntil": {
+                    "type": "string",
+                    "format": "date-time"
+                  }
+                }
+              }
+            }
+          }
         }
       }
     },

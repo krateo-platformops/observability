@@ -69,6 +69,28 @@ spec:
   thresholdType: above
   interval: {{ $e.alerting.failedWindow }}
   description: "An object of the audit export in the object store does not have the size or sha256 that was written. It is never overwritten; the store needs looking at."
+{{- if $e.signing.enabled }}
+{{- $unsigned := "toUInt32OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.export.unsigned_late_days'))" }}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-export-unsigned
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit export: a day has stayed unsigned"
+  # Only rendered with export.signing.enabled: an installation that does not sign has no such alarm. The day is exported and locked; what is missing is the signature that
+  # lets an auditor tell the genuine manifest from the bucket alone. A key service that is down for a while is not this (the run line says signing=down:<reason>, and a later
+  # run signs the day): this fires when a day has been without a signature for longer than export.signing.alertAfterSeconds. It is not a sign of tampering.
+  severity: High
+  where: {{ printf "%s AND %s > 0 AND Timestamp > (SELECT max(Timestamp) FROM otel_logs WHERE %s AND %s = 0)" $line $unsigned $line $unsigned | quote }}
+  threshold: 0
+  thresholdType: above
+  interval: {{ $e.alerting.failedWindow }}
+  description: {{ printf "A day of the audit export has been without a signature for more than %d seconds (see krateo.audit.export.signing in the run line: down, or refused when the pinned key is not the one that signed). The day is exported; the next run signs it once the key service can." (int $e.signing.alertAfterSeconds) | quote }}
+{{- end }}
 {{- if $e.verify.enabled }}
 {{- $vline := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'event.name') = 'krateo.audit.export.verify'" (include "krateo-audit-worm.name" . | replace "'" "''") }}
 {{- $vok := printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.result') IN ('success', 'idle', 'waiting')" $vline }}

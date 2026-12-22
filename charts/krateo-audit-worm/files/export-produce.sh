@@ -8,6 +8,11 @@
 #
 # Environment (all from the chart): CH_HOST CH_PORT CH_DB, CLICKHOUSE_USER and CLICKHOUSE_PASSWORD (read by the client, never an argument),
 # WORM_TABLE SEAL_TABLE EXPORT_TABLE VERIFY_TABLE REPAIR_MAX CLOCK_SKEW_SECONDS S3_MODE (readBack|writeOnly) S3_CONDITIONAL, GRACE_SECONDS MAX_DAYS PART_MAX_BYTES RECHECK_DAYS MAX_RETAIN, LOCK_ENABLED (true|false) LOCK_MODE LOCK_DAYS.
+# Signing (SIGN_ENABLED=1, export.signing): two more containers of the pod, which this script asks through /work/sq the way it asks the store helper through /work/q:
+# `sign` (the key service's image, the pod's service-account token and nothing else) signs a message it builds from the manifest FILE, and `check` (OpenSSL, no credential)
+# verifies the signature against the pinned public keys before it is uploaded as manifest.<sha256>.<16 hex>.sig, beside the day, with the day's lock. A day whose signature
+# cannot be had is written unsigned and a later run signs it (SIGN_LATE: the regenerated manifest must hash as recorded, nothing but the signature is added). HEADS_TABLE
+# (checkpoint.enabled): the signed heads the sealer wrote for the day's seals go into checkpoints.jsonl, listed in the manifest. SIGN_BACKFILL_DAYS SIGN_ALERT_AFTER SIGN_WAIT.
 # One JSON line on stdout per run (export-lib.sh emit_line). Exit 0 unless the run failed.
 set -u
 . /scripts/export-lib.sh
@@ -18,7 +23,11 @@ OUT=$W/out
 TAB=$(printf '\t')
 EMPTY_SHA=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 GENESIS=$(printf '%s' krateo-audit-genesis | sha256sum | cut -c1-64)
-mkdir -p "$Q" "$OUT"
+SQ=$W/sq
+mkdir -p "$Q" "$OUT" "$SQ"
+SIGN_ENABLED=${SIGN_ENABLED:-0}; HEADS_TABLE=${HEADS_TABLE:-}; SIGN_BACKFILL_DAYS=${SIGN_BACKFILL_DAYS:-14}; SIGN_ALERT_AFTER=${SIGN_ALERT_AFTER:-14400}; SIGN_WAIT=${SIGN_WAIT:-120}
+SIGN_STATE=disabled SIGN_PREPARED=0 SIGN_OK=0 SIGN_N=0 SIGN_ORIGIN="" SIGNED_NOW=0 SIGNED_LATE=0 SIGN_LATE=0 SIG_FILE="" UNSIGNED=0 UNSIGNED_LATE=0
+[ "$SIGN_ENABLED" = 1 ] && SIGN_STATE=pending
 
 CHQ() { clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB" --history_file=/dev/null "$@" </dev/null 2>"$W/ch.err"; }
 
@@ -27,6 +36,7 @@ DAYS_EXPORTED=0 RETAINED=0 CHECKED=0 LAST_DAY="" WAITING="" TASKN=0 FAIL_REASON=
 # ---------------------------------------------------------------- the line, the end
 finish() {
   # tell the shipper there is nothing more, and wait for it to leave (bounded)
+  : >"$W/sign.end"
   if [ "$ENDED" = 0 ]; then
     ENDED=1
     mktask 'op=end\n'
@@ -37,7 +47,15 @@ finish() {
   case "$_unl" in '' | *[!0-9]*) _unl=unknown ;; esac
   _lock=unlocked
   [ "$LOCK_ENABLED" = true ] && _lock=locked
-  _extra=$(printf ',"krateo.audit.export.days_exported":"%s","krateo.audit.export.last_day":"%s","krateo.audit.export.retained_days":"%s","krateo.audit.export.rechecked_objects":"%s","krateo.audit.export.lock":"%s","krateo.audit.export.unlocked_days":"%s","krateo.audit.export.waiting":"%s","krateo.audit.export.readback":"%s","krateo.audit.export.mode":"%s","krateo.audit.export.conditional":"%s","krateo.audit.export.repaired_days":"%s"' \
+  # the signature of the export: its state, the days signed in this run (and the ones that were owed), and the unsigned ones, of which the late ones raise the Alert
+  _signing=$SIGN_STATE
+  [ "$_signing" != pending ] || _signing=idle
+  if [ "$SIGN_ENABLED" = 1 ]; then
+    _u=$(CHQ -q "SELECT concat(toString(countIf(NOT sg)), ' ', toString(countIf(NOT sg AND fr < now64(3, 'UTC') - INTERVAL $SIGN_ALERT_AFTER SECOND))) FROM (SELECT day, min(recorded_at) AS fr, arrayExists(x -> x LIKE '%.sig|%', argMax(objects, recorded_at)) AS sg FROM $EXPORT_TABLE WHERE day >= toDate(now('UTC')) - $SIGN_BACKFILL_DAYS GROUP BY day)" 2>/dev/null) || _u=""
+    case "$_u" in [0-9]*" "[0-9]*) UNSIGNED=${_u%% *}; UNSIGNED_LATE=${_u#* } ;; *) UNSIGNED=unknown; UNSIGNED_LATE=unknown ;; esac
+  fi
+  _extra=$(printf ',"krateo.audit.export.signing":"%s","krateo.audit.export.signed_days":"%s","krateo.audit.export.signed_late_days":"%s","krateo.audit.export.unsigned_days":"%s","krateo.audit.export.unsigned_late_days":"%s",' \
+    "$(sanitize "$_signing")" "$SIGNED_NOW" "$SIGNED_LATE" "$UNSIGNED" "$UNSIGNED_LATE")$(printf '"krateo.audit.export.days_exported":"%s","krateo.audit.export.last_day":"%s","krateo.audit.export.retained_days":"%s","krateo.audit.export.rechecked_objects":"%s","krateo.audit.export.lock":"%s","krateo.audit.export.unlocked_days":"%s","krateo.audit.export.waiting":"%s","krateo.audit.export.readback":"%s","krateo.audit.export.mode":"%s","krateo.audit.export.conditional":"%s","krateo.audit.export.repaired_days":"%s"' \
     "$DAYS_EXPORTED" "$LAST_DAY" "$RETAINED" "$CHECKED" "$_lock" "$_unl" "$WAITING" "$RB" "${S3_MODE:-readBack}" "$COND" "$REPAIRED")
   if [ -n "$FAIL_REASON" ]; then
     emit_line ERROR failed "$FAIL_REASON" "$FAIL_TEXT" "$_extra"
@@ -123,6 +141,73 @@ ship_ready() {
   if [ "$(sed -n 's/^status=//p' "$W/ship.ready")" != ok ]; then
     die "$(sed -n 's/^reason=//p' "$W/ship.ready")" "$(sed -n 's/^text=//p' "$W/ship.ready")"
   fi
+}
+
+# ---------------------------------------------------------------- signing
+# sign_prepare: once per run, when something is to be signed: wait for the signing step to say it can use the key service, and take the chain's origin (the
+# seal_hash of seal 1). A key service that cannot be used is a STATE of the run (signing=down:<reason>), never a failure: the export goes on unsigned.
+sign_prepare() {
+  [ "$SIGN_ENABLED" = 1 ] && [ "$SIGN_PREPARED" = 0 ] || return 0
+  SIGN_PREPARED=1
+  _i=0
+  while [ ! -f "$W/sign.ready" ]; do
+    sleep 0.5; _i=$((_i + 1))
+    if [ "$_i" -ge $((SIGN_WAIT * 2)) ]; then SIGN_STATE=down:timeout; return 0; fi
+  done
+  if [ "$(sed -n 's/^status=//p' "$W/sign.ready")" != ok ]; then
+    SIGN_STATE="down:$(sed -n 's/^reason=//p' "$W/sign.ready" | tr -cd 'a-z_' | cut -c1-40)"
+    return 0
+  fi
+  R=$(CHQ -q "SELECT ifNull(any(seal_hash), '') FROM $SEAL_TABLE WHERE seal_seq = 1") || chdie clickhouse_query_failed
+  ishex "$R" || { SIGN_STATE=down:no_origin; return 0; }
+  SIGN_ORIGIN=$R; SIGN_OK=1; SIGN_STATE=ok
+}
+# sign_file FILE: asks the signing step to sign a manifest and the check step to verify the signature against the pin. Sets SIG_FILE (the signature object) and returns 0,
+# or returns 1 with SIGN_STATE saying why, and no further attempt in this run.
+sign_file() {
+  SIG_FILE=""
+  sign_prepare
+  [ "$SIGN_OK" = 1 ] || return 1
+  SIGN_N=$((SIGN_N + 1)); _sn=$(printf '%06d' "$SIGN_N")
+  printf 'op=sign\nfile=%s\norigin=%s\n' "$1" "$SIGN_ORIGIN" >"$SQ/$_sn.tmp" && mv "$SQ/$_sn.tmp" "$SQ/$_sn.task"
+  _i=0
+  while [ ! -f "$SQ/$_sn.check.result" ]; do
+    if [ -f "$SQ/$_sn.sign.result" ] && [ "$(sed -n 's/^status=//p' "$SQ/$_sn.sign.result")" != ok ]; then
+      SIGN_STATE="down:$(sed -n 's/^reason=//p' "$SQ/$_sn.sign.result" | tr -cd 'a-z_' | cut -c1-40)"; SIGN_OK=0; return 1
+    fi
+    sleep 0.3; _i=$((_i + 1))
+    if [ "$_i" -ge $((SIGN_WAIT * 3)) ]; then SIGN_STATE=down:timeout; SIGN_OK=0; return 1; fi
+  done
+  if [ "$(sed -n 's/^status=//p' "$SQ/$_sn.check.result")" != ok ]; then
+    SIGN_STATE="refused:$(sed -n 's/^reason=//p' "$SQ/$_sn.check.result" | tr -cd 'a-z_' | cut -c1-40)"; SIGN_OK=0; return 1
+  fi
+  SIG_FILE=$(sed -n 's/^sigfile=//p' "$SQ/$_sn.sign.result" | head -1)
+  [ -s "$SIG_FILE" ] || { SIGN_STATE=down:no_file; SIGN_OK=0; return 1; }
+  return 0
+}
+# sign_day: after the day's manifest is in the store, its signature object, put with the day's lock, as a file of its own: its name carries the manifest's sha256 and
+# the signature's own, so nothing that took a name before can block it. In a repair (REPAIR=1) a recorded signature object that the store still has is kept as recorded;
+# one that is missing is signed anew (it cannot be regenerated byte for byte: a signature is not reproducible), as a new object that replaces it in the record.
+sign_day() {
+  if [ "$REPAIR" = 1 ] && [ "$SIGN_LATE" = 0 ]; then
+    _rs=$(grep -F '.sig|' "$W/rec.objs" | head -1)
+    if [ -n "$_rs" ]; then
+      _rk=${_rs%%|*}
+      case ";$REPAIR_MISSING;" in
+        *";$_rk;"*) [ "$SIGN_ENABLED" = 1 ] || return 0 ;;
+        *) printf '%s\n' "$_rs" >>"$W/day.objects"; return 0 ;;
+      esac
+    fi
+  fi
+  [ "$SIGN_ENABLED" = 1 ] || return 0
+  sign_file "$W/manifest.json" || return 0
+  _sname="manifest.$MAN_SHA.$(sha256sum "$SIG_FILE" | cut -c1-16).sig"
+  _rp=$REPAIR; REPAIR=0
+  put_task "$DAYPATH/$_sname" "$SIG_FILE" "$RETAIN" "$COVERS"
+  REPAIR=$_rp
+  wait_task "$LAST_TASK"
+  printf '%s|%s|%s\n' "$DAYPATH/$_sname" "$LAST_BYTES" "$LAST_SHA" >>"$W/day.objects"
+  SIGNED_NOW=$((SIGNED_NOW + 1))
 }
 
 # ---------------------------------------------------------------- small queries
@@ -219,6 +304,15 @@ lock_record() {
 }
 
 clear_out() { rm -f "${OUT:?}"/*; }
+
+# sign_late_record: a day that was exported unsigned and has now been signed: one more row of the bookkeeping table, the last one with the signature object added
+# to its objects and everything else as it was. The lock of the object is the day's (put_task sent it with the object).
+sign_late_record() {
+  _sig=$(grep -F '.sig|' "$W/day.objects" | tail -1)
+  [ -n "$_sig" ] || return 0
+  CHQ -q "INSERT INTO $EXPORT_TABLE SELECT day, now64(3, 'UTC'), argMax(kind, recorded_at), argMax(first_seal_seq, recorded_at), argMax(last_seal_seq, recorded_at), argMax(chain_in, recorded_at), argMax(chain_out, recorded_at), argMax(row_count, recorded_at), argMax(parts, recorded_at), argMax(manifest_sha256, recorded_at), argMax(manifest_bytes, recorded_at), arrayConcat(argMax(objects, recorded_at), ['$_sig']), argMax(lock_state, recorded_at), argMax(lock_mode, recorded_at), argMax(retain_until_ns, recorded_at), argMax(covers_until_ns, recorded_at), argMax(finding_at, recorded_at), argMax(readback, recorded_at) FROM $EXPORT_TABLE WHERE day = toDate('$DAY') GROUP BY day" || chdie bookkeeping_failed
+  SIGNED_LATE=$((SIGNED_LATE + 1))
+}
 
 export_day() { # DAY
   DAY=$1
@@ -344,6 +438,35 @@ export_day() { # DAY
     while IFS='|' read -r _pn _pb _ps _pr _pf _pl; do
       FILES_JSON="$FILES_JSON,$(printf '{"name":"%s","bytes":%s,"sha256":"%s","rows":%s,"first_seal_seq":%s,"last_seal_seq":%s}' "$_pn" "$_pb" "$_ps" "$_pr" "$_pf" "$_pl")"
     done <"$W/day.parts"
+    # the signed heads the sealer wrote for the day's seals, from the copies in the database. Only the seals BELOW the day's last one: a head written for a seal that
+    # already exists can still be written later for the newest, and a file that changed after the day was exported could not be regenerated as recorded. The newest
+    # seals are covered by the heads of the next day. In a repair the file is there if the record says it was.
+    _heads=0
+    if [ "$REPAIR" = 1 ]; then grep -Fq '/checkpoints.jsonl|' "$W/rec.objs" && _heads=1
+    elif [ -n "$HEADS_TABLE" ]; then _heads=1; fi
+    if [ "$_heads" = 1 ]; then
+      : >"$W/checkpoints.jsonl"
+      has "$HEADS_TABLE"
+      if [ "$R" = 1 ] && [ "$LAST_SEQ" -gt "$FIRST_SEQ" ]; then
+        CHQ -q "SELECT seal_seq, kind, key_id, toUnixTimestamp64Nano(signed_at), base64Encode(message), signature FROM $HEADS_TABLE WHERE seal_seq >= $FIRST_SEQ AND seal_seq < $LAST_SEQ ORDER BY seal_seq, signed_at, signature FORMAT TSV" >"$W/heads.tsv" || chdie clickhouse_query_failed
+        while IFS="$TAB" read -r _hs _hk _hi _ht _hm _hg; do
+          [ -n "$_hs" ] || continue
+          isnum "$_hs" && isint "$_ht" || die chain_broken "a signed head of $DAY is malformed"
+          case "$_hk" in head | anchor) ;; *) die chain_broken "a signed head of $DAY has the kind $_hk" ;; esac
+          case "$_hi" in '' | *[!a-z0-9._-]*) die chain_broken "a signed head of $DAY has a key id with other characters" ;; esac
+          case "$_hm" in '' | *[!A-Za-z0-9+/=]*) die chain_broken "a signed head of $DAY has a message that is not base64" ;; esac
+          case "$_hg" in '' | *[!A-Za-z0-9+/=:]*) die chain_broken "a signed head of $DAY has a signature with other characters" ;; esac
+          printf '{"seal_seq":%s,"kind":"%s","key_id":"%s","signed_at_ns":"%s","message_b64":"%s","signature":"%s"}\n' "$_hs" "$_hk" "$_hi" "$_ht" "$_hm" "$_hg" >>"$W/checkpoints.jsonl"
+        done <"$W/heads.tsv"
+      fi
+      if [ -s "$W/checkpoints.jsonl" ]; then
+        put_task "$DAYPATH/checkpoints.jsonl" "$W/checkpoints.jsonl" "$RETAIN" "$COVERS"
+        printf '%s|%s|%s\n' "$DAYPATH/checkpoints.jsonl" "$LAST_BYTES" "$LAST_SHA" >>"$W/day.objects"
+        FILES_JSON="$FILES_JSON,$(printf '{"name":"checkpoints.jsonl","bytes":%s,"sha256":"%s"}' "$LAST_BYTES" "$LAST_SHA")"
+      elif [ "$REPAIR" = 1 ]; then
+        die repair_mismatch "the signed heads of $DAY are not there as recorded"
+      fi
+    fi
     _fs=false
     [ "$FIRST_SEQ" = 1 ] && _fs=true
     # the earliest and latest event time of the day's rows (their own Timestamp), so a record can be found by event time
@@ -367,6 +490,9 @@ export_day() { # DAY
   MAN_BYTES=$LAST_BYTES MAN_SHA=$LAST_SHA
   if [ "$REPAIR" = 1 ] && [ "$MAN_SHA" != "$REC_MSHA" ]; then die repair_mismatch "the regenerated manifest of $DAY is not the recorded one"; fi
   wait_task "$LAST_TASK"
+  # the signature of the manifest, as an object of its own (a late run signs a day that was written unsigned and stops here: nothing else of the day changes)
+  sign_day
+  if [ "$SIGN_LATE" = 1 ]; then sign_late_record; clear_out; return 0; fi
   # read back, all of it: every task of the day answered ok (wait_task dies otherwise); the lock state is what the store reported
   LOCK_STATE=unlocked LOCK_MODE_REC="" RETAIN_REC=0
   if [ "$RETAIN_STATE" = locked ]; then
@@ -448,6 +574,28 @@ while [ "$COUNT" -lt "$MAX_DAYS" ]; do
 done
 # a day that is not yet due is not news when other days were exported in this run
 if [ "$DAYS_EXPORTED" -gt 0 ]; then WAITING=""; fi
+
+# days exported without a signature (the key service was down, or signing was switched on later) within SIGN_BACKFILL_DAYS: the manifest is regenerated, must hash as
+# the database recorded it, and only the signature is added, as an object of its own with the day's lock, which a locked day allows. Nothing is tried while the signing
+# step says the key service cannot be used, and a run that already failed to sign stops here.
+if [ "$SIGN_ENABLED" = 1 ] && [ "$MAX_RETAIN" -gt 0 ]; then
+  CHQ -q "SELECT toString(day), msha, arrayStringConcat(objs, ';') FROM (SELECT day, argMax(manifest_sha256, recorded_at) AS msha, argMax(objects, recorded_at) AS objs FROM $EXPORT_TABLE GROUP BY day)
+          WHERE day >= toDate(now('UTC')) - $SIGN_BACKFILL_DAYS AND NOT arrayExists(x -> x LIKE '%.sig|%', objs) ORDER BY day LIMIT $MAX_RETAIN FORMAT TSV" >"$W/unsigned.tsv" || chdie clickhouse_query_failed
+  while IFS="$TAB" read -r SDAY REC_MSHA SOBJS; do
+    [ -n "$SDAY" ] || continue
+    dayname "$SDAY" && ishex "$REC_MSHA" || die clickhouse_unexpected_answer "an unsigned day"
+    sign_prepare
+    [ "$SIGN_OK" = 1 ] || break
+    printf '%s' "$SOBJS" | tr ';' '\n' >"$W/rec.objs"
+    REPAIR_MISSING=""; REPAIR_FINDING=""
+    REPAIR=1; SIGN_LATE=1
+    [ "$SHIP_USED" = 1 ] || ship_ready
+    SHIP_USED=1
+    echo "sign: $SDAY was exported without a signature; signing it now" >&2
+    export_day "$SDAY"
+    REPAIR=0; SIGN_LATE=0
+  done <"$W/unsigned.tsv"
+fi
 
 if [ "$LOCK_ENABLED" = true ]; then
   # days exported earlier whose objects are not yet locked as configured. The date is counted from the day's covers_until, as at export time.
