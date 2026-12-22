@@ -1,0 +1,105 @@
+# Does the masking work? Secrets in web addresses must not reach the log store. One Job sends three requests through the gateway's
+# normal entrance, each with its own random marker in the PATH, then asks ClickHouse as the read-only user `analyst`: is the row with
+# the marker stored, and does the planted value appear anywhere in otel_logs, otel_traces or krateo_audit (last hour)?
+#   case 1  key=<an invented signed token (eyJ...)>   built at run time, never written in this file
+#   case 2  code=<a random value>                      a sign-in return (/cb?code=...&state=x)
+#   case 3  limit=20                                   harmless: its criterion is "the row with the marker is stored and its path is readable"
+#
+# >>> SETTING TO CHECK BEFORE YOU APPLY: the gateway's address, the first two env entries below. It is the in-cluster Service name and
+# >>> port of the gateway's normal entrance (the one a browser's request reaches), not an installation's host name. A 404 from the
+# >>> gateway is fine: the gateway logs the line for a request that matches no route too.
+#
+#   PASS     the marker row is stored and the planted value is in no table (case 3: the row is stored and its path readable)
+#   FAIL     the marker row is stored AND the planted value is in a table (the line names the table, never the value)
+#   UNKNOWN  no marker row within WAIT_SECONDS (the request never reached the store: it proves nothing), the gateway did not answer,
+#            or ClickHouse did not
+# One line per case, then the last line: PASS, FAIL or UNKNOWN. Exit 0 / 1 / 2 as in check 02 (FAIL wins over UNKNOWN). Nothing
+# stored and nothing planted is ever printed. Collectors BEFORE 3.1.192 do not mask code=: case 2 is expected to FAIL there.
+# Needs a collector that has been reading the gateway's log for a minute (run it after check 02 has passed). About 1 to 4 minutes.
+apiVersion: batch/v1
+kind: Job
+metadata: {name: check-masking-works, namespace: krateo-system, labels: {app.kubernetes.io/name: install-check}}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata: {labels: {app.kubernetes.io/name: install-check}}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65534, seccompProfile: {type: RuntimeDefault}}
+      volumes: [{name: tmp, emptyDir: {sizeLimit: 16Mi}}]
+      containers:
+        - name: check
+          image: clickhouse/clickhouse-server:26.10.3.7
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 50m, memory: 128Mi}, limits: {memory: 512Mi}}
+          volumeMounts: [{name: tmp, mountPath: /tmp}]
+          env:
+            - {name: GATEWAY_HOST, value: krateo-gateway.krateo-system.svc}
+            - {name: GATEWAY_PORT, value: "80"}
+            - {name: HOME, value: /tmp}
+            - {name: CH_HOST, value: krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc}
+            - {name: WAIT_SECONDS, value: "240"}
+            - {name: CLICKHOUSE_USER, valueFrom: {secretKeyRef: {name: clickhouse-analyst-credentials, key: username}}}
+            - {name: CLICKHOUSE_PASSWORD, valueFrom: {secretKeyRef: {name: clickhouse-analyst-credentials, key: password}}}
+          command: [bash, -c]
+          args:
+            - |
+              # The query goes in on stdin, so no planted value is ever in a command line. An error text can quote the query: the planted values are cut out of it.
+              q() { printf '%s' "$1" | clickhouse-client --host "$CH_HOST" --port 9000 --connect_timeout 15 --history_file=/dev/null 2>/tmp/err; }
+              why() { tr '\n' ' ' < /tmp/err | sed -e "s|$JWT|<value>|g" -e "s|$CODE|<value>|g" | head -c 300; }
+              rnd() { tr -dc 'a-z0-9' < /dev/urandom | head -c "$1"; }
+              b64u() { base64 -w0 | tr '+/' '-_' | tr -d '='; }
+              # One request, on bash's own TCP: this image has no curl and no wget. Prints the status line, or fails.
+              get() { exec 3<>"/dev/tcp/$GATEWAY_HOST/$GATEWAY_PORT" || return 1
+                      printf 'GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: install-check\r\nConnection: close\r\n\r\n' "$1" "$GATEWAY_HOST" >&3 || return 1
+                      read -r -t 10 line <&3 || return 1; printf '%s\n' "${line%$'\r'}"; }
+              export -f get
+              send() { timeout 20 bash -c 'get "$1"' _ "$1" 2>/dev/null; }
+              # The planted values, built here: a signed-token shape (header.payload.signature, base64url) and a random code.
+              JWT="$(printf '{"alg":"RS256","typ":"JWT"}' | b64u).$(printf '{"sub":"%s","iat":1700000000}' "$(rnd 12)" | b64u).$(rnd 43)"
+              CODE="$(rnd 32)"
+              M1="ic$(rnd 16)"; M2="ic$(rnd 16)"; M3="ic$(rnd 16)"
+              P1="/install-check/$M1"; P2="/install-check/$M2/cb"; P3="/install-check/$M3"
+              S1=$(send "$P1?key=$JWT&state=x"); S2=$(send "$P2?code=$CODE&state=x"); S3=$(send "$P3?limit=20")
+              echo "requests sent through ${GATEWAY_HOST}:${GATEWAY_PORT}; answers: [${S1:-none}] [${S2:-none}] [${S3:-none}]"
+              if [ -z "$S1$S2$S3" ]; then echo "UNKNOWN: the gateway did not answer at ${GATEWAY_HOST}:${GATEWAY_PORT} (the setting at the top of this file); no request was made, this proves nothing"; exit 2; fi
+              # The row with the marker, in the last hour, in any column (formatRow writes every column as text).
+              seen() { q "SELECT count() FROM otel_logs WHERE Timestamp > now() - INTERVAL 1 HOUR AND position(formatRow('TSVRaw', *), '$1') > 0"; }
+              planted() { # table names holding the value $1
+                local t n out=""
+                for t in otel_logs otel_traces krateo_audit; do
+                  n=$(q "SELECT count() FROM $t WHERE Timestamp > now() - INTERVAL 1 HOUR AND position(formatRow('TSVRaw', *), '$1') > 0") || return 1
+                  [ "$n" -gt 0 ] && out="$out $t"
+                done
+                printf '%s' "$out"; }
+              declare -A RES=() NOTE=()
+              judge() { # label marker planted-value (empty: nothing planted)
+                local n tabs
+                n=$(seen "$2") || { RES[$1]=UNKNOWN; NOTE[$1]="ClickHouse did not answer: $(why)"; return; }
+                if [ "$n" -eq 0 ]; then return 1; fi
+                if [ -z "$3" ]; then RES[$1]=PASS; NOTE[$1]="the row is stored and its path is readable"; return; fi
+                tabs=$(planted "$3") || { RES[$1]=UNKNOWN; NOTE[$1]="ClickHouse did not answer: $(why)"; return; }
+                if [ -z "$tabs" ]; then RES[$1]=PASS; NOTE[$1]="the row is stored, the planted value is in no table"
+                else RES[$1]=FAIL; NOTE[$1]="the row is stored and the planted value is in:$tabs"; fi; }
+              deadline=$(( $(date +%s) + WAIT_SECONDS ))
+              while :; do
+                [ -n "${RES[key]:-}" ]   || judge key   "$M1" "$JWT"  || true
+                [ -n "${RES[code]:-}" ]  || judge code  "$M2" "$CODE" || true
+                [ -n "${RES[limit]:-}" ] || judge limit "$M3" ""      || true
+                if [ -n "${RES[key]:-}" ] && [ -n "${RES[code]:-}" ] && [ -n "${RES[limit]:-}" ]; then break; fi
+                [ "$(date +%s)" -ge "$deadline" ] && break
+                sleep 10
+              done
+              npass=0; nfail=0; nunk=0
+              for c in key code limit; do
+                if [ -z "${RES[$c]:-}" ]; then RES[$c]=UNKNOWN; NOTE[$c]="no row with the marker in otel_logs after ${WAIT_SECONDS} s: the request never reached the store, this proves nothing"; fi
+                case $c in key) lab='key=<signed token>';; code) lab='code=<random value>';; limit) lab='limit=20 (harmless)';; esac
+                echo "${RES[$c]} $lab: ${NOTE[$c]}"
+                case ${RES[$c]} in PASS) npass=$((npass+1));; FAIL) nfail=$((nfail+1));; *) nunk=$((nunk+1));; esac
+              done
+              if [ "$nfail" -gt 0 ]; then echo "FAIL: $nfail of 3 cases stored a planted value ($npass PASS, $nunk UNKNOWN)"; exit 1; fi
+              if [ "$nunk" -gt 0 ]; then echo "UNKNOWN: $nunk of 3 cases proved nothing ($npass PASS)"; exit 2; fi
+              echo "PASS: masking works (3 of 3 cases)"; exit 0

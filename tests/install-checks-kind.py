@@ -82,7 +82,7 @@ def ddl():
     return logs_ddl() + gauge_ddl("chart")
 
 
-def setup():
+def setup(tables=True):
     closed, opened = render(), render("--set", "global.clickhouseDefaultUser.closed=false")
     cc, oc = chc_of(closed), chc_of(opened)
     ns = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NS, "labels": {
@@ -126,7 +126,8 @@ def setup():
         time.sleep(2)
     ok, out = ch("SELECT currentUser(), (SELECT count() FROM system.users WHERE name = 'analyst')")
     say(f"server up as default over localhost: {ok} {out}")
-    ch(ddl(), multi=True)
+    if tables:
+        ch(ddl(), multi=True)
     ok, out = ch("SELECT name FROM system.tables WHERE database = 'default' AND name LIKE 'otel%' ORDER BY name FORMAT TSV")
     say("tables:", out.replace("\n", " "))
     for t, cols in (("otel_logs", "'Timestamp'"), ("otel_metrics_gauge", "'TimeUnix','MetricName','ResourceAttributes'")):
@@ -168,7 +169,7 @@ def job_text(path, mutate=None):
     return yaml.safe_dump(d, sort_keys=False)
 
 
-def run_case(cid, desc, text, name, want_prefix, want_state, extra_check=None, probe_leaks=True):
+def run_case(cid, desc, text, name, want_prefix, want_state, extra_check=None, probe_leaks=True, use_last=False):
     say(f"\n### CASE {cid}: {desc}")
     rec = {"id": cid, "desc": desc, "ok": False, "log": "", "state": "", "exit": ""}
     RESULTS.append(rec)
@@ -213,7 +214,8 @@ def run_case(cid, desc, text, name, want_prefix, want_state, extra_check=None, p
                     if pw and pw in blob:
                         leaks.append(f"{sname} password in {where}")
             say("password leak check (analyst and default passwords in logs, job yaml, pod yaml): " + ("LEAK: " + "; ".join(leaks) if leaks else "none found"))
-        first = next((l for l in logs.splitlines() if l.startswith(("PASS", "FAIL", "UNKNOWN"))), "")
+        verdicts = [l for l in logs.splitlines() if l.startswith(("PASS", "FAIL", "UNKNOWN"))]
+        first = (verdicts[-1] if use_last else verdicts[0]) if verdicts else ""
         ok = first.startswith(want_prefix) and rec["state"] == want_state and not leaks
         if extra_check:
             ok = extra_check(rec) and ok

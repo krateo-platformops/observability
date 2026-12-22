@@ -33,3 +33,35 @@ jobs:
           kubectl get nodes
       - name: The two Jobs, every case
         run: python3 tests/install-checks-kind.py
+
+  masking:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Install kind
+        uses: ./.github/actions/install-kind
+      - name: The collector charts to compare (old rules, new rules)
+        run: |
+          set -euo pipefail
+          git fetch --quiet --depth=1 origin feat/mask-url-credentials:refs/remotes/origin/feat/mask-url-credentials \
+            feat/collector-release-3-1-192:refs/remotes/origin/feat/collector-release-3-1-192
+          mkdir -p "$RUNNER_TEMP/old" "$RUNNER_TEMP/new"
+          git archive origin/feat/mask-url-credentials charts/otel-collector-daemonset | tar -x -C "$RUNNER_TEMP/old"
+          git archive origin/feat/collector-release-3-1-192 charts/otel-collector-daemonset | tar -x -C "$RUNNER_TEMP/new"
+          echo "old rules: $(git rev-parse origin/feat/mask-url-credentials)  new rules: $(git rev-parse origin/feat/collector-release-3-1-192)"
+          echo "OLD_CHART_DIR=$RUNNER_TEMP/old/charts/otel-collector-daemonset" >> "$GITHUB_ENV"
+          echo "NEW_CHART_DIR=$RUNNER_TEMP/new/charts/otel-collector-daemonset" >> "$GITHUB_ENV"
+      - name: Create a kind cluster
+        run: kind create cluster --name chart-testing --wait 120s
+      - name: Check 03, every case
+        run: python3 tests/install-checks-masking-kind.py
