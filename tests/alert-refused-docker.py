@@ -11,11 +11,12 @@ carries the line; move it with a deliberate read of the new source.)
 1. Render: core tier, signal containerLogs, Medium, above 1 over 15m, a gate, a runbook HyperDX accepts.
 2. Source: the format string is found in alert.go at the pinned commit.
 3. Run, in a throwaway ClickHouse over otel_logs from a production cluster's own DDL:
-   must count      the line as the source's format string makes it, from krateo-alert-provider on the filelog source
-   must NOT count  the same sentence from another service; an alert-provider line that is not a refusal; alert-provider's own
+   must count      the line as the source's format string makes it, from krateo-alert-provider on the filelog source, and from a service under a hashed release name
+   (alert-provider-1a2b3c): the where names no service, ServiceName is the instance label
+   must NOT count  an alert-provider line that is not a refusal; alert-provider's own
                    "spec push failed" line; a HyperDX echo of the query; the same line under telemetry.source k8s-events
    gate            the line 5 minutes old and 23 hours old: every row counts; 2 days old: none
-   control         without the ServiceName clause the other service's line counts, so the pin is what the case tests
+   text index      the where carries the hasAllTokens condition on lower(Body) in front of the JSON one
 
 Run: python3 tests/alert-refused-docker.py [repo-root]
 Needs docker, helm and network (the source is read from GitHub). Exit 0 = every expectation held, 1 = at least one did not.
@@ -115,7 +116,7 @@ def cases(fmt):
     refusal = fmt % ("krateo-system/example-alert", "threshold 0 above is true for every window")
     return [
         ("refusal", "krateo-alert-provider", refusal, "", True),
-        ("other-service", "payments-api", refusal, "", False),
+        ("hashed-release-name", "alert-provider-1a2b3c", refusal, "", True),
         ("not-a-refusal", "krateo-alert-provider", "[reconciler] synced Alert krateo-system/x -> hyperdx 1 (OK)", "", False),
         ("push-failed", "krateo-alert-provider",
          "[reconciler] Alert krateo-system/x: spec push failed, phase=SpecDrift (hyperdx refused: 400)", "", False),
@@ -160,11 +161,9 @@ def replay(root, spec, fmt):
                                    ("2 days on", "now() + INTERVAL 2 DAY", 0)):
             n = int(ch(port, "SELECT count() FROM otel_logs WHERE (" + where.replace("now()", shift) + ")").strip())
             check(n == want, f"the gate, line {label}: {n} rows, want {want}")
-        pinned = "ServiceName = 'krateo-alert-provider' AND "
-        check(pinned in inner, "the where pins the service")
-        loose = inner.replace(pinned, "")
-        n = int(ch(port, f"SELECT count() FROM otel_logs WHERE LogAttributes['case'] = 'other-service' AND ({loose})").strip())
-        check(n == 1, "control: without the ServiceName clause the other service's line counts, so the pin is what is tested")
+        check("ServiceName" not in inner, "the where names no service (ServiceName is the instance label: under another release name the alert would be blind)")
+        check("hasAllTokens(lower(Body), ['reconciler', 'alert', 'refused'])" in inner,
+              "the where starts with the text-index condition on lower(Body)")
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
 
