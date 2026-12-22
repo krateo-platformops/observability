@@ -851,7 +851,7 @@ Wraps the same upstream chart in `daemonset` mode, stock
   copy the raw Authorization header into spans when tracing is on. krateo-observability's
   `sre-credential-header-in-traces` fires if one ever gets through. Tested by
   `tests/credential-keys-docker.py` (workflow `check-credential-keys`).
-- **Credentials inside URLs** (0.1.57; otel-collector-deployment `0.3.33` carries the same four statements in its `transform` and `transform/definitions`, which read Kubernetes
+- **Credentials inside URLs** (0.1.57; otel-collector-deployment `0.3.33` carries the same six statements in its `transform` and `transform/definitions`, which read Kubernetes
   events and object status, where a failed pull or webhook call quotes a URL; `tests/collector-masking-parity-render.py` keeps the two charts' statements byte-identical, and the
   deployment pod starting is what proves its image parses them): the same `transform` masks them in log bodies and attribute values and in span and
   span-event attribute values and the span status message. An HTTP client's error quotes the whole request URL, so the
@@ -860,9 +860,11 @@ Wraps the same upstream chart in `daemonset` mode, stock
   first `/`, `?`, `#`, space or quote becomes `<REDACTED>`, scheme and host kept. (2) A query parameter, after `?`, `&`, `;` or a
   JSON-escaped `\u0026`, whose name is one of `access_token`, `refresh_token`, `id_token`, `token`, `api_key`, `apikey`, `api-key`,
   `client_secret`, `secret`, `password`, `passwd`, `sig`, `signature`, `X-Amz-Signature`, `X-Amz-Credential`,
-  `X-Amz-Security-Token`, `X-Goog-Signature` (case-insensitive, the whole name): the name stays and the value, up to the next `&`,
+  `X-Amz-Security-Token`, `X-Goog-Signature` and the sign-in parameters `code`, `code_verifier`, `SAMLResponse`, `assertion` (case-insensitive, the whole name; the agent gateway writes the
+  whole path of every request into its access log, so a browser's OIDC return `/cb?code=...&state=...` was stored in `otel_logs` until now, and **a URL's `code` value is no longer readable in logs**; `state` stays, it is not a credential by itself. `code` is the one name that is an ordinary
+  word, so it is masked only after `?`, `&`, `;` or `\u0026`, or as the start of the `url.query` attribute (`code=...&state=x`); a whole attribute value `code=1`, `exit code=1`, `status code=200`, `zipcode=20100`, `code_name=x` and `codec=1` are left alone. A `code=` as the start of any OTHER attribute's whole value is not masked): the name stays and the value, up to the next `&`,
   `#`, `;`, space, quote, backslash, closing bracket or comma (a trailing `.`, `!`, `?` or `:` stays), is replaced by `<REDACTED>`.
-  Generic names (`key`, `code`, `id`) are not in the list, and an email address or an `image@sha256:` digest is not a URL
+  Generic names (`key`, `id`) are not in the list, and an email address or an `image@sha256:` digest is not a URL
   userinfo. A bare user name with no password is userinfo too: `ssh://git@host` is stored as `ssh://<REDACTED>@host`, which is accepted (the
   pattern cannot tell a user name from a password without the colon, and a user name in a URL is often the secret). A map-bodied log record that matches is stored as its string form, as the JWT statement already does. A hostile
   password with a raw `/`, `?` or `#` in it is not valid URL syntax and is only partly caught. **Not retroactive:** rows stored

@@ -353,7 +353,9 @@ def test_created_ttl(root):
 import secrets  # noqa: E402
 
 CRED_NAMES = ["access_token", "refresh_token", "id_token", "token", "api_key", "apikey", "api-key", "client_secret", "secret",
-              "password", "passwd", "sig", "signature", "X-Amz-Signature", "X-Amz-Credential", "X-Amz-Security-Token", "X-Goog-Signature"]
+              "password", "passwd", "sig", "signature", "X-Amz-Signature", "X-Amz-Credential", "X-Amz-Security-Token", "X-Goog-Signature",
+              # sign-in codes (0.1.57): the browser's OIDC or SAML return lands in an access log as /cb?code=...&state=...
+              "code_verifier", "SAMLResponse", "assertion", "code"]
 SHA = "sha256:" + "ab12" * 16
 
 
@@ -392,6 +394,20 @@ def mask_cases(S):
     add("q-html-amp-only", f"a=1&amp;token={S}", "mask", f"a=1&amp;token={R}")
     add("q-multi", f"https://h/p?token={S}&password={S}&sig={S}", "mask", f"https://h/p?token={R}&password={R}&sig={R}")
     add("both", f"https://u:{S}@h/p?token={S}", "mask", f"https://{R}@h/p?token={R}")
+    # SIGN-IN CODES. The agent gateway writes one console line per request with the whole path, so the browser's OIDC return lands in otel_logs. The
+    # line is modelled on the keys of the real access-log fixture (tests/fixtures/gateway-access-log.otlp.jsonl: gateway, listener, src.addr, http.*,
+    # duration), written as key=value text: no captured console line exists in the repository. `state` is not a credential and stays.
+    add("gw-console", f"2026-12-01T10:00:00.000000Z info request gateway=default/default listener=listener0 src.addr=10.0.0.1:50122 http.method=GET "
+        f"http.host=app.example.com http.path=/cb?code={S}&state=x http.version=HTTP/1.1 http.status=302 duration=2ms", "mask",
+        f"2026-12-01T10:00:00.000000Z info request gateway=default/default listener=listener0 src.addr=10.0.0.1:50122 http.method=GET "
+        f"http.host=app.example.com http.path=/cb?code={R}&state=x http.version=HTTP/1.1 http.status=302 duration=2ms")
+    add("gw-console-last", f"http.path=/cb?state=x&code={S} http.status=302", "mask", f"http.path=/cb?state=x&code={R} http.status=302")
+    add("saml-post", f"POST /acs?RelayState=r&SAMLResponse={S} HTTP/1.1", "mask", f"POST /acs?RelayState=r&SAMLResponse={R} HTTP/1.1")
+    add("pkce", f"POST /token?grant_type=authorization_code&code_verifier={S}&redirect_uri=x", "mask",
+        f"POST /token?grant_type=authorization_code&code_verifier={R}&redirect_uri=x")
+    add("attr-code", "ok", "mask", "ok",
+        {"http.path": f"/cb?code={S}&state=x", "url.query": f"code={S}&state=x", "saml": f"SAMLResponse={S}&RelayState=r",
+         "exit": "code=1", "note": "status code=200", "q2": "zipcode=20100&code_name=x"})
     add("attr-url", "request failed", "mask", "request failed",
         {"url.full": f"https://u:{S}@h.example.com/x?access_token={S}", "http.url": f"https://h/p?refresh_token={S}", "note": "plain",
          "url.query": f"page=1&sig={S}", "first": f"password={S}", "t2": "token_type=bearer&key=v"})
@@ -403,7 +419,8 @@ def mask_cases(S):
     # NEGATIVES: nothing here is a credential, and each stored row must equal the unmasked collector's.
     add("n-email", "contact alice@example.com or bob.smith+tag@mail.example.org", "clean")
     add("n-digest", f"pulled registry.example.com/team/app@{SHA} and oci://ghcr.io/org/img@{SHA}", "clean")
-    add("n-names", "https://h/p?key=v&code=123&id=9&tokens=ab&mytoken=ab&x_sig=1&token_type=bearer&secrets=1&passwordless=1&design=2", "clean")
+    add("n-names", "https://h/p?key=v&codec=1&code_name=x&zipcode=20100&id=9&tokens=ab&mytoken=ab&x_sig=1&token_type=bearer&secrets=1&passwordless=1&design=2", "clean")
+    add("n-code-text", "exit code=1, status code=200, GET /items?zipcode=20100 and /x?code_name=x and /y?codec=7 and error code=ENOENT", "clean")
     add("n-plain-url", "https://example.com:8443/a/b?x=1&y=2#top and http://10.0.0.1/", "clean")
     add("n-at-in-path", "https://example.com/users/@me/profile?next=/a@b", "clean")
     add("n-empty-value", "https://h/p?token=&x=1", "clean")
@@ -429,7 +446,9 @@ def url_statements(relay):
                 if not m:
                     continue
                 guards = [ottl_unquote(g) for g in re.findall(r'IsMatch\([^,]+, "((?:[^"\\]|\\.)*)"\)', m.group(3) or "")]
-                if m.group(3):
+                if m.group(3) == 'attributes["url.query"] != nil':
+                    assert m.group(1) == 'attributes["url.query"]', m.group(1)
+                elif m.group(3):
                     assert re.fullmatch(r'IsMatch\([^,]+, "(?:[^"\\]|\\.)*"\)(?: or IsMatch\([^,]+, "(?:[^"\\]|\\.)*"\))*', m.group(3)), f"unexpected where clause: {m.group(3)}"
                 out.append((block["context"], m.group(1), re.compile(ottl_unquote(m.group(2))), [re.compile(g) for g in guards]))
     return out
@@ -445,14 +464,22 @@ def test_guard_coverage(relay):
     S = secrets.token_hex(12)
     stmts = url_statements(relay)
     guarded = [x for x in stmts if x[3]]
-    check(len(stmts) == 5 and len(guarded) == 2, f"{len(stmts)} query-string statements found, {len(guarded)} guarded (log body, span status message)")
+    # 5 statements for the old names (log body, log attribute sweep, span attribute sweep, span status message, span-event sweep) and, for `code`, two more per
+    # attribute sweep (a separator-only sweep over every value, and `^code=` over url.query alone): 5 + 3 * 2
+    check(len(stmts) == 11 and len(guarded) == 2, f"{len(stmts)} query-string statements found, {len(guarded)} guarded (log body, span status message)")
     forms = {"?": "https://h/p?{n}={S}", "&": "https://h/p?a=1&{n}={S}", ";": "https://h/p?a=1;{n}={S}", "&amp;": "https://h/p?a=1&amp;{n}={S}&amp;b=2",
              "\\u0026 (JSON)": 'https://h/p?a=1\\u0026{n}={S}\\u0026b=2',
              # the same separators with no `?` anywhere in the text: only the separator itself can let the guard through
              "bare &": "x=1&{n}={S}", "bare ;": "x=1;{n}={S}", "bare &amp;": "x=1&amp;{n}={S}", "bare \\u0026": 'x=1\\u0026{n}={S}'}
+    def carried(pat):
+        """The credential names a statement's alternation `(?i:a|b|c)` lists."""
+        return re.search(r"\(\?i:([^)]*)\)", pat.pattern).group(1).split("|")
     for ctx, tgt, pat, guards in stmts:
+        if pat.pattern.startswith("(^)"):  # `^code=` over url.query alone: its own test below
+            check(tgt == 'attributes["url.query"]' and carried(pat) == ["code"], f"{ctx} {tgt}: the start-of-value form is for `code` and url.query only")
+            continue
         for fname, tmpl in forms.items():
-            for n in CRED_NAMES:
+            for n in carried(pat):
                 for name in (n, n.upper()):
                     body = tmpl.format(n=name, S=S)
                     if not pat.search(body):
@@ -460,7 +487,22 @@ def test_guard_coverage(relay):
                     elif guards and not any(g.search(body) for g in guards):
                         check(False, f"{ctx} {tgt}: the guard SKIPS {fname} / {name}")
         if guards:
-            check(True, f"{ctx} {tgt}: every covered form x {len(CRED_NAMES) * 2} names passes the guard and is masked by the pattern")
+            check(True, f"{ctx} {tgt}: every covered form x {len(carried(pat)) * 2} names passes the guard and is masked by the pattern")
+    # Every name the tests list is carried by every body statement (log body, status message) and by the attribute sweeps (`code` by its own pair)
+    for ctx, tgt, pat, guards in stmts:
+        if guards:
+            check(sorted(carried(pat)) == sorted(CRED_NAMES), f"{ctx} {tgt}: carries exactly the {len(CRED_NAMES)} names the tests list")
+    sweeps = [(c, t, p) for c, t, p, g in stmts if not g and t == "attributes" and not p.pattern.startswith("(^)")]
+    for ctx, tgt, pat in sweeps:
+        names = carried(pat)
+        check(sorted(names) in (sorted(CRED_NAMES), ["code"]) or sorted(names + ["code"]) == sorted(CRED_NAMES),
+              f"{ctx} attribute sweep: {len(names)} name(s), `code` only in the separator-only sweep ({names[:3]}...)")
+        check(("code" in names) == (not pat.pattern.startswith("(^|")), f"{ctx} attribute sweep: `code` is in the sweep that has no start-of-value form, and only there")
+    # `^code=` over url.query only: matches a value that IS a query starting with code, and nothing a sweep over every attribute would have to
+    for ctx, tgt, pat, guards in stmts:
+        if pat.pattern.startswith("(^)"):
+            check(bool(pat.search(f"code={S}&state=x")) and not pat.search("exit code=1") and not pat.search("state=x&code=1") and not pat.search("codec=1")
+                  and not pat.search("code_name=x"), f"{ctx} {tgt}: starts at the value's start, whole name `code`")
     # Property: wherever the pattern matches, the guard matches. Over the masking cases' own bodies and a cross product of forms with context.
     bodies = [body for i, body, attrs, kind, want in mask_cases(S) if kind in ("mask", "gap", "clean")]
     ctxs = ["", "Get \"", "(see ", "{\"url\":\"", "x\ny ", "[", "<a href=\""]
@@ -582,8 +624,10 @@ def test_url_masking(root):
         for tag, ip in ips.items():  # spans: url.full / http.url / url.query attributes, the status message, and a span event
             tid = uuid.uuid4().hex
             span = {"traceId": tid, "spanId": uuid.uuid4().hex[:16], "name": "GET upstream", "kind": 3, "startTimeUnixNano": now_ns(), "endTimeUnixNano": now_ns(),
-                    "attributes": [kv("url.full", f"https://u:{S}@api.example.com/v1/x?access_token={S}&a=1"), kv("url.query", f"sig={S}&b=2"),
-                                   kv("http.url", "https://api.example.com/p?key=v&code=1"), kv("peer", "alice@example.com")],
+                    "attributes": [kv("url.full", f"https://u:{S}@api.example.com/v1/x?access_token={S}&a=1"), kv("url.query", f"code={S}&sig={S}&b=2"),
+                                   kv("http.url", "https://api.example.com/p?key=v&codec=1"), kv("peer", "alice@example.com"),
+                                   kv("http.target", f"/cb?code={S}&state=x"), kv("saml", f"SAMLResponse={S}&RelayState=r"),
+                                   kv("exit", "code=1"), kv("zip", "zipcode=20100&code_name=x")],
                     "status": {"code": 2, "message": f'Get "https://svc:{S}@h.example.com/y?password={S}": dial tcp: timeout'},
                     "events": [{"timeUnixNano": now_ns(), "name": "exception", "attributes": [kv("exception.message", f"postgres://app:{S}@db:5432/x"), kv("exception.type", "error")]}]}
             req = {"resourceSpans": [{"resource": {"attributes": [kv("service.name", "masktest")]}, "scopeSpans": [{"scope": {"name": "masktest"}, "spans": [span]}]}]}
@@ -631,14 +675,22 @@ def test_url_masking(root):
             check(S not in "".join(spans["after"]), "spans: the secret is stored nowhere (attributes, status message, event attributes) once masking is on")
             check(all(S in x for x in spans["before"]), f"spans: all three places leak on 0.1.56's statements (the control): {[(S in x, x[:90]) for x in spans['before']]}")
             sa = json.loads(spans["after"][0])
-            check(sa.get("url.full") == "https://<REDACTED>@api.example.com/v1/x?access_token=<REDACTED>&a=1" and sa.get("url.query") == "sig=<REDACTED>&b=2"
-                  and sa.get("http.url") == "https://api.example.com/p?key=v&code=1" and sa.get("peer") == "alice@example.com", f"spans: masked values exact, others kept ({sa})")
+            check(sa.get("url.full") == "https://<REDACTED>@api.example.com/v1/x?access_token=<REDACTED>&a=1" and sa.get("url.query") == "code=<REDACTED>&sig=<REDACTED>&b=2"
+                  and sa.get("http.url") == "https://api.example.com/p?key=v&codec=1" and sa.get("peer") == "alice@example.com", f"spans: masked values exact, others kept ({sa})")
+            check(sa.get("http.target") == "/cb?code=<REDACTED>&state=x" and sa.get("saml") == "SAMLResponse=<REDACTED>&RelayState=r"
+                  and sa.get("exit") == "code=1" and sa.get("zip") == "zipcode=20100&code_name=x",
+                  f"spans: the sign-in code in a path and in url.query, a SAMLResponse, are masked; `state` stays; `code=1` as a whole value and zipcode/code_name are untouched ({sa})")
         # the attribute case: only the credential-bearing values change, the other attribute stays
         ra = rows[("after", "otel_logs")]["attr-url"]
         la = json.loads(ra[2])
         check(la.get("url.full") == "https://<REDACTED>@h.example.com/x?access_token=<REDACTED>" and la.get("http.url") == "https://h/p?refresh_token=<REDACTED>"
               and la.get("note") == "plain" and la.get("url.query") == "page=1&sig=<REDACTED>" and la.get("first") == "password=<REDACTED>"
               and la.get("t2") == "token_type=bearer&key=v", f"attribute values masked (a query string without its `?` too), the others kept ({la})")
+        lc = json.loads(rows[("after", "otel_logs")]["attr-code"][2])
+        check(lc.get("http.path") == "/cb?code=<REDACTED>&state=x" and lc.get("url.query") == "code=<REDACTED>&state=x"
+              and lc.get("saml") == "SAMLResponse=<REDACTED>&RelayState=r" and lc.get("exit") == "code=1" and lc.get("note") == "status code=200"
+              and lc.get("q2") == "zipcode=20100&code_name=x",
+              f"log attributes: a code in http.path (v1.5 key) and in url.query (v1.6 key) is masked, `state` stays, `code=1` and `status code=200` as whole values and zipcode/code_name are untouched ({lc})")
         ra = rows[("after", "krateo_audit")]["audit-clean"]
         check(ra[3] == "github.com/krateo-platformops/core-provider" and json.loads(ra[2]).get("event.name") == "audit"
               and json.loads(ra[2]).get("krateo.audit.action") == "helm.upgrade", "audit record: scope, event.name and governed attributes unchanged")
