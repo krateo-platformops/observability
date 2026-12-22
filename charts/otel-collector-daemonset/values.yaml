@@ -551,6 +551,10 @@ opentelemetry-collector:
               - 'replace_pattern(body.string, "((?:^|\\s)http\\.path=\\x22?[^\\s?\\x22]*)\\?[^\\s\\x22]*", "$$1?<REDACTED>") where IsMatch(body.string, "http\\.path=") and IsMatch(body.string, "http\\.status=")'
               - 'replace_pattern(body.string, "((?:^|\\s)url\\.query=\\x22?)[^\\s\\x22]+", "$$1<REDACTED>") where IsMatch(body.string, "url\\.query=") and IsMatch(body.string, "http\\.response\\.status_code=")'
               - 'replace_pattern(body.string, "((?:^|\\s)[A-Za-z0-9_.-]*[Rr]eferr?er=\\x22?[^\\s?\\x22]*)\\?[^\\s\\x22]*", "$$1?<REDACTED>") where IsMatch(body.string, "http\\.status=") or IsMatch(body.string, "http\\.response\\.status_code=")'
+              # The same for a JSON line (the console may write its fields as one JSON object): the value of "http.path" and of a referer key loses its query, the value of "url.query" goes whole.
+              - 'replace_pattern(body.string, "(\\x22http\\.path\\x22:\\s*\\x22[^?\\x22]*)\\?[^\\x22]*", "$$1?<REDACTED>") where IsMatch(body.string, "\\x22http\\.path\\x22:") and IsMatch(body.string, "\\x22http\\.status\\x22:")'
+              - 'replace_pattern(body.string, "(\\x22url\\.query\\x22:\\s*\\x22)[^\\x22]+", "$$1<REDACTED>") where IsMatch(body.string, "\\x22url\\.query\\x22:") and IsMatch(body.string, "\\x22http\\.response\\.status_code\\x22:")'
+              - 'replace_pattern(body.string, "(\\x22[A-Za-z0-9_.-]*[Rr]eferr?er\\x22:\\s*\\x22[^?\\x22]*)\\?[^\\x22]*", "$$1?<REDACTED>") where IsMatch(body.string, "\\x22http\\.status\\x22:") or IsMatch(body.string, "\\x22http\\.response\\.status_code\\x22:")'
               # 2026-11-09: drop any attribute whose KEY names a credential header, whatever its
               # value, in any naming (http.header.Authorization, http.request.header.authorization,
               # http.request.header.cookie, ...). The JWT sweep above only catches JWT-shaped values;

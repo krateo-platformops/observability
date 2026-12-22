@@ -412,6 +412,15 @@ def mask_cases(S):
         f"{pre} http.path=/p?{R} http.status=200 referer=https://app.example.com/login?{R} duration=1ms")
     add("gwl-v16", f"{pre} url.path=/cb url.query=code={S}&state=y http.response.status_code=302 duration=2ms", "mask",
         f"{pre} url.path=/cb url.query={R} http.response.status_code=302 duration=2ms")
+    add("gwl-v16-quoted", f'{pre} url.path=/cb url.query="code={S}&state=y" http.response.status_code=302', "mask",
+        f'{pre} url.path=/cb url.query="{R}" http.response.status_code=302')
+    # the console may write its fields as one JSON object
+    add("gwl-json", '{"gateway":"default/default","http.path":"/cb?code=' + S + '&state=y","http.status":302,"referer":"https://a.example/l?code=' + S + '","duration":"2ms"}', "mask",
+        '{"gateway":"default/default","http.path":"/cb?' + R + '","http.status":302,"referer":"https://a.example/l?' + R + '","duration":"2ms"}')
+    add("gwl-json-v16", '{"url.path":"/cb","url.query":"code=' + S + '&state=y","http.response.status_code":302,"http.request.header.referer":"https://a.example/l?x=' + S + '"}', "mask",
+        '{"url.path":"/cb","url.query":"' + R + '","http.response.status_code":302,"http.request.header.referer":"https://a.example/l?' + R + '"}')
+    add("gwl-json-no-query", '{"gateway":"default/default","http.path":"/ready-probe","http.status":404}', "clean")
+    add("gwl-json-other-program", '{"msg":"list","path":"/items?limit=20","status":200}', "clean")
     add("gwl-no-query", f"{pre} http.path=/ready-probe http.status=404 duration=22ms", "clean")
     add("gwl-other-program", "GET /items?limit=20 HTTP/1.1 200 5ms and service=api path=/items?limit=20 status=200 page=2", "clean")
     # a signed token (key=eyJ...) is caught by the JWT rule alone, on a line that is NOT the gateway's (and the gateway's whole-query rule takes it on its own)

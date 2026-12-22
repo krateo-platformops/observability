@@ -876,7 +876,7 @@ Wraps the same upstream chart in `daemonset` mode, stock
   `gateway` attribute): `http.path`, and a referer in `http.referer`, `http.request.header.referer` or `referer`, lose everything from the first `?`; `url.query`
   (the 1.6 key) is replaced whole by `<REDACTED>` and `url.path` stays. (2) The proxy's console line, which filelog takes in as key=value text: a line that carries
   `http.path=` together with `http.status=` (or `url.query=` with `http.response.status_code=`) loses the query after `http.path=`, the value of `url.query=`, and the
-  query of any key ending in `referer` or `referrer`, the rest of the line stays. Another program's line (`GET /items?limit=20`) has none of those keys and is untouched;
+  query of any key ending in `referer` or `referrer`, the rest of the line stays; a value in double quotes keeps its quotes, and the same keys are handled when the console writes the line as one JSON object (`"http.path":"/cb?<REDACTED>"`, `"url.query":"<REDACTED>"`). Another program's line (`GET /items?limit=20`) has none of those keys and is untouched;
   a line of another program that happens to print both `http.path=` and `http.status=` would be masked too. The generic statements above still run first. The
   gateway-audit projection and its classification only DELETE these keys (`keep_keys`, `transform/gateway-audit-classify`), the export collector receives what the
   node agent sends, and the tenant shipper runs the same `transform`, so nothing downstream reads a query. No values key. The deployment collector does not carry these
