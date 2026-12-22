@@ -159,14 +159,20 @@ data:
     items=""; dblist=""; tblist=""
     IFS=, read -r -a dbs <<< "${DATABASES:-}"; IFS=, read -r -a tbs <<< "${TABLES:-}"
     IFS=, read -r -a exs <<< "${EXCEPT_TABLES:-}"; exlist=""
+    # A database with an EXCEPT TABLES list goes LAST: the list is comma-separated, and a table named after it would be read as one more table to leave out.
+    for d in "${dbs[@]}"; do [ -n "$d" ] || continue; dblist="$dblist,'$d'"; done
+    for t in "${tbs[@]}"; do [ -n "$t" ] || continue; items="$items, TABLE \`${t%%.*}\`.\`${t#*.}\`"; tblist="$tblist,'$t'"; done
     for d in "${dbs[@]}"; do
-      [ -n "$d" ] || continue; items="$items, DATABASE \`$d\`"; dblist="$dblist,'$d'"
-      # EXCEPT TABLES leaves single tables out of a whole database, e.g. a dictionary whose definition holds a password
+      [ -n "$d" ] || continue
       exc=""; for x in "${exs[@]}"; do [ "${x%%.*}" = "$d" ] && exc="$exc, \`${x%%.*}\`.\`${x#*.}\`"; done
-      [ -n "$exc" ] && items="$items EXCEPT TABLES ${exc#, }"
+      [ -z "$exc" ] && items="$items, DATABASE \`$d\`"
+    done
+    for d in "${dbs[@]}"; do
+      [ -n "$d" ] || continue
+      exc=""; for x in "${exs[@]}"; do [ "${x%%.*}" = "$d" ] && exc="$exc, \`${x%%.*}\`.\`${x#*.}\`"; done
+      [ -n "$exc" ] && items="$items, DATABASE \`$d\` EXCEPT TABLES ${exc#, }"
     done
     for x in "${exs[@]}"; do [ -n "$x" ] && exlist="$exlist,'$x'"; done; exlist=${exlist#,}
-    for t in "${tbs[@]}"; do [ -n "$t" ] || continue; items="$items, TABLE \`${t%%.*}\`.\`${t#*.}\`"; tblist="$tblist,'$t'"; done
     items=${items#, }; dblist=${dblist#,}; tblist=${tblist#,}
 
     # The tables whose rows are counted: MergeTree and Log families of the set, not an inner table of a view.

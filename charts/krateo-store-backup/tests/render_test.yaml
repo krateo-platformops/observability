@@ -365,6 +365,17 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: exceptTables entry
+  - it: refuses exceptTables entries in two databases
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets: [{name: one, databases: [db1, db2], exceptTables: [db1.dict, db2.dict], schedule: "0 1 * * *", retentionDays: 30}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: more than one database
   - it: exceptTables reaches the jobs as EXCEPT_TABLES
     set:
       s3: {endpoint: "http://store.example:9000", bucket: bk}

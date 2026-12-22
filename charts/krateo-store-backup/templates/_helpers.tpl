@@ -49,6 +49,10 @@ conditional and no nested `required` (a custom resource built from it is sparse)
 {{- range $d := $dbs }}{{ if not (regexMatch "^[A-Za-z0-9_]+$" (toString $d)) }}{{ fail (printf "krateo-store-backup: set %q: database %q is not a plain name" $name $d) }}{{ end }}{{ end -}}
 {{- $ex := $set.exceptTables | default list -}}
 {{- range $x := $ex }}{{ if not (regexMatch "^[A-Za-z0-9_]+[.][A-Za-z0-9_]+$" (toString $x)) }}{{ fail (printf "krateo-store-backup: set %q: exceptTables entry %q is not database.table" $name $x) }}{{ end }}{{ if not (has (index (splitList "." (toString $x)) 0) $dbs) }}{{ fail (printf "krateo-store-backup: set %q: exceptTables entry %q is not in one of the set's databases (it leaves a table out of a whole database)" $name $x) }}{{ end }}{{ end -}}
+{{- $exdbs := list -}}{{- range $x := $ex }}{{ $exdbs = append $exdbs (index (splitList "." (toString $x)) 0) }}{{ end -}}
+{{- if gt (len ($exdbs | uniq)) 1 -}}
+{{- fail (printf "krateo-store-backup: set %q: exceptTables names tables of more than one database; ClickHouse reads a second database after an EXCEPT TABLES list as one more table of the list, so use one set per database" $name) -}}
+{{- end -}}
 {{- range $t := $tbs }}{{ if not (regexMatch "^[A-Za-z0-9_]+[.][A-Za-z0-9_]+$" (toString $t)) }}{{ fail (printf "krateo-store-backup: set %q: table %q is not database.table" $name $t) }}{{ end }}{{ end -}}
 {{- if not $set.schedule -}}
 {{- fail (printf "krateo-store-backup: set %q has no schedule" $name) -}}

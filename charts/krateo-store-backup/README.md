@@ -65,7 +65,7 @@ sets:
   - name: audit               # lowercase, digits, '-'; at most 32 characters; unique
     databases: [mydb]         # whole databases
     tables: [otherdb.events]  # and/or single tables, database.table. At least one of the two.
-    exceptTables: [mydb.a_dictionary]   # left out of a whole database of `databases` (BACKUP ... EXCEPT TABLES); the database must be in `databases`
+    exceptTables: [mydb.a_dictionary]   # left out of a whole database of `databases` (BACKUP ... EXCEPT TABLES); the database must be in `databases`, and at most one database may have entries
     schedule: "0 * * * *"
     mode: incremental         # full (default): every run is a full backup
     fullEvery: 7d             # incremental: a full when the latest full is older than this (m, h or d)
