@@ -86,7 +86,7 @@ Logs and traces are not accepted: there is no pipeline for them, so an export of
 ## The NetworkPolicy
 
 Ingress to 4317 and 4318 only from child collector pods: pods with `app.kubernetes.io/instance=otel-collector-daemonset`
-and the label `vcluster.loft.sh/managed-by` present (select on **instance**, not name: the child also runs an
+the label `vcluster.loft.sh/managed-by` present and `vcluster.loft.sh/namespace=krateo-system` (0.1.5; the syncer writes it after the tenant's own labels, so it cannot be forged, while the instance label can be copied; an installation whose child collector runs in another child namespace sets its own `networkPolicy.peers`) (select on **instance**, not name: the child also runs an
 `otel-collector-deployment` with the same name label), in namespaces with `krateo.io/tenant=true` **or** with
 `krateo.io/sandbox-run-id` present. A third peer admits the same-cluster per-run collector (below): pods with
 `app.kubernetes.io/name=opentelemetry-collector` and `app.kubernetes.io/instance=sandbox-collector`, in a namespace with
