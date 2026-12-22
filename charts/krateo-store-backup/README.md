@@ -450,8 +450,23 @@ The audit tables of the example set are `default.krateo_audit`, `_seal`, `_worm`
    `ch "SELECT price_list_id, blueprint, metric, class, unit_price, currency, valid_from, valid_to FROM showback.price_list FINAL WHERE valid_to > now() ORDER BY price_list_id, valid_from"`, and install **the same set** as PriceList objects;
    The query is for **comparing**: the PriceList objects come from the platform's own settings, not typed from its output. A period that ended between `END` and now is missing from that list (it is no longer open) and is still in the table, which is right.
    (ii) the PriceList objects must exist **before** showback starts: otherwise it first closes every open period whose `price_list_id` starts with `pricelist/`, and usage stays unpriced until the objects are back.
-   d. **STOP: do not start showback before this step. As long as this place is empty, the billing part of this recipe is not complete.** `resource_revisions` comes back with rows that are still OPEN. When a tenant of the same name exists again, the reader ends them only at its first poll after the restore,
-   and showback derives hourly usage for the whole outage, hours in which nothing ran. What is missing here is a step that ends every open row at the time its feed last really saw it (to be supplied by the owner of showback, who is proving it).
+   d. **End the open rows, before showback starts** (showback and the writers at 0; the statements come from showback's owners and are to move to `hack/restore/` of the showback repository with a tag).
+   `resource_revisions` comes back with rows that are still OPEN. When a tenant of the same name exists again, the reader ends them only at its first poll after the restore, and showback derives hourly usage for the whole outage, hours in which nothing ran.
+   The step ends every open row at the time its feed last saw it (neither `END` nor now), marks it `ended_estimated = 1` and `source = 'restore-close'` (the only thing that tells it from a normal end), and is **safe to run twice**.
+   First the check, which must print one line per tenant, then the step, then the check again, which must print **nothing**:
+```sql
+-- BEGIN open-rows-check
+SELECT tenant, count() FROM (SELECT * FROM showback.resource_revisions FINAL ORDER BY revision_start DESC LIMIT 1 BY tenant, composition_id, resource_id, metric) WHERE ended_at IS NULL GROUP BY tenant ORDER BY tenant
+-- END open-rows-check
+```
+```sql
+-- BEGIN open-rows-step
+INSERT INTO showback.resource_revisions (tenant, org, composition_id, resource_id, type, blueprint, blueprint_version, metric, attributes, quantity, unit, started_at, ended_at, ended_estimated, revision_start, source) SELECT r.tenant, r.org, r.composition_id, r.resource_id, r.type, r.blueprint, r.blueprint_version, r.metric, r.attributes, r.quantity, r.unit, r.started_at, greatest(f.last_observed_at, r.revision_start, r.started_at), 1, r.revision_start, 'restore-close' FROM (SELECT * FROM showback.resource_revisions FINAL ORDER BY revision_start DESC LIMIT 1 BY tenant, composition_id, resource_id, metric) AS r LEFT JOIN (SELECT tenant, last_observed_at FROM showback.feed_state FINAL WHERE feed = 'external' AND last_observed_at > toDateTime64(0, 3, 'UTC')) AS f ON f.tenant = r.tenant WHERE r.ended_at IS NULL SETTINGS join_use_nulls = 0
+-- END open-rows-step
+```
+   Each statement is sent as `ch "<the statement>"`. **What it costs, measured by its author:** (1) usage between the feed's last complete report and the end of the backup is not billed (about 70 s with a healthy feed); (2) a resource outside the cluster that really kept running is not billed from the end until the new cluster's
+   first report, and not twice either: nothing connects the old and the new cluster, so list such resources by hand; (3) the last partial hour before the backup is missing unless that hour is remetered. A later remeter does not bring the outage back.
+   A tenant with no `external` feed row, or only a feed of another kind, is ended at its own `revision_start` (an empty row). The suite shows this, and shows usage for the outage appearing when the step is left out.
    e. Then start showback: its DDL at start changes nothing.
 7. **Prove the chain, then let it continue**, with the chart's own scripts: `kubectl -n krateo-system create job --from=cronjob/<release>-krateo-audit-worm-verify restore-verify`
    must end `ok` with the old cluster's N seals checked and its head N (the fresh platform's rows wait, unsealed, past the last window). Then `... --from=cronjob/<release>-krateo-audit-worm-seal restore-seal`

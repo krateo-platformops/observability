@@ -58,12 +58,13 @@ SHOWBACK_IMAGE = "ghcr.io/krateo-platformops/showback"
 PROBE_USER = "showback_probe"
 
 
-def showback_start(srv, version, wait=120, must=True):
+def showback_start(srv, version, wait=120, must=True, env=(), hold=None):
     """The real showback program creates and migrates the schema: MIGRATE=true, no authentication, no controllers (no Kubernetes API), against srv; waits (with a limit) for
     its log line "showback ready", then stops it. Returns True when it got ready; with must=False a program that does not start returns False (its log tail is printed)."""
     name = f"{srv.name}-sb{uuid.uuid4().hex[:4]}"
     lab.sh("docker", "run", "-d", "--name", name, "--network", L.net, "-e", f"CLICKHOUSE_ADDR={srv.name}:9000", "-e", "CLICKHOUSE_USERNAME=admin", "-e", f"CLICKHOUSE_PASSWORD={srv.pw}",
-           "-e", "MIGRATE=true", "-e", "AUTH_MODE=off", "-e", "CONTROLLERS_ENABLED=false", f"{SHOWBACK_IMAGE}:{version}")
+           "-e", "MIGRATE=true", "-e", "AUTH_MODE=off", "-e", "CONTROLLERS_ENABLED=false",
+           *[x for kv in env for x in ("-e", kv)], f"{SHOWBACK_IMAGE}:{version}")
     L.created.append(("container", name))
     tail, ready = "", False
     try:
@@ -72,6 +73,8 @@ def showback_start(srv, version, wait=120, must=True):
             tail = (r.stdout + r.stderr).replace(srv.pw, "[password]")
             if "showback ready" in tail:
                 ready = True
+                if hold:
+                    hold()          # the program keeps running (the derive pass, say) until this returns
                 break
             if lab.sh("docker", "inspect", "-f", "{{.State.Running}}", name, check=False).stdout.strip() != "true":
                 break
@@ -83,6 +86,39 @@ def showback_start(srv, version, wait=120, must=True):
         if must:
             raise RuntimeError(f"showback {version} did not log 'showback ready' within {wait} s")
     return ready
+
+
+def showback_derive(srv, version, quiet=8, limit=90):
+    """The real program with its derive pass on (every 2 s, no grace, 72 h back) until the number of derived rows has not changed for `quiet` seconds, or `limit`."""
+    def hold():
+        last, still, t0 = -1, 0, lab.time.time()
+        while lab.time.time() - t0 < limit:
+            n = int(srv.ok("SELECT count() FROM showback.usage_records FINAL WHERE source = 'ledger'"))
+            still = still + 2 if n == last else 0
+            if still >= quiet:
+                return
+            last = n
+            lab.time.sleep(2)
+    return showback_start(srv, version, env=("DERIVE_ENABLED=true", "DERIVE_INTERVAL=2s", "DERIVE_GRACE=0s", "DERIVE_LOOKBACK=72h"), hold=hold)
+
+
+def readme_sql(tag):
+    """A statement of the README, cut out between its BEGIN and END marker, so that text and test cannot drift apart."""
+    text = (ROOT / "charts/krateo-store-backup/README.md").read_text()
+    return text.split(f"-- BEGIN {tag}\n", 1)[1].split(f"-- END {tag}", 1)[0].strip()
+
+
+def seed_open_rows(srv, hour0):
+    """Three tenants with an OPEN row each, as a backup holds them: ta, whose external feed last saw it 47.5 h before hour0 + 0 (so the outage starts there); tb, no feed row at all;
+    tc, a feed of another kind only. Inserted as the program itself would have written them."""
+    def rev(tenant, comp, res):
+        return (f"INSERT INTO showback.resource_revisions (tenant, org, composition_id, resource_id, type, blueprint, blueprint_version, metric, attributes, quantity, unit, started_at, ended_at, ended_estimated, revision_start, source) "
+                f"VALUES ('{tenant}', 'o', '{comp}', '{res}', 'managed-resource', 'bp', '', 'cpu', map(), 1, 'core-h', toDateTime64('{hour0}', 3, 'UTC') - INTERVAL 60 HOUR, NULL, 0, toDateTime64('{hour0}', 3, 'UTC') - INTERVAL 60 HOUR, 'external')")
+    for t in ("ta", "tb", "tc"):
+        srv.ok(rev(t, "c1", "r-" + t))
+    for feed, tenant in (("external", "ta"), ("compute", "tc")):
+        srv.ok("INSERT INTO showback.feed_state (feed, tenant, last_observed_at, last_window_end, status, detail, first_seen_at) VALUES "
+               f"('{feed}', '{tenant}', toDateTime64('{hour0}', 3, 'UTC') - INTERVAL 47 HOUR - INTERVAL 30 MINUTE, toDateTime64('{hour0}', 3, 'UTC') - INTERVAL 47 HOUR - INTERVAL 30 MINUTE, 'ok', '', toDateTime64('{hour0}', 3, 'UTC') - INTERVAL 60 HOUR)")
 
 
 def showback_create(srv, version="0.13.3"):
@@ -249,6 +285,11 @@ try:
     platform(old, 365)
     old.ok("SYSTEM STOP TTL MERGES platdb.krateo_audit")
     showback_seed(old, 30, "pl-old", 0.25, "t1")
+    hour0 = old.ok("SELECT toString(toStartOfHour(now()))")
+    seed_open_rows(old, hour0)
+    showback_derive(old, "0.13.3")
+    ledger_old = old.ok("SELECT concat(toString(count()), ' ', toString(sum(quantity))) FROM showback.usage_records FINAL WHERE source = 'ledger' AND tenant = 'ta'")
+    ok(ledger_old == "12 12", "CONTROL the old cluster's own derive pass billed the tenant ta up to its feed's last report (12 hourly windows of 1 core-hour), and nothing after it", ledger_old)
     old.ok(INSERT.format(db="platdb", age=800 * 86400, tag="ancient", n=5))        # older than any TTL here: only TTL merges can remove them
     for i in range(3):
         old.ok(INSERT.format(db="platdb", age=0, tag=f"old{i}", n=40 + i))
@@ -450,6 +491,48 @@ try:
     ok(rc == 0 and ln and ln["result"] == "success", "a showback 0.15.0 database is backed up without exceptTables (no credential in any definition)", (rc, ln))
     sb_old15 = sb_state(old)
     X = scenario("0.15.0 backup, started as 0.15.0", "0.15.0", "S3('%s/%s/pre/billing15/%s/%s', '%s', '%s')" % (L.endpoint, lab.BUCKET, *newest("billing15"), ro_key, ro_secret), sb_old15, "0.15.0", False, 0)
+    lab.sh("docker", "rm", "-f", "-v", X.name)
+    # ---- 6d, the open rows: a backup that holds tenants whose rows are still open, restored under a fresh 0.15.0 and started WITH the derive pass, after the tenants' feeds report again
+    OPEN, STEP = readme_sql("open-rows-check"), readme_sql("open-rows-step")
+    HOUR0 = f"toDateTime64('{hour0}', 3, 'UTC')"
+    LATEST = "(SELECT * FROM showback.resource_revisions FINAL ORDER BY revision_start DESC LIMIT 1 BY tenant, composition_id, resource_id, metric)"
+
+    def open_case(label, step):
+        X = Srv()
+        showback_create(X, "0.15.0")
+        done, o = restore_showback(X, S("billing"))
+        ok(done, f"{label}: the 0.13.3 backup is restored whole", o)
+        rc, got = X.stdin_q(OPEN)
+        ok(rc == 0 and got.split() == ["ta", "1", "tb", "1", "tc", "1"], f"{label}: the README's check shows one open row for each of the three tenants before anything is done", (rc, got))
+        if step:
+            rc, o = X.stdin_q(STEP)
+            ok(rc == 0, f"{label}: the README's step runs", o)
+            rc, got = X.stdin_q(OPEN)
+            ok(rc == 0 and got == "", f"{label}: and the check then shows no open row", (rc, got))
+            phys = X.n("showback.resource_revisions")
+            rc, o = X.stdin_q(STEP)
+            ok(rc == 0 and X.n("showback.resource_revisions") == phys, f"{label}: the step run a second time writes nothing (safe to run twice)", (rc, o, phys, X.n("showback.resource_revisions")))
+            marks = X.ok(f"SELECT arraySort(groupArray(concat(tenant, ':', source, ':', toString(ended_estimated)))) FROM {LATEST}")
+            ok(marks == "['ta:restore-close:1','tb:restore-close:1','tc:restore-close:1']", f"{label}: every closed row is marked ended_estimated = 1 and source = 'restore-close'", marks)
+            ended = X.ok(f"SELECT groupArray(concat(tenant, '=', toString(ended_at = revision_start))) FROM {LATEST}")
+            print(f"INFO  {label}: ended at the row's own start? {ended} (ta has an external feed row; tb has none, tc only a feed of another kind)", flush=True)
+            ta_end = X.ok(f"SELECT toString(ended_at) FROM {LATEST} WHERE tenant = 'ta'")
+            want = X.ok(f"SELECT toString({HOUR0} - INTERVAL 47 HOUR - INTERVAL 30 MINUTE)")
+            ok(ta_end == want, f"{label}: ta is ended at the time its feed last saw it, not at the end of the backup and not now", (ta_end, want))
+        # the tenants' feeds report again (the new cluster's first poll), then the real program derives
+        for tenant in ("ta", "tb", "tc"):
+            X.ok("INSERT INTO showback.feed_state (feed, tenant, last_observed_at, last_window_end, status, detail, first_seen_at) VALUES "
+                 f"('external', '{tenant}', now(), now(), 'ok', '', now() - INTERVAL 1 HOUR)")
+        showback_derive(X, "0.15.0")
+        after = X.ok(f"SELECT groupArray(concat(tenant, ':', toString(c))) FROM (SELECT tenant, count() AS c FROM showback.usage_records FINAL WHERE source = 'ledger' AND window_start >= {HOUR0} - INTERVAL 47 HOUR GROUP BY tenant ORDER BY tenant)")
+        ta_total = X.ok("SELECT toString(round(sum(quantity), 4)) FROM showback.usage_records FINAL WHERE source = 'ledger' AND tenant = 'ta'")
+        return X, after, ta_total
+    X, after, ta_total = open_case("6d with the step", True)
+    ok(after == "[]", "6d with the step: no usage for the time of the outage (no ledger row from 47 hours before the backup on, for any of the three tenants)", after)
+    ok(ta_total == "12.5", "6d with the step: ta's total is the 12 hours before its last report plus the half hour up to it, as if the outage never happened", ta_total)
+    lab.sh("docker", "rm", "-f", "-v", X.name)
+    X, after, ta_total = open_case("6d CONTROL without the step", False)
+    ok(all(t + ":" in after for t in ("ta", "tb", "tc")), "6d CONTROL without the step: usage for the outage APPEARS for every tenant, so the test above is not blind", after)
     lab.sh("docker", "rm", "-f", "-v", X.name)
     # Keeper paths: a Replicated showback database drops and restores with its path
     rw_key, rw_secret, _ = L.make_user("rw", ["s3:ListBucket", "s3:GetBucketLocation", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"])
