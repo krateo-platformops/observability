@@ -3,11 +3,14 @@ A fingerprint of the ClickHouse login this collector reads (the Secret behind it
 password the Secret did not hold at the pods' start rolls them. Env from a Secret is read once, at container start.
 
 How it is computed, and why it does not change on every reconcile:
-- It is a function of the Secret's `password` value only: sha256 of "otel-credentials:" and the value as the API serves it,
-  cut to 16 hex characters. Not the resourceVersion, not the other keys, not the metadata: the observability chart generates the
-  password once and keeps it, so the fingerprint is the same on every render until the password itself changes (a rotation).
-  The value is a hash of a generated 32-character secret, with a prefix of its own; it does not reveal the password and is not
-  the hash ClickHouse's users.d holds for any user.
+- It is a function of the Secret's uid and its `password` value only: sha256 of "otel-credentials:", the uid and the value as the API
+  serves it, cut to 16 hex characters. Not the resourceVersion, not the other keys, not the rest of the metadata: the observability
+  chart generates the password once and keeps it, so the fingerprint is the same on every render until the password changes (a
+  rotation) or the Secret is deleted and made again (a new uid: the pods roll once, which is right, the Secret is new).
+  The uid is why a password an operator CHOSE is not exposed: the annotation is readable by everyone who can read pods, and a bare
+  hash of a short chosen password could be guessed offline. The uid is 122 random bits that a reader of pods does not have (it is
+  in the Secret's metadata, not in the pod), so there is nothing to guess against. The value is not the hash ClickHouse's users.d
+  holds for any user.
 - `lookup` answers nothing in `helm template`, `helm install --dry-run` and a diff without a cluster, and nothing when the Secret
   does not exist yet. The fingerprint is then the constant "unset", so an offline render is stable and byte for byte the same
   every time. A reconcile with a cluster after one without changes the annotation once: the pods roll once, to a fingerprint that
@@ -27,8 +30,8 @@ How it is computed, and why it does not change on every reconcile:
 {{- $fp := "unset" -}}
 {{- if $name -}}
 {{- $s := lookup "v1" "Secret" (include "opentelemetry-collector.namespace" .) $name -}}
-{{- if and $s $s.data (hasKey $s.data "password") -}}
-{{- $fp = (printf "otel-credentials:%s" (index $s.data "password") | sha256sum | trunc 16) -}}
+{{- if and $s $s.data (hasKey $s.data "password") $s.metadata $s.metadata.uid -}}
+{{- $fp = (printf "otel-credentials:%s:%s" $s.metadata.uid (index $s.data "password") | sha256sum | trunc 16) -}}
 {{- end -}}
 {{- end -}}
 {{- $fp -}}

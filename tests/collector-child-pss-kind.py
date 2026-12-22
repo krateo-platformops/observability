@@ -197,12 +197,15 @@ def main():
             d = json.loads(kc("get", dep, "-o", "json"))
             return d["spec"]["template"]["metadata"]["annotations"].get("checksum/clickhouse-credentials"), d["metadata"]["generation"]
 
+        uid = kc("get", "secret", "otel-clickhouse-credentials", "-o", "jsonpath={.metadata.uid}").strip()
+
         def expect(password):
             b64 = base64.b64encode(password.encode()).decode()
-            return hashlib.sha256(f"otel-credentials:{b64}".encode()).hexdigest()[:16]
+            return hashlib.sha256(f"otel-credentials:{uid}:{b64}".encode()).hexdigest()[:16]
         fp0, gen0 = fingerprint()
         check(fp0 == expect(pw), f"the child's pod template carries the fingerprint of the Secret's password ({fp0}; want {expect(pw)})")
-        check(fp0 != "unset" and pw not in fp0, "the fingerprint is not the placeholder and does not carry the password")
+        check(fp0 != "unset" and pw not in fp0 and hashlib.sha256(f"otel-credentials:{base64.b64encode(pw.encode()).decode()}".encode()).hexdigest()[:16] != fp0,
+              "the fingerprint is not the placeholder, does not carry the password, and is NOT the bare hash of it (the uid is mixed in)")
         helm("upgrade", REL, str(root / CHART), "-f", str(root / CHILD_VALUES))
         fp1, gen1 = fingerprint()
         check(fp1 == fp0 and gen1 == gen0, f"a second reconcile with the same Secret changes nothing (fingerprint {fp1}, generation {gen0} -> {gen1})")

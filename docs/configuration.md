@@ -142,9 +142,9 @@ top-level `global` propagates into clickstack and all its subcharts
   `otelCredentials.password` yourself.
   **Collector pods roll by themselves on a changed login (otel-collector-daemonset `0.1.57`, otel-collector-deployment `0.3.33`,
   otel-collector-tailsampling `0.1.26`):** the pod template carries `checksum/clickhouse-credentials`, 16 hex characters of
-  sha256 over `otel-credentials:` and the Secret's `password` value as the API serves it (the audit collector of the node-agent chart
-  too). It depends on that value alone, not on the Secret's resourceVersion or other keys, so it is the same on every reconcile until the password
-  changes. `lookup` answers nothing in `helm template`, a dry run or a diff without a cluster, and nothing before the Secret exists:
+  sha256 over `otel-credentials:`, the Secret's uid and its `password` value as the API serves it (the audit collector of the node-agent chart
+  too). It depends on the uid and that value alone, not on the Secret's resourceVersion or other keys, so it is the same on every reconcile until the password
+  changes (the uid keeps a password an operator chose from being guessable offline from a pod; a deleted and recreated Secret rolls the pods once). `lookup` answers nothing in `helm template`, a dry run or a diff without a cluster, and nothing before the Secret exists:
   the annotation is then the constant `unset`, so an offline render is stable; a reconcile with a cluster after one without changes it once
   (the pods roll once). The fingerprint is read when the collector chart is rendered, so a rotation by this chart reaches the
   pods at the collector chart's next reconcile; until then the old pods keep the old login, and the manual `rollout restart` above is
