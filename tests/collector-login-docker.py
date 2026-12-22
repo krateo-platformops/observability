@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""The collectors' ClickHouse login, end to end: the REAL collector image, the chart's own exporters, the chart's GENERATED Secret, the
+chart's real ClickHouse users (0.1.113).
+
+What this closes. The collectors log in as the user `otelcollector` with the password of Secret otel-clickhouse-credentials, which
+krateo-observability generates (0.1.112 replaced upstream's published password). Every other test either renders that Secret or runs a collector
+against a ClickHouse the test configured itself. Nothing proved that the password the CHART generates is the one the SERVER accepts from the
+REAL collectors of all three collector charts, writing the rows each one writes. Here:
+
+  1. krateo-observability is rendered with its defaults (the default user open, as the other docker suites do, because they connect to
+     the container from the host): its ClickHouse users.d YAML, its schema ConfigMap and its Secrets. A ClickHouse 26.10.3.7 starts with
+     that users.d YAML, the plain passwords of app and otelcollector read from the Secrets' `password` keys (the pod's environment, as in a cluster).
+  2. The schema applier runs as chart_ddl (the schema Job), so the tables exist before the collectors come, as in a cluster: the exporters'
+     CREATE TABLE IF NOT EXISTS on an existing table still checks the grant.
+  3. Each collector chart (otel-collector-daemonset, otel-collector-deployment, otel-collector-tailsampling) is rendered; the environment of its
+     collector container is resolved through its own secretKeyRef entries against the rendered Secrets (so the wiring, the Secret's name and
+     keys, is the chart's); its `clickhouse` exporters are taken from the rendered relay config unchanged except the endpoint. A real collector
+     (the chart's image) runs with an OTLP receiver in front of them, and one record of each kind the chart writes arrives:
+       daemonset: a log (otel_logs), an audit log (krateo_audit), a gauge metric (otel_metrics_gauge)
+       deployment: a log (otel_logs), a gauge metric (otel_metrics_gauge)
+       tailsampling: a span (otel_traces)
+     and each row is read back from ClickHouse.
+  4. CONTROLS, so a pass is not a server that lets everyone in: the same collector with a published password (read from the vendored clickstack
+     chart at run time, no literal here) and with a wrong generated one writes nothing, and its log says the login failed; the Secret's password
+     is not any published value; the otelcollector user's SHOW GRANTS is printed.
+Credentials are generated or read here and never printed.
+
+Run: python3 tests/collector-login-docker.py [repo-root]
+Needs docker, helm, PyYAML. Exit 0 = every check passed.
+"""
+import base64
+import copy
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+import yaml
+
+ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+sys.path.insert(0, str(ROOT / "tests"))
+from vendored import published_secrets, require as require_vendored  # noqa: E402
+
+OBS = "charts/krateo-observability"
+COLLECTORS = {
+    "otel-collector-daemonset": ("logs", "audit", "metrics"),
+    "otel-collector-deployment": ("logs", "metrics"),
+    "otel-collector-tailsampling": ("traces",),
+}
+PID = os.getpid()
+NET, CH_NAME = f"collector-login-net-{PID}", f"collector-login-ch-{PID}"
+FAILS = []
+RUN = secrets.token_hex(4)
+
+
+def check(ok, msg):
+    print(("PASS " if ok else "FAIL ") + msg, flush=True)
+    if not ok:
+        FAILS.append(msg)
+    return ok
+
+
+def sh(*a, check_rc=True, **kw):
+    r = subprocess.run(list(a), capture_output=True, text=True, **kw)
+    if check_rc and r.returncode:
+        raise SystemExit(f"{' '.join(a[:6])} rc={r.returncode}\n{r.stdout[-400:]}{r.stderr[-600:]}")
+    return r
+
+
+spec = importlib.util.spec_from_file_location("chusers", ROOT / "tests/clickhouse-users-docker.py")
+chusers = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(chusers)
+
+
+def helm(chart, *extra):
+    r = subprocess.run(["helm", "template", "t", str(ROOT / "charts" / chart if not chart.startswith("charts/") else ROOT / chart), "-n", "krateo-system", *extra],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        print(r.stderr[-800:])
+        raise SystemExit(f"helm template {chart} failed")
+    return [x for x in yaml.safe_load_all(r.stdout) if x]
+
+
+def secret_value(docs, name, key):
+    s = next((d for d in docs if d["kind"] == "Secret" and d["metadata"]["name"] == name), None)
+    if s is None:
+        return None
+    if key in (s.get("stringData") or {}):
+        return str(s["stringData"][key])
+    if key in (s.get("data") or {}):
+        return base64.b64decode(s["data"][key]).decode()
+    return None
+
+
+def relay_of(docs):
+    cm = next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in (d.get("data") or {}))
+    return yaml.safe_load(cm["data"]["relay"])
+
+
+def collector_container(docs):
+    for d in docs:
+        if d["kind"] in ("DaemonSet", "Deployment") and "opentelemetry-collector" in d["metadata"]["name"]:
+            c = d["spec"]["template"]["spec"]["containers"][0]
+            return c
+    raise SystemExit("no collector workload in the render")
+
+
+def env_from_secrets(container, obs_docs):
+    """The environment the collector container would have from Secrets: name -> value, resolved against the rendered Secrets."""
+    out = {}
+    for e in container.get("env", []):
+        ref = (e.get("valueFrom") or {}).get("secretKeyRef")
+        if ref:
+            v = secret_value(obs_docs, ref["name"], ref["key"])
+            if v is None:
+                raise SystemExit(f"env {e['name']} reads Secret {ref['name']}/{ref['key']}, which krateo-observability does not render")
+            out[e["name"]] = v
+    return out
+
+
+def collector_config(relay, kinds, endpoint):
+    """The chart's own exporters (only the endpoint and the file storage of the sending queue changed), behind an OTLP receiver."""
+    exps = {}
+    for name in ("clickhouse", "clickhouse/audit", "clickhouse/metrics"):
+        if name in relay["exporters"]:
+            e = copy.deepcopy(relay["exporters"][name])
+            e["endpoint"] = endpoint
+            (e.get("sending_queue") or {}).pop("storage", None)
+            e["timeout"] = "10s"
+            e["retry_on_failure"] = {"enabled": True, "initial_interval": "1s", "max_interval": "2s", "max_elapsed_time": "10s"}
+            exps[name] = e
+    pipes = {}
+    if "logs" in kinds:
+        pipes["logs"] = {"receivers": ["otlp"], "processors": ["batch"], "exporters": ["clickhouse"]}
+    if "audit" in kinds:
+        pipes["logs/audit"] = {"receivers": ["otlp"], "processors": ["batch"], "exporters": ["clickhouse/audit"]}
+    if "metrics" in kinds:
+        pipes["metrics"] = {"receivers": ["otlp"], "processors": ["batch"], "exporters": ["clickhouse/metrics"]}
+    if "traces" in kinds:
+        pipes["traces"] = {"receivers": ["otlp"], "processors": ["batch"], "exporters": ["clickhouse"]}
+    # Two logs pipelines read the one receiver: the audit one keeps only audit records, the plain one the rest.
+    if "audit" in kinds and "logs" in kinds:
+        pipes["logs"]["processors"] = ["filter/not-audit", "batch"]
+        pipes["logs/audit"]["processors"] = ["filter/audit", "batch"]
+    procs = {"batch": {"timeout": "1s"}}
+    if "audit" in kinds and "logs" in kinds:
+        procs["filter/not-audit"] = {"logs": {"log_record": ['attributes["event.name"] == "audit"']}}
+        procs["filter/audit"] = {"logs": {"log_record": ['attributes["event.name"] != "audit"']}}
+    return {"receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}}, "processors": procs, "exporters": exps,
+            "service": {"pipelines": pipes}}
+
+
+def a(k, v):
+    return {"key": k, "value": {"stringValue": v}}
+
+
+def post(port, path, body):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(), headers={"content-type": "application/json"}, method="POST")
+    with urllib.request.urlopen(r, timeout=10) as resp:
+        resp.read()
+
+
+def send(port, kinds, marker):
+    now = str(time.time_ns())
+    res = {"attributes": [a("service.name", marker)]}
+    if "logs" in kinds:
+        post(port, "/v1/logs", {"resourceLogs": [{"resource": res, "scopeLogs": [{"scope": {"name": "login-test"}, "logRecords": [
+            {"timeUnixNano": now, "observedTimeUnixNano": now, "severityNumber": 9, "severityText": "INFO", "body": {"stringValue": "login test"}, "attributes": [a("t", "plain")]}]}]}]})
+    if "audit" in kinds:
+        post(port, "/v1/logs", {"resourceLogs": [{"resource": res, "scopeLogs": [{"scope": {"name": "login-test"}, "logRecords": [
+            {"timeUnixNano": now, "observedTimeUnixNano": now, "severityNumber": 9, "severityText": "INFO", "body": {"stringValue": "login test audit"},
+             "attributes": [a("t", "audit"), a("event.name", "audit"), a("schema.version", "1"), a("krateo.audit.action", "login.test")], "eventName": "audit"}]}]}]})
+    if "metrics" in kinds:
+        post(port, "/v1/metrics", {"resourceMetrics": [{"resource": res, "scopeMetrics": [{"scope": {"name": "login-test"}, "metrics": [
+            {"name": "login.test.gauge", "unit": "1", "gauge": {"dataPoints": [{"timeUnixNano": now, "asDouble": 1.5, "attributes": [a("t", "gauge")]}]}}]}]}]})
+    if "traces" in kinds:
+        post(port, "/v1/traces", {"resourceSpans": [{"resource": res, "scopeSpans": [{"scope": {"name": "login-test"}, "spans": [
+            {"traceId": secrets.token_hex(16), "spanId": secrets.token_hex(8), "name": "login test", "kind": 1, "startTimeUnixNano": now, "endTimeUnixNano": now}]}]}]})
+
+
+TABLES = {"logs": ("otel_logs", "SELECT count() FROM default.otel_logs WHERE ServiceName = '{m}'"),
+          "audit": ("krateo_audit", "SELECT count() FROM default.krateo_audit WHERE ServiceName = '{m}'"),
+          "metrics": ("otel_metrics_gauge", "SELECT count() FROM default.otel_metrics_gauge WHERE ServiceName = '{m}'"),
+          "traces": ("otel_traces", "SELECT count() FROM default.otel_traces WHERE ServiceName = '{m}'")}
+
+
+def counts(port, kinds, marker):
+    out = {}
+    for k in kinds:
+        ok, v = chusers.ch(port, TABLES[k][1].format(m=marker))
+        out[k] = int(v) if ok and v.isdigit() else -1
+    return out
+
+
+def run_collector(name, image, cfg, env, work, mount_net=True):
+    """Start the real collector; returns (container, host port)."""
+    d = work / name
+    d.mkdir()
+    os.chmod(d, 0o755)
+    (d / "otel.yaml").write_text(yaml.safe_dump(cfg))
+    os.chmod(d / "otel.yaml", 0o644)
+    port = chusers.free_port()
+    envfile = d / "env"
+    fd = os.open(envfile, os.O_WRONLY | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(f"{k}={v}" for k, v in env.items()) + "\n")
+    cname = f"collector-login-{name}-{PID}"
+    sh("docker", "run", "-d", "--name", cname, "--network", NET, "--env-file", str(envfile), "-p", f"127.0.0.1:{port}:4318",
+       "-v", f"{d}:/cfg:ro", image, "--config=/cfg/otel.yaml")
+    return cname, port
+
+
+def wait_collector(cname, port):
+    for _ in range(60):
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/logs", data=b"{}", headers={"content-type": "application/json"}, method="POST"), timeout=2).read()
+            return True
+        except urllib.error.HTTPError:
+            return True
+        except Exception:  # noqa: BLE001
+            if sh("docker", "inspect", "-f", "{{.State.Running}}", cname, check_rc=False).stdout.strip() != "true":
+                return False
+            time.sleep(1)
+    return False
+
+
+COLLECTORS_IMAGE_FALLBACK = "otel-collector-daemonset"
+
+
+def relay_image(chart):
+    return collector_container(helm(chart))["image"]
+
+
+def logs_of(cname):
+    r = sh("docker", "logs", cname, check_rc=False)
+    return r.stdout + r.stderr
+
+
+def main():
+    require_vendored(str(ROOT / OBS))
+    obs = helm(OBS, "--set", "global.clickhouseDefaultUser.closed=false")  # the servers here are OPEN: the host connects to the container
+    chc = next(d for d in obs if d["kind"] == "ClickHouseCluster")
+    euc = chc["spec"]["settings"]["extraUsersConfig"]
+    schema = next(d for d in obs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("krateo-observability-clickhouse-schema-"))["data"]
+    otel_pw = secret_value(obs, "otel-clickhouse-credentials", "password")
+    otel_user = secret_value(obs, "otel-clickhouse-credentials", "username")
+    app_pw = secret_value(obs, "clickhouse-app-credentials", "password")
+    check(bool(otel_pw) and bool(otel_user) and bool(app_pw), "the chart renders generated Secrets for otelcollector's and app's login")
+    pubs = {v for k, v in published_secrets(ROOT / OBS).items() if k != "HYPERDX_API_KEY"}
+    check(otel_pw not in pubs, "the generated password is not a published default")
+    check(euc["users"]["otelcollector"]["password"] == {"@from_env": "CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD"}, "the server reads otelcollector's password from its environment, not from the CR")
+
+    pws = chusers.all_passwords()
+    pws["otelcollector"], pws["app"] = otel_pw, app_pw
+    work = pathlib.Path(tempfile.mkdtemp(prefix="collector-login-"))
+    os.chmod(work, 0o755)
+    usersd, envfile = work / "users.yaml", work / "env"
+    usersd.write_text(yaml.safe_dump(euc, sort_keys=True))
+    os.chmod(usersd, 0o644)
+    fd = os.open(envfile, os.O_WRONLY | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(chusers.env_file_lines(pws)) + "\nCLICKHOUSE_SKIP_USER_SETUP=1\n")
+    port = chusers.free_port()
+    started = []
+    try:
+        sh("docker", "network", "create", NET)
+        sh("docker", "run", "-d", "--name", CH_NAME, "--network", NET, "--network-alias", "login-ch", "-p", f"127.0.0.1:{port}:8123", "--env-file", str(envfile),
+           "-v", f"{usersd}:/etc/clickhouse-server/users.d/99-extra-users-config.yaml:ro", chusers.IMAGE)
+        if not check(chusers.wait_ready(port), "ClickHouse answers"):
+            return
+        rc, log = chusers.apply_schema(CH_NAME, schema, "chart_ddl", pws["chart_ddl"])
+        check(rc == 0, f"the schema applier (the schema Job) exits 0, so the collector tables exist as in a cluster ({log.strip().splitlines()[-1:] if rc else 'ok'})")
+        ok, grants = chusers.ch(port, "SHOW GRANTS FOR otelcollector")
+        print(f"FINDING otelcollector SHOW GRANTS: {grants.replace(chr(10), ' | ')}", flush=True)
+
+        pub = sorted(pubs)[0]
+        for chart, kinds in COLLECTORS.items():
+            docs = helm(chart)
+            relay = relay_of(docs)
+            c = collector_container(docs)
+            env = env_from_secrets(c, obs)
+            check(set(env) == {"CH_USERNAME", "CH_PASSWORD"}, f"{chart}: the collector container reads its login from Secrets as {sorted(env)}")
+            check(env.get("CH_PASSWORD") == otel_pw and env.get("CH_USERNAME") == otel_user,
+                  f"{chart}: its secretKeyRef entries resolve to the password and user name of the chart's generated Secret (not a stand-in)")
+            cfg = collector_config(relay, kinds, "tcp://login-ch:9000")
+            marker = f"login-{chart.split('-')[-1]}-{RUN}"
+            name = chart.split("-")[-1]
+            image = c["image"]
+            cname, cport = run_collector(name, image, cfg, env, work)
+            started.append(cname)
+            if not wait_collector(cname, cport) and re.search(r"unknown type|unsupported|is not supported|not a valid component", logs_of(cname)):
+                # A Krateo build of the collector (otel-collector-deployment) that lacks the OTLP receiver or the batch processor this test puts in front of the
+                # chart's exporters: the exporters, the login and the SQL are the contrib build's. Printed, never silent.
+                image = relay_image(COLLECTORS_IMAGE_FALLBACK)
+                print(f"FINDING {chart}: its own image has no component of the test's front end; the contrib image {image} runs the chart's exporters instead", flush=True)
+                sh("docker", "rm", "-f", cname, check_rc=False)
+                cname, cport = run_collector(name + "-contrib", image, cfg, env, work)
+                started.append(cname)
+            if not check(wait_collector(cname, cport), f"{chart}: the collector starts with the generated login (its exporters create or check their tables at start)"):
+                print(logs_of(cname)[-1500:].replace(env["CH_PASSWORD"], "<password>"))
+                continue
+            send(cport, kinds, marker)
+            got = {}
+            for _ in range(60):
+                got = counts(port, kinds, marker)
+                if all(v >= 1 for v in got.values()):
+                    break
+                time.sleep(1)
+            check(all(v >= 1 for v in got.values()), f"{chart}: the rows arrive in ClickHouse with the generated login ({', '.join(f'{TABLES[k][0]}={v}' for k, v in got.items())})")
+            if not all(v >= 1 for v in got.values()):
+                print(logs_of(cname)[-1500:].replace(env["CH_PASSWORD"], "<password>"))
+
+            # CONTROLS: a published password, and a wrong generated one: the same collector writes nothing and says the login failed.
+            for label, bad in (("a published default password", pub), ("a wrong generated password", secrets.token_urlsafe(24))):
+                cm = f"{marker}-bad"
+                bname, bport = run_collector(f"{name}-bad{len(started)}", image, cfg, {**env, "CH_PASSWORD": bad}, work)
+                started.append(bname)
+                up = wait_collector(bname, bport)
+                if up:
+                    try:
+                        send(bport, kinds, cm)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    time.sleep(8)
+                lg = logs_of(bname).replace(bad, "<password>")
+                cnt = counts(port, kinds, cm)
+                check(all(v == 0 for v in cnt.values()), f"CONTROL {chart}: with {label} no row is written ({cnt})")
+                check(re.search(r"authentication|AUTHENTICATION|code: 516|Code: 516|\b516\b|password", lg) is not None,
+                      f"CONTROL {chart}: with {label} the collector says the login failed ({'logged' if lg else 'no log'})")
+    finally:
+        sh("docker", "rm", "-f", CH_NAME, *started, check_rc=False)
+        sh("docker", "network", "rm", NET, check_rc=False)
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
+    print(f"\n{len(FAILS)} failed")
+    sys.exit(1 if FAILS else 0)
