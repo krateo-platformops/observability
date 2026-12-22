@@ -272,5 +272,23 @@ skipped statement leaves the placeholder, never the original (see the header of 
 {{- $_ := set $processors "transform/address-minimise-log" (dict "error_mode" "ignore" "log_statements" (list (dict "context" "log" "statements" $stmts))) }}
 {{- end }}
 {{- $_ := set $cfg "processors" $processors }}
+{{- /* Wiring: right after `transform` (the masking every log pipeline here runs), in the pipelines that carry the gateway's ordinary
+       rows and the console lines of every pod: logs (filelog) and logs/gateway (the OTLP access-log record). Never in the audit
+       pipelines (they have their own, below) and never before an exporter that is not behind it: a debug exporter, if one is ever
+       configured, is an exporter of a pipeline and so runs after every processor of that pipeline. */}}
+{{- $pipelines := $cfg.service.pipelines | default dict }}
+{{- if $am.enabled }}
+{{- range $name := list "logs" "logs/gateway" }}
+  {{- if hasKey $pipelines $name }}
+  {{- $p := index $pipelines $name }}
+  {{- $new := list }}
+  {{- range $x := ($p.processors | default list) }}
+    {{- $new = append $new $x }}
+    {{- if eq $x "transform" }}{{ $new = append $new "transform/address-minimise-log" }}{{ end }}
+  {{- end }}
+  {{- $_ := set $p "processors" $new }}
+  {{- end }}
+{{- end }}
+{{- end }}
 {{- toYaml $cfg }}
 {{- end }}

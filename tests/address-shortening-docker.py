@@ -298,6 +298,15 @@ def main():
     rng = random.Random(seed)
     relay, image = render(root)
     check(PROC in relay["processors"], f"the rendered config has {PROC}")
+    pipes = relay["service"]["pipelines"]
+    for name in ("logs", "logs/gateway"):
+        procs = pipes[name]["processors"]
+        check(PROC in procs and procs.index(PROC) == procs.index("transform") + 1,
+              f"pipeline {name}: {PROC} runs right after transform, before anything that writes ({procs})")
+    check(not any(PROC in p["processors"] for n, p in pipes.items() if "audit" in n),
+          "the audit pipelines do not run the ordinary-log processor (their rule is the audit one)")
+    check(not [n for n, p in pipes.items() if any(e.split("/")[0] == "debug" for e in p["exporters"]) and PROC not in p["processors"] and "logs" in n],
+          "a log pipeline with a debug exporter runs the shortening before it")
     inputs = FIXED + random_inputs(rng)
     reqs, ids = build(inputs)
     rows = run_collector(image, collector_config(relay), reqs)
