@@ -577,6 +577,8 @@ data:
     # batch and not by the table. fast: the seals of the last VERIFY_FAST_WINDOW_HOURS hours, starting from the STORED hash of the seal before them; whatever is older is
     # the full run's. Both read the same way (a range of seals, the rows of exactly those windows) and both rehash every row they read, plus every row after the last
     # seal. One line per run says which it was: a fast "ok" is "ok since the last clean full pass".
+    # A query that fails or answers with nothing must end the run (exit 2, no status line), never read as "nothing missing": `[ "" -gt 1 ]` is an error that an `if` takes for false.
+    need_num() { case "$2" in ''|*[!0-9]*) echo "$1: the query answered '$2', not a number" >&2; exit 2 ;; esac; }
     RETENTION_DAYS=${VERIFY_EXPIRY_RETENTION_DAYS:-0}
     case "$RETENTION_DAYS" in ''|*[!0-9]*) echo "VERIFY_EXPIRY_RETENTION_DAYS '$RETENTION_DAYS' is not a number" >&2; exit 2 ;; esac
     # front_check OLDEST: the chain begins at seal OLDEST, not at 1 (or the seal the run was carrying is gone). A missing front is the oldest evidence being DELETED unless an
@@ -588,16 +590,18 @@ data:
       _fs=$(CHQ -q "SELECT toString(any(window_start)) FROM {{ .Values.sealTable }} WHERE seal_seq = $_fo")
       PREV_SEQ=$((_fo - 1))
       PREV_HASH=$(CHQ -q "SELECT any(prev_seal_hash) FROM {{ .Values.sealTable }} WHERE seal_seq = $_fo")
+      [ -n "$_fs" ] && [ -n "$PREV_HASH" ] || { echo "front_check: seal $_fo has no readable window_start or prev_seal_hash" >&2; exit 2; }
       PREV_END=$_fs
       LAST_END=$_fs
       _allowed=0
       if [ "$RETENTION_DAYS" -gt 0 ]; then
         _allowed=$(CHQ -q "SELECT toUInt8(toDateTime64('$_fs', 9) < now64(9) - toIntervalDay($RETENTION_DAYS))")
+        need_num "expiry (database clock)" "$_allowed"
         if [ "$_allowed" = "1" ] && [ -r /work/svc/head.msg ]; then
           _hns=$(msgf /work/svc/head.msg signed_at_ns)
           case "$_hns" in
             ''|*[!0-9]*) _allowed=0 ;;
-            *) _allowed=$(CHQ -q "SELECT toUInt8(toDateTime64('$_fs', 9) < fromUnixTimestamp64Nano(toInt64($_hns)) - toIntervalDay($RETENTION_DAYS))") ;;
+            *) _allowed=$(CHQ -q "SELECT toUInt8(toDateTime64('$_fs', 9) < fromUnixTimestamp64Nano(toInt64($_hns)) - toIntervalDay($RETENTION_DAYS))"); need_num "expiry (signed head)" "$_allowed" ;;
           esac
         fi
       fi
@@ -633,13 +637,14 @@ data:
     if [ "$HAS_WORM" = "1" ] && [ "$HAS_SEAL" = "1" ]; then
       AGE=$(CHQ -q "SELECT ifNull(toUInt64(dateDiff('second', max(sealed_at), now64(9))), 4294967295) FROM {{ .Values.sealTable }}")
       LAST_SEAL_AT=$(CHQ -q "SELECT ifNull(formatDateTime(max(sealed_at), '%Y-%m-%dT%H:%i:%SZ', 'UTC'), '') FROM {{ .Values.sealTable }}")
-      MAXSEQ=$(CHQ -q "SELECT ifNull(max(seal_seq), 0) FROM {{ .Values.sealTable }}")
+      MAXSEQ=$(CHQ -q "SELECT ifNull(max(seal_seq), 0) FROM {{ .Values.sealTable }}"); need_num MAXSEQ "$MAXSEQ"
+      need_num AGE "$AGE"
       PREV_SEQ=0
       PREV_HASH=$(CHQ -q "SELECT lower(hex(SHA256('krateo-audit-genesis')))")
       PREV_END="1970-01-01 00:00:00.000000000"
       if [ "$MODE" = "fast" ] && [ "$MAXSEQ" != "0" ]; then
         # the first seal whose window ended inside the fast window (the newest one when none did: sealing has stopped, which is `stale`'s to say), and the seal before it as stored
-        FIRST=$(CHQ -q "SELECT ifNull(nullIf(min(seal_seq), 0), $MAXSEQ) FROM {{ .Values.sealTable }} WHERE window_end > now64(9) - toIntervalHour($FASTH)")
+        FIRST=$(CHQ -q "SELECT ifNull(nullIf(min(seal_seq), 0), $MAXSEQ) FROM {{ .Values.sealTable }} WHERE window_end > now64(9) - toIntervalHour($FASTH)"); need_num FIRST "$FIRST"
         if [ "$FIRST" -gt 1 ]; then
           PREV_SEQ=$((FIRST - 1))
           PREV_HASH=$(CHQ -q "SELECT ifNull(any(seal_hash), '') FROM {{ .Values.sealTable }} WHERE seal_seq = $PREV_SEQ")
@@ -654,7 +659,7 @@ data:
       LAST_END=$PREV_END
       # A chain that does not begin with seal 1 (both speeds): see front_check. In the fast run the seal before its window is then the oldest seal left only when the window begins there.
       if [ "$MAXSEQ" != "0" ]; then
-        OLDEST=$(CHQ -q "SELECT ifNull(min(seal_seq), 0) FROM {{ .Values.sealTable }}")
+        OLDEST=$(CHQ -q "SELECT ifNull(min(seal_seq), 0) FROM {{ .Values.sealTable }}"); need_num OLDEST "$OLDEST"
         if [ "$OLDEST" -gt 1 ]; then
           if [ "$MODE" = "full" ] || [ "$PREV_SEQ" -lt "$OLDEST" ]; then
             front_check "$OLDEST"
@@ -674,8 +679,9 @@ data:
           # The seal this run carries is gone, with every older one: the oldest windows were removed while it ran. That is an expiry only if front_check says so (a configured
           # retention that covers every missing window); otherwise the oldest evidence was deleted: front_missing. A seal missing from the MIDDLE is not this (the carried seal is
           # still there) and stays a `sequence` problem.
-          if [ "$(CHQ -q "SELECT count() FROM {{ .Values.sealTable }} WHERE seal_seq = $PREV_SEQ")" = "0" ]; then
-            OLDEST=$(CHQ -q "SELECT ifNull(min(seal_seq), 0) FROM {{ .Values.sealTable }}")
+          CARRIED=$(CHQ -q "SELECT count() FROM {{ .Values.sealTable }} WHERE seal_seq = $PREV_SEQ"); need_num CARRIED "$CARRIED"
+          if [ "$CARRIED" = "0" ]; then
+            OLDEST=$(CHQ -q "SELECT ifNull(min(seal_seq), 0) FROM {{ .Values.sealTable }}"); need_num OLDEST "$OLDEST"
             if [ "$OLDEST" -gt "$PREV_SEQ" ]; then
               front_check "$OLDEST"
             fi
@@ -686,13 +692,15 @@ data:
         IFS='|' read -r R_COUNT R_MAX R_HASH R_END R_PCOUNT R_PROBLEMS <<RANGEEOF
     $RANGE
     RANGEEOF
+        need_num R_COUNT "$R_COUNT"; need_num R_PCOUNT "$R_PCOUNT"
+        [ "$R_COUNT" = "0" ] || { need_num R_MAX "$R_MAX"; [ -n "$R_HASH" ] && [ -n "$R_END" ] || { echo "the range query answered without a hash or an end: $RANGE" >&2; exit 2; }; }
         BATCHES=$((BATCHES + 1))
         CHECKED=$((CHECKED + R_COUNT))
         CHAIN_PROBLEM_COUNT=$((CHAIN_PROBLEM_COUNT + R_PCOUNT))
         [ "$R_PCOUNT" = "0" ] || CHAIN_PROBLEMS="$CHAIN_PROBLEMS $R_PROBLEMS"
         if [ "$R_COUNT" != "0" ]; then
           # the rows of exactly these windows, rehashed (a row's content edited with its row_hash left alone would otherwise verify clean)
-          M=$(CHQ -q "SELECT countIf(row_hash != {{ include "krateo-audit-worm.rowHash" . }}) FROM {{ .Values.wormTable }} WHERE ingested_at > toDateTime64('$PREV_END', 9) AND ingested_at <= toDateTime64('$R_END', 9)")
+          M=$(CHQ -q "SELECT countIf(row_hash != {{ include "krateo-audit-worm.rowHash" . }}) FROM {{ .Values.wormTable }} WHERE ingested_at > toDateTime64('$PREV_END', 9) AND ingested_at <= toDateTime64('$R_END', 9)"); need_num M "$M"
           MISMATCHED=$((MISMATCHED + M))
           HEAD_SEQ=$R_MAX; HEAD_HASH=$R_HASH; LAST_END=$R_END
           PREV_SEQ=$R_MAX; PREV_HASH=$R_HASH; PREV_END=$R_END
@@ -707,7 +715,7 @@ data:
 
     # The rows after the last seal (the ones not sealed yet) are rehashed too: the batches read only the rows of sealed windows.
     if [ "$HAS_WORM" = "1" ]; then
-      TAIL=$(CHQ -q "SELECT countIf(row_hash != {{ include "krateo-audit-worm.rowHash" . }}) FROM {{ .Values.wormTable }} WHERE ingested_at > toDateTime64('$LAST_END', 9)")
+      TAIL=$(CHQ -q "SELECT countIf(row_hash != {{ include "krateo-audit-worm.rowHash" . }}) FROM {{ .Values.wormTable }} WHERE ingested_at > toDateTime64('$LAST_END', 9)"); need_num TAIL "$TAIL"
       MISMATCHED=$((MISMATCHED + TAIL))
       [ "$MISMATCHED" != "0" ] && PROBLEMS="$PROBLEMS rows:$MISMATCHED"
     fi
