@@ -27,12 +27,12 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
   value: {{ .root.Values.clickhouse.port | quote }}
 - name: CH_DB
   value: {{ .root.Values.clickhouse.database | quote }}
-- name: CH_USER
+- name: CLICKHOUSE_USER
   valueFrom:
     secretKeyRef:
       name: {{ .root.Values.clickhouse.credentialsSecret.name | default .secret | quote }}
       key: {{ .root.Values.clickhouse.credentialsSecret.usernameKey | quote }}
-- name: CH_PASSWORD
+- name: CLICKHOUSE_PASSWORD
   valueFrom:
     secretKeyRef:
       name: {{ .root.Values.clickhouse.credentialsSecret.name | default .secret | quote }}

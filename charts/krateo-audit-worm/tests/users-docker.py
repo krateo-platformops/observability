@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory() as tmp:
     def secret_of(job):
         c = next(d for d in docs if d["kind"] == "CronJob" and d["metadata"]["name"].endswith("-" + job))
         env = c["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["env"]
-        return {e["valueFrom"]["secretKeyRef"]["name"] for e in env if e["name"] in ("CH_USER", "CH_PASSWORD")}
+        return {e["valueFrom"]["secretKeyRef"]["name"] for e in env if e["name"] in ("CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD")}
 
     check(secret_of("seal") == {"clickhouse-audit-sealer-credentials"}, "the sealer reads audit_sealer's Secret", secret_of("seal"))
     check(secret_of("verify") == {"clickhouse-audit-verifier-credentials"}, "the verifier reads audit_verifier's Secret", secret_of("verify"))
@@ -66,7 +66,7 @@ with tempfile.TemporaryDirectory() as tmp:
         one = sh("helm", "template", "t", str(CHART), "--set", "clickhouse.credentialsSecret.name=mine", *extra).stdout
         pods = [d["spec"]["jobTemplate"]["spec"]["template"]["spec"] for d in yaml.safe_load_all(one) if d and d["kind"] == "CronJob"]
         db_secrets = {e["valueFrom"]["secretKeyRef"]["name"] for pod in pods for c in pod.get("initContainers", []) + pod["containers"] for e in c.get("env", [])
-                      if e["name"] in ("CH_USER", "CH_PASSWORD") and "valueFrom" in e}
+                      if e["name"] in ("CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD") and "valueFrom" in e}
         check(len(pods) == 2 and db_secrets == {"mine"} and "clickhouse-audit-" not in one, f"a named clickhouse.credentialsSecret overrides both jobs, every database step ({label})", db_secrets)
     users = {"audit_sealer": "sealer", "audit_verifier": "verifier"}
     (tmp / "users.yaml").write_text(yaml.safe_dump({
@@ -85,7 +85,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
         def script(name, user, pw):
             r = sh("docker", "run", "--rm", "--network", net, "-v", f"{tmp}:/scripts:ro", "--entrypoint", "sh", "-e", f"CH_HOST={srv}", "-e", "CH_PORT=9000",
-                   "-e", "CH_DB=default", "-e", f"CH_USER={user}", "-e", f"CH_PASSWORD={pw}", "-e", "LAG_SECONDS=0", CLIENT, f"/scripts/{name}.sh", check=False)
+                   "-e", "CH_DB=default", "-e", f"CLICKHOUSE_USER={user}", "-e", f"CLICKHOUSE_PASSWORD={pw}", "-e", "LAG_SECONDS=0", CLIENT, f"/scripts/{name}.sh", check=False)
             return r.returncode, r.stdout + r.stderr
 
         def status(user="audit_verifier", pw="verifier"):
@@ -134,7 +134,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
         def step(name, user, pw, **env):
             r = sh("docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}", "--network", net, "-v", f"{tmp}:/scripts:ro", "-v", f"{work}:/work", "--entrypoint", "sh", "-e", f"CH_HOST={srv}",
-                   "-e", "CH_PORT=9000", "-e", "CH_DB=default", "-e", f"CH_USER={user}", "-e", f"CH_PASSWORD={pw}", "-e", "LAG_SECONDS=0",
+                   "-e", "CH_PORT=9000", "-e", "CH_DB=default", "-e", f"CLICKHOUSE_USER={user}", "-e", f"CLICKHOUSE_PASSWORD={pw}", "-e", "LAG_SECONDS=0",
                    *[x for k, v in env.items() for x in ("-e", f"{k}={v}")], CLIENT, f"/scripts/{name}.sh", check=False)
             return r.returncode, r.stdout + r.stderr
 

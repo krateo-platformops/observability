@@ -72,7 +72,7 @@ def violations(pod, expect):
             bad.append(f"{name}: image {c['image']}, want {image}")
         if c.get("envFrom"):
             bad.append(f"{name}: envFrom ({c['envFrom']}) can carry a credential the env check does not see")
-        db = {"CH_USER", "CH_PASSWORD"} & env_names(c)
+        db = {"CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD"} & env_names(c)
         bao = {n for n in env_names(c) if n.startswith("BAO_") or n in ("JWT_FILE", "KEY_NAME")}
         has_token = "token" in mounts(c)
         if role == "token" and (db or secrets(c) or not has_token):
@@ -174,11 +174,11 @@ def add_mount(cname):
     return f
 
 
-plant("a database credential in the signing step", add_env("sign", {"name": "CH_PASSWORD", "valueFrom": {"secretKeyRef": {"name": "x", "key": "y"}}}), "sign: a token step")
+plant("a database credential in the signing step", add_env("sign", {"name": "CLICKHOUSE_PASSWORD", "valueFrom": {"secretKeyRef": {"name": "x", "key": "y"}}}), "sign: a token step")
 plant("the token in the sealing step", add_mount("seal"), "seal: a database step")
 plant("the token in the copying step", add_mount("copy"), "copy: a database step")
 plant("a key-service setting in the copying step", add_env("copy", {"name": "BAO_ADDR", "value": "x"}), "copy: a database step")
-plant("a credential in the OpenSSL step", add_env("check", {"name": "CH_USER", "value": "x"}), "check: a step that holds nothing")
+plant("a credential in the OpenSSL step", add_env("check", {"name": "CLICKHOUSE_USER", "value": "x"}), "check: a step that holds nothing")
 plant("the token in the OpenSSL step", add_mount("check"), "check: a step that holds nothing")
 plant("an envFrom Secret in the OpenSSL step", lambda p: p["initContainers"][3].update({"envFrom": [{"secretRef": {"name": "x"}}]}), "check: envFrom")
 plant("a Secret volume in the pod", lambda p: p["volumes"].append({"name": "s", "secret": {"secretName": "x"}}), "Secret volumes")

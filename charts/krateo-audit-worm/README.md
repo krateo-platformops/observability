@@ -683,6 +683,10 @@ Failure reasons: `chain_broken`, `chain_gap`, `chain_link_broken`, `object_diffe
 `store_unreachable`, `store_denied`, `upload_digest_mismatch`, `clickhouse_*`, `store_timeout`. A day stuck on `object_differs` means the store holds an object under a key this export wants, with other content: look at the object, do not
 delete it blindly. Do not change `export.partMaxBytes` while a day is half written (the parts would differ from the ones already there).
 
+## The database login
+
+Every Job (seal, verify, export, export verifier) gives `clickhouse-client` its login as the environment variables `CLICKHOUSE_USER` and `CLICKHOUSE_PASSWORD`, read from the Secret named in `clickhouse.credentialsSecret`; no script puts either on a command line, so the password is not in the process list. From 0.2.0 the seal and verify Jobs do this as well (they used to pass `--user` and `--password`, and named the variables `CH_USER` and `CH_PASSWORD`). A password of your own may therefore start with a dash. The platform's generated passwords never did.
+
 ## Where the images come from
 
 `images.keyService` (the key service's CLI) is pulled from `quay.io/openbao/openbao` (also published at `ghcr.io/openbao/openbao`). `images.openssl` is `alpine/openssl`,

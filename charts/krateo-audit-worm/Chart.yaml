@@ -56,6 +56,7 @@ type: application
 # chain verifies. NEEDS krateo-observability 0.1.108 or later live first (the grants on the copy table; its signer-state grants are not used by this chart), and a
 # key, a policy, two roles and a head path in the key service (the README lists them). New values: images, workVolume, checkpoint (checkpoint.signer.transit.head
 # names the signed head), status, checkpointTable; activeDeadlineSeconds is 300. No `required` on a key the chart defaults: a sparse custom resource validates.
+# The seal and verify Jobs give clickhouse-client its login the way the export Jobs always did: CLICKHOUSE_USER and CLICKHOUSE_PASSWORD in the environment, no --user or --password on the command line (it was visible in the process list, and a password that starts with a dash was read as an option). A password of your own may now start with a dash. The variables are CLICKHOUSE_USER and CLICKHOUSE_PASSWORD instead of CH_USER and CH_PASSWORD; nothing in values changes.
 # The export is signed (export.signing, off by default): each day's manifest is signed by a SECOND key in the key service checkpoint.signer.transit names, by a `sign` container
 # (the pod's token, nothing else) and verified against the pinned public key by a `check` container (no credential) before it is uploaded as manifest.<sha256>.<16 hex>.sig with the day's
 # lock; the message carries the day, the manifest's sha256 (computed from the file by the signing step), the chain origin (the seal_hash of seal 1) and an optional installation label.

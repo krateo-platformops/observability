@@ -117,7 +117,7 @@ with tempfile.TemporaryDirectory() as tmp:
         return r.returncode, r.stdout + r.stderr
 
     def ch_env(user="e2e", pw=None):
-        return {"CH_HOST": CH, "CH_PORT": "9000", "CH_DB": "default", "CH_USER": user, "CH_PASSWORD": pw or CHPW}
+        return {"CH_HOST": CH, "CH_PORT": "9000", "CH_DB": "default", "CLICKHOUSE_USER": user, "CLICKHOUSE_PASSWORD": pw or CHPW}
 
     def bao_env(role="seal-role", addr=None, token=True):
         return {"BAO_ADDR": addr if addr is not None else f"http://{BAO}:8200", "BAO_CLIENT_TIMEOUT": "5s", "BAO_MOUNT": "transit",

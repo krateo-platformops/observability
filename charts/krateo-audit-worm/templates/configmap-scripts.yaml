@@ -117,7 +117,7 @@ data:
 
   lib.sh: |
     # Shared by seal.sh and verify.sh.
-    CHQ() { clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --user "$CH_USER" --password="$CH_PASSWORD" --database "$CH_DB" --history_file=/dev/null "$@"; }
+    CHQ() { clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB" --history_file=/dev/null "$@"; }
 
     # has NAME -> 1 if a table, view or materialized view NAME exists in CH_DB, 0 if not. Any other
     # answer (a failed query, an empty one) is an error, never "absent".
