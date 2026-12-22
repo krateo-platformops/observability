@@ -115,7 +115,7 @@ class Lab:
         tag = uuid.uuid4().hex[:8]
         self.net, self.srv, self.s3 = f"ax-{tag}", f"ax-ch-{tag}", f"ax-s3-{tag}"
         self.root_key, self.root_secret = "r" + secrets.token_hex(6), secrets.token_urlsafe(24)
-        self.admin_pw, self.exporter_pw = secrets.token_hex(12), secrets.token_hex(12)
+        self.admin_pw, self.exporter_pw, self.verifier_pw = secrets.token_hex(12), secrets.token_hex(12), secrets.token_hex(12)
         self.tz = tz
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="ax-lab-"))
         self.tmp.chmod(0o755)
@@ -125,6 +125,7 @@ class Lab:
         self.runs = 0
         self.mutate = {}
         self.write_key, self.write_secret = self.root_key, self.root_secret  # the key the export's store container is given
+        self.read_key, self.read_secret = self.root_key, self.root_secret  # the key the verifier's store container is given
 
     # -- lifecycle ------------------------------------------------------------------------------------------------------------
     def start(self):
@@ -139,7 +140,12 @@ class Lab:
            "-e", f"MINIO_ROOT_USER={self.root_key}", "-e", f"MINIO_ROOT_PASSWORD={self.root_secret}", MINIO, "server", "/data")
         self.created.append(("container", self.s3))
         users = {"admin": {"password": self.admin_pw, "profile": "default", "quota": "default", "access_management": 1},
-                 "audit_exporter": {"password": self.exporter_pw, "profile": USERS["audit_exporter"]["profile"], "grants": USERS["audit_exporter"]["grants"]}}
+                 # the grants krateo-observability gives audit_exporter, plus the two this chart's revision needs (two users, two tables: the writer
+                 # cannot write the verifier's table). The statement is one item, as the users.d file reads one.
+                 "audit_exporter": {"password": self.exporter_pw, "profile": USERS["audit_exporter"]["profile"],
+                                    "grants": [{"query": USERS["audit_exporter"]["grants"][0]["query"] + ", SELECT ON default.krateo_audit_export_verify"}]},
+                 "audit_export_verifier": {"password": self.verifier_pw, "profile": "default", "grants": [
+                     {"query": "GRANT SELECT ON default.krateo_audit_export, SELECT, INSERT, CREATE TABLE ON default.krateo_audit_export_verify"}]}}
         (self.tmp / "users.yaml").write_text(yaml.safe_dump({"users": users}))
         (self.tmp / "users.yaml").chmod(0o644)
         sh("docker", "run", "-d", "--name", self.srv, "--network", self.net, "-e", f"TZ={self.tz}",
@@ -185,7 +191,7 @@ class Lab:
 
     # -- ClickHouse -----------------------------------------------------------------------------------------------------------
     def ch(self, q, user="admin", pw=None, check=True):
-        pw = pw or (self.admin_pw if user == "admin" else self.exporter_pw)
+        pw = pw or {"admin": self.admin_pw, "audit_exporter": self.exporter_pw, "audit_export_verifier": self.verifier_pw}[user]
         r = sh("docker", "exec", self.srv, "clickhouse-client", "--user", user, "--password", pw, "-q", q, check=False)
         if r.returncode != 0:
             if check:
@@ -201,6 +207,7 @@ class Lab:
 
     def reset_export(self):
         self.ch("DROP TABLE IF EXISTS krateo_audit_export SYNC")
+        self.ch("DROP TABLE IF EXISTS krateo_audit_export_verify SYNC")
 
     def seed(self, ends, rows, after=None):
         """Rows and a valid seal chain over them, the way seal.sh would have made them: window k is (end[k-1], end[k]] in Unix ns, with
@@ -357,6 +364,74 @@ class Lab:
             days.append(target)
         return days
 
+    def strip_proxy(self, header, key, secret):
+        """A store that IGNORES a request header (If-None-Match: a store that does not know conditional writes). A proxy on the host in front of MinIO:
+        it drops the header and signs the request again with the (throwaway) key it is given, which is the only way, since SigV4 signs that header.
+        Returns the endpoint the containers use (the lab network's gateway address)."""
+        import hmac
+        import http.client
+        import http.server
+        import urllib.parse
+        upstream = f"127.0.0.1:{self.port}"
+        drop = {header.lower(), "authorization", "host", "connection", "accept-encoding", "x-amz-security-token"}
+
+        def sign(method, rawpath, query, headers, payload_hash, scope_date, region):
+            signed = {"host": upstream}
+            for k, v in headers.items():
+                kl = k.lower()
+                if kl.startswith("x-amz-") or kl in ("content-type", "content-encoding", "content-md5"):
+                    signed[kl] = " ".join(v.split())
+            names = sorted(signed)
+            pairs = sorted((urllib.parse.quote(k, safe="-_.~"), urllib.parse.quote(v, safe="-_.~")) for k, v in urllib.parse.parse_qsl(query, keep_blank_values=True))
+            canon_q = "&".join(f"{k}={v}" for k, v in pairs)
+            canon = "\n".join([method, rawpath, canon_q, "".join(f"{n}:{signed[n]}\n" for n in names), ";".join(names), payload_hash])
+            amzdate = headers["x-amz-date"]
+            sts = "\n".join(["AWS4-HMAC-SHA256", amzdate, f"{scope_date}/{region}/s3/aws4_request", hashlib.sha256(canon.encode()).hexdigest()])
+
+            def h(k, m):
+                return hmac.new(k, m.encode(), hashlib.sha256).digest()
+            kk = h(h(h(h(("AWS4" + secret).encode(), scope_date), region), "s3"), "aws4_request")
+            sig = hmac.new(kk, sts.encode(), hashlib.sha256).hexdigest()
+            return f"AWS4-HMAC-SHA256 Credential={key}/{scope_date}/{region}/s3/aws4_request, SignedHeaders={';'.join(names)}, Signature={sig}"
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def handle_one(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n) if n else b""
+                hd = {k.lower(): v for k, v in self.headers.items()}
+                m = re.search(r"Credential=[^/]+/(\d{8})/([^/]+)/", hd.get("authorization", ""))
+                path, _, query = self.path.partition("?")
+                fwd = {k: v for k, v in self.headers.items() if k.lower() not in drop}
+                fwd["Host"] = upstream
+                if m:
+                    fwd["Authorization"] = sign(self.command, path, query, hd, hd.get("x-amz-content-sha256", "UNSIGNED-PAYLOAD"), m.group(1), m.group(2))
+                c = http.client.HTTPConnection("127.0.0.1", self.server.up_port, timeout=600)
+                c.request(self.command, self.path, body=body, headers=fwd)
+                r = c.getresponse()
+                data = r.read()
+                self.send_response(r.status)
+                for k, v in r.getheaders():
+                    if k.lower() not in ("transfer-encoding", "connection", "content-length"):
+                        self.send_header(k, v)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+                c.close()
+
+            do_GET = do_PUT = do_HEAD = do_POST = do_DELETE = handle_one
+
+        srv = http.server.ThreadingHTTPServer(("0.0.0.0", 0), H)
+        srv.up_port = int(self.port)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        gw = sh("docker", "network", "inspect", self.net, "--format", "{{(index .IPAM.Config 0).Gateway}}").stdout.strip()
+        return f"http://{gw}:{srv.server_address[1]}"
+
     # -- the export, run the way the cluster runs it ----------------------------------------------------------------------------
     def render(self, overrides):
         vf = self.tmp / "values.yaml"
@@ -377,12 +452,12 @@ class Lab:
         """A mutation hook: a function from script text to script text, applied to that script of the rendered ConfigMap."""
         return self.mutate.get(name, lambda t: t)(body)
 
-    def run_export(self, values, key=None, secret=None, work="work", memory=None, on_start=None, container_names=None, user_pw=None, env_patch=None):
+    def run_export(self, values, key=None, secret=None, work="work", memory=None, on_start=None, container_names=None, user_pw=None, env_patch=None, job="export"):
         """Run the export CronJob of the render as two containers at once. Returns a Result. on_start(names) is called with the two
         container names right after they start (watchers run in threads of their own)."""
         self.runs += 1
         docs = self.render(values)
-        cj = next(d for d in docs if d["kind"] == "CronJob" and d["metadata"]["name"].endswith("-export"))
+        cj = next(d for d in docs if d["kind"] == "CronJob" and d["metadata"]["name"].endswith("-" + job))
         cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-export-scripts"))
         sd = self.tmp / f"scripts-{work}"
         shutil.rmtree(sd, ignore_errors=True)
@@ -399,7 +474,10 @@ class Lab:
         pod = cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]
         secrets_by = {("clickhouse-audit-exporter-credentials", "username"): "audit_exporter",
                       ("clickhouse-audit-exporter-credentials", "password"): user_pw or self.exporter_pw,
-                      ("s3keys", "accessKeyId"): key or self.write_key, ("s3keys", "secretAccessKey"): secret or self.write_secret}
+                      ("clickhouse-audit-export-verifier-credentials", "username"): "audit_export_verifier",
+                      ("clickhouse-audit-export-verifier-credentials", "password"): user_pw or self.verifier_pw,
+                      ("s3keys", "accessKeyId"): key or self.write_key, ("s3keys", "secretAccessKey"): secret or self.write_secret,
+                      ("rkeys", "accessKeyId"): key or self.read_key, ("rkeys", "secretAccessKey"): secret or self.read_secret}
         names, procs, files = {}, {}, {}
         res = Result()
         for c in pod["containers"]:
@@ -438,7 +516,7 @@ class Lab:
             res.err[k] = (self.tmp / f"{work}-{k}.err").read_text()
         for n in names.values():
             sh("docker", "rm", "-f", "-v", n, check=False)
-        for ln in reversed(res.out.get("produce", "").splitlines()):
+        for ln in reversed(res.out.get("produce" if job == "export" else "verify", "").splitlines()):
             if ln.startswith("{") and "krateo.audit.export" in ln:
                 res.line = json.loads(ln)["attributes"]
                 break

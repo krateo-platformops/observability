@@ -66,6 +66,12 @@ spec:
                   value: {{ .Values.sealTable | quote }}
                 - name: EXPORT_TABLE
                   value: {{ $e.table | quote }}
+                - name: VERIFY_TABLE
+                  value: {{ $e.verify.table | quote }}
+                - name: S3_MODE
+                  value: {{ $e.mode | quote }}
+                - name: S3_CONDITIONAL
+                  value: {{ $e.s3.conditionalWrite | quote }}
                 - name: GRACE_SECONDS
                   value: {{ $e.graceSeconds | int64 | quote }}
                 - name: MAX_DAYS
@@ -108,6 +114,8 @@ spec:
                   value: {{ $e.s3.pathStyle | quote }}
                 - name: S3_CONDITIONAL
                   value: {{ $e.s3.conditionalWrite | quote }}
+                - name: S3_MODE
+                  value: {{ $e.mode | quote }}
                 - name: LOCK_ENABLED
                   value: {{ $e.lock.enabled | quote }}
                 - name: LOCK_MODE

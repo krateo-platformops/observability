@@ -179,23 +179,54 @@ retention, the lifecycle rule below and the verifier all count from this number.
 `row_count` 0 and only `seals.jsonl`. A day in which no window starts (one long window spans it) has `kind` `no_window`, no files, and `covered_by_seal_seq`.
 So an **absent** manifest is a missing day, never an empty one, and day N+1's `chain_in` must equal day N's `chain_out`.
 
-### Never overwritten, never deleted, and a writer that can only put
+### Never overwritten, never deleted: the two modes of the writer
 
-Each object is put once with `If-None-Match: *` (switch off with `export.s3.conditionalWrite=false` for a store that does not take it; the Job also falls back by itself
-on a "not implemented" answer). A copy that is already there is left alone. **No delete is ever issued.** The writer's key needs only `s3:PutObject` and
-`s3:PutObjectRetention`: no list, get or head. Which days are done comes only from the database table `export.table` (ClickHouse user `audit_exporter`, which may read the worm and seal
-tables and read and write only that one). The upload carries a SHA-256 that the store checks, so a damaged upload is refused by the store itself.
+`export.mode` is a setting; the Job never switches it by itself.
 
-When the key may also read (add `s3:GetObject` and `s3:ListBucket`), the Job heads each object first and reads it back (size, sha256, and with the lock on mode and retain-until):
-an object that is there with another sha256 is `object_differs` (and an Alert), never an overwrite; a different mode or date is `lock_not_in_force`. When the store answers
-AccessDenied the run line says `readback=not_verified` and the **verifier, with the reader's key, is the check** (below).
+* **`readBack`** (default). The writer's key may also head, get and list. Each object is checked with a head first (an object there with another sha256 is `object_differs`, an Alert, never
+  an overwrite), put with `If-None-Match: *` and the sha256 checksum, and read back (size, sha256, with the lock on mode and retain-until; a different mode or date is `lock_not_in_force`).
+  An AccessDenied in this mode is an **error** (`store_denied`), not "not verified".
+* **`writeOnly`**. The writer's key has exactly `s3:PutObject` and `s3:PutObjectRetention`. No head, get or list is ever sent (not even a bucket head). Every put is conditional, carries the
+  sha256 checksum (the store refuses damaged bytes) and the lock. A 412 (the key is taken) means **exists, not compared**, never success: the day is recorded `uploaded` in the writer's
+  table and is not verified until the verifier says so. Needs `export.verify.enabled` and `export.s3.conditionalWrite=true`.
 
-After a crash between an upload and the database row, the rerun uploads again. With the conditional put the store refuses the second copy; without it a versioned bucket
-(Object Lock needs versioning) gets a second **version**. The output is deterministic (sorted rows, gzip without a timestamp, nothing time-dependent in a listed file), so the
-bytes are identical, and the verifier accepts several identical versions and fails (`version_differs`) on versions that differ.
+Once per run a write-only writer **probes** the store: it puts `<prefix>/probe/<UTC date>.txt` twice with the condition; the second put must be refused. The run line says
+`krateo.audit.export.conditional=works`, or `ignored` (the second put succeeded: this store does not enforce the condition, so a second put makes a second version and a stolen key could add
+versions) or `unsupported` (a 501). With `ignored` or `unsupported` the bucket gets identical second **versions** after a crash; the verifier accepts several versions only when they are
+byte-identical and says `foreign` for any other. **No delete is ever issued.** Which days are done comes only from the database table `export.table`.
 
 Before it writes anything the Job recomputes every seal of the day from the rows it is about to export (each row's `sha256(pre-image)`, each `segment_hash`, each
 `seal_hash`, the windows, the links to the seal before and the day before) and stops with `chain_broken` when something differs.
+
+### The verifier, and what "verified" means
+
+`export.verify.enabled` renders a second CronJob. It has its own store key (the **reader's**, its own Secret, never the writer's), its own ClickHouse login (`audit_export_verifier`) and its own table
+(`export.verify.table`). Per recorded object it lists **every version** of the object, hashes each, and reads mode and retain-until. A day gets one of:
+
+| result | meaning |
+|---|---|
+| `verified` | every recorded object is there with the recorded sha256, the lock as recorded, and no other version exists |
+| `foreign` | all of that, and other versions exist too: the evidence is intact and an incident is open |
+| `differs` | a recorded object has no version with the recorded sha256 (missing, or a different object holds the name): an alarm; the next export run puts the real object again |
+| `retention` | a version's retain-until is earlier **or later** than recorded, or its mode is weaker |
+| `unreadable` | the store could not be read: never `verified`, and never a reason to upload anything |
+| `incomplete` | a check the store cannot answer (no `GetObjectRetention` or `ListBucketVersions`) is named in `not_checked` and is never counted as passed, unless `export.verify.allowUnchecked` lists it |
+
+The writer's table and the verifier's table are separate, and each login may write only its own (the grants are in the chart's tests; for krateo-observability: `audit_exporter` gets
+`SELECT ON default.krateo_audit_export_verify` in addition, and `audit_export_verifier` gets `SELECT ON default.krateo_audit_export, SELECT, INSERT, CREATE TABLE ON default.krateo_audit_export_verify`). So
+the writer cannot mark a day verified.
+
+**Squatting.** File names are predictable. A stolen writer key could upload files under the names of days that have not happened yet, and every conditional put of the real export would then be refused.
+The rule is that the database, not the bucket, is the authority: the sha256 of every object of a day is recorded (`objects` of the writer's table, and the manifest lists the files'). When the verifier
+records `differs`, the next export run regenerates the day (it must come out byte for byte as recorded, else `repair_mismatch`) and uploads only the missing objects **without** the condition, with the lock,
+as one further version. At most one such upload per finding; none for `unreadable`, `foreign` or `retention`. The squatter's versions stay (nothing is deleted) and the day is `foreign`.
+
+### Which version counts
+
+A store with versions can hold several copies of `manifest.json` and of each file. Neither the newest nor the oldest is the evidence, because the hash chain has no key and can be recomputed by
+anyone who can write. **The evidence is the version of `manifest.json` whose sha256 equals the one the database recorded for that day (later: the signed checkpoint), and of each file the version the
+manifest names by sha256. Every other version is an incident.** Get the recorded hashes from the database, not the bucket, with a login that may read the writer's table (the verifier's, or a read-only auditor
+login with `SELECT ON default.krateo_audit_export`): `SELECT day, argMax(manifest_sha256, recorded_at) FROM krateo_audit_export GROUP BY day ORDER BY day FORMAT TSV`.
 
 ### The lock
 
@@ -248,7 +279,7 @@ The Job has two containers that talk through files on the work volume: `produce`
 writer's key pair and no database login. Neither key is ever an argument: they are environment variables of their own container, from a Secret
 (`export.credentials.existingSecret`) or from an ExternalSecret this chart renders (`export.credentials.externalSecret`).
 
-The writer's policy, measured on MinIO by removing one action at a time (the export fails without either; the CI suite runs with exactly this policy), is:
+The writer's policy in `writeOnly` mode, measured on MinIO by removing one action at a time (the export fails without either; the CI suite runs with exactly this policy), is:
 
 ```json
 {"Version": "2012-10-17", "Statement": [
@@ -256,8 +287,9 @@ The writer's policy, measured on MinIO by removing one action at a time (the exp
 ]}
 ```
 
-No delete, no `s3:BypassGovernanceRetention`, no bucket configuration, no list, no get. An auditor's read-only key needs `s3:ListBucket`, `s3:ListBucketVersions`, `s3:GetObject`,
-`s3:GetObjectVersion` and `s3:GetObjectRetention`. Other S3 implementations may check more; a refusal is reported as `store_denied`.
+No delete, no `s3:BypassGovernanceRetention`, no bucket configuration, no list, no get. In `readBack` mode the writer additionally needs `s3:GetObject`, `s3:ListBucket` and `s3:GetObjectRetention`.
+The **reader** (the verifier and auditors) needs `s3:GetObject`, `s3:ListBucket`, `s3:GetBucketLocation`, plus `s3:GetObjectRetention`, `s3:ListBucketVersions` and `s3:GetObjectVersion` where the store knows them; without
+one of those the verifier names the check it could not make. Other S3 implementations may check more; a refusal is reported as `store_denied`.
 
 **The rows hold personal data** (user names, addresses). The bucket needs encryption at rest and a short list of readers.
 
@@ -268,7 +300,12 @@ No delete, no `s3:BypassGovernanceRetention`, no bucket configuration, no list, 
 ```sh
 aws s3 cp --recursive s3://BUCKET/PREFIX/2026/12/21/ day-21/ && aws s3 cp --recursive s3://BUCKET/PREFIX/2026/12/22/ day-22/
 bash audit-verify-day.sh --retention-days 730 day-21 day-22   # in this order; --sample N hashes every Nth pre-image, --sample 0 none
+bash audit-verify-day.sh --recorded recorded.txt day-21 day-22 # recorded.txt: lines "YYYY-MM-DD <manifest sha256 the database recorded>"; --manifest-sha256 HASH for one day
 ```
+
+Without `--recorded` or `--manifest-sha256` the script can only say the files are consistent with each other: its last line says `internally consistent, origin not proven`. With them it looks through
+`manifest.json` and `manifest.json.v-<versionId>` for the recorded hash, uses that version and, for each file, the version the manifest names, and reports every other version as `version_differs`.
+A retain-until **longer** than configured (more than two days beyond it) is a `lock` problem as well as a shorter one.
 
 It checks the manifest (including `covers_until_ns` and the event times), every file's size and sha256, that no file is unlisted (lock records and other versions of a listed file,
 downloaded as `<name>.v-<versionId>`, are allowed; a version that differs is `version_differs`), each seal's `seal_hash` and its link to the one before, each part's rows (sorted, counted,
@@ -290,7 +327,9 @@ arbitrarily old events. Do not assume a day.
 ### The Job's line and its Alerts
 
 One JSON line per run on stdout (`event.name=krateo.audit.export`): `krateo.audit.export.result` (`success`, `idle`, `waiting`, `failed`), `.reason`, `.days_exported`, `.last_day`, `.retained_days`,
-`.rechecked_objects`, `.lock` (`locked` or `unlocked`), `.readback` (`verified`, `not_verified` or `none`), `.unlocked_days`. With `alerts.enabled` three Alerts read it: `export-failed` (High: the last run failed and none has been healthy since), `export-stale`
+`.rechecked_objects`, `.lock` (`locked` or `unlocked`), `.readback` (`verified`, `not_verified` or `none`), `.mode`, `.conditional` (`works`, `ignored`, `unsupported`), `.repaired_days`, `.unlocked_days`. The verifier prints its own line
+(`event.name=krateo.audit.export.verify`) with `.verify.days`, `.verified`, `.differs`, `.foreign`, `.retention`, `.unreadable`, `.incomplete`, `.findings`, `.late`; with `verify.enabled` three more Alerts read it: `export-verify-findings` (Critical),
+`export-unverified` (High: an uploaded day not verified within `export.verify.withinSeconds`) and `export-verifier-stale` (High: the verifier has not run healthy in that time, **also when it never ran**). With `alerts.enabled` three Alerts read the writer's line: `export-failed` (High: the last run failed and none has been healthy since), `export-stale`
 (High: no new day exported within `export.alerting.maxAgeSeconds`, **also when none ever was**) and `export-object-differs` (Critical; it can only fire when the writer's key may read, otherwise the verifier is the check).
 
 Failure reasons: `chain_broken`, `chain_gap`, `chain_link_broken`, `object_differs`, `readback_mismatch`, `lock_not_in_force`, `lock_not_applied`, `lock_refused`, `lock_date_out_of_range`, `bucket_without_lock`, `bucket_missing`,

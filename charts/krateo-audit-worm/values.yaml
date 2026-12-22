@@ -108,6 +108,14 @@ export:
   # (a seal's rows are never split across parts). The work volume must hold about three parts: this value times about 3, plus the
   # largest seal of a day.
   partMaxBytes: 536870912
+  # How the writer treats the store. A SETTING, never a fallback.
+  #   readBack  (default) the writer key may also head, get and list: it heads before it puts, reads every object back and checks size, sha256, mode and
+  #             retain-until. A denied read is an ERROR (store_denied), it never switches the mode.
+  #   writeOnly the writer key has exactly s3:PutObject and s3:PutObjectRetention. No head, get or list is ever sent. Every put is conditional
+  #             (If-None-Match: *) with the sha256 checksum, and carries the lock. A 412 means "exists, not compared", never success: the day is
+  #             recorded as uploaded, and only the verifier (verify.enabled, the reader's key) can mark it verified. Needs verify.enabled and
+  #             s3.conditionalWrite=true (a store that cannot refuse a second put cannot be used write-only).
+  mode: readBack
   # Days exported without the lock that get their retention applied per run, once lock.enabled is on (oldest first).
   maxRetainPerRun: 60
   # The newest exported days whose objects are read again every run (size and sha256 against what was recorded).
@@ -132,7 +140,7 @@ export:
     # A CA bundle for a store behind a private CA: a Secret holding the PEM under `key`.
     caSecret: {name: "", key: ca.crt}
   # The WRITER's key pair, never inline: an existing Secret, or an ExternalSecret this chart renders (external-secrets.io/v1) into
-  # <fullname>-export-s3. The writer needs put object and put retention, plus list, get and get retention for the read-back; no delete.
+  # <fullname>-export-s3. The writer needs put object and put retention; in readBack mode also head/get/list and get retention; never delete.
   credentials:
     existingSecret: {name: "", accessKeyIdKey: accessKeyId, secretAccessKeyKey: secretAccessKey}
     externalSecret:
@@ -155,6 +163,33 @@ export:
     confirmRetentionDays: 0
     # Allows a retention below 30 days. Refused together with COMPLIANCE.
     allowShortRetention: false
+  # The verifier: a second CronJob with the READER's key and its own Secret and its own database login (audit_export_verifier). It lists every
+  # VERSION of every recorded object, hashes each, reads mode and retain-until (earlier or later than recorded is a finding) and records
+  # verified / foreign / differs / retention / unreadable / incomplete in its own table. The writer cannot write that table; the verifier cannot
+  # write the writer's. The reader needs s3:GetObject, s3:ListBucket, s3:GetBucketLocation, plus s3:GetObjectRetention, s3:ListBucketVersions and
+  # s3:GetObjectVersion where the store knows them. A check the store cannot answer is named in the result and is never counted as passed.
+  verify:
+    enabled: false
+    schedule: "47 3 * * *"
+    maxDaysPerRun: 30
+    # A day looked at longer ago than this is looked at again (the lock and the versions can change after the upload).
+    recheckSeconds: 86400
+    # An uploaded day not verified within this long raises the export-unverified alert (so does a verifier that never ran).
+    withinSeconds: 172800
+    # Checks the store may be unable to answer and that the operator accepts leaving out: retention, list_versions. Empty = every check is required.
+    allowUnchecked: []
+    table: krateo_audit_export_verify
+    clickhouseCredentialsSecret: clickhouse-audit-export-verifier-credentials
+    credentials:
+      existingSecret: {name: "", accessKeyIdKey: accessKeyId, secretAccessKeyKey: secretAccessKey}
+      externalSecret:
+        enabled: false
+        storeRef: {name: "", kind: ClusterSecretStore}
+        refreshInterval: 1h
+        accessKeyId: {remoteRef: {key: "", property: ""}}
+        secretAccessKey: {remoteRef: {key: "", property: ""}}
+    activeDeadlineSeconds: 7200
+    workVolumeSizeLimit: 512Mi
   # Alerts: the last run failed; no new day exported within maxAgeSeconds (also when none ever was); an object that differs.
   # Rendered only with the top-level alerts.enabled. The stale alert looks back maxAgeSeconds in otel_logs, so it must stay below how
   # long that table keeps lines (logRetentionSeconds, keep equal to the real TTL); the render refuses otherwise.
@@ -175,7 +210,7 @@ export:
   activeDeadlineSeconds: 14400
   # Upstream AWS CLI: it lists, reads and writes objects on every S3-compatible store with the same commands.
   image:
-    repository: docker.io/amazon/aws-cli
+    repository: public.ecr.aws/aws-cli/aws-cli
     tag: "2.44.2"
     pullPolicy: IfNotPresent
   resources:

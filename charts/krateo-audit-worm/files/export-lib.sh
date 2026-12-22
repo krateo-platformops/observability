@@ -16,6 +16,6 @@ emit_line() {
     WARN) _sn=13 ;;
     *) _sn=9 ;;
   esac
-  printf '{"timestamp":"%s","trace_id":"%s","span_id":"%s","severity_text":"%s","severity_number":%s,"body":"audit export %s","attributes":{"event.name":"krateo.audit.export","service.name":"krateo-audit-exporter","krateo.audit.export.result":"%s","krateo.audit.export.reason":"%s","krateo.audit.export.text":"%s"%s}}\n' \
-    "$_ts" "$_tid" "$_sid" "$1" "$_sn" "$2" "$2" "$3" "$(sanitize "$4")" "$5"
+  printf '{"timestamp":"%s","trace_id":"%s","span_id":"%s","severity_text":"%s","severity_number":%s,"body":"audit export %s","attributes":{"event.name":"%s","service.name":"%s","krateo.audit.export.result":"%s","krateo.audit.export.reason":"%s","krateo.audit.export.text":"%s"%s}}\n' \
+    "$_ts" "$_tid" "$_sid" "$1" "$_sn" "$2" "${EVENT_NAME:-krateo.audit.export}" "${EVENT_SERVICE:-krateo-audit-exporter}" "$2" "$3" "$(sanitize "$4")" "$5"
 }

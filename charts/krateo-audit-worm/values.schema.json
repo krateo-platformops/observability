@@ -9,60 +9,139 @@
       "additionalProperties": true,
       "description": "Values the Krateo installer injects into every component chart (composition identity, imageRegistry). Accepted and unused here; declared so the closed root still validates.",
       "properties": {
-        "imageRegistry": { "type": "string", "description": "Optional registry host override (injected; unused here)." }
+        "imageRegistry": {
+          "type": "string",
+          "description": "Optional registry host override (injected; unused here)."
+        }
       }
     },
     "clickhouse": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["host", "port", "database", "credentialsSecret"],
+      "required": [
+        "host",
+        "port",
+        "database",
+        "credentialsSecret"
+      ],
       "properties": {
-        "host": { "type": "string", "minLength": 1 },
-        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-        "database": { "type": "string", "minLength": 1 },
+        "host": {
+          "type": "string",
+          "minLength": 1
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "database": {
+          "type": "string",
+          "minLength": 1
+        },
         "credentialsSecret": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["name", "usernameKey", "passwordKey"],
+          "required": [
+            "name",
+            "usernameKey",
+            "passwordKey"
+          ],
           "properties": {
-            "name": { "type": "string" },
-            "usernameKey": { "type": "string", "minLength": 1 },
-            "passwordKey": { "type": "string", "minLength": 1 }
+            "name": {
+              "type": "string"
+            },
+            "usernameKey": {
+              "type": "string",
+              "minLength": 1
+            },
+            "passwordKey": {
+              "type": "string",
+              "minLength": 1
+            }
           }
         }
       }
     },
-    "sourceTable": { "type": "string", "minLength": 1 },
-    "wormTable": { "type": "string", "minLength": 1 },
-    "sealTable": { "type": "string", "minLength": 1 },
+    "sourceTable": {
+      "type": "string",
+      "minLength": 1
+    },
+    "wormTable": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sealTable": {
+      "type": "string",
+      "minLength": 1
+    },
     "image": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["repository", "tag"],
+      "required": [
+        "repository",
+        "tag"
+      ],
       "properties": {
-        "repository": { "type": "string", "minLength": 1 },
-        "tag": { "type": "string", "minLength": 1 },
-        "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+        "repository": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tag": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pullPolicy": {
+          "type": "string",
+          "enum": [
+            "Always",
+            "IfNotPresent",
+            "Never"
+          ]
+        }
       }
     },
     "seal": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["schedule", "lagSeconds"],
+      "required": [
+        "schedule",
+        "lagSeconds"
+      ],
       "properties": {
-        "schedule": { "type": "string", "minLength": 1 },
-        "credentialsSecret": { "type": "string", "minLength": 1 },
-        "lagSeconds": { "type": "integer", "minimum": 0 }
+        "schedule": {
+          "type": "string",
+          "minLength": 1
+        },
+        "credentialsSecret": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lagSeconds": {
+          "type": "integer",
+          "minimum": 0
+        }
       }
     },
     "verify": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["schedule", "staleAfterSeconds"],
+      "required": [
+        "schedule",
+        "staleAfterSeconds"
+      ],
       "properties": {
-        "schedule": { "type": "string", "minLength": 1 },
-        "credentialsSecret": { "type": "string", "minLength": 1 },
-        "staleAfterSeconds": { "type": "integer", "minimum": 1 }
+        "schedule": {
+          "type": "string",
+          "minLength": 1
+        },
+        "credentialsSecret": {
+          "type": "string",
+          "minLength": 1
+        },
+        "staleAfterSeconds": {
+          "type": "integer",
+          "minimum": 1
+        }
       }
     },
     "alerts": {
@@ -561,17 +640,189 @@
               }
             }
           }
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "readBack",
+            "writeOnly"
+          ]
+        },
+        "verify": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "schedule": {
+              "type": "string",
+              "minLength": 1
+            },
+            "maxDaysPerRun": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "recheckSeconds": {
+              "type": "integer",
+              "minimum": 60
+            },
+            "withinSeconds": {
+              "type": "integer",
+              "minimum": 3600
+            },
+            "allowUnchecked": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "retention",
+                  "list_versions"
+                ]
+              }
+            },
+            "table": {
+              "type": "string",
+              "minLength": 1
+            },
+            "clickhouseCredentialsSecret": {
+              "type": "string",
+              "minLength": 1
+            },
+            "credentials": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "existingSecret": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "accessKeyIdKey": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "secretAccessKeyKey": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                "externalSecret": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "storeRef": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "name": {
+                          "type": "string"
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "ClusterSecretStore",
+                            "SecretStore"
+                          ]
+                        }
+                      }
+                    },
+                    "refreshInterval": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "accessKeyId": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "remoteRef": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "key": {
+                              "type": "string"
+                            },
+                            "property": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "secretAccessKey": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "remoteRef": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "key": {
+                              "type": "string"
+                            },
+                            "property": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "activeDeadlineSeconds": {
+              "type": "integer",
+              "minimum": 60
+            },
+            "workVolumeSizeLimit": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         }
       }
     },
-    "concurrencyPolicy": { "type": "string", "enum": ["Allow", "Forbid", "Replace"] },
-    "activeDeadlineSeconds": { "type": "integer", "minimum": 1 },
-    "successfulJobsHistoryLimit": { "type": "integer", "minimum": 0 },
-    "failedJobsHistoryLimit": { "type": "integer", "minimum": 0 },
-    "resources": { "type": "object" },
-    "podSecurityContext": { "type": "object" },
-    "containerSecurityContext": { "type": "object" },
-    "nameOverride": { "type": "string" },
-    "fullnameOverride": { "type": "string" }
+    "concurrencyPolicy": {
+      "type": "string",
+      "enum": [
+        "Allow",
+        "Forbid",
+        "Replace"
+      ]
+    },
+    "activeDeadlineSeconds": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "successfulJobsHistoryLimit": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "failedJobsHistoryLimit": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "resources": {
+      "type": "object"
+    },
+    "podSecurityContext": {
+      "type": "object"
+    },
+    "containerSecurityContext": {
+      "type": "object"
+    },
+    "nameOverride": {
+      "type": "string"
+    },
+    "fullnameOverride": {
+      "type": "string"
+    }
   }
 }

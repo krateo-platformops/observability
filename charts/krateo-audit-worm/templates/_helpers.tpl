@@ -69,7 +69,27 @@ endpoint, bucket, prefix or key Secret is a failed render, not a Job that fails 
 {{- if and $e.lock.allowShortRetention (eq $e.lock.mode "COMPLIANCE") }}{{ fail "export.lock.allowShortRetention is a test switch and is refused together with mode COMPLIANCE: a short COMPLIANCE lock cannot be undone" }}{{ end -}}
 {{- if and $e.lock.enabled (eq $e.lock.mode "COMPLIANCE") (ne (int $e.lock.confirmRetentionDays) (int $e.lock.retentionDays)) }}{{ fail "export.lock.mode COMPLIANCE needs export.lock.confirmRetentionDays equal to export.lock.retentionDays: it cannot be undone, so the number is asked for twice" }}{{ end -}}
 {{- if and $e.lock.enabled (lt (int $e.lock.retentionDays) 30) (not $e.lock.allowShortRetention) }}{{ fail "export.lock.retentionDays is below the 30-day floor: a short retention needs export.lock.allowShortRetention (a test switch, refused with COMPLIANCE)" }}{{ end -}}
+{{- if and (eq $e.mode "writeOnly") (not $e.verify.enabled) }}{{ fail "export.mode writeOnly needs export.verify.enabled: a day the writer could not read back is never verified without the verifier" }}{{ end -}}
+{{- if and (eq $e.mode "writeOnly") (not $e.s3.conditionalWrite) }}{{ fail "export.mode writeOnly needs export.s3.conditionalWrite=true: without the condition a second put silently adds a version" }}{{ end -}}
+{{- if $e.verify.enabled }}
+{{- if and (not $e.verify.credentials.existingSecret.name) (not $e.verify.credentials.externalSecret.enabled) }}{{ fail "export.verify.enabled needs the reader's key pair: export.verify.credentials.existingSecret.name, or export.verify.credentials.externalSecret.enabled" }}{{ end -}}
+{{- if and (not $e.verify.credentials.existingSecret.name) $e.verify.credentials.externalSecret.enabled }}
+{{- if not $e.verify.credentials.externalSecret.storeRef.name }}{{ fail "export.verify.credentials.externalSecret needs storeRef.name" }}{{ end -}}
+{{- if not $e.verify.credentials.externalSecret.accessKeyId.remoteRef.key }}{{ fail "export.verify.credentials.externalSecret needs accessKeyId.remoteRef.key" }}{{ end -}}
+{{- if not $e.verify.credentials.externalSecret.secretAccessKey.remoteRef.key }}{{ fail "export.verify.credentials.externalSecret needs secretAccessKey.remoteRef.key" }}{{ end -}}
+{{- end }}
+{{- if and $e.credentials.existingSecret.name (eq $e.credentials.existingSecret.name $e.verify.credentials.existingSecret.name) }}{{ fail "export.verify.credentials must name another Secret than the writer's: the reader's key and the writer's are never the same key" }}{{ end -}}
+{{- end }}
 {{- if and .Values.alerts.enabled (ge (int $e.alerting.maxAgeSeconds) (int $e.alerting.logRetentionSeconds)) }}{{ fail "export.alerting.maxAgeSeconds must be below export.alerting.logRetentionSeconds, or the stale alert would fire for ever on a healthy export" }}{{ end -}}
+{{- end -}}
+
+{{/* The Secret the reader's (verifier's) key pair is read from. */}}
+{{- define "krateo-audit-worm.exportVerifyKeysSecret" -}}
+{{- if .Values.export.verify.credentials.existingSecret.name -}}
+{{- .Values.export.verify.credentials.existingSecret.name -}}
+{{- else -}}
+{{- printf "%s-export-verify-s3" (include "krateo-audit-worm.fullname" .) -}}
+{{- end -}}
 {{- end -}}
 
 {{/* The Secret the writer's key pair is read from. */}}

@@ -9,6 +9,11 @@
 #   op=retain  the retention of an object written without the lock (or with a shorter one): checked to be the very object first,
 #              never shortened, never weakened, read back.
 #   op=check   a recorded object is still there, with the recorded size and sha256.
+#   op=probe   (write-only mode) puts a small object twice with the condition; the second answer must be 412 (does the store honour it?).
+#   op=verify  (reader mode, the verifier's key) lists ALL versions of an object, hashes each, reads each one's mode and retain-until.
+#
+# S3_MODE: readBack (default: the key may head, get and list; an AccessDenied is an ERROR, never a switch), writeOnly (the key has PutObject and
+# PutObjectRetention only: no head, get or list is ever sent; a 412 means "exists, not compared") or reader (the verifier: reads, never writes).
 #   op=end     leave.
 #
 # No delete is ever issued, and nothing here passes a key as an argument: the store's key pair is in the environment of this
@@ -118,6 +123,7 @@ readback_lines() {
 # READ_DENIED: the key may not head or read objects (the least-privilege writer holds only PutObject and PutObjectRetention). Then nothing
 # is compared here: the answer says readback=not_verified and the verifier, with the reader's login, is the check.
 READ_DENIED=0
+[ "${S3_MODE:-readBack}" != writeOnly ] || READ_DENIED=1
 # check_retain_range RETAIN COVERS_NS -> 0, or sets AR_FAIL=lock_date_out_of_range. The date must lie between LOCK_DAYS-1 and LOCK_DAYS+2
 # days after the covered instant, whatever produced it (a wrong clock, a wrong unit): nothing outside is ever sent. No number of days is
 # coded here.
@@ -144,7 +150,7 @@ apply_retention() {
   AR_FAIL=""
   want_epoch=$(iso2epoch "$2") || { AR_FAIL=bad_retain_date; return; }
   if [ "$READ_DENIED" = 0 ]; then
-    head_obj "$1" || { if [ "$HEAD_STATE" = denied ]; then READ_DENIED=1; else AR_FAIL=object_missing; return; fi; }
+    head_obj "$1" || { if [ "$HEAD_STATE" = denied ]; then AR_FAIL=store_denied; else AR_FAIL=object_missing; fi; return; }
   fi
   if [ "$READ_DENIED" = 1 ]; then
     # the store itself refuses to shorten or weaken a retention: its refusal is the answer
@@ -166,24 +172,24 @@ apply_retention() {
   lock_enough "$want_epoch" || AR_FAIL=lock_not_in_force
 }
 
-do_put() { # KEY FILE BYTES SHA RETAIN COVERS
-  local key=$1 file=$2 bytes=$3 sha=$4 retain=$5 covers=$6 full="$PFX$1" b64 existed=0 args want=0 lockon=0 unverified=0
+do_put() { # KEY FILE BYTES SHA RETAIN COVERS UNCOND
+  local key=$1 file=$2 bytes=$3 sha=$4 retain=$5 covers=$6 uncond=${7:-0} full="$PFX$1" b64 existed=0 args want=0 lockon=0 unverified=0
   [ -f "$file" ] || { fail local_file_missing "$file"; return; }
   # the lock is asked for only when it is on AND the day has a date; with it off no lock header and no retention call is ever built
-  if [ "$LOCK_ENABLED" = true ] && [ -n "$retain" ]; then
+  if [ "${LOCK_ENABLED:-false}" = true ] && [ -n "$retain" ]; then
     lockon=1
     AR_FAIL=""
     check_retain_range "$retain" "${covers:-0}" || { fail "$AR_FAIL" "$retain is not within the allowed range after the covered instant"; return; }
     want=$(iso2epoch "$retain") || { fail bad_retain_date "$retain"; return; }
   fi
   b64=$(hex2b64 "$sha")
-  if [ "$READ_DENIED" = 0 ]; then
+  if [ "$READ_DENIED" = 0 ] && [ "$uncond" = 0 ]; then
     head_obj "$full"
     case "$HEAD_STATE" in
       present)
         if sha_matches "$full" "$bytes" "$sha"; then existed=1; else fail object_differs "$full is in the store with other content; it is never overwritten"; return; fi ;;
       absent) ;;
-      denied) READ_DENIED=1 ;;
+      denied) fail store_denied "$ERR_TEXT"; return ;;
       *) fail store_unreachable "$ERR_TEXT"; return ;;
     esac
   fi
@@ -195,14 +201,14 @@ do_put() { # KEY FILE BYTES SHA RETAIN COVERS
     fi
     local try
     for try in conditional plain; do
-      if [ "$try" = conditional ] && [ "$COND_UNSUPPORTED" = 1 ]; then continue; fi
+      if [ "$try" = conditional ] && { [ "$COND_UNSUPPORTED" = 1 ] || [ "$uncond" = 1 ]; }; then continue; fi
       if [ "$try" = conditional ]; then
         S3 "${args[@]}" --if-none-match '*' >/dev/null 2>"$ERR"
       else
         # no conditional write on this store: the head above is the check (when the key may head; else a rerun adds an identical version)
         if [ "$READ_DENIED" = 0 ]; then
           head_obj "$full"
-          [ "$HEAD_STATE" = absent ] || { [ "$HEAD_STATE" = denied ] && READ_DENIED=1; } || { fail store_unreachable "the object appeared while the conditional write was being tried"; return; }
+          [ "$HEAD_STATE" = absent ] || { fail store_unreachable "the object appeared while the conditional write was being tried"; return; }
         fi
         S3 "${args[@]}" >/dev/null 2>"$ERR"
       fi
@@ -213,8 +219,7 @@ do_put() { # KEY FILE BYTES SHA RETAIN COVERS
           # a copy is there already (an earlier try, or somebody else): the same content is success; without read rights it is left to the verifier
           if [ "$READ_DENIED" = 0 ]; then
             head_obj "$full"
-            if [ "$HEAD_STATE" = denied ]; then READ_DENIED=1
-            elif [ "$HEAD_STATE" = present ] && sha_matches "$full" "$bytes" "$sha"; then existed=1; break
+            if [ "$HEAD_STATE" = present ] && sha_matches "$full" "$bytes" "$sha"; then existed=1; break
             else fail object_differs "$full appeared during the write with other content"; return; fi
           fi
           existed=1; unverified=1; break ;;
@@ -236,8 +241,7 @@ do_put() { # KEY FILE BYTES SHA RETAIN COVERS
   # read back: size, sha256 and (lock on) mode and retain-until, as the store reports them, when the key may
   if [ "$READ_DENIED" = 0 ] && [ "$unverified" = 0 ]; then
     head_obj "$full"
-    if [ "$HEAD_STATE" = denied ]; then READ_DENIED=1
-    elif [ "$HEAD_STATE" != present ]; then fail readback_failed "$ERR_TEXT"; return
+    if [ "$HEAD_STATE" != present ]; then fail readback_failed "$ERR_TEXT"; return
     else
       sha_matches "$full" "$bytes" "$sha" || { fail readback_mismatch "$full does not read back with the size and sha256 that were written"; return; }
       if [ "$lockon" = 1 ]; then
@@ -259,7 +263,7 @@ do_retain() { # KEY BYTES SHA RETAIN COVERS
   AR_FAIL=""
   check_retain_range "$4" "${5:-0}" || { fail "$AR_FAIL" "$4 is not within the allowed range after the covered instant"; return; }
   if [ "$READ_DENIED" = 0 ]; then
-    head_obj "$full" || { if [ "$HEAD_STATE" = denied ]; then READ_DENIED=1; else fail "$([ "$HEAD_STATE" = absent ] && echo object_missing || echo store_unreachable)" "$ERR_TEXT"; return; fi; }
+    head_obj "$full" || { fail "$([ "$HEAD_STATE" = absent ] && echo object_missing || { [ "$HEAD_STATE" = denied ] && echo store_denied || echo store_unreachable; })" "$ERR_TEXT"; return; }
   fi
   if [ "$READ_DENIED" = 0 ]; then
     sha_matches "$full" "$2" "$3" || { fail object_differs "$full is not the object that was exported"; return; }
@@ -274,27 +278,101 @@ do_check() { # KEY BYTES SHA
   local full="$PFX$1"
   if [ "$READ_DENIED" = 1 ]; then answer ok "" "" "readback=not_verified"; return; fi
   head_obj "$full" || {
-    if [ "$HEAD_STATE" = denied ]; then READ_DENIED=1; answer ok "" "" "readback=not_verified"; return; fi
-    fail "$([ "$HEAD_STATE" = absent ] && echo object_missing || echo store_unreachable)" "$ERR_TEXT"; return
+    fail "$([ "$HEAD_STATE" = absent ] && echo object_missing || { [ "$HEAD_STATE" = denied ] && echo store_denied || echo store_unreachable; })" "$ERR_TEXT"; return
   }
   sha_matches "$full" "$2" "$3" || { fail object_differs "$full no longer has the size and sha256 that were exported"; return; }
   answer ok "" "" "readback=verified" "$(readback_lines "$3")"
+}
+
+# probe KEY FILE: does the store honour If-None-Match? Two conditional puts of the same small object: the second must be refused (412). A first
+# 412 means an earlier run made it. Answers cond=works|ignored|unsupported. A write-only key cannot read, so this is the only way to know.
+probe() {
+  local full="$PFX$1" file=$2 b64
+  b64=$(hex2b64 "$(sha256sum <"$file" | cut -c1-64)")
+  local args=(s3api put-object --bucket "$BUCKET" --key "$full" --body "$file" --checksum-algorithm SHA256 --checksum-sha256 "$b64" --if-none-match '*')
+  S3 "${args[@]}" >/dev/null 2>"$ERR"
+  if [ $? -ne 0 ]; then
+    classify
+    case "$ERR_CLASS" in
+      precondition) ;;
+      unsupported) answer ok "" "" "cond=unsupported"; COND_UNSUPPORTED=1; return ;;
+      denied) fail store_denied "$ERR_TEXT"; return ;;
+      *) fail store_unreachable "$ERR_TEXT"; return ;;
+    esac
+  fi
+  S3 "${args[@]}" >/dev/null 2>"$ERR"
+  if [ $? -eq 0 ]; then answer ok "" "" "cond=ignored"; return; fi
+  classify
+  case "$ERR_CLASS" in
+    precondition) answer ok "" "" "cond=works" ;;
+    unsupported) answer ok "" "" "cond=unsupported"; COND_UNSUPPORTED=1 ;;
+    denied) fail store_denied "$ERR_TEXT" ;;
+    *) fail store_unreachable "$ERR_TEXT" ;;
+  esac
+}
+
+# do_verify KEY BYTES SHA RETAIN_ISO MODE: every VERSION of the object, as the reader sees it. Counts the versions with the recorded sha256 (matching)
+# and the others (foreign); of the matching ones, how many carry the expected mode and retain-until, an earlier one, a later one, none. A thing the
+# store cannot answer is named in `unchecked`, never counted as passed. Never sets FAILED: one unreadable object must not stop the others.
+do_verify() {
+  local full="$PFX$1" vlist n=0 matching=0 foreign=0 ok=0 early=0 late=0 none=0 weak=0 unchecked="" want=0 vid h cs got rj mode until ep vsha
+  [ -z "$4" ] || want=$(iso2epoch "$4") || want=0
+  if ! vlist=$(S3 s3api list-object-versions --bucket "$BUCKET" --prefix "$full" --output json 2>"$ERR"); then
+    classify
+    case "$ERR_CLASS" in denied) unchecked="list_versions" ;; *) answer ok "" "" "unreadable=$ERR_CLASS" ; return ;; esac
+    # without ListBucketVersions only the current version can be looked at
+    vlist='{"Versions":[{"Key":"'"$full"'","VersionId":"null","IsLatest":true}]}'
+  fi
+  while IFS= read -r vid; do
+    [ -n "$vid" ] || continue
+    n=$((n + 1))
+    h=$(S3 s3api head-object --bucket "$BUCKET" --key "$full" --version-id "$vid" --checksum-mode ENABLED 2>"$ERR") || { classify; answer ok "" "" "unreadable=$ERR_CLASS"; return; }
+    vsha=""
+    if [ "$(jq -r '.ContentLength // empty' <<<"$h")" = "$2" ]; then
+      cs=$(jq -r '.ChecksumSHA256 // empty' <<<"$h")
+      if [ -n "$cs" ]; then vsha=$(b642hex "$cs")
+      else
+        got=$(set -o pipefail; S3 s3api get-object --bucket "$BUCKET" --key "$full" --version-id "$vid" "$W/verify.tmp" >/dev/null 2>"$ERR" && sha256sum <"$W/verify.tmp") || { classify; rm -f "$W/verify.tmp"; answer ok "" "" "unreadable=$ERR_CLASS"; return; }
+        rm -f "$W/verify.tmp"; vsha=${got%% *}
+      fi
+    fi
+    if [ "$vsha" != "$3" ]; then foreign=$((foreign + 1)); continue; fi
+    matching=$((matching + 1))
+    [ -n "$4" ] || continue
+    if rj=$(S3 s3api get-object-retention --bucket "$BUCKET" --key "$full" --version-id "$vid" --output json 2>"$ERR"); then
+      mode=$(jq -r '.Retention.Mode // empty' <<<"$rj"); until=$(jq -r '.Retention.RetainUntilDate // empty' <<<"$rj")
+      if [ -z "$mode" ]; then none=$((none + 1)); continue; fi
+      ep=$(iso2epoch "$until") || ep=0
+      if [ "$mode" != "$5" ] && ! { [ "$mode" = COMPLIANCE ] && [ "$5" = GOVERNANCE ]; }; then weak=$((weak + 1)); fi
+      if [ "$ep" -lt "$want" ]; then early=$((early + 1)); elif [ "$ep" -gt "$want" ]; then late=$((late + 1)); else ok=$((ok + 1)); fi
+    else
+      classify
+      case "$ERR_CLASS" in
+        denied) unchecked="${unchecked:+$unchecked+}retention" ;;
+        absent) none=$((none + 1)) ;;
+        *) answer ok "" "" "unreadable=$ERR_CLASS"; return ;;
+      esac
+    fi
+  done < <(jq -r --arg k "$full" '.Versions[]? | select(.Key == $k) | .VersionId' <<<"$vlist")
+  answer ok "" "" "versions=$n" "matching=$matching" "foreign=$foreign" "ret_ok=$ok" "ret_early=$early" "ret_late=$late" "ret_none=$none" "ret_weak=$weak" "unchecked=${unchecked:-}"
 }
 
 # ---------------------------------------------------------------- preflight
 COND_UNSUPPORTED=0
 [ "${S3_CONDITIONAL:-true}" = true ] || COND_UNSUPPORTED=1
 preflight() {
+  # a write-only key sends nothing but puts: no head, no list, no lock-configuration read, not even here
+  if [ "${S3_MODE:-readBack}" = writeOnly ]; then printf 'status=ok\n'; return; fi
   if ! S3 s3api head-bucket --bucket "$BUCKET" >/dev/null 2>"$ERR"; then
     classify
     case "$ERR_CLASS" in
       absent) printf 'status=failed\nreason=bucket_missing\ntext=%s\n' "$ERR_TEXT" ;;
-      denied) echo "ship: the bucket could not be headed (the key may only put); the writes will prove it" >&2 ;;
+      denied) printf 'status=failed\nreason=store_denied\ntext=%s\n' "$ERR_TEXT"; return ;;
       *) printf 'status=failed\nreason=store_unreachable\ntext=%s\n' "$ERR_TEXT"; return ;;
     esac
     case "$ERR_CLASS" in absent) return ;; esac
   fi
-  if [ "$LOCK_ENABLED" = true ]; then
+  if [ "${LOCK_ENABLED:-false}" = true ]; then
     local cfg
     if cfg=$(S3 s3api get-object-lock-configuration --bucket "$BUCKET" 2>"$ERR"); then
       if [ "$(jq -r '.ObjectLockConfiguration.ObjectLockEnabled // empty' <<<"$cfg")" != Enabled ]; then
@@ -329,10 +407,10 @@ while :; do
   fi
   idle=0
   RESULT_FILE=$Q/$f.result
-  op="" key="" file="" bytes="" sha="" retain="" covers=""
+  op="" key="" file="" bytes="" sha="" retain="" covers="" uncond="" mode=""
   while IFS='=' read -r k v; do
     case "$k" in
-      op) op=$v ;; key) key=$v ;; file) file=$v ;; bytes) bytes=$v ;; sha256) sha=$v ;; retain) retain=$v ;; covers) covers=$v ;;
+      op) op=$v ;; key) key=$v ;; file) file=$v ;; bytes) bytes=$v ;; sha256) sha=$v ;; retain) retain=$v ;; covers) covers=$v ;; uncond) uncond=$v ;; mode) mode=$v ;;
     esac
   done <"$Q/$f.task"
   if [ "$op" = end ]; then answer ok "" ""; exit 0; fi
@@ -342,13 +420,15 @@ while :; do
     n=$((n + 1))
     continue
   fi
-  if ! [[ "$key" =~ ^[0-9]{4}/[0-9]{2}/[0-9]{2}/[A-Za-z0-9._-]+$ && "$bytes" =~ ^[0-9]+$ && "$sha" =~ ^[0-9a-f]{64}$ && "$retain" =~ ^[0-9TZ:-]*$ && "$covers" =~ ^[0-9]*$ ]]; then
+  if ! [[ "$key" =~ ^([0-9]{4}/[0-9]{2}/[0-9]{2}|probe)/[A-Za-z0-9._-]+$ && "$bytes" =~ ^[0-9]+$ && "$sha" =~ ^[0-9a-f]{64}$ && "$retain" =~ ^[0-9TZ:-]*$ && "$covers" =~ ^[0-9]*$ && "$uncond" =~ ^[01]?$ && "$mode" =~ ^[A-Z]*$ ]]; then
     fail bad_task "a task of the queue is malformed"
   else
     case "$op" in
-      put) case "$file" in "$W"/*) do_put "$key" "$file" "$bytes" "$sha" "$retain" "$covers" ;; *) fail bad_task "a file outside the work volume" ;; esac ;;
+      put) case "$file" in "$W"/*) do_put "$key" "$file" "$bytes" "$sha" "$retain" "$covers" "${uncond:-0}" ;; *) fail bad_task "a file outside the work volume" ;; esac ;;
       retain) do_retain "$key" "$bytes" "$sha" "$retain" "$covers" ;;
       check) do_check "$key" "$bytes" "$sha" ;;
+      verify) do_verify "$key" "$bytes" "$sha" "$retain" "$mode" ;;
+      probe) case "$file" in "$W"/*) probe "$key" "$file" ;; *) fail bad_task "a file outside the work volume" ;; esac ;;
       *) fail bad_task "unknown op" ;;
     esac
   fi

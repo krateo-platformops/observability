@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Checks downloaded days of the audit export against the hash chain, with no database and no cluster.
 #
-#   audit-verify-day.sh [--sample N] [--retention-days N] [--now EPOCH_SECONDS] DAYDIR [DAYDIR ...]
+#   audit-verify-day.sh [--sample N] [--retention-days N] [--now EPOCH_SECONDS]
+#                       [--manifest-sha256 HASH | --recorded FILE] DAYDIR [DAYDIR ...]
 #
 # DAYDIR is a directory with the files of one UTC day (manifest.json, seals.jsonl, rows-0001.jsonl.gz, ...), as
 # downloaded from <prefix>/<YYYY>/<MM>/<DD>/. Several directories are checked in the order given, and the links between
@@ -11,6 +12,15 @@
 #             are `expired` (the bucket's lifecycle removes them, which is correct), not `missing_day`, and the chain is then verified
 #             from the oldest directory given ("chain verified from <day>"). Without it, a missing earlier day is only noted.
 #             Lock records (lock-*.json) are checked against it too. --now is for tests: the clock to use.
+# WHICH VERSION COUNTS. A store with versions can hold several copies of manifest.json and of each file, and neither the newest nor the oldest
+# is the evidence (the hash chain has no key: anyone with write access can recompute a consistent one). The evidence is the version of
+# manifest.json whose sha256 equals the one the database RECORDED for the day, and of each file the version the manifest names by sha256;
+# every other version is an incident (`version_differs`). Get the recorded hashes from the database, not from the bucket:
+#   SELECT day, argMax(manifest_sha256, recorded_at) FROM krateo_audit_export GROUP BY day ORDER BY day FORMAT TSV
+# with a login that has SELECT on that one table (the verifier's, or a read-only auditor login), and save the lines `day sha256` as FILE.
+#   --manifest-sha256 HASH  the recorded hash of the (one) day given.   --recorded FILE  lines `YYYY-MM-DD HASH`, for any number of days.
+# The directory then holds manifest.json and its other versions as manifest.json.v-<versionId>, and the files likewise. WITHOUT either option the
+# script can only say the files are internally consistent, and the last line says so: "origin not proven".
 # Files beside the manifest's own list that are allowed: lock-<UTC time>.json (one per application of a lock) and other VERSIONS of a listed
 # file, downloaded as <name>.v-<versionId>: identical versions are fine, a version that differs is `version_differs`.
 #
@@ -26,13 +36,15 @@
 export LC_ALL=C
 set -u
 
-SAMPLE=1 RETENTION="" NOW=""
-USAGE="usage: $0 [--sample N] [--retention-days N] [--now EPOCH] DAYDIR..."
+SAMPLE=1 RETENTION="" NOW="" EXPECT_SHA="" RECORDED=""
+USAGE="usage: $0 [--sample N] [--retention-days N] [--now EPOCH] [--manifest-sha256 HASH | --recorded FILE] DAYDIR..."
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --sample) SAMPLE="${2:-}"; shift 2 2>/dev/null || { echo "$USAGE" >&2; exit 2; } ;;
     --retention-days) RETENTION="${2:-}"; shift 2 2>/dev/null || { echo "$USAGE" >&2; exit 2; } ;;
     --now) NOW="${2:-}"; shift 2 2>/dev/null || { echo "$USAGE" >&2; exit 2; } ;;
+    --manifest-sha256) EXPECT_SHA="${2:-}"; shift 2 2>/dev/null || { echo "$USAGE" >&2; exit 2; } ;;
+    --recorded) RECORDED="${2:-}"; shift 2 2>/dev/null || { echo "$USAGE" >&2; exit 2; } ;;
     *) break ;;
   esac
 done
@@ -40,6 +52,9 @@ case "$SAMPLE" in '' | *[!0-9]*) echo "--sample takes a number" >&2; exit 2 ;; e
 case "$RETENTION" in *[!0-9]*) echo "--retention-days takes a number" >&2; exit 2 ;; esac
 case "$NOW" in *[!0-9]*) echo "--now takes seconds since the epoch" >&2; exit 2 ;; esac
 [ -n "$NOW" ] || NOW=$(date -u +%s)
+if [ -n "$EXPECT_SHA" ] && ! [[ "$EXPECT_SHA" =~ ^[0-9a-f]{64}$ ]]; then echo "--manifest-sha256 takes 64 hex digits" >&2; exit 2; fi
+if [ -n "$EXPECT_SHA" ] && [ -n "$RECORDED" ]; then echo "give --manifest-sha256 or --recorded, not both" >&2; exit 2; fi
+if [ -n "$RECORDED" ] && [ ! -r "$RECORDED" ]; then echo "--recorded: cannot read $RECORDED" >&2; exit 2; fi
 [ "$#" -ge 1 ] || { echo "$USAGE" >&2; exit 2; }
 for t in jq sha256sum gzip wc base64; do
   command -v "$t" >/dev/null 2>&1 || { echo "missing tool: $t" >&2; exit 2; }
@@ -47,6 +62,7 @@ done
 
 if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then echo "needs bash 4 or later (on macOS: brew install bash)" >&2; exit 2; fi
 PROBLEMS=0
+ORIGIN_PROVEN=0
 TOTAL_ROWS=0
 DAYS=0
 bad() { echo "$1 $2: $3"; PROBLEMS=$((PROBLEMS + 1)); }
@@ -72,8 +88,64 @@ GENESIS=$(sha_text krateo-audit-genesis)
 
 PREV_DAY="" PREV_START="" PREV_OUT="" PREV_MANIFEST_SHA="" FIRST_GIVEN="" FIRST_GIVEN_FIRSTDAY=""
 
+# verify_day DIR: with a recorded hash, builds a view of the directory made of the versions that count, and checks that; the rest is reported.
 verify_day() {
-  local d="$1" m="$1/manifest.json" label="$1"
+  local d="$1"
+  if [ -z "$EXPECT_SHA" ] && [ -z "$RECORDED" ]; then verify_day_dir "$d"; return; fi
+  ORIGIN_PROVEN=1
+  local view cand h chosen="" f name want found hh n
+  view=$(mktemp -d "$WORK/view.XXXXXX")
+  for cand in "$d"/manifest.json "$d"/manifest.json.v-*; do
+    [ -f "$cand" ] || continue
+    h=$(sha_file "$cand")
+    if recorded_ok "$h"; then chosen=$cand; break; fi
+  done
+  if [ -z "$chosen" ]; then
+    bad manifest "$d" "no version of manifest.json has a sha256 the database recorded: this is not the evidence"
+    return
+  fi
+  ln -s "$(cd "$(dirname "$chosen")" && pwd)/$(basename "$chosen")" "$view/manifest.json"
+  echo "info $d: the evidence is ${chosen##*/} ($h), the version of the manifest the database recorded; any other version is an incident"
+  local day_in_manifest
+  day_in_manifest=$(jq -r '.day // empty' "$chosen" 2>/dev/null || true)
+  if [ -n "$RECORDED" ] && ! grep -Fxq "$day_in_manifest $h" "$RECORDED"; then
+    bad manifest "$d" "the recorded hash $h is not recorded for day $day_in_manifest"
+  fi
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    want=$(jq -r --arg n "$name" '.files[] | select(.name == $n) | .sha256' "$chosen")
+    found=""
+    for f in "$d/$name" "$d/$name".v-*; do
+      [ -f "$f" ] || continue
+      hh=$(sha_file "$f")
+      if [ "$hh" = "$want" ]; then found=$f; break; fi
+    done
+    [ -z "$found" ] || ln -s "$(cd "$(dirname "$found")" && pwd)/$(basename "$found")" "$view/$name"
+  done < <(jq -r '.files[]?.name' "$chosen")
+  for f in "$d"/lock-*.json; do [ -f "$f" ] && ln -s "$(cd "$d" && pwd)/${f##*/}" "$view/${f##*/}"; done
+  # every other version is an incident
+  n=0
+  for f in "$d"/manifest.json "$d"/manifest.json.v-*; do
+    [ -f "$f" ] || continue
+    [ "$f" = "$chosen" ] || [ "$(sha_file "$f")" = "$h" ] || { bad version_differs "$d" "${f##*/} is a version of manifest.json that is not the recorded one"; n=$((n + 1)); }
+  done
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    want=$(jq -r --arg n "$name" '.files[] | select(.name == $n) | .sha256' "$chosen")
+    for f in "$d/$name" "$d/$name".v-*; do
+      [ -f "$f" ] || continue
+      [ "$(sha_file "$f")" = "$want" ] || bad version_differs "$d" "${f##*/} is a version of $name that is not the one the manifest names"
+    done
+  done < <(jq -r '.files[]?.name' "$chosen")
+  verify_day_dir "$view" "$d"
+}
+# recorded_ok HASH: is this a hash the database recorded (for --manifest-sha256 the one given, for --recorded any line)
+recorded_ok() {
+  if [ -n "$EXPECT_SHA" ]; then [ "$1" = "$EXPECT_SHA" ]; else grep -Eq "^[0-9]{4}-[0-9]{2}-[0-9]{2} $1\$" "$RECORDED"; fi
+}
+
+verify_day_dir() {
+  local d="$1" m="$1/manifest.json" label="${2:-$1}"
   if [ ! -f "$m" ]; then
     bad manifest "$label" "manifest.json is missing: the day is incomplete (or the directory is the wrong one)"
     return
@@ -275,6 +347,7 @@ check_locks() {
     [ "$rcov" = "$cov" ] || bad lock "$label" "$f: covers_until_ns is not the manifest's"
     if [ "$until_ns" -le "$cov" ]; then bad lock "$label" "$f: the retain-until is not after the covered instant"
     elif [ -n "$RETENTION" ] && [ "$until_ns" -lt $((cov + (RETENTION - 1) * NS_DAY)) ]; then bad lock "$label" "$f: the retention is shorter than the configured $RETENTION days"; fi
+    if [ -n "$RETENTION" ] && [ "$until_ns" -gt $((cov + (RETENTION + 2) * NS_DAY)) ]; then bad lock "$label" "$f: the retention is longer than the configured $RETENTION days"; fi
     n=$((n + 1))
     if [ -z "$first_at" ] || [[ "$at" < "$first_at" ]]; then first_at=$at; fi
     if [ -z "$last_until" ] || [ "$until_ns" -gt "$last_until" ]; then last_until=$until_ns; fi
@@ -323,7 +396,8 @@ if [ "$PROBLEMS" = 0 ]; then
   if [ -n "$FIRST_GIVEN" ]; then
     if [ "$FIRST_GIVEN_FIRSTDAY" = true ]; then echo "chain verified from genesis (day $FIRST_GIVEN)"; else echo "chain verified from $FIRST_GIVEN"; fi
   fi
-  echo "ok: $DAYS day(s), $TOTAL_ROWS rows"
+  if [ "$ORIGIN_PROVEN" = 1 ]; then echo "ok: $DAYS day(s), $TOTAL_ROWS rows; the manifest of each is the one the database recorded"
+  else echo "ok: $DAYS day(s), $TOTAL_ROWS rows; internally consistent, origin not proven (no --manifest-sha256 or --recorded given)"; fi
   exit 0
 fi
 echo "FAILED: $PROBLEMS problem(s) in $DAYS day(s)"

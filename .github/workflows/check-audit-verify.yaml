@@ -54,11 +54,11 @@ jobs:
       # Both Alerts carry a severity in the CRD's enum.
       - name: helm unittest
         run: helm unittest charts/krateo-audit-worm
-      # The daily export (0.1.15): what needs no store. shellcheck on the scripts as they are in files/, the typed closed schema, the render with
+      # The daily export (0.1.16): what needs no store. shellcheck on the scripts as they are in files/, the typed closed schema, the render with
       # its credentials apart, and the auditors' script on good days and on tampered ones.
       - name: shellcheck the export scripts and the auditors' script
         run: |
-          shellcheck -s sh charts/krateo-audit-worm/files/export-lib.sh charts/krateo-audit-worm/files/export-produce.sh
+          shellcheck -s sh charts/krateo-audit-worm/files/export-lib.sh charts/krateo-audit-worm/files/export-produce.sh charts/krateo-audit-worm/files/export-verify.sh
           shellcheck -s bash charts/krateo-audit-worm/files/export-ship.sh charts/krateo-audit-worm/files/audit-verify-day.sh charts/krateo-audit-worm/tests/export-auditor.sh
       - name: The schema is closed and typed
         run: python3 charts/krateo-audit-worm/tests/schema-typed.py
@@ -97,7 +97,10 @@ jobs:
           - {name: differs, args: "--only differs"}
           - {name: lock, args: "--only lock"}
           - {name: locklater, args: "--only locklater"}
-          - {name: restricted, args: "--only restricted"}
+          - {name: restricted, args: "--only restricted,denied"}
+          - {name: verifier, args: "--only verifier"}
+          - {name: squat, args: "--only squat"}
+          - {name: ignored, args: "--only ignored"}
           - {name: nolock, args: "--only nolock,rangeguard"}
           - {name: versions, args: "--only versions"}
           - {name: lifecycle, args: "--only lifecycle"}
@@ -106,6 +109,7 @@ jobs:
           - {name: mutant-chain, args: "--mutant chain"}
           - {name: mutant-overwrite, args: "--mutant overwrite"}
           - {name: mutant-retain, args: "--mutant retain"}
+          - {name: mutant-final412, args: "--mutant final412"}
     steps:
       - uses: actions/checkout@v7
         with:

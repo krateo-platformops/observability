@@ -194,6 +194,27 @@ rm -rf "$T"; cp -R "$GOOD" "$T"; cp "$T/2026-12-02/manifest.json" "$T/2026-12-02
 expect "identical versions of a file are accepted" 0 "^ok" -- bash "$V" "$T/2026-12-02"
 echo x >> "$T/2026-12-02/seals.jsonl.v-0001"
 expect "a version that differs is refused as version_differs" 1 "^version_differs " -- bash "$V" "$T/2026-12-02"
+rm -rf "$T"; cp -R "$GOOD" "$T"; mklock "$T/2026-12-02" 730
+expect "a lock record LONGER than the configured retention is refused" 1 "longer than the configured" -- bash "$V" --retention-days 30 --now "$NOW_FAR" "$T/2026-12-02"
+# which version counts: a squatter's consistent fake of the manifest is the newest version, the real one the older; the recorded hash decides
+rm -rf "$T"; cp -R "$GOOD" "$T"
+REAL_SHA=$(sha256sum <"$T/2026-12-02/manifest.json" | cut -c1-64)
+cp "$T/2026-12-02/manifest.json" "$T/2026-12-02/manifest.json.v-real"
+jq -c . "$T/2026-12-02/manifest.json" > "$W/fake.json"; cp "$W/fake.json" "$T/2026-12-02/manifest.json"
+expect "without a recorded hash two different manifests are an incident, whichever is newer" 1 "^version_differs " -- bash "$V" "$T/2026-12-02"
+expect "without a recorded hash a clean day says origin not proven" 0 "origin not proven" -- bash "$V" "$GOOD/2026-12-03"
+expect "with the recorded hash the right version is used and the other is an incident" 1 "^version_differs .*manifest.json is a version" -- bash "$V" --manifest-sha256 "$REAL_SHA" "$T/2026-12-02"
+expect "with the recorded hash the evidence is named" 1 "the evidence is manifest.json.v-real" -- bash "$V" --manifest-sha256 "$REAL_SHA" "$T/2026-12-02"
+expect "a hash that is none of the versions is refused" 1 "no version of manifest.json has a sha256 the database recorded" -- bash "$V" --manifest-sha256 "$(printf '%064d' 5)" "$T/2026-12-02"
+printf '2026-12-02 %s\n' "$REAL_SHA" > "$W/rec.txt"
+expect "a recorded file picks the version by day and hash" 1 "the evidence is manifest.json.v-real" -- bash "$V" --recorded "$W/rec.txt" "$T/2026-12-02"
+printf '2026-12-03 %s\n' "$REAL_SHA" > "$W/rec.txt"
+expect "a hash recorded for another day is refused" 1 "is not recorded for day 2026-12-02" -- bash "$V" --recorded "$W/rec.txt" "$T/2026-12-02"
+rm -rf "$T"; cp -R "$GOOD" "$T"
+cp "$T/2026-12-02/seals.jsonl" "$T/2026-12-02/seals.jsonl.v-real"; echo x >> "$T/2026-12-02/seals.jsonl"
+expect "a squatted file: the version the manifest names is used, the other flagged" 1 "^version_differs .*seals.jsonl is a version" -- bash "$V" --manifest-sha256 "$REAL_SHA" "$T/2026-12-02"
+rm -rf "$T"; cp -R "$GOOD" "$T"
+expect "with the recorded hash and nothing foreign the day is ok and proven" 0 "the manifest of each is the one the database recorded" -- bash "$V" --manifest-sha256 "$REAL_SHA" "$T/2026-12-02"
 # expiry: the oldest days removed by the lifecycle are not missing; the chain is verified from the oldest day left
 expect "days older than the retention are expired, not missing, and the chain starts at the oldest left" 0 "chain verified from 2026-12-03" -- \
   bash "$V" --retention-days 30 --now "$NOW_LATE" "$GOOD/2026-12-03" "$GOOD/2026-12-04" "$GOOD/2026-12-05"

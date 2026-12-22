@@ -16,7 +16,8 @@ spec:
     matchLabels:
       app.kubernetes.io/name: {{ include "krateo-audit-worm.name" . }}
       app.kubernetes.io/instance: {{ .Release.Name }}
-      krateo.io/audit-job: export
+    matchExpressions:
+      - {key: krateo.io/audit-job, operator: In, values: [export, export-verify]}
   policyTypes:
     - Ingress
     - Egress

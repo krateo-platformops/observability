@@ -18,6 +18,8 @@ data:
     {{- .Files.Get "files/export-produce.sh" | nindent 4 }}
   export-ship.sh: |
     {{- .Files.Get "files/export-ship.sh" | nindent 4 }}
+  export-verify.sh: |
+    {{- .Files.Get "files/export-verify.sh" | nindent 4 }}
   export-stream.sql: |
     {{- .Files.Get "files/export-stream.sql" | nindent 4 }}
   audit-verify-day.sh: |

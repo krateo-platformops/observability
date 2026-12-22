@@ -13,11 +13,16 @@ Scenarios (each starts from a clean chain, bucket and bookkeeping table):
   lock         COMPLIANCE and GOVERNANCE with ONE-day retention: mode and retain-until are day end + 1 day; nothing can shorten or delete
   locklater    the lock turned on after days were exported: applied oldest first, bounded, never shortened; a bucket without the lock refused
   restricted   the writer's key with the smallest policy: which action is needed, which is not, and what the key cannot do
+  verifier     the separate verifier (the reader's key, its own login and table): verified, differs and the one repair, foreign versions, the two
+               users cannot write each other's table, a reader that cannot list versions says which check it could not make
+  squat        a full, consistent fake day planted before the real export: alarm, the real day as a further version, the auditors' script picks the
+               version the database recorded (and says origin not proven without it)
+  ignored      a store that ignores If-None-Match (a proxy that strips it): detected by the probe, identical versions accepted, a different one an alarm
   secrets      no key or password in the logs or in any argument vector of the two containers
   large        a large day in parts with the containers' memory capped and the work volume watched
   chaintamper  a consistent rewrite of a sealed row is refused before anything is written
 Mutants (each must break exactly the scenario that guards it): chain (segment check removed), overwrite (never-overwrite removed),
-retain (retain-until from the upload time, not the day's end).
+retain (retain-until from the upload time, not the day's end), final412 (a 412 is final: the repair is never sent unconditionally).
 
 Every retention is one day, on a throwaway store. Exit 0 = all passed (for --mutant: the mutant was caught).
 """
@@ -412,6 +417,9 @@ def s_locklater(lab, chk):
 
 
 WRITER = ["s3:PutObject", "s3:PutObjectRetention"]
+READER = ["s3:GetObject", "s3:GetObjectVersion", "s3:ListBucket", "s3:GetBucketLocation", "s3:GetObjectRetention", "s3:ListBucketVersions"]
+VERON = {"enabled": True, "credentials": {"existingSecret": {"name": "rkeys"}}}
+WO = {"mode": "writeOnly", "verify": VERON}
 LOCK_ONE = {"enabled": True, "mode": "GOVERNANCE", "retentionDays": 1, "allowShortRetention": True}
 
 
@@ -425,21 +433,25 @@ def s_restricted(lab, chk):
         bucket = lab.bucket(lock=True)
         actions = [a for a in WRITER if a != drop]
         key, secret, pol = lab.user("writer", actions, bucket)
-        r = run(lab, bucket, "audit", key=key, secret=secret, lock=LOCK_ONE)
+        r = run(lab, bucket, "audit", key=key, secret=secret, lock=LOCK_ONE, **WO)
         ok = r.rc.get("produce") == 0 and r.result() == "success"
         measured[drop or "(both)"] = (ok, r.reason())
         if drop is None:
             chk(ok, "the writer with only PutObject and PutObjectRetention exports, locks every object and finishes", (r.line, r.err))
             chk(r.attr("readback") == "not_verified", "and says so: readback not_verified (the key cannot head)", r.line)
             print("POLICY " + json.dumps(pol), flush=True)
+            chk(all(a["Action"] and set(a["Action"]) <= set(WRITER) for a in pol["Statement"]), "the policy holds the two actions and no more", pol)
             dirs = lab.download(bucket, "audit")
             rc, out = verify_dirs(dirs[-1:], "--retention-days", "1")
             chk(rc == 0, "the reader's check (the auditors' script, a key that may read) says ok on what was written", out[-400:])
             newest = day_keys(lab, bucket, "audit", exp[-1]["day"])
             chk(newest and all(lock_of(lab, bucket, k)[0] == "GOVERNANCE" for k in newest), "every object of the newest day carries its lock (set by the put itself)", [lock_of(lab, bucket, k) for k in newest])
             # the second run, the writer still unable to read: nothing to do, nothing asked of the store that it may not do
-            r2 = run(lab, bucket, "audit", key=key, secret=secret, lock=LOCK_ONE)
+            r2 = run(lab, bucket, "audit", key=key, secret=secret, lock=LOCK_ONE, **WO)
             chk(quiet(r2), "a second run with the same key is quiet", (r2.line, r2.err))
+            chk(r.attr("mode") == "writeOnly" and r.attr("conditional") == "works", "the run says: write-only, and the store honours the condition (the probe's second put was refused)", r.line)
+            seen = "".join(r.err.values()) + "".join(r2.err.values())
+            chk("head-object" not in seen and "list-objects" not in seen and "get-object" not in seen, "no head, get or list is named in either run's log", seen[-300:])
             k = lab.keys(bucket, "audit")[0]
             vid = lab.head(bucket, k)["VersionId"]
             for args, what in ((["delete-object", "--bucket", bucket, "--key", k, "--version-id", vid, "--bypass-governance-retention"], "delete with bypass"),
@@ -459,8 +471,17 @@ def s_restricted(lab, chk):
     lab.reset_export()
     bucket = lab.bucket(lock=True)
     key, secret, pol = lab.user("reader-writer", [*WRITER, "s3:GetObject", "s3:ListBucket"], bucket)
-    r = run(lab, bucket, "audit", key=key, secret=secret, lock=LOCK_ONE)
+    r = run(lab, bucket, "audit", key=key, secret=secret, lock=LOCK_ONE)  # the default mode: it reads back
     chk(r.result() == "success" and r.attr("readback") == "verified", "with GetObject and ListBucket as well the same run reads everything back: readback verified", r.line)
+
+
+def s_denied_is_error(lab, chk):
+    """The default mode never turns an AccessDenied into 'not verified': a writer that cannot read is an ERROR in that mode."""
+    fresh(lab, chain_lock())
+    bucket = lab.bucket(lock=True)
+    key, secret, _ = lab.user("writer", WRITER, bucket)
+    r = run(lab, bucket, "audit", key=key, secret=secret, lock=LOCK_ONE)
+    chk(r.result() == "failed" and r.reason() == "store_denied", "the default mode with a key that cannot read: failed, store_denied (no silent switch)", (r.line, r.err))
 
 
 def s_nolock(lab, chk):
@@ -679,11 +700,182 @@ def s_retain_exact(lab, chk):
     chk(got == ("GOVERNANCE", covers + 86400), "retain-until = covers_until + 1 day, to the second", (got, covers + 86400, r.line))
 
 
+def verify_run(lab, bucket, prefix, rk, rs, **export):
+    return lab.run_export(lab.values(bucket, prefix, **export), key=rk, secret=rs, job="export-verify", work="vwork")
+
+
+def vrow(lab, day):
+    """The newest verify row of a day: result, versions, foreign, missing, not_checked."""
+    return lab.ch(f"SELECT concat(result, '|', toString(versions_seen), '|', toString(foreign_versions), '|', arrayStringConcat(missing, ','), '|', arrayStringConcat(not_checked, ',')) "
+                  f"FROM krateo_audit_export_verify WHERE day = toDate('{day}') ORDER BY recorded_at DESC LIMIT 1", user="audit_export_verifier")
+
+
+def vstate(lab):
+    return lab.ch("SELECT toString(day) || ':' || argMax(result, recorded_at) FROM krateo_audit_export_verify GROUP BY day ORDER BY day FORMAT TSV", user="audit_export_verifier").split()
+
+
+def s_verifier(lab, chk):
+    """Write-only upload, then the separate verifier with the reader's key: uploaded -> verified; a removed object is `differs` and is put again once;
+    the two database users cannot write each other's table; a reader that cannot list versions says so and does not count it as passed."""
+    seals = fresh(lab, chain_lock())
+    exp = expect(seals)
+    # no lock here: a locked object cannot be removed to make the finding, and the verifier's lock checks have their own scenario (squat, lock)
+    bucket = lab.bucket(lock=True)
+    wk, ws, _ = lab.user("writer", WRITER, bucket)
+    rk, rs, _ = lab.user("reader", READER, bucket)
+    r = run(lab, bucket, "audit", key=wk, secret=ws, **WO)
+    chk(r.result() == "success" and r.attr("readback") == "not_verified", "the write-only run uploads every closed day, not verified", (r.line, r.err))
+    chk(lab.ch("SELECT count() FROM system.tables WHERE name = 'krateo_audit_export_verify'") == "0", "before the verifier ran there is no verify table: nothing is verified", "")
+    v = verify_run(lab, bucket, "audit", rk, rs, **WO)
+    chk(v.rc.get("verify") == 0 and v.result() == "success" and v.attr("verify.verified") == str(len(exp)), "the verifier marks every uploaded day verified", (v.line, v.err))
+    chk(all(x.endswith(":verified") for x in vstate(lab)) and len(vstate(lab)) == len(exp), "and its table says so, day by day", vstate(lab))
+    # the two users cannot write each other's table
+    w = lab.ch("INSERT INTO krateo_audit_export_verify (day, recorded_at, manifest_sha256, result, detail, objects_checked, versions_seen, foreign_versions, missing, not_checked) "
+               "VALUES (toDate('2020-01-01'), now64(3), '', 'verified', '', 0, 0, 0, [], [])", user="audit_exporter", check=False)
+    chk(w.startswith("ERR"), "the writer's login cannot write the verifier's table (so it cannot mark a day verified)", w)
+    w2 = lab.ch("INSERT INTO krateo_audit_export (day, recorded_at, kind) VALUES (toDate('2020-01-01'), now64(3), 'windows')", user="audit_export_verifier", check=False)
+    chk(w2.startswith("ERR"), "the verifier's login cannot write the writer's table", w2)
+    # a second verifier run looks at nothing new
+    v2 = verify_run(lab, bucket, "audit", rk, rs, **WO)
+    chk(v2.rc.get("verify") == 0 and v2.attr("verify.days") == "0", "a second verifier run has nothing to look at", (v2.line, v2.err))
+    # an object removed (the bucket has no lock here: this is a store whose versions were deleted): the verifier says differs
+    day = next(e["day"] for e in exp if e["row_count"] > 0)
+    victim = day_key("audit", day, "seals.jsonl")
+    vid = lab.head(bucket, victim)["VersionId"]
+    lab.aws("s3api", "delete-object", "--bucket", bucket, "--key", victim, "--version-id", vid)
+    # a day is looked at again only when the recheck interval has passed: ask for every day
+    v3 = lab.run_export(lab.values(bucket, "audit", **WO), key=rk, secret=rs, job="export-verify", work="vwork", env_patch={"VERIFY_RECHECK_SECONDS": "0"})
+    chk(vrow(lab, day).startswith("differs|") and "seals.jsonl" in vrow(lab, day), "a removed object is `differs` and names the object", vrow(lab, day))
+    chk(v3.attr("verify.differs") == "1" and v3.attr("verify.findings") == "1", "the verifier's line counts the finding", v3.line)
+    # a read failure is never a finding that triggers a repair: here a bad key for the reader
+    bad = lab.run_export(lab.values(bucket, "audit", **WO), key="nokey", secret="nosecret", job="export-verify", work="vwork", env_patch={"VERIFY_RECHECK_SECONDS": "0"})
+    chk(bad.result() == "failed" or bad.attr("verify.unreadable") not in ("", "0"), "a reader the store refuses ends failed or unreadable, never `differs`", (bad.line, bad.err))
+    # the writer's next run puts the missing object again, once
+    r2 = run(lab, bucket, "audit", key=wk, secret=ws, **WO)
+    chk(r2.attr("repaired_days") == "1", "the next export run repairs the day once", (r2.line, r2.err))
+    vs = lab.list_versions(bucket, victim)
+    chk(len(vs.get(victim, [])) == 1, "the object is back, as one version", vs)
+    chk(day in lab.ch("SELECT toString(day) FROM krateo_audit_export WHERE finding_at > toDateTime64(0, 3, 'UTC') FORMAT TSV"), "the export row that answers the finding names it", "")
+    # no loop: removed again with no new finding, the writer does not put it a second time
+    vid2 = lab.head(bucket, victim)["VersionId"]
+    lab.aws("s3api", "delete-object", "--bucket", bucket, "--key", victim, "--version-id", vid2)
+    r3 = run(lab, bucket, "audit", key=wk, secret=ws, **WO)
+    chk(r3.attr("repaired_days") == "0" and lab.head(bucket, victim) is None, "without a new finding nothing is uploaded again (at most one upload per finding)", (r3.line, r3.err))
+    # the verifier finds it again (a new finding) and the writer answers it once more
+    lab.run_export(lab.values(bucket, "audit", **WO), key=rk, secret=rs, job="export-verify", work="vwork", env_patch={"VERIFY_RECHECK_SECONDS": "0"})
+    # a reader that cannot list versions or read retention: the verifier names the check
+    rk2, rs2, _ = lab.user("reader-min", ["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"], bucket)
+    v5 = lab.run_export(lab.values(bucket, "audit", **WO), key=rk2, secret=rs2, job="export-verify", work="vwork", env_patch={"VERIFY_RECHECK_SECONDS": "0"})
+    states = lab.ch("SELECT arrayStringConcat(not_checked, ',') FROM krateo_audit_export_verify WHERE recorded_at > now64(3) - INTERVAL 1 HOUR AND notEmpty(not_checked) LIMIT 1", user="audit_export_verifier", check=False)
+    chk("list_versions" in states or v5.attr("verify.incomplete") not in ("", "0"), "a reader without ListBucketVersions says which check it could not make, and the day is not `verified`", (states, v5.line))
+
+
+def plant(lab, bucket, ref, day):
+    """A full, internally consistent day that is NOT the one the database will record: the real files reformatted (the manifest and seals.jsonl
+    re-serialised, so they have other sha256), uploaded under the real key names with GOVERNANCE one-day locks by the root key (a squatter's)."""
+    dl = lab.tmp / "plant"
+    sh("docker", "run", "--rm", "-v", f"{lab.tmp}:/host", "--entrypoint", "rm", CLIENT, "-rf", "/host/plant", check=False)
+    dl.mkdir()
+    dl.chmod(0o777)
+    lab.aws("s3", "cp", f"s3://{bucket}/{ref}/{day[0:4]}/{day[5:7]}/{day[8:10]}/", "/host/plant/", "--recursive")
+    seals = (dl / "seals.jsonl").read_text().splitlines()
+    (dl / "seals.jsonl").write_text("".join(json.dumps(json.loads(x), indent=None, separators=(", ", ": ")) + "\n" for x in seals))
+    m = json.loads((dl / "manifest.json").read_text())
+    for f in m["files"]:
+        if f["name"] == "seals.jsonl":
+            data = (dl / "seals.jsonl").read_bytes()
+            f["bytes"], f["sha256"] = len(data), hashlib.sha256(data).hexdigest()
+    (dl / "manifest.json").write_text(json.dumps(m, separators=(",", ":")) + "\n")
+    until = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for f in sorted(p.name for p in dl.iterdir() if not p.name.startswith("lock-")):
+        lab.aws("s3api", "put-object", "--bucket", bucket, "--key", day_key("audit", day, f), "--body", f"/host/plant/{f}",
+                "--object-lock-mode", "GOVERNANCE", "--object-lock-retain-until-date", until)
+    return dl
+
+
+def s_squat(lab, chk):
+    """The database is the authority. A squatter holds the real key names with a full, consistent fake day (one-day GOVERNANCE locks, so the test cleans
+    itself up): every conditional put of the real export is refused. The verifier raises the alarm, the next export run puts the real objects as a
+    further version with the lock, and the auditors' script picks the version the database recorded."""
+    seals = fresh(lab, chain_lock())
+    exp = expect(seals)
+    day = next(e["day"] for e in exp if e["row_count"] > 0)
+    bucket = lab.bucket(lock=True)
+    wk, ws, _ = lab.user("writer", WRITER, bucket)
+    rk, rs, _ = lab.user("reader", READER, bucket)
+    # the reference (what the real export writes) goes to its own prefix, then the fake day over the real names
+    ref = reference(lab, bucket, seals, export_extra={"lock": {"enabled": False}})
+    del ref
+    refp = [k for k in lab.keys(bucket, "") if k.startswith("ref")]
+    refprefix = refp[0].split("/")[0]
+    plant(lab, bucket, refprefix, day)
+    fake = lab.download(bucket, "audit")
+    rc, out = verify_dirs([d for d in fake if d.name == day], "--retention-days", "1")
+    chk(rc == 0, "the fake day is internally consistent: the auditors' script, given no hash, finds nothing wrong", out[-300:])
+    chk("origin not proven" in out, "and says it cannot prove where it comes from", out[-300:])
+    r = run(lab, bucket, "audit", key=wk, secret=ws, lock=LOCK_ONE, **WO)
+    chk(r.result() == "success", "the real export finishes (a 412 is `exists, not compared`, not a failure)", (r.line, r.err))
+    chk(day_keys(lab, bucket, "audit", day) != [] and len(lab.list_versions(bucket, day_key("audit", day, "manifest.json")).get(day_key("audit", day, "manifest.json"), [])) == 1,
+        "the squatter's manifest is the only version there", "")
+    recorded = lab.ch(f"SELECT argMax(manifest_sha256, recorded_at) FROM krateo_audit_export WHERE day = toDate('{day}')", user="audit_exporter")
+    held = lab.list_versions(bucket, day_key("audit", day, "manifest.json"))[day_key("audit", day, "manifest.json")]
+    chk(recorded not in [h for _, h in held], "the bucket holds a manifest that is not the recorded one (the premise)", (recorded, held))
+    v = verify_run(lab, bucket, "audit", rk, rs, lock=LOCK_ONE, **WO)
+    chk(vrow(lab, day).startswith("differs|"), "the verifier records `differs` for the day: the alarm", (vrow(lab, day), v.line))
+    chk(v.attr("verify.findings") not in ("", "0"), "and the run line carries the findings count the alert reads", v.line)
+    r2 = run(lab, bucket, "audit", key=wk, secret=ws, lock=LOCK_ONE, **WO)
+    chk(r2.attr("repaired_days") == "1", "the next export run repairs the day: the real objects, unconditionally, once", (r2.line, r2.err))
+    man = day_key("audit", day, "manifest.json")
+    held = lab.list_versions(bucket, man)[man]
+    chk(len(held) == 2 and recorded in [h for _, h in held], "the real manifest is now a further version beside the squatter's", held)
+    lk = [lock_of(lab, bucket, man)]
+    chk(lk[0][0] == "GOVERNANCE", "and carries the lock", lk)
+    v2 = verify_run(lab, bucket, "audit", rk, rs, lock=LOCK_ONE, **WO)
+    chk(vrow(lab, day).startswith("foreign|"), "the verifier now finds everything recorded in place, and the extra version: `foreign` (verified, with an incident)", (vrow(lab, day), v2.line))
+    chk(v2.attr("verify.late") == "0", "and it is not counted as an unverified day", v2.line)
+    r3 = run(lab, bucket, "audit", key=wk, secret=ws, lock=LOCK_ONE, **WO)
+    chk(r3.attr("repaired_days") == "0", "no further upload follows the answered finding", (r3.line, r3.err))
+    # the auditors' script
+    dirs = [d for d in lab.download(bucket, "audit", versions=True) if d.name == day]
+    rc, out = verify_dirs(dirs, "--manifest-sha256", recorded, "--retention-days", "1")
+    chk(f"the evidence is" in out and recorded in out, "with the recorded hash the script names the version it uses", out[-500:])
+    chk("version_differs" in out and rc == 1, "and reports the squatter's version as an incident", out[-500:])
+    rc2, out2 = verify_dirs(dirs, "--retention-days", "1")
+    chk("origin not proven" not in out2 or "version_differs" in out2, "without the hash the script never claims the origin is proven", out2[-300:])
+    rc3, out3 = verify_dirs(dirs, "--manifest-sha256", "0" * 64)
+    chk(rc3 == 1 and "no version of manifest.json has a sha256 the database recorded" in out3, "a hash that is none of the versions is refused", out3[-300:])
+
+
+def s_ignored(lab, chk):
+    """A store that ignores If-None-Match (a proxy in front of MinIO that strips the header): the probe sees the second put succeed and says so; the
+    duplicate versions are identical, so the verifier accepts them; a different second version is an alarm."""
+    seals = fresh(lab, chain_lock())
+    exp = expect(seals)
+    bucket = lab.bucket(lock=True)
+    wk, ws, _ = lab.user("writer", WRITER, bucket)
+    rk, rs, _ = lab.user("reader", READER, bucket)
+    proxy = lab.strip_proxy("If-None-Match")
+    r = lab.run_export(lab.values(bucket, "audit", **WO, s3={"endpoint": proxy}), key=wk, secret=ws)
+    chk(r.result() == "success" and r.attr("conditional") == "ignored", "the probe says the condition is ignored", (r.line, r.err))
+    r2 = lab.run_export(lab.values(bucket, "audit", **WO, s3={"endpoint": proxy}), key=wk, secret=ws)
+    v = verify_run(lab, bucket, "audit", rk, rs, **WO)
+    chk(all(x.endswith(":verified") for x in vstate(lab)) or all(x.split(":")[1] in ("verified", "foreign") for x in vstate(lab)), "identical second versions are not a finding", vstate(lab))
+    day = next(e["day"] for e in exp if e["row_count"] > 0)
+    man = day_key("audit", day, "manifest.json")
+    (lab.tmp / "other.bin").write_text("not the manifest\n")
+    lab.aws("s3api", "put-object", "--bucket", bucket, "--key", man, "--body", "/host/other.bin")
+    v2 = lab.run_export(lab.values(bucket, "audit", **WO), key=rk, secret=rs, job="export-verify", work="vwork", env_patch={"VERIFY_RECHECK_SECONDS": "0"})
+    chk(vrow(lab, day).split("|")[0] in ("foreign", "differs"), "a second version that differs is a finding", (vrow(lab, day), v2.line))
+    del r2, v
+
+
+
 SCENARIOS = {"boundaries": s_boundaries, "blocked": s_blocked, "resume": s_resume, "concurrent": s_concurrent, "storedown": s_storedown,
-             "differs": s_differs, "lock": s_lock, "locklater": s_locklater, "restricted": s_restricted, "nolock": s_nolock, "rangeguard": s_rangeguard,
+             "differs": s_differs, "lock": s_lock, "locklater": s_locklater, "restricted": s_restricted, "denied": s_denied_is_error, "verifier": s_verifier, "squat": s_squat, "ignored": s_ignored, "nolock": s_nolock, "rangeguard": s_rangeguard,
              "versions": s_versions, "lifecycle": s_lifecycle, "secrets": s_secrets, "large": s_large,
              "chaintamper": s_chaintamper}
 MUTANTS = {
+    "final412": ("export-ship.sh", lambda t: t.replace('{ [ "$COND_UNSUPPORTED" = 1 ] || [ "$uncond" = 1 ]; }', '{ [ "$COND_UNSUPPORTED" = 1 ]; }'), s_squat),
     "chain": ("export-produce.sh", lambda t: t.replace('[ "$SEG_NOW" = "$SEG" ] || die chain_broken', "true || die chain_broken"), s_chaintamper),
     "overwrite": ("export-ship.sh", lambda t: t.replace('else fail object_differs "$full is in the store with other content; it is never overwritten"; return; fi',
                                                         "else existed=0; fi").replace("--if-none-match '*'", ""), s_overwrite_guard),

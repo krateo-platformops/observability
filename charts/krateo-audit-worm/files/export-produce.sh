@@ -7,7 +7,7 @@
 # It never holds a store key; the shipper never holds a database login.
 #
 # Environment (all from the chart): CH_HOST CH_PORT CH_DB, CLICKHOUSE_USER and CLICKHOUSE_PASSWORD (read by the client, never an argument),
-# WORM_TABLE SEAL_TABLE EXPORT_TABLE, GRACE_SECONDS MAX_DAYS PART_MAX_BYTES RECHECK_DAYS MAX_RETAIN, LOCK_ENABLED (true|false) LOCK_MODE LOCK_DAYS.
+# WORM_TABLE SEAL_TABLE EXPORT_TABLE VERIFY_TABLE S3_MODE (readBack|writeOnly) S3_CONDITIONAL, GRACE_SECONDS MAX_DAYS PART_MAX_BYTES RECHECK_DAYS MAX_RETAIN, LOCK_ENABLED (true|false) LOCK_MODE LOCK_DAYS.
 # One JSON line on stdout per run (export-lib.sh emit_line). Exit 0 unless the run failed.
 set -u
 . /scripts/export-lib.sh
@@ -22,7 +22,7 @@ mkdir -p "$Q" "$OUT"
 
 CHQ() { clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB" --history_file=/dev/null "$@" 2>"$W/ch.err"; }
 
-DAYS_EXPORTED=0 RETAINED=0 CHECKED=0 LAST_DAY="" WAITING="" TASKN=0 FAIL_REASON="" FAIL_TEXT="" ENDED=0 SHIP_USED=0 RB=none
+DAYS_EXPORTED=0 RETAINED=0 CHECKED=0 LAST_DAY="" WAITING="" TASKN=0 FAIL_REASON="" FAIL_TEXT="" ENDED=0 SHIP_USED=0 RB=none RB_DAY=none REPAIR=0 REPAIR_MISSING="" REPAIRED=0 COND=unknown
 
 # ---------------------------------------------------------------- the line, the end
 finish() {
@@ -37,15 +37,15 @@ finish() {
   case "$_unl" in '' | *[!0-9]*) _unl=unknown ;; esac
   _lock=unlocked
   [ "$LOCK_ENABLED" = true ] && _lock=locked
-  _extra=$(printf ',"krateo.audit.export.days_exported":"%s","krateo.audit.export.last_day":"%s","krateo.audit.export.retained_days":"%s","krateo.audit.export.rechecked_objects":"%s","krateo.audit.export.lock":"%s","krateo.audit.export.unlocked_days":"%s","krateo.audit.export.waiting":"%s","krateo.audit.export.readback":"%s"' \
-    "$DAYS_EXPORTED" "$LAST_DAY" "$RETAINED" "$CHECKED" "$_lock" "$_unl" "$WAITING" "$RB")
+  _extra=$(printf ',"krateo.audit.export.days_exported":"%s","krateo.audit.export.last_day":"%s","krateo.audit.export.retained_days":"%s","krateo.audit.export.rechecked_objects":"%s","krateo.audit.export.lock":"%s","krateo.audit.export.unlocked_days":"%s","krateo.audit.export.waiting":"%s","krateo.audit.export.readback":"%s","krateo.audit.export.mode":"%s","krateo.audit.export.conditional":"%s","krateo.audit.export.repaired_days":"%s"' \
+    "$DAYS_EXPORTED" "$LAST_DAY" "$RETAINED" "$CHECKED" "$_lock" "$_unl" "$WAITING" "$RB" "${S3_MODE:-readBack}" "$COND" "$REPAIRED")
   if [ -n "$FAIL_REASON" ]; then
     emit_line ERROR failed "$FAIL_REASON" "$FAIL_TEXT" "$_extra"
     exit 1
   fi
   if [ -n "$WAITING" ]; then
     emit_line INFO waiting "$WAITING" "" "$_extra"
-  elif [ "$DAYS_EXPORTED" = 0 ] && [ "$RETAINED" = 0 ]; then
+  elif [ "$DAYS_EXPORTED" = 0 ] && [ "$RETAINED" = 0 ] && [ "$REPAIRED" = 0 ]; then
     emit_line INFO idle "" "" "$_extra"
   else
     emit_line INFO success "" "" "$_extra"
@@ -70,6 +70,7 @@ result_of() { sed -n "s/^$2=//p" "$Q/$(printf '%06d' "$1").result" | head -1; }
 # wait_task N: block until task N has its result; a failed one ends the run with the shipper's reason
 wait_task() {
   _w=$(printf '%06d' "$1")
+  [ "$1" -gt 0 ] || return 0
   [ ! -f "$Q/$_w.seen" ] || return 0 # answered ok and cleaned up already: its file name may be in use again by a later day
   _i=0
   while [ ! -f "$Q/$_w.result" ]; do
@@ -80,8 +81,8 @@ wait_task() {
   _st=$(result_of "$1" status)
   if [ "$_st" != ok ]; then die "$(result_of "$1" reason)" "$(result_of "$1" text)"; fi
   case "$(result_of "$1" readback)" in
-    not_verified) RB=not_verified ;;
-    verified) [ "$RB" = not_verified ] || RB=verified ;;
+    not_verified) RB=not_verified; RB_DAY=not_verified ;;
+    verified) [ "$RB" = not_verified ] || RB=verified; [ "$RB_DAY" = not_verified ] || RB_DAY=verified ;;
   esac
   # an uploaded and read-back part is not needed on disk any more: this is what keeps the work volume small on a large day
   _f=$(sed -n 's/^file=//p' "$Q/$_w.task" | head -1)
@@ -95,11 +96,20 @@ drain() {
   while [ "$_k" -le "$_upto" ]; do wait_task "$_k"; _k=$((_k + 1)); done
 }
 # put_task KEY FILE RETAIN COVERS -> sets LAST_BYTES LAST_SHA LAST_TASK. RETAIN is empty when the lock is off or lapsed: then the task carries
-# no date and the shipper builds no lock header at all.
+# no date and the shipper builds no lock header at all. In a repair (REPAIR=1) every object must hash as the database recorded it, and only the
+# objects the verifier found missing are sent, and sent WITHOUT the condition: one more version, with the lock.
 put_task() {
   LAST_BYTES=$(wc -c <"$2" | tr -d ' ')
   LAST_SHA=$(sha256sum "$2" | cut -c1-64)
-  mktask 'op=put\nkey=%s\nfile=%s\nbytes=%s\nsha256=%s\nretain=%s\ncovers=%s\n' "$1" "$2" "$LAST_BYTES" "$LAST_SHA" "$3" "$4"
+  _unc=0
+  if [ "$REPAIR" = 1 ]; then
+    grep -Fxq "$1|$LAST_BYTES|$LAST_SHA" "$W/rec.objs" || die repair_mismatch "$1 does not come out as the database recorded it"
+    case ";$REPAIR_MISSING;" in
+      *";$1;"*) _unc=1 ;;
+      *) LAST_TASK=$TASKN; case "$2" in "$OUT"/*) rm -f "$2" ;; esac; return 0 ;;
+    esac
+  fi
+  mktask 'op=put\nkey=%s\nfile=%s\nbytes=%s\nsha256=%s\nretain=%s\ncovers=%s\nuncond=%s\n' "$1" "$2" "$LAST_BYTES" "$LAST_SHA" "$3" "$4" "$_unc"
   LAST_TASK=$TASKN
 }
 ship_ready() {
@@ -141,7 +151,8 @@ if [ "$HAS_EXP" = 0 ]; then
       day Date, recorded_at DateTime64(3, 'UTC'), kind LowCardinality(String),
       first_seal_seq UInt64, last_seal_seq UInt64, chain_in String, chain_out String,
       row_count UInt64, parts UInt32, manifest_sha256 String, manifest_bytes UInt64, objects Array(String),
-      lock_state LowCardinality(String), lock_mode LowCardinality(String), retain_until_ns UInt64, covers_until_ns UInt64
+      lock_state LowCardinality(String), lock_mode LowCardinality(String), retain_until_ns UInt64, covers_until_ns UInt64,
+      finding_at DateTime64(3, 'UTC'), readback LowCardinality(String)
     ) ENGINE = MergeTree ORDER BY (day, recorded_at)" || chdie export_table_not_created
   echo "created $EXPORT_TABLE" >&2
 fi
@@ -198,7 +209,9 @@ lock_record() {
   _lf="$W/lock-$1.json"
   printf '{\n"schema":"krateo-audit-export-lock/v1",\n"day":"%s",\n"mode":"%s",\n"retain_until":"%s",\n"retain_until_ns":"%s",\n"covers_until_ns":"%s",\n"retention_days":%s,\n"applied_at":"%s",\n"manifest_sha256":"%s"\n}\n' \
     "$1" "$LOCK_MODE" "$2" "$3" "$4" "$LOCK_DAYS" "$_la" "$5" >"$_lf"
+  _rp=$REPAIR; REPAIR=0
   put_task "$6/lock-$_lt.json" "$_lf" "$2" "$4"
+  REPAIR=$_rp
   wait_task "$LAST_TASK"
   rm -f "$_lf"
 }
@@ -210,7 +223,7 @@ export_day() { # DAY
   day_bounds "$DAY"
   _Y=${DAY%%-*}; _M=${DAY#*-}; _M=${_M%%-*}; _D=${DAY##*-}
   DAYPATH="$_Y/$_M/$_D"
-  DAY_FIRST_TASK=$((TASKN + 1))
+  DAY_FIRST_TASK=$((TASKN + 1)); RB_DAY=none
   : >"$W/day.parts"; : >"$W/day.objects"; : >"$W/seals.jsonl"; clear_out
   PART_N=0; PART_FILE=""; PART_BYTES=0; PART_ROWS=0
   # the day before: its row in the bookkeeping table (the manifest links to it)
@@ -345,6 +358,7 @@ export_day() { # DAY
   put_task "$DAYPATH/manifest.json" "$W/manifest.json" "$RETAIN" "$COVERS"
   printf '%s|%s|%s\n' "$DAYPATH/manifest.json" "$LAST_BYTES" "$LAST_SHA" >>"$W/day.objects"
   MAN_BYTES=$LAST_BYTES MAN_SHA=$LAST_SHA
+  if [ "$REPAIR" = 1 ] && [ "$MAN_SHA" != "$REC_MSHA" ]; then die repair_mismatch "the regenerated manifest of $DAY is not the recorded one"; fi
   wait_task "$LAST_TASK"
   # read back, all of it: every task of the day answered ok (wait_task dies otherwise); the lock state is what the store reported
   LOCK_STATE=unlocked LOCK_MODE_REC="" RETAIN_REC=0
@@ -364,13 +378,52 @@ export_day() { # DAY
   fi
   _objs=$(awk 'BEGIN{printf "["} {printf "%s'"'"'%s'"'"'", (NR>1?",":""), $0} END{printf "]"}' "$W/day.objects")
   _np=$(wc -l <"$W/day.parts" | tr -d ' ')
-  CHQ -q "INSERT INTO $EXPORT_TABLE (day, recorded_at, kind, first_seal_seq, last_seal_seq, chain_in, chain_out, row_count, parts, manifest_sha256, manifest_bytes, objects, lock_state, lock_mode, retain_until_ns, covers_until_ns) VALUES (toDate('$DAY'), now64(3, 'UTC'), '$KIND', ${FIRST_SEQ:-0}, ${LAST_SEQ:-0}, '$CHAIN_IN', '$CHAIN_OUT', $ROWS_TOTAL, $_np, '$MAN_SHA', $MAN_BYTES, $_objs, '$LOCK_STATE', '$LOCK_MODE_REC', $RETAIN_REC, $COVERS)" || chdie bookkeeping_failed
-  DAYS_EXPORTED=$((DAYS_EXPORTED + 1))
-  LAST_DAY=$DAY
+  CHQ -q "INSERT INTO $EXPORT_TABLE (day, recorded_at, kind, first_seal_seq, last_seal_seq, chain_in, chain_out, row_count, parts, manifest_sha256, manifest_bytes, objects, lock_state, lock_mode, retain_until_ns, covers_until_ns, finding_at, readback) VALUES (toDate('$DAY'), now64(3, 'UTC'), '$KIND', ${FIRST_SEQ:-0}, ${LAST_SEQ:-0}, '$CHAIN_IN', '$CHAIN_OUT', $ROWS_TOTAL, $_np, '$MAN_SHA', $MAN_BYTES, $_objs, '$LOCK_STATE', '$LOCK_MODE_REC', $RETAIN_REC, $COVERS, ${REPAIR_FINDING:-toDateTime64(0, 3, 'UTC')}, '$RB_DAY')" || chdie bookkeeping_failed
+  if [ "$REPAIR" = 1 ]; then REPAIRED=$((REPAIRED + 1)); else DAYS_EXPORTED=$((DAYS_EXPORTED + 1)); LAST_DAY=$DAY; fi
   clear_out
 }
 
 # ---------------------------------------------------------------- run: new days, then the lock catch-up, then rechecks
+# (write-only mode) does the store honour the condition? A key that cannot read can only ask by trying: see export-ship.sh probe
+if [ "${S3_MODE:-readBack}" = writeOnly ] && [ "${S3_CONDITIONAL:-true}" = true ]; then
+  ship_ready
+  SHIP_USED=1
+  _pd=$(date -u +%Y%m%d)
+  printf 'probe %s\n' "$_pd" >"$W/probe.txt"
+  _pb=$(wc -c <"$W/probe.txt" | tr -d ' '); _ps=$(sha256sum "$W/probe.txt" | cut -c1-64)
+  mktask 'op=probe\nkey=probe/%s.txt\nfile=%s\nbytes=%s\nsha256=%s\n' "$_pd" "$W/probe.txt" "$_pb" "$_ps"
+  wait_task "$TASKN"
+  COND=$(result_of "$TASKN" cond)
+elif [ "${S3_CONDITIONAL:-true}" != true ]; then
+  COND=off
+fi
+
+# findings of the verifier that name objects missing from the store: the database is the authority, so the day is regenerated (it must come out
+# byte for byte as recorded) and the missing objects are put again, unconditionally, with the lock, as a further version. One upload per finding:
+# the export row that answers a finding names it (finding_at), and nothing but a `differs` finding ever starts one.
+has "$VERIFY_TABLE"; HAS_VER=$R
+if [ "$HAS_VER" = 1 ]; then
+  CHQ -q "SELECT toString(e.day), toString(v.vt), arrayStringConcat(v.vmissing, ';'), e.msha, arrayStringConcat(e.objs, ';') FROM
+            (SELECT day, argMax(manifest_sha256, recorded_at) AS msha, argMax(objects, recorded_at) AS objs, max(finding_at) AS answered FROM $EXPORT_TABLE GROUP BY day) e
+          INNER JOIN
+            (SELECT day, argMax(result, recorded_at) AS vr, argMax(manifest_sha256, recorded_at) AS vm, max(recorded_at) AS vt, argMax(missing, recorded_at) AS vmissing FROM $VERIFY_TABLE GROUP BY day) v
+          ON e.day = v.day
+          WHERE v.vr = 'differs' AND v.vm = e.msha AND v.vt > e.answered ORDER BY e.day LIMIT $MAX_DAYS FORMAT TSV" >"$W/findings.tsv" || chdie clickhouse_query_failed
+  while IFS="$TAB" read -r FDAY FAT FMISSING REC_MSHA FOBJS; do
+    [ -n "$FDAY" ] || continue
+    dayname "$FDAY" && ishex "$REC_MSHA" || die clickhouse_unexpected_answer "a finding"
+    printf '%s' "$FOBJS" | tr ';' '\n' >"$W/rec.objs"
+    REPAIR_MISSING=$FMISSING
+    REPAIR_FINDING="toDateTime64('$FAT', 3, 'UTC')"
+    REPAIR=1
+    [ "$SHIP_USED" = 1 ] || ship_ready
+    SHIP_USED=1
+    echo "repair: $FDAY, the verifier found objects missing; putting them again" >&2
+    export_day "$FDAY"
+    REPAIR=0; REPAIR_FINDING=""
+  done <"$W/findings.tsv"
+fi
+
 COUNT=0
 while [ "$COUNT" -lt "$MAX_DAYS" ]; do
   next_day
@@ -427,12 +480,12 @@ if [ "$LOCK_ENABLED" = true ]; then
     done
     _py=${PDAY%%-*}; _pm=${PDAY#*-}; _pm=${_pm%%-*}; _pd=${PDAY##*-}
     lock_record "$PDAY" "$PRET" "$PWANT" "$PCOV" "$PMSHA" "$_py/$_pm/$_pd"
-    CHQ -q "INSERT INTO $EXPORT_TABLE SELECT day, now64(3, 'UTC'), argMax(kind, recorded_at), argMax(first_seal_seq, recorded_at), argMax(last_seal_seq, recorded_at), argMax(chain_in, recorded_at), argMax(chain_out, recorded_at), argMax(row_count, recorded_at), argMax(parts, recorded_at), argMax(manifest_sha256, recorded_at), argMax(manifest_bytes, recorded_at), argMax(objects, recorded_at), 'locked', '$LOCK_MODE', $_min, argMax(covers_until_ns, recorded_at) FROM $EXPORT_TABLE WHERE day = toDate('$PDAY') GROUP BY day" || chdie bookkeeping_failed
+    CHQ -q "INSERT INTO $EXPORT_TABLE SELECT day, now64(3, 'UTC'), argMax(kind, recorded_at), argMax(first_seal_seq, recorded_at), argMax(last_seal_seq, recorded_at), argMax(chain_in, recorded_at), argMax(chain_out, recorded_at), argMax(row_count, recorded_at), argMax(parts, recorded_at), argMax(manifest_sha256, recorded_at), argMax(manifest_bytes, recorded_at), argMax(objects, recorded_at), 'locked', '$LOCK_MODE', $_min, argMax(covers_until_ns, recorded_at), argMax(finding_at, recorded_at), argMax(readback, recorded_at) FROM $EXPORT_TABLE WHERE day = toDate('$PDAY') GROUP BY day" || chdie bookkeeping_failed
     RETAINED=$((RETAINED + 1))
   done <"$W/pending.tsv"
 fi
 
-if [ "$RECHECK_DAYS" -gt 0 ]; then
+if [ "$RECHECK_DAYS" -gt 0 ] && [ "${S3_MODE:-readBack}" != writeOnly ]; then
   CHQ -q "SELECT arrayStringConcat(argMax(objects, recorded_at), ';') FROM $EXPORT_TABLE GROUP BY day ORDER BY day DESC LIMIT $RECHECK_DAYS FORMAT TSV" >"$W/recheck.tsv" || chdie clickhouse_query_failed
   while IFS= read -r POBJS; do
     [ -n "$POBJS" ] || continue

@@ -1,6 +1,7 @@
 suite: the daily export renders only when asked, and with its credentials apart
 templates:
   - templates/cronjob-export.yaml
+  - templates/cronjob-export-verify.yaml
   - templates/configmap-export-scripts.yaml
   - templates/networkpolicy-export.yaml
   - templates/externalsecret-export.yaml
@@ -58,7 +59,7 @@ tests:
           value: ship
       - equal:
           path: spec.jobTemplate.spec.template.spec.containers[1].image
-          value: docker.io/amazon/aws-cli:2.44.2
+          value: public.ecr.aws/aws-cli/aws-cli:2.44.2
       - equal:
           path: spec.jobTemplate.spec.template.spec.containers[0].image
           value: clickhouse/clickhouse-server:24.8.14.39-alpine
@@ -346,8 +347,8 @@ tests:
     template: templates/networkpolicy-export.yaml
     asserts:
       - equal:
-          path: spec.podSelector.matchLabels["krateo.io/audit-job"]
-          value: export
+          path: spec.podSelector.matchExpressions[0].values
+          value: [export, export-verify]
       - equal:
           path: spec.egress[2].to[0].ipBlock.cidr
           value: 203.0.113.0/24
@@ -376,3 +377,34 @@ tests:
       - equal:
           path: spec.data[1].remoteRef.property
           value: secret
+  - it: write-only mode renders the verifier CronJob with the reader's Secret and its own login
+    values:
+      - ../ci/write-only-values.yaml
+    template: templates/cronjob-export-verify.yaml
+    asserts:
+      - isKind:
+          of: CronJob
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[1].env[0].value
+          value: reader
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[3].valueFrom.secretKeyRef.name
+          value: clickhouse-audit-export-verifier-credentials
+  - it: write-only mode without the verifier is refused
+    values:
+      - ../ci/write-only-values.yaml
+    set:
+      export.verify.enabled: false
+    template: templates/cronjob-export.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "needs export.verify.enabled"
+  - it: the reader's key may not be the writer's Secret
+    values:
+      - ../ci/write-only-values.yaml
+    set:
+      export.verify.credentials.existingSecret.name: audit-export-writer-keys
+    template: templates/cronjob-export.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "another Secret than the writer"

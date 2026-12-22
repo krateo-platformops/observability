@@ -45,7 +45,7 @@ pod = cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]
 produce, ship = pod["containers"]
 penv = {e["name"]: e for e in produce["env"]}
 senv = {e["name"]: e for e in ship["env"]}
-check(not any(n.startswith(("AWS_", "S3_")) for n in penv), f"the database container has no store variable: {sorted(penv)}")
+check(not any(n.startswith("AWS_") or n in ("S3_ENDPOINT", "S3_BUCKET", "S3_PREFIX", "S3_REGION", "S3_PATH_STYLE") for n in penv), f"the database container has no store address or key (only the mode): {sorted(penv)}")
 check(not any(n.startswith(("CH_", "CLICKHOUSE_")) for n in senv), f"the store container has no database variable: {sorted(senv)}")
 check("CLICKHOUSE_PASSWORD" in penv and "secretKeyRef" in penv["CLICKHOUSE_PASSWORD"].get("valueFrom", {}), "the database password comes from a Secret reference")
 check("AWS_SECRET_ACCESS_KEY" in senv and "secretKeyRef" in senv["AWS_SECRET_ACCESS_KEY"].get("valueFrom", {}), "the store key comes from a Secret reference")
@@ -91,5 +91,40 @@ docs2, err = render(*ENABLED, "--set", "export.lock.enabled=true", "--set", "exp
 check(docs2 is not None, "a one-day GOVERNANCE lock renders with the test switch")
 docs2, err = render(*ENABLED, "--set", "export.lock.enabled=true", "--set", "export.lock.mode=COMPLIANCE", "--set", "export.lock.retentionDays=40", "--set", "export.lock.confirmRetentionDays=40")
 check(docs2 is not None, "COMPLIANCE renders when the days are repeated")
+
+
+# the write-only setup: writer and reader apart, in the store and in the database
+WO = ["-f", str(CHART / "ci" / "write-only-values.yaml")]
+docs, err = render(*WO)
+check(docs is not None, f"the write-only values render: {err[:200]}")
+if docs:
+    jobs = {d["metadata"]["name"]: d for d in docs if d["kind"] == "CronJob"}
+    w = jobs["krateo-audit-worm-export"]["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+    r = jobs["krateo-audit-worm-export-verify"]["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+    wsh = {e["name"]: e for e in w["containers"][1]["env"]}
+    rsh = {e["name"]: e for e in r["containers"][1]["env"]}
+    wdb = {e["name"]: e for e in w["containers"][0]["env"]}
+    rdb = {e["name"]: e for e in r["containers"][0]["env"]}
+    check(wsh["S3_MODE"]["value"] == "writeOnly" and wdb["S3_MODE"]["value"] == "writeOnly", "the writer is in write-only mode in both containers")
+    check(rsh["S3_MODE"]["value"] == "reader", "the verifier's store container is in reader mode")
+    wsec = wsh["AWS_SECRET_ACCESS_KEY"]["valueFrom"]["secretKeyRef"]["name"]
+    rsec = rsh["AWS_SECRET_ACCESS_KEY"]["valueFrom"]["secretKeyRef"]["name"]
+    check(wsec != rsec, f"the writer's and the reader's store keys are two Secrets: {wsec} / {rsec}")
+    wdbs = wdb["CLICKHOUSE_PASSWORD"]["valueFrom"]["secretKeyRef"]["name"]
+    rdbs = rdb["CLICKHOUSE_PASSWORD"]["valueFrom"]["secretKeyRef"]["name"]
+    check(wdbs != rdbs, f"the writer's and the verifier's database logins are two Secrets: {wdbs} / {rdbs}")
+    check(wdb["EXPORT_TABLE"]["value"] != wdb["VERIFY_TABLE"]["value"], "the two tables differ")
+    check(not any(n.startswith(("CH_", "CLICKHOUSE_")) for n in rsh), "the verifier's store container has no database variable")
+    check(not any(n.startswith("AWS_") for n in rdb), "the verifier's database container has no store key")
+    names2 = sorted(d["metadata"]["name"] for d in docs if d["kind"] == "Alert" and "export" in d["metadata"]["name"])
+    check(any(n.endswith("export-unverified") for n in names2) and any(n.endswith("export-verifier-stale") for n in names2) and any(n.endswith("export-verify-findings") for n in names2),
+          f"the verifier's three Alerts render: {names2}")
+    cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("export-scripts"))
+    check("export-verify.sh" in cm["data"], "the verifier script is in the scripts ConfigMap")
+for bad_args, why in ((["--set", "export.verify.enabled=false"], "writeOnly without the verifier"),
+                      (["--set", "export.s3.conditionalWrite=false"], "writeOnly without the conditional write"),
+                      (["--set", "export.verify.credentials.existingSecret.name=audit-export-writer-keys"], "the reader's key being the writer's Secret")):
+    d2, e2 = render(*WO, *bad_args)
+    check(d2 is None and e2, f"refused: {why}")
 
 sys.exit(1 if FAILS else 0)

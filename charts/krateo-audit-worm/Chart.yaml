@@ -39,7 +39,7 @@ type: application
 # 0.1.15: an optional daily export of the sealed records to an S3-compatible store with Object Lock (export.enabled, off by default): its own
 # CronJob, a ConfigMap of scripts, a NetworkPolicy, an ExternalSecret and three Alerts, and the auditors' day verifier in files/. With export.enabled=false
 # the render is the one of 0.1.14 apart from the version, and the second image below is not rendered.
-version: 0.1.15
+version: 0.1.16
 keywords:
   - audit
   - worm
@@ -50,4 +50,4 @@ annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
     clickhouse/clickhouse-server:24.8.14.39-alpine
-    docker.io/amazon/aws-cli:2.44.2
+    public.ecr.aws/aws-cli/aws-cli:2.44.2

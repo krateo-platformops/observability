@@ -7,6 +7,8 @@
                       rows, gated on one sentence: "a line that exported a day exists in the last maxAge". With such a line the gate is
                       true, the rows count and the alert is quiet; with none, however it came about, the count is 0 and `below 1` fires
                       (the shape of krateo-store-backup's stale alert).
+  export-verify-findings, export-unverified, export-verifier-stale  (only with verify.enabled) the verifier's own lines: a day not as recorded,
+                      an uploaded day not verified in time, a verifier that has not run (or never did).
   export-object-differs  an object in the store is not what was written: never overwritten, never ignored. Fires on object_differs and
                       readback_mismatch until a later healthy run.
 */ -}}
@@ -67,4 +69,62 @@ spec:
   thresholdType: above
   interval: {{ $e.alerting.failedWindow }}
   description: "An object of the audit export in the object store does not have the size or sha256 that was written. It is never overwritten; the store needs looking at."
+{{- if $e.verify.enabled }}
+{{- $vline := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'event.name') = 'krateo.audit.export.verify'" (include "krateo-audit-worm.name" . | replace "'" "''") }}
+{{- $vok := printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.result') IN ('success', 'idle', 'waiting')" $vline }}
+{{- $vfind := printf "%s AND toUInt32OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.export.verify.findings')) > 0" $vline }}
+{{- $vclean := printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.verify.findings') = '0'" $vline }}
+{{- $vlate := printf "%s AND toUInt32OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.export.verify.late')) > 0" $vline }}
+{{- $vnolate := printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.verify.late') = '0'" $vline }}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-export-verify-findings
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit export: the verifier found a day that is not as recorded"
+  # an object is missing or held by other content (differs), has more versions than the one recorded (foreign), or has a lock other than recorded.
+  severity: Critical
+  where: {{ printf "%s AND Timestamp > (SELECT max(Timestamp) FROM otel_logs WHERE %s)" $vfind $vclean | quote }}
+  threshold: 0
+  thresholdType: above
+  interval: {{ $e.alerting.failedWindow }}
+  description: "The verifier of the daily audit export found a day whose objects are missing, differ, have extra versions, or carry a retain-until that is earlier or later than recorded (see its krateo.audit.export.verify line)."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-export-unverified
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit export: a day was uploaded and is not verified in time"
+  severity: High
+  where: {{ printf "%s AND Timestamp > (SELECT max(Timestamp) FROM otel_logs WHERE %s)" $vlate $vnolate | quote }}
+  threshold: 0
+  thresholdType: above
+  interval: {{ $e.alerting.failedWindow }}
+  description: {{ printf "A day of the audit export has been uploaded for more than %d seconds and the verifier has not marked it verified." (int $e.verify.withinSeconds) | quote }}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-export-verifier-stale
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit export: the verifier has not run"
+  # without the verifier nothing marks a day verified, and a write-only upload is never compared. Fires too when it never ran.
+  severity: High
+  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND) > 0" $vok (int $e.verify.withinSeconds) | quote }}
+  threshold: 1
+  thresholdType: below
+  interval: 15m
+  description: {{ printf "The verifier of the audit export has had no healthy run in the last %d seconds, or never ran." (int $e.verify.withinSeconds) | quote }}
+{{- end }}
 {{- end }}
