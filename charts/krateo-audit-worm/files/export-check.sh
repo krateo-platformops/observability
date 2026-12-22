@@ -29,7 +29,7 @@ check_one() { # N
   [ "$_day" = "$(mfield "$_man" day)" ] || { answer "$_n" fail signature_invalid "the message does not name this day"; return; }
   _pem="/keys/$_kid.pem"
   [ -r "$_pem" ] || { answer "$_n" fail key_unpinned "the key $_kid is not in export.signing.publicKeys: pin it, and the next run signs"; return; }
-  _fp=$(openssl pkey -pubin -in "$_pem" -outform DER 2>/dev/null | sha256sum | cut -c1-16)
+  _fp=$(openssl pkey -pubin -in "$_pem" -outform DER 2>/dev/null | sha256sum | cut -c1-16 | grep -v '^e3b0c44298fc1c14$' || true)
   [ "$_fp" = "$_kfp" ] || { answer "$_n" fail signature_invalid "the pinned key $_kid has fingerprint $_fp, the message names $_kfp"; return; }
   case "$_sig" in "vault:v${_kid##*.v}:"*) ;; *) answer "$_n" fail signature_invalid "the signature does not name the version of $_kid"; return ;; esac
   printf '%s' "${_sig#vault:v*:}" | base64 -d >"$SQ/$_n.chk.der" 2>/dev/null || { answer "$_n" fail signature_invalid "the signature is not base64"; return; }

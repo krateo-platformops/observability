@@ -697,8 +697,12 @@ data:
     }
 
     # fp_of FILE: the first 16 hex of the SHA-256 of the DER SubjectPublicKeyInfo, with nothing but sed, base64 and sha256sum.
+    # An EMPTY key (a version that is not in the read) hashes to e3b0c44298fc1c14, the digest of nothing, which has the shape of a fingerprint: it gives no answer at all.
     fp_of() {
-      sed '/-----/d' "$1" | tr -d '\n\r ' | base64 -d 2>/dev/null | sha256sum | cut -c1-16
+      _der="$1.der"
+      sed '/-----/d' "$1" | tr -d '\n\r ' | base64 -d 2>/dev/null > "$_der" || true
+      if [ -s "$_der" ]; then sha256sum < "$_der" | cut -c1-16; fi
+      return 0
     }
 
   keyinfo.sh: |

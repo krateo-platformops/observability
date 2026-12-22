@@ -56,7 +56,13 @@ pem_of() {
     match($0, /^ *"[0-9]+": *\{/) { cur=$0; gsub(/[^0-9]/, "", cur); next }
     cur == v && index($0, "\"public_key\"") { s=$0; sub(/.*"public_key": *"/, "", s); sub(/",? *$/, "", s); gsub(/\\n/, "\n", s); printf "%s", s; exit }'
 }
-fp_of() { sed '/-----/d' "$1" | tr -d '\n\r ' | base64 -d 2>/dev/null | sha256sum | cut -c1-16; }
+# An EMPTY key (a version that is not in the read) hashes to e3b0c44298fc1c14, the digest of nothing, which has the shape of a fingerprint: it gives no answer at all.
+fp_of() {
+  _der="$1.der"
+  sed '/-----/d' "$1" | tr -d '\n\r ' | base64 -d 2>/dev/null >"$_der" || true
+  if [ -s "$_der" ]; then sha256sum <"$_der" | cut -c1-16; fi
+  return 0
+}
 
 ready() { # STATUS [REASON TEXT]
   printf 'status=%s\nreason=%s\ntext=%s\n' "$1" "${2:-}" "${3:-}" >"$W/sign.ready.tmp" && mv "$W/sign.ready.tmp" "$W/sign.ready"

@@ -112,7 +112,8 @@ decompress() {
 GENESIS=$(sha_text krateo-audit-genesis)
 
 # ---- signatures (openssl, offline)
-fp_of_pem() { openssl pkey -pubin -in "$1" -outform DER 2>/dev/null | sha256sum | cut -c1-16; }
+# not the digest of nothing (e3b0c442...): a file that is no key hashes to that, and it must give no fingerprint
+fp_of_pem() { openssl pkey -pubin -in "$1" -outform DER 2>/dev/null | sha256sum | cut -c1-16 | grep -v '^e3b0c44298fc1c14$' || true; }
 msg_field() { sed -n "s/^$2=//p" "$1" | head -1; }
 # pem_for_fp FP FILES... -> the first public key file whose fingerprint (first 16 hex of the sha256 of its DER) is FP
 pem_for_fp() {
