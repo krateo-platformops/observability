@@ -57,6 +57,36 @@ def check_audit_worm(root):
     return fails
 
 
+def check_store_backup(root, server_tag):
+    """krateo-store-backup runs BACKUP and clickhouse-client from the server image: an exact tag, the same one krateo-observability
+    pins for the server (BACKUP's syntax and system.backups move between versions), and the AWS CLI image an exact tag too."""
+    chart = root / "charts" / "krateo-store-backup"
+    cmd = ["helm", "template", "x", str(chart), "-n", "krateo-system"]
+    for f in sorted(chart.glob("ci/*-values.yaml")):
+        cmd += ["-f", str(f)]
+    out = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+    imgs = sorted({i for d in yaml.safe_load_all(out) if d for i in pod_images(d)})
+    ch = [i for i in imgs if "clickhouse" in i]
+    if not ch or len(imgs) < 2:
+        print("FAIL krateo-store-backup: its images were not rendered, so nothing was checked")
+        return 1
+    fails = 0
+    for i in imgs:
+        tag = i.rsplit(":", 1)[1] if ":" in i.rsplit("/", 1)[-1] else ""
+        good = bool(EXACT.match(tag)) and (tag == server_tag or "clickhouse" not in i)
+        print(f"{'ok  ' if good else 'FAIL'} krateo-store-backup: {i}" + ("" if good else f" (needs an exact version tag; the ClickHouse one the server's, {server_tag})"))
+        fails += not good
+    # The CI fallback for a registry limit compares the mirror's digest with a recorded one: the chart's tag must be in that table.
+    lab_src = (chart / "tests" / "lab.py").read_text()
+    for i in imgs:
+        if "aws-cli" in i:
+            tag = i.rsplit(":", 1)[1]
+            good = f'"{tag}": "sha256:' in lab_src
+            print(f"{'ok  ' if good else 'FAIL'} krateo-store-backup: the digest of {i} is in tests/lab.py S3CLI_DIGESTS" + ("" if good else " (add the tag and its digest)"))
+            fails += not good
+    return fails
+
+
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     chart = root / "charts" / "krateo-observability"
@@ -81,6 +111,7 @@ def main():
     same = bool(s) and s == k
     print(f"{'ok  ' if same else 'FAIL'} server and Keeper on the same version ({s} / {k})"); fails += not same
     fails += check_audit_worm(root)
+    fails += check_store_backup(root, s)
     print(f"\n{fails} failure(s)")
     sys.exit(1 if fails else 0)
 
