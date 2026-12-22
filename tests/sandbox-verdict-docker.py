@@ -329,10 +329,13 @@ def start(root, chc):
     spec = chc["spec"]
     euc = spec["settings"]["extraUsersConfig"]
     env_lines, pws, var_user = [], {}, {}
+    plain_user = {}  # 0.1.112: app and otelcollector read the plain password from a variable
     for u, v in euc["users"].items():
         h = v.get("password_sha256_hex")
         if isinstance(h, dict):
             var_user[h["@from_env"]] = u
+        if isinstance(v.get("password"), dict):
+            plain_user[v["password"]["@from_env"]] = u
     for e in spec["containerTemplate"]["env"]:
         if "value" in e:
             env_lines.append(f"{e['name']}={e['value']}")
@@ -340,6 +343,10 @@ def start(root, chc):
             pw = secrets.token_urlsafe(24)
             pws[var_user[e["name"]]] = pw
             env_lines.append(f"{e['name']}={hashlib.sha256(pw.encode()).hexdigest()}")
+        elif e["name"] in plain_user:
+            pw = secrets.token_urlsafe(24)
+            pws[plain_user[e["name"]]] = pw
+            env_lines.append(f"{e['name']}={pw}")
     pws["default"] = ""  # this server is OPEN: the empty password
     work = tempfile.mkdtemp(prefix="ch-sandbox-")
     os.chmod(work, 0o700)
@@ -720,7 +727,7 @@ def main():
         return self_test()
     args = [a for a in argv if not a.startswith("--")]
     root = pathlib.Path(args[0] if args else ".").resolve()
-    docs = render(root)
+    docs = render(root, "--set", "global.clickhouseDefaultUser.closed=false")  # the servers here are OPEN (0.1.112 closes it by default)
     chc, oas, sql = check_render(root, docs)
     if "--render-only" not in argv:
         validator = response_validator(oas)

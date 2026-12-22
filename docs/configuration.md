@@ -103,15 +103,44 @@ top-level `global` propagates into clickstack and all its subcharts
   default's or is repeated, and a disabled name that matches no default, fail the render. See
   [Customising the alert set](./alerts.md#customising-the-alert-set-0198).
 - `otelCredentials` → the `otel-clickhouse-credentials` Secret: `secretName`,
-  `username: otelcollector`, `password: otelcollectorpass`. **These MUST match the ClickStack
-  ClickHouse `otelcollector` user** (clickstack provisions it with the same password).
-  Created in the release namespace (the collectors' namespace), so no cross-namespace
-  replication.
+  `username: otelcollector`, `password` (empty since `0.1.112`: generated, 32 characters, kept on upgrade; a value
+  set here is used as it is, and a published default is refused). It is the ClickHouse `otelcollector` user's own
+  Secret (keys `username`, `password`, `password_sha256_hex`): the server reads that user's password from the key
+  `password` through an environment variable, so the two cannot differ, and the Secret is rendered whenever the chart is
+  (`otelCredentials.enabled` no longer switches it off). Created in the release namespace (the collectors' namespace),
+  so no cross-namespace replication. The collectors read it into their environment: after a rotation they must be restarted.
 - **Disk-full operator** (`0.1.59`): ClickHouse user `chops`, for
   [clickhouse-disk-full.md](clickhouse-disk-full.md). Its password is in Secret `clickhouse-chops-credentials`
   (`username`, `password`), generated once and kept. Do not set `users.chops.password_sha256_hex` in
   componentValues: the render fails on an inline hash for any chart user.
-- **The `default` switch** (`0.1.68`): `global.clickhouseDefaultUser.closed`, `false` unless set. OPEN
+- **No published passwords** (`0.1.112`). Upstream clickstack's defaults (`otelcollectorpass` for `otelcollector`, `hyperdx` for
+  `app` and for MongoDB's) were public, and `app` and `otelcollector` still carried them. Now: (1) both users read a generated
+  password from the pod's environment (`{"@from_env": ...}`), Secrets `clickhouse-app-credentials` and
+  `otel-clickhouse-credentials`, and the ClickHouseCluster object holds neither. Their upstream `password` key cannot be removed by a
+  values file (a `null` in a chart's own values.yaml is dropped under Helm 4 before the subchart's defaults merge in), and ClickHouse refuses
+  two kinds of password on one user, so the key is kept and made a reference; the variable carries the PLAIN password (every other user's
+  carries a hash). (2) `clickstack.hyperdx.secrets.CLICKHOUSE_PASSWORD` and `CLICKHOUSE_APP_PASSWORD` are empty: nothing reads them
+  (HyperDX gets its connection from Secret `hyperdx-clickhouse-connections`, the bundled collector is disabled, the check-alerts CronJob is
+  refused). `HYPERDX_API_KEY` stays upstream's placeholder: it is the key HyperDX's own telemetry SENDS in an OTLP header, no server in this stack
+  checks it, and it opens nothing. (3) HyperDX's default connection is that Secret (`DEFAULT_CONNECTIONS` from a Secret, `defaultConnections`
+  empty, because upstream renders it with the password into the pod spec). HyperDX creates connections only for a team that has none, so an
+  install that predates `0.1.112` stored `app`'s published password in MongoDB: the HyperDX pod's init container `wait-for-clickhouse-connection`
+  waits until ClickHouse accepts the generated password, then rewrites every stored connection that logs in as `app` to this ClickHouse service
+  (counts only, never a value), and runs on every start. (4) A password already stored in a chart-made Secret that hashes to a published default
+  (a hash list in `templates/_published-passwords.tpl`, checked against the vendored chart by `tests/no-published-passwords.py`) is REPLACED
+  by a generated one in the upgrade; any other is kept. (5) `global.clickhouseDefaultUser.closed` is `true` (below).
+  `tests/no-published-passwords.py` renders every chart with its defaults and fails on any published credential (kind, name, key printed,
+  never a value).
+  **Upgrading an install from before `0.1.112`:** ClickHouse restarts once (two new variables on the pod, the users config changes), and the
+  collectors' password changes in the same upgrade, so (a) before upgrading, check that nothing still connects as `default` from the network
+  (`SELECT address, count() FROM system.query_log WHERE user = 'default' AND type = 'QueryStart' AND event_time > now() - INTERVAL 3 DAY GROUP BY address`: anything but `::1` and `::ffff:127.0.0.1` is a network client, and stops
+  working; the chart keeps three days of `query_log`), and (b) right after the upgrade restart every collector workload (`kubectl rollout restart` of the node agent DaemonSet, the
+  deployment collector and the tail sampler): they read the Secret at start. Until they do, ClickHouse refuses them (516) and they retry;
+  the exporters keep 300 s of data in memory (`retry_on_failure.max_elapsed_time`, no persistent queue), so restarting them while ClickHouse
+  is still restarting loses nothing that fits in that window, and older data is dropped. The way back for `default` is
+  `--set global.clickhouseDefaultUser.closed=false` (a users.d reload, no restart). A value that must not be rotated is kept by setting
+  `otelCredentials.password` yourself.
+- **The `default` switch** (`0.1.68`): `global.clickhouseDefaultUser.closed`, `false` until `0.1.111`, **`true` from `0.1.112`**. OPEN
   (`false`): `default` as it has been, any host, all privileges, and it asks for no password (its hash is
   that of the empty string, so a client that sends a non-empty password is refused, 516). CLOSED (`true`):
   the password in Secret `clickhouse-default-password` (`username`, `password`, `password_sha256_hex`,
@@ -152,13 +181,14 @@ top-level `global` propagates into clickstack and all its subcharts
 
   | User | Profile | Grants |
   |---|---|---|
-  | `analyst` (ad-hoc queries) | `analyst`: readonly=2, 30 s, 4 threads, 4 GiB, 4 at a time | SELECT on the seven `otel_*` tables and `krateo_audit`; since `0.1.48` also `cmp.health_records` and `showback.usage_records` |
+  | `analyst` (ad-hoc queries) | `analyst`: readonly=2, 30 s, 4 threads, 4 GiB, 4 at a time | SELECT on the seven `otel_*` tables and `krateo_audit`; since `0.1.48` also `cmp.health_records` and `showback.usage_records`; since `0.1.112` also `krateo_slo_daily` and `krateo_maintenance_windows` |
   | `mcp_reader` (clickhouse-mcp-server) | `mcp_reader`: readonly=0 (the client sends readonly=1 per query), 30 s, 2 threads, 2 GiB, 4 at a time | SELECT on `otel_logs`, `otel_traces`, `otel_metrics_gauge/sum/histogram`, `krateo_audit` |
   | `nightly_reader` (nightly-review) | `batch_reader`: readonly=2, 60 s, 2 threads, 2 at a time | SELECT on `otel_logs` |
   | `audit_sealer` (audit-worm seal) | `default` | SELECT on `krateo_audit`; SELECT, INSERT, CREATE TABLE on `krateo_audit_worm`, `krateo_audit_seal` and (`0.1.108`) `krateo_audit_checkpoint` and `krateo_audit_signer_state`; CREATE VIEW on `krateo_audit_worm_mv` |
   | `audit_verifier` (audit-worm verify) | `audit_readonly`: readonly=2 | SELECT on the three audit tables and (`0.1.108`) on `krateo_audit_checkpoint`, `krateo_audit_signer_state` and `krateo_audit_export`; SHOW TABLES on `krateo_audit_worm_mv` |
   | `audit_exporter` (audit-worm export, `0.1.108`) | `default` | SELECT on `krateo_audit_worm`, `krateo_audit_seal` and `krateo_audit_checkpoint`; SELECT, INSERT, CREATE TABLE on `krateo_audit_export`, its only writable table. Secret `clickhouse-audit-exporter-credentials`. Nothing on `krateo_audit`. Adding it rolls ClickHouse once |
   | `maintenance_sync` (maintenance-window sync, `0.1.109`) | `default` | SELECT, INSERT on `krateo_maintenance_windows`, the one table it writes (created by `chart_ddl`). Secret `clickhouse-maintenance-sync-credentials`. Adding it rolls ClickHouse once. `hyperdx` also reads that table, and `chart_ddl` may CREATE it |
+  | `backup` (native BACKUP, `0.1.112`) | `backup`: readonly=0, 6 h (not raisable), 4 threads, 2 GiB, 2 at a time | BACKUP and SELECT on `showback.*` and on `krateo_audit`, `krateo_audit_seal`, `krateo_audit_worm` and `krateo_audit_checkpoint` (not `krateo_audit_signer_state` or `krateo_audit_export`); READ and WRITE on S3; SELECT on `system.backups`. Secret `clickhouse-backup-credentials`. Valid before `showback` exists. **READ, WRITE ON S3 cannot be limited to a bucket**: this user may use the `s3()` functions on any URL. It cannot INSERT, ALTER, DROP, CREATE or TRUNCATE, reads no other table and cannot BACKUP another one. Adding it rolls ClickHouse once. |
   | `otel_writer` (the collectors) | `default` | SELECT, INSERT, CREATE TABLE on the eight `otel_*` tables (with `otel_traces_trace_id_ts`) and `krateo_audit`; CREATE VIEW on `otel_traces_trace_id_ts_mv`. Nothing on `krateo_audit_worm`/`_seal` |
   | `hyperdx` (HyperDX UI and alerts) | `hyperdx`: readonly=2, 60 s | SELECT on the six tables `mcp_reader` reads, on `krateo_maintenance_windows` (`0.1.109`) and on `system.data_skipping_indices` |
   | `slo_rollup` (krateo-slo-rollup, off by default) | `default` | SELECT on `otel_metrics_sum/histogram`; SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL on `krateo_slo_daily`; CREATE VIEW on `krateo_slo_daily_mv`; since `0.1.110` also SELECT on `krateo_maintenance_windows`, ALTER ADD COLUMN and ALTER MODIFY ORDER BY on `krateo_slo_daily` (the one in-place migration of krateo-slo-rollup 0.1.9) and DROP VIEW on `krateo_slo_daily_mv` |
@@ -221,6 +251,8 @@ top-level `global` propagates into clickstack and all its subcharts
 - **`analyst` reads the CMP contract tables** (`0.1.48`): its one GRANT statement adds
   `SELECT ON cmp.health_records` (cmp-usage-collector's health rows) and
   `SELECT ON showback.usage_records` (showback's usage), for ops reading per-tenant health and usage.
+  Since `0.1.112` the same statement also ends with `SELECT ON default.krateo_slo_daily, SELECT ON
+  default.krateo_maintenance_windows` (the SLO rollup and the declared maintenance windows; read only).
   Nothing else in `cmp` or `showback`, no sealing tables, no `system.query_log`. `showback` exists
   only where the showback component is installed: ClickHouse loads the grant without the database,
   and it applies once showback creates the table. Every user's grants, rendered and as `SHOW GRANTS`
@@ -439,7 +471,7 @@ Off, upstream renders no ServiceAccount, Role, RoleBinding, ClusterRole or sidec
 pod keeps the namespace's `default` ServiceAccount, as in `0.1.48`.
 
 For later, what upstream provides once on: a `dashboard-watcher` sidecar
-(`kiwigrid/k8s-sidecar:2.10.1`) copies the `*.json` keys of ConfigMaps labelled
+(`quay.io/kiwigrid/k8s-sidecar:2.10.1`, set as `clickstack.hyperdx.dashboards.sidecarImage` since 0.1.112; the subchart defaults to Docker Hub) copies the `*.json` keys of ConfigMaps labelled
 `hyperdx.io/dashboard: "true"` into an emptyDir at `/dashboards`, and HyperDX's `provision-dashboards`
 task, a process in the app container, upserts each by `name` into every team each minute
 (`DASHBOARD_PROVISIONER_ALL_TEAMS=true`; `DASHBOARD_PROVISIONER_TEAM_ID` in `deployment.env` would
@@ -1255,9 +1287,9 @@ Publishes the platform's telemetry to external OTLP endpoints. Full page: [expor
   collectors' clickhouse exporter (`0.3.3`/`0.1.5`). `ttl` applies only at table CREATION
   (`CREATE … IF NOT EXISTS`); pre-existing tables need a live `ALTER TABLE … MODIFY TTL`.
 - **sse-proxy is single-replica on purpose** (above).
-- **otel credentials must match the ClickHouse user.** `otelCredentials.username/password`
-  must equal the `otelcollector` user clickstack provisions; a mismatch silently fails
-  ClickHouse writes.
+- **otel credentials are the ClickHouse user's.** Since `0.1.112` `otel-clickhouse-credentials` IS the `otelcollector`
+  user's Secret (the server reads its password from the same key), so they cannot differ; a collector that
+  started before a rotation keeps the old value until it restarts.
 - **Keep the bundled otel-collector disabled.** Re-enabling `clickstack.otel-collector`
   brings back the crashlooping OpAMP collector and duplicates ingestion without
   `krateo.io/composition-id`.

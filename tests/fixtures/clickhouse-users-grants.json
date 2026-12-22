@@ -2,7 +2,7 @@
   "rendered": {
     "analyst": [
       {
-        "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT ON default.otel_metrics_exponential_histogram, SELECT ON default.otel_metrics_summary, SELECT ON default.krateo_audit, SELECT ON cmp.health_records, SELECT ON showback.usage_records"
+        "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT ON default.otel_metrics_exponential_histogram, SELECT ON default.otel_metrics_summary, SELECT ON default.krateo_audit, SELECT ON cmp.health_records, SELECT ON showback.usage_records, SELECT ON default.krateo_slo_daily, SELECT ON default.krateo_maintenance_windows"
       }
     ],
     "app": [
@@ -23,6 +23,11 @@
     "audit_verifier": [
       {
         "query": "GRANT SELECT ON default.krateo_audit, SELECT ON default.krateo_audit_worm, SELECT ON default.krateo_audit_seal, SHOW TABLES ON default.krateo_audit_worm_mv, SELECT ON default.krateo_audit_checkpoint, SELECT ON default.krateo_audit_signer_state, SELECT ON default.krateo_audit_export"
+      }
+    ],
+    "backup": [
+      {
+        "query": "GRANT BACKUP, SELECT ON showback.*, BACKUP, SELECT ON default.krateo_audit, BACKUP, SELECT ON default.krateo_audit_seal, BACKUP, SELECT ON default.krateo_audit_worm, BACKUP, SELECT ON default.krateo_audit_checkpoint, READ, WRITE ON S3, SELECT ON system.backups"
       }
     ],
     "billing-mv-definer": [
@@ -140,6 +145,8 @@
     "analyst": [
       "GRANT SELECT ON cmp.health_records TO analyst",
       "GRANT SELECT ON default.krateo_audit TO analyst",
+      "GRANT SELECT ON default.krateo_maintenance_windows TO analyst",
+      "GRANT SELECT ON default.krateo_slo_daily TO analyst",
       "GRANT SELECT ON default.otel_logs TO analyst",
       "GRANT SELECT ON default.otel_metrics_exponential_histogram TO analyst",
       "GRANT SELECT ON default.otel_metrics_gauge TO analyst",
@@ -176,6 +183,15 @@
       "GRANT SELECT ON default.krateo_audit_signer_state TO audit_verifier",
       "GRANT SELECT ON default.krateo_audit_worm TO audit_verifier",
       "GRANT SHOW TABLES ON default.krateo_audit_worm_mv TO audit_verifier"
+    ],
+    "backup": [
+      "GRANT S3 ON *.* TO backup",
+      "GRANT SELECT, BACKUP ON default.krateo_audit TO backup",
+      "GRANT SELECT, BACKUP ON default.krateo_audit_checkpoint TO backup",
+      "GRANT SELECT, BACKUP ON default.krateo_audit_seal TO backup",
+      "GRANT SELECT, BACKUP ON default.krateo_audit_worm TO backup",
+      "GRANT SELECT, BACKUP ON showback.* TO backup",
+      "GRANT SELECT ON system.backups TO backup"
     ],
     "billing-mv-definer": [
       "GRANT INSERT ON cmp.health_records TO `billing-mv-definer`",
