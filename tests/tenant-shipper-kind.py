@@ -459,7 +459,12 @@ def sec_isolation_names_sentinel_insert_only():
     check(fh.get("vcluster.loft.sh/object-name") == "forger" and fh.get("vcluster.loft.sh/object-namespace") == a["vns"],
           "2b. the object-name and object-namespace annotations of the forger are its real names (always overwritten)")
     rc, out, err = chq(a, "SELECT DISTINCT ResourceAttributes['k8s.pod.name'], ResourceAttributes['k8s.namespace.name'] FROM default.otel_logs WHERE JSONExtractString(Body, 'tag') = 'FORGE' FORMAT TSV")
-    check(out == f"forger\t{a['vns']}", f"2b. the forger's lines are stored under its own name, not the forged one ({out!r})")
+    # The published artifact is only held to this from 0.1.58 (the release that reads object-name / object-namespace); the checkout always.
+    fixed = bool(SHIPPER_CHART) or tuple(int(x) for x in SHIPPER_VERSION.split(".")) >= (0, 1, 58)
+    if fixed:
+        check(out == f"forger\t{a['vns']}", f"2b. the forger's lines are stored under its own name, not the forged one ({out!r})")
+    else:
+        check(out == f"logger\t{a['vns']}", f"2b. KNOWN GAP of the published {SHIPPER_VERSION}: its lines are stored under the forged name ({out!r}); the checkout and 0.1.58 must not")
     # 3. the sentinel on a REAL host pod, then lines written after it.
     sentinel = "SENT" + secrets.token_hex(10)
     for c in (a, b):
