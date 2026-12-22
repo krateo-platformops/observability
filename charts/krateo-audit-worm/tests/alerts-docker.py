@@ -200,6 +200,7 @@ try:
             check(not fires(name), f"{name}: only another service's row: quiet")
             for bad_fn, clear_fn in c["pairs"]:
                 b, ok_line = bad_fn(), clear_fn()
+                reset()   # each pair starts from a clean table: the other pair's leftover lines would keep an Alert with two parts (verifier OR sealer) firing
                 plant(100, b)
                 check(fires(name), f"{name}: a bad line 100 s ago fires")
                 plant(50, ok_line)
