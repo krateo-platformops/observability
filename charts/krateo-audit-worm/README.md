@@ -203,11 +203,26 @@ hash, seal hash, linkage), the hash of every row and that no row lies outside al
 restore has. The result is `ok` (exit 0) or `tampered` (exit 1); **a copy with no seal at all is `tampered` with `no_seals`**, because a restore without seals proves nothing. Its line carries
 `service.name` `krateo-audit-restore-check`, which no Alert of this chart selects.
 
+### The verifier in two speeds
+
+There are two CronJobs. The **fast** one (`verify.schedule`, hourly) checks the seals of the last `verify.fastWindowHours` (26), starting from the **stored** hash of the seal before them, every row of
+those seals' windows (recomputed, not just their stored hashes) and every row after the last seal; with checkpoints on it also checks the signed head against the chain as before. The **full** one
+(`verify.full.schedule`, daily at 04:30 UTC) checks the whole chain, in batches of `verify.batchSeals` seals, so the database's memory is bounded by one batch and not by the table. A batch starts from
+the hash the previous batch **recomputed**, never from the stored one, so a seal rewritten at a batch's edge is found at the start of the next. Both write the same status line; `krateo.audit.verify.mode`
+(`fast` or `full`), `krateo.audit.verify.chain_from_seq`, `batches`, `duration_seconds` and `expired_from_seq` say which it was and how far it looked.
+
+What that means, plainly: **a row or a seal changed long ago is found by the next full run, within a day, not within the hour.** "ok" on an hourly line is "ok since the last clean full pass", and the
+Alert `verifier-full-pass-stale` (`verify.full.maxAgeHours`, 48) fires when there has been no full line with a clean chain for that long, which also covers a full run that was killed (it writes no
+`ok`). It opens nothing on a fresh install before its first window has passed. Whoever reads the line (a portal tile, an Alert, a person) must read `mode`: "fast ok" is not "everything ok".
+If the oldest sealed windows are removed while a full run is between two batches, the run goes on from the oldest seal that is left, from its stored values, and says so in `expired_from_seq`; a seal
+missing from the middle is still `tampered`. `verify.fastWindowHours` has to cover the longest gap between full runs: the chart refuses a once-a-day schedule with less than 25, and leaves
+any other schedule form to you. To run the first full pass at once: `kubectl create job --from=cronjob/<release>-krateo-audit-worm-verify-full first-full -n <namespace>`.
+
 ### Statuses and events
 
 `krateo.audit.status` on the verifier's line, and the same field on the sealer's event lines. One table; the Alerts are `chain-not-ok` (Critical, the chain's own),
 `checkpoint-invalid` (Critical, the head and copy statuses of BOTH Jobs), `checkpoint-key-unpinned` (High), `head-stale` (High), `signer-unavailable` (High, the
-verifier's own read of the key service failed), `store-unreachable` (High, the database), `verifier-silent` (High, no verifier line).
+verifier's own read of the key service failed), `store-unreachable` (High, the database), `verifier-silent` (High, no verifier line), `verifier-full-pass-stale` (High, no clean full pass for `verify.full.maxAgeHours`).
 
 | status / event | emitted by | exit code | Alert | means |
 |---|---|---|---|---|

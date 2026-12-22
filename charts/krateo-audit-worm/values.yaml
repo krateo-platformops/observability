@@ -135,6 +135,23 @@ verify:
   silentAfterSeconds: 5400
   # ClickHouse user audit_verifier (krateo-observability 0.1.42 and later): reads the three audit tables.
   credentialsSecret: clickhouse-audit-verifier-credentials
+  # THE TWO SPEEDS. The schedule above is the FAST run: the seals of the last fastWindowHours, from the stored hash of the seal before them, plus the signed head's seal
+  # (with checkpoints), every time. A row that was changed before that window is found by the FULL run (below), once a day, which recomputes the whole chain in batches
+  # of batchSeals seals so that its memory is bounded by one batch, not by the table. "ok" on an hourly line therefore means "ok since the last clean full pass", and a
+  # changed old row is found within the full schedule (a day), not within the hour. fastWindowHours must be longer than the longest gap the full schedule can leave
+  # (the chart refuses a daily schedule with less than 25); with a schedule it cannot judge, it is yours to keep above that gap.
+  fastWindowHours: 26
+  # Seals a batch of the full run covers. Chosen from the measurement in tests/verifier-cost.sh (see the README).
+  batchSeals: 1000
+  # Seconds to wait between two batches (0 = none): a throttle for a server that is busy at that hour.
+  batchSleepSeconds: 0
+  full:
+    # UTC, away from the backups (03:00).
+    schedule: "30 4 * * *"
+    # Its own deadline: a full pass takes minutes, not the fast run's 300 s. A pass that is killed writes no ok line, and the Alert below says so.
+    activeDeadlineSeconds: 14400
+    # An Alert fires when there has been no full pass with a clean chain for this long (an absence Alert: it stays quiet until its first window has passed).
+    maxAgeHours: 48
 
 # One Alert on a status other than ok, and one on an hour with no ok, which covers a verifier that
 # stopped or timed out. Needs the Alert CRD from alert-provider-crd, so install this chart after it.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Render-level properties of the export that helm-unittest cannot say. Needs helm and PyYAML.
 
-  * nothing of the export renders unless export.enabled; the default render is the seal, verify, scripts and three Alerts, as before
+  * nothing of the export renders unless export.enabled; the default render is the seal, the two verifiers (fast and full), scripts and four Alerts, as before
   * the database container and the store container hold apart: the first has no store variable, the second no database one
   * no Secret value is inline anywhere in the render, and no command or argument carries one
   * the pre-image the export streams is the one the chart's row_hash hashes
@@ -35,8 +35,8 @@ ENABLED = ["-f", str(CHART / "ci" / "enabled-values.yaml")]
 
 docs, _ = render()
 names = sorted(f"{d['kind']}/{d['metadata']['name']}" for d in docs)
-check(names == ["Alert/krateo-audit-worm-chain-not-ok", "Alert/krateo-audit-worm-store-unreachable", "Alert/krateo-audit-worm-verifier-silent", "ConfigMap/krateo-audit-worm-scripts",
-                "CronJob/krateo-audit-worm-seal", "CronJob/krateo-audit-worm-verify"], f"the default render is the seal, verify, scripts and two Alerts: {names}")
+check(names == ["Alert/krateo-audit-worm-chain-not-ok", "Alert/krateo-audit-worm-store-unreachable", "Alert/krateo-audit-worm-verifier-full-pass-stale", "Alert/krateo-audit-worm-verifier-silent",
+                "ConfigMap/krateo-audit-worm-scripts", "CronJob/krateo-audit-worm-seal", "CronJob/krateo-audit-worm-verify", "CronJob/krateo-audit-worm-verify-full"], f"the default render is the seal, verify, scripts and two Alerts: {names}")
 check(not any("export" in n for n in names), "nothing named export in the default render")
 
 docs, _ = render(*ENABLED)
@@ -255,5 +255,26 @@ xd, xe = render(*ENABLED, "--set", "export.alerting.failedWindow=1d", "--set", "
 check(xd is not None, "failedWindow 1d with a schedule that is not once a day is not refused")
 xd, xe = render(*ENABLED)
 check(xd is not None and any("INTERVAL 172800 SECOND" in d["spec"]["where"] for d in xd if d["kind"] == "Alert"), "the default look-back is 2 days")
+
+# ---- the two speeds of the verifier: one pod template, two CronJobs
+dv, _ = render()
+jobs_v = {d["metadata"]["name"]: d for d in dv or [] if d["kind"] == "CronJob"}
+fast, full = jobs_v.get("krateo-audit-worm-verify"), jobs_v.get("krateo-audit-worm-verify-full")
+check(bool(fast) and bool(full), "the fast and the full verifier are two CronJobs")
+if fast and full:
+    def env_of(cj):
+        c = next(c for c in cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"] if c["name"] == "verify")
+        return {e["name"]: e.get("value") for e in c.get("env", [])}
+    check(env_of(fast)["VERIFY_MODE"] == "fast" and env_of(full)["VERIFY_MODE"] == "full", "VERIFY_MODE is fast on the hourly one and full on the daily one")
+    check(env_of(fast)["VERIFY_FAST_WINDOW_HOURS"] == "26" and env_of(full)["VERIFY_BATCH_SEALS"] == "1000", "the window and the batch size reach the script")
+    check(fast["spec"]["schedule"] == "0 * * * *" and full["spec"]["schedule"] == "30 4 * * *", "schedules: hourly, and daily at 04:30 UTC")
+    check(full["spec"]["concurrencyPolicy"] == "Forbid" and full["spec"]["jobTemplate"]["spec"]["activeDeadlineSeconds"] == 14400, "the full run has its own deadline and Forbid")
+    check(fast["spec"]["jobTemplate"]["spec"]["activeDeadlineSeconds"] == 300, "the fast run keeps its deadline")
+    check(fast["spec"]["suspend"] is False and full["spec"]["suspend"] is False, "both render suspend: false")
+for args, why in ((["--set", "verify.fastWindowHours=24"], "a fast window shorter than the gap a daily full run can leave"),):
+    xd, xe = render(*args)
+    check(xd is None and "fastWindowHours" in (xe or ""), f"refused: {why}")
+xd, xe = render("--set", "verify.full.schedule=0 */6 * * *", "--set", "verify.fastWindowHours=3")
+check(xd is not None, "a schedule the chart cannot judge is not refused")
 
 sys.exit(1 if FAILS else 0)

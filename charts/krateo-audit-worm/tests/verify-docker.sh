@@ -212,6 +212,98 @@ OUT=$(script verify | grep '"krateo.audit.status"' | tail -1)
 SEALS_NOW=$(CH -q "SELECT count() FROM krateo_audit_seal")
 expect "$(attr problem_seal_count)" "$((SEALS_NOW * 3 - 1))" "the count isn't capped (every one of the $SEALS_NOW seals damaged)"
 
+echo "== the two speeds: batches, a window, and the boundaries between batches =="
+# A chain of three seals made by hand, with a row sitting EXACTLY on each window's end and another right after it, so that a boundary between two batches is a boundary of rows too:
+#   rows at t1..t6 (one second apart); seals (t0,t2], (t2,t4], (t4,t6]
+mini() {
+  CH -q "DROP TABLE IF EXISTS six"; CH -q "TRUNCATE TABLE krateo_audit_worm"; CH -q "TRUNCATE TABLE krateo_audit_seal"
+  insert 6
+  CH -q "CREATE TABLE six AS krateo_audit_worm"; CH -q "INSERT INTO six SELECT * FROM krateo_audit_worm"; CH -q "TRUNCATE TABLE krateo_audit_worm"
+  # row i sits at 2026-01-01 00:00:0i exactly; 
+  CH -q "INSERT INTO krateo_audit_worm SELECT toDateTime64('2026-01-01 00:00:00', 9) + toIntervalSecond(rn), Timestamp, TraceId, SpanId, SeverityText, ServiceName, Body, ResourceAttributes, LogAttributes, row_hash FROM (SELECT *, row_number() OVER (ORDER BY row_hash) AS rn FROM six)"
+  CH -q "DROP TABLE six"
+  # three seals by hand: (epoch, t2], (t2, t4], (t4, t6]: the rows t2, t4, t6 sit exactly on a window's end and t3, t5 right after one
+  local prev k ws we seg seal
+  prev=$(CH -q "SELECT lower(hex(SHA256('krateo-audit-genesis')))")
+  for k in 1 2 3; do
+    if [ "$k" = 1 ]; then ws="toDateTime64('1970-01-01 00:00:00', 9)"; else ws="toDateTime64('2026-01-01 00:00:0$((2 * k - 2))', 9)"; fi
+    we="toDateTime64('2026-01-01 00:00:0$((2 * k))', 9)"
+    seg=$(CH -q "SELECT lower(hex(SHA256(arrayStringConcat(arraySort(groupArray(row_hash)), '')))) FROM krateo_audit_worm WHERE ingested_at > $ws AND ingested_at <= $we")
+    seal=$(CH -q "SELECT lower(hex(SHA256(concat('$seg', '$prev'))))")
+    CH -q "INSERT INTO krateo_audit_seal VALUES ($k, $ws, $we, 2, '$seg', '$prev', '$seal', now64(9))"
+    prev=$seal
+  done
+}
+vrun() { # ENV=VALUE... : the verifier with extra settings, the status line's attributes as "<exit> <status> <mode> <checked> <batches> <problems>"
+  local out rc; out=$(docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$@" "$NAME" sh /scripts/verify.sh 2>&1); rc=$?
+  echo "$rc $(echo "$out" | grep '"krateo.audit.status"' | tail -1 | python3 -c 'import json,sys
+t=sys.stdin.read().strip()
+a=json.loads(t)["attributes"] if t else {}
+print(a.get("krateo.audit.status","none"), a.get("krateo.audit.verify.mode",""), a.get("krateo.audit.checked_seals",""), a.get("krateo.audit.verify.batches",""), a.get("krateo.audit.problem_seals","") or "-")' 2>/dev/null)"
+}
+mini || fail "could not build the three-seal chain"
+expect "$(vrun)" "0 ok full 3 1 -" "full, one batch: ok, 3 seals"
+expect "$(vrun -e VERIFY_BATCH_SEALS=1)" "0 ok full 3 3 -" "full in batches of 1: ok, the same 3 seals in 3 batches"
+expect "$(vrun -e VERIFY_BATCH_SEALS=2)" "0 ok full 3 2 -" "full in batches of 2: 2 batches"
+# the fast window: with a window of 0 hours only the newest seal is read, from the stored hash of the one before it
+expect "$(vrun -e VERIFY_MODE=fast -e VERIFY_FAST_WINDOW_HOURS=0)" "0 ok fast 1 1 -" "fast with an empty window: the newest seal, from the stored hash before it"
+expect "$(vrun -e VERIFY_MODE=fast -e VERIFY_FAST_WINDOW_HOURS=1000000)" "0 ok fast 3 1 -" "fast with a window that holds everything: all 3 seals"
+# a changed OLD row (seal 1's): the hourly (fast) run does not read it, the full run does: this is the claim the README makes
+CH -q "ALTER TABLE krateo_audit_worm UPDATE Body = 'edited' WHERE ingested_at = toDateTime64('2026-01-01 00:00:01', 9) SETTINGS mutations_sync = 2"
+expect "$(vrun -e VERIFY_MODE=fast -e VERIFY_FAST_WINDOW_HOURS=0 | cut -d' ' -f1-3)" "0 ok fast" "a changed old row is NOT seen by the fast run (stated in the README)"
+expect "$(vrun | cut -d' ' -f1-2)" "1 tampered" "and is seen by the full run"
+for B in 1 2; do expect "$(vrun -e VERIFY_BATCH_SEALS=$B | cut -d' ' -f1-2)" "1 tampered" "and by the full run in batches of $B"; done
+mini
+# a row EXACTLY on the end of a batch's last window (t2, t4), and the one right after it, which belongs to the next batch (t3, t5): each is read by exactly one batch
+for T in 2 3 4 5; do
+  CH -q "ALTER TABLE krateo_audit_worm UPDATE Body = 'edited' WHERE ingested_at = toDateTime64('2026-01-01 00:00:0$T', 9) SETTINGS mutations_sync = 2"
+  expect "$(vrun -e VERIFY_BATCH_SEALS=1 | cut -d' ' -f1-2)" "1 tampered" "a changed row at a batch boundary (row $T) is found, batches of 1"
+  mini
+done
+# a seal rewritten consistently at the START of a batch: it recomputes, and links to the stored seal before it, but not to the one the previous batch computed
+NEWPREV=$(CH -q "SELECT lower(hex(SHA256('another history')))")
+CH -q "ALTER TABLE krateo_audit_seal UPDATE prev_seal_hash = '$NEWPREV', seal_hash = lower(hex(SHA256(concat(segment_hash, '$NEWPREV')))) WHERE seal_seq = 3 SETTINGS mutations_sync = 2"
+for B in 1 2 3; do expect "$(vrun -e VERIFY_BATCH_SEALS=$B | cut -d' ' -f1-2)" "1 tampered" "seal 3 rewritten to link elsewhere (consistent in itself): found with batches of $B, whichever batch it opens"; done
+# the mutations of this section: each must let the damage through, or the test does not cover the property
+# /scripts in the container is the bind mount of $W/scripts, so a change on the host is the change in the container
+mutated() { # NAME FILE SED-EXPRESSION: the script with one property broken (restore_script puts it back)
+  cp "$W/scripts/$2" "$W/orig-$2"; sed -i.bak "$3" "$W/scripts/$2"; rm -f "$W/scripts/$2.bak"
+  if cmp -s "$W/orig-$2" "$W/scripts/$2"; then fail "mutation $1: the sed changed nothing"; return 1; fi
+}
+restore_script() { cp "$W/orig-$1" "$W/scripts/$1"; }
+if mutated carried verify-chain-range.sql 's/lagInFrame(seal_hash, 1, {prev_hash:String})/lagInFrame(seal_hash, 1, prev_seal_hash)/'; then
+  expect "$(vrun -e VERIFY_BATCH_SEALS=1 | cut -d' ' -f1-2)" "0 ok" "MUTATION every batch starts from the stored hash instead of the carried one: the rewritten seal passes (so the test above covers it)"
+  restore_script verify-chain-range.sql
+fi
+mini
+CH -q "ALTER TABLE krateo_audit_worm UPDATE Body = 'edited' WHERE ingested_at = toDateTime64('2026-01-01 00:00:02', 9) SETTINGS mutations_sync = 2"
+if mutated inclusive verify.sh "s/AND ingested_at <= toDateTime64('\$R_END', 9)/AND ingested_at < toDateTime64('\$R_END', 9)/"; then
+  expect "$(vrun -e VERIFY_BATCH_SEALS=1 | cut -d' ' -f1-2)" "0 ok" "MUTATION the row hash check stops short of a window's last instant: the changed row ON the boundary passes (so the test above covers it)"
+  restore_script verify.sh
+fi
+mini
+# expiry between two batches: the oldest windows are removed while the verifier is waiting between batches 1 and 2; seal 1 (the carried one) and seal 2 are gone with their rows
+vstart() { docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 -e VERIFY_BATCH_SEALS=1 -e VERIFY_BATCH_SLEEP_SECONDS=6 "$NAME" sh /scripts/verify.sh >"$W/exp.out" 2>&1 & echo $! >"$W/exp.pid"; }
+run_expiry() {
+  mini; vstart
+  for _ in $(seq 1 40); do grep -q "^batch 1:" "$W/exp.out" 2>/dev/null && break; sleep 0.5; done
+  CH -q "ALTER TABLE krateo_audit_seal DELETE WHERE seal_seq <= 2 SETTINGS mutations_sync = 2"
+  CH -q "ALTER TABLE krateo_audit_worm DELETE WHERE ingested_at <= toDateTime64('2026-01-01 00:00:04', 9) SETTINGS mutations_sync = 2"
+  wait "$(cat "$W/exp.pid")" 2>/dev/null
+  grep '"krateo.audit.status"' "$W/exp.out" | tail -1 | python3 -c 'import json,sys
+a=json.loads(sys.stdin.read())["attributes"]
+print(a["krateo.audit.status"], a["krateo.audit.verify.expired_from_seq"])'
+}
+expect "$(run_expiry)" "ok 3" "the oldest windows expired between two batches: not tampered, the chain is verified from seal 3 (the seal carried from batch 1 is gone with every older one)"
+if mutated noexpiry verify.sh 's/if \[ "\$OLDEST" -gt "\$PREV_SEQ" \]; then/if false; then/'; then
+  R=$(run_expiry); case "$R" in tampered*) pass "MUTATION without the expiry rule the same run is tampered (so the test above covers it)" ;; *) fail "MUTATION without the expiry rule: '$R'" ;; esac
+  restore_script verify.sh
+fi
+# a seal missing from the MIDDLE is not an expiry
+mini
+CH -q "ALTER TABLE krateo_audit_seal DELETE WHERE seal_seq = 2 SETTINGS mutations_sync = 2"
+for B in 1 3; do expect "$(vrun -e VERIFY_BATCH_SEALS=$B | cut -d' ' -f1-2)" "1 tampered" "a seal removed from the middle is tampered, batches of $B (it is not an expiry)"; done
+
 echo
 [ "$FAILS" -gt 0 ] && { echo "$FAILS check(s) failed"; exit 1; }
 echo "all verify checks passed"

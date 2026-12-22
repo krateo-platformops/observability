@@ -149,6 +149,36 @@
         "silentAfterSeconds": {
           "type": "integer",
           "minimum": 900
+        },
+        "fastWindowHours": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "batchSeals": {
+          "type": "integer",
+          "minimum": 10
+        },
+        "batchSleepSeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "full": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "schedule": {
+              "type": "string",
+              "minLength": 1
+            },
+            "activeDeadlineSeconds": {
+              "type": "integer",
+              "minimum": 60
+            },
+            "maxAgeHours": {
+              "type": "integer",
+              "minimum": 2
+            }
+          }
         }
       }
     },

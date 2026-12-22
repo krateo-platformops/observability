@@ -140,4 +140,22 @@ spec:
   thresholdType: above
   interval: 15m
   description: "The audit seal or verify Job could not reach the audit database (ClickHouse), so nothing was sealed or verified. This is an outage, not a sign of tampering; the next run that can connect catches up."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-verifier-full-pass-stale
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit chain: no clean full pass for {{ .Values.verify.full.maxAgeHours }} hours"
+  # The hourly verifier checks the newest seals and the signed head; the daily FULL pass is what finds a changed old row. With no clean full pass for this long an "ok"
+  # on the hourly line means less than it says. An absence Alert: it needs a line of the full run (mode full) whose chain was clean (a status that exits 0).
+  severity: High
+  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') = 'full' AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('ok', 'anchor_pending', 'signer_unavailable')" $verifier | quote }}
+  threshold: 1
+  thresholdType: below
+  interval: {{ .Values.verify.full.maxAgeHours }}h
+  description: "The full verification of the audit log (which recomputes every seal and every row) has not completed with a clean chain recently: a row changed long ago would not be found by the hourly check."
 {{- end }}
