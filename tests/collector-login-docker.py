@@ -298,6 +298,18 @@ def main():
                 # This chart's own image (a Krateo build of the collector) lacks a component the test puts in front of the chart's exporters
                 # (the OTLP receiver or the batch processor). NOT a pass and NOT silently run in another image: the chart is reported as NOT PROVEN.
                 not_proven.append(chart)
+                # What can be said of such an image: it parses the chart's WHOLE relay config (every processor and OTTL statement, the masking
+                # statements among them), unchanged but for the endpoint. Informational here; the kind test (collector-child-pss-kind.py) runs the
+                # chart's pod, which fails to start if a statement does not parse.
+                vdir = work / f"validate-{name}"
+                vdir.mkdir()
+                os.chmod(vdir, 0o755)
+                (vdir / "relay.yaml").write_text(yaml.safe_dump(relay))
+                os.chmod(vdir / "relay.yaml", 0o644)
+                v = sh("docker", "run", "--rm", "-e", "CH_USERNAME=u", "-e", "CH_PASSWORD=p", "-e", "MY_POD_IP=127.0.0.1", "-v", f"{vdir}:/cfg:ro", image,
+                       "validate", "--config=/cfg/relay.yaml", check_rc=False)
+                print(f"VALIDATE {chart}: the chart's own relay config with its own image, rc={v.returncode}"
+                      + ("" if v.returncode == 0 else f" ({(v.stdout + v.stderr).strip().splitlines()[-1][:300] if (v.stdout + v.stderr).strip() else 'no output'})"), flush=True)
                 print(f"NOT PROVEN {chart}: its own image has no component of the test's front end ({logs_of(cname).strip().splitlines()[-1][:200]}); "
                       "its login is not exercised by this test", flush=True)
                 continue

@@ -1,0 +1,27 @@
+{{- if .Values.export.enabled }}
+{{- /*
+  The export's scripts, from files/ (so shellcheck reads them as they are). audit-verify-day.sh is for auditors: it is not run
+  here, it is served here so that the copy a reader downloads is the copy this release was tested with:
+    kubectl -n NS get configmap NAME-export-scripts -o go-template='{{ index .data "audit-verify-day.sh" }}' > audit-verify-day.sh
+*/ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-export-scripts
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+data:
+  export-lib.sh: |
+    {{- .Files.Get "files/export-lib.sh" | nindent 4 }}
+  export-produce.sh: |
+    {{- .Files.Get "files/export-produce.sh" | nindent 4 }}
+  export-ship.sh: |
+    {{- .Files.Get "files/export-ship.sh" | nindent 4 }}
+  export-verify.sh: |
+    {{- .Files.Get "files/export-verify.sh" | nindent 4 }}
+  export-stream.sql: |
+    {{- .Files.Get "files/export-stream.sql" | nindent 4 }}
+  audit-verify-day.sh: |
+    {{- .Files.Get "files/audit-verify-day.sh" | nindent 4 }}
+{{- end }}

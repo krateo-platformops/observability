@@ -1,0 +1,147 @@
+{{- if and .Values.export.enabled .Values.export.verify.enabled }}
+{{- /*
+  The verifier of the daily export. Same shape as the export Job (two containers talking through files), but with the READER's key and its own
+  database login:
+    verify  (ClickHouse client image)  holds the login of audit_export_verifier: SELECT on the export table, SELECT/INSERT/CREATE TABLE on its own
+    ship    (AWS CLI image)            holds the reader's key: read, list, list versions, get retention; never put
+  A day is `verified` only by this job: the writer's login has no INSERT on the verifier's table, the verifier's has none on the writer's.
+*/ -}}
+{{- $e := .Values.export }}
+{{- $v := $e.verify }}
+{{- $fn := include "krateo-audit-worm.fullname" . }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fn }}-export-verify
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  schedule: {{ $v.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: {{ .Values.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: {{ $v.activeDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            app: {{ $fn }}-export-verify
+            krateo.io/audit-job: export-verify
+            {{- include "krateo-audit-worm.labels" . | nindent 12 }}
+        spec:
+          restartPolicy: Never
+          {{- with .Values.podSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          containers:
+            - name: verify
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: [sh, /scripts/export-verify.sh]
+              env:
+                - name: CH_HOST
+                  value: {{ .Values.clickhouse.host | quote }}
+                - name: CH_PORT
+                  value: {{ .Values.clickhouse.port | quote }}
+                - name: CH_DB
+                  value: {{ .Values.clickhouse.database | quote }}
+                - name: CLICKHOUSE_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $v.clickhouseCredentialsSecret | quote }}
+                      key: {{ .Values.clickhouse.credentialsSecret.usernameKey | quote }}
+                - name: CLICKHOUSE_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $v.clickhouseCredentialsSecret | quote }}
+                      key: {{ .Values.clickhouse.credentialsSecret.passwordKey | quote }}
+                - name: EXPORT_TABLE
+                  value: {{ $e.table | quote }}
+                - name: VERIFY_TABLE
+                  value: {{ $v.table | quote }}
+                - name: VERIFY_MAX_DAYS
+                  value: {{ $v.maxDaysPerRun | int64 | quote }}
+                - name: VERIFY_RECHECK_SECONDS
+                  value: {{ $v.recheckSeconds | int64 | quote }}
+                - name: VERIFY_WITHIN_SECONDS
+                  value: {{ $v.withinSeconds | int64 | quote }}
+                - name: VERIFY_ALLOW_UNCHECKED
+                  value: {{ join " " $v.allowUnchecked | quote }}
+              volumeMounts:
+                - {name: scripts, mountPath: /scripts, readOnly: true}
+                - {name: work, mountPath: /work}
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+            - name: ship
+              image: "{{ $e.image.repository }}:{{ $e.image.tag }}"
+              imagePullPolicy: {{ $e.image.pullPolicy }}
+              command: [bash, /scripts/export-ship.sh]
+              env:
+                - name: S3_MODE
+                  value: reader
+                - name: S3_ENDPOINT
+                  value: {{ $e.s3.endpoint | quote }}
+                - name: S3_BUCKET
+                  value: {{ $e.s3.bucket | quote }}
+                - name: S3_PREFIX
+                  value: {{ $e.s3.prefix | quote }}
+                - name: S3_REGION
+                  value: {{ $e.s3.region | quote }}
+                - name: S3_PATH_STYLE
+                  value: {{ $e.s3.pathStyle | quote }}
+                - name: S3_CONDITIONAL
+                  value: "false"
+                - name: LOCK_ENABLED
+                  value: "false"
+                - name: LOCK_MODE
+                  value: {{ $e.lock.mode | quote }}
+                - name: LOCK_DAYS
+                  value: {{ $e.lock.retentionDays | int64 | quote }}
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "krateo-audit-worm.exportVerifyKeysSecret" . | quote }}
+                      key: {{ $v.credentials.existingSecret.accessKeyIdKey | quote }}
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "krateo-audit-worm.exportVerifyKeysSecret" . | quote }}
+                      key: {{ $v.credentials.existingSecret.secretAccessKeyKey | quote }}
+                {{- if $e.s3.caSecret.name }}
+                - name: AWS_CA_BUNDLE
+                  value: /ca/{{ $e.s3.caSecret.key }}
+                {{- end }}
+              volumeMounts:
+                - {name: scripts, mountPath: /scripts, readOnly: true}
+                - {name: work, mountPath: /work}
+                {{- if $e.s3.caSecret.name }}
+                - {name: store-ca, mountPath: /ca, readOnly: true}
+                {{- end }}
+              resources:
+                {{- toYaml $e.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+          volumes:
+            - name: scripts
+              configMap:
+                name: {{ $fn }}-export-scripts
+                defaultMode: 0555
+            - name: work
+              emptyDir:
+                sizeLimit: {{ $v.workVolumeSizeLimit }}
+            {{- if $e.s3.caSecret.name }}
+            - name: store-ca
+              secret:
+                secretName: {{ $e.s3.caSecret.name | quote }}
+            {{- end }}
+{{- end }}
