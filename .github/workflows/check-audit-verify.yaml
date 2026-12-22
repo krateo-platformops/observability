@@ -111,6 +111,10 @@ jobs:
       # database steps hold no token, the OpenSSL steps hold nothing; each violation, planted, is seen.
       - name: Check which credentials each step of each pod holds
         run: python3 charts/krateo-audit-worm/tests/render-isolation.py
+      # Every Alert's rendered `where`, EXECUTED in a real ClickHouse over planted otel_logs lines made by the scripts' own emit functions, with HyperDX's rule
+      # (above fires at >= threshold, below at < threshold): quiet, firing, the way back, the edges of the look-back, no line at all. An Alert without a case fails.
+      - name: Run every Alert's condition against real log lines
+        run: python3 charts/krateo-audit-worm/tests/alerts-docker.py
       # Signed checkpoints through the pod's real steps, each in its own image (read-only root, uid 65534), against a real OpenBao dev
       # server with a Transit engine: a signature made by the key service verifies offline with openssl; a consistent rewrite of rows and
       # seals is caught; every checkpoint status; the key service down, unconfigured or refusing never blocks a seal and the owed
