@@ -197,6 +197,13 @@ top-level `global` propagates into clickstack and all its subcharts
   | `llm_usage_ddl` (the view's definer, `0.1.83`) | `default` | ONE statement: CREATE VIEW on `llm_usage.*` and SELECT on the columns `TimestampTime`, `ServiceName`, `ScopeName`, `LogAttributes`, `TraceId`, `SpanId` of `otel_logs` (`ScopeName` since 0.1.100); the writer chart's initContainer creates the view as it |
   | `showback_app` (the showback service, `0.1.84`) | `default` | ONE statement: CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, SELECT, INSERT, OPTIMIZE, ALTER MODIFY TTL, ALTER ADD COLUMN (`0.1.104`: showback 0.10.0 adds columns to the tables it already created, at startup), ALTER MODIFY ORDER BY and ALTER VIEW MODIFY QUERY (`0.1.111`: showback 0.13.x's startup migrations 019 and 016 on a database made by 0.12.x), dictGet and SYSTEM VIEWS on `showback.*`, and SYSTEM RELOAD DICTIONARY `ON *.*`: ClickHouse 26.10 refuses that one on a database (`INVALID_GRANT`, "cannot be granted on the database level"), so it cannot be scoped to `showback.*`. Nothing on `default.otel_logs`, `krateo_audit`, `llm_usage` or `system.*`. Secret `clickhouse-showback-credentials` (keys `username`, `password`, `password_sha256_hex`); the service stops using `default` once it reads it. Adding it rolls ClickHouse once |
 
+  **A BACKUP that runs longer than the `backup` profile's 6 hours is killed.** `max_execution_time` is 21600 and the profile does not let a
+  query raise it, and it bounds a `BACKUP` in both forms: a synchronous one fails with code 159 (`TIMEOUT_EXCEEDED`), and an `ASYNC` one
+  returns its id with `CREATING_BACKUP` and then ends as `BACKUP_FAILED` with code 159 in `system.backups.error` (measured against ClickHouse
+  26.10.3.7 with a 0.001 s limit by `tests/clickhouse-users-docker.py`, which prints both as `FINDING` lines). The limit and
+  the backup Job's `activeDeadlineSeconds` belong together: if one is changed the other changes with it. A backup that needs longer means
+  splitting the tables across runs, not raising the limit in a query.
+
   `otel_writer` needs SELECT on `otel_traces` and `krateo_audit`: the two materialized views have no
   definer and push with the inserter's rights, so without it the source row commits and the view's
   copy is refused. `clickhouse-default-password` and `CLICKHOUSE_USER_DEFAULT_SHA256` have shipped
