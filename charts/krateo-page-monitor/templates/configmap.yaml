@@ -1,0 +1,16 @@
+{{- /*
+  The monitor script (files/monitor.py) and its configuration. The configuration holds no credential: the user name and
+  the password are files of a Secret that the script reads at each sign-in.
+*/ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "krateo-page-monitor.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-page-monitor.labels" . | nindent 4 }}
+data:
+  monitor.py: |
+{{ .Files.Get "files/monitor.py" | indent 4 }}
+  config.json: |
+{{ include "krateo-page-monitor.config" . | indent 4 }}

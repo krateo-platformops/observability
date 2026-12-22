@@ -1,0 +1,59 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- /*
+  Egress of the pod: DNS (the resolvers in any namespace, plus networkPolicy.dnsPeers), the portal's port and, when
+  otlp.endpoint is set, the collector's port, nothing else. No ingress is allowed. The portal is named by its address, which
+  a NetworkPolicy cannot follow: the rule is by PORT, to any address, unless portalCidrs (otlpCidrs) name where it may go.
+*/ -}}
+{{- $_ := include "krateo-page-monitor.config" . -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "krateo-page-monitor.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-page-monitor.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "krateo-page-monitor.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector: {}
+        {{- with .Values.networkPolicy.dnsPeers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - {{- with .Values.networkPolicy.portalCidrs }}
+      to:
+        {{- range . }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+      {{- end }}
+      ports:
+        - {protocol: TCP, port: {{ include "krateo-page-monitor.port" .Values.portalUrl }}}
+    {{- if and .Values.signIn.formOrigin (ne (include "krateo-page-monitor.port" .Values.signIn.formOrigin) (include "krateo-page-monitor.port" .Values.portalUrl)) }}
+    - {{- with .Values.networkPolicy.formOriginCidrs }}
+      to:
+        {{- range . }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+      {{- end }}
+      ports:
+        - {protocol: TCP, port: {{ include "krateo-page-monitor.port" .Values.signIn.formOrigin }}}
+    {{- end }}
+    {{- if .Values.otlp.endpoint }}
+    - {{- with .Values.networkPolicy.otlpCidrs }}
+      to:
+        {{- range . }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+      {{- end }}
+      ports:
+        - {protocol: TCP, port: {{ include "krateo-page-monitor.port" .Values.otlp.endpoint }}}
+    {{- end }}
+{{- end }}

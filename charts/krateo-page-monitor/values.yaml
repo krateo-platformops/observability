@@ -1,0 +1,144 @@
+# krateo-page-monitor. A monitoring user that opens pages of a portal with a real browser, read only. Nothing here names a
+# portal, a page, an account or a cluster: portalUrl, pages and signIn.existingSecret.name are required and the render is
+# refused while one is missing (the checks are in the templates, not the schema, so a sparse custom resource stays valid).
+
+nameOverride: ""
+fullnameOverride: ""
+# The block the platform injects into every component chart. Accepted and unused here.
+global: {}
+
+# The portal: scheme, host and optional port, no path (https://portal.example.com). REQUIRED.
+portalUrl: ""
+
+# The pages to open, each a path on that portal (it begins with "/", same origin). A page may set its own `stay`
+# (seconds). REQUIRED, at least one. Example:
+#   pages:
+#     - path: /dashboard
+#     - path: /compositions
+#       stay: 5
+pages: []
+
+# Seconds from the start of one round to the start of the next (at least 60). A round never overlaps with the next: when a
+# round ran longer than this, the next one starts right after it.
+intervalSeconds: 600
+# Seconds to wait at the end of a round, on the last page, so that the browser sends its own telemetry before the page is left.
+endWaitSeconds: 10
+# Seconds to stay on a page after it is ready, before the next one is opened.
+staySeconds: 2
+
+# Every selector below (and signIn's) is CSS, or XPath when it starts with xpath= (e.g. xpath=//button[normalize-space()='Log in']).
+# When a page is ready. Ready = the busy selector is gone AND (if set) the ready selector is there AND the page has loaded
+# no open data request (fetch / XMLHttpRequest, until the answer's headers) and no new resource for quietSeconds (the reported duration does not count that wait). A page that is not ready after timeoutSeconds is a timeout.
+ready:
+  busySelector: ""
+  readySelector: ""
+  # Optional: the element a single-page application shows for an error INSIDE the portal, which still answers 200. If it is
+  # there the page is an error (detail error_selector). Without it such a page is not noticed.
+  errorSelector: ""
+  # Optional: the name of a User Timing mark (performance.mark) the portal sets itself when it is ready. As soon as a mark of
+  # this name exists on the page the page is ready (no quiet wait); with a mark named, a page that never sets it is a timeout. If the mark's detail.outcome is a text other than "ready"
+  # the page is an error with the detail outcome_<text>; a numeric detail.errored is written into the page's line.
+  userTimingMark: ""
+  # Only answers of the portal's own origin whose path holds this text are counted in failedRequests; empty = all of them.
+  failedRequestPath: ""
+  quietSeconds: 2
+  timeoutSeconds: 20
+
+# Signing in, only on the portal's sign-in page (the path the portal sends the browser to when it has no session).
+signIn:
+  # How the script recognises that the portal wants a sign-in: the browser is on this path of the portal.
+  path: /login
+  # Optional: the button on the portal's sign-in page that leads to an identity provider (single sign-on). It is the
+  # second and last thing this program ever clicks (the first is the form's own button). Empty = the form is on the portal.
+  startSelector: ""
+  # Optional: a path of the portal where the browser lands after the provider and where the portal exchanges the code and then
+  # goes on by itself (e.g. /auth). While the browser is there the monitor only waits; it is not a signed-in state. Still there
+  # when timeoutSeconds is over = failed sign-in, reason callback_not_completed. Empty = signed in once settled on the portal.
+  callbackPath: ""
+  # The ONLY origin (scheme://host[:port]) at which the user name and the password may be typed; empty = the portal's own.
+  # The browser's URL is compared with it, exactly, directly before EACH of the two fields is typed; anything else is not
+  # typed (result unexpected_origin). During a sign-in the browser may be on the portal and on this origin, nowhere else.
+  formOrigin: ""
+  # Seconds for the whole sign-in (the portal's page, the provider's form in one or two steps, and back).
+  timeoutSeconds: 60
+  # The Secret that holds the monitoring user's name and password; it is mounted as files and read at each sign-in.
+  # REQUIRED: name. The keys are the keys of that Secret.
+  existingSecret:
+    name: ""
+    userKey: username
+    passwordKey: password
+  # CSS selectors of the fields and the button on the sign-in page; general defaults.
+  selectors:
+    user: 'input[autocomplete="username"]'
+    password: 'input[type="password"]'
+    button: '[type="submit"]'
+  # After a failed sign-in: wait this many minutes before the next try. After the last wait one final try is made, and when
+  # that fails too retryAfterMinutes (below) applies. Two waits make three attempts in all.
+  backoffMinutes: [5, 15]
+  # After the waits above are used up: one further try every this many minutes, without end (never more than one per
+  # round), until it works or the Secret changes (then at once). For an account whose password renews itself, the identity
+  # provider following the Secret some minutes later: stopping for good would end the measurement. 0 = stop instead, until
+  # the Secret changes. 0 or at least 15, so that the account is not locked (see the README).
+  retryAfterMinutes: 60
+
+# The result as OTLP logs over HTTP, besides the JSON lines on stdout. Empty = off. Example: http://collector.example:4318
+otlp:
+  endpoint: ""
+  serviceName: krateo-page-monitor
+
+# One Alert (the Alert kind from alert-provider-crd; install after it): no fully ready round for missedRounds intervals.
+alerting:
+  enabled: false
+  severity: High
+  missedRounds: 3
+  evaluationInterval: 15m
+
+# Egress of the pod: DNS, the portal's port and, when otlp.endpoint is set, its port, nothing else, and no ingress. The
+# portal is named by its address, which a NetworkPolicy cannot follow: the rule is by PORT. Name its addresses in
+# portalCidrs (the identity provider's in formOriginCidrs, the collector's in otlpCidrs) to narrow it.
+networkPolicy:
+  enabled: true
+  dnsPeers: []
+  portalCidrs: []
+  formOriginCidrs: []
+  otlpCidrs: []
+
+# The browser image, by tag and digest. Both containers run it.
+image:
+  repository: docker.io/selenium/standalone-chromium
+  tag: 156.0.8078.149-20261212
+  digest: sha256:d0e779c70b1a656007100111274aebef9e40075a24bb6c138de2025de092e1b3
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Requests add up to 0.4 CPU and 1 GiB; the browser may burst to 2 CPUs.
+# Language of the browser (Chromium --lang and Accept-Language).
+browserLanguage: en-US
+# Added to the browser's user agent so that the monitoring user can be recognised in the portal's and a proxy's logs.
+# Empty = KrateoPageMonitor/<chart version>.
+userAgentSuffix: ""
+
+resources:
+  browser:
+    requests: {cpu: 300m, memory: 832Mi}
+    # A throttled browser makes the portal look slow, and the response time is the purpose: its limit is 2 CPUs.
+    limits: {cpu: "2", memory: 1536Mi}
+  monitor:
+    requests: {cpu: 100m, memory: 192Mi}
+    limits: {cpu: 200m, memory: 256Mi}
+# /dev/shm of the browser, a memory volume.
+shm:
+  sizeLimit: 512Mi
+# The browser. The image's chromedriver is started alone (no Grid); this is the Chromium it drives.
+browser:
+  binary: /usr/bin/chromium
+# The monitor's own liveness: it restarts when its loop has not ticked for this many seconds.
+liveness:
+  maxStaleSeconds: 180
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""

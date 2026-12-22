@@ -1,0 +1,4 @@
+krateo-page-monitor {{ .Chart.Version }}: a monitoring user. It opens {{ len .Values.pages }} page(s) of {{ .Values.portalUrl }} every {{ .Values.intervalSeconds }} s, read only, with a real browser.
+Its own result is one JSON line per page and per round on the monitor container's log:
+  kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "krateo-page-monitor.fullname" . }} -c monitor
+The sign-in comes from the Secret {{ .Values.signIn.existingSecret.name }}. After repeated refusals it stops until that Secret changes.

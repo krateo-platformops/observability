@@ -1,0 +1,9 @@
+# The smallest valid configuration of charts/krateo-page-monitor, for the gates that render every chart with its defaults
+# (lint.yaml, tests/chart-images.py): a chart whose required values are missing refuses to render. A Secret NAME only, no
+# credential, and example.com is nobody's portal.
+portalUrl: https://portal.example.com
+pages:
+  - path: /
+signIn:
+  existingSecret:
+    name: page-monitor-signin
