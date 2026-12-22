@@ -692,7 +692,7 @@ try:
     lab.sh("docker", "exec", "--user", "0", old.name, "sh", "-c", f"printf '\\377\\377\\377' | dd of={wpath + fl} bs=1 seek={szw // 2} conv=notrunc 2>/dev/null")
     rcv, outv, vv = run_script(old, "verify")
     print(f"INFO  verify.sh on a damaged part ({fl}, {szw} bytes): exit {rcv}, status line {vv['status']!r}; last output: {' '.join(outv.split())[-300:]}", flush=True)
-    ok(rcv != 0 and vv["status"] in (None, "tampered"), "the real verify.sh on a damaged part of the WORM table: it exits non-zero and never says ok", (rcv, vv))
+    ok(rcv != 0 and vv["status"] in (None, "tampered", "unreadable"), "the real verify.sh on a damaged part of the WORM table: it exits non-zero and never says ok (no line, tampered, or, from audit-worm 0.2.1, unreadable)", (rcv, vv))
 finally:
     L.stop()
 
