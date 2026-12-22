@@ -1046,7 +1046,7 @@ opentelemetry-collector:
       #   server.address       `backend_host`, the matched route's CONFIGURED target (agentgateway-
       #                        policies >= 0.2.28), on every hop, so a refused hop names what it would
       #                        have reached and one route names one target; else the dialed `endpoint`
-      #   source_ips           x-forwarded-for entries, then the TCP peer (src.addr without port)
+      #   source_ips           x-forwarded-for entries, then the TCP peer (tcp_peer when the line has it, else src.addr; without port)
       #   user_agent.original  cut at 1024 bytes + "...TRUNCATED"
       #   session.id           <- baggage_session, only if of format session_id (^[A-Za-z0-9._-]{1,128}$)
       #   gateway.route / gateway.mcp_tool / asserted.agent_host   route / tool / agent
@@ -1122,6 +1122,12 @@ opentelemetry-collector:
               - 'set(attributes["server.address"], attributes["backend_host"]) where attributes["backend_host"] != nil and attributes["backend_host"] != ""'
               - 'set(attributes["server.address"], attributes["endpoint"]) where attributes["server.address"] == nil and attributes["endpoint"] != nil and attributes["endpoint"] != ""'
               - 'set(cache["peer"], attributes["src.addr"]) where attributes["src.addr"] != nil'
+              # The last entry of source_ips must be the real TCP peer (the audit library's definition). Behind PROXY protocol src.addr
+              # is the VISITOR's address, or an invented one, so a line that carries the peer in its own field (`tcp_peer`, the
+              # working name, "ip:port" or a bare address) uses it, and src.addr is then not read at all. A line without the field
+              # (or with an empty one) takes src.addr as before. `verified_client_address` is never read: krateo.request.client_address
+              # is not written, and keep_keys below drops the field, like tcp_peer and src.addr themselves.
+              - 'set(cache["peer"], attributes["tcp_peer"]) where attributes["tcp_peer"] != nil and attributes["tcp_peer"] != ""'
               # The peer without its port: [v6]:port and v4:port lose the port, a bare address (what
               # agentgateway >= 1.6 sends as client.address, v4 or v6) is left whole. Stripping
               # ":[0-9]+$" unconditionally would cut a bare v6 address (fd00::5 -> fd00:).
