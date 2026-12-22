@@ -101,7 +101,10 @@ def attrs_of(lr):
 
 def set_attr(lr, key, value):
     lr["attributes"] = [a for a in lr["attributes"] if a["key"] != key]
-    if value is not None:
+    if isinstance(value, list):  # a real OTLP array; its items are strings, or numbers to plant a non-string element
+        lr["attributes"].append({"key": key, "value": {"arrayValue": {"values": [
+            {"stringValue": v} if isinstance(v, str) else {"intValue": str(v)} for v in value]}}})
+    elif value is not None:
         lr["attributes"].append({"key": key, "value": {"stringValue": value} if isinstance(value, str) else {"intValue": str(value)}})
 
 
@@ -125,6 +128,64 @@ def wrap(resource, scope, lr):
 # Documentation addresses (RFC 5737), unlike any peer the other cases use: searched for in the WHOLE audit row.
 VISITOR_SRC = "198.51.100.77:5555"
 VISITOR_VERIFIED = "203.0.113.99"
+
+
+GROUPS_SAMPLES = pathlib.Path(__file__).resolve().parent / "fixtures" / "agentgateway-0.8.30-groups-samples.txt"
+GROUPS_OTLP = pathlib.Path(__file__).resolve().parent / "fixtures" / "agentgateway-0.8.30-groups-otlp-samples.txt"
+
+
+def groups_samples():
+    """The real lines a gateway 0.8.30 wrote, text and JSON format, as {case-id: (team, groups)} where `groups` is the value of the field itself:
+    the JSON list as a string, with the log format's own quoting undone (text: key="..." with \\" and \\\\; JSON: the string's own escapes).
+    That is what the gateway's OTLP log record carries as the attribute. A line without the field gives groups None."""
+    import re
+    out = {}
+    for line in GROUPS_SAMPLES.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        m = re.match(r"REVIEW-SAMPLE groups, (text|json) log format, case (\w+) ", line)
+        fmt, case = m.group(1), m.group(2)
+        if fmt == "json":
+            rec = json.loads(line[line.index(': {"level"') + 2:])
+            out[f"gjson-{case}"] = (rec.get("team"), rec.get("groups"))
+        else:
+            fields = {k: v for k, v in re.findall(r'(\w[\w.]*)=("(?:[^"\\]|\\.)*"|\S*)', line.split("\t", 2)[2])}
+            def unq(v):
+                return re.sub(r"\\(.)", r"\1", v[1:-1]) if v.startswith('"') else v
+            out[f"gtext-{case}"] = (unq(fields["team"]), unq(fields["groups"]) if "groups" in fields else None)
+    # The same cases as the gateway's OTLP records themselves (attribute = [type, value]): `groups` is a stringValue holding the JSON text and
+    # absent when the token has no groups claim; `team` a stringValue next to it.
+    for line in GROUPS_OTLP.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"REVIEW-SAMPLE groups, OTLP record, case (\w+) .*? groups=(null|\[.*?\]) team=(\[.*\])$", line)
+        if not m:
+            continue
+        grp, team = json.loads(m.group(2)), json.loads(m.group(3))
+        assert team[0] == "stringValue" and (grp is None or grp[0] == "stringValue"), line
+        out[f"gotlp-{m.group(1)}"] = (team[1], grp[1] if grp else None)
+    return out
+
+
+# (id, team, groups, expected user.roles; None = the key is absent): what a `groups` value of each shape must give.
+GROUPS_SYNTHETIC = [
+    ("g-missing-team", "x,y", None, ["x", "y"]),                       # gateway before 0.8.30: the team split, as before
+    ("g-missing-noteam", None, None, None),
+    ("g-empty-team", "x,y", "[]", None),                              # "[]" is NOT missing: no fallback to team
+    ("g-empty-spaced", "x,y", " [ ] ", None),
+    ("g-spaced", "x", '[ "a" , "b" ]', ["a", "b"]),
+    ("g-unicode-escape", "x", '["\\u00e9\\n"]', ["\u00e9\n"]),
+    ("g-comma-kept", "p,q", '["p,q"]', ["p,q"]),                       # one group whose name has a comma stays one entry
+    ("g-empty-string-group", "x", '["", "a"]', ["", "a"]),
+    ("g-escaped-quote-last", "x", '["a\\""]', ['a"']),                  # an escaped quote right before the closing bracket
+    ("g-backslash-last", "x", '["a\\\\"]', ["a\\"]),                  # an escaped backslash right before it
+    ("g-u-escapes", "x", '["\\u0041\\u00e9", "\\u0022"]', ["A\u00e9", '"']),   # JSON allows them, the gateway doesn't write them
+    ("g-slash-escape", "x", '["a\\/b"]', ["a/b"]),
+    # the attribute as a real OTLP array (nobody has shown the gateway sending one): same rule, no parsing
+    ("g-array", "x,y", ["a,b", "c"], ["a,b", "c"]),
+    ("g-array-empty", "x,y", [], None),                               # an empty array is "[]": no roles, no fallback
+    ("g-array-number", "x,y", ["a", 1], ["x", "y"]),                  # a non-string element: not a list of strings, the team split
+]
+GROUPS_BAD = ["not json", '["a",', "[1, 2]", '{"a": 1}', '"str"', '["a",]', '["a"] x', "", "null", '["a", null]', '["a", ["b"]]', '["a\\x"]',
+              "['a']", '["a" "b"]', '["a\tb"]']  # the last holds a raw TAB: not JSON
 
 
 def build_cases(base):
@@ -220,6 +281,19 @@ def build_cases(base):
                                    ("s" * 129, False), ("", False), ("s" * 128, True), ("Ab9._-z", True))):
         lr = add(f"session-{i}", a2a, "projected"); set_attr(lr, "baggage_session", val)
         set_attr(lr, "user_agent", f"facts-test/session-{i}-{'ok' if ok else 'bad'}")
+
+    # user.roles from `groups`: the real samples of a gateway 0.8.30, then the shapes around them.
+    for tid, (team, grp) in groups_samples().items():
+        lr = add(tid, a2a, "projected"); set_attr(lr, "team", team); set_attr(lr, "groups", grp)
+        set_attr(lr, "user_agent", f"facts-test/{tid}")
+    for tid, team, grp, _ in GROUPS_SYNTHETIC:
+        lr = add(tid, a2a, "projected"); set_attr(lr, "team", team); set_attr(lr, "groups", grp)
+        set_attr(lr, "user_agent", f"facts-test/{tid}")
+    for i, grp in enumerate(GROUPS_BAD):
+        lr = add(f"g-bad-{i}", a2a, "projected"); set_attr(lr, "team", "p,q"); set_attr(lr, "groups", grp)
+        set_attr(lr, "user_agent", f"facts-test/g-bad-{i}")
+        if grp == "":
+            lr["attributes"] = [x for x in lr["attributes"] if x["key"] != "groups"] + [{"key": "groups", "value": {"stringValue": ""}}]
 
     return cases
 
@@ -414,7 +488,8 @@ def verify(work, cases, binary, logs):
     nocls = recs(lambda a: a.get("krateo.audit.delegation") and "krateo.audit.actor_class" not in a)
     check(bool(nocls) and all("actor_class" in a.get("krateo.audit.incomplete", "") for a in nocls),
           "actor with no class: actor_class absent and marked incomplete, never the subject's")
-    plain = recs(lambda a: a.get("user.name") == "alice" and "krateo.audit.delegation" not in a)
+    plain = recs(lambda a: a.get("user.name") == "alice" and "krateo.audit.delegation" not in a
+                 and not str(a.get("user_agent.original", "")).startswith(("facts-test/g-", "facts-test/gtext-", "facts-test/gjson-", "facts-test/gotlp-")))  # not the groups cases
     check(bool(plain) and all(a.get("krateo.audit.actor_class") == "human" and a.get("user.roles") for a in plain),
           "plain token: user.name = subject, class human, roles from team")
     den = recs(lambda a: a.get("krateo.audit.outcome") == "denied")
@@ -470,6 +545,26 @@ def verify(work, cases, binary, logs):
     check(ips_of("facts-test/peer-v4") == [["10.0.0.7"]], f"raw_peer_address: the last (only) source_ips entry is the real peer ({ips_of('facts-test/peer-v4')})")
     check(ips_of("facts-test/peer-v6") == [["fd00::7"]], f"raw_peer_address, IPv6: the whole address, not cut at its last colon ({ips_of('facts-test/peer-v6')})")
     check(ips_of("facts-test/peer-empty") == [["10.0.0.9"]], f"an empty raw_peer_address falls back to src.addr ({ips_of('facts-test/peer-empty')})")
+
+    # user.roles: exactly the `groups` list, or the team split when there is no usable one; "[]" writes none.
+    def roles_of(ua):
+        r = recs(lambda a: a.get("user_agent.original") == ua)
+        if len(r) != 1:
+            return "missing-record"
+        v = r[0].get("user.roles")
+        return None if v is None else [x["stringValue"] for x in v["values"]]
+    for tid, (team, grp) in groups_samples().items():
+        want = json.loads(grp) if grp and json.loads(grp) else (None if not team or grp is not None else team.split(","))
+        check(roles_of(f"facts-test/{tid}") == want, f"groups sample {tid}: user.roles == {str(want)[:90]} (got {str(roles_of(f'facts-test/{tid}'))[:90]})")
+    check(roles_of("facts-test/gtext-many200") == [f"team-{i:03d}" for i in range(200)] == roles_of("facts-test/gjson-many200"),
+          "200 groups: user.roles holds all 200 complete, in order, from the text and the JSON format")
+    check(roles_of("facts-test/gtext-comma") == ["a,b", "plain", "krateo:principal:human", "krateo:loa:2"],
+          "a group name with a comma stays one entry (the case the team split cut in two)")
+    for tid, team, grp, want in GROUPS_SYNTHETIC:
+        check(roles_of(f"facts-test/{tid}") == want, f"groups {grp!r}, team {team!r}: user.roles == {want} (got {roles_of(f'facts-test/{tid}')})")
+    for i, grp in enumerate(GROUPS_BAD):
+        check(roles_of(f"facts-test/g-bad-{i}") == ["p", "q"], f"groups {grp!r} is not a list of strings: the team split, the record kept (got {roles_of(f'facts-test/g-bad-{i}')})")
+    check("groups" not in {k for lr in out for k in attrs_of(lr[2])}, "the raw `groups` field is not in any audit record")
     # The whole row (resource, scope, every field of the record, attributes and body), as text, for the addresses that must not be in it.
     rows = {}
     for res, sc, lr in out:

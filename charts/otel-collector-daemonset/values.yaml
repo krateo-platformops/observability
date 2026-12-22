@@ -1163,11 +1163,12 @@ opentelemetry-collector:
       # output key is derived before keep_keys removes the inputs. Each mapping, with the schema's
       # own wording:
       #   user.name            the outermost actor: act.sub on a delegated token, else `user` (sub)
-      #   user.roles           `team` split on ","
-      #                        KNOWN LIMIT: the gateway writes the caller's groups as text joined with commas, and a group's name may
-      #                        itself contain a comma. Such a group appears as two or more entries, one of which can look like a role
-      #                        the caller doesn't have. The access decision isn't affected (it reads the credential's own list), nor are
-      #                        records of other writers. A gateway version with a proper list follows; the collector then reads that.
+      #   user.roles           `groups`, the JSON list the gateway (>= 0.8.30) writes as a string: exactly that list, no splitting;
+      #                        "[]" writes none; `groups` missing or not a list of strings falls back to `team` split on ","
+      #                        KNOWN LIMIT, only for a gateway before 0.8.30 (no `groups` field): it writes the caller's groups as text joined
+      #                        with commas, and a group's name may itself contain a comma. Such a group appears as two or more entries, one
+      #                        of which can look like a role the caller doesn't have. The access decision isn't affected (it reads the
+      #                        credential's own list), nor are records of other writers.
       #   actor_class          `principal`, only one of human|agent|controller|service
       #   on_behalf_of.user.name / delegation   only on a delegated token (act present): the
       #                        subject, and the chain outermost first ending with the subject, each
@@ -1202,7 +1203,19 @@ opentelemetry-collector:
               # --- who
               - 'set(attributes["user.name"], cache["act"]["sub"]) where cache["act"] != nil and cache["act"]["sub"] != nil and cache["act"]["sub"] != ""'
               - 'set(attributes["user.name"], attributes["user"]) where cache["act"] == nil and attributes["user"] != nil and attributes["user"] != ""'
-              - 'set(attributes["user.roles"], Split(attributes["team"], ",")) where attributes["team"] != nil and attributes["team"] != ""'
+              # roles: `groups` (gateway >= 0.8.30) is the caller's groups as a JSON list written as a STRING (a real list of strings, if the gateway ever
+              # sends the attribute as an array, is read the same way: its JSON text goes through the same check). Present and a list of strings only (the
+              # pattern below is the whole JSON grammar of such a list, so ParseJSON cannot fail on it and no element is a number, an object or null):
+              # user.roles is exactly that list, never split at a comma. "[]" writes NO user.roles (the audit schema refuses an empty list) and does NOT
+              # fall back to `team`: an absent user.roles means "no groups, or not known"; whoever needs the difference reads the gateway's own row.
+              # `groups` missing, or present and not such a list: the old `team` split below (the gateway before 0.8.30; its limit is in the comment
+              # above), no marker and no counter. The record is never dropped.
+              - 'set(cache["gjson"], attributes["groups"]) where IsString(attributes["groups"])'
+              - 'set(cache["gjson"], String(attributes["groups"])) where IsList(attributes["groups"])'
+              - 'set(cache["groups_mode"], "list") where cache["gjson"] != nil and IsMatch(cache["gjson"], "^\\s*\\[\\s*(?:\\x22(?:[^\\x22\\x5c\\x00-\\x1f]|\\x5c[\\x22\\x5c/bfnrt]|\\x5cu[0-9a-fA-F]{4})*\\x22(?:\\s*,\\s*\\x22(?:[^\\x22\\x5c\\x00-\\x1f]|\\x5c[\\x22\\x5c/bfnrt]|\\x5cu[0-9a-fA-F]{4})*\\x22)*)?\\s*\\]\\s*$")'
+              - 'set(cache["groups_mode"], "empty") where cache["groups_mode"] == "list" and IsMatch(cache["gjson"], "^\\s*\\[\\s*\\]\\s*$")'
+              - 'set(attributes["user.roles"], ParseJSON(cache["gjson"])) where cache["groups_mode"] == "list"'
+              - 'set(attributes["user.roles"], Split(attributes["team"], ",")) where cache["groups_mode"] == nil and attributes["team"] != nil and attributes["team"] != ""'
               - 'set(attributes["krateo.audit.actor_class"], attributes["principal"]) where attributes["principal"] != nil and IsMatch(attributes["principal"], "^(human|agent|controller|service)$")'
               - 'set(attributes["krateo.audit.on_behalf_of.user.name"], attributes["user"]) where cache["act"] != nil and attributes["user"] != nil and attributes["user"] != ""'
               # delegation: unrolled to plumbing's MaxActorDepth (8); each level only if present.
