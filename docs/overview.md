@@ -113,7 +113,7 @@ Krateo additions rendered by THIS chart's own templates
 
 - **`otel-clickhouse-credentials` Secret** (`clickhouse-user-credentials.yaml` since `0.1.112`; before that
   `otel-credentials-secret.yaml`) — `username`, `password` (generated, kept) and `password_sha256_hex` for the collectors' ClickHouse
-  `otelcollector` user, created in the release namespace; and `clickhouse-app-credentials` and `hyperdx-clickhouse-connections` for HyperDX's `app` login.
+  login, created in the release namespace (`otel_writer`'s since `0.1.115`, the same password as `clickhouse-otel-writer-credentials`; `otelcollector`'s before, and its own Secret `clickhouse-otelcollector-credentials` now); and `clickhouse-app-credentials` and `hyperdx-clickhouse-connections` for HyperDX's `app` login.
 - **ClickHouse user credential Secrets** (`clickhouse-user-credentials.yaml`; `0.1.41` for
   `clickhouse-sse-proxy-credentials` and `clickhouse-snowplow-reader-credentials`, `0.1.42` for the
   rest) — `username`, `password` and `password_sha256_hex` for each chart user: `sse_proxy`,

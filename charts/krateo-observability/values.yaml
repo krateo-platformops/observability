@@ -87,16 +87,20 @@ global:
 # Credentials Secret for the OTel collectors (otel-clickhouse-credentials).
 # Created in THIS release's namespace (krateo-system) — the same namespace the
 # collector pods run in, so no cross-namespace replication is needed.
-# This Secret is also the ClickHouse `otelcollector` user's own (0.1.112, templates/clickhouse-user-credentials.yaml): the
-# server reads that user's password from its key `password`, so it is rendered whenever the chart is, and `enabled` no longer
-# switches it off. Keys username, password and password_sha256_hex.
-# password: EMPTY, the chart generates 32 characters once and keeps them. A value set here is used as it is (a published
-# default, upstream clickstack's or the empty string, is refused). Before 0.1.112 it was upstream's public default,
+# This Secret is the login of the user named by `username`, rendered with that user's own password
+# (templates/clickhouse-user-credentials.yaml), so it is rendered whenever the chart is and `enabled` no longer switches
+# it off. Keys username, password and password_sha256_hex.
+# username: otel_writer (0.1.115; it was otelcollector). otel_writer holds exactly the grants the collectors need, per table, and none
+# on krateo_audit_seal or krateo_audit_worm: a stolen collector login cannot write into the audit evidence. otelcollector (upstream's
+# user, GRANT ... ON default.*) stays for one release with its own Secret, clickhouse-otelcollector-credentials, so a collector pod that
+# has not restarted keeps working; set username back to otelcollector to return to the 0.1.112 login. No other value is accepted.
+# password: EMPTY, the chart generates 32 characters once and keeps them. A value set here is that user's password, used as it is (a
+# published default, upstream clickstack's or the empty string, is refused). Before 0.1.112 it was upstream's public default,
 # otelcollectorpass: an existing Secret that still holds it is replaced by a generated one in the upgrade.
 otelCredentials:
   enabled: true
   secretName: otel-clickhouse-credentials
-  username: otelcollector
+  username: otel_writer
   password: ""
 
 # HyperDX external access. The upstream chart only emits a ClusterIP Service
@@ -1498,7 +1502,7 @@ clickstack:
             - name: CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: otel-clickhouse-credentials
+                  name: clickhouse-otelcollector-credentials
                   key: password
             - name: CLICKHOUSE_USER_BACKUP_SHA256
               valueFrom:
@@ -1921,7 +1925,8 @@ clickstack:
                   "@from_env": CLICKHOUSE_USER_APP_PASSWORD
                 grants:
                   - query: "GRANT SHOW ON *.*, SELECT ON system.*, SELECT ON default.*"
-              # otelcollector (0.1.112): what the three collectors log in as (Secret otel-clickhouse-credentials). Only its password
+              # otelcollector (0.1.112): what the three collectors logged in as until 0.1.115 (its Secret is clickhouse-otelcollector-credentials
+              # now; otel-clickhouse-credentials carries otel_writer's login). Kept for one release for collector pods that have not restarted. Only its password
               # is set here; upstream's profile and grant stay (GRANT SELECT,INSERT,CREATE,SHOW ON default.*, wider than otel_writer's).
               otelcollector:
                 password:

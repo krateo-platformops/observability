@@ -144,7 +144,7 @@ After the upgrade it checks:
        published-passwords
                      ClickHouse (0.1.112, from any release): the users app and otelcollector, upstream's, read their password from the pod's environment
                      ({"@from_env": CLICKHOUSE_USER_APP_PASSWORD} from Secret clickhouse-app-credentials, {"@from_env":
-                     CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD} from Secret otel-clickhouse-credentials, both key password) instead of upstream's published
+                     CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD} from Secret clickhouse-otelcollector-credentials, both key password) instead of upstream's published
                      defaults; the two variables are added; nothing else of either user changes. When the old spec has `default` (0.1.68 and later) it
                      was OPEN and is now exactly the CLOSED form (any network address refused, 127.0.0.1 and ::1 with the generated password); an older
                      release has none: name default-user as well. The new variables roll ClickHouse once. After the upgrade the live checks read the
@@ -1502,7 +1502,7 @@ def _strip_audit_export_users(old, new):
 
 
 PP_APP_ENV, PP_APP_SECRET = "CLICKHOUSE_USER_APP_PASSWORD", "clickhouse-app-credentials"
-PP_OTEL_ENV, PP_OTEL_SECRET = "CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD", "otel-clickhouse-credentials"
+PP_OTEL_ENV, PP_OTEL_SECRET = "CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD", "clickhouse-otelcollector-credentials"  # 0.1.115: it was otel-clickhouse-credentials
 PP_DEFAULT_CLOSED = {"@replace": "replace", "password_sha256_hex": {"@from_env": "CLICKHOUSE_USER_DEFAULT_SHA256"}, "networks": {"ip": ["::1", "127.0.0.1"]},
                      "profile": "default", "quota": "default", "grants": [{"query": "GRANT ALL ON *.*"}]}
 
@@ -1510,7 +1510,7 @@ PP_DEFAULT_CLOSED = {"@replace": "replace", "password_sha256_hex": {"@from_env":
 def _strip_published_passwords(old, new):
     """0.1.112 (from any release). ClickHouse's users app and otelcollector, upstream's, stop carrying a literal password: each `password` becomes
     {"@from_env": <variable>} (CLICKHOUSE_USER_APP_PASSWORD from Secret clickhouse-app-credentials, CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD from Secret
-    otel-clickhouse-credentials, both key `password`), and the two variables join containerTemplate.env; nothing else of either user changes. When
+    clickhouse-otelcollector-credentials, both key `password`), and the two variables join containerTemplate.env; nothing else of either user changes. When
     the old spec has the user `default` it is OPEN and the new one is exactly the CLOSED form (global.clickhouseDefaultUser.closed is true now). The
     new variables roll ClickHouse once. An old release before 0.1.68 has no `default`: name default-user as well."""
     problems = []
@@ -3042,16 +3042,24 @@ def main():
         if "published-passwords" in a.expect_change:
             pub = {k: v for k, v in published_secrets(root / "charts/krateo-observability").items() if k != "HYPERDX_API_KEY"}
             words = sorted(set(pub.values()))
-            app_pw, otel_pw = secret_password(kube, "clickhouse-app-credentials"), secret_password(kube, "otel-clickhouse-credentials")
+            app_pw, otel_pw = secret_password(kube, "clickhouse-app-credentials"), secret_password(kube, "clickhouse-otelcollector-credentials")
             for who, pw in (("app", app_pw), ("otelcollector", otel_pw)):
                 check(bool(pw) and len(pw) == 32 and pw not in words, f"{who}: the Secret holds a generated password, not a published one")
                 check(bool(pw) and login_as(kube, who, pw), f"{who}: logs in with the password in its Secret")
                 bad = [k for k, w in sorted(pub.items()) if login_as(kube, who, w)]
                 check(not bad, f"{who}: every published default is refused" + ("" if not bad else f" (ACCEPTED: {bad})"))
+            # 0.1.115: otelcollector's password lives in clickhouse-otelcollector-credentials now. It is the password the collectors' Secret held
+            # before the upgrade (so a collector pod that has not restarted keeps logging in), unless that was a published default: then replaced.
             if otel_pw_before in words:
-                check(otel_pw != otel_pw_before, "otel-clickhouse-credentials: the published password it held before the upgrade was ROTATED")
+                check(otel_pw != otel_pw_before, "otelcollector: the published password the collectors' Secret held before the upgrade was ROTATED")
             else:
-                check(otel_pw == otel_pw_before, "otel-clickhouse-credentials: a password that was not published is kept")
+                check(otel_pw == otel_pw_before, "otelcollector: the password the collectors' Secret held before the upgrade is ADOPTED by its own Secret (old collector pods keep working)")
+            # The collectors' Secret is otel_writer's login now: same password as that user's Secret, and the server accepts it.
+            col_user = base64.b64decode((json.loads(kube.kn("get", "secret", "otel-clickhouse-credentials", "-o", "json").stdout).get("data") or {}).get("username", "")).decode()
+            col_pw, ow_pw = secret_password(kube, "otel-clickhouse-credentials"), secret_password(kube, "clickhouse-otel-writer-credentials")
+            check(col_user == "otel_writer" and bool(col_pw) and col_pw == ow_pw and col_pw not in words,
+                  f"otel-clickhouse-credentials is otel_writer's login: username {col_user}, the password of Secret clickhouse-otel-writer-credentials, not a published one")
+            check(bool(col_pw) and login_as(kube, "otel_writer", col_pw), "otel_writer: logs in with the password in Secret otel-clickhouse-credentials (the collectors' login)")
             r = kube.kn("exec", CH_POD, "-c", "clickhouse-server", "--", "sh", "-c",
                         'clickhouse-client --user default --password "$0" -q "SELECT 1"', "", check_=False)
             check(r.returncode != 0, "default: the empty password is refused (CLOSED)")

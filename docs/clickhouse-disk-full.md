@@ -25,7 +25,7 @@ for you to discover during the incident.
 
 ## Read this first: the prerequisite you probably do not have
 
-The shipped `otel-clickhouse-credentials` principal is **`otelcollector`**, and its grants are:
+**From krateo-observability `0.1.115` the shipped `otel-clickhouse-credentials` principal is `otel_writer`**, which holds per-table grants on the `otel_*` tables and `krateo_audit` and reads no `system.*` table: what this section says about `otelcollector` holds for it a fortiori (`SELECT` on `otel_logs` is granted, so the `otel_logs` query below runs; `system.disks` and `system.parts` are refused). `otelcollector` stays for one release for collector pods that have not restarted. Up to `0.1.112` the principal was **`otelcollector`**, and its grants are:
 
 ```
 GRANT SHOW, SELECT, INSERT, CREATE DATABASE, CREATE TABLE, CREATE VIEW, CREATE DICTIONARY

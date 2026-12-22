@@ -233,7 +233,7 @@ DEFAULT_PW = ("CLICKHOUSE_USER_DEFAULT_SHA256", "clickhouse-default-password")
 # app and otelcollector (0.1.112) are upstream's users. Their `password` is a reference to the plain password in the Secret's key
 # `password` (not a hash): user -> (variable, Secret). Every other user's variable carries the hash.
 PLAIN = {"app": ("CLICKHOUSE_USER_APP_PASSWORD", "clickhouse-app-credentials"),
-         "otelcollector": ("CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD", "otel-clickhouse-credentials")}
+         "otelcollector": ("CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD", "clickhouse-otelcollector-credentials")}
 
 
 def all_passwords():
@@ -595,6 +595,20 @@ def check_guard(root):
     on = next(d for d in ok if d["kind"] == "Secret" and d["metadata"]["name"] == "otel-clickhouse-credentials")["data"]
     check(base64.b64decode(on["password"]).decode() == "p" * 20 and base64.b64decode(on["password_sha256_hex"]).decode() == hashlib.sha256(b"p" * 20).hexdigest(),
           "otelCredentials.password, when set, is the password in Secret otel-clickhouse-credentials (honoured)")
+    # 0.1.115: the collectors' Secret is otel_writer's login (the default), the same password as that user's own Secret; otelcollector keeps
+    # a Secret of its own; otelCredentials.username returns to otelcollector; any other name fails the render.
+    rend0 = render(root)
+    sec = lambda docs, n: {k: base64.b64decode(v).decode() for k, v in next(d for d in docs if d["kind"] == "Secret" and d["metadata"]["name"] == n)["data"].items()}
+    col, ow, oc = sec(rend0, "otel-clickhouse-credentials"), sec(rend0, "clickhouse-otel-writer-credentials"), sec(rend0, "clickhouse-otelcollector-credentials")
+    check(col["username"] == "otel_writer" and col["password"] == ow["password"] and col["password_sha256_hex"] == ow["password_sha256_hex"] == hashlib.sha256(ow["password"].encode()).hexdigest(),
+          "Secret otel-clickhouse-credentials carries otel_writer's login: the same password as clickhouse-otel-writer-credentials (and its hash)")
+    check(oc["username"] == "otelcollector" and oc["password"] != col["password"] and len(oc["password"]) == 32,
+          "otelcollector keeps a Secret of its own, clickhouse-otelcollector-credentials, with another generated password")
+    back = sec(render(root, "--set", "otelCredentials.username=otelcollector"), "otel-clickhouse-credentials")
+    check(back["username"] == "otelcollector", "otelCredentials.username=otelcollector is the way back: the collectors' Secret carries otelcollector's login")
+    overlay({"otelCredentials": {"username": "analyst"}}, "otelCredentials.username", "an otelCredentials.username that is not otel_writer or otelcollector fails the render")
+    pw = sec(render(root, "--set", "otelCredentials.password=" + "q" * 20), "clickhouse-otel-writer-credentials")["password"]
+    check(pw == "q" * 20, "otelCredentials.password, when set, is otel_writer's password (the login the collectors use)")
 
 
 # --- step 2: ClickHouse ---------------------------------------------------------------------------

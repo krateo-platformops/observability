@@ -740,7 +740,14 @@ type: application
 # counters (sre-gateway-config-rejected-metric, sre-gateway-config-skipped-metric, a rise over 1d), with two Metrics (agentgateway-xds-rejects, agentgateway-xds-warnings), which
 # need otel-collector-daemonset >= 0.1.58 (without it they sit at OK with no data, not firing). agentgateway_xds_warnings_total is measured on the controller; the rejects one is from the source only, so sre-gateway-config-rejected-metric is OFF by default (defaultAlerts.gates.gatewayRejectsMetric, a new gate: `gate: gates.<name>` on an entry). defaultAlerts.alerts gains four entries
 # (a values file that sets `alerts` wholesale does not get them) and defaultMetrics two. No value renamed or removed.
-version: 0.1.114
+# 0.1.115: THE COLLECTORS LOG IN AS otel_writer. Secret otel-clickhouse-credentials (otelCredentials.secretName) now carries otel_writer's login: username otel_writer, the SAME password as
+# clickhouse-otel-writer-credentials, written in the same render (otelCredentials.username default otel_writer; it was otelcollector). otel_writer holds per-table grants and none on krateo_audit_seal
+# or krateo_audit_worm, so a stolen collector login cannot write into the audit evidence; upstream's otelcollector holds INSERT on default.*. The user otelcollector stays ONE release, with its own
+# Secret clickhouse-otelcollector-credentials (the env variable CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD reads it: ClickHouse restarts once) whose password is adopted from the collectors' Secret
+# at the upgrade, unless that held a published default (then generated), so a collector pod that has not restarted keeps working. otelCredentials.password, when set, is now otel_writer's password.
+# Way back: otelCredentials.username=otelcollector (no other value is accepted). The collectors restart BY THEMSELVES to take the new login: their pods carry a fingerprint of the Secret's uid and password (otel-collector-daemonset 0.1.57, otel-collector-deployment 0.3.33, otel-collector-tailsampling 0.1.26), which changes with this Secret's password, so the next reconcile of each collector chart rolls its pods; with older collector charts they must be restarted by hand. expect-change class published-passwords (0.1.112) covers the
+# env Secret name; tests/collector-login-docker.py proves the three collector charts' real collectors write with this login, into otel_traces_trace_id_ts and the audit WORM table.
+version: 0.1.115
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack
