@@ -215,6 +215,16 @@ defaultMetrics:
     type: sum
     collectedBy: prometheusreceiver
     description: Configurations an agentgateway proxy refused (ADS ACK ERROR), cumulative.
+  # The percent of a PersistentVolumeClaim that is not available to the workload (0.1.115), made on the node by
+  # otel-collector-daemonset >= 0.1.60 from kubeletstats' k8s.volume.capacity and k8s.volume.available: one series per claim,
+  # resource attributes k8s.namespace.name and k8s.persistentvolumeclaim.name (the claim's name on the HOST: a tenant's claim
+  # shows under the host's names). It includes the blocks the file system reserves, so it reads a little above `df`.
+  - name: volume-used-percent
+    metricName: k8s.volume.used_percent
+    type: gauge
+    unit: "%"
+    collectedBy: kubeletstatsreceiver
+    description: Percent of a PersistentVolumeClaim's capacity that is not available to the workload, per claim. Made by otel-collector-daemonset 0.1.60 or later on the node, from the kubelet's capacity and available bytes.
   - name: k8s-container-ready
     metricName: k8s.container.ready
     type: gauge
@@ -522,6 +532,46 @@ defaultAlerts:
       thresholdType: above
       interval: 15m
       description: A Job or CronJob failed, so the work it runs did not happen.
+    # A VOLUME THAT FILLS UP (0.1.115). Per claim: the percent not available to the workload (metric volume-used-percent;
+    # otel-collector-daemonset >= 0.1.60 makes it on the node), one series per namespace and claim (groupBy), so the
+    # alert names the claim. Every claim the kubelet reports is covered, not only ClickHouse's (sre-clickhouse-disk-headroom
+    # stays: it reads ClickHouse's own free bytes and needs no kubelet). The aggregation is min over the 15-minute window:
+    # a short peak (a compaction, a restore that is copying) does not fire it, only a window whose LOWEST reading is over
+    # the threshold does. The thresholds are these two entries' `threshold`: change them through defaultAlerts.disabled and
+    # extraAlerts (docs/alerts.md, "Customising the alert set"). A window with no points does not fire (an `above` rule).
+    # A tenant's claims are on the main platform under the host's names, so these alerts see them too; the alert text names
+    # only the namespace and the claim.
+    - name: sre-volume-filling
+      # a volume is filling and is not yet full; growing it now is a planned change instead of an outage.
+      severity: High
+      tier: core
+      displayName: A volume is 80 percent full or more
+      metricRef: volume-used-percent
+      aggregation: min
+      groupBy:
+        - k8s.namespace.name
+        - k8s.persistentvolumeclaim.name
+      consecutiveWindows: 2
+      threshold: 80
+      thresholdType: above
+      interval: 15m
+      description: "A volume claim has been at least 80 percent full for the last 30 minutes (the lowest reading of each of two 15-minute windows; the figure is the share not available to the workload, so a little above df). The group names the namespace and the claim. Grow it before it fills."
+      runbook: "1. The group names the namespace (k8s.namespace.name) and the claim (k8s.persistentvolumeclaim.name). See what uses it: kubectl describe pvc CLAIM -n NAMESPACE (Used By, storage class, capacity). 2. Find out what grows before you grow the claim: a runaway writer fills any size. 3. Grow it. A claim an operator owns is changed in the operator's object, never in the claim (the operator reverts it): CloudNativePG, spec.storage.size of the Cluster; ClickHouse (Altinity), the storage request of the volume claim template in the ClickHouseInstallation (on this platform through the Installer CR, componentValues krateo-observability clickstack.clickhouse.cluster.spec.dataVolumeClaimSpec.resources.requests.storage); MongoDB, the storage request of the MongoDB resource (clickstack.mongodb.spec). Any other claim: raise spec.resources.requests.storage of the claim. 4. Expansion is one-way and needs a storage class with allowVolumeExpansion true (kubectl get storageclass); the file system may resize only when the pod restarts (FileSystemResizePending). 5. If the storage class does not allow expansion: create a larger claim, stop the writer, copy the data, point the workload at the new claim; for a database, restore a new instance from its backup instead. Never delete rows from the audit tables (krateo_audit, krateo_audit_seal, krateo_audit_worm) to make room."
+    - name: sre-volume-almost-full
+      # a volume is about to fill; writes fail soon after.
+      severity: Critical
+      tier: core
+      displayName: A volume is 90 percent full or more
+      metricRef: volume-used-percent
+      aggregation: min
+      groupBy:
+        - k8s.namespace.name
+        - k8s.persistentvolumeclaim.name
+      threshold: 90
+      thresholdType: above
+      interval: 15m
+      description: "A volume claim has been at least 90 percent full for a whole 15-minute window (the lowest reading in it; the figure is the share not available to the workload, so a little above df). The group names the namespace and the claim. Writes fail when it fills."
+      runbook: "1. The group names the namespace (k8s.namespace.name) and the claim (k8s.persistentvolumeclaim.name). Act now: kubectl describe pvc CLAIM -n NAMESPACE. 2. Make room or grow the claim: a claim an operator owns is changed in the operator's object, never in the claim (CloudNativePG, spec.storage.size of the Cluster; ClickHouse, the storage request of the ClickHouseInstallation's volume claim template, on this platform componentValues krateo-observability clickstack.clickhouse.cluster.spec.dataVolumeClaimSpec.resources.requests.storage in the Installer CR; MongoDB, the storage request of the MongoDB resource, clickstack.mongodb.spec); any other claim, spec.resources.requests.storage of the claim. 3. Expansion needs a storage class with allowVolumeExpansion true and may wait for a pod restart (FileSystemResizePending); if the class refuses it, create a larger claim, stop the writer, copy the data and switch, or restore a new instance from backup. 4. Find what grows, or the claim fills again. Never delete rows from the audit tables (krateo_audit, krateo_audit_seal, krateo_audit_worm)."
     - name: sre-volume-attach-failure
       # a pod waits on a volume; below High because the same pod shows up as unschedulable or not ready when it matters.
       severity: Medium
@@ -926,9 +976,14 @@ defaultAlerts:
     # "connection":"agentgateway~<ip>~<pod>.<ns>~...","message":[{"key":"policy/backend/<ns>/<name>:...",
     # "warn":"...; skipping"}]}. The policy keeps its Accepted/Attached status, so nothing else shows that a guard
     # is missing; the line names it (`key`). "ADS: ACK ERROR" is the proxy refusing a whole configuration.
-    # THE LINE IS WRITTEN ONCE and is not repeated, so a quiet log is not a repair. The longest window an Alert
-    # takes is 1d, so both read 1d: the Alert returns to OK a day after the line, whether or not the gateway was
-    # fixed. What outlives that is the INCIDENT a log alert opens (it stays open until a person or a fix closes
+    # THE LINE IS WRITTEN ONCE and is not repeated, so a quiet log is not a repair. HyperDX evaluates an alert once
+    # per FULL interval, aligned to the clock (packages/api/src/tasks/checkAlerts, shouldSkipAlertCheck), so an
+    # interval of 1d is looked at once a day, at midnight UTC, and a line written just after is seen up to a day
+    # late (0.1.115: it was so until then). Both now run every 15m, and the where holds a look-back gate: a
+    # subquery counts the matching lines of the last 86400 seconds, and the alert counts every log row of the
+    # window while that count is above 0, so one line keeps the Alert firing for a day, then it returns to OK,
+    # whether or not the gateway was fixed (the shape krateo-store-backup's stale alert uses, there inverted).
+    # What outlives that is the INCIDENT a log alert opens (it stays open until a person or a fix closes
     # it, and keeps covering the Alert's later firings for config.incidentCoverWindow, 24h), and the incident
     # names the policy. The where is the exact msg, not a text match: HyperDX's own query text, echoed into
     # another service's log, never equals it.
@@ -939,25 +994,25 @@ defaultAlerts:
       tier: core
       signal: containerLogs
       displayName: Gateway refused a configuration (ADS ACK ERROR)
-      where: 'ResourceAttributes[''telemetry.source''] = '''' AND JSONExtractString(Body, ''msg'') = ''ADS: ACK ERROR'''
+      where: '(SELECT count() FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND (hasAllTokens(lower(Body), [''ads'', ''ack'', ''error''])) AND JSONExtractString(Body, ''msg'') = ''ADS: ACK ERROR'' AND Timestamp >= now() - INTERVAL 86400 SECOND) > 0'
       threshold: 1
       thresholdType: above
-      interval: 1d
-      description: An agentgateway proxy refused the configuration the controller sent it (ADS ACK ERROR). It keeps the one it had, so the change is not in force. The log line is written once.
-      runbook: "Open the matched row: its message names the policy or route (key) and why it was refused. When message is plain text and not a list, the controller did not say which object: read the Gateway's Warning events (AgentGatewayNackError) and the controller log around the row. Fix that object; the line is not repeated, so this Alert returns to OK after a day whether or not it is fixed. The incident it opens is what stays until the object is repaired."
+      interval: 15m
+      description: The query in this alert's where only checks that the line was written in the last day, so the rows shown with it are not the cause; the evidence is the query in the runbook. An agentgateway proxy refused the configuration the controller sent it (ADS ACK ERROR). It keeps the one it had, so the change is not in force. The log line is written once.
+      runbook: "The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); this query is: SELECT Timestamp, Body FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND (hasAllTokens(lower(Body), ['ads', 'ack', 'error'])) AND JSONExtractString(Body, 'msg') = 'ADS: ACK ERROR' AND Timestamp >= now() - INTERVAL 1 DAY ORDER BY Timestamp DESC LIMIT 20 . Its message names the policy or route (key) and why it was refused. When message is plain text and not a list, the controller did not say which object: read the Gateway's Warning events (AgentGatewayNackError) and the controller log around the row. Fix that object; the line is not repeated, so this Alert returns to OK after a day whether or not it is fixed. The incident it opens is what stays until the object is repaired."
     - name: sre-gateway-config-skipped
       # a policy shows Accepted but the proxy skips part of it, so a protection the policy promises is missing.
       severity: Medium
       tier: core
       signal: containerLogs
       displayName: Gateway skipped part of a configuration (ADS CONFIG WARNING)
-      where: 'ResourceAttributes[''telemetry.source''] = '''' AND JSONExtractString(Body, ''msg'') = ''ADS: CONFIG WARNING'''
+      where: '(SELECT count() FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND (hasAllTokens(lower(Body), [''ads'', ''config'', ''warning''])) AND JSONExtractString(Body, ''msg'') = ''ADS: CONFIG WARNING'' AND Timestamp >= now() - INTERVAL 86400 SECOND) > 0'
       threshold: 1
       thresholdType: above
-      interval: 1d
-      description: The agentgateway controller left part of a configuration out (ADS CONFIG WARNING). The policy still shows Accepted and Attached, so the protection it describes may be missing. The log line is written once.
-      runbook: "Open the matched row: message[].key names the policy (policy/backend/<namespace>/<name>) and warn says what was skipped. Fix that policy; the line is not repeated, so this Alert returns to OK after a day whether or not it is fixed. The incident it opens is what stays until the policy is repaired."
-    # The same two events from the controller's own counters (agentgateway-xds-rejects / -warnings, a rise over 1d). A
+      interval: 15m
+      description: The query in this alert's where only checks that the line was written in the last day, so the rows shown with it are not the cause; the evidence is the query in the runbook. The agentgateway controller left part of a configuration out (ADS CONFIG WARNING). The policy still shows Accepted and Attached, so the protection it describes may be missing. The log line is written once.
+      runbook: "The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); this query is: SELECT Timestamp, Body FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND (hasAllTokens(lower(Body), ['ads', 'config', 'warning'])) AND JSONExtractString(Body, 'msg') = 'ADS: CONFIG WARNING' AND Timestamp >= now() - INTERVAL 1 DAY ORDER BY Timestamp DESC LIMIT 20 . In the row, message[].key names the policy (policy/backend/<namespace>/<name>) and warn says what was skipped. Fix that policy; the line is not repeated, so this Alert returns to OK after a day whether or not it is fixed. The incident it opens is what stays until the policy is repaired."
+    # The same two events from the controller's own counters (agentgateway-xds-rejects / -warnings, a rise over 15 minutes). A
     # metric alert opens no incident, so these are the notification, and the two log alerts above are the incident; the
     # metric still counts when the log pipeline is down, and the log line names the policy where the counter does not.
     - name: sre-gateway-config-rejected-metric
@@ -972,9 +1027,9 @@ defaultAlerts:
         service.name: agentgateway
       threshold: 1
       thresholdType: above
-      interval: 1d
-      description: "The agentgateway controller's count of refused configurations rose in the last day. The proxy keeps the configuration it had. The log alert sre-gateway-config-rejected has the row that names the policy."
-      runbook: "Find the refused object from the log row of sre-gateway-config-rejected (message key), or the Warning event AgentGatewayNackError on the Gateway. Fix it. This Alert returns to OK a day after the rise whether or not it is fixed."
+      interval: 15m
+      description: "The agentgateway controller's count of refused configurations rose in the last 15 minutes. The proxy keeps the configuration it had. The log alert sre-gateway-config-rejected has the row that names the policy."
+      runbook: "Find the refused object with the query in the runbook of sre-gateway-config-rejected (message key), or the Warning event AgentGatewayNackError on the Gateway. Fix it. This Alert returns to OK 15 minutes after the rise whether or not it is fixed; the log alert holds the state for a day."
     - name: sre-gateway-config-skipped-metric
       # the same skip as sre-gateway-config-skipped, from the controller's counter.
       severity: Medium
@@ -986,9 +1041,41 @@ defaultAlerts:
         service.name: agentgateway
       threshold: 1
       thresholdType: above
-      interval: 1d
-      description: "The agentgateway controller's count of configuration warnings rose in the last day: it left part of a configuration out while the policy still shows Accepted. The log alert sre-gateway-config-skipped has the row that names the policy."
-      runbook: "Find the policy from the log row of sre-gateway-config-skipped (message key), or the Warning event AgentGatewayConfigWarning on the Gateway. Fix it. This Alert returns to OK a day after the rise whether or not it is fixed."
+      interval: 15m
+      description: "The agentgateway controller's count of configuration warnings rose in the last 15 minutes: it left part of a configuration out while the policy still shows Accepted. The log alert sre-gateway-config-skipped has the row that names the policy."
+      runbook: "Find the policy with the query in the runbook of sre-gateway-config-skipped (message key), or the Warning event AgentGatewayConfigWarning on the Gateway. Fix it. This Alert returns to OK 15 minutes after the rise whether or not it is fixed; the log alert holds the state for a day."
+    # The collectors' own statistics (otel-collector-daemonset 0.1.60 and the collector charts that carry config.selfTelemetry). Their
+    # counters are CUMULATIVE since the collector started, so "max >= 1" alone would stay red until that collector restarts and hide the
+    # next loss. These are LOG alerts with a look-back gate (the shape the gateway log alerts and krateo-store-backup's stale alert use): the
+    # where is ONE scalar subquery, true while some series ROSE in the last 24 h, and the alert counts the window's log rows while it holds.
+    # A series is (pod, reason, exporter, receiver, StartTimeUnix: a restart is a new series); it rose when its largest value in the last 24 h
+    # is larger than its largest value before that (0 when it did not exist), looking back 48 h. So the alert is red for 24 h after the LAST
+    # loss and then off, a second loss turns it red again, a loss during an outage shows after recovery (the counter still holds it), and,
+    # being a log alert, it opens an Incident (a metric alert does not). The rows HyperDX shows are not the cause; the runbook's query is.
+    # The subquery reads otel_metrics_sum with the table name unqualified, and filters by MetricName and TimeUnix first. The `hyperdx` user
+    # has SELECT on it (clickhouse users, below). It cannot fire while no log row arrives in the window (collection down).
+    - name: sre-collector-audit-records-lost
+      severity: Critical
+      tier: core
+      signal: containerLogs
+      displayName: Audit records were lost
+      where: '(SELECT count() FROM (SELECT 1 FROM otel_metrics_sum WHERE MetricName = ''krateo_collector_audit_records_lost'' AND TimeUnix > now() - INTERVAL 172800 SECOND GROUP BY ResourceAttributes[''k8s.pod.name''], Attributes[''reason''], Attributes[''exporter''], Attributes[''receiver''], StartTimeUnix HAVING maxIf(Value, TimeUnix > now() - INTERVAL 86400 SECOND) > maxIf(Value, TimeUnix <= now() - INTERVAL 86400 SECOND))) > 0'
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The query in this alert's where only checks that an audit exporter's lost-records counter rose in the last 24 hours, so the rows shown with it are not the cause; the evidence is the query in the runbook. An audit exporter of one of our collectors failed to send or could not queue audit records (or an audit-only receiver refused them): they are gone. Red for 24 hours after the last loss."
+      runbook: "The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); this query is: SELECT ResourceAttributes['k8s.pod.name'] AS pod, Attributes['reason'] AS reason, Attributes['exporter'] AS exporter, Attributes['receiver'] AS receiver, StartTimeUnix AS counter_started, maxIf(Value, TimeUnix <= now() - INTERVAL 86400 SECOND) AS before, max(Value) AS now_value, now_value - before AS lost, maxIf(TimeUnix, Value <= before) AS last_reading_at_old_value, minIf(TimeUnix, Value > before) AS first_reading_at_new_value FROM otel_metrics_sum WHERE MetricName = 'krateo_collector_audit_records_lost' AND TimeUnix > now() - INTERVAL 172800 SECOND GROUP BY pod, reason, exporter, receiver, counter_started HAVING now_value > before ORDER BY lost DESC. The loss happened between last_reading_at_old_value and first_reading_at_new_value (the counter is read every minute, so the span is the width of that gap, or of an outage); `lost` is the number of audit records missing, a lower bound (records dropped just before a collector restarted during a ClickHouse outage are in no counter). Put the count and that span in the audit documents: the records are gone: compare that span with the programs' own counts (their log lines recordsLost / recordsDropped, see sre-audit-export-failing) and with their own logs. The sealed audit table cannot show them: it seals only what arrived, and its check stays ok. Reason: send_failed = ClickHouse was unreachable longer than the retry window (5 minutes); enqueue_failed = the exporter's queue was full; refused = an audit-only receiver refused the sender. Then: read the pod's log around last_reading_at_old_value (kubectl logs --previous if it restarted), check ClickHouse (sre-telemetry-pipeline-stalled, pod Ready, disk). The loss is not recoverable: record it in the incident log."
+    - name: sre-collector-losing-data
+      severity: High
+      tier: core
+      signal: containerLogs
+      displayName: A collector is losing data
+      where: '(SELECT count() FROM (SELECT 1 FROM otel_metrics_sum WHERE MetricName = ''krateo_collector_records_lost'' AND TimeUnix > now() - INTERVAL 172800 SECOND GROUP BY ResourceAttributes[''k8s.pod.name''], Attributes[''reason''], Attributes[''exporter''], Attributes[''receiver''], StartTimeUnix HAVING maxIf(Value, TimeUnix > now() - INTERVAL 86400 SECOND) > maxIf(Value, TimeUnix <= now() - INTERVAL 86400 SECOND))) > 0'
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The query in this alert's where only checks that a collector's lost-records counter rose in the last 24 hours, so the rows shown with it are not the cause; the evidence is the query in the runbook. A collector failed to send or could not queue records, spans or metric points, or its receivers refused them. Refusals are retried by most senders, so a refused row is a warning more than a loss."
+      runbook: "The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); this query is: SELECT ResourceAttributes['k8s.pod.name'] AS pod, Attributes['reason'] AS reason, Attributes['exporter'] AS exporter, Attributes['receiver'] AS receiver, StartTimeUnix AS counter_started, maxIf(Value, TimeUnix <= now() - INTERVAL 86400 SECOND) AS before, max(Value) AS now_value, now_value - before AS lost, maxIf(TimeUnix, Value <= before) AS last_reading_at_old_value, minIf(TimeUnix, Value > before) AS first_reading_at_new_value FROM otel_metrics_sum WHERE MetricName = 'krateo_collector_records_lost' AND TimeUnix > now() - INTERVAL 172800 SECOND GROUP BY pod, reason, exporter, receiver, counter_started HAVING now_value > before ORDER BY lost DESC. The exporter or receiver says where: send_failed or enqueue_failed on clickhouse* = ClickHouse unreachable or too slow; on otlp_grpc/export* = the export copy, not the primary write; refused on otlp = the memory limiter is shedding load (raise the collector's memory or reduce senders). Read the pod's log; otelcol_exporter_queue_size against otelcol_exporter_queue_capacity shows how close the queue is."
     # The redaction detector for installer#394. The collectors DO sweep JWTs out of log bodies
     # AND log attributes (transform/log_statements: replace_pattern on body.string, because a map
     # body ignores replace_pattern on body, and replace_all_patterns on attributes) — but that
@@ -1054,6 +1141,30 @@ defaultAlerts:
       thresholdType: above
       interval: 15m
       description: A credential header reached the traces, so the redaction failed; treat the credential as leaked and rotate it.
+    # A portal widget that kept sending requests and was stopped. The portal stops a request loop (a widget whose
+    # response changes its own request, again and again) and reports ONE span: name krateo.widget.read.loop, service
+    # krateo-frontend, status ERROR, no HTTP status (snowplow#1913). Attributes: krateo.widget.resource, .namespace
+    # and .name (all three or none: missing when snowplow does not know the widget), http.route (always),
+    # krateo.read_loop.params (a list of up to 8 parameter NAMES, never values) and krateo.read_loop.changes (an
+    # integer from 1 to 25). The span is excluded from the SLO span metrics (otel-collector-daemonset 0.1.60,
+    # filter/slo-spans: a guard that did its job is not a failed call), so this alert is where the loop is seen;
+    # it reads otel_traces, which keeps the span because status ERROR is kept by the tail sampler (policy
+    # error-status, tests/tailsampling-docker.py). A plain count: no groupBy, because the number of widgets and
+    # routes is not bounded and the runbook's query groups them. The params are not a label or a metric either.
+    # SILENT until the portal and snowplow that write the span are installed; and until the collector is 0.1.60 the
+    # SLO metrics count it as an error.
+    - name: sre-widget-request-loop
+      # a widget keeps sending requests and the portal had to stop it, so its data is stale and a defect loops.
+      severity: Medium
+      tier: core
+      displayName: A portal widget kept sending requests and was stopped
+      source: traces
+      where: "ServiceName = 'krateo-frontend' AND SpanName = 'krateo.widget.read.loop'"
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The portal stopped a widget's request loop: the same widget kept sending requests that changed their own parameters, and the portal cut it off after up to 25 changes. The widget shows stale data until it is fixed."
+      runbook: "1. Find which widget and route: SELECT SpanAttributes['http.route'] AS route, if(SpanAttributes['krateo.widget.resource'] = '', 'not known', SpanAttributes['krateo.widget.resource']) AS resource, if(SpanAttributes['krateo.widget.namespace'] = '', 'not known', SpanAttributes['krateo.widget.namespace']) AS namespace, if(SpanAttributes['krateo.widget.name'] = '', 'not known', SpanAttributes['krateo.widget.name']) AS name, count() AS stops, max(toUInt32OrZero(SpanAttributes['krateo.read_loop.changes'])) AS changes, min(Timestamp) AS first, max(Timestamp) AS last FROM otel_traces WHERE ServiceName = 'krateo-frontend' AND SpanName = 'krateo.widget.read.loop' AND Timestamp >= now() - INTERVAL 1 DAY GROUP BY route, resource, namespace, name ORDER BY stops DESC LIMIT 20 . resource, namespace and name are the widget (all three or none: 'not known' means the portal did not know which widget sent the requests), route is the API route it kept asking for, stops is how many times the portal stopped the loop, and changes is the most parameter changes seen in one loop (1 to 25). The attribute krateo.read_loop.params, a list of up to 8 parameter NAMES (never values), says which parameters kept changing. 2. Who owns the widget: kubectl get <resource> <name> -n <namespace> -o yaml, and read its owner references and the labels of its composition. A widget whose parameters change on every response, or whose response feeds back into its own request, is a defect of the widget's definition, not of the platform. 3. Until it is fixed the portal stops the loop each time, so users see the widget without fresh data and the API is not flooded; the stop is not counted in the portal's SLOs. Until snowplow and the portal that writes this span (krateo.widget.read.loop) are installed, this alert stays silent."
     # An incident whose check script stopped giving a verdict. incident-provider (>= 0.8.0) gives up
     # after the no-verdict bound and logs reason=ChecksUnknown once, in the JSON body (filelog leaves
     # its fields in Body, not LogAttributes). From then on nothing moves the incident except a person:
@@ -1075,6 +1186,57 @@ defaultAlerts:
       thresholdType: above
       interval: 15m
       description: An incident's check script stopped giving a verdict, so the incident can't move on by itself; open it and apply, close or re-analyse it.
+    # AN ALERT NOBODY EVALUATES (0.1.115). alert-provider refuses an Alert whose spec cannot work (a threshold that is true
+    # for every window, a metricRef that names no Metric, an aggregation the metric cannot take) and leaves it Invalid: it is
+    # not pushed to HyperDX, so it can never fire, and everything looks as if the thing it watches is healthy. sre-snowplow-
+    # credential-refused was such an Alert from its start (threshold 0, above). alert-provider writes ONE log line when it
+    # refuses ("[reconciler] Alert NAME refused: WHY", alert.go) and does not repeat it while the same refusal stands, so
+    # the alert holds a look-back gate (the shape the gateway log alerts use): the subquery counts such lines of the last
+    # 86400 seconds, and one line keeps the Alert firing for a day. After that it returns to OK although the Alert may be
+    # refused still (kubectl get alerts shows Invalid). NOT SEEN: an Alert stuck Pending, or one whose push to HyperDX fails
+    # (those write conditions and other lines, not this one). The name is matched as anything but a colon (and the brackets as character classes, so no backslash has to survive YAML, Helm and ClickHouse), so alert-provider's
+    # "spec push failed" line, whose error text can say "refused: ", does not count. tests/alert-refused-docker.py runs the where over the line
+    # as alert-provider's code writes it (the format string is read from its source at a pinned commit).
+    - name: sre-alert-refused
+      # an Alert object exists but nobody evaluates it: what it watches is unwatched, and looks healthy.
+      severity: Medium
+      tier: core
+      signal: containerLogs
+      displayName: An Alert is refused and not evaluated
+      where: '(SELECT count() FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND (hasAllTokens(lower(Body), [''reconciler'', ''alert'', ''refused''])) AND match(JSONExtractString(Body, ''msg''), ''^[[]reconciler[]] Alert [^:]+ refused: '') AND Timestamp >= now() - INTERVAL 86400 SECOND) > 0'
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The query in this alert's where only checks that the line was written in the last day, so the rows shown with it are not the cause; the evidence is the query in the runbook. An Alert object exists but nobody evaluates it: alert-provider refused its spec (the log line names the Alert and why) and did not push it to HyperDX, so it can never fire. The line is written once; this alert holds for a day after it."
+      runbook: "1. Find the refused Alert: kubectl get alerts.observability.krateo.io -A -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,PHASE:.status.phase,ERROR:.status.error, and read the ones in phase Invalid. The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); this query finds the line, and its msg names the Alert and why: SELECT Timestamp, Body FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND (hasAllTokens(lower(Body), ['reconciler', 'alert', 'refused'])) AND match(JSONExtractString(Body, 'msg'), '^[[]reconciler[]] Alert [^:]+ refused: ') AND Timestamp >= now() - INTERVAL 1 DAY ORDER BY Timestamp DESC LIMIT 20 . 2. The error says what is wrong with the spec (a threshold that is true for every window, an unknown metricRef, an aggregation the metric cannot take). Fix the spec; an Alert left in the chart's defaults is fixed in values and released. 3. The alert returns to OK a day after the line whether or not the Alert was fixed, so check the phase, not this alert. Not covered: an Alert stuck Pending, or whose push to HyperDX fails."
+    # A program's audit records stop reaching the OTLP endpoint and nothing else says so (a whole program's records were
+    # missing for days). core-provider writes, from 2.13.185 (core-provider#998), the same in itself and in every composition
+    # controller: ERROR "audit records are not reaching the OTLP endpoint" (fields endpoint, error, since) when it starts and at most once an
+    # hour while it lasts; INFO "audit records reach the OTLP endpoint again" (endpoint, since, failedExports) when it ends.
+    # RULE: fires while a failure line of the last 2 hours is NEWER than the latest recovery line OF THE SAME SERVICE
+    # (maxIf per ServiceName and namespace, HAVING failing_at > again_at; a tenant's platform runs a core-provider of the same name, its logs land in the same store under another namespace), so one program's recovery does not hide another's failure.
+    # Not tied to a service name: the controllers' names are hashed and other programs may write the same texts. The
+    # msg alone is matched, our own rows (telemetry.source) are left out. 2 hours is longer than the hourly repeat, so a
+    # failure that lasts never lets go. Silent until the programs run core-provider 2.13.185 or later (no floor: this chart
+    # does not install them). tests/audit-export-failing-docker.py runs the where over the situations.
+    # A second vocabulary (authn 0.84.0, and any program that writes it): JSON lines "OTLP export failed" (signal audit|traces|metrics,
+    # endpoint, errorClass, failures, recordsLost, recordsRejected; at most one a minute) and "OTLP export works again" (downFor,
+    # recordsLost, signal, endpoint). Only signal audit counts, and the comparison is per service, namespace AND signal. "audit records
+    # dropped: the export queue was full" (recordsDropped) is a loss with no recovery line: the alert is red for 24 hours after it.
+    # SUMS in the runbook: recordsLost is the total of the whole outage so far (take the highest of each outage, never add); recordsDropped
+    # counts since the line before (add up). The metric authn.audit.export.failed is not used (it over-counts rejected records until authn 0.85.0).
+    - name: sre-audit-export-failing
+      # audit records are being lost: the loss is silent otherwise and has to be named in the audit documents.
+      severity: High
+      tier: core
+      signal: containerLogs
+      displayName: A program's audit records do not reach the OTLP endpoint
+      where: '((SELECT count() FROM (SELECT ServiceName, ResourceAttributes[''k8s.namespace.name''] AS namespace, maxIf(Timestamp, (JSONExtractString(Body, ''msg'') = ''audit records are not reaching the OTLP endpoint'' OR (JSONExtractString(Body, ''msg'') = ''OTLP export failed'' AND JSONExtractString(Body, ''signal'') = ''audit''))) AS failing_at, maxIf(Timestamp, (JSONExtractString(Body, ''msg'') = ''audit records reach the OTLP endpoint again'' OR (JSONExtractString(Body, ''msg'') = ''OTLP export works again'' AND JSONExtractString(Body, ''signal'') = ''audit''))) AS again_at FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND (hasAllTokens(lower(Body), [''audit'', ''records'', ''otlp'', ''endpoint'']) OR hasAllTokens(lower(Body), [''otlp'', ''export''])) AND ((JSONExtractString(Body, ''msg'') IN (''audit records are not reaching the OTLP endpoint'', ''audit records reach the OTLP endpoint again'')) OR (JSONExtractString(Body, ''msg'') IN (''OTLP export failed'', ''OTLP export works again'') AND JSONExtractString(Body, ''signal'') = ''audit'')) AND Timestamp >= now() - INTERVAL 7200 SECOND GROUP BY ServiceName, namespace, JSONExtractString(Body, ''signal'') HAVING failing_at > again_at)) > 0 OR (SELECT count() FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND (hasAllTokens(lower(Body), [''audit'', ''records'', ''dropped'', ''queue'', ''full''])) AND JSONExtractString(Body, ''msg'') = ''audit records dropped: the export queue was full'' AND Timestamp >= now() - INTERVAL 86400 SECOND) > 0)'
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The query in this alert's where only checks that, in some service, a failure line is newer than that service's last recovery line, so the rows shown with it are not the cause; the evidence is the query in the runbook. A program wrote that its audit records are not reaching the OTLP endpoint. The line is written when the failure starts and then at most once an hour while it lasts, and the alert fires while a failure line from the last 2 hours is newer than the latest recovery line of the SAME service in the SAME namespace, so one program's recovery never hides another's failure, nor the main platform's the tenant's. Audit records of that time are lost. It reads the lines 'OTLP export failed' and 'OTLP export works again' with signal audit in the same way (a failing traces or metrics export does not count), and 'audit records dropped: the export queue was full', a loss with no recovery line, which holds the alert for 24 hours."
+      runbook: "1. Find which service, in which namespace (a tenant's platform runs the same services), which endpoint and since when: SELECT Timestamp, ServiceName, ResourceAttributes['k8s.namespace.name'] AS namespace, JSONExtractString(Body, 'endpoint') AS endpoint, JSONExtractString(Body, 'since') AS since, JSONExtractString(Body, 'error') AS error, JSONExtractString(Body, 'errorClass') AS error_class FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND (JSONExtractString(Body, 'msg') = 'audit records are not reaching the OTLP endpoint' OR (JSONExtractString(Body, 'msg') = 'OTLP export failed' AND JSONExtractString(Body, 'signal') = 'audit')) AND Timestamp >= now() - INTERVAL 1 DAY ORDER BY Timestamp DESC LIMIT 20 . The service and namespace name the program that cannot deliver, endpoint is the address it tries, since is when the first export failed. 2. Is the collector of that node up and listening? Find the node of the failing pod and read the otel-collector-daemonset pod on it. 3. Is the address right? In a tenant, the endpoint must be the one that reaches the platform's collector from inside the tenant: a wrong address fails from the first record. 4. The records written from since until the line 'audit records reach the OTLP endpoint again' are lost for good: they cannot be recovered from this side, and that period has to be named in the audit documents. 5. Records lost (lower bounds, for the audit documents): SELECT ServiceName, namespace, sum(lost) AS records_lost FROM (SELECT ServiceName, namespace, pod, outage, max(lost) AS lost FROM (SELECT ServiceName, ResourceAttributes['k8s.namespace.name'] AS namespace, ResourceAttributes['k8s.pod.name'] AS pod, JSONExtractUInt(Body, 'recordsLost') AS lost, countIf(JSONExtractString(Body, 'msg') = 'OTLP export works again') OVER (PARTITION BY ServiceName, ResourceAttributes['k8s.namespace.name'], ResourceAttributes['k8s.pod.name'] ORDER BY Timestamp ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS outage FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND JSONExtractString(Body, 'msg') IN ('OTLP export failed', 'OTLP export works again') AND JSONExtractString(Body, 'signal') = 'audit' AND Timestamp >= now() - INTERVAL 1 DAY) GROUP BY ServiceName, namespace, pod, outage) GROUP BY ServiceName, namespace . recordsLost is the total of the whole outage so far: take its highest, never add its lines. 6. Dropped, queue full (each line counts since the line before: ADD): SELECT ServiceName, ResourceAttributes['k8s.namespace.name'] AS namespace, sum(JSONExtractUInt(Body, 'recordsDropped')) AS records_dropped FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND JSONExtractString(Body, 'msg') = 'audit records dropped: the export queue was full' AND Timestamp >= now() - INTERVAL 1 DAY GROUP BY ServiceName, namespace . The alert holds for 2 hours after the last failure line; the recovery line closes it earlier. Silent until a program writes these lines."
     # The ClickHouse data volume. A full disk is how this stack has failed before (installer#393):
     # inserts fail, collectors buffer and crash, and telemetry stops. The threshold is 20% of the
     # 15Gi claimed in clickhouse.cluster.spec.dataVolumeClaimSpec below. Change both together.
@@ -1297,7 +1459,7 @@ defaultAlerts:
       signal: containerLogs
       displayName: Snowplow's own credential was refused
       where: "ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (401, 403) AND JSONExtractString(Body, 'err', 'deny_by') = 'apiserver' AND JSONExtractString(Body, 'work_origin') != 'customer'"
-      threshold: 0
+      threshold: 1
       thresholdType: above
       interval: 15m
       description: "The Kubernetes API refused snowplow's own service account (401 or 403) on background work (any work_origin other than customer; a user's denied request is sre-rbac-denied-burst's). Snowplow marks the lines err.deny_by apiserver; its own by-design per-identity denials are deny_by snowplow and never count. Usually a missing RBAC grant on snowplow's ClusterRole or a stale service-account token. The owner is snowplow. Needs snowplow 1.12.91."

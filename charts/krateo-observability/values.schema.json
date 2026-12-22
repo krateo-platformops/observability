@@ -792,6 +792,10 @@
           "maximum": 60,
           "description": "Fire only once the condition has held for this many consecutive intervals; counted per series with groupBy. An empty interval restarts the count. Needs alert-provider 0.2.64."
         },
+        "evidenceWhere": {
+          "type": "string",
+          "description": "Log and span alerts: a ClickHouse SQL filter, over the same source, for the rows that prove the alert's own stream is being collected. alert-provider closes the incident of a recovered alert only when such rows arrived in every 15-minute piece of the recovery time. Rendered for every signal: containerLogs entry when not set (the filelog stream); never for a metric alert."
+        },
         "withConvergenceBounds": {
           "type": "boolean",
           "description": "Append, to where, the clause that reads defaultAlerts.definitionConvergenceBounds: a Ready condition in one of those reasons and statuses, older than its bound."
