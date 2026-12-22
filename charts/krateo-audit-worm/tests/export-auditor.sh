@@ -227,6 +227,56 @@ expect "a hole after a present day is missing even when old" 1 "^missing_day " -
   bash "$V" --retention-days 30 --now "$NOW_LATE" "$GOOD/2026-12-03" "$GOOD/2026-12-05"
 expect "without the retention the oldest day's predecessor is only noted" 0 "was not given" -- bash "$V" "$GOOD/2026-12-03"
 
+# ---- signatures: a pinned public key and the days, no database and no recorded hash (the keys are made now and thrown away)
+if command -v openssl >/dev/null 2>&1; then
+  KD="$W/keys"; mkdir -p "$KD"
+  genkey() { openssl ecparam -name prime256v1 -genkey -noout -out "$KD/$1.key" && openssl ec -in "$KD/$1.key" -pubout -out "$KD/$1.pem" 2>/dev/null; }
+  genkey real; genkey other
+  ORIGIN=$(jq -r 'select(.seal_seq == 1) | .seal_hash' "$GOOD/2026-12-01/seals.jsonl")
+  # sign_dir DIR KEY [INSTALLATION [ORIGIN]]: the signature object of the manifest in DIR, as the export's signing step writes it
+  sign_dir() {
+    local d="$1" key="$2" inst="${3:-lab}" origin="${4:-$ORIGIN}" h day end fp
+    h=$(sha256sum <"$d/manifest.json" | cut -c1-64); day=$(jq -r .day "$d/manifest.json"); end=$(jq -r .day_end_ns "$d/manifest.json")
+    fp=$(openssl pkey -pubin -in "$KD/$key.pem" -outform DER | sha256sum | cut -c1-16)
+    printf 'krateo-audit-manifest/v1\nalg=ecdsa-p256-sha256\nkey_id=%s.v1\nkey_fp=%s\nday=%s\nmanifest_sha256=%s\nchain_origin=%s\ninstallation=%s\nsigned_at_ns=%s\n' \
+      "$key" "$fp" "$day" "$h" "$origin" "$inst" "$((end + 5000000000))" >"$W/msg.txt"
+    openssl dgst -sha256 -sign "$KD/$key.key" -out "$W/sig.der" "$W/msg.txt"
+    jq -n --arg day "$day" --arg h "$h" --arg kid "$key.v1" --arg m "$(base64 <"$W/msg.txt" | tr -d '\n')" --arg s "vault:v1:$(base64 <"$W/sig.der" | tr -d '\n')" \
+      '{schema: "krateo-audit-export-sig/v1", day: $day, manifest_sha256: $h, key_id: $kid, message_b64: $m, signature: $s}' >"$d/manifest.$h.0123456789abcdef.sig"
+  }
+  SG="$W/signed"; rm -rf "$SG"; cp -R "$GOOD" "$SG"
+  for d in "${DAYS[@]}"; do sign_dir "$SG/$d" real; done
+  SDIRS=("${DAYS[@]/#/$SG/}")
+  expect "signed days: the pinned key and the files prove the origin, with no database" 0 "signed by a pinned key, with no database" -- bash "$V" --manifest-pubkey "$KD/real.pem" --chain-origin "$ORIGIN" --installation lab "${SDIRS[@]}"
+  expect "the same unsigned-days check without any key still says origin not proven" 0 "origin not proven" -- bash "$V" "${SDIRS[@]}"
+  expect "the recorded hash and the signature together" 0 "recorded and is signed by a pinned key" -- bash "$V" --manifest-sha256 "$(sha256sum <"$SG/2026-12-02/manifest.json" | cut -c1-64)" --manifest-pubkey "$KD/real.pem" "$SG/2026-12-02"
+  expect "a recorded hash that is not the signed manifest is refused" 1 "^manifest |^signature " -- bash "$V" --manifest-sha256 "$(printf '%064d' 3)" --manifest-pubkey "$KD/real.pem" "$SG/2026-12-02"
+  T="$W/s1"; rm -rf "$T"; cp -R "$SG" "$T"; rm -f "$T"/2026-12-03/manifest.*.sig
+  expect "a day without a signature is refused as signature" 1 "^signature .*no signature object" -- bash "$V" --manifest-pubkey "$KD/real.pem" "${DAYS[@]/#/$T/}"
+  rm -rf "$T"; cp -R "$GOOD" "$T"; for d in "${DAYS[@]}"; do sign_dir "$T/$d" other; done
+  expect "days signed by a key that is not pinned are refused" 1 "no pinned manifest key has the fingerprint" -- bash "$V" --manifest-pubkey "$KD/real.pem" "${DAYS[@]/#/$T/}"
+  expect "control: the same days pass with that key pinned" 0 "signed by a pinned key" -- bash "$V" --manifest-pubkey "$KD/other.pem" "${DAYS[@]/#/$T/}"
+  rm -rf "$T"; cp -R "$SG" "$T"; jq -c . "$T/2026-12-04/manifest.json" >"$W/fake.json"; cp "$W/fake.json" "$T/2026-12-04/manifest.json"
+  expect "a consistent false manifest has no signature of its own: refused with no recorded hash" 1 "^signature " -- bash "$V" --manifest-pubkey "$KD/real.pem" "$T/2026-12-04"
+  expect "control: the false day is consistent when no key is given" 0 "origin not proven" -- bash "$V" "$T/2026-12-04"
+  expect "another chain's origin is refused" 1 "signed for another chain" -- bash "$V" --manifest-pubkey "$KD/real.pem" --chain-origin "$(printf '%064d' 9)" "${SDIRS[@]}"
+  expect "another installation is refused" 1 "signed for installation" -- bash "$V" --manifest-pubkey "$KD/real.pem" --installation elsewhere "${SDIRS[@]}"
+  rm -rf "$T"; cp -R "$GOOD" "$T"; for d in "${DAYS[@]}"; do if [ "$d" = 2026-12-03 ]; then sign_dir "$T/$d" real lab "$(printf '%064d' 4)"; else sign_dir "$T/$d" real; fi; done
+  expect "one day signed for another chain than the others is refused" 1 "another chain than the days before" -- bash "$V" --manifest-pubkey "$KD/real.pem" "${DAYS[@]/#/$T/}"
+  rm -rf "$T"; cp -R "$SG" "$T"; sf=$(ls "$T"/2026-12-02/manifest.*.sig); jq '.message_b64 |= (@base64d | sub("installation=lab"; "installation=zzz") | @base64)' "$sf" >"$W/tampered.sig"; cp "$W/tampered.sig" "$sf"
+  expect "a message changed under its signature is refused" 1 "^signature " -- bash "$V" --manifest-pubkey "$KD/real.pem" "$T/2026-12-02"
+  # mutation control of this section: without the openssl verification the changed message passes
+  SMUT="$W/smut.sh"
+  # shellcheck disable=SC2016
+  sed 's/openssl dgst -sha256 -verify "\$3" -signature "\$WORK\/sig.der" "\$1" >\/dev\/null 2>&1/true/' "$V" > "$SMUT"
+  if cmp -s "$V" "$SMUT"; then fail "mutation: the sed did not change the script (signature check)"; else
+    OUT=$(bash "$SMUT" --manifest-pubkey "$KD/real.pem" "$T/2026-12-02" 2>&1)
+    if grep -q '^signature ' <<<"$OUT"; then fail "mutation: without the openssl check the changed message is still refused, so the test does not cover it"; else pass "mutation: without the openssl check the changed message passes, so the test covers it"; fi
+  fi
+else
+  fail "openssl is needed for the signature tests"
+fi
+
 # Mutation check of this very test: a copy of the script with the segment comparison removed must let the segment variant through.
 MUT="$W/mut.sh"
 # shellcheck disable=SC2016
