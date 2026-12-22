@@ -331,8 +331,8 @@ def main():
         return got
     LABEL = "mutation: raw_peer_address preference removed"
     got = run(image, mut, peer_cases, binary, verifier=mutant_verify)
-    check(len(got) == 2 and all(g == ["198.51.100.77"] for g in got),
-          f"mutation: without the preference the last entry is the visitor's src.addr, so the peer checks above would be red ({got})")
+    check(len(got) == 2 and all(g == ["198.51.100.0/24"] for g in got),
+          f"mutation: without the preference the last entry is the visitor's src.addr, so the peer checks above would be red: the visitor's network, not the peer ({got})")
     print(f"\n{len(FAILS)} failed")
     sys.exit(1 if FAILS else 0)
 
