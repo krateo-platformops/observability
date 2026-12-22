@@ -755,7 +755,7 @@ Wraps the same upstream chart in `daemonset` mode, stock
   match `tenant-ab`), starts at the beginning of each file, and keeps its position in
   `/var/lib/otelcol-tenant/<compositionId>` on the node (one DNS-label segment, unique per composition
   incarnation, so a recreated child starts fresh). k8sattributes watches that one
-  namespace and reads exactly two pod annotations, `vcluster.loft.sh/name` and `vcluster.loft.sh/namespace`;
+  namespace and reads exactly two pod annotations, `vcluster.loft.sh/object-name` and `vcluster.loft.sh/object-namespace` (`0.1.58`; before, `vcluster.loft.sh/name` and `/namespace`, which the syncer fills only when empty, so a pod inside a child could set them and appear under another pod's name; the object-* ones it always overwrites; there is no fallback to the old ones: a pod without them is dropped, not trusted);
   the child then sees its own pod and namespace names (the host pod name is kept as `host.pod.name`), a
   pod without them is dropped, and only `k8s.pod.name`, `k8s.namespace.name`, `k8s.container.name`,
   `k8s.container.restart_count` and `host.pod.name` leave the node. The agent's own redaction applies. It
@@ -880,7 +880,12 @@ Wraps the same upstream chart in `daemonset` mode, stock
   query of any key ending in `referer` or `referrer`, the rest of the line stays; a value in double quotes ends at its closing quote and an unquoted value ends at the next whitespace (a raw quote inside it is part of it), and the same keys are handled when the console writes the line as one JSON object (`"http.path":"/cb?<REDACTED>"`, `"url.query":"<REDACTED>"`). Another program's line (`GET /items?limit=20`) has none of those keys and is untouched;
   a line of another program that happens to print both `http.path=` and `http.status=` would be masked too. The generic statements above still run first. The
   gateway-audit projection and its classification only DELETE these keys (`keep_keys`, `transform/gateway-audit-classify`), the export collector receives what the
-  node agent sends, and the tenant shipper runs the same `transform`, so nothing downstream reads a query. No values key. The deployment collector does not carry these
+  node agent sends, and the tenant shipper runs the same `transform`, so nothing downstream reads a query. No values key.
+  **The gateway's server spans** (node agent `0.1.58`) lose it as well: on a SERVER span, `http.path` (before 1.6; the key the gateway records the URL in) loses everything from the first `?`
+  whether or not the span carries a `gateway` attribute, and with the `gateway` attribute `url.query` (1.6) becomes `<REDACTED>` and `url.full` and a referer lose their query; `url.path` stays. A
+  client span, and another service's server span with a `url.query` and no `gateway` attribute, are untouched. NOT verified against a real gateway span (none was available when this was written): the
+  keys are the access log's, which the proxy's code shares with its spans, so if a real span lacks the `gateway` attribute the 1.6 form (`url.query`) gets only the name list until a real span says
+  otherwise. Tested by `tests/otlp-log-routing-docker.py` (six spans, with the 0.1.56 statements as the control). The deployment collector does not carry these
   statements: it reads Kubernetes events and objects, not the gateway's access log. A signed token (`key=eyJ...`) is also caught by the JWT rule alone, which is older.
   **Not covered, and stored as received:** a separator that is itself percent-encoded (`%26token=...`, `%3Ftoken=...`), a
   URL nested inside another URL's parameter (`?next=https%3A%2F%2Fa%2Fp%3Ftoken%3D...`). An HTML-escaped `&amp;` IS covered (the `;`
@@ -907,6 +912,10 @@ Wraps the same upstream chart in `daemonset` mode, stock
   gateway), `agentgateway_request_duration_seconds` and `agentgateway_gen_ai_client_token_usage`,
   about 2,100 series on a production cluster. They run in their own pipeline, `metrics/agentgateway`, without
   `k8sattributes`. Tested by `tests/agentgateway-scrape-docker.py` (workflow `check-agentgateway-scrape`).
+- **Gateway controller metrics** (0.1.58): a second job, `agentgateway-controller`, of the same receiver `prometheus/agentgateway` (so the same pipeline `metrics/agentgateway`) scrapes the
+  control plane that hands the proxies their configuration: pod label `app.kubernetes.io/name=agentgateway` and NOT `gateway.networking.k8s.io/gateway-class-name` (the proxies carry it, the controller does not,
+  so a proxy is never taken for the controller), port 9092 and path from its `prometheus.io` annotations (upstream agentgateway v1.8 chart, rendered from agentgateway-controller 0.8.27), on the agent's own node. It keeps only
+  `agentgateway_xds_*`; `service.name` is `agentgateway`. The two counters the alerts read are `agentgateway_xds_warnings_total` and `agentgateway_xds_rejects_total`. Tested by `tests/agentgateway-scrape-docker.py`.
 - **JSON log lines** (0.1.17, #54): `filelog` promotes a string `level` or `severity_text` to
   `SeverityText` (upper case) and `SeverityNumber`, and a 32-hex `trace_id` to `TraceId`, with a
   16-hex `span_id` to `SpanId` alongside it. `Body` stays the raw line and `LogAttributes` are unchanged.

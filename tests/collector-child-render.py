@@ -162,6 +162,10 @@ def test_child(root):
     check("clickhouse" in rec["prometheus/clickhouse"]["config"]["scrape_configs"][0]["job_name"]
           and "field" not in rec["prometheus/clickhouse"]["config"]["scrape_configs"][0]["kubernetes_sd_configs"][0]["selectors"][0],
           "child: the ClickHouse disk scrape is kept, without a node selector")
+    gw_jobs = {j["job_name"]: j for j in rec["prometheus/agentgateway"]["config"]["scrape_configs"]}
+    check(sorted(gw_jobs) == ["agentgateway", "agentgateway-controller"]
+          and all("field" not in j["kubernetes_sd_configs"][0]["selectors"][0] for j in gw_jobs.values()),
+          "child: both agentgateway jobs (proxies, controller) are kept, without a node selector")
 
     dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == name)
     pod_labels = dep["spec"]["template"]["metadata"]["labels"]
@@ -239,10 +243,12 @@ def test_daemonset(root):
     check("logs" in cfg["service"]["pipelines"], "daemonset: the filelog pipeline is there")
     check("logs/otlp-pods" not in cfg["service"]["pipelines"] and "filter/otlp-pods" not in cfg["processors"],
           "daemonset: none of the child-only entries")
-    jobs = [cfg["receivers"][r]["config"]["scrape_configs"][0]["kubernetes_sd_configs"][0]["selectors"][0]
-            for r in ("prometheus/agentgateway", "prometheus/clickhouse")]
+    jobs = [j["kubernetes_sd_configs"][0]["selectors"][0]
+            for r in ("prometheus/agentgateway", "prometheus/clickhouse")
+            for j in cfg["receivers"][r]["config"]["scrape_configs"]]
+    check(len(jobs) == 3, f"daemonset: three scrape jobs (proxies, controller, ClickHouse): {len(jobs)}")
     check(all(j["field"] == "spec.nodeName=${env:K8S_NODE_NAME}" for j in jobs),
-          "daemonset: both scrape jobs pin the agent's own node")
+          "daemonset: every scrape job pins the agent's own node")
     check(raw.count("node_from_env_var") == 1, "daemonset: k8sattributes keeps its node filter")
 
 

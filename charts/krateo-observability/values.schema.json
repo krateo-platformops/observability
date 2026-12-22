@@ -487,6 +487,17 @@
           },
           "uniqueItems": true
         },
+        "gates": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Switches for single alerts that ship off: an entry with gate gates.<name> renders only when defaultAlerts.gates.<name> is true.",
+          "properties": {
+            "gatewayRejectsMetric": {
+              "type": "boolean",
+              "description": "Ship sre-gateway-config-rejected-metric. Off until the counter name agentgateway_xds_rejects_total is read from a live /metrics page."
+            }
+          }
+        },
         "sessionRelay": {
           "type": "object",
           "additionalProperties": false,
@@ -706,9 +717,10 @@
         "gate": {
           "type": "string",
           "enum": [
-            "sessionRelay"
+            "sessionRelay",
+            "gates.gatewayRejectsMetric"
           ],
-          "description": "A values switch the entry waits for: sessionRelay = defaultAlerts.sessionRelay.enabled. Without the switch the entry is not rendered. Absent: not gated."
+          "description": "A values switch the entry waits for: sessionRelay = defaultAlerts.sessionRelay.enabled; gates.<name> = defaultAlerts.gates.<name>. Without the switch the entry is not rendered. Absent: not gated."
         },
         "metricRef": {
           "type": "string",

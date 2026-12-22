@@ -107,7 +107,7 @@ NAMESPACES = {
     "ten-none": ({"krateo.io/tenant": "true"}, {}),
     "outsider": ({}, {}),
 }
-CHILD_LABELS = {"app.kubernetes.io/instance": "otel-collector-daemonset", "vcluster.loft.sh/managed-by": "e2e-synthetic"}
+CHILD_LABELS = {"app.kubernetes.io/instance": "otel-collector-daemonset", "vcluster.loft.sh/managed-by": "e2e-synthetic", "vcluster.loft.sh/namespace": "krateo-system"}
 # The allow-lists the gateway documents (values.yaml); the test holds the stored rows to them.
 RESOURCE_ALLOWED = re.compile(r"^(service\.(name|namespace|version|instance\.id)|telemetry\.sdk\.[a-z.]+|krateo\.sandbox\.run_id|"
                               r"krateo\.usage\.interval|krateo\.tenant|krateo\.blueprint|k8s\.namespace\.name)$")
@@ -695,6 +695,10 @@ def main():
             check(tcp_open("bp-sbx-r1", "np-nolabels", {"app": "x"}) is False, "a pod in a child namespace WITHOUT the child labels is REFUSED")
             check(tcp_open("bp-sbx-r1", "np-nomanaged", {"app.kubernetes.io/instance": "otel-collector-daemonset"}) is False,
                   "a pod with the instance label but no vcluster.loft.sh/managed-by is REFUSED")
+            check(tcp_open("bp-sbx-r1", "np-othernsname", {**CHILD_LABELS, "vcluster.loft.sh/namespace": "workloads"}) is False,
+                  "a pod with the instance label and managed-by that came from another child namespace (vcluster.loft.sh/namespace) is REFUSED")
+            check(tcp_open("bp-sbx-r1", "np-nonsname", {k: v for k, v in CHILD_LABELS.items() if k != "vcluster.loft.sh/namespace"}) is False,
+                  "a pod with the instance label and managed-by but no vcluster.loft.sh/namespace is REFUSED")
             svc_out = "e2e-outsider"
             emit("syn-outsider", "outsider", svc_out, gw_ep, labels=CHILD_LABELS, wait_done=False)
             settle(30)
