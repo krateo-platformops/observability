@@ -55,6 +55,7 @@ alerting: {enabled: true, maxAge: 26h, failedWindow: 1d}   # failedWindow has no
 networkPolicy: {enabled: true, dnsPeers: [], clickhousePeers: [], egress: []}   # egress: [{cidr: 203.0.113.0/24, ports: [443]}]
 image: {clickhouse: {...}, s3cli: {...}, pullPolicy: IfNotPresent}
 pollSeconds: 10           # between two reads of system.backups
+timeZone: Etc/UTC         # the zone every set's `schedule` is read in (CronJob spec.timeZone, an IANA name)
 activeDeadlineSeconds: 21600
 ```
 
@@ -80,6 +81,8 @@ The refusals are guards in the templates (the schema holds no conditional and no
 built from it is sparse): a set with neither databases nor tables, without a schedule or `retentionDays`, a name used
 twice, a set with no endpoint, bucket or credentials, an ExternalSecret without its store and remote keys, and the
 NetworkPolicy enabled with sets but without `networkPolicy.clickhousePeers` and `networkPolicy.egress` (it would block every backup).
+
+**All times are in this time zone; the default is UTC** (`timeZone: Etc/UTC`, the CronJobs' `spec.timeZone`, Kubernetes 1.27 or later). Without it the clock of the control plane decides when `"0 2 * * *"` is.
 
 ## Address style
 
