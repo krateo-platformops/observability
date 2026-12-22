@@ -123,8 +123,8 @@ def main():
 
     print("\n== 6. severity")
     levels = ("Critical", "High", "Medium", "Low")
-    every = alerts(root, "--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true")
-    check(len(every) == len(da["alerts"]), f"every defaultAlerts.alerts entry renders with extended and sessionRelay on ({len(every)})")
+    every = alerts(root, "--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true", "--set", "defaultAlerts.gates.gatewayRejectsMetric=true")
+    check(len(every) == len(da["alerts"]), f"every defaultAlerts.alerts entry renders with extended, sessionRelay and the gates on ({len(every)})")
     bad = sorted(n for n, d in every.items() if d["spec"].get("severity") not in levels)
     check(not bad, f"every default alert renders a spec.severity of Critical, High, Medium or Low (bad: {bad})")
     check(all(a.get("severity") == every[a["name"]]["spec"]["severity"] for a in da["alerts"]), "the rendered severity is the one values.yaml sets")
