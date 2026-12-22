@@ -1102,6 +1102,11 @@ def refake(day_dir):
     (day_dir / "manifest.json").write_text(json.dumps(m, separators=(",", ":")) + "\n")
 
 
+def problems(out):
+    """What the auditors' script found, without its informational lines."""
+    return "\n".join(l for l in out.splitlines() if not l.startswith(("info", "ok:", "locked")))[-700:]
+
+
 def copy_days(lab, dirs, name):
     import shutil
     root = lab.tmp / f"var-{name}"
@@ -1161,7 +1166,7 @@ def s_signed(lab, chk):
     v = copy_days(lab, dirs, "fake")
     refake(v[-1])
     rc, out = verify_dirs(v, "--retention-days", "1")
-    chk(rc == 0, "control: the squatter's false day is consistent (re-serialised, every listing true): without a key the script cannot tell", out[-300:])
+    chk(rc == 0, "control: the squatter's false day is consistent (re-serialised, every listing true): without a key the script cannot tell", problems(out))
     rc, out = verify_dirs(v, "--manifest-pubkey", pm, "--retention-days", "1")
     chk(rc == 1 and "signature " in out, "with the pinned key the false day is refused as `signature`, with no recorded hash", out[-400:])
     # ---- the squatter signs his day with his own key
@@ -1170,7 +1175,7 @@ def s_signed(lab, chk):
     rc, out = verify_dirs(v, "--manifest-pubkey", pm, "--retention-days", "1")
     chk(rc == 1 and "no pinned manifest key has the fingerprint" in out, "a false day signed by another key is refused: that key is not pinned", out[-400:])
     rc, out = verify_dirs(v, "--manifest-pubkey", apem, "--retention-days", "1")
-    chk("the signature does not verify" not in out and "no pinned manifest key" not in out, "control: the forged signature object is well formed (the same day passes the signature checks given the attacker's key)", out[-400:])
+    chk("the signature does not verify" not in out and "no pinned manifest key" not in out, "control: the forged signature object is well formed (the same day passes the signature checks given the attacker's key)", problems(out))
     # ---- a changed signature
     v = copy_days(lab, dirs, "flip")
     sf = next(v[-1].glob("manifest.*.sig"))
