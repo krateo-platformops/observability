@@ -160,6 +160,8 @@ class Lab:
             if self.ch("SELECT 1", check=False) == "1":
                 break
             time.sleep(1)
+        else:
+            raise RuntimeError("the ClickHouse server did not answer SELECT 1 in 120 s: " + sh("docker", "logs", "--tail", "20", self.srv, check=False).stderr[-400:])
         # the audit tables, as the chart's own schema.sql defines them (and the source table the collector would have made)
         docs = self.render({})
         schema = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-scripts") and "schema.sql" in d["data"])["data"]["schema.sql"]
@@ -338,7 +340,19 @@ class Lab:
         env.mkdir(exist_ok=True)
         env.chmod(0o777)
         base = ["docker", "run", "--rm", "-i", "--network", self.net, "-v", f"{env}:/mc", "-v", f"{self.tmp}:/host", "-e", "MC_CONFIG_DIR=/mc", MC]
-        sh(*base, "alias", "set", "l", self.endpoint, self.root_key, self.root_secret, check=False)
+        if not getattr(self, "_mc_alias", False):
+            err = ""
+            for _ in range(30):  # the store may answer "ready" a moment before it takes a login
+                r = sh(*base, "alias", "set", "l", self.endpoint, self.root_key, self.root_secret, check=False)
+                if r.returncode == 0:
+                    self._mc_alias = True
+                    break
+                err = (r.stderr or r.stdout)
+                time.sleep(1)
+            else:
+                for secret in (self.root_key, self.root_secret):
+                    err = err.replace(secret, "<redacted>")
+                raise RuntimeError("mc alias set did not succeed in 30 tries: " + err[-400:])
         return sh(*base, *args, check=check)
 
     def bucket(self, lock=False):
