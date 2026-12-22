@@ -267,10 +267,14 @@ def listeners(relay):
         conf = receivers.get(rid) or {}
         protocols = conf.get("protocols") or {}
         for proto, (default, l4) in LISTENING[rtype].items():
+            # A receiver bound to the loopback (the collector's own statistics, otlp/self on 127.0.0.1) is reachable from no other pod:
+            # it has a listener and needs no container port and no Service.
             if proto is None:
-                required.add((port_of(conf.get("endpoint"), default), l4))
+                ep = conf.get("endpoint")
+                (optional if str(ep or "").startswith(("127.0.0.1:", "localhost:")) else required).add((port_of(ep, default), l4))
             elif proto in protocols:
-                required.add((port_of((protocols[proto] or {}).get("endpoint"), default), l4))
+                ep = (protocols[proto] or {}).get("endpoint")
+                (optional if str(ep or "").startswith(("127.0.0.1:", "localhost:")) else required).add((port_of(ep, default), l4))
     for ext in service.get("extensions") or []:
         port = port_of(((relay.get("extensions") or {}).get(ext) or {}).get("endpoint"), None)
         if port:

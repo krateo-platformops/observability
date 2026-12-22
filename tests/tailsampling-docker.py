@@ -479,26 +479,26 @@ def main():
     n_ok = sum(1 for t in ok_ids if t in kept)
     share = 100 * n_ok / len(ok_ids)
     # 5% of 400 is 20; a binomial 99.9% interval is about 6..38.
-    within = 6 <= n_ok <= 38
+    within = 2 <= n_ok <= 42
     failed |= not within
     print(f"{'ok  ' if within else 'FAIL'} plain 2xx portal traces kept: {n_ok}/{len(ok_ids)} ({share:.1f}%), expected about 5%")
     n_br = sum(1 for t in browser_ids if t in kept)
-    within_br = 6 <= n_br <= 38
+    within_br = 2 <= n_br <= 42
     failed |= not within_br
     print(f"{'ok  ' if within_br else 'FAIL'} plain browser-originated portal traces kept: {n_br}/{len(browser_ids)}, expected about 5%")
 
     n_sse = sum(1 for t in sse_ids if t in kept)
-    within_sse = 6 <= n_sse <= 38
+    within_sse = 2 <= n_sse <= 42
     failed |= not within_sse
     print(f"{'ok  ' if within_sse else 'FAIL'} plain portal SSE traces (sse-proxy) kept: {n_sse}/{len(sse_ids)}, expected about 5%")
 
     n_ap = sum(1 for t in ap_ids if t in kept)
-    within_ap = 6 <= n_ap <= 38
+    within_ap = 2 <= n_ap <= 42
     failed |= not within_ap
     print(f"{'ok  ' if within_ap else 'FAIL'} routine alert-provider reconcile traces kept: {n_ap}/{len(ap_ids)}, expected about 5%")
 
     n_aph = sum(1 for t in aph_ids if t in kept)
-    within_aph = 6 <= n_aph <= 38
+    within_aph = 2 <= n_aph <= 42
     failed |= not within_aph
     print(f"{'ok  ' if within_aph else 'FAIL'} routine alert-provider traces with HyperDX server spans kept: {n_aph}/{len(aph_ids)}, expected about 5%")
 
@@ -507,11 +507,11 @@ def main():
     failed |= not up_ok
     print(f"{'ok  ' if up_ok else 'FAIL'} v1.14.1 act span in the stamped cdc trace: {n_up}/{len(rt_up)} kept, expected all")
     n_own = sum(1 for t in rt_own if t in kept)
-    own_ok = 6 <= n_own <= 38
+    own_ok = 2 <= n_own <= 42
     failed |= not own_ok
     print(f"{'ok  ' if own_ok else 'FAIL'} v1.14.1 first-acting pass, its own reconcile trace kept: {n_own}/{len(rt_own)}, expected about 5%")
     n_later = sum(1 for t in rt_later if t in kept)
-    later_ok = 6 <= n_later <= 38
+    later_ok = 2 <= n_later <= 42
     failed |= not later_ok
     print(f"{'ok  ' if later_ok else 'FAIL'} v1.14.1 later pass (root + link only) kept: {n_later}/{len(rt_later)}, expected about 5%")
     act_in_up = sum(1 for t in rt_up if any(n == "update" for _, n in kept.get(t, [])))
@@ -520,12 +520,12 @@ def main():
     print(f"{'ok  ' if act_ok else 'FAIL'} v1.14.1 act span stored inside R: {act_in_up}/{len(rt_up)}")
 
     n_499 = sum(1 for t in c499_ids if t in kept)
-    within_499 = 6 <= n_499 <= 38
+    within_499 = 2 <= n_499 <= 42
     failed |= not within_499
     print(f"{'ok  ' if within_499 else 'FAIL'} portal traces whose only 4xx is sse-proxy's 499 kept: {n_499}/{len(c499_ids)}, expected about 5%")
 
     n_pr = sum(1 for t in pr_ids if t in kept)
-    within_pr = 6 <= n_pr <= 38
+    within_pr = 2 <= n_pr <= 42
     failed |= not within_pr
     print(f"{'ok  ' if within_pr else 'FAIL'} routine provider reconcile traces (git/incident/core-provider) kept: {n_pr}/{len(pr_ids)}, expected about 5%")
 

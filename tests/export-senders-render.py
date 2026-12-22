@@ -168,7 +168,7 @@ def image_tag(chart_dir):
     return ((v.get("opentelemetry-collector") or {}).get("image") or {}).get("tag") or None
 
 
-def normalise(r, ver, undo, unmask=False, job=False, addr=False):
+def normalise(r, ver, undo, unmask=False, job=False, addr=False, stats=False):
     """The render as objects: the chart version masked in the helm.sh/chart label, config checksums dropped (they follow the
     config), and, when `undo`, the pushed-identity change undone in every collector config."""
     out = []
@@ -181,6 +181,8 @@ def normalise(r, ver, undo, unmask=False, job=False, addr=False):
             d["data"]["relay"] = L.undo_url_masking(relay, statements=unmask, controller_job=job) if (unmask or job) else relay
             if addr:
                 d["data"]["relay"] = L.undo_address_minimisation(d["data"]["relay"])
+            if stats:
+                d["data"]["relay"] = L.undo_collector_statistics(d["data"]["relay"])
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)
@@ -255,9 +257,12 @@ def off_by_default(base):
         # A DECLARED change (0.1.59): the processors that shorten a visitor's address. Undone in the new render only, and only against a
         # branch point that has none.
         addr = any(k in new.stdout and k not in old.stdout for k in ("transform/address-minimise", "raw_peer_address"))
-        got, want = normalise(new, nv, undo, unmask, job, addr), normalise(old, ov, False)
+        # A DECLARED change (0.1.60): the collector's own statistics, the per-claim volume percent, the SLO filter's condition on the stopped
+        # request loop and user.roles from `groups`. Undone in the new render only, and only against a branch point that has none.
+        stats = any(k in new.stdout and k not in old.stdout for k in ("otlp/self", "metricsgeneration/volume-used", "krateo.widget.read.loop", "groups_mode"))
+        got, want = normalise(new, nv, undo, unmask, job, addr, stats), normalise(old, ov, False)
         check(got == want, f"{chart} [{name}]: renders the branch point's objects" + (" with the pushed-identity change undone" if undo else ", byte for byte")
-              + (" with the URL-credential masking statements undone" if unmask else "") + (" with the controller scrape job undone" if job else "") + (" with the address shortening undone" if addr else ""))
+              + (" with the URL-credential masking statements undone" if unmask else "") + (" with the controller scrape job undone" if job else "") + (" with the address shortening undone" if addr else "") + (" with the collector statistics, volume percent and groups statements undone" if stats else ""))
         if name == "default":
             changed[chart] = normalise(shipped, nv, False) != want
         has = "transform/identity-claim" in new.stdout
@@ -293,7 +298,7 @@ def identity():
               f"{name}: no k8sattributes here, so {strip} (identity keys deleted, nothing set) follows memory_limiter")
     check(pp["metrics"]["receivers"] == ["hostmetrics", "kubeletstats"] and not [x for x in pp["metrics"]["processors"] if "identity" in x],
           "metrics: keeps hostmetrics and kubeletstats and no identity transform (they set pod identity themselves)")
-    check(pp["metrics/otlp"]["processors"] == [x for x in pp["metrics"]["processors"] if x != "k8sattributes"][:2] + [claim, "k8sattributes", verify, "batch"]
+    check(pp["metrics/otlp"]["processors"] == [x for x in pp["metrics"]["processors"] if x != "k8sattributes" and x not in L.SELF_PROCESSORS][:2] + [claim, "k8sattributes", verify, "batch"]
           and pp["metrics/otlp"]["exporters"] == pp["metrics"]["exporters"], "metrics/otlp: the processors and exporters of metrics, with the transforms around k8sattributes")
     for name in ("logs", "metrics/agentgateway", "metrics/clickhouse", "metrics/slo", "traces/slo", "metrics/gateway-audit-excluded", "metrics/gateway-refused-hop"):
         check(not [x for x in pp[name]["processors"] if "identity" in x], f"{name}: no identity transform (filelog, scrapers, connectors, span metrics are not pushed identity)")
