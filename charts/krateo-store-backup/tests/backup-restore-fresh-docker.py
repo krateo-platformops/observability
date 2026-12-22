@@ -157,6 +157,8 @@ def sb_state(srv):
     present = set(srv.ok("SELECT groupArray(name) FROM system.tables WHERE database = 'showback'").strip("[]").replace("'", "").split(","))
     st = {t: srv.n(f"showback.{t}") for t in SB_TABLES if t in present}
     st["price_list"] = int(srv.ok("SELECT count() FROM showback.price_list FINAL"))      # a row written twice is one row once merged; the parts' merge state is not the point
+    if "fence_candidates" in present:      # an AggregatingMergeTree: the same key inserted twice is one row only after a background merge, so count the keys
+        st["fence_candidates"] = int(srv.ok("SELECT count() FROM (SELECT 1 FROM showback.fence_candidates GROUP BY source, piece_lease, window_start)"))
     st["cost"] = srv.ok("SELECT sum(cost) FROM showback.showback_records")
     return st
 
