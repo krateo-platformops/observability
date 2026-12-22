@@ -45,7 +45,7 @@ EXCEPTIONS = {
         "stack checks it (the node agent's OTLP receiver has no authentication), so it opens nothing",
 }
 # Charts that refuse to render without a value the caller must give, and the message that proves that is why.
-REFUSES = {"otel-collector-export": "destinations is empty"}
+REFUSES = {"otel-collector-export": "destinations is empty", "krateo-page-monitor": "portalUrl is required"}
 
 failures = []
 

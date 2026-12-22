@@ -1,0 +1,478 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "krateo-page-monitor values",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "nameOverride": {
+      "type": "string",
+      "description": "Overrides the chart name in resource names."
+    },
+    "fullnameOverride": {
+      "type": "string",
+      "description": "Overrides the full resource name."
+    },
+    "global": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Values the Krateo installer injects into every component chart. Accepted and unused here; declared so the closed root still validates.",
+      "properties": {
+        "imageRegistry": {
+          "type": "string"
+        }
+      }
+    },
+    "portalUrl": {
+      "type": "string",
+      "description": "The portal to monitor: scheme, host and optional port, no path, no trailing slash. REQUIRED: the render is refused while it is empty.",
+      "pattern": "^(https?://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?|\\[[0-9A-Fa-f:.]+\\])(:[0-9]{1,5})?)?$"
+    },
+    "pages": {
+      "type": "array",
+      "description": "The pages to open: paths on the portal's own origin, in order. REQUIRED, at least one (the render is refused with none).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "A path that begins with a single \"/\" (a query is allowed), no space, fragment or backslash.",
+            "pattern": "^(/([^/\\s#\\\\][^\\s#\\\\]*)?)?$"
+          },
+          "stay": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 600,
+            "description": "Seconds to stay on this page after it is ready; defaults to staySeconds."
+          }
+        }
+      }
+    },
+    "intervalSeconds": {
+      "type": "integer",
+      "minimum": 60,
+      "description": "Seconds from the start of one round to the start of the next. A round never overlaps with the next."
+    },
+    "endWaitSeconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 600,
+      "description": "Seconds to wait at the end of a round on the last page, so that the browser sends its own telemetry before it leaves the page."
+    },
+    "staySeconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 600,
+      "description": "Seconds to stay on a page after it is ready."
+    },
+    "ready": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "busySelector": {
+          "type": "string",
+          "description": "CSS selector (or XPath after the prefix xpath=) of the element the portal shows while it is still loading data. The page is not ready while it exists. Empty = not used."
+        },
+        "readySelector": {
+          "type": "string",
+          "description": "CSS selector (or XPath after the prefix xpath=) of an element that exists once the page is shown. If set, the page is not ready before it exists. Empty = not used."
+        },
+        "errorSelector": {
+          "type": "string",
+          "description": "CSS selector (or XPath after the prefix xpath=) of the element a single-page application shows for an error inside the portal while the page still answers 200. If it exists the page is an error (detail error_selector). Empty = not used, and such a page is not noticed."
+        },
+        "quietSeconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 60,
+          "description": "The page is ready only after this many seconds without a new resource request."
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 120,
+          "description": "A page that is not ready after this many seconds is a timeout; it is also the limit of a page load and of a sign-in."
+        },
+        "userTimingMark": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Name of a User Timing mark the portal sets when it is ready. The page is ready as soon as a mark of this name exists; a detail.outcome other than \"ready\" makes it an error (outcome_<text>); a numeric detail.errored is written into the page's line. Empty = not used."
+        },
+        "failedRequestPath": {
+          "type": "string",
+          "description": "Only answers of 400 or more of the portal's own origin whose path holds this text are counted in failedRequests. Empty = all of them."
+        }
+      },
+      "description": "When a page counts as ready: the busy selector is gone AND (if set) the ready selector is there AND no new resource was requested for quietSeconds."
+    },
+    "signIn": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "How the monitor recognises that the portal wants a sign-in: the browser is on this path of the portal. It signs in only then.",
+          "pattern": "^/[^\\s?#]*$"
+        },
+        "startSelector": {
+          "type": "string",
+          "description": "CSS selector (or XPath after the prefix xpath=) of the button on the portal's sign-in page that leads to an identity provider (single sign-on). It is the second and last thing the monitor ever clicks (the first is the form's own button). Empty = the form is on the portal itself."
+        },
+        "formOrigin": {
+          "type": "string",
+          "pattern": "^(https?://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?|\\[[0-9A-Fa-f:.]+\\])(:[0-9]{1,5})?)?$",
+          "description": "The ONLY origin (scheme://host[:port], no path) at which the user name and the password may be typed; empty = the portal's own origin. The browser's URL is compared with it, exactly (scheme, host and port), directly before EACH of the two fields is typed; anything else is not typed and the result is unexpected_origin."
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 600,
+          "description": "Seconds for the whole sign-in: the portal's page, the provider's form (in one step or in two) and the way back."
+        },
+        "existingSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "type": "string",
+              "description": "The Secret that holds the monitoring user's name and password. REQUIRED: the render is refused while it is empty. It is mounted as files and read at each sign-in; the value never reaches an environment variable, an argument or a log."
+            },
+            "userKey": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The key of the Secret that holds the user name."
+            },
+            "passwordKey": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The key of the Secret that holds the password."
+            }
+          }
+        },
+        "selectors": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "user": {
+              "type": "string",
+              "description": "CSS selector of the user name field on the sign-in page."
+            },
+            "password": {
+              "type": "string",
+              "description": "CSS selector of the password field."
+            },
+            "button": {
+              "type": "string",
+              "description": "CSS selector of the sign-in button, the only element the monitor ever clicks."
+            }
+          }
+        },
+        "backoffMinutes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "number",
+            "minimum": 0.05
+          },
+          "description": "After a failed sign-in, the minutes to wait before the next try, one entry per failure. After the last wait one further try is made; when that fails too, retryAfterMinutes applies. Keep entries of a minute or more for a real account."
+        },
+        "callbackPath": {
+          "type": "string",
+          "pattern": "^(/[^\\s?#]*)?$",
+          "description": "A path of the portal where the browser returns after the provider and where the portal exchanges the code and goes on by itself. The monitor only waits while it is there; still there when timeoutSeconds is over = failed sign-in, reason callback_not_completed. Empty = signed in once settled on the portal."
+        },
+        "retryAfterMinutes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10080,
+          "description": "After the waits in backoffMinutes are used up: one further try every this many minutes, without end, never more than one per round, until it works or the Secret changes (then at once). 0 = stop instead, until the Secret changes; otherwise at least 15 (the render is refused below), so that the account is not locked."
+        }
+      },
+      "description": "Signing in, only through the portal's own sign-in page."
+    },
+    "otlp": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "description": "An OTLP/HTTP logs endpoint (http://host:4318, or a full /v1/logs URL). Empty = the result stays on stdout.",
+          "pattern": "^(https?://[^\\s/]+(/[^\\s]*)?)?$"
+        },
+        "serviceName": {
+          "type": "string",
+          "description": "The service.name of the exported logs.",
+          "minLength": 1
+        }
+      },
+      "description": "The result also as OTLP logs over HTTP, for clusters where container logs are not collected."
+    },
+    "alerting": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Render one Alert: no fully ready round for missedRounds intervals. Needs the Alert kind from alert-provider-crd."
+        },
+        "severity": {
+          "type": "string",
+          "enum": [
+            "Low",
+            "Medium",
+            "High",
+            "Critical"
+          ]
+        },
+        "missedRounds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "evaluationInterval": {
+          "type": "string",
+          "description": "How often the Alert is evaluated.",
+          "pattern": "^[1-9][0-9]*(m|h)$"
+        }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Render a NetworkPolicy: egress only to DNS, the portal's port and the OTLP endpoint's port, and no ingress. The portal is named by an address a NetworkPolicy cannot follow, so the rule is by port."
+        },
+        "dnsPeers": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "description": "Extra `to` peers for DNS (the resolvers in any namespace are always allowed)."
+        },
+        "portalCidrs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "When set, the portal's port is allowed only to these CIDRs."
+        },
+        "otlpCidrs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "When set, the OTLP endpoint's port is allowed only to these CIDRs."
+        },
+        "formOriginCidrs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "When set and signIn.formOrigin is on another port than the portal, that port is allowed only to these CIDRs."
+        }
+      }
+    },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {
+          "type": "string",
+          "description": "The browser image (Selenium standalone, Chromium). Both containers run it: the script needs only its python3."
+        },
+        "tag": {
+          "type": "string",
+          "description": "Image tag."
+        },
+        "digest": {
+          "type": "string",
+          "description": "Image digest; empty = tag only.",
+          "pattern": "^(sha256:[a-f0-9]{64})?$"
+        },
+        "pullPolicy": {
+          "type": "string",
+          "enum": [
+            "Always",
+            "IfNotPresent",
+            "Never"
+          ]
+        }
+      }
+    },
+    "imagePullSecrets": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "browser": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requests": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "cpu": {
+                  "type": [
+                    "string",
+                    "number"
+                  ]
+                },
+                "memory": {
+                  "type": [
+                    "string",
+                    "number"
+                  ]
+                }
+              }
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "cpu": {
+                  "type": [
+                    "string",
+                    "number"
+                  ]
+                },
+                "memory": {
+                  "type": [
+                    "string",
+                    "number"
+                  ]
+                }
+              }
+            }
+          },
+          "description": "The browser container."
+        },
+        "monitor": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requests": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "cpu": {
+                  "type": [
+                    "string",
+                    "number"
+                  ]
+                },
+                "memory": {
+                  "type": [
+                    "string",
+                    "number"
+                  ]
+                }
+              }
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "cpu": {
+                  "type": [
+                    "string",
+                    "number"
+                  ]
+                },
+                "memory": {
+                  "type": [
+                    "string",
+                    "number"
+                  ]
+                }
+              }
+            }
+          },
+          "description": "The script container."
+        }
+      },
+      "description": "Requests add up to 0.4 CPU and 1 GiB by default."
+    },
+    "shm": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sizeLimit": {
+          "type": "string",
+          "description": "Size of the browser's /dev/shm, a memory volume."
+        }
+      }
+    },
+    "liveness": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxStaleSeconds": {
+          "type": "integer",
+          "minimum": 30,
+          "description": "The monitor container restarts when its loop has not ticked for this many seconds."
+        }
+      }
+    },
+    "podAnnotations": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "podLabels": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "nodeSelector": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "tolerations": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "affinity": {
+      "type": "object"
+    },
+    "priorityClassName": {
+      "type": "string",
+      "description": "Priority class of the pod."
+    },
+    "browser": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The browser the driver starts.",
+      "properties": {
+        "binary": {
+          "type": "string",
+          "description": "Path of the Chromium binary inside the image. Empty = the driver's own search."
+        }
+      }
+    },
+    "browserLanguage": {
+      "type": "string",
+      "pattern": "^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$",
+      "description": "Language of the browser (Chromium --lang and Accept-Language)."
+    },
+    "userAgentSuffix": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._/ -]*$",
+      "maxLength": 100,
+      "description": "Added to the browser's user agent so the monitoring user can be recognised. Empty = KrateoPageMonitor/<chart version>."
+    }
+  }
+}

@@ -244,11 +244,25 @@ class Lab:
         return sh(*cmd, check=check, input=stdin)
 
     def mc(self, *args, check=True):
+        """The store's admin client. The login is the environment form (MC_HOST_l), never an argument: a secret that starts with a dash would be read as an option."""
         env = self.tmp / "mc"
         env.mkdir(exist_ok=True)
         env.chmod(0o777)
-        base = ["docker", "run", "--rm", "-i", "--network", self.net, "-v", f"{env}:/mc", "-v", f"{self.tmp}:/host", "-e", "MC_CONFIG_DIR=/mc", MC]
-        sh(*base, "alias", "set", "l", self.endpoint, self.root_key, self.root_secret, check=False)
+        base = ["docker", "run", "--rm", "-i", "--network", self.net, "-v", f"{env}:/mc", "-v", f"{self.tmp}:/host", "-e", "MC_CONFIG_DIR=/mc",
+                "-e", f"MC_HOST_l=http://{self.root_key}:{self.root_secret}@{self.s3}:9000", MC]
+        if not getattr(self, "_mc_ready", False):
+            err = ""
+            for _ in range(30):  # the store may answer "ready" a moment before it takes a login
+                r = sh(*base, "admin", "info", "l", check=False)
+                if r.returncode == 0:
+                    self._mc_ready = True
+                    break
+                err = (r.stderr or r.stdout)
+                time.sleep(1)
+            else:
+                for secret in (self.root_key, self.root_secret):
+                    err = err.replace(secret, "<redacted>")
+                raise RuntimeError("the store did not take the admin login in 30 tries: " + err[-400:])
         return sh(*base, *args, check=check)
 
     def bucket(self, lock=False):
@@ -306,10 +320,13 @@ class Lab:
 
     def trace_start(self):
         """Records every request the store sees (method, query, headers) until trace_stop: what the exporter really sent."""
-        self.mc("alias", "set", "l", self.endpoint, self.root_key, self.root_secret, check=False)
+        (self.tmp / "mc").mkdir(exist_ok=True)  # the client runs as another user: its config directory must be writable (mc() makes it the same way)
+        (self.tmp / "mc").chmod(0o777)
+        self.mc("admin", "info", "l")  # the store takes the login, and the trace does not start into an error
         self.trace_name = f"ax-trace-{uuid.uuid4().hex[:6]}"
         self.created.append(("container", self.trace_name))
-        sh("docker", "run", "-d", "--name", self.trace_name, "--network", self.net, "-v", f"{self.tmp}/mc:/mc", "-e", "MC_CONFIG_DIR=/mc", MC, "admin", "trace", "l", "--call", "s3", "--verbose", "--json")
+        sh("docker", "run", "-d", "--name", self.trace_name, "--network", self.net, "-v", f"{self.tmp}/mc:/mc", "-e", "MC_CONFIG_DIR=/mc",
+           "-e", f"MC_HOST_l=http://{self.root_key}:{self.root_secret}@{self.s3}:9000", MC, "admin", "trace", "l", "--call", "s3", "--verbose", "--json")
         time.sleep(4)
 
     def trace_stop(self):

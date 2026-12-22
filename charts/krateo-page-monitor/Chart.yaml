@@ -1,0 +1,25 @@
+apiVersion: v2
+name: krateo-page-monitor
+description: >-
+  An openly declared monitoring user. It signs in to a portal through the normal sign-in page, opens a
+  configured list of pages with a real browser at an interval, read only, and leaves the portal's own
+  response-time measurement with data. One browser session is reused until it ends. It writes its own
+  result as JSON lines and, optionally, as OTLP logs.
+type: application
+# No appVersion: no image of our own. The browser is the Selenium standalone image, of which only chromedriver and Chromium are run
+# (the driver is on localhost, started alone: no Grid, no Java) and
+# the script, which runs in a second container of the SAME image on its python3, is this chart's ConfigMap.
+# 0.1.0: first release.
+version: 0.1.0
+keywords:
+  - monitoring
+  - synthetic
+  - page-ready
+  - observability
+sources:
+  - https://github.com/krateo-platformops/observability
+annotations:
+  org.opencontainers.image.source: https://github.com/krateo-platformops/observability
+  krateo.io/display-name: Page monitoring user
+  krateo.io/images: |
+    docker.io/selenium/standalone-chromium:156.0.8078.149-20261212

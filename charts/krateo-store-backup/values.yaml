@@ -84,7 +84,8 @@ alerting:
   # How long otel_logs keeps the run lines (the TTL of the log table). The stale alert looks back maxAge in it, so a maxAge
   # that is not shorter than this would fire forever on a healthy set: the render refuses it. Keep equal to the real TTL.
   logRetention: 7d
-  # The window of the failed-run alert, a HyperDX interval (1h, 6h, 12h or 1d). The alert clears as soon as a later run succeeds.
+  # NO EFFECT since 0.1.2, still accepted so that a values file that sets it keeps rendering. The failed-run alert is evaluated every 15 minutes
+  # (HyperDX evaluates once per full interval: 1d meant up to a day late); it looks back alerting.maxAge and clears as soon as a later run succeeds.
   failedWindow: 1d
 
 # Egress policy of the Job pods: DNS, ClickHouse and the object store, nothing else (fail closed). With a CNI that does not

@@ -51,7 +51,7 @@ clickhouse:
   credentialsSecret: {name: "", usernameKey: username, passwordKey: password}
 sets: []                  # a LIST, empty by default
 fullEvery: 7d             # what an incremental set uses when it has no fullEvery
-alerting: {enabled: true, maxAge: 26h, failedWindow: 1d}
+alerting: {enabled: true, maxAge: 26h, failedWindow: 1d}   # failedWindow has no effect since 0.1.2
 networkPolicy: {enabled: true, dnsPeers: [], clickhousePeers: [], egress: []}   # egress: [{cidr: 203.0.113.0/24, ports: [443]}]
 image: {clickhouse: {...}, s3cli: {...}, pullPolicy: IfNotPresent}
 pollSeconds: 10           # between two reads of system.backups
@@ -373,12 +373,14 @@ into an empty target (`RESTORE DATABASE appdb`).
 
 ## The whole cluster is gone
 
+**Every database statement runs in CI; the `kubectl` lines and the pausing of compositions have not been rehearsed on a cluster yet.**
+
 A platform is installed fresh. It creates its own tables, empty (the collector's exporter makes `krateo_audit` with its TTL;
 `krateo-audit-worm` makes the WORM table, its view and the seal table; the platform makes `showback`), and the backup of the old cluster has to
 come back **into** them. Everything below was run by `tests/backup-restore-fresh-docker.py` against real servers: the real `seal.sh` and
 `verify.sh` of `charts/krateo-audit-worm`, this chart's own backup runs, MinIO, and a server with an embedded Keeper whose `platdb` database is
 Replicated (`default` on the platform) and whose `showback` is its own database. The `kubectl` lines are the exception: the suite has no cluster.
-**The section has not been run on a real cluster**; every ClickHouse statement in it has run against a real server, but not the `kubectl` lines, the names of the real cluster's Secrets and CronJobs, or the real platform's grants.
+Every ClickHouse statement in it has run against a real server; not run are the `kubectl` lines, the names of the real cluster's Secrets and CronJobs, or the real platform's grants.
 
 **What the restore needs.** A ClickHouse login that may INSERT, CREATE, DROP and TRUNCATE (the `backup` user cannot) and the **reader** store key.
 **Nothing secret goes into an argument**: a command line is visible in the process list, and the arguments of `kubectl exec` are in the API server's audit log. The function below takes the statement as ITS OWN argument (arguments of a shell function are not process arguments, and `printf` is a builtin);
@@ -399,7 +401,25 @@ The audit tables of the example set are `default.krateo_audit`, `_seal`, `_worm`
 1. **Choose the backups and write their URLs down.** The newest chain of a set is the greatest id under `<prefix>/<set>/`, its newest backup the
    greatest id with a `metadata.json`; read its `end_time` (`END`, a UTC time) from that file. `AUDIT=<endpoint>/<bucket>/<prefix>/audit/<chain>/<backup>`, `BILLING=<endpoint>/<bucket>/<prefix>/billing/<chain>/<backup>`,
    and `SRC` as above. Fresh platform, **before anything else is done to it.**
-2. **Suspend what writes or reads these tables**, so that nothing seals, verifies, exports or backs up while the data is half back:
+   **The version rule:** the showback that is started at the end of step 6 must be **at least as new as the one that wrote the backup**; started the other way round (0.14.0 on a database that 0.15.0 has migrated) it does not start.
+   How to find the version that wrote the backup: `metadata.json` does not carry it (it has the ClickHouse version), and showback keeps **no table of applied migrations** (its migrations check the schema and are idempotent; read in its code at 0.13.3 and 0.15.0).
+   What the restored database itself shows, **before showback is started**, is a fingerprint of the one boundary that matters here: `ch "SELECT toUInt8(position(create_table_query, 'dictGet') > 0) FROM system.tables WHERE database = 'showback' AND name = 'mv_usage_to_showback'"`
+   prints **1** when the rating view still looks prices up in the dictionary (a database written by showback up to 0.14.0; start the version that wrote it or a newer one) and **0** when it reads the price list itself (written or migrated by 0.15.0 or later: start 0.15.0 or later, never an older one).
+   The suite measures the fingerprint on both backups, before and after the start. For any other boundary the version is the one the installer had pinned on the day the backup was taken.
+2. **Pause, in this order (read in core-provider's code, not rehearsed on a cluster; the rehearsal is the owner's):**
+   A. **Pause the compositions.** Put the annotation `krateo.io/paused: "true"` (exactly this; not `krateo.io/gracefully-paused`, not the controller scaled to 0) on each **composition** whose objects write or read these tables
+   (`composition.krateo.io/...`, not the CompositionDefinition, not the CronJob): audit-worm, store-backup, showback, the usage writers, and the collectors if they are to be still. It is not inherited: one annotation per composition. No installer change during the restore.
+   B. **Recognise that it took.** First check that the condition is **not** there yet, set the annotation, and wait (about 60 s) for it:
+   `kubectl get <kind> <name> -n <ns> -o json | jq -r '.status.conditions[]|select(.type=="Synced")|"\(.status) \(.reason)"'` must print `False ReconcilePaused` (Ready stays True).
+   C. **Only then** suspend and scale (below). `suspend` does not stop a running Job: check for active Jobs and terminating pods.
+   D. **To resume,** remove the annotation; the next pass puts back what the chart **renders**.
+   E. **The trap:** a field the chart does not render (`suspend`, `replicas`) KEEPS the manual value after the annotation is gone, and the job stays silently off. This chart renders `suspend` on every CronJob (from the set's `suspend`, default false), so it comes back by itself;
+   for a chart that does not, note the value beforehand and put it back by hand (the list of what was suspended and the old replica counts is part of the incident record). **Today that means `krateo-audit-worm` up to 0.1.x and `krateo-llm-usage-writer` up to 0.3.2**: their CronJobs do not render `suspend`, so after the resume `suspend: false` must be put back on each by hand and checked in F.
+   F. **At the end:** every CronJob `suspend` false or absent, every Deployment at its old count, every composition `Synced=True`, and one successful run of each job.
+   **The rest check**, run immediately before each of steps 4, 5 and 6b, and the recipe stops if any line differs: the pause condition of B is still `False ReconcilePaused` on each composition, the audit-worm and backup-set CronJobs all print `true` for `.spec.suspend`
+   (`kubectl -n krateo-system get cronjob -l app.kubernetes.io/component=audit-worm -o jsonpath='{range .items[*]}{.metadata.name}={.spec.suspend}{"\n"}{end}'`, and the same with `-l krateo.io/backup-set`), showback's Deployment has `.spec.replicas` 0
+   and no ready pod, and no Job is active and no pod terminating (`kubectl -n krateo-system get job,pod`). Not run by the suite.
+   Suspend what writes or reads these tables, so that nothing seals, verifies, exports or backs up while the data is half back:
    `kubectl -n krateo-system get cronjob -l app.kubernetes.io/component=audit-worm -o name | xargs -I{} kubectl -n krateo-system patch {} -p '{"spec":{"suspend":true}}'`
    (the seal and the verify jobs), the same for `-l krateo.io/backup-set` (this chart's sets, so that no backup runs of the half-restored tables),
    the evidence export if it is switched on, and showback's writers (`krateo-llm-usage-writer` and the other jobs that insert into `showback`). The
@@ -418,21 +438,37 @@ The audit tables of the example set are `default.krateo_audit`, `_seal`, `_worm`
    engine for a plain backup: without it ClickHouse refuses with "The table has a different definition", measured for both `must-exist` and `if-not-exists`); the **platform's definition is kept**
    (its TTL, its engine). `allow_non_empty_tables = 1` is needed because `krateo_audit` and the WORM table already hold the fresh platform's rows: they are **added**, each once.
    The restore does not run the WORM table's materialized view, so no row is mirrored twice.
-6. **Restore showback, whole. THE BILLING PART OF THIS RECIPE IS INCOMPLETE (see the STOP below).**
+6. **Restore showback, whole.** Every ClickHouse step is run by the suite on the real showback program; the `kubectl` lines (Charge objects, PriceList objects, pause and resume) are not rehearsed on a cluster.
    a. **First check that the fresh database holds nothing**, with showback's Deployment and its writers at 0 (step 2; `cmp-usage-collector` too):
    `ch "SELECT (SELECT count() FROM showback.showback_records) + (SELECT count() FROM showback.usage_records)"` must print **0**, and **no Charge object may exist** (a charge is an object, `kubectl get charges.showback.krateo.io -A`,
    and only its closed hours are rows of `usage_records`; not run by the suite). Anything else means showback is in use or already restored, and the recipe **stops**: the next command destroys the database.
    The other tables (`feed_state`, `tenant_roster`, `resource_revisions`, `usage_observed`, the samples) come back with the backup or do not matter on a fresh platform.
-   b. `ch "DROP DATABASE showback SYNC"` and `ch "RESTORE DATABASE showback FROM S3('$BILLING', $SRC)"` (no settings). A fresh showback holds only what its start made (its tables, empty, and the prices of the PriceList objects), so dropping loses nothing, and the restore then brings everything as it was, with no second price list, no half-filled table and no table that must already exist. Measured with showback's DDL (0.13.3, copied into the suite's fixtures):
+   b. `ch "DROP DATABASE showback SYNC"` and `ch "RESTORE DATABASE showback FROM S3('$BILLING', $SRC)"` (no settings). A fresh showback holds only what its start made (its tables, empty, and the prices of the PriceList objects), so dropping loses nothing, and the restore then brings everything as it was, with no second price list, no half-filled table and no table that must already exist. Measured with the real showback program (image 0.13.3 and 0.15.0, MIGRATE=true, no Kubernetes API):
    every table and the total cost equal the backup's, so the materialized views (`mv_usage_to_showback`, `mv_usage_fence_candidates`) did **not** fire on the restore; the price list is the backup's alone;
    the two refreshable views are scheduled again at once (every 5 minutes) and a refresh changes nothing; the grants that name the database survive the drop (a grant is by name); a Replicated database drops and restores with its Keeper path (removed by `DROP ... SYNC`, created again by the restore, twice in a row).
-   **A price dictionary is not in the backup** (see the paragraph below); a showback version that has one creates it at its start, a later version that has none drops the old one in its migration. The recipe is the same for both.
+   **A price dictionary is not in the backup** (see the paragraph below); showback up to 0.14.0 creates it at its start, 0.15.0 and later have none and drop the old one in their migration. The recipe is the same for both.
    The alternative (restore INTO the existing tables with `allow_non_empty_tables = 1`) leaves **both** prices valid together (measured), which is why this recipe drops.
    c. **The prices.** showback reconciles its price list with the PriceList objects at every start and change and writes only the differences. So **before showback starts**: (i) see which price set was active in the backup:
    `ch "SELECT price_list_id, blueprint, metric, class, unit_price, currency, valid_from, valid_to FROM showback.price_list FINAL WHERE valid_to > now() ORDER BY price_list_id, valid_from"`, and install **the same set** as PriceList objects;
+   The query is for **comparing**: the PriceList objects come from the platform's own settings, not typed from its output. A period that ended between `END` and now is missing from that list (it is no longer open) and is still in the table, which is right.
    (ii) the PriceList objects must exist **before** showback starts: otherwise it first closes every open period whose `price_list_id` starts with `pricelist/`, and usage stays unpriced until the objects are back.
-   d. **STOP: do not start showback before this step. As long as this place is empty, the billing part of this recipe is not complete.** `resource_revisions` comes back with rows that are still OPEN. When a tenant of the same name exists again, the reader ends them only at its first poll after the restore,
-   and showback derives hourly usage for the whole outage, hours in which nothing ran. What is missing here is a step that ends every open row at the time its feed last really saw it (to be supplied by the owner of showback, who is proving it).
+   d. **End the open rows, before showback starts** (showback and the writers at 0; the statements come from showback's owners and are to move to `hack/restore/` of the showback repository with a tag).
+   `resource_revisions` comes back with rows that are still OPEN. When a tenant of the same name exists again, the reader ends them only at its first poll after the restore, and showback derives hourly usage for the whole outage, hours in which nothing ran.
+   The step ends every open row at the time its feed last saw it (neither `END` nor now), marks it `ended_estimated = 1` and `source = 'restore-close'` (the only thing that tells it from a normal end), and is **safe to run twice**.
+   First the check, which must print one line per tenant, then the step, then the check again, which must print **nothing**:
+```sql
+-- BEGIN open-rows-check
+SELECT tenant, count() FROM (SELECT * FROM showback.resource_revisions FINAL ORDER BY revision_start DESC LIMIT 1 BY tenant, composition_id, resource_id, metric) WHERE ended_at IS NULL GROUP BY tenant ORDER BY tenant
+-- END open-rows-check
+```
+```sql
+-- BEGIN open-rows-step
+INSERT INTO showback.resource_revisions (tenant, org, composition_id, resource_id, type, blueprint, blueprint_version, metric, attributes, quantity, unit, started_at, ended_at, ended_estimated, revision_start, source) SELECT r.tenant, r.org, r.composition_id, r.resource_id, r.type, r.blueprint, r.blueprint_version, r.metric, r.attributes, r.quantity, r.unit, r.started_at, greatest(f.last_observed_at, r.revision_start, r.started_at), 1, r.revision_start, 'restore-close' FROM (SELECT * FROM showback.resource_revisions FINAL ORDER BY revision_start DESC LIMIT 1 BY tenant, composition_id, resource_id, metric) AS r LEFT JOIN (SELECT tenant, last_observed_at FROM showback.feed_state FINAL WHERE feed = 'external' AND last_observed_at > toDateTime64(0, 3, 'UTC')) AS f ON f.tenant = r.tenant WHERE r.ended_at IS NULL SETTINGS join_use_nulls = 0
+-- END open-rows-step
+```
+   Each statement is sent as `ch "<the statement>"`. **What it costs, measured by its author:** (1) usage between the feed's last complete report and the end of the backup is not billed (about 70 s with a healthy feed); (2) a resource outside the cluster that really kept running is not billed from the end until the new cluster's
+   first report, and not twice either: nothing connects the old and the new cluster, so list such resources by hand; (3) the last partial hour before the backup is missing unless that hour is remetered. A later remeter does not bring the outage back.
+   Feed 'external' is the watermark of every row in this table (see derive.go); compositions included. A tenant without that entry was never billed, so ending its rows at their own `revision_start` (an empty row) is right. The suite shows this, and shows usage for the outage appearing when the step is left out.
    e. Then start showback: its DDL at start changes nothing.
 7. **Prove the chain, then let it continue**, with the chart's own scripts: `kubectl -n krateo-system create job --from=cronjob/<release>-krateo-audit-worm-verify restore-verify`
    must end `ok` with the old cluster's N seals checked and its head N (the fresh platform's rows wait, unsealed, past the last window). Then `... --from=cronjob/<release>-krateo-audit-worm-seal restore-seal`
@@ -451,7 +487,7 @@ a table function's secret) and fails with the reason `secret_in_definition`, the
 
 **The price dictionary and its password.** showback creates `price_dict` with `SOURCE(CLICKHOUSE(... USER '<user>' PASSWORD '<password>'))`, and ClickHouse writes a dictionary's definition,
 password included and not masked, into the backup's metadata (measured: the object in the bucket carries it). A set that backs up showback therefore names the dictionary in `exceptTables`
-(the example above does: `exceptTables: [showback.price_dict]`; a showback version without the dictionary needs no entry, and an entry for an object that does not exist is harmless), and the suite checks that no object of the backup holds the password. If a backup was made without it, rotate that user's password and delete the old
+(the example above does: `exceptTables: [showback.price_dict]`; **it is required up to and including showback 0.14.0**; from 0.15.0, which has no dictionary, the entry is harmless (an entry for an object that does not exist, measured) and it stays in the example as long as older backups exist), and the suite checks that no object of the backup holds the password. If a backup was made without it, rotate that user's password and delete the old
 chain.
 
 **Shown by the suite, not prevented:** (a) a restore **run twice** adds the backup's rows twice (`allow_non_empty_tables` has no memory): `krateo_audit` and the WORM table are doubled, and `verify.sh` says `tampered`
@@ -506,7 +542,8 @@ on the platform because its restore runs on its own server.
 Two per set that is not suspended, over the run line (container logs must reach `otel_logs`; the Alert CRD comes from
 alert-provider-crd, so install after it or set `alerting.enabled: false`):
 
-- `<set>-failed`: a `result=failed` line with no `success` line after it, in `alerting.failedWindow`. A later success clears it.
+- `<set>-failed`: a `result=failed` line, within `alerting.maxAge`, with no `success` line after it. Evaluated every 15 minutes; it stays red until a success follows and clears at the next evaluation. `alerting.failedWindow` is still accepted but has no effect since 0.1.2 (HyperDX evaluates once per full interval, so a 1d interval reported a failure up to a day late; the interval is now fixed at 15 minutes).
+- Both alerts find the run's log lines by the service name `krateo-store-backup` (the chart's name, or `nameOverride`). The job's pod carries the annotation `resource.opentelemetry.io/service.name` with that name, because the collector would otherwise take the service name from the release's instance label (`krateo-store-backup-<8 characters>` through core-provider).
 - `<set>-stale`: no `success` line within the set's `maxAge`, **including none ever and a job that never ran**.
 
 Why the second one is built the way it is. An alert that counts success lines (`below 1`) can only look as far back as its
