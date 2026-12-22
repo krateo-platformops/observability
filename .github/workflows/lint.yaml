@@ -19,6 +19,13 @@ on:
 permissions:
   contents: read
 
+# One run per pull request: a new push cancels the one in flight. Only for pull requests; a push to main, a schedule,
+# a dispatch and a call from release-candidate.yaml (where github.workflow is the CALLER's name) each get their own group.
+# The group starts with this file's literal name, never github.workflow: hack/check-workflow-concurrency.py holds that.
+concurrency:
+  group: lint.yaml-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # Krateo Documentation Standard conformance (shared org workflow): the invariant
   # docs/ file set, frontmatter, link integrity, banned dead-org strings, examples
@@ -48,6 +55,13 @@ jobs:
         run: |
           python3 hack/check-release-candidate-coverage.py --self-test
           python3 hack/check-release-candidate-coverage.py
+
+      # A pull_request workflow cancels only its own superseded pull-request runs, in a group named after its
+      # file (not github.workflow, which is the caller's name when release-candidate.yaml calls it).
+      - name: Pull-request concurrency groups
+        run: |
+          python3 hack/check-workflow-concurrency.py --self-test
+          python3 hack/check-workflow-concurrency.py
 
       # kind and helm plugins come from pinned, sha256-verified downloads (.github/actions/install-*), never
       # from helm/kind-action or a plugin install hook, which failed intermittently on their checksum fetch.
