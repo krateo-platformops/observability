@@ -298,7 +298,7 @@ def identity():
               f"{name}: no k8sattributes here, so {strip} (identity keys deleted, nothing set) follows memory_limiter")
     check(pp["metrics"]["receivers"] == ["hostmetrics", "kubeletstats"] and not [x for x in pp["metrics"]["processors"] if "identity" in x],
           "metrics: keeps hostmetrics and kubeletstats and no identity transform (they set pod identity themselves)")
-    check(pp["metrics/otlp"]["processors"] == [x for x in pp["metrics"]["processors"] if x != "k8sattributes" and x not in L.SELF_PROCESSORS][:2] + [claim, "k8sattributes", verify, "batch"]
+    check(pp["metrics/otlp"]["processors"] == pp["metrics"]["processors"][:pp["metrics"]["processors"].index("k8sattributes")] + [claim, "k8sattributes", verify, "batch"]
           and pp["metrics/otlp"]["exporters"] == pp["metrics"]["exporters"], "metrics/otlp: the processors and exporters of metrics, with the transforms around k8sattributes")
     for name in ("logs", "metrics/agentgateway", "metrics/clickhouse", "metrics/slo", "traces/slo", "metrics/gateway-audit-excluded", "metrics/gateway-refused-hop"):
         check(not [x for x in pp[name]["processors"] if "identity" in x], f"{name}: no identity transform (filelog, scrapers, connectors, span metrics are not pushed identity)")
