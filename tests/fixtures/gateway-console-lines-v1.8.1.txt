@@ -2,55 +2,82 @@
 # JSON = gateway.parameters.logging.format=json on the AGENT Gateway's proxy (the cases go to its /ok route); OTEL = access-log preset otel on the policy.
 
 ### CTL :: 200, ?code&state
-2026-12-22T04:28:46.328630Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:34734 http.method=GET http.host=portal.example.com http.path=/portal/ok?code=PLANTEDCTLedge&state=s http.version=HTTP/1.1 http.status=200 protocol=http duration=0ms user="" team="" tenant="" owner="" path="/portal/ok" user_agent="Python-urllib/3.12"
+2026-12-22T04:48:48.500283Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:41598 http.method=GET http.host=portal.example.com http.path=/portal/ok?code=PLANTEDCTLedge&state=s http.version=HTTP/1.1 http.status=200 protocol=http duration=1ms user="" team="" tenant="" owner="" path="/portal/ok" user_agent="Python-urllib/3.12"
 
 ### CTL :: 403 (authorization deny)
-2026-12-22T04:28:46.363660Z	error	request gateway=krateo-system/edge listener=https route=krateo-system/denied src.addr=127.0.0.1:34784 http.method=GET http.host=portal.example.com http.path=/denied/x?code=PLANTEDCTLdenied&state=s http.version=HTTP/1.1 http.status=403 protocol=http error="authorization failed" reason=Authorization duration=0ms user="" team="" tenant="" owner="" path="/denied/x" user_agent="Python-urllib/3.12"
+2026-12-22T04:48:48.590175Z	error	request gateway=krateo-system/edge listener=https route=krateo-system/denied src.addr=127.0.0.1:41648 http.method=GET http.host=portal.example.com http.path=/denied/x?code=PLANTEDCTLdenied&state=s http.version=HTTP/1.1 http.status=403 protocol=http error="authorization failed" reason=Authorization duration=0ms user="" team="" tenant="" owner="" path="/denied/x" user_agent="Python-urllib/3.12"
 
 ### CTL :: Referer holding a URL
-2026-12-22T04:28:46.399473Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:34768 http.method=GET http.host=portal.example.com http.path=/portal/ref http.version=HTTP/1.1 http.status=200 protocol=http duration=40ms user="" team="" tenant="" owner="" path="/portal/ref" user_agent="Python-urllib/3.12"
+2026-12-22T04:48:48.580855Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:41642 http.method=GET http.host=portal.example.com http.path=/portal/ref http.version=HTTP/1.1 http.status=200 protocol=http duration=1ms user="" team="" tenant="" owner="" path="/portal/ref" user_agent="Python-urllib/3.12"
 
 ### CTL :: literal double quote in the query
-(no line)
+(no console line; the request was answered with HTTP 400)
+
+### CTL :: percent-encoded double quote in the query
+2026-12-22T04:48:48.654055Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:41666 http.method=GET http.host=portal.example.com http.path=/portal/dq2?v=a%22PLANTEDCTLdq2%22b http.version=HTTP/1.1 http.status=200 protocol=http duration=41ms user="" team="" tenant="" owner="" path="/portal/dq2"
 
 ### CTL :: percent-encoded space in the query
-2026-12-22T04:28:46.373591Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:34802 http.method=GET http.host=portal.example.com http.path=/portal/sp?v=a%20PLANTEDCTLsp%20b http.version=HTTP/1.1 http.status=200 protocol=http duration=0ms user="" team="" tenant="" owner="" path="/portal/sp"
+2026-12-22T04:48:48.624802Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:41668 http.method=GET http.host=portal.example.com http.path=/portal/sp?v=a%20PLANTEDCTLsp%20b http.version=HTTP/1.1 http.status=200 protocol=http duration=1ms user="" team="" tenant="" owner="" path="/portal/sp"
 
 ### CTL :: agent Gateway, 200, ?code&state
-2026-12-22T04:28:46.376303Z	error	request gateway=krateo-system/krateo-agent-gateway listener=http route=krateo-system/agent-ok src.addr=127.0.0.1:53878 http.method=GET http.host=127.0.0.1 http.path=/ok?code=PLANTEDCTLok&state=s http.version=HTTP/1.1 http.status=403 trace.id=21b3a9456efa925badadbf77399ab10b span.id=61a8146354de30ce protocol=http error="authorization failed" reason=Authorization duration=0ms user="" team="" tenant="" owner="" path="/ok" user_agent="Python-urllib/3.12"
+2026-12-22T04:48:48.631975Z	info	request gateway=krateo-system/krateo-agent-gateway listener=http route=krateo-system/agent-ok endpoint=10.244.0.6:8080 src.addr=127.0.0.1:57400 http.method=GET http.host=127.0.0.1 http.path=/ok?code=PLANTEDCTLok&state=s http.version=HTTP/1.1 http.status=200 trace.id=da789e82fc679143a5f3a31a71dbc457 span.id=e4b72f4ba5e1c431 protocol=http duration=1ms user="" team="" tenant="" owner="" path="/ok" user_agent="Python-urllib/3.12"
+
+### CTL :: client disconnects before the answer
+2026-12-22T04:48:50.143198Z	error	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:41674 http.method=GET http.host=portal.example.com http.path=/portal/slow?code=PLANTEDCTLslow&state=s http.version=HTTP/1.1 protocol=http error="client disconnected before response" reason=DownstreamDisconnect duration=1500ms user="" team="" tenant="" owner="" path="/portal/slow"
+
+### CTL :: hostname that no route serves
+2026-12-22T04:48:49.150781Z	error	request gateway=krateo-system/edge listener=https src.addr=127.0.0.1:41678 http.method=GET http.host=nohost.invalid http.path=/nohost?code=PLANTEDCTLnohost&state=s http.version=HTTP/1.1 http.status=404 protocol=http error="route not found" reason=NotFound duration=0ms user="" team="" tenant="" owner="" path="/nohost" user_agent="Python-urllib/3.12"
 
 ### FIX :: 200, ?code&state
-2026-12-22T04:29:29.554448Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:54544 http.method=GET http.host=portal.example.com http.version=HTTP/1.1 http.status=200 protocol=http duration=0ms user="" team="" tenant="" owner="" path="/portal/ok" user_agent="Python-urllib/3.12"
+2026-12-22T04:49:33.489096Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:39032 http.method=GET http.host=portal.example.com http.version=HTTP/1.1 http.status=200 protocol=http duration=1ms user="" team="" tenant="" owner="" path="/portal/ok" user_agent="Python-urllib/3.12"
 
 ### FIX :: 403 (authorization deny)
-2026-12-22T04:29:29.584262Z	error	request gateway=krateo-system/edge listener=https route=krateo-system/denied src.addr=127.0.0.1:54604 http.method=GET http.host=portal.example.com http.version=HTTP/1.1 http.status=403 protocol=http error="authorization failed" reason=Authorization duration=0ms user="" team="" tenant="" owner="" path="/denied/x" user_agent="Python-urllib/3.12"
+2026-12-22T04:49:33.559456Z	error	request gateway=krateo-system/edge listener=https route=krateo-system/denied src.addr=127.0.0.1:39092 http.method=GET http.host=portal.example.com http.version=HTTP/1.1 http.status=403 protocol=http error="authorization failed" reason=Authorization duration=0ms user="" team="" tenant="" owner="" path="/denied/x" user_agent="Python-urllib/3.12"
 
 ### FIX :: Referer holding a URL
-2026-12-22T04:29:29.620507Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:54598 http.method=GET http.host=portal.example.com http.version=HTTP/1.1 http.status=200 protocol=http duration=40ms user="" team="" tenant="" owner="" path="/portal/ref" user_agent="Python-urllib/3.12"
+2026-12-22T04:49:33.549188Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:39090 http.method=GET http.host=portal.example.com http.version=HTTP/1.1 http.status=200 protocol=http duration=1ms user="" team="" tenant="" owner="" path="/portal/ref" user_agent="Python-urllib/3.12"
 
 ### FIX :: literal double quote in the query
-(no line)
+(no console line; the request was answered with HTTP 400)
+
+### FIX :: percent-encoded double quote in the query
+2026-12-22T04:49:33.616982Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:39112 http.method=GET http.host=portal.example.com http.version=HTTP/1.1 http.status=200 protocol=http duration=41ms user="" team="" tenant="" owner="" path="/portal/dq2"
 
 ### FIX :: percent-encoded space in the query
-2026-12-22T04:29:29.592616Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:54620 http.method=GET http.host=portal.example.com http.version=HTTP/1.1 http.status=200 protocol=http duration=0ms user="" team="" tenant="" owner="" path="/portal/sp"
+2026-12-22T04:49:33.624907Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:39122 http.method=GET http.host=portal.example.com http.version=HTTP/1.1 http.status=200 protocol=http duration=41ms user="" team="" tenant="" owner="" path="/portal/sp"
 
 ### FIX :: agent Gateway, 200, ?code&state
-2026-12-22T04:29:29.594807Z	error	request gateway=krateo-system/krateo-agent-gateway listener=http route=krateo-system/agent-ok src.addr=127.0.0.1:54166 http.method=GET http.host=127.0.0.1 http.version=HTTP/1.1 http.status=403 trace.id=f779db0e45eceaa71c7e74d0ab2ab2d5 span.id=66b3c9ca09dcf200 protocol=http error="authorization failed" reason=Authorization duration=0ms user="" team="" tenant="" owner="" path="/ok" user_agent="Python-urllib/3.12"
+2026-12-22T04:49:33.591802Z	info	request gateway=krateo-system/krateo-agent-gateway listener=http route=krateo-system/agent-ok endpoint=10.244.0.6:8080 src.addr=127.0.0.1:32878 http.method=GET http.host=127.0.0.1 http.version=HTTP/1.1 http.status=200 trace.id=11bd3b941a45c1e8b67163239e8f150c span.id=e418eee3408c4583 protocol=http duration=1ms user="" team="" tenant="" owner="" path="/ok" user_agent="Python-urllib/3.12"
+
+### FIX :: client disconnects before the answer
+2026-12-22T04:49:35.102560Z	error	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:39132 http.method=GET http.host=portal.example.com http.version=HTTP/1.1 protocol=http error="client disconnected before response" reason=DownstreamDisconnect duration=1501ms user="" team="" tenant="" owner="" path="/portal/slow"
+
+### FIX :: hostname that no route serves
+2026-12-22T04:49:34.108098Z	error	request gateway=krateo-system/edge listener=https src.addr=127.0.0.1:39142 http.method=GET http.host=nohost.invalid http.version=HTTP/1.1 http.status=404 protocol=http error="route not found" reason=NotFound duration=0ms user="" team="" tenant="" owner="" path="/nohost" user_agent="Python-urllib/3.12"
 
 ### CTLJSON :: 200, ?code&state
-2026-12-22T04:30:14.516193Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:38382 http.method=GET http.host=portal.example.com http.path=/portal/ok?code=PLANTEDCTLJSONedge&state=s http.version=HTTP/1.1 http.status=200 protocol=http duration=0ms user="" team="" tenant="" owner="" path="/portal/ok" user_agent="Python-urllib/3.12"
+2026-12-22T04:50:34.327141Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:34942 http.method=GET http.host=portal.example.com http.path=/portal/ok?code=PLANTEDCTLJSONedge&state=s http.version=HTTP/1.1 http.status=200 protocol=http duration=1ms user="" team="" tenant="" owner="" path="/portal/ok" user_agent="Python-urllib/3.12"
 
 ### CTLJSON :: 403 (authorization deny)
-2026-12-22T04:30:14.543167Z	error	request gateway=krateo-system/edge listener=https route=krateo-system/denied src.addr=127.0.0.1:38432 http.method=GET http.host=portal.example.com http.path=/denied/x?code=PLANTEDCTLJSONdenied&state=s http.version=HTTP/1.1 http.status=403 protocol=http error="authorization failed" reason=Authorization duration=0ms user="" team="" tenant="" owner="" path="/denied/x" user_agent="Python-urllib/3.12"
+2026-12-22T04:50:34.375853Z	error	request gateway=krateo-system/edge listener=https route=krateo-system/denied src.addr=127.0.0.1:35002 http.method=GET http.host=portal.example.com http.path=/denied/x?code=PLANTEDCTLJSONdenied&state=s http.version=HTTP/1.1 http.status=403 protocol=http error="authorization failed" reason=Authorization duration=0ms user="" team="" tenant="" owner="" path="/denied/x" user_agent="Python-urllib/3.12"
 
 ### CTLJSON :: Referer holding a URL
-2026-12-22T04:30:14.580393Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:38420 http.method=GET http.host=portal.example.com http.path=/portal/ref http.version=HTTP/1.1 http.status=200 protocol=http duration=41ms user="" team="" tenant="" owner="" path="/portal/ref" user_agent="Python-urllib/3.12"
+2026-12-22T04:50:34.413872Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:34990 http.method=GET http.host=portal.example.com http.path=/portal/ref http.version=HTTP/1.1 http.status=200 protocol=http duration=43ms user="" team="" tenant="" owner="" path="/portal/ref" user_agent="Python-urllib/3.12"
 
 ### CTLJSON :: literal double quote in the query
-(no line)
+(no console line; the request was answered with HTTP 400)
+
+### CTLJSON :: percent-encoded double quote in the query
+2026-12-22T04:50:34.392972Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:35008 http.method=GET http.host=portal.example.com http.path=/portal/dq2?v=a%22PLANTEDCTLJSONdq2%22b http.version=HTTP/1.1 http.status=200 protocol=http duration=1ms user="" team="" tenant="" owner="" path="/portal/dq2"
 
 ### CTLJSON :: percent-encoded space in the query
-2026-12-22T04:30:14.550847Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:38456 http.method=GET http.host=portal.example.com http.path=/portal/sp?v=a%20PLANTEDCTLJSONsp%20b http.version=HTTP/1.1 http.status=200 protocol=http duration=0ms user="" team="" tenant="" owner="" path="/portal/sp"
+2026-12-22T04:50:34.442941Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:35024 http.method=GET http.host=portal.example.com http.path=/portal/sp?v=a%20PLANTEDCTLJSONsp%20b http.version=HTTP/1.1 http.status=200 protocol=http duration=41ms user="" team="" tenant="" owner="" path="/portal/sp"
 
 ### CTLJSON :: agent Gateway, 200, ?code&state
-{"level":"error","time":"2026-12-22T04:30:14.553130Z","scope":"request","gateway":"krateo-system/krateo-agent-gateway","listener":"http","route":"krateo-system/agent-ok","src.addr":"127.0.0.1:53320","http.method":"GET","http.host":"127.0.0.1","http.path":"/ok?code=PLANTEDCTLJSONok&state=s","http.version":"HTTP/1.1","http.status":403,"trace.id":"df41448cbf64c2827c479832b5d482e0","span.id":"a9b1424df817dd97","protocol":"http","error":"authorization failed","reason":"Authorization","duration":"0ms","user":"","team":"","tenant":"","owner":"","path":"/ok","user_agent":"Python-urllib/3.12"}
+{"level":"info","time":"2026-12-22T04:50:34.408173Z","scope":"request","gateway":"krateo-system/krateo-agent-gateway","listener":"http","route":"krateo-system/agent-ok","endpoint":"10.244.0.6:8080","src.addr":"127.0.0.1:37818","http.method":"GET","http.host":"127.0.0.1","http.path":"/ok?code=PLANTEDCTLJSONok&state=s","http.version":"HTTP/1.1","http.status":200,"trace.id":"1b8c12b3b01f8785c3eaf99dca0cc2b6","span.id":"83ca173971ef6ce7","protocol":"http","duration":"1ms","user":"","team":"","tenant":"","owner":"","path":"/ok","user_agent":"Python-urllib/3.12"}
+
+### CTLJSON :: client disconnects before the answer
+2026-12-22T04:50:35.919574Z	error	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:35032 http.method=GET http.host=portal.example.com http.path=/portal/slow?code=PLANTEDCTLJSONslow&state=s http.version=HTTP/1.1 protocol=http error="client disconnected before response" reason=DownstreamDisconnect duration=1503ms user="" team="" tenant="" owner="" path="/portal/slow"
+
+### CTLJSON :: hostname that no route serves
+2026-12-22T04:50:34.923482Z	error	request gateway=krateo-system/edge listener=https src.addr=127.0.0.1:35042 http.method=GET http.host=nohost.invalid http.path=/nohost?code=PLANTEDCTLJSONnohost&state=s http.version=HTTP/1.1 http.status=404 protocol=http error="route not found" reason=NotFound duration=0ms user="" team="" tenant="" owner="" path="/nohost" user_agent="Python-urllib/3.12"

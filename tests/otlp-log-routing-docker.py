@@ -491,7 +491,7 @@ def mask_cases(S):
         if ln.startswith("### "):
             sect = ln[4:].split(" ::")[0] + "-" + ln.split(" :: ", 1)[1].split(",")[0].split(" (")[0].replace(" ", "-")
             continue
-        if not ln or ln.startswith("#") or ln.startswith("(no line)") or not sect or not sect.startswith("CTL"):
+        if not ln or ln.startswith("#") or ln.startswith("(no ") or not sect or not sect.startswith("CTL"):
             continue
         body = re.sub(r"PLANTED[A-Za-z0-9]*", S, ln)
         if "PLANTED" in ln:
