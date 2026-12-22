@@ -429,6 +429,30 @@ TKEYS = ("client.address", "network.peer.address", "source.address", "http.clien
 SERVER, CLIENT, CONSUMER = 2, 3, 5
 
 
+def fixture_part(image, relay):
+    """22 real lines of agentgateway 0.8.29 (the gateway's own request rows and its warnings, text and JSON, IPv4 and IPv6; planted
+    addresses only, tests/fixtures/agentgateway-0.8.29-edge-samples.txt, a line each, tabs kept). Through the rendered rules: the
+    planted visitor address is nowhere in full, and the rest of every line is exactly what it was."""
+    lines = (pathlib.Path(__file__).resolve().parent / "fixtures" / "agentgateway-0.8.29-edge-samples.txt").read_text().splitlines()
+    check(len(lines) == 22 and sum("src.addr" in x for x in lines) == 12, f"the fixture holds the 22 real lines, 12 of them proxy warnings ({len(lines)})")
+    reqs = [record(f"fx:{i}", {}, body=l) for i, l in enumerate(lines)]
+    rows = run_collector(image, collector_config(relay), reqs)
+    swaps = [("src.addr=192.0.2.55:40000", "src.addr=192.0.2.0/24"), ("src.addr=[2001:db8::55]:40000", "src.addr=2001:db8::/48"),
+             ('"src.addr":"192.0.2.55:40000"', '"src.addr":"192.0.2.0/24"'), ('"src.addr":"[2001:db8::55]:40000"', '"src.addr":"2001:db8::/48"')]
+    bad, changed = [], 0
+    for i, l in enumerate(lines):
+        want = l
+        for a, b in swaps:
+            want = want.replace(a, b)
+        changed += want != l
+        row = rows.get(f"fx:{i}")
+        got = next(iter(row[2]["body"].values())) if row else None
+        if got != want or (got and ("192.0.2.55" in got or "2001:db8::55" in got)):
+            bad.append(f"line {i}: got {str(got)[:160]!r}, wanted {want[:160]!r}")
+    check(changed == 12, f"the fixture: the 12 lines with src.addr are the ones that change ({changed})")
+    check(not bad, f"the fixture: no planted address stays in full, and every other byte of every line is unchanged ({len(bad)} wrong): {bad[:3]}")
+
+
 def span_request(name, kind, attrs, res_attrs=None, event_attrs=None):
     sp = {"traceId": uuid.uuid4().hex, "spanId": uuid.uuid4().hex[:16], "name": name, "kind": kind,
           "startTimeUnixNano": str(time.time_ns()), "endTimeUnixNano": str(time.time_ns() + 1000),
@@ -579,6 +603,8 @@ def main():
         if not ok:
             badt.append(f"{text[:40]!r} -> {token[:60]!r}, wanted {kind} {str(want)[:50]}")
     check(not badt, f"free text src.addr=<address>: each answer is the right one ({len(badt)} wrong): {badt[:6]}")
+
+    fixture_part(image, relay)
 
     # no planted public address is in the whole output row, whichever way it was spelled
     leaks = []

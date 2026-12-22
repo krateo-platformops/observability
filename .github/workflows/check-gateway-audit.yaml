@@ -19,6 +19,7 @@ on:
       - "tests/address-shortening-cost-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
+      - "tests/fixtures/agentgateway-0.8.29-edge-samples.txt"
       - "tests/agentgateway_access_log_v16.py"
       - ".github/workflows/check-gateway-audit.yaml"
   push:
@@ -30,6 +31,7 @@ on:
       - "tests/address-shortening-cost-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
+      - "tests/fixtures/agentgateway-0.8.29-edge-samples.txt"
       - "tests/agentgateway_access_log_v16.py"
   workflow_dispatch:
   workflow_call:
