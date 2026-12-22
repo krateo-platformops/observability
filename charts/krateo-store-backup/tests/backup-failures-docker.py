@@ -73,6 +73,19 @@ try:
     rc, outs, good = L.run(docs_g, "fresh")
     ok(rc == 0 and good["kind"] == "full", "and the next run is a full", good)
 
+    # A definition that carries a credential (a dictionary's PASSWORD) is refused with a reason of its own; only exceptTables gets past it
+    L.ch("CREATE DICTIONARY appdb.pw_dict (k UInt64, v UInt64) PRIMARY KEY k SOURCE(CLICKHOUSE(DB 'otherdb' TABLE 't1' USER 'default' PASSWORD 'dictpw-never-stored')) LAYOUT(FLAT()) LIFETIME(0)")
+    keys_before = sorted(L.keys("pre/audit/"))
+    rc, outs, bad = L.run(docs, "audit")
+    ok(rc != 0 and bad and bad["result"] == "failed" and bad["reason"] == "secret_in_definition", "a definition with a credential: non-zero, reason secret_in_definition", (rc, bad))
+    ok(any("appdb.pw_dict" in o[2] for o in outs) and not any("dictpw-never-stored" in o[2] for o in outs), "the log names the object and never the credential", [o[2][-300:] for o in outs])
+    ok(sorted(L.keys("pre/audit/")) == keys_before, "and nothing was written to the store")
+    docs_x = L.render(L.sets_values([dict(SET, exceptTables=["appdb.pw_dict"])]))
+    rc, outs, good = L.run(docs_x, "audit")
+    ok(rc == 0 and good["result"] == "success", "exceptTables for that object lets the set through", (rc, good))
+    ok(not [k for k in L.keys("pre/audit/") if "pw_dict" in k] and not any("dictpw-never-stored" in L.get(k) for k in L.keys("pre/audit/") if k.endswith(".sql")), "and the backup holds neither the dictionary nor the password", "")
+    L.ch("DROP DICTIONARY appdb.pw_dict")
+
     # 2. the grants: each element is needed (measured with the statements themselves), and the statement is enough
     print("INFO  " + lab.grant_statement("<user>", ["appdb"], ["otherdb.t1"]), flush=True)
     sql_backup = lambda bid: f"BACKUP DATABASE appdb TO S3('{L.endpoint}/{lab.BUCKET}/g/{bid}', '{L.root_key}', '{L.root_secret}') SETTINGS id = '{bid}'"

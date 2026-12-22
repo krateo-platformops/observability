@@ -178,7 +178,7 @@ One JSON line on stdout per run, which the node collector ships to `otel_logs`:
 ```
 
 `result` is `success` or `failed`. `reason` is empty on success and on failure one of `store_unreachable`,
-`store_credentials`, `clickhouse_unreachable`, `backup_failed`, `backup_timeout`, `query_limit`, `metadata_failed`. `rows` and `bytes` are 0 on a failure. `store_retries` is how many times a store call was repeated (see below); it is 0 on a healthy run.
+`store_credentials`, `clickhouse_unreachable`, `backup_failed`, `backup_timeout`, `query_limit`, `metadata_failed`, `secret_in_definition`. `rows` and `bytes` are 0 on a failure. `store_retries` is how many times a store call was repeated (see below); it is 0 on a healthy run.
 
 ## Store retries
 
@@ -413,7 +413,8 @@ and the audit tables of the example set (`default.krateo_audit`, `_seal`, `_worm
    every table and the total cost equal the backup's, so the materialized views (`mv_usage_to_showback`, `mv_usage_fence_candidates`) did **not** fire on the restore; the price list is the backup's alone;
    the two refreshable views are scheduled again at once (every 5 minutes) and a refresh changes nothing (their daily tables came back with the backup, and the refresh derives the same numbers); the grants
    that name the database survive the drop (a grant is by name); a Replicated database drops and restores with its Keeper path (removed by `DROP ... SYNC`, created again by the restore, twice in a row).
-   **The price dictionary is not in the backup** (see the next paragraph); showback's own start creates it. Then start showback: its DDL at start changes nothing.
+   **A price dictionary is not in the backup** (see the paragraph below); a showback version that has one creates it at its start, a later version that has none drops the old one in its migration. The recipe is the
+   same for both: nothing in it names the dictionary. Then start showback: its DDL at start changes nothing.
    The alternative (restore INTO the existing tables with `allow_non_empty_tables = 1`) leaves **both** prices valid together (measured), which is why this recipe drops.
 7. **Prove the chain, then let it continue**, with the chart's own scripts: `kubectl -n krateo-system create job --from=cronjob/<release>-krateo-audit-worm-verify restore-verify`
    must end `ok` with the old cluster's N seals checked and its head N (the fresh platform's rows wait, unsealed, past the last window). Then `... --from=cronjob/<release>-krateo-audit-worm-seal restore-seal`
@@ -427,9 +428,12 @@ and the audit tables of the example set (`default.krateo_audit`, `_seal`, `_worm
 10. **Compare:** a throwaway restore of that first backup (the section above) has the platform's counts; for the old cluster's rows compare with the `metadata.json` of the backup you restored from (`rows_after` of
     the four tables; `krateo_audit` is that number plus the fresh rows, minus the rows its TTL removed).
 
+**A definition with a credential refuses the run.** Before it backs anything up, each run looks in `system.tables` for a definition of the set that ClickHouse shows with `[HIDDEN]` (a dictionary's `PASSWORD`,
+a table function's secret) and fails with the reason `secret_in_definition`, the objects named in the pod's log; nothing is written to the store. Only `exceptTables` lets the set through.
+
 **The price dictionary and its password.** showback creates `price_dict` with `SOURCE(CLICKHOUSE(... USER '<user>' PASSWORD '<password>'))`, and ClickHouse writes a dictionary's definition,
 password included and not masked, into the backup's metadata (measured: the object in the bucket carries it). A set that backs up showback therefore names the dictionary in `exceptTables`
-(the example above does: `exceptTables: [showback.price_dict]`), and the suite checks that no object of the backup holds the password. If a backup was made without it, rotate that user's password and delete the old
+(the example above does: `exceptTables: [showback.price_dict]`; a showback version without the dictionary needs no entry, and an entry for an object that does not exist is harmless), and the suite checks that no object of the backup holds the password. If a backup was made without it, rotate that user's password and delete the old
 chain.
 
 **Shown by the suite, not prevented:** (a) a restore **run twice** adds the backup's rows twice (`allow_non_empty_tables` has no memory): `krateo_audit` and the WORM table are doubled, and `verify.sh` says `tampered`

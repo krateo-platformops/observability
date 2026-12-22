@@ -175,6 +175,12 @@ data:
     [ -n "$dblist" ] && cond="database IN ($dblist)"
     [ -n "$tblist" ] && cond="$cond OR concat(database, '.', name) IN ($tblist)"
     [ -n "$exlist" ] && cond="($cond) AND concat(database, '.', name) NOT IN ($exlist)"
+    # A definition that carries a credential is written into the backup's metadata as it is: ClickHouse shows it as [HIDDEN] in system.tables
+    # and not in the backup (a dictionary's PASSWORD, measured). Such a set is refused, naming the objects; exceptTables is the only way past.
+    CHQ -q "SELECT concat(database, '.', name) FROM system.tables WHERE ($cond) AND position(create_table_query, '[HIDDEN]') > 0 ORDER BY 1 FORMAT TSV" > "$W/hidden.txt" 2>"$W/ch.err" || fail_ch clickhouse_unreachable "$(cat "$W/ch.err")"
+    if [ -s "$W/hidden.txt" ]; then
+      fail secret_in_definition "the definition of $(tr '\n' ' ' < "$W/hidden.txt")carries a credential that the backup would store in clear: name it in exceptTables for this set, or move the credential out of the definition"
+    fi
     # A table-level row TTL is the clause `TTL <expr>` in engine_full (a column TTL does not drop rows).
     CHQ -q "SELECT concat(database, '.', name), engine, toUInt8(position(engine_full, ' TTL ') > 0) FROM system.tables WHERE ($cond) AND (engine LIKE '%MergeTree' OR engine LIKE '%Log') AND NOT startsWith(name, '.inner') ORDER BY 1 FORMAT TSV" > "$W/tables.txt" 2>"$W/ch.err" || fail_ch clickhouse_unreachable "$(cat "$W/ch.err")"
 
