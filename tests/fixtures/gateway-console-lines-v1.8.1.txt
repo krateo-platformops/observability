@@ -1,0 +1,56 @@
+# Raw console lines, literally (tabs included), planted values only. CTL* = removal taken out of a chart copy; FIX* = the chart as it is.
+# JSON = gateway.parameters.logging.format=json on the AGENT Gateway's proxy (the cases go to its /ok route); OTEL = access-log preset otel on the policy.
+
+### CTL :: 200, ?code&state
+2026-12-22T04:28:46.328630Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:34734 http.method=GET http.host=portal.example.com http.path=/portal/ok?code=PLANTEDCTLedge&state=s http.version=HTTP/1.1 http.status=200 protocol=http duration=0ms user="" team="" tenant="" owner="" path="/portal/ok" user_agent="Python-urllib/3.12"
+
+### CTL :: 403 (authorization deny)
+2026-12-22T04:28:46.363660Z	error	request gateway=krateo-system/edge listener=https route=krateo-system/denied src.addr=127.0.0.1:34784 http.method=GET http.host=portal.example.com http.path=/denied/x?code=PLANTEDCTLdenied&state=s http.version=HTTP/1.1 http.status=403 protocol=http error="authorization failed" reason=Authorization duration=0ms user="" team="" tenant="" owner="" path="/denied/x" user_agent="Python-urllib/3.12"
+
+### CTL :: Referer holding a URL
+2026-12-22T04:28:46.399473Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:34768 http.method=GET http.host=portal.example.com http.path=/portal/ref http.version=HTTP/1.1 http.status=200 protocol=http duration=40ms user="" team="" tenant="" owner="" path="/portal/ref" user_agent="Python-urllib/3.12"
+
+### CTL :: literal double quote in the query
+(no line)
+
+### CTL :: percent-encoded space in the query
+2026-12-22T04:28:46.373591Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:34802 http.method=GET http.host=portal.example.com http.path=/portal/sp?v=a%20PLANTEDCTLsp%20b http.version=HTTP/1.1 http.status=200 protocol=http duration=0ms user="" team="" tenant="" owner="" path="/portal/sp"
+
+### CTL :: agent Gateway, 200, ?code&state
+2026-12-22T04:28:46.376303Z	error	request gateway=krateo-system/krateo-agent-gateway listener=http route=krateo-system/agent-ok src.addr=127.0.0.1:53878 http.method=GET http.host=127.0.0.1 http.path=/ok?code=PLANTEDCTLok&state=s http.version=HTTP/1.1 http.status=403 trace.id=21b3a9456efa925badadbf77399ab10b span.id=61a8146354de30ce protocol=http error="authorization failed" reason=Authorization duration=0ms user="" team="" tenant="" owner="" path="/ok" user_agent="Python-urllib/3.12"
+
+### FIX :: 200, ?code&state
+2026-12-22T04:29:29.554448Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:54544 http.method=GET http.host=portal.example.com http.version=HTTP/1.1 http.status=200 protocol=http duration=0ms user="" team="" tenant="" owner="" path="/portal/ok" user_agent="Python-urllib/3.12"
+
+### FIX :: 403 (authorization deny)
+2026-12-22T04:29:29.584262Z	error	request gateway=krateo-system/edge listener=https route=krateo-system/denied src.addr=127.0.0.1:54604 http.method=GET http.host=portal.example.com http.version=HTTP/1.1 http.status=403 protocol=http error="authorization failed" reason=Authorization duration=0ms user="" team="" tenant="" owner="" path="/denied/x" user_agent="Python-urllib/3.12"
+
+### FIX :: Referer holding a URL
+2026-12-22T04:29:29.620507Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:54598 http.method=GET http.host=portal.example.com http.version=HTTP/1.1 http.status=200 protocol=http duration=40ms user="" team="" tenant="" owner="" path="/portal/ref" user_agent="Python-urllib/3.12"
+
+### FIX :: literal double quote in the query
+(no line)
+
+### FIX :: percent-encoded space in the query
+2026-12-22T04:29:29.592616Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:54620 http.method=GET http.host=portal.example.com http.version=HTTP/1.1 http.status=200 protocol=http duration=0ms user="" team="" tenant="" owner="" path="/portal/sp"
+
+### FIX :: agent Gateway, 200, ?code&state
+2026-12-22T04:29:29.594807Z	error	request gateway=krateo-system/krateo-agent-gateway listener=http route=krateo-system/agent-ok src.addr=127.0.0.1:54166 http.method=GET http.host=127.0.0.1 http.version=HTTP/1.1 http.status=403 trace.id=f779db0e45eceaa71c7e74d0ab2ab2d5 span.id=66b3c9ca09dcf200 protocol=http error="authorization failed" reason=Authorization duration=0ms user="" team="" tenant="" owner="" path="/ok" user_agent="Python-urllib/3.12"
+
+### CTLJSON :: 200, ?code&state
+2026-12-22T04:30:14.516193Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:38382 http.method=GET http.host=portal.example.com http.path=/portal/ok?code=PLANTEDCTLJSONedge&state=s http.version=HTTP/1.1 http.status=200 protocol=http duration=0ms user="" team="" tenant="" owner="" path="/portal/ok" user_agent="Python-urllib/3.12"
+
+### CTLJSON :: 403 (authorization deny)
+2026-12-22T04:30:14.543167Z	error	request gateway=krateo-system/edge listener=https route=krateo-system/denied src.addr=127.0.0.1:38432 http.method=GET http.host=portal.example.com http.path=/denied/x?code=PLANTEDCTLJSONdenied&state=s http.version=HTTP/1.1 http.status=403 protocol=http error="authorization failed" reason=Authorization duration=0ms user="" team="" tenant="" owner="" path="/denied/x" user_agent="Python-urllib/3.12"
+
+### CTLJSON :: Referer holding a URL
+2026-12-22T04:30:14.580393Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:38420 http.method=GET http.host=portal.example.com http.path=/portal/ref http.version=HTTP/1.1 http.status=200 protocol=http duration=41ms user="" team="" tenant="" owner="" path="/portal/ref" user_agent="Python-urllib/3.12"
+
+### CTLJSON :: literal double quote in the query
+(no line)
+
+### CTLJSON :: percent-encoded space in the query
+2026-12-22T04:30:14.550847Z	info	request gateway=krateo-system/edge listener=https route=krateo-system/portal endpoint=10.244.0.6:8080 src.addr=127.0.0.1:38456 http.method=GET http.host=portal.example.com http.path=/portal/sp?v=a%20PLANTEDCTLJSONsp%20b http.version=HTTP/1.1 http.status=200 protocol=http duration=0ms user="" team="" tenant="" owner="" path="/portal/sp"
+
+### CTLJSON :: agent Gateway, 200, ?code&state
+{"level":"error","time":"2026-12-22T04:30:14.553130Z","scope":"request","gateway":"krateo-system/krateo-agent-gateway","listener":"http","route":"krateo-system/agent-ok","src.addr":"127.0.0.1:53320","http.method":"GET","http.host":"127.0.0.1","http.path":"/ok?code=PLANTEDCTLJSONok&state=s","http.version":"HTTP/1.1","http.status":403,"trace.id":"df41448cbf64c2827c479832b5d482e0","span.id":"a9b1424df817dd97","protocol":"http","error":"authorization failed","reason":"Authorization","duration":"0ms","user":"","team":"","tenant":"","owner":"","path":"/ok","user_agent":"Python-urllib/3.12"}

@@ -443,6 +443,40 @@ opentelemetry-collector:
                   target_label: __metrics_path__
                 - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
                   target_label: job
+            # THE CONTROLLER (agentgateway-controller chart, upstream agentgateway v1.8): the control plane that
+            # hands the proxies their configuration serves its own metrics on :9092 and carries the
+            # prometheus.io annotations. It is a different pod from the proxies: labelled
+            # app.kubernetes.io/name=agentgateway and without the gateway-class-name label the proxies carry,
+            # which the selector below states (`!key`) so that a Gateway someone names "agentgateway" is not
+            # scraped here as well. Only the xDS families are kept (agentgateway_xds_*: configuration
+            # warnings and rejects, which the alerts sre-gateway-config-skipped-metric and
+            # sre-gateway-config-rejected-metric read); the rest of the controller's series stays out of
+            # ClickHouse. Same node pinning as the proxies: one agent, the one on the controller's node.
+            - job_name: agentgateway-controller
+              scrape_interval: 30s
+              kubernetes_sd_configs:
+                - role: pod
+                  selectors:
+                    - role: pod
+                      field: spec.nodeName=${env:K8S_NODE_NAME}
+                      label: app.kubernetes.io/name=agentgateway,!gateway.networking.k8s.io/gateway-class-name
+              relabel_configs:
+                - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+                  regex: "true"
+                  action: keep
+                - source_labels: [__meta_kubernetes_pod_ip, __meta_kubernetes_pod_annotation_prometheus_io_port]
+                  regex: (.+);(\d+)
+                  replacement: $$1:$$2
+                  target_label: __address__
+                - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+                  regex: (.+)
+                  target_label: __metrics_path__
+                - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+                  target_label: job
+              metric_relabel_configs:
+                - source_labels: [__name__]
+                  regex: agentgateway_xds_.*
+                  action: keep
 
       # THE DISK-HEADROOM SOURCE (0.1.39), the same in a parent and in a child. ClickHouse serves its
       # own metrics on :9363 (the operator's `prometheus` port, enabled already), and this reads two
@@ -609,6 +643,17 @@ opentelemetry-collector:
               - 'replace_pattern(status.message, "(://)[^/?#\\s\\x22\\x27<>]+@", "$$1<REDACTED>@")'
               - 'replace_pattern(status.message, "(\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature|code_verifier|SAMLResponse|assertion|client_assertion|code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where IsMatch(status.message, "\\?") or IsMatch(status.message, "&") or IsMatch(status.message, ";") or IsMatch(status.message, "\\\\u0026")'
               - 'replace_pattern(attributes["exception.message"], "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>") where attributes["exception.message"] != nil'
+              # THE AGENT GATEWAY'S SERVER SPANS lose the whole query too, as its log rows do above (a list of names keeps missing one). The span carries the request the
+              # same way the access log does: http.path "/p?q" before agentgateway 1.6, url.path and url.query from 1.6 (the proxy's span and access-log keys were renamed together,
+              # tests/agentgateway_access_log_v16.py), and the access log's own fields (gateway, route, ...). Recognised by the span and not by an installation's Gateway name:
+              # a SERVER span with an http.path (the gateway recorded the URL there, installer#395; no other producer here writes that key), or with the `gateway` attribute. The
+              # path stays readable and the query goes: http.path and url.full keep what is before the first `?`, url.query becomes `<REDACTED>`, a referer loses its query.
+              - 'replace_pattern(attributes["http.path"], "\\?(?s:.+)", "?<REDACTED>") where kind == SPAN_KIND_SERVER and attributes["http.path"] != nil'
+              - 'replace_pattern(attributes["url.full"], "\\?(?s:.+)", "?<REDACTED>") where kind == SPAN_KIND_SERVER and attributes["gateway"] != nil and attributes["url.full"] != nil'
+              - 'replace_pattern(attributes["http.referer"], "\\?(?s:.+)", "?<REDACTED>") where kind == SPAN_KIND_SERVER and attributes["gateway"] != nil and attributes["http.referer"] != nil'
+              - 'replace_pattern(attributes["http.request.header.referer"], "\\?(?s:.+)", "?<REDACTED>") where kind == SPAN_KIND_SERVER and attributes["gateway"] != nil and attributes["http.request.header.referer"] != nil'
+              - 'replace_pattern(attributes["referer"], "\\?(?s:.+)", "?<REDACTED>") where kind == SPAN_KIND_SERVER and attributes["gateway"] != nil and attributes["referer"] != nil'
+              - 'set(attributes["url.query"], "<REDACTED>") where kind == SPAN_KIND_SERVER and attributes["gateway"] != nil and attributes["url.query"] != nil and attributes["url.query"] != ""'
           - context: spanevent
             statements:
               - 'delete_matching_keys(attributes, "(?i)(authorization|cookie)")'
