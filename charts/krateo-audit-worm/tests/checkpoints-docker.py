@@ -457,7 +457,7 @@ with tempfile.TemporaryDirectory() as tmp:
         check(p["rc"] != 0 and "head_detached" in txt(p), "the seal pod says head_detached, the Job fails", (p["rc"], txt(p)[-300:]))
         check(head()["version"] == h0["version"] and ncopies() == 1 and ncopies(h0["seq"]) == 1, "nothing was signed: the head did not move, and the only copy is the repair of the head's own", (head()["version"], h0["version"], cps()))
         # the same with sealed_at bumped to now (the first review's attack): the verdict does not read sealed_at
-        q("ALTER TABLE krateo_audit_seal UPDATE sealed_at = now64(9) SETTINGS mutations_sync = 2")
+        q("ALTER TABLE krateo_audit_seal UPDATE sealed_at = now64(9) WHERE 1 SETTINGS mutations_sync = 2")
         recent = q("SELECT countIf(sealed_at > now64(9) - INTERVAL 30 SECOND), count() FROM krateo_audit_seal")
         check(recent.split("\t")[0] == recent.split("\t")[-1] and recent.split("\t")[0] != "0", "CONTROL every seal's sealed_at is now", recent)
         out, a = verify_pod()
