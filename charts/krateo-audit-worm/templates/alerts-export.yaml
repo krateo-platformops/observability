@@ -72,8 +72,9 @@ spec:
 {{- if $e.verify.enabled }}
 {{- $vline := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'event.name') = 'krateo.audit.export.verify'" (include "krateo-audit-worm.name" . | replace "'" "''") }}
 {{- $vok := printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.result') IN ('success', 'idle', 'waiting')" $vline }}
-{{- $vfind := printf "%s AND toUInt32OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.export.verify.findings')) > 0" $vline }}
-{{- $vclean := printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.verify.findings') = '0'" $vline }}
+{{- /* NEW findings only (a changed result, or a foreign version the last look did not see): a locked squatter's version cannot be removed and would ring for up to the whole retention, and a second one must still be noticed. The line always carries the full count (.findings, .foreign_versions). */ -}}
+{{- $vfind := printf "%s AND toUInt32OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.export.verify.new_findings')) > 0" $vline }}
+{{- $vclean := printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.verify.new_findings') = '0'" $vline }}
 {{- $vlate := printf "%s AND toUInt32OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.export.verify.late')) > 0" $vline }}
 {{- $vnolate := printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.verify.late') = '0'" $vline }}
 ---

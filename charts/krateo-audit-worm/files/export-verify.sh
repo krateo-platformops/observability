@@ -28,7 +28,7 @@ mkdir -p "$Q"
 
 CHQ() { clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB" --history_file=/dev/null "$@" 2>"$W/ch.err"; }
 
-N_DAYS=0 N_VERIFIED=0 N_DIFFERS=0 N_FOREIGN=0 N_RETENTION=0 N_UNREADABLE=0 N_INCOMPLETE=0 FAIL_REASON="" FAIL_TEXT="" ENDED=0 SHIP_USED=0 TASKN=0 WAITING=""
+N_NEW=0 N_FVER=0 N_DAYS=0 N_VERIFIED=0 N_DIFFERS=0 N_FOREIGN=0 N_RETENTION=0 N_UNREADABLE=0 N_INCOMPLETE=0 FAIL_REASON="" FAIL_TEXT="" ENDED=0 SHIP_USED=0 TASKN=0 WAITING=""
 
 finish() {
   if [ "$ENDED" = 0 ] && [ "$SHIP_USED" = 1 ]; then
@@ -43,8 +43,8 @@ finish() {
                   WHERE e.first_at < now64(3) - INTERVAL $VERIFY_WITHIN_SECONDS SECOND AND NOT (v.vm = e.msha AND v.vr IN ('verified', 'foreign'))" 2>/dev/null) || _late=""
   case "$_late" in '' | *[!0-9]*) _late=unknown ;; esac
   _find=$((N_DIFFERS + N_FOREIGN + N_RETENTION))
-  _extra=$(printf ',"krateo.audit.export.verify.days":"%s","krateo.audit.export.verify.verified":"%s","krateo.audit.export.verify.differs":"%s","krateo.audit.export.verify.foreign":"%s","krateo.audit.export.verify.retention":"%s","krateo.audit.export.verify.unreadable":"%s","krateo.audit.export.verify.incomplete":"%s","krateo.audit.export.verify.findings":"%s","krateo.audit.export.verify.late":"%s"' \
-    "$N_DAYS" "$N_VERIFIED" "$N_DIFFERS" "$N_FOREIGN" "$N_RETENTION" "$N_UNREADABLE" "$N_INCOMPLETE" "$_find" "$_late")
+  _extra=$(printf ',"krateo.audit.export.verify.days":"%s","krateo.audit.export.verify.verified":"%s","krateo.audit.export.verify.differs":"%s","krateo.audit.export.verify.foreign":"%s","krateo.audit.export.verify.retention":"%s","krateo.audit.export.verify.unreadable":"%s","krateo.audit.export.verify.incomplete":"%s","krateo.audit.export.verify.findings":"%s","krateo.audit.export.verify.new_findings":"%s","krateo.audit.export.verify.foreign_versions":"%s","krateo.audit.export.verify.late":"%s"' \
+    "$N_DAYS" "$N_VERIFIED" "$N_DIFFERS" "$N_FOREIGN" "$N_RETENTION" "$N_UNREADABLE" "$N_INCOMPLETE" "$_find" "$N_NEW" "$N_FVER" "$_late")
   if [ -n "$FAIL_REASON" ]; then
     emit_line ERROR failed "$FAIL_REASON" "$FAIL_TEXT" "$_extra"
     exit 1
@@ -99,7 +99,7 @@ has "$VERIFY_TABLE"; _hv=$R
 if [ "$_hv" = 0 ]; then
   CHQ -q "CREATE TABLE IF NOT EXISTS $VERIFY_TABLE (
       day Date, recorded_at DateTime64(3, 'UTC'), manifest_sha256 String, result LowCardinality(String), detail String,
-      objects_checked UInt32, versions_seen UInt32, foreign_versions UInt32, missing Array(String), not_checked Array(String)
+      objects_checked UInt32, versions_seen UInt32, foreign_versions UInt32, missing Array(String), not_checked Array(String), foreign_ids Array(String)
     ) ENGINE = MergeTree ORDER BY (day, recorded_at)" || chdie verify_table_not_created
   echo "created $VERIFY_TABLE" >&2
 fi
@@ -131,7 +131,12 @@ while IFS="$TAB" read -r DAY MSHA OBJS _LSTATE LMODE RET; do
   done
   IFS=$OLDIFS
   # the answers
-  RES=verified; MISSING=""; NOTC=""; NOBJ=0; NVER=0; NFOR=0; DETAIL=""
+  RES=verified; MISSING=""; NOTC=""; NOBJ=0; NVER=0; NFOR=0; DETAIL=""; FIDS=""
+  # what the last look at this day saw: a finding is NEW when its result changed or a foreign version appeared since; an old, locked squatter's version
+  # cannot be removed and must not ring for ever, but a second one must
+  _prev=$(CHQ -q "SELECT concat(argMax(result, recorded_at), ' ', arrayStringConcat(argMax(foreign_ids, recorded_at), ',')) FROM $VERIFY_TABLE WHERE day = toDate('$DAY') GROUP BY day") || chdie clickhouse_query_failed
+  PREV_RES=${_prev%% *}; PREV_FIDS=""
+  case "$_prev" in *" "*) PREV_FIDS=${_prev#* } ;; esac
   _k=${_first:-1}
   [ -n "$_first" ] || _k=$((TASKN + 1))
   _idx=0
@@ -147,6 +152,8 @@ while IFS="$TAB" read -r DAY MSHA OBJS _LSTATE LMODE RET; do
     _m=$(result_of "$_k" matching); _f=$(result_of "$_k" foreign); _v=$(result_of "$_k" versions)
     _re=$(result_of "$_k" ret_early); _rl=$(result_of "$_k" ret_late); _rn=$(result_of "$_k" ret_none); _rw=$(result_of "$_k" ret_weak); _uc=$(result_of "$_k" unchecked)
     NVER=$((NVER + _v)); NFOR=$((NFOR + _f))
+    _fi=$(result_of "$_k" foreign_ids)
+    [ -z "$_fi" ] || FIDS="${FIDS:+$FIDS,}$_fi"
     [ -z "$_uc" ] || case " $NOTC " in *" $_uc "*) ;; *) NOTC="${NOTC:+$NOTC }$_uc" ;; esac
     if [ "$_m" = 0 ]; then
       MISSING="${MISSING:+$MISSING;}$_key"
@@ -168,11 +175,25 @@ while IFS="$TAB" read -r DAY MSHA OBJS _LSTATE LMODE RET; do
       case " $VERIFY_ALLOW_UNCHECKED " in *" $_c "*) ;; *) RES=incomplete ;; esac
     done
   fi
+  # new findings: a changed result among the bad ones, or foreign version ids the last row did not have
+  NEWF=0
+  case "$RES" in
+    differs | retention | foreign)
+      [ "$PREV_RES" = "$RES" ] || NEWF=1
+      OLDIFS=$IFS; IFS=','
+      for _id in $FIDS; do
+        case ",$PREV_FIDS," in *",$_id,"*) ;; *) NEWF=1 ;; esac
+      done
+      IFS=$OLDIFS ;;
+  esac
+  N_NEW=$((N_NEW + NEWF)); N_FVER=$((N_FVER + NFOR))
+  _fa="[]"
+  if [ -n "$FIDS" ]; then _fa="['$(printf '%s' "$FIDS" | sed "s/,/','/g")']"; fi
   _nc="[]"
   if [ -n "$NOTC" ]; then _nc="['$(printf '%s' "$NOTC" | tr ' +' ',' | sed "s/,/','/g")']"; fi
   _mi="[]"
   if [ -n "$MISSING" ]; then _mi="['$(printf '%s' "$MISSING" | sed "s/;/','/g")']"; fi
-  CHQ -q "INSERT INTO $VERIFY_TABLE (day, recorded_at, manifest_sha256, result, detail, objects_checked, versions_seen, foreign_versions, missing, not_checked) VALUES (toDate('$DAY'), now64(3, 'UTC'), '$MSHA', '$RES', '$(sanitize "$DETAIL")', $NOBJ, $NVER, $NFOR, $_mi, $_nc)" || chdie verify_row_not_written
+  CHQ -q "INSERT INTO $VERIFY_TABLE (day, recorded_at, manifest_sha256, result, detail, objects_checked, versions_seen, foreign_versions, missing, not_checked, foreign_ids) VALUES (toDate('$DAY'), now64(3, 'UTC'), '$MSHA', '$RES', '$(sanitize "$DETAIL")', $NOBJ, $NVER, $NFOR, $_mi, $_nc, $_fa)" || chdie verify_row_not_written
   N_DAYS=$((N_DAYS + 1))
   case "$RES" in
     verified) N_VERIFIED=$((N_VERIFIED + 1)) ;;

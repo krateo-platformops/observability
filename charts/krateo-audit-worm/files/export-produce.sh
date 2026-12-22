@@ -404,11 +404,11 @@ fi
 has "$VERIFY_TABLE"; HAS_VER=$R
 if [ "$HAS_VER" = 1 ]; then
   CHQ -q "SELECT toString(e.day), toString(v.vt), arrayStringConcat(v.vmissing, ';'), e.msha, arrayStringConcat(e.objs, ';'), e.nrep FROM
-            (SELECT day, argMax(manifest_sha256, recorded_at) AS msha, argMax(objects, recorded_at) AS objs, max(finding_at) AS answered, uniqExactIf(finding_at, finding_at > toDateTime64(0, 3, 'UTC')) AS nrep FROM $EXPORT_TABLE GROUP BY day) e
+            (SELECT day, argMax(manifest_sha256, recorded_at) AS msha, argMax(objects, recorded_at) AS objs, max(finding_at) AS answered, max(recorded_at) AS et, uniqExactIf(finding_at, finding_at > toDateTime64(0, 3, 'UTC')) AS nrep FROM $EXPORT_TABLE GROUP BY day) e
           INNER JOIN
             (SELECT day, argMax(result, recorded_at) AS vr, argMax(manifest_sha256, recorded_at) AS vm, max(recorded_at) AS vt, argMax(missing, recorded_at) AS vmissing FROM $VERIFY_TABLE GROUP BY day) v
           ON e.day = v.day
-          WHERE v.vr = 'differs' AND v.vm = e.msha AND v.vt > e.answered ORDER BY e.day LIMIT $MAX_DAYS FORMAT TSV" >"$W/findings.tsv" || chdie clickhouse_query_failed
+          WHERE v.vr = 'differs' AND v.vm = e.msha AND v.vt > e.answered AND v.vt > e.et ORDER BY e.day LIMIT $MAX_DAYS FORMAT TSV" >"$W/findings.tsv" || chdie clickhouse_query_failed
   while IFS="$TAB" read -r FDAY FAT FMISSING REC_MSHA FOBJS FNREP; do
     [ -n "$FDAY" ] || continue
     dayname "$FDAY" && ishex "$REC_MSHA" || die clickhouse_unexpected_answer "a finding"

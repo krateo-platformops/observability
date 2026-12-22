@@ -315,7 +315,7 @@ probe() {
 # and the others (foreign); of the matching ones, how many carry the expected mode and retain-until, an earlier one, a later one, none. A thing the
 # store cannot answer is named in `unchecked`, never counted as passed. Never sets FAILED: one unreadable object must not stop the others.
 do_verify() {
-  local full="$PFX$1" vlist n=0 matching=0 foreign=0 ok=0 early=0 late=0 none=0 weak=0 unchecked="" want=0 vid h cs got rj mode until ep vsha
+  local full="$PFX$1" vlist n=0 matching=0 foreign=0 ok=0 early=0 late=0 none=0 weak=0 fids="" unchecked="" want=0 vid h cs got rj mode until ep vsha
   [ -z "$4" ] || want=$(iso2epoch "$4") || want=0
   if ! vlist=$(S3 s3api list-object-versions --bucket "$BUCKET" --prefix "$full" --output json 2>"$ERR"); then
     classify
@@ -336,7 +336,7 @@ do_verify() {
         rm -f "$W/verify.tmp"; vsha=${got%% *}
       fi
     fi
-    if [ "$vsha" != "$3" ]; then foreign=$((foreign + 1)); continue; fi
+    if [ "$vsha" != "$3" ]; then foreign=$((foreign + 1)); fids="${fids:+$fids,}$(printf '%s' "$vid" | tr -c 'A-Za-z0-9._-' _ | cut -c1-80)"; continue; fi
     matching=$((matching + 1))
     [ -n "$4" ] || continue
     if rj=$(S3 s3api get-object-retention --bucket "$BUCKET" --key "$full" --version-id "$vid" --output json 2>"$ERR"); then
@@ -354,7 +354,7 @@ do_verify() {
       esac
     fi
   done < <(jq -r --arg k "$full" '.Versions[]? | select(.Key == $k) | .VersionId' <<<"$vlist")
-  answer ok "" "" "versions=$n" "matching=$matching" "foreign=$foreign" "ret_ok=$ok" "ret_early=$early" "ret_late=$late" "ret_none=$none" "ret_weak=$weak" "unchecked=${unchecked:-}"
+  answer ok "" "" "versions=$n" "matching=$matching" "foreign=$foreign" "foreign_ids=$fids" "ret_ok=$ok" "ret_early=$early" "ret_late=$late" "ret_none=$none" "ret_weak=$weak" "unchecked=${unchecked:-}"
 }
 
 # ---------------------------------------------------------------- preflight

@@ -737,6 +737,12 @@ def s_verifier(lab, chk):
     chk(w.startswith("ERR"), "the writer's login cannot write the verifier's table (so it cannot mark a day verified)", w)
     w2 = lab.ch("INSERT INTO krateo_audit_export (day, recorded_at, kind) VALUES (toDate('2020-01-01'), now64(3), 'windows')", user="audit_export_verifier", check=False)
     chk(w2.startswith("ERR"), "the verifier's login cannot write the writer's table", w2)
+    # a day with objects and no export row (an upload in flight, or planted early) is not looked at: only days with a row count
+    stray = "2031/01/01/manifest.json"
+    (lab.tmp / "stray.bin").write_text("half uploaded\n")
+    lab.aws("s3api", "put-object", "--bucket", bucket, "--key", "audit/" + stray, "--body", "/host/stray.bin")
+    vs0 = lab.run_export(lab.values(bucket, "audit", **WO), key=rk, secret=rs, job="export-verify", work="vwork", env_patch={"VERIFY_RECHECK_SECONDS": "0"})
+    chk("2031-01-01" not in " ".join(vstate(lab)) and vs0.attr("verify.differs") == "0", "an object of a day with no export row is not a finding", (vstate(lab), vs0.line))
     # a second verifier run looks at nothing new
     v2 = verify_run(lab, bucket, "audit", rk, rs, **WO)
     chk(v2.rc.get("verify") == 0 and v2.attr("verify.days") == "0", "a second verifier run has nothing to look at", (v2.line, v2.err))
@@ -835,6 +841,16 @@ def s_squat(lab, chk):
     v2 = verify_run(lab, bucket, "audit", rk, rs, lock=LOCK_ONE, **WO)
     chk(vrow(lab, day).startswith("foreign|"), "the verifier now finds everything recorded in place, and the extra version: `foreign` (verified, with an incident)", (vrow(lab, day), v2.line))
     chk(v2.attr("verify.late") == "0", "and it is not counted as an unverified day", v2.line)
+    chk(v2.attr("verify.new_findings") == "1" and v2.attr("verify.findings") == "1", "the extra version is a NEW finding the first time it is seen", v2.line)
+    again = lambda: lab.run_export(lab.values(bucket, "audit", lock=LOCK_ONE, **WO), key=rk, secret=rs, job="export-verify", work="vwork", env_patch={"VERIFY_RECHECK_SECONDS": "0"})
+    v2b = again()
+    chk(v2b.attr("verify.new_findings") == "0" and v2b.attr("verify.findings") == "1" and v2b.attr("verify.foreign_versions") not in ("", "0"),
+        "the next look: the same locked version rings no more, but the line still counts it", v2b.line)
+    chk(vrow(lab, day).startswith("foreign|"), "and the day stays `foreign` in the table for the operator (the open ones are the latest row per day)", vrow(lab, day))
+    (lab.tmp / "second.bin").write_text("a second squatter\n")
+    lab.aws("s3api", "put-object", "--bucket", bucket, "--key", day_key("audit", day, "seals.jsonl"), "--body", "/host/second.bin")
+    v2c = again()
+    chk(v2c.attr("verify.new_findings") == "1", "a second foreign version is new again", v2c.line)
     r3 = run(lab, bucket, "audit", key=wk, secret=ws, lock=LOCK_ONE, **WO)
     chk(r3.attr("repaired_days") == "0", "no further upload follows the answered finding", (r3.line, r3.err))
     # the auditors' script
@@ -862,6 +878,12 @@ def s_ignored(lab, chk):
     r2 = lab.run_export(lab.values(bucket, "audit", **WO, s3={"endpoint": proxy}), key=wk, secret=ws)
     v = verify_run(lab, bucket, "audit", rk, rs, **WO)
     chk(all(x.endswith(":verified") for x in vstate(lab)) or all(x.split(":")[1] in ("verified", "foreign") for x in vstate(lab)), "identical second versions are not a finding", vstate(lab))
+    # a restored (older) database on a store that ignores the condition: the rerun adds identical second versions, and that ends verified
+    lab.reset_export()
+    r3 = lab.run_export(lab.values(bucket, "audit", **WO, s3={"endpoint": proxy}), key=wk, secret=ws)
+    chk(r3.result() == "success", "the rerun after a restore succeeds", (r3.line, r3.err))
+    v3 = verify_run(lab, bucket, "audit", rk, rs, **WO)
+    chk(v3.attr("verify.verified") == str(len(exp)) and v3.attr("verify.findings") == "0", "and ends verified with no finding (identical versions)", (v3.line, v3.err))
     day = next(e["day"] for e in exp if e["row_count"] > 0)
     man = day_key("audit", day, "manifest.json")
     (lab.tmp / "other.bin").write_text("not the manifest\n")
@@ -869,6 +891,7 @@ def s_ignored(lab, chk):
     v2 = lab.run_export(lab.values(bucket, "audit", **WO), key=rk, secret=rs, job="export-verify", work="vwork", env_patch={"VERIFY_RECHECK_SECONDS": "0"})
     chk(vrow(lab, day).split("|")[0] in ("foreign", "differs"), "a second version that differs is a finding", (vrow(lab, day), v2.line))
     del r2, v
+
 
 
 

@@ -221,6 +221,12 @@ The rule is that the database, not the bucket, is the authority: the sha256 of e
 records `differs`, the next export run regenerates the day (it must come out byte for byte as recorded, else `repair_mismatch`) and uploads only the missing objects **without** the condition, with the lock,
 as one further version. At most one such upload per finding; none for `unreadable`, `foreign` or `retention`. The squatter's versions stay (nothing is deleted) and the day is `foreign`.
 
+**An alarm that does not ring for ever.** A squatter's version with a lock cannot be removed before its date, so `foreign` can stay for the whole retention. The Alert `export-verify-findings` fires on **new** findings only: a day whose result
+changed, or a foreign version id the previous look at the day did not have (the verify table keeps the ids, `foreign_ids`). The verifier's line always carries the full numbers (`.findings`, `.foreign_versions`) and `.new_findings`.
+There is no switch that mutes a day. The open ones are the latest row per day:
+`SELECT day, argMax(result, recorded_at) AS r, argMax(foreign_ids, recorded_at) FROM krateo_audit_export_verify GROUP BY day HAVING r != 'verified' ORDER BY day`. Only days that have a row in the writer's table are looked at, so a
+day being uploaded is never reported as `differs`, and a repair is only started from a look made after the day's last export row.
+
 **A squatter who plants again after each repair** is answered once per verifier finding, and at most `export.verify.maxRepairsPerDay` times per day (default 3); beyond that the export run fails with the reason
 `repair_ceiling` (the `export-object-differs` Alert reads it).
 
