@@ -1124,6 +1124,10 @@ opentelemetry-collector:
       # own wording:
       #   user.name            the outermost actor: act.sub on a delegated token, else `user` (sub)
       #   user.roles           `team` split on ","
+      #                        KNOWN LIMIT: the gateway writes the caller's groups as text joined with commas, and a group's name may
+      #                        itself contain a comma. Such a group appears as two or more entries, one of which can look like a role
+      #                        the caller doesn't have. The access decision isn't affected (it reads the credential's own list), nor are
+      #                        records of other writers. A gateway version with a proper list follows; the collector then reads that.
       #   actor_class          `principal`, only one of human|agent|controller|service
       #   on_behalf_of.user.name / delegation   only on a delegated token (act present): the
       #                        subject, and the chain outermost first ending with the subject, each

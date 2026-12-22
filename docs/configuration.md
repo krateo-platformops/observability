@@ -1167,6 +1167,8 @@ The agent gateway's access log feeds four consumers of the same `otlp` receiver:
 - `logs/gateway-refused-hop` (0.1.40): the hops the gateway refused before it verified the caller,
   counted (`krateo.gateway.refused_hops` in `otel_metrics_sum`, "gateway refused hop").
 
+**`user.roles` (`team` split on `,`).** KNOWN LIMIT: the gateway writes the caller's groups as text joined with commas, and a group's name may itself contain a comma. Such a group appears as two or more entries, one of which can look like a role the caller doesn't have. The access decision isn't affected (it reads the credential's own list), nor are records of other writers. A gateway version with a proper list follows; the collector then reads that.
+
 **Gateway refused hop (0.1.40).** snowplow's ruling for the gateway writer (krateo-platformops/audit
 `docs/schema.md#writers`, audit#49): a hop refused before a verified identity is outside the gateway's
 `krateo_audit` rows; the collector counts it as a bounded metric with no identity, path or source
