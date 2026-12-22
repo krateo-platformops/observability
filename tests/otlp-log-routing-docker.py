@@ -41,6 +41,7 @@ import copy
 import json
 import os
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
@@ -387,11 +388,18 @@ def mask_cases(S):
     add("q-semicolon", f"https://h/p?a=1;secret={S};b=2", "mask", f"https://h/p?a=1;secret={R};b=2")
     add("q-json-escaped-amp", f'{{"url":"https://h/p?a=1\\u0026access_token={S}\\u0026b=2"}}', "mask",
         f'{{"url":"https://h/p?a=1\\u0026access_token={R}\\u0026b=2"}}')
+    add("q-html-amp", f"https://h/p?a=1&amp;access_token={S}&amp;b=2", "mask", f"https://h/p?a=1&amp;access_token={R}&amp;b=2")
+    add("q-html-amp-only", f"a=1&amp;token={S}", "mask", f"a=1&amp;token={R}")
     add("q-multi", f"https://h/p?token={S}&password={S}&sig={S}", "mask", f"https://h/p?token={R}&password={R}&sig={R}")
     add("both", f"https://u:{S}@h/p?token={S}", "mask", f"https://{R}@h/p?token={R}")
     add("attr-url", "request failed", "mask", "request failed",
         {"url.full": f"https://u:{S}@h.example.com/x?access_token={S}", "http.url": f"https://h/p?refresh_token={S}", "note": "plain",
          "url.query": f"page=1&sig={S}", "first": f"password={S}", "t2": "token_type=bearer&key=v"})
+    # NOT COVERED, on purpose and documented (docs/configuration.md): a separator that is itself percent-encoded, and a URL nested inside another
+    # URL's parameter. Stored as received, the same as 0.1.56 stores them; if a later release covers them this pins the change.
+    add("gap-pct-amp", f"https://h/p?a=1%26token={S}", "gap")
+    add("gap-pct-question", f"https://h/r%3Ftoken={S}", "gap")
+    add("gap-nested", f"https://h/r?next=https%3A%2F%2Fa.example%2Fp%3Ftoken%3D{S}", "gap")
     # NEGATIVES: nothing here is a credential, and each stored row must equal the unmasked collector's.
     add("n-email", "contact alice@example.com or bob.smith+tag@mail.example.org", "clean")
     add("n-digest", f"pulled registry.example.com/team/app@{SHA} and oci://ghcr.io/org/img@{SHA}", "clean")
@@ -402,6 +410,75 @@ def mask_cases(S):
     add("n-no-url", "password=hunter2 token: abc secret@host", "clean")
     add("n-attrs", "ok", "clean", None, {"http.url": "https://h/p?key=v", "mail": "alice@example.com", "image": f"app@{SHA}"})
     return c
+
+
+def ottl_unquote(lit):
+    """An OTTL string literal's content as the regular expression it is: a backslash escapes the next character."""
+    return re.sub(r"\\(.)", r"\1", lit)
+
+
+def url_statements(relay):
+    """(context, target, pattern, guards) of every statement of the chart's transform processor that masks a query-string credential. guards
+    is the list of the where-clause's IsMatch patterns (an `or` of them), [] when the statement has no where clause."""
+    out = []
+    tr = relay["processors"]["transform"]
+    for key in ("log_statements", "trace_statements"):
+        for block in tr.get(key) or []:
+            for st in block["statements"]:
+                m = re.match(r'replace(?:_all)?_patterns?\(([^,]+), (?:"value", )?"((?:[^"\\]|\\.)*)", "\$\$1\$\$2=<REDACTED>"\)(?: where (.*))?$', st)
+                if not m:
+                    continue
+                guards = [ottl_unquote(g) for g in re.findall(r'IsMatch\([^,]+, "((?:[^"\\]|\\.)*)"\)', m.group(3) or "")]
+                if m.group(3):
+                    assert re.fullmatch(r'IsMatch\([^,]+, "(?:[^"\\]|\\.)*"\)(?: or IsMatch\([^,]+, "(?:[^"\\]|\\.)*"\))*', m.group(3)), f"unexpected where clause: {m.group(3)}"
+                out.append((block["context"], m.group(1), re.compile(ottl_unquote(m.group(2))), [re.compile(g) for g in guards]))
+    return out
+
+
+def test_guard_coverage(relay):
+    """The `where IsMatch(...)` guard in front of each query-string statement is only a speed-up (it skips the regular expression on a body that cannot
+    hold a separator): it must never skip a body the pattern would mask. Checked three ways, with Python's re on the very patterns in the rendered
+    config (the same expressions in RE2): every separator form covered passes BOTH the guard and the pattern, for every credential name and its upper
+    case; no body the pattern matches fails the guard (all the masking cases' bodies, and every form crossed with prefixes and suffixes); and the forms
+    the patterns do NOT cover are the ones documented."""
+    print("--- the where guard never skips a body the pattern masks")
+    S = secrets.token_hex(12)
+    stmts = url_statements(relay)
+    guarded = [x for x in stmts if x[3]]
+    check(len(stmts) == 5 and len(guarded) == 2, f"{len(stmts)} query-string statements found, {len(guarded)} guarded (log body, span status message)")
+    forms = {"?": "https://h/p?{n}={S}", "&": "https://h/p?a=1&{n}={S}", ";": "https://h/p?a=1;{n}={S}", "&amp;": "https://h/p?a=1&amp;{n}={S}&amp;b=2",
+             "\\u0026 (JSON)": 'https://h/p?a=1\\u0026{n}={S}\\u0026b=2',
+             # the same separators with no `?` anywhere in the text: only the separator itself can let the guard through
+             "bare &": "x=1&{n}={S}", "bare ;": "x=1;{n}={S}", "bare &amp;": "x=1&amp;{n}={S}", "bare \\u0026": 'x=1\\u0026{n}={S}'}
+    for ctx, tgt, pat, guards in stmts:
+        for fname, tmpl in forms.items():
+            for n in CRED_NAMES:
+                for name in (n, n.upper()):
+                    body = tmpl.format(n=name, S=S)
+                    if not pat.search(body):
+                        check(False, f"{ctx} {tgt}: pattern does not mask {fname} / {name}")
+                    elif guards and not any(g.search(body) for g in guards):
+                        check(False, f"{ctx} {tgt}: the guard SKIPS {fname} / {name}")
+        if guards:
+            check(True, f"{ctx} {tgt}: every covered form x {len(CRED_NAMES) * 2} names passes the guard and is masked by the pattern")
+    # Property: wherever the pattern matches, the guard matches. Over the masking cases' own bodies and a cross product of forms with context.
+    bodies = [body for i, body, attrs, kind, want in mask_cases(S) if kind in ("mask", "gap", "clean")]
+    ctxs = ["", "Get \"", "(see ", "{\"url\":\"", "x\ny ", "[", "<a href=\""]
+    ends = ["", "\"", ")", ".", "&b=2", "#f", " next", "}"]
+    for fname, tmpl in forms.items():
+        for n in CRED_NAMES[:6]:
+            for c in ctxs:
+                for e in ends:
+                    bodies.append(c + tmpl.format(n=n, S=S) + e)
+    for ctx, tgt, pat, guards in guarded:
+        skipped = [b for b in bodies if pat.search(b) and not any(g.search(b) for g in guards)]
+        check(not skipped, f"{ctx} {tgt}: {len(bodies)} bodies, none the pattern masks that the guard skips" + ("" if not skipped else f" (SKIPPED: {skipped[:2]})"))
+    # What is NOT covered, as documented: a percent-encoded separator, and a URL nested in a parameter.
+    gaps = {"%26 before the name": f"https://h/p?a=1%26token={S}", "%3F before the name": f"https://h/r%3Ftoken={S}",
+            "nested, %3D after the name": f"https://h/r?next=https%3A%2F%2Fa.example%2Fp%3Ftoken%3D{S}"}
+    for label, body in gaps.items():
+        hit = [ctx for ctx, tgt, pat, guards in stmts if pat.search(body)]
+        check(not hit, f"documented gap, not masked: {label}")
 
 
 def mask_record(i, body, attrs, audit=False):
@@ -537,6 +614,8 @@ def test_url_masking(root):
                     check(S in "\t".join(rb[1:]), f"{table} {i}: the same record leaks the secret on 0.1.56's statements (the control)")
                     if want is not None:
                         check(ra[1] == want, f"{table} {i}: the body is exactly the masked one ({ra[1][:110]!r})")
+                elif kind == "gap":
+                    check(ra == rb and S in "\t".join(ra[1:]), f"{table} {i}: NOT covered (documented): stored as received, the same as without masking")
                 else:
                     check(ra == rb, f"{table} {i}: stored byte for byte as without masking (body, attributes, scope, severity, resource)")
         spans = {}
@@ -576,6 +655,7 @@ def bench_masking(root, records=200_000, per_post=1000, repeats=3):
     lines of a few hundred bytes of which 3% quote a URL (query string, no credential), and the worst case, every line quoting one
     with credentials. Run: ONLY=bench python3 tests/otlp-log-routing-docker.py. Not part of CI."""
     print("--- CPU cost of the URL-credential statements")
+    print("TSV\tload\trun\trecords\tcpu_s_without\tcpu_s_with\tus_per_record_added")
     relay, image = render(root, False)
     line = ('{"level":"info","ts":"2026-12-21T10:00:00.123Z","logger":"controller.composition","msg":"reconcile finished",'
             '"namespace":"tenant-a","name":"web-%d","generation":7,"durationMs":%d,"requeueAfter":"30s","result":"ok"}')
@@ -638,6 +718,9 @@ def bench_masking(root, records=200_000, per_post=1000, repeats=3):
             for tag, drop in (("before", True), ("after", False)):
                 res[tag].append(one(drop, mix))
         b, a = sorted(res["before"])[len(res["before"]) // 2], sorted(res["after"])[len(res["after"]) // 2]
+        for k, (rb, ra) in enumerate(zip(res["before"], res["after"]), 1):  # one TSV row per paired run, for measure-url-masking-cost.sh
+            print(f"TSV\t{mix}\trun{k}\t{records}\t{rb:.3f}\t{ra:.3f}\t{(ra - rb) / records * 1e6:.2f}")
+        print(f"TSV\t{mix}\tmedian\t{records}\t{b:.3f}\t{a:.3f}\t{(a - b) / records * 1e6:.2f}")
         print(f"BENCH {mix}: {records} records; collector CPU seconds, median of {repeats}: before {b:.2f} (runs {[round(x, 2) for x in res['before']]}), "
               f"after {a:.2f} (runs {[round(x, 2) for x in res['after']]}); +{(a / b - 1) * 100:.1f}%  (+{(a - b) / records * 1e6:.2f} us per record)")
 
@@ -647,7 +730,12 @@ def main():
     if os.environ.get("ONLY") == "bench":
         bench_masking(root)
         sys.exit(0)
+    if os.environ.get("ONLY") == "guard":  # no docker: the guard-coverage property alone
+        test_guard_coverage(render(root, False)[0])
+        print(f"\n{len(FAILS)} failed")
+        sys.exit(1 if FAILS else 0)
     if os.environ.get("ONLY") == "masking":  # the URL-credential suite alone (used for mutation checks)
+        test_guard_coverage(render(root, False)[0])
         test_url_masking(root)
         print(f"\n{len(FAILS)} failed")
         sys.exit(1 if FAILS else 0)
@@ -655,6 +743,7 @@ def main():
         run(root, child)
     run(root, False, sources=True)
     test_created_ttl(root)
+    test_guard_coverage(render(root, False)[0])
     test_url_masking(root)
     print(f"\n{len(FAILS)} failed")
     sys.exit(1 if FAILS else 0)

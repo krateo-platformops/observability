@@ -812,6 +812,15 @@ Wraps the same upstream chart in `daemonset` mode, stock
   password with a raw `/`, `?` or `#` in it is not valid URL syntax and is only partly caught. **Not retroactive:** rows stored
   before the upgrade keep what they hold; removing them is a separate, deliberate `ALTER TABLE ... UPDATE`. Tested by
   `tests/otlp-log-routing-docker.py` (the real collector into ClickHouse, the 0.1.56 statements beside it as the leak control).
+  **Not covered, and stored as received:** a separator that is itself percent-encoded (`%26token=...`, `%3Ftoken=...`), a
+  URL nested inside another URL's parameter (`?next=https%3A%2F%2Fa%2Fp%3Ftoken%3D...`). An HTML-escaped `&amp;` IS covered (the `;`
+  before the name is a separator), and the tests say so. The test pins each of
+  these gaps, so a later release that closes one has to change the test. The query-string statements on bodies carry a
+  `where IsMatch(...)` guard (`?`, `&`, `;`, `\u0026`) that only skips the regular expression on text with no separator;
+  `tests/otlp-log-routing-docker.py` checks, for every separator form and every credential name, that the guard never skips a body the
+  pattern masks. **Cost, provisional:** about 0.05 to 2 microseconds of CPU per record for ordinary pod logs and about 22 microseconds
+  per record when every line quotes a URL with a credential, measured once on a laptop's docker VM with large noise (runs differ by
+  30 percent); run `./measure-url-masking-cost.sh > cost.tsv` on an idle machine for a figure to rely on.
 - **Browser resources** (0.1.23, installer#405): browser spans arrive from snowplow's rum-ingest, so
   `k8sattributes` matches them by connection to snowplow's pod and stamps snowplow's `k8s.*`, pod
   labels and `service.version` on them. `transform/browser-resource`, right after it in `traces`,

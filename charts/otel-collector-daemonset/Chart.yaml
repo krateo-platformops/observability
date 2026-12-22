@@ -397,6 +397,10 @@ type: application
 # message: (1) scheme://userinfo@host, any scheme, becomes scheme://<REDACTED>@host; (2) a query parameter named access_token, refresh_token, id_token, token, api_key, apikey,
 # api-key, client_secret, secret, password, passwd, sig, signature, X-Amz-Signature, X-Amz-Credential, X-Amz-Security-Token or X-Goog-Signature (case-insensitive, whole name)
 # keeps its name and loses its value. An email address, an image@sha256 digest and the names key, code and id are left alone. Not retroactive: stored rows keep what they hold.
+# NOT covered, stored as received: a percent-encoded separator (%26token=, %3Ftoken=) and a URL nested in another URL's parameter (the test pins them as gaps). The query-string
+# statements on log bodies and span status messages are guarded by `where IsMatch` on `?`, `&`, `;` and the JSON-escaped ampersand; a test checks the guard never skips a body the pattern masks.
+# Cost, PROVISIONAL (one laptop docker VM run, 200000 records, runs vary by 30 percent): about 0.05 to 2 microseconds of CPU per record for ordinary pod logs, about 22 microseconds per record
+# when every line quotes a URL with a credential. ./measure-url-masking-cost.sh prints the figures as TSV for a quiet machine.
 # The node agent's pod template changes (config checksum), so each agent rolls once; the tenant shipper reads the same statements. tests/otlp-log-routing-docker.py.
 version: 0.1.57
 appVersion: "0.158.0"
