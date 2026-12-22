@@ -286,8 +286,8 @@ export:
   alerting:
     maxAgeSeconds: 129600
     logRetentionSeconds: 604800
-    # How long a failed state is still reported when no healthy line has followed. The Alerts themselves are evaluated every 15 minutes; this is a look-back, not an interval.
-    failedWindow: 1d
+    # How long a failed state is still reported when no healthy line has followed. The Alerts themselves are evaluated every 15 minutes; this is a look-back, not an interval, and it must be LONGER than the distance between two runs of the job (daily: 2d; the chart refuses 1d or less with a daily schedule).
+    failedWindow: 2d
   # Egress of the Job pod: DNS, ClickHouse, the object store, nothing else. With a CNI that does not enforce NetworkPolicy this is documentation only.
   networkPolicy:
     enabled: true

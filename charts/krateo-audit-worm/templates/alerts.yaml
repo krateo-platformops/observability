@@ -10,6 +10,7 @@
 {{- if .Values.alerts.enabled }}
 {{- /* Every Alert evaluates every 15 minutes (HyperDX looks at one WHOLE interval, aligned to UTC, so an hour-long interval would report a problem when the hour ends and forget it at the next
    one). The state is a gate in the where instead: the newest line of the job, within a day, has a status in the bad set; it holds until a newer line says otherwise. */ -}}
+{{- /* NOTE: where the condition is a subquery over the whole table, once it is true EVERY row of the window counts, so the number in an incident is the number of log lines, not of errors. A fire is value >= 1. */ -}}
 {{- $status := "JSONExtractString(Body, 'attributes', 'krateo.audit.status')" }}
 {{- $lookSeconds := 86400 }}
 {{- $verifier := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-verifier'" (include "krateo-audit-worm.name" .) }}
@@ -29,7 +30,7 @@ spec:
   # the audit chain failed its integrity check, so the log may have been tampered with.
   severity: Critical
   where: {{ printf "%s IN ('tampered', 'unprotected', 'unsealed', 'stale')" $vNow | quote }}
-  threshold: 0
+  threshold: 1
   thresholdType: above
   interval: 15m
   description: "The audit log failed its integrity check, for example because it was tampered with or not sealed."
@@ -66,7 +67,7 @@ spec:
   severity: Critical
   # The tamper-class statuses of BOTH jobs: the verifier's, and the sealer's own events (the seal pod is the first to see the signed head contradict the chain).
   where: {{ printf "%s IN ('checkpoint_invalid', 'checkpoint_mismatch', 'checkpoint_key_changed', 'head_regression', 'head_missing', 'head_detached') OR %s IN ('head_detached', 'head_regression', 'head_missing', 'sign_refused', 'signature_invalid')" $vNow $sNow | quote }}
-  threshold: 0
+  threshold: 1
   thresholdType: above
   interval: 15m
   description: "The signed head of the audit log is invalid, is missing, or does not match the chain: the log may have been tampered with."
@@ -83,7 +84,7 @@ spec:
   # the head names a key version the release does not pin, usually after a key rotation: genuine (the key service vouches), not yet checkable offline.
   severity: High
   where: {{ printf "%s = 'checkpoint_key_unpinned'" $vNow | quote }}
-  threshold: 0
+  threshold: 1
   thresholdType: above
   interval: 15m
   description: "The audit signed head was made with a key version that is not in checkpoint.publicKeys, so it cannot be verified offline yet."
@@ -100,7 +101,7 @@ spec:
   # the verifier cannot read the key service (unreachable, or it refuses the verifier's token), so it cannot say what is signed. Not a sign of tampering.
   severity: High
   where: {{ printf "%s = 'signer_unavailable'" $vNow | quote }}
-  threshold: 0
+  threshold: 1
   thresholdType: above
   interval: 15m
   description: "The verifier cannot read the key service that signs the audit log (checkpoint.signer.transit), so it cannot say how far the log is signed. Restore the key service or check the verifier's role. This is not a sign of tampering."
@@ -117,7 +118,7 @@ spec:
   # seals exist above the signed head past the lag and the grace (the signer is not keeping up), or checkpoints are on and the first head was never written.
   severity: High
   where: {{ printf "%s IN ('stale_head', 'anchor_overdue')" $vNow | quote }}
-  threshold: 0
+  threshold: 1
   thresholdType: above
   interval: 15m
   description: "The audit log is signed less far than it is sealed, or has never been signed: the seal job cannot sign (see its log), and what was sealed since is not yet attested by a signature. Not by itself a sign of tampering."
@@ -135,7 +136,7 @@ spec:
   # the seal or the verify Job could not ask ClickHouse a question: nothing was sealed or verified. An outage, not tampering and not the key service.
   severity: High
   where: {{ printf "%s = 'store_unreachable' OR %s = 'store_unreachable'" $vNow $sNow | quote }}
-  threshold: 0
+  threshold: 1
   thresholdType: above
   interval: 15m
   description: "The audit seal or verify Job could not reach the audit database (ClickHouse), so nothing was sealed or verified. This is an outage, not a sign of tampering; the next run that can connect catches up."

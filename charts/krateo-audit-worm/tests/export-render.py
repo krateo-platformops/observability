@@ -236,5 +236,24 @@ for label, args in (("default", []), ("signed export, verifier on", [*SIGNED, "-
     names = {m for d in alerts for m in re.findall(r"ServiceName = '([^']*)'", d["spec"]["where"])}
     check(names == {svc}, f"{label}: every ServiceName in every Alert's where is the annotation's value: {names}")
     check(all(d["spec"]["interval"] == "15m" for d in alerts), f"{label}: every Alert is evaluated every 15m: {sorted({d['spec']['interval'] for d in alerts})}")
+    # HyperDX fires an "above" alert at value >= threshold and a "below" alert at value < threshold. The where of every Alert is either a plain filter or a gate (a subquery over the whole table):
+    # a quiet case has no matching row (value 0) and a firing case has many (a gate that holds counts every row of the window). Over those two cases the Alert must be quiet, then fire.
+    def fires(d, value):
+        thr = d["spec"]["threshold"]
+        return value >= thr if d["spec"]["thresholdType"] == "above" else value < thr
+    for d in alerts:
+        w, below = d["spec"]["where"], d["spec"]["thresholdType"] == "below"
+        # an "above" Alert is quiet at 0 rows and fires at many; a "below" Alert is the other way round
+        quiet, firing = (1000, 0) if below else (0, 1000)
+        check(not fires(d, quiet) and fires(d, firing) and d["spec"]["threshold"] == 1,
+              f"{label}: {d['metadata']['name']} is quiet at {quiet} rows and fires at {firing} (threshold {d['spec']['threshold']} {d['spec']['thresholdType']}, must be 1)")
+
+# the look-back of the export Alerts must be longer than a day when a job runs daily
+xd, xe = render(*ENABLED, "--set", "export.alerting.failedWindow=1d")
+check(xd is None and "failedWindow" in (xe or ""), "failedWindow 1d with a daily export is refused")
+xd, xe = render(*ENABLED, "--set", "export.alerting.failedWindow=1d", "--set", "export.schedule=17 */6 * * *")
+check(xd is not None, "failedWindow 1d with a schedule that is not once a day is not refused")
+xd, xe = render(*ENABLED)
+check(xd is not None and any("INTERVAL 172800 SECOND" in d["spec"]["where"] for d in xd if d["kind"] == "Alert"), "the default look-back is 2 days")
 
 sys.exit(1 if FAILS else 0)

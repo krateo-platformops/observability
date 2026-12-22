@@ -14,9 +14,16 @@
 */ -}}
 {{- if and .Values.export.enabled .Values.alerts.enabled }}
 {{- $e := .Values.export }}
+{{- /* NOTE: where a gate is a function of the whole table (a subquery), once it is true EVERY row of the window counts, so the number in an incident is the number of log lines, not of errors. Fire = value >= 1. */ -}}
 {{- /* How long a failed state stays reported (failedWindow) in seconds. The Alerts evaluate every 15 minutes: HyperDX looks at one whole interval, aligned to UTC, so a long interval would
    report a failed export only when the interval ends. The long look-back is a gate in the where instead: "a line of this kind exists in the last N seconds and no healthy line is newer". */ -}}
-{{- $look := get (dict "1h" 3600 "6h" 21600 "12h" 43200 "1d" 86400) $e.alerting.failedWindow | int }}
+{{- /* The look-back must be LONGER than the distance between two lines of the job: with a daily run and a look-back of one day the gate closes a moment before the next line arrives, and the Alert would clear and reopen every day. */ -}}
+{{- range $sched := list $e.schedule (ternary $e.verify.schedule "" $e.verify.enabled) }}
+{{- if and $sched (regexMatch "^[0-9]+ [0-9]+ \\* \\* \\*$" ($sched | trim)) (le (get (dict "1h" 3600 "6h" 21600 "12h" 43200 "1d" 86400 "2d" 172800) $e.alerting.failedWindow | int) 86400) }}
+{{- fail (printf "export.alerting.failedWindow is %s, but a job runs once a day (%s): the look-back must be longer than a day, or the Alerts clear and reopen every day; use 2d" $e.alerting.failedWindow $sched) }}
+{{- end }}
+{{- end }}
+{{- $look := get (dict "1h" 3600 "6h" 21600 "12h" 43200 "1d" 86400 "2d" 172800) $e.alerting.failedWindow | int }}
 {{- $line := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'event.name') = 'krateo.audit.export'" (include "krateo-audit-worm.name" . | replace "'" "''") }}
 {{- $healthy := printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.result') IN ('success', 'idle', 'waiting')" $line }}
 {{- $failed := printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.result') = 'failed'" $line }}
@@ -34,7 +41,7 @@ spec:
   # a failed export leaves the closed days not yet copied out of the database until the next run succeeds.
   severity: High
   where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND AND Timestamp > (SELECT max(Timestamp) FROM otel_logs WHERE %s)) > 0" $failed $look $healthy | quote }}
-  threshold: 0
+  threshold: 1
   thresholdType: above
   interval: 15m
   description: "The last run of the daily audit export failed (see the reason in its krateo.audit.export line) and no run has been healthy since."
@@ -68,7 +75,7 @@ spec:
   # the evidence copy no longer matches what was written, or a key is held by other content: possible tampering with the store.
   severity: Critical
   where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.reason') IN ('object_differs', 'readback_mismatch', 'repair_ceiling', 'repair_mismatch', 'window_in_future', 'lock_date_out_of_range') AND Timestamp >= now() - INTERVAL %d SECOND AND Timestamp > (SELECT max(Timestamp) FROM otel_logs WHERE %s)) > 0" $failed $look $healthy | quote }}
-  threshold: 0
+  threshold: 1
   thresholdType: above
   interval: 15m
   description: "An object of the audit export in the object store does not have the size or sha256 that was written. It is never overwritten; the store needs looking at."
@@ -89,7 +96,7 @@ spec:
   # run signs the day): this fires when a day has been without a signature for longer than export.signing.alertAfterSeconds. It is not a sign of tampering.
   severity: High
   where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND %s > 0 AND Timestamp >= now() - INTERVAL %d SECOND AND Timestamp > (SELECT max(Timestamp) FROM otel_logs WHERE %s AND %s = 0)) > 0" $line $unsigned $look $line $unsigned | quote }}
-  threshold: 0
+  threshold: 1
   thresholdType: above
   interval: 15m
   description: {{ printf "A day of the audit export has been without a signature for more than %d seconds (see krateo.audit.export.signing in the run line: down, or refused when the pinned key is not the one that signed). The day is exported; the next run signs it once the key service can." (int $e.signing.alertAfterSeconds) | quote }}
@@ -115,7 +122,7 @@ spec:
   # an object is missing or held by other content (differs), has more versions than the one recorded (foreign), or has a lock other than recorded.
   severity: Critical
   where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND AND Timestamp > (SELECT max(Timestamp) FROM otel_logs WHERE %s)) > 0" $vfind $look $vclean | quote }}
-  threshold: 0
+  threshold: 1
   thresholdType: above
   interval: 15m
   description: "The verifier of the daily audit export found a day whose objects are missing, differ, have extra versions, or carry a retain-until that is earlier or later than recorded (see its krateo.audit.export.verify line)."
@@ -131,7 +138,7 @@ spec:
   displayName: "Audit export: a day was uploaded and is not verified in time"
   severity: High
   where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND AND Timestamp > (SELECT max(Timestamp) FROM otel_logs WHERE %s)) > 0" $vlate $look $vnolate | quote }}
-  threshold: 0
+  threshold: 1
   thresholdType: above
   interval: 15m
   description: {{ printf "A day of the audit export has been uploaded for more than %d seconds and the verifier has not marked it verified." (int $e.verify.withinSeconds) | quote }}

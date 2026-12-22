@@ -687,11 +687,13 @@ is a gate in its condition, not its interval. The Alerts select on `ServiceName`
 (the release's own name in `nameOverride`): the collector names a service from the pod's `app.kubernetes.io/instance` label before `app.kubernetes.io/name`, and under an operator that instance can carry a suffix, but an
 annotation is read after the labels and wins (this needs the collector's pod-metadata extraction to read that annotation). Lateness is counted from the line the job writes; add the schedule's gap for the time between the damage and the job that sees it.
 
+A fire is a value of at least 1, and where the condition is a subquery over the whole table every row of the window counts once it holds, so the number in an incident is the number of log lines, not of errors.
+
 | Alert | fires | worst delay after the line | clears |
 |---|---|---|---|
 | `chain-not-ok`, `checkpoint-invalid`, `checkpoint-key-unpinned`, `signer-unavailable`, `head-stale`, `store-unreachable` | the newest line of the job (within a day) has a status in the Alert's set | 15 min | 15 min after a newer line with another status (the seal runs every 15 minutes, the verifier every hour) |
 | `verifier-silent` | no verifier line for `verify.silentAfterSeconds` (5400) | 15 min after the 90th minute of silence | 15 min after the next line |
-| `export-failed`, `export-object-differs`, `export-unsigned`, `export-verify-findings`, `export-unverified` | a line of that kind in the last `export.alerting.failedWindow` (a look-back, 1d) that no healthy line follows | 15 min | 15 min after the next healthy line, or when the look-back passes |
+| `export-failed`, `export-object-differs`, `export-unsigned`, `export-verify-findings`, `export-unverified` | a line of that kind in the last `export.alerting.failedWindow` (a look-back, 2d, always longer than the job's cycle) that no healthy line follows | 15 min | 15 min after the next healthy line, or when the look-back passes |
 | `export-stale` | no day exported for `export.alerting.maxAgeSeconds` | 15 min | 15 min after the next day is exported |
 | `export-verifier-stale` | no healthy verifier run for `export.verify.withinSeconds` | 15 min | 15 min after the next healthy run |
 
