@@ -154,7 +154,8 @@ type: application
 # parameters) appended to the `transform` and `transform/definitions` log statements. Kubernetes events and object status quote URLs (a failed pull, a webhook call, a git source). The transform
 # processor, replace_pattern, replace_all_patterns and (for the guard) IsMatch are what the JWT statements already used or what OTTL always has; tests/collector-masking-parity-render.py keeps the
 # statements identical to the node agent's and tests/collector-child-pss-kind.py starts this chart's own image with them. Not retroactive; the gaps listed for the node agent apply.
-version: 0.3.33
+# 0.3.34: the collector's own statistics. config.selfTelemetry (DEFAULT OFF here: the default image, ghcr.io/krateo-platformops/otel-collector up to 1.0.11, is core v0.118.0 with no otlp receiver, and the render fails when it is on with that image) makes the SDK push the collector's own metrics over OTLP to a receiver of its own (otlp/self on 127.0.0.1:4327, loopback only) and adds three pipelines that keep only the loss counters (send_failed, enqueue_failed, receiver_refused) as krateo_collector_records_lost{reason} and the exporter queue's size and capacity, written to the ClickHouse exporter. Until now a collector that dropped records said nothing. The pods roll once (the ConfigMap changes). templates/_self-telemetry.tpl is the one definition the collector charts share.
+version: 0.3.34
 appVersion: "1.0.11"
 dependencies:
   - name: opentelemetry-collector

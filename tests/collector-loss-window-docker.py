@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""The `where` of sre-collector-audit-records-lost / sre-collector-losing-data, run in a real ClickHouse over rows of known ages.
+
+The alerts are LOG alerts with a look-back gate: the where is one scalar subquery over otel_metrics_sum, true while a counter series rose
+in the last 24 hours, and the alert counts the window's log rows while it holds. The where is read from charts/krateo-observability/values.yaml,
+so the chart and this test cannot drift, and is evaluated as HyperDX does, by the query
+  SELECT count() FROM otel_logs WHERE Timestamp > now() - INTERVAL 15 MINUTE AND (<where>)      (red = a count of 1 or more, `above 1`)
+over three log rows that are always in the window. Rows are written at 10 minute spacing with timestamps in the past: a cumulative counter that reports its value every interval.
+
+Scenarios (the lead's four, plus controls): one loss now is red; the same loss 23 h ago is red, 25 h ago is off; a second loss 30 h after
+the first is red again (and off 25 h after it); a restart with a lower counter and a new loss is red, a restart with no new loss is off;
+a loss during an outage (no rows for a while, then the counter) is red after recovery; a rise in a quiet series is not hidden by a bigger
+series' older maximum; no series at all is off.
+It also measures what the query reads: rows read of a metrics table with many other metrics in it. This tests the SQL in ClickHouse, not HyperDX.
+
+Run: python3 tests/collector-loss-window-docker.py [repo-root]   (needs docker and PyYAML)
+"""
+import pathlib
+import subprocess
+import sys
+import time
+import uuid
+
+import yaml
+
+ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+CH_IMAGE = "clickhouse/clickhouse-server:26.10.3.7"
+fails = 0
+T_ZERO = int(time.time())
+
+
+def check(cond, msg):
+    global fails
+    print(("ok   " if cond else "FAIL ") + msg, flush=True)
+    if not cond:
+        fails += 1
+
+
+def sh(*a, check=True):
+    return subprocess.run(list(a), check=check, capture_output=True, text=True)
+
+
+def q(ch, sql):
+    # the image starts a temporary server for its init and then restarts it: a refused connection is retried
+    for _ in range(60):
+        r = sh("docker", "exec", ch, "clickhouse-client", "-q", sql, check=False)
+        if not r.returncode or not any(t in r.stderr for t in ("Connection refused", "QUERY_WAS_CANCELLED", "NETWORK_ERROR", "Code: 394", "Code: 210")):
+            break
+        time.sleep(1)
+    if r.returncode:
+        raise SystemExit(f"query failed: {r.stderr[-1500:]}\n{sql[:600]}")
+    return r.stdout.strip()
+
+
+def wheres():
+    vals = yaml.safe_load((ROOT / "charts/krateo-observability/values.yaml").read_text())
+    out = {}
+    for a in vals["defaultAlerts"]["alerts"]:
+        if a["name"] in ("sre-collector-audit-records-lost", "sre-collector-losing-data"):
+            out[a["name"]] = (a["where"], a["threshold"])
+            assert "metricRef" not in a, "a log alert, not a metric one"
+    return out
+
+
+def put(ch, metric, pod, reason, start_h, from_h, to_h, value, exporter="clickhouse/audit", receiver=""):
+    """A counter series: reports `value` every 10 minutes from `from_h` hours ago to `to_h` hours ago; start_h = its StartTimeUnix age."""
+    n = int(round((from_h - to_h) * 6)) + 1
+    # one StartTimeUnix per series, fixed for the whole run: now64() would differ between two puts of the same series
+    q(ch, f"INSERT INTO otel_metrics_sum SELECT map('k8s.pod.name','{pod}'), 'otelcol', map('reason','{reason}','exporter','{exporter}','receiver','{receiver}'), "
+          f"toDateTime64({T_ZERO - int(start_h * 3600)}, 9), now64(9) - toIntervalSecond({int(from_h * 3600)} - number * 600), '{metric}', {value} FROM numbers({n})")
+
+
+def red(ch, metric, where, threshold):
+    v = q(ch, f"SELECT count() FROM otel_logs WHERE Timestamp > now() - INTERVAL 15 MINUTE AND ({where})")
+    return int(v) >= threshold
+
+
+def reset(ch):
+    q(ch, "TRUNCATE TABLE otel_metrics_sum")
+
+
+def main():
+    w = wheres()
+    check(set(w) == {"sre-collector-audit-records-lost", "sre-collector-losing-data"}, "both alerts are in values.yaml with a where")
+    name = "stloss-" + uuid.uuid4().hex[:6]
+    sh("docker", "run", "-d", "--name", name, "-e", "CLICKHOUSE_DB=default", "-e", "CLICKHOUSE_USER=default", "-e", "CLICKHOUSE_PASSWORD=", "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1", CH_IMAGE)
+    try:
+        for _ in range(120):
+            if sh("docker", "exec", name, "clickhouse-client", "-q", "SELECT 1", check=False).stdout.strip() == "1":
+                break
+            time.sleep(1)
+        # the contrib clickhouse exporter's own layout for the sum table (columns used here), partitioned by day
+        q(name, "CREATE TABLE otel_metrics_sum (ResourceAttributes Map(LowCardinality(String), String), ServiceName LowCardinality(String), Attributes Map(LowCardinality(String), String), "
+                "StartTimeUnix DateTime64(9), TimeUnix DateTime64(9), MetricName String, Value Float64) ENGINE = MergeTree PARTITION BY toDate(TimeUnix) "
+                "ORDER BY (ServiceName, MetricName, Attributes, toUnixTimestamp64Nano(TimeUnix))")
+        q(name, "CREATE TABLE otel_logs (Timestamp DateTime64(9), Body String) ENGINE = MergeTree ORDER BY Timestamp")
+        q(name, "INSERT INTO otel_logs SELECT now64(9) - toIntervalSecond(number * 60), 'x' FROM numbers(3)")
+        for alert, (where, thr) in w.items():
+            M = "krateo_collector_audit_records_lost" if "audit" in alert else "krateo_collector_records_lost"
+            print(f"--- {alert}")
+            R = lambda: red(name, M, where, thr)
+            # control: nothing
+            reset(name)
+            check(not R(), "no series at all: off")
+            # one loss just now: counter 200 from 0.5 h ago (series started 3 days ago)
+            reset(name); put(name, M, "p1", "send_failed", 72, 0.5, 0, 200)
+            check(R(), "one loss 30 minutes ago: red")
+            for age, want in ((23, True), (25, False)):
+                reset(name); put(name, M, "p1", "send_failed", 100, age, 0, 200)
+                check(R() == want, f"the same loss {age} h ago: {'red' if want else 'off'}")
+            # second loss 30 h after the first
+            reset(name); put(name, M, "p1", "send_failed", 100, 30.5, 0.5, 200); put(name, M, "p1", "send_failed", 100, 0.5, 0, 400)
+            check(R(), "a second loss 30 h after the first: red again")
+            reset(name); put(name, M, "p1", "send_failed", 100, 55.5, 25.5, 200); put(name, M, "p1", "send_failed", 100, 25.5, 0, 400)
+            check(not R(), "the second loss 25 h ago: off")
+            # restart with a lower counter and a new loss: the old series stops at 5 h ago, the new one starts then
+            reset(name); put(name, M, "p1", "send_failed", 60, 40, 5, 900); put(name, M, "p1", "send_failed", 5, 5, 0.5, 0); put(name, M, "p1", "send_failed", 5, 0.5, 0, 50)
+            check(R(), "restart with a lower counter (900 -> 0) and a new loss (50): red")
+            reset(name); put(name, M, "p1", "send_failed", 60, 40, 5, 900); put(name, M, "p1", "send_failed", 5, 5, 0, 0)
+            check(not R(), "restart and no new loss: off (the old series' 900 is not a rise)")
+            # loss during an outage: counter held 200 before, nothing for 2 h, then 400
+            reset(name); put(name, M, "p1", "send_failed", 100, 40, 3, 200); put(name, M, "p1", "send_failed", 100, 1, 0, 400)
+            check(R(), "a loss during an outage (rows missing for 2 h), read after recovery: red")
+            reset(name); put(name, M, "p1", "send_failed", 100, 40, 3, 200); put(name, M, "p1", "send_failed", 100, 1, 0, 200)
+            check(not R(), "an outage with no loss: off")
+            # a quiet series rising while a bigger series is old: the key keeps them apart
+            reset(name); put(name, M, "p1", "send_failed", 100, 60, 0, 900); put(name, M, "p1", "send_failed", 100, 60, 1, 0, exporter="otlp_grpc/export"); put(name, M, "p1", "send_failed", 100, 1, 0, 5, exporter="otlp_grpc/export")
+            check(R(), "a rise of 5 in one exporter's series is not hidden by another exporter's older 900")
+            # another pod's old loss does not make this pod red
+            reset(name); put(name, M, "p2", "send_failed", 100, 80, 0, 300)
+            check(not R(), "an old loss on another pod: off")
+        print("--- what the query reads")
+        reset(name)
+        # the collector series: 30 per metric (pods x reasons x exporters), a reading a minute for 3 days; and 40 other metrics of 40 series each
+        for M in ("krateo_collector_audit_records_lost", "krateo_collector_records_lost"):
+            q(name, f"INSERT INTO otel_metrics_sum SELECT map('k8s.pod.name', concat('pod', toString(p))), 'otelcol', map('reason','send_failed','exporter','clickhouse','receiver',''), "
+                    f"toDateTime64(now() - 400000, 9), now64(9) - toIntervalSecond(number * 60), '{M}', 0 FROM numbers(4320) ARRAY JOIN range(30) AS p")
+        q(name, "INSERT INTO otel_metrics_sum SELECT map('k8s.pod.name', concat('pod', toString(p))), 'svc', map('x', toString(m)), toDateTime64(now() - 400000, 9), "
+                "now64(9) - toIntervalSecond(number * 60), concat('other_metric_', toString(m)), 1 FROM numbers(4320) ARRAY JOIN range(40) AS p ARRAY JOIN range(40) AS m")
+        total = int(q(name, "SELECT count() FROM otel_metrics_sum"))
+        mine = int(q(name, "SELECT count() FROM otel_metrics_sum WHERE MetricName = 'krateo_collector_audit_records_lost' AND TimeUnix > now() - INTERVAL 172800 SECOND"))
+        where, _ = w["sre-collector-audit-records-lost"]
+        q(name, f"SELECT /* costprobe */ count() FROM otel_logs WHERE Timestamp > now() - INTERVAL 15 MINUTE AND ({where})")
+        q(name, "SYSTEM FLUSH LOGS")
+        rr = int(q(name, "SELECT read_rows FROM system.query_log WHERE type = 'QueryFinish' AND query LIKE '%costprobe%' AND query NOT LIKE '%query_log%' ORDER BY event_time DESC LIMIT 1"))
+        print(f"rows in the table {total}; rows of the audit counter in the last 48 h {mine}; rows the alert's where read (the whole query): {rr}")
+        check(rr < total / 4, f"the query reads a small part of the table ({rr} of {total} rows)")
+    finally:
+        sh("docker", "rm", "-f", name, check=False)
+    print(f"{'FAILED' if fails else 'OK'}: {fails} failed check(s)")
+    sys.exit(1 if fails else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -156,7 +156,8 @@ def main():
     print(f"{'ok  ' if n_err == len(err_ids) else 'FAIL'} error traces kept: {n_err}/{len(err_ids)}")
     failed |= n_err != len(err_ids)
     n_ok = sum(1 for t in ok_ids if t in where)
-    within = 6 <= n_ok <= 38
+    # binomial(400, 0.05): 3..45 is below one in a million per group by chance (see tests/tailsampling-docker.py SAMPLED_MIN)
+    within = 3 <= n_ok <= 45
     print(f"{'ok  ' if within else 'FAIL'} plain traces kept: {n_ok}/{len(ok_ids)}, expected about 5%")
     failed |= not within
     return 1 if failed else 0

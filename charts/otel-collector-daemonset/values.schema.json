@@ -513,6 +513,19 @@
                 }
               }
             },
+            "selfTelemetry": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "The collector's own statistics (otelcol_exporter_send_failed_*, enqueue_failed_*, receiver_refused_*, exporter queue size), written to the metrics exporter so that a collector that loses records can be noticed. Not rendered with krateoGateway.forwardOnly.",
+              "properties": {
+                "enabled": {"type": "boolean", "description": "Off removes the receiver otlp/self, the three metrics/self-* pipelines and the SDK reader: the config is the one before selfTelemetry existed."},
+                "intervalSeconds": {"type": "integer", "minimum": 10, "maximum": 600, "description": "Seconds between the SDK's exports. A shorter interval costs proportionally more rows."},
+                "sink": {"type": "string", "pattern": "^$|^[A-Za-z0-9_]+(/[A-Za-z0-9_-]+)?$", "description": "The metrics exporter the three pipelines end in. Empty = clickhouse/metrics, else clickhouse."},
+                "auditExporters": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_]+(/[A-Za-z0-9_-]+)?$"}, "description": "Exporter ids whose lost log records are lost AUDIT records (krateo_collector_audit_records_lost). Unset = [clickhouse/audit]."},
+                "auditReceivers": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_]+(/[A-Za-z0-9_-]+)?$"}, "description": "Receiver ids that carry audit records only; their refusals count as audit records lost. The shared otlp receiver is not one of them."},
+                "toExportCollector": {"type": "boolean", "description": "Also send the three pipelines to the export collector (exporter otlp_grpc/export, when exportCollector.endpoint is set), for a backend outside ClickHouse. Off by default."}
+              }
+            },
             "extraOtlpLogSources": {
               "type": "array",
               "uniqueItems": true,

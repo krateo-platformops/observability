@@ -15,6 +15,12 @@ import json
 import os
 import pathlib
 import random
+
+# The 5% sample: each group sends 400 traces, so the number kept is binomial(400, 0.05): mean 20, standard deviation 4.4. This test checks about
+# ten groups in every run, so a limit at 99.9% (6..38) is red for one group in a few hundred runs by chance alone. 3..45 is
+# P(X <= 2) = 3e-7 below and P(X >= 46) = 1e-8 above, per group: well under one in a million. A broken sampler (0%, or the 11% and more of a
+# second policy letting traces through) is still caught.
+SAMPLED_MIN, SAMPLED_MAX = 3, 45
 import socket
 import subprocess
 import sys
@@ -324,6 +330,12 @@ def main():
              lambda t: [span(t, "krateo-frontend", "krateo.widget.fetch", {"http.response.status_code": 500})]
              + portal_trace(t, gw_status="500", sp_status=500, status=2))
 
+        # the portal stopped a widget's request loop (snowplow#1913): status ERROR and no HTTP status. The
+        # error-status policy keeps it, so sre-widget-request-loop (which reads otel_traces) can see it.
+        case("widget request loop stopped by the frontend (krateo.widget.read.loop, ERROR, no HTTP status)", True,
+             lambda t: [span(t, "krateo-frontend", "krateo.widget.read.loop",
+                             {"http.route": "/call", "krateo.read_loop.changes": 25}, status=2)])
+
         case("audited write (krateo.audit.recorded=true)", True,
              lambda t: portal_trace(t, attrs={"krateo.audit.recorded": True}))
         case("snowplow call not audited (krateo.audit.recorded=false)", "sampled",
@@ -472,27 +484,27 @@ def main():
 
     n_ok = sum(1 for t in ok_ids if t in kept)
     share = 100 * n_ok / len(ok_ids)
-    # 5% of 400 is 20; a binomial 99.9% interval is about 6..38.
-    within = 6 <= n_ok <= 38
+    # 5% of 400 is 20: see SAMPLED_MIN / SAMPLED_MAX.
+    within = SAMPLED_MIN <= n_ok <= SAMPLED_MAX
     failed |= not within
     print(f"{'ok  ' if within else 'FAIL'} plain 2xx portal traces kept: {n_ok}/{len(ok_ids)} ({share:.1f}%), expected about 5%")
     n_br = sum(1 for t in browser_ids if t in kept)
-    within_br = 6 <= n_br <= 38
+    within_br = SAMPLED_MIN <= n_br <= SAMPLED_MAX
     failed |= not within_br
     print(f"{'ok  ' if within_br else 'FAIL'} plain browser-originated portal traces kept: {n_br}/{len(browser_ids)}, expected about 5%")
 
     n_sse = sum(1 for t in sse_ids if t in kept)
-    within_sse = 6 <= n_sse <= 38
+    within_sse = SAMPLED_MIN <= n_sse <= SAMPLED_MAX
     failed |= not within_sse
     print(f"{'ok  ' if within_sse else 'FAIL'} plain portal SSE traces (sse-proxy) kept: {n_sse}/{len(sse_ids)}, expected about 5%")
 
     n_ap = sum(1 for t in ap_ids if t in kept)
-    within_ap = 6 <= n_ap <= 38
+    within_ap = SAMPLED_MIN <= n_ap <= SAMPLED_MAX
     failed |= not within_ap
     print(f"{'ok  ' if within_ap else 'FAIL'} routine alert-provider reconcile traces kept: {n_ap}/{len(ap_ids)}, expected about 5%")
 
     n_aph = sum(1 for t in aph_ids if t in kept)
-    within_aph = 6 <= n_aph <= 38
+    within_aph = SAMPLED_MIN <= n_aph <= SAMPLED_MAX
     failed |= not within_aph
     print(f"{'ok  ' if within_aph else 'FAIL'} routine alert-provider traces with HyperDX server spans kept: {n_aph}/{len(aph_ids)}, expected about 5%")
 
@@ -501,11 +513,11 @@ def main():
     failed |= not up_ok
     print(f"{'ok  ' if up_ok else 'FAIL'} v1.14.1 act span in the stamped cdc trace: {n_up}/{len(rt_up)} kept, expected all")
     n_own = sum(1 for t in rt_own if t in kept)
-    own_ok = 6 <= n_own <= 38
+    own_ok = SAMPLED_MIN <= n_own <= SAMPLED_MAX
     failed |= not own_ok
     print(f"{'ok  ' if own_ok else 'FAIL'} v1.14.1 first-acting pass, its own reconcile trace kept: {n_own}/{len(rt_own)}, expected about 5%")
     n_later = sum(1 for t in rt_later if t in kept)
-    later_ok = 6 <= n_later <= 38
+    later_ok = SAMPLED_MIN <= n_later <= SAMPLED_MAX
     failed |= not later_ok
     print(f"{'ok  ' if later_ok else 'FAIL'} v1.14.1 later pass (root + link only) kept: {n_later}/{len(rt_later)}, expected about 5%")
     act_in_up = sum(1 for t in rt_up if any(n == "update" for _, n in kept.get(t, [])))
@@ -514,12 +526,12 @@ def main():
     print(f"{'ok  ' if act_ok else 'FAIL'} v1.14.1 act span stored inside R: {act_in_up}/{len(rt_up)}")
 
     n_499 = sum(1 for t in c499_ids if t in kept)
-    within_499 = 6 <= n_499 <= 38
+    within_499 = SAMPLED_MIN <= n_499 <= SAMPLED_MAX
     failed |= not within_499
     print(f"{'ok  ' if within_499 else 'FAIL'} portal traces whose only 4xx is sse-proxy's 499 kept: {n_499}/{len(c499_ids)}, expected about 5%")
 
     n_pr = sum(1 for t in pr_ids if t in kept)
-    within_pr = 6 <= n_pr <= 38
+    within_pr = SAMPLED_MIN <= n_pr <= SAMPLED_MAX
     failed |= not within_pr
     print(f"{'ok  ' if within_pr else 'FAIL'} routine provider reconcile traces (git/incident/core-provider) kept: {n_pr}/{len(pr_ids)}, expected about 5%")
 

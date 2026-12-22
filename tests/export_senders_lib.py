@@ -409,3 +409,53 @@ def undo_address_minimisation(relay):
     for block in (procs.get("transform/gateway-audit") or {}).get("log_statements") or []:
         block["statements"] = [x for x in block.get("statements", []) if "raw_peer_address" not in x]
     return cfg
+
+
+OLD_ROLES = 'set(attributes["user.roles"], Split(attributes["team"], ",")) where attributes["team"] != nil and attributes["team"] != ""'
+NEW_ROLES = 'set(attributes["user.roles"], Split(attributes["team"], ",")) where cache["groups_mode"] == nil and attributes["team"] != nil and attributes["team"] != ""'
+LOOP_SPAN = 'name == "krateo.widget.read.loop"'
+SELF_PROCESSORS = ("filter/self-audit", "filter/self-loss", "filter/self-queue", "transform/self-audit", "transform/self-loss", "batch/self",
+                   "metricsgeneration/volume-used", "metricsgeneration/volume-used-percent", "filter/volume-used-intermediate")
+
+
+def undo_collector_statistics(relay):
+    """0.1.60 (otel-collector-daemonset, gateway, tailsampling): the declared change of that release, undone; nothing else is touched.
+    The collector's own statistics (the loopback receiver otlp/self, its three pipelines and processors, the SDK's periodic reader), the
+    per-claim volume percent (three processors and their place in the metrics pipeline), the SLO filter's condition on the portal's
+    stopped request loop, and user.roles read from `groups` (the old single `team` split put back)."""
+    cfg = copy.deepcopy(relay)
+    (cfg.get("receivers") or {}).pop("otlp/self", None)
+    procs = cfg.get("processors") or {}
+    for name in SELF_PROCESSORS:
+        procs.pop(name, None)
+    pipes = (cfg.get("service") or {}).get("pipelines") or {}
+    for name in [n for n in pipes if n.startswith("metrics/self-")]:
+        del pipes[name]
+    for pipe in pipes.values():
+        pipe["processors"] = [x for x in pipe.get("processors", []) if x not in SELF_PROCESSORS]
+    metrics = (((cfg.get("service") or {}).get("telemetry") or {}).get("metrics") or {})
+    if "readers" in metrics:
+        metrics["readers"] = [r for r in metrics["readers"]
+                              if "127.0.0.1:4327" not in str((((r.get("periodic") or {}).get("exporter") or {}).get("otlp") or {}).get("endpoint", ""))]
+    for conf in procs.values():
+        if not isinstance(conf, dict):
+            continue
+        for key, val in list(conf.items()):
+            if isinstance(val, dict):
+                for k2, v2 in list(val.items()):
+                    if isinstance(v2, list) and LOOP_SPAN in v2:
+                        val[k2] = [x for x in v2 if x != LOOP_SPAN]
+                    elif isinstance(v2, dict):
+                        for k3, v3 in list(v2.items()):
+                            if isinstance(v3, list) and LOOP_SPAN in v3:
+                                v2[k3] = [x for x in v3 if x != LOOP_SPAN]
+            elif isinstance(val, list):
+                for block in val:
+                    if isinstance(block, dict) and isinstance(block.get("statements"), list):
+                        out = []
+                        for x in block["statements"]:
+                            if 'cache["gjson"]' in x or 'cache["groups_mode"], ' in x or x.startswith('set(attributes["user.roles"], ParseJSON('):
+                                continue
+                            out.append(OLD_ROLES if x == NEW_ROLES else x)
+                        block["statements"] = out
+    return cfg
