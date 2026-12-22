@@ -594,15 +594,15 @@ def main():
             badt.append(f"{text[:40]!r}: line {body[:120]!r}")
             continue
         token = m.group(1)
-        if kind == "internal":
+        if re.match(r"(?i)::ffff:", text):
+            ok = token in ("::/0", "0.0.0.0/0") or token == text or judge(kind, want, token)  # a mapped address in free text may take the placeholder (the safe side)
+        elif kind == "internal":
             ok = token == text
-        elif re.match(r"(?i)::ffff:", text):
-            ok = token in ("::/0", "0.0.0.0/0") or judge(kind, want, token)  # a mapped address in free text may take the placeholder
         else:
             ok = judge(kind, want, token)
         if not ok:
             badt.append(f"{text[:40]!r} -> {token[:60]!r}, wanted {kind} {str(want)[:50]}")
-    check(not badt, f"free text src.addr=<address>: each answer is the right one ({len(badt)} wrong): {badt[:6]}")
+    check(not badt, f"free text src.addr=<address>: each answer is the right one ({len(badt)} wrong): {badt}")
 
     fixture_part(image, relay)
 

@@ -254,7 +254,7 @@ def off_by_default(base):
                                         stderr=new.stderr, returncode=new.returncode)
         # A DECLARED change (0.1.59): the processors that shorten a visitor's address. Undone in the new render only, and only against a
         # branch point that has none.
-        addr = "transform/address-minimise" in new.stdout and "transform/address-minimise" not in old.stdout
+        addr = any(k in new.stdout and k not in old.stdout for k in ("transform/address-minimise", "raw_peer_address"))
         got, want = normalise(new, nv, undo, unmask, job, addr), normalise(old, ov, False)
         check(got == want, f"{chart} [{name}]: renders the branch point's objects" + (" with the pushed-identity change undone" if undo else ", byte for byte")
               + (" with the URL-credential masking statements undone" if unmask else "") + (" with the controller scrape job undone" if job else "") + (" with the address shortening undone" if addr else ""))

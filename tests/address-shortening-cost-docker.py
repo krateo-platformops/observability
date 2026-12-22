@@ -53,10 +53,11 @@ def config(relay, with_proc):
             "service": {"pipelines": {"logs": {"receivers": ["otlp"], "processors": procs, "exporters": ["file"]}}}}
 
 
-def request(i):
+def request(i, addr=False):
+    tail = " src.addr=203.0.113.7:40000" if addr else ""
     recs = [{"timeUnixNano": str(time.time_ns()), "severityText": "INFO",
-             "body": {"stringValue": f"2026-12-22T10:00:00Z info request handled id={i * PER_REQUEST + j} path=/v1/items/{j} status=200 duration_ms={j % 90}"},
-             "attributes": [{"key": "k8s.pod.name", "value": {"stringValue": "p"}}]} for j in range(PER_REQUEST)]
+             "body": {"stringValue": f"2026-12-22T10:00:00Z info request handled id={i * PER_REQUEST + j} path=/v1/items/{j} status=200 duration_ms={j % 90}{tail}"},
+             "attributes": [{"key": "k8s.pod.name", "value": {"stringValue": "p"}}] + ([{"key": "client.address", "value": {"stringValue": "203.0.113.7"}}] if addr else [])} for j in range(PER_REQUEST)]
     return json.dumps({"resourceLogs": [{"resource": {"attributes": []}, "scopeLogs": [{"scope": {"name": "app"}, "logRecords": recs}]}]}).encode()
 
 
@@ -135,6 +136,11 @@ def main():
             print("FINDING: more than 5 percent extra CPU on lines without an address; tell the owner before going on")
     elif withp / base > 1.05:
         print("FINDING: more than 5 percent extra wall time on lines without an address; tell the owner before going on")
+    # for information only: every line WITH an address (in the body and in client.address): what the work itself costs
+    bodies2 = [request(i, addr=True) for i in range(RECORDS // PER_REQUEST)]
+    for with_proc in (False, True):
+        wall, cpu, size = run_once(image, config(relay, with_proc), bodies2)
+        print(f"every line WITH an address, {'with   ' if with_proc else 'without'} the shortening: {wall:.1f} s wall, cpu {'n/a' if cpu is None else f'{cpu:.1f} s'} (information, not a gate)", flush=True)
     sys.exit(0 if ok else 1)
 
 

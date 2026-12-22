@@ -186,24 +186,29 @@ too (the safe side); the attribute fields use IsInCIDR and honour every range.
 {{- end }}
 
 {{/*
-THE ATTRIBUTE FIELDS: the keys .keys, each a whole address, and `source_xff` (when it is among them) as a comma list, unrolled to
+THE ATTRIBUTE FIELDS, in two statement groups that each stand alone (a group has its own `cache` use: nothing is read from another
+group): scalarStatements, the keys .keys that are each a whole address, and xffStatements, `source_xff` as a comma list unrolled to
 8 entries. .extra is an OTTL condition followed by " and " (or empty) that every statement also needs (the span kind, for traces).
-The statements go in one statement group: they share `cache`.
 */}}
-{{- define "otel-collector-daemonset.addr.fieldStatements" -}}
+{{- define "otel-collector-daemonset.addr.scalarStatements" -}}
 {{- $cfg := .cfg }}
-{{- $keys := .keys }}
 {{- $extra := .extra | default "" }}
 {{- $internal := $cfg.internalRanges | default list }}
 {{- $s := list }}
-{{- range $i, $f := without $keys "source_xff" }}
+{{- range $i, $f := without .keys "source_xff" }}
   {{- $w := printf "%sattributes[\"%s\"] != nil" $extra $f }}
   {{- $s = concat $s (include "otel-collector-daemonset.addr.entry" (dict "k" (printf "f%d" $i) "in" (printf "attributes[\"%s\"]" $f) "w" $w "internal" $internal "ipv4Prefix" $cfg.ipv4Prefix "ipv6Prefix" $cfg.ipv6Prefix) | fromYamlArray) }}
   {{- $s = append $s (printf "delete_key(attributes, \"%s\") where %s" $f $w) }}
   {{- $s = append $s (printf "set(attributes[\"%s\"], cache[\"f%do\"]) where cache[\"f%do\"] != nil" $f $i $i) }}
 {{- end }}
-{{- /* source_xff: a comma list */}}
-{{- if has "source_xff" $keys }}
+{{- toJson $s }}
+{{- end }}
+
+{{- define "otel-collector-daemonset.addr.xffStatements" -}}
+{{- $cfg := .cfg }}
+{{- $extra := .extra | default "" }}
+{{- $internal := $cfg.internalRanges | default list }}
+{{- $s := list }}
 {{- $xw := printf "%sattributes[\"source_xff\"] != nil" $extra }}
 {{- $s = append $s (printf "set(cache[\"xx\"], String(attributes[\"source_xff\"])) where %s" $xw) }}
 {{- $s = append $s "replace_pattern(cache[\"xx\"], \"\\\\s+\", \"\") where cache[\"xx\"] != nil" }}
@@ -223,59 +228,78 @@ The statements go in one statement group: they share `cache`.
 {{- $s = append $s "replace_pattern(cache[\"xacc\"], \"^,\", \"\") where cache[\"xacc\"] != nil" }}
 {{- $s = append $s (printf "delete_key(attributes, \"source_xff\") where %s" $xw) }}
 {{- $s = append $s "set(attributes[\"source_xff\"], cache[\"xacc\"]) where cache[\"xacc\"] != nil" }}
-{{- end }}
 {{- toJson $s }}
 {{- end }}
 
+{{/* The condition of a group: any of the keys is on the item (evaluated ONCE per item, before the group runs). */}}
+{{- define "otel-collector-daemonset.addr.anyOf" -}}
+{{- $c := list }}
+{{- range .keys }}{{ $c = append $c (printf "attributes[\"%s\"] != nil" .) }}{{ end }}
+{{- printf "%s(%s)" (.extra | default "") (join " or " $c) }}
+{{- end }}
+
 {{/*
-THE STATEMENTS OF THE ORDINARY LOG ROWS (transform/address-minimise-log): the fields client.address, src.addr, raw_peer_address
-and verified_client_address (each a whole address), source_xff (a comma list, unrolled to 8), and the free text (a console or
-error line carrying `src.addr=<address>[:port]` or `"src.addr":"<address>"`, also client.address), whose port is dropped as
-well. Arguments: cfg (the addressMinimisation values).
-Free text works by MARKERS: an address that is already handled gets `@@` right after its key, so a later rule that starts at
-the key and wants a digit or a bracket does not see it; the last rule turns anything still unmarked into `::/0`; the markers
-are removed at the end.
+THE ORDINARY LOG ROWS (transform/address-minimise-log, and the tenant shipper): STATEMENT GROUPS, each with a `conditions` entry that
+the transform processor evaluates ONCE per record and that skips the whole group when false, so a line that carries no address costs
+a few checks and nothing more (measured: tests/address-shortening-cost-docker.py). Every group stands alone (what one writes to `cache`
+no other reads). Three groups:
+  1. the attribute fields client.address, src.addr, raw_peer_address, verified_client_address (each a whole address), when any is set;
+  2. source_xff (a comma list, unrolled to 8), when it is set;
+  3. the free text (a console or error line carrying `src.addr=<address>[:port]` or `"src.addr":"<address>"`, also client.address; the
+     port is dropped as well), when the body holds the key. The two keys are searched as plain lower-case text (no case folding, so the
+     search is a substring search): the proxy writes them in lower case.
+Free text works by MARKERS: an address that is already handled gets `@@` right after its key, so a later rule that starts at the key and
+wants a digit or a bracket does not see it; the last rule turns anything still unmarked into `::/0`; the markers are removed at the end.
+A port follows an IPv6 address only inside brackets ([2001:db8::7]:443); an unbracketed IPv6 address has none, so `::1:2` is an
+address, not `::1` and a port. Arguments: cfg (the addressMinimisation values). Returns the list of groups.
 */}}
-{{- define "otel-collector-daemonset.addr.logStatements" -}}
+{{- define "otel-collector-daemonset.addr.textStatements" -}}
 {{- $cfg := .cfg }}
 {{- $internal := $cfg.internalRanges | default list }}
 {{- $s := list }}
-{{- $s = concat $s (include "otel-collector-daemonset.addr.fieldStatements" (dict "cfg" $cfg "keys" (list "client.address" "src.addr" "raw_peer_address" "verified_client_address" "source_xff") "extra" "") | fromYamlArray) }}
-{{- /* free text */}}
 {{- $q := "\\\\x22" }}
 {{- $sp := "\\\\s" }}
 {{- $lb := "\\\\x5b" }}
 {{- $rb := "\\\\x5d" }}
 {{- $key := printf "((?:src[.]addr|client[.]address)(?:=|%s%s*:%s*%s))" $q $sp $sp $q }}
-{{- $has := "IsMatch(body.string, \"(?i)(src[.]addr|client[.]address)\")" }}
 {{- $ti := include "otel-collector-daemonset.addr.textInternal" (dict "ranges" $internal) | fromYaml }}
-{{- $tail := printf "(%s?(?::[0-9]+)?)" $rb }}
 {{- $bound := "([^0-9a-fA-F:.]|$)" }}
 {{- if $ti.v4 }}
-  {{- $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(%s?)(%s)((?::[0-9]+)?)%s\", \"$$1@@$$2$$3$$4$$5\") where %s" $key $lb $ti.v4 $bound $has) }}
+  {{- $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(%s?)(%s)((?::[0-9]+)?)%s\", \"$$1@@$$2$$3$$4$$5\")" $key $lb $ti.v4 $bound) }}
 {{- end }}
 {{- if $ti.v6 }}
-  {{- $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(%s?)(%s)%s%s\", \"$$1@@$$2$$3$$4$$5\") where %s" $key $lb $ti.v6 $tail $bound $has) }}
+  {{- $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(%s(?:%s)%s(?::[0-9]+)?|(?:%s))%s\", \"$$1@@$$2$$3\")" $key $lb $ti.v6 $rb $ti.v6 $bound) }}
 {{- end }}
-{{- /* public IPv4 in text: its network, the port dropped */}}
+{{- /* public IPv4 in text: its network, the port dropped; the address must end at a boundary (203.0.113.9:abc is not an address plus a port) */}}
 {{- $p4 := $cfg.ipv4Prefix | int }}
 {{- $o3 := "[0-9]{1,3}" }}
-{{- if eq $p4 24 }}{{ $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(%s[.]%s[.]%s)[.]%s(?::[0-9]+)?\", \"$$1@@$$2.0/24\") where %s" $key $o3 $o3 $o3 $o3 $has) }}
-{{- else if eq $p4 16 }}{{ $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(%s[.]%s)[.]%s[.]%s(?::[0-9]+)?\", \"$$1@@$$2.0.0/16\") where %s" $key $o3 $o3 $o3 $o3 $has) }}
-{{- else if eq $p4 8 }}{{ $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(%s)[.]%s[.]%s[.]%s(?::[0-9]+)?\", \"$$1@@$$2.0.0.0/8\") where %s" $key $o3 $o3 $o3 $o3 $has) }}
+{{- if eq $p4 24 }}{{ $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(%s[.]%s[.]%s)[.]%s(?::[0-9]+)?%s\", \"$$1@@$$2.0/24$$3\")" $key $o3 $o3 $o3 $o3 $bound) }}
+{{- else if eq $p4 16 }}{{ $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(%s[.]%s)[.]%s[.]%s(?::[0-9]+)?%s\", \"$$1@@$$2.0.0/16$$3\")" $key $o3 $o3 $o3 $o3 $bound) }}
+{{- else if eq $p4 8 }}{{ $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(%s)[.]%s[.]%s[.]%s(?::[0-9]+)?%s\", \"$$1@@$$2.0.0.0/8$$3\")" $key $o3 $o3 $o3 $o3 $bound) }}
 {{- else }}{{ fail (printf "config.addressMinimisation.ipv4Prefix is %d: 8, 16 or 24." $p4) }}
 {{- end }}
+{{- /* public IPv6: bracketed (with an optional port) or not (no port); both brackets or none */}}
 {{- $p6 := $cfg.ipv6Prefix | int }}
 {{- range $cs := include "otel-collector-daemonset.addr.v6cases" (dict "n" (div $p6 16)) | fromYamlArray }}
   {{- if $cs.grp }}
-    {{- $s = append $s (printf "replace_pattern(body.string, \"(?i)%s%s?%s%s?(?::[0-9]+)?%s\", \"$$1@@$$2::/%d$$3\") where %s" $key $lb $cs.re $rb $bound $p6 $has) }}
+    {{- $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(?:%s%s%s(?::[0-9]+)?|%s)%s\", \"$$1@@$$2$$3::/%d$$4\")" $key $lb $cs.re $rb $cs.re $bound $p6) }}
   {{- else }}
-    {{- $s = append $s (printf "replace_pattern(body.string, \"(?i)%s%s?%s%s?(?::[0-9]+)?%s\", \"$$1@@::/%d$$2\") where %s" $key $lb $cs.re $rb $bound $p6 $has) }}
+    {{- $s = append $s (printf "replace_pattern(body.string, \"(?i)%s(?:%s%s%s(?::[0-9]+)?|%s)%s\", \"$$1@@::/%d$$2\")" $key $lb $cs.re $rb $cs.re $bound $p6) }}
   {{- end }}
 {{- end }}
-{{- $s = append $s (printf "replace_pattern(body.string, \"(?i)%s[^@%s,;)%s\\\\x27][^%s,;)%s\\\\x27]*\", \"$$1@@::/0\") where %s" $key $sp $q $sp $q $has) }}
-{{- $s = append $s (printf "replace_pattern(body.string, \"@@\", \"\") where %s and IsMatch(body.string, \"@@\")" $has) }}
+{{- $s = append $s (printf "replace_pattern(body.string, \"(?i)%s[^@%s,;)%s\\\\x27][^%s,;)%s\\\\x27]*\", \"$$1@@::/0\")" $key $sp $q $sp $q) }}
+{{- $s = append $s "replace_pattern(body.string, \"@@\", \"\")" }}
 {{- toJson $s }}
+{{- end }}
+
+{{- define "otel-collector-daemonset.addr.logGroups" -}}
+{{- $cfg := .cfg }}
+{{- $keys := list "client.address" "src.addr" "raw_peer_address" "verified_client_address" }}
+{{- $groups := list }}
+{{- $groups = append $groups (dict "context" "log" "conditions" (list (include "otel-collector-daemonset.addr.anyOf" (dict "keys" $keys "extra" ""))) "statements" (include "otel-collector-daemonset.addr.scalarStatements" (dict "cfg" $cfg "keys" $keys "extra" "") | fromYamlArray)) }}
+{{- $groups = append $groups (dict "context" "log" "conditions" (list "attributes[\"source_xff\"] != nil") "statements" (include "otel-collector-daemonset.addr.xffStatements" (dict "cfg" $cfg "extra" "") | fromYamlArray)) }}
+{{- $groups = append $groups (dict "context" "log" "conditions" (list "IsMatch(body.string, \"src\\\\.addr\")" "IsMatch(body.string, \"client\\\\.address\")") "statements" (include "otel-collector-daemonset.addr.textStatements" (dict "cfg" $cfg) | fromYamlArray)) }}
+{{- toJson $groups }}
 {{- end }}
 
 {{/*
@@ -349,10 +373,18 @@ attributes are shortened whatever the span.
 {{- define "otel-collector-daemonset.addr.traceStatements" -}}
 {{- $cfg := .cfg }}
 {{- $keys := (($cfg.traces | default dict).keys | default list) }}
+{{- $scalars := without $keys "source_xff" }}
 {{- $kind := "(kind == SPAN_KIND_SERVER or kind == SPAN_KIND_CONSUMER or attributes[\"gateway\"] != nil) and " }}
-{{- $span := include "otel-collector-daemonset.addr.fieldStatements" (dict "cfg" $cfg "keys" $keys "extra" $kind) | fromYamlArray }}
-{{- $plain := include "otel-collector-daemonset.addr.fieldStatements" (dict "cfg" $cfg "keys" $keys "extra" "") | fromYamlArray }}
-{{- toJson (list (dict "context" "span" "statements" $span) (dict "context" "resource" "statements" $plain) (dict "context" "spanevent" "statements" $plain)) }}
+{{- $groups := list }}
+{{- range $ctx := list (dict "c" "span" "extra" $kind) (dict "c" "resource" "extra" "") (dict "c" "spanevent" "extra" "") }}
+  {{- if $scalars }}
+    {{- $groups = append $groups (dict "context" $ctx.c "conditions" (list (include "otel-collector-daemonset.addr.anyOf" (dict "keys" $scalars "extra" $ctx.extra))) "statements" (include "otel-collector-daemonset.addr.scalarStatements" (dict "cfg" $cfg "keys" $scalars "extra" "") | fromYamlArray)) }}
+  {{- end }}
+  {{- if has "source_xff" $keys }}
+    {{- $groups = append $groups (dict "context" $ctx.c "conditions" (list (include "otel-collector-daemonset.addr.anyOf" (dict "keys" (list "source_xff") "extra" $ctx.extra))) "statements" (include "otel-collector-daemonset.addr.xffStatements" (dict "cfg" $cfg "extra" "") | fromYamlArray)) }}
+  {{- end }}
+{{- end }}
+{{- toJson $groups }}
 {{- end }}
 
 {{/*
@@ -367,15 +399,14 @@ skipped statement leaves the placeholder, never the original (see the header of 
 {{- $am := .am }}
 {{- $processors := $cfg.processors | default dict }}
 {{- if $am.enabled }}
-{{- $stmts := include "otel-collector-daemonset.addr.logStatements" (dict "cfg" $am) | fromYamlArray }}
-{{- $_ := set $processors "transform/address-minimise-log" (dict "error_mode" "ignore" "log_statements" (list (dict "context" "log" "statements" $stmts))) }}
+{{- $_ := set $processors "transform/address-minimise-log" (dict "error_mode" "ignore" "log_statements" (include "otel-collector-daemonset.addr.logGroups" (dict "cfg" $am) | fromYamlArray)) }}
 {{- end }}
 {{- if (($am.traces) | default dict).enabled }}
 {{- $_ := set $processors "transform/address-minimise-trace" (dict "error_mode" "ignore" "trace_statements" (include "otel-collector-daemonset.addr.traceStatements" (dict "cfg" $am) | fromYamlArray)) }}
 {{- end }}
 {{- if (($am.audit) | default dict).enabled }}
 {{- $astmts := include "otel-collector-daemonset.addr.auditStatements" (dict "cfg" $am) | fromYamlArray }}
-{{- $_ := set $processors "transform/address-minimise-audit" (dict "error_mode" "ignore" "log_statements" (list (dict "context" "log" "statements" $astmts))) }}
+{{- $_ := set $processors "transform/address-minimise-audit" (dict "error_mode" "ignore" "log_statements" (list (dict "context" "log" "conditions" (list "attributes[\"krateo.request.client_address\"] != nil or attributes[\"krateo.request.source_ips\"] != nil") "statements" $astmts))) }}
 {{- end }}
 {{- $_ := set $cfg "processors" $processors }}
 {{- /* Wiring: right after `transform` (the masking every log pipeline here runs), in the pipelines that carry the gateway's ordinary

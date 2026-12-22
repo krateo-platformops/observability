@@ -204,9 +204,7 @@ processors:
   transform/address-minimise:
     error_mode: ignore
     log_statements:
-      - context: log
-        statements:
-          {{- include "otel-collector-daemonset.addr.logStatements" (dict "cfg" $am) | fromYamlArray | toYaml | nindent 10 }}
+      {{- include "otel-collector-daemonset.addr.logGroups" (dict "cfg" $am) | fromYamlArray | toYaml | nindent 6 }}
 {{- end }}
   transform/tenant-names:
     error_mode: ignore

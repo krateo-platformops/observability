@@ -269,6 +269,7 @@ def test_identity(root, new, tmp):
             al = yaml.safe_dump_all(without_pushed_identity(a.stdout.replace(str(base.path), "X"), undo=False), sort_keys=True).splitlines()
             bl = yaml.safe_dump_all(without_pushed_identity(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()
         if rendered and ("<REDACTED>" not in a.stdout and "<REDACTED>" in b.stdout or "agentgateway-controller" not in a.stdout and "agentgateway-controller" in b.stdout
+                         or "raw_peer_address" not in a.stdout and "raw_peer_address" in b.stdout
                          or "transform/address-minimise" not in a.stdout and "transform/address-minimise" in b.stdout):
             # This revision's intended change (0.1.57), undone on the new side only: the base lacks it. Any other difference still shows.
             al = yaml.safe_dump_all(without_url_masking(a.stdout.replace(str(base.path), "X")), sort_keys=True).splitlines()
