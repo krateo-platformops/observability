@@ -41,6 +41,15 @@ t=sys.stdin.read().strip()
 a=json.loads(t)["attributes"] if t else {}
 print(a.get("krateo.audit.status","none"), a.get("krateo.audit.problem_seals",""))' 2>/dev/null)"
 }
+# the restored-copy mode: verify.sh with AUDIT_VERIFY_RESTORED=true -> "<exit> <status> <service> <problem_seals>"
+rverify() {
+  local out rc; out=$(docker exec -e AUDIT_VERIFY_RESTORED=true -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh /scripts/verify.sh 2>&1); rc=$?
+  local line; line=$(echo "$out" | grep '"krateo.audit.status"' | tail -1)
+  echo "$rc $(echo "$line" | python3 -c 'import json,sys
+t=sys.stdin.read().strip()
+a=json.loads(t)["attributes"] if t else {}
+print(a.get("krateo.audit.status","none"), a.get("service.name",""), a.get("krateo.audit.problem_seals","") or "-")' 2>/dev/null)"
+}
 attr() { script verify | grep -o "\"krateo.audit.$1\":\"[^\"]*\"" | tail -1 | cut -d'"' -f4; }
 insert() { CH -q "INSERT INTO krateo_audit SELECT now64(9), lower(hex(rand64())), lower(hex(rand64())), 'INFO', 'audit', concat('row ', toString(number), ' ', toString(rand())), map('a','1'), map('b','2') FROM numbers($1)"; }
 restore() { CH -q "TRUNCATE TABLE krateo_audit_seal"; CH -q "INSERT INTO krateo_audit_seal SELECT * FROM good_seal"; }
@@ -59,6 +68,14 @@ expect "$(attr checked_seals)" "4" "4 seals checked"
 expect "$(attr head_seal_seq)" "4" "chain head is seal 4"
 CH -q "CREATE TABLE good_seal AS krateo_audit_seal"; CH -q "INSERT INTO good_seal SELECT * FROM krateo_audit_seal"
 
+echo "== a restored copy (AUDIT_VERIFY_RESTORED=true) =="
+expect "$(rverify)" "0 ok krateo-audit-restore-check -" "restored mode on a clean chain: ok, and the line is not the verifier's"
+CH -q "RENAME TABLE krateo_audit_worm_mv TO mv_aside"
+expect "$(rverify)" "0 ok krateo-audit-restore-check -" "a restored copy without the mirroring view: ok"
+expect "$(verify | cut -d' ' -f1,2)" "1 unprotected" "the default mode on the same data: unchanged, still unprotected"
+CH -q "RENAME TABLE mv_aside TO krateo_audit_worm_mv"
+expect "$(verify)" "0 ok " "the default mode with the view back: unchanged, ok"
+
 echo "== damage to a seal =="
 BAD="repeat('0', 64)"
 mutate "segment_hash = $BAD" "seal_seq = 2"
@@ -72,6 +89,7 @@ expect "$(verify)" "1 tampered 3:seal 3:linkage" "prev_seal_hash edited"
 restore
 CH -q "ALTER TABLE krateo_audit_seal DELETE WHERE seal_seq = 2 SETTINGS mutations_sync = 2"
 expect "$(verify | cut -d' ' -f1,2)" "1 tampered" "a middle seal deleted"
+expect "$(rverify | cut -d' ' -f1,2)" "1 tampered" "restored mode: a middle seal deleted: tampered"
 restore
 mutate "window_end = window_start" "seal_seq = 2"
 expect "$(verify)" "1 tampered 2:segment 2:seal 3:window" "a window narrowed so its rows fall outside it"
@@ -113,10 +131,18 @@ for WHEN in "toDateTime64('1969-12-31 00:00:00', 9)" "toDateTime64('2200-01-01 0
   CH -q "ALTER TABLE krateo_audit_worm DELETE WHERE ingested_at = $WHEN SETTINGS mutations_sync = 2"
 done
 expect "$(verify)" "0 ok " "those rows removed: ok again"
+CH -q "ALTER TABLE krateo_audit_worm UPDATE Body = 'edited' WHERE row_hash = (SELECT min(row_hash) FROM krateo_audit_worm) SETTINGS mutations_sync = 2"
+expect "$(rverify | cut -d' ' -f1,2)" "1 tampered" "restored mode: one row's content changed (its row_hash left alone): tampered"
+expect "$(verify | cut -d' ' -f1,2)" "1 tampered" "and the default mode agrees"
 CH -q "ALTER TABLE krateo_audit_worm DELETE WHERE row_hash = (SELECT min(row_hash) FROM krateo_audit_worm) SETTINGS mutations_sync = 2"
 expect "$(verify | cut -d' ' -f1,2)" "1 tampered" "a sealed row deleted"
+expect "$(rverify | cut -d' ' -f1,2)" "1 tampered" "restored mode: a sealed row deleted: tampered"
 CH -q "TRUNCATE TABLE krateo_audit_worm"
 expect "$(verify | cut -d' ' -f1,2)" "1 tampered" "every sealed row deleted"
+expect "$(rverify | cut -d' ' -f1,2)" "1 tampered" "restored mode: every sealed row deleted: tampered"
+CH -q "TRUNCATE TABLE krateo_audit_seal"
+expect "$(rverify)" "1 tampered krateo-audit-restore-check no_seals" "restored mode: no seal at all: tampered, no_seals (a restore without seals proves nothing)"
+restore
 
 echo "== a query that fails must fail the run =="
 CH -q "RENAME TABLE krateo_audit_seal TO seal_aside"

@@ -423,6 +423,39 @@ data:
     set -eu
     . /scripts/lib.sh
 
+    # A RESTORED copy (AUDIT_VERIFY_RESTORED=true, default off, so the CronJob is unchanged): the question is only "is this the chain that was sealed". The seal chain (sequence,
+    # window, segment hash, seal hash, linkage) and the hash of every row are checked; the mirroring view, staleness, unsealed rows, checkpoints, the signed head and the signer are
+    # not (a restore has none of them), and nothing under /work is read. A restore with no seal proves nothing and is tampered. The line says service.name
+    # krateo-audit-restore-check, which no Alert of this chart selects. Only this script, lib.sh and verify-chain.sql are needed.
+    if [ "${AUDIT_VERIFY_RESTORED:-false}" = "true" ]; then
+      R_SVC=krateo-audit-restore-check
+      require_store "$R_SVC"
+      R_WORM=$(has {{ .Values.wormTable }})
+      R_SEAL=$(has {{ .Values.sealTable }})
+      R_PROBLEMS=""
+      [ "$R_WORM" = "1" ] || R_PROBLEMS="$R_PROBLEMS worm_table:missing"
+      [ "$R_SEAL" = "1" ] || R_PROBLEMS="$R_PROBLEMS seal_table:missing"
+      R_CHECKED=0; R_HEAD_SEQ=0; R_HEAD_HASH=""; R_ROWS=0
+      if [ "$R_WORM" = "1" ] && [ "$R_SEAL" = "1" ]; then
+        # Assigned first: set -e can't see a failure inside the here-document.
+        R_CHAIN=$(CHQ --queries-file /scripts/verify-chain.sql)
+        IFS='|' read -r R_CHECKED R_HEAD_SEQ R_HEAD_HASH R_END R_PC R_PL <<RCHAINEOF
+    $R_CHAIN
+    RCHAINEOF
+        [ "$R_PC" = "0" ] || R_PROBLEMS="$R_PROBLEMS $R_PL"
+        [ "$R_CHECKED" != "0" ] || R_PROBLEMS="$R_PROBLEMS no_seals"
+        R_ROWS=$(CHQ -q "SELECT countIf(row_hash != {{ include "krateo-audit-worm.rowHash" . }}) FROM {{ .Values.wormTable }}")
+        [ "$R_ROWS" = "0" ] || R_PROBLEMS="$R_PROBLEMS rows:$R_ROWS"
+        R_IMP=$(CHQ -q "SELECT count() FROM {{ .Values.wormTable }} WHERE ingested_at <= toDateTime64('1970-01-01 00:00:00', 9) OR ingested_at > now64(9)")
+        [ "$R_IMP" = "0" ] || R_PROBLEMS="$R_PROBLEMS rows_outside_time:$R_IMP"
+      fi
+      if [ -n "$R_PROBLEMS" ]; then R_STATUS=tampered; R_SEV=ERROR; R_NUM=17; else R_STATUS=ok; R_SEV=INFO; R_NUM=9; fi
+      R_TRIM=$(echo "$R_PROBLEMS" | sed 's/^ *//')
+      emit "$R_SVC" "$R_STATUS" "$R_SEV" "$R_NUM" "restored audit copy $R_STATUS" ",'krateo.audit.restored','true','krateo.audit.checked_seals','$R_CHECKED','krateo.audit.problem_seals','$R_TRIM','krateo.audit.head_seal_seq','$R_HEAD_SEQ','krateo.audit.head_seal_hash','$R_HEAD_HASH','krateo.audit.mismatched_rows','$R_ROWS'"
+      [ "$R_STATUS" = "ok" ] && exit 0
+      exit 1
+    fi
+
     require_store krateo-audit-verifier
     HAS_WORM=$(has {{ .Values.wormTable }})
     HAS_MV=$(has {{ .Values.wormTable }}_mv)

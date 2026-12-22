@@ -195,6 +195,14 @@ head it names as its predecessor, means the record was rolled back (`head_regres
 signer is not keeping up; not tamper), and a chain that was never anchored past that time is `anchor_overdue` (High). An unreadable key service is
 `signer_unavailable` and a green Job. The database being unreachable is `store_unreachable`, at the first query or in the middle of a run.
 
+### Checking a restored copy
+
+To ask only "is this the chain that was sealed" of a copy that was restored into a database of its own (a restore check, not the platform), run the same `verify.sh` with `AUDIT_VERIFY_RESTORED=true` (default off, so the
+CronJob does not change). It needs only the scripts ConfigMap's `verify.sh`, `lib.sh` and `verify-chain.sql`, and the three audit tables; it reads nothing under `/work`. It checks the seal chain (sequence, window, segment
+hash, seal hash, linkage), the hash of every row and that no row lies outside all time. It ignores the mirroring view, staleness, rows after the last seal, the signed head, the checkpoints and the signer, none of which a
+restore has. The result is `ok` (exit 0) or `tampered` (exit 1); **a copy with no seal at all is `tampered` with `no_seals`**, because a restore without seals proves nothing. Its line carries
+`service.name` `krateo-audit-restore-check`, which no Alert of this chart selects.
+
 ### Statuses and events
 
 `krateo.audit.status` on the verifier's line, and the same field on the sealer's event lines. One table; the Alerts are `chain-not-ok` (Critical, the chain's own),
