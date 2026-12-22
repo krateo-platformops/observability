@@ -85,7 +85,7 @@ def showback_seed(srv, n, price_id, price, tenant):
            "piece_start, piece_end, piece_epoch, piece_lease, piece_lease_at) SELECT concat('" + tenant + "', toString(number)), 'o', '" + tenant + "', 'bp', 'res', 'cpu', 1.5, 'core-h', "
            "toStartOfHour(now()) - toIntervalHour(number + 1), toStartOfHour(now()) - toIntervalHour(number), map('env', 'x'), 'adapter', "
            f"toStartOfHour(now()) - toIntervalHour(number + 1), toStartOfHour(now()) - toIntervalHour(number), if(number >= {n - 5}, toUInt32(1), NULL), "
-           f"if(number >= {n - 5}, 'L1', ''), if(number >= {n - 5}, toUInt32(1), toUInt32(0)) FROM numbers({n})")
+           f"if(number >= {n - 5}, 'lease-a', ''), if(number >= {n - 5}, toUInt32(1), toUInt32(0)) FROM numbers({n})")
     for v in ("mv_showback_daily", "mv_showback_daily_by_tag"):
         srv.ok(f"SYSTEM REFRESH VIEW showback.{v}")
         srv.ok(f"SYSTEM WAIT VIEW showback.{v}")
@@ -320,14 +320,14 @@ try:
     ok("mv_showback_daily:Scheduled" in views and "mv_showback_daily_by_tag:Scheduled" in views, "the fresh platform's two refreshable views are scheduled (they run every 5 minutes on their own)", views)
     ok(F.n("showback.showback_records") == 0 and F.n("showback.usage_records") == 0, "CONTROL the fresh showback holds no usage and no rated rows", sb_state(F))
     # the freshness check REFUSES a database with rows: a platform in use (a throwaway server)
-    T2 = Srv()
-    showback_create(T2, "dictpw-" + T2.name)
-    showback_seed(T2, 4, "pl-in-use", 0.5, "live")
-    before = sb_state(T2)
-    done, o = restore_showback(T2, S("billing"))
-    ok(not done and "refused" in o and sb_state(T2) == before and T2.ok("SELECT count() FROM system.databases WHERE name = 'showback'") == "1",
-       "CONTROL a showback that holds rows: the check refuses, nothing is dropped, nothing restored", (done, o, sb_state(T2)))
-    lab.sh("docker", "rm", "-f", "-v", T2.name)
+    BUSY = Srv()
+    showback_create(BUSY, "dictpw-" + BUSY.name)
+    showback_seed(BUSY, 4, "pl-in-use", 0.5, "live")
+    before = sb_state(BUSY)
+    done, o = restore_showback(BUSY, S("billing"))
+    ok(not done and "refused" in o and sb_state(BUSY) == before and BUSY.ok("SELECT count() FROM system.databases WHERE name = 'showback'") == "1",
+       "CONTROL a showback that holds rows: the check refuses, nothing is dropped, nothing restored", (done, o, sb_state(BUSY)))
+    lab.sh("docker", "rm", "-f", "-v", BUSY.name)
     # the fresh one: dropped and restored whole
     grants = F.ok(f"SHOW GRANTS FOR {DICT_USER}")
     done, o = restore_showback(F, S("billing"))
@@ -354,28 +354,28 @@ try:
          "VALUES ('rnew', 'o', 't1', 'bp', 'res', 'cpu', 2, 'core-h', now(), now(), map(), 'adapter')")
     ok(F.ok("SELECT concat(toString(cost), ' ', price_list_id) FROM showback.showback_records WHERE record_id = 'rnew'") == "0.5 pl-old", "a new usage row is rated by the restored materialized view and the restored price (2 x 0.25)", "")
     # the other path, shown: restore INTO the tables of a showback that is up (the Deployment not at 0 or the database not dropped) adds a second price
-    T3 = Srv()
-    showback_create(T3, "dictpw-" + T3.name)
-    T3.ok("INSERT INTO showback.price_list (price_list_id, blueprint, metric, class, unit, unit_price, currency, valid_from) VALUES ('pl-chart', 'bp', 'cpu', '', 'core-h', 0.10, 'EUR', toDateTime('2021-06-01'))")
-    rc, o = T3.q(f"RESTORE DATABASE showback FROM {S('billing')} SETTINGS create_table='must-exist', allow_different_table_def=1, allow_non_empty_tables=1")
-    prices = T3.ok("SELECT groupArray((price_list_id, unit_price)) FROM showback.price_list FINAL")
+    INTO = Srv()
+    showback_create(INTO, "dictpw-" + INTO.name)
+    INTO.ok("INSERT INTO showback.price_list (price_list_id, blueprint, metric, class, unit, unit_price, currency, valid_from) VALUES ('pl-chart', 'bp', 'cpu', '', 'core-h', 0.10, 'EUR', toDateTime('2021-06-01'))")
+    rc, o = INTO.q(f"RESTORE DATABASE showback FROM {S('billing')} SETTINGS create_table='must-exist', allow_different_table_def=1, allow_non_empty_tables=1")
+    prices = INTO.ok("SELECT groupArray((price_list_id, unit_price)) FROM showback.price_list FINAL")
     ok(rc == 0 and "pl-chart" in prices and "pl-old" in prices, "CONTROL restoring INTO a showback that has its own price: two prices are valid together (the reason step 6 drops first)", prices)
-    lab.sh("docker", "rm", "-f", "-v", T3.name)
+    lab.sh("docker", "rm", "-f", "-v", INTO.name)
     # Keeper paths: a Replicated showback database drops and restores with its path
     rw_key, rw_secret, _ = L.make_user("rw", ["s3:ListBucket", "s3:GetBucketLocation", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"])
-    T4 = Srv()
-    T4.ok("CREATE DATABASE rshow " + RDB.format(db="rshow"))
-    T4.ok("CREATE TABLE rshow.t (a UInt64) ENGINE = MergeTree ORDER BY a")
-    T4.ok("INSERT INTO rshow.t SELECT number FROM numbers(50)")
+    KPR = Srv()
+    KPR.ok("CREATE DATABASE rshow " + RDB.format(db="rshow"))
+    KPR.ok("CREATE TABLE rshow.t (a UInt64) ENGINE = MergeTree ORDER BY a")
+    KPR.ok("INSERT INTO rshow.t SELECT number FROM numbers(50)")
     node = "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/databases' AND name = 'rshow'"
-    T4.ok(f"BACKUP DATABASE rshow TO S3('{L.endpoint}/{lab.BUCKET}/keeper-probe/rshow', '{rw_key}', '{rw_secret}')")
+    KPR.ok(f"BACKUP DATABASE rshow TO S3('{L.endpoint}/{lab.BUCKET}/keeper-probe/rshow', '{rw_key}', '{rw_secret}')")
     for cycle in (1, 2):
-        T4.ok("DROP DATABASE rshow SYNC")
-        gone = T4.ok(node)
-        rc, o = T4.q(f"RESTORE DATABASE rshow FROM S3('{L.endpoint}/{lab.BUCKET}/keeper-probe/rshow', '{rw_key}', '{rw_secret}')")
-        ok(gone == "0" and rc == 0 and T4.n("rshow.t") == 50 and T4.ok(node) == "1",
+        KPR.ok("DROP DATABASE rshow SYNC")
+        gone = KPR.ok(node)
+        rc, o = KPR.q(f"RESTORE DATABASE rshow FROM S3('{L.endpoint}/{lab.BUCKET}/keeper-probe/rshow', '{rw_key}', '{rw_secret}')")
+        ok(gone == "0" and rc == 0 and KPR.n("rshow.t") == 50 and KPR.ok(node) == "1",
            f"KEEPER a Replicated database, drop and restore, cycle {cycle}: DROP ... SYNC removes its Keeper path, the restore recreates it, 50 rows back", (gone, rc, short(o)))
-    lab.sh("docker", "rm", "-f", "-v", T4.name)
+    lab.sh("docker", "rm", "-f", "-v", KPR.name)
 
     # TTL
     before = F.n("platdb.krateo_audit")
@@ -415,14 +415,14 @@ try:
     ok(rc == 0 and got_t == counts_f, "a restore of that backup on a throwaway server holds exactly the platform's rows (old and new, sealed and not)", (rc, short(o), got_t, counts_f))
 
     # ---- the two mistakes, shown: no TRUNCATE of the fresh seals; the recipe run twice
-    F2 = Srv()
-    platform(F2, 730)
+    FNOSEAL = Srv()
+    platform(FNOSEAL, 730)
     for i in range(2):
-        F2.ok(INSERT.format(db="platdb", age=0, tag=f"newb{i}", n=5))
-        seal(F2)
-    F2.ok("SYSTEM STOP MERGES platdb.krateo_audit_seal")
-    rc, o = F2.q("RESTORE " + ", ".join(f"TABLE platdb.{t}" for t in NAMES) + f" FROM {S('audit')} SETTINGS create_table='must-exist', allow_different_table_def=1, allow_non_empty_tables=1")
-    rc, out, v = run_script(F2, "verify")
+        FNOSEAL.ok(INSERT.format(db="platdb", age=0, tag=f"newb{i}", n=5))
+        seal(FNOSEAL)
+    FNOSEAL.ok("SYSTEM STOP MERGES platdb.krateo_audit_seal")
+    rc, o = FNOSEAL.q("RESTORE " + ", ".join(f"TABLE platdb.{t}" for t in NAMES) + f" FROM {S('audit')} SETTINGS create_table='must-exist', allow_different_table_def=1, allow_non_empty_tables=1")
+    rc, out, v = run_script(FNOSEAL, "verify")
     ok(rc != 0 and v["status"] == "tampered" and ("sequence" in (v["problems"] or "") or "linkage" in (v["problems"] or "")), "WITHOUT removing the fresh platform's seals first, two chains meet and the real verify.sh says tampered", (rc, v))
     rc, o = F.q("RESTORE " + ", ".join(f"TABLE platdb.{t}" for t in NAMES[:1] + NAMES[2:3]) + f" FROM {S('audit')} SETTINGS create_table='must-exist', allow_different_table_def=1, allow_non_empty_tables=1")
     rc, out, v = run_script(F, "verify")
