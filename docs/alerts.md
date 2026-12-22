@@ -140,6 +140,7 @@ about whether your cluster has that problem.
 | `sre-volume-filling` | core | metric `k8s.volume.used_percent`, min per namespace and claim | above 80 for 2 consecutive 15m windows | 15m | n/a (0.1.115, needs otel-collector-daemonset 0.1.60) |
 | `sre-volume-almost-full` | core | metric `k8s.volume.used_percent`, min per namespace and claim | above 90 | 15m | n/a (0.1.115, needs otel-collector-daemonset 0.1.60) |
 | `sre-alert-refused` | core | logs, alert-provider's refusal line, with a 24 h look-back gate | above 1 | 15m | n/a (0.1.115) |
+| `sre-widget-request-loop` | core | traces, the span `krateo.widget.read.loop` of `krateo-frontend` | above 1 | 15m | n/a (0.1.115, silent until the portal writes the span) |
 | `sre-audit-export-failing` | core | logs, a program's failure line newer than its recovery line (per service, last 2 h) | above 1 | 15m | n/a (0.1.115, silent until core-provider 2.13.185) |
 | `cmp-slo-api-p95` | core | metric `traces.span.metrics.duration` (snowplow), p95 | above 500 ms | 1h | n/a (0.1.52, see below) |
 | `cmp-slo-api-error-ratio` | core | metric `traces.span.metrics.calls` (snowplow), share with `krateo.sli.error` = "true" | above 0.001 | 1h | n/a (0.1.52) |
@@ -244,6 +245,7 @@ in `values.yaml` and in this table:
 | `sre-incident-checks-unknown` | core | Medium | an incident cannot move on by itself and waits for a person; needs attention within a day. |
 | `sre-alert-refused` | core | Medium | an Alert object exists but nobody evaluates it, so what it watches is unwatched and looks healthy. |
 | `sre-audit-export-failing` | core | High | a program's audit records do not reach the OTLP endpoint and the records of that time are lost for good. |
+| `sre-widget-request-loop` | core | Medium | the portal stopped a widget's request loop: the widget kept sending requests that changed their own parameters, and shows stale data until it is fixed. |
 | `sre-volume-filling` | core | High | a volume is at least 80 percent full and is not yet full; growing it now is a planned change. |
 | `sre-volume-almost-full` | core | Critical | a volume is at least 90 percent full; writes fail soon after. |
 | `sre-clickhouse-disk-headroom` | core | Critical | the telemetry database's disk is about to fill, which stops ingestion. |
@@ -725,6 +727,10 @@ no platform ever had it. alert-provider writes ONE log line when it refuses, `[r
 Medium, core, container logs, interval 15m. It says: an Alert object exists but nobody evaluates it. After a day it returns to OK although the Alert may be refused still; the phase (`kubectl get alerts -A`) is the truth.
 **Not seen:** an Alert stuck in `Pending`, or one whose push to HyperDX fails: those write conditions and other lines, not this one. `tests/alert-refused-docker.py` reads the format string of the line from alert-provider's own source
 at a pinned commit, so the sentence is not copied by hand; a change of it fails that test.
+
+## `sre-widget-request-loop`: a widget that kept sending requests (0.1.115)
+
+The portal stops a widget whose response changes its own request again and again (up to 25 changes) and reports ONE span: name `krateo.widget.read.loop`, service `krateo-frontend`, status `ERROR`, no HTTP status (snowplow#1913). Attributes: `krateo.widget.resource`, `krateo.widget.namespace` and `krateo.widget.name` (all three or none: missing when snowplow does not know the widget), `http.route` (always), `krateo.read_loop.params` (a list of up to 8 parameter NAMES, never values) and `krateo.read_loop.changes` (1 to 25). The alert (Medium, core, source traces, interval 15m, above 1) counts those spans. It has no `groupBy` on purpose: the widgets, routes and parameter lists are not bounded, so the parameters are neither a label nor a metric, and the runbook's query groups by route and the widget's three names (an unknown widget shows as `not known`) with count, the most changes and first and last time. A trace is kept only if the sampler keeps it: status `ERROR` is kept by the tail sampler's `error-status` policy (`tests/tailsampling-docker.py`, the case "portal request loop stopped"). The span is excluded from the SLO span metrics (otel-collector-daemonset 0.1.60, `filter/slo-spans`: a guard that did its job is not a failed call, and `docs/SLO.md` lists it with the other exclusions), so this alert is where the loop is seen. **Silent until the portal and snowplow that write the span are installed**, and until the collector is 0.1.60 the SLO metrics still count the span as an error. `tests/widget-request-loop-docker.py` runs the `where` and the runbook query over `otel_traces`; `tests/span-metrics-dimensions-docker.py` proves the span makes no point in either span metric and still reaches the `traces` pipeline.
 
 ## `sre-audit-export-failing`: a program whose audit records do not arrive (0.1.115)
 

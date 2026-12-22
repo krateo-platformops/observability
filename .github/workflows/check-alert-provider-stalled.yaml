@@ -15,6 +15,7 @@ on:
       - "tests/alert-provider-stalled-docker.py"
       - "tests/alert-refused-docker.py"
       - "tests/audit-export-failing-docker.py"
+      - "tests/widget-request-loop-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
       - ".github/workflows/check-alert-provider-stalled.yaml"
@@ -25,6 +26,7 @@ on:
       - "tests/alert-provider-stalled-docker.py"
       - "tests/alert-refused-docker.py"
       - "tests/audit-export-failing-docker.py"
+      - "tests/widget-request-loop-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
   workflow_dispatch:
@@ -70,3 +72,6 @@ jobs:
       # sre-audit-export-failing compares, per service, the newest failure line with the newest recovery line; the where is run whole in ClickHouse.
       - name: sre-audit-export-failing over the two lines a program writes
         run: python3 tests/audit-export-failing-docker.py .
+      # sre-widget-request-loop counts the span the portal writes when it stops a widget's request loop, and its runbook query groups them.
+      - name: sre-widget-request-loop over otel_traces
+        run: python3 tests/widget-request-loop-docker.py .

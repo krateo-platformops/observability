@@ -326,7 +326,7 @@ def main():
 
         # the portal stopped a widget's request loop (snowplow#1913): status ERROR and no HTTP status. The
         # error-status policy keeps it, so sre-widget-request-loop (which reads otel_traces) can see it.
-        case("portal request loop stopped (krateo.widget.read.loop, ERROR, no HTTP status)", True,
+        case("widget request loop stopped by the frontend (krateo.widget.read.loop, ERROR, no HTTP status)", True,
              lambda t: [span(t, "krateo-frontend", "krateo.widget.read.loop",
                              {"http.route": "/call", "krateo.read_loop.changes": 25}, status=2)])
 

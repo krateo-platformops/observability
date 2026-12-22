@@ -1109,6 +1109,30 @@ defaultAlerts:
       thresholdType: above
       interval: 15m
       description: A credential header reached the traces, so the redaction failed; treat the credential as leaked and rotate it.
+    # A portal widget that kept sending requests and was stopped. The portal stops a request loop (a widget whose
+    # response changes its own request, again and again) and reports ONE span: name krateo.widget.read.loop, service
+    # krateo-frontend, status ERROR, no HTTP status (snowplow#1913). Attributes: krateo.widget.resource, .namespace
+    # and .name (all three or none: missing when snowplow does not know the widget), http.route (always),
+    # krateo.read_loop.params (a list of up to 8 parameter NAMES, never values) and krateo.read_loop.changes (an
+    # integer from 1 to 25). The span is excluded from the SLO span metrics (otel-collector-daemonset 0.1.60,
+    # filter/slo-spans: a guard that did its job is not a failed call), so this alert is where the loop is seen;
+    # it reads otel_traces, which keeps the span because status ERROR is kept by the tail sampler (policy
+    # error-status, tests/tailsampling-docker.py). A plain count: no groupBy, because the number of widgets and
+    # routes is not bounded and the runbook's query groups them. The params are not a label or a metric either.
+    # SILENT until the portal and snowplow that write the span are installed; and until the collector is 0.1.60 the
+    # SLO metrics count it as an error.
+    - name: sre-widget-request-loop
+      # a widget keeps sending requests and the portal had to stop it, so its data is stale and a defect loops.
+      severity: Medium
+      tier: core
+      displayName: A portal widget kept sending requests and was stopped
+      source: traces
+      where: "ServiceName = 'krateo-frontend' AND SpanName = 'krateo.widget.read.loop'"
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The portal stopped a widget's request loop: the same widget kept sending requests that changed their own parameters, and the portal cut it off after up to 25 changes. The widget shows stale data until it is fixed."
+      runbook: "1. Find which widget and route: SELECT SpanAttributes['http.route'] AS route, if(SpanAttributes['krateo.widget.resource'] = '', 'not known', SpanAttributes['krateo.widget.resource']) AS resource, if(SpanAttributes['krateo.widget.namespace'] = '', 'not known', SpanAttributes['krateo.widget.namespace']) AS namespace, if(SpanAttributes['krateo.widget.name'] = '', 'not known', SpanAttributes['krateo.widget.name']) AS name, count() AS stops, max(toUInt32OrZero(SpanAttributes['krateo.read_loop.changes'])) AS changes, min(Timestamp) AS first, max(Timestamp) AS last FROM otel_traces WHERE ServiceName = 'krateo-frontend' AND SpanName = 'krateo.widget.read.loop' AND Timestamp >= now() - INTERVAL 1 DAY GROUP BY route, resource, namespace, name ORDER BY stops DESC LIMIT 20 . resource, namespace and name are the widget (all three or none: 'not known' means the portal did not know which widget sent the requests), route is the API route it kept asking for, stops is how many times the portal stopped the loop, and changes is the most parameter changes seen in one loop (1 to 25). The attribute krateo.read_loop.params, a list of up to 8 parameter NAMES (never values), says which parameters kept changing. 2. Who owns the widget: kubectl get <resource> <name> -n <namespace> -o yaml, and read its owner references and the labels of its composition. A widget whose parameters change on every response, or whose response feeds back into its own request, is a defect of the widget's definition, not of the platform. 3. Until it is fixed the portal stops the loop each time, so users see the widget without fresh data and the API is not flooded; the stop is not counted in the portal's SLOs. Until snowplow and the portal that writes this span (krateo.widget.read.loop) are installed, this alert stays silent."
     # An incident whose check script stopped giving a verdict. incident-provider (>= 0.8.0) gives up
     # after the no-verdict bound and logs reason=ChecksUnknown once, in the JSON body (filelog leaves
     # its fields in Body, not LogAttributes). From then on nothing moves the incident except a person:
