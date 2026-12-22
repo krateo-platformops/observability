@@ -430,9 +430,14 @@ def verify(work, cases, binary, logs):
                           (c[2] == "projected" and attrs_of(c[1]["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]).get("protocol") == "mcp")),
           f"an MCP method on neither list (tools/frobnicate) is PROJECTED, not dropped ({len(tgt)} MCP records)")
     ips = recs(lambda a: a.get("krateo.request.source_ips"))
+    first = lambda a: [v["stringValue"] for v in a["krateo.request.source_ips"]["values"]][0]
     check(bool(ips) and all(len(a["krateo.request.source_ips"]["values"]) >= 1 for a in ips)
-          and any([v["stringValue"] for v in a["krateo.request.source_ips"]["values"]][0] == "203.0.113.7" for a in ips),
-          "source_ips = forwarded entries, then the TCP peer")
+          and any(first(a) == "203.0.113.7" and a.get("krateo.audit.outcome") == "denied" for a in ips)
+          and any(first(a) == "203.0.113.0/24" and a.get("krateo.audit.outcome") != "denied" for a in ips)
+          and not any(first(a) == "203.0.113.7" and a.get("krateo.audit.outcome") != "denied" for a in ips)
+          and not any(first(a) == "203.0.113.0/24" and a.get("krateo.audit.outcome") == "denied" for a in ips),
+          "source_ips = forwarded entries, then the TCP peer; the exact address only on a denied record, a network on every other")
+    check(not any("krateo.request.client_address" in a for a in recs(lambda a: True)), "krateo.request.client_address is written by no gateway record")
     ua = recs(lambda a: (a.get("user_agent.original") or "").endswith("...TRUNCATED"))
     check(len(ua) == 1 and len(ua[0]["user_agent.original"]) == 1024 + len("...TRUNCATED"), "user agent cut at 1024 bytes + ...TRUNCATED")
     oth = recs(lambda a: a.get("http.request.method") == "_OTHER")

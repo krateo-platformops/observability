@@ -289,6 +289,19 @@ opentelemetry-collector:
         - ::1/128
         - fc00::/7
         - fe80::/10
+      # THE AUDIT RECORDS (every writer, in logs/audit and logs/gateway-audit, and so in the export copy): the exact client address
+      # (krateo.request.client_address, and the source_ips entries as they are) is kept for three kinds of record only: an action
+      # authn.login.* or authn.stepup.oidc; an outcome `denied`; a record of a writer named in exactClientAddressWriters, or an action named in
+      # exactClientAddressActions. Any other record loses krateo.request.client_address (removed, not shortened) and has the public entries
+      # of source_ips written as a network (internal ones whole). Runs after the projection, before batch.
+      audit:
+        enabled: true
+        exactClientAddressActions:
+          - membership.join
+          - membership.leave
+        # Records whose writer is told by a resource attribute, a record attribute, or the instrumentation scope name:
+        # [{in: resource|attribute|scope, key: <attribute key, not for scope>, value: <string>}]. Empty by default (no name of ours here).
+        exactClientAddressWriters: []
     # Receivers that listen: otlp only (upstream's default, deep-merged in), on ports otlp and
     # otlp-http above. A receiver added here that listens needs its port enabled there.
     receivers:

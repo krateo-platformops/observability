@@ -543,7 +543,28 @@
                 "enabled": {"type": "boolean"},
                 "ipv4Prefix": {"type": "integer", "enum": [8, 16, 24]},
                 "ipv6Prefix": {"type": "integer", "enum": [16, 32, 48, 64]},
-                "internalRanges": {"type": "array", "items": {"type": "string", "pattern": "^[0-9a-fA-F:.]+/[0-9]{1,3}$"}}
+                "internalRanges": {"type": "array", "items": {"type": "string", "pattern": "^[0-9a-fA-F:.]+/[0-9]{1,3}$"}},
+                "audit": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "enabled": {"type": "boolean"},
+                    "exactClientAddressActions": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9._:-]+$"}},
+                    "exactClientAddressWriters": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["in", "value"],
+                        "properties": {
+                          "in": {"type": "string", "enum": ["resource", "attribute", "scope"]},
+                          "key": {"type": "string", "pattern": "^[A-Za-z0-9._:-]+$"},
+                          "value": {"type": "string", "pattern": "^[A-Za-z0-9._:/-]+$"}
+                        }
+                      }
+                    }
+                  }
+                }
               }
             },
             "krateoGateway": {

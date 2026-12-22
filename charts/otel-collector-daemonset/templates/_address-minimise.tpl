@@ -215,7 +215,12 @@ are removed at the end.
   {{- $s = concat $s (include "otel-collector-daemonset.addr.entry" (dict "k" (printf "x%d" $i) "in" (printf "cache[\"xs\"][%d]" $i) "w" $w "internal" $internal "ipv4Prefix" $cfg.ipv4Prefix "ipv6Prefix" $cfg.ipv6Prefix) | fromYamlArray) }}
   {{- $s = append $s (printf "set(cache[\"xacc\"], Concat([cache[\"xacc\"], \",\", cache[\"x%do\"]], \"\")) where %s" $i $w) }}
 {{- end }}
+{{- /* more than 8 entries: ONE placeholder for the ones in the middle, and the last entry on its own */}}
 {{- $s = append $s "set(cache[\"xacc\"], Concat([cache[\"xacc\"], \",::/0\"], \"\")) where cache[\"xs\"] != nil and Len(cache[\"xs\"]) > 8" }}
+{{- $s = append $s "set(cache[\"xlast\"], ExtractPatterns(cache[\"xx\"], \",(?P<v>[^,]*)$\")) where cache[\"xs\"] != nil and Len(cache[\"xs\"]) > 8" }}
+{{- $lw := "cache[\"xlast\"] != nil" }}
+{{- $s = concat $s (include "otel-collector-daemonset.addr.entry" (dict "k" "xl" "in" "cache[\"xlast\"][\"v\"]" "w" $lw "internal" $internal "ipv4Prefix" $cfg.ipv4Prefix "ipv6Prefix" $cfg.ipv6Prefix) | fromYamlArray) }}
+{{- $s = append $s (printf "set(cache[\"xacc\"], Concat([cache[\"xacc\"], \",\", cache[\"xlo\"]], \"\")) where %s" $lw) }}
 {{- $s = append $s "replace_pattern(cache[\"xacc\"], \"^,\", \"\") where cache[\"xacc\"] != nil" }}
 {{- $s = append $s (printf "delete_key(attributes, \"source_xff\") where %s" $xw) }}
 {{- $s = append $s "set(attributes[\"source_xff\"], cache[\"xacc\"]) where cache[\"xacc\"] != nil" }}
@@ -257,6 +262,51 @@ are removed at the end.
 {{- end }}
 
 {{/*
+THE STATEMENTS OF THE AUDIT RECORDS (transform/address-minimise-audit), run AFTER the projection (so the action and the outcome
+are known) and before batch, in logs/audit and logs/gateway-audit, from this one definition, so the two cannot drift apart; the
+export copy is an exporter of those pipelines and so gets the shortened record.
+An EXACT address stays (krateo.request.client_address and the source_ips entries) only for: an action authn.login.* or
+authn.stepup.oidc, an outcome `denied`, an action in audit.exactClientAddressActions, and a record of a writer that
+audit.exactClientAddressWriters names. Every other record loses krateo.request.client_address (removed, not shortened) and has
+the public entries of krateo.request.source_ips written as a network (internal ones whole). A statement that fails leaves
+`exact` unset, which is the closed side.
+source_ips: the first 8 entries, one by one; with more than 8, one placeholder for the middle ones and the last entry (the peer)
+on its own, found with ExtractPatterns on the list's JSON text.
+*/}}
+{{- define "otel-collector-daemonset.addr.auditStatements" -}}
+{{- $cfg := .cfg }}
+{{- $audit := $cfg.audit | default dict }}
+{{- $internal := $cfg.internalRanges | default list }}
+{{- $s := list }}
+{{- $s = append $s "set(cache[\"exact\"], true) where attributes[\"krateo.action\"] != nil and IsMatch(attributes[\"krateo.action\"], \"^(?:authn[.]login[.].*|authn[.]stepup[.]oidc)$\")" }}
+{{- $s = append $s "set(cache[\"exact\"], true) where attributes[\"krateo.audit.outcome\"] == \"denied\"" }}
+{{- range $a := ($audit.exactClientAddressActions | default list) }}
+  {{- $s = append $s (printf "set(cache[\"exact\"], true) where attributes[\"krateo.action\"] == %s" (toJson $a)) }}
+{{- end }}
+{{- range $w := ($audit.exactClientAddressWriters | default list) }}
+  {{- if eq $w.in "resource" }}{{ $s = append $s (printf "set(cache[\"exact\"], true) where resource.attributes[%s] == %s" (toJson $w.key) (toJson $w.value)) }}
+  {{- else if eq $w.in "scope" }}{{ $s = append $s (printf "set(cache[\"exact\"], true) where instrumentation_scope.name == %s" (toJson $w.value)) }}
+  {{- else }}{{ $s = append $s (printf "set(cache[\"exact\"], true) where attributes[%s] == %s" (toJson $w.key) (toJson $w.value)) }}
+  {{- end }}
+{{- end }}
+{{- $s = append $s "delete_key(attributes, \"krateo.request.client_address\") where cache[\"exact\"] == nil" }}
+{{- $base := "cache[\"exact\"] == nil and attributes[\"krateo.request.source_ips\"] != nil" }}
+{{- range $i := until 8 }}
+  {{- $w := printf "%s and Len(attributes[\"krateo.request.source_ips\"]) > %d" $base $i }}
+  {{- $s = concat $s (include "otel-collector-daemonset.addr.entry" (dict "k" (printf "s%d" $i) "in" (printf "attributes[\"krateo.request.source_ips\"][%d]" $i) "w" $w "internal" $internal "ipv4Prefix" $cfg.ipv4Prefix "ipv6Prefix" $cfg.ipv6Prefix) | fromYamlArray) }}
+  {{- $s = append $s (printf "append(cache[\"nips\"], cache[\"s%do\"]) where %s" $i $w) }}
+{{- end }}
+{{- $big := printf "%s and Len(attributes[\"krateo.request.source_ips\"]) > 8" $base }}
+{{- $s = append $s (printf "append(cache[\"nips\"], \"::/0\") where %s" $big) }}
+{{- $s = append $s (printf "set(cache[\"slast\"], ExtractPatterns(String(attributes[\"krateo.request.source_ips\"]), \",\\\\x22(?P<v>[^\\\\x22]*)\\\\x22\\\\x5d$\")) where %s" $big) }}
+{{- $s = concat $s (include "otel-collector-daemonset.addr.entry" (dict "k" "sl" "in" "cache[\"slast\"][\"v\"]" "w" "cache[\"slast\"] != nil" "internal" $internal "ipv4Prefix" $cfg.ipv4Prefix "ipv6Prefix" $cfg.ipv6Prefix) | fromYamlArray) }}
+{{- $s = append $s "append(cache[\"nips\"], cache[\"slo\"]) where cache[\"slast\"] != nil" }}
+{{- $s = append $s (printf "delete_key(attributes, \"krateo.request.source_ips\") where %s" $base) }}
+{{- $s = append $s "set(attributes[\"krateo.request.source_ips\"], cache[\"nips\"]) where cache[\"exact\"] == nil and cache[\"nips\"] != nil" }}
+{{- toJson $s }}
+{{- end }}
+
+{{/*
 ADDRESS MINIMISATION IN THE COLLECTOR CONFIG (config.addressMinimisation, this chart's own key, read and removed in
 collectorConfig). Adds the processor transform/address-minimise-log while `enabled` (the ordinary rows and lines of the
 gateway), and the audit processor while `audit.enabled`. error_mode ignore, on purpose: the statements are written so that a
@@ -270,6 +320,10 @@ skipped statement leaves the placeholder, never the original (see the header of 
 {{- if $am.enabled }}
 {{- $stmts := include "otel-collector-daemonset.addr.logStatements" (dict "cfg" $am) | fromYamlArray }}
 {{- $_ := set $processors "transform/address-minimise-log" (dict "error_mode" "ignore" "log_statements" (list (dict "context" "log" "statements" $stmts))) }}
+{{- end }}
+{{- if (($am.audit) | default dict).enabled }}
+{{- $astmts := include "otel-collector-daemonset.addr.auditStatements" (dict "cfg" $am) | fromYamlArray }}
+{{- $_ := set $processors "transform/address-minimise-audit" (dict "error_mode" "ignore" "log_statements" (list (dict "context" "log" "statements" $astmts))) }}
 {{- end }}
 {{- $_ := set $cfg "processors" $processors }}
 {{- /* Wiring: right after `transform` (the masking every log pipeline here runs), in the pipelines that carry the gateway's ordinary
@@ -285,6 +339,19 @@ skipped statement leaves the placeholder, never the original (see the header of 
   {{- range $x := ($p.processors | default list) }}
     {{- $new = append $new $x }}
     {{- if eq $x "transform" }}{{ $new = append $new "transform/address-minimise-log" }}{{ end }}
+  {{- end }}
+  {{- $_ := set $p "processors" $new }}
+  {{- end }}
+{{- end }}
+{{- end }}
+{{- if (($am.audit) | default dict).enabled }}
+{{- range $name := list "logs/audit" "logs/gateway-audit" }}
+  {{- if hasKey $pipelines $name }}
+  {{- $p := index $pipelines $name }}
+  {{- $new := list }}
+  {{- range $x := ($p.processors | default list) }}
+    {{- if eq $x "batch" }}{{ $new = append $new "transform/address-minimise-audit" }}{{ end }}
+    {{- $new = append $new $x }}
   {{- end }}
   {{- $_ := set $p "processors" $new }}
   {{- end }}

@@ -57,9 +57,9 @@ def sh(*args, check=True, **kw):
     return subprocess.run(list(args), check=check, capture_output=True, text=True, **kw)
 
 
-def render(root):
+def render(root, *extra):
     require_vendored(str(root / CHART))
-    out = sh("helm", "template", "addr", str(root / CHART), "-n", "krateo-system").stdout
+    out = sh("helm", "template", "addr", str(root / CHART), "-n", "krateo-system", *extra).stdout
     docs = [d for d in yaml.safe_load_all(out) if d]
     cm = next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))
     ds = next(d for d in docs if d["kind"] == "DaemonSet")
@@ -291,6 +291,116 @@ def serialise(row):
     return json.dumps(row)
 
 
+# ------------------------------------------------------------------------------------ the audit records --
+APROC = "transform/address-minimise-audit"
+WRITER_SCOPE = "writer-pam-test"
+
+
+def alist(k, values):
+    return {"key": k, "value": {"arrayValue": {"values": [{"stringValue": v} for v in values]}}}
+
+
+def audit_record(tid, action, outcome, client, ips, scope="github.com/example/audit"):
+    attrs = [attr("t", tid), attr("event.name", "audit"), attr("krateo.action", action), attr("krateo.audit.outcome", outcome)]
+    if client is not None:
+        attrs.append(attr("krateo.request.client_address", client))
+    if ips is not None:
+        attrs.append(alist("krateo.request.source_ips", ips))
+    lr = {"timeUnixNano": str(time.time_ns()), "severityText": "INFO", "attributes": attrs}
+    return {"resourceLogs": [{"resource": {"attributes": [attr("service.name", "audit-test")]},
+                              "scopeLogs": [{"scope": {"name": scope}, "logRecords": [lr]}]}]}
+
+
+def audit_config(relay, drop=None):
+    proc = copy.deepcopy(relay["processors"][APROC])
+    if drop:
+        for g in proc["log_statements"]:
+            g["statements"] = [x for x in g["statements"] if not drop(x)]
+    return {"receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}},
+            "processors": {APROC: proc},
+            "exporters": {"file": {"path": "/out/logs.jsonl", "flush_interval": "1s"}},
+            "service": {"pipelines": {"logs": {"receivers": ["otlp"], "processors": [APROC], "exporters": ["file"]}}}}
+
+
+PUB4, PUB6, INT4, INT6 = "203.0.113.9", "2001:db8:1::5", "10.1.2.3", "fd00::5"
+PUBLIC_NEEDLES = (PUB4, "2001:db8:1::5", "198.51.100.77", "2001:db8:ffff::9")
+EXACT_CASES = (  # (id, action, outcome, scope, why)
+    ("login", "authn.login.password", "success", "github.com/example/audit"),
+    ("stepup", "authn.stepup.oidc", "success", "github.com/example/audit"),
+    ("denied", "gateway.a2a", "denied", "github.com/example/audit"),
+    ("action", "membership.join", "success", "github.com/example/audit"),
+    ("action2", "membership.leave", "success", "github.com/example/audit"),
+    ("writer", "pam.session.open", "success", WRITER_SCOPE),
+)
+CONTROLS = (  # one control per kind: the nearest record that is NOT of that kind
+    ("login", "authn.loginx.password", "success", "github.com/example/audit"),
+    ("stepup", "authn.stepup.oidcx", "success", "github.com/example/audit"),
+    ("denied", "gateway.a2a", "failure", "github.com/example/audit"),
+    ("action", "membership.joinx", "success", "github.com/example/audit"),
+    ("writer", "pam.session.open", "success", "github.com/example/audit"),
+    ("plain", "gateway.mcp", "success", "github.com/example/audit"),
+)
+IPS = [PUB4, INT4, PUB6, INT6, "198.51.100.77", "bad value", "2001:db8:ffff::9"]
+
+
+def audit_part(root, image, relay_default):
+    relay, _ = render(root, "--set-json", 'opentelemetry-collector.config.addressMinimisation.audit.exactClientAddressWriters=[{"in":"scope","value":"%s"}]' % WRITER_SCOPE)
+    check(APROC in relay["processors"], f"the rendered config has {APROC}")
+    pipes = relay["service"]["pipelines"]
+    for name in ("logs/audit", "logs/gateway-audit"):
+        procs = pipes[name]["processors"]
+        check(APROC in procs and procs.index(APROC) == procs.index("batch") - 1, f"pipeline {name}: {APROC} runs right before batch ({procs})")
+    check(pipes["logs/audit"]["processors"].count(APROC) == 1 and relay["processors"][APROC] is not None,
+          "both audit pipelines name the one definition")
+    reqs = []
+    for tid, action, outcome, scope in EXACT_CASES:
+        reqs.append(audit_record("e:" + tid, action, outcome, PUB4, IPS, scope))
+    for tid, action, outcome, scope in CONTROLS:
+        reqs.append(audit_record("c:" + tid, action, outcome, PUB4, IPS, scope))
+    reqs.append(audit_record("long", "gateway.mcp", "success", None, [f"198.51.100.{i}" for i in range(1, 13)] + ["203.0.113.77"]))
+    reqs.append(audit_record("noips", "gateway.mcp", "success", PUB4, None))
+    rows = run_collector(image, audit_config(relay), reqs)
+
+    def a_of(row):
+        out = {}
+        for x in row[2]["attributes"]:
+            v = x["value"]
+            out[x["key"]] = [e["stringValue"] for e in v["arrayValue"].get("values", [])] if "arrayValue" in v else next(iter(v.values()))
+        return out
+
+    for tid, *_ in EXACT_CASES:
+        a = a_of(rows["e:" + tid])
+        check(a.get("krateo.request.client_address") == PUB4 and a.get("krateo.request.source_ips") == IPS,
+              f"audit, exact kind {tid}: the client address and the source_ips entries are written as they came ({a.get('krateo.request.client_address')}, {a.get('krateo.request.source_ips')})")
+    want = ["203.0.113.0/24", INT4, "2001:db8:1::/48", INT6, "198.51.100.0/24", "::/0", "2001:db8:ffff::/48"]
+    for tid, *_ in CONTROLS:
+        a = a_of(rows["c:" + tid])
+        check("krateo.request.client_address" not in a and a.get("krateo.request.source_ips") == want,
+              f"audit, CONTROL for {tid}: the client address is removed and source_ips holds networks, internal entries whole ({a.get('krateo.request.client_address')}, {a.get('krateo.request.source_ips')})")
+        blob = serialise(rows["c:" + tid])
+        check(not any(n in blob for n in PUBLIC_NEEDLES), f"audit, CONTROL for {tid}: the whole row holds no planted public address")
+    a = a_of(rows["long"])
+    ips = a.get("krateo.request.source_ips", [])
+    check(len(ips) == 10 and ips[0] == "198.51.100.0/24" and ips[8] == "::/0" and ips[9] == "203.0.113.0/24",
+          f"audit, 14 entries: eight, one placeholder for the middle ones, the last (the peer) shortened on its own ({ips})")
+    check("krateo.request.source_ips" not in a_of(rows["noips"]) and "krateo.request.client_address" not in a_of(rows["noips"]),
+          "audit, a record without source_ips: nothing invented, the client address removed")
+
+    # MUTATIONS, one per part
+    small = [audit_record("m:plain", "gateway.mcp", "success", PUB4, [PUB4]), audit_record("m:login", "authn.login.x", "success", PUB4, [PUB4])]
+    muts = (
+        ("the client address removal", lambda st: st.startswith("delete_key(attributes, \"krateo.request.client_address\")"),
+         lambda r: a_of(r["m:plain"]).get("krateo.request.client_address") == PUB4),
+        ("the source_ips shortening", lambda st: "krateo.request.source_ips" in st or 'cache["s' in st or 'cache["nips"]' in st,
+         lambda r: a_of(r["m:plain"]).get("krateo.request.source_ips") == [PUB4]),
+        ("the exact kinds", lambda st: st.startswith('set(cache["exact"], true)'),
+         lambda r: "krateo.request.client_address" not in a_of(r["m:login"])),
+    )
+    for name, drop, found in muts:
+        r = run_collector(image, audit_config(relay, drop), small)
+        check(all(k in r for k in ("m:plain", "m:login")) and found(r), f"MUTATION {name}: the part removed, the planted address shows (so the checks above can fail)")
+
+
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     seed = int(os.environ.get("SEED", random.SystemRandom().randrange(1 << 30)))
@@ -337,8 +447,8 @@ def main():
 
     xl = attrs(rows["xlong"]).get("source_xff", "") if "xlong" in rows else ""
     xp = xl.split(",")
-    check(len(xp) == 9 and xp[-1] == "203.0.113.0/24" and xp[8 - 1] in ("::/0", "0.0.0.0/0") and xp[0] == "198.51.100.0/24",
-          f"source_xff with 14 entries: eight entries, the 8th a placeholder for the rest, the last (the peer) kept ({xl[:120]!r})")
+    check(len(xp) == 10 and xp[-1] == "203.0.113.0/24" and xp[8] == "::/0" and xp[0] == "198.51.100.0/24" and xp[7] == "198.51.100.0/24",
+          f"source_xff with 14 entries: eight, one placeholder for the middle ones, the last (the peer) shortened on its own ({xl[:140]!r})")
 
     badt = []
     for i, text in enumerate(inputs):
@@ -389,6 +499,7 @@ def main():
         r = run_collector(image, collector_config(relay, drop), small)
         check(all(k in r for k in ("f:client.address:0", "x:0", "t:0")) and found(r),
               f"MUTATION {name}: its statements removed, the planted address is written in full (so the checks above can fail)")
+    audit_part(root, image, relay)
     print(f"\n{len(FAILS)} failed")
     sys.exit(1 if FAILS else 0)
 
