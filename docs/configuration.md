@@ -140,6 +140,18 @@ top-level `global` propagates into clickstack and all its subcharts
   is still restarting loses nothing that fits in that window, and older data is dropped. The way back for `default` is
   `--set global.clickhouseDefaultUser.closed=false` (a users.d reload, no restart). A value that must not be rotated is kept by setting
   `otelCredentials.password` yourself.
+  **Collector pods roll by themselves on a changed login (otel-collector-daemonset `0.1.57`, otel-collector-deployment `0.3.33`,
+  otel-collector-tailsampling `0.1.26`):** the pod template carries `checksum/clickhouse-credentials`, 16 hex characters of
+  sha256 over `otel-credentials:`, the Secret's uid and the value of the key the collector's `CH_PASSWORD` entry names (`password` by default; another key of the same or another Secret is read as it is named, and a key the Secret lacks leaves `unset`) as the API serves it (the audit collector of the node-agent chart
+  too). It depends on the uid and that value alone, not on the Secret's resourceVersion or other keys, so it is the same on every reconcile until the password
+  changes (the uid keeps a password an operator chose from being guessable offline from a pod; a deleted and recreated Secret rolls the pods once). `lookup` answers nothing in `helm template`, a dry run or a diff without a cluster, and nothing before the Secret exists:
+  the annotation is then the constant `unset`, so an offline render is stable; a reconcile with a cluster after one without changes it once
+  (the pods roll once). **On a fresh install** the collector charts can render before this chart's Secret exists (the installer applies several
+  components in one pass), so the pods start with `unset` and roll once more at the collector chart's next reconcile, when the Secret is there and the
+  annotation becomes the real fingerprint. That second roll is harmless (the pods came up with the right login either way, because the login is read from
+  the Secret at start) and happens once; an operator who sees a new ReplicaSet minutes after an install is seeing exactly this. The fingerprint is read when the collector chart is rendered, so a rotation by this chart reaches the
+  pods at the collector chart's next reconcile; until then the old pods keep the old login, and the manual `rollout restart` above is
+  the way to do it at once. `tests/collector-child-pss-kind.py` proves the annotation, a reconcile that changes nothing, and a roll on a changed password.
 - **The `default` switch** (`0.1.68`): `global.clickhouseDefaultUser.closed`, `false` until `0.1.111`, **`true` from `0.1.112`**. OPEN
   (`false`): `default` as it has been, any host, all privileges, and it asks for no password (its hash is
   that of the empty string, so a client that sends a non-empty password is refused, 516). CLOSED (`true`):
@@ -839,6 +851,46 @@ Wraps the same upstream chart in `daemonset` mode, stock
   copy the raw Authorization header into spans when tracing is on. krateo-observability's
   `sre-credential-header-in-traces` fires if one ever gets through. Tested by
   `tests/credential-keys-docker.py` (workflow `check-credential-keys`).
+- **Credentials inside URLs** (0.1.57; otel-collector-deployment `0.3.33` carries the same six statements in its `transform` and `transform/definitions`, which read Kubernetes
+  events and object status, where a failed pull or webhook call quotes a URL; `tests/collector-masking-parity-render.py` keeps the two charts' statements byte-identical, and the
+  deployment pod starting is what proves its image parses them): the same `transform` masks them in log bodies and attribute values and in span and
+  span-event attribute values and the span status message. An HTTP client's error quotes the whole request URL, so the
+  JWT sweep alone left `scheme://user:password@host` and `?access_token=...` in `otel_logs` (7 days) and `krateo_audit` (730).
+  (1) Userinfo, in any scheme (`https`, `postgres`, `mongodb`, `clickhouse`, ...): the text between `://` and the last `@` before the
+  first `/`, `?`, `#`, space or quote becomes `<REDACTED>`, scheme and host kept. (2) A query parameter, after `?`, `&`, `;` or a
+  JSON-escaped `\u0026`, whose name is one of `access_token`, `refresh_token`, `id_token`, `token`, `api_key`, `apikey`, `api-key`,
+  `client_secret`, `secret`, `password`, `passwd`, `sig`, `signature`, `X-Amz-Signature`, `X-Amz-Credential`,
+  `X-Amz-Security-Token`, `X-Goog-Signature` and the sign-in parameters `code`, `code_verifier`, `SAMLResponse`, `assertion`, `client_assertion` (case-insensitive, the whole name; the agent gateway writes the
+  whole path of every request into its access log, so a browser's OIDC return `/cb?code=...&state=...` was stored in `otel_logs` until now, and **a URL's `code` value is no longer readable in logs**; `state` stays, it is not a credential by itself. `code` is the one name that is an ordinary
+  word, so it is masked only after `?`, `&`, `;` or `\u0026`, or as the start of the `url.query` attribute (`code=...&state=x`); a whole attribute value `code=1`, `exit code=1`, `status code=200`, `zipcode=20100`, `code_name=x` and `codec=1` are left alone. A `code=` as the start of any OTHER attribute's whole value is not masked): the name stays and the value, up to the next `&`,
+  `#`, `;`, space, quote, backslash, closing bracket or comma (a trailing `.`, `!`, `?` or `:` stays), is replaced by `<REDACTED>`.
+  Generic names (`key`, `id`) are not in the list, and an email address or an `image@sha256:` digest is not a URL
+  userinfo. A bare user name with no password is userinfo too: `ssh://git@host` is stored as `ssh://<REDACTED>@host`, which is accepted (the
+  pattern cannot tell a user name from a password without the colon, and a user name in a URL is often the secret). A map-bodied log record that matches is stored as its string form, as the JWT statement already does. A hostile
+  password with a raw `/`, `?` or `#` in it is not valid URL syntax and is only partly caught. **Not retroactive:** rows stored
+  before the upgrade keep what they hold; removing them is a separate, deliberate `ALTER TABLE ... UPDATE`. Tested by
+  `tests/otlp-log-routing-docker.py` (the real collector into ClickHouse, the 0.1.56 statements beside it as the leak control).
+  **The agent gateway's own rows lose the WHOLE query** (node agent `0.1.57`, so the tenant shipper too), because a list of names keeps missing one and the
+  gateway writes the full path of every request, for every Gateway: `/cb?code=x&state=y` is stored as `/cb?<REDACTED>`, the path itself stays readable. Two
+  shapes, recognised by what the row is and not by a Gateway's name. (1) The OTLP access-log record (scope `request`, or `agentgateway.access` from 1.6, with a
+  `gateway` attribute): `http.path`, and a referer in `http.referer`, `http.request.header.referer` or `referer`, lose everything from the first `?`; `url.query`
+  (the 1.6 key) is replaced whole by `<REDACTED>` and `url.path` stays. (2) The proxy's console line, which filelog takes in as key=value text: a line is the gateway's if it starts its message with `request gateway=` (the proxy's real form,
+  `<time><TAB>info<TAB>request gateway=... http.path=...`; the status is MISSING when the visitor disconnects before the answer, which is an everyday case on a sign-in
+  return, so the status is not required), or, as before, if it carries `http.path=` together with `http.status=` (or `url.query=` with `http.response.status_code=`); a JSON line is the gateway's with `"scope":"request"` and a `"gateway"` key, or by the same keys. It loses the query after `http.path=`, the value of `url.query=`, and the
+  query of any key ending in `referer` or `referrer`, the rest of the line stays; a value in double quotes ends at its closing quote and an unquoted value ends at the next whitespace (a raw quote inside it is part of it), and the same keys are handled when the console writes the line as one JSON object (`"http.path":"/cb?<REDACTED>"`, `"url.query":"<REDACTED>"`). Another program's line (`GET /items?limit=20`) has none of those keys and is untouched;
+  a line of another program that happens to print both `http.path=` and `http.status=` would be masked too. The generic statements above still run first. The
+  gateway-audit projection and its classification only DELETE these keys (`keep_keys`, `transform/gateway-audit-classify`), the export collector receives what the
+  node agent sends, and the tenant shipper runs the same `transform`, so nothing downstream reads a query. No values key. The deployment collector does not carry these
+  statements: it reads Kubernetes events and objects, not the gateway's access log. A signed token (`key=eyJ...`) is also caught by the JWT rule alone, which is older.
+  **Not covered, and stored as received:** a separator that is itself percent-encoded (`%26token=...`, `%3Ftoken=...`), a
+  URL nested inside another URL's parameter (`?next=https%3A%2F%2Fa%2Fp%3Ftoken%3D...`). An HTML-escaped `&amp;` IS covered (the `;`
+  before the name is a separator), and the tests say so. The test pins each of
+  these gaps, so a later release that closes one has to change the test. The query-string statements on bodies carry a
+  `where IsMatch(...)` guard (`?`, `&`, `;`, `\u0026`) that only skips the regular expression on text with no separator;
+  `tests/otlp-log-routing-docker.py` checks, for every separator form and every credential name, that the guard never skips a body the
+  pattern masks. **Cost, provisional:** about 0.05 to 2 microseconds of CPU per record for ordinary pod logs and about 22 microseconds
+  per record when every line quotes a URL with a credential, measured once on a laptop's docker VM with large noise (runs differ by
+  30 percent); run `hack/measure-url-masking-cost.sh > cost.tsv` on an idle machine for a figure to rely on.
 - **Browser resources** (0.1.23, installer#405): browser spans arrive from snowplow's rum-ingest, so
   `k8sattributes` matches them by connection to snowplow's pod and stamps snowplow's `k8s.*`, pod
   labels and `service.version` on them. `transform/browser-resource`, right after it in `traces`,

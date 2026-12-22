@@ -168,7 +168,7 @@ def image_tag(chart_dir):
     return ((v.get("opentelemetry-collector") or {}).get("image") or {}).get("tag") or None
 
 
-def normalise(r, ver, undo):
+def normalise(r, ver, undo, unmask=False):
     """The render as objects: the chart version masked in the helm.sh/chart label, config checksums dropped (they follow the
     config), and, when `undo`, the pushed-identity change undone in every collector config."""
     out = []
@@ -177,7 +177,8 @@ def normalise(r, ver, undo):
             continue
         if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
             relay = yaml.safe_load(d["data"]["relay"])
-            d["data"]["relay"] = L.undo_pushed_identity(relay) if undo else relay
+            relay = L.undo_pushed_identity(relay) if undo else relay
+            d["data"]["relay"] = L.undo_url_masking(relay) if unmask else relay
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)
@@ -225,32 +226,25 @@ def off_by_default(base):
         if by_name in old.stdout and by_ip in new.stdout:
             check(new.stdout.count(by_ip) == old.stdout.count(by_name) == 1, f"{chart} [{name}]: the one kubelet endpoint moved from the node name to the node IP")
             new = types.SimpleNamespace(stdout=new.stdout.replace(by_ip, by_name), stderr=new.stderr, returncode=new.returncode)
-        # DECLARED changes (0.1.56), each read back in the new render only and only against a branch point that lacks it. (1) the audit
-        # exporter's ttl, 17520h for 8760h: every one of the new render's must be matched by one of the base's. (2) the node agent's
-        # toleration, one per DaemonSet pod spec (the agent, the tenant shipper), which the base does not have; child mode has none.
-        # (3) the collector image's registry (0.1.56): the upstream project's GHCR address for Docker Hub's, same name and tag. Every
-        # occurrence in the new render must pair with one in the base's, and neither render may hold the other's spelling.
-        hub, ghcr = "otel/opentelemetry-collector-contrib:", "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:"
-        if hub in old.stdout and ghcr in new.stdout:
-            check(new.stdout.count(ghcr) == old.stdout.count(hub) and hub not in new.stdout.replace(ghcr, "") and ghcr not in old.stdout,
-                  f"{chart} [{name}]: every collector image moved from Docker Hub to the upstream GHCR address, same tag")
-            new = types.SimpleNamespace(stdout=new.stdout.replace(ghcr, hub), stderr=new.stderr, returncode=new.returncode)
-        old_ttl, new_ttl = "ttl: 8760h", "ttl: 17520h"
-        if old_ttl in old.stdout and new_ttl in new.stdout:
-            check(new.stdout.count(new_ttl) == old.stdout.count(old_ttl) and old_ttl not in new.stdout and new_ttl not in old.stdout,
-                  f"{chart} [{name}]: every audit exporter's ttl moved from 8760h to 17520h and nothing else carries either")
-            new = types.SimpleNamespace(stdout=new.stdout.replace(new_ttl, old_ttl), stderr=new.stderr, returncode=new.returncode)
-        tol = "      tolerations:\n        - operator: Exists\n"
-        if chart == DS and tol not in old.stdout and tol in new.stdout:
-            check(new.stdout.count(tol) == 1 and new.stdout.count("kind: DaemonSet") == 1,
-                  f"{chart} [{name}]: the one DaemonSet gained the one tolerations: [{{operator: Exists}}]")
-            new = types.SimpleNamespace(stdout=new.stdout.replace(tol, ""), stderr=new.stderr, returncode=new.returncode)
+        # DECLARED change (0.1.57 / 0.3.33 / 0.1.26): the pod templates' annotation checksum/clickhouse-credentials, a fingerprint of the Secret
+        # behind the ClickHouse login ("unset" where there is no cluster to ask, as in this render). One line per pod template that reads the
+        # login: every Deployment and DaemonSet here. Undone in the new render only, and only against a branch point that lacks it.
+        fp = re.compile(r"^ +checksum/clickhouse-credentials: ['\"]unset['\"]\n", re.M)
+        if "checksum/clickhouse-credentials" not in old.stdout and "checksum/clickhouse-credentials" in new.stdout:
+            workloads = len(re.findall(r"^kind: (?:Deployment|DaemonSet)$", new.stdout, re.M))
+            check(len(fp.findall(new.stdout)) == workloads == new.stdout.count("checksum/clickhouse-credentials") and workloads >= 1,
+                  f"{chart} [{name}]: every pod template ({workloads}) gained the one annotation checksum/clickhouse-credentials: unset")
+            new = types.SimpleNamespace(stdout=fp.sub("", new.stdout), stderr=new.stderr, returncode=new.returncode)
         # The pushed-identity change is a declared difference only against a branch point that does not have it yet. Once
         # the base carries the transforms (every pull request after the one that introduced them), nothing is undone and
         # the comparison is byte for byte again, so this section keeps guarding "the key unset changes nothing".
         undo = ident and "transform/identity-claim" not in old.stdout
-        got, want = normalise(new, nv, undo), normalise(old, ov, False)
-        check(got == want, f"{chart} [{name}]: renders the branch point's objects" + (" with the pushed-identity change undone" if undo else ", byte for byte"))
+        # A DECLARED change (0.1.57): credentials in URLs are masked by the `transform` processor's statements. Undone in the new render
+        # only, and only against a branch point that has no such statement; once the base has them nothing is undone.
+        unmask = "<REDACTED>" in new.stdout and "<REDACTED>" not in old.stdout
+        got, want = normalise(new, nv, undo, unmask), normalise(old, ov, False)
+        check(got == want, f"{chart} [{name}]: renders the branch point's objects" + (" with the pushed-identity change undone" if undo else ", byte for byte")
+              + (" with the URL-credential masking statements undone" if unmask else ""))
         if name == "default":
             changed[chart] = normalise(shipped, nv, False) != want
         has = "transform/identity-claim" in new.stdout
