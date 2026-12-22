@@ -28,7 +28,10 @@ type: application
 # 0.1.2: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
 # 0.1.3: adds the org.opencontainers.image.source annotation, which a consumer's release gate reads to learn who publishes this chart. Annotation only; no template, value or rendered object changes.
 # 0.1.4: the default collector image is the upstream project's own registry address, ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib (same tag, same image), not Docker Hub: anonymous Docker Hub pulls are rate-limited and every node pulls this image. An install that sets image.repository is unaffected.
-version: 0.1.4
+# 0.1.5: both NetworkPolicy peers that need vcluster.loft.sh/managed-by also need vcluster.loft.sh/namespace=krateo-system on the pod. The syncer writes that label after the tenant's own, so a tenant cannot forge it;
+# app.kubernetes.io/instance it can copy. Hardening from the platform team, verified on a real tenant. The peers are a list with a default: an installation whose child collector runs outside the child's krateo-system
+# sets its own peers (see values.yaml networkPolicy). The sandbox peer is unchanged.
+version: 0.1.5
 # The collector this chart renders: keep equal to the other collector charts' appVersion.
 appVersion: "0.158.0"
 dependencies:

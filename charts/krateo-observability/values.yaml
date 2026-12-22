@@ -199,6 +199,22 @@ defaultMetrics:
     unit: By
     collectedBy: prometheusreceiver
     description: Bytes free on the filesystem holding ClickHouse's data, as ClickHouse reports it. otel-collector-daemonset scrapes it from ClickHouse's own Prometheus port.
+  # The agentgateway controller's xDS counters (0.1.114), scraped by otel-collector-daemonset >= 0.1.58 (job
+  # agentgateway-controller of prometheus/agentgateway; service.name agentgateway). Cumulative counters as the
+  # controller exposes them: warnings are configuration it left out, rejects are configurations a proxy refused.
+  # The stored name keeps the exposition's _total suffix, as the proxies' agentgateway_requests_total does
+  # (docs/configuration.md). agentgateway_xds_warnings_total is read from the controller's /metrics (exactly that name); agentgateway_xds_rejects_total is
+  # from the source only. A counter is missing until it first counts, which is not an error.
+  - name: agentgateway-xds-warnings
+    metricName: agentgateway_xds_warnings_total
+    type: sum
+    collectedBy: prometheusreceiver
+    description: Configuration warnings the agentgateway controller raised (it left part of a configuration out, "ADS CONFIG WARNING"), cumulative.
+  - name: agentgateway-xds-rejects
+    metricName: agentgateway_xds_rejects_total
+    type: sum
+    collectedBy: prometheusreceiver
+    description: Configurations an agentgateway proxy refused (ADS ACK ERROR), cumulative.
   - name: k8s-container-ready
     metricName: k8s.container.ready
     type: gauge
@@ -282,6 +298,13 @@ defaultAlerts:
     # would fire forever. Turn it on with the relay's first roll. The other four relay alerts are always on:
     # no data does not fire them.
     enabled: false
+
+  # Switches for single alerts that ship OFF: an entry with `gate: gates.<name>` renders only when defaultAlerts.gates.<name> is true.
+  #   gatewayRejectsMetric: sre-gateway-config-rejected-metric. The controller's counter name agentgateway_xds_rejects_total is known from the
+  #     source only, not yet read from a live /metrics page (agentgateway_xds_warnings_total was); an alert on a name that never appears sits at OK
+  #     and reads as a healthy gateway. Turn it on once the name is confirmed. The log alert sre-gateway-config-rejected needs no switch.
+  gates:
+    gatewayRejectsMetric: false
 
   # Ship the default alert set. Requires the Alert and Metric CRDs from alert-provider-crd; set
   # false when installing this chart standalone without them.
@@ -897,6 +920,75 @@ defaultAlerts:
       thresholdType: above
       interval: 1h
       description: Something logged an expired, expiring or untrusted TLS certificate.
+    # THE GATEWAY CONFIGURATION THAT DID NOT TAKE EFFECT (two alerts, from the agentgateway controller's xDS log).
+    # The controller hands each proxy its configuration over xDS and writes ONE warn line per answer when it
+    # leaves something out: {"level":"warn","msg":"ADS: CONFIG WARNING","component":"krtxds","type":"RDS",
+    # "connection":"agentgateway~<ip>~<pod>.<ns>~...","message":[{"key":"policy/backend/<ns>/<name>:...",
+    # "warn":"...; skipping"}]}. The policy keeps its Accepted/Attached status, so nothing else shows that a guard
+    # is missing; the line names it (`key`). "ADS: ACK ERROR" is the proxy refusing a whole configuration.
+    # THE LINE IS WRITTEN ONCE and is not repeated, so a quiet log is not a repair. The longest window an Alert
+    # takes is 1d, so both read 1d: the Alert returns to OK a day after the line, whether or not the gateway was
+    # fixed. What outlives that is the INCIDENT a log alert opens (it stays open until a person or a fix closes
+    # it, and keeps covering the Alert's later firings for config.incidentCoverWindow, 24h), and the incident
+    # names the policy. The where is the exact msg, not a text match: HyperDX's own query text, echoed into
+    # another service's log, never equals it.
+    - name: sre-gateway-config-rejected
+      # a proxy refused a whole configuration: it keeps running the previous one, so a change (a new route, a
+      # guard) is not in force; a degradation that becomes an outage on the next restart.
+      severity: High
+      tier: core
+      signal: containerLogs
+      displayName: Gateway refused a configuration (ADS ACK ERROR)
+      where: 'ResourceAttributes[''telemetry.source''] = '''' AND JSONExtractString(Body, ''msg'') = ''ADS: ACK ERROR'''
+      threshold: 1
+      thresholdType: above
+      interval: 1d
+      description: An agentgateway proxy refused the configuration the controller sent it (ADS ACK ERROR). It keeps the one it had, so the change is not in force. The log line is written once.
+      runbook: "Open the matched row: its message names the policy or route (key) and why it was refused. When message is plain text and not a list, the controller did not say which object: read the Gateway's Warning events (AgentGatewayNackError) and the controller log around the row. Fix that object; the line is not repeated, so this Alert returns to OK after a day whether or not it is fixed. The incident it opens is what stays until the object is repaired."
+    - name: sre-gateway-config-skipped
+      # a policy shows Accepted but the proxy skips part of it, so a protection the policy promises is missing.
+      severity: Medium
+      tier: core
+      signal: containerLogs
+      displayName: Gateway skipped part of a configuration (ADS CONFIG WARNING)
+      where: 'ResourceAttributes[''telemetry.source''] = '''' AND JSONExtractString(Body, ''msg'') = ''ADS: CONFIG WARNING'''
+      threshold: 1
+      thresholdType: above
+      interval: 1d
+      description: The agentgateway controller left part of a configuration out (ADS CONFIG WARNING). The policy still shows Accepted and Attached, so the protection it describes may be missing. The log line is written once.
+      runbook: "Open the matched row: message[].key names the policy (policy/backend/<namespace>/<name>) and warn says what was skipped. Fix that policy; the line is not repeated, so this Alert returns to OK after a day whether or not it is fixed. The incident it opens is what stays until the policy is repaired."
+    # The same two events from the controller's own counters (agentgateway-xds-rejects / -warnings, a rise over 1d). A
+    # metric alert opens no incident, so these are the notification, and the two log alerts above are the incident; the
+    # metric still counts when the log pipeline is down, and the log line names the policy where the counter does not.
+    - name: sre-gateway-config-rejected-metric
+      # the same refusal as sre-gateway-config-rejected, from the controller's counter. OFF by default (defaultAlerts.gates.gatewayRejectsMetric).
+      severity: High
+      tier: core
+      gate: gates.gatewayRejectsMetric
+      displayName: Gateway refused a configuration (xDS rejects counter rose)
+      metricRef: agentgateway-xds-rejects
+      aggregation: increase
+      labels:
+        service.name: agentgateway
+      threshold: 1
+      thresholdType: above
+      interval: 1d
+      description: "The agentgateway controller's count of refused configurations rose in the last day. The proxy keeps the configuration it had. The log alert sre-gateway-config-rejected has the row that names the policy."
+      runbook: "Find the refused object from the log row of sre-gateway-config-rejected (message key), or the Warning event AgentGatewayNackError on the Gateway. Fix it. This Alert returns to OK a day after the rise whether or not it is fixed."
+    - name: sre-gateway-config-skipped-metric
+      # the same skip as sre-gateway-config-skipped, from the controller's counter.
+      severity: Medium
+      tier: core
+      displayName: Gateway skipped part of a configuration (xDS warnings counter rose)
+      metricRef: agentgateway-xds-warnings
+      aggregation: increase
+      labels:
+        service.name: agentgateway
+      threshold: 1
+      thresholdType: above
+      interval: 1d
+      description: "The agentgateway controller's count of configuration warnings rose in the last day: it left part of a configuration out while the policy still shows Accepted. The log alert sre-gateway-config-skipped has the row that names the policy."
+      runbook: "Find the policy from the log row of sre-gateway-config-skipped (message key), or the Warning event AgentGatewayConfigWarning on the Gateway. Fix it. This Alert returns to OK a day after the rise whether or not it is fixed."
     # The redaction detector for installer#394. The collectors DO sweep JWTs out of log bodies
     # AND log attributes (transform/log_statements: replace_pattern on body.string, because a map
     # body ignores replace_pattern on body, and replace_all_patterns on attributes) — but that

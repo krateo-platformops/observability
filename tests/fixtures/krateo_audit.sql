@@ -1,3 +1,5 @@
+-- frontend's audit page needs the text index idx_log_attr_key on mapKeys(LogAttributes); tell them before it changes.
+-- tests/collector-login-docker.py compares the table the REAL exporter (clickhouse/audit) creates with this file, indexes included.
 CREATE TABLE krateo_audit
 (
     `Timestamp` DateTime64(9) COMMENT 'Event timestamp with nanosecond precision' CODEC(Delta(8), ZSTD(1)),

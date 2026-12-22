@@ -75,7 +75,7 @@ SHIPPER = {
                       "endpoint": "ada-clickhouse.tenant-ada.svc:9000", "secretName": "ada-chlog-writer"},
 }
 # The allowlist of resource keys that leave the node, and the annotations read; the render must say so.
-ANNOTATIONS = {"vcluster.loft.sh/name", "vcluster.loft.sh/namespace"}
+ANNOTATIONS = {"vcluster.loft.sh/object-name", "vcluster.loft.sh/object-namespace"}  # always overwritten by the syncer; name/namespace are filled only when empty, so a tenant can set them
 
 failures = []
 counts = {"objects walked": 0, "refusals": 0, "mutations": 0}
@@ -230,7 +230,7 @@ INTENDED_REMOVED = {"default values": FP_DEL, "auditCollector on": FP_DEL * 2, "
 
 
 def without_url_masking(text):
-    """The render as objects, minus the statements of 0.1.57 that mask credentials in URLs (they write <REDACTED>) and the config
+    """The render as objects, minus the statements of 0.1.57 that mask credentials in URLs (they write <REDACTED>; the gateway's server-span statements of 0.1.58 too), the controller's scrape job (0.1.58) and the config
     checksums that follow from them. Nothing else is touched, so any other difference still shows."""
     from export_senders_lib import undo_url_masking
     out = []
@@ -268,7 +268,7 @@ def test_identity(root, new, tmp):
             # only: the base lacks it. Any other difference still shows.
             al = yaml.safe_dump_all(without_pushed_identity(a.stdout.replace(str(base.path), "X"), undo=False), sort_keys=True).splitlines()
             bl = yaml.safe_dump_all(without_pushed_identity(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()
-        if rendered and "<REDACTED>" not in a.stdout and "<REDACTED>" in b.stdout:
+        if rendered and ("<REDACTED>" not in a.stdout and "<REDACTED>" in b.stdout or "agentgateway-controller" not in a.stdout and "agentgateway-controller" in b.stdout):
             # This revision's intended change (0.1.57), undone on the new side only: the base lacks it. Any other difference still shows.
             al = yaml.safe_dump_all(without_url_masking(a.stdout.replace(str(base.path), "X")), sort_keys=True).splitlines()
             bl = yaml.safe_dump_all(without_url_masking(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()

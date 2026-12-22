@@ -192,6 +192,19 @@ def main():
     pod = {p["podSelector"]["matchLabels"]["app.kubernetes.io/instance"] for p in vc}
     exists = all(p["podSelector"]["matchExpressions"] == [{"key": "vcluster.loft.sh/managed-by", "operator": "Exists"}] for p in vc)
     check(pod == {"otel-collector-daemonset"} and exists, "the vcluster peers select pods by instance otel-collector-daemonset AND vcluster.loft.sh/managed-by Exists")
+    check(all(p["podSelector"]["matchLabels"].get("vcluster.loft.sh/namespace") == "krateo-system" for p in vc),
+          "both vcluster peers also require vcluster.loft.sh/namespace=krateo-system (written by the syncer after the tenant's labels)")
+
+    def admits(peer, labels):
+        sel = peer["podSelector"]
+        return all(labels.get(k) == v for k, v in sel["matchLabels"].items()) and all(
+            (e["key"] in labels) == (e["operator"] == "Exists") for e in sel.get("matchExpressions", []))
+    legit = {"app.kubernetes.io/instance": "otel-collector-daemonset", "vcluster.loft.sh/managed-by": "tenant-a", "vcluster.loft.sh/namespace": "krateo-system"}
+    forged = {**legit, "vcluster.loft.sh/namespace": "workloads"}  # a tenant pod in another child namespace that copied the instance label
+    unlabelled = {k: v for k, v in legit.items() if k != "vcluster.loft.sh/namespace"}
+    check(any(admits(p, legit) for p in vc), "a child collector pod (instance label, managed-by, namespace krateo-system) is admitted")
+    check(not any(admits(p, forged) for p in vc), "a pod that copied the instance label in another child namespace is refused")
+    check(not any(admits(p, unlabelled) for p in vc), "a pod with the instance label and managed-by but no vcluster.loft.sh/namespace is refused")
     check(sbx == {"podSelector": {"matchLabels": {"app.kubernetes.io/name": "opentelemetry-collector", "app.kubernetes.io/instance": "sandbox-collector"}},
                   "namespaceSelector": {"matchExpressions": [{"key": "krateo.io/sandbox-run-id", "operator": "Exists"}]}},
           "the third peer: pods name opentelemetry-collector AND instance sandbox-collector, in a namespace with krateo.io/sandbox-run-id present")

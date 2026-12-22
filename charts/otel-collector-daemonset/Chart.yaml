@@ -409,7 +409,16 @@ type: application
 # changed password rolls them: the login is read into the environment once, at container start, and 0.1.112 of krateo-observability rotates a password that was a published default. Computed by
 # templates/_credential-fingerprint.tpl from the Secret's uid and password value alone (not its resourceVersion; the uid keeps a chosen password from being guessable offline), so it is the same on every render until the password changes; with no cluster to ask
 # (helm template, a dry run) or no such Secret it is the constant "unset". It takes effect at THIS chart's next reconcile after a rotation. The pod template changes once on this upgrade, so the pods roll once.
-version: 0.1.57
+# 0.1.58: the agentgateway CONTROLLER's metrics. A second job, agentgateway-controller, in the existing receiver prometheus/agentgateway (same pipeline metrics/agentgateway, no new
+# pipeline), scrapes the control plane's own pod (label app.kubernetes.io/name=agentgateway AND NOT gateway.networking.k8s.io/gateway-class-name, so a proxy is never taken for it; :9092 and
+# /metrics from its prometheus.io annotations; the agent on its node) and keeps only agentgateway_xds_* (warnings and rejects of the configuration it hands the proxies); service.name is
+# agentgateway. The proxies' job is unchanged. Read by krateo-observability's sre-gateway-config-*-metric alerts. A child (deployment mode) drops the node selector from this job as from the other.
+# The node agent's config changes, so each agent rolls once. Added value path: opentelemetry-collector.config.receivers.prometheus/agentgateway.config.scrape_configs[1].
+# Also in 0.1.58: the TENANT SHIPPER reads the child's pod name and namespace from the host pod's annotations vcluster.loft.sh/object-name and vcluster.loft.sh/object-namespace, which the syncer always
+# overwrites, and not from vcluster.loft.sh/name and /namespace, which it fills only when empty: a pod inside a child could set those and have its lines stored under another pod's name in the same child
+# (no effect across children). There is no fallback to the old annotations (it would open the gap again): a pod without the object-* ones is dropped by filter/unmapped, as one without any was. The gateway's server spans also lose the
+# whole query (six statements in the span context of `transform`). Added/changed value paths: the shipper's k8sattributes/tenant annotation keys (_tenant-shipper.tpl).
+version: 0.1.58
 appVersion: "0.158.0"
 dependencies:
   - name: opentelemetry-collector

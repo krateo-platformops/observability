@@ -373,13 +373,22 @@ def undo_pushed_identity(relay):
     return cfg
 
 
-def undo_url_masking(relay):
+def undo_url_masking(relay, statements=True, controller_job=True):
     """The node agent's config with 0.1.57's masking of credentials in URLs undone: the log, span and span-event statements of the
     `transform` processor that write <REDACTED> (the userinfo and credential-named query parameter patterns) are removed, and
     nothing else is touched. What is left must equal the config of a revision without the change."""
     cfg = copy.deepcopy(relay)
+    # 0.1.58 rides with it: the scrape job of the agentgateway controller (the gateway's server-span statements write <REDACTED> and go with the rest)
+    rec = (cfg.get("receivers") or {}).get("prometheus/agentgateway") if controller_job else None
+    if rec:
+        rec["config"]["scrape_configs"] = [j for j in rec["config"]["scrape_configs"] if j.get("job_name") != "agentgateway-controller"]
+    if controller_job:  # and the gateway's server-span statements of 0.1.58
+        for name in ("transform", "transform/definitions"):
+            tr = (cfg.get("processors") or {}).get(name)
+            for block in (tr or {}).get("trace_statements") or []:
+                block["statements"] = [x for x in block.get("statements", []) if "SPAN_KIND_SERVER" not in x]
     # `transform/definitions` is the deployment collector's second one (0.3.33 gives it the same statements)
-    for name in ("transform", "transform/definitions"):
+    for name in ("transform", "transform/definitions") if statements else ():
         tr = (cfg.get("processors") or {}).get(name)
         if tr:
             for key in ("log_statements", "trace_statements"):

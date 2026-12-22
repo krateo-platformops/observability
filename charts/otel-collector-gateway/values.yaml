@@ -285,7 +285,13 @@ opentelemetry-collector:
 # A peer is a podSelector AND a namespaceSelector; the peers are ORed. The defaults are the platform's contract:
 #   pods: app.kubernetes.io/instance=otel-collector-daemonset (select on INSTANCE, not name: the child
 #     also runs an otel-collector-deployment with the same name label) AND the label
-#     vcluster.loft.sh/managed-by present (vcluster stamps it on every pod it syncs to the host);
+#     vcluster.loft.sh/managed-by present (vcluster stamps it on every pod it syncs to the host) AND
+#     vcluster.loft.sh/namespace=krateo-system (the child namespace the pod came from; the syncer writes it AFTER the
+#     tenant's own labels, so a tenant cannot forge it, while app.kubernetes.io/instance it can copy): a pod that copies
+#     the instance label in another child namespace is refused. WHAT IT MEANS FOR AN INSTALLATION: the child's
+#     collector must run in the child's namespace krateo-system. peers is a list and a values file replaces it as a
+#     whole: an installation whose collector runs in another namespace of the child sets both vcluster peers with that
+#     namespace in vcluster.loft.sh/namespace (or lists its own peers), otherwise its telemetry is refused;
 #   namespaces: krateo.io/tenant=true (tenant namespaces) OR krateo.io/sandbox-run-id present (sandbox
 #     namespaces, admitted even if they lack the tenant marker).
 #   same-cluster sandbox collector: pods app.kubernetes.io/name=opentelemetry-collector AND
@@ -299,6 +305,7 @@ networkPolicy:
     - podSelector:
         matchLabels:
           app.kubernetes.io/instance: otel-collector-daemonset
+          vcluster.loft.sh/namespace: krateo-system
         matchExpressions:
           - key: vcluster.loft.sh/managed-by
             operator: Exists
@@ -308,6 +315,7 @@ networkPolicy:
     - podSelector:
         matchLabels:
           app.kubernetes.io/instance: otel-collector-daemonset
+          vcluster.loft.sh/namespace: krateo-system
         matchExpressions:
           - key: vcluster.loft.sh/managed-by
             operator: Exists

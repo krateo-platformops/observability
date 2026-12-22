@@ -483,6 +483,22 @@ def mask_cases(S):
     add("n-empty-value", "https://h/p?token=&x=1", "clean")
     add("n-no-url", "password=hunter2 token: abc secret@host", "clean")
     add("n-attrs", "ok", "clean", None, {"http.url": "https://h/p?key=v", "mail": "alice@example.com", "image": f"app@{SHA}"})
+    # THE REAL LINES: what an agentgateway v1.8.1 proxy printed for a request with a planted credential in the query, taken out of a chart copy that did not remove it
+    # (sections CTL, console format, and CTLJSON, JSON format; FIX is the same requests after the removal and needs no case here). Planted values are replaced by this
+    # run's own secret. A line with a query must come out with `?<REDACTED>` after the path and nothing else changed; a line without one is stored as it came.
+    sect = None
+    for ln in (pathlib.Path(__file__).parent / "fixtures" / "gateway-console-lines-v1.8.1.txt").read_text().split("\n"):
+        if ln.startswith("### "):
+            sect = ln[4:].split(" ::")[0] + "-" + ln.split(" :: ", 1)[1].split(",")[0].split(" (")[0].replace(" ", "-")
+            continue
+        if not ln or ln.startswith("#") or ln.startswith("(no ") or not sect or not sect.startswith("CTL"):
+            continue
+        body = re.sub(r"PLANTED[A-Za-z0-9]*", S, ln)
+        if "PLANTED" in ln:
+            want = re.sub(r'(http\.path=[^\s?]*|"http\.path":"[^"?]*)\?[^\s"]*', lambda m: m.group(1) + "?<REDACTED>", body)
+            add("fx-" + sect, body, "mask", want)
+        else:
+            add("fx-" + sect, body, "clean")
     return c
 
 
@@ -691,6 +707,19 @@ def test_url_masking(root):
             req = {"resourceSpans": [{"resource": {"attributes": [kv("service.name", "masktest")]}, "scopeSpans": [{"scope": {"name": "masktest"}, "spans": [span]}]}]}
             urllib.request.urlopen(urllib.request.Request(f"http://{ip}/v1/traces", data=json.dumps(req).encode(),
                                    headers={"content-type": "application/json"}, method="POST"), timeout=20).read()
+            # the agent gateway's SERVER spans: the whole query goes (kind 2 = server, 3 = client)
+            gws = [("gws-v15", 2, {"http.path": f"/cb?code={S}&state=x", "gateway": "default/default", "http.referer": f"https://a.example/x?y={S}", "http.status": "302"}),
+                   ("gws-v16", 2, {"url.path": "/cb", "url.query": f"code={S}&state=x&id_token_hint=opaque{S}", "gateway": "default/default",
+                                   "http.request.header.referer": f"https://a.example/x?y={S}", "url.full": f"https://app.example.com/cb?code={S}", "http.response.status_code": "302"}),
+                   ("gws-v15-no-gateway-key", 2, {"http.path": f"/items?key={S}"}),
+                   ("gws-other-server", 2, {"url.path": "/items", "url.query": "limit=20"}),
+                   ("gws-other-client", 3, {"url.path": "/items", "url.query": "limit=20", "gateway": "default/default", "http.path": "/items"}),
+                   ("gws-v16-empty-query", 2, {"url.path": "/ready", "url.query": "", "gateway": "default/default"})]
+            greq = {"resourceSpans": [{"resource": {"attributes": [kv("service.name", "krateo-agent-gateway")]}, "scopeSpans": [{"scope": {"name": "agentgateway"}, "spans": [
+                {"traceId": uuid.uuid4().hex, "spanId": uuid.uuid4().hex[:16], "name": n, "kind": k, "startTimeUnixNano": now_ns(), "endTimeUnixNano": now_ns(),
+                 "attributes": [kv(a, v) for a, v in at.items()]} for n, k, at in gws]}]}]}
+            urllib.request.urlopen(urllib.request.Request(f"http://{ip}/v1/traces", data=json.dumps(greq).encode(),
+                                   headers={"content-type": "application/json"}, method="POST"), timeout=20).read()
         want_rows = len(cases) + 2
         rows = {}
         for _ in range(60):
@@ -730,7 +759,7 @@ def test_url_masking(root):
         spans = {}
         for tag, suffix in (("after", ""), ("before", "_before")):
             for _ in range(60):
-                out = ch_query(ch, f"SELECT toJSONString(SpanAttributes), StatusMessage, toJSONString(Events.Attributes) FROM default.otel_traces{suffix} FORMAT TSVRaw")
+                out = ch_query(ch, f"SELECT toJSONString(SpanAttributes), StatusMessage, toJSONString(Events.Attributes) FROM default.otel_traces{suffix} WHERE SpanName = 'GET upstream' FORMAT TSVRaw")
                 if out.strip():
                     break
                 time.sleep(1)
@@ -745,6 +774,34 @@ def test_url_masking(root):
             check(sa.get("http.target") == "/cb?code=<REDACTED>&state=x" and sa.get("saml") == "SAMLResponse=<REDACTED>&RelayState=r"
                   and sa.get("exit") == "code=1" and sa.get("zip") == "zipcode=20100&code_name=x",
                   f"spans: the sign-in code in a path and in url.query, a SAMLResponse, are masked; `state` stays; `code=1` as a whole value and zipcode/code_name are untouched ({sa})")
+        # the gateway's server spans
+        gsp = {}
+        for tag, suffix in (("after", ""), ("before", "_before")):
+            for _ in range(60):
+                out = ch_query(ch, f"SELECT SpanName, toJSONString(SpanAttributes) FROM default.otel_traces{suffix} WHERE SpanName LIKE 'gws-%' ORDER BY SpanName FORMAT TSVRaw")
+                if len(out.strip().splitlines()) >= 6:
+                    break
+                time.sleep(1)
+            gsp[tag] = {l.split("\t")[0]: json.loads(l.split("\t")[1]) for l in out.splitlines() if l}
+        check(all(len(v) == 6 for v in gsp.values()), f"gateway spans arrived on both collectors ({[len(v) for v in gsp.values()]})")
+        ga = gsp["after"]
+        if len(ga) == 6:
+            check(ga["gws-v15"].get("http.path") == "/cb?<REDACTED>" and ga["gws-v15"].get("http.referer") == "https://a.example/x?<REDACTED>"
+                  and ga["gws-v15"].get("http.status") == "302" and ga["gws-v15"].get("gateway") == "default/default" and S not in json.dumps(ga["gws-v15"]),
+                  f"gateway server span (http.path): the whole query of the path and of the referer is gone, the path and the rest stay ({ga['gws-v15']})")
+            check(ga["gws-v16"].get("url.query") == "<REDACTED>" and ga["gws-v16"].get("url.path") == "/cb" and ga["gws-v16"].get("url.full") == "https://app.example.com/cb?<REDACTED>"
+                  and ga["gws-v16"].get("http.request.header.referer") == "https://a.example/x?<REDACTED>" and S not in json.dumps(ga["gws-v16"]),
+                  f"gateway server span (1.6 keys): url.query replaced whole (an id_token_hint with it), url.full and the referer lose their query, url.path stays ({ga['gws-v16']})")
+            check(ga["gws-v15-no-gateway-key"].get("http.path") == "/items?<REDACTED>",
+                  f"a server span with an http.path and no gateway attribute loses its query too (the http.path form is recognised by itself) ({ga['gws-v15-no-gateway-key']})")
+            check(ga["gws-other-server"] == {"url.path": "/items", "url.query": "limit=20"},
+                  f"another service's server span with a url.query and no gateway attribute is left alone ({ga['gws-other-server']})")
+            check(ga["gws-other-client"].get("url.query") == "limit=20" and ga["gws-other-client"].get("http.path") == "/items",
+                  f"a CLIENT span is never touched, gateway attribute or not ({ga['gws-other-client']})")
+            check(ga["gws-v16-empty-query"].get("url.query") == "", f"an empty url.query stays empty ({ga['gws-v16-empty-query']})")
+        gb = gsp["before"]
+        check(len(gb) == 6 and S in json.dumps(gb.get("gws-v15")) and S in json.dumps(gb.get("gws-v16")),
+              "gateway spans leak the secret on 0.1.56's statements (the control)")
         # the attribute case: only the credential-bearing values change, the other attribute stays
         ra = rows[("after", "otel_logs")]["attr-url"]
         la = json.loads(ra[2])
