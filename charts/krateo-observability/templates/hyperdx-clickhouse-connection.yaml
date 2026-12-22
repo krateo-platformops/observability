@@ -1,0 +1,40 @@
+{{- /*
+  Guards for HyperDX's ClickHouse connection (0.1.112). Renders nothing.
+
+  The `app` credential is a generated Secret (clickhouse-app-credentials, templates/clickhouse-user-credentials.yaml) and HyperDX
+  gets its default connection from Secret hyperdx-clickhouse-connections through DEFAULT_CONNECTIONS. Upstream's own entry renders
+  the password into the Deployment's pod spec, so it must stay empty; and a connection HyperDX already stored keeps its old
+  password until wait-for-clickhouse-connection rewrites it, so that init container must exist and run the app's image.
+*/ -}}
+{{- if .Values.clickstack.hyperdx.enabled }}
+{{- $hx := .Values.clickstack.hyperdx }}
+{{- if $hx.deployment.defaultConnections }}
+{{- fail "clickstack.hyperdx.deployment.defaultConnections must stay empty: upstream renders it, with the ClickHouse `app` password, into the HyperDX pod spec. HyperDX reads DEFAULT_CONNECTIONS from Secret hyperdx-clickhouse-connections (clickstack.hyperdx.deployment.env)." }}
+{{- end }}
+{{- $wired := false }}
+{{- range $e := (default (list) $hx.deployment.env) }}
+{{- if and (eq (toString $e.name) "DEFAULT_CONNECTIONS") $e.valueFrom $e.valueFrom.secretKeyRef (eq (toString $e.valueFrom.secretKeyRef.name) "hyperdx-clickhouse-connections") (eq (toString $e.valueFrom.secretKeyRef.key) "connections.json") }}
+{{- $wired = true }}
+{{- end }}
+{{- end }}
+{{- if not $wired }}
+{{- fail "clickstack.hyperdx.deployment.env must contain DEFAULT_CONNECTIONS from secretKeyRef hyperdx-clickhouse-connections/connections.json: without it a new HyperDX has no ClickHouse connection (or upstream's, with a password in the pod spec, is the only one). A componentValues override of env replaces the whole list, so repeat the chart's entries in it." }}
+{{- end }}
+{{- $genKey := "krateo.io/clickhouse-app-credential-generation" }}
+{{- if not (index (default (dict) $hx.deployment.podAnnotations) $genKey) }}
+{{- fail (printf "clickstack.hyperdx.deployment.podAnnotations must carry %s: it is what restarts HyperDX when the app credential is rotated." $genKey) }}
+{{- end }}
+{{- $appImage := printf "%s:%s" (toString $hx.deployment.image.repository) (toString ($hx.deployment.image.tag | default (index .Subcharts "clickstack").Chart.AppVersion)) }}
+{{- $syncs := false }}
+{{- range $c := (default (list) $hx.deployment.initContainers) }}
+{{- if eq (toString $c.name) "wait-for-clickhouse-connection" }}
+{{- if ne (toString $c.image) $appImage }}
+{{- fail (printf "clickstack.hyperdx.deployment.initContainers wait-for-clickhouse-connection must run the HyperDX app image %s, not %s: it uses the app's MongoDB driver from that image. Move it with the app image (a clickstack bump moves the app's tag)." $appImage (toString $c.image)) }}
+{{- end }}
+{{- $syncs = true }}
+{{- end }}
+{{- end }}
+{{- if not $syncs }}
+{{- fail "clickstack.hyperdx.deployment.initContainers must contain wait-for-clickhouse-connection: a HyperDX that stored its ClickHouse connection before 0.1.112 holds the public default password for `app`, and nothing else rewrites it. A componentValues override of initContainers replaces the whole list, so repeat the chart's entries in it." }}
+{{- end }}
+{{- end }}

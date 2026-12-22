@@ -1,0 +1,529 @@
+suite: krateo-store-backup render, guards and schema
+templates:
+  - cronjob.yaml
+  - externalsecret.yaml
+  - networkpolicy.yaml
+  - alerts.yaml
+  - configmap-scripts.yaml
+tests:
+  - it: with the defaults renders only the scripts ConfigMap
+    asserts:
+      - hasDocuments:
+          count: 1
+        template: configmap-scripts.yaml
+      - hasDocuments:
+          count: 0
+        template: cronjob.yaml
+      - hasDocuments:
+          count: 0
+        template: alerts.yaml
+      - hasDocuments:
+          count: 0
+        template: networkpolicy.yaml
+      - hasDocuments:
+          count: 0
+        template: externalsecret.yaml
+  - it: names no cloud, region, endpoint, bucket or storage class in any default
+    template: configmap-scripts.yaml
+    asserts:
+      - notMatchRegex:
+          path: data["plan.sh"]
+          pattern: (?i)amazonaws|googleapis|azure|storage\.cloud|us-east|europe-|eu-west|ovh|s3\.[a-z0-9-]+\.
+      - notMatchRegex:
+          path: data["backup.sh"]
+          pattern: (?i)amazonaws|googleapis|azure|storage\.cloud|us-east|europe-|eu-west|ovh|s3\.[a-z0-9-]+\.
+      - notMatchRegex:
+          path: data["finalize.sh"]
+          pattern: (?i)amazonaws|googleapis|azure|storage\.cloud|us-east|europe-|eu-west|ovh|s3\.[a-z0-9-]+\.
+      - notMatchRegex:
+          path: data["lib.sh"]
+          pattern: (?i)amazonaws|googleapis|azure|storage\.cloud|us-east|europe-|eu-west|ovh|s3\.[a-z0-9-]+\.
+
+  - it: one CronJob per set, Forbid, never suspended unless asked
+    set: &two
+      s3: {endpoint: "http://store.example:9000", bucket: bk, prefix: /pre/}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: audit, databases: [db1], tables: [db2.t1], schedule: "0 * * * *", mode: incremental, fullEvery: 7d, retentionDays: 730, maxAge: 2h}
+        - {name: showback, databases: [sb], schedule: "0 3 * * *", retentionDays: 395, suspend: true}
+    template: cronjob.yaml
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: spec.concurrencyPolicy
+          value: Forbid
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: krateo-store-backup-audit
+        documentIndex: 0
+      - equal:
+          path: spec.suspend
+          value: false
+        documentIndex: 0
+      - equal:
+          path: spec.suspend
+          value: true
+        documentIndex: 1
+      - equal:
+          path: spec.schedule
+          value: "0 3 * * *"
+        documentIndex: 1
+  - it: three containers in order, the keys only from the Secret by reference
+    set: *two
+    template: cronjob.yaml
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].name
+          value: plan
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.initContainers[1].name
+          value: backup
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].name
+          value: finalize
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[1].env
+          content:
+            name: AWS_SECRET_ACCESS_KEY
+            valueFrom:
+              secretKeyRef: {name: s3keys, key: secretAccessKey}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[1].env
+          content:
+            name: CLICKHOUSE_PASSWORD
+            valueFrom:
+              secretKeyRef: {name: chcreds, key: password}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[1].env
+          content: {name: S3_PREFIX, value: pre}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[1].env
+          content: {name: FULL_EVERY_SECONDS, value: "604800"}
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.initContainers[1].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.initContainers[1].securityContext.allowPrivilegeEscalation
+          value: false
+  - it: only the ClickHouse stage gets the ClickHouse password
+    set: *two
+    template: cronjob.yaml
+    documentIndex: 0
+    asserts:
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: CLICKHOUSE_PASSWORD
+            valueFrom:
+              secretKeyRef: {name: chcreds, key: password}
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content:
+            name: CLICKHOUSE_PASSWORD
+            valueFrom:
+              secretKeyRef: {name: chcreds, key: password}
+  - it: a set's own s3 and credentials replace the chart's
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - name: other
+          databases: [d]
+          schedule: "0 1 * * *"
+          retentionDays: 30
+          s3: {endpoint: "https://elsewhere.example", bucket: obk, prefix: x, pathStyle: false}
+          credentials: {existingSecret: {name: other-keys, accessKeyIdKey: id, secretAccessKeyKey: sec}}
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content: {name: S3_ENDPOINT, value: "https://elsewhere.example"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content: {name: S3_BUCKET, value: obk}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content: {name: S3_PATH_STYLE, value: "false"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content:
+            name: AWS_ACCESS_KEY_ID
+            valueFrom:
+              secretKeyRef: {name: other-keys, key: id}
+
+  - it: renders an ExternalSecret at external-secrets.io/v1 from the values, and the Secret the sets read is its target
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials:
+        externalSecret: {enabled: true, storeRef: {kind: SecretStore, name: a-store}, accessKeyId: {remoteRef: {key: rk-a}}, secretAccessKey: {remoteRef: {key: rk-b, property: secret-field}}, refreshInterval: 30m}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30}
+        - {name: two, tables: [d.t], schedule: "0 2 * * *", retentionDays: 30}
+    asserts:
+      - hasDocuments:
+          count: 1
+        template: externalsecret.yaml
+      - equal:
+          path: apiVersion
+          value: external-secrets.io/v1
+        template: externalsecret.yaml
+      - equal:
+          path: spec.secretStoreRef
+          value: {kind: SecretStore, name: a-store}
+        template: externalsecret.yaml
+      - equal:
+          path: spec.target.name
+          value: krateo-store-backup-s3
+        template: externalsecret.yaml
+      - equal:
+          path: spec.data[1].remoteRef
+          value: {key: rk-b, property: secret-field}
+        template: externalsecret.yaml
+      - equal:
+          path: spec.data[0].remoteRef
+          value: {key: rk-a}
+        template: externalsecret.yaml
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content:
+            name: AWS_ACCESS_KEY_ID
+            valueFrom:
+              secretKeyRef: {name: krateo-store-backup-s3, key: accessKeyId}
+        template: cronjob.yaml
+        documentIndex: 1
+  - it: a set with its own externalSecret gets its own
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - name: one
+          databases: [d]
+          schedule: "0 1 * * *"
+          retentionDays: 30
+          credentials: {externalSecret: {enabled: true, storeRef: {name: s}, accessKeyId: {remoteRef: {key: a, property: p1}}, secretAccessKey: {remoteRef: {key: a, property: p2}}}}
+    template: externalsecret.yaml
+    asserts:
+      - equal:
+          path: metadata.name
+          value: krateo-store-backup-one-s3
+      - equal:
+          path: spec.data[0].remoteRef
+          value: {key: a, property: p1}
+
+  - it: renders two Alerts per set that is not suspended, each with a severity in the CRD's enum
+    set: *two
+    template: alerts.yaml
+    asserts:
+      - hasDocuments:
+          count: 2
+      - isKind:
+          of: Alert
+        documentIndex: 0
+      - matchRegex:
+          path: spec.severity
+          pattern: ^(Critical|High|Medium|Low)$
+        documentIndex: 0
+      - matchRegex:
+          path: spec.severity
+          pattern: ^(Critical|High|Medium|Low)$
+        documentIndex: 1
+      - equal:
+          path: metadata.name
+          value: krateo-store-backup-audit-failed
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: krateo-store-backup-audit-stale
+        documentIndex: 1
+  - it: the stale alert is a below-1 count gated on a success line in the last maxAge, which is 2h = 7200 s here
+    set: *two
+    template: alerts.yaml
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: spec.thresholdType
+          value: below
+      - equal:
+          path: spec.threshold
+          value: 1
+      - matchRegex:
+          path: spec.where
+          pattern: ^\(SELECT count\(\) FROM otel_logs WHERE .*'result'\) = 'success' AND Timestamp >= now\(\) - INTERVAL 7200 SECOND\) > 0$
+  - it: the failed alert is above 0, over failed lines with no later success, in the configured window
+    set: *two
+    template: alerts.yaml
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.thresholdType
+          value: above
+      - equal:
+          path: spec.interval
+          value: 1d
+      - matchRegex:
+          path: spec.where
+          pattern: 'JSONExtractString\(Body, ''result''\) = ''failed'' AND Timestamp > \(SELECT max\(Timestamp\) FROM otel_logs WHERE .*''success''\)'
+  - it: alerting.enabled=false renders no Alert
+    set:
+      alerting: {enabled: false}
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets: [{name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30}]
+    template: alerts.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: a maxAge in days becomes seconds
+    set:
+      alerting: {maxAge: 3d}
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets: [{name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30}]
+    template: alerts.yaml
+    documentIndex: 1
+    asserts:
+      - matchRegex:
+          path: spec.where
+          pattern: INTERVAL 259200 SECOND
+
+  - it: the NetworkPolicy allows DNS, ClickHouse and the listed egress, and no ingress
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy:
+        clickhousePeers: [{podSelector: {matchLabels: {app: ch}}}]
+        egress: [{cidr: 203.0.113.0/24, ports: [443]}]
+      sets: [{name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30}]
+    template: networkpolicy.yaml
+    asserts:
+      - equal:
+          path: spec.policyTypes
+          value: [Ingress, Egress]
+      - notExists:
+          path: spec.ingress
+      - lengthEqual:
+          path: spec.egress
+          count: 3
+      - equal:
+          path: spec.egress[2]
+          value: {to: [{ipBlock: {cidr: 203.0.113.0/24}}], ports: [{protocol: TCP, port: 443}]}
+  - it: refuses an egress entry without a cidr and ports
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy:
+        clickhousePeers: [{podSelector: {matchLabels: {app: ch}}}]
+        egress: [{cidr: 203.0.113.0/24}]
+      sets: [{name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: needs a cidr and a non-empty list of ports
+  - it: renders no NetworkPolicy without sets
+    template: networkpolicy.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  # The refusals. Each is a guard in the templates: the schema holds no conditional and no nested required. helm-unittest
+  # attributes a refusal to the template that Helm renders first, which is networkpolicy.yaml, so every refusal is asserted there.
+  - it: refuses a set with neither databases nor tables
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets: [{name: one, schedule: "0 1 * * *", retentionDays: 30}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: neither databases nor tables
+  - it: refuses a virtual-hosted-style set whose bucket is not a DNS label
+    set:
+      s3: {endpoint: "https://s3.example.net", bucket: my.dotted.bucket, pathStyle: false}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets: [{name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: must be a DNS label
+  - it: refuses a set without retentionDays
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets: [{name: one, databases: [d], schedule: "0 1 * * *"}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: no retentionDays
+  - it: refuses a set without a schedule
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets: [{name: one, databases: [d], retentionDays: 30}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: no schedule
+  - it: refuses a set without an endpoint or a bucket
+    set:
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets: [{name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: no object-store endpoint
+  - it: refuses a set without credentials
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets: [{name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: no object-store credentials
+  - it: refuses an ExternalSecret without its store and remote keys
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {externalSecret: {enabled: true}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets: [{name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: needs storeRef.name
+  - it: refuses a maxAge that is not shorter than the log retention (the stale alert would fire forever on a healthy set)
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets: [{name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30, maxAge: 7d}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: not shorter than the log retention
+  - it: accepts a longer maxAge when alerting.logRetention says the logs live longer, or when alerting is off or the set suspended
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      alerting: {logRetention: 30d}
+      sets: [{name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30, maxAge: 8d}]
+    template: cronjob.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+  - it: refuses a backup time limit that leaves no room before activeDeadlineSeconds
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      activeDeadlineSeconds: 3600
+      sets: [{name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30, backupTimeoutSeconds: 3000}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: backupTimeoutSeconds 3000 must be at least 60
+  - it: the backup stage gets its own time limit, a set's own one first, by default 1800 s below the deadline
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30}
+        - {name: two, databases: [d], schedule: "0 1 * * *", retentionDays: 30, backupTimeoutSeconds: 600}
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[1].env
+          content: {name: BACKUP_TIMEOUT_SECONDS, value: "19800"}
+        documentIndex: 0
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[1].env
+          content: {name: BACKUP_TIMEOUT_SECONDS, value: "600"}
+        documentIndex: 1
+  - it: refuses two sets with one name
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30}
+        - {name: one, databases: [e], schedule: "0 1 * * *", retentionDays: 30}
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: listed twice
+  - it: refuses a name that is not a plain name, and a table that is not database.table, at the schema
+    set:
+      sets: [{name: "Bad Name", tables: ["nodatabase"], schedule: "0 1 * * *", retentionDays: 30}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate: {}
+  - it: refuses an unknown mode and an unknown key at the schema
+    set:
+      sets: [{name: one, databases: [d], mode: sometimes, schedule: "0 1 * * *", retentionDays: 30}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate: {}
+  - it: refuses the NetworkPolicy with sets and no ClickHouse peer or egress rule, rather than a policy that blocks every backup
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      sets: [{name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: clickhousePeers
+  - it: refuses sets without a ClickHouse credentials Secret
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: s3keys}}
+      networkPolicy: {enabled: false}
+      sets: [{name: one, databases: [d], schedule: "0 1 * * *", retentionDays: 30}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: clickhouse.credentialsSecret.name is empty
+  - it: refuses a database name that could carry SQL
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets: [{name: one, databases: ["d` TO x"], schedule: "0 1 * * *", retentionDays: 30}]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate: {}

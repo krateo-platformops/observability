@@ -12,6 +12,7 @@ charts:
   - krateo-portal-rollup
   - krateo-slo-rollup
   - krateo-sse-proxy
+  - krateo-store-backup
   - mongodb-operator
   - otel-collector-daemonset
   - otel-collector-deployment
