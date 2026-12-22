@@ -111,7 +111,7 @@ def restore_showback(srv, url_expr):
     rc, o = srv.q("DROP DATABASE IF EXISTS showback SYNC")
     if rc:
         return False, short(o)
-    rc, o = srv.q(f"RESTORE DATABASE showback FROM {url_expr}")
+    rc, o = srv.stdin_q(f"RESTORE DATABASE showback FROM {url_expr}")
     return rc == 0, short(o)
 
 
@@ -136,6 +136,12 @@ class Srv:
 
     def q(self, sql):
         r = lab.sh("docker", "exec", self.name, "clickhouse-client", "--user", "admin", "--password", self.pw, "-q", sql, check=False)
+        return r.returncode, (r.stdout.strip() if r.returncode == 0 else " ".join(r.stderr.split())[:700])
+
+    def stdin_q(self, sql):
+        """README's `ch`: the password and the statement go in through stdin, nothing secret in an argument (the process list, the exec audit trail)."""
+        r = lab.sh("docker", "exec", "-i", self.name, "sh", "-c", "IFS= read -r CLICKHOUSE_PASSWORD; export CLICKHOUSE_PASSWORD; exec clickhouse-client --user admin --multiquery",
+                   input=self.pw + "\n" + sql + "\n", check=False)
         return r.returncode, (r.stdout.strip() if r.returncode == 0 else " ".join(r.stderr.split())[:700])
 
     def ok(self, sql):
@@ -184,6 +190,13 @@ def platform(srv, ttl, replicated=False):
     srv.ok(CHECKPOINT.format(db="platdb"))
     showback_create(srv, "dictpw-" + srv.name)
     seal(srv)
+
+
+def audit_guard(srv, end):
+    """README steps 4 and 5: rows of the old cluster are already there if the WORM table or the seal table holds anything up to the backup's end_time
+    (a fresh platform started after the backup ended). A number from OUTSIDE the tables: it must print 0."""
+    e = f"parseDateTime64BestEffort('{end}', 9, 'UTC')"
+    return int(srv.ok(f"SELECT (SELECT count() FROM platdb.krateo_audit_worm WHERE ingested_at <= {e}) + (SELECT count() FROM platdb.krateo_audit_seal WHERE window_end <= {e})"))
 
 
 def short(x, n=300):
@@ -288,21 +301,28 @@ try:
     ok(rc == 0 and F.n("q99.krateo_audit") == 11 + 2 * src["platdb.krateo_audit"], "run a SECOND time by mistake it adds them again: every restored row is doubled (shown, not prevented)", F.n("q99.krateo_audit"))
 
     # ---- 3 and 4. the recipe (README "The whole cluster is gone")
-    t0 = F.ok("SELECT if(count() = 0, now64(9), min(ingested_at)) FROM platdb.krateo_audit_worm")
-    guard = f"SELECT count() FROM platdb.krateo_audit_worm WHERE ingested_at < toDateTime64('{t0}', 9)"
-    ok(F.ok(guard) == "0", "recipe step 3: the guard (rows of the WORM table older than the fresh platform's first row) is 0 before the restore")
+    ch, bk = newest("audit")
+    END = json.loads(L.get(f"pre/audit/{ch}/{bk}/metadata.json"))["end_time"]
+    ok(re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$", END) is not None, "recipe step 3: end_time of the backup's metadata.json is a plain UTC time", END)
+    ok(audit_guard(F, END) == 0, "recipe step 3: the guard (rows of the WORM and seal tables up to the backup's end_time) is 0 on the fresh platform")
     for t in NAMES:
         F.ok(f"SYSTEM STOP MERGES platdb.{t}")
     F.ok("SYSTEM STOP TTL MERGES platdb.krateo_audit")
+    ok(audit_guard(F, END) == 0, "recipe step 4: the guard again, immediately before the TRUNCATE: this is the fresh platform's seal table")
     F.ok("TRUNCATE TABLE platdb.krateo_audit_seal")
-    rc, o = F.q("RESTORE " + ", ".join(f"TABLE platdb.{t}" for t in NAMES) + f" FROM {S('audit')} SETTINGS create_table='must-exist', allow_different_table_def=1, allow_non_empty_tables=1")
-    ok(rc == 0, "recipe step 5: the four audit tables restored, into the owners' tables, with the reader key", short(o))
+    ok(audit_guard(F, END) == 0, "recipe step 5: and again immediately before the restore")
+    stmt = "RESTORE " + ", ".join(f"TABLE platdb.{t}" for t in NAMES) + f" FROM {S('audit')} SETTINGS create_table='must-exist', allow_different_table_def=1, allow_non_empty_tables=1"
+    rc, o = F.stdin_q(stmt)      # the way the README sends it: the statement and the password on stdin
+    ok(rc == 0, "recipe step 5: the four audit tables restored, into the owners' tables, with the reader key, the secrets through stdin", short(o))
     got = {t: F.n(t) for t in TABLES}
     ok(got["platdb.krateo_audit"] == src["platdb.krateo_audit"] + fresh["platdb.krateo_audit"], "krateo_audit: the old rows and the fresh platform's, each once", got)
     ok(got["platdb.krateo_audit_worm"] == src["platdb.krateo_audit_worm"] + fresh["platdb.krateo_audit_worm"],
        "the WORM table: the old rows and the fresh ones, each once: the restore did NOT run the materialized view (no row mirrored twice)", got)
     ok(got["platdb.krateo_audit_seal"] == src["platdb.krateo_audit_seal"] and got["platdb.krateo_audit_checkpoint"] == src["platdb.krateo_audit_checkpoint"], "the seals and the checkpoint are exactly the old cluster's", got)
-    ok(int(F.ok(guard)) > 0, "the guard now counts the restored rows: a second run of the recipe would be refused by it", F.ok(guard))
+    ok(audit_guard(F, END) > 0, "THE SECOND RUN: the guard recomputed exactly as written now counts the restored rows, before step 4 and before step 5: the recipe stops", audit_guard(F, END))
+    old_first2 = F.ok("SELECT min(ingested_at) FROM platdb.krateo_audit_worm")
+    ok(F.ok(f"SELECT count() FROM platdb.krateo_audit_worm WHERE ingested_at < toDateTime64('{old_first2}', 9)") == "0",
+       "MUTATION the first version of the guard (rows older than the table's own oldest row) prints 0 on the second run too: it could never stop anything", old_first2)
     rc, out, v = run_script(F, "verify")
     ok(rc == 0 and v["status"] == "ok" and v["checked"] == "5" and v["head"] == "5", "THE CHAIN: the real verify.sh on the restored chain: ok, 5 seals, head 5 (the fresh seals are gone, the fresh rows wait)", (rc, v))
     rc, out = seal(F)
