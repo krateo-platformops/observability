@@ -246,6 +246,25 @@ def main():
         dlogs = kc("logs", "-l", f"app.kubernetes.io/instance={DEPL}", "--tail=400", check=False)
         check("Authentication failed" not in dlogs and "code: 516" not in dlogs, f"{DEPL}: no authentication failure in its log with the right password")
 
+        # The fingerprint reads the Secret AND the key the CH_PASSWORD entry names: a Secret whose password sits under another key name is fingerprinted too (a server-side
+        # dry run renders with `lookup` against this cluster and creates nothing). CONTROL: the same Secret read under a key it lacks stays "unset".
+        rn_pw = secrets.token_hex(12)
+        kc("create", "secret", "generic", "renamed-ch-credentials", "--from-literal=user=otel_writer", f"--from-literal=pw={rn_pw}")
+        rn_uid = kc("get", "secret", "renamed-ch-credentials", "-o", "jsonpath={.metadata.uid}").strip()
+
+        def renamed_annotation(key):
+            vals = WORK / f"renamed-{key}.yaml"
+            vals.write_text(json.dumps({"opentelemetry-collector": {"extraEnvs": [
+                {"name": "CH_USERNAME", "valueFrom": {"secretKeyRef": {"name": "renamed-ch-credentials", "key": "user"}}},
+                {"name": "CH_PASSWORD", "valueFrom": {"secretKeyRef": {"name": "renamed-ch-credentials", "key": key}}}]}}))
+            out = helm("install", "rn-" + key, str(root / DEPL_CHART), "-f", str(vals), "--dry-run=server")
+            m = re.findall(r"checksum/clickhouse-credentials:\s*['\"]?([0-9a-f]+|unset)['\"]?", out)
+            return m[0] if m else None
+        want_rn = hashlib.sha256(f"otel-credentials:{rn_uid}:{base64.b64encode(rn_pw.encode()).decode()}".encode()).hexdigest()[:16]
+        got_rn, got_missing = renamed_annotation("pw"), renamed_annotation("password")
+        check(got_rn == want_rn, f"{DEPL}: with the password under another key name the fingerprint is that key's value, not unset ({got_rn}; want {want_rn})")
+        check(got_missing == "unset", f"CONTROL: a key the Secret lacks leaves the fingerprint unset ({got_missing})")
+
         # The masking (0.3.33) on the real image: an Event whose message quotes a URL with userinfo and a credential-named query parameter, as a failed pull or a
         # webhook call does, with a word in front of the URL and one behind it. The k8sobjects receiver watches events. FIRST the stored body is printed (after the
         # generated secret is shown to be absent from it), so an assertion on its exact form is written against what is really stored.

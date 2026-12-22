@@ -142,7 +142,7 @@ top-level `global` propagates into clickstack and all its subcharts
   `otelCredentials.password` yourself.
   **Collector pods roll by themselves on a changed login (otel-collector-daemonset `0.1.57`, otel-collector-deployment `0.3.33`,
   otel-collector-tailsampling `0.1.26`):** the pod template carries `checksum/clickhouse-credentials`, 16 hex characters of
-  sha256 over `otel-credentials:`, the Secret's uid and its `password` value as the API serves it (the audit collector of the node-agent chart
+  sha256 over `otel-credentials:`, the Secret's uid and the value of the key the collector's `CH_PASSWORD` entry names (`password` by default; another key of the same or another Secret is read as it is named, and a key the Secret lacks leaves `unset`) as the API serves it (the audit collector of the node-agent chart
   too). It depends on the uid and that value alone, not on the Secret's resourceVersion or other keys, so it is the same on every reconcile until the password
   changes (the uid keeps a password an operator chose from being guessable offline from a pod; a deleted and recreated Secret rolls the pods once). `lookup` answers nothing in `helm template`, a dry run or a diff without a cluster, and nothing before the Secret exists:
   the annotation is then the constant `unset`, so an offline render is stable; a reconcile with a cluster after one without changes it once
@@ -876,7 +876,7 @@ Wraps the same upstream chart in `daemonset` mode, stock
   `tests/otlp-log-routing-docker.py` checks, for every separator form and every credential name, that the guard never skips a body the
   pattern masks. **Cost, provisional:** about 0.05 to 2 microseconds of CPU per record for ordinary pod logs and about 22 microseconds
   per record when every line quotes a URL with a credential, measured once on a laptop's docker VM with large noise (runs differ by
-  30 percent); run `./measure-url-masking-cost.sh > cost.tsv` on an idle machine for a figure to rely on.
+  30 percent); run `hack/measure-url-masking-cost.sh > cost.tsv` on an idle machine for a figure to rely on.
 - **Browser resources** (0.1.23, installer#405): browser spans arrive from snowplow's rum-ingest, so
   `k8sattributes` matches them by connection to snowplow's pod and stamps snowplow's `k8s.*`, pod
   labels and `service.version` on them. `transform/browser-resource`, right after it in `traces`,

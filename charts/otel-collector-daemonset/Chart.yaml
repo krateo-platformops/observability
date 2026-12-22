@@ -400,7 +400,7 @@ type: application
 # NOT covered, stored as received: a percent-encoded separator (%26token=, %3Ftoken=) and a URL nested in another URL's parameter (the test pins them as gaps). The query-string
 # statements on log bodies and span status messages are guarded by `where IsMatch` on `?`, `&`, `;` and the JSON-escaped ampersand; a test checks the guard never skips a body the pattern masks.
 # Cost, PROVISIONAL (one laptop docker VM run, 200000 records, runs vary by 30 percent): about 0.05 to 2 microseconds of CPU per record for ordinary pod logs, about 22 microseconds per record
-# when every line quotes a URL with a credential. ./measure-url-masking-cost.sh prints the figures as TSV for a quiet machine.
+# when every line quotes a URL with a credential. hack/measure-url-masking-cost.sh prints the figures as TSV for a quiet machine.
 # The node agent's pod template changes (config checksum), so each agent rolls once; the tenant shipper reads the same statements. tests/otlp-log-routing-docker.py.
 # Also in 0.1.57 (one release with the masking above, so the node agent rolls once): the pods carry an annotation, checksum/clickhouse-credentials, a 16-character fingerprint (sha256 over the Secret's uid and password value) of the Secret behind their ClickHouse login (CH_PASSWORD, otel-clickhouse-credentials), so that a
 # changed password rolls them: the login is read into the environment once, at container start, and 0.1.112 of krateo-observability rotates a password that was a published default. Computed by

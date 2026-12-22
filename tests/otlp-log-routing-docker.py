@@ -718,7 +718,7 @@ def bench_masking(root, records=200_000, per_post=1000, repeats=3):
             for tag, drop in (("before", True), ("after", False)):
                 res[tag].append(one(drop, mix))
         b, a = sorted(res["before"])[len(res["before"]) // 2], sorted(res["after"])[len(res["after"]) // 2]
-        for k, (rb, ra) in enumerate(zip(res["before"], res["after"]), 1):  # one TSV row per paired run, for measure-url-masking-cost.sh
+        for k, (rb, ra) in enumerate(zip(res["before"], res["after"]), 1):  # one TSV row per paired run, for hack/measure-url-masking-cost.sh
             print(f"TSV\t{mix}\trun{k}\t{records}\t{rb:.3f}\t{ra:.3f}\t{(ra - rb) / records * 1e6:.2f}")
         print(f"TSV\t{mix}\tmedian\t{records}\t{b:.3f}\t{a:.3f}\t{(a - b) / records * 1e6:.2f}")
         print(f"BENCH {mix}: {records} records; collector CPU seconds, median of {repeats}: before {b:.2f} (runs {[round(x, 2) for x in res['before']]}), "
