@@ -26,6 +26,75 @@ app.kubernetes.io/component: krateo-otel-export
 {{- end }}
 
 {{/*
+The checked form of `externalSecrets`, as a JSON list. EVERY mistake in it fails the render here, with the item and the
+key named. Each item is one ExternalSecret that creates the Secret `name`:
+  name, storeName, storeKind, refreshInterval, data[] {secretKey, key, property}
+`property` is "" when not set (the template then leaves it out). Defaults are applied here, not in values.yaml,
+because Helm replaces a list whole.
+*/}}
+{{- define "otel-collector-export.externalSecrets" -}}
+{{- $list := .Values.externalSecrets -}}
+{{- if kindIs "invalid" $list -}}{{- $list = list -}}{{- end -}}
+{{- if not (kindIs "slice" $list) -}}
+{{- fail "otel-collector-export: externalSecrets must be a list of objects." -}}
+{{- end -}}
+{{- $names := dict -}}
+{{- $out := list -}}
+{{- range $i, $it := $list -}}
+{{- $at := printf "externalSecrets[%d]" $i -}}
+{{- if not (kindIs "map" $it) -}}{{- fail (printf "otel-collector-export: %s must be an object." $at) -}}{{- end -}}
+{{- $name := "" -}}
+{{- if hasKey $it "name" -}}{{- $name = $it.name -}}{{- end -}}
+{{- if not (and (kindIs "string" $name) (regexMatch "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$" $name)) -}}
+{{- fail (printf "otel-collector-export: %s.name %s is required and must be a valid Secret name (lower-case letters, digits, '-' and '.', starting and ending with a letter or digit)." $at (toString $name | quote)) -}}
+{{- end -}}
+{{- $at = printf "externalSecrets[%d] (%s)" $i $name -}}
+{{- if hasKey $names $name -}}
+{{- fail (printf "otel-collector-export: %s: the name %q is used twice; each item creates one Secret." $at $name) -}}
+{{- end -}}
+{{- $_ := set $names $name true -}}
+{{- $store := dict -}}
+{{- if kindIs "map" $it.storeRef -}}{{- $store = $it.storeRef -}}{{- end -}}
+{{- $storeName := $store.name | default "" -}}
+{{- if not (and (kindIs "string" $storeName) $storeName) -}}
+{{- fail (printf "otel-collector-export: %s.storeRef.name is required: the secret store the values are read from." $at) -}}
+{{- end -}}
+{{- $storeKind := $store.kind | default "ClusterSecretStore" -}}
+{{- if not (kindIs "string" $storeKind) -}}{{- fail (printf "otel-collector-export: %s.storeRef.kind must be a string." $at) -}}{{- end -}}
+{{- $refresh := $it.refreshInterval | default "1h" -}}
+{{- if not (kindIs "string" $refresh) -}}{{- fail (printf "otel-collector-export: %s.refreshInterval must be a duration string such as 1h." $at) -}}{{- end -}}
+{{- if not (and (kindIs "slice" $it.data) $it.data) -}}
+{{- fail (printf "otel-collector-export: %s.data is required: a non-empty list of {secretKey, remoteRef: {key, property}}; a Secret with no keys is of no use." $at) -}}
+{{- end -}}
+{{- $keys := dict -}}
+{{- $data := list -}}
+{{- range $j, $e := $it.data -}}
+{{- $eat := printf "%s.data[%d]" $at $j -}}
+{{- if not (kindIs "map" $e) -}}{{- fail (printf "otel-collector-export: %s must be an object with secretKey and remoteRef." $eat) -}}{{- end -}}
+{{- $sk := $e.secretKey | default "" -}}
+{{- if not (and (kindIs "string" $sk) (regexMatch "^[-._[:alnum:]]+$" $sk)) -}}
+{{- fail (printf "otel-collector-export: %s.secretKey %s is required and must be a valid Secret key name." $eat (toString $sk | quote)) -}}
+{{- end -}}
+{{- if hasKey $keys $sk -}}
+{{- fail (printf "otel-collector-export: %s: the secretKey %q is listed twice in this item." $eat $sk) -}}
+{{- end -}}
+{{- $_ := set $keys $sk true -}}
+{{- $rr := dict -}}
+{{- if kindIs "map" $e.remoteRef -}}{{- $rr = $e.remoteRef -}}{{- end -}}
+{{- $rk := $rr.key | default "" -}}
+{{- if not (and (kindIs "string" $rk) $rk) -}}
+{{- fail (printf "otel-collector-export: %s.remoteRef.key is required: the entry in the secret store." $eat) -}}
+{{- end -}}
+{{- $prop := $rr.property | default "" -}}
+{{- if not (kindIs "string" $prop) -}}{{- fail (printf "otel-collector-export: %s.remoteRef.property must be a string." $eat) -}}{{- end -}}
+{{- $data = append $data (dict "secretKey" $sk "key" $rk "property" $prop) -}}
+{{- end -}}
+{{- $out = append $out (dict "name" $name "storeName" $storeName "storeKind" $storeKind "refreshInterval" $refresh "data" $data) -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end }}
+
+{{/*
 The checked, completed form of `destinations` and `scope`, as JSON. EVERY mistake in them fails the render here,
 with the entry and the key named, so nothing wrong reaches a ConfigMap. Defaults are applied here and not in
 values.yaml, because Helm replaces a list whole: an entry the user writes never merges with a default entry.
@@ -44,6 +113,13 @@ values.yaml, because Helm replaces a list whole: an entry the user writes never 
 {{- end -}}
 {{- if not (kindIs "slice" $dests) -}}
 {{- fail "otel-collector-export: destinations must be a list of destination objects." -}}
+{{- end -}}
+{{- /* The Secrets this chart creates (externalSecrets): name -> the keys it produces. A destination may name one of them. */ -}}
+{{- $esKeys := dict -}}
+{{- range $es := include "otel-collector-export.externalSecrets" . | fromJsonArray -}}
+{{- $ks := list -}}
+{{- range $e := $es.data -}}{{- $ks = append $ks $e.secretKey -}}{{- end -}}
+{{- $_ := set $esKeys $es.name $ks -}}
 {{- end -}}
 {{- $seen := dict -}}
 {{- $out := list -}}
@@ -175,6 +251,22 @@ values.yaml, because Helm replaces a list whole: an entry the user writes never 
 {{- end -}}
 {{- if and $headers $plain -}}
 {{- fail (printf "otel-collector-export: %s sends headers in plaintext (tls.insecure, or an http:// endpoint). A header is a credential: use https:// (protocol http) or TLS (protocol grpc), or remove the headers." $at) -}}
+{{- end -}}
+
+{{- /* A reference to a Secret this chart renders must name a key the item produces: otherwise the pod would never start. */ -}}
+{{- $refs := list -}}
+{{- range $h := $headers -}}{{- $refs = append $refs (list (printf "headers %s secretKeyRef" $h.name) $h.secretName $h.secretKey) -}}{{- end -}}
+{{- if $caName -}}{{- $refs = append $refs (list "tls.caSecretRef" $caName $caKey) -}}{{- end -}}
+{{- if $ccName -}}
+{{- $refs = append $refs (list "tls.clientCertSecretRef.certKey" $ccName $ccCert) -}}
+{{- $refs = append $refs (list "tls.clientCertSecretRef.keyKey" $ccName $ccKey) -}}
+{{- end -}}
+{{- range $r := $refs -}}
+{{- $rn := index $r 1 -}}
+{{- $rk := index $r 2 -}}
+{{- if and (hasKey $esKeys $rn) (not (has $rk (index $esKeys $rn))) -}}
+{{- fail (printf "otel-collector-export: %s: %s names the key %q of the Secret %q, which externalSecrets creates with the keys %s only; the pod would not start. Add the key to that item or correct the reference." $at (index $r 0) $rk $rn (join ", " (index $esKeys $rn))) -}}
+{{- end -}}
 {{- end -}}
 
 {{- $caOut := dict -}}
