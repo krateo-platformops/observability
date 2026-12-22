@@ -66,7 +66,8 @@ type: application
 # 0.3.1: adds the org.opencontainers.image.source annotation, which a consumer's release gate reads to learn who publishes this chart. Annotation only; no template, value or rendered object changes.
 # 0.3.2: the schema's root if/then (enabled=true requires showback {url, org, audience}) is removed. The platform turns the schema into a CRD and a newer generator turns if/then into a validation rule on a custom resource's spec, which is sparse and relies on values.yaml: {enabled: true} alone would be refused at its next write. The url pattern is now unconditional (the empty string allowed), and templates/guards.yaml refuses the render when enabled and showback.url, org or audience is empty. No value is added, removed or renamed; a render with the default values is unchanged.
 # 0.3.3: the CronJob renders `suspend: false`. A field a chart does not render keeps a value set by hand, so a writer suspended for a restore stayed off after the
-# composition was resumed. Nothing else in the render changes.
+# composition was resumed. The ClickHouse login reaches clickhouse-client as CLICKHOUSE_USER and CLICKHOUSE_PASSWORD in its environment, not as --user and --password arguments
+# (an argument is visible in the process list). Nothing else in the render changes.
 version: 0.3.3
 keywords:
   - llm

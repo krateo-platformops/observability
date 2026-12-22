@@ -124,12 +124,16 @@ class Checks:
 
 
 class Lab:
-    def __init__(self, databases=("appdb",), tables=(), user="backup_user", store=True, replicated=False, profile=None):
+    def __init__(self, databases=("appdb",), tables=(), user="backup_user", store=True, replicated=False, profile=None, dash=False):
         tag = uuid.uuid4().hex[:8]
         self.net, self.srv, self.s3 = f"sb-{tag}", f"sb-ch-{tag}", f"sb-s3-{tag}"
-        self.root_key, self.root_secret = "r" + secrets.token_hex(6), secrets.token_urlsafe(24)
-        self.ch_admin_pw = secrets.token_hex(12)
-        self.user, self.user_pw = user, secrets.token_hex(12)
+        # A generated secret that starts with "-" is read as an option by a program that takes it as an argument (one in 64 of token_urlsafe's): the lab's secrets
+        # carry a fixed first character so that it is stable, and `dash=True` makes the store key and secret and the ClickHouse passwords START with "-" on purpose,
+        # because a real password can look like that and the shipped scripts must take it (backup-secrets-docker.py).
+        d = "-" if dash else ""
+        self.root_key, self.root_secret = d + "r" + secrets.token_hex(6), (d or "s") + secrets.token_urlsafe(24)
+        self.ch_admin_pw = d + secrets.token_hex(12)
+        self.user, self.user_pw = user, d + secrets.token_hex(12)
         self.databases, self.tables, self.store = list(databases), list(tables), store
         self.replicated, self.bucket = replicated, BUCKET
         self.profile = {**BACKUP_PROFILE, **(profile or {})}
@@ -198,7 +202,7 @@ class Lab:
     # -- ClickHouse and the store ------------------------------------------------------------------------------------
     def ch(self, q, user=None, pw=None, check=True):
         user, pw = (user or "admin"), (pw or (self.ch_admin_pw if not user else self.user_pw))
-        r = sh("docker", "exec", self.srv, "clickhouse-client", "--user", user, "--password", pw, "-q", q, check=False)
+        r = sh("docker", "exec", self.srv, "clickhouse-client", "--user", user, f"--password={pw}", "-q", q, check=False)
         if r.returncode != 0:
             if check:
                 raise RuntimeError(f"clickhouse: {r.stderr[-400:]}")
@@ -216,23 +220,33 @@ class Lab:
         return sh(*cmd, check=check, input=stdin)
 
     def mc(self, *args, check=True, stdin=None):
-        """The MinIO admin client, as the root user, against this lab's store."""
-        script = ["alias", "set", "l", self.endpoint, self.root_key, self.root_secret]
+        """The MinIO admin client, as the root user, against this lab's store. The alias comes from the environment (MC_HOST_l), never from `alias set`: a key or secret that starts
+        with "-" would be read there as an option and mc would print its help text."""
         env = self.tmp / "mc"
         env.mkdir(exist_ok=True)
         env.chmod(0o777)
-        base = ["docker", "run", "--rm", "-i", "--network", self.net, "-v", f"{env}:/mc", "-v", f"{self.tmp}:/host", "-e", "MC_CONFIG_DIR=/mc", MC]
-        # The alias must exist before anything else runs: wait for it, and fail with ITS error (never the key or the secret).
+        host = self.endpoint.replace("://", f"://{self.root_key}:{self.root_secret}@", 1)
+        base = ["docker", "run", "--rm", "-i", "--network", self.net, "-v", f"{env}:/mc", "-v", f"{self.tmp}:/host", "-e", "MC_CONFIG_DIR=/mc", "-e", f"MC_HOST_l={host}", MC]
+        # The store must answer to the admin client before anything else runs: wait for it, and fail with ITS error (never the key or the secret).
         last = ""
         for _ in range(30):
-            r = sh(*base, *script, check=False)
+            r = sh(*base, "admin", "info", "l", check=False)
             if r.returncode == 0:
                 break
-            last = " ".join((r.stderr or r.stdout).split()).replace(self.root_secret, "[secret]").replace(self.root_key, "[key]")[-400:]
+            last = self.mc_error(r.stderr or r.stdout)
             time.sleep(1)
         else:
-            raise RuntimeError(f"mc alias set did not succeed in 30 s: {last}")
+            raise RuntimeError(f"the admin client got no answer from the store in 30 s: {last}")
         return sh(*base, *args, check=check, input=stdin)
+
+    def mc_error(self, text):
+        """What mc said, short and without secrets: the END of a help text is worthless, so a help text gives its first ERROR line or its beginning."""
+        text = text.replace(self.root_secret, "[secret]").replace(self.root_key, "[key]")
+        lines = [" ".join(l.split()) for l in text.splitlines() if l.strip()]
+        if "USAGE" in text or len(text) > 400:
+            err = next((l for l in lines if "ERROR" in l or "error" in l.lower()), "")
+            return (err or " ".join(lines))[:400]
+        return " ".join(lines)[-400:]
 
     def make_user(self, name, actions, bucket=None, prefix="*"):
         """A store user with exactly `actions` on the bucket (bucket-level actions) and its objects. Returns (key, secret)."""
