@@ -458,7 +458,8 @@ with tempfile.TemporaryDirectory() as tmp:
         check(head()["version"] == h0["version"] and ncopies() == 1 and ncopies(h0["seq"]) == 1, "nothing was signed: the head did not move, and the only copy is the repair of the head's own", (head()["version"], h0["version"], cps()))
         # the same with sealed_at bumped to now (the first review's attack): the verdict does not read sealed_at
         q("ALTER TABLE krateo_audit_seal UPDATE sealed_at = now64(9) SETTINGS mutations_sync = 2")
-        check(q("SELECT count() FROM krateo_audit_seal WHERE sealed_at > now64(9) - INTERVAL 30 SECOND") == str(top()), "CONTROL every seal's sealed_at is now")
+        recent = q("SELECT countIf(sealed_at > now64(9) - INTERVAL 30 SECOND), count() FROM krateo_audit_seal")
+        check(recent.split("\t")[0] == recent.split("\t")[-1] and recent.split("\t")[0] != "0", "CONTROL every seal's sealed_at is now", recent)
         out, a = verify_pod()
         check(out["rc"] != 0 and st(a) in ("head_detached", "checkpoint_mismatch"), "sealed_at bumped to now on every seal: still a tamper-class status, never ok", (out["rc"], st(a)))
         restore_all()
