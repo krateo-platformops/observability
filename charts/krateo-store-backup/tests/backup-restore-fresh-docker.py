@@ -681,6 +681,18 @@ try:
     rc, o = F.q("RESTORE " + ", ".join(f"TABLE platdb.{t}" for t in NAMES[:1] + NAMES[2:3]) + f" FROM {S('audit')} SETTINGS create_table='must-exist', allow_different_table_def=1, allow_non_empty_tables=1")
     rc, out, v = run_script(F, "verify")
     ok(rc != 0 and v["status"] == "tampered", "the recipe's restore run a second time on the platform doubles krateo_audit and the WORM rows, and verify.sh says tampered", (rc, v))
+
+    # ---- the audit verifier on a DAMAGED part of the WORM table (audit-export owns the verifier; this only watches it): does the real verify.sh
+    # stop with an error, or can it say "ok" for a part it could not read? Last, because it damages the old cluster's live table.
+    rc0, out0, v0 = run_script(old, "verify")
+    ok(rc0 == 0 and v0["status"] == "ok", "CONTROL the real verify.sh on the old cluster's WORM table before the damage: ok", (rc0, v0))
+    rcp, wpath = old.q("SELECT path FROM system.parts WHERE database = 'platdb' AND table = 'krateo_audit_worm' AND active ORDER BY rows DESC LIMIT 1")
+    fl = lab.sh("docker", "exec", "--user", "0", old.name, "sh", "-c", f"ls {wpath} | grep -E '^(data|Body)\\.bin$' | head -1").stdout.strip()
+    szw = int(lab.sh("docker", "exec", "--user", "0", old.name, "stat", "-c", "%s", wpath + fl).stdout)
+    lab.sh("docker", "exec", "--user", "0", old.name, "sh", "-c", f"printf '\\377\\377\\377' | dd of={wpath + fl} bs=1 seek={szw // 2} conv=notrunc 2>/dev/null")
+    rcv, outv, vv = run_script(old, "verify")
+    print(f"INFO  verify.sh on a damaged part ({fl}, {szw} bytes): exit {rcv}, status line {vv['status']!r}; last output: {' '.join(outv.split())[-300:]}", flush=True)
+    ok(rcv != 0 and vv["status"] in (None, "tampered"), "the real verify.sh on a damaged part of the WORM table: it exits non-zero and never says ok", (rcv, vv))
 finally:
     L.stop()
 
