@@ -318,7 +318,7 @@ signal.
   columns below), so a number changes in that file and nowhere else. The dashboard on a production cluster that was made through the API before this
   (`6af31a07…`) is separate: the provisioned one coexists with it, by name, until it is deleted.
 - **Confirming a dashboard change reached HyperDX** takes two checks, one per hop. First, the
-  `dashboard-watcher` sidecar of the HyperDX pod (kiwigrid/k8s-sidecar) logs `Writing /dashboards/...cmp-performance-slos.json`
+  `dashboard-watcher` sidecar of the HyperDX pod (quay.io/kiwigrid/k8s-sidecar) logs `Writing /dashboards/...cmp-performance-slos.json`
   on every change of the ConfigMap, so that line says the file HyperDX reads was rewritten. Second, HyperDX's own
   provisioner upserts the dashboard from that file, and upstream does not log the upsert. Confirm it through HyperDX's
   dashboards list: the chart's kind test (`tests/slo-dashboard-kind.py`) reads the session API `/api/dashboards` and checks

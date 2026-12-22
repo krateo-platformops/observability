@@ -83,7 +83,7 @@ def sh(*cmd, **kw):
 
 
 def render(*extra):
-    r = sh("helm", "template", "t", str(ROOT / "charts/krateo-observability"), "-n", "krateo-system", *extra)
+    r = sh("helm", "template", "t", str(ROOT / "charts/krateo-observability"), "-n", "krateo-system", "--set", "global.clickhouseDefaultUser.closed=false", *extra)
     if r.returncode != 0:
         print(r.stderr)
         raise SystemExit("helm template failed")
@@ -141,8 +141,7 @@ class Env:
         self.volumes = []
         sh("docker", "network", "create", NET)
         self.applied = {}
-        self.pws = {u: secrets.token_urlsafe(24) for u in chusers.USERS}
-        self.pws["default"] = secrets.token_urlsafe(24)
+        self.pws = {u: secrets.token_urlsafe(24) for u in [*chusers.USERS, *chusers.PLAIN, "default"]}
         self.n = 0
 
     def ch_server(self, name, alias, startup=None, euc=None, volume=None):
@@ -161,11 +160,7 @@ class Env:
             (d / "users.yaml").write_text(yaml.safe_dump(euc, sort_keys=True))
             fd = os.open(d / "env", os.O_WRONLY | os.O_CREAT, 0o600)
             with os.fdopen(fd, "w") as f:
-                for u, (var, *_r) in chusers.USERS.items():
-                    f.write(f"{var}={hashlib.sha256(self.pws[u].encode()).hexdigest()}\n")
-                f.write(f"{chusers.DEFAULT_PW[0]}={hashlib.sha256(self.pws['default'].encode()).hexdigest()}\n")
-                f.write(f"{chusers.DEFAULT_OPEN_VAR}={hashlib.sha256(b'').hexdigest()}\n")
-                f.write("CLICKHOUSE_SKIP_USER_SETUP=1\n")
+                f.write("\n".join(chusers.env_file_lines(self.pws)) + "\nCLICKHOUSE_SKIP_USER_SETUP=1\n")
             os.chmod(d / "users.yaml", 0o644)
             cmd += ["--env-file", str(d / "env"),
                     "-v", f"{d}/users.yaml:/etc/clickhouse-server/users.d/99-extra-users-config.yaml:ro"]
