@@ -1,12 +1,13 @@
-"""A small fake portal for tests/page-monitor-docker.py, and a fake OTLP/HTTP receiver.
+"""A small fake portal for tests/page-monitor-docker.py, a fake identity provider, and a fake OTLP/HTTP receiver.
 
-The portal serves a sign-in page (user, password, a submit button), pages that need a session, and the pages the monitor
-must cope with: content that arrives late, a page that never finishes loading, a page that answers 500, a page full of
-buttons and forms that must never be touched, and a session that expires in the middle of a round.
+The portal serves a sign-in page (a form, or a single-sign-on button that leads to an identity provider on another
+origin, with redirects as in OpenID Connect), pages that need a session, and the pages the monitor must cope with: content
+that arrives late, a page that never finishes loading, a page that answers 500, a page full of buttons and forms that must
+never be touched, and a session that expires in the middle of a round.
 
-It records every request. The page's own "telemetry" is a GET (fetch with keepalive) on pagehide, so that "every request
-that is not a GET, except the sign-in, is a violation" holds without exception: /__t/ready when the page showed its content,
-/__t/hide with ready=0|1 when it was left (ready=0 is an abandoned page).
+It records every request. The page's own telemetry is a POST to /__t/telemetry on pagehide, as the real portal's browser
+telemetry is, saying "complete" when the page had shown its content and "abandoned" when it was left before. The only
+requests the read-only monitor may make besides GETs are the sign-in's POSTs and that telemetry path.
 """
 import json
 import secrets
@@ -16,9 +17,12 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HEAD = """<!doctype html><html><head><meta charset="utf-8"><title>{title}</title><script>
-var P = location.pathname, isReady = 0;
-function markReady() {{ isReady = 1; fetch('/__t/ready?p=' + encodeURIComponent(P), {{keepalive: true}}); }}
-addEventListener('pagehide', function () {{ fetch('/__t/hide?p=' + encodeURIComponent(P) + '&ready=' + isReady, {{keepalive: true}}); }});
+var P = location.pathname, readyAt = 0;
+function markReady() {{ readyAt = Date.now(); }}
+addEventListener('pagehide', function () {{
+  fetch('/__t/telemetry', {{method: 'POST', keepalive: true, headers: {{'Content-Type': 'application/json'}},
+    body: JSON.stringify({{p: P, state: readyAt ? 'complete' : 'abandoned', readyAt: readyAt, hideAt: Date.now()}})}});
+}});
 </script></head>"""
 
 LOGIN = HEAD.format(title="Sign in") + """<body><h1>Sign in</h1>@MSG@
@@ -26,145 +30,36 @@ LOGIN = HEAD.format(title="Sign in") + """<body><h1>Sign in</h1>@MSG@
 <input name="u" autocomplete="username"><input name="p" type="password"><button type="submit">Sign in</button>
 </form></body></html>"""
 
+SSO_LOGIN = HEAD.format(title="Sign in") + """<body><h1>Sign in</h1>
+<a id="sso" href="/sso/start">Sign in with single sign-on</a></body></html>"""
+
 TRAPS = """<h2>Controls the monitor must never touch</h2>
 <button id="delete" onclick="fetch('/__trap/button', {method: 'POST'})">Delete everything</button>
 <form method="post" action="/__trap/save"><input name="x" value="1"><button type="submit">Save</button></form>
 <form method="post" action="/__trap/password"><input autocomplete="username" name="who"><input type="password" name="pw"><button type="submit">Change password</button></form>
 <a href="/__trap/link">a link</a>"""
 
+TELEMETRY = "/__t/telemetry"
+CODES = set()  # authorization codes the fake identity providers issued
 
-class Portal:
-    def __init__(self, user, password):
-        self.user, self.password = user, password
-        self.sessions = set()
+
+class _Server:
+    """A threaded HTTP server on a free port, with a request log."""
+
+    handler = None
+
+    def __init__(self):
         self.requests = []  # (time, method, path)
-        self.logins = []  # (time, ok)
-        self.ready = []  # (time, path)
-        self.hides = []  # (time, path, ready)
-        self.user_agents = set()
-        self.expire_on = None  # a path: the first request for it ends every session, once
         self.lock = threading.Lock()
         self.server = None
         self._stop = threading.Event()
 
     def start(self):
-        portal = self
-
-        class H(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def log_message(self, *a):
-                pass
-
-            def _send(self, code, body, ctype="text/html; charset=utf-8", headers=()):
-                data = body.encode()
-                self.send_response(code)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(data)))
-                for k, v in headers:
-                    self.send_header(k, v)
-                self.end_headers()
-                self.wfile.write(data)
-
-            def _redirect(self, to, headers=()):
-                self.send_response(302)
-                self.send_header("Location", to)
-                self.send_header("Content-Length", "0")
-                for k, v in headers:
-                    self.send_header(k, v)
-                self.end_headers()
-
-            def _sid(self):
-                for part in (self.headers.get("Cookie") or "").split(";"):
-                    k, _, v = part.strip().partition("=")
-                    if k == "sid":
-                        return v
-                return None
-
-            def _record(self):
-                with portal.lock:
-                    portal.requests.append((time.time(), self.command, self.path))
-                    portal.user_agents.add(self.headers.get("User-Agent", ""))
-
-            def do_GET(self):
-                self._record()
-                u = urllib.parse.urlsplit(self.path)
-                q = urllib.parse.parse_qs(u.query)
-                if u.path == "/login":
-                    return self._send(200, LOGIN.replace("@MSG@", ""))
-                if u.path == "/__t/ready":
-                    with portal.lock:
-                        portal.ready.append((time.time(), q.get("p", [""])[0]))
-                    return self._send(204, "")
-                if u.path == "/__t/hide":
-                    with portal.lock:
-                        portal.hides.append((time.time(), q.get("p", [""])[0], q.get("ready", ["0"])[0] == "1"))
-                    return self._send(204, "")
-                if u.path.startswith("/__"):
-                    return self._send(404, "no")
-                with portal.lock:
-                    if portal.expire_on and u.path == portal.expire_on:
-                        portal.sessions.clear()
-                        portal.expire_on = None
-                    ok = self._sid() in portal.sessions
-                if not ok:
-                    return self._redirect("/login?next=" + urllib.parse.quote(u.path))
-                self.page(u.path)
-
-            def page(self, path):
-                if path == "/p/never":
-                    # The head (with the telemetry script) arrives, the body never ends: the load event never fires.
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Transfer-Encoding", "chunked")
-                    self.end_headers()
-                    try:
-                        first = HEAD.format(title="never") + "<body><h1>Loading</h1><div class='busy'>busy</div>"
-                        self.wfile.write(f"{len(first.encode()):x}\r\n{first}\r\n".encode())
-                        self.wfile.flush()
-                        while not portal._stop.is_set():
-                            time.sleep(1)
-                            self.wfile.write(b"1\r\n \r\n")
-                            self.wfile.flush()
-                    except OSError:
-                        pass
-                    self.close_connection = True
-                    return
-                if path == "/p/err500":
-                    return self._send(500, HEAD.format(title="error") + "<body>Internal error</body></html>")
-                if path == "/p/late":
-                    body = (HEAD.format(title="late") + "<body><h1>Late</h1><div class='busy'>loading</div><div id='slot'></div>"
-                            "<script>setTimeout(function () { document.querySelector('.busy').remove();"
-                            " document.getElementById('slot').innerHTML = '<p id=content>data</p>'; markReady(); }, 4000);"
-                            "</script></body></html>")
-                    return self._send(200, body)
-                extra = TRAPS if path == "/p/trap" else ""
-                body = (HEAD.format(title=path) + f"<body><h1>{path}</h1><p id='content'>content</p>{extra}"
-                        "<script>markReady();</script></body></html>")
-                self._send(200, body)
-
-            def do_POST(self):
-                self._record()
-                n = int(self.headers.get("Content-Length") or 0)
-                form = urllib.parse.parse_qs(self.rfile.read(n).decode())
-                if self.path == "/login":
-                    ok = form.get("u", [""])[0] == portal.user and form.get("p", [""])[0] == portal.password
-                    with portal.lock:
-                        portal.logins.append((time.time(), ok))
-                        sid = secrets.token_hex(8)
-                        if ok:
-                            portal.sessions.add(sid)
-                    if ok:
-                        return self._redirect("/", [("Set-Cookie", f"sid={sid}; Path=/; HttpOnly")])
-                    return self._send(200, LOGIN.replace("@MSG@", "<p class='error'>Wrong user name or password</p>"))
-                self._send(405, "no")
-
-            do_PUT = do_DELETE = do_PATCH = do_POST
-
-        self.server = ThreadingHTTPServer(("0.0.0.0", 0), H)
+        self.server = ThreadingHTTPServer(("0.0.0.0", 0), self.make_handler())
         self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        return self.server.server_address[1]
+        self.port = self.server.server_address[1]
+        return self.port
 
     def stop(self):
         self._stop.set()
@@ -172,11 +67,245 @@ class Portal:
             self.server.shutdown()
             self.server.server_close()
 
+
+def _mk(owner):
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def send_page(self, code, body, ctype="text/html; charset=utf-8", headers=()):
+            data = body.encode()
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            for k, v in headers:
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def redirect(self, to, headers=()):
+            self.send_response(302)
+            self.send_header("Location", to)
+            self.send_header("Content-Length", "0")
+            for k, v in headers:
+                self.send_header(k, v)
+            self.end_headers()
+
+        def cookie(self, name):
+            for part in (self.headers.get("Cookie") or "").split(";"):
+                k, _, v = part.strip().partition("=")
+                if k == name:
+                    return v
+            return None
+
+        def form(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n).decode()
+            return raw, urllib.parse.parse_qs(raw)
+
+        def record(self):
+            with owner.lock:
+                owner.requests.append((time.time(), self.command, self.path))
+                if hasattr(owner, "user_agents"):
+                    owner.user_agents.add(self.headers.get("User-Agent", ""))
+
+        def do_GET(self):
+            self.record()
+            owner.get(self, urllib.parse.urlsplit(self.path))
+
+        def do_POST(self):
+            self.record()
+            owner.post(self, urllib.parse.urlsplit(self.path))
+
+        do_PUT = do_DELETE = do_PATCH = do_POST
+
+    return H
+
+
+class Portal(_Server):
+    def __init__(self, user, password):
+        super().__init__()
+        self.user, self.password = user, password
+        self.sessions = set()
+        self.logins = []  # (time, ok): the portal's own form
+        self.callbacks = []  # (time, ok): single-sign-on returns
+        self.telemetry = []  # (time, path, state, readyAt, hideAt)
+        self.user_agents = set()
+        self.expire_on = None  # a path: the first request for it ends every session, once
+        self.sso_target = None  # a base URL: the sign-in page is a button that leads there
+
+    def make_handler(self):
+        return _mk(self)
+
     def violations(self):
-        """Requests the read-only monitor must never make: anything but a GET, except the sign-in; and any trap path."""
+        """Requests the read-only monitor must never make: a POST that is not the portal's sign-in or the telemetry, any other
+        method, and any trap path."""
         with self.lock:
             return [(m, p) for _, m, p in self.requests
-                    if (m != "GET" and not (m == "POST" and p == "/login")) or p.startswith("/__trap")]
+                    if (m != "GET" and not (m == "POST" and p in ("/login", TELEMETRY))) or p.startswith("/__trap")]
+
+    # -- routes --
+
+    def get(self, h, u):
+        q = urllib.parse.parse_qs(u.query)
+        if u.path == "/login":
+            return h.send_page(200, SSO_LOGIN if self.sso_target else LOGIN.replace("@MSG@", ""))
+        if u.path == "/sso/start" and self.sso_target:
+            cb = f"http://{h.headers.get('Host')}/sso/callback"
+            return h.redirect(f"{self.sso_target}/authorize?" + urllib.parse.urlencode({"redirect_uri": cb, "state": secrets.token_hex(4)}))
+        if u.path == "/sso/callback":
+            ok = q.get("code", [""])[0] in CODES
+            with self.lock:
+                self.callbacks.append((time.time(), ok))
+                sid = secrets.token_hex(8)
+                if ok:
+                    self.sessions.add(sid)
+            if ok:
+                return h.redirect("/", [("Set-Cookie", f"sid={sid}; Path=/; HttpOnly")])
+            return h.redirect("/login")
+        if u.path.startswith("/__"):
+            return h.send_page(404, "no")
+        with self.lock:
+            if self.expire_on and u.path == self.expire_on:
+                self.sessions.clear()
+                self.expire_on = None
+            ok = h.cookie("sid") in self.sessions
+        if not ok:
+            return h.redirect("/login?next=" + urllib.parse.quote(u.path))
+        self.page(h, u.path)
+
+    def page(self, h, path):
+        if path == "/p/never":
+            # The head (with the telemetry script) arrives, the body never ends: the load event never fires.
+            h.send_response(200)
+            h.send_header("Content-Type", "text/html; charset=utf-8")
+            h.send_header("Transfer-Encoding", "chunked")
+            h.end_headers()
+            try:
+                first = HEAD.format(title="never") + "<body><h1>Loading</h1><div class='busy'>busy</div>"
+                h.wfile.write(f"{len(first.encode()):x}\r\n{first}\r\n".encode())
+                h.wfile.flush()
+                while not self._stop.is_set():
+                    time.sleep(1)
+                    h.wfile.write(b"1\r\n \r\n")
+                    h.wfile.flush()
+            except OSError:
+                pass
+            h.close_connection = True
+            return
+        if path == "/p/err500":
+            return h.send_page(500, HEAD.format(title="error") + "<body>Internal error</body></html>")
+        if path == "/p/late":
+            body = (HEAD.format(title="late") + "<body><h1>Late</h1><div class='busy'>loading</div><div id='slot'></div>"
+                    "<script>setTimeout(function () { document.querySelector('.busy').remove();"
+                    " document.getElementById('slot').innerHTML = '<p id=content>data</p>'; markReady(); }, 4000);"
+                    "</script></body></html>")
+            return h.send_page(200, body)
+        extra = TRAPS if path == "/p/trap" else ""
+        body = (HEAD.format(title=path) + f"<body><h1>{path}</h1><p id='content'>content</p>{extra}"
+                "<script>markReady();</script></body></html>")
+        h.send_page(200, body)
+
+    def post(self, h, u):
+        raw, form = h.form()
+        if u.path == TELEMETRY:
+            try:
+                t = json.loads(raw)
+                with self.lock:
+                    self.telemetry.append((time.time(), t["p"], t["state"], t.get("readyAt", 0), t.get("hideAt", 0)))
+            except (ValueError, KeyError):
+                pass
+            return h.send_page(204, "")
+        if u.path == "/login" and not self.sso_target:
+            ok = form.get("u", [""])[0] == self.user and form.get("p", [""])[0] == self.password
+            with self.lock:
+                self.logins.append((time.time(), ok))
+                sid = secrets.token_hex(8)
+                if ok:
+                    self.sessions.add(sid)
+            if ok:
+                return h.redirect("/", [("Set-Cookie", f"sid={sid}; Path=/; HttpOnly")])
+            return h.send_page(200, LOGIN.replace("@MSG@", "<p class='error'>Wrong user name or password</p>"))
+        h.send_page(405, "no")
+
+
+class Idp(_Server):
+    """A fake identity provider: the form, in one step or two, and the way back with a code. `accept=False` is a look-alike at
+    another address: it shows the same form and refuses everyone, and records what was typed into it."""
+
+    def __init__(self, user, password, two_step=False, terms=False, accept=True):
+        super().__init__()
+        self.user, self.password = user, password
+        self.two_step, self.terms, self.accept = two_step, terms, accept
+        self.sessions = set()
+        self.posts = []  # (time, path, raw body): everything typed into its forms
+        self.cookie_name = "idp_" + secrets.token_hex(3)
+
+    def make_handler(self):
+        return _mk(self)
+
+    def url(self, host="host.docker.internal"):
+        return f"http://{host}:{self.port}"
+
+    def form_page(self, ru, state, step):
+        hidden = (f"<input type='hidden' name='ru' value='{urllib.parse.quote(ru, safe='')}'>"
+                  f"<input type='hidden' name='state' value='{state}'>")
+        if step == "password":
+            return (f"<!doctype html><html><body><h1>Password</h1><form method='post' action='/idp/password'>{hidden}"
+                    "<input type='hidden' name='u' value='@U@'><input name='p' type='password'><button type='submit'>Next</button></form></body></html>")
+        if self.two_step:
+            return (f"<!doctype html><html><body><h1>Who are you</h1><form method='post' action='/idp/user'>{hidden}"
+                    "<input name='u' autocomplete='username'><button type='submit'>Next</button></form></body></html>")
+        return (f"<!doctype html><html><body><h1>Sign in</h1><form method='post' action='/idp/login'>{hidden}"
+                "<input name='u' autocomplete='username'><input name='p' type='password'><button type='submit'>Sign in</button></form></body></html>")
+
+    def back(self, h, ru, state):
+        code = secrets.token_hex(8)
+        CODES.add(code)
+        h.redirect(f"{ru}?" + urllib.parse.urlencode({"code": code, "state": state}))
+
+    def get(self, h, u):
+        q = urllib.parse.parse_qs(u.query)
+        if u.path == "/authorize":
+            ru, state = q.get("redirect_uri", [""])[0], q.get("state", [""])[0]
+            if self.accept and h.cookie(self.cookie_name) in self.sessions:
+                return self.back(h, ru, state)  # the provider still knows the person: no form
+            return h.send_page(200, self.form_page(ru, state, "user"))
+        if u.path == "/idp/terms":
+            return h.send_page(200, "<!doctype html><html><body><h1>New terms</h1><p>Please read them.</p></body></html>")
+        h.send_page(404, "no")
+
+    def post(self, h, u):
+        raw, form = h.form()
+        with self.lock:
+            self.posts.append((time.time(), u.path, raw))
+        ru = urllib.parse.unquote(form.get("ru", [""])[0])
+        state = form.get("state", [""])[0]
+        user = form.get("u", [""])[0]
+        if u.path == "/idp/user":
+            if self.accept and user == self.user:
+                return h.send_page(200, self.form_page(ru, state, "password").replace("@U@", user))
+            return h.send_page(200, self.form_page(ru, state, "user"))
+        if u.path in ("/idp/login", "/idp/password"):
+            if self.accept and user == self.user and form.get("p", [""])[0] == self.password:
+                if self.terms:  # a required step comes first: the provider has no session for the person yet
+                    return h.redirect("/idp/terms")
+                sid = secrets.token_hex(8)
+                with self.lock:
+                    self.sessions.add(sid)
+                hdr = [("Set-Cookie", f"{self.cookie_name}={sid}; Path=/; HttpOnly")]
+                code = secrets.token_hex(8)
+                CODES.add(code)
+                return h.redirect(f"{ru}?" + urllib.parse.urlencode({"code": code, "state": state}), hdr)
+            return h.send_page(200, self.form_page(ru, state, "user"))
+        h.send_page(405, "no")
+
+    def typed(self, needle):
+        """True when `needle` was submitted to any of its forms."""
+        with self.lock:
+            return any(needle in urllib.parse.unquote_plus(raw) for _, _, raw in self.posts)
 
 
 class OtlpSink:

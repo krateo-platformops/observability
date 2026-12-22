@@ -98,8 +98,23 @@
       "properties": {
         "path": {
           "type": "string",
-          "description": "The path of the portal's sign-in page, where the portal sends a browser that has no session. The monitor signs in only there.",
+          "description": "How the monitor recognises that the portal wants a sign-in: the browser is on this path of the portal. It signs in only then.",
           "pattern": "^/[^\\s?#]*$"
+        },
+        "startSelector": {
+          "type": "string",
+          "description": "CSS selector of the button on the portal's sign-in page that leads to an identity provider (single sign-on). It is the second and last thing the monitor ever clicks (the first is the form's own button). Empty = the form is on the portal itself."
+        },
+        "formOrigin": {
+          "type": "string",
+          "pattern": "^(https?://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?|\\[[0-9A-Fa-f:.]+\\])(:[0-9]{1,5})?)?$",
+          "description": "The ONLY origin (scheme://host[:port], no path) at which the user name and the password may be typed; empty = the portal's own origin. The browser's URL is compared with it, exactly (scheme, host and port), directly before EACH of the two fields is typed; anything else is not typed and the result is unexpected_origin."
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 600,
+          "description": "Seconds for the whole sign-in: the portal's page, the provider's form (in one step or in two) and the way back."
         },
         "existingSecret": {
           "type": "object",
@@ -225,6 +240,13 @@
             "type": "string"
           },
           "description": "When set, the OTLP endpoint's port is allowed only to these CIDRs."
+        },
+        "formOriginCidrs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "When set and signIn.formOrigin is on another port than the portal, that port is allowed only to these CIDRs."
         }
       }
     },

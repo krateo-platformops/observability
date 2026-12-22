@@ -17,6 +17,15 @@ Scenarios (python3 tests/page-monitor-docker.py <repo-root> <scenario>):
   expiry    the session ends in the middle of a round: exactly ONE new sign-in, every page ready.
   password  a wrong password: the sign-in waits, tries again, stops after the last wait and tries nothing more while the
             Secret is unchanged; when the Secret is corrected the next round signs in.
+  sso       the sign-in goes from the portal's page (a button) to an identity provider on ANOTHER origin, whose form takes the
+            user name on one page and the password on the next, and back, with redirects as in OpenID Connect; the password is
+            typed only there. When the portal's session ends while the provider still knows the person, the button is enough:
+            no form, no typing.
+  attention an extra page after the sign-in (terms) is not filled in: the result is sign_in_needs_attention with the page's
+            path and nothing of its content, and it counts as a failed sign-in (the waiting times apply).
+  origin    the portal's button leads to a look-alike at a THIRD address that shows the same form: nothing is typed there
+            (unexpected_origin). A mutant of the script without the origin comparison must type the password there, which
+            proves the test can see it.
 
 Needs docker, helm and PyYAML. Exit 0 = every check passed.
 """
@@ -32,7 +41,7 @@ import time
 import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from page_monitor_portal import OtlpSink, Portal  # noqa: E402
+from page_monitor_portal import Idp, OtlpSink, Portal  # noqa: E402
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
 SCENARIO = sys.argv[2] if len(sys.argv) > 2 else "rounds"
@@ -66,7 +75,7 @@ def render(values):
 class Pod:
     """The two containers of the rendered pod."""
 
-    def __init__(self, docs, secret_dir, patch_config=None):
+    def __init__(self, docs, secret_dir, patch_config=None, patch_script=None, name=TAG):
         deploy = next(d for d in docs if d["kind"] == "Deployment")
         cm = next(d for d in docs if d["kind"] == "ConfigMap")
         cs = {c["name"]: c for c in deploy["spec"]["template"]["spec"]["containers"]}
@@ -79,12 +88,15 @@ class Pod:
         cfg = json.loads(cm["data"]["config.json"])
         if patch_config:
             patch_config(cfg)
-        (scripts / "monitor.py").write_text(cm["data"]["monitor.py"])
+        script = cm["data"]["monitor.py"]
+        if patch_script:
+            script = patch_script(script)
+        (scripts / "monitor.py").write_text(script)
         (scripts / "config.json").write_text(json.dumps(cfg))
         for p in scripts.iterdir():
             p.chmod(0o644)
         scripts.chmod(0o755)
-        self.browser, self.monitor = f"{TAG}-browser", f"{TAG}-monitor"
+        self.browser, self.monitor = f"{name}-browser", f"{name}-monitor"
         env = []
         for e in cs["browser"]["env"]:
             env += ["-e", f"{e['name']}={e['value']}"]
@@ -161,23 +173,27 @@ def pages_of(round_id, pod):
     return {p["path"]: p for p in pod.events("krateo.page.monitor.page") if p["round"] == round_id}
 
 
+def secret_dir(user, password):
+    d = pathlib.Path(tempfile.mkdtemp(prefix="pm-secret-"))
+    (d / "username").write_text(user)
+    (d / "password").write_text(password)
+    for p in d.iterdir():
+        p.chmod(0o644)
+    d.chmod(0o755)
+    return d
+
+
 def scenario_rounds():
     password = "pw-" + secrets.token_hex(12)
     portal, sink = Portal(USER, password), OtlpSink()
     port, oport = portal.start(), sink.start()
-    secret = pathlib.Path(tempfile.mkdtemp(prefix="pm-secret-"))
-    (secret / "username").write_text(USER)
-    (secret / "password").write_text(password)
-    for p in secret.iterdir():
-        p.chmod(0o644)
-    secret.chmod(0o755)
     vals = base_values(port, oport)
     vals["pages"] = [{"path": p} for p in ("/p/fast", "/p/late", "/p/never", "/p/err500", "/p/trap")]
-    pod = Pod(render(vals), secret)
+    pod = Pod(render(vals), secret_dir(USER, password))
     try:
         if not wait_for(lambda: len(pod.events("krateo.page.monitor.round")) >= 2, 420, "two rounds"):
             return pod
-        time.sleep(4)  # the last page of the last round is left after the end wait: let its beacon arrive
+        time.sleep(4)  # the last page of the last round is left after the end wait: let its telemetry arrive
         r1, r2 = pod.events("krateo.page.monitor.round")[:2]
         for r in (r1, r2):
             pg = pages_of(r["round"], pod)
@@ -193,31 +209,30 @@ def scenario_rounds():
                   str(pg.get("/p/never")))
         logins = [ok for _, ok in portal.logins]
         check("ONE sign-in for two rounds", logins == [True], str(logins))
-        check("no request but the sign-in's is anything but a GET, and no trap was touched", portal.violations() == [],
-              str(portal.violations()[:5]))
-        pages = [p for p in ("/p/fast", "/p/late", "/p/trap")]
-        for p in pages:
-            h = [x for x in portal.hides if x[1] == p]
-            check(f"{p}: left {len(h)} times, never before it was ready", len(h) >= 2 and all(x[2] for x in h), str(h))
-        late_ready = [t for t, p in portal.ready if p == "/p/late"]
-        late_hide = [t for t, p, _ in portal.hides if p == "/p/late"]
-        stay_ok = bool(late_ready) and all(any(2.8 <= h - r <= 9 for h in late_hide) for r in late_ready)
-        check("a page is left after it stayed (the stay is kept)", stay_ok, f"{late_ready} {late_hide}")
-        never = [x for x in portal.hides if x[1] == "/p/never"]
-        check("control: the portal's beacon does see a page left unfinished as abandoned", bool(never) and not any(x[2] for x in never),
-              str(never))
-        # the last page of a round is left only after the end wait
-        trap_hide = [t for t, p, _ in portal.hides if p == "/p/trap"]
-        trap_ready = [t for t, p in portal.ready if p == "/p/trap"]
-        check("the last page waits out endWaitSeconds before it is left",
-              bool(trap_ready) and all(any(5.0 <= h - r <= 14 for h in trap_hide) for r in trap_ready), f"{trap_ready} {trap_hide}")
-        # OTLP
+        check("no request but the sign-in's and the telemetry's is anything but a GET, and no trap was touched",
+              portal.violations() == [], str(portal.violations()[:5]))
+        # The portal's own browser telemetry, as a POST: every page the monitor counted as ready says "complete".
+        for p in ("/p/fast", "/p/late", "/p/trap"):
+            t = [x for x in portal.telemetry if x[1] == p]
+            check(f"{p}: telemetry arrived for both rounds and says complete, never abandoned", len(t) >= 2 and all(x[2] == "complete" for x in t),
+                  str([(x[1], x[2]) for x in t]))
+        check("control: a page left unfinished says abandoned (the telemetry can tell)",
+              any(x[1] == "/p/never" for x in portal.telemetry) and all(x[2] == "abandoned" for x in portal.telemetry if x[1] == "/p/never"),
+              str([(x[1], x[2]) for x in portal.telemetry if x[1] == "/p/never"]))
+        late = [x for x in portal.telemetry if x[1] == "/p/late"]
+        check("a page is left after it was ready AND stayed (stay 1 s)", bool(late) and all(900 <= x[4] - x[3] <= 5000 for x in late),
+              str([x[4] - x[3] for x in late]))
+        fast = [x for x in portal.telemetry if x[1] == "/p/fast"]
+        check("a page that was ready at once is left only after the quiet period and the stay (2 s + 1 s)",
+              bool(fast) and all(2500 <= x[4] - x[3] <= 8000 for x in fast), str([x[4] - x[3] for x in fast]))
+        trap = [x for x in portal.telemetry if x[1] == "/p/trap"]
+        check("the last page of a round waits out endWaitSeconds before it is left (quiet 2 + stay 1 + end wait 3)",
+              bool(trap) and all(5000 <= x[4] - x[3] <= 14000 for x in trap), str([x[4] - x[3] for x in trap]))
         recs = sink.records()
         check("the result is exported as OTLP logs (page and round lines)",
               sum(r["event"] == "krateo.page.monitor.round" for r in recs) >= 2
               and any(r["event"] == "krateo.page.monitor.page" for r in recs), str(len(recs)))
         check("the OTLP request is a POST to /v1/logs", all(p == "/v1/logs" for p, _ in sink.bodies), str({p for p, _ in sink.bodies}))
-        # the password
         blobs = pod.blobs()
         blobs["otlp bodies"] = "\n".join(b for _, b in sink.bodies)
         check("control: the scan finds a planted password", leaks([password], {"planted": f"x {password} y"}) == ["planted"])
@@ -234,16 +249,10 @@ def scenario_expiry():
     password = "pw-" + secrets.token_hex(12)
     portal, sink = Portal(USER, password), OtlpSink()
     port, oport = portal.start(), sink.start()
-    secret = pathlib.Path(tempfile.mkdtemp(prefix="pm-secret-"))
-    (secret / "username").write_text(USER)
-    (secret / "password").write_text(password)
-    for p in secret.iterdir():
-        p.chmod(0o644)
-    secret.chmod(0o755)
     vals = base_values(port, oport)
     vals["pages"] = [{"path": p} for p in ("/p/a", "/p/b", "/p/c")]
     portal.expire_on = "/p/b"
-    pod = Pod(render(vals), secret)
+    pod = Pod(render(vals), secret_dir(USER, password))
     try:
         if not wait_for(lambda: len(pod.events("krateo.page.monitor.round")) >= 2, 360, "two rounds"):
             return pod
@@ -267,38 +276,32 @@ def scenario_password():
     wrong = "wrong-" + secrets.token_hex(12)
     portal, sink = Portal(USER, good), OtlpSink()
     port, oport = portal.start(), sink.start()
-    secret = pathlib.Path(tempfile.mkdtemp(prefix="pm-secret-"))
-    (secret / "username").write_text(USER)
-    (secret / "password").write_text(wrong)
-    for p in secret.iterdir():
-        p.chmod(0o644)
-    secret.chmod(0o755)
+    secret = secret_dir(USER, wrong)
     vals = base_values(port, oport)
     vals["pages"] = [{"path": "/p/a"}]
     vals["ready"]["timeoutSeconds"] = 5
-    vals["signIn"]["backoffMinutes"] = [0.05, 0.05, 0.05]
+    vals["signIn"]["backoffMinutes"] = [0.05, 0.05]
 
     def patch(cfg):  # only the pace: the chart's own guard (at least 60) is a render test
         cfg["intervalSeconds"] = 10
 
     pod = Pod(render(vals), secret, patch)
     try:
-        if not wait_for(lambda: len(pod.events("krateo.page.monitor.round")) >= 7, 420, "seven rounds"):
+        if not wait_for(lambda: len(pod.events("krateo.page.monitor.round")) >= 6, 420, "six rounds"):
             return pod
         attempts = [ok for _, ok in portal.logins]
-        check("a wrong password is tried a limited number of times (three waits, then one last try)", attempts == [False] * 4, str(attempts))
-        sig = [(s["result"], s.get("attempts")) for s in pod.events("krateo.page.monitor.signin")]
-        check("the sign-in events: three refusals with a wait, then stopped",
-              sig[:4] == [("failed", 1), ("failed", 2), ("failed", 3), ("stopped", 4)], str(sig))
+        check("a wrong password is tried three times (two waits, then one last try)", attempts == [False] * 3, str(attempts))
+        sig = [(x["result"], x.get("attempts")) for x in pod.events("krateo.page.monitor.signin")]
+        check("the sign-in events: two refusals with a wait, then stopped", sig[:3] == [("failed", 1), ("failed", 2), ("stopped", 3)], str(sig))
         last = pod.events("krateo.page.monitor.round")[-1]
         check("the round says the sign-in stopped", last["signIn"] == "stopped" and last["ready"] == 0, str(last))
-        check("nothing but GETs, and no sign-in after it stopped", portal.violations() == [], str(portal.violations()[:5]))
+        check("nothing but GETs", portal.violations() == [], str(portal.violations()[:5]))
         n = len(portal.logins)
         (secret / "password").write_text(good)
         if not wait_for(lambda: any(r["ready"] == 1 for r in pod.events("krateo.page.monitor.round")), 120, "a ready round after the Secret changed"):
             return pod
         attempts = [ok for _, ok in portal.logins]
-        check("when the Secret changes the next round signs in, once", attempts == [False] * 4 + [True] and len(attempts) == n + 1, str(attempts))
+        check("when the Secret changes the next round signs in, once", attempts == [False] * 3 + [True] and len(attempts) == n + 1, str(attempts))
         blobs = pod.blobs()
         blobs["otlp bodies"] = "\n".join(b for _, b in sink.bodies)
         check("neither password is anywhere", leaks([good, wrong], blobs) == [], str(leaks([good, wrong], blobs)))
@@ -308,8 +311,123 @@ def scenario_password():
     return pod
 
 
+def sso_values(port, oport, idp, pages):
+    vals = base_values(port, oport)
+    vals["pages"] = [{"path": p} for p in pages]
+    vals["signIn"].update({"startSelector": "#sso", "formOrigin": idp.url()})
+    return vals
+
+
+def scenario_sso():
+    password = "pw-" + secrets.token_hex(12)
+    portal, sink, idp = Portal(USER, password), OtlpSink(), Idp(USER, password, two_step=True)
+    port, oport, _ = portal.start(), sink.start(), idp.start()
+    portal.sso_target = idp.url()
+    portal.expire_on = "/p/b"
+    pod = Pod(render(sso_values(port, oport, idp, ["/p/a", "/p/b", "/p/c"])), secret_dir(USER, password))
+    try:
+        if not wait_for(lambda: len(pod.events("krateo.page.monitor.round")) >= 2, 420, "two rounds"):
+            return pod
+        for r in pod.events("krateo.page.monitor.round")[:2]:
+            pg = pages_of(r["round"], pod)
+            check(f"round {r['round']}: every page ready", {p: pg[p]["result"] for p in pg} == {"/p/a": "ready", "/p/b": "ready", "/p/c": "ready"},
+                  str(pg))
+        posts = [path for _, path, _ in idp.posts]
+        check("the provider's form took the user name, then the password, ONCE", posts == ["/idp/user", "/idp/password"], str(posts))
+        check("the portal's session ended while the provider still knew the person: the button was enough (two returns, one form)",
+              [ok for _, ok in portal.callbacks] == [True, True], str(portal.callbacks))
+        check("nothing was typed at the portal", portal.logins == [] and portal.violations() == [], str(portal.violations()[:5]))
+        blobs = pod.blobs()
+        blobs["otlp bodies"] = "\n".join(b for _, b in sink.bodies)
+        check("the password is nowhere", leaks([password], blobs) == [], str(leaks([password], blobs)))
+    finally:
+        portal.stop()
+        sink.stop()
+        idp.stop()
+    return pod
+
+
+def scenario_attention():
+    password = "pw-" + secrets.token_hex(12)
+    portal, sink, idp = Portal(USER, password), OtlpSink(), Idp(USER, password, two_step=True, terms=True)
+    port, oport, _ = portal.start(), sink.start(), idp.start()
+    portal.sso_target = idp.url()
+    vals = sso_values(port, oport, idp, ["/p/a"])
+    vals["ready"]["timeoutSeconds"] = 5
+    vals["signIn"]["backoffMinutes"] = [0.05, 0.05]
+
+    def patch(cfg):
+        cfg["intervalSeconds"] = 10
+
+    pod = Pod(render(vals), secret_dir(USER, password), patch)
+    try:
+        if not wait_for(lambda: len(pod.events("krateo.page.monitor.round")) >= 6, 420, "six rounds"):
+            return pod
+        sig = pod.events("krateo.page.monitor.signin")
+        check("an extra page after the sign-in is reported with its path, and counts as a failed sign-in with a wait",
+              bool(sig) and sig[0]["result"] == "sign_in_needs_attention" and sig[0]["path"] == "/idp/terms" and sig[0]["attempts"] == 1
+              and sig[0]["waitMinutes"] == 0.05, str(sig[:1]))
+        first = [p for p in pod.events("krateo.page.monitor.page")][0]
+        check("the page's result is sign_in_needs_attention", first["result"] == "sign_in_needs_attention", str(first))
+        check("three attempts, then stopped until the Secret changes", [x["result"] for x in sig[:3]] ==
+              ["sign_in_needs_attention", "sign_in_needs_attention", "stopped"], str([x["result"] for x in sig]))
+        check("the form was filled in three times and no more (two posts each)", len(idp.posts) == 6, str(idp.posts and [p for _, p, _ in idp.posts]))
+        log = pod.logs(pod.monitor)
+        check("nothing of the extra page's content is in the log", "Please read" not in log and "New terms" not in log)
+    finally:
+        portal.stop()
+        sink.stop()
+        idp.stop()
+    return pod
+
+
+def scenario_origin():
+    password = "pw-" + secrets.token_hex(12)
+
+    def run(label, patch_script):
+        portal, sink = Portal(USER, password), OtlpSink()
+        real, third = Idp(USER, password), Idp(USER, password, accept=False)
+        port, oport, _, _ = portal.start(), sink.start(), real.start(), third.start()
+        portal.sso_target = third.url()  # the button leads to a look-alike at a third address
+        vals = sso_values(port, oport, real, ["/p/a"])  # the form origin is the REAL provider
+        vals["signIn"]["timeoutSeconds"] = 20
+        pod = Pod(render(vals), secret_dir(USER, password), patch_script=patch_script, name=f"{TAG}-{label}")
+        try:
+            wait_for(lambda: len(pod.events("krateo.page.monitor.round")) >= 1, 240, f"a round ({label})")
+            time.sleep(2)
+            return pod, portal, third, pod.events("krateo.page.monitor.page"), pod.events("krateo.page.monitor.signin")
+        finally:
+            portal.stop()
+            sink.stop()
+            real.stop()
+            third.stop()
+
+    pod, portal, third, pages, sig = run("real", None)
+    check("the look-alike's form is not filled in: the page's result is unexpected_origin", bool(pages) and pages[0]["result"] == "unexpected_origin", str(pages[:1]))
+    check("nothing at all was typed at the third address (neither the user name nor the password)", third.posts == [] and not third.typed(password) and not third.typed(USER),
+          str(third.posts))
+    check("the refused sign-in counts as failed (a wait)", bool(sig) and sig[0]["result"] == "unexpected_origin", str(sig[:1]))
+    pod.dump() if fails else None
+    pod.remove()
+
+    def mutant(script):
+        # Both places that compare the browser's origin before anything is typed: the loop's guard and the check directly before
+        # each field. With either alone the other still refuses; with neither, the password goes to the look-alike.
+        for old in ("if self.origin_of(cur) != self.form_origin:  # FORM-ORIGIN-COMPARISON",
+                    'if where == "other":  # ORIGIN-GUARD-IN-LOOP'):
+            assert old in script, "the origin comparison is not where the test looks for it"
+            script = script.replace(old, "if False:  # MUTANT: no comparison")
+        return script
+
+    mpod, mportal, mthird, mpages, _ = run("mutant", mutant)
+    check("the mutant WITHOUT the comparisons types the password into the look-alike (the test can see it)", mthird.typed(password), str(mthird.posts))
+    mpod.remove()
+    return None
+
+
 def main():
-    pod = {"rounds": scenario_rounds, "expiry": scenario_expiry, "password": scenario_password}[SCENARIO]()
+    pod = {"rounds": scenario_rounds, "expiry": scenario_expiry, "password": scenario_password, "sso": scenario_sso,
+           "attention": scenario_attention, "origin": scenario_origin}[SCENARIO]()
     if fails and pod:
         pod.dump()
     if pod:

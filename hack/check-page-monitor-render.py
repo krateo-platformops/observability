@@ -78,6 +78,9 @@ refused("a path with a space", {"pages": [{"path": "/a b"}]}, "must begin with a
 refused("a page that is not an object", {"pages": ["/"]}, "must be an object")
 refused("no sign-in Secret", {"signIn": {"existingSecret": {"name": ""}}}, "signIn.existingSecret.name is required")
 refused("an interval below 60", {"intervalSeconds": 30}, "intervalSeconds")
+refused("a formOrigin with a path", {"signIn": {"formOrigin": "https://idp.example.com/realm"}}, "formOrigin")
+refused("a formOrigin that is not http(s)", {"signIn": {"formOrigin": "idp.example.com"}}, "formOrigin")
+refused("a sign-in timeout below 10", {"signIn": {"timeoutSeconds": 3}}, "timeoutSeconds")
 refused("an empty backoff", {"signIn": {"backoffMinutes": []}}, "backoff")
 refused("an OTLP endpoint that is not a URL", {"otlp": {"endpoint": "collector:4318"}}, "otlp.endpoint")
 refused("a ready timeout above the limit", {"ready": {"timeoutSeconds": 500}}, "timeoutSeconds")
@@ -136,9 +139,13 @@ if rc == 0:
           and cfg["pages"] == [{"path": "/"}, {"path": "/dashboard?tab=1", "stay": 5}], str(cfg["pages"]))
     check("the sign-in selectors default to general ones", cfg["signIn"]["selectors"] == {
         "user": 'input[autocomplete="username"]', "password": 'input[type="password"]', "button": '[type="submit"]'})
-    check("defaults: interval 600, end wait 10, stay 2, ready 2 s quiet and 20 s limit, backoff 5/15/60",
+    check("defaults: interval 600, end wait 10, stay 2, ready 2 s quiet and 20 s limit, backoff 5/15 (three attempts)",
           (cfg["intervalSeconds"], cfg["endWaitSeconds"], cfg["staySeconds"], cfg["ready"]["quietSeconds"], cfg["ready"]["timeoutSeconds"],
-           cfg["signIn"]["backoffMinutes"]) == (600, 10, 2, 2, 20, [5, 15, 60]))
+           cfg["signIn"]["backoffMinutes"]) == (600, 10, 2, 2, 20, [5, 15]))
+    check("the form origin defaults to the portal's own, with no start button",
+          cfg["signIn"]["formOrigin"] == "https://portal.example.com" and cfg["signIn"]["startSelector"] == "")
+    check("the browser may burst to 2 CPUs, the script to 200m", cs["browser"]["resources"]["limits"]["cpu"] == "2"
+          and cs["monitor"]["resources"]["limits"]["cpu"] == "200m")
     check("the configuration holds file paths and no credential", cfg["signIn"]["userFile"] == "/secrets/signin/username"
           and cfg["signIn"]["passwordFile"] == "/secrets/signin/password")
     check("no Alert by default", not kind(docs, "Alert"))
@@ -156,6 +163,14 @@ np = kind(docs, "NetworkPolicy")[0]["spec"]["egress"] if rc == 0 else []
 check("the portal's own port, narrowed by portalCidrs; the OTLP endpoint's port when set",
       rc == 0 and len(np) == 3 and np[1]["ports"] == [{"protocol": "TCP", "port": 8080}]
       and np[1]["to"] == [{"ipBlock": {"cidr": "203.0.113.0/24"}}] and np[2]["ports"] == [{"protocol": "TCP", "port": 4318}], str(np))
+rc, docs, _ = helm({"signIn": {"formOrigin": "https://idp.example.com:8443", "startSelector": "#sso"},
+                    "networkPolicy": {"formOriginCidrs": ["198.51.100.0/24"]}})
+np = kind(docs, "NetworkPolicy")[0]["spec"]["egress"] if rc == 0 else []
+cfg2 = json.loads(kind(docs, "ConfigMap")[0]["data"]["config.json"]) if rc == 0 else {}
+check("a form origin on another port: its port too, narrowed by formOriginCidrs; the origin and the start button reach the script",
+      rc == 0 and len(np) == 3 and np[2]["ports"] == [{"protocol": "TCP", "port": 8443}]
+      and np[2]["to"] == [{"ipBlock": {"cidr": "198.51.100.0/24"}}]
+      and cfg2["signIn"]["formOrigin"] == "https://idp.example.com:8443" and cfg2["signIn"]["startSelector"] == "#sso", str(np))
 rc, docs, _ = helm({"portalUrl": "http://portal.example.com"})
 np = kind(docs, "NetworkPolicy")[0]["spec"]["egress"] if rc == 0 else []
 check("http without a port is port 80", rc == 0 and np[1]["ports"] == [{"protocol": "TCP", "port": 80}], str(np))

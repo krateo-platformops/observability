@@ -66,19 +66,35 @@ Only full loads of the configured pages are measured. The monitor does not click
 ## Signing in
 
 Only through the portal's **own sign-in page**: when the portal sends the browser to `signIn.path` (default `/login`) the
-monitor fills the fields and presses the button, with `signIn.selectors` (defaults: `input[autocomplete="username"]`,
-`input[type="password"]`, `[type="submit"]`; set them for a portal whose form differs), and loads the page again. It signs in
-again only when the session ended; if the browser is sent to the sign-in page right after a sign-in, the page is a
-`signed_out` result and nothing more is tried in that visit.
+monitor signs in, with `signIn.selectors` (defaults: `input[autocomplete="username"]`, `input[type="password"]`,
+`[type="submit"]`; set them for a form that differs), and loads the page again. It signs in again only when the session ended;
+if the browser is sent to the sign-in page right after a sign-in, the page is a `signed_out` result and nothing more is tried
+in that visit.
+
+**The form may be on an identity provider on another origin.** Set `signIn.startSelector` to the button on the portal's
+sign-in page that leads to the provider (single sign-on): it is the second and last thing this program ever clicks (the
+first is the form's own button). The form may take the user name on one page and the password on the next; both are handled.
+When the portal's session has ended but the provider still knows the person, the button alone brings the browser back and
+nothing is typed. Without `startSelector` the form is on the portal itself.
+
+**Where it may type.** `signIn.formOrigin` (default: the portal's own origin) is the ONLY origin at which the user name and the
+password may be typed. The browser's URL is compared with it, scheme, host and port exactly, **directly before each of the
+two fields** is typed; anything else is not typed and the result is `unexpected_origin` (a look-alike form at another address
+gets nothing). During a sign-in the browser may be on the portal and on that origin and nowhere else; afterwards only on the
+portal. The test serves the same form from a third address, and runs a mutant of the script without the comparisons, which
+must type the password there, to prove it can see the difference.
+
+**An extra page after the sign-in** (terms, a new password, a second factor) is never filled in: the result is
+`sign_in_needs_attention` with that page's path and nothing of its content, and it counts as a failed sign-in.
 
 The user name and the password come from the Secret, **mounted as files** and read at each sign-in. They are never in an
 environment variable, an argument, a log line or an error text; the test searches the container logs, every process's command
 line and environment, `docker inspect` and the OTLP output for the password.
 
-**After a failed sign-in** it waits `signIn.backoffMinutes` (default 5, 15, 60 minutes) before the next try, one wait after
-each failure; after the last wait it makes one final try, and when that fails too it **stops trying until the Secret changes**
-(the result says `signIn: stopped`). Otherwise the account would be locked and the audit trail would fill with refusals.
-While it waits or is stopped, a round opens no page and reports every page as `signed_out`.
+**After a failed sign-in** it waits `signIn.backoffMinutes` (default 5 and 15 minutes) before the next try, one wait after each
+failure; after the last wait it makes one final try (three attempts in all), and when that fails too it **stops trying until
+the Secret changes** (the result says `signIn: stopped`). Otherwise the account would be locked and the audit trail would fill
+with refusals. While it waits or is stopped, a round opens no page and reports every page as `signed_out`.
 
 ## Read only
 
@@ -95,8 +111,9 @@ One JSON line per page, per round and per sign-in event, on the `monitor` contai
 {"event":"krateo.page.monitor.round","time":"...","round":"1766400000-a1b2c3","pages":2,"ready":2,"failed":0,"durationMs":19800,"signIn":"ok"}
 ```
 
-`result` is `ready`, `timeout`, `error` (with `detail`: a status such as `http_500`, `other_origin` or a driver error code) or
-`signed_out`. `durationMs` runs from the start of the load that counted to the moment the page was ready, quiet period
+`result` is `ready`, `timeout`, `error` (with `detail`: a status such as `http_500`, `other_origin` or a driver error code),
+`signed_out`, `unexpected_origin` or `sign_in_needs_attention` (the last two only for a refused sign-in; its own line carries
+the path). `durationMs` runs from the start of the load that counted to the moment the page was ready, quiet period
 included; it is this monitor's own figure, not the portal's span. Container logs are not collected everywhere, so the same
 lines can also be exported as **OTLP logs over HTTP**: set `otlp.endpoint` (for example `http://collector:4318`; `/v1/logs`
 is added) and `otlp.serviceName`.
@@ -116,16 +133,19 @@ container logs or the OTLP export in the log store.
   pod does not have. This is acceptable here because the browser only opens the configured portal's pages, as a read only
   user, never a link it is given; and the pod has **no service account token** (`automountServiceAccountToken: false`, no
   role) and no ingress, so a compromised browser reaches nothing of the cluster's API.
-* **NetworkPolicy** (default on): egress to DNS, to the **portal's port**, and when `otlp.endpoint` is set to its port;
-  nothing else, and no ingress. A NetworkPolicy cannot follow a host name, so the rule is **by port, to any address**; name
-  the portal's addresses in `networkPolicy.portalCidrs` (and the collector's in `otlpCidrs`) to narrow it.
+* **NetworkPolicy** (default on): egress to DNS, to the **portal's port**, to the form origin's port when it differs, and when
+  `otlp.endpoint` is set to its port; nothing else, and no ingress. A NetworkPolicy cannot follow a host name, so the rule is
+  **by port, to any address**; name the addresses in `networkPolicy.portalCidrs`, `formOriginCidrs` and `otlpCidrs` to narrow it.
 * The user agent carries `KrateoPageMonitor/<chart version>` where the browser allows it (best effort), and the account is a
   declared monitoring user: tell the portal's operator.
 
 ## Resources
 
-Requests add up to **0.4 CPU and about 1 GiB** (browser 300m and 832Mi, script 100m and 192Mi); limits are 1 CPU and 1536Mi,
-200m and 256Mi (`resources.browser`, `resources.monitor`). A slower CPU makes the measured times longer.
+Requests add up to **0.4 CPU and about 1 GiB** (browser 300m and 832Mi, script 100m and 192Mi). Limits are 2 CPUs and 1536Mi
+for the browser and 200m and 256Mi for the script (`resources.browser`, `resources.monitor`): a throttled Chromium makes the
+portal look slow, and the response time is the purpose. The script does **not** report CPU throttling per page: it would need
+the browser container's `cpu.stat`, and a container sees only its own cgroup, not its sibling's. Watch the browser container's
+`container_cpu_cfs_throttled_*` metrics from the node instead.
 
 ## Values
 
@@ -136,4 +156,5 @@ See `values.yaml`, which is commented, and `values.schema.json` (closed, every k
 `hack/check-page-monitor-render.py` (what is refused, what the pod looks like) and `tests/page-monitor-docker.py` (the
 rendered pod's two containers, the real image, against a fake portal: a sign-in form, content that arrives late, a page that
 never finishes, a page that answers 500, a session that ends in the middle of a round, a wrong password, buttons and forms as
-traps, and a search for the password) run in `.github/workflows/check-browser-resource.yaml`.
+traps, an identity provider on another origin with a two-step form, an extra page after the sign-in, a look-alike form at a
+third address, and a search for the password) run in `.github/workflows/check-browser-resource.yaml`.

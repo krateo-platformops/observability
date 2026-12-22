@@ -36,7 +36,17 @@ ready:
 
 # Signing in, only on the portal's sign-in page (the path the portal sends the browser to when it has no session).
 signIn:
+  # How the script recognises that the portal wants a sign-in: the browser is on this path of the portal.
   path: /login
+  # Optional: the button on the portal's sign-in page that leads to an identity provider (single sign-on). It is the
+  # second and last thing this program ever clicks (the first is the form's own button). Empty = the form is on the portal.
+  startSelector: ""
+  # The ONLY origin (scheme://host[:port]) at which the user name and the password may be typed; empty = the portal's own.
+  # The browser's URL is compared with it, exactly, directly before EACH of the two fields is typed; anything else is not
+  # typed (result unexpected_origin). During a sign-in the browser may be on the portal and on this origin, nowhere else.
+  formOrigin: ""
+  # Seconds for the whole sign-in (the portal's page, the provider's form in one or two steps, and back).
+  timeoutSeconds: 60
   # The Secret that holds the monitoring user's name and password; it is mounted as files and read at each sign-in.
   # REQUIRED: name. The keys are the keys of that Secret.
   existingSecret:
@@ -49,8 +59,9 @@ signIn:
     password: 'input[type="password"]'
     button: '[type="submit"]'
   # After a failed sign-in: wait this many minutes before the next try. After the last wait one final try is made, and when
-  # that fails too no sign-in is tried again until the Secret changes, so that the account is not locked.
-  backoffMinutes: [5, 15, 60]
+  # that fails too no sign-in is tried again until the Secret changes, so that the account is not locked. Two waits make
+  # three attempts in all.
+  backoffMinutes: [5, 15]
 
 # The result as OTLP logs over HTTP, besides the JSON lines on stdout. Empty = off. Example: http://collector.example:4318
 otlp:
@@ -66,11 +77,12 @@ alerting:
 
 # Egress of the pod: DNS, the portal's port and, when otlp.endpoint is set, its port, nothing else, and no ingress. The
 # portal is named by its address, which a NetworkPolicy cannot follow: the rule is by PORT. Name its addresses in
-# portalCidrs (and the collector's in otlpCidrs) to narrow it.
+# portalCidrs (the identity provider's in formOriginCidrs, the collector's in otlpCidrs) to narrow it.
 networkPolicy:
   enabled: true
   dnsPeers: []
   portalCidrs: []
+  formOriginCidrs: []
   otlpCidrs: []
 
 # The browser image, by tag and digest. Both containers run it.
@@ -81,11 +93,12 @@ image:
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 
-# Requests add up to 0.4 CPU and 1 GiB.
+# Requests add up to 0.4 CPU and 1 GiB; the browser may burst to 2 CPUs.
 resources:
   browser:
     requests: {cpu: 300m, memory: 832Mi}
-    limits: {cpu: "1", memory: 1536Mi}
+    # A throttled browser makes the portal look slow, and the response time is the purpose: its limit is 2 CPUs.
+    limits: {cpu: "2", memory: 1536Mi}
   monitor:
     requests: {cpu: 100m, memory: 192Mi}
     limits: {cpu: 200m, memory: 256Mi}

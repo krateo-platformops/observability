@@ -9,8 +9,11 @@ standard library only. What it does, in order:
     waits until the page is ready, stays `staySeconds` more, then opens the next one; at the end of the
     round it waits `endWaitSeconds` so the browser can send its own telemetry, then opens a blank page;
   * signs in only on the portal's own sign-in page, when the portal sends the browser there, with the user
-    name and password read from files (a Secret) at the moment of each sign-in;
-  * is READ ONLY: the only element it ever clicks is the sign-in button, and it submits no other form;
+    name and password read from files (a Secret) at the moment of each sign-in; the form may be on an
+    identity provider on another origin (signIn.formOrigin), reached by one click on signIn.startSelector, and
+    the user name and the password are typed ONLY at that origin (compared directly before each field);
+  * is READ ONLY: the only elements it ever clicks are the sign-in start button and the form's button, and it
+    submits no other form;
   * writes its own result as one JSON line per page, per round and per sign-in event to stdout, and
     optionally the same lines as OTLP logs over HTTP.
 
@@ -101,6 +104,14 @@ def nap(beat, seconds):
         if left <= 0:
             return
         time.sleep(min(1.0, left))
+
+
+class SignInRefused(Exception):
+    """The sign-in was not carried on: nothing was typed (unexpected_origin) or the page asks for more."""
+
+    def __init__(self, code, detail=""):
+        self.code, self.detail = code, detail
+        super().__init__(code)
 
 
 class WDError(Exception):
@@ -211,6 +222,9 @@ class Monitor:
         u = urllib.parse.urlsplit(cfg["portalUrl"])
         self.origin = (u.scheme, u.hostname, u.port or (443 if u.scheme == "https" else 80))
         self.base = f"{u.scheme}://{u.netloc}"
+        # The ONLY origin at which the user name and the password may be typed (default: the portal's own).
+        f = urllib.parse.urlsplit(cfg["signIn"]["formOrigin"] or cfg["portalUrl"])
+        self.form_origin = (f.scheme, f.hostname, f.port or (443 if f.scheme == "https" else 80))
         # sign-in state
         self.failures = 0
         self.next_try = 0.0
@@ -250,16 +264,27 @@ class Monitor:
 
     # ---- where the browser is --------------------------------------------------------------------------
 
-    def where(self, url):
+    def origin_of(self, url):
         u = urllib.parse.urlsplit(url)
-        if (u.scheme, u.hostname, u.port or (443 if u.scheme == "https" else 80)) != self.origin:
-            return "other"
-        sp = self.cfg["signIn"]["path"]
-        if u.path == sp or u.path.rstrip("/") == sp.rstrip("/"):
-            return "sign-in"
-        return "portal"
+        return (u.scheme, u.hostname, u.port or (443 if u.scheme == "https" else 80))
 
-    # ---- sign-in ---------------------------------------------------------------------------------------
+    def where(self, url):
+        """portal | sign-in (the portal's sign-in page) | form (the form origin, when it is not the portal) | other."""
+        o = self.origin_of(url)
+        if o == self.origin:
+            u = urllib.parse.urlsplit(url)
+            sp = self.cfg["signIn"]["path"]
+            return "sign-in" if (u.path == sp or u.path.rstrip("/") == sp.rstrip("/")) else "portal"
+        if o == self.form_origin:
+            return "form"
+        return "other"
+
+    def require_form_origin(self):
+        """The most important rule: the user name and the password are typed at the form origin and nowhere else.
+        Called directly before EACH of the two fields is typed, on the URL the browser has at that moment."""
+        cur = self.drv.current_url()
+        if self.origin_of(cur) != self.form_origin:  # FORM-ORIGIN-COMPARISON
+            raise SignInRefused("unexpected_origin", "")
 
     def read_creds(self):
         si = self.cfg["signIn"]
@@ -293,64 +318,123 @@ class Monitor:
             return False  # the Secret changed: a fresh start
         return self.stopped or time.monotonic() < self.next_try
 
+    def leave(self):
+        """Nowhere: after a refused sign-in the browser is not left on a provider's page."""
+        try:
+            if self.drv.sid:
+                self.drv.navigate("about:blank")
+        except WDError:
+            pass
+
     def ensure_signed_in(self):
+        """None when signed in; otherwise the page's result: signed_out, unexpected_origin or sign_in_needs_attention."""
         creds = self.read_creds()
         if creds is None:
             self.emit("krateo.page.monitor.signin", result="no_credentials")
-            return False
+            return "signed_out"
         h = self.cred_hash(*creds)
         if self.failures and h != self.failed_hash:
             self.failures, self.stopped, self.next_try = 0, False, 0.0
             self.emit("krateo.page.monitor.signin", result="secret_changed")
         if self.stopped or time.monotonic() < self.next_try:
-            return False
-        ok = False
+            return "signed_out"
         try:
-            ok = self.do_sign_in(*creds)
+            code, detail = self.do_sign_in(*creds)
+        except SignInRefused as e:
+            code, detail = e.code, e.detail
         except WDError as e:
             if e.code in SESSION_LOST:
                 raise
-            self.emit("krateo.page.monitor.signin", result="failed", reason=e.code)
-        if ok:
+            code, detail = "failed", e.code
+        if code == "ok":
             self.failures, self.stopped = 0, False
             self.emit("krateo.page.monitor.signin", result="ok")
-            return True
+            return None
+        self.leave()
         self.failures += 1
         self.failed_hash = h
+        extra = {"path": detail} if code == "sign_in_needs_attention" else ({"reason": detail} if detail else {})
         waits = self.cfg["signIn"]["backoffMinutes"]
         if self.failures > len(waits):
             self.stopped = True
-            self.emit("krateo.page.monitor.signin", result="stopped", attempts=self.failures,
+            self.emit("krateo.page.monitor.signin", result="stopped", attempts=self.failures, last=code, **extra,
                       message="no further sign-in is tried until the Secret changes")
         else:
             w = waits[self.failures - 1]
             self.next_try = time.monotonic() + w * 60
-            self.emit("krateo.page.monitor.signin", result="failed", attempts=self.failures, waitMinutes=w)
-        return False
+            self.emit("krateo.page.monitor.signin", result=code if code != "failed" else "failed", attempts=self.failures,
+                      waitMinutes=w, **extra)
+        return code if code in ("unexpected_origin", "sign_in_needs_attention") else "signed_out"
+
+    def stable_on_portal(self):
+        """The browser is back on the portal (not its sign-in page): wait until the page settled, so a callback that
+        sets the session has finished before the wanted page is opened."""
+        last = None
+        for _ in range(40):
+            nap(self.beat, 0.5)
+            cur = self.drv.current_url()
+            if self.where(cur) != "portal":
+                return False
+            done = self.drv.execute("return document.readyState;") == "complete"
+            if done and cur == last:
+                return True
+            last = cur
+        return True
 
     def do_sign_in(self, user, pw):
-        sel = self.cfg["signIn"]["selectors"]
-        ids = []
-        for key in ("user", "password", "button"):
-            found = self.drv.elements(sel[key])
-            if not found:
-                self.emit("krateo.page.monitor.signin", result="failed", reason=f"{key}_field_not_found")
-                return False
-            ids.append(found[0])
-        self.drv.clear(ids[0])
-        self.drv.keys(ids[0], user)
-        self.drv.clear(ids[1])
-        self.drv.keys(ids[1], pw)
-        self.drv.click(ids[2])
-        deadline = time.monotonic() + self.cfg["ready"]["timeoutSeconds"]
+        """Signs in through the portal's sign-in page. Returns (code, detail): ok, failed, unexpected_origin or
+        sign_in_needs_attention. The portal's page may lead (signIn.startSelector, the second and last thing this program
+        ever clicks) to an identity provider on the form origin and back; its form may take the user name on one page and
+        the password on the next. During the sign-in the browser is on the portal or on the form origin, nowhere else."""
+        si = self.cfg["signIn"]
+        sel = si["selectors"]
+        d = self.drv
+        deadline = time.monotonic() + si["timeoutSeconds"]
+        clicked_start = typed_user = typed_pw = submitted = False
+        bare = 0
         while time.monotonic() < deadline:
             nap(self.beat, 0.5)
-            where = self.where(self.drv.current_url())
-            if where != "sign-in":
-                return where == "portal"
-        return False
-
-    # ---- one page --------------------------------------------------------------------------------------
+            where = self.where(d.current_url())
+            if where == "other":  # ORIGIN-GUARD-IN-LOOP
+                raise SignInRefused("unexpected_origin", "")
+            if where == "portal":
+                return ("ok", None) if self.stable_on_portal() else ("failed", "left_the_portal")
+            has_u = bool(d.elements(sel["user"]))
+            has_p = bool(d.elements(sel["password"]))
+            if where == "sign-in" and si["startSelector"] and not clicked_start and not (has_u or has_p):
+                start = d.elements(si["startSelector"])
+                if start:
+                    d.click(start[0])
+                    clicked_start = True
+                    continue
+            if has_u or has_p:
+                bare = 0
+                if typed_pw or (typed_user and has_u and not has_p):
+                    return "failed", "rejected"
+                if has_u and not typed_user:
+                    self.require_form_origin()
+                    d.clear(d.elements(sel["user"])[0])
+                    d.keys(d.elements(sel["user"])[0], user)
+                    typed_user = True
+                if has_p:
+                    self.require_form_origin()
+                    d.clear(d.elements(sel["password"])[0])
+                    d.keys(d.elements(sel["password"])[0], pw)
+                    typed_pw = True
+                button = d.elements(sel["button"])
+                if not button:
+                    return "failed", "button_not_found"
+                d.click(button[0])
+                submitted = True
+                continue
+            # no field on this page
+            if submitted and d.execute("return document.readyState;") == "complete":
+                bare += 1
+                if bare >= 3:
+                    # An extra page after the sign-in (terms, a new password, a second factor) is never filled in: its
+                    # path is reported, nothing of its content.
+                    return "sign_in_needs_attention", urllib.parse.urlsplit(d.current_url()).path
+        return "failed", "timeout"
 
     def load(self, url, t0_holder):
         t0_holder[0] = time.monotonic()
@@ -375,13 +459,14 @@ class Monitor:
         signed_in_here = False
         while True:
             where = self.where(self.drv.current_url())
-            if where == "other":
+            if where in ("other", "form"):
                 return "error", ms(), "other_origin"
             if where == "sign-in" and page["path"].split("?")[0].rstrip("/") != cfg["signIn"]["path"].rstrip("/"):
                 if signed_in_here:
                     return "signed_out", ms(), "sign-in page again after a sign-in"
-                if not self.ensure_signed_in():
-                    return "signed_out", ms(), self.signin_state()
+                refused = self.ensure_signed_in()
+                if refused:
+                    return refused, ms(), self.signin_state()
                 signed_in_here = True
                 res, detail = self.load(url, t0)
                 if res:

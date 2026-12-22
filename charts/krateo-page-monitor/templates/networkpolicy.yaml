@@ -36,6 +36,16 @@ spec:
       {{- end }}
       ports:
         - {protocol: TCP, port: {{ include "krateo-page-monitor.port" .Values.portalUrl }}}
+    {{- if and .Values.signIn.formOrigin (ne (include "krateo-page-monitor.port" .Values.signIn.formOrigin) (include "krateo-page-monitor.port" .Values.portalUrl)) }}
+    - {{- with .Values.networkPolicy.formOriginCidrs }}
+      to:
+        {{- range . }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+      {{- end }}
+      ports:
+        - {protocol: TCP, port: {{ include "krateo-page-monitor.port" .Values.signIn.formOrigin }}}
+    {{- end }}
     {{- if .Values.otlp.endpoint }}
     - {{- with .Values.networkPolicy.otlpCidrs }}
       to:

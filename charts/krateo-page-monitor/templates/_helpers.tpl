@@ -80,6 +80,13 @@ conditional and no nested `required` (a custom resource built from it is sparse)
 {{- range $k := list "user" "password" "button" -}}
 {{- if not (index $s.selectors $k) -}}{{ fail (printf "%s: signIn.selectors.%s must not be empty" $p $k) }}{{- end -}}
 {{- end -}}
+{{- $form := $s.formOrigin | default "" -}}
+{{- if and $form (not (regexMatch `^https?://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?$` (toString $form))) -}}
+{{- fail (printf "%s: signIn.formOrigin %q must be scheme://host[:port], with no path" $p $form) -}}
+{{- end -}}
+{{- if lt (int $s.timeoutSeconds) 10 -}}
+{{- fail (printf "%s: signIn.timeoutSeconds must be at least 10" $p) -}}
+{{- end -}}
 {{- if not $s.backoffMinutes -}}
 {{- fail (printf "%s: signIn.backoffMinutes needs at least one wait: a monitor that retries a refused sign-in at once locks the account" $p) -}}
 {{- end -}}
@@ -106,7 +113,7 @@ conditional and no nested `required` (a custom resource built from it is sparse)
   "endWaitSeconds" (int $v.endWaitSeconds)
   "staySeconds" (int $v.staySeconds)
   "ready" (dict "busySelector" ($v.ready.busySelector | default "") "readySelector" ($v.ready.readySelector | default "") "quietSeconds" (int $v.ready.quietSeconds) "timeoutSeconds" (int $v.ready.timeoutSeconds))
-  "signIn" (dict "path" $s.path "selectors" (dict "user" $s.selectors.user "password" $s.selectors.password "button" $s.selectors.button) "backoffMinutes" $s.backoffMinutes "userFile" "/secrets/signin/username" "passwordFile" "/secrets/signin/password")
+  "signIn" (dict "path" $s.path "startSelector" ($s.startSelector | default "") "formOrigin" ($form | default $v.portalUrl) "timeoutSeconds" (int $s.timeoutSeconds) "selectors" (dict "user" $s.selectors.user "password" $s.selectors.password "button" $s.selectors.button) "backoffMinutes" $s.backoffMinutes "userFile" "/secrets/signin/username" "passwordFile" "/secrets/signin/password")
   "otlp" (dict "endpoint" ($v.otlp.endpoint | default "") "serviceName" $v.otlp.serviceName)
   "webdriverUrl" "http://127.0.0.1:4444"
   "heartbeatFile" "/run/monitor/heartbeat"
