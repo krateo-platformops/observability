@@ -14,6 +14,10 @@ ClickHouse (the version the chart family pins):
   3. ClickHouse has table krateo_audit, which only this chart's clickhouse/audit exporter creates:
      the audit card of a child needs it;
   4. no pod of the Deployment was refused.
+  6. (otel-collector-deployment 0.3.33) the Krateo build's own collector, the one image the docker login test cannot feed (it has only the
+     receivers k8sobjects and k8s_cluster), installed beside it with the same generated Secret: it writes rows read by the k8s_cluster receiver
+     into otel_metrics_gauge, and after the Secret's password is changed (a password ClickHouse does not hold) its pod rolls by the fingerprint and
+     the new pod's log holds ClickHouse's refusal of its login. The wrong-password control of the login test, here on a real cluster.
   5. (0.1.57) the pod template carries checksum/clickhouse-credentials, the fingerprint of the Secret's password: a second
      reconcile with the same Secret changes nothing, a changed password changes it and rolls the Deployment.
 CONTROL, so a pass is not a namespace that enforces nothing: the chart installed with its defaults
@@ -41,6 +45,23 @@ from vendored import require as require_vendored
 
 CHART = "charts/otel-collector-daemonset"
 CHILD_VALUES = "tests/fixtures/collector-child-values.yaml"
+DEPL_CHART, DEPL = "charts/otel-collector-deployment", "depl"
+# A stand-in CRD: the deployment collector's k8sobjects/definitions receiver pulls compositiondefinitions, which a kind cluster has not.
+DEPL_CRD = """apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: compositiondefinitions.core.krateo.io}
+spec:
+  group: core.krateo.io
+  names: {kind: CompositionDefinition, listKind: CompositionDefinitionList, plural: compositiondefinitions, singular: compositiondefinition}
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema: {openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}}
+"""
+# Rows only the k8s_cluster receiver writes (the child collector has no such receiver), so a row counted is the deployment collector's.
+K8S_CLUSTER_ROWS = "SELECT count() FROM default.otel_metrics_gauge WHERE ScopeName LIKE '%k8sclusterreceiver%'"
 NS, REL, CTRL, CLUSTER = "krateo-system", "child", "control", "child-" + uuid.uuid4().hex[:6]
 CH = os.environ.get("CLICKHOUSE_IMAGE", "clickhouse/clickhouse-server:26.10.3.7")
 IMG = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0"
@@ -115,6 +136,14 @@ def ch(q):
     return kc("exec", "deploy/ch", "--", "sh", "-c", 'clickhouse-client -u otel_writer --password="$CLICKHOUSE_PASSWORD" -q "$1"', "x", q).strip()
 
 
+def k8s_rows():
+    """Rows of the k8s_cluster receiver; 0 while the table does not exist yet (the exporter makes it at its start)."""
+    try:
+        return int(ch(K8S_CLUSTER_ROWS))
+    except SystemExit:
+        return 0
+
+
 def collector_pods():
     items = json.loads(kc("get", "pods", "-l", f"app.kubernetes.io/instance={REL}", "-o", "json"))["items"]
     return [p for p in items if p["metadata"]["labels"].get("component") == "standalone-collector"]
@@ -126,13 +155,14 @@ def main():
     require_vendored(str(root / CHART))
     # Both of the chart's own pull-ables, then only one platform each into kind: `kind load
     # docker-image` imports every platform an index names, and fails on those never pulled.
-    for i in (IMG, CH):
+    dimg = re.search(r'image:\s*"?([^"\s]+)"?', sh("helm", "template", DEPL, str(root / DEPL_CHART), "-n", NS)).group(1)
+    for i in (IMG, CH, dimg):
         if subprocess.run(["docker", "image", "inspect", i], capture_output=True).returncode:
             sh("docker", "pull", "-q", i)
     try:
         node = os.environ.get("KIND_NODE_IMAGE")
         sh("kind", "create", "cluster", "--name", CLUSTER, "--kubeconfig", KC, "--wait", "120s", *(["--image", node] if node else []))
-        for n, i in enumerate((IMG, CH)):
+        for n, i in enumerate((IMG, CH, dimg)):
             tar = str(WORK / f"image-{n}.tar")
             plat = sh("docker", "image", "inspect", "-f", "{{.Os}}/{{.Architecture}}{{with .Variant}}/{{.}}{{end}}", i).strip()
             sh("docker", "save", "--platform", plat, "-o", tar, i)
@@ -189,6 +219,32 @@ def main():
         check(len(ds) == 1 and ds_ready == 0, f"CONTROL: the daemonset has no pod under baseline ({len(ds)} DaemonSet, {ds_ready} scheduled or ready)")
         check(bool(msg), f"CONTROL: the API server refuses it, naming the baseline standard and hostPath ({msg[:200] or 'no such event'})")
 
+        # 6. The deployment collector, with its own image, the same generated Secret and the real ClickHouse.
+        kc("apply", "-f", "-", input=DEPL_CRD)
+        before_rows = k8s_rows()
+        helm("install", DEPL, str(root / DEPL_CHART))
+        dname = kc("get", "deploy", "-l", f"app.kubernetes.io/instance={DEPL}", "-o", "name").strip()
+        try:
+            kc("rollout", "status", dname, "--timeout=240s")
+            dready = True
+        except SystemExit as e:
+            dready = False
+            print(str(e)[-800:])
+            print(kc("logs", "-l", f"app.kubernetes.io/instance={DEPL}", "--tail=80", check=False))
+        check(dready, f"{DEPL}: the deployment collector ({dimg}) is Ready under baseline")
+        rows = before_rows
+        for _ in range(60):
+            rows = k8s_rows()
+            if rows > before_rows:
+                break
+            time.sleep(3)
+        check(rows > before_rows, f"{DEPL}: its k8s_cluster receiver's rows are in otel_metrics_gauge with the generated login ({before_rows} -> {rows})")
+        time.sleep(40)
+        more = k8s_rows()
+        check(more > rows, f"{DEPL}: and they keep coming ({rows} -> {more})")
+        dlogs = kc("logs", "-l", f"app.kubernetes.io/instance={DEPL}", "--tail=400", check=False)
+        check("Authentication failed" not in dlogs and "code: 516" not in dlogs, f"{DEPL}: no authentication failure in its log with the right password")
+
         # 0.1.57: the pod template carries a fingerprint of the Secret behind the login, so a changed password rolls the pods. Last, because
         # the new password is one ClickHouse does not hold and the pod will not be well after it.
         dep = f"deploy/{REL}-opentelemetry-collector"
@@ -215,6 +271,27 @@ def main():
         fp2, gen2 = fingerprint()
         check(fp2 == expect(pw2) and fp2 != fp0 and gen2 > gen1, f"a changed password changes the fingerprint and rolls the Deployment ({fp0} -> {fp2}, generation {gen1} -> {gen2})")
         helm("upgrade", REL, str(root / CHART), "-f", str(root / CHILD_VALUES))
+        # The deployment collector under the same wrong password: its fingerprint moves, its pod rolls, ClickHouse refuses its login (516)
+        # and no row is written any more.
+        dfp = lambda: json.loads(kc("get", dname, "-o", "json"))["spec"]["template"]["metadata"]["annotations"].get("checksum/clickhouse-credentials")
+        dfp0 = dfp()
+        helm("upgrade", DEPL, str(root / DEPL_CHART))
+        dfp1 = dfp()
+        check(dfp1 == expect(pw2) and dfp0 == expect(pw), f"{DEPL}: its fingerprint follows the Secret ({dfp0} -> {dfp1})")
+        # The new pod is the one created last. With the wrong password it may crash at start (its exporters create their tables there), and the old
+        # pod stays until a new one is Ready, so the proof is the NEW pod's own log, current or previous container, not the row count.
+        refused_login, newest = "", ""
+        for _ in range(60):
+            pods = sorted(json.loads(kc("get", "pods", "-l", f"app.kubernetes.io/instance={DEPL}", "-o", "json"))["items"],
+                          key=lambda p: p["metadata"]["creationTimestamp"])
+            newest = pods[-1]["metadata"]["name"] if pods else ""
+            if newest:
+                refused_login = kc("logs", newest, check=False) + kc("logs", newest, "--previous", check=False)
+            if "Authentication failed" in refused_login or "code: 516" in refused_login:
+                break
+            time.sleep(4)
+        check(len(pods) >= 1 and dfp() == dfp1 and newest != "" and ("Authentication failed" in refused_login or "code: 516" in refused_login),
+              f"{DEPL}: the pod the new fingerprint rolled ({newest}) is refused by ClickHouse with the wrong password (authentication failure in its log)")
         fp3, gen3 = fingerprint()
         check(fp3 == fp2 and gen3 == gen2, f"and a reconcile after that changes nothing again ({fp3}, generation {gen3})")
     finally:
