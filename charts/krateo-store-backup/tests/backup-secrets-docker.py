@@ -14,6 +14,8 @@ scanned for the object-store secret key, the ClickHouse password, and the wrong 
   control for each sink a string is planted by the same route a leak would take, and the scan must find it. A scan that
           cannot find a planted string proves nothing.
 
+The lab's credentials here all start with "-" (a real password can), so every run above is also a run of the shipped scripts with such values.
+
 Run: python3 charts/krateo-store-backup/tests/backup-secrets-docker.py        Needs docker, helm, PyYAML. Exit 0 = all passed.
 """
 import pathlib
@@ -24,7 +26,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import lab  # noqa: E402
 
 ok = lab.Checks()
-L = lab.Lab(databases=["appdb"])
+L = lab.Lab(databases=["appdb"], dash=True)       # the store key and secret and the ClickHouse passwords START with "-": the shipped scripts must take them
 SET = {"name": "audit", "databases": ["appdb"], "schedule": "0 * * * *", "mode": "incremental", "retentionDays": 30}
 MARK = "PLANTED" + secrets.token_hex(8)
 

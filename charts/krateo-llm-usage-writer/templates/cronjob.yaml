@@ -9,6 +9,9 @@ metadata:
 spec:
   schedule: {{ .Values.schedule | quote }}
   concurrencyPolicy: {{ .Values.concurrencyPolicy }}
+  # Always rendered: a field a chart does not render keeps a value set by hand, so a CronJob someone suspended (a restore, say) would stay off after the
+  # composition resumes. With it, the next reconcile puts it back.
+  suspend: false
   successfulJobsHistoryLimit: {{ .Values.successfulJobsHistoryLimit }}
   failedJobsHistoryLimit: {{ .Values.failedJobsHistoryLimit }}
   jobTemplate:

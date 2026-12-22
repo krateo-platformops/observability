@@ -5,7 +5,7 @@ the chart's own backup runs, MinIO, and a ClickHouse server with an embedded Kee
 (the platform's `default`), with `showback` as its own Atomic database.
 
   0. the OLD cluster: audit tables (krateo_audit with a row TTL and partitions, seal, WORM with its materialized view, checkpoint) sealed by the
-     real seal.sh, showback with ITS REAL DDL (tests/fixtures/showback-ddl-0.13.3: refreshable views, materialized views, a price dictionary
+     real seal.sh, showback made by ITS REAL PROGRAM (image ghcr.io/krateo-platformops/showback, MIGRATE=true, no controllers: refreshable views, materialized views, a price dictionary
      with a password in its definition); both sets backed up (a full, then an incremental)
   1. into existing EMPTY tables: create_table 'must-exist' and 'if-not-exists', plain and Replicated target engines, a TTL that differs
   2. into tables that already hold rows: refused by default; allow_non_empty_tables adds; a second run doubles
@@ -16,7 +16,7 @@ the chart's own backup runs, MinIO, and a ClickHouse server with an embedded Kee
   6. SHOWBACK (README step 6): the database is dropped and restored whole, after a freshness check that refuses a database holding rows;
      the views do not fire on the restore, the refreshable views are scheduled, the backup's prices win, the dictionary is not in the
      backup (its definition holds a password), grants survive, showback's own start-up DDL then changes nothing
-ENTRY POINT for a "cluster deleted" test: restore_showback(srv, url) below is README step 6 as one function; showback_create(srv, dict_password) and
+ENTRY POINT for a "cluster deleted" test: restore_showback(srv, url) below is README step 6 as one function; showback_create(srv, version) (the real showback image creates the schema) and
 showback_seed(srv, ...) build the real database; platform(srv, ttl) builds the audit side. A server is `Srv()`, the stores' URLs come from `S(set)`.
 Run: python3 charts/krateo-store-backup/tests/backup-restore-fresh-docker.py        Needs docker, helm, PyYAML. Exit 0 = all passed.
 """
@@ -54,34 +54,92 @@ def audit_ddl(db, ttl_days, replicated=False):
 
 
 CHECKPOINT = "CREATE TABLE {db}.krateo_audit_checkpoint (checkpoint_seq UInt64, seal_seq UInt64, seal_hash String, created_at DateTime64(9)) ENGINE = MergeTree ORDER BY checkpoint_seq"
-FIXTURE = pathlib.Path(__file__).resolve().parent / "fixtures" / "showback-ddl-0.13.3"
-DICT_USER = "showback_dict"
+SHOWBACK_IMAGE = "ghcr.io/krateo-platformops/showback"
+PROBE_USER = "showback_probe"
 
 
-def showback_ddl(dict_user, dict_password):
-    """The real DDL files of showback, rendered the way its start-up does (database, raw retention, no zero-price tenants, the dictionary's login)."""
-    out = []
-    for f in sorted(FIXTURE.glob("*.sql")):
-        sql = "\n".join(l for l in f.read_text().splitlines() if not l.strip().startswith("--"))
-        sql = sql.replace("{{database}}", "showback").replace("{{raw_months}}", "13").replace("{{zero_price_tenants}}", "[]")
-        out.append(sql.replace("{{source_auth}}", f" USER '{dict_user}' PASSWORD '{dict_password}'").strip().rstrip(";"))
-    return out
+def showback_start(srv, version, wait=120, must=True, env=(), hold=None):
+    """The real showback program creates and migrates the schema: MIGRATE=true, no authentication, no controllers (no Kubernetes API), against srv; waits (with a limit) for
+    its log line "showback ready", then stops it. Returns True when it got ready; with must=False a program that does not start returns False (its log tail is printed)."""
+    name = f"{srv.name}-sb{uuid.uuid4().hex[:4]}"
+    lab.sh("docker", "run", "-d", "--name", name, "--network", L.net, "-e", f"CLICKHOUSE_ADDR={srv.name}:9000", "-e", "CLICKHOUSE_USERNAME=admin", "-e", f"CLICKHOUSE_PASSWORD={srv.pw}",
+           "-e", "MIGRATE=true", "-e", "AUTH_MODE=off", "-e", "CONTROLLERS_ENABLED=false",
+           *[x for kv in env for x in ("-e", kv)], f"{SHOWBACK_IMAGE}:{version}")
+    L.created.append(("container", name))
+    tail, ready = "", False
+    try:
+        for _ in range(wait):
+            r = lab.sh("docker", "logs", name, check=False)
+            tail = (r.stdout + r.stderr).replace(srv.pw, "[password]")
+            if "showback ready" in tail:
+                ready = True
+                if hold:
+                    hold()          # the program keeps running (the derive pass, say) until this returns
+                break
+            if lab.sh("docker", "inspect", "-f", "{{.State.Running}}", name, check=False).stdout.strip() != "true":
+                break
+            lab.time.sleep(1)
+    finally:
+        lab.sh("docker", "rm", "-f", "-v", name, check=False)
+    if not ready:
+        print(f"INFO  showback {version} did not get ready; log tail: {' '.join(tail.split())[-500:]}", flush=True)
+        if must:
+            raise RuntimeError(f"showback {version} did not log 'showback ready' within {wait} s")
+    return ready
 
 
-def showback_create(srv, dict_password, first=True):
-    """What showback does at every start: its dictionary's user (first time), the database, every table and view."""
-    if first:
-        srv.ok(f"CREATE USER {DICT_USER} IDENTIFIED WITH sha256_password BY '{dict_password}'")
-        srv.ok(f"GRANT SELECT ON showback.* TO {DICT_USER}")
-        srv.ok("CREATE DATABASE showback")
-    for st in showback_ddl(DICT_USER, dict_password):
-        srv.ok(st)
+def showback_derive(srv, version, quiet=8, limit=90):
+    """The real program with its derive pass on (every 2 s, no grace, 72 h back) until the number of derived rows has not changed for `quiet` seconds, or `limit`."""
+    def hold():
+        last, still, t0 = -1, 0, lab.time.time()
+        while lab.time.time() - t0 < limit:
+            n = int(srv.ok("SELECT count() FROM showback.usage_records FINAL WHERE source = 'ledger'"))
+            still = still + 2 if n == last else 0
+            if still >= quiet:
+                return
+            last = n
+            lab.time.sleep(2)
+    return showback_start(srv, version, env=("DERIVE_ENABLED=true", "DERIVE_INTERVAL=2s", "DERIVE_GRACE=0s", "DERIVE_LOOKBACK=72h"), hold=hold)
+
+
+def readme_sql(tag):
+    """A statement of the README, cut out between its BEGIN and END marker, so that text and test cannot drift apart."""
+    text = (ROOT / "charts/krateo-store-backup/README.md").read_text()
+    return text.split(f"-- BEGIN {tag}\n", 1)[1].split(f"-- END {tag}", 1)[0].strip()
+
+
+def seed_open_rows(srv, hour0):
+    """Two tenants with an OPEN row each, as a backup holds them: ta, whose external feed last saw it 47.5 h before the hour (so the outage starts there), and tb, with no feed
+    row at all (never billed). Feed 'external' is the watermark of every row of resource_revisions (derive.go), so no other kind of feed is seeded."""
+    def rev(tenant, comp, res):
+        return (f"INSERT INTO showback.resource_revisions (tenant, org, composition_id, resource_id, type, blueprint, blueprint_version, metric, attributes, quantity, unit, started_at, ended_at, ended_estimated, revision_start, source) "
+                f"VALUES ('{tenant}', 'o', '{comp}', '{res}', 'managed-resource', 'bp', '', 'cpu', map(), 1, 'core-h', toDateTime64('{hour0}', 3, 'UTC') - INTERVAL 60 HOUR, NULL, 0, toDateTime64('{hour0}', 3, 'UTC') - INTERVAL 60 HOUR, 'external')")
+    for t in ("ta", "tb"):
+        srv.ok(rev(t, "c1", "r-" + t))
+    for feed, tenant in (("external", "ta"),):
+        srv.ok("INSERT INTO showback.feed_state (feed, tenant, last_observed_at, last_window_end, status, detail, first_seen_at) VALUES "
+               f"('{feed}', '{tenant}', toDateTime64('{hour0}', 3, 'UTC') - INTERVAL 47 HOUR - INTERVAL 30 MINUTE, toDateTime64('{hour0}', 3, 'UTC') - INTERVAL 47 HOUR - INTERVAL 30 MINUTE, 'ok', '', toDateTime64('{hour0}', 3, 'UTC') - INTERVAL 60 HOUR)")
+
+
+def showback_create(srv, version="0.13.3"):
+    """A platform's showback as its own start makes it (the real program and image), plus a user whose grant names the database."""
+    showback_start(srv, version)
+    srv.ok(f"CREATE USER {PROBE_USER} IDENTIFIED WITH sha256_password BY 'x-{srv.name}'")
+    srv.ok(f"GRANT SELECT ON showback.* TO {PROBE_USER}")
+
+
+FINGERPRINT = ("SELECT toUInt8(position(create_table_query, 'dictGet') > 0) FROM system.tables WHERE database = 'showback' AND name = 'mv_usage_to_showback'")
+
+
+def has_dictionary(srv):
+    return srv.ok("SELECT count() FROM system.tables WHERE database = 'showback' AND name = 'price_dict'") == "1"
 
 
 def showback_seed(srv, n, price_id, price, tenant):
     """A price and n usage rows (the rating view prices them), the last 5 of them fenced pieces (the fence materialized view fills its table)."""
     srv.ok(f"INSERT INTO showback.price_list (price_list_id, blueprint, metric, class, unit, unit_price, currency, valid_from) VALUES ('{price_id}', 'bp', 'cpu', '', 'core-h', {price}, 'EUR', toDateTime('2020-01-01'))")
-    srv.ok("SYSTEM RELOAD DICTIONARY showback.price_dict")
+    if has_dictionary(srv):
+        srv.ok("SYSTEM RELOAD DICTIONARY showback.price_dict")
     srv.ok("INSERT INTO showback.usage_records (record_id, org, tenant, blueprint, resource_id, metric, quantity, unit, window_start, window_end, tags, source, "
            "piece_start, piece_end, piece_epoch, piece_lease, piece_lease_at) SELECT concat('" + tenant + "', toString(number)), 'o', '" + tenant + "', 'bp', 'res', 'cpu', 1.5, 'core-h', "
            "toStartOfHour(now()) - toIntervalHour(number + 1), toStartOfHour(now()) - toIntervalHour(number), map('env', 'x'), 'adapter', "
@@ -95,9 +153,18 @@ def showback_seed(srv, n, price_id, price, tenant):
 SB_TABLES = ("usage_records", "showback_records", "fence_candidates", "price_list", "showback_daily", "showback_daily_by_tag", "usage_samples_1m", "tenant_roster")
 
 
+def fence_rows(srv):
+    """The PHYSICAL row count of the fence table. Merges are stopped on it (old cluster and restored table), so a view that fired on the restore shows as more rows."""
+    return int(srv.ok("SELECT count() FROM showback.fence_candidates"))
+
+
 def sb_state(srv):
-    st = {t: srv.n(f"showback.{t}") for t in SB_TABLES}
+    present = set(srv.ok("SELECT groupArray(name) FROM system.tables WHERE database = 'showback'").strip("[]").replace("'", "").split(","))
+    st = {t: srv.n(f"showback.{t}") for t in SB_TABLES if t in present}
     st["price_list"] = int(srv.ok("SELECT count() FROM showback.price_list FINAL"))      # a row written twice is one row once merged; the parts' merge state is not the point
+    if "fence_candidates" in present:      # an AggregatingMergeTree: the same key inserted twice is one row only after a background merge, so compare the merged CONTENT
+        st["fence_candidates"] = srv.ok("SELECT concat(toString(count()), ':', toString(cityHash64(groupArray((source, piece_lease, window_start, lo, hi))))) FROM "
+                                        "(SELECT source, piece_lease, window_start, min(lo) AS lo, max(hi) AS hi FROM showback.fence_candidates GROUP BY source, piece_lease, window_start ORDER BY source, piece_lease, window_start)")
     st["cost"] = srv.ok("SELECT sum(cost) FROM showback.showback_records")
     return st
 
@@ -168,7 +235,7 @@ def audit_scripts():
 def run_script(srv, name, db="platdb"):
     """The chart's own seal.sh or verify.sh, in the server image, against srv. Returns (exit code, output, the verifier's status line)."""
     r = lab.sh("docker", "run", "--rm", "--network", L.net, "-v", f"{SCRIPTS}:/scripts:ro", "-e", f"CH_HOST={srv.name}", "-e", "CH_PORT=9000", "-e", f"CH_DB={db}",
-               "-e", "CH_USER=admin", "-e", f"CH_PASSWORD={srv.pw}", "-e", "LAG_SECONDS=0", "--entrypoint", "sh", lab.CLIENT, f"/scripts/{name}.sh", check=False)
+               "-e", "CH_USER=admin", "-e", f"CH_PASSWORD={srv.pw}", "-e", "CLICKHOUSE_USER=admin", "-e", f"CLICKHOUSE_PASSWORD={srv.pw}", "-e", "LAG_SECONDS=0", "--entrypoint", "sh", lab.CLIENT, f"/scripts/{name}.sh", check=False)
     out = r.stdout + r.stderr
 
     def a(k):
@@ -188,7 +255,7 @@ def platform(srv, ttl, replicated=False):
     srv.ok("CREATE DATABASE platdb " + RDB.format(db="platdb"))
     srv.ok(audit_ddl("platdb", ttl, replicated))
     srv.ok(CHECKPOINT.format(db="platdb"))
-    showback_create(srv, "dictpw-" + srv.name)
+    showback_create(srv)
     seal(srv)
 
 
@@ -225,7 +292,13 @@ try:
     # ---- 0. the old cluster
     platform(old, 365)
     old.ok("SYSTEM STOP TTL MERGES platdb.krateo_audit")
+    old.ok("SYSTEM STOP MERGES showback.fence_candidates")      # every insert stays its own part: the physical row count can then show a view that fires twice
     showback_seed(old, 30, "pl-old", 0.25, "t1")
+    hour0 = old.ok("SELECT toString(toStartOfHour(now()))")
+    seed_open_rows(old, hour0)
+    showback_derive(old, "0.13.3")
+    ledger_old = old.ok("SELECT concat(toString(count()), ' ', toString(sum(quantity))) FROM showback.usage_records FINAL WHERE source = 'ledger' AND tenant = 'ta'")
+    ok(ledger_old == "12 12", "CONTROL the old cluster's own derive pass billed the tenant ta up to its feed's last report (12 hourly windows of 1 core-hour), and nothing after it", ledger_old)
     old.ok(INSERT.format(db="platdb", age=800 * 86400, tag="ancient", n=5))        # older than any TTL here: only TTL merges can remove them
     for i in range(3):
         old.ok(INSERT.format(db="platdb", age=0, tag=f"old{i}", n=40 + i))
@@ -243,9 +316,14 @@ try:
         ok(rc == 0 and ln and ln["kind"] == "incremental", f"the old cluster's set {n}: then an incremental", (rc, ln))
     src = {t: old.n(t) for t in TABLES}
     sb_old = sb_state(old)
+    fence_old = fence_rows(old)
     rc, out, v = run_script(old, "verify")
     ok(rc == 0 and v["status"] == "ok" and v["checked"] == "5", "CONTROL the old cluster's chain verifies (real verify.sh): 5 seals", (rc, v))
     print("INFO  the old cluster:", src, flush=True)
+    # CONTROL for the physical count: one more fenced usage row on the old cluster makes the view insert one more row
+    old.ok("INSERT INTO showback.usage_records (record_id, org, tenant, blueprint, resource_id, metric, quantity, unit, window_start, window_end, tags, source, piece_start, piece_end, piece_epoch, piece_lease, piece_lease_at) "
+           "VALUES ('ctl', 'o', 'ctl', 'bp', 'res', 'cpu', 1, 'core-h', toDateTime('2020-02-01 00:00:00'), toDateTime('2020-02-01 01:00:00'), map(), 'adapter', toDateTime('2020-02-01 00:00:00'), toDateTime('2020-02-01 01:00:00'), 1, 'lease-ctl', 1)")
+    ok(fence_rows(old) == fence_old + 1, "CONTROL the physical count is not blind: one more fenced usage row adds one row to the fence table", (fence_rows(old), fence_old))
 
     def newest(n):
         chain = sorted({k.split("/")[2] for k in L.keys(f"pre/{n}/")})[-1]
@@ -345,14 +423,14 @@ try:
     print("INFO  the old cluster's showback:", sb_old, flush=True)
     keys = L.keys("pre/billing/")
     ok(not any("price_dict" in k for k in keys), "the billing backup holds no dictionary (exceptTables): its definition carries the dictionary user's password", [k for k in keys if "price_dict" in k])
-    leaked = [k for k in keys if (k.endswith(".sql") or k.endswith(".json")) and "dictpw-" in L.get(k)]
+    leaked = [k for k in keys if (k.endswith(".sql") or k.endswith(".json")) and L.ch_admin_pw in L.get(k)]
     ok(not leaked, "and no object of the billing backup contains the password", leaked)
     views = F.ok("SELECT groupArray(concat(view, ':', status)) FROM system.view_refreshes WHERE database = 'showback'")
     ok("mv_showback_daily:Scheduled" in views and "mv_showback_daily_by_tag:Scheduled" in views, "the fresh platform's two refreshable views are scheduled (they run every 5 minutes on their own)", views)
     ok(F.n("showback.showback_records") == 0 and F.n("showback.usage_records") == 0, "CONTROL the fresh showback holds no usage and no rated rows", sb_state(F))
     # the freshness check REFUSES a database with rows: a platform in use (a throwaway server)
     BUSY = Srv()
-    showback_create(BUSY, "dictpw-" + BUSY.name)
+    showback_create(BUSY)
     showback_seed(BUSY, 4, "pl-in-use", 0.5, "live")
     before = sb_state(BUSY)
     done, o = restore_showback(BUSY, S("billing"))
@@ -360,15 +438,18 @@ try:
        "CONTROL a showback that holds rows: the check refuses, nothing is dropped, nothing restored", (done, o, sb_state(BUSY)))
     lab.sh("docker", "rm", "-f", "-v", BUSY.name)
     # the fresh one: dropped and restored whole
-    grants = F.ok(f"SHOW GRANTS FOR {DICT_USER}")
+    grants = F.ok(f"SHOW GRANTS FOR {PROBE_USER}")
     done, o = restore_showback(F, S("billing"))
     ok(done, "recipe step 6: DROP DATABASE showback SYNC, then RESTORE DATABASE showback as a whole, with the reader key", o)
+    F.ok("SYSTEM STOP MERGES showback.fence_candidates")
+    fence_new = fence_rows(F)
     st = sb_state(F)
+    ok(fence_old > 0 and fence_new == fence_old, "the fence table's view did NOT fire on the restore: the physical row count (merges stopped) is the backup's", (fence_new, fence_old))
     ok(st == sb_old, "every table and the total cost equal the backup: the materialized views did NOT fire on the restore (nothing rated twice)", (st, sb_old))
-    ok(st["fence_candidates"] > 0 and st["fence_candidates"] == sb_old["fence_candidates"], "including the fence table the other materialized view fills", st["fence_candidates"])
+    ok(not st["fence_candidates"].startswith("0:") and st["fence_candidates"] == sb_old["fence_candidates"], "including the content of the fence table the other materialized view fills (count of keys and a hash over their merged values)", st["fence_candidates"])
     ok(F.ok("SELECT groupArray(price_list_id) FROM showback.price_list FINAL") == "['pl-old']" and st["price_list"] == 1,
        "the price list is the backup's alone: the fresh platform's chart price is gone, none doubled", F.ok("SELECT groupArray(price_list_id) FROM showback.price_list FINAL"))
-    ok(F.ok(f"SHOW GRANTS FOR {DICT_USER}") == grants and F.ok(f"SELECT count() FROM system.grants WHERE user_name = '{DICT_USER}'") != "0", "the grants that name the database survive the drop (a grant is by name)", grants)
+    ok(F.ok(f"SHOW GRANTS FOR {PROBE_USER}") == grants and F.ok(f"SELECT count() FROM system.grants WHERE user_name = '{PROBE_USER}'") != "0", "the grants that name the database survive the drop (a grant is by name)", grants)
     pq = re.search(r'`ch "(SELECT price_list_id, blueprint[^`]*?)"`', (ROOT / "charts/krateo-store-backup/README.md").read_text()).group(1)
     rc, o = F.stdin_q(pq)
     ok(rc == 0 and "pl-old" in o and "pl-chart" not in o, "recipe step 6c: the README's query shows the price set that was active in the backup (read from the restored price_list)", (rc, o))
@@ -378,9 +459,8 @@ try:
     F.ok("SYSTEM REFRESH VIEW showback.mv_showback_daily_by_tag"); F.ok("SYSTEM WAIT VIEW showback.mv_showback_daily_by_tag")
     ok(sb_state(F) == sb_old, "a refresh of both views after the restore changes nothing (the daily tables equal the backup's)", sb_state(F))
     ok(F.ok("SELECT count() FROM system.tables WHERE database = 'showback' AND name = 'price_dict'") == "0", "the dictionary is not there: showback creates it", "")
-    # showback starts: every DDL statement again, with its own login for the dictionary
-    for st_ in showback_ddl(DICT_USER, "dictpw-" + F.name):
-        F.ok(st_)
+    # showback starts (the real program, the version that wrote the backup): its migration creates what is missing
+    showback_start(F, "0.13.3")
     F.ok("SYSTEM RELOAD DICTIONARY showback.price_dict")
     ok(F.ok("SELECT status FROM system.dictionaries WHERE database = 'showback' AND name = 'price_dict'") == "LOADED", "showback's own DDL at its start creates the dictionary (with the platform's own password) and it loads", "")
     ok(sb_state(F) == sb_old, "and changes nothing else: every table as in the backup", sb_state(F))
@@ -389,12 +469,88 @@ try:
     ok(F.ok("SELECT concat(toString(cost), ' ', price_list_id) FROM showback.showback_records WHERE record_id = 'rnew'") == "0.5 pl-old", "a new usage row is rated by the restored materialized view and the restored price (2 x 0.25)", "")
     # the other path, shown: restore INTO the tables of a showback that is up (the Deployment not at 0 or the database not dropped) adds a second price
     INTO = Srv()
-    showback_create(INTO, "dictpw-" + INTO.name)
+    showback_create(INTO)
     INTO.ok("INSERT INTO showback.price_list (price_list_id, blueprint, metric, class, unit, unit_price, currency, valid_from) VALUES ('pl-chart', 'bp', 'cpu', '', 'core-h', 0.10, 'EUR', toDateTime('2021-06-01'))")
     rc, o = INTO.q(f"RESTORE DATABASE showback FROM {S('billing')} SETTINGS create_table='must-exist', allow_different_table_def=1, allow_non_empty_tables=1")
     prices = INTO.ok("SELECT groupArray((price_list_id, unit_price)) FROM showback.price_list FINAL")
     ok(rc == 0 and "pl-chart" in prices and "pl-old" in prices, "CONTROL restoring INTO a showback that has its own price: two prices are valid together (the reason step 6 drops first)", prices)
     lab.sh("docker", "rm", "-f", "-v", INTO.name)
+    # ---- 6, the versions: a backup of showback 0.13.3 restored under a fresh 0.15.0 and then started as 0.15.0 (the real upgrade), and a backup of 0.15.0 without exceptTables
+    def scenario(label, fresh_version, url, expect, start_version, dictionary, fp_restored):
+        X = Srv()
+        showback_create(X, fresh_version)
+        X.ok("INSERT INTO showback.price_list (price_list_id, blueprint, metric, class, unit, unit_price, currency, valid_from) VALUES ('pl-chart', 'bp', 'cpu', '', 'core-h', 0.10, 'EUR', toDateTime('2020-01-01'))")
+        done, o = restore_showback(X, url)
+        ok(done and sb_state(X) == expect, f"{label}: restored whole into a fresh {fresh_version}: every table and the total cost as in the backup", (done, o, sb_state(X), expect))
+        ok(X.ok(FINGERPRINT) == str(fp_restored), f"{label}: the version fingerprint on the restored database, before showback starts: the rating view {'still' if fp_restored else 'no longer'} looks prices up in a dictionary", X.ok(FINGERPRINT))
+        showback_start(X, start_version)
+        ok(X.ok(FINGERPRINT) == ("1" if start_version == "0.13.3" else "0"), f"{label}: and after the start of {start_version} it matches that version", X.ok(FINGERPRINT))
+        ok(sb_state(X) == expect, f"{label}: after showback {start_version} started on it (its migration ran): counts and total cost still as in the backup", (sb_state(X), expect))
+        ok(has_dictionary(X) == dictionary, f"{label}: the price dictionary {'exists' if dictionary else 'does not exist'} after the start", has_dictionary(X))
+        X.ok("INSERT INTO showback.usage_records (record_id, org, tenant, blueprint, resource_id, metric, quantity, unit, window_start, window_end, tags, source) "
+             "VALUES ('rnew', 'o', 't1', 'bp', 'res', 'cpu', 2, 'core-h', now(), now(), map(), 'adapter')")
+        got = X.ok("SELECT concat(toString(cost), ' ', price_list_id) FROM showback.showback_records WHERE record_id = 'rnew'")
+        ok(got == "0.5 pl-old", f"{label}: a new usage row is rated with the restored price (2 x 0.25)", got)
+        return X
+    X = scenario("0.13.3 backup, started as 0.13.3", "0.13.3", S("billing"), sb_old, "0.13.3", True, 1)
+    lab.sh("docker", "rm", "-f", "-v", X.name)
+    X = scenario("0.13.3 backup, started as 0.15.0", "0.15.0", S("billing"), sb_old, "0.15.0", False, 1)
+    back = showback_start(X, "0.13.3", wait=60, must=False)
+    print(f"INFO  showback 0.13.3 started on the database that 0.15.0 migrated: ready={back} (the recipe says: the started version must be at least as new as the one that wrote the backup)", flush=True)
+    lab.sh("docker", "rm", "-f", "-v", X.name)
+    # the old cluster now runs 0.15.0 (no dictionary): its showback is replaced, seeded and backed up WITHOUT exceptTables
+    old.ok("DROP DATABASE showback SYNC")
+    showback_start(old, "0.15.0")
+    showback_seed(old, 30, "pl-old", 0.25, "t1")
+    sets15 = SETS + [{"name": "billing15", "databases": ["showback"], "schedule": "30 2 * * *", "mode": "incremental", "fullEvery": "7d", "retentionDays": 35}]
+    docs15 = L.render(L.sets_values(sets15))
+    rc, outs, ln = L.run(docs15, "billing15")
+    ok(rc == 0 and ln and ln["result"] == "success", "a showback 0.15.0 database is backed up without exceptTables (no credential in any definition)", (rc, ln))
+    sb_old15 = sb_state(old)
+    X = scenario("0.15.0 backup, started as 0.15.0", "0.15.0", "S3('%s/%s/pre/billing15/%s/%s', '%s', '%s')" % (L.endpoint, lab.BUCKET, *newest("billing15"), ro_key, ro_secret), sb_old15, "0.15.0", False, 0)
+    lab.sh("docker", "rm", "-f", "-v", X.name)
+    # ---- 6d, the open rows: a backup that holds tenants whose rows are still open, restored under a fresh 0.15.0 and started WITH the derive pass, after the tenants' feeds report again
+    OPEN, STEP = readme_sql("open-rows-check"), readme_sql("open-rows-step")
+    HOUR0 = f"toDateTime64('{hour0}', 3, 'UTC')"
+    LATEST = "(SELECT * FROM showback.resource_revisions FINAL ORDER BY revision_start DESC LIMIT 1 BY tenant, composition_id, resource_id, metric)"
+
+    def open_case(label, step):
+        X = Srv()
+        showback_create(X, "0.15.0")
+        done, o = restore_showback(X, S("billing"))
+        ok(done, f"{label}: the 0.13.3 backup is restored whole", o)
+        rc, got = X.stdin_q(OPEN)
+        ok(rc == 0 and got.split() == ["ta", "1", "tb", "1"], f"{label}: the README's check shows one open row for each of the two tenants before anything is done", (rc, got))
+        if step:
+            rc, o = X.stdin_q(STEP)
+            ok(rc == 0, f"{label}: the README's step runs", o)
+            rc, got = X.stdin_q(OPEN)
+            ok(rc == 0 and got == "", f"{label}: and the check then shows no open row", (rc, got))
+            phys = X.n("showback.resource_revisions")
+            rc, o = X.stdin_q(STEP)
+            ok(rc == 0 and X.n("showback.resource_revisions") == phys, f"{label}: the step run a second time writes nothing (safe to run twice)", (rc, o, phys, X.n("showback.resource_revisions")))
+            marks = X.ok(f"SELECT arraySort(groupArray(concat(tenant, ':', source, ':', toString(ended_estimated)))) FROM {LATEST}")
+            ok(marks == "['ta:restore-close:1','tb:restore-close:1']", f"{label}: every closed row is marked ended_estimated = 1 and source = 'restore-close'", marks)
+            ended = X.ok(f"SELECT groupArray(concat(tenant, '=', toString(ended_at = revision_start))) FROM {LATEST}")
+            print(f"INFO  {label}: ended at the row's own start? {ended} (ta has an external feed row; tb has none)", flush=True)
+            ta_end = X.ok(f"SELECT toString(ended_at) FROM {LATEST} WHERE tenant = 'ta'")
+            want = X.ok(f"SELECT toString({HOUR0} - INTERVAL 47 HOUR - INTERVAL 30 MINUTE)")
+            ok(ta_end == want, f"{label}: ta is ended at the time its feed last saw it, not at the end of the backup and not now", (ta_end, want))
+        # the tenants' feeds report again (the new cluster's first poll), then the real program derives
+        for tenant in ("ta", "tb"):
+            X.ok("INSERT INTO showback.feed_state (feed, tenant, last_observed_at, last_window_end, status, detail, first_seen_at) VALUES "
+                 f"('external', '{tenant}', now(), now(), 'ok', '', now() - INTERVAL 1 HOUR)")
+        showback_derive(X, "0.15.0")
+        after = X.ok(f"SELECT groupArray(concat(tenant, ':', toString(c))) FROM (SELECT tenant, count() AS c FROM showback.usage_records FINAL WHERE source = 'ledger' AND window_start >= {HOUR0} - INTERVAL 47 HOUR GROUP BY tenant ORDER BY tenant)")
+        ta_total = X.ok("SELECT toString(round(sum(quantity), 4)) FROM showback.usage_records FINAL WHERE source = 'ledger' AND tenant = 'ta'")
+        return X, after, ta_total
+    X, after, ta_total = open_case("6d with the step", True)
+    ok(after == "[]", "6d with the step: no usage for the time of the outage (no ledger row from 47 hours before the backup on, for either tenant)", after)
+    ok(ta_total == "12.5", "6d with the step: ta's total is the 12 hours before its last report plus the half hour up to it, as if the outage never happened", ta_total)
+    lab.sh("docker", "rm", "-f", "-v", X.name)
+    X, after, ta_total = open_case("6d CONTROL without the step", False)
+    ok(all(t + ":" in after for t in ("ta", "tb")), "6d CONTROL without the step: usage for the outage APPEARS for both tenants, so the test above is not blind", after)
+    lab.sh("docker", "rm", "-f", "-v", X.name)
     # Keeper paths: a Replicated showback database drops and restores with its path
     rw_key, rw_secret, _ = L.make_user("rw", ["s3:ListBucket", "s3:GetBucketLocation", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"])
     KPR = Srv()

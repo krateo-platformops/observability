@@ -27,6 +27,8 @@ data:
     # Exit 0: the view exists. Exit 4: it could not be created, logged as one JSON line; when otel_logs does not exist
     # yet (the collectors create it) that is the message, and the next scheduled pass tries again.
     set -u
+    # The login goes in as the client's own environment, never as an argument (an argument is in the process list).
+    export CLICKHOUSE_USER="$CH_USER" CLICKHOUSE_PASSWORD="$CH_PASSWORD"
     js() { printf '%s' "$1" | tr -d '\000-\037"\\' | cut -c1-300; }
     log() {
       _l=$1; _m=$2; shift 2
@@ -37,7 +39,7 @@ data:
     }
     S() { printf '"%s":"%s"' "$1" "$(js "$2")"; }
     ERR=/work/ddl.err   # /work is an emptyDir: the root filesystem is read-only
-    clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --user "$CH_USER" --password="$CH_PASSWORD" --history_file=/dev/null -q "
+    clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --history_file=/dev/null -q "
       CREATE OR REPLACE VIEW $CH_VIEW DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
       SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['tenant'] AS tenant, LogAttributes['cost_usd'] AS cost_usd,
              LogAttributes['cost_status'] AS cost_status,
@@ -79,6 +81,8 @@ data:
     # (another 4xx): permanent, not retried; 4 ClickHouse failed or the view is missing.
     # LLM_USAGE_NOW (epoch seconds) is a test hook; nothing in the chart sets it.
     set -u
+    # The login goes in as the client's own environment, never as an argument (an argument is in the process list).
+    export CLICKHOUSE_USER="$CH_USER" CLICKHOUSE_PASSWORD="$CH_PASSWORD"
 
     W=300   # the window, seconds; the CronJob's schedule is its twin
     TOKEN_FILE=${TOKEN_FILE:-/var/run/secrets/showback/token}
@@ -99,7 +103,7 @@ data:
     iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
 
     CHQ() {
-      clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --user "$CH_USER" --password="$CH_PASSWORD" \
+      clickhouse-client --host "$CH_HOST" --port "$CH_PORT" \
         --history_file=/dev/null "$@"
     }
 
