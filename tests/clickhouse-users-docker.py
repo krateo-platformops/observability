@@ -1336,7 +1336,7 @@ def check_backup_user(port, k):
                        ("BACKUP ON showback.usage_records", True), ("SELECT ON showback.usage_records", True),
                        ("READ ON S3", True), ("WRITE ON S3", True), ("SELECT ON system.backups", True),
                        # the other audit tables, and every other table
-                       ("BACKUP ON default.krateo_audit_signer_state", False), ("BACKUP ON default.krateo_audit_export", False),
+                       ("BACKUP ON default.krateo_audit_signer_state", False),
                        ("SELECT ON default.krateo_audit_signer_state", False),
                        ("SELECT ON default.krateo_audit_export", True), ("BACKUP ON default.krateo_audit_export", True),
                        ("SELECT ON default.krateo_audit_export_verify", True), ("BACKUP ON default.krateo_audit_export_verify", True),
