@@ -1,5 +1,5 @@
 ---
-type: Guide
+type: Configuration
 title: The error_full field
 description: What the platform does with the log field error_full, once, for every program that handles logs.
 tags: [observability, logs]
