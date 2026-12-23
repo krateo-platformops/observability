@@ -154,7 +154,7 @@ echo "== a query that fails must fail the run =="
 CH -q "RENAME TABLE krateo_audit_seal TO seal_aside"
 CH -q "CREATE VIEW krateo_audit_seal AS SELECT throwIf(1) AS seal_seq, now64(9) AS window_start, now64(9) AS window_end, '' AS segment_hash, '' AS prev_seal_hash, '' AS seal_hash, now64(9) AS sealed_at"
 R=$(verify)
-expect "${R#* }" "none " "the chain query errors: no status line, so no false ok"
+expect "${R#* }" "unreadable " "the chain query errors: the line says unreadable, never ok"
 [ "${R%% *}" != "0" ] && pass "the chain query errors: the Job fails" || fail "the chain query errored and the Job passed"
 CH -q "DROP VIEW krateo_audit_seal"; CH -q "RENAME TABLE seal_aside TO krateo_audit_seal"
 

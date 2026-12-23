@@ -743,7 +743,7 @@ data:
     $RANGE
     RANGEEOF
         need_num R_COUNT "$R_COUNT"; need_num R_PCOUNT "$R_PCOUNT"
-        [ "$R_COUNT" = "0" ] || { need_num R_MAX "$R_MAX"; [ -n "$R_HASH" ] && [ -n "$R_END" ] || { echo "the range query answered without a hash or an end: $RANGE" >&2; exit 2; }; }
+        [ "$R_COUNT" = "0" ] || { need_num R_MAX "$R_MAX"; [ -n "$R_END" ] && { [ -n "$R_HASH" ] || [ "$R_PCOUNT" != "0" ]; } || { echo "the range query answered without a hash or an end: $RANGE" >&2; exit 2; }; }
         BATCHES=$((BATCHES + 1))
         CHECKED=$((CHECKED + R_COUNT))
         CHAIN_PROBLEM_COUNT=$((CHAIN_PROBLEM_COUNT + R_PCOUNT))
@@ -886,7 +886,7 @@ data:
     else
       STATUS=ok; SEV_TEXT=INFO; SEV_NUM=9
     fi
-    PROBLEMS_TRIM=$(echo "$PROBLEMS" | sed 's/^ *//')
+    PROBLEMS_TRIM=$(echo "$PROBLEMS" | sed 's/^ *//; s/ *$//')
 
     # head_seal_seq/head_seal_hash put the chain head into the log stream on every
     # run: an out-of-band trail in which a full wipe shows as the head going back.

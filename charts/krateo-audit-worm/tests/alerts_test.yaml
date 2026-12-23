@@ -129,7 +129,7 @@ tests:
     asserts:
       - matchRegex:
           path: spec.where
-          pattern: "IN \\('tampered', 'unprotected', 'unsealed', 'stale'\\)$"
+          pattern: "IN \\('tampered', 'unprotected', 'unsealed', 'stale', 'unknown'\\)$"
         documentIndex: 0
   - it: the checkpoint tamper Alert matches the sealer's events as well as the verifier's statuses
     asserts:
