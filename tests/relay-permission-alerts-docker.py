@@ -29,7 +29,6 @@ spec.loader.exec_module(da)
 
 UNHEALTHY = "sre-session-relay-permissions-unhealthy"
 CORRUPT = "sre-session-relay-permissions-corrupt"
-TRIAL = "sre-session-relay-permission-writers-trial"
 HOUR = dt.timedelta(hours=1)
 SEC = dt.timedelta(seconds=1)
 MIN = dt.timedelta(minutes=1)
@@ -86,19 +85,6 @@ def main():
     da.check(m is not None and m.get("metricName") == "relay.permissions.corrupt_entries" and m.get("type") == "gauge",
              "the Metric relay-permissions-corrupt-entries (relay.permissions.corrupt_entries, gauge) is rendered")
     where = a["where"]
-    t = on.get(TRIAL)
-    da.check(t is not None and TRIAL not in default, f"{TRIAL} renders only with defaultAlerts.sessionRelay.enabled")
-    if t is None:
-        print(f"\n{da.FAILS} failure(s)")
-        sys.exit(1)
-    da.check(t["severity"] == "Medium" and t["threshold"] == 1 and t["thresholdType"] == "above" and t["interval"] == "1h", f"{TRIAL}: Medium, 1, above, 1h")
-    da.check(not any(k in t for k in ("groupBy", "metricRef", "aggregation", "source")), f"{TRIAL}: a log count")
-    trb = t.get("runbook", "")
-    da.check(bool(trb) and "{{" not in trb and "@" not in trb and len(t["description"]) + 2 + len(trb) <= 4096 and "writers.enforce" in trb and "does not read the rule" in trb,
-             f"{TRIAL}: runbook is set, HyperDX-safe, says enforce and names the limit ({len(trb)} characters)")
-    da.check("90 to 150 minutes" in t["description"], f"{TRIAL}: the description says how long it takes to end")
-    twhere = t["where"]
-    da.check("%" not in twhere and "hasAllTokens" in twhere, f"{TRIAL}: no token left, and the text index is used")
     da.check("%" not in where, "no template token is left in the where")
 
     with da.DB(root) as db:
@@ -139,46 +125,6 @@ def main():
         fires([line(now - 16 * MIN, "bad", "too_old")], "the only line is older than the 15 minute window (the pod is gone)", False)
         fires([line(now - 3 * MIN, "other")], "the corrupt-entries line only", False)
         fires([line(now - 3 * MIN, "bad", "too_old", source="k8s-events")], "the same line under another telemetry.source", False)
-
-        # ---- the trial alert: the WARN line event relay.permissions.writers_trial at the pod's start and then every hour (watcher.go:195-197 at 80ac01c)
-        def trial(ts, pod="relay-0"):
-            body = {"time": ts.strftime("%Y-%m-%dT%H:%M:%S.%fZ"), "level": "WARN", "msg": "the rule about who may write permission entries only warns: anybody who may write "
-                    "ConfigMaps there can give a permission", "event": "relay.permissions.writers_trial"}
-            row = da.log_row(ts, body, "krateo-llm-relay", "")
-            row["ResourceAttributes"]["k8s.pod.name"] = pod
-            return row
-
-        def hourly(start_h, end_h, pod="relay-0"):
-            """Lines every hour (60 min + 20 s of heartbeat jitter) from start_h to end_h hours ago, newest last."""
-            out, h = [], float(start_h)
-            while h >= end_h:
-                out.append(trial(now - dt.timedelta(hours=h), pod))
-                h -= 1 + 20 / 3600
-            return out
-
-        def tfires(rows, label, want):
-            db.load(rows + [filler(now)])
-            n = db.count(twhere, windowed=False)
-            da.check((n >= 1) == want, f"{TRIAL}: {label}: {'fires' if n >= 1 else 'silent'}, want {'fires' if want else 'silent'}")
-
-        tfires([], "no trial line", False)
-        tfires(hourly(2, 0.1), "the trial has been on for 2 hours", False)
-        tfires(hourly(23.5, 0.1), "on for 23.5 hours", False)
-        tfires(hourly(25, 0.1), "on for 25 hours", True)
-        tfires(hourly(25, 0.1, "relay-0") + hourly(10, 0.1, "relay-1"), "on for 25 hours across two pods", True)
-        tfires(hourly(25, 12) + hourly(11.9, 0.1, "relay-1"), "on for 25 hours, the pod restarted (the new pod has its own lines)", True)
-        tfires(hourly(30, 2), "on for 28 hours, off for the last 2 hours (the relay's last line is 2 h old)", False)
-        # hourly() steps 60 min 20 s, so it ends at an arbitrary age; the last line is placed by hand here
-        tfires(hourly(30, 2.5) + [trial(now - 84 * MIN)], "the last line 84 minutes ago, inside the 90 minutes", True)
-        tfires(hourly(30, 2.5) + [trial(now - 61 * MIN)], "the last line 61 minutes ago (one report is missing)", True)
-        tfires(hourly(30, 2.5) + [trial(now - 95 * MIN)], "the last line 95 minutes ago, outside the 90 minutes", False)
-        tfires(hourly(30, 8), "off for 8 hours after 22 hours", False)
-        tfires(hourly(60, 40) + hourly(2, 0.1), "on again after a long break (old lines are 40 h and more away)", False)
-        # a limit, written down as accepted: the old lines are inside the 26 hour look-back
-        tfires(hourly(32, 12) + hourly(1.5, 0.1), "on again after an 11 hour break (the old run ran from 32 to 12 hours ago; accepted limit)", True)
-        tfires(hourly(26, 14) + hourly(2, 0.1), "on again after a 12 hour break (the old run ran from 26 to 14 hours ago; accepted limit)", True)
-        tfires(hourly(30, 20) + hourly(2, 0.1), "on again after a 18 hour break, the old run lasted only 10 hours and ended 20 hours ago (accepted limit: its lines 24 to 26 hours old still count)", True)
-        tfires(hourly(45, 30) + hourly(2, 0.1), "on again after a 28 hour break (the old run's last line is 30 hours old)", False)
 
         # The window always holds a line while the problem lasts: a too_old line at the start, the relay repeats every 5 min 30 s (its upper bound), looked at every
         # 30 seconds from 2 minutes to 60 minutes after the start. "now" of the database is fixed, so the evaluation time moves by shifting the rows.

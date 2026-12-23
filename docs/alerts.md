@@ -264,7 +264,6 @@ in `values.yaml` and in this table:
 | `sre-session-relay-silent` | core, needs sessionRelay.enabled | Critical | the relay sends no heartbeat, so it is down or cannot report, and session billing stops. |
 | `sre-session-relay-permissions-unhealthy` | core, needs sessionRelay.enabled | Critical | a relay pod has not known for more than 2 minutes which tenants may use a provider outside the cluster (log lines event relay.permissions.unhealthy, reason too_old or never_read); sessions end with 4405, new ones get 503 |
 | `sre-session-relay-permissions-corrupt` | core, needs sessionRelay.enabled | High | the relay found permission entries without a tenant uid (metric relay.permissions.corrupt_entries) |
-| `sre-session-relay-permission-writers-trial` | core, needs sessionRelay.enabled | Medium | the rule about who may write permission entries has only been warning (permissions.writers.enforce=false) for more than a day; the relay reports its own setting, it does not read the rule in the cluster |
 | `cmp-slo-api-p95` | core | Medium | the latency objective is missed over 1h; users are slower, not blocked. |
 | `cmp-slo-api-error-ratio` | core | High | users are getting failed requests above the objective over 1h. |
 | `cmp-slo-metrics-overflow` | core | Low | the SLI metrics under-count until the cap is raised; hygiene of the measurement, not of the service. |
