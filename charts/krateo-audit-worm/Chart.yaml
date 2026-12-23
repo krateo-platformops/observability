@@ -67,7 +67,7 @@ type: application
 # 0.2.1: two sealers at once could write two seals with one number, and the chain could never recompute again (found when a seal Job made by hand ran beside the CronJob's own run). The seal table now
 # carries non_replicated_deduplication_window and every seal is inserted with the token seal-<number>-<previous seal's hash>, so the server drops the second insert; the sealer reads the number back and a
 # seal that is another's is a seal_race (WARN, nothing written, signed or anchored by that run). A seal table made by 0.2.0 gets the setting from the first run, which needs the right ALTER MODIFY SETTING
-# on the seal table (krateo-observability 0.1.116: audit_sealer); without it the run seals as before and says seal_unguarded (WARN) once, so this release can roll before the grant. A number that is
+# on the seal table (krateo-observability 0.1.117 or later: audit_sealer); without it the run seals as before and says seal_unguarded (WARN) once, so this release can roll before the grant. A number that is
 # twice in the table after the insert is seal_not_unique (ERROR, exit 1), one that is not there is seal_not_written (ERROR, exit 1). README: "Two sealers at once" (what to do about a chain that broke this way).
 # New value: timeZone (default Etc/UTC), set as spec.timeZone on all four CronJobs, so the control plane's clock never decides when a schedule is.
 # 0.2.2: the verifier in two speeds (fast hourly, full daily in batches; see the README), and three ways the verifier and the sealer can now say what is wrong instead of going quiet.
