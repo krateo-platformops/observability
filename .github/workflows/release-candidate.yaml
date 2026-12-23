@@ -19,11 +19,14 @@
 # Dispatch from main; `resolve` prints a notice when the two commits differ.
 #
 # WHAT IS CALLED. Every other workflow in .github/workflows, including lint, the vendored-subcharts check, the
-# helm-unittest and render checks, the docker and kind suites and preflight-refs.
+# helm-unittest and render checks, the docker and kind suites and, called straight from the shared
+# organisation workflow (not through the local preflight-refs.yaml, see the job below), preflight-refs.
 # hack/check-release-candidate-coverage.py (run by lint.yaml on every pull request) fails if a workflow is
 # neither called here nor listed in its EXCLUDED table, so a new check cannot be left out unnoticed.
 #
 # EXCLUDED, with the reason (the same table, machine-checked, is in the coverage script):
+#   preflight-refs.yaml        the gate calls the shared reference check directly (the `preflight-refs` job), so a
+#                              call through this file would only add one more nested workflow to the 50 allowed.
 #   release-oci.yaml           publishes the charts; a gate must not publish.
 #   release-notes.yaml         publishes the release body and CHANGELOG; a gate must not publish.
 #   security.yml               org-wide shared scan: takes no ref (it scans the triggering commit), needs the
@@ -372,11 +375,15 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
+  # Calls the shared check DIRECTLY, not through .github/workflows/preflight-refs.yaml: GitHub starts no workflow that
+  # references more than 50 others, nested ones included, and going through the local file would add one.
   preflight-refs:
     needs: resolve
-    uses: ./.github/workflows/preflight-refs.yaml
+    uses: krateo-platformops/.github/.github/workflows/preflight-refs.yaml@d8135248a0e3513e97c2ddf7384a2dcc20149c4f # 3.16.0
     with:
       ref: ${{ needs.resolve.outputs.sha }}
+      min-charts: 3
+      min-images: 15
 
   # Green only if every called job succeeded. `if: always()` so a failed or skipped job turns this red
   # instead of leaving it skipped; `needs.<job>.result` is success, failure, cancelled or skipped.
