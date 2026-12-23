@@ -2,7 +2,7 @@
 """Functional test of where otel-collector-daemonset sends each OTLP log record (0.1.30).
 
 The daemonset's otlp receiver feeds two log pipelines that write tables:
-  * logs/audit    -> krateo_audit (730 days): only records with attribute event.name == "audit";
+  * logs/audit    -> krateo_audit (732 days): only records with attribute event.name == "audit";
   * logs/gateway  -> otel_logs (7 days): only the agent gateway's access log (scope `request`
                      with a `gateway` field).
 Anything else on the OTLP log stream must land in NEITHER. That matters once
@@ -301,7 +301,7 @@ def created_ttl_days(chname, table, pw):
 
 def test_created_ttl(root):
     """The chart's own clickhouse and clickhouse/audit exporters, unchanged but for the endpoint and the credentials, run
-    against a real ClickHouse and CREATE their tables (create_schema). krateo_audit is created with a 730-day TTL, otel_logs
+    against a real ClickHouse and CREATE their tables (create_schema). krateo_audit is created with a 732-day TTL, otel_logs
     with 7, each read back from the server."""
     print("--- tables created by the chart's exporters: the TTL the server holds")
     relay, image = render(root, False)
@@ -341,7 +341,7 @@ def test_created_ttl(root):
             time.sleep(1)
         else:
             print(sh("docker", "logs", "--tail", "40", col, check=False).stderr[-3000:])
-        check(got.get("krateo_audit") == 730, f"krateo_audit was created with a 730-day TTL, as the server reports it ({got.get('krateo_audit')})")
+        check(got.get("krateo_audit") == 732, f"krateo_audit was created with a 732-day TTL, as the server reports it ({got.get('krateo_audit')})")
         check(got.get("otel_logs") == 7, f"otel_logs was created with a 7-day TTL, as the server reports it ({got.get('otel_logs')})")
     finally:
         sh("docker", "rm", "-f", col, ch, check=False)

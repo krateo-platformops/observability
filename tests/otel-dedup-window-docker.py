@@ -183,7 +183,7 @@ class Env:
                 "clickhouse": {"endpoint": ep, "database": "default", "logs_table_name": "otel_logs", "traces_table_name": "otel_traces",
                                "metrics_table_name": "otel_metrics", "create_schema": True, "ttl": "168h", "timeout": "10s"},
                 "clickhouse/audit": {"endpoint": ep, "database": "default", "logs_table_name": "krateo_audit",
-                                     "create_schema": True, "ttl": "17520h", "timeout": "10s"}},
+                                     "create_schema": True, "ttl": "17568h", "timeout": "10s"}},
             "service": {"pipelines": {
                 "logs": {"receivers": ["otlp"], "exporters": ["clickhouse", "clickhouse/audit"]},
                 "traces": {"receivers": ["otlp"], "exporters": ["clickhouse"]},

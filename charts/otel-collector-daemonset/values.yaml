@@ -1418,15 +1418,15 @@ opentelemetry-collector:
         database: default
         logs_table_name: krateo_audit
         create_schema: true
-        # 17520h = 730 days (two years, a common minimum for security logs; 8760h = 365 days before
-        # 0.1.56). Cost is not a factor: the non-preview trail measures ~1.5 MiB/year. SAME CAVEAT as
+        # 17568h = 732 days: 24 months always fit, across 29 February 2028 (two years, a common minimum for security logs;
+        # 17520h = 730 days from 0.1.56 to 0.1.61, 8760h = 365 days before). Cost is not a factor: the non-preview trail measures ~1.5 MiB/year. SAME CAVEAT as
         # the sibling ttl above -- create_schema is CREATE ... IF NOT EXISTS, so this applies at table
         # CREATION only. A krateo_audit that already exists keeps the TTL it was created with (365 days
         # before 0.1.56) until someone runs, once, as a user allowed ALTER MODIFY TTL:
-        #   ALTER TABLE krateo_audit MODIFY TTL toDateTime(Timestamp) + toIntervalDay(730);
+        #   ALTER TABLE krateo_audit MODIFY TTL toDateTime(Timestamp) + toIntervalMonth(24);
         # Nothing in this chart alters a table. Keep it equal to the TTL the WORM copy and any native
         # backup retention are sized to.
-        ttl: 17520h
+        ttl: 17568h
         timeout: 10s
         retry_on_failure:
           enabled: true
