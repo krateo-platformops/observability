@@ -152,6 +152,18 @@ def main():
         da.check(first_fire is not None and 120 <= first_fire <= 150, f"the walk: first fires at {first_fire} s (just after 2 minutes)")
         da.check(not wrong and windows_without_line == 0, f"the walk: fires at every evaluation from 150 s to 60 minutes, no window without a line ({wrong[:3]})")
         now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+        # A pod that is deleted while unhealthy writes no healthy line. Its last ERROR line stays in the 15 minute window, so the alert stays on until
+        # that line is 15 minutes old, then goes quiet by itself (a new pod, if the cause is still there, writes its own never_read line and the
+        # alert comes back after 2 minutes). Looked at every minute from the last line.
+        quiet_at = None
+        for age in range(0, 20):
+            n0 = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+            db.load([line(n0 - (age * 60 + 330) * SEC, "bad", "too_old"), line(n0 - age * 60 * SEC, "bad", "too_old", True), filler(n0)])
+            if db.count(where) == 0 and quiet_at is None:
+                quiet_at = age
+        print(f"  deleted pod: its last ERROR line is {quiet_at} minute(s) old when the alert is silent (the window is 15 minutes)")
+        da.check(quiet_at is not None and 15 <= quiet_at <= 16, f"a pod deleted while unhealthy: silent once its last line is {quiet_at} minutes old (15)")
+        now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
         rows = [line(now - (3700 - t) * SEC, "bad", "too_old", repeated=(t != 0)) for t in times] + [line(now - 20 * SEC, "ok", "too_old")]
         db.load(rows + [filler(now)])
         da.check(db.count(where) == 0, "the walk: 20 s after a healthy line it is silent again")
