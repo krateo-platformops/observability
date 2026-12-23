@@ -8,6 +8,7 @@
 #   store-backup-e2e  charts/krateo-store-backup/tests/e2e-kind.sh (the chart's CronJob against ClickHouse and MinIO)
 #   store-backup-alerts-kind  charts/krateo-store-backup/tests/alerts-through-collector-kind.py (a run's log line through the real node agent)
 #   clickstack-upgrade tests/clickstack-upgrade-kind.py (creates its own kind cluster; five old charts)
+#   volume-events      tests/volume-events-kind.py (creates its own kind cluster): a real FailedMount event through sre-volume-attach-failure
 #   slo-dashboard      tests/slo-dashboard-kind.py (creates its own kind cluster): the dashboard provisioner
 #                      upserts the chart's dashboard, a decoy ConfigMap is not read, invalid JSON is reported
 #   tenant shipper     tests/tenant-shipper-kind.py, in check-tenant-shipper-kind.yaml (weekly, by hand, and on
@@ -28,6 +29,8 @@ on:
       - "tests/fixtures/old-subcharts/**"
       - "tests/clickstack-upgrade-kind.py"
       - "tests/slo-dashboard-kind.py"
+      - "tests/volume-events-kind.py"
+      - "tests/customer-order-alerts-docker.py"
       - "tests/export-identity-kind.py"
       - "tests/slo_grid.py"
       - "tests/clickhouse_users_expected.py"
@@ -182,6 +185,26 @@ jobs:
       - name: Install the chart on kind and check what the dashboard provisioner does
         run: python3 tests/slo-dashboard-kind.py
 
+  volume-events:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Install kind
+        uses: ./.github/actions/install-kind
+      - name: A real FailedMount event from a kind cluster through sre-volume-attach-failure
+        run: python3 tests/volume-events-kind.py
   clickstack-upgrade:
     runs-on: ubuntu-latest
     timeout-minutes: 90

@@ -313,8 +313,17 @@ defaultAlerts:
   #   gatewayRejectsMetric: sre-gateway-config-rejected-metric. The controller's counter name agentgateway_xds_rejects_total is known from the
   #     source only, not yet read from a live /metrics page (agentgateway_xds_warnings_total was); an alert on a name that never appears sits at OK
   #     and reads as a healthy gateway. Turn it on once the name is confirmed. The log alert sre-gateway-config-rejected needs no switch.
+  #   gatewayWarningsMetric: sre-gateway-config-skipped-metric. The counter agentgateway_xds_warnings_total counts every warning, and a new customer's TLS
+  #     certificate that does not exist yet is one (a listener warning, seconds before the certificate is issued), so the alert rose on every customer order. The
+  #     log alert sre-gateway-config-skipped reads the key of each warning and counts only policy, backend and route objects; it needs no switch.
   gates:
     gatewayRejectsMetric: false
+    gatewayWarningsMetric: false
+
+  # The certificate probe (charts/krateo-certificate-probe) is off by default. sre-certificate-probe-not-running fires on "no run for 13 hours" only where the probe has
+  # written a run line in the last 6 days; set this true where the probe is installed, and it fires from the first missing run on, also where it has never run.
+  certificateProbe:
+    expected: false
 
   # Ship the default alert set. Requires the Alert and Metric CRDs from alert-provider-crd; set
   # false when installing this chart standalone without them.
@@ -577,11 +586,20 @@ defaultAlerts:
       severity: Medium
       tier: core
       displayName: Volume mount or attach failing
-      where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('FailedMount', 'FailedAttachVolume') AND JSONExtractString(Body, 'object', 'involvedObject', 'namespace') != 'krateo-incident-checks'
-      threshold: 4
+      # A pod WAITS for a volume: the same event (same pod, reason and message) has been repeating for ten minutes. 0.1.117: until then the rule
+      # counted event updates (at least 4 in 15 minutes), and an ordinary start gave five within seconds: a pod that mounts a certificate Secret
+      # that does not exist yet retries at once, and the kubelet patches the SAME event for every retry (client-go tools/record: count + 1, firstTimestamp kept,
+      # also when the event expired and is created again). So lastTimestamp minus firstTimestamp is how long it has been going on. A row counts when that is
+      # at least 600 seconds AND the event was updated within 6 minutes of the row (the kubelet retries at least every 2 minutes; without this a collector
+      # restart, which sends every existing event again as ADDED, would fire on an event that healed long ago). An event written through events.k8s.io (no
+      # firstTimestamp, eventTime and series.lastObservedTime instead) is read too; a row with no usable pair counts nothing. A pod that waits for ever fires
+      # within about 12 minutes and stays on while its event is updated; one that heals after a minute never fires.
+      where: 'ResourceAttributes[''telemetry.source''] = ''k8s-events'' AND JSONExtractString(Body, ''type'') != ''DELETED'' AND JSONExtractString(Body, ''object'', ''reason'') IN (''FailedMount'', ''FailedAttachVolume'') AND JSONExtractString(Body, ''object'', ''involvedObject'', ''namespace'') != ''krateo-incident-checks'' AND toUnixTimestamp(parseDateTimeBestEffortOrZero(coalesce(nullIf(JSONExtractString(Body, ''object'', ''firstTimestamp''), ''''), nullIf(JSONExtractString(Body, ''object'', ''eventTime''), '''')))) > 0 AND toUnixTimestamp(parseDateTimeBestEffortOrZero(coalesce(nullIf(JSONExtractString(Body, ''object'', ''series'', ''lastObservedTime''), ''''), nullIf(JSONExtractString(Body, ''object'', ''lastTimestamp''), '''')))) - toUnixTimestamp(parseDateTimeBestEffortOrZero(coalesce(nullIf(JSONExtractString(Body, ''object'', ''firstTimestamp''), ''''), nullIf(JSONExtractString(Body, ''object'', ''eventTime''), '''')))) >= 600 AND toUnixTimestamp(parseDateTimeBestEffortOrZero(coalesce(nullIf(JSONExtractString(Body, ''object'', ''series'', ''lastObservedTime''), ''''), nullIf(JSONExtractString(Body, ''object'', ''lastTimestamp''), '''')))) >= toUnixTimestamp(Timestamp) - 360'
+      threshold: 1
       thresholdType: above
       interval: 15m
-      description: A pod cannot mount one of its volumes.
+      description: "A pod has not been able to mount one of its volumes for 10 minutes: the kubelet (or the attach controller) has been reporting FailedMount or FailedAttachVolume for the same pod since at least that long, and again in the last few minutes. A start that only has to wait a moment for a Secret does not count."
+      runbook: "1. Find the pod: kubectl get events -A --field-selector reason=FailedMount (or reason=FailedAttachVolume), the object is the pod and the message says which volume. 2. kubectl describe pod POD -n NAMESPACE: the Events at the bottom name the volume and the reason. 3. A message with 'not found' names a Secret or ConfigMap the pod mounts that does not exist: create it or fix the name. 'timed out waiting for the condition' or an attach error is the storage side: kubectl describe pvc CLAIM, the storage class, the node. 4. This Alert returns to OK about 15 minutes after the last update of the event, so it clears by itself once the pod mounts."
     - name: sre-pvc-provisioning-failure
       # new storage cannot be provisioned; existing workloads keep running.
       severity: Medium
@@ -987,6 +1005,66 @@ defaultAlerts:
     # it, and keeps covering the Alert's later firings for config.incidentCoverWindow, 24h), and the incident
     # names the policy. The where is the exact msg, not a text match: HyperDX's own query text, echoed into
     # another service's log, never equals it.
+    - name: sre-certificate-expires-soon
+      # Reads the lines of the certificate probe (charts/krateo-observability: krateo-certificate-probe, off by default, one run every 6 hours). Nothing fires where the probe is not installed. The state is the LATEST line of each address in the last 13 hours, so an address that is fixed returns to OK at the next run, at most 6 hours later.
+      severity: Medium
+      tier: core
+      signal: containerLogs
+      displayName: A public certificate expires in 14 days or less
+      where: '(SELECT count() FROM (SELECT JSONExtractString(Body, ''address'') AS a, argMax(JSONExtractInt(Body, ''days_left''), Timestamp) AS d FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND hasAllTokens(lower(Body), [''krateo'', ''certificate'', ''probe'']) AND JSONExtractString(Body, ''event'') = ''krateo.certificate.probe'' AND JSONExtractString(Body, ''result'') = ''ok'' AND JSONHas(Body, ''days_left'') AND Timestamp >= now() - INTERVAL 13 HOUR GROUP BY a) WHERE d <= 14) > 0'
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The certificate probe read a certificate that a public address really serves, and it has 14 days or less left (or it is already expired). cert-manager normally renews 30 days before the end, so a certificate this close was not renewed. The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); the query in the runbook is."
+      runbook: "1. The query shows the probe lines; days_left and address name the certificate: SELECT Timestamp, Body FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND hasAllTokens(lower(Body), ['krateo', 'certificate', 'probe']) AND JSONExtractString(Body, 'event') = 'krateo.certificate.probe' AND JSONHas(Body, 'days_left') AND JSONExtractInt(Body, 'days_left') <= 14 AND Timestamp >= now() - INTERVAL 13 HOUR ORDER BY Timestamp DESC LIMIT 50 . 2. gateway (namespace/name) in the line is the Gateway; kubectl get certificate -A and kubectl describe certificate NAME -n NAMESPACE show why it was not renewed (the issuer, a challenge that fails, a rate limit). 3. When the Alert sre-certificate-expires-very-soon is red as well, act today. 4. Returns to OK at the next probe run after the certificate is renewed."
+    - name: sre-certificate-expires-very-soon
+      # Reads the lines of the certificate probe (charts/krateo-observability: krateo-certificate-probe, off by default, one run every 6 hours). Nothing fires where the probe is not installed. The state is the LATEST line of each address in the last 13 hours, so an address that is fixed returns to OK at the next run, at most 6 hours later. Beside sre-certificate-expires-soon, the same state at a nearer date.
+      severity: High
+      tier: core
+      signal: containerLogs
+      displayName: A public certificate expires in 3 days or less
+      where: '(SELECT count() FROM (SELECT JSONExtractString(Body, ''address'') AS a, argMax(JSONExtractInt(Body, ''days_left''), Timestamp) AS d FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND hasAllTokens(lower(Body), [''krateo'', ''certificate'', ''probe'']) AND JSONExtractString(Body, ''event'') = ''krateo.certificate.probe'' AND JSONExtractString(Body, ''result'') = ''ok'' AND JSONHas(Body, ''days_left'') AND Timestamp >= now() - INTERVAL 13 HOUR GROUP BY a) WHERE d <= 3) > 0'
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The certificate probe read a certificate that a public address really serves, and it has 3 days or less left, or it has expired. Visitors get a browser warning or no page. The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); the query in the runbook is."
+      runbook: "1. Act now. The query shows the probe lines; days_left and address name the certificate: SELECT Timestamp, Body FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND hasAllTokens(lower(Body), ['krateo', 'certificate', 'probe']) AND JSONExtractString(Body, 'event') = 'krateo.certificate.probe' AND JSONHas(Body, 'days_left') AND JSONExtractInt(Body, 'days_left') <= 3 AND Timestamp >= now() - INTERVAL 13 HOUR ORDER BY Timestamp DESC LIMIT 50 . 2. kubectl describe certificate NAME -n NAMESPACE and kubectl get challenges -A show why it is not renewed; renew it by hand if the issuer is fine (cmctl renew NAME). 3. Returns to OK at the next probe run after the new certificate is served."
+    - name: sre-certificate-wrong-name-or-chain
+      # Reads the lines of the certificate probe (charts/krateo-observability: krateo-certificate-probe, off by default, one run every 6 hours). Nothing fires where the probe is not installed. The state is the LATEST line of each address in the last 13 hours, so an address that is fixed returns to OK at the next run, at most 6 hours later.
+      severity: High
+      tier: core
+      signal: containerLogs
+      displayName: A public address serves a certificate for another name or from an untrusted chain
+      where: '(SELECT count() FROM (SELECT JSONExtractString(Body, ''address'') AS a, argMax(JSONHas(Body, ''name_match'') AND NOT JSONExtractBool(Body, ''name_match''), Timestamp) AS bad_name, argMax(JSONHas(Body, ''chain_valid'') AND NOT JSONExtractBool(Body, ''chain_valid''), Timestamp) AS bad_chain FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND hasAllTokens(lower(Body), [''krateo'', ''certificate'', ''probe'']) AND JSONExtractString(Body, ''event'') = ''krateo.certificate.probe'' AND JSONExtractString(Body, ''result'') = ''ok'' AND Timestamp >= now() - INTERVAL 13 HOUR GROUP BY a) WHERE bad_name OR bad_chain) > 0'
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The certificate probe read the certificate a public address serves and it does not name the address (name_match false) or its chain is not trusted (chain_valid false). A visitor gets a browser warning. The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); the query in the runbook is."
+      runbook: "1. The query shows the lines; name_match false means the certificate is for another name, chain_valid false that it is self-signed, from an unknown issuer, or the chain is incomplete: SELECT Timestamp, Body FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND hasAllTokens(lower(Body), ['krateo', 'certificate', 'probe']) AND JSONExtractString(Body, 'event') = 'krateo.certificate.probe' AND (JSONExtractBool(Body, 'name_match') = 0 AND JSONHas(Body, 'name_match') OR JSONExtractBool(Body, 'chain_valid') = 0 AND JSONHas(Body, 'chain_valid')) AND Timestamp >= now() - INTERVAL 13 HOUR ORDER BY Timestamp DESC LIMIT 50 . 2. issuer in the line says who signed it. A staging issuer or a default gateway certificate means the real certificate is not issued yet or the listener points at the wrong Secret: kubectl get gateway NAME -n NAMESPACE -o yaml (certificateRefs) and kubectl get certificate -A. 3. Where the platform uses a private CA, the probe needs it in trust.caConfigMap of krateo-certificate-probe, otherwise every such address reads chain_valid false. 4. A second hostname on a certificate shared by listeners is not checked for its name (the probe asks one name per certificate). 5. Returns to OK at the next run that reads a good certificate."
+    - name: sre-certificate-not-served
+      # Reads the lines of the certificate probe (charts/krateo-observability: krateo-certificate-probe, off by default, one run every 6 hours). Nothing fires where the probe is not installed. The state is the LATEST line of each address in the last 13 hours, so an address that is fixed returns to OK at the next run, at most 6 hours later. Two runs in a row, because a brand-new customer's address has no certificate for the first minutes, and a run can hit it. This is also where a listener whose certificate never appears is seen (the gateway warning alert leaves listener warnings out).
+      severity: High
+      tier: core
+      signal: containerLogs
+      displayName: A public address has had no certificate in two probe runs in a row
+      where: '(SELECT count() FROM (SELECT JSONExtractString(Body, ''address'') AS a, groupArray((Timestamp, JSONExtractString(Body, ''result''))) AS g FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND hasAllTokens(lower(Body), [''krateo'', ''certificate'', ''probe'']) AND JSONExtractString(Body, ''event'') = ''krateo.certificate.probe'' AND Timestamp >= now() - INTERVAL 25 HOUR GROUP BY a) WHERE length(g) >= 2 AND arrayMax(x -> x.1, g) >= now() - INTERVAL 13 HOUR AND arrayAll(x -> x.2 = ''failed'', arraySlice(arrayReverseSort(x -> x.1, g), 1, 2))) > 0'
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The certificate probe could not read a certificate from a public address in its last two runs in a row (the result is failed: the name does not resolve, the connection is refused or times out, the handshake fails, or the server presents no certificate). One failed run is not enough: a customer who has just been ordered has an address for a few hours before the certificate exists. The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); the query in the runbook is."
+      runbook: "1. The query shows the failed lines; reason is one of dns, connect, timeout, tls_handshake and no_certificate: SELECT Timestamp, Body FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND hasAllTokens(lower(Body), ['krateo', 'certificate', 'probe']) AND JSONExtractString(Body, 'event') = 'krateo.certificate.probe' AND JSONExtractString(Body, 'result') = 'failed' AND Timestamp >= now() - INTERVAL 25 HOUR ORDER BY Timestamp DESC LIMIT 50 . 2. dns: the name is not in DNS yet or points nowhere. connect and timeout: the load balancer or the Gateway does not answer on that port. tls_handshake and no_certificate: the listener has no usable certificate (kubectl get certificate -A, kubectl describe gateway NAME -n NAMESPACE, the Secret named in certificateRefs). 3. An address that was removed from the cluster stops appearing in the probe and the Alert clears at the next run. 4. Returns to OK at the next run that reads a certificate."
+    - name: sre-certificate-probe-not-running
+      # Run failed or silent for 13 hours (more than two missed runs at the default 6 hours; widen the 13 if the probe's schedule is slower).
+      severity: Medium
+      tier: core
+      signal: containerLogs
+      displayName: The certificate probe has failed or has not run for 13 hours
+      where: '((SELECT argMax(JSONExtractString(Body, ''result''), Timestamp) FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND hasAllTokens(lower(Body), [''krateo'', ''certificate'', ''probe'', ''run'']) AND JSONExtractString(Body, ''event'') = ''krateo.certificate.probe.run'' AND Timestamp >= now() - INTERVAL 13 HOUR) = ''failed'' OR ((SELECT count() FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND hasAllTokens(lower(Body), [''krateo'', ''certificate'', ''probe'', ''run'']) AND JSONExtractString(Body, ''event'') = ''krateo.certificate.probe.run'' AND Timestamp >= now() - INTERVAL 13 HOUR) = 0 AND ((SELECT count() FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND hasAllTokens(lower(Body), [''krateo'', ''certificate'', ''probe'', ''run'']) AND JSONExtractString(Body, ''event'') = ''krateo.certificate.probe.run'' AND Timestamp >= now() - INTERVAL 6 DAY) > 0 OR %CERT_PROBE_EXPECTED% = 1)))'
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The certificate probe's last run line says it failed (it could not list Gateways or routes, or it broke), or no run line has been written for 13 hours. It runs every 6 hours, so one run is missed before this fires. It fires on a missing run only where the probe has written a run line in the last 6 days, or where defaultAlerts.certificateProbe.expected is true (set it where the probe is installed); it stays silent where the probe was never installed. The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); the query in the runbook is."
+      runbook: "1. The query shows the run lines: SELECT Timestamp, Body FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND hasAllTokens(lower(Body), ['krateo', 'certificate', 'probe', 'run']) AND JSONExtractString(Body, 'event') = 'krateo.certificate.probe.run' AND Timestamp >= now() - INTERVAL 3 DAY ORDER BY Timestamp DESC LIMIT 20 . 2. result failed: kubectl get jobs -n NAMESPACE and kubectl logs of the latest Job pod (the probe's ClusterRole may be missing, or the Gateway API is not served). 3. No line at all: kubectl get cronjob -n NAMESPACE, is it suspended, and does the Job start (a quota, an image that cannot be pulled, a network policy that blocks the logs)? 4. If the probe was removed on purpose, it clears 6 days after the last run line (or set defaultAlerts.certificateProbe.expected to false and disable this alert). 5. While the probe is down, nothing else in this group can fire."
     - name: sre-gateway-config-rejected
       # a proxy refused a whole configuration: it keeps running the previous one, so a change (a new route, a
       # guard) is not in force; a degradation that becomes an outage on the next restart.
@@ -1006,12 +1084,12 @@ defaultAlerts:
       tier: core
       signal: containerLogs
       displayName: Gateway skipped part of a configuration (ADS CONFIG WARNING)
-      where: '(SELECT count() FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND (hasAllTokens(lower(Body), [''ads'', ''config'', ''warning''])) AND JSONExtractString(Body, ''msg'') = ''ADS: CONFIG WARNING'' AND Timestamp >= now() - INTERVAL 86400 SECOND) > 0'
+      where: '(SELECT count() FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND (hasAllTokens(lower(Body), [''ads'', ''config'', ''warning''])) AND JSONExtractString(Body, ''msg'') = ''ADS: CONFIG WARNING'' AND arrayExists(d -> JSONExtractString(d, ''warn'') != '''' AND match(JSONExtractString(d, ''key''), ''^(policy|backend|route|route_group|tcp_route|model_route)/''), JSONExtractArrayRaw(Body, ''message'')) AND Timestamp >= now() - INTERVAL 86400 SECOND) > 0'
       threshold: 1
       thresholdType: above
       interval: 15m
-      description: The query in this alert's where only checks that the line was written in the last day, so the rows shown with it are not the cause; the evidence is the query in the runbook. The agentgateway controller left part of a configuration out (ADS CONFIG WARNING). The policy still shows Accepted and Attached, so the protection it describes may be missing. The log line is written once.
-      runbook: "The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); this query is: SELECT Timestamp, Body FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND (hasAllTokens(lower(Body), ['ads', 'config', 'warning'])) AND JSONExtractString(Body, 'msg') = 'ADS: CONFIG WARNING' AND Timestamp >= now() - INTERVAL 1 DAY ORDER BY Timestamp DESC LIMIT 20 . In the row, message[].key names the policy (policy/backend/<namespace>/<name>) and warn says what was skipped. Fix that policy; the line is not repeated, so this Alert returns to OK after a day whether or not it is fixed. The incident it opens is what stays until the policy is repaired."
+      description: The query in this alert's where only checks that the line was written in the last day, so the rows shown with it are not the cause; the evidence is the query in the runbook. The agentgateway controller left part of a policy, a backend or a route out (ADS CONFIG WARNING), so a protection that object describes may be missing; the object still shows Accepted and Attached. Only warnings on objects that can carry a protection count (key starting with policy/, backend/, route/, route_group/, tcp_route/ or model_route/). A warning on a listener (for example a customer's TLS certificate that does not exist yet) is a serving problem and not a missing protection, and the certificate probe alerts show an address that stays without a certificate. The log line is written once.
+      runbook: "The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); this query is: SELECT Timestamp, Body FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND (hasAllTokens(lower(Body), ['ads', 'config', 'warning'])) AND JSONExtractString(Body, 'msg') = 'ADS: CONFIG WARNING' AND arrayExists(d -> JSONExtractString(d, 'warn') != '' AND match(JSONExtractString(d, 'key'), '^(policy|backend|route|route_group|tcp_route|model_route)/'), JSONExtractArrayRaw(Body, 'message')) AND Timestamp >= now() - INTERVAL 1 DAY ORDER BY Timestamp DESC LIMIT 20 . In the row, message[].key names the object (policy/backend/<namespace>/<name>, backend/..., route/...) and warn says what was skipped; entries whose key starts with listener/ or bind/ do not open this alert. A route skipped as a whole shows as a refusal in sre-gateway-config-rejected, not here. Fix that policy; the line is not repeated, so this Alert returns to OK after a day whether or not it is fixed. The incident it opens is what stays until the policy is repaired."
     # The same two events from the controller's own counters (agentgateway-xds-rejects / -warnings, a rise over 15 minutes). A
     # metric alert opens no incident, so these are the notification, and the two log alerts above are the incident; the
     # metric still counts when the log pipeline is down, and the log line names the policy where the counter does not.
@@ -1031,9 +1109,12 @@ defaultAlerts:
       description: "The agentgateway controller's count of refused configurations rose in the last 15 minutes. The proxy keeps the configuration it had. The log alert sre-gateway-config-rejected has the row that names the policy."
       runbook: "Find the refused object with the query in the runbook of sre-gateway-config-rejected (message key), or the Warning event AgentGatewayNackError on the Gateway. Fix it. This Alert returns to OK 15 minutes after the rise whether or not it is fixed; the log alert holds the state for a day."
     - name: sre-gateway-config-skipped-metric
-      # the same skip as sre-gateway-config-skipped, from the controller's counter.
+      # the same skip as sre-gateway-config-skipped, from the controller's counter. OFF by default (defaultAlerts.gates.gatewayWarningsMetric):
+      # the counter cannot say which object the warning was about, so it also rises for a customer's TLS certificate that does not exist yet
+      # (a listener warning, seconds before the certificate is issued), which the log alert leaves out by the key.
       severity: Medium
       tier: core
+      gate: gates.gatewayWarningsMetric
       displayName: Gateway skipped part of a configuration (xDS warnings counter rose)
       metricRef: agentgateway-xds-warnings
       aggregation: increase
