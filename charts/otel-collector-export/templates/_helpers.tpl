@@ -314,17 +314,103 @@ values.yaml, because Helm replaces a list whole: an entry the user writes never 
 {{- $exclude = append $exclude (dict "attribute" $attr "matches" $m) -}}
 {{- end -}}
 {{- end -}}
+{{- /* scope.include: a resource leaves only if EVERY entry matches (a missing attribute does not match). Same entry shape as exclude. */ -}}
+{{- $include := list -}}
+{{- if and (hasKey $scope "include") (not (kindIs "invalid" $scope.include)) -}}
+{{- if not (kindIs "slice" $scope.include) -}}{{- fail "otel-collector-export: scope.include must be a list of {attribute, matches} objects." -}}{{- end -}}
+{{- range $i, $x := $scope.include -}}
+{{- $at := printf "scope.include[%d]" $i -}}
+{{- if not (kindIs "map" $x) -}}{{- fail (printf "otel-collector-export: %s must be an object with attribute and, optionally, matches." $at) -}}{{- end -}}
+{{- $attr := $x.attribute | default "" -}}
+{{- if not (and (kindIs "string" $attr) $attr) -}}
+{{- fail (printf "otel-collector-export: %s.attribute is required: the name of a resource attribute." $at) -}}
+{{- end -}}
+{{- $m := "" -}}
+{{- if and (hasKey $x "matches") (not (kindIs "invalid" $x.matches)) -}}
+{{- if not (and (kindIs "string" $x.matches) $x.matches) -}}
+{{- fail (printf "otel-collector-export: %s.matches must be a non-empty full-match RE2 pattern (omit it to require the attribute's presence)." $at) -}}
+{{- end -}}
+{{- $m = $x.matches -}}
+{{- $_ := mustRegexMatch $m "" -}}
+{{- end -}}
+{{- $include = append $include (dict "attribute" $attr "matches" $m) -}}
+{{- end -}}
+{{- end -}}
+{{- /* fields: the per-kind allow lists. A kind that is not listed is untouched; a kind that is listed keeps ONLY what it allows. */ -}}
+{{- $fields := dict -}}
+{{- if and (not (kindIs "invalid" .Values.fields)) (not (kindIs "map" .Values.fields)) -}}
+{{- fail "otel-collector-export: fields must be an object with the kinds logs, metrics, traces and audit as keys." -}}
+{{- end -}}
+{{- $fraw := .Values.fields | default dict -}}
+{{- $listKeys := dict "logs" (list "resourceAttributes" "attributes") "audit" (list "resourceAttributes" "attributes") "traces" (list "resourceAttributes" "attributes") "metrics" (list "resourceAttributes" "attributes" "names") -}}
+{{- $boolKeys := dict "logs" (list "body" "scope" "metadata") "audit" (list "body" "scope" "metadata") "traces" (list "spanName" "events" "links" "statusMessage" "scope" "metadata") "metrics" (list "scope" "metadata") -}}
+{{- $sigOn := dict -}}
+{{- range $dd := $out -}}{{- range $sg := $dd.signals -}}{{- $_ := set $sigOn $sg true -}}{{- end -}}{{- end -}}
+{{- range $k, $v := $fraw -}}
+{{- if not (hasKey $listKeys $k) -}}
+{{- fail (printf "otel-collector-export: fields.%s is not a kind; use logs, metrics, traces or audit." $k) -}}
+{{- end -}}
+{{- if not (hasKey $sigOn $k) -}}
+{{- fail (printf "otel-collector-export: fields.%s is set but no destination lists the signal %s, so the rule would never run." $k $k) -}}
+{{- end -}}
+{{- if not (kindIs "map" $v) -}}{{- fail (printf "otel-collector-export: fields.%s must be an object." $k) -}}{{- end -}}
+{{- $one := dict -}}
+{{- range $kk, $vv := $v -}}
+{{- if not (or (has $kk (index $listKeys $k)) (has $kk (index $boolKeys $k))) -}}
+{{- fail (printf "otel-collector-export: fields.%s.%s is not a key of this kind; the keys are %s." $k $kk (join ", " (concat (index $listKeys $k) (index $boolKeys $k)))) -}}
+{{- end -}}
+{{- end -}}
+{{- range $lk := index $listKeys $k -}}
+{{- $lv := list -}}
+{{- if and (hasKey $v $lk) (not (kindIs "invalid" (index $v $lk))) -}}{{- $lv = index $v $lk -}}{{- end -}}
+{{- if not (kindIs "slice" $lv) -}}{{- fail (printf "otel-collector-export: fields.%s.%s must be a list of strings." $k $lk) -}}{{- end -}}
+{{- $seenL := dict -}}
+{{- range $e := $lv -}}
+{{- if not (and (kindIs "string" $e) $e) -}}{{- fail (printf "otel-collector-export: fields.%s.%s: %s is not a non-empty string." $k $lk (toString $e | quote)) -}}{{- end -}}
+{{- if hasKey $seenL $e -}}{{- fail (printf "otel-collector-export: fields.%s.%s lists %q twice." $k $lk $e) -}}{{- end -}}
+{{- $_ := set $seenL $e true -}}
+{{- if eq $lk "names" -}}{{- $_ := mustRegexMatch $e "" -}}{{- end -}}
+{{- end -}}
+{{- if and (eq $lk "names") (not $lv) -}}
+{{- fail "otel-collector-export: fields.metrics.names is required and non-empty: a list of full-match RE2 patterns on the metric name. A listed kind keeps only what it allows, so with no name allowed nothing would leave." -}}
+{{- end -}}
+{{- $_ := set $one $lk $lv -}}
+{{- end -}}
+{{- range $bk := index $boolKeys $k -}}
+{{- $bv := false -}}
+{{- if and (hasKey $v $bk) (not (kindIs "invalid" (index $v $bk))) -}}{{- $bv = index $v $bk -}}{{- end -}}
+{{- if not (kindIs "bool" $bv) -}}{{- fail (printf "otel-collector-export: fields.%s.%s must be true or false." $k $bk) -}}{{- end -}}
+{{- $_ := set $one $bk $bv -}}
+{{- end -}}
+{{- $_ := set $fields $k $one -}}
+{{- end -}}
 {{- $unscoped := true -}}
 {{- if hasKey $scope "unscoped" -}}{{- $unscoped = $scope.unscoped -}}{{- end -}}
 {{- if not (kindIs "bool" $unscoped) -}}
 {{- fail "otel-collector-export: scope.unscoped must be true or false." -}}
 {{- end -}}
-{{- dict "destinations" $out "namespaces" $ns "exclude" $exclude "unscoped" $unscoped | toJson -}}
+{{- dict "destinations" $out "namespaces" $ns "exclude" $exclude "include" $include "fields" $fields "unscoped" $unscoped | toJson -}}
 {{- end }}
 
 {{/* Where a destination's CA bundle and client certificate are mounted in the pod. */}}
 {{- define "otel-collector-export.caDir" -}}/etc/otel-export/{{ . }}/ca{{- end }}
 {{- define "otel-collector-export.certDir" -}}/etc/otel-export/{{ . }}/client{{- end }}
+
+{{/* An OTTL string literal's content: backslash and double quote escaped. */}}
+{{- define "otel-collector-export.q" -}}
+{{- replace "\"" "\\\"" (replace "\\" "\\\\" .) -}}
+{{- end }}
+
+{{/* An OTTL statement that keeps only the listed keys of a map path: keep_keys, or delete_matching_keys with ".*" for an empty list. */}}
+{{- define "otel-collector-export.keep" -}}
+{{- if .keys -}}
+{{- $q := list -}}
+{{- range $k := .keys -}}{{- $q = append $q (printf "\"%s\"" (include "otel-collector-export.q" $k)) -}}{{- end -}}
+{{- printf "keep_keys(%s, [%s])" .path (join ", " $q) -}}
+{{- else -}}
+{{- printf "delete_matching_keys(%s, \".*\")" .path -}}
+{{- end -}}
+{{- end }}
 
 {{/*
 The collector's config. Everything a destination needs is written here as a reference: a header value is
@@ -382,23 +468,76 @@ No secret value is ever in this text, so it is safe in a ConfigMap.
 {{- if not $m.unscoped -}}
 {{- $conds = append $conds (printf "%s == nil or %s == \"\"" $nsAttr $nsAttr) -}}
 {{- end -}}
+{{- /* scope.include: drop the resource unless EVERY entry matches; a missing attribute does not match. Appended last, so nothing above moves. */ -}}
+{{- range $x := $m.include -}}
+{{- $path := printf "resource.attributes[\"%s\"]" (replace "\"" "\\\"" (replace "\\" "\\\\" $x.attribute)) -}}
+{{- if $x.matches -}}
+{{- $conds = append $conds (printf "%s == nil or not IsMatch(String(%s), \"^(?:%s)$\")" $path $path (replace "\"" "\\\"" (replace "\\" "\\\\" $x.matches))) -}}
+{{- else -}}
+{{- $conds = append $conds (printf "%s == nil" $path) -}}
+{{- end -}}
+{{- end -}}
 {{- $processors := dict
   "memory_limiter" (dict "check_interval" "5s" "limit_percentage" 80 "spike_limit_percentage" 25)
   "filter/scope" (dict "error_mode" "propagate" "logs" (dict "log_record" $conds) "metrics" (dict "metric" $conds) "traces" (dict "span" $conds))
   "batch" (dict "send_batch_size" 2000 "send_batch_max_size" 4000 "timeout" "5s") -}}
 {{- $chain := list "memory_limiter" "filter/scope" "batch" -}}
+{{- /* fields: after the scope decision (which read the complete data), before batch. Only a listed kind gets its processors. */ -}}
+{{- $chains := dict "logs" $chain "metrics" $chain "traces" $chain "audit" $chain -}}
+{{- range $kind, $f := $m.fields -}}
+{{- $isLog := or (eq $kind "logs") (eq $kind "audit") -}}
+{{- $ids := list -}}
+{{- if eq $kind "metrics" -}}
+{{- $alts := list -}}
+{{- range $pt := $f.names -}}{{- $alts = append $alts (printf "(?:%s)" (include "otel-collector-export.q" $pt)) -}}{{- end -}}
+{{- $_ := set $processors "filter/names-metrics" (dict "error_mode" "propagate" "metrics" (dict "metric" (list (printf "not IsMatch(metric.name, \"^(?:%s)$\")" (join "|" $alts))))) -}}
+{{- $ids = append $ids "filter/names-metrics" -}}
+{{- end -}}
+{{- $res := list (include "otel-collector-export.keep" (dict "path" "resource.attributes" "keys" $f.resourceAttributes)) -}}
+{{- $sc := list (include "otel-collector-export.keep" (dict "path" "scope.attributes" "keys" (list))) -}}
+{{- if not $f.scope -}}{{- $sc = concat $sc (list "set(scope.name, \"\")" "set(scope.version, \"\")") -}}{{- end -}}
+{{- $groups := list (dict "context" "resource" "statements" $res) (dict "context" "scope" "statements" $sc) -}}
+{{- $key := "log_statements" -}}
+{{- if $isLog -}}
+{{- $l := list (include "otel-collector-export.keep" (dict "path" "log.attributes" "keys" $f.attributes)) -}}
+{{- if not $f.body -}}{{- $l = append $l "set(log.body, \"\")" -}}{{- end -}}
+{{- if not $f.metadata -}}{{- $l = concat $l (list "set(log.severity_text, \"\")" "set(log.event_name, \"\")") -}}{{- end -}}
+{{- $groups = append $groups (dict "context" "log" "statements" $l) -}}
+{{- else if eq $kind "traces" -}}
+{{- $key = "trace_statements" -}}
+{{- $t := list (include "otel-collector-export.keep" (dict "path" "span.attributes" "keys" $f.attributes)) -}}
+{{- if not $f.spanName -}}{{- $t = append $t "set(span.name, \"\")" -}}{{- end -}}
+{{- if not $f.statusMessage -}}{{- $t = append $t "set(span.status.message, \"\")" -}}{{- end -}}
+{{- if not $f.metadata -}}{{- $t = append $t "set(span.trace_state, \"\")" -}}{{- end -}}
+{{- if not $f.events -}}{{- $t = append $t "set(span.events, nil)" -}}{{- end -}}
+{{- if not $f.links -}}{{- $t = append $t "set(span.links, nil)" -}}{{- end -}}
+{{- $groups = append $groups (dict "context" "span" "statements" $t) -}}
+{{- if $f.events -}}
+{{- $groups = append $groups (dict "context" "spanevent" "statements" (list (include "otel-collector-export.keep" (dict "path" "spanevent.attributes" "keys" $f.attributes)))) -}}
+{{- end -}}
+{{- else -}}
+{{- $key = "metric_statements" -}}
+{{- $mm := list -}}
+{{- if not $f.metadata -}}{{- $mm = list "set(metric.description, \"\")" "set(metric.unit, \"\")" (include "otel-collector-export.keep" (dict "path" "metric.metadata" "keys" (list))) -}}{{- end -}}
+{{- if $mm -}}{{- $groups = append $groups (dict "context" "metric" "statements" $mm) -}}{{- end -}}
+{{- $groups = append $groups (dict "context" "datapoint" "statements" (list (include "otel-collector-export.keep" (dict "path" "datapoint.attributes" "keys" $f.attributes)) "set(datapoint.exemplars, nil) where metric.type != METRIC_DATA_TYPE_SUMMARY")) -}}
+{{- end -}}
+{{- $_ := set $processors (printf "transform/fields-%s" $kind) (dict "error_mode" "propagate" $key $groups) -}}
+{{- $ids = append $ids (printf "transform/fields-%s" $kind) -}}
+{{- $_ := set $chains $kind (concat (list "memory_limiter" "filter/scope") $ids (list "batch")) -}}
+{{- end -}}
 
 {{- $receivers := dict -}}
 {{- $pipelines := dict -}}
 {{- range $s := list "logs" "metrics" "traces" -}}
 {{- if index $bySignal $s -}}
 {{- $_ := set $receivers "otlp" (dict "protocols" (dict "grpc" (dict "endpoint" "${env:MY_POD_IP}:4317"))) -}}
-{{- $_ := set $pipelines $s (dict "receivers" (list "otlp") "processors" $chain "exporters" (index $bySignal $s)) -}}
+{{- $_ := set $pipelines $s (dict "receivers" (list "otlp") "processors" (index $chains $s) "exporters" (index $bySignal $s)) -}}
 {{- end -}}
 {{- end -}}
 {{- if $bySignal.audit -}}
 {{- $_ := set $receivers "otlp/audit" (dict "protocols" (dict "grpc" (dict "endpoint" "${env:MY_POD_IP}:4319"))) -}}
-{{- $_ := set $pipelines "logs/audit" (dict "receivers" (list "otlp/audit") "processors" $chain "exporters" $bySignal.audit) -}}
+{{- $_ := set $pipelines "logs/audit" (dict "receivers" (list "otlp/audit") "processors" (index $chains "audit") "exporters" $bySignal.audit) -}}
 {{- end -}}
 
 {{- dict
