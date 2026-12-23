@@ -1598,6 +1598,25 @@ defaultAlerts:
       interval: 15m
       description: "The session relay found at least one permission entry without a tenant uid (the highest count in the last 15 minutes is 1 or more). Such an entry cannot be assigned to a tenant, so an entry that was meant to withdraw a permission does not withdraw it. A window with no points does not fire it."
       runbook: "1. The metric only counts the entries and names no tenant. List the ConfigMaps with the label krateo.io/llm-permissions in the permissions namespace and look for the ones without the key tenantUid: kubectl get configmap -n NAMESPACE -l krateo.io/llm-permissions=true -o name, then read each one's keys. Do not paste an entry into a ticket: it names a tenant. 2. Correct the entry at its source, the component that writes the permission entries; the relay's log line 'permission entries without a tenant uid changed' says how many there are and how many there were. 3. The alert clears about 15 minutes after the count is back to 0."
+    # (3) The rule about who may write permission entries has a trial mode (permissions.writers.enforce=false in agentgateway-policies): a write that breaks the rule goes
+    # through with a warning. While it is on, each relay pod writes the WARN line event relay.permissions.writers_trial at its start and then every hour (watcher.go:46,
+    # :195-197 at 80ac01c5d2c69abbf519f1238d50644e1f164a65; gauge relay.permissions.writers_trial = 1, which is not alerted: a log alert opens an Incident with every alert-provider version).
+    # Fires when there is such a line in the last 90 minutes AND one older than 24 hours (looking back 26 hours), so a trial that runs for more than a day, also across pod restarts.
+    # It ends when no line has come for 90 minutes. Limit: if the relay reported the trial at some time between 24 and 26 hours ago and reports it again now, also after a break, the alert fires at
+    # once, because the old line is still in the look-back (accepted, tested).
+    - name: sre-session-relay-permission-writers-trial
+      # the rule about who may write permission entries only warns, so anybody who may write those objects can grant a permission.
+      severity: Medium
+      tier: core
+      signal: containerLogs
+      gate: sessionRelay
+      displayName: Session relay permission rule has been in trial mode for more than a day
+      where: '(SELECT countIf(Timestamp >= now() - INTERVAL 90 MINUTE) > 0 AND countIf(Timestamp <= now() - INTERVAL 24 HOUR) > 0 FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND hasAllTokens(lower(Body), [''relay'', ''permissions'', ''writers'', ''trial'']) AND JSONExtractString(Body, ''event'') = ''relay.permissions.writers_trial'' AND Timestamp >= now() - INTERVAL 26 HOUR) = 1'
+      threshold: 1
+      thresholdType: above
+      interval: 1h
+      description: "The rule about who may write the permission entries has only been warning for more than a day, so anybody who may write these objects can grant a permission. The query in this alert's where only checks that the relay reported the trial in the last 90 minutes and also more than 24 hours ago, so the rows HyperDX shows with it are not the cause; the evidence is the query in the runbook."
+      runbook: "The rows HyperDX shows with this alert are not the cause; this query is: SELECT Timestamp, ResourceAttributes['k8s.pod.name'] AS pod FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND hasAllTokens(lower(Body), ['relay', 'permissions', 'writers', 'trial']) AND JSONExtractString(Body, 'event') = 'relay.permissions.writers_trial' AND Timestamp >= now() - INTERVAL 26 HOUR ORDER BY Timestamp DESC LIMIT 30 . 1. Set permissions.writers.enforce to true in the agentgateway-policies values and upgrade; first check the list of writers with a dry run as the writer's account (kubectl create -f entry.yaml --dry-run=server --as system:serviceaccount:NAMESPACE:ACCOUNT), because a wrong list stops that writer's whole release. 2. The alert ends when the relay has written no such line for 90 minutes (one is written at every pod start and every hour while the trial lasts). 3. Limit: the relay reports its own setting; it does not read the rule in the cluster, so the alert cannot tell that the rule itself was changed or deleted. 4. If the relay reported the trial between 24 and 26 hours ago and reports it again now, also after a break in between, the alert fires at once: the older line is still in the 26 hour look-back."
     # THE SLO ALERTS (0.1.52), the CMP API objectives over the span metrics above, each judged on
     # the last hour. Their specs are the CMP team's SLO generator output, the objects proven on
     # a production cluster on 2026-11-10; the chart is now their only source. Keep them equal to
