@@ -16,6 +16,12 @@
      control, a destination naming a Secret rendered here but a key it does not produce (header, CA, client certificate),
      and with the empty list the render is byte-identical to the last release without the feature (BASELINE_REF)
 
+  6. `scope.include` and `fields` (the allow lists): each guard with a control, the shape of what they render (the
+     condition per include entry, the processors per listed kind and nothing for an unlisted kind, the order
+     memory_limiter, filter/scope, [names filter], transform, batch, one statement per thing removed and none for
+     what is allowed), and with both unset or empty the render is byte-identical to the last release without them
+     (BASELINE_FIELDS). Controls: the identity comparison fails once a kind is listed
+
 Run: python3 tests/collector-export-render.py [repo-root]    (needs helm and PyYAML; nothing is downloaded)
 """
 import copy
@@ -30,6 +36,7 @@ import yaml
 CHART = "charts/otel-collector-export"
 FIXTURE = "charts/otel-collector-export/ci/default-values.yaml"
 BASELINE_REF = "3803214"  # origin/main before externalSecrets: chart 0.1.2
+BASELINE_FIELDS = "0981306"  # origin/main before scope.include and fields: chart 0.1.3
 failures = []
 
 
@@ -459,13 +466,134 @@ def main():
                 finally:
                     pathlib.Path(f.name).unlink()
                 check(old.returncode == 0 and absent.returncode == 0 and empty.returncode == 0, f"{label}: baseline, absent and empty render")
-                check(norm(old.stdout, "0.1.2") == norm(absent.stdout, "0.1.3") == norm(empty.stdout, "0.1.3") and old.stdout.count("\n---") == empty.stdout.count("\n---"),
+                check(norm(old.stdout, "0.1.2") == norm(absent.stdout, "0.1.5") == norm(empty.stdout, "0.1.5") and old.stdout.count("\n---") == empty.stdout.count("\n---"),
                       f"{label}: with externalSecrets absent or [] the render equals 0.1.2 except the version in the labels and checksum/config")
                 check(cm_text(old.stdout) == cm_text(empty.stdout), f"{label}: the ConfigMap is identical")
                 check(not kind(docs_of(empty), "ExternalSecret"), f"{label}: no ExternalSecret rendered")
             ctl = subprocess.run(["helm", "template", "x", str(tmp / CHART), "-n", "krateo-system", "-f", str(root / FIXTURE)], capture_output=True, text=True)
             withes = render(root, {**fixture, "externalSecrets": [es_item]})
-            check(norm(ctl.stdout, "0.1.2") != norm(withes.stdout, "0.1.3"), "CONTROL: the identity comparison fails once an item is set")
+            check(norm(ctl.stdout, "0.1.2") != norm(withes.stdout, "0.1.5"), "CONTROL: the identity comparison fails once an item is set")
+
+    print("== 6. scope.include and fields")
+    sig = {"destinations": [dest(signals=["logs", "metrics", "traces", "audit"])]}
+
+    def v6(**kw):
+        return {**sig, **kw}
+    ok6 = v6(scope={"include": [{"attribute": "team", "matches": "a.*"}, {"attribute": "needed"}]},
+             fields={"logs": {"resourceAttributes": ["k8s.namespace.name"], "attributes": ["event.name"]},
+                     "metrics": {"names": ["krateo\\..*", "up"], "attributes": ["status"]},
+                     "traces": {"attributes": ["http.method"], "events": True, "links": True},
+                     "audit": {"body": True}})
+    r6 = render(root, ok6)
+    check(r6.returncode == 0, "CONTROL: include and the four kinds render" + ("" if r6.returncode == 0 else f": {r6.stderr[-300:]}"))
+    bad6 = [
+        # the schema closes the objects and types the keys; the render checks what the schema cannot (below)
+        ("fields: an unknown kind", v6(fields={"nope": {}}), "additional properties 'nope' not allowed"),
+        ("fields: a kind no destination lists", {"destinations": [dest(signals=["logs"])], "fields": {"traces": {"events": True}}}, "no destination lists the signal traces"),
+        ("fields: an unknown key of a kind", v6(fields={"logs": {"events": True}}), "additional properties 'events' not allowed"),
+        ("fields: a list that is not a list", v6(fields={"logs": {"attributes": "x"}}), "want array"),
+        ("fields: an empty name in a list", v6(fields={"logs": {"attributes": [""]}}), "not a non-empty string"),
+        ("fields: a name twice", v6(fields={"traces": {"resourceAttributes": ["a", "a"]}}), "lists \"a\" twice"),
+        ("fields: a flag that is not a bool", v6(fields={"logs": {"body": "yes please"}}), "want boolean"),
+        ("fields: metrics without names", v6(fields={"metrics": {"attributes": ["a"]}}), "fields.metrics.names is required"),
+        ("fields: a metric name pattern RE2 cannot parse", v6(fields={"metrics": {"names": ["("]}}), "error parsing regexp"),
+        ("include: an entry without attribute", v6(scope={"include": [{"matches": "x"}]}), None),
+        ("include: a pattern RE2 cannot parse", v6(scope={"include": [{"attribute": "a", "matches": "("}]}), "error parsing regexp"),
+        ("include: an empty pattern", v6(scope={"include": [{"attribute": "a", "matches": ""}]}), "must be a non-empty full-match RE2 pattern"),
+    ]
+    for what, vals, needle in bad6:
+        r = render(root, vals)
+        check(r.returncode != 0 and (needle is None or needle in r.stderr), f"{what}: the render fails" + (f", saying `{needle}`" if needle else "") + ("" if r.returncode != 0 else " (IT RENDERED)"))
+    check(render(root, v6(scope={"include": [{"attribute": "a"}]}, fields={"logs": {}})).returncode == 0,
+          "CONTROL: an include entry with no pattern, and a listed kind with nothing allowed, render")
+
+    cfg = relay(docs_of(r6))
+    procs, pipes = cfg["processors"], cfg["service"]["pipelines"]
+    conds = procs["filter/scope"]["logs"]["log_record"]
+    check(conds[-2:] == ['resource.attributes["team"] == nil or not IsMatch(String(resource.attributes["team"]), "^(?:a.*)$")',
+                         'resource.attributes["needed"] == nil'],
+          "include: one drop condition per entry, last, a missing attribute drops, no pattern = presence")
+    check(conds[0] == 'resource.attributes["krateo.identity.unverified"] != nil', "include: the unverified-sender rule is still first")
+    check(procs["filter/scope"]["logs"] == {"log_record": conds} and procs["filter/scope"]["metrics"]["metric"] == conds == procs["filter/scope"]["traces"]["span"],
+          "include: the same conditions on logs, metrics and traces")
+    for pl, kindname in (("logs", "logs"), ("logs/audit", "audit")):
+        check(pipes[pl]["processors"] == ["memory_limiter", "filter/scope", f"transform/fields-{kindname}", "batch"], f"{pl}: scope first, then the fields, then batch")
+    check(pipes["metrics"]["processors"] == ["memory_limiter", "filter/scope", "filter/names-metrics", "filter/fields-exemplars", "transform/fields-metrics", "batch"],
+          "metrics: scope, the name allow list, the exemplar filter, the fields, then batch")
+    check(pipes["traces"]["processors"] == ["memory_limiter", "filter/scope", "transform/fields-traces", "batch"],
+          "traces with links: true: scope, the fields, then batch (no link filter)")
+    check(procs["filter/names-metrics"]["metrics"]["metric"] == ['not IsMatch(metric.name, "^(?:(?:krateo\\\\..*)|(?:up))$")'], "metrics: a metric leaves only if its name fully matches a listed pattern")
+
+    def stmts(name, key):
+        return {g["context"]: g["statements"] for g in procs[name][key]}
+    lg = stmts("transform/fields-logs", "log_statements")
+    check(lg["resource"] == ['keep_keys(resource.attributes, ["k8s.namespace.name"])'] and lg["log"][0] == 'keep_keys(log.attributes, ["event.name"])',
+          "logs: only the listed resource attributes and attributes are kept")
+    check('set(log.body, "")' in lg["log"] and 'set(log.severity_text, "")' in lg["log"] and 'set(log.event_name, "")' in lg["log"], "logs: body, severity text and event name are removed unless allowed")
+    check(set(lg["scope"]) == {'delete_matching_keys(scope.attributes, ".*")', 'set(scope.name, "")', 'set(scope.version, "")'}, "logs: scope attributes, name and version are removed unless allowed")
+    au = stmts("transform/fields-audit", "log_statements")
+    check('set(log.body, "")' not in au["log"] and au["resource"] == ['delete_matching_keys(resource.attributes, ".*")'], "audit: body: true keeps the text; no resource attribute listed removes them all")
+    tr = stmts("transform/fields-traces", "trace_statements")
+    check(tr["span"] == ['keep_keys(span.attributes, ["http.method"])', 'set(span.name, "")', 'set(span.status.message, "")', 'set(span.trace_state, "")'],
+          "traces: name, status message and trace state go; links: true and events: true add no statement to the span")
+    check(tr["spanevent"] == ['keep_keys(spanevent.attributes, ["http.method"])'], "traces: an allowed event keeps only the listed attributes")
+    nolinks = relay(docs_of(render(root, v6(fields={"traces": {"attributes": ["a"]}}))))
+    check(nolinks["service"]["pipelines"]["traces"]["processors"] == ["memory_limiter", "filter/scope", "filter/fields-links", "transform/fields-traces", "batch"]
+          and nolinks["processors"]["filter/fields-links"]["traces"]["span"] == ["Len(span.links) > 0"],
+          "traces: with links not allowed a span that carries links does not leave (a processor cannot remove a link)")
+    nt = {g["context"]: g["statements"] for g in nolinks["processors"]["transform/fields-traces"]["trace_statements"]}
+    check(nt["spanevent"] == ['delete_matching_keys(spanevent.attributes, ".*")', 'set(spanevent.name, "")'],
+          "traces: with events not allowed an event is emptied (name and attributes), not deleted: a processor cannot delete one")
+    mt = stmts("transform/fields-metrics", "metric_statements")
+    check(mt["metric"][:2] == ['set(metric.description, "")', 'set(metric.unit, "")'] and mt["datapoint"] == ['keep_keys(datapoint.attributes, ["status"])'],
+          "metrics: description and unit removed; only the listed data point attributes kept")
+    check(procs["filter/fields-exemplars"]["metrics"]["datapoint"] == ["metric.type != METRIC_DATA_TYPE_SUMMARY and Len(datapoint.exemplars) > 0"],
+          "metrics: a data point that carries an exemplar does not leave unless exemplars: true (a processor cannot remove an exemplar)")
+    allow = v6(fields={"traces": {"spanName": True, "statusMessage": True, "metadata": True, "links": True, "events": True, "scope": True},
+                       "metrics": {"names": ["a"], "metadata": True, "exemplars": True}, "logs": {"body": True, "metadata": True, "scope": True}})
+    pa = relay(docs_of(render(root, allow)))["processors"]
+    ts = {g["context"]: g["statements"] for g in pa["transform/fields-traces"]["trace_statements"]}
+    check(ts["span"] == ['delete_matching_keys(span.attributes, ".*")'] and ts["scope"] == ['delete_matching_keys(scope.attributes, ".*")']
+          and "filter/fields-links" not in pa and "filter/fields-exemplars" not in pa,
+          "every flag true leaves only the removal of attributes; scope attributes are always removed; no link or exemplar filter")
+    check(not any(g["context"] == "metric" for g in pa["transform/fields-metrics"]["metric_statements"]) and
+          {g["context"]: g["statements"] for g in pa["transform/fields-logs"]["log_statements"]}["log"] == ['delete_matching_keys(log.attributes, ".*")'],
+          "metrics and logs: metadata/body/scope true remove nothing of those")
+    only = relay(docs_of(render(root, v6(fields={"logs": {"body": True}}))))
+    check([k for k in only["processors"] if k.startswith(("transform/", "filter/names"))] == ["transform/fields-logs"]
+          and only["service"]["pipelines"]["traces"]["processors"] == ["memory_limiter", "filter/scope", "batch"]
+          and only["service"]["pipelines"]["metrics"]["processors"] == ["memory_limiter", "filter/scope", "batch"],
+          "a kind that is not listed has no processor and keeps its chain")
+    q = relay(docs_of(render(root, v6(fields={"logs": {"attributes": ['a"b\\c']}}))))["processors"]["transform/fields-logs"]["log_statements"][2]["statements"][0]
+    check(q == 'keep_keys(log.attributes, ["a\\"b\\\\c"])', "a quote and a backslash in an attribute name are escaped in the statement")
+
+    print("   byte-identity with the keys unset")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp)
+        arch = subprocess.run(f"git -C {root} archive {BASELINE_FIELDS} charts/otel-collector-export | tar -x -C {tmp}", shell=True, capture_output=True, text=True)
+        if arch.returncode != 0:
+            check(False, f"the baseline chart at {BASELINE_FIELDS} is available (git history needed: fetch-depth 0): {arch.stderr.strip()[-200:]}")
+        else:
+            def norm6(text, old):
+                text = text.replace("otel-collector-export-" + old, "otel-collector-export-VERSION")
+                return "\n".join(l for l in text.splitlines() if "checksum/config" not in l)
+            for label, vals in (("destinations only", {"destinations": [dest(), grpc(signals=["audit"])]}), ("the CI fixture", fixture),
+                                ("scope and egress", {**base, "scope": {"namespaces": ["a-.*"], "exclude": [{"attribute": "x"}], "unscoped": False},
+                                                      "networkPolicy": {"egress": [{"cidr": "203.0.113.0/24", "ports": [443]}]}})):
+                with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+                    yaml.safe_dump(vals, f)
+                try:
+                    old = subprocess.run(["helm", "template", "x", str(tmp / CHART), "-n", "krateo-system", "-f", f.name], capture_output=True, text=True)
+                    absent = render(root, vals)
+                    empty = render(root, {**vals, "fields": {}, "scope": {**vals.get("scope", {}), "include": []}})
+                finally:
+                    pathlib.Path(f.name).unlink()
+                check(old.returncode == 0 and absent.returncode == 0 and empty.returncode == 0, f"{label}: baseline, absent and empty render")
+                check(norm6(old.stdout, "0.1.3") == norm6(absent.stdout, "0.1.5") == norm6(empty.stdout, "0.1.5"),
+                      f"{label}: with fields and scope.include absent or empty the render equals 0.1.3 except the version in the labels and checksum/config")
+            ctl = subprocess.run(["helm", "template", "x", str(tmp / CHART), "-n", "krateo-system", "-f", str(root / FIXTURE)], capture_output=True, text=True)
+            lst = render(root, {**fixture, "fields": {"logs": {"body": True}}})
+            check(norm6(ctl.stdout, "0.1.3") != norm6(lst.stdout, "0.1.5"), "CONTROL: the identity comparison fails once a kind is listed")
 
     print(f"{len(failures)} failure(s)")
     return 1 if failures else 0
