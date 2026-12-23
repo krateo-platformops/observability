@@ -230,7 +230,7 @@ for label, args in (("default", []), ("signed export, verifier on", [*SIGNED, "-
     cjs = [d for d in dd if d["kind"] == "CronJob"]
     alerts = [d for d in dd if d["kind"] == "Alert"]
     svc = "audit-chain" if "nameOverride=audit-chain" in args else "krateo-audit-worm"
-    check(len(cjs) == (4 if label != "default" else 2), f"{label}: {len(cjs)} CronJobs")
+    check(len(cjs) == (5 if label != "default" else 3), f"{label}: {len(cjs)} CronJobs")
     got = {d["metadata"]["name"]: d["spec"]["jobTemplate"]["spec"]["template"]["metadata"].get("annotations", {}).get("resource.opentelemetry.io/service.name") for d in cjs}
     check(bool(cjs) and all(v == svc for v in got.values()), f"{label}: every pod template (seal, verify, export...) carries the service-name annotation '{svc}': {got}")
     names = {m for d in alerts for m in re.findall(r"ServiceName = '([^']*)'", d["spec"]["where"])}
