@@ -179,6 +179,8 @@ OUT=$(docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=empty_db -e CLIC
 CH -q "DROP DATABASE empty_db"
 
 echo "== a long chain inside the deadline =="
+MVDEF=$(CH -q "SHOW CREATE TABLE krateo_audit_worm_mv FORMAT TSVRaw")   # the real view; it is replaced by an empty one below and put back before the sections that need rows
+[ -n "$MVDEF" ] || fail "could not read the mirroring view's definition"
 CH -q "TRUNCATE TABLE krateo_audit_seal"; CH -q "TRUNCATE TABLE krateo_audit_worm"; CH -q "DROP TABLE krateo_audit_worm_mv"
 CH -q "INSERT INTO krateo_audit SELECT now64(9), lower(hex(rand64())), lower(hex(rand64())), 'INFO', 'audit', toString(number), map('a','1'), map('b','2') FROM numbers($LONG_CHAIN)"
 python3 "$HERE/gen-chain.py" "$LONG_CHAIN" "$NAME"
@@ -214,6 +216,10 @@ SEALS_NOW=$(CH -q "SELECT count() FROM krateo_audit_seal")
 expect "$(attr problem_seal_count)" "$((SEALS_NOW * 3 - 1))" "the count isn't capped (every one of the $SEALS_NOW seals damaged)"
 
 echo "== the two speeds: batches, a window, and the boundaries between batches =="
+# the sections from here on build chains from rows: the mirroring view the long chain replaced by an empty one is the real one again (without it `mini` had no rows at all)
+CH -q "DROP TABLE krateo_audit_worm_mv" && CH -q "$MVDEF" || fail "could not put the mirroring view back"
+mini
+expect "$(CH -q "SELECT count() FROM krateo_audit_worm")" "6" "the three-seal chain has its six rows (the view is the real one)"
 # A chain of three seals made by hand, with a row sitting EXACTLY on each window's end and another right after it, so that a boundary between two batches is a boundary of rows too:
 #   rows at t1..t6 (one second apart); seals (t0,t2], (t2,t4], (t4,t6]
 mini() {
@@ -251,6 +257,7 @@ expect "$(vrun -e VERIFY_MODE=fast -e VERIFY_FAST_WINDOW_HOURS=0)" "0 ok fast 1 
 expect "$(vrun -e VERIFY_MODE=fast -e VERIFY_FAST_WINDOW_HOURS=1000000)" "0 ok fast 3 1 -" "fast with a window that holds everything: all 3 seals"
 # a changed OLD row (seal 1's): the hourly (fast) run does not read it, the full run does: this is the claim the README makes
 CH -q "ALTER TABLE krateo_audit_worm UPDATE Body = 'edited' WHERE ingested_at = toDateTime64('2026-01-01 00:00:01', 9) SETTINGS mutations_sync = 2"
+expect "$(CH -q "SELECT count() FROM krateo_audit_worm WHERE Body = 'edited'")" "1" "the row of seal 1 now reads 'edited' (read back before any check)"
 expect "$(vrun -e VERIFY_MODE=fast -e VERIFY_FAST_WINDOW_HOURS=0 | cut -d' ' -f1-3)" "0 ok fast" "a changed old row is NOT seen by the fast run (stated in the README)"
 expect "$(vrun | cut -d' ' -f1-2)" "1 tampered" "and is seen by the full run"
 for B in 1 2; do expect "$(vrun -e VERIFY_BATCH_SEALS=$B | cut -d' ' -f1-2)" "1 tampered" "and by the full run in batches of $B"; done
@@ -258,6 +265,7 @@ mini
 # a row EXACTLY on the end of a batch's last window (t2, t4), and the one right after it, which belongs to the next batch (t3, t5): each is read by exactly one batch
 for T in 2 3 4 5; do
   CH -q "ALTER TABLE krateo_audit_worm UPDATE Body = 'edited' WHERE ingested_at = toDateTime64('2026-01-01 00:00:0$T', 9) SETTINGS mutations_sync = 2"
+  expect "$(CH -q "SELECT count() FROM krateo_audit_worm WHERE Body = 'edited'")" "1" "row $T reads 'edited' before the check"
   expect "$(vrun -e VERIFY_BATCH_SEALS=1 | cut -d' ' -f1-2)" "1 tampered" "a changed row at a batch boundary (row $T) is found, batches of 1"
   mini
 done
@@ -318,6 +326,8 @@ expect "$(run_before -e VERIFY_EXPIRY_RETENTION_DAYS=30)" "tampered 0 3 front_mi
 docker exec -u 0 "$NAME" rm -f /work/svc/head.msg
 # checkpoints ON (CP_ENABLED=1) and no verified head: the clock alone never accepts the front: unknown, head_unavailable (not ok)
 cpl() { run_before -e CP_ENABLED=1 "$@"; }
+# the signature step ran (an empty list of signatures), the key service answered, and there is no head record
+docker exec -u 0 "$NAME" sh -c "mkdir -p /work/svc && : > /work/sig.tsv && printf 'ok\n' > /work/crosscheck.status && printf 'HEAD_STATE=none\n' > /work/svc/head.env"
 expect "$(cpl -e VERIFY_EXPIRY_RETENTION_DAYS=30)" "unknown 0 3 -" "(f) checkpoints on, expiry configured, no head file at all: unknown, not ok and not expired"
 grep -q '"krateo.audit.verify.unknown_reason":"head_unavailable"' "$W/b.out" && pass "(f) the reason on the line is head_unavailable" || fail "(f) no head_unavailable reason on the line"
 # a head file that is there, with a signature that does not verify
@@ -325,7 +335,7 @@ docker exec -u 0 "$NAME" sh -c "mkdir -p /work/svc && printf 'signed_at_ns=18934
 R=$(cpl -e VERIFY_EXPIRY_RETENTION_DAYS=30); case "$R" in ok*|*expired*) fail "(f) a head whose signature does not verify: '$R'" ;; *) pass "(f) a head with an invalid signature: not ok ('${R%% *}')" ;; esac
 docker exec -u 0 "$NAME" rm -rf /work/svc /work/crosscheck.status /work/sig.tsv
 # MUTATION: the rule removed (every missing front is accepted): (a) turns green
-if mutated nofront verify.sh 's/        FRONT_MISSING=\$_fo$/        EXPIRED_FROM=$_fo; return 0/'; then
+if mutated nofront verify.sh 's/^    FRONT_MISSING=\$_fo$/    EXPIRED_FROM=$_fo; return 0/'; then
   expect "$(run_before | cut -d' ' -f1)" "ok" "MUTATION the front rule removed: (a) goes green (so (a) covers it)"
   restore_script verify.sh
 fi
@@ -354,12 +364,12 @@ expect "$(limrun -e VERIFY_EXPIRY_RETENTION_DAYS=30)" "1 1" "a failing query whe
 case "$(last_status)" in unreadable*) pass "...and it is unreadable" ;; *) fail "front case: '$(last_status)'" ;; esac
 # an answer that is EMPTY (the query ran, said nothing): simulated by emptying the value the verifier reads at the start; need_num must stop the run, and without it the run reads ok
 mini
-if mutated empty verify.sh 's/^        OLDEST=\$(CHQ.*; need_num OLDEST "\$OLDEST"$/        OLDEST=""; need_num OLDEST "$OLDEST"/'; then
+if mutated empty verify.sh 's/^    OLDEST=\$(CHQ.*; need_num OLDEST "\$OLDEST"$/    OLDEST=""; need_num OLDEST "$OLDEST"/'; then
   R=$(vrun); expect "${R%% *}" "2" "an empty answer for the oldest seal: the run stops with exit 2"
   case "$R" in *" ok "*) fail "an empty answer read as ok: '$R'" ;; *) pass "an empty answer is never ok" ;; esac
   restore_script verify.sh
 fi
-if mutated emptynonum verify.sh 's/^        OLDEST=\$(CHQ.*; need_num OLDEST "\$OLDEST"$/        OLDEST=""; need_num OLDEST "$OLDEST"/;s/^    need_num() {.*$/    need_num() { :; }/'; then
+if mutated emptynonum verify.sh 's/^    OLDEST=\$(CHQ.*; need_num OLDEST "\$OLDEST"$/    OLDEST=""; need_num OLDEST "$OLDEST"/;s/^need_num() {.*$/need_num() { :; }/'; then
   R=$(vrun); case "$R" in "0 ok "*) pass "MUTATION need_num a no-op: the empty answer reads ok (so the test above covers it)" ;; *) fail "MUTATION need_num a no-op: '$R'" ;; esac
   restore_script verify.sh
 fi
