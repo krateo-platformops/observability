@@ -141,7 +141,7 @@ verify:
   # changed old row is found within the full schedule (a day), not within the hour. fastWindowHours must be longer than the longest gap the full schedule can leave
   # (the chart refuses a daily schedule with less than 25); with a schedule it cannot judge, it is yours to keep above that gap.
   fastWindowHours: 26
-  # Seals a batch of the full run covers. Chosen from the measurement in tests/verifier-cost.sh (see the README).
+  # Seals a batch of the full run covers. Not measured on a large table yet: 1000 is a starting point, and the first full pass's duration (on its line) is the number to read.
   batchSeals: 1000
   # Seconds to wait between two batches (0 = none): a throttle for a server that is busy at that hour.
   batchSleepSeconds: 0
