@@ -2290,7 +2290,8 @@ clickstack:
                       SELECT ON default.otel_metrics_summary, SELECT ON default.krateo_audit,
                       SELECT ON cmp.health_records, SELECT ON showback.usage_records,
                       SELECT ON default.krateo_slo_daily, SELECT ON default.krateo_maintenance_windows
-              # mcp_reader: clickhouse-mcp-server's run_query for clickstack-agent and incident-agent.
+              # mcp_reader: clickhouse-mcp-server's run_query for clickstack-agent and incident-agent. Telemetry only
+              # (0.1.119): the assistants' login reads telemetry only (logs, traces and metrics).
               mcp_reader:
                 password_sha256_hex:
                   "@from_env": CLICKHOUSE_USER_MCP_READER_SHA256
@@ -2299,7 +2300,7 @@ clickstack:
                   - query: >-
                       GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces,
                       SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum,
-                      SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit
+                      SELECT ON default.otel_metrics_histogram
               # nightly_reader: nightly-review reads otel_logs only (a production cluster query_log, 3 days).
               nightly_reader:
                 password_sha256_hex:

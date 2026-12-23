@@ -57,6 +57,7 @@ Run: python3 tests/clickhouse-users-docker.py [repo-root]   (--render-only skips
 Exit 0 = every check passed, 1 = at least one did not.
 """
 import base64
+import copy
 import hashlib
 import json
 import os
@@ -110,7 +111,7 @@ USERS = {
                  "cmp.health_records": "SELECT", "showback.usage_records": "SELECT",
                  **d("krateo_slo_daily", "krateo_maintenance_windows")}),
     "mcp_reader": ("CLICKHOUSE_USER_MCP_READER_SHA256", "clickhouse-mcp-reader-credentials", "mcp_reader",
-                   d(*TELEMETRY6)),
+                   d(*TELEMETRY6[:-1])),   # 0.1.119: telemetry only, no krateo_audit
     "nightly_reader": ("CLICKHOUSE_USER_NIGHTLY_READER_SHA256", "clickhouse-nightly-reader-credentials",
                        "batch_reader", d("otel_logs")),
     "audit_sealer": ("CLICKHOUSE_USER_AUDIT_SEALER_SHA256", "clickhouse-audit-sealer-credentials", "default",
@@ -1413,6 +1414,100 @@ def check_backup_user(port, k):
           and ch(port, "SELECT 1 SETTINGS max_execution_time=21601", u, k)[0] is False, f"[ch] {u}: max_execution_time cannot be raised above 6 h")
 
 
+def check_assistants_login(port, pws, usersd):
+    """0.1.119: the assistants' login (mcp_reader) reads telemetry only. On the real server, with its own password and the per-query
+    readonly=1 clickhouse-mcp-server sends: it reads logs, traces and the three metric tables, and is refused (497, ACCESS_DENIED) on the audit
+    record; control: analyst reads the same audit table, so the refusal is the grant and not a missing table."""
+    for t in ("otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram", "krateo_audit"):
+        ch(port, f"CREATE TABLE IF NOT EXISTS default.{t} (x UInt8) ENGINE = MergeTree ORDER BY x")  # a stand-in only where a table is missing
+    k = pws["mcp_reader"]
+    for t in ("otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram"):
+        ok, out = ch(port, f"SELECT count() FROM default.{t} SETTINGS readonly=1", "mcp_reader", k)
+        check(ok, f"[ch] mcp_reader reads {t} with readonly=1 ({out[:60]})")
+    for sql in ("SELECT count() FROM default.krateo_audit SETTINGS readonly=1", "SELECT * FROM default.krateo_audit LIMIT 1"):
+        check(ch(port, sql, "mcp_reader", k) == (False, "497"), f"[ch] mcp_reader is refused: {sql.split(' FROM ')[1][:40]} (497)")
+    ok, out = ch(port, "SHOW GRANTS", "mcp_reader", k)
+    check(ok and "krateo_audit" not in out, "[ch] mcp_reader: SHOW GRANTS names no audit table")
+    ok, out = ch(port, "SELECT count() FROM default.krateo_audit", "analyst", pws["analyst"])
+    check(ok, f"[ch] control: analyst reads krateo_audit ({out[:60]})")
+    check_assistants_open_session(port, pws, usersd)
+
+
+def check_assistants_open_session(port, pws, usersd):
+    """0.1.119, what an OPEN connection does when the grant goes away by a users.d reload (no restart), as the operator does it. Three
+    sessions of mcp_reader are open while the six-table statement is in force: (1) an HTTP connection kept alive, which is what
+    clickhouse-mcp-server's client holds (every request is authenticated again), (2) a native clickhouse-client session over a pipe (one
+    TCP connection for its whole life), (3) later, a NEW login. Then users.d is rewritten in place to the five-table statement and the server
+    reloads it on its own. ASSERTED: the new login is refused (497) and the audit table cannot be read by it. OBSERVED, printed and not
+    asserted (the hand-over says what it was): whether sessions (1) and (2) are refused on their next query. The original file is put back."""
+    import http.client
+    import select
+    k = pws["mcp_reader"]
+    orig = open(usersd).read()
+    users = yaml.safe_load(orig)
+    six = copy.deepcopy(users)
+    g = six["users"]["mcp_reader"]["grants"]
+    g[0]["query"] = " ".join(str(g[0]["query"]).split()) + ", SELECT ON default.krateo_audit"
+
+    def write(doc):
+        with open(usersd, "w") as f:  # in place: a single-file bind mount pins the inode
+            yaml.safe_dump(doc, f, sort_keys=True)
+
+    def settle(pred):
+        for _ in range(40):
+            if pred():
+                return True
+            time.sleep(1)
+        return False
+    sql = "SELECT count() FROM default.krateo_audit"
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    hdr = {"X-ClickHouse-User": "mcp_reader", "X-ClickHouse-Key": k}
+
+    def http_ask():
+        try:
+            conn.request("POST", "/?readonly=1", body=sql, headers=hdr)
+            r = conn.getresponse()
+            body = r.read().decode(errors="replace")
+        except Exception as e:  # a connection the server closed
+            return f"error {type(e).__name__}"
+        m = re.search(r"Code: (\d+)", body)
+        return f"refused {m.group(1)}" if r.status != 200 and m else ("answered " + body.strip()[:20] if r.status == 200 else f"status {r.status}")
+    nat = subprocess.Popen(["docker", "exec", "-i", CONTAINER[0], "clickhouse-client", "--user", "mcp_reader", f"--password={k}", "--format", "TSV"],
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def nat_ask():
+        try:
+            nat.stdin.write(sql + ";\n")
+            nat.stdin.flush()
+            r, _, _ = select.select([nat.stdout], [], [], 15)
+            return nat.stdout.readline().strip()[:80] if r else "no answer in 15 s"
+        except Exception as e:
+            return f"error {type(e).__name__}"
+    try:
+        write(six)
+        check(settle(lambda: ch(port, sql, "mcp_reader", k)[0]), "[ch] (setup) with the six-table statement in force mcp_reader reads krateo_audit")
+        before_http, before_nat = http_ask(), nat_ask()
+        check(before_http.startswith("answered") and not before_nat.startswith(("error", "no answer", "Code")),
+              f"[ch] (setup) the kept-alive HTTP session and the native session read it ({before_http!r}, {before_nat!r})")
+        write(users)  # the five-table statement, the file the chart renders
+        check(settle(lambda: ch(port, sql, "mcp_reader", k) == (False, "497")),
+              "[ch] after the reload (no restart) a NEW mcp_reader login is refused on krateo_audit (497)")
+        after_http, after_nat = http_ask(), nat_ask()
+        print(f"[ch] OBSERVED after the reload, same open session, next query on krateo_audit: kept-alive HTTP -> {after_http}; "
+              f"native session -> {after_nat}")
+    finally:
+        try:
+            nat.stdin.close()
+        except Exception:
+            pass
+        nat.kill()
+        conn.close()
+        with open(usersd, "w") as f:
+            f.write(orig)
+        settle(lambda: ch(port, sql, "mcp_reader", k) == (False, "497"))  # later checks read SHOW GRANTS: wait for the chart's statement
+
+
+
 def check_clickhouse(euc, schema_data):
     pws = all_passwords()  # `default`'s is read only by CLOSED; this server is OPEN
     work = tempfile.mkdtemp(prefix="ch-users-")
@@ -1443,6 +1538,7 @@ def check_clickhouse(euc, schema_data):
         check_showback_app(port, pws["showback_app"])
         check_audit_immutability(port, pws)
         check_audit_export_users(port, pws)
+        check_assistants_login(port, pws, usersd)
         check_backup_user(port, pws["backup"])
         check_published_refused(port, pws)
         # upstream's app and otelcollector log in with the password in the rendered config.
