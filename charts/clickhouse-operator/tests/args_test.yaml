@@ -1,0 +1,32 @@
+suite: clickhouse operator manager arguments
+# The subchart's template is found by glob: its directory name is the dependency alias, and the render must not depend on knowing it.
+templates:
+  - "charts/*/templates/manager/manager.yaml"
+tests:
+  - it: the version check is off and leader election is still on by default
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --leader-elect
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --disable-version-update-checks
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --health-probe-bind-address=:8081
+  - it: setting the list back to leader election only switches the check on again
+    set:
+      operator.manager.args:
+        - --leader-elect
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --leader-elect
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --disable-version-update-checks
+  - it: the memory limit set earlier is unchanged
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits.memory
+          value: 256Mi

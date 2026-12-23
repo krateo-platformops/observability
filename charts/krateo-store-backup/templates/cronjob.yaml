@@ -20,6 +20,7 @@ metadata:
     krateo.io/backup-set: {{ $s.name }}
 spec:
   schedule: {{ $s.schedule | quote }}
+  timeZone: {{ $.Values.timeZone | quote }}
   suspend: {{ $s.suspend }}
   concurrencyPolicy: {{ $.Values.concurrencyPolicy }}
   successfulJobsHistoryLimit: {{ $.Values.successfulJobsHistoryLimit }}

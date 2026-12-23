@@ -17,7 +17,6 @@ import sys
 from collections import Counter
 
 
-
 def verdict(table, outs):
     """table: the text of SEALS.tsv; outs: the text of each sealer's stdout."""
     seals, dup = {}, []
@@ -67,17 +66,17 @@ def self_test():
         ev = json.dumps({"attributes": {"event.name": name, "krateo.audit.status": status, "krateo.audit.seal_seq": seq, "krateo.audit.seal_hash": h}})
         return f"sealed seq={seq} rows=0 window_end={we}\n{ev}\n"
     lost = json.dumps({"attributes": {"event.name": "krateo.audit.integrity", "krateo.audit.status": "seal_race", "krateo.audit.seal_seq": "2"}}) + "\n"
-    one, two = "1\th1\tT1\n", "1\th1\tT1\n2\th2\tT2\n"
-    first = out("1", "h1", "T1")
-    cases = [("one writes, the other says seal_race", two, [first, out("2", "h2", "T2"), lost], "ok race"),
-             ("the second starts later", two + "3\th3\tT3\n", [first, out("2", "h2", "T2"), out("3", "h3", "T3")], "ok late"),
-             ("both read the same nanosecond: one seal, said twice", two, [first, out("2", "h2", "T2"), out("2", "h2", "T2")], "ok race"),
-             ("both claim it, with different window ends", two, [first, out("2", "h2", "T2"), out("2", "h2", "T9")], "BAD"),
-             ("both claim it, both with an end the table does not have", two, [first, out("2", "h2", "T9"), out("2", "h2", "T9")], "BAD"),
-             ("three claims of one seal", two, [first, out("2", "h2", "T2") * 2, out("2", "h2", "T2")], "BAD"),
-             ("one number twice in the table", two + "2\th2\tT2\n", [first, out("2", "h2", "T2"), out("2", "h2", "T2")], "BAD"),
+    one, two = "1\th1\t00:01\n", "1\th1\t00:01\n2\th2\t00:02\n"
+    first = out("1", "h1", "00:01")
+    cases = [("one writes, the other says seal_race", two, [first, out("2", "h2", "00:02"), lost], "ok race"),
+             ("the second starts later", two + "3\th3\t00:03\n", [first, out("2", "h2", "00:02"), out("3", "h3", "00:03")], "ok late"),
+             ("both read the same nanosecond: one seal, said twice", two, [first, out("2", "h2", "00:02"), out("2", "h2", "00:02")], "ok race"),
+             ("both claim it, with different window ends", two, [first, out("2", "h2", "00:02"), out("2", "h2", "00:09")], "BAD"),
+             ("both claim it, both with an end the table does not have", two, [first, out("2", "h2", "00:09"), out("2", "h2", "00:09")], "BAD"),
+             ("three claims of one seal", two, [first, out("2", "h2", "00:02") * 2, out("2", "h2", "00:02")], "BAD"),
+             ("one number twice in the table", two + "2\th2\t00:02\n", [first, out("2", "h2", "00:02"), out("2", "h2", "00:02")], "BAD"),
              ("a seal nobody reported", two, [first, "", lost], "BAD"),
-             ("a report of a seal that is not there", one, [first, out("2", "h2", "T2"), ""], "BAD")]
+             ("a report of a seal that is not there", one, [first, out("2", "h2", "00:02"), ""], "BAD")]
     bad = [(n, want, got) for n, t, o, want in cases for got in [verdict(t, o)] if not got.startswith(want)]
     for b in bad:
         print("FAIL  rule self-test:", *b)

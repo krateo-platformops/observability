@@ -88,6 +88,12 @@ snowplow's rum-ingest, which forwards it only as a bool `true` and only on
 no span carries the key and the rule matches nothing. A string `"true"` does **not** match the
 rule: the span is counted (snowplow never forwards one).
 
+**A stopped request loop is excluded, not counted as an error** (otel-collector-daemonset ≥ 0.1.60). When the portal stops a
+widget's request loop it reports one span, `krateo.widget.read.loop` (service `krateo-frontend`, status `ERROR`, no HTTP status).
+A guard that did its job is not a failed call, so a span of exactly that name is dropped before the connector: it makes no point
+in `traces.span.metrics.calls` or `traces.span.metrics.duration`, and it stays in `otel_traces`, where the alert
+`sre-widget-request-loop` reads it. Any other `ERROR` span without an HTTP status is still counted.
+
 **Metrics, exactly as they land:**
 
 | MetricName | Table | Type | Unit (`MetricUnit`) |

@@ -25,3 +25,11 @@ operator:
       requests:
         cpu: 10m
         memory: 128Mi
+    # The manager's arguments. Setting this list REPLACES upstream's default, which is only `--leader-elect`, so keep that one.
+    # `--disable-version-update-checks` stops the operator's daily request to clickhouse.com for the release list; that request
+    # carries the operator's version, OS, architecture and build hash in its User-Agent (operator v0.0.7, internal/upgrade/fetcher.go).
+    # It also removes the VersionUpgraded ("newer version available") condition from the ClickHouseCluster and KeeperCluster status; nothing here reads it. To switch the check on again, set
+    # this list to `[--leader-elect]`. Changing it restarts the operator pod only.
+    args:
+      - --leader-elect
+      - --disable-version-update-checks

@@ -53,3 +53,8 @@ jobs:
         run: python3 tests/check-collector-components.py
       - name: Assert every configured component exists in the pinned image
         run: python3 hack/check-collector-components.py .
+      # 0.1.60: the percent of a claim in use is made by two metricsgeneration processors on the node agent. The real image
+      # runs them over hand-built kubeletstats-shaped points: 79, 81 and 91 %, an emptyDir that must not appear, two claims of
+      # one name in two namespaces, and a capacity of 0.
+      - name: k8s.volume.used_percent on the real collector image
+        run: python3 tests/volume-used-percent-docker.py .

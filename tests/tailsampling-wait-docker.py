@@ -12,7 +12,7 @@ Two collectors take the same sends. A runs the chart as rendered. B (the control
 root acceleration, the old setting, so each case can fail:
   (a) a trace whose acted root ends 35s after its first span: kept whole on A, dropped on B
   (b) a short acted trace: exported ~30s after its root arrives on A, not 120s
-  (c) the control: (a) on B is dropped (5% sampling lets a few through: at most 8 of 20)
+  (c) the control: (a) on B is dropped (5% sampling lets a few through: binomial(20, 0.05), P(9 or more) = 2e-7, so at most 8 of 20)
   (d) a child ending 20s after the root (and 45s after the first span): kept on A, dropped on B
 Run: python3 tests/tailsampling-wait-docker.py [repo-root]. Exit 0 = all held.
 """

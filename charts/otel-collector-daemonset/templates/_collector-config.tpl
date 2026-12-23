@@ -78,6 +78,9 @@ upstream rendered the ConfigMap.
 {{- /* config.addressMinimisation is this chart's own key too: read it, take it out of the copy. */}}
 {{- $am := $ctx.Values.config.addressMinimisation | default dict }}
 {{- $_ := unset $ctx.Values.config "addressMinimisation" }}
+{{- /* config.selfTelemetry is this chart's own key too: read it, take it out of the copy. */}}
+{{- $st := $ctx.Values.config.selfTelemetry | default dict }}
+{{- $_ := unset $ctx.Values.config "selfTelemetry" }}
 {{- $drops := include "otel-collector-daemonset.upstreamDefaultsNotRun" . | fromYamlArray }}
 {{- /* Pipelines first, so a receiver named only by a default pipeline left out here counts as
        unused; then receivers and extensions. */}}
@@ -184,7 +187,12 @@ upstream rendered the ConfigMap.
 {{- fail "opentelemetry-collector.config.krateoGateway.runId is set but krateoGateway.endpoint is empty: the run id is stamped only on what is forwarded to the gateway. Set the endpoint, or clear the run id." }}
 {{- end }}
 {{- if $gw.endpoint }}
-{{- include "otel-collector-daemonset.withGateway" (dict "config" $base "gw" $gw) }}
+{{- $base = include "otel-collector-daemonset.withGateway" (dict "config" $base "gw" $gw) }}
+{{- end }}
+{{- /* The collector's own statistics (templates/_self-telemetry.tpl, one definition for every collector chart). Not in a
+       forward-only sandbox collector: it writes to no ClickHouse. */}}
+{{- if and $st.enabled (not $gw.forwardOnly) }}
+{{- include "krateo-collector.withSelfTelemetry" (dict "config" $base "st" $st) }}
 {{- else }}
 {{- $base }}
 {{- end }}

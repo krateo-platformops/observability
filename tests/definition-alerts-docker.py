@@ -72,7 +72,7 @@ metadata.name, namespace, generation and status.observedGeneration, conditions.
      (j) deny_by apiserver with status 403 or 401 from refresher, cohort-seed and prewarm-reseed counts; deny_by
          snowplow, a missing deny_by (a pre-1.12.91 line), work_origin customer with deny_by apiserver (it counts in
          the rbac rule instead: both are asserted), other statuses, another service and another telemetry.source do
-         not (no other rule counts the background lines); the threshold is above 0; the runbook query runs and
+         not (no other rule counts the background lines); the threshold is above 1 (>=: one line); the runbook query runs and
          prints no error text
 
    composition observe failures (0.1.74: sre-krateo-composition-observe-failure took the
@@ -253,6 +253,10 @@ class DB:
         else:
             raise SystemExit("ClickHouse never answered")
         ch(self.port, self.ddl)
+        # a log alert's where may read another table (the collector loss alerts read otel_metrics_sum): an empty one, so it counts 0
+        ch(self.port, "CREATE TABLE otel_metrics_sum (ResourceAttributes Map(LowCardinality(String), String), ServiceName LowCardinality(String), "
+                      "Attributes Map(LowCardinality(String), String), StartTimeUnix DateTime64(9), TimeUnix DateTime64(9), MetricName String, Value Float64) "
+                      "ENGINE = MergeTree ORDER BY (ServiceName, MetricName, TimeUnix)")
         return self
 
     def __exit__(self, *a):
@@ -699,8 +703,8 @@ def main():
         cr_spec = everything[CR]
         cr = cr_spec["where"]
         check(from_values[CR].get("tier") == "extended" and from_values[CR].get("signal") == "containerLogs"
-              and cr_spec["threshold"] == 0 and cr_spec["thresholdType"] == "above" and cr_spec["interval"] == "15m",
-              f"(j) {CR}: extended, containerLogs, above 0 in 15m")
+              and cr_spec["threshold"] == 1 and cr_spec["thresholdType"] == "above" and cr_spec["interval"] == "15m",
+              f"(j) {CR}: extended, containerLogs, above 1 in 15m (above is >=; 0 is refused by alert-provider as true for every window)")
         check(CR not in alerts, f"(j) {CR} is not in the default (core) render")
         want_where = ("ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (401, 403) "
                       "AND JSONExtractString(Body, 'err', 'deny_by') = 'apiserver' AND JSONExtractString(Body, 'work_origin') != 'customer'")
@@ -736,9 +740,9 @@ def main():
             cr_case(f"refresher status {st} deny_by apiserver", deny_line("refresher", st), False)
         cr_case("a refresher deny_by apiserver line from another service", deny_line("refresher"), False, service="some-other-service")
         cr_case("a refresher deny_by apiserver line with err a string", {"level": "WARN", "msg": "x", "work_origin": "refresher", "err": "forbidden"}, False)
-        # threshold above 0: one line is enough, and a flood of by-design denials is not
+        # threshold above 1 (>=, so one line is enough), and a flood of by-design denials is not
         db.load([log_row(now - dt.timedelta(minutes=1), deny_line("refresher"))])
-        check(db.count(cr) == 1 and db.count(cr) > cr_spec["threshold"], "(j) one apiserver refusal is above the threshold of 0")
+        check(db.count(cr) == 1 and db.count(cr) >= cr_spec["threshold"], "(j) one apiserver refusal reaches the threshold of 1 (above is >=)")
         db.load([log_row(now - dt.timedelta(seconds=i), deny_line(o, 403, "snowplow")) for i in range(60) for o in ("refresher", "cohort-seed", "prewarm-reseed")])
         check(db.count(cr) == 0, "(j) 180 by-design deny_by snowplow denials count 0")
         # negative control: without the deny_by term the by-design denials would count
