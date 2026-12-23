@@ -109,6 +109,9 @@ case "$1" in
           echo '{"resources":[{"name":"gateways"},{"name":"gateways/status"},{"name":"httproutes"},{"name":"httproutes/status"}]}' ;;
         *) exit 1 ;;
       esac
+      # A read that prints a complete, valid document and still exits 1: only the exit status says it did not work.
+      [ -n "${FAKE_RAWFAIL_GROUPS:-}" ] && [ "$3" = /apis ] && exit 1
+      [ -n "${FAKE_RAWFAIL_KINDS:-}" ] && [ "$3" = /apis/gateway.networking.k8s.io/v1 ] && exit 1
       exit 0
     fi
     [ -n "${FAKE_BROKEN:-}" ] && { echo 'not json {'; exit 0; }
@@ -202,6 +205,15 @@ expect "a listing that is not JSON: exactly one line, result failed" broken.json
 run getfail.jsonl FAKE_GETFAIL=1
 [ "$RC" = 1 ] || bad "kubectl get fails: exit $RC, want 1"
 expect "kubectl get exits non-zero after a complete answer: still one failed line, nothing probed" getfail.jsonl \
+  'length == 1 and .[0].result == "failed"'
+
+run rawgroups.jsonl FAKE_RAWFAIL_GROUPS=1
+[ "$RC" = 1 ] || bad "the group read exits 1 after a full document: exit $RC, want 1"
+expect "the group read prints a full document and exits 1: one failed line, nothing probed" rawgroups.jsonl \
+  'length == 1 and .[0].result == "failed"'
+run rawkinds.jsonl FAKE_RAWFAIL_KINDS=1
+[ "$RC" = 1 ] || bad "the kinds read exits 1 after a full document: exit $RC, want 1"
+expect "the kinds read prints a full document and exits 1: one failed line, nothing probed" rawkinds.jsonl \
   'length == 1 and .[0].result == "failed"'
 
 echo
