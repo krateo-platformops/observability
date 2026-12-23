@@ -150,6 +150,7 @@
       "properties": {
         "enabled": { "type": "boolean", "description": "A pass also starts at the end of the last window this writer wrote completely, when that is older than the look-back. Needs observed.enabled (the checkpoint is its heartbeat)." },
         "maxWindowsPerPass": { "type": "integer", "minimum": 1, "maximum": 2016, "description": "At most this many 5-minute windows in one pass while catching up." },
+        "maxRowsPerPass": { "type": "integer", "minimum": 1, "maximum": 100000, "description": "At most this many rows (an upper bound of what both POSTs carry) of the gap in one pass; the usual windows are always sent first and are not part of it." },
         "retentionHours": { "type": "integer", "minimum": 2, "maximum": 8760, "description": "How long the store keeps the gateway's log rows. The catch-up never asks for older ones." },
         "retentionMarginMinutes": { "type": "integer", "minimum": 0, "maximum": 1440, "description": "Rows within this long of the end of the retention are not relied on." }
       }
@@ -159,7 +160,8 @@
       "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean", "description": "Compare the store's sum per owner with showback's ledger after each pass that worked. Needs showback auth.readers to list this ServiceAccount for llm_cost_usd." },
-        "hours": { "type": "integer", "minimum": 1, "maximum": 168, "description": "How far back the comparison looks, over complete windows." },
+        "hours": { "type": "integer", "minimum": 1, "maximum": 8760, "description": "How far back the comparison looks, over complete windows (at most catchUp.retentionHours: the render refuses more)." },
+        "everyMinutes": { "type": "integer", "minimum": 5, "maximum": 1440, "multipleOf": 5, "description": "How often the check runs." },
         "toleranceUsd": { "type": "number", "minimum": 0, "description": "Two sums closer than this are equal." },
         "maxOwners": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "More owners than this in the range: the check is not done. Each owner is one request." }
       }
@@ -171,6 +173,7 @@
         "enabled": { "type": "boolean", "description": "Render the Alerts (needs the Alert CRD of alert-provider-crd)." }
       }
     },
+    "maxBatchRows": { "type": "integer", "minimum": 1, "maximum": 19000, "description": "At most this many records (and observed rows) in one request; showback refuses more than 20000 observed rows." },
     "lookbackWindows": {
       "type": "integer",
       "minimum": 1,

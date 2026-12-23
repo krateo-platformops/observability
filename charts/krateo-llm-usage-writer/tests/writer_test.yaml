@@ -859,7 +859,7 @@ tests:
           pattern: '/v1/heartbeat'
       - matchRegex:
           path: data["run.sh"]
-          pattern: 'observed_pass ok\n\s+exit "\$OBS_RC"'
+          pattern: 'observed_pass "\$PASS_ST" "\$PASS_DT"\n\s+exit "\$OBS_RC"'
       - notMatchRegex:
           path: data["run.sh"]
           pattern: 'log [a-z]+ .*\$_kt'
@@ -1095,3 +1095,62 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "toleranceUsd"
+  - it: the row and batch limits are env values with their defaults
+    set:
+      enabled: true
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          content: {name: CATCHUP_MAX_ROWS, value: "10000"}
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+      - contains:
+          content: {name: MAX_BATCH_ROWS, value: "5000"}
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+  - it: the ledger check runs hourly over the retention by default
+    set:
+      enabled: true
+      ledgerCheck.enabled: true
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          content: {name: LEDGER_EVERY_MINUTES, value: "60"}
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+      - contains:
+          content: {name: LEDGER_CHECK_SECONDS, value: "604800"}
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+  - it: refuses a retention margin that leaves nothing to read
+    set:
+      enabled: true
+      catchUp.retentionHours: 2
+      catchUp.retentionMarginMinutes: 120
+    template: guards.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "retentionMarginMinutes"
+  - it: refuses a retention shorter than the look-back
+    set:
+      enabled: true
+      catchUp.retentionHours: 2
+      catchUp.retentionMarginMinutes: 60
+      lookbackWindows: 24
+    template: guards.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "lookbackWindows"
+  - it: refuses a ledger check range longer than the retention
+    set:
+      enabled: true
+      ledgerCheck.enabled: true
+      ledgerCheck.hours: 200
+    template: guards.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "ledgerCheck.hours"
+  - it: refuses a batch size showback would refuse
+    set:
+      enabled: true
+      maxBatchRows: 25000
+    template: guards.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "maxBatchRows"

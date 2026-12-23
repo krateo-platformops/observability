@@ -223,30 +223,45 @@ last stopped.
 **Where it stopped.** With `observed.enabled`, a pass sends its per-tenant heartbeats with status `ok` only when `/v1/usage` and
 `/v1/observed` both answered 2xx, and `observed_at` is the end of the newest window it sent. showback keeps that as the feed's
 `lastObservedAt` (it moves only on an `ok` heartbeat). A pass reads it first: `GET <showback.url>/v1/feeds?tenant=_unknown` (the
-`_unknown` tenant is reported by every pass; the read of one named tenant carries no credential), and starts at the older of that
-instant and the usual look-back.
+`_unknown` tenant is reported by every pass; the read of one named tenant carries no credential). Only `lastObservedAt` is used: showback
+answers the status of the NEWEST heartbeat next to it, so after an outage the status reads `unreachable` while `lastObservedAt` is still
+the last good time, and the pass must catch up from there all the same.
 
-- **At most `catchUp.maxWindowsPerPass` windows (default 288, a day) per pass.** A longer gap is worked off over several passes; each
-  one reports the end of its slice as its heartbeat, which is where the next one starts. The pass-start log line says `catching up
+**Order, size and what `ok` means.** The usual `lookbackWindows` windows are ALWAYS sent first; the gap (from the last complete window up
+to them) is sent after them. So the credit cap sees new spend whatever the gap is. Requests are cut by rows: at most `maxBatchRows`
+(5000) records to a `/v1/usage` request and the same to `/v1/observed`, which showback refuses above 20000 rows (a 400 is permanent, not
+retried). The gap is cut by `catchUp.maxRowsPerPass` (10000, an upper bound of what both POSTs carry: the pass sizes it from the store)
+as well as by windows. The heartbeats report how far the ledger is COMPLETE (the end of the gap slice, or the end of the usual windows
+when the gap is closed), not the newest window that was sent, so `ok` never moves further than the ledger really is.
+
+- **At most `catchUp.maxWindowsPerPass` windows (default 288, a day) and `catchUp.maxRowsPerPass` rows per pass.** A longer gap is
+  worked off over several passes; each one reports the end of its slice as its heartbeat, which is where the next one starts. The pass-start log line says `catching up
   from the last complete window` (and `one slice of N windows` when it was cut).
 - **Never from before the store keeps its rows.** `catchUp.retentionHours` (default 168: `otel_logs` keeps 7 days) less
   `catchUp.retentionMarginMinutes` (default 60). If the last complete window is older than that, the pass logs one **error** line,
   `gap beyond the store's retention` (fields `last_complete_window_end`, `oldest_window_start`, `lost_windows`), and starts at the oldest
   window the store still holds. Those windows can not be recovered. The pass logs the line once (its heartbeat then moves the
   checkpoint past the gap); the Alert `<release>-gap-lost` reads the lines of the last day, so it stays open for a day.
-- **When the checkpoint can not be read** (showback down, no heartbeat yet) the pass uses the fixed look-back and logs one warning,
-  `catch-up checkpoint unavailable` with the HTTP status; with no heartbeat recorded yet it says `no complete pass recorded yet` in the
-  pass-start line.
+- **When the checkpoint can not be read** (showback down, a 5xx, an answer that is not JSON) the read is repeated like a post
+  (`retry.attempts`, with backoff). If it still fails, the pass sends the usual windows and does NOT report ok: its heartbeats say
+  `unreachable` ("the last complete window could not be read") and it logs one **error**, `catch-up checkpoint unreadable`, so the
+  checkpoint does not move past a gap nobody has seen. The next pass reads it again. With no heartbeat recorded yet the pass-start line
+  says `no complete pass recorded yet`. A showback with no feed read (404, 405, 501: an older showback) is the one explicit fallback: the
+  usual windows, ok, one warning, as before this version.
+- **Two writers on one showback** share the feed `llm`: one's ok heartbeat hides the other's gap. Run one writer per showback.
+- **`catchUp.retentionMarginMinutes` and the retention** must leave room for `lookbackWindows`: the render refuses a margin that would
+  read nothing and report ok.
 - **Without `observed.enabled` there is no such record** and the writer sends the last `lookbackWindows` windows, exactly as before
   (helm's notes say so). `catchUp.enabled: false` does the same with observed on.
 
 **Does the ledger hold what the store holds? (`ledgerCheck.enabled`, off by default).** After a pass that worked, the sum per owner of the
-last `ledgerCheck.hours` (default 24) of complete windows is read from the store (the view, same validity and dedupe rules as the
+last `ledgerCheck.hours` (default 168, the store's retention; at most `catchUp.retentionHours`) of complete windows is read from the store (the view, same validity and dedupe rules as the
 records) and from showback (`GET /v1/usage/sum?tenant=<owner>&metric=llm_cost_usd&source=<record.source>&from&to`, the ledger's own
-total). The pass logs ONE line, `ledger check`, with `status` `ok` or `mismatch` and the counts and totals (`owners_checked`,
+total). It runs once every `ledgerCheck.everyMinutes` (default 60) and only after a pass that left no gap open (a ledger known to be short is
+not compared). The pass logs ONE line, `ledger check`, with `status` `ok` or `mismatch` and the counts and totals (`owners_checked`,
 `owners_differing`, `store_usd`, `ledger_usd`, `largest_difference_usd`, the window), never an owner's name. Two sums closer than
 `ledgerCheck.toleranceUsd` (default 0.000001) are equal. The Alert `<release>-ledger-differs` reads the newest such line of the last
-day, so it opens on a mismatch and closes by itself at the first pass that finds the sums equal.
+day (the check runs hourly, so a verdict is always inside it), so it opens on a mismatch and closes at the first check that finds the sums equal: a difference nobody corrected stays open, it does not age out after a day.
 
 - showback must list the writer's ServiceAccount under `auth.readers` with the metric `llm_cost_usd`. Without it showback answers 403,
   and the pass logs `ledger check not done` (reason naming `auth.readers`, never a verdict), so the last verdict stays as it was.

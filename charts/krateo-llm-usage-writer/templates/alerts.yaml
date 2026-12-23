@@ -55,13 +55,13 @@ metadata:
   labels:
     {{- include "krateo-llm-usage-writer.labels" . | nindent 4 }}
 spec:
-  displayName: "LLM usage ledger differs from the gateway's log"
-  # For at least one owner the ledger's sum over the last ledgerCheck.hours is not the store's sum.
+  displayName: {{ printf "LLM usage ledger differs from the gateway's log (last %d hours)" (int .Values.ledgerCheck.hours) | quote }}
+  # For at least one owner the ledger's sum over the last ledgerCheck.hours is not the store's sum. The range is the store's retention by default, so it goes away when the ledger is corrected, not after a day.
   severity: High
   where: {{ printf "%s = 'mismatch'" $state | quote }}
   threshold: 1
   thresholdType: above
   interval: 15m
-  description: "For at least one owner the usage ledger's total differs from what the gateway's log holds. The credit cap reads the ledger: see the writer's 'ledger check' line for the counts."
+  description: {{ printf "For at least one owner the usage ledger's total differs from what the gateway's log holds over the last %d hours (ledgerCheck.hours; the check runs every %d minutes and the verdict stays until a later check finds the sums equal). The credit cap reads the ledger: see the writer's 'ledger check' line for the counts." (int .Values.ledgerCheck.hours) (int .Values.ledgerCheck.everyMinutes) | quote }}
 {{- end }}
 {{- end }}

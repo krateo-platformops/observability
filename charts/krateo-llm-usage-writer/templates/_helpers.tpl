@@ -116,9 +116,15 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
   value: {{ mul (int .Values.catchUp.retentionMarginMinutes) 60 | quote }}
 - name: CATCHUP_MAX_WINDOWS
   value: {{ .Values.catchUp.maxWindowsPerPass | quote }}
+- name: CATCHUP_MAX_ROWS
+  value: {{ .Values.catchUp.maxRowsPerPass | quote }}
+- name: MAX_BATCH_ROWS
+  value: {{ .Values.maxBatchRows | quote }}
 {{- if .Values.ledgerCheck.enabled }}
 - name: LEDGER_CHECK_SECONDS
   value: {{ mul (int .Values.ledgerCheck.hours) 3600 | quote }}
+- name: LEDGER_EVERY_MINUTES
+  value: {{ .Values.ledgerCheck.everyMinutes | quote }}
 - name: LEDGER_TOLERANCE_USD
   value: {{ .Values.ledgerCheck.toleranceUsd | quote }}
 - name: LEDGER_MAX_OWNERS
@@ -150,6 +156,18 @@ checks only the url's shape (and allows the empty string) because it cannot see 
 {{- if not (index $.Values.showback $k) }}
 {{- fail (printf "showback.%s is required when enabled is true (it is empty). Set showback.%s, or leave it unset to take the chart's default." $k $k) }}
 {{- end }}
+{{- end }}
+{{- /* The retention the catch-up trusts: the margin must leave room for the usual windows, or it would read nothing and report ok. */ -}}
+{{- $ret := mul (int .Values.catchUp.retentionHours) 3600 }}
+{{- $margin := mul (int .Values.catchUp.retentionMarginMinutes) 60 }}
+{{- if le (sub $ret $margin) (mul (int .Values.lookbackWindows) 300) }}
+{{- fail (printf "catchUp.retentionHours (%d h) less catchUp.retentionMarginMinutes (%d min) must be longer than lookbackWindows (%d windows of 5 minutes): the writer would read nothing and report ok." (int .Values.catchUp.retentionHours) (int .Values.catchUp.retentionMarginMinutes) (int .Values.lookbackWindows)) }}
+{{- end }}
+{{- if and .Values.ledgerCheck.enabled (gt (int .Values.ledgerCheck.hours) (int .Values.catchUp.retentionHours)) }}
+{{- fail (printf "ledgerCheck.hours (%d) must not be more than catchUp.retentionHours (%d): the store holds nothing older to compare." (int .Values.ledgerCheck.hours) (int .Values.catchUp.retentionHours)) }}
+{{- end }}
+{{- if gt (int .Values.maxBatchRows) 19000 }}
+{{- fail "maxBatchRows must be at most 19000: showback refuses more than 20000 rows in one request." }}
 {{- end }}
 {{- end }}
 {{- end }}

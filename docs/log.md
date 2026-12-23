@@ -9,6 +9,10 @@ timestamp: 2026-08-07T00:00:00Z
 
 # Log
 
+## 2026-12-23 - llm-usage-writer 0.4.0 review fixes
+
+github-provider-kog's review of the catch-up found three ways the gap could vanish silently: the checkpoint demanded status ok although showback answers the newest heartbeat's status; an unreadable checkpoint fell back to the look-back and still reported ok; and a big gap outgrew showback's 20000 rows per observed request so even the newest windows were not sent. Fixed in the same 0.4.0: status ignored, read repeated and never ok when unreadable, usual windows first, requests cut by rows, heartbeat = how far the ledger is complete; the ledger check covers the retention hourly.
+
 Curated, newest first. Release notes live in GitHub Releases; the `Chart.yaml` comment
 blocks carry the per-bump rationale.
 

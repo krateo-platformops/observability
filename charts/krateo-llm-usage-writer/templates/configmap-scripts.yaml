@@ -111,65 +111,108 @@ data:
     NOW=${LLM_USAGE_NOW:-$(date -u +%s)}
     END=$(( NOW / W * W ))
     START=$(( END - LOOKBACK_WINDOWS * W ))
+    # The usual windows are [START, END), always sent first. A gap is a second range [GSTART, GEND) that ends at or before START; FRONT
+    # is how far the ledger is complete after this pass: it is what the pass's status line reports.
+    GSTART=0; GEND=0; FRONT=$END
+    PASS_ST=ok; PASS_DT=""
 {{- if and .Values.catchUp.enabled .Values.observed.enabled }}
 
     # ---- catch-up: continue from the last window this writer wrote completely, not from a fixed look-back ----
     # The fixed look-back (the last LOOKBACK_WINDOWS windows) only heals a pass that was missed a few windows ago. A writer that was
     # down, refused or cut off for longer left a hole in the ledger that nothing ever filled: the credit cap read the missing spend
     # as zero. The place where the last complete pass is recorded is showback's own feed state: a pass sends its heartbeats with
-    # status ok only when /v1/usage and /v1/observed both answered 2xx, and observed_at is the END of the newest window it sent
-    # (data time), so GET /v1/feeds?tenant=_unknown (the `_unknown` tenant is reported by every pass) says where the ledger is complete.
-    # The pass then starts at the older of that instant and the usual look-back, so late lines still correct the last windows as before.
+    # status ok only when /v1/usage and /v1/observed both answered 2xx, and observed_at is the end of the newest window the ledger is
+    # complete up to (data time), so GET /v1/feeds?tenant=_unknown (the `_unknown` tenant is reported by every pass) says where it is
+    # complete. showback answers the status of the NEWEST heartbeat (it may be `unreachable`) next to the last GOOD lastObservedAt, so
+    # the status is not looked at: lastObservedAt moves only on an ok heartbeat.
+    #   - The usual windows [START, END) are ALWAYS sent first, so the credit cap sees new spend whatever the gap is. The gap
+    #     [GSTART, GEND) is sent after them, from the checkpoint (or the oldest row the store still holds), at most CATCHUP_MAX_WINDOWS
+    #     windows and CATCHUP_MAX_ROWS rows per pass (the rows both POSTs would carry, estimated from the view), so one pass never
+    #     outgrows showback's 20000 rows per /v1/observed request or the pass's deadline. A longer gap is worked off over several passes.
+    #   - The heartbeat reports FRONT: END when the gap is filled up to START, else the end of the slice, so `ok` never moves further
+    #     than the ledger is complete.
     #   - The start is never older than the store keeps its rows (RETENTION_SECONDS, less RETENTION_MARGIN_SECONDS): what the store has
-    #     dropped cannot be sent. When the checkpoint is older than that, the pass logs one error line (the Alert on it stays for a day)
-    #     and starts at the oldest window the store still holds.
-    #   - One pass sends at most CATCHUP_MAX_WINDOWS windows, so a long outage is worked off over several passes (each one moves the
-    #     checkpoint by the windows it sent) and never as one batch that outgrows the pass's deadline. END is then the end of that
-    #     slice, which is also what the heartbeats report.
-    #   - When the checkpoint cannot be read (showback down, no heartbeat yet) the pass uses the fixed look-back, as before, and says so.
+    #     dropped cannot be sent. When the checkpoint is older than that, the pass logs one error line (the Alert on it stays for a day).
+    #   - The checkpoint read is repeated like a post. When it still can not be read, or parsed, the pass sends the usual windows and
+    #     reports `unreachable` (never ok): the ledger is not known to be complete, and the next pass reads the checkpoint again.
+    #     A showback with no feed read at all (404, 405, 501) gets the fixed look-back and ok, as before this version, with a warning.
     CATCHUP_NOTE=""
     CP=0
-    TOKEN=$(cat "$TOKEN_FILE" 2>/dev/null | tr -d ' \r\n\t')
-    : > /work/feeds.json
-    if [ -n "$TOKEN" ]; then
-      wget -S -q -T "$REQUEST_TIMEOUT" -O /work/feeds.json --header "Authorization: Bearer $TOKEN" "$URL/v1/feeds?tenant=_unknown" > /work/hdr 2>&1
-      CPRC=$?
-      CPCODE=$(awk '{ for (i = 1; i < NF; i++) if ($i ~ /^HTTP\/[0-9.]+$/ && $(i+1) ~ /^[0-9][0-9][0-9]$/) c = $(i+1) } END { print c + 0 }' /work/hdr)
-      if [ "$CPCODE" -eq 0 ] && [ $CPRC -eq 0 ]; then CPCODE=200; fi
-    else
+    CP_FAIL=""
+    CPCODE=0
+    _try=1; _delay=$RETRY_INITIAL_BACKOFF
+    while :; do
+      TOKEN=$(cat "$TOKEN_FILE" 2>/dev/null | tr -d ' \r\n\t')
       CPCODE=0
-    fi
-    TOKEN=""
-    if [ "$CPCODE" -ge 200 ] && [ "$CPCODE" -lt 300 ]; then
-      CP=$(TMPDIR=/work clickhouse local --input-format JSONAsString --structure 'line String' -q "
-        SELECT ifNull(max(toUnixTimestamp(parseDateTimeBestEffortOrNull(JSONExtractString(i, 'lastObservedAt')))), 0)
-        FROM (SELECT arrayJoin(JSONExtractArrayRaw(line, 'items')) AS i FROM table)
-        WHERE JSONExtractString(i, 'feed') = 'llm' AND JSONExtractString(i, 'status') = 'ok'" < /work/feeds.json 2> /work/cp.err) || CP=0
-      case $CP in ''|*[!0-9]*) CP=0 ;; esac
-      CP=$(( CP / W * W ))
-      if [ "$CP" -eq 0 ]; then CATCHUP_NOTE="no complete pass recorded yet: fixed look-back"; fi
-    else
-      CATCHUP_NOTE="the last complete window could not be read (http $CPCODE): fixed look-back"
-      log warn "catch-up checkpoint unavailable: the fixed look-back is used" "$(N http_status "$CPCODE")"
+      : > /work/feeds.json
+      if [ -n "$TOKEN" ]; then
+        wget -S -q -T "$REQUEST_TIMEOUT" -O /work/feeds.json --header "Authorization: Bearer $TOKEN" "$URL/v1/feeds?tenant=_unknown" > /work/hdr 2>&1
+        CPRC=$?
+        CPCODE=$(awk '{ for (i = 1; i < NF; i++) if ($i ~ /^HTTP\/[0-9.]+$/ && $(i+1) ~ /^[0-9][0-9][0-9]$/) c = $(i+1) } END { print c + 0 }' /work/hdr)
+        if [ "$CPCODE" -eq 0 ] && [ $CPRC -eq 0 ]; then CPCODE=200; fi
+      fi
+      TOKEN=""
+      case $CPCODE in 0|408|429|5??) ;; *) break ;; esac
+      [ "$_try" -ge "$RETRY_ATTEMPTS" ] && break
+      log warn "retrying" "$(S path /v1/feeds)" "$(N http_status "$CPCODE")" "$(N attempt "$_try")" "$(N next_delay_seconds "$_delay")"
+      sleep "$_delay"
+      _delay=$(( _delay * 2 )); [ "$_delay" -gt "$RETRY_MAX_BACKOFF" ] && _delay=$RETRY_MAX_BACKOFF
+      _try=$(( _try + 1 ))
+    done
+    case $CPCODE in
+      2??)
+        # Not read as ok: the status of the newest heartbeat. Only lastObservedAt matters, and it is the last GOOD time.
+        if CP=$(TMPDIR=/work clickhouse local --input-format JSONAsString --structure 'line String' -q "
+          SELECT ifNull(max(toUnixTimestamp(parseDateTimeBestEffortOrNull(JSONExtractString(i, 'lastObservedAt')))), 0)
+          FROM (SELECT arrayJoin(JSONExtractArrayRaw(line, 'items')) AS i FROM table)
+          WHERE JSONExtractString(i, 'feed') = 'llm'" < /work/feeds.json 2> /work/cp.err); then
+          case $CP in ''|*[!0-9]*) CP=0; CP_FAIL="the answer of /v1/feeds has no readable lastObservedAt" ;; esac
+        else
+          CP=0; CP_FAIL="the answer of /v1/feeds could not be parsed"
+        fi
+        CP=$(( CP / W * W ))
+        if [ -z "$CP_FAIL" ] && [ "$CP" -eq 0 ]; then CATCHUP_NOTE="no complete pass recorded yet: usual windows only"; fi ;;
+      404|405|501)
+        CATCHUP_NOTE="showback has no feed read (http $CPCODE): usual windows only"
+        log warn "showback has no feed read: catch-up is off, the usual windows are sent" "$(N http_status "$CPCODE")" ;;
+      *)
+        CP_FAIL="GET /v1/feeds answered http $CPCODE after $_try tries" ;;
+    esac
+    if [ -n "$CP_FAIL" ]; then
+      CATCHUP_NOTE="the last complete window is unknown: usual windows only, not reported complete"
+      log error "catch-up checkpoint unreadable: the usual windows are sent and the pass is not reported complete" "$(S reason "$CP_FAIL")" "$(N http_status "$CPCODE")"
+      PASS_ST=unreachable; PASS_DT="the last complete window could not be read"
     fi
     if [ "$CP" -gt 0 ] && [ "$CP" -lt "$START" ]; then
       FLOOR=$(( NOW - RETENTION_SECONDS + RETENTION_MARGIN_SECONDS ))
       FLOOR=$(( (FLOOR + W - 1) / W * W ))
+      GSTART=$CP
       if [ "$CP" -lt "$FLOOR" ]; then
         log error "gap beyond the store's retention: the windows between the last complete pass and the oldest row the store still holds can not be sent" \
           "$(S last_complete_window_end "$(iso $CP)")" "$(S oldest_window_start "$(iso $FLOOR)")" "$(N lost_windows $(( (FLOOR - CP) / W )))"
-        START=$FLOOR
-      else
-        START=$CP
+        GSTART=$FLOOR
       fi
-      CATCHUP_NOTE="catching up from the last complete window"
-      if [ $(( END - START )) -gt $(( CATCHUP_MAX_WINDOWS * W )) ]; then
-        END=$(( START + CATCHUP_MAX_WINDOWS * W ))
-        CATCHUP_NOTE="catching up from the last complete window, one slice of $CATCHUP_MAX_WINDOWS windows"
+      # How many rows each window of the gap will carry (an upper bound: records plus two observed rows per owner), to cut the slice by rows.
+      if CHQ --param_gs="$GSTART" --param_ge="$START" --format TSV -q "
+          SELECT intDiv(toUnixTimestamp(TimestampTime), $W) * $W AS w, uniqExact(owner, tenant) + 2 * uniqExact(owner)
+          FROM $CH_VIEW WHERE TimestampTime >= toDateTime({gs:UInt32}) AND TimestampTime < toDateTime({ge:UInt32})
+          GROUP BY w ORDER BY w" > /work/gap-rows.tsv 2> /work/ch.err; then
+        GEND=$(awk -F '\t' -v gs="$GSTART" -v lim="$START" -v W="$W" -v mw="$CATCHUP_MAX_WINDOWS" -v mr="$CATCHUP_MAX_ROWS" '
+          BEGIN { ge = gs + mw * W; if (ge > lim) ge = lim; rows = 0; first = 1 }
+          { if ($1 >= ge) next; if (!first && rows + $2 > mr) { ge = $1; exit } rows += $2; first = 0 }
+          END { print ge }' /work/gap-rows.tsv)
+        if [ "$GEND" -ge "$START" ]; then FRONT=$END; else FRONT=$GEND; fi
+        CATCHUP_NOTE="catching up from the last complete window"
+        [ "$GEND" -lt "$START" ] && CATCHUP_NOTE="catching up from the last complete window, one slice of $(( (GEND - GSTART) / W )) windows"
+      else
+        log error "clickhouse query failed" "$(N exit_code 1)" "$(S error "$(head -c 300 /work/ch.err)")"
+        GSTART=0; GEND=0
+        PASS_ST=unreachable; PASS_DT="clickhouse could not be read for the gap"
+        CATCHUP_NOTE="the gap could not be sized: usual windows only, not reported complete"
       fi
     fi
 {{- end }}
-    log info "pass start" "$(S window_start "$(iso $START)")" "$(N windows $(( (END - START) / W )))" "$(S window_end "$(iso $END)")"{{ if and .Values.catchUp.enabled .Values.observed.enabled }} "$(S catch_up "${CATCHUP_NOTE:-not needed}")"{{ end }}
+    log info "pass start" "$(S window_start "$(iso $(( GSTART > 0 ? GSTART : START )))")" "$(N windows $(( (END - START + GEND - GSTART) / W )))" "$(S window_end "$(iso $END)")"{{ if and .Values.catchUp.enabled .Values.observed.enabled }} "$(S catch_up "${CATCHUP_NOTE:-not needed}")" "$(N gap_windows $(( (GEND - GSTART) / W )))"{{ end }}
 
     # The one place a cost is read: priced and usable means a finite number greater than 0. A cost of exactly 0 is
     # UNPRICED (a model outside the gateway's cost catalog prices at 0 with no error), never a free call: it is
@@ -194,10 +237,11 @@ data:
     SRC="SELECT intDiv(toUnixTimestamp(TimestampTime), $W) * $W AS w, owner, tenant AS inst, cost_status AS st, toFloat64OrNull(cost_usd) AS c, cost_usd = '' AS e, coalesce(toFloat64OrNull(input_tokens), 0) > 0 AS tk,
                 kind = 'interval' AS iv, seq = '0' AS seq0, toFloat64OrNull(interval_seconds) AS isec,
                 TraceId != '' AND SpanId != '' AND row_number() OVER (PARTITION BY TraceId, SpanId ORDER BY TimestampTime) > 1 AS d
-         FROM $CH_VIEW WHERE TimestampTime >= toDateTime({start:UInt32}) AND TimestampTime < toDateTime({end:UInt32})"
+         FROM $CH_VIEW WHERE (TimestampTime >= toDateTime({start:UInt32}) AND TimestampTime < toDateTime({end:UInt32}))
+                OR (TimestampTime >= toDateTime({gstart:UInt32}) AND TimestampTime < toDateTime({gend:UInt32}))"
     # Values reach the query as typed parameters, never as text.
     CHP() {
-      CHQ --param_start="$START" --param_end="$END" --param_org="$SHOWBACK_ORG" --param_blueprint="$REC_BLUEPRINT" \
+      CHQ --param_start="$START" --param_end="$END" --param_gstart="$GSTART" --param_gend="$GEND" --param_org="$SHOWBACK_ORG" --param_blueprint="$REC_BLUEPRINT" \
         --param_metric="$REC_METRIC" --param_unit="$REC_UNIT" --param_source="$REC_SOURCE" "$@"
     }
 {{- if .Values.ledgerCheck.enabled }}
@@ -211,9 +255,11 @@ data:
     # (403), showback unreachable, more owners than LEDGER_MAX_OWNERS) logs "ledger check not done" and leaves the last verdict as it was.
     # The check never changes the pass's exit code: the ledger is what it is, the check only says so.
     ledger_check() {
+      # Once every LEDGER_EVERY_MINUTES (the range is long: every pass would read days of the view), at the pass whose window is a multiple of it.
+      if [ $(( NOW / W % (LEDGER_EVERY_MINUTES / 5) )) -ne 0 ]; then return 0; fi
       VSTART=$(( END - LEDGER_CHECK_SECONDS ))
       VSRC=$(printf '%s' "$SRC" | sed 's/{start:UInt32}/{vstart:UInt32}/; s/{end:UInt32}/{vend:UInt32}/')
-      CHQ --param_vstart="$VSTART" --param_vend="$END" --format TSVRaw -q "
+      CHQ --param_vstart="$VSTART" --param_vend="$END" --param_gstart=0 --param_gend=0 --format TSVRaw -q "
         SELECT owner, round(sum(c), 12) FROM ($VSRC) WHERE owner != '' AND $OK GROUP BY owner ORDER BY owner LIMIT $(( LEDGER_MAX_OWNERS + 1 ))" > /work/store-sums.tsv 2> /work/ch.err
       _rc=$?
       if [ $_rc -ne 0 ]; then
@@ -278,7 +324,7 @@ data:
     KUBE_TOKEN_FILE=${KUBE_TOKEN_FILE:-/var/run/secrets/kubernetes.io/serviceaccount/token}
     KUBE_CA_FILE=${KUBE_CA_FILE:-/var/run/secrets/kubernetes.io/serviceaccount/ca.crt}
     OBS_RC=0
-    HB_AT=$(iso $END)
+    HB_AT=$(iso $FRONT)
 
     # One request, any path, any body file, up to $3 tries (the retry rules of post_once). Sets CODE and DETAIL; never exits.
     obs_post() {
@@ -385,7 +431,7 @@ data:
                  formatDateTime(toDateTime(w + $W, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC'),
                  toFloat64(count()), 'request'
           FROM ($SRC) WHERE $ZERO GROUP BY w, owner
-        ) ORDER BY window_start, tenant, metric" > /work/observed.jsonl 2> /work/ch.err
+        ) ORDER BY window_start < '$(iso $START)', window_start, tenant, metric" > /work/observed.jsonl 2> /work/ch.err
       _crc=$?
       if [ $_crc -ne 0 ]; then
         log error "clickhouse query failed" "$(N exit_code $_crc)" "$(S error "$(head -c 300 /work/ch.err)")"
@@ -395,22 +441,32 @@ data:
       fi
       OBS_ROWS=$(wc -l < /work/observed.jsonl | tr -d ' ')
       if [ "$OBS_ROWS" -gt 0 ]; then
-        { printf '{"rows":['; paste -sd, /work/observed.jsonl | tr -d '\n'; printf ']}'; } > /work/observed.json
-        obs_post /v1/observed /work/observed.json "$RETRY_ATTEMPTS"
-        case $CODE in
-          2??)
-            log info "observed rows sent" "$(N rows "$OBS_ROWS")" "$(N http_status "$CODE")" "$(S window_start "$(iso $START)")" "$(S window_end "$(iso $END)")" ;;
-          401|403)
-            log error "showback refused the service account token: no heartbeat is sent" "$(S path /v1/observed)" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
-            OBS_RC=2
-            return 0 ;;
-          4??)
-            log error "showback refused the observed rows: permanent, not retried" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
-            OBS_RC=3; _st=unreachable; _dt="POST /v1/observed refused (http $CODE)" ;;
-          *)
-            log error "observed rows not sent" "$(N http_status "$CODE")" "$(N attempts "$RETRY_ATTEMPTS")" "$(S response "$DETAIL")"
-            OBS_RC=1; _st=unreachable; _dt="POST /v1/observed failed after retries (http $CODE)" ;;
-        esac
+        # At most MAX_BATCH_ROWS rows to a request (showback refuses more than 20000), the usual windows first (the rows are in that order).
+        rm -f /work/obs.part.*
+        awk -v n="$MAX_BATCH_ROWS" '{ print > sprintf("/work/obs.part.%05d", int((NR - 1) / n)) }' /work/observed.jsonl
+        OBS_SENT=0; OBS_BATCHES=0
+        for _part in /work/obs.part.*; do
+          { printf '{"rows":['; paste -sd, "$_part" | tr -d '\n'; printf ']}'; } > /work/observed.json
+          obs_post /v1/observed /work/observed.json "$RETRY_ATTEMPTS"
+          case $CODE in
+            2??)
+              OBS_SENT=$(( OBS_SENT + $(wc -l < "$_part" | tr -d ' ') )); OBS_BATCHES=$(( OBS_BATCHES + 1 )); continue ;;
+            401|403)
+              log error "showback refused the service account token: no heartbeat is sent" "$(S path /v1/observed)" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
+              OBS_RC=2
+              return 0 ;;
+            4??)
+              log error "showback refused the observed rows: permanent, not retried" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
+              OBS_RC=3; _st=unreachable; _dt="POST /v1/observed refused (http $CODE)" ;;
+            *)
+              log error "observed rows not sent" "$(N http_status "$CODE")" "$(N attempts "$RETRY_ATTEMPTS")" "$(S response "$DETAIL")"
+              OBS_RC=1; _st=unreachable; _dt="POST /v1/observed failed after retries (http $CODE)" ;;
+          esac
+          break
+        done
+        if [ "$OBS_RC" -eq 0 ]; then
+          log info "observed rows sent" "$(N rows "$OBS_ROWS")" "$(N batches "$OBS_BATCHES")" "$(N http_status "$CODE")" "$(S window_start "$(iso $(( GSTART > 0 ? GSTART : START )))")" "$(S window_end "$(iso $END)")"
+        fi
       else
         log info "no observed rows" "$(S window_start "$(iso $START)")" "$(S window_end "$(iso $END)")"
       fi
@@ -424,7 +480,7 @@ data:
              formatDateTime(toDateTime(w, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS windowStart,
              formatDateTime(toDateTime(w + $W, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS windowEnd,
              {source:String} AS source
-      FROM ($SRC) WHERE owner != '' AND $OK GROUP BY w, owner, inst ORDER BY w, owner, inst" > /work/records.jsonl 2> /work/ch.err
+      FROM ($SRC) WHERE owner != '' AND $OK GROUP BY w, owner, inst ORDER BY w < {start:UInt32}, w, owner, inst" > /work/records.jsonl 2> /work/ch.err
     RC=$?
 {{- if $iv }}
     # Interval-kind cost sources: one more record per (owner, instance, window), metric llm_live_session_seconds, unit s, class live:
@@ -496,9 +552,9 @@ data:
     if [ "$RECORDS" -eq 0 ]; then
       log info "nothing to send" "$(N lines "$LINES")" "$(N unattributable_lines "$UNATTR")" "$(N unpriced_lines "$UNPRICED")" "$(N not_model_call_lines "$NOMODEL")" "$(N unusable_cost_lines "$UNUSABLE")" "$(N duplicate_lines "$DUPS")"
 {{- if .Values.observed.enabled }}
-      observed_pass ok
+      observed_pass "$PASS_ST" "$PASS_DT"
 {{- if .Values.ledgerCheck.enabled }}
-      [ "$OBS_RC" -eq 0 ] && ledger_check
+      [ "$OBS_RC" -eq 0 ] && [ "$PASS_ST" = ok ] && [ "$FRONT" -eq "$END" ] && ledger_check
 {{- end }}
       exit "$OBS_RC"
 {{- else }}
@@ -508,7 +564,10 @@ data:
       exit 0
 {{- end }}
     fi
-    { printf '['; paste -sd, /work/records.jsonl | tr -d '\n'; printf ']'; } > /work/body.json
+    # At most MAX_BATCH_ROWS records to a request, the usual windows first (the records are in that order): a cut-off pass has sent the newest
+    # spend before it reaches the gap.
+    rm -f /work/rec.part.*
+    awk -v n="$MAX_BATCH_ROWS" '{ print > sprintf("/work/rec.part.%05d", int((NR - 1) / n)) }' /work/records.jsonl
 
     # One request. Sets CODE: the HTTP status, or 0 when there was no answer (or no token to send). The token is
     # read from its file here, every time: the kubelet rotates it in place. It is never logged.
@@ -526,47 +585,52 @@ data:
       TOKEN=""
     }
 
-    ATTEMPT=1; DELAY=$RETRY_INITIAL_BACKOFF
-    while :; do
-      post_once
-      case $CODE in
-        2??)
-          log info "posted" "$(N records "$RECORDS")" "$(N http_status "$CODE")" "$(N lines "$LINES")" \
-            "$(N unattributable_lines "$UNATTR")" "$(N unpriced_lines "$UNPRICED")" "$(N not_model_call_lines "$NOMODEL")" "$(N unusable_cost_lines "$UNUSABLE")" "$(N duplicate_lines "$DUPS")" "$(N attempts "$ATTEMPT")" \
-            "$(S window_start "$(iso $START)")" "$(S window_end "$(iso $END)")"
+    BATCHES=0; ATTEMPT_MAX=1
+    for PART in /work/rec.part.*; do
+      { printf '['; paste -sd, "$PART" | tr -d '\n'; printf ']'; } > /work/body.json
+      ATTEMPT=1; DELAY=$RETRY_INITIAL_BACKOFF
+      while :; do
+        post_once
+        case $CODE in
+          2??) break ;;
+          401|403)
+            log error "showback refused the service account token: permanent, not retried" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
+            exit 2 ;;
+          0|408|429|5??) ;;
+          *)
+            log error "showback refused the batch: permanent, not retried" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
 {{- if .Values.observed.enabled }}
-          observed_pass ok
-{{- if .Values.ledgerCheck.enabled }}
-          [ "$OBS_RC" -eq 0 ] && ledger_check
+            observed_pass unreachable "POST /v1/usage refused (http $CODE)"
 {{- end }}
-          exit "$OBS_RC" ;;
+            exit 3 ;;
+        esac
+        if [ "$ATTEMPT" -ge "$RETRY_ATTEMPTS" ]; then
+          log error "retries exhausted" "$(N http_status "$CODE")" "$(N attempts "$ATTEMPT")" "$(S response "$DETAIL")"
+{{- if .Values.observed.enabled }}
+          observed_pass unreachable "POST /v1/usage failed after retries (http $CODE)"
+{{- end }}
+          exit 1
+        fi
+        log warn "retrying" "$(N http_status "$CODE")" "$(N attempt "$ATTEMPT")" "$(N next_delay_seconds "$DELAY")" "$(S response "$DETAIL")"
+        sleep "$DELAY"
+        DELAY=$(( DELAY * 2 )); [ "$DELAY" -gt "$RETRY_MAX_BACKOFF" ] && DELAY=$RETRY_MAX_BACKOFF
+        ATTEMPT=$(( ATTEMPT + 1 ))
+      done
+      BATCHES=$(( BATCHES + 1 )); [ "$ATTEMPT" -gt "$ATTEMPT_MAX" ] && ATTEMPT_MAX=$ATTEMPT
+    done
+    log info "posted" "$(N records "$RECORDS")" "$(N http_status "$CODE")" "$(N lines "$LINES")" \
+      "$(N unattributable_lines "$UNATTR")" "$(N unpriced_lines "$UNPRICED")" "$(N not_model_call_lines "$NOMODEL")" "$(N unusable_cost_lines "$UNUSABLE")" "$(N duplicate_lines "$DUPS")" "$(N attempts "$ATTEMPT_MAX")" \
+      "$(N batches "$BATCHES")" "$(S window_start "$(iso $(( GSTART > 0 ? GSTART : START )))")" "$(S window_end "$(iso $END)")"
+{{- if .Values.observed.enabled }}
+    observed_pass "$PASS_ST" "$PASS_DT"
+{{- if .Values.ledgerCheck.enabled }}
+    [ "$OBS_RC" -eq 0 ] && [ "$PASS_ST" = ok ] && [ "$FRONT" -eq "$END" ] && ledger_check
+{{- end }}
+    exit "$OBS_RC"
 {{- else }}
 {{- if .Values.ledgerCheck.enabled }}
-          ledger_check
+    ledger_check
 {{- end }}
-          exit 0 ;;
+    exit 0
 {{- end }}
-        401|403)
-          log error "showback refused the service account token: permanent, not retried" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
-          exit 2 ;;
-        0|408|429|5??) ;;
-        *)
-          log error "showback refused the batch: permanent, not retried" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
-{{- if .Values.observed.enabled }}
-          observed_pass unreachable "POST /v1/usage refused (http $CODE)"
-{{- end }}
-          exit 3 ;;
-      esac
-      if [ "$ATTEMPT" -ge "$RETRY_ATTEMPTS" ]; then
-        log error "retries exhausted" "$(N http_status "$CODE")" "$(N attempts "$ATTEMPT")" "$(S response "$DETAIL")"
-{{- if .Values.observed.enabled }}
-        observed_pass unreachable "POST /v1/usage failed after retries (http $CODE)"
-{{- end }}
-        exit 1
-      fi
-      log warn "retrying" "$(N http_status "$CODE")" "$(N attempt "$ATTEMPT")" "$(N next_delay_seconds "$DELAY")" "$(S response "$DETAIL")"
-      sleep "$DELAY"
-      DELAY=$(( DELAY * 2 )); [ "$DELAY" -gt "$RETRY_MAX_BACKOFF" ] && DELAY=$RETRY_MAX_BACKOFF
-      ATTEMPT=$(( ATTEMPT + 1 ))
-    done
 {{- end }}

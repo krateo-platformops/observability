@@ -29,7 +29,9 @@ What it adds for the test:
 For the catch-up and the ledger check (krateo-llm-usage-writer catchUp, ledgerCheck):
   - GET /v1/feeds?tenant=<t>: {"items": [{feed, tenant, status, lastObservedAt}]} from the heartbeats; lastObservedAt moves only on a
     heartbeat with status ok, as showback's feed state does (null until then). No credential, like showback's tenant read. The
-    scenario's "feeds_status" answers that status instead (a scripted failure), and "feeds_last_observed" replaces lastObservedAt;
+    scenario's "feeds_status" answers that status instead (a scripted failure), "feeds_garbage" answers 200 with a body that is not
+    JSON, and "feeds_last_observed" replaces lastObservedAt. The status is that of the NEWEST heartbeat (it may be `unreachable`) while
+    lastObservedAt is the last good time, as showback answers; POST /v1/observed refuses more than 20000 rows (400), as showback does;
   - GET /v1/usage/sum?tenant&metric&from&to[&source]: the sum of the ledger's records with that tenant and metric whose windowStart
     is in [from, to) (and that source when given), {"quantity", "records", ...}. Needs the bearer token (401) like showback; the
     scenario's "sum_status" (for example 403, a caller that is not a reader) answers that status instead.
@@ -123,6 +125,11 @@ class H(BaseHTTPRequestHandler):
         sc = scenario()
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         tenant = q.get("tenant", [""])[0]
+        if sc.get("feeds_garbage"):   # a 200 whose body is not JSON
+            self.log_get(200)
+            raw = b"this is not json"
+            self.send_response(200); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+            return
         if sc.get("feeds_status"):
             self.log_get(sc["feeds_status"])
             return self.reply(sc["feeds_status"], {"error": "scripted"})
@@ -225,6 +232,8 @@ class H(BaseHTTPRequestHandler):
             return 400, {"error": str(e)}
         if not isinstance(body, dict) or set(body) != {"rows"} or not isinstance(body["rows"], list) or not body["rows"]:
             return 400, {"error": "want {\"rows\": [..]}"}
+        if len(body["rows"]) > 20000:   # showback's maxBatch
+            return 400, {"error": "more than 20000 rows in one request"}
         for i, r in enumerate(body["rows"]):
             if not isinstance(r, dict) or set(r) != OBS_FIELDS:
                 return 400, {"error": f"row {i}: fields must be exactly {sorted(OBS_FIELDS)}"}

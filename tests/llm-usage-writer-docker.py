@@ -1084,7 +1084,7 @@ def main():
         got = usage_windows(requests_seen())
         check(rc == 0 and len(got) == 6 and start_line(logs).get("window_start") == cu_iso("10:35") and start_line(logs).get("catch_up") == "not needed",
               f"[cu] checkpoint 11:00 (inside the look-back): the usual 6 windows from 10:35, catch_up 'not needed' ({len(got)}, {start_line(logs)})")
-        lc_run = lambda last, **sc: cu_run({}, last=last, script=lc_script, base=lc_env, **sc)  # noqa: E731
+        lc_run = lambda last, env=None, **sc: cu_run({"LEDGER_EVERY_MINUTES": "5", **(env or {})}, last=last, script=lc_script, base=lc_env, **sc)  # noqa: E731
         # The ledger check, while the ledger still lacks 08:00..09:00 (only passes a and b have run): a mismatch.
         rc, logs, err = lc_run("11:00")
         chk = [l for l in logs if l.get("msg") == "ledger check"]
@@ -1099,41 +1099,90 @@ def main():
             check(False, f"[lc] expected a mismatch with the windows before 09:00 missing from the ledger (ledger holds {ledger_cu}): {c}")
         check("cu-alice" not in json.dumps(logs), "[lc] no log line names the owner")
 
-        # c. a gap of 37 windows with slices of 10: three passes, the checkpoint moving by the slice each time.
+        def part_windows(r):
+            return sorted(x["windowStart"] for x in json.loads(r["body"]) if x["tenant"] == "cu-alice")
+
+        # c. the usual 6 windows are sent FIRST and the gap after them, cut to 10 windows: the heartbeat reports how far the ledger is complete
+        # (08:50), not the end of the usual windows that were also sent.
         rc, logs, err = cu_run({"CATCHUP_MAX_WINDOWS": "10"}, last="08:00")
         reqs = requests_seen()
         got = usage_windows(reqs)
-        check(rc == 0 and len(got) == 10 and got[0] == cu_iso("08:00") and got[-1] == cu_iso("08:45")
-              and all(h["observed_at"] == cu_iso("08:50") for h in hbs(reqs)) and hbs(reqs),
-              f"[cu] slices of 10: windows 08:00..08:45 are sent and the heartbeats report 08:50 ({len(got)}, {got[:1]}..{got[-1:]})")
-        check(start_line(logs).get("catch_up", "").endswith("one slice of 10 windows"), "[cu] the pass-start line says it is one slice")
+        check(rc == 0 and got[:10] == [cu_iso(f"{8 + (5 * k) // 60:02d}:{(5 * k) % 60:02d}") for k in range(10)] and got[10:] == [cu_iso(x) for x in ("10:35", "10:40", "10:45", "10:50", "10:55", "11:00")],
+              f"[cu] slices of 10: the usual 6 windows (10:35..11:00) and the gap 08:00..08:45 are sent ({len(got)} windows: {got[:1]}..{got[9:10]} and {got[10:11]}..{got[-1:]})")
+        check(hbs(reqs) and all(h["observed_at"] == cu_iso("08:50") and h["status"] == "ok" for h in hbs(reqs)),
+              "[cu] the heartbeats report 08:50, how far the ledger is complete, not 11:05 where the usual windows end")
+        first = next((r for r in reqs if r["path"] == "/v1/usage"), None)
+        check(first and [x["windowStart"] for x in json.loads(first["body"])][:6] == [cu_iso(x) for x in ("10:35", "10:40", "10:45", "10:50", "10:55", "11:00")],
+              "[cu] the records of the usual windows are the first ones in the request, the gap's come after")
+        check(start_line(logs).get("catch_up", "").endswith("one slice of 10 windows") and start_line(logs).get("gap_windows") == 10, "[cu] the pass-start line says it is one slice")
         rc, logs, err = cu_run({"CATCHUP_MAX_WINDOWS": "10"}, last="08:50")
-        got = usage_windows(requests_seen())
-        check(rc == 0 and got[0] == cu_iso("08:50") and len(got) == 10, f"[cu] the next pass continues at 08:50 ({got[:1]}, {len(got)} windows)")
-        # d. the checkpoint is older than the store keeps its rows: one error line, and the pass starts at the oldest window left.
+        reqs = requests_seen()
+        check(rc == 0 and all(h["observed_at"] == cu_iso("09:40") for h in hbs(reqs)), "[cu] the next pass continues at 08:50 and reports 09:40")
+        # c2. the gap is cut by ROWS too: 3 rows a window, a budget of 12 = 4 windows; and at most 3 records to a request (several requests).
+        rc, logs, err = cu_run({"CATCHUP_MAX_ROWS": "12", "MAX_BATCH_ROWS": "3"}, last="09:40")
+        reqs = requests_seen()
+        usage_reqs = [r for r in reqs if r["path"] == "/v1/usage"]
+        obs_reqs = [r for r in reqs if r["path"] == "/v1/observed"]
+        check(rc == 0 and start_line(logs).get("gap_windows") == 4 and all(h["observed_at"] == cu_iso("10:00") for h in hbs(reqs)),
+              f"[cu] a budget of 12 rows cuts the gap to 4 windows (09:40..09:55) and the heartbeat reports 10:00 ({start_line(logs)})")
+        check(len(usage_reqs) == 4 and all(len(json.loads(r["body"])) <= 3 for r in usage_reqs) and len(obs_reqs) == 4
+              and all(len(json.loads(r["body"])["rows"]) <= 3 for r in obs_reqs) and min(part_windows(usage_reqs[0])) >= cu_iso("10:35"),
+              f"[cu] 10 records in requests of at most 3 ({len(usage_reqs)} to /v1/usage, {len(obs_reqs)} to /v1/observed), the usual windows first")
+        # d. the checkpoint is older than the store keeps its rows: one error line, and the gap starts at the oldest window left.
         rc, logs, err = cu_run({"RETENTION_SECONDS": "7200", "RETENTION_MARGIN_SECONDS": "600"}, last="08:00")
         reqs = requests_seen()
         lost = [l for l in logs if str(l.get("msg", "")).startswith("gap beyond the store")]
         check(rc == 0 and len(lost) == 1 and lost[0].get("level") == "error" and lost[0].get("lost_windows") == 16
               and lost[0].get("oldest_window_start") == cu_iso("09:20") and start_line(logs).get("window_start") == cu_iso("09:20"),
-              f"[cu] checkpoint 08:00 with a store that keeps 2 h: one error line, 16 windows lost, the pass starts at 09:20 ({[l.get('msg') for l in lost]}, {start_line(logs)})")
-        # e. the checkpoint cannot be read: the fixed look-back, said in a warning, and the pass still works.
+              f"[cu] checkpoint 08:00 with a store that keeps 2 h: one error line, 16 windows lost, the gap starts at 09:20 ({[l.get('msg') for l in lost]}, {start_line(logs)})")
+        check(hbs(reqs) and all(h["observed_at"] == cu_iso("11:05") and h["status"] == "ok" for h in hbs(reqs)), "[cu] the gap reaches the usual windows, so the heartbeat reports 11:05")
+        # e. the checkpoint cannot be read (503, repeated): the usual windows are sent, the pass is NOT reported complete.
         rc, logs, err = cu_run({}, last="08:00", feeds_status=503)
-        got = usage_windows(requests_seen())
-        check(rc == 0 and len(got) == 6 and any(l.get("level") == "warn" and "checkpoint unavailable" in l.get("msg", "") and l.get("http_status") == 503 for l in logs),
-              f"[cu] showback's feed read answers 503: the 6-window look-back, one warning, exit 0 ({len(got)} windows)")
+        reqs = requests_seen(True)
+        got = usage_windows(reqs)
+        check(rc == 0 and len(got) == 6 and sum(1 for r in reqs if r["path"].startswith("/v1/feeds")) == int(obs_env["RETRY_ATTEMPTS"])
+              and any(l.get("level") == "error" and "checkpoint unreadable" in l.get("msg", "") and l.get("http_status") == 503 for l in logs),
+              f"[cu] the feed read answers 503: read {obs_env['RETRY_ATTEMPTS']} times, the 6 usual windows sent, one error line ({len(got)} windows)")
+        check(hbs(reqs) and all(h["status"] == "unreachable" and "could not be read" in h.get("detail", "") for h in hbs(reqs)),
+              "[cu] and every heartbeat says unreachable (never ok): the checkpoint does not move")
+        # e2. the same for an answer that is not JSON.
+        rc, logs, err = cu_run({}, last="08:00", feeds_garbage=True)
+        reqs = requests_seen()
+        check(rc == 0 and len(usage_windows(reqs)) == 6 and hbs(reqs) and all(h["status"] == "unreachable" for h in hbs(reqs))
+              and any(l.get("level") == "error" and "checkpoint unreadable" in l.get("msg", "") for l in logs),
+              "[cu] a 200 whose body can not be parsed: the 6 usual windows, unreachable heartbeats, one error line")
+        # e3. the newest heartbeat is `unreachable` (e and e2 just sent them) while lastObservedAt is the last good time: the pass must catch up all the same.
+        rc, logs, err = cu_run({}, last="08:00")
+        reqs = requests_seen()
+        got = usage_windows(reqs)
+        check(rc == 0 and got[0] == cu_iso("08:00") and len(got) == 37 and hbs(reqs) and all(h["status"] == "ok" and h["observed_at"] == cu_iso("11:05") for h in hbs(reqs)),
+              f"[cu] the newest heartbeat is unreachable, the last good time is 08:00: the pass catches up all 37 windows and reports ok ({len(got)} windows, {got[:1]})")
         # f. the observed render off: no feed read at all, whatever the checkpoint is (the render is what it was).
         rc, logs, err = cu_run({}, last="08:00", script=script, base=base_env)
         reqs = requests_seen(True)
         check(rc == 0 and not any(r["path"].startswith("/v1/feeds") for r in reqs) and len(usage_windows(reqs)) == 6,
               "[cu] with observed off the writer reads no feed and sends the 6 windows")
+        # f2. a showback with no feed read (404): the old behaviour with a warning, and ok.
+        rc, logs, err = cu_run({}, last="08:00", feeds_status=404)
+        reqs = requests_seen()
+        check(rc == 0 and len(usage_windows(reqs)) == 6 and any(l.get("level") == "warn" and "no feed read" in l.get("msg", "") for l in logs)
+              and hbs(reqs) and all(h["status"] == "ok" for h in hbs(reqs)),
+              "[cu] showback answers 404 to the feed read: catch-up is off with a warning, the pass reports ok as 0.3.3 did")
 
-        # after the catch-up passes above the ledger holds every window, and the next check agrees.
+        # The ledger check, now that the ledger holds every window: ok. It runs once an hour (the pass whose window is a multiple of it), and only
+        # when the pass left the ledger complete.
         rc, logs, err = lc_run("11:00")
         c = next((l for l in logs if l.get("msg") == "ledger check"), {})
         check(rc == 0 and c.get("status") == "ok" and c.get("owners_differing") == 0 and abs(c.get("store_usd", 0) - 3.7) < 1e-9 and abs(c.get("ledger_usd", 0) - 3.7) < 1e-9
               and c.get("level") == "info",
               f"[lc] after the catch-up passes the ledger holds 3.7 like the store: status ok ({c})")
+        rc, logs, err = lc_run("11:00", env={"LEDGER_EVERY_MINUTES": "60"})   # 11:05 is not a whole hour
+        check(rc == 0 and not any(str(l.get("msg", "")).startswith("ledger check") for l in logs), "[lc] every 60 minutes: a pass at 11:05 does not run the check")
+        rc, logs, err = lc_run("11:00", env={"LEDGER_EVERY_MINUTES": "60"}, now=CU_DAY + 12 * 3600 + 120)   # END 12:00
+        check(rc == 0 and any(l.get("msg") == "ledger check" for l in logs), "[lc] every 60 minutes: the pass at 12:00 runs it")
+        rc, logs, err = lc_run("08:00", env={"CATCHUP_MAX_WINDOWS": "10"})
+        check(rc == 0 and not any(str(l.get("msg", "")).startswith("ledger check") for l in logs),
+              "[lc] a pass that left a gap open does not compare (the ledger is known to be short): no line")
         # a caller that is not a reader of the metric: 403, the check is not done, the pass still exits 0 and no verdict line is written.
         rc, logs, err = lc_run("11:00", sum_status=403)
         check(rc == 0 and not any(l.get("msg") == "ledger check" for l in logs)

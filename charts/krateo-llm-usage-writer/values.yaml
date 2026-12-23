@@ -107,6 +107,9 @@ catchUp:
   enabled: true
   # How many windows one pass sends at most while it catches up (288 = a day). A longer gap is worked off over several passes.
   maxWindowsPerPass: 288
+  # ... and at most this many rows (an upper bound of what both POSTs carry), so a gap over many owners is cut by size: showback refuses
+  # more than 20000 rows in one /v1/observed request. The usual windows are always sent first and are not part of this budget.
+  maxRowsPerPass: 10000
   # How long the store keeps the gateway's log rows (krateo-observability's otel_logs keeps 7 days). The catch-up never asks for
   # older rows: what the store has dropped cannot be sent, and the pass then logs one error line that the lost-gap Alert reads.
   retentionHours: 168
@@ -119,7 +122,11 @@ catchUp:
 # under auth.readers with the metric llm_cost_usd (without it showback answers 403 and the check says "not done" in the log).
 ledgerCheck:
   enabled: false
-  hours: 24
+  # How far back it looks, over complete windows. The default is the store's retention: a difference then goes away only when the
+  # ledger is corrected (or the store itself has dropped the rows), not after a day. At most catchUp.retentionHours.
+  hours: 168
+  # How often the check runs (a multiple of 5): the range is long, so not every pass reads it.
+  everyMinutes: 60
   # Two sums closer than this (USD) are equal.
   toleranceUsd: 0.000001
   # More owners than this in the range: the check is not done (and says so). Each owner is one request to showback.
@@ -129,6 +136,10 @@ ledgerCheck:
 # and the ledger check found a difference (only with ledgerCheck.enabled). Needs that CRD, so install after it or set false.
 alerts:
   enabled: true
+
+# At most this many records (and observed rows) in one request: showback refuses more than 20000 observed rows, and a big batch
+# outgrows the pass's deadline. A pass with more sends them in several requests, the usual windows first.
+maxBatchRows: 5000
 
 # A retryable failure (5xx, 408, 429, connection error, unreadable token) is tried again with a doubling delay,
 # capped, up to `attempts` tries in all; then the run exits non-zero. 401, 403 and other 4xx never retry.
