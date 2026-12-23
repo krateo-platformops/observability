@@ -616,6 +616,8 @@ The writer cannot delete, so the **bucket** must expire the objects. The chart n
 ]}
 ```
 
+**Old versions (`NoncurrentDays`): 1 day with the lock on, 7 days without one.** A locked version cannot be removed before its date whatever the rule says, so a short rule only tidies up. Without a lock the rule is the only thing that decides how long a replaced or deleted file can still be got back from an earlier version: seven days gives somebody time to notice (the daily check says `differs` the same night); set `"NoncurrentDays": 7` in the rule above for a bucket that has no lock. Expiry follows `export.lock.retentionDays`, or, with no lock, whatever period the platform's retention for the copy is (N in the rule).
+
 With N = 730 write `"Days": 731`. **Why N + 1 and not N:** a lifecycle rule counts from the object's creation and rounds to the next UTC midnight, while the retain-until counts from
 `covers_until`, which can be up to a day after the object was created. `N` days from creation could fall before the retain-until; `N + 1` never does. Locked versions are left alone by
 the lifecycle until their date has passed, and are removed afterwards. The verifier takes the retention (`--retention-days`) so that days the bucket has removed are reported as `expired`, not `missing_day`.
