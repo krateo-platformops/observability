@@ -91,9 +91,12 @@ def probe(ts, address="app.example.com:443", result="ok", days_left=40, name_mat
     return da.log_row(ts, body, "krateo-certificate-probe", source)
 
 
-def run_line(ts, result="success", checked=3, failed=0, skipped=0):
-    return da.log_row(ts, {"event": "krateo.certificate.probe.run", "result": result, "checked": checked, "failed": failed, "skipped": skipped},
+def run_line(ts, result="success", checked=3, failed=0, skipped=0, namespace=None):
+    row = da.log_row(ts, {"event": "krateo.certificate.probe.run", "result": result, "checked": checked, "failed": failed, "skipped": skipped},
                       "krateo-certificate-probe", "")
+    if namespace:
+        row["ResourceAttributes"]["k8s.namespace.name"] = namespace
+    return row
 
 
 def filler(now):
@@ -248,6 +251,12 @@ def main():
         fires(NOT_RUNNING, [probe(now - 2 * H)], "certificate lines but no run line, expected false", False)
         fires(NOT_RUNNING, [da.log_row(now - 2 * H, {"event": "krateo.certificate.probe.run", "result": "failed"}, "x", "k8s-events")],
               "a failed run line under another telemetry.source", False)
+        # a fresh run line from another namespace (a customer's copy) must not keep the alert green
+        fires(NOT_RUNNING, [run_line(now - 2 * H, namespace="customer-copy")], "a fresh run line only from another namespace, expected true", True, w=expected_on[NOT_RUNNING]["where"])
+        fires(NOT_RUNNING, [run_line(now - 14 * H), run_line(now - 1 * H, namespace="customer-copy")], "own run 14 h ago, fresh one only from another namespace", True)
+        ns_set = da.render(root, "--set", "defaultAlerts.certificateProbe.namespace=probe-ns")
+        fires(NOT_RUNNING, [run_line(now - 2 * H, namespace="probe-ns")], "namespace value set, run line in it", False, w=ns_set[NOT_RUNNING]["where"])
+        fires(NOT_RUNNING, [run_line(now - 14 * H, namespace="probe-ns"), run_line(now - 1 * H)], "namespace value set, fresh line only in the release namespace", True, w=ns_set[NOT_RUNNING]["where"])
     print(f"\n{da.FAILS} failure(s)")
     sys.exit(1 if da.FAILS else 0)
 

@@ -86,7 +86,7 @@ spec:
          core-provider 2.13.164 / provider-runtime v1.31.0, only when a spec change is pending; otherwise
          Ready keeps an earlier value, e.g. True Available). Exactly those two triples. */}}
   {{- $notPaused := "NOT arrayExists(c -> (JSONExtractString(c, 'type') = 'Synced' AND JSONExtractString(c, 'status') = 'False' AND JSONExtractString(c, 'reason') = 'ReconcilePaused') OR (JSONExtractString(c, 'type') = 'Ready' AND JSONExtractString(c, 'status') = 'Unknown' AND JSONExtractString(c, 'reason') = 'ReconcilePaused'), JSONExtractArrayRaw(Body, 'status', 'conditions'))" }}
-  {{- $where := (.where | default "") | replace "%NOT_PAUSED%" $notPaused | replace "%SESSION_RELAY_SERVICE%" $.Values.defaultAlerts.sessionRelay.serviceName | replace "%CERT_PROBE_MAX_AGE_HOURS%" (printf "%d" (int (($.Values.defaultAlerts.certificateProbe | default dict).maxAgeHours | default 13))) | replace "%CERT_PROBE_EXPECTED%" (ternary "1" "0" (($.Values.defaultAlerts.certificateProbe | default dict).expected | default false)) }}
+  {{- $where := (.where | default "") | replace "%NOT_PAUSED%" $notPaused | replace "%SESSION_RELAY_SERVICE%" $.Values.defaultAlerts.sessionRelay.serviceName | replace "%CERT_PROBE_MAX_AGE_HOURS%" (printf "%d" (int (($.Values.defaultAlerts.certificateProbe | default dict).maxAgeHours | default 13))) | replace "%CERT_PROBE_NAMESPACE%" ((($.Values.defaultAlerts.certificateProbe | default dict).namespace | default $.Release.Namespace) | replace "'" "")  | replace "%CERT_PROBE_EXPECTED%" (ternary "1" "0" (($.Values.defaultAlerts.certificateProbe | default dict).expected | default false)) }}
   {{- if .withConvergenceBounds }}
   {{- $terms := list }}
   {{- range $reason, $b := $.Values.defaultAlerts.definitionConvergenceBounds }}
