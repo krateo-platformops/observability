@@ -615,6 +615,26 @@ def main():
             lst = render(root, {**fixture, "fields": {"logs": {"body": True}}})
             check(norm6(ctl.stdout, "0.1.3") != norm6(lst.stdout, "0.1.5"), "CONTROL: the identity comparison fails once a kind is listed")
 
+    print("== 7. separateUnverifiedFilter")
+    off7 = relay(docs_of(render(root, {"destinations": [dest(signals=["logs", "metrics", "traces", "audit"])]})))
+    check("filter/unverified" not in off7["processors"] and all("filter/unverified" not in p["processors"] for p in off7["service"]["pipelines"].values()),
+          "separateUnverifiedFilter off (default): no filter/unverified processor, in no pipeline")
+    on7r = render(root, {"destinations": [dest(signals=["logs", "metrics", "traces", "audit"])], "separateUnverifiedFilter": True})
+    check(on7r.returncode == 0, "CONTROL: separateUnverifiedFilter true renders" + ("" if on7r.returncode == 0 else f": {on7r.stderr[-300:]}"))
+    on7 = relay(docs_of(on7r))
+    UNV7 = 'resource.attributes["krateo.identity.unverified"] != nil'
+    fu = on7["processors"]["filter/unverified"]
+    check(fu["logs"]["log_record"] == [UNV7] and fu["metrics"]["metric"] == [UNV7] and fu["traces"]["span"] == [UNV7],
+          "filter/unverified holds exactly the marker rule, for logs, metrics and traces")
+    check(all(p["processors"][:2] == ["memory_limiter", "filter/unverified"] and p["processors"][2] == "filter/scope" for p in on7["service"]["pipelines"].values())
+          and len(on7["service"]["pipelines"]) == 4, "every pipeline, audit included, runs memory_limiter, filter/unverified, filter/scope in that order")
+    check(on7["processors"]["filter/scope"]["logs"]["log_record"][0] == UNV7, "the rule stays first inside filter/scope too (nothing is weakened)")
+    on7f = relay(docs_of(render(root, {"destinations": [dest(signals=["logs", "metrics", "traces", "audit"])], "separateUnverifiedFilter": True,
+                                        "fields": {"logs": {"body": True}}})))
+    check(on7f["service"]["pipelines"]["logs"]["processors"] == ["memory_limiter", "filter/unverified", "filter/scope", "transform/fields-logs", "batch"],
+          "with a field list the order is marker count, scope, fields, batch")
+    check(render(root, {"destinations": [dest()], "separateUnverifiedFilter": "yes"}).returncode != 0, "separateUnverifiedFilter must be a boolean (the schema refuses a string)")
+
     print(f"{len(failures)} failure(s)")
     return 1 if failures else 0
 

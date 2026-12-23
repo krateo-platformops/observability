@@ -186,6 +186,7 @@
     "affinity": {"type": "object", "additionalProperties": true},
     "podAnnotations": {"type": "object", "additionalProperties": {"type": "string"}},
     "priorityClassName": {"type": "string"},
+    "separateUnverifiedFilter": {"type": "boolean", "description": "Run the unverified-sender rule also as its own first processor, filter/unverified, so its filtered counters count exactly what the marker refused per kind. The rule stays first inside filter/scope too."},
     "networkPolicy": {
       "type": "object",
       "additionalProperties": false,

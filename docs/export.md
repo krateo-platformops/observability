@@ -119,6 +119,11 @@ namespace it claims cannot be trusted for the scope decision. This collector dro
 attribute, with any value** (`"false"` too: presence is the rule), on all four pipelines, **before** every other scope
 rule. It is built in: not a value, not part of `scope.exclude`, and nothing in `scope` can let such data through.
 
+**Counting what the marker refuses.** Default: the rule is the first condition of `filter/scope`, whose counters (`otelcol_processor_filter_{logs,datapoints,spans}_filtered{filter="filter/scope"}`)
+also count every other scope drop. With `separateUnverifiedFilter: true` the same rule also runs as a processor of its own, first in every pipeline, and
+`{filter="filter/unverified"}` is then exactly the number of marked records refused per kind since the pod started (audit records are log records and add to logs; read the
+increase, the counters reset at a restart). The rule stays in `filter/scope` as well: nothing is weakened, a record is simply counted at the first place it is refused.
+
 ## Allow lists: `scope.include` and `fields`
 
 Two separate rules, both off by default, for an operator who needs less than "everything of a namespace".

@@ -389,7 +389,7 @@ values.yaml, because Helm replaces a list whole: an entry the user writes never 
 {{- if not (kindIs "bool" $unscoped) -}}
 {{- fail "otel-collector-export: scope.unscoped must be true or false." -}}
 {{- end -}}
-{{- dict "destinations" $out "namespaces" $ns "exclude" $exclude "include" $include "fields" $fields "unscoped" $unscoped | toJson -}}
+{{- dict "destinations" $out "namespaces" $ns "exclude" $exclude "include" $include "fields" $fields "separateUnverified" (eq (toString (.Values.separateUnverifiedFilter | default false)) "true") "unscoped" $unscoped | toJson -}}
 {{- end }}
 
 {{/* Where a destination's CA bundle and client certificate are mounted in the pod. */}}
@@ -486,7 +486,16 @@ No secret value is ever in this text, so it is safe in a ConfigMap.
   "memory_limiter" (dict "check_interval" "5s" "limit_percentage" 80 "spike_limit_percentage" 25)
   "filter/scope" (dict "error_mode" "propagate" "logs" (dict "log_record" (append $conds $errFull)) "metrics" (dict "metric" $conds) "traces" (dict "span" $conds))
   "batch" (dict "send_batch_size" 2000 "send_batch_max_size" 4000 "timeout" "5s") -}}
-{{- $chain := list "memory_limiter" "filter/scope" "batch" -}}
+{{- /* separateUnverifiedFilter (default false): the marker rule ALSO runs as its own first processor, filter/unverified, so that
+       otelcol_processor_filter_{logs,datapoints,spans}_filtered{filter="filter/unverified"} counts, exactly, what the marker refused per kind (audit
+       records are log records and add to logs). The rule stays first inside filter/scope too: nothing is weakened, the count is an addition. Off, the render is unchanged. */ -}}
+{{- $unvIds := list -}}
+{{- if $m.separateUnverified -}}
+{{- $unv := list "resource.attributes[\"krateo.identity.unverified\"] != nil" -}}
+{{- $_ := set $processors "filter/unverified" (dict "error_mode" "propagate" "logs" (dict "log_record" $unv) "metrics" (dict "metric" $unv) "traces" (dict "span" $unv)) -}}
+{{- $unvIds = list "filter/unverified" -}}
+{{- end -}}
+{{- $chain := concat (list "memory_limiter") $unvIds (list "filter/scope" "batch") -}}
 {{- /* fields: after the scope decision (which read the complete data), before batch. Only a listed kind gets its processors. */ -}}
 {{- $chains := dict "logs" $chain "metrics" $chain "traces" $chain "audit" $chain -}}
 {{- range $kind, $f := $m.fields -}}
@@ -537,7 +546,7 @@ No secret value is ever in this text, so it is safe in a ConfigMap.
 {{- end -}}
 {{- $_ := set $processors (printf "transform/fields-%s" $kind) (dict "error_mode" "propagate" $key $groups) -}}
 {{- $ids = append $ids (printf "transform/fields-%s" $kind) -}}
-{{- $_ := set $chains $kind (concat (list "memory_limiter" "filter/scope") $ids (list "batch")) -}}
+{{- $_ := set $chains $kind (concat (list "memory_limiter") $unvIds (list "filter/scope") $ids (list "batch")) -}}
 {{- end -}}
 
 {{- $receivers := dict -}}
