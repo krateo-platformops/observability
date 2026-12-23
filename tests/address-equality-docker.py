@@ -10,9 +10,10 @@ comparing the rendered shipper with the rendered log processor).
 Input: tests/address-shortening-docker.py's fixed table and its seeded random addresses, plus per address spellings that a header or a
 line may carry (brackets, port, zone, upper case, spaces, a marker lookalike, cut), plus lists of 0 to 12 entries. SEED=<n> repeats a run.
 
-Also printed, old against new: the bytes of the node agent's ConfigMap, the statements and regular expressions of each address processor,
-and start-up time and memory of a collector that carries the three address processors, under the chart's limits (agent 512Mi/0.5 CPU,
-shipper 256Mi/0.25 CPU). The new chart must refuse to render above 950,000 bytes, and must stay under SIZE_CAP with 40 entries.
+Also printed, old against new: the bytes of the node agent's ConfigMap, the statements and regular expressions of each address processor.
+The new chart must refuse to render above 950,000 bytes, and must stay under SIZE_CAP with 40 entries. The closed side is tested by taking the
+statements of one address entry out, one at a time: no original address may come out. (Start-up and memory under the chart's limits are
+measured on a kind cluster by a separate script, not here.)
 
 Run: python3 tests/address-equality-docker.py [new-repo-root] [--old OLD-ROOT]   (OLD-ROOT holds charts/otel-collector-daemonset at tag 3.1.195)
 Exit 0 = every check passed.
@@ -487,16 +488,6 @@ def main():
         except Exception as e:  # noqa: BLE001
             check(False, f"{label}: tenant shipper render: {e}")
 
-    # 3. memory and start-up under the limits, old against new (the three address processors in one collector)
-    print("\n--- start-up and memory with the three address processors, under the chart's limits", flush=True)
-    for limits_name, limits in (("agent 512Mi 0.5 CPU", ["--memory", "512m", "--cpus", "0.5"]), ("shipper 256Mi 0.25 CPU", ["--memory", "256m", "--cpus", "0.25"])):
-        for label, text, img in (("old", old_40, old_image), ("new", new_40, image)):
-            if text is None:
-                continue
-            reqs = log_inputs(random.Random(seed + 2), pool[:300])
-            rows, up, st, oom = run(img, cfg_for(text, "log", with_all=True), reqs, "logs", limits)
-            print(f"  {limits_name}, {label}: answers after {up:.1f} s, memory {st}, OOMKilled {oom}", flush=True)
-            check(oom == "false", f"{limits_name}, {label}: not killed for memory")
     print(f"\n{len(FAILED)} failed")
     return 1 if FAILED else 0
 
