@@ -143,6 +143,8 @@ scenario("no-cnpg", MAIN_CLUSTERS, MAIN_STORES, env={"FAKE_NO_CNPG": "1"})
 scenario("no-stores-kind", [cluster("a", "ok", plugin="st-ok"), cluster("b", "intree-ok", intree=True, status={"lastSuccessfulBackup": ago(2)})], [],
          env={"FAKE_NO_STORES_KIND": "1"})
 scenario("discovery-fails", MAIN_CLUSTERS, MAIN_STORES, env={"FAKE_FAIL_DISCOVERY": "1"})
+scenario("group-doc-fails", MAIN_CLUSTERS, MAIN_STORES, env={"FAKE_FAIL_GROUP_DOC": "1"})
+scenario("stores-doc-fails", MAIN_CLUSTERS, MAIN_STORES, env={"FAKE_FAIL_STORES_DOC": "1"})
 scenario("list-clusters-fails", MAIN_CLUSTERS, MAIN_STORES, env={"FAKE_LIST_CLUSTERS_FAILS": "1"})
 scenario("list-stores-fails", MAIN_CLUSTERS, MAIN_STORES, env={"FAKE_LIST_STORES_FAILS": "1"})
 scenario("paged", MAIN_CLUSTERS, MAIN_STORES)          # clusters.json gets a continue token below
@@ -308,7 +310,7 @@ def assert_cases(res):
     if res["no-stores-kind"]["rc"] != 0 or r.get("result") != "success" or c.get(("a", "ok"), {}).get("result") != "unknown" \
             or c.get(("b", "intree-ok"), {}).get("result") != "ok":
         bad("no-stores-kind: plugin database unknown (its ObjectStore cannot be there), in-tree one still judged: %s" % c)
-    for name, detail in (("discovery-fails", "api_discovery"), ("list-clusters-fails", "list_clusters"), ("list-stores-fails", "list_objectstores"),
+    for name, detail in (("discovery-fails", "api_discovery"), ("group-doc-fails", "api_discovery"), ("stores-doc-fails", "api_discovery"), ("list-clusters-fails", "list_clusters"), ("list-stores-fails", "list_objectstores"),
                          ("paged", "list_paged"), ("garbage-list", "list_unreadable"), ("bad-config", "evaluate"), ("short-evaluator", "line_count")):
         r = run_of(name)
         if res[name]["rc"] != 1 or r.get("result") != "unknown" or r.get("detail") != detail or r.get("checked") != 0:
@@ -336,13 +338,17 @@ MUTANTS = [
     ("evaluate.jq", "a success in the future is fine", "$succ > ($now + 3600)", "false"),
     ("evaluate.jq", "an old backup is never stale", "($now - $succ) > ($limit * 3600)", "false"),
     ("evaluate.jq", "a failure after the last success is ignored", "($fail != null and $fail > $succ)", "false"),
-    ("evaluate.jq", "a stopped WAL archive is ignored", "($archiving | not)", "false"),
+    ("evaluate.jq", "a stopped WAL archive is ignored", 'elif $archiving == "failed" then {result: "archiving_failed"}', 'elif false then {result: "archiving_failed"}'),
     ("evaluate.jq", "no grace period", "(($graceEnd != null) and ($now < $graceEnd))", "false"),
     ("evaluate.jq", "the override is ignored", "(if $override then $override.maxAgeHours else $default end)", "$default"),
     ("evaluate.jq", "the exclusion is ignored", '(if $excluded != null then {result: "excluded"}', '(if false then {result: "excluded"}'),
     ("evaluate.jq", "the server name is ignored", '| if . == "" then $name else . end', '| $name'),
     ("evaluate.jq", "an unconfigured database is ok", '(if $young then {result: "young"} else {result: "not_configured"} end)', '{result: "ok"}'),
-    ("check.sh", "a failed discovery is ignored", 'groups_json="$("${KUBECTL}" get --raw /apis)" || unknown "api_discovery"', 'groups_json="$("${KUBECTL}" get --raw /apis)" || :'),
+    # The two discovery guards back each other up (an unreadable /apis gives an empty document, which the second guard also reports as unknown),
+    # so removing one alone changes nothing a user can see. Each mutant therefore turns a failed read into an ANSWER, which is the fault that matters.
+    ("check.sh", "a failed discovery reads as no groups", 'groups_json="$("${KUBECTL}" get --raw /apis)" || unknown "api_discovery"', 'groups_json="$("${KUBECTL}" get --raw /apis)" || groups_json=\'{"groups":[]}\''),
+    ("check.sh", "an unreadable discovery document reads as a kind that is not served", 'served postgresql.cnpg.io clusters; rc=$?\n[ "${rc}" -eq 2 ] && unknown "api_discovery"\n', 'served postgresql.cnpg.io clusters; rc=$?\n[ "${rc}" -eq 2 ] && rc=1\n'),
+    ("check.sh", "an unreadable ObjectStore group document reads as a kind that is not served", 'served barmancloud.cnpg.io objectstores; rc=$?\n[ "${rc}" -eq 2 ] && unknown "api_discovery"\n', 'served barmancloud.cnpg.io objectstores; rc=$?\n[ "${rc}" -eq 2 ] && rc=1\n'),
     ("check.sh", "a failed Cluster list is ignored", '|| unknown "list_clusters"', "|| :"),
     ("check.sh", "a failed ObjectStore list is ignored", '|| unknown "list_objectstores"', "|| :"),
     ("check.sh", "a paged list is accepted", '[ -z "$(jq -r \'.metadata.continue // ""\' "${WORK_DIR}/clusters.json")" ] || unknown "list_paged"', ":"),

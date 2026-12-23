@@ -6,6 +6,7 @@ FILES="${FILES:-/files}"
 cat >/tmp/kubectl <<'K'
 #!/bin/sh
 # Serves $FAKE_DIR/clusters.json and stores.json. Switches (set in the scenario's env file):
+#   FAKE_FAIL_GROUP_DOC / FAKE_FAIL_STORES_DOC   /apis answers, the document of one group does not
 #   FAKE_FAIL_DISCOVERY   every --raw read fails                FAKE_NO_CNPG        the Cluster kind is not served
 #   FAKE_NO_STORES_KIND   the ObjectStore kind is not served    FAKE_LIST_CLUSTERS_FAILS / FAKE_LIST_STORES_FAILS
 #                         the list prints a complete document and still exits 1 (only the exit status says it did not work)
@@ -17,8 +18,9 @@ case "$1" in
         /apis)
           if [ -n "${FAKE_NO_CNPG:-}" ]; then echo '{"groups":[{"name":"metrics.k8s.io","preferredVersion":{"version":"v1beta1"}}]}'
           else echo '{"groups":[{"name":"metrics.k8s.io","preferredVersion":{"version":"v1beta1"}},{"name":"postgresql.cnpg.io","preferredVersion":{"version":"v1"}},{"name":"barmancloud.cnpg.io","preferredVersion":{"version":"v1"}}]}'; fi ;;
-        /apis/postgresql.cnpg.io/v1) echo '{"resources":[{"name":"clusters"},{"name":"clusters/status"},{"name":"backups"},{"name":"poolers"}]}' ;;
+        /apis/postgresql.cnpg.io/v1) [ -n "${FAKE_FAIL_GROUP_DOC:-}" ] && exit 1; echo '{"resources":[{"name":"clusters"},{"name":"clusters/status"},{"name":"backups"},{"name":"poolers"}]}' ;;
         /apis/barmancloud.cnpg.io/v1)
+          [ -n "${FAKE_FAIL_STORES_DOC:-}" ] && exit 1
           if [ -n "${FAKE_NO_STORES_KIND:-}" ]; then echo '{"resources":[]}'; else echo '{"resources":[{"name":"objectstores"},{"name":"objectstores/status"}]}'; fi ;;
         *) exit 1 ;;
       esac
