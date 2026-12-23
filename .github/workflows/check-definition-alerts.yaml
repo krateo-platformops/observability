@@ -31,6 +31,7 @@ on:
       - "tests/reconcile-error-dedup-docker.py"
       - "tests/customer-order-alerts-docker.py"
       - "tests/foreign-workloads-docker.py"
+      - "tests/error-text-forms-docker.py"
       - "tests/fixtures/cd-ready-reasons-2.13.136-ready-rows.json"
       - "tests/fixtures/engine-log-lines-2.13.153.md"
       - "tests/fixtures/otel_logs.sql"
@@ -48,6 +49,7 @@ on:
       - "tests/reconcile-error-dedup-docker.py"
       - "tests/customer-order-alerts-docker.py"
       - "tests/foreign-workloads-docker.py"
+      - "tests/error-text-forms-docker.py"
       - "tests/fixtures/cd-ready-reasons-2.13.136-ready-rows.json"
       - "tests/fixtures/engine-log-lines-2.13.153.md"
       - "tests/fixtures/otel_logs.sql"
@@ -109,3 +111,5 @@ jobs:
         run: python3 tests/customer-order-alerts-docker.py .
       - name: A customer platform's workloads are left out of seven alerts, and the control plane pod beside them is not
         run: python3 tests/foreign-workloads-docker.py .
+      - name: The alerts also recognise reworded error messages
+        run: python3 tests/error-text-forms-docker.py .
