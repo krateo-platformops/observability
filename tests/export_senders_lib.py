@@ -415,6 +415,22 @@ def undo_error_full(relay):
     return cfg
 
 
+def undo_address_form(relay):
+    """0.1.62: the statements that shorten an address are written in a smaller form with the same output (proved through the real collector
+    by tests/address-equality-docker.py, which is where the form is compared). Here both sides lose the processors, so every other line still shows."""
+    cfg = copy.deepcopy(relay)
+    procs = cfg.get("processors") or {}
+    for name in [n for n in procs if n.startswith("transform/address-minimise")]:
+        del procs[name]
+    for pipe in ((cfg.get("service") or {}).get("pipelines") or {}).values():
+        pipe["processors"] = [x for x in pipe.get("processors", []) if not x.startswith("transform/address-minimise")]
+    # also 0.1.62: the clickhouse exporters' ttl default is 17568h (732 days), it was 17520h
+    for ex in (cfg.get("exporters") or {}).values():
+        if isinstance(ex, dict) and ex.get("ttl") == "17568h":
+            ex["ttl"] = "17520h"
+    return cfg
+
+
 def undo_address_minimisation(relay):
     """0.1.59: the processors that shorten a visitor's address (and their place in the pipelines), and the gateway audit's
     preference for raw_peer_address, are the declared change of that release. Undone; nothing else is touched."""

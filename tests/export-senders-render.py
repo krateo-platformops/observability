@@ -183,7 +183,7 @@ def normalise(r, ver, undo, unmask=False, job=False, addr=False, stats=False):
                 d["data"]["relay"] = L.undo_address_minimisation(d["data"]["relay"])
             if stats:
                 d["data"]["relay"] = L.undo_collector_statistics(d["data"]["relay"])
-            d["data"]["relay"] = L.undo_error_full(d["data"]["relay"])  # 0.1.61, declared; a base that has it loses the same lines
+            d["data"]["relay"] = L.undo_address_form(L.undo_error_full(d["data"]["relay"]))  # 0.1.61, declared; a base that has it loses the same lines
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)
