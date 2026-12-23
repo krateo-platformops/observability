@@ -1434,19 +1434,16 @@ def check_assistants_login(port, pws, usersd):
 
 
 def check_assistants_open_session(port, pws, usersd):
-    """0.1.119, what an OPEN connection does when the grant goes away by a users.d reload (no restart), as the operator does it. Three
-    sessions of mcp_reader are open while the six-table statement is in force: (1) an HTTP connection kept alive, which is what
-    clickhouse-mcp-server's client holds (every request is authenticated again), (2) a native clickhouse-client session over a pipe (one
-    TCP connection for its whole life), (3) later, a NEW login. Then users.d is rewritten in place to the five-table statement and the server
-    reloads it on its own. ASSERTED: the new login is refused (497) and the audit table cannot be read by it. OBSERVED, printed and not
-    asserted (the hand-over says what it was): whether sessions (1) and (2) are refused on their next query. The original file is put back."""
+    """An OPEN connection follows a changed grant: users.d is reloaded while the server runs, and a kept-alive HTTP connection, which is what
+    clickhouse-mcp-server's client holds, gets the new rights with its next query (every request is authenticated again), like a new login.
+    The test widens mcp_reader's statement by one table, asks over the open connection (the control), puts the chart's own statement back and
+    asks again over the SAME connection."""
     import http.client
-    import select
     k = pws["mcp_reader"]
     orig = open(usersd).read()
-    users = yaml.safe_load(orig)
-    six = copy.deepcopy(users)
-    g = six["users"]["mcp_reader"]["grants"]
+    chart = yaml.safe_load(orig)
+    wide = copy.deepcopy(chart)
+    g = wide["users"]["mcp_reader"]["grants"]
     g[0]["query"] = " ".join(str(g[0]["query"]).split()) + ", SELECT ON default.krateo_audit"
 
     def write(doc):
@@ -1463,49 +1460,34 @@ def check_assistants_open_session(port, pws, usersd):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     hdr = {"X-ClickHouse-User": "mcp_reader", "X-ClickHouse-Key": k}
 
-    def http_ask():
+    def ask(q=sql):
+        """The answer and the local port: the same port twice is the same connection."""
         try:
-            conn.request("POST", "/?readonly=1", body=sql, headers=hdr)
+            conn.request("POST", "/?readonly=1", body=q, headers=hdr)
+            local = conn.sock.getsockname()[1] if conn.sock else None
             r = conn.getresponse()
             body = r.read().decode(errors="replace")
         except Exception as e:  # a connection the server closed
-            return f"error {type(e).__name__}"
+            return f"error {type(e).__name__}", None
         m = re.search(r"Code: (\d+)", body)
-        return f"refused {m.group(1)}" if r.status != 200 and m else ("answered " + body.strip()[:20] if r.status == 200 else f"status {r.status}")
-    nat = subprocess.Popen(["docker", "exec", "-i", CONTAINER[0], "clickhouse-client", "--user", "mcp_reader", f"--password={k}", "--format", "TSV"],
-                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-
-    def nat_ask():
-        try:
-            nat.stdin.write(sql + ";\n")
-            nat.stdin.flush()
-            r, _, _ = select.select([nat.stdout], [], [], 15)
-            return nat.stdout.readline().strip()[:80] if r else "no answer in 15 s"
-        except Exception as e:
-            return f"error {type(e).__name__}"
+        return (f"refused {m.group(1)}" if r.status != 200 and m else ("answered" if r.status == 200 else f"status {r.status}")), local
     try:
-        write(six)
-        check(settle(lambda: ch(port, sql, "mcp_reader", k)[0]), "[ch] (setup) with the six-table statement in force mcp_reader reads krateo_audit")
-        before_http, before_nat = http_ask(), nat_ask()
-        check(before_http.startswith("answered") and not before_nat.startswith(("error", "no answer", "Code")),
-              f"[ch] (setup) the kept-alive HTTP session and the native session read it ({before_http!r}, {before_nat!r})")
-        write(users)  # the five-table statement, the file the chart renders
-        check(settle(lambda: ch(port, sql, "mcp_reader", k) == (False, "497")),
-              "[ch] after the reload (no restart) a NEW mcp_reader login is refused on krateo_audit (497)")
-        after_http, after_nat = http_ask(), nat_ask()
-        print(f"[ch] OBSERVED after the reload, same open session, next query on krateo_audit: kept-alive HTTP -> {after_http}; "
-              f"native session -> {after_nat}")
+        write(wide)
+        check(settle(lambda: ch(port, sql, "mcp_reader", k)[0]), "[ch] (control) with one more table in the statement mcp_reader reads it")
+        before = ask()
+        check(before[0] == "answered", f"[ch] (control) the open connection reads it too ({before[0]})")
+        write(chart)
+        # `SELECT 1` once a second keeps the open connection from being closed as idle while the server reloads
+        check(settle(lambda: ask("SELECT 1")[0] == "answered" and ch(port, sql, "mcp_reader", k) == (False, "497")),
+              "[ch] the chart's own statement is back without a restart: a new login is refused (497)")
+        after = ask()
+        check(after[0] == "refused 497", f"[ch] the open connection is refused with its next query ({after[0]})")
+        check(before[1] is not None and before[1] == after[1], "[ch] both answers came over the same connection")
     finally:
-        try:
-            nat.stdin.close()
-        except Exception:
-            pass
-        nat.kill()
         conn.close()
         with open(usersd, "w") as f:
             f.write(orig)
         settle(lambda: ch(port, sql, "mcp_reader", k) == (False, "497"))  # later checks read SHOW GRANTS: wait for the chart's statement
-
 
 
 def check_clickhouse(euc, schema_data):
