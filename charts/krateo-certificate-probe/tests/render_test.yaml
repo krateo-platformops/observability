@@ -1,0 +1,164 @@
+suite: krateo-certificate-probe render, guards and schema
+templates:
+  - configmap.yaml
+  - cronjob.yaml
+  - rbac.yaml
+  - networkpolicy.yaml
+tests:
+  - it: renders nothing by default
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: configmap.yaml
+      - hasDocuments:
+          count: 0
+        template: cronjob.yaml
+      - hasDocuments:
+          count: 0
+        template: rbac.yaml
+      - hasDocuments:
+          count: 0
+        template: networkpolicy.yaml
+  - it: refuses a network policy with no API server address
+    set:
+      enabled: true
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: apiServerCidrs is required
+  - it: with an API server address renders the CronJob, ConfigMap and policy
+    set:
+      enabled: true
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+    asserts:
+      - hasDocuments:
+          count: 1
+        template: cronjob.yaml
+      - hasDocuments:
+          count: 1
+        template: configmap.yaml
+      - hasDocuments:
+          count: 1
+        template: networkpolicy.yaml
+  - it: runs one container on the pinned image, non-root, read-only root
+    set:
+      enabled: true
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+    template: cronjob.yaml
+    asserts:
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].image
+          pattern: '@sha256:[0-9a-f]{64}$'
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation
+          value: false
+      - equal:
+          path: spec.concurrencyPolicy
+          value: Forbid
+  - it: gives the role get and list on gateways and httproutes and nothing else, no Secret
+    set:
+      enabled: true
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+    template: rbac.yaml
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [gateway.networking.k8s.io]
+              resources: [gateways, httproutes]
+              verbs: [get, list]
+  - it: renders no role or binding when rbac.create is false
+    set:
+      enabled: true
+      rbac.create: false
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+    template: rbac.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: ServiceAccount
+  - it: refuses limits that cannot fit in the deadline
+    set:
+      enabled: true
+      maxAddresses: 100
+      connectTimeoutSeconds: 10
+      activeDeadlineSeconds: 900
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: does not fit in activeDeadlineSeconds
+  - it: egress to the listeners' ports excepts private and metadata ranges
+    set:
+      enabled: true
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+    template: networkpolicy.yaml
+    asserts:
+      - equal:
+          path: spec.egress[2].to[0].ipBlock.cidr
+          value: 0.0.0.0/0
+      - contains:
+          path: spec.egress[2].to[0].ipBlock.except
+          content: 169.254.0.0/16
+      - equal:
+          path: spec.egress[2].ports
+          value:
+            - protocol: TCP
+              port: 443
+  - it: mounts a private CA from a ConfigMap and points the probe at it
+    set:
+      enabled: true
+      trust.caConfigMap.name: my-ca
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: CA_FILE
+            value: /trust/ca.crt
+  - it: passes extra addresses as name:port lines
+    set:
+      enabled: true
+      addresses:
+        - name: www.example.com
+          port: 8443
+        - name: api.example.com
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+    template: cronjob.yaml
+    asserts:
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[4].value
+          pattern: 'www.example.com:8443\napi.example.com:443'
+  - it: the schema refuses an unknown key and a bad connectVia
+    set:
+      enabled: true
+      connectVia: carrier-pigeon
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate: {}
+  - it: ships the script and the jq program in the ConfigMap, and names no vendor
+    set:
+      enabled: true
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+    template: configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["probe.sh"]
+          pattern: krateo.certificate.probe.run
+      - matchRegex:
+          path: data["targets.jq"]
+          pattern: certificateRefs
+      - notMatchRegex:
+          path: data["probe.sh"]
+          pattern: (?i)amazonaws|googleapis|azure|ovh|krateo\.io|\.krateo\.

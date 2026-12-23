@@ -1,0 +1,95 @@
+{{- if .Values.enabled }}
+{{- include "krateo-certificate-probe.guard" . }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "krateo-certificate-probe.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-certificate-probe.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.schedule | quote }}
+  suspend: {{ .Values.suspend }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: {{ .Values.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: {{ .Values.activeDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            {{- include "krateo-certificate-probe.labels" . | nindent 12 }}
+          annotations:
+            # The node collector takes service.name from this annotation (see krateo-store-backup): the lines carry the chart's name.
+            resource.opentelemetry.io/service.name: {{ include "krateo-certificate-probe.name" . | quote }}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: {{ include "krateo-certificate-probe.serviceAccountName" . }}
+          automountServiceAccountToken: true
+          {{- with .Values.podSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          containers:
+            - name: probe
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: [bash, /scripts/probe.sh]
+              env:
+                - name: CONNECT_TIMEOUT
+                  value: {{ .Values.connectTimeoutSeconds | quote }}
+                - name: MAX_ADDRESSES
+                  value: {{ .Values.maxAddresses | quote }}
+                - name: CONNECT_VIA
+                  value: {{ .Values.connectVia | quote }}
+                - name: TARGETS_JQ
+                  value: /scripts/targets.jq
+                {{- if .Values.addresses }}
+                - name: STATIC_ADDRESSES
+                  value: |
+                    {{- range .Values.addresses }}
+                    {{ printf "%s:%d" .name (int (.port | default 443)) }}
+                    {{- end }}
+                {{- end }}
+                {{- if .Values.trust.caConfigMap.name }}
+                - name: CA_FILE
+                  value: /trust/{{ .Values.trust.caConfigMap.key }}
+                {{- end }}
+                # mktemp and openssl need a writable place on a read-only root.
+                - name: TMPDIR
+                  value: /tmp
+                - name: HOME
+                  value: /tmp
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+                {{- if .Values.trust.caConfigMap.name }}
+                - name: trust
+                  mountPath: /trust
+                  readOnly: true
+                {{- end }}
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+          volumes:
+            - name: scripts
+              configMap:
+                name: {{ include "krateo-certificate-probe.fullname" . }}
+                defaultMode: 0555
+            - name: tmp
+              emptyDir:
+                sizeLimit: 16Mi
+            {{- if .Values.trust.caConfigMap.name }}
+            - name: trust
+              configMap:
+                name: {{ .Values.trust.caConfigMap.name | quote }}
+            {{- end }}
+{{- end }}

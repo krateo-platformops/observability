@@ -1,0 +1,89 @@
+# Off by default: nothing is rendered until it is switched on.
+enabled: false
+
+# Every 6 hours is enough for a warning measured in days, and cheap.
+schedule: "0 */6 * * *"
+suspend: false
+
+# Where the addresses come from.
+#   connectVia dns            the name is resolved as any client would (finds a wrong DNS record too).
+#   connectVia gateway-status the address in the Gateway's status is used, with the name as SNI: for a cluster that cannot reach
+#                             its own public address from inside (no hairpin), at the price of not testing DNS.
+connectVia: dns
+
+# Extra addresses to probe besides the Gateways', each "name" and "port"; their lines carry no gateway field.
+addresses: []
+#  - name: www.example.com
+#    port: 443
+
+# Limits. One connection per certificate, one after the other.
+#   connectTimeoutSeconds   each of connect and handshake (a silent address costs at most about three times this)
+#   maxAddresses            certificates probed per run; more are counted in "skipped" on the run line
+#   activeDeadlineSeconds   the whole run; the render refuses a maxAddresses that cannot fit in it
+connectTimeoutSeconds: 5
+maxAddresses: 100
+activeDeadlineSeconds: 900
+
+# Trust: empty uses the image's system roots. For a private CA name a ConfigMap (a CA certificate is not a secret) and its key.
+trust:
+  caConfigMap:
+    name: ""
+    key: ca.crt
+
+# Read-only rights, cluster wide, on gateways and httproutes only: nothing on Secrets, nothing that writes. Switch it off to
+# bind your own role to the ServiceAccount.
+rbac:
+  create: true
+serviceAccount:
+  create: true
+  name: ""
+
+# Egress: DNS, the Kubernetes API, and the listeners' ports (default 443) to the addresses named below, nothing else. What a
+# route pointing at an odd name could make the probe connect to is limited here: a private, link-local or metadata address is
+# excepted unless you remove it from "except", and only the ports listed in "ports" are open.
+networkPolicy:
+  enabled: true
+  dnsPeers: []
+  # Where the Kubernetes API server is (it is not a pod): CIDRs, port 443 unless apiServerPort says otherwise. Required.
+  apiServerCidrs: []
+  apiServerPort: 443
+  ports: [443]
+  # Address ranges the probe is not allowed to reach on those ports. Remove an entry when your gateways have an address in it.
+  except:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 100.64.0.0/10
+    - 169.254.0.0/16
+
+image:
+  repository: alpine/k8s
+  tag: "1.38.0@sha256:458c9a0c7d1d2b41405b932f03a55d0564b303d29ef65b6e7fbfdd0c989b47a9"
+  pullPolicy: IfNotPresent
+
+successfulJobsHistoryLimit: 1
+failedJobsHistoryLimit: 3
+
+resources:
+  limits:
+    cpu: 200m
+    memory: 128Mi
+  requests:
+    cpu: 20m
+    memory: 32Mi
+
+# Hardened by default (the sibling charts' pattern).
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+containerSecurityContext:
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 65534
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+
+nameOverride: ""
+fullnameOverride: ""
