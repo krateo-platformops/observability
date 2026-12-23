@@ -58,13 +58,35 @@ CASES = [
     ("ack-line", "agentgateway", json.dumps(ACK), "", "sre-gateway-config-rejected"),
     ("ack-line-with-code", "agentgateway", json.dumps(ACK_CODE), "", "sre-gateway-config-rejected"),
     ("ack-line-text-message", "agentgateway", json.dumps(ACK_TEXT), "", "sre-gateway-config-rejected"),
-    ("warn-line-text-message", "agentgateway", json.dumps({**WARN, "message": "route skipped; skipping"}), "", "sre-gateway-config-skipped"),
+    # A warning is only ever a structured list at v1.8.1 (controller/pkg/syncer/krtxds/xds.go:570-577): a plain text is not one.
+    ("warn-line-text-message", "agentgateway", json.dumps({**WARN, "message": "route skipped; skipping"}), "", None),
+    # 0.1.117: only a warning on an object that can carry a protection counts (the key of the xDS resource, ir.go GetAgwResourceName)
+    ("warn-listener-certificate", "agentgateway", json.dumps({**WARN, "message": [{"key": "listener/krateo-system/edge/https-made-up:default",
+        "warn": "TLS certificate is invalid: no certificate or key found"}]}), "", None),
+    ("warn-listener-ciphers", "agentgateway", json.dumps({**WARN, "message": [{"key": "listener/krateo-system/edge/https:default",
+        "warn": "unknown/unsupported TLS cipher suite X; skipping"}]}), "", None),
+    ("warn-bind", "agentgateway", json.dumps({**WARN, "message": [{"key": "bind/8443", "warn": "x; ignoring"}]}), "", None),
+    ("warn-policy-error-only", "agentgateway", json.dumps({**WARN, "message": [{"key": "policy/backend/krateo-system/jwt-guard:default", "error": "x"}]}), "", None),
+    ("warn-backend", "agentgateway", json.dumps({**WARN, "message": [{"key": "backend/krateo-system/llm:default", "warn": "failed to parse JWKS for x; skipping"}]}), "", "sre-gateway-config-skipped"),
+    ("warn-route", "agentgateway", json.dumps({**WARN, "message": [{"key": "route/krateo-system/portal:default", "warn": "invalid regex pattern; skipping"}]}), "", "sre-gateway-config-skipped"),
+    ("warn-route-group", "agentgateway", json.dumps({**WARN, "message": [{"key": "route_group/krateo-system/g:default", "warn": "invalid header name; ignoring"}]}), "", "sre-gateway-config-skipped"),
+    ("warn-tcp-route", "agentgateway", json.dumps({**WARN, "message": [{"key": "tcp_route/krateo-system/t:default", "warn": "x; ignoring"}]}), "", "sre-gateway-config-skipped"),
+    ("warn-model-route", "agentgateway", json.dumps({**WARN, "message": [{"key": "model_route/krateo-system/m:default", "warn": "x; ignoring"}]}), "", "sre-gateway-config-skipped"),
+    ("warn-listener-and-policy", "agentgateway", json.dumps({**WARN, "message": [
+        {"key": "listener/krateo-system/edge/https-made-up:default", "warn": "TLS certificate is invalid: no certificate or key found"},
+        {"key": "policy/backend/krateo-system/jwt-guard:default", "warn": "unsupported claim rule; skipping"}]}), "", "sre-gateway-config-skipped"),
     ("echoed-in-other-message", "krateo-alert-provider",
      json.dumps({"level": "info", "msg": "query", "sql": "... JSONExtractString(Body, 'msg') = 'ADS: CONFIG WARNING' ..."}), "", None),
     ("same-words-in-text", "payments-api", "the docs say ADS: ACK ERROR is logged when a proxy refuses a config", "", None),
     ("other-source", "agentgateway", json.dumps(WARN), "k8s-events", None),
     ("unrelated-warn", "agentgateway", json.dumps({"level": "warn", "msg": "ADS: connection closed", "component": "krtxds"}), "", None),
 ]
+
+
+# The inner predicate of sre-gateway-config-skipped until 0.1.116: any CONFIG WARNING line. A customer's new TLS certificate (a listener
+# warning, seconds before the certificate exists) held the alert on for a day.
+OLD_SKIPPED = ("ResourceAttributes['telemetry.source'] = '' AND (hasAllTokens(lower(Body), ['ads', 'config', 'warning'])) "
+               "AND JSONExtractString(Body, 'msg') = 'ADS: CONFIG WARNING'")
 
 
 def check(ok, msg):
@@ -171,6 +193,10 @@ def replay(root, specs):
                 must = owner == alert
                 check((n > 0) == must, f"{alert}: {cid} {'counts' if n else 'does not count'}, "
                                        f"{'must count' if must else 'must NOT count'}")
+        # the false alarm, reproduced: the old predicate counts the listener warnings, the new one does not (above)
+        old = counts(port, OLD_SKIPPED)
+        for cid in ("warn-listener-certificate", "warn-listener-ciphers", "warn-bind", "warn-policy-error-only", "warn-listener-and-policy"):
+            check(old.get(cid, 0) > 0, f"before 0.1.117 {cid} counted for sre-gateway-config-skipped (the old rule)")
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
 

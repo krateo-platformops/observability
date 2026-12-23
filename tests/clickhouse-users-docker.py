@@ -116,7 +116,7 @@ USERS = {
     "audit_sealer": ("CLICKHOUSE_USER_AUDIT_SEALER_SHA256", "clickhouse-audit-sealer-credentials", "default",
                      {"default.krateo_audit": "SELECT",
                       "default.krateo_audit_worm": "SELECT, INSERT, CREATE TABLE",
-                      "default.krateo_audit_seal": "SELECT, INSERT, CREATE TABLE",
+                      "default.krateo_audit_seal": "SELECT, INSERT, CREATE TABLE, ALTER MODIFY SETTING",
                       "default.krateo_audit_worm_mv": "CREATE VIEW",
                       "default.krateo_audit_checkpoint": "SELECT, INSERT, CREATE TABLE",
                       "default.krateo_audit_signer_state": "SELECT, INSERT, CREATE TABLE"}),
@@ -382,8 +382,9 @@ def check_render(root, docs):
         check(not bad, f"{user}: nothing on *.*, default.* or system.* wholesale ({bad or 'none'})")
         check("GRANT OPTION" not in stmt.upper(), f"{user}: no WITH GRANT OPTION")
         audit_bad = [(o, p) for o, ps in got.items() if o.startswith("default.krateo_audit")
-                     for p in ps if re.match(r"(ALTER|DROP|TRUNCATE|ALL)", p)]
-        check(not audit_bad, f"{user}: no ALTER/DROP/TRUNCATE on an audit table")
+                     for p in ps if re.match(r"(ALTER|DROP|TRUNCATE|ALL)", p)
+                     and not (user == "audit_sealer" and o == "default.krateo_audit_seal" and p == "ALTER MODIFY SETTING")]
+        check(not audit_bad, f"{user}: no ALTER/DROP/TRUNCATE on an audit table (but for the sealer's ALTER MODIFY SETTING on the seal table)")
         if user != "audit_sealer":
             check("INSERT" not in got.get("default.krateo_audit_seal", set())
                   and "INSERT" not in got.get("default.krateo_audit_worm", set()),
@@ -926,6 +927,25 @@ def check_audit_immutability(port, pws):
         for what, sql in (("TRUNCATE", f"TRUNCATE TABLE default.{t}"), ("ALTER DELETE", f"ALTER TABLE default.{t} DELETE WHERE 1"),
                           ("DROP", f"DROP TABLE default.{t}")):
             check(refused(ch(port, sql, *sealer)), f"[ch] audit_sealer cannot {what} {t}")
+    # 0.1.116: the seal table's settings, and nothing else of it
+    check(ch(port, "ALTER TABLE default.krateo_audit_seal MODIFY SETTING non_replicated_deduplication_window = 1000", *sealer)[0],
+          "[ch] audit_sealer sets a setting of krateo_audit_seal")
+    check(ch(port, "SELECT toUInt64OrZero(extract(engine_full, 'non_replicated_deduplication_window = ([0-9]+)')) FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_seal'")
+          == (True, "1000"), "[ch] ...and the window is on the table")
+    for t in ("krateo_audit_worm", "krateo_audit_checkpoint", "krateo_audit_signer_state"):
+        check(refused(ch(port, f"ALTER TABLE default.{t} MODIFY SETTING non_replicated_deduplication_window = 1000", *sealer)),
+              f"[ch] audit_sealer cannot set a setting of {t}")
+    for what, sql in (("ALTER UPDATE", "ALTER TABLE default.krateo_audit_seal UPDATE note = 'x' WHERE 1"),
+                      ("ALTER DELETE", "ALTER TABLE default.krateo_audit_seal DELETE WHERE 1"),
+                      ("ADD COLUMN", "ALTER TABLE default.krateo_audit_seal ADD COLUMN extra String"),
+                      ("MODIFY TTL", "ALTER TABLE default.krateo_audit_seal MODIFY TTL toDateTime(0) + INTERVAL 1 DAY"),
+                      ("DROP COLUMN", "ALTER TABLE default.krateo_audit_seal DROP COLUMN note"),
+                      ("DETACH", "ALTER TABLE default.krateo_audit_seal DETACH PARTITION tuple()"),
+                      ("RENAME", "RENAME TABLE default.krateo_audit_seal TO default.krateo_audit_seal2")):
+        check(refused(ch(port, sql, *sealer)), f"[ch] audit_sealer cannot {what} krateo_audit_seal even with the right to set its settings")
+    for who, cred in (("audit_exporter", exporter), ("audit_verifier", verifier)):
+        check(refused(ch(port, "ALTER TABLE default.krateo_audit_seal MODIFY SETTING non_replicated_deduplication_window = 0", *cred)),
+              f"[ch] {who} cannot set a setting of krateo_audit_seal")
     check(refused(ch(port, "SELECT count() FROM default.krateo_audit_signer_state", *exporter)), "[ch] audit_exporter cannot read krateo_audit_signer_state")
     check(ch(port, "CREATE TABLE IF NOT EXISTS default.krateo_audit_export (seal_seq UInt64, object_key String) ENGINE = MergeTree ORDER BY seal_seq", *exporter)[0],
           "[ch] audit_exporter creates krateo_audit_export")
