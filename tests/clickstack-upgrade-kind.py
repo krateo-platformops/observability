@@ -125,6 +125,17 @@ After the upgrade it checks:
                      checksum/configuration annotation does not move), so it rides another named change's restart. Name it BEFORE
                      showback-alter-grant: it puts the statement back to the one that class expects (the old release is 0.1.84-0.1.103 for it);
                      it is refused when the old spec has no showback_app (showback-user adds the user whole) or already has the new statement;
+       crash-reports
+                     ClickHouse (0.1.116, from any release): settings.extraConfig gains exactly send_crash_reports {enabled: "false", send_logical_errors:
+                     "false"} (the server's default configuration sends a crash report to the maker's error-tracking service); nothing else of the spec
+                     changes. extraConfig is a file the server reads at start, so ClickHouse rolls once. It is refused when the old spec already has the key.
+       audit-sealer-setting
+                     ClickHouse (0.1.116, from any older release with audit_sealer): audit_sealer's ONE grants item gains exactly
+                     ALTER MODIFY SETTING ON default.krateo_audit_seal (krateo-audit-worm 0.2.1 sets the seal table's deduplication window with it),
+                     nothing else of the user changes. It adds no variable and users.d is reloaded live, so it rides another named change's restart.
+                     Name it BEFORE audit-immutability: it puts the item back to the 0.1.108 statement (old statement plus the checkpoint tables), which
+                     audit-immutability then expects. It is refused when the old spec's item already has the setting right, or is neither the 0.1.108
+                     statement nor the statement before it.
        audit-immutability
                      ClickHouse (0.1.108, from any older release that has audit_sealer and audit_verifier, 0.1.42 and later): the env variable
                      CLICKHOUSE_USER_AUDIT_EXPORTER_SHA256 (Secret clickhouse-audit-exporter-credentials) and the user audit_exporter are added
@@ -211,6 +222,7 @@ import calendar
 import hashlib
 import http.client
 import json
+import os
 import pathlib
 import re
 import secrets
@@ -343,6 +355,48 @@ def ch(kube, sql, fmt="TSVRaw"):  # noqa: D401
             continue
         raise RuntimeError(r.stderr.strip()[-600:])
     raise RuntimeError("unreachable")
+
+
+def audit_sealer_run(kube, chart):
+    """audit-sealer-setting, after the upgrade: the way the platform seals. krateo-audit-worm (the chart at `chart`, its defaults: its own Secret
+    clickhouse-audit-sealer-credentials, the headless ClickHouse Service) is installed in this cluster, its schedules on a date that never comes, and ONE Job
+    is made from its seal CronJob, a pod of its own. The seal table is the one an earlier release made (no deduplication window). With the right the upgrade
+    gave audit_sealer the first run sets the window and says nothing about a missing guard (seal_unguarded); a second run changes nothing about the setting."""
+    for tname in ("krateo_audit_seal", "krateo_audit_worm_mv", "krateo_audit_worm", "krateo_audit"):
+        ch(kube, f"DROP TABLE IF EXISTS default.{tname} SYNC")
+    ch(kube, "CREATE TABLE default.krateo_audit (Timestamp DateTime64(9), TraceId String, SpanId String, SeverityText LowCardinality(String), ServiceName LowCardinality(String), "
+             "Body String, ResourceAttributes Map(LowCardinality(String), String), LogAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY Timestamp")
+    ch(kube, "CREATE TABLE default.krateo_audit_seal (seal_seq UInt64, window_start DateTime64(9), window_end DateTime64(9), row_count UInt64, segment_hash String, "
+             "prev_seal_hash String, seal_hash String, sealed_at DateTime64(9)) ENGINE = MergeTree ORDER BY seal_seq")
+    r = kube.helm("install", "aw", chart, "-n", NS, "--set", "seal.lagSeconds=0", "--set", "seal.schedule=0 0 31 2 *", "--set", "verify.schedule=0 0 31 2 *",
+                  "--set", "alerts.enabled=false", "--wait", "--timeout", "5m", check_=False)
+    check(r.returncode == 0, f"krateo-audit-worm installs in the cluster ({r.stderr.strip()[-300:]})")
+    if r.returncode != 0:
+        return
+
+    def window():
+        return ch(kube, "SELECT toUInt64OrZero(extract(engine_full, 'non_replicated_deduplication_window = ([0-9]+)')) FROM system.tables "
+                        "WHERE database = 'default' AND name = 'krateo_audit_seal'").strip()
+
+    def seal_job(name):
+        ch(kube, "INSERT INTO default.krateo_audit SELECT now64(9), 'a', 'b', 'INFO', 'audit', concat('row ', toString(number)), map('a','1'), map('b','2') FROM numbers(3)")
+        time.sleep(2)
+        kube.kn("create", "job", name, f"--from=cronjob/{seal_cj}")
+        w = kube.kn("wait", "--for=condition=complete", f"job/{name}", "--timeout=300s", check_=False)
+        logs = kube.kn("logs", f"job/{name}", "--all-containers", "--tail=200", check_=False)
+        return w.returncode == 0, logs.stdout + logs.stderr
+    seal_cj = next(c["metadata"]["name"] for c in kube.json("get", "cronjob")["items"] if c["metadata"]["name"].endswith("-seal"))
+    check(window() == "0", f"before: the seal table has no deduplication window ({window()})")
+    done, out = seal_job("aw-seal-1")
+    check(done, f"the chart's own seal Job completes ({out[-400:]})")
+    check("seal_unguarded" not in out, "the first run does not say seal_unguarded: the grant let it set the window")
+    w1 = window()
+    check(w1 not in ("", "0"), f"the first run set the deduplication window ({w1})")
+    check(ch(kube, "SELECT count() FROM default.krateo_audit_seal").strip() == "1", "the first run wrote exactly one seal")
+    done, out = seal_job("aw-seal-2")
+    check(done and "seal_unguarded" not in out, f"a second Job completes without a warning ({out[-300:]})")
+    check(window() == w1, f"the second run leaves the setting as it was ({window()})")
+    check(ch(kube, "SELECT count() FROM default.krateo_audit_seal").strip() == "2", "the second run wrote the second seal")
 
 
 def free_port():
@@ -1471,6 +1525,52 @@ def _strip_audit_immutability(old, new):
     return problems
 
 
+CRASH_REPORTS = {"enabled": "false", "send_logical_errors": "false"}
+
+
+def _strip_crash_reports(old, new):
+    """0.1.116. ClickHouseCluster settings.extraConfig gains send_crash_reports with both keys "false" and nothing else changes; the
+    server reads extraConfig at start, so ClickHouse rolls once."""
+    problems = []
+    old_ec = (old.get("settings") or {}).get("extraConfig") or {}
+    new_ec = (new.get("settings") or {}).get("extraConfig") or {}
+    if "send_crash_reports" in old_ec:
+        problems.append(f"the old settings.extraConfig already has send_crash_reports ({old_ec['send_crash_reports']})")
+    if new_ec.get("send_crash_reports") != CRASH_REPORTS:
+        problems.append(f"settings.extraConfig.send_crash_reports is {json.dumps(new_ec.get('send_crash_reports'))}, want {json.dumps(CRASH_REPORTS)}")
+    if not problems:
+        del new["settings"]["extraConfig"]["send_crash_reports"]
+    return problems
+
+
+AUDIT_SEALER_SETTING = ", ALTER MODIFY SETTING ON default.krateo_audit_seal"
+
+
+def _strip_audit_sealer_setting(old, new):
+    """0.1.116 (from a release with audit_sealer). audit_sealer's ONE grants item becomes the 0.1.108 statement plus exactly
+    ALTER MODIFY SETTING ON default.krateo_audit_seal; nothing else of the user changes. The new spec's item is put back to the 0.1.108
+    statement, so that audit-immutability, named AFTER this one, composes for a release before 0.1.108, and has nothing left to explain
+    for one that already has it. No variable changes and users.d is reloaded live, so it rides another named change's restart."""
+    problems = []
+    old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    o, n = old_users.get("audit_sealer"), new_users.get("audit_sealer")
+    if o is None or n is None:
+        return [f"user audit_sealer missing (old {o is not None}, new {n is not None})"]
+    stmt_108 = AUDIT_SEALER_OLD + AUDIT_SEALER_SUFFIX
+    if o.get("grants") == [{"query": stmt_108 + AUDIT_SEALER_SETTING}]:
+        problems.append("the old audit_sealer.grants already has ALTER MODIFY SETTING")
+    elif o.get("grants") not in ([{"query": AUDIT_SEALER_OLD}], [{"query": stmt_108}]):
+        problems.append(f"the old audit_sealer.grants is {json.dumps(o.get('grants'))[:300]}, want one item: {AUDIT_SEALER_OLD} (or with the checkpoint tables)")
+    if n.get("grants") != [{"query": stmt_108 + AUDIT_SEALER_SETTING}]:
+        problems.append(f"audit_sealer.grants is {json.dumps(n.get('grants'))[:300]}, want one item: {stmt_108 + AUDIT_SEALER_SETTING}")
+    if {k: v for k, v in o.items() if k != "grants"} != {k: v for k, v in n.items() if k != "grants"}:
+        problems.append("audit_sealer differs beyond its grants")
+    if not problems:
+        n["grants"] = [{"query": stmt_108}]
+    return problems
+
+
 AEU = {"audit_export_verifier": ("CLICKHOUSE_USER_AUDIT_EXPORT_VERIFIER_SHA256", "clickhouse-audit-export-verifier-credentials", "default"),
        "audit_export_reader": ("CLICKHOUSE_USER_AUDIT_EXPORT_READER_SHA256", "clickhouse-audit-export-reader-credentials", "audit_readonly")}
 
@@ -1762,6 +1862,8 @@ CHANGES = {
     "usage-ddl-grant": ("clickhouse", _strip_usage_ddl_grant),
     "showback-migrate-grants": ("clickhouse", _strip_showback_migrate_grants),
     "showback-alter-grant": ("clickhouse", _strip_showback_alter_grant),
+    "crash-reports": ("clickhouse", _strip_crash_reports),
+    "audit-sealer-setting": ("clickhouse", _strip_audit_sealer_setting),
     "audit-immutability": ("clickhouse", _strip_audit_immutability),
     "maintenance-windows": ("clickhouse", _strip_maintenance_windows),
     "slo-maintenance-grants": ("clickhouse", _strip_slo_maintenance_grants),
@@ -2019,6 +2121,15 @@ def self_test():
             ai_users(n)["audit_verifier"]["grants"][0]["query"] += AUDIT_VERIFIER_SUFFIX
         fn(n)
         return n
+    ASS = ["audit-sealer-setting"]
+    ass_stmt = AUDIT_SEALER_OLD + AUDIT_SEALER_SUFFIX
+    ass_old = with_ai()   # a release with the 0.1.108 statement
+
+    def with_ass(fn=lambda n: None, base=None):
+        n = copy.deepcopy(base or ass_old)
+        ai_users(n)["audit_sealer"]["grants"][0]["query"] = ass_stmt + AUDIT_SEALER_SETTING
+        fn(n)
+        return n
     MW = ["maintenance-windows"]
     mw_users = lambda n: n["settings"]["extraUsersConfig"]["users"]
     mw_grants = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"]["maintenance_sync"]
@@ -2154,6 +2265,13 @@ def self_test():
         print(f"{'ok  ' if got_ok else 'FAIL'} {name}")
     DU, SL, MM, MCD = ["default-user"], ["single-logger"], ["mongo-memory"], ["mongo-cache-default"]
     UC, OU = ["usage-collector"], ["ops-users"]
+    CRR = ["crash-reports"]
+
+    def ch_with_cr(fn=lambda n: None, base=None):
+        n = copy.deepcopy(base or ch_old)
+        n.setdefault("settings", {}).setdefault("extraConfig", {})["send_crash_reports"] = dict(CRASH_REPORTS)
+        fn(n)
+        return n
     cases = [
         # (name, cr, old, new, changes named, should be accepted)
         ("default-user: exactly the two intended changes", "clickhouse", ch_old, ch_new(logger=False), DU, True),
@@ -2177,6 +2295,14 @@ def self_test():
         ("single-logger: logger set but the old one stays out of the list (nothing named)", "clickhouse", ch_old, ch_new(user=False), [], False),
         ("single-logger: named, but no logger change", "clickhouse", ch_old, ch_old, SL, False),
         ("single-logger: default-user changes present but not named", "clickhouse", ch_old, ch_new(), SL, False),
+        ("crash-reports: exactly the new key", "clickhouse", ch_old, ch_with_cr(), CRR, True),
+        ("crash-reports: beside the logger change", "clickhouse", ch_old, ch_with_cr(base=ch_new(user=False)), CRR + SL, True),
+        ("crash-reports: changed, not named", "clickhouse", ch_old, ch_with_cr(), [], False),
+        ("crash-reports: named, no change", "clickhouse", ch_old, ch_old, CRR, False),
+        ("crash-reports: the old spec already has it", "clickhouse", ch_with_cr(), ch_with_cr(), CRR, False),
+        ("crash-reports: crash reports switched on", "clickhouse", ch_old, ch_with_cr(lambda n: n["settings"]["extraConfig"]["send_crash_reports"].update({"enabled": "true"})), CRR, False),
+        ("crash-reports: an extra key under it", "clickhouse", ch_old, ch_with_cr(lambda n: n["settings"]["extraConfig"]["send_crash_reports"].update({"endpoint": "x"})), CRR, False),
+        ("crash-reports: another extraConfig key changed", "clickhouse", ch_old, ch_with_cr(lambda n: n["settings"]["extraConfig"].update({"keep": 2})), CRR, False),
         ("mongo-memory: exactly the template gains the mongod container", "mongodb", mg_old, mg_new(), MM, True),
         ("mongo-memory: the cache size added as well (two disruptions)", "mongodb", mg_old, mg_new(lambda n: n["additionalMongodConfig"].update({CACHE_KEY: 0.25})), MM, False),
         ("mongo-memory: the old spec already has the cache size", "mongodb", mg_172, mg_new(lambda n: n["additionalMongodConfig"].update({CACHE_KEY: 0.25})), MM, False),
@@ -2481,6 +2607,17 @@ def self_test():
         ("showback-migrate-grants: named beside showback-user (which adds the user whole, so nothing to migrate)", "clickhouse", ch47, with_sb(ch47, lambda n: sag_users(n).update({"profile": "default", "grants": [{"query": SHOWBACK_MIGRATE_GRANT}]})), SBK + SMG_, False),
         ("showback-user: the user is added with the current statement", "clickhouse", ch47, with_sb(ch47, lambda n: sag_users(n).update({"profile": "default", "grants": [{"query": SHOWBACK_MIGRATE_GRANT}]})), SBK, True),
         ("showback-migrate-grants: another user as well", "clickhouse", sag_new, with_smg_(sag_new, lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), SMG_, False),
+        ("audit-sealer-setting: exactly the new statement", "clickhouse", ass_old, with_ass(), ASS, True),
+        ("audit-sealer-setting: beside gateway-writer", "clickhouse", ass_old, with_gateway(with_ass()), ASS + GW, True),
+        ("audit-sealer-setting: from a release before 0.1.108, named before audit-immutability", "clickhouse", ai_old, with_ass(base=ai_old, fn=lambda n: n["containerTemplate"]["env"].append({"name": AUDIT_IMM_ENV, "valueFrom": {"secretKeyRef": {"name": AUDIT_IMM_SECRET, "key": "password_sha256_hex"}}}) or ai_users(n).update({"audit_exporter": {"password_sha256_hex": {"@from_env": AUDIT_IMM_ENV}, "profile": "default", "grants": copy.deepcopy(exporter_grants)}}) or ai_users(n)["audit_verifier"]["grants"][0].update({"query": AUDIT_VERIFIER_OLD + AUDIT_VERIFIER_SUFFIX})), ASS + AI, True),
+        ("audit-sealer-setting: changed, not named", "clickhouse", ass_old, with_ass(), [], False),
+        ("audit-sealer-setting: named, no change", "clickhouse", ass_old, ass_old, ASS, False),
+        ("audit-sealer-setting: the old spec already has it", "clickhouse", with_ass(), with_ass(), ASS, False),
+        ("audit-sealer-setting: a broader statement (ALTER DELETE)", "clickhouse", ass_old, with_ass(lambda n: ai_users(n)["audit_sealer"]["grants"][0].update({"query": ass_stmt + AUDIT_SEALER_SETTING + ", ALTER DELETE ON default.krateo_audit_seal"})), ASS, False),
+        ("audit-sealer-setting: on another table", "clickhouse", ass_old, with_ass(lambda n: ai_users(n)["audit_sealer"]["grants"][0].update({"query": ass_stmt + ", ALTER MODIFY SETTING ON default.krateo_audit_worm"})), ASS, False),
+        ("audit-sealer-setting: a second grants item", "clickhouse", ass_old, with_ass(lambda n: ai_users(n)["audit_sealer"]["grants"].append({"query": "GRANT SELECT ON default.otel_traces"})), ASS, False),
+        ("audit-sealer-setting: the sealer changed beyond its grants", "clickhouse", ass_old, with_ass(lambda n: ai_users(n)["audit_sealer"].update({"profile": "ingest"})), ASS, False),
+        ("audit-sealer-setting: the old spec has no audit_sealer", "clickhouse", ch47, with_ass(), ASS, False),
         ("audit-immutability: exactly its changes", "clickhouse", ai_old, with_ai(), AI, True),
         ("audit-immutability: beside gateway-writer", "clickhouse", ai_old, with_gateway(with_ai()), AI + GW, True),
         ("audit-immutability: beside showback-user and llm-usage-writer", "clickhouse", ai_old, with_sb(with_llm(with_ai())), AI + SBK + LU, True),
@@ -3031,6 +3168,8 @@ def main():
         check(after["cmp"] == "cmp\tAtomic", "database cmp present")
         ddl_pw = user_secret(kube, "chart_ddl")
         check(bool(ddl_pw) and login_as(kube, "chart_ddl", ddl_pw), "chart_ddl: logs in with the password in Secret clickhouse-chart-ddl-credentials")
+        if "audit-sealer-setting" in a.expect_change and os.environ.get("AUDIT_WORM_CHART"):
+            audit_sealer_run(kube, os.environ["AUDIT_WORM_CHART"])
         if "audit-immutability" in a.expect_change:
             exp_pw = user_secret(kube, "audit_exporter")
             check(bool(exp_pw) and login_as(kube, "audit_exporter", exp_pw),

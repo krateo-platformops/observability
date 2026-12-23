@@ -495,6 +495,31 @@
             "gatewayRejectsMetric": {
               "type": "boolean",
               "description": "Ship sre-gateway-config-rejected-metric. Off until the counter name agentgateway_xds_rejects_total is read from a live /metrics page."
+            },
+            "gatewayWarningsMetric": {
+              "type": "boolean",
+              "description": "Ship sre-gateway-config-skipped-metric. Off because the counter cannot say which object a warning was about, and it rises for a new customer's TLS certificate; the log alert sre-gateway-config-skipped reads the key."
+            }
+          }
+        },
+        "certificateProbe": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "expected": {
+              "type": "boolean",
+              "description": "true where krateo-certificate-probe is installed: sre-certificate-probe-not-running then fires on a missing run also where the probe has never run. false: only where it ran in the last 6 days."
+
+            },
+            "namespace": {
+              "type": "string",
+              "description": "The namespace krateo-certificate-probe runs in; empty means the release namespace. sre-certificate-probe-not-running reads run lines only from it."
+            },
+            "maxAgeHours": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 144,
+              "description": "How old the probe's latest line may be before the certificate alerts stop trusting it and sre-certificate-probe-not-running fires. A bit more than two probe intervals (13 for the default 6 hours). At most 144: the alerts read the last 6 days."
             }
           }
         },
@@ -718,7 +743,8 @@
           "type": "string",
           "enum": [
             "sessionRelay",
-            "gates.gatewayRejectsMetric"
+            "gates.gatewayRejectsMetric",
+            "gates.gatewayWarningsMetric"
           ],
           "description": "A values switch the entry waits for: sessionRelay = defaultAlerts.sessionRelay.enabled; gates.<name> = defaultAlerts.gates.<name>. Without the switch the entry is not rendered. Absent: not gated."
         },
