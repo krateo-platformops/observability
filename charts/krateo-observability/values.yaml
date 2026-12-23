@@ -1560,6 +1560,12 @@ clickstack:
           image:
             repository: docker.io/clickhouse/clickhouse-keeper
             tag: "26.10.3.7"
+        settings:
+          extraConfig:
+            # Crash reports go to the maker's error-tracking service when this is on, and the program is the same as the server's (0.1.116).
+            send_crash_reports:
+              enabled: "false"
+              send_logical_errors: "false"
     cluster:
       spec:
         containerTemplate:
@@ -2562,6 +2568,12 @@ clickstack:
                   - query: '{{ if dig "clickhouseDefaultUser" "closed" false .Values.global }}GRANT ALL ON *.*{{ else }}GRANT ALL ON *.* WITH GRANT OPTION{{ end }}'
               # `app` and `otelcollector` are NOT changed here (0.1.42 switches no client).
           extraConfig:
+            # CRASH REPORTS AND LOGICAL ERRORS stay in the cluster (0.1.116): the server's default configuration sends a crash report, with a stack
+            # trace and version, to the maker's error-tracking service, and can send a "logical error" the same way. A private platform sends nothing
+            # outside without being asked; set either back to "true" to switch it on. The logs and system.crash_log keep the same record locally.
+            send_crash_reports:
+              enabled: "false"
+              send_logical_errors: "false"
             # SERVER LOG FILES — the other half of the retention incident below (set in settings.logger).
             # That fix bounded the system.* log TABLES with a 3-day ttl, but the server's own
             # log FILES on /var/log/clickhouse-server share the SAME PVC as the data, and nothing
@@ -2858,6 +2870,9 @@ clickstack:
     # came back. An empty string overrides upstream's value the same way in every Helm version.
     config:
       MONGO_URI: ""
+      # HyperDX sends usage figures to its maker, and with it loads a third-party script (reo.dev) in the browser; a private platform sends nothing
+      # outside without being asked (0.1.116). A string, like the key upstream renders ("true"); set "true" to switch it back on.
+      USAGE_STATS_ENABLED: "false"
       # Added by clickstack 3.5.0: the retention its bundled collector gives the tables it creates.
       # Only HyperDX's OpAMP config template reads it (opampController.js, with its own 720h
       # default), for the bundled collector this chart disables. The collectors that create otel_*

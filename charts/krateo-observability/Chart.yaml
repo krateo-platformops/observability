@@ -756,6 +756,13 @@ type: application
 # 0.1.116: audit_sealer's one grants item gains ALTER MODIFY SETTING ON default.krateo_audit_seal, and nothing else: krateo-audit-worm 0.2.1 gives the seal table a deduplication window (two sealers at once must not write two seals with one number) and
 # sets it on a table an earlier release made. The right changes a setting of that one table: no row, no column, key or TTL, no other table (tests/clickhouse-users-docker.py refuses each of them as the sealer). It adds no variable and users.d
 # is reloaded live, so the grant alone does not roll ClickHouse; the expect-change class audit-sealer-setting names it, BEFORE audit-immutability. krateo-audit-worm 0.2.1 can roll before this release (it then says seal_unguarded and seals as before).
+# 0.1.116 (also): NOTHING GOES TO THE MAKERS UNLESS ASKED. (1) clickstack.hyperdx.config.USAGE_STATS_ENABLED "false" (upstream renders "true"): HyperDX sends usage figures to its maker, and the same key keeps it from loading
+# a third-party script (reo.dev) in the browser; set "true" to switch it back on. HyperDX rolls once; ClickHouse is not rolled by this. (2) ClickHouse and Keeper: settings.extraConfig.send_crash_reports {enabled: "false",
+# send_logical_errors: "false"} (the server's default configuration sends a crash report to the maker's error-tracking service; Keeper is the same program). This RESTARTS ClickHouse (and Keeper) once: expect-change class
+# crash-reports for clickstack-upgrade. BEFORE YOU UPGRADE: do not roll this release together with a collector roll; the collectors buffer while ClickHouse restarts. Looked through the clickstack 3.8.0, clickhouse-operator 0.0.7 and
+# mongodb-kubernetes 1.10.0 subcharts for anything else that reports outside: the MongoDB operator's telemetry is already off (charts/mongodb-operator/values.yaml); the operator chart has none; nothing else was found
+# (search: telemetry, usage_stats, analytics, crash_report, sentry, phone-home, posthog, reo.dev; control: it finds USAGE_STATS_ENABLED in clickstack's values.yaml line 125 and the operator telemetry block in mongodb-kubernetes values.yaml line 133).
+# tests/reports-to-makers-render.py pins all three keys (default false, can be set back). ClickHouse and Keeper read the key from the merged configuration, to be confirmed on a machine once the platform session is over.
 version: 0.1.116
 appVersion: "3.8.0"
 dependencies:

@@ -125,6 +125,10 @@ After the upgrade it checks:
                      checksum/configuration annotation does not move), so it rides another named change's restart. Name it BEFORE
                      showback-alter-grant: it puts the statement back to the one that class expects (the old release is 0.1.84-0.1.103 for it);
                      it is refused when the old spec has no showback_app (showback-user adds the user whole) or already has the new statement;
+       crash-reports
+                     ClickHouse (0.1.116, from any release): settings.extraConfig gains exactly send_crash_reports {enabled: "false", send_logical_errors:
+                     "false"} (the server's default configuration sends a crash report to the maker's error-tracking service); nothing else of the spec
+                     changes. extraConfig is a file the server reads at start, so ClickHouse rolls once. It is refused when the old spec already has the key.
        audit-sealer-setting
                      ClickHouse (0.1.116, from any older release with audit_sealer): audit_sealer's ONE grants item gains exactly
                      ALTER MODIFY SETTING ON default.krateo_audit_seal (krateo-audit-worm 0.2.1 sets the seal table's deduplication window with it),
@@ -1478,6 +1482,24 @@ def _strip_audit_immutability(old, new):
     return problems
 
 
+CRASH_REPORTS = {"enabled": "false", "send_logical_errors": "false"}
+
+
+def _strip_crash_reports(old, new):
+    """0.1.116. ClickHouseCluster settings.extraConfig gains send_crash_reports with both keys "false" and nothing else changes; the
+    server reads extraConfig at start, so ClickHouse rolls once."""
+    problems = []
+    old_ec = (old.get("settings") or {}).get("extraConfig") or {}
+    new_ec = (new.get("settings") or {}).get("extraConfig") or {}
+    if "send_crash_reports" in old_ec:
+        problems.append(f"the old settings.extraConfig already has send_crash_reports ({old_ec['send_crash_reports']})")
+    if new_ec.get("send_crash_reports") != CRASH_REPORTS:
+        problems.append(f"settings.extraConfig.send_crash_reports is {json.dumps(new_ec.get('send_crash_reports'))}, want {json.dumps(CRASH_REPORTS)}")
+    if not problems:
+        del new["settings"]["extraConfig"]["send_crash_reports"]
+    return problems
+
+
 AUDIT_SEALER_SETTING = ", ALTER MODIFY SETTING ON default.krateo_audit_seal"
 
 
@@ -1797,6 +1819,7 @@ CHANGES = {
     "usage-ddl-grant": ("clickhouse", _strip_usage_ddl_grant),
     "showback-migrate-grants": ("clickhouse", _strip_showback_migrate_grants),
     "showback-alter-grant": ("clickhouse", _strip_showback_alter_grant),
+    "crash-reports": ("clickhouse", _strip_crash_reports),
     "audit-sealer-setting": ("clickhouse", _strip_audit_sealer_setting),
     "audit-immutability": ("clickhouse", _strip_audit_immutability),
     "maintenance-windows": ("clickhouse", _strip_maintenance_windows),
@@ -2199,6 +2222,13 @@ def self_test():
         print(f"{'ok  ' if got_ok else 'FAIL'} {name}")
     DU, SL, MM, MCD = ["default-user"], ["single-logger"], ["mongo-memory"], ["mongo-cache-default"]
     UC, OU = ["usage-collector"], ["ops-users"]
+    CRR = ["crash-reports"]
+
+    def ch_with_cr(fn=lambda n: None, base=None):
+        n = copy.deepcopy(base or ch_old)
+        n.setdefault("settings", {}).setdefault("extraConfig", {})["send_crash_reports"] = dict(CRASH_REPORTS)
+        fn(n)
+        return n
     cases = [
         # (name, cr, old, new, changes named, should be accepted)
         ("default-user: exactly the two intended changes", "clickhouse", ch_old, ch_new(logger=False), DU, True),
@@ -2222,6 +2252,14 @@ def self_test():
         ("single-logger: logger set but the old one stays out of the list (nothing named)", "clickhouse", ch_old, ch_new(user=False), [], False),
         ("single-logger: named, but no logger change", "clickhouse", ch_old, ch_old, SL, False),
         ("single-logger: default-user changes present but not named", "clickhouse", ch_old, ch_new(), SL, False),
+        ("crash-reports: exactly the new key", "clickhouse", ch_old, ch_with_cr(), CRR, True),
+        ("crash-reports: beside the logger change", "clickhouse", ch_old, ch_with_cr(base=ch_new(user=False)), CRR + SL, True),
+        ("crash-reports: changed, not named", "clickhouse", ch_old, ch_with_cr(), [], False),
+        ("crash-reports: named, no change", "clickhouse", ch_old, ch_old, CRR, False),
+        ("crash-reports: the old spec already has it", "clickhouse", ch_with_cr(), ch_with_cr(), CRR, False),
+        ("crash-reports: crash reports switched on", "clickhouse", ch_old, ch_with_cr(lambda n: n["settings"]["extraConfig"]["send_crash_reports"].update({"enabled": "true"})), CRR, False),
+        ("crash-reports: an extra key under it", "clickhouse", ch_old, ch_with_cr(lambda n: n["settings"]["extraConfig"]["send_crash_reports"].update({"endpoint": "x"})), CRR, False),
+        ("crash-reports: another extraConfig key changed", "clickhouse", ch_old, ch_with_cr(lambda n: n["settings"]["extraConfig"].update({"keep": 2})), CRR, False),
         ("mongo-memory: exactly the template gains the mongod container", "mongodb", mg_old, mg_new(), MM, True),
         ("mongo-memory: the cache size added as well (two disruptions)", "mongodb", mg_old, mg_new(lambda n: n["additionalMongodConfig"].update({CACHE_KEY: 0.25})), MM, False),
         ("mongo-memory: the old spec already has the cache size", "mongodb", mg_172, mg_new(lambda n: n["additionalMongodConfig"].update({CACHE_KEY: 0.25})), MM, False),
