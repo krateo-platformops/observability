@@ -5,6 +5,9 @@
 # rebuild — as an opaque ImagePullBackOff, or worse, as a Composition reporting Ready=True
 # while deploying nothing at all. Each would have taken seconds to catch here.
 #
+# The check itself is the organisation's shared reusable workflow (pinned below); this file only
+# supplies the triggers and the minimum counts.
+#
 # It is deliberately a LIVE check against the registry, not a lint. The failure mode being
 # guarded is "this version was never published", which no amount of local validation sees.
 #
@@ -23,18 +26,12 @@ on:
   schedule:
     - cron: "17 6 * * 1"
   workflow_dispatch:
-  workflow_call:
-    inputs:
-      ref:
-        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
-        type: string
-        default: ""
 
 permissions:
   contents: read
 
 # One run per pull request: a new push cancels the one in flight. Only for pull requests; a push to main, a schedule,
-# a dispatch and a call from release-candidate.yaml (where github.workflow is the CALLER's name) each get their own group.
+# and a dispatch each get their own group. (release-candidate.yaml calls the shared check directly, not this file.)
 # The group starts with this file's literal name, never github.workflow: hack/check-workflow-concurrency.py holds that.
 concurrency:
   group: preflight-refs.yaml-${{ github.event.pull_request.number || github.run_id }}
@@ -42,19 +39,9 @@ concurrency:
 
 jobs:
   preflight:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.ref || github.sha }}
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Install PyYAML
-        run: pip install --quiet pyyaml
-      # The gate's own test: it must count what it should and refuse an empty or
-      # vendored-only tree. Without it a scan that examines nothing prints "all references resolve".
-      - name: Self-test the scan
-        run: python3 tests/preflight-refs.py
-      - name: Resolve every chart and image reference
-        run: python3 hack/preflight-refs.py .
+    # Pinned to a commit; the comment names the release. The minimums are below today's count (4 charts and 19 images on
+    # 2026-12-23): a scan that finds fewer has examined the wrong tree and must fail rather than pass on nothing.
+    uses: krateo-platformops/.github/.github/workflows/preflight-refs.yaml@d8135248a0e3513e97c2ddf7384a2dcc20149c4f # 3.16.0
+    with:
+      min-charts: 3
+      min-images: 15
