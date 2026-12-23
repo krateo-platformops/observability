@@ -23,7 +23,7 @@ RECONCILE = "sre-krateo-composition-reconcile-error"
 RBAC = "sre-rbac-denied-burst"
 TIMEOUTS = "sre-upstream-timeouts"
 CERT = "sre-certificate-expiry-warning"
-N = 5            # lines per case: over the reconcile alert's threshold of 3, and over 1
+N = 5            # lines per case, or the alert's own threshold where that is higher (20 and 50 in the extended tier)
 
 OBJ = "Widget made-up-ns/made-up-name"
 OLD = {
@@ -63,7 +63,7 @@ NEW = {
 def rows(now, text, n=N, service="made-up-operator", reconciler=False):
     out = []
     for k in range(n):
-        ts = now - dt.timedelta(seconds=20 + 30 * k)
+        ts = now - dt.timedelta(seconds=20 + k)
         body = {"level": "ERROR", "msg": "Reconciler error" if reconciler else "call failed", "controllerKind": "Widget",
                 "namespace": "made-up-ns", "name": f"w{k}", "error": text}
         out.append(da.log_row(ts, body, service))
@@ -83,13 +83,13 @@ def main():
     with da.DB(root) as db:
         now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
 
-        def counts(alert, text, reconciler=False):
-            db.load(rows(now, text, reconciler=reconciler))
-            return db.count(where[alert]) >= thr[alert]
-
         def fires(alert, label, text, want, reconciler=False):
-            got = counts(alert, text, reconciler)
-            da.check(got == want, f"{alert}: {label}: {'fires' if got else 'silent'}, want {'fires' if want else 'silent'}")
+            """As many lines as the alert's threshold: every one counts (it fires), or NONE does. A number in between fails either way, so a
+            case that expects silence cannot pass by being too few lines."""
+            n = max(N, thr[alert])
+            db.load(rows(now, text, n=n, reconciler=reconciler))
+            got = db.count(where[alert])
+            da.check(got == (n if want else 0), f"{alert}: {label}: {got} of {n} lines count (threshold {thr[alert]}), want {n if want else 0}")
 
         # 1. Reconciler error: both wordings of an error count; the excluded ones, in both forms, do not.
         for form, tag in ((OLD, "old"), (NEW, "new")):
