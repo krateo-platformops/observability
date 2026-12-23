@@ -25,6 +25,7 @@ import datetime as dt
 import importlib.util
 import json
 import pathlib
+import subprocess
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -115,6 +116,10 @@ def main():
         da.check(bool(rb) and "{{" not in rb and "@" not in rb and len(a["description"]) + 2 + len(rb) <= 4096, f"{n}: runbook is set and HyperDX-safe ({len(rb)} characters)")
         da.check(a.get("severity") in ("Medium", "High"), f"{n}: severity {a.get('severity')}")
     where = {n: alerts[n]["where"] for n in names}
+    rb = alerts[WRONG]["runbook"]
+    da.check(rb.startswith("1. FIRST") and 0 <= rb.find("trust.caConfigMap") < rb.find("name_match"),
+             "the runbook of sre-certificate-wrong-name-or-chain names trust.caConfigMap before anything else")
+    da.check("INTERVAL 13 HOUR" in where[SOON] and "%CERT_PROBE" not in where[SOON], "the default maxAgeHours is 13 and no token is left")
     da.check("%CERT_PROBE_EXPECTED%" not in where[NOT_RUNNING] and where[NOT_RUNNING] != expected_on[NOT_RUNNING]["where"],
              "defaultAlerts.certificateProbe.expected changes the where of the probe-not-running alert, and no token is left")
 
@@ -211,12 +216,25 @@ def main():
         fires(NOT_SERVED, [probe(now - 14 * H), probe(now - 8 * H, result="failed"), probe(now - 2 * H, result="failed")], "ok, failed, failed", True)
         fires(NOT_SERVED, [probe(now - 14 * H, result="failed"), probe(now - 8 * H, result="failed"), probe(now - 2 * H)], "failed, failed, then ok (the way back to OK)", False)
         fires(NOT_SERVED, [probe(now - 8 * H, result="failed"), probe(now - 2 * H)], "failed, then ok", False)
-        fires(NOT_SERVED, [probe(now - 26 * H, result="failed"), probe(now - 20 * H, result="failed")], "two failed runs, both more than 13 hours old", False)
+        # the last two lines of an address count whatever their age (a daily schedule must work), within 6 days
+        fires(NOT_SERVED, [probe(now - 50 * H, result="failed"), probe(now - 26 * H, result="failed")], "two failed runs a day apart, the last one 26 hours old (a daily schedule)", True)
+        fires(NOT_SERVED, [probe(now - 200 * H, result="failed"), probe(now - 190 * H, result="failed")], "two failed runs older than 6 days", False)
         fires(NOT_SERVED, [probe(now - 8 * H, "a.example.com:443", result="failed"), probe(now - 2 * H, "a.example.com:443"),
                            probe(now - 8 * H, "b.example.com:443"), probe(now - 2 * H, "b.example.com:443", result="failed")],
               "one failure each on two addresses", False)
         fires(NOT_SERVED, [probe(now - 8 * H, "a.example.com:443", result="failed"), probe(now - 2 * H, "a.example.com:443", result="failed"),
                            probe(now - 2 * H, "b.example.com:443")], "one address of two", True)
+        # maxAgeHours: a probe on a daily schedule, 30 hours
+        slow = da.render(root, "--set", "defaultAlerts.certificateProbe.maxAgeHours=30")
+        da.check("INTERVAL 30 HOUR" in slow[SOON]["where"] and "INTERVAL 13 HOUR" not in slow[SOON]["where"] and "%CERT_PROBE" not in slow[SOON]["where"],
+                 "maxAgeHours replaces the 13 in the where of the expiry alert")
+        fires(SOON, [probe(now - 20 * H, days_left=5)], "a 20 hour old line, maxAgeHours 30", True, w=slow[SOON]["where"])
+        fires(SOON, [probe(now - 20 * H, days_left=5)], "a 20 hour old line, maxAgeHours 13", False)
+        fires(NOT_RUNNING, [run_line(now - 20 * H)], "a run 20 hours ago, maxAgeHours 30", False, w=slow[NOT_RUNNING]["where"])
+        fires(NOT_RUNNING, [run_line(now - 32 * H)], "a run 32 hours ago, maxAgeHours 30", True, w=slow[NOT_RUNNING]["where"])
+        r = subprocess.run(["helm", "template", "x", str(root / da.CHART), "-n", da.NS, "--set", "defaultAlerts.certificateProbe.maxAgeHours=200"],
+                           capture_output=True, text=True)
+        da.check(r.returncode != 0 and "maxAgeHours" in r.stderr, "maxAgeHours above 144 is refused by the schema")
         # the probe itself
         fires(NOT_RUNNING, [run_line(now - 2 * H)], "a run 2 hours ago, success", False)
         fires(NOT_RUNNING, [run_line(now - 2 * H, result="failed")], "the last run failed", True)

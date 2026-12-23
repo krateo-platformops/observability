@@ -35,7 +35,7 @@ CONTAINER_LOG = {
     "sre-snowplow-credential-refused", "sre-gateway-config-rejected", "sre-gateway-config-skipped", "sre-alert-refused",
     "sre-audit-export-failing", "sre-collector-audit-records-lost", "sre-collector-losing-data",
     "sre-certificate-expires-soon", "sre-certificate-expires-very-soon", "sre-certificate-wrong-name-or-chain",
-    "sre-certificate-not-served", "sre-certificate-probe-not-running",
+    "sre-certificate-not-served", "sre-certificate-probe-not-running", "sre-collector-export-copies-dropped",
 }
 FILELOG = "ResourceAttributes['telemetry.source'] = ''"
 failures = []

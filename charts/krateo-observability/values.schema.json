@@ -509,6 +509,13 @@
             "expected": {
               "type": "boolean",
               "description": "true where krateo-certificate-probe is installed: sre-certificate-probe-not-running then fires on a missing run also where the probe has never run. false: only where it ran in the last 6 days."
+
+            },
+            "maxAgeHours": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 144,
+              "description": "How old the probe's latest line may be before the certificate alerts stop trusting it and sre-certificate-probe-not-running fires. A bit more than two probe intervals (13 for the default 6 hours). At most 144: the alerts read the last 6 days."
             }
           }
         },

@@ -39,6 +39,8 @@ on:
       - "charts/otel-collector-deployment/**"
       - "charts/otel-collector-tailsampling/**"
       - "tests/export-senders-render.py"
+      - "tests/export-copy-names-render.py"
+      - "charts/krateo-observability/values.yaml"
       - "tests/export-senders-routing-docker.py"
       - "tests/export-senders-isolation-docker.py"
       - "tests/export-identity-kind.py"
@@ -58,6 +60,8 @@ on:
       - "charts/otel-collector-deployment/**"
       - "charts/otel-collector-tailsampling/**"
       - "tests/export-senders-render.py"
+      - "tests/export-copy-names-render.py"
+      - "charts/krateo-observability/values.yaml"
       - "tests/export-senders-routing-docker.py"
       - "tests/export-senders-isolation-docker.py"
       - "tests/export-identity-kind.py"
@@ -127,6 +131,8 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Off by default, the intended pipelines when on, every guard, the schema
         run: python3 tests/export-senders-render.py .
+      - name: The alerts name the export exporters the templates write
+        run: python3 tests/export-copy-names-render.py .
 
   routing:
     runs-on: ubuntu-latest

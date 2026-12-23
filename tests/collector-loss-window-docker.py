@@ -56,7 +56,7 @@ def wheres():
     vals = yaml.safe_load((ROOT / "charts/krateo-observability/values.yaml").read_text())
     out = {}
     for a in vals["defaultAlerts"]["alerts"]:
-        if a["name"] in ("sre-collector-audit-records-lost", "sre-collector-losing-data"):
+        if a["name"] in ("sre-collector-audit-records-lost", "sre-collector-losing-data", "sre-collector-export-copies-dropped"):
             out[a["name"]] = (a["where"], a["threshold"])
             assert "metricRef" not in a, "a log alert, not a metric one"
     return out
@@ -81,7 +81,7 @@ def reset(ch):
 
 def main():
     w = wheres()
-    check(set(w) == {"sre-collector-audit-records-lost", "sre-collector-losing-data"}, "both alerts are in values.yaml with a where")
+    check(set(w) == {"sre-collector-audit-records-lost", "sre-collector-losing-data", "sre-collector-export-copies-dropped"}, "the three alerts are in values.yaml with a where")
     name = "stloss-" + uuid.uuid4().hex[:6]
     sh("docker", "run", "-d", "--name", name, "-e", "CLICKHOUSE_DB=default", "-e", "CLICKHOUSE_USER=default", "-e", "CLICKHOUSE_PASSWORD=", "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1", CH_IMAGE)
     try:
@@ -95,7 +95,10 @@ def main():
                 "ORDER BY (ServiceName, MetricName, Attributes, toUnixTimestamp64Nano(TimeUnix))")
         q(name, "CREATE TABLE otel_logs (Timestamp DateTime64(9), Body String) ENGINE = MergeTree ORDER BY Timestamp")
         q(name, "INSERT INTO otel_logs SELECT now64(9) - toIntervalSecond(number * 60), 'x' FROM numbers(3)")
+        EXPORT = ("otlp_grpc/export", "otlp_grpc/export-audit", "otlp/export")
         for alert, (where, thr) in w.items():
+            if alert == "sre-collector-export-copies-dropped":
+                continue
             M = "krateo_collector_audit_records_lost" if "audit" in alert else "krateo_collector_records_lost"
             print(f"--- {alert}")
             R = lambda: red(name, M, where, thr)
@@ -124,11 +127,42 @@ def main():
             reset(name); put(name, M, "p1", "send_failed", 100, 40, 3, 200); put(name, M, "p1", "send_failed", 100, 1, 0, 200)
             check(not R(), "an outage with no loss: off")
             # a quiet series rising while a bigger series is old: the key keeps them apart
-            reset(name); put(name, M, "p1", "send_failed", 100, 60, 0, 900); put(name, M, "p1", "send_failed", 100, 60, 1, 0, exporter="otlp_grpc/export"); put(name, M, "p1", "send_failed", 100, 1, 0, 5, exporter="otlp_grpc/export")
+            reset(name); put(name, M, "p1", "send_failed", 100, 60, 0, 900); put(name, M, "p1", "send_failed", 100, 60, 1, 0, exporter="clickhouse"); put(name, M, "p1", "send_failed", 100, 1, 0, 5, exporter="clickhouse")
             check(R(), "a rise of 5 in one exporter's series is not hidden by another exporter's older 900")
             # another pod's old loss does not make this pod red
             reset(name); put(name, M, "p2", "send_failed", 100, 80, 0, 300)
             check(not R(), "an old loss on another pod: off")
+            # 0.1.117: a dropped COPY for the external export is not lost data (the store has it): it does not turn this alert red
+            for ex in EXPORT:
+                reset(name); put(name, M, "p1", "send_failed", 72, 0.5, 0, 200, exporter=ex)
+                check(not R(), f"a copy dropped by {ex} 30 minutes ago: off")
+            reset(name); put(name, M, "p1", "send_failed", 72, 0.5, 0, 200, exporter="clickhouse"); put(name, M, "p1", "send_failed", 72, 0.5, 0, 200, exporter="otlp_grpc/export")
+            check(R(), "a lost ClickHouse write beside a dropped copy: red")
+        # the alert of its own: red only while it is happening (the last hour), for the export exporters only, on the loss counter
+        where, thr = w["sre-collector-export-copies-dropped"]
+        M = "krateo_collector_records_lost"
+        print("--- sre-collector-export-copies-dropped")
+        reset(name)
+        check(not red(name, M, where, thr), "no series at all: off")
+        for ex in EXPORT:
+            reset(name); put(name, M, "p1", "send_failed", 72, 0.5, 0, 200, exporter=ex)
+            check(red(name, M, where, thr), f"a copy dropped by {ex} 30 minutes ago: red")
+        reset(name); put(name, M, "p1", "send_failed", 72, 1.5, 0, 200, exporter="otlp_grpc/export")
+        check(not red(name, M, where, thr), "the same drop 90 minutes ago: off (it is red for an hour, not 24 hours)")
+        reset(name); put(name, M, "p1", "send_failed", 72, 0.5, 0, 200, exporter="clickhouse")
+        check(not red(name, M, where, thr), "a lost ClickHouse write is the other alert's: off here")
+        reset(name); put(name, M, "p1", "send_failed", 72, 0.5, 0, 200, exporter="clickhouse/audit", )
+        check(not red(name, M, where, thr), "a lost audit write: off here")
+        reset(name); put(name, "krateo_collector_audit_records_lost", "p1", "send_failed", 72, 0.5, 0, 200, exporter="otlp_grpc/export-audit")
+        check(not red(name, M, where, thr), "the audit counter is not this alert's")
+        # the lost copy fires ONLY the new alert, the lost ClickHouse write still fires the old one
+        reset(name); put(name, M, "p1", "send_failed", 72, 0.5, 0, 200, exporter="otlp_grpc/export")
+        both = {a: red(name, M, wh, th) for a, (wh, th) in w.items()}
+        check(both == {"sre-collector-audit-records-lost": False, "sre-collector-losing-data": False, "sre-collector-export-copies-dropped": True},
+              f"a lost copy fires only the new alert: {both}")
+        reset(name); put(name, M, "p1", "send_failed", 72, 0.5, 0, 200, exporter="clickhouse")
+        both = {a: red(name, M, wh, th) for a, (wh, th) in w.items()}
+        check(both["sre-collector-losing-data"] and not both["sre-collector-export-copies-dropped"], f"a lost ClickHouse write still fires the old alert only: {both}")
         print("--- what the query reads")
         reset(name)
         # the collector series: 30 per metric (pods x reasons x exporters), a reading a minute for 3 days; and 40 other metrics of 40 series each
