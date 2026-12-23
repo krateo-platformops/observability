@@ -391,7 +391,9 @@ def audit_sealer_run(kube, chart):
     env_ok = e.returncode == 0 and e.stdout.strip() == "audit_sealer"
     print(f"     the server pod's clickhouse-client reads the login from the environment: {env_ok}")
     if not env_ok:  # the pod's own client carries a login that beats the environment: put the login on the command line, for this test only
-        kube.kn(*pod, "sh", "-c", f'sed -i "s/clickhouse-client --host/clickhouse-client --user audit_sealer --password \\"\\$CLICKHOUSE_PASSWORD\\" --host/" {base}/scripts/seal.sh')
+        body = files["seal.sh"].replace("/scripts", f"{base}/scripts").replace("/work", f"{base}/work")
+        body = body.replace("clickhouse-client --host", 'clickhouse-client --user audit_sealer --password "$CLICKHOUSE_PASSWORD" --host')
+        kube.kn(*pod, "sh", "-c", 'cat > "$0"', f"{base}/scripts/seal.sh", input_=body)
     # the login of the environment, as the chart's Jobs give it, through whichever address the user is let in at
     r = kube.kn(*pod, "sh", "-c", f'CH_HOST={host or "localhost"} CH_PORT=9000 CH_DB=default CLICKHOUSE_USER=audit_sealer CLICKHOUSE_PASSWORD="$0" LAG_SECONDS=0 sh {base}/scripts/seal.sh',
                 pw or "", check_=False)
