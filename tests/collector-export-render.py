@@ -535,8 +535,10 @@ def main():
           "CONTROL: include entries with signals render")
     rs6 = render(root, v6(scope={"include": [{"attribute": "a", "matches": "m", "signals": ["metrics"]}, {"attribute": "b"}]}))
     cs = relay(docs_of(rs6))["processors"]["filter/scope"]
-    check(len(cs["metrics"]["metric"]) == len(cs["logs"]["log_record"]) + 1 == len(cs["traces"]["span"]) + 1
-          and cs["metrics"]["metric"][-2].startswith('resource.attributes["a"] == nil') and cs["logs"]["log_record"][-1] == 'resource.attributes["b"] == nil',
+    logs_c = [c for c in cs["logs"]["log_record"] if "error_full" not in c]   # logs also carry the built-in condition, once and last
+    check(len(cs["logs"]["log_record"]) == len(logs_c) + 1 and "error_full" in cs["logs"]["log_record"][-1]
+          and len(cs["metrics"]["metric"]) == len(logs_c) + 1 == len(cs["traces"]["span"]) + 1
+          and cs["metrics"]["metric"][-2].startswith('resource.attributes["a"] == nil') and logs_c[-1] == 'resource.attributes["b"] == nil',
           "include: an entry with signals: [metrics] is a condition of the metrics section only, an entry without signals is in all three")
     cfg = relay(docs_of(r6))
     procs, pipes = cfg["processors"], cfg["service"]["pipelines"]
