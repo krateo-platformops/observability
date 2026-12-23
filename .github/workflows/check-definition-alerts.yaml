@@ -29,6 +29,7 @@ on:
       - "tests/definition-alerts-docker.py"
       - "tests/vendored.py"
       - "tests/reconcile-error-dedup-docker.py"
+      - "tests/customer-order-alerts-docker.py"
       - "tests/fixtures/cd-ready-reasons-2.13.136-ready-rows.json"
       - "tests/fixtures/engine-log-lines-2.13.153.md"
       - "tests/fixtures/otel_logs.sql"
@@ -44,6 +45,7 @@ on:
       - "tests/definition-alerts-docker.py"
       - "tests/vendored.py"
       - "tests/reconcile-error-dedup-docker.py"
+      - "tests/customer-order-alerts-docker.py"
       - "tests/fixtures/cd-ready-reasons-2.13.136-ready-rows.json"
       - "tests/fixtures/engine-log-lines-2.13.153.md"
       - "tests/fixtures/otel_logs.sql"
@@ -101,3 +103,5 @@ jobs:
         run: python3 tests/definition-alerts-docker.py .
       - name: One failing definition, one alert
         run: python3 tests/reconcile-error-dedup-docker.py .
+      - name: Customer orders no longer set off the volume alert, and the certificate probe's alerts
+        run: python3 tests/customer-order-alerts-docker.py .

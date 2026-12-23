@@ -88,6 +88,9 @@ S3() { k exec pod/s3cli -- aws --endpoint-url http://minio:9000 "$@"; }
 
 step "0. ClickHouse, MinIO and a bucket"
 echo "images loaded into the cluster beforehand: $CH_IMAGE $MINIO_IMAGE $CHART_IMAGES"
+# The AWS CLI image first, through the one function of these tests that knows its registry's anonymous data limit (lab.py): for that
+# refusal only, the same image (same digest) comes from Docker Hub. preload finds it on the runner then and pulls nothing.
+python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import lab; lab.ensure_s3cli()' "$(cd "$(dirname "$0")" && pwd)" || { echo "FAIL  cannot get the AWS CLI image"; exit 1; }
 preload "$CH_IMAGE" "$MINIO_IMAGE" $CHART_IMAGES
 kubectl --context "$CTX" delete ns $NS --ignore-not-found --wait=true >/dev/null 2>&1
 kubectl --context "$CTX" create ns $NS >/dev/null

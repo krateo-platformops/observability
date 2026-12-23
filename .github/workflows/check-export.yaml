@@ -9,7 +9,10 @@
 #               Deployment the chart renders, with Secrets the test makes at run time, in front of two stand-in receivers
 #               that need TLS (one with a required client certificate) and a header credential, and proves: logs, metrics,
 #               traces and audit arrive; a wrong credential delivers nothing; what is outside the scope does not arrive;
-#               audit travels by its port only; a dead destination never reaches the sender. Docker only, no cluster.
+#               audit travels by its port only; a dead destination never reaches the sender. tests/export-fields-docker.py
+#               plants a person's name in every place OTLP has for text and proves, at the receiving end, what leaves
+#               with no rule (all of it), with each kind's allow list (only what is allowed) and with scope.include.
+#               Docker only, no cluster.
 #   render      helm template only: every chart renders byte for byte what the branch point rendered with the key
 #               unset, exactly the intended pipelines gain the exporter with it set, every guard fails with its
 #               message, and the schema types the keys and sets no default.
@@ -35,10 +38,13 @@ on:
       - "charts/otel-collector-export/**"
       - "tests/collector-export-render.py"
       - "tests/export-docker.py"
+      - "tests/export-fields-docker.py"
       - "charts/otel-collector-daemonset/**"
       - "charts/otel-collector-deployment/**"
       - "charts/otel-collector-tailsampling/**"
       - "tests/export-senders-render.py"
+      - "tests/export-copy-names-render.py"
+      - "charts/krateo-observability/values.yaml"
       - "tests/export-senders-routing-docker.py"
       - "tests/export-senders-isolation-docker.py"
       - "tests/export-identity-kind.py"
@@ -54,10 +60,13 @@ on:
       - "charts/otel-collector-export/**"
       - "tests/collector-export-render.py"
       - "tests/export-docker.py"
+      - "tests/export-fields-docker.py"
       - "charts/otel-collector-daemonset/**"
       - "charts/otel-collector-deployment/**"
       - "charts/otel-collector-tailsampling/**"
       - "tests/export-senders-render.py"
+      - "tests/export-copy-names-render.py"
+      - "charts/krateo-observability/values.yaml"
       - "tests/export-senders-routing-docker.py"
       - "tests/export-senders-isolation-docker.py"
       - "tests/export-identity-kind.py"
@@ -107,6 +116,8 @@ jobs:
         run: python3 tests/collector-export-render.py .
       - name: Collector in the pinned image, stand-in receivers with TLS and a header credential
         run: python3 tests/export-docker.py .
+      - name: Allow lists (scope.include, fields), a person's name planted in every place OTLP has, read at the receiving end
+        run: python3 tests/export-fields-docker.py .
 
   render:
     runs-on: ubuntu-latest
@@ -127,6 +138,8 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Off by default, the intended pipelines when on, every guard, the schema
         run: python3 tests/export-senders-render.py .
+      - name: The alerts name the export exporters the templates write
+        run: python3 tests/export-copy-names-render.py .
 
   routing:
     runs-on: ubuntu-latest
