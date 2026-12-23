@@ -32,6 +32,7 @@ on:
       - "tests/customer-order-alerts-docker.py"
       - "tests/foreign-workloads-docker.py"
       - "tests/error-text-forms-docker.py"
+      - "tests/relay-permission-alerts-docker.py"
       - "tests/fixtures/cd-ready-reasons-2.13.136-ready-rows.json"
       - "tests/fixtures/engine-log-lines-2.13.153.md"
       - "tests/fixtures/otel_logs.sql"
@@ -50,6 +51,7 @@ on:
       - "tests/customer-order-alerts-docker.py"
       - "tests/foreign-workloads-docker.py"
       - "tests/error-text-forms-docker.py"
+      - "tests/relay-permission-alerts-docker.py"
       - "tests/fixtures/cd-ready-reasons-2.13.136-ready-rows.json"
       - "tests/fixtures/engine-log-lines-2.13.153.md"
       - "tests/fixtures/otel_logs.sql"
@@ -113,3 +115,5 @@ jobs:
         run: python3 tests/foreign-workloads-docker.py .
       - name: The alerts also recognise reworded error messages
         run: python3 tests/error-text-forms-docker.py .
+      - name: The relay permission alerts, against the lines the relay writes
+        run: python3 tests/relay-permission-alerts-docker.py .
