@@ -379,11 +379,21 @@ def audit_sealer_run(kube, chart):
     ch(kube, "INSERT INTO default.krateo_audit SELECT now64(9), 'a', 'b', 'INFO', 'audit', concat('row ', toString(number)), map('a','1'), map('b','2') FROM numbers(3)")
     pw = user_secret(kube, "audit_sealer")
     check(bool(pw), "audit_sealer: its Secret has a password")
-    env_login = kube.kn(*pod, "sh", "-c", 'CLICKHOUSE_USER=audit_sealer CLICKHOUSE_PASSWORD="$0" clickhouse-client --host 127.0.0.1 -q "SELECT currentUser()"', pw or "", check_=False)
-    print(f"     the server pod's clickhouse-client reads the login from the environment: {env_login.returncode == 0 and env_login.stdout.strip() == 'audit_sealer'}")
-    # the pod's own client may carry a login of its own that beats the environment: the chart's scripts are run with the login on the command line here
-    r = kube.kn(*pod, "sh", "-c", f'sed -i "s/clickhouse-client --host/clickhouse-client --user audit_sealer --password \\"\\$CLICKHOUSE_PASSWORD\\" --host/" {base}/scripts/seal.sh; '
-                f'CH_HOST=127.0.0.1 CH_PORT=9000 CH_DB=default CLICKHOUSE_USER=audit_sealer CLICKHOUSE_PASSWORD="$0" LAG_SECONDS=0 sh {base}/scripts/seal.sh',
+    host = None
+    for h in ("localhost", "::1", "127.0.0.1", ""):
+        hf = f"--host {h} " if h else ""
+        e = kube.kn(*pod, "sh", "-c", f'clickhouse-client {hf}--user audit_sealer --password "$0" -q "SELECT currentUser()"', pw or "", check_=False)
+        ok = e.returncode == 0 and e.stdout.strip() == "audit_sealer"
+        print(f"     audit_sealer logs in with host {h or '(none)'}: {ok}")
+        if ok and host is None:
+            host = h or "localhost"
+    e = kube.kn(*pod, "sh", "-c", f'CLICKHOUSE_USER=audit_sealer CLICKHOUSE_PASSWORD="$0" clickhouse-client --host {host or "localhost"} -q "SELECT currentUser()"', pw or "", check_=False)
+    env_ok = e.returncode == 0 and e.stdout.strip() == "audit_sealer"
+    print(f"     the server pod's clickhouse-client reads the login from the environment: {env_ok}")
+    if not env_ok:  # the pod's own client carries a login that beats the environment: put the login on the command line, for this test only
+        kube.kn(*pod, "sh", "-c", f'sed -i "s/clickhouse-client --host/clickhouse-client --user audit_sealer --password \\"\\$CLICKHOUSE_PASSWORD\\" --host/" {base}/scripts/seal.sh')
+    # the login of the environment, as the chart's Jobs give it, through whichever address the user is let in at
+    r = kube.kn(*pod, "sh", "-c", f'CH_HOST={host or "localhost"} CH_PORT=9000 CH_DB=default CLICKHOUSE_USER=audit_sealer CLICKHOUSE_PASSWORD="$0" LAG_SECONDS=0 sh {base}/scripts/seal.sh',
                 pw or "", check_=False)
     out = r.stdout + r.stderr
     check(r.returncode == 0, f"audit_sealer: a real seal run of krateo-audit-worm exits 0 ({r.returncode}: {out[-300:]})")
