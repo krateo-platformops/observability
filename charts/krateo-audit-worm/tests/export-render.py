@@ -267,7 +267,7 @@ if fast and full:
         return {e["name"]: e.get("value") for e in c.get("env", [])}
     check(env_of(fast)["VERIFY_MODE"] == "fast" and env_of(full)["VERIFY_MODE"] == "full", "VERIFY_MODE is fast on the hourly one and full on the daily one")
     check(env_of(fast)["VERIFY_FAST_WINDOW_HOURS"] == "26" and env_of(full)["VERIFY_BATCH_SEALS"] == "1000", "the window and the batch size reach the script")
-    check(fast["spec"]["schedule"] == "0 * * * *" and full["spec"]["schedule"] == "30 4 * * *", "schedules: hourly, and daily at 04:30 UTC")
+    check(fast["spec"]["schedule"] == "7 * * * *" and full["spec"]["schedule"] == "37 4 * * *", "schedules: hourly at minute 7, and daily at 04:37 UTC (neither on a sealer minute)")
     check(full["spec"]["concurrencyPolicy"] == "Forbid" and full["spec"]["jobTemplate"]["spec"]["activeDeadlineSeconds"] == 14400, "the full run has its own deadline and Forbid")
     check(fast["spec"]["jobTemplate"]["spec"]["activeDeadlineSeconds"] == 300, "the fast run keeps its deadline")
     check(fast["spec"]["suspend"] is False and full["spec"]["suspend"] is False, "both render suspend: false")

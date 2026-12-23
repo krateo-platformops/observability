@@ -207,7 +207,7 @@ restore has. The result is `ok` (exit 0) or `tampered` (exit 1); **a copy with n
 
 There are two CronJobs. The **fast** one (`verify.schedule`, hourly) checks the seals of the last `verify.fastWindowHours` (26), starting from the **stored** hash of the seal before them, every row of
 those seals' windows (recomputed, not just their stored hashes) and every row after the last seal; with checkpoints on it also checks the signed head against the chain as before. The **full** one
-(`verify.full.schedule`, daily at 04:30 UTC) checks the whole chain, in batches of `verify.batchSeals` seals, so the database's memory is bounded by one batch and not by the table. A batch starts from
+(`verify.full.schedule`, daily at 04:37 UTC) checks the whole chain, in batches of `verify.batchSeals` seals, so the database's memory is bounded by one batch and not by the table. A batch starts from
 the hash the previous batch **recomputed**, never from the stored one, so a seal rewritten at a batch's edge is found at the start of the next. Both write the same status line; `krateo.audit.verify.mode`
 (`fast` or `full`), `krateo.audit.verify.chain_from_seq`, `batches`, `duration_seconds` and `expired_from_seq` say which it was and how far it looked.
 
@@ -223,6 +223,8 @@ With checkpoints on, the database clock never decides alone: a signed head verif
 its signature invalid) the status is `unknown` with `unknown_reason` `head_unavailable`: not `ok`, not an expiry. With checkpoints off the database's clock decides alone, which is weaker.
 `verify.fastWindowHours` has to cover the longest gap between full runs: the chart refuses a once-a-day schedule with less than 25, and leaves
 any other schedule form to you. To run the first full pass at once: `kubectl create job --from=cronjob/<release>-krateo-audit-worm-verify-full first-full -n <namespace>`.
+
+**A new installation.** The first seal run creates the log table, the view and the seal table one after the other. A verifier that looks in between sees one of them missing. That is reported as `ok` with `krateo.audit.verify.initializing` set to 1 ("not initialized yet") only when no seal exists and every table that is there was created in the last ten minutes; any other missing table is `tampered` at once, because an old log table without its seal table is what a deletion leaves behind. The verifier runs at minute 7 and the full run at 04:37, away from the sealer's minutes (0, 15, 30, 45). If all three tables are gone after seals existed, the verifier still says "not initialized yet"; the sealer reports the chain reset on its next run.
 
 ### When the chain cannot be read
 

@@ -600,6 +600,26 @@ data:
       exit 0
     fi
 
+    # The first seal run on a new installation creates the log table, the view and the seal table one after the other: a verifier that looks in between sees one of them
+    # missing. That is "not initialized yet", and ONLY when nothing could have been deleted: no seal exists, and every one of the tables that do exist was created in the
+    # last ten minutes (metadata_modification_time). Every other missing table is `tampered` at once: an old log table without its seal table is what somebody who deleted
+    # the evidence leaves behind. No waiting and no second look (a wait would let the sealer create the table again and hide a deletion).
+    if [ "$HAS_WORM" != "1" ] || [ "$HAS_SEAL" != "1" ]; then
+      _young_s=${VERIFY_INIT_SECONDS:-600}
+      case "$_young_s" in ''|*[!0-9]*) echo "VERIFY_INIT_SECONDS '$_young_s' is not a number" >&2; exit 2 ;; esac
+      _ns=0
+      if [ "$HAS_SEAL" = "1" ]; then _ns=$(CHQ -q "SELECT count() FROM {{ .Values.sealTable }}"); case "$_ns" in ''|*[!0-9]*) echo "seal count: the query answered '$_ns', not a number" >&2; exit 2 ;; esac; fi
+      if [ "$_ns" = "0" ]; then
+        _young=$(CHQ -q "SELECT toUInt8(count() > 0 AND countIf(metadata_modification_time < now() - INTERVAL $_young_s SECOND) = 0) FROM system.tables WHERE database = currentDatabase() AND name IN ('{{ .Values.wormTable }}', '{{ .Values.wormTable }}_mv', '{{ .Values.sealTable }}')")
+        case "$_young" in 0|1) ;; *) echo "table age: the query answered '$_young', not 0 or 1" >&2; exit 2 ;; esac
+        if [ "$_young" = "1" ]; then
+          emit krateo-audit-verifier ok INFO 9 "audit seal chain not initialized yet (the first seal run is creating its tables)" ",'krateo.audit.checked_seals','0','krateo.audit.verify.initializing','1'"
+          VERIFY_LINE=1
+          exit 0
+        fi
+      fi
+    fi
+
     PROBLEMS=""
     [ "$HAS_WORM" = "1" ] || PROBLEMS="$PROBLEMS worm_table:missing"
     [ "$HAS_SEAL" = "1" ] || PROBLEMS="$PROBLEMS seal_table:missing"

@@ -424,6 +424,39 @@ expect "$(vrun | cut -d' ' -f1-2)" "1 tampered" "rows missing because a part was
 CH -q "ALTER TABLE krateo_audit_worm ATTACH PART '$PART'" && pass "the part attached again" || fail "could not attach the part"
 expect "$(vrun | cut -d' ' -f1-2)" "0 ok" "the part back: ok again"
 
+# The first seal run creates the log table, the view and the seal table one after the other, and a verifier that looks in between sees one missing. That alone is not
+# tamper evidence ("not initialized yet", with its own field), but ONLY when no seal exists and every table that is there is young (VERIFY_INIT_SECONDS, default 600).
+# Every other missing table is tampered at once.
+echo "== a table missing: not initialized yet, or tampered =="
+WDEF=$(CH -q "SHOW CREATE TABLE krateo_audit_worm FORMAT TSVRaw"); SDEF=$(CH -q "SHOW CREATE TABLE krateo_audit_seal FORMAT TSVRaw")
+case "$WDEF$SDEF" in *"CREATE TABLE"*) ;; *) echo "FAIL  could not read the table definitions: the test stops"; exit 1 ;; esac
+rebuild() { CH -q "DROP TABLE IF EXISTS krateo_audit_worm_mv"; CH -q "DROP TABLE IF EXISTS krateo_audit_worm"; CH -q "DROP TABLE IF EXISTS krateo_audit_seal"; CH -q "$WDEF"; CH -q "$SDEF"; CH -q "$MVDEF0"; }
+vline() { docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$@" "$NAME" sh /scripts/verify.sh 2>&1 | grep '"krateo.audit.status"' | tail -1; }
+vfield() { python3 -c 'import json,sys
+t=sys.stdin.read().strip()
+a=json.loads(t)["attributes"] if t else {}
+print(a.get("krateo.audit.status","none"), a.get("krateo.audit.verify.initializing",""), a.get("krateo.audit.problem_seals","") or "-", a.get("krateo.audit.checked_seals",""))' 2>/dev/null; }
+# 1. the first run is in the middle of creating: the log table and the view are there, the seal table is not, no seal exists, everything is seconds old
+rebuild; CH -q "DROP TABLE krateo_audit_seal"
+expect "$(vline | vfield)" "ok 1 - 0" "the seal table not created yet, the others a moment old: ok, initializing=1 (not tampered)"
+# the same with only the log table created
+CH -q "DROP TABLE krateo_audit_worm_mv"
+expect "$(vline | vfield)" "ok 1 - 0" "only the log table created so far: ok, initializing=1"
+# 2. an OLD log table and no seal table: what somebody who deleted the seals leaves behind. (The age limit is set to one second here, because a test's tables are minutes old at most.)
+mini; CH -q "DROP TABLE krateo_audit_seal"; sleep 3
+expect "$(vline -e VERIFY_INIT_SECONDS=1 | vfield | cut -d' ' -f1)" "tampered" "an old log table, the seal table dropped: tampered at once"
+case "$(vline -e VERIFY_INIT_SECONDS=1 | vfield)" in *seal_table:missing*) pass "...naming seal_table:missing" ;; *) fail "...naming seal_table:missing" ;; esac
+# 3. the seal table is there WITH seals, the log table (and its view) dropped: tampered, however young the tables are
+mini; CH -q "DROP TABLE krateo_audit_worm_mv"; CH -q "DROP TABLE krateo_audit_worm"
+R=$(vline | vfield); expect "${R%% *}" "tampered" "seals exist, the log table dropped: tampered with the default age limit too"
+case "$R" in *worm_table:missing*) pass "...naming worm_table:missing" ;; *) fail "...naming worm_table:missing ($R)" ;; esac
+# 4. everything dropped after seals existed: what it says today (reported, not changed in this step)
+mini; CH -q "DROP TABLE krateo_audit_worm_mv"; CH -q "DROP TABLE krateo_audit_worm"; CH -q "DROP TABLE krateo_audit_seal"
+R=$(vline | vfield); echo "INFO  all three dropped after seals existed: the verifier says '$R'"
+expect "${R%% *}" "ok" "all three dropped: today's answer is 'not initialized yet' (ok); the sealer reports the chain reset on its next run"
+rebuild; mini
+original_back "the missing-table cases"
+
 # A full run can take hours. The newest seal and the database's clock are read together at its START, and every "how old is this" question of the run is asked against that
 # instant: rows that were sealed by seals written WHILE it ran (above the newest seal it read, so not loaded) must not read as "old and outside every seal". staleAfterSeconds is
 # turned down to 8 s here (the number is rendered into the script) and the run is slowed to about 12 s by a sleep between batches.

@@ -123,6 +123,9 @@ with tempfile.TemporaryDirectory() as tmp:
         check(creates() == "3", "three seals on a complete schema sent no DDL (still 3 CREATEs in the query log)", creates())
         check(ch("SELECT sum(row_count) FROM krateo_audit_seal") == "5", "the seals cover the 5 rows", ch("SELECT sum(row_count) FROM krateo_audit_seal"))
         check(status() == (0, "ok"), "audit_verifier: ok", status())
+        # 0.2.2: "not initialized yet" is decided from the age of the tables; the verifier's own login must see metadata_modification_time of the three of them
+        ages = ch("SELECT countIf(metadata_modification_time > toDateTime('2020-01-01 00:00:00')) FROM system.tables WHERE database = 'default' AND name IN ('krateo_audit_worm', 'krateo_audit_worm_mv', 'krateo_audit_seal')", "audit_verifier", "verifier")
+        check(ages == "3", "audit_verifier sees the age of the log table, the view and the seal table (the 'not initialized yet' decision)", ages)
         # 0.2.0: the checkpoint tables and their steps, as the users that run them (the grants are krateo-observability 0.1.108's).
         # Every directory the steps need is made here, by this process, before the first container touches /work, and the containers run as
         # this process's uid: nothing in it is owned by a uid the host process cannot chmod, read or remove (on Linux a root-written directory
