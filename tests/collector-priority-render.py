@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """The node agent runs at its own PriorityClass (otel-collector-daemonset 0.1.44).
 
+Helm version: the schema refusals of 1 and 2 need helm 3.19 (what check-collector-child-mode.yaml installs). On helm 3.16.4 the three
+refusal cases ("priorityClass.value=2000000000 / 1000000000 / 0 is refused by the schema") fail; on 3.19.0 they pass.
+
 Without one, a node whose free cpu is below the agent's request left the DaemonSet pod Pending
 ("Insufficient cpu ... No preemption victims found") and that node collected nothing. Checked on
 `helm template` output (no cluster):

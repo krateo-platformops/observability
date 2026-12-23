@@ -72,6 +72,9 @@ pass apply exactly as when upstream rendered the ConfigMap.
        copy upstream builds the config from. */}}
 {{- $exp := $ctx.Values.config.exportCollector | default dict }}
 {{- $_ := unset $ctx.Values.config "exportCollector" }}
+{{- /* config.selfTelemetry is this chart's own key too: read it, take it out of the copy. */}}
+{{- $st := $ctx.Values.config.selfTelemetry | default dict }}
+{{- $_ := unset $ctx.Values.config "selfTelemetry" }}
 {{- $drops := include "otel-collector-deployment.upstreamDefaultsNotRun" . | fromYamlArray }}
 {{- /* Pipelines first, so a receiver named only by a default pipeline left out here counts as
        unused; then receivers and extensions. */}}
@@ -113,6 +116,12 @@ pass apply exactly as when upstream rendered the ConfigMap.
 {{- fail (printf "opentelemetry-collector.config.exportCollector.endpoint is set and the image is %s:%s: that Krateo collector build compiles in the clickhouse and debug exporters only, with no otlp exporter, so the collector would refuse its config at start. Use a build whose `components` list names the otlp exporter, or clear exportCollector.endpoint." $img.repository $img.tag) }}
 {{- end }}
 {{- end }}
+{{- if $st.enabled }}
+{{- $simg := $ctx.Values.image | default dict }}
+{{- if and (eq ($simg.repository | default "") "ghcr.io/krateo-platformops/otel-collector") (regexMatch "^[0-9]+\\.[0-9]+\\.[0-9]+$" ($simg.tag | default "")) (semverCompare "<=1.0.11" $simg.tag) }}
+{{- fail (printf "opentelemetry-collector.config.selfTelemetry.enabled is true and the image is %s:%s: that Krateo collector build is core v0.118.0 and compiles in no otlp receiver, so the collector would refuse its config at start. Use an image of core 0.158 or later that lists the otlp receiver, or set selfTelemetry.enabled to false." $simg.repository $simg.tag) }}
+{{- end }}
+{{- end }}
 {{- $base := "" }}
 {{- if eq $ctx.Values.mode "daemonset" }}
 {{- $base = include "opentelemetry-collector.daemonsetConfig" $ctx }}
@@ -120,10 +129,10 @@ pass apply exactly as when upstream rendered the ConfigMap.
 {{- $base = include "opentelemetry-collector.deploymentConfig" $ctx }}
 {{- end }}
 {{- if $exp.endpoint }}
-{{- include "otel-collector-deployment.withExportCollector" (dict "config" $base "ec" $exp) }}
-{{- else }}
-{{- $base }}
+{{- $base = include "otel-collector-deployment.withExportCollector" (dict "config" $base "ec" $exp) }}
 {{- end }}
+{{- /* The collector's own statistics (templates/_self-telemetry.tpl, one definition for every collector chart). */}}
+{{- include "krateo-collector.withSelfTelemetry" (dict "config" $base "st" $st) }}
 {{- end }}
 
 {{/*

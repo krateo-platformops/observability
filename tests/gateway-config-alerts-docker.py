@@ -7,12 +7,16 @@ ERROR"). The policy keeps its Accepted status, so the line is the only trace of 
 
    The "message" field is either a list of {key, error|warn} or a plain text; both forms must open the alert (the text form cannot name the
    policy, the runbook says what to read instead).
-1. Render. Both in the core tier, above 1 over 1d (the longest window an Alert takes; the line is not repeated),
-   severity High for the refusal and Medium for the skip, a plain count of log rows on the filelog source.
+1. Render. Both in the core tier, above 1 over 15m, severity High for the refusal and Medium for the skip, a count of log rows
+   on the filelog source behind a look-back gate (the line is written once and HyperDX evaluates an alert once per full
+   interval, so a 1d interval was looked at once a day, at midnight UTC): the where is a subquery that counts the exact line of
+   the last 86400 seconds, and holds for every row of the window while it is above 0.
 2. Run. A throwaway ClickHouse, otel_logs from a production cluster's own DDL, one row per case.
    must count      the controller's line of its own kind
    must NOT count  the other alert's line; the same words as text inside another message (a query echoed into a log);
                    the same line under another telemetry.source; an unrelated warn line of the same component
+   The cases run on the gate's INNER predicate (the where the subquery counts). The gate itself: with the line 5 minutes old the
+   rendered where counts every row of the window; with the clock moved 23 hours on it still does; moved 2 days on it counts none.
 
 Run: python3 tests/gateway-config-alerts-docker.py [repo-root]
 Exit 0 = every expectation held, 1 = at least one did not.
@@ -36,7 +40,8 @@ DDL = "tests/fixtures/otel_logs.sql"
 CHART = "charts/krateo-observability"
 NS = "krateo-system"
 NAMES = {"sre-gateway-config-rejected": ("ADS: ACK ERROR", "High"), "sre-gateway-config-skipped": ("ADS: CONFIG WARNING", "Medium")}
-WANT = {"threshold": 1, "thresholdType": "above", "interval": "1d"}
+WANT = {"threshold": 1, "thresholdType": "above", "interval": "15m"}
+GATE = re.compile(r"^\(SELECT count\(\) FROM otel_logs WHERE (?P<inner>.*) AND Timestamp >= now\(\) - INTERVAL 86400 SECOND\) > 0$")
 FAILS = 0
 CONN = "agentgateway~10.244.0.9~edge-5d9c7b8f7d-x2k4q.krateo-system~krateo-system"
 WARN = {"level": "warn", "msg": "ADS: CONFIG WARNING", "component": "krtxds", "type": "RDS", "connection": CONN,
@@ -86,8 +91,16 @@ def render(root):
         check(not any(k in spec for k in ("groupBy", "metricRef", "aggregation", "value", "source", "consecutiveWindows")),
               f"{name}: a plain count of log rows")
         where = spec.get("where", "")
+        check(GATE.match(where) is not None, f"{name}: the where is a look-back gate over the last 86400 seconds")
         check("ResourceAttributes['telemetry.source'] = ''" in where, f"{name}: the where reads the filelog source")
         check(f"JSONExtractString(Body, 'msg') = '{msg}'" in where, f"{name}: the where is the exact msg {msg!r}")
+        m = GATE.match(where)
+        rb = spec.get("runbook", "")
+        if m:
+            check(f"FROM otel_logs WHERE {m.group('inner')} AND Timestamp >= now() - INTERVAL 1 DAY ORDER BY Timestamp DESC" in rb,
+                  f"{name}: the runbook query holds the where's own predicate")
+        check(spec.get("description", "").startswith("The query in this alert's where only checks"),
+              f"{name}: the description starts by saying the evidence is the runbook query")
         specs[name] = spec
     return specs if len(specs) == len(NAMES) else None
 
@@ -142,8 +155,17 @@ def replay(root, specs):
         ch(port, ddl)
         load_cases(port)
         check(counts(port, "1") == {c[0]: 1 for c in CASES}, f"{len(CASES)} synthetic rows loaded, one per case")
+        total = len(CASES)
         for alert, spec in specs.items():
-            got = counts(port, spec["where"])
+            where = spec["where"]
+            m = GATE.match(where)
+            if not m:
+                continue
+            for label, shift, want in (("5 minutes old", "now()", total), ("23 hours on", "now() + INTERVAL 23 HOUR", total),
+                                       ("2 days on", "now() + INTERVAL 2 DAY", 0)):
+                n = int(ch(port, "SELECT count() FROM otel_logs WHERE (" + where.replace("now()", shift) + ")").strip())
+                check(n == want, f"{alert}: the gate, line {label}: {n} rows, want {want}")
+            got = counts(port, m.group("inner"))
             for cid, _, _, _, owner in CASES:
                 n = got.get(cid, 0)
                 must = owner == alert

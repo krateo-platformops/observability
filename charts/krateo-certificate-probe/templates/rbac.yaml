@@ -1,0 +1,44 @@
+{{- if .Values.enabled }}
+{{- if .Values.serviceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "krateo-certificate-probe.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-certificate-probe.labels" . | nindent 4 }}
+{{- end }}
+{{- if .Values.rbac.create }}
+---
+# Read only, on two kinds. Not "list secrets", not "*": the probe reads what the cluster serves, never what it stores.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "krateo-certificate-probe.fullname" . }}
+  labels:
+    {{- include "krateo-certificate-probe.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gateways, httproutes]
+    verbs: [get, list]
+  # The two discovery documents discover.sh reads. system:discovery grants these to every authenticated user by default; they are
+  # named here so the chart does not depend on that.
+  - nonResourceURLs: [/apis, /apis/gateway.networking.k8s.io/*]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "krateo-certificate-probe.fullname" . }}
+  labels:
+    {{- include "krateo-certificate-probe.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "krateo-certificate-probe.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "krateo-certificate-probe.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- end }}

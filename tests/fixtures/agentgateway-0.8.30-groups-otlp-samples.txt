@@ -1,0 +1,4 @@
+# groups as OTLP records, run 51109393808 (b8d791f), kind-edge phase G; attribute = [type, value]
+REVIEW-SAMPLE groups, OTLP record, case comma (1 record(s)): groups=["stringValue", "[\"a,b\",\"plain\",\"krateo:principal:human\",\"krateo:loa:2\"]"] team=["stringValue", "a,b,plain,krateo:principal:human,krateo:loa:2"]
+REVIEW-SAMPLE groups, OTLP record, case nogroups (1 record(s)): groups=null team=["stringValue", ""]
+REVIEW-SAMPLE groups, OTLP record, case empty (1 record(s)): groups=["stringValue", "[]"] team=["stringValue", ""]

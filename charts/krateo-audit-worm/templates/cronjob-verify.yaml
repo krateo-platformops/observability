@@ -20,6 +20,7 @@ metadata:
     {{- include "krateo-audit-worm.labels" . | nindent 4 }}
 spec:
   schedule: {{ .Values.verify.schedule | quote }}
+  timeZone: {{ .Values.timeZone | quote }}
   suspend: false
   concurrencyPolicy: {{ .Values.concurrencyPolicy }}
   successfulJobsHistoryLimit: {{ .Values.successfulJobsHistoryLimit }}

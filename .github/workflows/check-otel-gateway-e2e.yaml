@@ -77,6 +77,8 @@ jobs:
       - name: The test's own helpers (no cluster)
         run: python3 -I tests/otel-gateway-e2e.py --self-test
       - name: The gateway's rendered trust boundary (order, contracts, controls)
+        if: ${{ !cancelled() }}
         run: python3 tests/otel-gateway-render.py .
       - name: Gateway, vcluster child, forged tenant, foreign run id, NetworkPolicy, flood
+        if: ${{ !cancelled() }}
         run: python3 tests/otel-gateway-e2e.py .

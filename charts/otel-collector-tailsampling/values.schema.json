@@ -33,6 +33,19 @@
           "type": "object",
           "additionalProperties": true,
           "properties": {
+            "selfTelemetry": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "The collector's own statistics (send_failed, enqueue_failed, receiver_refused counters, exporter queue size), written to the metrics exporter. Off removes everything it adds.",
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "intervalSeconds": {"type": "integer", "minimum": 10, "maximum": 600},
+                "sink": {"type": "string", "pattern": "^$|^[A-Za-z0-9_]+(/[A-Za-z0-9_-]+)?$"},
+                "auditExporters": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_]+(/[A-Za-z0-9_-]+)?$"}},
+                "auditReceivers": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_]+(/[A-Za-z0-9_-]+)?$"}},
+                "toExportCollector": {"type": "boolean", "description": "Also send them to the export collector (exporter otlp/export or otlp_grpc/export, when it exists). Off."}
+              }
+            },
             "exportCollector": {
               "type": "object",
               "additionalProperties": false,

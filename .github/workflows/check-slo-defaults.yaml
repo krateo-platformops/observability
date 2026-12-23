@@ -14,6 +14,7 @@ on:
   pull_request:
     paths:
       - "charts/krateo-observability/**"
+      - "charts/clickhouse-operator/**"
       - "tests/slo-defaults.py"
       - "tests/fixtures/slo-objects-render.yaml"
       - ".github/workflows/check-slo-defaults.yaml"
@@ -22,6 +23,7 @@ on:
     branches: [main]
     paths:
       - "charts/krateo-observability/**"
+      - "charts/clickhouse-operator/**"
       - "tests/slo-defaults.py"
       - "tests/fixtures/slo-objects-render.yaml"
   workflow_dispatch:
@@ -64,3 +66,7 @@ jobs:
         run: python3 tests/slo-defaults.py .
       - name: helm unittest
         run: helm unittest charts/krateo-observability
+      # The ClickHouse operator wrapper's manager arguments (--disable-version-update-checks keeps --leader-elect). Here, not in a
+      # workflow of its own: a referenced-workflow cap applies to release-candidate.yaml.
+      - name: helm unittest, clickhouse-operator
+        run: helm unittest charts/clickhouse-operator

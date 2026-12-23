@@ -90,7 +90,8 @@ type: application
 # changed password rolls them: the login is read into the environment once, at container start, and 0.1.112 of krateo-observability rotates a password that was a published default. Computed by
 # templates/_credential-fingerprint.tpl from the Secret's uid and password value alone (not its resourceVersion; the uid keeps a chosen password from being guessable offline), so it is the same on every render until the password changes; with no cluster to ask
 # (helm template, a dry run) or no such Secret it is the constant "unset". It takes effect at THIS chart's next reconcile after a rotation. The pod template changes once on this upgrade, so the pods roll once.
-version: 0.1.26
+# 0.1.27: the collector's own statistics. config.selfTelemetry (default on) makes the SDK push the collector's own metrics over OTLP to a receiver of its own (otlp/self on 127.0.0.1:4327, loopback only) and adds three pipelines that keep only the loss counters (send_failed, enqueue_failed, receiver_refused) as krateo_collector_records_lost{reason} and the exporter queue's size and capacity, written to the ClickHouse exporter. Until now a collector that dropped records said nothing. The pods roll once (the ConfigMap changes). templates/_self-telemetry.tpl is the one definition the collector charts share.
+version: 0.1.27
 # The collector this chart renders: the upstream chart's own appVersion picks the image tag.
 # Keep equal to otel-collector-daemonset's appVersion, so both tiers run the same build.
 appVersion: "0.158.0"

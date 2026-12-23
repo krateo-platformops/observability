@@ -1088,6 +1088,10 @@
         }
       }
     },
+    "timeZone": {
+      "type": "string",
+      "minLength": 1
+    },
     "concurrencyPolicy": {
       "type": "string",
       "enum": [

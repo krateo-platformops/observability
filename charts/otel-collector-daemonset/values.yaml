@@ -261,6 +261,22 @@ opentelemetry-collector:
     exportCollector:
       endpoint: ""
       auditEndpoint: ""
+    # THE COLLECTOR'S OWN STATISTICS (0.1.60). This chart's own key, like krateoGateway: templates/_collector-config.tpl reads it and
+    # removes it before the collector config is built. templates/_self-telemetry.tpl is the ONE definition every collector chart
+    # shares (hack/templates/ holds the source). The SDK pushes the collector's own metrics over OTLP to a receiver of its own,
+    # `otlp/self` on 127.0.0.1:4327, and three pipelines keep ONLY: krateo_collector_audit_records_lost (an audit exporter's
+    # send_failed and enqueue_failed log records, an audit-only receiver's refusals), krateo_collector_records_lost (every other
+    # exporter's send_failed and enqueue_failed, every other receiver's refusals) and otelcol_exporter_queue_size / queue_capacity,
+    # at the metrics exporter named by `sink` (empty: clickhouse/metrics). Cumulative since the collector started: a restart resets
+    # them. The alerts that read them are sre-collector-audit-records-lost and sre-collector-losing-data (krateo-observability).
+    # enabled false removes all of it. toExportCollector sends the same three pipelines to the export collector too (off).
+    selfTelemetry:
+      enabled: true
+      intervalSeconds: 60
+      sink: ""
+      auditExporters: [clickhouse/audit]
+      auditReceivers: []
+      toExportCollector: false
     # ADDRESS MINIMISATION (0.1.59). This chart's own key, like krateoGateway: templates/_collector-config.tpl reads it and takes it
     # out of the config. A visitor's address is personal data, so a PUBLIC address in the gateway's ordinary log rows and lines
     # (client.address, src.addr, raw_peer_address, verified_client_address, source_xff, and `src.addr=<address>` in free text, port
@@ -835,6 +851,38 @@ opentelemetry-collector:
         metrics:
           metric:
             - 'IsMatch(name, "^k8s\\.volume\\.") and resource.attributes["k8s.volume.type"] != "persistentVolumeClaim"'
+      # PERCENT OF A CLAIM IN USE (0.1.60): k8s.volume.used_percent = (capacity - available) / capacity * 100, per claim, from the
+      # two metrics kubeletstats already reports on the same resource (the claim's namespace and name). Three steps, because
+      # metricsgeneration combines two metrics into one: used = capacity - available (k8s.volume.used, an intermediate),
+      # then used_percent = used / capacity * 100 (operation `percent`), then the intermediate is dropped again, so ONE new
+      # series per claim is stored. It runs after filter/pvc-volumes, so an emptyDir, a projected token or a configmap never
+      # gets one. The resource attributes are the point's own and unchanged (k8s.namespace.name,
+      # k8s.persistentvolumeclaim.name once k8sattributes has run); two claims of the same name in two namespaces are two series.
+      # WHAT THE PERCENT MEANS: the share of the volume that is NOT AVAILABLE TO THE WORKLOAD, as the kubelet reports it
+      # (statfs: capacity minus what a process may still write). It includes the blocks the file system reserves for itself,
+      # so it reads a little higher than `df`'s Use%: the safe side for a headroom alert.
+      metricsgeneration/volume-used:
+        rules:
+          - name: k8s.volume.used
+            unit: By
+            type: calculate
+            metric1: k8s.volume.capacity
+            metric2: k8s.volume.available
+            operation: subtract
+      metricsgeneration/volume-used-percent:
+        rules:
+          - name: k8s.volume.used_percent
+            unit: "%"
+            type: calculate
+            metric1: k8s.volume.used
+            metric2: k8s.volume.capacity
+            operation: percent
+      # DROPS the intermediate again. Only the exact name: capacity, available and used_percent stay.
+      filter/volume-used-intermediate:
+        error_mode: ignore
+        metrics:
+          metric:
+            - 'name == "k8s.volume.used"'
       # SLO SPAN METRICS: the spans the performance SLOs are computed from, and nothing else.
       # DROPS what matches (conditions are ORed). The first keeps only snowplow SERVER spans (the
       # API SLI) and krateo-frontend RUM spans re-exported by snowplow's rum-ingest (the UI SLIs);
@@ -858,6 +906,13 @@ opentelemetry-collector:
       # krateo.page.publish; it drops false, strings, numbers and arrays. The comparison is against
       # the BOOL true, so it matches exactly what snowplow forwards. Until that release no span
       # carries the key and this rule matches nothing, which is harmless.
+      # The fourth: the span the portal writes when it stops a widget's request loop (krateo.widget.read.loop,
+      # service krateo-frontend, status ERROR, no HTTP status), excluded by its exact name. A guard that did
+      # its job is not a failed call: counting it would make the portal's p95 and error share worse for
+      # the very protection that keeps a looping widget from flooding the API. The loop has its own alert
+      # (sre-widget-request-loop in krateo-observability, which reads otel_traces). The span still reaches
+      # otel_traces: this pipeline gets its own copy of each span, and the `traces` pipeline above has no
+      # filter. A real error span without an HTTP status (any other name) is still counted.
       # error_mode ignore: these conditions only compare fields and cannot error in practice; if one
       # ever did, the span would be KEPT, and the connector's aggregation_cardinality_limit below
       # still caps what that can cost.
@@ -871,6 +926,7 @@ opentelemetry-collector:
               and instrumentation_scope.name == "snowplow/rum-ingest"))
             - 'attributes["http.route"] == "/refreshes" or attributes["http.route"] == "/telemetry/v1/traces"'
             - 'attributes["krateo.interaction.abandoned"] == true'
+            - 'name == "krateo.widget.read.loop"'
       # Resource attributes are copied onto every span_metrics output by default in contrib
       # 0.158.0 (the connector.spanmetrics.excludeResourceMetrics gate is alpha, i.e. off), and the
       # connector also KEYS its aggregation on the full resource. Left alone, every pod restart and
@@ -1123,11 +1179,12 @@ opentelemetry-collector:
       # output key is derived before keep_keys removes the inputs. Each mapping, with the schema's
       # own wording:
       #   user.name            the outermost actor: act.sub on a delegated token, else `user` (sub)
-      #   user.roles           `team` split on ","
-      #                        KNOWN LIMIT: the gateway writes the caller's groups as text joined with commas, and a group's name may
-      #                        itself contain a comma. Such a group appears as two or more entries, one of which can look like a role
-      #                        the caller doesn't have. The access decision isn't affected (it reads the credential's own list), nor are
-      #                        records of other writers. A gateway version with a proper list follows; the collector then reads that.
+      #   user.roles           `groups`, the JSON list the gateway (>= 0.8.30) writes as a string: exactly that list, no splitting;
+      #                        "[]" writes none; `groups` missing or not a list of strings falls back to `team` split on ","
+      #                        KNOWN LIMIT, only for a gateway before 0.8.30 (no `groups` field): it writes the caller's groups as text joined
+      #                        with commas, and a group's name may itself contain a comma. Such a group appears as two or more entries, one
+      #                        of which can look like a role the caller doesn't have. The access decision isn't affected (it reads the
+      #                        credential's own list), nor are records of other writers.
       #   actor_class          `principal`, only one of human|agent|controller|service
       #   on_behalf_of.user.name / delegation   only on a delegated token (act present): the
       #                        subject, and the chain outermost first ending with the subject, each
@@ -1162,7 +1219,19 @@ opentelemetry-collector:
               # --- who
               - 'set(attributes["user.name"], cache["act"]["sub"]) where cache["act"] != nil and cache["act"]["sub"] != nil and cache["act"]["sub"] != ""'
               - 'set(attributes["user.name"], attributes["user"]) where cache["act"] == nil and attributes["user"] != nil and attributes["user"] != ""'
-              - 'set(attributes["user.roles"], Split(attributes["team"], ",")) where attributes["team"] != nil and attributes["team"] != ""'
+              # roles: `groups` (gateway >= 0.8.30) is the caller's groups as a JSON list written as a STRING (a real list of strings, if the gateway ever
+              # sends the attribute as an array, is read the same way: its JSON text goes through the same check). Present and a list of strings only (the
+              # pattern below is the whole JSON grammar of such a list, so ParseJSON cannot fail on it and no element is a number, an object or null):
+              # user.roles is exactly that list, never split at a comma. "[]" writes NO user.roles (the audit schema refuses an empty list) and does NOT
+              # fall back to `team`: an absent user.roles means "no groups, or not known"; whoever needs the difference reads the gateway's own row.
+              # `groups` missing, or present and not such a list: the old `team` split below (the gateway before 0.8.30; its limit is in the comment
+              # above), no marker and no counter. The record is never dropped.
+              - 'set(cache["gjson"], attributes["groups"]) where IsString(attributes["groups"])'
+              - 'set(cache["gjson"], String(attributes["groups"])) where IsList(attributes["groups"])'
+              - 'set(cache["groups_mode"], "list") where cache["gjson"] != nil and IsMatch(cache["gjson"], "^\\s*\\[\\s*(?:\\x22(?:[^\\x22\\x5c\\x00-\\x1f]|\\x5c[\\x22\\x5c/bfnrt]|\\x5cu[0-9a-fA-F]{4})*\\x22(?:\\s*,\\s*\\x22(?:[^\\x22\\x5c\\x00-\\x1f]|\\x5c[\\x22\\x5c/bfnrt]|\\x5cu[0-9a-fA-F]{4})*\\x22)*)?\\s*\\]\\s*$")'
+              - 'set(cache["groups_mode"], "empty") where cache["groups_mode"] == "list" and IsMatch(cache["gjson"], "^\\s*\\[\\s*\\]\\s*$")'
+              - 'set(attributes["user.roles"], ParseJSON(cache["gjson"])) where cache["groups_mode"] == "list"'
+              - 'set(attributes["user.roles"], Split(attributes["team"], ",")) where cache["groups_mode"] == nil and attributes["team"] != nil and attributes["team"] != ""'
               - 'set(attributes["krateo.audit.actor_class"], attributes["principal"]) where attributes["principal"] != nil and IsMatch(attributes["principal"], "^(human|agent|controller|service)$")'
               - 'set(attributes["krateo.audit.on_behalf_of.user.name"], attributes["user"]) where cache["act"] != nil and attributes["user"] != nil and attributes["user"] != ""'
               # delegation: unrolled to plumbing's MaxActorDepth (8); each level only if present.
@@ -1619,7 +1688,7 @@ opentelemetry-collector:
         # traces below, which are fed by otlp alone and get the transforms in place.
         metrics:
           receivers: [hostmetrics, kubeletstats, otlp]
-          processors: [memory_limiter, filter/pvc-volumes, k8sattributes, batch]
+          processors: [memory_limiter, filter/pvc-volumes, metricsgeneration/volume-used, metricsgeneration/volume-used-percent, filter/volume-used-intermediate, k8sattributes, batch]
           exporters: [clickhouse/metrics]
         # Issue #112, bug #1: wire OTLP traces -> ClickHouse. Apps/agents send OTLP spans to the
         # node-local agent (status.hostIP:4317 grpc / :4318 http, from chart-default otlp receiver);

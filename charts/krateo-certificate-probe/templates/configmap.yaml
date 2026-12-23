@@ -1,0 +1,17 @@
+{{- if .Values.enabled }}
+{{- include "krateo-certificate-probe.guard" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "krateo-certificate-probe.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-certificate-probe.labels" . | nindent 4 }}
+data:
+  discover.sh: |
+    {{- .Files.Get "files/discover.sh" | nindent 4 }}
+  probe.sh: |
+    {{- .Files.Get "files/probe.sh" | nindent 4 }}
+  targets.jq: |
+    {{- .Files.Get "files/targets.jq" | nindent 4 }}
+{{- end }}

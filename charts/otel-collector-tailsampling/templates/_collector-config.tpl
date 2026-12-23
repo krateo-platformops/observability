@@ -74,6 +74,9 @@ pass apply exactly as when upstream rendered the ConfigMap.
        copy upstream builds the config from. */}}
 {{- $exp := $ctx.Values.config.exportCollector | default dict }}
 {{- $_ := unset $ctx.Values.config "exportCollector" }}
+{{- /* config.selfTelemetry is this chart's own key too: read it, take it out of the copy. */}}
+{{- $st := $ctx.Values.config.selfTelemetry | default dict }}
+{{- $_ := unset $ctx.Values.config "selfTelemetry" }}
 {{- $drops := include "otel-collector-tailsampling.upstreamDefaultsNotRun" . | fromYamlArray }}
 {{- /* Pipelines first, so a receiver named only by a default pipeline left out here counts as
        unused; then receivers and extensions. */}}
@@ -116,10 +119,10 @@ pass apply exactly as when upstream rendered the ConfigMap.
 {{- $base = include "opentelemetry-collector.deploymentConfig" $ctx }}
 {{- end }}
 {{- if $exp.endpoint }}
-{{- include "otel-collector-tailsampling.withExportCollector" (dict "config" $base "ec" $exp) }}
-{{- else }}
-{{- $base }}
+{{- $base = include "otel-collector-tailsampling.withExportCollector" (dict "config" $base "ec" $exp) }}
 {{- end }}
+{{- /* The collector's own statistics (templates/_self-telemetry.tpl, one definition for every collector chart). */}}
+{{- include "krateo-collector.withSelfTelemetry" (dict "config" $base "st" $st) }}
 {{- end }}
 
 {{/*

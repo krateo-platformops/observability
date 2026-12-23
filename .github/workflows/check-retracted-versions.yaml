@@ -56,4 +56,5 @@ jobs:
       - name: the check refuses a bad list
         run: python3 tests/retracted-versions-refusal.py
       - name: retracted-versions.yaml and published-charts.yaml
+        if: ${{ !cancelled() }}
         run: python3 tests/retracted-versions.py
