@@ -1560,12 +1560,6 @@ clickstack:
           image:
             repository: docker.io/clickhouse/clickhouse-keeper
             tag: "26.10.3.7"
-        settings:
-          extraConfig:
-            # Crash reports go to the maker's error-tracking service when this is on, and the program is the same as the server's (0.1.116).
-            send_crash_reports:
-              enabled: "false"
-              send_logical_errors: "false"
     cluster:
       spec:
         containerTemplate:

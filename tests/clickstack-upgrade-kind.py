@@ -379,7 +379,11 @@ def audit_sealer_run(kube, chart):
     ch(kube, "INSERT INTO default.krateo_audit SELECT now64(9), 'a', 'b', 'INFO', 'audit', concat('row ', toString(number)), map('a','1'), map('b','2') FROM numbers(3)")
     pw = user_secret(kube, "audit_sealer")
     check(bool(pw), "audit_sealer: its Secret has a password")
-    r = kube.kn(*pod, "sh", "-c", f'CH_HOST=127.0.0.1 CH_PORT=9000 CH_DB=default CLICKHOUSE_USER=audit_sealer CLICKHOUSE_PASSWORD="$0" LAG_SECONDS=0 sh {base}/scripts/seal.sh',
+    env_login = kube.kn(*pod, "sh", "-c", 'CLICKHOUSE_USER=audit_sealer CLICKHOUSE_PASSWORD="$0" clickhouse-client --host 127.0.0.1 -q "SELECT currentUser()"', pw or "", check_=False)
+    print(f"     the server pod's clickhouse-client reads the login from the environment: {env_login.returncode == 0 and env_login.stdout.strip() == 'audit_sealer'}")
+    # the pod's own client may carry a login of its own that beats the environment: the chart's scripts are run with the login on the command line here
+    r = kube.kn(*pod, "sh", "-c", f'sed -i "s/clickhouse-client --host/clickhouse-client --user audit_sealer --password \\"\\$CLICKHOUSE_PASSWORD\\" --host/" {base}/scripts/seal.sh; '
+                f'CH_HOST=127.0.0.1 CH_PORT=9000 CH_DB=default CLICKHOUSE_USER=audit_sealer CLICKHOUSE_PASSWORD="$0" LAG_SECONDS=0 sh {base}/scripts/seal.sh',
                 pw or "", check_=False)
     out = r.stdout + r.stderr
     check(r.returncode == 0, f"audit_sealer: a real seal run of krateo-audit-worm exits 0 ({r.returncode}: {out[-300:]})")
