@@ -350,6 +350,11 @@ from `extraAlerts`. The refusals run when `defaultAlerts.enabled` is true. Both 
 `values.schema.json`, `extraAlerts` with the same item schema as `alerts` (`$defs/defaultAlert`).
 `tests/default-alerts-customise.py` holds all of it, including that the default render is unchanged.
 
+Every Alert the chart ships carries the annotation `observability.krateo.io/about-composition: "false"` (0.1.119): the
+composition controller stamps its labels on every object a chart brings, and the portal reads the annotation to tell an
+alert about the platform from one about the composition. An `extraAlerts` entry gets no such annotation; its optional
+`metadataAnnotations` (strings) are its only ones, and on a shipped entry they win over the chart's.
+
 ## What a threshold means
 
 `above N` is **`count >= N`**, not `count > N`. Read from the running HyperDX build (2.35.0,
