@@ -325,6 +325,23 @@ defaultAlerts:
   certificateProbe:
     expected: false
 
+  # Workloads of other platforms that run on THIS cluster (0.1.118). On a platform that hosts customers' virtual clusters, a customer's pods run on
+  # this cluster too (a vcluster syncs them into one host namespace as <name>-x-<namespace>-x-<vcluster>), so a customer's crash loop or image that
+  # cannot be pulled raises these alerts here as well as on the customer's own platform, which raises them for itself. List them here and an alert
+  # that carries `skipsForeignWorkloads: true` leaves their events out. An entry is {namespace, name}: each a full-match RE2 pattern, both required;
+  # an event is left out only when the involved object's namespace AND name match the SAME entry, so the vcluster's own control plane pod, which
+  # shares the host namespace, and anything else of ours there (collectors, gateways, databases) keeps firing. Write ".*" for "every one"; it is
+  # never implied. A row with no namespace or no name is never left out. Default [] changes nothing: every where and description is what it was.
+  #   foreignWorkloads:
+  #     - namespace: "vcluster-.+"          # the host namespace the customer's vcluster syncs into
+  #       name: ".+-x-.+-x-.+"              # vcluster's name for a synced object: <name>-x-<namespace>-x-<vcluster>
+  # (vcluster 0.37.9 pkg/util/translate/translate.go SafeConcatName: a name over 63 characters is cut to its first 52 characters, then "-" and the first
+  # 10 hex digits of a SHA-256 of the full name. That cut often loses "-x-<vcluster>", so ".+-x-.+-x-.+" does not match it, and such a row stays visible: the safe direction.)
+  # Which alerts: sre-pod-crashloop, sre-pod-oomkilled, sre-image-pull-failure, sre-pod-evicted, sre-probe-failing, sre-job-failed, sre-kubernetes-warning-burst
+  # (docs/alerts.md). The alert's description names the entries when the list is not empty, so silence is not read as health. An extraAlerts entry may carry the marker
+  # too; its where must read the event's involvedObject. A metric alert cannot (alert-provider's labels match a value, not a pattern): sre-container-not-ready is not filtered.
+  foreignWorkloads: []
+
   # Ship the default alert set. Requires the Alert and Metric CRDs from alert-provider-crd; set
   # false when installing this chart standalone without them.
   enabled: true
@@ -436,6 +453,7 @@ defaultAlerts:
       # a container is crash-looping, so part of a workload is down or flapping.
       severity: High
       tier: core
+      skipsForeignWorkloads: true
       displayName: Pod crash-looping
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') = 'BackOff' AND positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'restarting failed container') > 0
       threshold: 1
@@ -446,6 +464,7 @@ defaultAlerts:
       # a container is killed at its memory limit and restarts, a degradation that repeats.
       severity: High
       tier: core
+      skipsForeignWorkloads: true
       displayName: Pod killed for memory
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND (JSONExtractString(Body, 'object', 'reason') = 'OOMKilling' OR positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'oomkill') > 0)
       threshold: 1
@@ -456,6 +475,7 @@ defaultAlerts:
       # the pod cannot start at all until the image or its credentials are fixed.
       severity: High
       tier: core
+      skipsForeignWorkloads: true
       displayName: Image pull failing
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('Failed', 'ErrImagePull', 'ImagePullBackOff') AND positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'pull image') > 0
       threshold: 1
@@ -476,6 +496,7 @@ defaultAlerts:
       # Kubernetes reschedules the pod; the node pressure behind it is caught by sre-node-resource-pressure.
       severity: Medium
       tier: core
+      skipsForeignWorkloads: true
       displayName: Pod evicted
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('Evicted', 'EvictionThresholdMet')
       threshold: 1
@@ -502,6 +523,7 @@ defaultAlerts:
       # restarts from a failing probe, bounded by the 3+ repeats the rule requires; escalates through crash-loop.
       severity: Medium
       tier: core
+      skipsForeignWorkloads: true
       displayName: Liveness or startup probe failing
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') = 'Unhealthy' AND JSONExtractInt(Body, 'object', 'count') >= 3 AND NOT startsWith(JSONExtractString(Body, 'object', 'message'), 'Readiness probe')
       threshold: 6
@@ -535,6 +557,7 @@ defaultAlerts:
       # the work of one Job did not run; retried or fixed within a day.
       severity: Medium
       tier: core
+      skipsForeignWorkloads: true
       displayName: Job or CronJob failed
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('BackoffLimitExceeded', 'JobFailed', 'FailedCreate')
       threshold: 1
@@ -1591,6 +1614,7 @@ defaultAlerts:
       # far more warnings than usual; a pointer to look, not an incident by itself.
       severity: Low
       tier: extended
+      skipsForeignWorkloads: true
       displayName: Kubernetes warning events elevated
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'type') = 'Warning' AND JSONExtractString(Body, 'object', 'reason') NOT IN ('DeleteNotDeclared', 'KeptExistenceUnanswerable')
       threshold: 100

@@ -758,6 +758,33 @@ carries the query that names service, namespace, endpoint and `since`. **The rec
 **Until core-provider 2.13.185 is installed the programs write neither line and the alert stays silent;** this is stated here and not as a chart floor, because this chart does not install them. `tests/audit-export-failing-docker.py` runs the `where` in ClickHouse over
 failing only, failing then recovered, two services with one recovered, a failure line 3 hours old, the same service in two namespaces with one recovered, the hourly repeat, recovered then failed again, and the lines on another source.
 
+## `defaultAlerts.foreignWorkloads`: workloads of other platforms that run here (0.1.118)
+
+A customer's platform is a virtual cluster on ours. Its pods are synced into one host namespace and run on our nodes, so a customer's container that crash-loops, or an image that cannot be pulled, raises the same alerts on the host as on the customer's own platform, which raises them for itself. Without a way to tell them apart, the host opens a second alert and a second incident for a problem that is the customer's.
+
+`defaultAlerts.foreignWorkloads` lists those objects. Each entry is `{namespace, name}`: two full-match RE2 patterns, both required (write `.*` to mean every one; it is never implied). An event is left out only when its `involvedObject.namespace` AND `involvedObject.name` match the SAME entry. The namespace alone would hide too much: the virtual cluster's control plane pod runs in the same host namespace as the customer's synced pods, and if it crash-loops the customer's platform is down and cannot say so itself. That pod, and anything else of ours in the namespace (collectors, gateways, databases), keeps firing because its name does not match. A row with no namespace or no name is never left out. The default `[]` renders every `where` and description exactly as before (tests/foreign-workloads-docker.py compares them with values.yaml).
+
+```yaml
+defaultAlerts:
+  foreignWorkloads:
+    - namespace: "vcluster-.+"       # the host namespace a customer's vcluster syncs into
+      name: ".+-x-.+-x-.+"           # <name>-x-<namespace>-x-<vcluster>
+```
+
+**The name form.** vcluster 0.37.9 (the version the self-service blueprint pins) names a synced object `SafeConcatName(name, "x", namespace, "x", vcluster)` (`pkg/util/translate/single_namespace.go`, `SingleNamespaceHostName`): the three joined with `-x-`. A name over 63 characters is cut to its first 52 characters, then `-` and the first 10 hex digits of the SHA-256 of the full name (`SafeConcatName` in `pkg/util/translate/translate.go`). That cut often removes the last `-x-<vcluster>`, so `.+-x-.+-x-.+` does not match it and the row stays visible. That is the safe direction: an alert too many, never one too few. A cut name ends in `-` and ten hex digits; an entry for those is a choice for whoever lists them, and none is shipped.
+
+| alert | filtered | why |
+|---|---|---|
+| `sre-pod-crashloop`, `sre-pod-oomkilled`, `sre-image-pull-failure`, `sre-probe-failing`, `sre-job-failed` | yes | a workload's own fault, read from its events |
+| `sre-pod-evicted` | yes | the node pressure behind it is `sre-node-resource-pressure`, which stays complete |
+| `sre-kubernetes-warning-burst` | yes | counts every Warning event, so a customer's fault would raise it |
+| `sre-container-not-ready` | no | a metric alert: its `labels` match a value, not a pattern, so it cannot take the filter |
+| `sre-pod-unschedulable`, `sre-pod-sandbox-failure` | no | the cause is often the platform's capacity or node |
+| `sre-app-panic`, `sre-app-out-of-memory` | no | read container logs; a customer's platform does not collect them by default (`containerLogs` false), so nobody else would see these |
+| the node, storage, volume, load balancer, Krateo, telemetry, gateway, SLO and security alerts | no | not a workload's own fault |
+
+**Silence is not health.** When the list is not empty, the description of each filtered alert says so and names the entries.
+
 ## Alerts that a customer order used to set off (0.1.117)
 
 An ordinary customer order set two alerts to ALERT on the platform, and a third gap hid a certificate that never arrives.
