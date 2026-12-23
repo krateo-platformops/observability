@@ -224,17 +224,33 @@ its signature invalid) the status is `unknown` with `unknown_reason` `head_unava
 `verify.fastWindowHours` has to cover the longest gap between full runs: the chart refuses a once-a-day schedule with less than 25, and leaves
 any other schedule form to you. To run the first full pass at once: `kubectl create job --from=cronjob/<release>-krateo-audit-worm-verify-full first-full -n <namespace>`.
 
+### When the chain cannot be read
+
+`unreadable` means the verifier asked the database for a table and could not get it: a part that fails its checksum, a part that is gone, a query that failed or answered nothing. The line says which table and
+which ClickHouse error (for example `table=krateo_audit_worm code=40 name=CHECKSUM_DOESNT_MATCH`) and nothing from the rows. The verifier never calls that ok, and never tampered either: it did not read the chain.
+
+1. Run `CHECK TABLE <table>` on the table the line names (a read-only account is enough). It names the damaged part.
+2. A damaged or missing part is storage damage until shown otherwise. Restore the table from the backup that holds it (krateo-store-backup) into a database of its own and run the verifier there
+   (`AUDIT_VERIFY_RESTORED=true`, "Checking a restored copy"): if it says `ok`, the chain that was sealed is the chain in the backup.
+3. **Delete nothing.** Not the part, not the seal, not the row: removing what cannot be read removes the evidence that tells damage from forgery.
+
+A part that was **detached** (not damaged: taken out of the table, as an operator's `DETACH PART` or a failed merge can) is different: the rows are missing, and the verifier cannot tell that from a deletion. It says
+`tampered` with the seals whose segment no longer matches, and that can be damage and not forgery. `SELECT name, reason FROM system.detached_parts WHERE table = '<table>'` says whether a part is waiting; attaching
+it back (`ALTER TABLE <table> ATTACH PART '<name>'`) makes the next run `ok` if that was all.
+
 ### Statuses and events
 
 `krateo.audit.status` on the verifier's line, and the same field on the sealer's event lines. One table; the Alerts are `chain-not-ok` (Critical, the chain's own),
 `checkpoint-invalid` (Critical, the head and copy statuses of BOTH Jobs), `checkpoint-key-unpinned` (High), `head-stale` (High), `signer-unavailable` (High, the
-verifier's own read of the key service failed), `store-unreachable` (High, the database), `verifier-silent` (High, no verifier line), `verifier-full-pass-stale` (High, no clean full pass for `verify.full.maxAgeHours`).
+verifier's own read of the key service failed), `store-unreachable` (High, the database), `verifier-silent` (High, no fast verifier line), `verifier-full-pass-stale` (High, no clean full pass for `verify.full.maxAgeHours`), `chain-unreadable` (High, the verifier could not read a table) and `sealer-error` (High, the sealer's own check after an insert failed).
 
 | status / event | emitted by | exit code | Alert | means |
 |---|---|---|---|---|
 | `ok` | verify | 0 | none | everything verified |
 | `checkpoints=off` (a field, not a status) | verify | 0 | none | checkpoints are not configured: the chain is unsigned |
 | `store_unreachable` | seal, verify (any step; the first query, or the database going away in the middle) | 1 | `store-unreachable` | the audit database could not be asked a question. **An outage: never tampering, and never the key service**; the line is written without the database |
+| `unreadable` | verify (also written without the database) | 1 | `chain-unreadable` | the verifier ended without a verdict although the database answers: a table could not be read. The line carries `table`, ClickHouse's error `code` and `name`, and no data. **Not tamper evidence and not an outage**: see "When the chain cannot be read" |
+| `seal_not_written`, `seal_not_unique` | seal (event) | 1 (seal) | `sealer-error` | after its insert the sealer found its seal missing from the table, or more than once; the verifier decides whether the chain holds |
 | `tampered`, `unprotected`, `unsealed`, `stale` | verify | 1 | `chain-not-ok` | the chain is damaged, mirroring is off, rows lie outside every seal, or sealing stopped |
 | `checkpoint_mismatch` | verify | 1 | `checkpoint-invalid` | a copy of a head that verifies, over a seal that is not what the chain says: the chain was rewritten |
 | `checkpoint_invalid` | verify | 1 | `checkpoint-invalid` | the key service's head does not verify against a pinned key, or the signatures could not be checked at all |

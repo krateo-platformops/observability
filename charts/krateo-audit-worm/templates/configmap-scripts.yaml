@@ -174,7 +174,20 @@ data:
 
   lib.sh: |
     # Shared by seal.sh and verify.sh.
-    CHQ() { clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB" --history_file=/dev/null "$@"; }
+    # With CHERR set (verify.sh does, when /work is writable) a failed query leaves its error text there, so that finalize can say WHICH table could not be read and with what
+    # ClickHouse error code (the status `unreadable`). The text still goes to stderr, as before; a successful query leaves CHERR as it was.
+    CHQ() {
+      if [ -z "${CHERR:-}" ]; then
+        clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB" --history_file=/dev/null "$@"
+        return
+      fi
+      _cq=0
+      clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB" --history_file=/dev/null "$@" 2>"$CHERR.now" || _cq=$?
+      if [ -s "$CHERR.now" ]; then cat "$CHERR.now" >&2; fi
+      if [ "$_cq" != "0" ]; then cp "$CHERR.now" "$CHERR" 2>/dev/null || true; fi
+      rm -f "$CHERR.now"
+      return "$_cq"
+    }
 
     # has NAME -> 1 if a table, view or materialized view NAME exists in CH_DB, 0 if not. Any other
     # answer (a failed query, an empty one) is an error, never "absent".
@@ -206,8 +219,9 @@ data:
     # which is the one thing that cannot work while ClickHouse is down). Every value is a name or a number the script chose, ERROR is cut to safe characters.
     emit_local() {
       _e=$(printf '%s' "${6:-}" | tr -c 'A-Za-z0-9 ._:/=,-' ' ' | tr -s ' ' | cut -c1-200)
-      printf '{"timestamp":"%s","trace_id":"%s","span_id":"%s","severity_text":"%s","severity_number":%s,"body":"%s","attributes":{"event.name":"krateo.audit.integrity","service.name":"%s","krateo.audit.status":"%s","krateo.audit.store.error":"%s"}}\n' \
-        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(od -An -N 16 -tx1 /dev/urandom | tr -d ' \n')" "$(od -An -N 8 -tx1 /dev/urandom | tr -d ' \n')" "$3" "$4" "$5" "$1" "$2" "$_e"
+      _m=""; [ "$1" != "krateo-audit-verifier" ] || _m=$(printf ',"krateo.audit.verify.mode":"%s"' "${VERIFY_MODE:-full}")
+      printf '{"timestamp":"%s","trace_id":"%s","span_id":"%s","severity_text":"%s","severity_number":%s,"body":"%s","attributes":{"event.name":"krateo.audit.integrity","service.name":"%s","krateo.audit.status":"%s","krateo.audit.store.error":"%s"%s}}\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(od -An -N 16 -tx1 /dev/urandom | tr -d ' \n')" "$(od -An -N 8 -tx1 /dev/urandom | tr -d ' \n')" "$3" "$4" "$5" "$1" "$2" "$_e" "$_m"
     }
 
     # require_store SERVICE: the first thing a job does with the database. If the database cannot be asked a question at all (ClickHouse down, scaled to zero,
@@ -312,6 +326,20 @@ data:
       trap - EXIT
       if [ "$_rc" != "0" ] && [ "${STORE_REPORTED:-0}" != "1" ] && command -v clickhouse-client >/dev/null 2>&1 && ! _o=$(CHQ -q "SELECT 1" 2>&1); then
         emit_local "${SVC:-krateo-audit-worm}" store_unreachable ERROR 17 "audit database unreachable during the run" "$_o"
+      fi
+      # The verifier ended without a status line although the database answers: some table could not be read (a damaged part, a failed or empty query). That is neither a
+      # clean chain nor a tampered one, and without this line only the silence Alert would notice, an hour later. The line names the table and ClickHouse's error code and
+      # carries no data: both are picked out of the error text, which is never passed on.
+      if [ "$_rc" != "0" ] && [ "${STORE_REPORTED:-0}" != "1" ] && [ "${SVC:-}" = "krateo-audit-verifier" ] && [ "${VERIFY_LINE:-0}" != "1" ] && command -v clickhouse-client >/dev/null 2>&1 && ( unset CHERR; CHQ -q "SELECT 1" ) >/dev/null 2>&1; then
+        _t=none; _c=none; _n=none
+        if [ -n "${CHERR:-}" ] && [ -s "$CHERR" ]; then
+          for _tb in {{ .Values.sealTable }} {{ .Values.wormTable }} {{ .Values.checkpointTable }}; do
+            if grep -q "$_tb" "$CHERR"; then _t=$_tb; break; fi
+          done
+          _c=$(sed -n 's/.*Code: \([0-9][0-9]*\).*/\1/p' "$CHERR" | head -1); [ -n "$_c" ] || _c=none
+          _n=$(grep -o '([A-Z][A-Z_0-9]*)' "$CHERR" | tail -1 | tr -d '()'); [ -n "$_n" ] || _n=none
+        fi
+        emit_local krateo-audit-verifier unreadable ERROR 17 "audit chain could not be read; nothing was concluded" "table=$_t code=$_c name=$_n exit=$_rc"
       fi
       exit "$_rc"
     }
@@ -524,6 +552,8 @@ data:
     # on the line's ABSENCE (a stopped verifier). Exits 1 unless ok.
     set -eu
     . /scripts/lib.sh
+    # A failed query leaves its error text here (lib.sh's CHQ), for the status `unreadable`.
+    if [ -w /work ]; then CHERR=/work/ch.err; rm -f "$CHERR" "$CHERR.now"; fi
 
     # A RESTORED copy (AUDIT_VERIFY_RESTORED=true, default off, so the CronJob is unchanged): the question is only "is this the chain that was sealed". The seal chain (sequence,
     # window, segment hash, seal hash, linkage) and the hash of every row are checked; the mirroring view, staleness, unsealed rows, checkpoints, the signed head and the signer are
@@ -566,6 +596,7 @@ data:
     if [ "$HAS_WORM$HAS_MV$HAS_SEAL" = "000" ]; then
       # Fresh install, first seal run not yet happened: nothing to verify.
       emit krateo-audit-verifier ok INFO 9 "audit seal chain not initialized yet" ",'krateo.audit.checked_seals','0'"
+      VERIFY_LINE=1
       exit 0
     fi
 
@@ -854,6 +885,7 @@ data:
     # head_seal_seq/head_seal_hash put the chain head into the log stream on every
     # run: an out-of-band trail in which a full wipe shows as the head going back.
     emit krateo-audit-verifier "$STATUS" "$SEV_TEXT" "$SEV_NUM" "audit seal chain $STATUS" ",'krateo.audit.verify.mode','$MODE','krateo.audit.verify.chain_from_seq','$CHAIN_FROM','krateo.audit.verify.batches','$BATCHES','krateo.audit.verify.expired_from_seq','$EXPIRED_FROM','krateo.audit.verify.front_missing_seq','$FRONT_MISSING','krateo.audit.verify.unknown_reason','$UNKNOWN_REASON','krateo.audit.verify.duration_seconds','$DURATION','krateo.audit.checked_seals','$CHECKED','krateo.audit.problem_seals','$PROBLEMS_TRIM','krateo.audit.problem_seal_count','$CHAIN_PROBLEM_COUNT','krateo.audit.newest_seal_age_seconds','$AGE','krateo.audit.head_seal_seq','$HEAD_SEQ','krateo.audit.head_seal_hash','$HEAD_HASH','krateo.audit.unsealed_rows','$UNSEALED','krateo.audit.mismatched_rows','$MISMATCHED','krateo.audit.last_seal_at','$LAST_SEAL_AT','krateo.audit.checkpoints','$CHECKPOINTS','krateo.audit.checkpoint.signed','$CP_SIGNED','krateo.audit.checkpoint.head_seq','$H_SEQ','krateo.audit.checkpoint.head_key_id','$CP_HEAD_KEY','krateo.audit.checkpoint.behind','$CP_BEHIND','krateo.audit.checkpoint.pending','$CP_PENDING','krateo.audit.checkpoint.copies','$CP_COPIES','krateo.audit.checkpoint.copies_ignored','$CP_IGNORED','krateo.audit.checkpoint.mismatched','$CP_MISMATCH','krateo.audit.signer.reason','$SIGNER_REASON'${LABEL_DATABASE:+,'krateo.audit.location.database','$LABEL_DATABASE'}${LABEL_KEY_SERVICE:+,'krateo.audit.location.key_service','$LABEL_KEY_SERVICE'}"
+    VERIFY_LINE=1
 
     case "$STATUS" in ok|anchor_pending|signer_unavailable) exit 0 ;; *) exit 1 ;; esac
 

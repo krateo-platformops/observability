@@ -9,10 +9,10 @@ set:
   checkpoint.signer.transit.auth.verifyRole: verify
   checkpoint.signer.transit.auth.audience: audit-worm
 tests:
-  - it: renders exactly eight Alerts
+  - it: renders exactly ten Alerts
     asserts:
       - hasDocuments:
-          count: 8
+          count: 10
       - isKind:
           of: Alert
         documentIndex: 0
@@ -29,18 +29,18 @@ tests:
         documentIndex: 7
       - equal:
           path: spec.interval
-          value: 48h
+          value: 15m
         documentIndex: 7
       - matchRegex:
           path: spec.where
           pattern: krateo.audit.verify.mode'\) = 'full'
         documentIndex: 7
-  - it: renders the two chain Alerts, the store Alert and the full-pass Alert when checkpoints are off (the default)
+  - it: renders the chain Alerts, the store Alert, the full-pass Alert, the unreadable Alert and the sealer Alert when checkpoints are off (the default)
     set:
       checkpoint.enabled: false
     asserts:
       - hasDocuments:
-          count: 4
+          count: 6
   - it: every Alert has a severity in the CRD's enum
     asserts:
       - matchRegex:

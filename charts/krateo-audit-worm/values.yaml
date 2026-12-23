@@ -156,7 +156,7 @@ verify:
     schedule: "30 4 * * *"
     # Its own deadline: a full pass takes minutes, not the fast run's 300 s. A pass that is killed writes no ok line, and the Alert below says so.
     activeDeadlineSeconds: 14400
-    # An Alert fires when there has been no full pass with a clean chain for this long (an absence Alert: it stays quiet until its first window has passed).
+    # An Alert fires when there has been no full pass with a clean chain for this long (an absence Alert, a gate over this many hours: on a fresh install it holds until the first full pass has run).
     maxAgeHours: 48
 
 # One Alert on a status other than ok, and one on an hour with no ok, which covers a verifier that

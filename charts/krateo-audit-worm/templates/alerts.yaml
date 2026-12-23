@@ -165,4 +165,40 @@ spec:
   thresholdType: below
   interval: 15m
   description: "The full verification of the audit log (which recomputes every seal and every row) has not completed with a clean chain recently: a row changed long ago would not be found by the hourly check."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-chain-unreadable
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit chain could not be read"
+  # The verifier ended without a verdict although the database answers: a table could not be read (a damaged part, a failed query). Not tamper evidence and not an outage:
+  # the line names the table and the ClickHouse error code and carries no data. The runbook is in the README ("When the chain cannot be read"). Per mode, like chain-not-ok.
+  severity: High
+  where: {{ printf "%s = 'unreadable' OR %s = 'unreadable'" $vFast $vFull | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 15m
+  description: "The audit verifier could not read the audit tables, so it reached no verdict. Look at the table and ClickHouse error code on its line, then follow the README's runbook (CHECK TABLE, restore from backup, delete nothing)."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-sealer-error
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit sealer found its own seal missing or doubled"
+  # The sealer's own check after an insert failed: the seal it wrote is not in the table, or is there more than once (seal_not_written, seal_not_unique). The newest sealer line decides, so
+  # the next clean run puts it back. seal_unguarded is a state of the seal table, not an event, and has no Alert; seal_race is a warning the other sealer resolved.
+  severity: High
+  where: {{ printf "%s IN ('seal_not_written', 'seal_not_unique')" $sNow | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 15m
+  description: "The audit sealer's own check after an insert failed: the seal is missing from the table or present more than once. Look at the sealer's log lines; the verifier decides whether the chain still holds."
 {{- end }}

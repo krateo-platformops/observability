@@ -163,8 +163,8 @@ try:
     FULL_AGE = values["verify"]["full"]["maxAgeHours"] * 3600
     # A clean hourly line must not clear what the daily full pass found: the full pair's KEEP line is a newer fast "ok".
     state("chain-not-ok", DAY, [(V_BAD("tampered"), V_OK),
-                                (lambda: verifier("tampered", "full"), lambda: verifier("ok", "full"), FULL_AGE)],
-          other=[lambda: sealer("head_detached"), V_BAD("checkpoint_key_unpinned")], keep=[S_OK, V_OK])
+                                (lambda: verifier("tampered", "full"), lambda: verifier("ok", "full"), FULL_AGE, [V_OK])],
+          other=[lambda: sealer("head_detached"), V_BAD("checkpoint_key_unpinned")], keep=[S_OK])
     state("checkpoint-invalid", DAY, [(V_BAD("checkpoint_invalid"), V_OK), (lambda: sealer("head_detached"), S_OK)],
           other=[V_BAD("tampered"), S_OK, V_OK], keep=[lambda: export("success", extra=ex_key("days_exported", 1))])
     state("checkpoint-key-unpinned", DAY, [(V_BAD("checkpoint_key_unpinned"), V_OK)], other=[V_BAD("checkpoint_invalid"), S_OK], keep=[S_OK])
@@ -173,6 +173,12 @@ try:
     state("store-unreachable", DAY, [(lambda: local_line("krateo-audit-verifier", "store_unreachable"), V_OK), (lambda: local_line("krateo-audit-sealer", "store_unreachable"), S_OK)],
           other=[V_BAD("tampered")], keep=[])
     absence("verifier-silent", SILENT, V_OK, other=[S_OK, lambda: export("success", extra=ex_key("days_exported", 1)), lambda: verifier("ok", "full")])
+    # unreadable is its own status: per mode, cleared by a newer clean line of the same mode; a tampered line or the sealer's lines do not fire it.
+    state("chain-unreadable", DAY, [(V_BAD("unreadable"), V_OK), (lambda: verifier("unreadable", "full"), lambda: verifier("ok", "full"), FULL_AGE, [V_OK])],
+          other=[V_BAD("tampered"), lambda: sealer("seal_not_unique")], keep=[S_OK])
+    # The sealer's own failed checks; a newer healthy sealer line puts it back; a race it lost (a warning) is not one.
+    state("sealer-error", DAY, [(lambda: sealer("seal_not_unique", "krateo.audit.seal"), S_OK), (lambda: sealer("seal_not_written", "krateo.audit.seal"), S_OK)],
+          other=[lambda: sealer("seal_race", "krateo.audit.seal"), lambda: sealer("seal_unguarded", "krateo.audit.seal"), V_BAD("seal_not_unique")], keep=[V_OK])
     # A clean FULL line keeps it quiet; a fast one, a full one with the chain not ok, and the sealer's do not.
     absence("verifier-full-pass-stale", FULL_AGE, lambda: verifier("ok", "full"), other=[V_OK, lambda: verifier("tampered", "full"), S_OK])
     FAILED = lambda: export("failed", "store_unreachable")  # noqa: E731
@@ -229,7 +235,7 @@ try:
                 reset()
                 plant(100, b, "another-service")
                 check(not fires(name), f"{name}: the same bad line from another service does not count")
-                for k in c["keep"]:
+                for k in c["keep"] + (list(pair[3]) if len(pair) > 3 else []):
                     reset()
                     plant(300, b)
                     plant(100, k())

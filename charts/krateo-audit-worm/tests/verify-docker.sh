@@ -31,6 +31,7 @@ for name, body in yaml.safe_load(open(f"{w}/cm.yaml"))["data"].items():
 PY
 docker run -d --name "$NAME" -e TZ="${SERVER_TZ:-UTC}" -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 -v "$W/scripts:/scripts:ro" "$IMAGE" >/dev/null
 CH() { docker exec -i "$NAME" clickhouse-client --user e2e --password e2e "$@"; }
+docker exec -u 0 "$NAME" sh -c 'mkdir -p /work && chmod 777 /work'   # the verifier leaves a failed query's error text here (CHERR)
 for _ in $(seq 1 60); do CH -q "SELECT 1" >/dev/null 2>&1 && break; sleep 1; done
 WANT_VERSION="${IMAGE##*:}"; WANT_VERSION="${WANT_VERSION%-alpine}"
 GOT_VERSION="$(CH -q "SELECT version()" 2>/dev/null | tr -d '\r')"
@@ -340,10 +341,17 @@ limrun() { # ENV...: the verifier as the limited user, output in $W/lim.out; pri
   echo "$? $(grep -c '"krateo.audit.status"' "$W/lim.out")"
 }
 mini
-expect "$(limrun -e VERIFY_MODE=full)" "1 0" "a failing query in the full run: the Job fails, no status line (so no ok)"
-expect "$(limrun -e VERIFY_MODE=fast -e VERIFY_FAST_WINDOW_HOURS=1000000)" "1 0" "a failing query in the fast run: the Job fails, no status line"
+last_status() { grep '"krateo.audit.status"' "$W/lim.out" | tail -1 | python3 -c 'import json,sys
+a=json.loads(sys.stdin.read())["attributes"]
+print(a["krateo.audit.status"], a.get("krateo.audit.verify.mode",""), a.get("krateo.audit.store.error",""))' 2>/dev/null; }
+expect "$(limrun -e VERIFY_MODE=full)" "1 1" "a failing query in the full run: the Job fails with ONE status line, and it is not ok"
+expect "$(last_status | cut -d' ' -f1-2)" "unreadable full" "...the line says unreadable, in the run's mode"
+case "$(last_status)" in *"code=158 name=TOO_MANY_ROWS"*) pass "...and names ClickHouse's error code and name, not the data" ;; *) fail "the unreadable line: '$(last_status)'" ;; esac
+expect "$(limrun -e VERIFY_MODE=fast -e VERIFY_FAST_WINDOW_HOURS=1000000)" "1 1" "a failing query in the fast run: the Job fails with one status line"
+expect "$(last_status | cut -d' ' -f1-2)" "unreadable fast" "...unreadable, in the fast mode"
 mini; drop_front
-expect "$(limrun -e VERIFY_EXPIRY_RETENTION_DAYS=30)" "1 0" "a failing query where the front is missing and an expiry is configured: no status line, so never expired"
+expect "$(limrun -e VERIFY_EXPIRY_RETENTION_DAYS=30)" "1 1" "a failing query where the front is missing and an expiry is configured: one line, never expired"
+case "$(last_status)" in unreadable*) pass "...and it is unreadable" ;; *) fail "front case: '$(last_status)'" ;; esac
 # an answer that is EMPTY (the query ran, said nothing): simulated by emptying the value the verifier reads at the start; need_num must stop the run, and without it the run reads ok
 mini
 if mutated empty verify.sh 's/^        OLDEST=\$(CHQ.*; need_num OLDEST "\$OLDEST"$/        OLDEST=""; need_num OLDEST "$OLDEST"/'; then
@@ -355,6 +363,37 @@ if mutated emptynonum verify.sh 's/^        OLDEST=\$(CHQ.*; need_num OLDEST "\$
   R=$(vrun); case "$R" in "0 ok "*) pass "MUTATION need_num a no-op: the empty answer reads ok (so the test above covers it)" ;; *) fail "MUTATION need_num a no-op: '$R'" ;; esac
   restore_script verify.sh
 fi
+
+echo "== a table that cannot be read, and a part that is gone =="
+# A damaged byte in the worm table's data: reading it fails with a checksum error. The verifier says unreadable (table, error code, no data), exit 1, never ok and never tampered.
+mini
+CH -q "OPTIMIZE TABLE krateo_audit_worm FINAL" >/dev/null 2>&1
+expect "$(vrun | cut -d' ' -f1-2)" "0 ok" "before the damage: ok"
+PARTDIR=$(CH -q "SELECT path FROM system.parts WHERE database = 'default' AND table = 'krateo_audit_worm' AND active LIMIT 1" | tr -d '\r')
+if [ -n "$PARTDIR" ]; then
+  docker exec -u 0 "$NAME" sh -c 'for f in "$1"*.bin; do [ "$(wc -c < "$f")" -gt 40 ] && printf "\377" | dd of="$f" bs=1 seek=30 conv=notrunc 2>/dev/null; done; true' sh "$PARTDIR"
+  CH -q "SYSTEM DROP MARK CACHE" >/dev/null; CH -q "SYSTEM DROP UNCOMPRESSED CACHE" >/dev/null
+  DOUT=$(docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 -e VERIFY_MODE=full "$NAME" sh /scripts/verify.sh 2>&1); DRC=$?
+  DLINE=$(echo "$DOUT" | grep '"krateo.audit.status"' | tail -1)
+  DSTATUS=$(echo "$DLINE" | python3 -c 'import json,sys
+t=sys.stdin.read().strip()
+a=json.loads(t)["attributes"] if t else {}
+print(a.get("krateo.audit.status","none"), a.get("krateo.audit.store.error",""))' 2>/dev/null)
+  echo "damaged-byte line: $DSTATUS"
+  expect "$DRC" "1" "a damaged byte in the worm table: the Job fails"
+  case "$DSTATUS" in "unreadable table=krateo_audit_worm code=40 "*) pass "...with the status unreadable, naming the table and ClickHouse's checksum error (40)" ;; *) fail "damaged byte: '$DSTATUS'" ;; esac
+  case "$DLINE" in *"Checksum"*|*"corrupted"*) fail "the unreadable line carries ClickHouse's error text" ;; *) pass "...and no error text, no data" ;; esac
+else
+  fail "could not find the worm table's part directory"
+fi
+
+# A whole part detached: the rows are missing, which is what a deletion looks like. It is tampered by the rule (the segment hash no longer matches); the README says it can be damage, not forgery.
+mini
+PART=$(CH -q "SELECT name FROM system.parts WHERE database = 'default' AND table = 'krateo_audit_worm' AND active ORDER BY name LIMIT 1" | tr -d '\r')
+CH -q "ALTER TABLE krateo_audit_worm DETACH PART '$PART'" && pass "a part of the worm table detached" || fail "could not detach a part"
+expect "$(vrun | cut -d' ' -f1-2)" "1 tampered" "rows missing because a part was detached: tampered (the seals no longer match the rows)"
+CH -q "ALTER TABLE krateo_audit_worm ATTACH PART '$PART'" && pass "the part attached again" || fail "could not attach the part"
+expect "$(vrun | cut -d' ' -f1-2)" "0 ok" "the part back: ok again"
 
 echo
 [ "$FAILS" -gt 0 ] && { echo "$FAILS check(s) failed"; exit 1; }
