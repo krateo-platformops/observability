@@ -21,7 +21,7 @@ type: application
 # 0.1.3: before it starts, the backup stage checks that every database and table of the set exists, and fails with the reason table_missing naming them (and nothing is
 # written); the README says which release creates each audit table, and the restore recipe names only the tables the backup holds.
 # 0.1.4: the CronJobs carry spec.timeZone (value timeZone, default Etc/UTC), so a schedule does not depend on the clock of the control plane.
-# 0.1.5: documentation only: how long a row can stay in the backups is N + retentionDays + one chain, calculated from the settings, and failed full backups lengthen it (README, docs/configuration.md); and three things a restore script must get right (reading metadata.json, the room check, reading the good case log).
+# 0.1.5: the stale alert counts only the release's own namespace (a customer platform's copy of the pod writes the same service name and set name, so its success kept this platform's stale alert green), and the failed alert gets a runbook query that shows the pod's namespace; the failed alert stays unlimited on purpose. Also documentation: how long a row can stay in the backups is N + retentionDays + one chain, calculated from the settings, and failed full backups lengthen it (README, docs/configuration.md); and three things a restore script must get right (reading metadata.json, the room check, reading the good case log).
 version: 0.1.5
 keywords:
   - backup
