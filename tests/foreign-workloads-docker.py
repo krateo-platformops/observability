@@ -59,7 +59,8 @@ ENTRY = {"namespace": "vcluster-.+", "name": ".+-x-.+-x-.+"}
 def helm(root, values, *extra, fail=False):
     """Alert specs of the render, or (when fail) the stderr of a render that must be refused."""
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
-        yaml.safe_dump({"defaultAlerts": values}, f)
+        # extended: sre-kubernetes-warning-burst is an extended-tier alert, and every render here ships it
+        yaml.safe_dump({"defaultAlerts": {"extended": True, **values}}, f)
     chart = root / da.CHART
     p = subprocess.run(["helm", "template", "x", str(chart), "-n", da.NS, "-f", f.name, *extra], capture_output=True, text=True)
     pathlib.Path(f.name).unlink()
@@ -91,7 +92,7 @@ def main():
     marked = sorted(n for n, a in base.items() if a.get("skipsForeignWorkloads"))
     da.check(marked == sorted(MARKED), f"values.yaml: exactly the seven alerts carry skipsForeignWorkloads ({marked})")
     da.check(values["foreignWorkloads"] == [], "values.yaml: foreignWorkloads defaults to []")
-    default = da.render(root)
+    default = helm(root, {})
     explicit = helm(root, {"foreignWorkloads": []})
     da.check(default == explicit, "an explicit [] renders every Alert as the default does")
     for n in MARKED:
