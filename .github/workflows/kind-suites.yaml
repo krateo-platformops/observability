@@ -275,6 +275,8 @@ jobs:
     # gains its suffix (SELECT on krateo_maintenance_windows; for slo_rollup also ALTER ADD COLUMN and ALTER ORDER BY on krateo_slo_daily and
     # DROP VIEW on its view). It adds no variable and rides the restart of the other named changes. Named FIRST: its snowplow_reader
     # suffix is the outermost, after portal-rollup's and ops-users' own.
+    # faa3b9d is 0.1.114, the release the demo runs before this one (clickstack 3.8.0, HyperDX 2.46.0): the only ClickHouse changes up to 0.1.117 are
+    # crash-reports and audit-sealer-setting (0.1.116), so ClickHouse restarts once and nothing else rolls; the run prints how long the restart took.
     # Every entry also reads mongod's WiredTiger cache from the server after the install and after the upgrade
     # (256 MiB, the default under the memory limit).
     strategy:
@@ -308,6 +310,9 @@ jobs:
           - old: dcf55ad9029529e920071153057e78fcbd8b09a8
             old-tag: "2.46.0"
             flags: "--expect-change published-passwords --expect-change audit-export-users --expect-change backup-user --expect-change analyst-slo-grants --expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change usage-ddl-grant --expect-change showback-migrate-grants --expect-change showback-alter-grant --expect-change crash-reports --expect-change audit-sealer-setting --expect-change audit-immutability --expect-change maintenance-windows"
+          - old: faa3b9d855405f2b58d6bd557a4d11630c944ba7
+            old-tag: "2.46.0"
+            flags: "--expect-change crash-reports --expect-change audit-sealer-setting"
     steps:
       - uses: actions/checkout@v7
         with:
