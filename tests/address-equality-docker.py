@@ -70,10 +70,10 @@ def entries40():
             e["subresource"] = "status"
         out.append(e)
     out[0]["group"] = ""
-    # verbs and a resource with characters that mean something in a pattern, one verb or several (the entries must behave as exact names)
-    out[37]["verbs"] = ["a.b", "x|y", "pa(r", "q\"uote", "back\\slash", "plus+", "[br]", "caret^", "dollar$"]
+    # verbs with a dot (the one character the schema allows that means something in a pattern), one verb or several (the entries must behave as exact names)
+    out[37]["verbs"] = ["a.b", "a-b", "x_y", "v1.2"]
     out[38]["verbs"] = ["only.one"]
-    out[39]["verbs"] = ["a|b"]
+    out[39]["verbs"] = ["a.b"]
     return out
 
 
@@ -436,6 +436,12 @@ def main():
     check(len(new_40) <= SIZE_CAP, f"new chart, 40 entries: {len(new_40)} bytes, at most {SIZE_CAP}")
     if old_40:
         check(len(new_40) < len(old_40), f"new chart is smaller than the old one with 40 entries ({len(new_40)} < {len(old_40)})")
+    # a verb with a pattern character other than the dot is refused at render (the schema)
+    for bad in ("x|y", "a(b", "a*", 'q"t', "a\\b", "a b"):
+        p = subprocess.run(["helm", "template", "eq", str(new_root / CHART), "-n", "krateo-system", "--set-json",
+                            "opentelemetry-collector.config.addressMinimisation.audit.exactAddress.resources=" + json.dumps([{"resource": "widgets", "verbs": [bad]}])],
+                           capture_output=True, text=True)
+        check(p.returncode != 0, f"a verb {bad!r} is refused at render")
     # the guard
     big = [{"group": f"g{i}.invalid", "resource": f"r{i}", "verbs": ["get", "list", "watch"], "namespace": f"n{i}", "subresource": "status"} for i in range(4000)]
     try:
