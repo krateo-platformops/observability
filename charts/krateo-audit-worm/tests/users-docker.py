@@ -64,10 +64,11 @@ with tempfile.TemporaryDirectory() as tmp:
           "--set", "checkpoint.signer.transit.auth.sealRole=seal", "--set", "checkpoint.signer.transit.auth.verifyRole=verify", "--set", "checkpoint.signer.transit.auth.audience=audit-worm"]
     for label, extra in (("checkpoints off", []), ("checkpoints on", ON)):
         one = sh("helm", "template", "t", str(CHART), "--set", "clickhouse.credentialsSecret.name=mine", *extra).stdout
-        pods = [d["spec"]["jobTemplate"]["spec"]["template"]["spec"] for d in yaml.safe_load_all(one) if d and d["kind"] == "CronJob"]
+        jobs = [d for d in yaml.safe_load_all(one) if d and d["kind"] == "CronJob"]
+        pods = [d["spec"]["jobTemplate"]["spec"]["template"]["spec"] for d in jobs]   # seal, verify and (0.2.2) verify-full: three CronJobs, each reads the Secret
         db_secrets = {e["valueFrom"]["secretKeyRef"]["name"] for pod in pods for c in pod.get("initContainers", []) + pod["containers"] for e in c.get("env", [])
                       if e["name"] in ("CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD") and "valueFrom" in e}
-        check(len(pods) == 2 and db_secrets == {"mine"} and "clickhouse-audit-" not in one, f"a named clickhouse.credentialsSecret overrides both jobs, every database step ({label})", db_secrets)
+        check(sorted(d["metadata"]["name"].rsplit("-", 1)[-1] for d in jobs if not d["metadata"]["name"].endswith("-verify-full")) == ["seal", "verify"] and len(pods) == 3 and any(d["metadata"]["name"].endswith("-verify-full") for d in jobs) and db_secrets == {"mine"} and "clickhouse-audit-" not in one, f"a named clickhouse.credentialsSecret overrides both jobs, every database step ({label})", db_secrets)
     users = {"audit_sealer": "sealer", "audit_verifier": "verifier"}
     (tmp / "users.yaml").write_text(yaml.safe_dump({
         "profiles": {p: PROFILES[p] for p in {USERS[u]["profile"] for u in users} if p in PROFILES},

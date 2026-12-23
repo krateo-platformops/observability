@@ -76,7 +76,8 @@ CH -q "CREATE TABLE good_seal AS krateo_audit_seal"; CH -q "INSERT INTO good_sea
 # A section that swaps a table or a view for something else must put the original back. Every such section ends with `original_back`, and the test STOPS if it is not:
 # what comes after would otherwise be built on a stub (a view that mirrors nothing made every later chain empty and every row check vacuous).
 MVDEF0=$(CH -q "SHOW CREATE TABLE krateo_audit_worm_mv FORMAT TSVRaw")
-case "$MVDEF0" in *"FROM krateo_audit"*) ;; *) echo "FAIL  could not read the real mirroring view's definition"; exit 1 ;; esac
+# the server writes the source table qualified (FROM default.krateo_audit), so match the table name after FROM, not the bare text
+case "$MVDEF0" in *"FROM "*"krateo_audit"*) ;; *) echo "FAIL  could not read the real mirroring view's definition; SHOW CREATE answered: $MVDEF0"; exit 1 ;; esac
 original_back() { # SECTION
   local mv eng cnt
   mv=$(CH -q "SHOW CREATE TABLE krateo_audit_worm_mv FORMAT TSVRaw" 2>&1)
