@@ -838,6 +838,13 @@
           },
           "description": "Extra labels on the Alert resource, e.g. observability.krateo.io/analysis: human."
         },
+        "metadataAnnotations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Extra annotations on the Alert resource. On an extraAlerts entry they are the only annotations it gets; on a shipped alert they win over the chart's own observability.krateo.io/about-composition."
+        },
         "source": {
           "type": "string",
           "enum": [

@@ -142,6 +142,21 @@ def main():
     check(set(nosev) == {a["name"] for a in custom} and all("severity" not in d["spec"] for d in nosev.values()),
           "an alerts entry without severity renders no severity field")
 
+    print("\n== 7. about-composition annotation (0.1.119)")
+    key = "observability.krateo.io/about-composition"
+    check(all(d["metadata"].get("annotations") == {key: "false"} for d in every.values()),
+          f"every shipped alert ({len(every)}) carries exactly {key}: \"false\"")
+    got = alerts(root, *js("extraAlerts", [extra("x-plain"), extra("x-own", metadataAnnotations={"a/b": "c"}),
+                                           extra("x-about", metadataAnnotations={key: "true"})]))
+    check("annotations" not in got["x-plain"]["metadata"], "an extraAlerts entry gets no chart annotation")
+    check(got["x-own"]["metadata"]["annotations"] == {"a/b": "c"}, "an extraAlerts entry keeps its own annotations only")
+    check(got["x-about"]["metadata"]["annotations"] == {key: "true"}, "an extraAlerts entry may set the annotation itself")
+    own = [{**a, "metadataAnnotations": {key: "true", "x/y": "z"}} for a in da["alerts"][:1]]
+    check(alerts(root, *js("alerts", own))[own[0]["name"]]["metadata"]["annotations"] == {key: "true", "x/y": "z"},
+          "a shipped entry's own metadataAnnotations win over the chart's")
+    check(all(got[n]["metadata"]["annotations"] == {key: "false"} for n in base), "adding extras leaves every shipped alert's annotation as it was")
+    check(helm(root, *js("extraAlerts", [extra("x-badann", metadataAnnotations={"a": 1})])).returncode != 0, "a non-string annotation value is refused by the schema")
+
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0
 

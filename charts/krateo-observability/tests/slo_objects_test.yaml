@@ -66,6 +66,8 @@ tests:
               app.kubernetes.io/managed-by: Helm
               krateo.io/defaults-set: krateo-observability
               app.kubernetes.io/part-of: krateo-observability
+            annotations:
+              observability.krateo.io/about-composition: "false"
       - equal:
           path: spec
           value:
