@@ -37,6 +37,7 @@ import yaml
 CHART = "charts/otel-collector-export"
 FIXTURE = "charts/otel-collector-export/ci/default-values.yaml"
 BASELINE_REF = "3803214"  # origin/main before externalSecrets: chart 0.1.2
+BASELINE_NO_SIGNALS = "8426a73"  # origin/main before scope.include[].signals: chart 0.1.6
 BASELINE_FIELDS = "0981306"  # origin/main before scope.include and fields: chart 0.1.3
 failures = []
 
@@ -627,6 +628,23 @@ def main():
             ctl = subprocess.run(["helm", "template", "x", str(tmp / CHART), "-n", "krateo-system", "-f", str(root / FIXTURE)], capture_output=True, text=True)
             lst = render(root, {**fixture, "fields": {"logs": {"body": True}}})
             check(norm6(ctl.stdout, "0.1.3") != norm6(lst.stdout, "0.1.5"), "CONTROL: the identity comparison fails once a kind is listed")
+
+    print("== 6b. an older chart REFUSES scope.include[].signals (it must not ignore it and export more than intended)")
+    with tempfile.TemporaryDirectory() as tmp6b:
+        arch = subprocess.run(f"git -C {root} archive {BASELINE_NO_SIGNALS} charts/otel-collector-export | tar -x -C {tmp6b}", shell=True, capture_output=True, text=True)
+        if arch.returncode != 0:
+            check(False, f"the chart at {BASELINE_NO_SIGNALS} is available (git history needed: fetch-depth 0): {arch.stderr.strip()[-200:]}")
+        else:
+            vals6b = {"destinations": [dest()], "scope": {"include": [{"attribute": "service.name", "matches": "a", "signals": ["metrics"]}]}}
+            ctl6b = {"destinations": [dest()], "scope": {"include": [{"attribute": "service.name", "matches": "a"}]}}
+            outs = []
+            for v in (ctl6b, vals6b):
+                with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+                    yaml.safe_dump(v, f)
+                outs.append(subprocess.run(["helm", "template", "x", str(pathlib.Path(tmp6b) / CHART), "-n", "krateo-system", "-f", f.name], capture_output=True, text=True))
+            check(outs[0].returncode == 0, f"CONTROL: the chart at {BASELINE_NO_SIGNALS} renders scope.include without signals")
+            check(outs[1].returncode != 0 and "signals" in outs[1].stderr and "not allowed" in outs[1].stderr,
+                  f"the chart at {BASELINE_NO_SIGNALS} refuses scope.include[].signals with the schema's own message" + ("" if outs[1].returncode != 0 else " (IT RENDERED)"))
 
     print("== 7. separateUnverifiedFilter")
     off7 = relay(docs_of(render(root, {"destinations": [dest(signals=["logs", "metrics", "traces", "audit"])]})))

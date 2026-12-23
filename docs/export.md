@@ -319,6 +319,9 @@ The other collector charts wrap the upstream `opentelemetry-collector` chart. Th
 take a computed `extraEnvs`. So it renders its own Deployment, Service, ServiceAccount, ConfigMap and NetworkPolicy,
 with the same image, port conventions and labels as its siblings.
 
+## Load it was tested at
+Tested for 50 minutes at about 120 log lines, 350 data points and 6 traces a second, with the three sender charts and a ClickHouse on kind: that is the load of about one node, not of a whole platform. Export collector memory: 56 MiB with a scope that lets nothing through, at most 123 MiB while queueing to a destination that does not exist. CPU was not measured.
+
 ## Tested by
 
 - `tests/collector-export-render.py` (`helm template` only): every render-guard case with a control, the config shape,
