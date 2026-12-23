@@ -69,6 +69,10 @@ def entries40():
             e["subresource"] = "status"
         out.append(e)
     out[0]["group"] = ""
+    # verbs and a resource with characters that mean something in a pattern, one verb or several (the entries must behave as exact names)
+    out[37]["verbs"] = ["a.b", "x|y", "pa(r", "q\"uote", "back\\slash", "plus+", "[br]", "caret^", "dollar$"]
+    out[38]["verbs"] = ["only.one"]
+    out[39]["verbs"] = ["a|b"]
     return out
 
 
@@ -102,11 +106,17 @@ def stats(relay_text):
     return res
 
 
+FORGED = ["@", "@@", "@@@", "#", "##", "@@1.2.3.4", "@@8.8.8.8", "@@2001:db8::/48", "@@203.0.113.0/24", "@@10.1.2.3", "@@fd00::1", "@@::/48", "@@0.0.0.0/0",
+          "1.2.3.4@@", "##1.2.3.4", "@#1.2.3.4", "[@@1.2.3.4]", "[@@2001:db8::1]", "[@2001:db8::1]:443", "@@[2001:db8::1]", "@@1.2.3.4:80", "@@8.8.8.0/24",
+          "@@2001:db8::1", "@@2a00:1450:4001::1", "@@::1", "@@127.0.0.1", "@@999.1.1.1", "@@::ffff:8.8.8.8"]
+
+
 def inputs(rng):
     base = list(A.FIXED) + A.random_inputs(rng)
-    out = list(base)
+    out = list(base) + FORGED
     for t in base[:400]:
-        out += [f"[{t}]:{rng.randint(1, 65535)}", f"[{t}]", t.upper(), f"{t}%eth0", f" {t} ", f"@@{t}", f"{t}@", f"{t}:", t[:-1], "::ffff:" + t]
+        out += [f"[{t}]:{rng.randint(1, 65535)}", f"[{t}]", t.upper(), f"{t}%eth0", f" {t} ", f"@@{t}", f"{t}@", f"{t}:", t[:-1], "::ffff:" + t,
+                f"@{t}", f"#{t}", f"[@@{t}]", f"[@{t}", f"@@{t}/24", f"@@[{t}]:443"]
     return out
 
 
@@ -152,7 +162,7 @@ def log_inputs(rng, pool):
     return [log_req(recs[i:i + 800]) for i in range(0, len(recs), 800)]
 
 
-ACTIONS = A.LISTED + ["authn.login.basic.extra", "idp", "kube.request", "gateway.mcp", "x.y"]
+ACTIONS = A.LISTED + ["authn.login.basic.extra", "idp", "kube.request", "gateway.mcp", "x.y"] + [a.replace(".", "x") for a in A.LISTED] + [a + "x" for a in A.LISTED] + [a[:-1] for a in A.LISTED]
 AOR = "krateo.audit.object_ref."
 
 
@@ -175,7 +185,8 @@ def audit_inputs(rng, pool):
     # the resource entries: every entry, with every verb, near misses on each field
     n = 0
     for e in ents:
-        for verb in ["create", "delete", "get", "update", "patch", "list", "Create", "creat", "deletex", ""]:
+        near = [v + "x" for v in e["verbs"]] + [v[:-1] for v in e["verbs"]] + [v.replace(".", "z").replace("|", "z") for v in e["verbs"]]
+        for verb in ["create", "delete", "get", "update", "patch", "list", "Create", "creat", "deletex", ""] + e["verbs"] + near:
             for variant in range(6):
                 a = {"krateo.request.client_address": sv("203.0.113.9"), "krateo.request.source_ips": lst(["203.0.113.9", "198.51.100.5"]),
                      "krateo.action": sv("kube.request"), "krateo.audit.verb": sv(verb), AOR + "resource": sv(e["resource"] + ("x" if variant == 1 else ""))}
@@ -310,6 +321,89 @@ def cfg_for(relay_text, key, with_all=False):
             "exporters": {"file": {"path": "/out/o.jsonl", "flush_interval": "1s"}}, "service": {"pipelines": pipes}}
 
 
+PLACEHOLDERS = ("::/0", "0.0.0.0/0")
+
+
+def xff_records(addrs):
+    """For each address and each of the 8 positions: a list with the address at that position and a harmless one elsewhere."""
+    recs = []
+    for ai, t in enumerate(addrs):
+        for i in range(8):
+            entries = ["203.0.113.5"] * 8
+            entries[i] = t
+            recs.append(log_rec(f"m:{ai}:{i}", {"source_xff": sv(",".join(entries))}))
+    return [log_req(recs[i:i + 800]) for i in range(0, len(recs), 800)]
+
+
+def xff_out(rows):
+    out = {}
+    for line in rows:
+        for rl in json.loads(line).get("resourceLogs", []):
+            for sl in rl.get("scopeLogs", []):
+                for lr in sl.get("logRecords", []):
+                    a = {x["key"]: x["value"] for x in lr.get("attributes", [])}
+                    if "source_xff" in a:
+                        out[a["t"]["stringValue"]] = a["source_xff"].get("stringValue", "")
+    return out
+
+
+def mutation_test(new_text, old_text, image, old_image, addrs, p4, p6):
+    """The closed side, for real: take the statements of one address entry out, one at a time (and the statement that turns "@" into "#"),
+    and run the same input. Whatever is left must never let an original address out: every entry of the output is the old chart's answer,
+    a placeholder, or a network at the configured length. Eight entries of the list are eight copies of the statements, so eight mutations
+    run together."""
+    relay = yaml.safe_load(new_text)
+    base = relay["processors"]["transform/address-minimise-log"]
+    gi = next(i for i, g in enumerate(base["log_statements"]) if g["conditions"] == ['attributes["source_xff"] != nil'])
+    stmts = base["log_statements"][gi]["statements"]
+    spans = []
+    for i in range(8):
+        st = next(k for k, x in enumerate(stmts) if x.startswith(f'set(cache["x{i}t"]'))
+        en = next(k for k, x in enumerate(stmts) if x.startswith(f'replace_pattern(cache["x{i}o"]'))
+        spans.append((st, en))
+    length = spans[0][1] - spans[0][0] + 1
+    kinds = list(range(2, length - 1))  # not the two statements that set the placeholder, not the last one (it only removes the marker)
+    reqs = xff_records(addrs)
+    old_rows, _, _, _ = run(old_image, cfg_for(old_text, "log"), reqs, "logs")
+    old = xff_out(old_rows)
+    check(len(old) == len(addrs) * 8, f"mutation test: the old chart answered {len(old)} of {len(addrs) * 8} lists")
+    netre = re.compile(rf"^(?:[0-9.]+/{p4}|[0-9a-f:]*::/{p6})$")
+    leaks, changed = [], 0
+    names = {}
+    for r in range((len(kinds) + 7) // 8):
+        cfg = cfg_for(new_text, "log")
+        g = cfg["processors"]["transform/address-minimise-log"]["log_statements"][gi]["statements"]
+        drop = {}
+        for i in range(8):
+            k = r * 8 + i
+            if k < len(kinds):
+                drop[spans[i][0] + kinds[k]] = (i, kinds[k])
+        for idx in sorted(drop, reverse=True):
+            names[drop[idx]] = g[idx][:90]
+            del g[idx]
+        rows, _, _, _ = run(image, cfg, reqs, "logs")
+        new = xff_out(rows)
+        for ai, t in enumerate(addrs):
+            for i in range(8):
+                o = old.get(f"m:{ai}:{i}", "").split(",")
+                n = new.get(f"m:{ai}:{i}", "").split(",")
+                if len(o) != 8 or len(n) != 8:
+                    leaks.append((names.get((i, kinds[r * 8 + i]) if r * 8 + i < len(kinds) else None), t, "no answer"))
+                    continue
+                mutated = r * 8 + i < len(kinds)
+                if n[i] != o[i]:
+                    changed += mutated
+                    if not (n[i] in PLACEHOLDERS or netre.match(n[i])):
+                        leaks.append((names.get((i, kinds[r * 8 + i])) if mutated else "(control)", t, n[i]))
+                elif not mutated:
+                    pass
+        print(f"  mutation round {r + 1}: {len(drop)} statements out", flush=True)
+    check(not leaks, f"mutation test: {len(kinds)} statements taken out one at a time, {len(addrs)} addresses each: {len(leaks)} outputs that are not a placeholder, a network or the old answer")
+    for l in leaks[:8]:
+        print(f"    LEAK statement [{l[0]}] input {l[1]!r} output {l[2]!r}", flush=True)
+    check(changed > 0, f"mutation test: the mutations do change outputs ({changed} entries differ), so the test is not looking at nothing")
+
+
 def main():
     argv = [a for a in sys.argv[1:]]
     old_root = None
@@ -371,6 +465,11 @@ def main():
         check(len(o) > 1000 and len(o) == len(n) and not diff, f"{key}: {len(o)} rows old, {len(n)} rows new, {len(diff)} differences")
         for i in diff[:5]:
             print(f"    DIFF {i}\n      old {o.get(i)}\n      new {n.get(i)}", flush=True)
+    # the closed side: statements taken out one at a time
+    rng2 = random.Random(seed + 3)
+    addrs = list(A.FIXED) + FORGED + [x for x in rng2.sample(pool, 120)]
+    if old_default is not None:
+        mutation_test(new_default, old_default, image, old_image, addrs, 24, 48)  # the chart's defaults: /24 and /48
     # tenant shipper: its statements are the log processor's
     for label, root in (("new", new_root), ("old", old_root)):
         if root is None:

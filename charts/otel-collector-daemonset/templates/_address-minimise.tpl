@@ -106,11 +106,13 @@ The result is left in cache["<k>o"]; a JSON list of statements.
 {{- $s = append $s (print "replace_pattern(" $T ", \"%[^%]*$\", \"\") where " $has) }}
 {{- $s = append $s (printf "set(%s, ToLowerCase(%s)) where %s" $T $T $has) }}
 {{- $s = append $s (printf "replace_pattern(%s, \"^::ffff:([0-9.]+)$\", \"$$1\") where %s" $T $has) }}
-{{- /* internal: whole */}}
+{{- /* internal: whole. The result is set from the checked value itself (never through the marker), and only then is the working value marked, so
+       that no shape can touch it; a forged "@@" in the input cannot make an address pass as internal. */}}
 {{- if .internal }}
   {{- $list := toJson .internal }}
-  {{- $s = append $s (printf "set(%s, Concat([\"@@\", %s], \"\")) where %s and IsMatch(%s, \"%s\") and IsInCIDR(%s, %s)" $T $T $has $T $v4 $T $list) }}
-  {{- $s = append $s (printf "set(%s, Concat([\"@@\", %s], \"\")) where %s and IsMatch(%s, \"^[0-9a-f]*:[0-9a-f:]*$\") and Len(%s) <= 39 and IsInCIDR(%s, %s)" $T $T $has $T $T $T $list) }}
+  {{- $s = append $s (printf "set(%s, %s) where %s and IsMatch(%s, \"%s\") and IsInCIDR(%s, %s)" $O $T $has $T $v4 $T $list) }}
+  {{- $s = append $s (printf "set(%s, %s) where %s and IsMatch(%s, \"^[0-9a-f]*:[0-9a-f:]*$\") and Len(%s) <= 39 and IsInCIDR(%s, %s)" $O $T $has $T $T $T $list) }}
+  {{- $s = append $s (printf "set(%s, Concat([\"@@\", %s], \"\")) where %s and %s == %s" $T $T $has $O $T) }}
 {{- end }}
 {{- /* public IPv4: its network, in one statement (the strict octets, the kept ones captured) */}}
 {{- $o := "(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" }}
@@ -130,7 +132,8 @@ The result is left in cache["<k>o"]; a JSON list of statements.
   {{- $s = append $s (printf "replace_pattern(%s, \"^%s$\", \"%s\") where %s" $T $cs.re $to $has) }}
 {{- end }}
 {{- /* the result: only a value that a shape marked */}}
-{{- $s = append $s (printf "set(%s, %s) where %s and IsMatch(%s, \"^@@\")" $O $T $has $T) }}
+{{- /* the result of a shape: the marker AND the form of a network at the configured length (an address that is not whole), nothing else */}}
+{{- $s = append $s (printf "set(%s, %s) where %s and IsMatch(%s, \"^@@(?:[0-9.]+/%d|[0-9a-f:]*::/%d)$\")" $O $T $has $T $p4 $p6) }}
 {{- $s = append $s (printf "replace_pattern(%s, \"^@@\", \"\") where %s != nil" $O $O) }}
 {{- toJson $s }}
 {{- end }}
