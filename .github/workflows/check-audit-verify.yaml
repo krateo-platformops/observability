@@ -111,6 +111,11 @@ jobs:
       - name: Run the verifier through each kind of damage
         if: ${{ !cancelled() }}
         run: charts/krateo-audit-worm/tests/verify-docker.sh
+      - name: Run the verifier through each kind of damage, on the client version the chart's Jobs run (24.8)
+        if: ${{ !cancelled() }}
+        run: charts/krateo-audit-worm/tests/verify-docker.sh
+        env:
+          IMAGE: clickhouse/clickhouse-server:24.8.14.39-alpine
       # The first window starts at '1970-01-01 00:00:00' in the server's own time zone.
       - name: Again on a server that isn't on UTC
         if: ${{ !cancelled() }}
@@ -135,19 +140,75 @@ jobs:
       - name: Run every Alert's condition against real log lines
         if: ${{ !cancelled() }}
         run: python3 charts/krateo-audit-worm/tests/alerts-docker.py
-      # Signed checkpoints through the pod's real steps, each in its own image (read-only root, uid 65534), against a real OpenBao dev
-      # server with a Transit engine: a signature made by the key service verifies offline with openssl; a consistent rewrite of rows and
-      # seals is caught; every checkpoint status; the key service down, unconfigured or refusing never blocks a seal and the owed
-      # checkpoints are back-filled as late; the anchor on an existing chain; the verifier with the key service stopped.
-      - name: Run the signed checkpoints through the pod's steps
-        if: ${{ !cancelled() }}
-        run: python3 charts/krateo-audit-worm/tests/checkpoints-docker.py
-      # The first window starts at the epoch in the server's own time zone, which is in the signed message.
-      - name: Again on a server that isn't on UTC
-        if: ${{ !cancelled() }}
-        run: python3 charts/krateo-audit-worm/tests/checkpoints-docker.py
+  # Two sealers at once: each starts from the same seal number, and the server must let exactly one insert stand (the version the platform runs, then the chart's client version).
+  # The suites read SELECT version() and fail if it is not the image's tag. One job a server, beside `verify`: in one row with it they passed its time limit.
+  seal-race:
+    name: seal race (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: "ClickHouse the platform runs", image: "", tz: ""}
+          - {name: "server not on UTC", image: "", tz: "Europe/Rome"}
+          - {name: "client version 24.8", image: "clickhouse/clickhouse-server:24.8.14.39-alpine", tz: ""}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML and jsonschema
+        run: pip install --quiet pyyaml jsonschema
+      - name: Two sealers at once
+        run: |
+          if [ -n "$M_IMAGE" ]; then export IMAGE="$M_IMAGE"; fi
+          if [ -n "$M_TZ" ]; then export SERVER_TZ="$M_TZ"; fi
+          charts/krateo-audit-worm/tests/seal-race-docker.sh
         env:
-          SERVER_TZ: Europe/Rome
+          M_IMAGE: ${{ matrix.image }}
+          M_TZ: ${{ matrix.tz }}
+
+  # Signed checkpoints through the pod's real steps, each in its own image (read-only root, uid 65534), against a real OpenBao dev
+  # server with a Transit engine: a signature made by the key service verifies offline with openssl; a consistent rewrite of rows and
+  # seals is caught; every checkpoint status; the key service down, unconfigured or refusing never blocks a seal and the owed
+  # checkpoints are back-filled as late; the anchor on an existing chain; the verifier with the key service stopped.
+  # The second job: the first window starts at the epoch in the server's own time zone, which is in the signed message.
+  checkpoints:
+    name: signed checkpoints (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: "UTC", tz: ""}
+          - {name: "server not on UTC", tz: "Europe/Rome"}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML and jsonschema
+        run: pip install --quiet pyyaml jsonschema
+      - name: Run the signed checkpoints through the pod's steps
+        run: |
+          if [ -n "$M_TZ" ]; then export SERVER_TZ="$M_TZ"; fi
+          python3 charts/krateo-audit-worm/tests/checkpoints-docker.py
+        env:
+          M_TZ: ${{ matrix.tz }}
 
   # The export, end to end: the chart's own two containers against a real ClickHouse and a real S3 server (MinIO), one scenario a job.
   # Every retention is ONE day on a throwaway store; no real bucket is ever touched. The mutant jobs run a scenario twice, with the script

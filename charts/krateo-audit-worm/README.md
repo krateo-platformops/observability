@@ -359,6 +359,20 @@ the Job. Because the new chain never links to the canonical genesis, the
 verifier reports `tampered` (`1:linkage`) on every run from then on: the lost
 history can never verify green again.
 
+## The time zone of the schedules
+
+Every CronJob (seal, verify, export, export verify) carries `spec.timeZone`, set from the one value `timeZone` (an IANA name, default `Etc/UTC`, never empty; Kubernetes 1.27 or later). Without it the clock of the control plane decides when `"0 2 * * *"` is. The export's days are UTC days, so a different zone moves only when the run starts, not which day it writes.
+
+## Two sealers at once
+
+A seal's number is read, then incremented, then written. Releases up to 0.2.0 wrote it with no guard, so a second sealer in the same second (a Job started by hand from the CronJob, or a second release on the same tables) wrote a second seal with the same number, and the chain could never recompute again: `verify` says `tampered`, with no tampering, until the extra seal is dealt with. The CronJob's `concurrencyPolicy: Forbid` only stops the CronJob's own runs. **On an earlier release, do not start a seal by hand.**
+
+From 0.2.1 the server decides. The seal table carries `non_replicated_deduplication_window`, and each seal is inserted with the token `seal-<number>-<hash of the previous seal>`: two sealers racing for one number have the same predecessor and so the same token, and the second insert is dropped; a number that comes up again after a restore has another predecessor and is never taken for a repeat. The sealer then reads the number back: a seal that is its own is sealed; one that is another's is a `seal_race` (WARN, exit 0): this run writes, signs and anchors nothing, and the other run's seal stands. A number that is not in the table after the insert is `seal_not_written`, and one that is there twice is `seal_not_unique` (both ERROR, the Job fails).
+
+A table made by an earlier release gets the setting from the first run, which needs the right `ALTER MODIFY SETTING` on the seal table. Without the right the run does **not** stop sealing: it seals as before and says `seal_unguarded` (WARN) once per run, which means nothing guards against two sealers at the same time (so do not start a seal by hand), and a number that does come out twice is still reported at once by the read-back, as `seal_not_unique`. When the right is given, the next run sets the setting and the warning goes away. A fresh installation has the setting from the start.
+
+**Repairing a chain that broke this way** (only a person with write access to the seal table can; suspend the schedules first). Find the numbers that appear twice: `SELECT seal_seq, count() FROM <seal table> GROUP BY seal_seq HAVING count() > 1`. Each of the two rows was written with its own `krateo.audit.seal` line in the telemetry (`seal_seq`, `seal_hash`), so both are witnessed. Keep one row per number and delete the other: the next seal's window starts at the kept row's `window_end`, so the rows of the deleted window are covered by it. Seals written after the doubled number chain to one of the two rows and may have to go as well; do not delete anything you cannot match to a witness line. Then run `verify`. What stays provable: every row still hashes to its `row_hash`; every seal before the doubled number still recomputes; if the signed head is on, every copy up to the last signed seal still verifies. What does not: a deleted seal row looks the same whether it was a duplicate or an attempt to hide one, so the deletion and its reason belong in your records, next to the two witness lines.
+
 ## What it can't see
 
 Deleting the newest seal **and** every row in its window leaves a shorter chain that is still
