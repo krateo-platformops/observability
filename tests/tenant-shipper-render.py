@@ -223,8 +223,8 @@ def without_pushed_identity(text, undo=True):
 # collector when it is on; the tenant shipper reads its own Secret and carries none). The other 0.1.57 change (credentials in URLs masked by the `transform`
 # statements) is undone in the new render by without_url_masking below, and the config checksums that follow from it are dropped with it.
 # (the render is compared as sorted YAML, so a template's empty `annotations: {}` becomes `annotations:` plus the one line)
-FP_ADD = ["      annotations:", "        checksum/clickhouse-credentials: unset"]
-FP_DEL = ["      annotations: {}"]
+FP_ADD = []  # 0.1.57's checksum/clickhouse-credentials annotation is in the base now
+FP_DEL = []
 INTENDED_ADDED = {"default values": FP_ADD, "auditCollector on": FP_ADD * 2, "child mode": FP_ADD}
 INTENDED_REMOVED = {"default values": FP_DEL, "auditCollector on": FP_DEL * 2, "child mode": FP_DEL}
 
@@ -232,13 +232,13 @@ INTENDED_REMOVED = {"default values": FP_DEL, "auditCollector on": FP_DEL * 2, "
 def without_url_masking(text):
     """The render as objects, minus the statements of 0.1.57 that mask credentials in URLs (they write <REDACTED>; the gateway's server-span statements of 0.1.58 too), the controller's scrape job (0.1.58) and the config
     checksums that follow from them. Nothing else is touched, so any other difference still shows."""
-    from export_senders_lib import undo_url_masking
+    from export_senders_lib import undo_url_masking, undo_collector_statistics
     out = []
     for d in yaml.safe_load_all(text):
         if not d:
             continue
         if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
-            d["data"]["relay"] = undo_url_masking(yaml.safe_load(d["data"]["relay"]))
+            d["data"]["relay"] = undo_collector_statistics(undo_url_masking(yaml.safe_load(d["data"]["relay"])))
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)
@@ -270,7 +270,8 @@ def test_identity(root, new, tmp):
             bl = yaml.safe_dump_all(without_pushed_identity(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()
         if rendered and ("<REDACTED>" not in a.stdout and "<REDACTED>" in b.stdout or "agentgateway-controller" not in a.stdout and "agentgateway-controller" in b.stdout
                          or "raw_peer_address" not in a.stdout and "raw_peer_address" in b.stdout
-                         or "transform/address-minimise" not in a.stdout and "transform/address-minimise" in b.stdout):
+                         or "transform/address-minimise" not in a.stdout and "transform/address-minimise" in b.stdout
+                         or "otlp/self" not in a.stdout and "otlp/self" in b.stdout):
             # This revision's intended change (0.1.57), undone on the new side only: the base lacks it. Any other difference still shows.
             al = yaml.safe_dump_all(without_url_masking(a.stdout.replace(str(base.path), "X")), sort_keys=True).splitlines()
             bl = yaml.safe_dump_all(without_url_masking(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()

@@ -13,6 +13,10 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/alert-provider-stalled-docker.py"
+      - "tests/alert-refused-docker.py"
+      - "tests/audit-export-failing-docker.py"
+      - "tests/log-lookback-cost-docker.py"
+      - "tests/widget-request-loop-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
       - ".github/workflows/check-alert-provider-stalled.yaml"
@@ -21,6 +25,10 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/alert-provider-stalled-docker.py"
+      - "tests/alert-refused-docker.py"
+      - "tests/audit-export-failing-docker.py"
+      - "tests/log-lookback-cost-docker.py"
+      - "tests/widget-request-loop-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
   workflow_dispatch:
@@ -59,3 +67,21 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Render the Alert and replay alert-provider's logs through its where
         run: python3 tests/alert-provider-stalled-docker.py .
+      # sre-alert-refused reads the line alert-provider writes when it refuses an Alert; the format string is read from alert-provider's
+      # own source at a pinned commit (the step needs the network), and the look-back gate is run in ClickHouse.
+      - name: sre-alert-refused over alert-provider's own refusal line
+        if: ${{ !cancelled() }}
+        run: python3 tests/alert-refused-docker.py .
+      # sre-audit-export-failing compares, per service, the newest failure line with the newest recovery line; the where is run whole in ClickHouse.
+      - name: sre-audit-export-failing over the two lines a program writes
+        if: ${{ !cancelled() }}
+        run: python3 tests/audit-export-failing-docker.py .
+      # The look-back log alerts read a day of otel_logs every 15 minutes: with the text index (hasAllTokens in front of the JSON
+      # condition) they must read less than 5 percent of the bytes, and give the same answer. The table is the real DDL, 2 million rows here.
+      - name: The look-back log alerts' cost with and without the text index
+        if: ${{ !cancelled() }}
+        run: python3 tests/log-lookback-cost-docker.py . --rows 2000000
+      # sre-widget-request-loop counts the span the portal writes when it stops a widget's request loop, and its runbook query groups them.
+      - name: sre-widget-request-loop over otel_traces
+        if: ${{ !cancelled() }}
+        run: python3 tests/widget-request-loop-docker.py .

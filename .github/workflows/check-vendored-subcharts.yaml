@@ -62,8 +62,10 @@ jobs:
       - name: The vendored archives match the manifest, Chart.yaml and Chart.lock
         run: python3 hack/check-vendored-subcharts.py .
       - name: Negative controls (a tampered byte, a missing file, an extra file, a version mismatch)
+        if: ${{ !cancelled() }}
         run: python3 hack/check-vendored-subcharts.py --self-test
       - name: Every vendored archive is tracked by git (an ignored one would pass here and be missing in CI)
+        if: ${{ !cancelled() }}
         run: |
           tracked="$(git ls-files 'charts/*/charts/*.tgz' 'tests/fixtures/old-subcharts/*.tgz' | wc -l)"
           present="$(( $(find charts -path 'charts/*/charts/*.tgz' | wc -l) + $(find tests/fixtures/old-subcharts -name '*.tgz' | wc -l) ))"

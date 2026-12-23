@@ -100,6 +100,18 @@ spec:
   {{- with $where }}
   where: {{ . | quote }}
   {{- end }}
+  {{- /* spec.evidenceWhere (alert-provider with the field in its CRD; an older CRD prunes it and nothing else
+         changes): the rows that prove the alert's own stream is being collected, which alert-provider asks
+         for before it closes an incident of a recovered alert. A log table holds streams that arrive by
+         different ways (container logs through the node collectors, events through the deployment collector,
+         OTLP logs from programs), so "any row" would let events vouch for container logs. From `signal`:
+         containerLogs is the filelog source. An entry may set its own evidenceWhere; a metric alert has none
+         (its evidence is its own metric). The limit: one node's collector failing leaves the other nodes' rows. */}}
+  {{- $evidence := .evidenceWhere | default "" }}
+  {{- if and (not $evidence) (eq (.signal | default "") "containerLogs") (not .metricRef) }}{{ $evidence = "ResourceAttributes['telemetry.source'] = ''" }}{{ end }}
+  {{- with $evidence }}
+  evidenceWhere: {{ . | quote }}
+  {{- end }}
   {{- with .metricRef }}
   metricRef:
     name: {{ . | quote }}
