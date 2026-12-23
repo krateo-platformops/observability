@@ -196,12 +196,13 @@ try:
             other=[lambda: export("success", extra=ex_key("days_exported", 0)), FAILED])
     absence("export-verifier-stale", WITHIN, lambda: export("success", event=EV), other=[lambda: export("success"), V_OK])
 
+    CASES["chain-shorter"] = {"kind": "custom"}   # its own block below: it compares the heads of the lines, it has no bad line and clear line
     check(sorted(alerts) == sorted(CASES), f"every rendered Alert has a case, and every case an Alert: missing={sorted(set(alerts) - set(CASES))} extra={sorted(set(CASES) - set(alerts))}")
     for name, spec in alerts.items():
         check(spec["threshold"] == 1 and spec["interval"] == "15m", f"{name}: threshold 1, interval 15m ({spec['threshold']} {spec['thresholdType']} {spec['interval']})")
 
     for name, c in CASES.items():
-        if name not in alerts:
+        if name not in alerts or c["kind"] == "custom":
             continue
         print(f"\n== {name} ({alerts[name]['thresholdType']}) ==")
         look = c["look"]
@@ -297,6 +298,75 @@ try:
     reset()
     plant(100, exv())
     check(fires("verifier-silent"), "and it does not count as a verifier line: verifier-silent still fires")
+
+    # ---- chain-shorter: the newest verifier line's head_seal_seq (absent or not a number = 0) against the highest one of the last seven days.
+    print("\n== chain-shorter ==")
+    WEEK = 7 * 86400
+
+    def hl(n, mode="fast", status="ok", service="krateo-audit-verifier"):
+        return job_line(service, status, extra=f",'krateo.audit.verify.mode','{mode}','krateo.audit.head_seal_seq','{n}'")
+
+    nohead = lambda: job_line("krateo-audit-verifier", "ok", extra=",'krateo.audit.verify.mode','fast','krateo.audit.verify.initializing','1'")  # noqa: E731
+    reset(heartbeat=False)
+    check(not fires("chain-shorter"), "chain-shorter: an empty table: quiet")
+    reset()
+    plant(7200, hl(10)); plant(3600, hl(11)); plant(100, hl(12))
+    check(not fires("chain-shorter"), "a chain that grows: quiet")
+    reset()
+    plant(100, hl(12)); plant(50, hl(12))
+    check(not fires("chain-shorter"), "the same head twice (nothing sealed): quiet")
+    reset()
+    plant(100, nohead())
+    check(not fires("chain-shorter"), "a new installation (only a line without a head): quiet")
+    reset()
+    plant(3600, nohead()); plant(100, hl(1))
+    check(not fires("chain-shorter"), "a new installation that starts to seal: quiet")
+    reset()
+    plant(3600, hl(50)); plant(100, nohead())
+    check(fires("chain-shorter"), "all three tables dropped (the head was 50, the newest line says not initialized yet): fires")
+    plant(50, hl(1))
+    check(fires("chain-shorter"), "...and goes on firing while the chain is shorter than 50")
+    plant(20, hl(51))
+    check(not fires("chain-shorter"), "...and is quiet again when the chain passes its old head")
+    reset()
+    plant(7200, hl(50)); plant(100, hl(40))
+    check(fires("chain-shorter"), "a copy restored to an earlier point (head 40 after 50): fires")
+    reset()
+    plant(7200, hl(50, "full")); plant(100, hl(40, "fast"))
+    check(fires("chain-shorter"), "...whichever mode wrote either line (full then fast)")
+    reset()
+    plant(7200, hl(50, "fast")); plant(100, hl(40, "full"))
+    check(fires("chain-shorter"), "...(fast then full)")
+    reset()
+    plant(7200, hl(10, "full")); plant(100, hl(10, "fast"))
+    check(not fires("chain-shorter"), "a full line and a fast line with the same head: quiet")
+    reset()
+    plant(WEEK - 600, hl(50)); plant(100, hl(3))
+    check(fires("chain-shorter"), "the higher head is just inside the seven days: fires")
+    reset()
+    plant(WEEK + 600, hl(50)); plant(100, hl(3))
+    check(not fires("chain-shorter"), "the higher head is just outside the seven days: forgotten, quiet")
+    reset()
+    plant(3600, hl(50)); plant(100, job_line("krateo-audit-verifier", "unreadable", extra=",'krateo.audit.verify.mode','full'"))
+    check(not fires("chain-shorter"), "a newest line that says unreadable (no head) is not a shorter chain: quiet")
+    reset()
+    plant(3600, hl(50)); plant(100, local_line("krateo-audit-verifier", "unreadable"))
+    check(not fires("chain-shorter"), "...also the one written without the database: quiet")
+    reset()
+    plant(3600, hl(50)); plant(100, hl("abc"))
+    check(fires("chain-shorter"), "a head that is not a number counts as 0 and never raises an error: fires")
+    reset()
+    plant(7200, hl("abc")); plant(100, hl(3))
+    check(not fires("chain-shorter"), "...an old line that is not a number does not raise either: quiet")
+    reset()
+    plant(3600, hl(50, service="krateo-audit-sealer")); plant(100, hl(3))
+    check(not fires("chain-shorter"), "only the verifier's lines count: a sealer line with a high number does not")
+    reset()
+    plant(3600, hl(50)); plant(100, hl(3), "another-service")
+    check(not fires("chain-shorter"), "...and another service's lines do not count either: quiet")
+    reset()
+    plant(3600, hl(50)); plant(100, exv())
+    check(not fires("chain-shorter"), "the export verifier's line (no status, no head) is not the newest line: quiet")
 finally:
     dk("rm", "-f", NAME, check_rc=False)
 

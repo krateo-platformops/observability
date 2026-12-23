@@ -274,6 +274,13 @@ expect "$(vrun -e VERIFY_BATCH_SEALS=2)" "0 ok full 3 2 -" "full in batches of 2
 # the fast window: with a window of 0 hours only the newest seal is read, from the stored hash of the one before it
 expect "$(vrun -e VERIFY_MODE=fast -e VERIFY_FAST_WINDOW_HOURS=0)" "0 ok fast 1 1 -" "fast with an empty window: the newest seal, from the stored hash before it"
 expect "$(vrun -e VERIFY_MODE=fast -e VERIFY_FAST_WINDOW_HOURS=1000000)" "0 ok fast 3 1 -" "fast with a window that holds everything: all 3 seals"
+# the chain-shorter Alert compares head_seal_seq across lines of BOTH modes: it must mean the newest seal in each, whatever the window or the batches
+hseq() { docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$@" "$NAME" sh /scripts/verify.sh 2>&1 | grep '"krateo.audit.status"' | tail -1 | python3 -c 'import json,sys
+print(json.loads(sys.stdin.read())["attributes"].get("krateo.audit.head_seal_seq","none"))' 2>/dev/null; }
+expect "$(hseq)" "3" "the full run's head_seal_seq is the newest seal (3)"
+expect "$(hseq -e VERIFY_BATCH_SEALS=1)" "3" "...also in batches of 1"
+expect "$(hseq -e VERIFY_MODE=fast -e VERIFY_FAST_WINDOW_HOURS=0)" "3" "the fast run's head_seal_seq with an empty window is the same newest seal (3)"
+expect "$(hseq -e VERIFY_MODE=fast -e VERIFY_FAST_WINDOW_HOURS=1000000)" "3" "...and with a window that holds everything"
 # a changed OLD row (seal 1's): the hourly (fast) run does not read it, the full run does: this is the claim the README makes
 CH -q "ALTER TABLE krateo_audit_worm UPDATE Body = 'edited' WHERE ingested_at = toDateTime64('2026-01-01 00:00:01', 9) SETTINGS mutations_sync = 2"
 expect "$(CH -q "SELECT count() FROM krateo_audit_worm WHERE Body = 'edited'")" "1" "the row of seal 1 now reads 'edited' (read back before any check)"
@@ -450,10 +457,15 @@ case "$(vline -e VERIFY_INIT_SECONDS=1 | vfield)" in *seal_table:missing*) pass 
 mini; CH -q "DROP TABLE krateo_audit_worm_mv"; CH -q "DROP TABLE krateo_audit_worm"
 R=$(vline | vfield); expect "${R%% *}" "tampered" "seals exist, the log table dropped: tampered with the default age limit too"
 case "$R" in *worm_table:missing*) pass "...naming worm_table:missing" ;; *) fail "...naming worm_table:missing ($R)" ;; esac
-# 4. everything dropped after seals existed: what it says today (reported, not changed in this step)
+# 4. everything dropped after seals existed: the three tables come back new and EMPTY, which looks like a new installation. Recorded here as it is: what the verifier says, what the sealer says
+# on its next run (a chain reset needs rows in the log table and no seal, and there are none), and what the verifier says after that. The chain-shorter Alert is the one trace.
 mini; CH -q "DROP TABLE krateo_audit_worm_mv"; CH -q "DROP TABLE krateo_audit_worm"; CH -q "DROP TABLE krateo_audit_seal"
-R=$(vline | vfield); echo "INFO  all three dropped after seals existed: the verifier says '$R'"
-expect "${R%% *}" "ok" "all three dropped: today's answer is 'not initialized yet' (ok); the sealer reports the chain reset on its next run"
+R=$(vline | vfield); echo "INFO  all three dropped after seals existed, verifier: '$R'"
+expect "${R%% *}" "ok" "all three dropped: the verifier says ok (not initialized yet)"
+script seal >"$W/seal-dropped.out" || true; echo "INFO  ...then the sealer says: $(grep -o '"krateo.audit.status":"[^"]*"' "$W/seal-dropped.out" | sort | uniq -c | tr '\n' ' ')"
+expect "$(grep -c 'chain_reset' "$W/seal-dropped.out")" "0" "...and the sealer reports no chain_reset (new empty tables look like a new installation)"
+R=$(vline | vfield); echo "INFO  ...and the verifier after that: '$R'"
+expect "${R%% *}" "ok" "...and the verifier after the sealer's run says ok"
 rebuild; mini
 original_back "the missing-table cases"
 

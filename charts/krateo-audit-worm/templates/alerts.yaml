@@ -202,4 +202,25 @@ spec:
   thresholdType: above
   interval: 15m
   description: "The audit sealer's own check after an insert failed: the seal is missing from the table or present more than once. Look at the sealer's log lines; the verifier decides whether the chain still holds."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-chain-shorter
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "The audit chain is shorter than before"
+  # The newest verifier line reports a chain head (krateo.audit.head_seal_seq) lower than the highest one of the last seven days. Dropping the log, its mirroring view and the seal table
+  # together leaves new, EMPTY tables: that looks like a new installation to both jobs and the verifier says ok, so the length is the only trace. A line without the number counts as 0
+  # (the "not initialized yet" line too); a number that is not a number counts as 0 and never raises an error. A real new installation has no higher number before it, so it stays quiet.
+  # A restore to an earlier point fires it, rightly: acknowledge it (README, "When the chain is shorter than before"); it clears by itself after seven days. Lines the verifier could
+  # not write a head for (status unreadable) are left out: a failed read is not a shorter chain.
+  severity: Critical
+  where: {{ printf "(SELECT argMax(toUInt64OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.head_seal_seq')), Timestamp) FROM otel_logs WHERE %s AND %s != 'unreadable' AND Timestamp >= now() - INTERVAL 604800 SECOND) < (SELECT max(toUInt64OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.head_seal_seq'))) FROM otel_logs WHERE %s AND %s != 'unreadable' AND Timestamp >= now() - INTERVAL 604800 SECOND)" $verifier $status $verifier $status | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 15m
+  description: "The audit chain is shorter than it was in the last seven days: the seal table, the audit copy or the log may have been dropped or restored from an earlier state."
 {{- end }}

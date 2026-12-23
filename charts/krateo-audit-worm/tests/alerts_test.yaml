@@ -9,10 +9,10 @@ set:
   checkpoint.signer.transit.auth.verifyRole: verify
   checkpoint.signer.transit.auth.audience: audit-worm
 tests:
-  - it: renders exactly ten Alerts
+  - it: renders exactly eleven Alerts
     asserts:
       - hasDocuments:
-          count: 10
+          count: 11
       - isKind:
           of: Alert
         documentIndex: 0
@@ -40,7 +40,7 @@ tests:
       checkpoint.enabled: false
     asserts:
       - hasDocuments:
-          count: 6
+          count: 7
   - it: every Alert has a severity in the CRD's enum
     asserts:
       - matchRegex:

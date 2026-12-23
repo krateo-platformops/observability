@@ -35,8 +35,8 @@ ENABLED = ["-f", str(CHART / "ci" / "enabled-values.yaml")]
 
 docs, _ = render()
 names = sorted(f"{d['kind']}/{d['metadata']['name']}" for d in docs)
-check(names == ["Alert/krateo-audit-worm-chain-not-ok", "Alert/krateo-audit-worm-chain-unreadable", "Alert/krateo-audit-worm-sealer-error", "Alert/krateo-audit-worm-store-unreachable", "Alert/krateo-audit-worm-verifier-full-pass-stale", "Alert/krateo-audit-worm-verifier-silent",
-                "ConfigMap/krateo-audit-worm-scripts", "CronJob/krateo-audit-worm-seal", "CronJob/krateo-audit-worm-verify", "CronJob/krateo-audit-worm-verify-full"], f"the default render is the seal, verify, scripts and six Alerts: {names}")
+check(names == ["Alert/krateo-audit-worm-chain-not-ok", "Alert/krateo-audit-worm-chain-shorter", "Alert/krateo-audit-worm-chain-unreadable", "Alert/krateo-audit-worm-sealer-error", "Alert/krateo-audit-worm-store-unreachable", "Alert/krateo-audit-worm-verifier-full-pass-stale", "Alert/krateo-audit-worm-verifier-silent",
+                "ConfigMap/krateo-audit-worm-scripts", "CronJob/krateo-audit-worm-seal", "CronJob/krateo-audit-worm-verify", "CronJob/krateo-audit-worm-verify-full"], f"the default render is the seal, verify, scripts and seven Alerts: {names}")
 check(not any("export" in n for n in names), "nothing named export in the default render")
 
 docs, _ = render(*ENABLED)

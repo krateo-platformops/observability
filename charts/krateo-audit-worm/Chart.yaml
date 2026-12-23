@@ -83,7 +83,9 @@ type: application
 # the view and the seal table one after the other, so the verifier looked in between. Two parts: verify.schedule is now minute 7 and verify.full.schedule 04:37 (the sealer runs at 0, 15, 30 and 45), and a
 # missing table is "not initialized yet" (status ok, `krateo.audit.verify.initializing` 1) ONLY when no seal exists and every table that is there was created in the last ten minutes
 # (system.tables.metadata_modification_time, `VERIFY_INIT_SECONDS`). Any other missing table is `tampered` at once, with no wait and no second look: an old log table without its seal table is what a deletion leaves behind.
-# With all three tables gone after seals existed the answer is still "not initialized yet" (unchanged here; the sealer reports the chain reset on its next run).
+# With all three tables gone after seals existed they come back new and EMPTY, which looks like a new installation: the verifier says ok ("not initialized yet") and the sealer reports no chain reset
+# (that needs rows in the log table and no seal). The one trace is the new Alert chain-shorter (Critical): the newest verifier line's krateo.audit.head_seal_seq (absent = 0) is lower than the highest one of the last
+# seven days. A new installation never fires it; a restore to an earlier point does, rightly, and it clears by itself after seven days (README, "When the chain is shorter than before").
 version: 0.2.2
 keywords:
   - audit
