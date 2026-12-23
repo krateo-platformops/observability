@@ -2166,7 +2166,13 @@ clickstack:
               # audit_sealer (0.1.108: the two checkpoint tables): the krateo-audit-worm seal CronJob. Every run executes schema.sql's
               # CREATE ... IF NOT EXISTS, and CREATE MATERIALIZED VIEW IF NOT EXISTS checks SELECT and
               # INSERT on its TO table (krateo_audit_worm) even when the view exists, so the sealer
-              # can write WORM rows; it can already write seals. NEVER ALTER, DELETE, DROP or TRUNCATE.
+              # can write WORM rows; it can already write seals. NEVER ALTER (but see below), DELETE, DROP or TRUNCATE.
+              # 0.1.116: ALTER MODIFY SETTING on krateo_audit_seal ONLY. krateo-audit-worm 0.2.1 gives that table
+              # non_replicated_deduplication_window (two sealers at once must not write two seals with one number) and sets it on a table an
+              # earlier release made. The right changes a MergeTree setting of that one table and nothing in it: not a row (no ALTER
+              # UPDATE or DELETE), not the columns, the key or a TTL, not another table. What it does allow: a setting that weakens the table's
+              # own behaviour, for example the window back to 0 (the guard is gone, and the sealer says seal_unguarded and its read-back still reports a doubled
+              # number), or a limit that makes inserts fail (the sealer stops, loudly). Neither alters a seal already written.
               audit_sealer:
                 password_sha256_hex:
                   "@from_env": CLICKHOUSE_USER_AUDIT_SEALER_SHA256
@@ -2178,7 +2184,8 @@ clickstack:
                       SELECT, INSERT, CREATE TABLE ON default.krateo_audit_seal,
                       CREATE VIEW ON default.krateo_audit_worm_mv,
                       SELECT, INSERT, CREATE TABLE ON default.krateo_audit_checkpoint,
-                      SELECT, INSERT, CREATE TABLE ON default.krateo_audit_signer_state
+                      SELECT, INSERT, CREATE TABLE ON default.krateo_audit_signer_state,
+                      ALTER MODIFY SETTING ON default.krateo_audit_seal
               # audit_verifier: the krateo-audit-worm verify CronJob. SHOW TABLES on the view: without
               # it the view is invisible to the user and verify reports `unprotected`. 0.1.108: SELECT on the checkpoint
               # table, the signer-state table and the export table, which the chart's later releases create and fill.
@@ -2555,6 +2562,12 @@ clickstack:
                   - query: '{{ if dig "clickhouseDefaultUser" "closed" false .Values.global }}GRANT ALL ON *.*{{ else }}GRANT ALL ON *.* WITH GRANT OPTION{{ end }}'
               # `app` and `otelcollector` are NOT changed here (0.1.42 switches no client).
           extraConfig:
+            # CRASH REPORTS AND LOGICAL ERRORS stay in the cluster (0.1.116): the server's default configuration sends a crash report, with a stack
+            # trace and version, to the maker's error-tracking service, and can send a "logical error" the same way. A private platform sends nothing
+            # outside without being asked; set either back to "true" to switch it on. The logs and system.crash_log keep the same record locally.
+            send_crash_reports:
+              enabled: "false"
+              send_logical_errors: "false"
             # SERVER LOG FILES — the other half of the retention incident below (set in settings.logger).
             # That fix bounded the system.* log TABLES with a 3-day ttl, but the server's own
             # log FILES on /var/log/clickhouse-server share the SAME PVC as the data, and nothing
@@ -2851,6 +2864,9 @@ clickstack:
     # came back. An empty string overrides upstream's value the same way in every Helm version.
     config:
       MONGO_URI: ""
+      # HyperDX sends usage figures to its maker, and with it loads a third-party script (reo.dev) in the browser; a private platform sends nothing
+      # outside without being asked (0.1.116). A string, like the key upstream renders ("true"); set "true" to switch it back on.
+      USAGE_STATS_ENABLED: "false"
       # Added by clickstack 3.5.0: the retention its bundled collector gives the tables it creates.
       # Only HyperDX's OpAMP config template reads it (opampController.js, with its own 720h
       # default), for the bundled collector this chart disables. The collectors that create otel_*
