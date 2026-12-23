@@ -91,12 +91,26 @@ RT() { # <ns> <name> <gateway ns> <gateway name> <hostname>
 } | jq -sc '{items:.}' >routes.json
 cat >kubectl <<'K'
 #!/bin/sh
+# api-resources answers with a COMPLETE list and still exits 1, as kubectl does when an unrelated aggregated API is down: the
+# discovery must not use it. The documents it does use are --raw /apis and --raw /apis/gateway.networking.k8s.io/v1.
 case "$1" in
   api-resources)
-    [ -n "${FAKE_FAIL:-}" ] && exit 1
-    [ -n "${FAKE_NONE:-}" ] && exit 0
-    printf 'gateways.gateway.networking.k8s.io\nhttproutes.gateway.networking.k8s.io\n' ;;
+    printf 'gateways.gateway.networking.k8s.io\nhttproutes.gateway.networking.k8s.io\nnodes.metrics.k8s.io\n'
+    echo 'error: unable to retrieve the complete list of server APIs: metrics.k8s.io/v1beta1: the server is currently unable to handle the request' >&2
+    exit 1 ;;
   get)
+    if [ "$2" = --raw ]; then
+      [ -n "${FAKE_FAIL:-}" ] && exit 1
+      case "$3" in
+        /apis)
+          if [ -n "${FAKE_NONE:-}" ]; then echo '{"groups":[{"name":"metrics.k8s.io","preferredVersion":{"version":"v1beta1"}}]}'
+          else echo '{"groups":[{"name":"metrics.k8s.io","preferredVersion":{"version":"v1beta1"}},{"name":"gateway.networking.k8s.io","preferredVersion":{"version":"v1"}}]}'; fi ;;
+        /apis/gateway.networking.k8s.io/v1)
+          echo '{"resources":[{"name":"gateways"},{"name":"gateways/status"},{"name":"httproutes"},{"name":"httproutes/status"}]}' ;;
+        *) exit 1 ;;
+      esac
+      exit 0
+    fi
     [ -n "${FAKE_BROKEN:-}" ] && { echo 'not json {'; exit 0; }
     # A listing that fails after printing a complete, valid answer: only the exit status says it did not work.
     [ -n "${FAKE_GETFAIL:-}" ] && { echo '{"items":[]}'; exit 1; }
@@ -166,6 +180,9 @@ run static.jsonl CONNECT_VIA=dns STATIC_ADDRESSES=static.example.test:9109 FAKE_
 expect "probed, with no gateway field" static.jsonl \
   '.[] | select(.address=="static.example.test:9109") | (.result=="ok" and (has("gateway")|not) and .name_match==true)'
 
+echo "== api-resources fails on an unrelated API, as the main run's fake kubectl makes it (RED on the api-resources discovery)"
+expect "the main run still checked certificates" main.jsonl '(.[-1].result == "success") and (.[-1].checked >= 10)'
+
 echo "== no Gateway API at all"
 run none.jsonl FAKE_NONE=1
 [ "$RC" = 0 ] || bad "no gateway: exit $RC, want 0"
@@ -175,7 +192,7 @@ expect "one run line, success, nothing checked" none.jsonl \
 echo "== the program itself cannot do its job: it is not silent"
 run fail.jsonl FAKE_FAIL=1
 [ "$RC" = 1 ] || bad "api failure: exit $RC, want 1"
-expect "api-resources fails: exactly one line, result failed" fail.jsonl \
+expect "the discovery read fails: exactly one line, result failed" fail.jsonl \
   'length == 1 and .[0].event == "krateo.certificate.probe.run" and .[0].result == "failed"'
 run broken.jsonl FAKE_BROKEN=1
 [ "$RC" = 1 ] || bad "unreadable listing: exit $RC, want 1"

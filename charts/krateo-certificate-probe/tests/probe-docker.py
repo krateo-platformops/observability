@@ -50,6 +50,9 @@ def run_cases(img, files_dir):
 MUTANTS = [
     ("discover.sh", "a failed listing fails the init container", 'fail() { echo failed >"${WORK_DIR}/discover.status"; exit 0; }', 'fail() { echo failed >"${WORK_DIR}/discover.status"; exit 1; }'),
     ("discover.sh", "a missing Gateway API is an error", 'echo \'{"items":[]}\' >"${WORK_DIR}/${kind}.json"', 'fail'),
+    ("discover.sh", "discovery asks every API group again (the RED case)", 'groups="$("${KUBECTL}" get --raw /apis)" || fail', '"${KUBECTL}" api-resources >/dev/null || fail\ngroups="$("${KUBECTL}" get --raw /apis)" || fail'),
+    ("discover.sh", "a group read that fails is ignored", 'groups="$("${KUBECTL}" get --raw /apis)" || fail', 'groups="$("${KUBECTL}" get --raw /apis)" || :'),
+    ("discover.sh", "the kinds read that fails is ignored", 'served="$("${KUBECTL}" get --raw "/apis/gateway.networking.k8s.io/${version}")" || fail', 'served="$("${KUBECTL}" get --raw "/apis/gateway.networking.k8s.io/${version}")" || :'),
     ("probe.sh", "a failed discovery is ignored", '[ "$(cat "${WORK_DIR}/discover.status" 2>/dev/null)" = ok ] || exit 1', ":"),
     ("probe.sh", "chain judged with the clock", " -no_check_time", ""),
     ("probe.sh", "days rounded up", "/ 86400 | floor)", "/ 86400 | ceil)"),

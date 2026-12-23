@@ -21,6 +21,10 @@ rules:
   - apiGroups: [gateway.networking.k8s.io]
     resources: [gateways, httproutes]
     verbs: [get, list]
+  # The two discovery documents discover.sh reads. system:discovery grants these to every authenticated user by default; they are
+  # named here so the chart does not depend on that.
+  - nonResourceURLs: [/apis, /apis/gateway.networking.k8s.io/*]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
