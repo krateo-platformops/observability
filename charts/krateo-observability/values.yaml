@@ -333,6 +333,28 @@ defaultAlerts:
     # The alerts per address are not limited by it. Same style as the Postgres check's namespace value.
     namespace: ""
 
+  # Workloads of other platforms that run on THIS cluster (0.1.118). On a platform that hosts customers' virtual clusters, a customer's pods run on
+  # this cluster too (a vcluster syncs them into one host namespace as <name>-x-<namespace>-x-<vcluster>), so a customer's crash loop or image that
+  # cannot be pulled raises these alerts here as well as on the customer's own platform, which raises them for itself. List them here and an alert
+  # that carries `skipsForeignWorkloads: true` leaves their events out. An entry is {namespace, name}: each a full-match RE2 pattern, both required;
+  # an event is left out only when the involved object's namespace AND name match the SAME entry, so the vcluster's own control plane pod, which
+  # shares the host namespace, and anything else of ours there (collectors, gateways, databases) keeps firing. Write ".*" for "every one"; it is
+  # never implied. A row with no namespace or no name is never left out. Default [] changes nothing: every where and description is what it was.
+  #   foreignWorkloads:
+  #     - namespace: "tenant-.+"            # a host namespace where a customer's platform runs
+  #       name: ".+-x-.+-x-.+"              # vcluster's name for a synced object: <name>-x-<namespace>-x-<vcluster>
+  #       exceptName: ".+-x-(krateo-system|kyverno|cert-manager)-x-.+"   # optional: programs of ours inside the customer's platform keep firing
+  # exceptName (optional, full-match RE2 like the others): an event whose object name matches it is NOT left out, even when namespace and name match
+  # (RE2 has no negative lookahead, so it is a field of its own). An empty string is refused, never read as "matches nothing".
+  # A synced name over 63 characters is cut by vcluster (v0.37.9 SafeConcatName: its first 52 characters, "-", ten hex digits of a SHA-256). A cut name that
+  # no longer shows both "-x-" does not match the entry above, so its alert stays, ON PURPOSE: nothing can say which namespace it came from. One that
+  # still shows both is judged by the namespace inside it.
+  # Which alerts: sre-pod-crashloop, sre-pod-oomkilled, sre-image-pull-failure, sre-pod-evicted, sre-probe-failing, sre-job-failed, sre-kubernetes-warning-burst, and (only the rows that say a Secret or ConfigMap volume
+  # does not exist) sre-volume-attach-failure
+  # (docs/alerts.md). The alert's description names the entries when the list is not empty, so silence is not read as health. An extraAlerts entry may carry the marker
+  # too; its where must read the event's involvedObject. A metric alert cannot (alert-provider's labels match a value, not a pattern): sre-container-not-ready is not filtered.
+  foreignWorkloads: []
+
   # Ship the default alert set. Requires the Alert and Metric CRDs from alert-provider-crd; set
   # false when installing this chart standalone without them.
   enabled: true
@@ -444,6 +466,7 @@ defaultAlerts:
       # a container is crash-looping, so part of a workload is down or flapping.
       severity: High
       tier: core
+      skipsForeignWorkloads: true
       displayName: Pod crash-looping
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') = 'BackOff' AND positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'restarting failed container') > 0
       threshold: 1
@@ -454,6 +477,7 @@ defaultAlerts:
       # a container is killed at its memory limit and restarts, a degradation that repeats.
       severity: High
       tier: core
+      skipsForeignWorkloads: true
       displayName: Pod killed for memory
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND (JSONExtractString(Body, 'object', 'reason') = 'OOMKilling' OR positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'oomkill') > 0)
       threshold: 1
@@ -464,6 +488,7 @@ defaultAlerts:
       # the pod cannot start at all until the image or its credentials are fixed.
       severity: High
       tier: core
+      skipsForeignWorkloads: true
       displayName: Image pull failing
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('Failed', 'ErrImagePull', 'ImagePullBackOff') AND positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'pull image') > 0
       threshold: 1
@@ -484,6 +509,7 @@ defaultAlerts:
       # Kubernetes reschedules the pod; the node pressure behind it is caught by sre-node-resource-pressure.
       severity: Medium
       tier: core
+      skipsForeignWorkloads: true
       displayName: Pod evicted
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('Evicted', 'EvictionThresholdMet')
       threshold: 1
@@ -510,6 +536,7 @@ defaultAlerts:
       # restarts from a failing probe, bounded by the 3+ repeats the rule requires; escalates through crash-loop.
       severity: Medium
       tier: core
+      skipsForeignWorkloads: true
       displayName: Liveness or startup probe failing
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') = 'Unhealthy' AND JSONExtractInt(Body, 'object', 'count') >= 3 AND NOT startsWith(JSONExtractString(Body, 'object', 'message'), 'Readiness probe')
       threshold: 6
@@ -543,6 +570,7 @@ defaultAlerts:
       # the work of one Job did not run; retried or fixed within a day.
       severity: Medium
       tier: core
+      skipsForeignWorkloads: true
       displayName: Job or CronJob failed
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('BackoffLimitExceeded', 'JobFailed', 'FailedCreate')
       threshold: 1
@@ -603,6 +631,18 @@ defaultAlerts:
       # firstTimestamp, eventTime and series.lastObservedTime instead) is read too; a row with no usable pair counts nothing. A pod that waits for ever fires
       # within about 12 minutes and stays on while its event is updated; one that heals after a minute never fires.
       where: 'ResourceAttributes[''telemetry.source''] = ''k8s-events'' AND JSONExtractString(Body, ''type'') != ''DELETED'' AND JSONExtractString(Body, ''object'', ''reason'') IN (''FailedMount'', ''FailedAttachVolume'') AND JSONExtractString(Body, ''object'', ''involvedObject'', ''namespace'') != ''krateo-incident-checks'' AND toUnixTimestamp(parseDateTimeBestEffortOrZero(coalesce(nullIf(JSONExtractString(Body, ''object'', ''firstTimestamp''), ''''), nullIf(JSONExtractString(Body, ''object'', ''eventTime''), '''')))) > 0 AND toUnixTimestamp(parseDateTimeBestEffortOrZero(coalesce(nullIf(JSONExtractString(Body, ''object'', ''series'', ''lastObservedTime''), ''''), nullIf(JSONExtractString(Body, ''object'', ''lastTimestamp''), '''')))) - toUnixTimestamp(parseDateTimeBestEffortOrZero(coalesce(nullIf(JSONExtractString(Body, ''object'', ''firstTimestamp''), ''''), nullIf(JSONExtractString(Body, ''object'', ''eventTime''), '''')))) >= 600 AND toUnixTimestamp(parseDateTimeBestEffortOrZero(coalesce(nullIf(JSONExtractString(Body, ''object'', ''series'', ''lastObservedTime''), ''''), nullIf(JSONExtractString(Body, ''object'', ''lastTimestamp''), '''')))) >= toUnixTimestamp(Timestamp) - 360'
+      # 0.1.118: a customer's pod that waits for a Secret or ConfigMap that does not exist is the customer's own fault. With defaultAlerts.foreignWorkloads set, a FOREIGN pod's
+      # FailedMount rows whose message says so are left out (skipsForeignWorkloadsWhere); FailedAttachVolume and every other mount error of a foreign pod keep counting, and so
+      # does everything in a namespace no entry matches. The kubelet also writes a grouped row, "Unable to attach or mount volumes: unmounted volumes=[...] ..." (kubelet.go,
+      # volume_manager.go, kubernetes v1.32.2), that names the volumes and not the cause, and a volume that merely hangs often gives only that row: so it is left out ONLY when the
+      # same pod (namespace, name and uid of the involved object) also has an exact "secret|configmap ... not found" row in the last 25 minutes. The figures: the kubelet retries a failed
+      # mount with a back-off of at most 2 min 2 s (exponential_backoff.go) and waits 2 min 3 s for a pod's volumes (volume_manager.go), and the event recorder lets one pod's events
+      # through at one per 300 s once its burst of 25 is used (client-go events_cache.go, defaultSpamBurst/QPS), so a pod that still waits for its Secret writes that row at least
+      # every 5 minutes; this alert's interval is 15 minutes: 15 + 5 = 20, plus 5 minutes of margin = 25. What remains: a foreign pod with a missing Secret AND a hanging volume at the same
+      # time is noticed only once the Secret is there.
+      skipsForeignWorkloads: true
+      skipsForeignWorkloadsWhere: 'JSONExtractString(Body, ''object'', ''reason'') = ''FailedMount'' AND (match(JSONExtractString(Body, ''object'', ''message''), ''^MountVolume[.]SetUp failed for volume "[^"]*" : (secret|configmap) "[^"]*" not found$'') OR (startsWith(JSONExtractString(Body, ''object'', ''message''), ''Unable to attach or mount volumes: '') AND (JSONExtractString(Body, ''object'', ''involvedObject'', ''namespace''), JSONExtractString(Body, ''object'', ''involvedObject'', ''name''), JSONExtractString(Body, ''object'', ''involvedObject'', ''uid'')) IN (SELECT JSONExtractString(Body, ''object'', ''involvedObject'', ''namespace''), JSONExtractString(Body, ''object'', ''involvedObject'', ''name''), JSONExtractString(Body, ''object'', ''involvedObject'', ''uid'') FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = ''k8s-events'' AND JSONExtractString(Body, ''object'', ''reason'') = ''FailedMount'' AND match(JSONExtractString(Body, ''object'', ''message''), ''^MountVolume[.]SetUp failed for volume "[^"]*" : (secret|configmap) "[^"]*" not found$'') AND Timestamp >= now() - INTERVAL 25 MINUTE)))'
+      skipsForeignWorkloadsNote: "that say a Secret or ConfigMap volume does not exist, and the kubelet's grouped row (it names the volumes, not the cause) of a pod that also has such a row in the last 25 minutes (an attach error, every other mount error and a grouped row alone still count)"
       threshold: 1
       thresholdType: above
       interval: 15m
@@ -732,7 +772,7 @@ defaultAlerts:
       tier: core
       signal: containerLogs
       displayName: Krateo — controller reconcile errors
-      where: positionCaseInsensitive(Body, 'Reconciler error') > 0 AND ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND positionCaseInsensitive(if(isValidJSON(Body), concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), Body), 'context canceled') = 0 AND positionCaseInsensitive(if(isValidJSON(Body), concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), Body), 'the object has been modified') = 0 AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionDefinition' AND JSONExtractString(Body, 'reconcileID') != '' AND JSONExtractString(Body, 'reconcileID') IN (SELECT JSONExtractString(Body, 'reconcileID') FROM otel_logs WHERE ServiceName = 'installer' AND JSONExtractString(Body, 'msg') = 'definition refused' AND JSONExtractString(Body, 'verdict') = 'failed' AND Timestamp >= now() - INTERVAL 20 MINUTE))
+      where: positionCaseInsensitive(Body, 'Reconciler error') > 0 AND ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND positionCaseInsensitive(if(isValidJSON(Body), concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), Body), 'context canceled') = 0 AND positionCaseInsensitive(if(isValidJSON(Body), concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), Body), 'the object has been modified') = 0 AND match(if(isValidJSON(Body), concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), Body), '(^|[:;] )canceled($|;)') = 0 AND positionCaseInsensitive(if(isValidJSON(Body), concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), Body), '409 Conflict') = 0 AND match(if(isValidJSON(Body), concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), Body), 'was refused([:] Conflict)? [(]409[)]') = 0 AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionDefinition' AND JSONExtractString(Body, 'reconcileID') != '' AND JSONExtractString(Body, 'reconcileID') IN (SELECT JSONExtractString(Body, 'reconcileID') FROM otel_logs WHERE ServiceName = 'installer' AND JSONExtractString(Body, 'msg') = 'definition refused' AND JSONExtractString(Body, 'verdict') = 'failed' AND Timestamp >= now() - INTERVAL 20 MINUTE))
       threshold: 3
       thresholdType: above
       interval: 15m
@@ -991,7 +1031,7 @@ defaultAlerts:
       tier: core
       signal: containerLogs
       displayName: Certificate expiry or TLS verification failure
-      where: 'ResourceAttributes[''telemetry.source''] = '''' AND JSONExtractString(Body, ''msg'') != ''Composition drift detected and self-healed'' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND NOT (positionCaseInsensitive(Body, ''dynamic_source.go'') > 0 AND positionCaseInsensitive(Body, ''"Certificate needs renewal"'') > 0) AND NOT (ServiceName = ''netd'' AND positionCaseInsensitive(Body, ''netlink_metrics.go'') > 0 AND positionCaseInsensitive(Body, ''pods are:'') > 0) AND ((positionCaseInsensitive(Body, ''certificate'') > 0 AND (positionCaseInsensitive(Body, ''expir'') > 0 OR positionCaseInsensitive(Body, ''has expired'') > 0)) OR positionCaseInsensitive(Body, ''x509: certificate'') > 0)'
+      where: 'ResourceAttributes[''telemetry.source''] = '''' AND JSONExtractString(Body, ''msg'') != ''Composition drift detected and self-healed'' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND NOT (positionCaseInsensitive(Body, ''dynamic_source.go'') > 0 AND positionCaseInsensitive(Body, ''"Certificate needs renewal"'') > 0) AND NOT (ServiceName = ''netd'' AND positionCaseInsensitive(Body, ''netlink_metrics.go'') > 0 AND positionCaseInsensitive(Body, ''pods are:'') > 0) AND ((positionCaseInsensitive(Body, ''certificate'') > 0 AND (positionCaseInsensitive(Body, ''expir'') > 0 OR positionCaseInsensitive(Body, ''has expired'') > 0)) OR positionCaseInsensitive(Body, ''x509: certificate'') > 0 OR match(Body, ''([:;] |")TLS certificate (signed|does not|is not|verification)''))'
       threshold: 1
       thresholdType: above
       interval: 1h
@@ -1092,12 +1132,12 @@ defaultAlerts:
       tier: core
       signal: containerLogs
       displayName: Gateway skipped part of a configuration (ADS CONFIG WARNING)
-      where: '(SELECT count() FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND (hasAllTokens(lower(Body), [''ads'', ''config'', ''warning''])) AND JSONExtractString(Body, ''msg'') = ''ADS: CONFIG WARNING'' AND arrayExists(d -> JSONExtractString(d, ''warn'') != '''' AND match(JSONExtractString(d, ''key''), ''^(policy|backend|route|route_group|tcp_route|model_route)/''), JSONExtractArrayRaw(Body, ''message'')) AND Timestamp >= now() - INTERVAL 86400 SECOND) > 0'
+      where: '(SELECT count() FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND (hasAllTokens(lower(Body), [''ads'', ''config'', ''warning''])) AND JSONExtractString(Body, ''msg'') = ''ADS: CONFIG WARNING'' AND arrayExists(d -> JSONExtractString(d, ''warn'') != '''' AND match(JSONExtractString(d, ''key''), ''^(policy|backend|route|route_group|tcp_route|udp_route|model_route)/''), JSONExtractArrayRaw(Body, ''message'')) AND Timestamp >= now() - INTERVAL 86400 SECOND) > 0'
       threshold: 1
       thresholdType: above
       interval: 15m
-      description: The query in this alert's where only checks that the line was written in the last day, so the rows shown with it are not the cause; the evidence is the query in the runbook. The agentgateway controller left part of a policy, a backend or a route out (ADS CONFIG WARNING), so a protection that object describes may be missing; the object still shows Accepted and Attached. Only warnings on objects that can carry a protection count (key starting with policy/, backend/, route/, route_group/, tcp_route/ or model_route/). A warning on a listener (for example a customer's TLS certificate that does not exist yet) is a serving problem and not a missing protection, and the certificate probe alerts show an address that stays without a certificate. The log line is written once.
-      runbook: "The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); this query is: SELECT Timestamp, Body FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND (hasAllTokens(lower(Body), ['ads', 'config', 'warning'])) AND JSONExtractString(Body, 'msg') = 'ADS: CONFIG WARNING' AND arrayExists(d -> JSONExtractString(d, 'warn') != '' AND match(JSONExtractString(d, 'key'), '^(policy|backend|route|route_group|tcp_route|model_route)/'), JSONExtractArrayRaw(Body, 'message')) AND Timestamp >= now() - INTERVAL 1 DAY ORDER BY Timestamp DESC LIMIT 20 . In the row, message[].key names the object (policy/backend/<namespace>/<name>, backend/..., route/...) and warn says what was skipped; entries whose key starts with listener/ or bind/ do not open this alert. A route skipped as a whole shows as a refusal in sre-gateway-config-rejected, not here. Fix that policy; the line is not repeated, so this Alert returns to OK after a day whether or not it is fixed. The incident it opens is what stays until the policy is repaired."
+      description: The query in this alert's where only checks that the line was written in the last day, so the rows shown with it are not the cause; the evidence is the query in the runbook. The agentgateway controller left part of a policy, a backend or a route out (ADS CONFIG WARNING), so a protection that object describes may be missing; the object still shows Accepted and Attached. Only warnings on objects that can carry a protection count (key starting with policy/, backend/, route/, route_group/, tcp_route/, udp_route/ or model_route/). A warning on a listener (for example a customer's TLS certificate that does not exist yet) is a serving problem and not a missing protection, and the certificate probe alerts show an address that stays without a certificate. The log line is written once.
+      runbook: "The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); this query is: SELECT Timestamp, Body FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND (hasAllTokens(lower(Body), ['ads', 'config', 'warning'])) AND JSONExtractString(Body, 'msg') = 'ADS: CONFIG WARNING' AND arrayExists(d -> JSONExtractString(d, 'warn') != '' AND match(JSONExtractString(d, 'key'), '^(policy|backend|route|route_group|tcp_route|udp_route|model_route)/'), JSONExtractArrayRaw(Body, 'message')) AND Timestamp >= now() - INTERVAL 1 DAY ORDER BY Timestamp DESC LIMIT 20 . In the row, message[].key names the object (policy/backend/<namespace>/<name>, backend/..., route/...) and warn says what was skipped; entries whose key starts with listener/ or bind/ do not open this alert. A route skipped as a whole shows as a refusal in sre-gateway-config-rejected, not here. Fix that policy; the line is not repeated, so this Alert returns to OK after a day whether or not it is fixed. The incident it opens is what stays until the policy is repaired."
     # The same two events from the controller's own counters (agentgateway-xds-rejects / -warnings, a rise over 15 minutes). A
     # metric alert opens no incident, so these are the notification, and the two log alerts above are the incident; the
     # metric still counts when the log pipeline is down, and the log line names the policy where the counter does not.
@@ -1543,7 +1583,7 @@ defaultAlerts:
       tier: extended
       signal: containerLogs
       displayName: Users are being denied access
-      where: 'ResourceAttributes[''telemetry.source''] = '''' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND (positionCaseInsensitive(Body, ''is forbidden: user'') > 0 OR positionCaseInsensitive(Body, ''permission denied'') > 0 OR position(Body, ''AccessDenied'') > 0 OR (ServiceName = ''snowplow'' AND JSONType(Body, ''err'') = ''Object'' AND JSONExtractInt(Body, ''err'', ''status'') = 403 AND JSONExtractString(Body, ''work_origin'') = ''customer''))'
+      where: 'ResourceAttributes[''telemetry.source''] = '''' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND (positionCaseInsensitive(Body, ''is forbidden: user'') > 0 OR position(Body, '' failed: 403 Forbidden'') > 0 OR match(Body, ''was refused([:] Forbidden)? [(]403[)]'') > 0 OR positionCaseInsensitive(Body, ''permission denied'') > 0 OR position(Body, ''AccessDenied'') > 0 OR (ServiceName = ''snowplow'' AND JSONType(Body, ''err'') = ''Object'' AND JSONExtractInt(Body, ''err'', ''status'') = 403 AND JSONExtractString(Body, ''work_origin'') = ''customer''))'
       threshold: 20
       thresholdType: above
       interval: 15m
@@ -1578,7 +1618,7 @@ defaultAlerts:
       tier: extended
       signal: containerLogs
       displayName: Upstream timeouts elevated
-      where: ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND (position(Body, 'context deadline exceeded') > 0 OR positionCaseInsensitive(Body, 'i/o timeout') > 0 OR positionCaseInsensitive(Body, 'connection refused') > 0 OR (ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (504, 429)))
+      where: ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND (position(Body, 'context deadline exceeded') > 0 OR match(Body, '(["]|[:;] )(deadline exceeded|network timeout)') OR positionCaseInsensitive(Body, 'i/o timeout') > 0 OR positionCaseInsensitive(Body, 'connection refused') > 0 OR (ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (504, 429)))
       threshold: 50
       thresholdType: above
       interval: 15m
@@ -1613,6 +1653,7 @@ defaultAlerts:
       # far more warnings than usual; a pointer to look, not an incident by itself.
       severity: Low
       tier: extended
+      skipsForeignWorkloads: true
       displayName: Kubernetes warning events elevated
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'type') = 'Warning' AND JSONExtractString(Body, 'object', 'reason') NOT IN ('DeleteNotDeclared', 'KeptExistenceUnanswerable')
       threshold: 100
