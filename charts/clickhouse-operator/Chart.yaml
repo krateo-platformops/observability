@@ -14,7 +14,10 @@ type: application
 # OOM-killed it 4 times on a production cluster in the week to 2026-11-08; it idles at 73Mi.
 # 0.1.3: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
 # 0.1.5: adds the org.opencontainers.image.source annotation, which a consumer's release gate reads to learn who publishes this chart. Annotation only; no template, value or rendered object changes.
-version: 0.1.5
+# 0.1.6: the operator no longer asks clickhouse.com for the release list once a day (--disable-version-update-checks, through
+# operator.manager.args, which keeps --leader-elect). That request told the maker the operator's version, OS, architecture and build hash.
+# The only rendered change is the manager Deployment's args, so the operator pod restarts once; the ClickHouse and Keeper pods are not touched.
+version: 0.1.6
 appVersion: "0.0.7"
 home: https://krateo.io
 icon: https://raw.githubusercontent.com/krateo-platformops/.github/main/brand/logo.svg
