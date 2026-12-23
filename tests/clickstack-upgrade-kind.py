@@ -222,6 +222,7 @@ import calendar
 import hashlib
 import http.client
 import json
+import os
 import pathlib
 import re
 import secrets
@@ -354,6 +355,39 @@ def ch(kube, sql, fmt="TSVRaw"):  # noqa: D401
             continue
         raise RuntimeError(r.stderr.strip()[-600:])
     raise RuntimeError("unreachable")
+
+
+def audit_sealer_run(kube, chart):
+    """audit-sealer-setting, after the upgrade: one REAL seal run of krateo-audit-worm (the chart at `chart`) as audit_sealer, inside the server pod,
+    against a seal table made the way an earlier release made it (no deduplication window). With the right the upgrade gave it, the run sets the
+    window itself and says nothing about a missing guard (seal_unguarded). The scripts are the chart's own, rendered here; only their two directories move."""
+    import yaml
+    cm = run("helm", "template", "aw", chart, "--set", "seal.lagSeconds=0", "--show-only", "templates/configmap-scripts.yaml").stdout
+    files = yaml.safe_load(cm)["data"]
+    base = "/tmp/aw"
+    pod = ["exec", "-i", CH_POD, "-c", "clickhouse-server", "--"]
+    kube.kn(*pod, "sh", "-c", f"mkdir -p {base}/scripts {base}/work")
+    for name, body in files.items():
+        body = body.replace("/scripts", f"{base}/scripts").replace("/work", f"{base}/work")
+        kube.kn(*pod, "sh", "-c", 'cat > "$0"', f"{base}/scripts/{name}", input_=body)
+    for tname in ("krateo_audit_seal", "krateo_audit_worm_mv", "krateo_audit_worm", "krateo_audit"):
+        ch(kube, f"DROP TABLE IF EXISTS default.{tname} SYNC")
+    ch(kube, "CREATE TABLE default.krateo_audit (Timestamp DateTime64(9), TraceId String, SpanId String, SeverityText LowCardinality(String), ServiceName LowCardinality(String), "
+             "Body String, ResourceAttributes Map(LowCardinality(String), String), LogAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY Timestamp")
+    ch(kube, "CREATE TABLE default.krateo_audit_seal (seal_seq UInt64, window_start DateTime64(9), window_end DateTime64(9), row_count UInt64, segment_hash String, "
+             "prev_seal_hash String, seal_hash String, sealed_at DateTime64(9)) ENGINE = MergeTree ORDER BY seal_seq")
+    ch(kube, "INSERT INTO default.krateo_audit SELECT now64(9), 'a', 'b', 'INFO', 'audit', concat('row ', toString(number)), map('a','1'), map('b','2') FROM numbers(3)")
+    pw = user_secret(kube, "audit_sealer")
+    check(bool(pw), "audit_sealer: its Secret has a password")
+    r = kube.kn(*pod, "sh", "-c", f'CH_HOST=127.0.0.1 CH_PORT=9000 CH_DB=default CLICKHOUSE_USER=audit_sealer CLICKHOUSE_PASSWORD="$0" LAG_SECONDS=0 sh {base}/scripts/seal.sh',
+                pw or "", check_=False)
+    out = r.stdout + r.stderr
+    check(r.returncode == 0, f"audit_sealer: a real seal run of krateo-audit-worm exits 0 ({r.returncode}: {out[-300:]})")
+    check("seal_unguarded" not in out, "audit_sealer: the run does not say seal_unguarded: the grant let it set the window")
+    win = ch(kube, "SELECT toUInt64OrZero(extract(engine_full, 'non_replicated_deduplication_window = ([0-9]+)')) FROM system.tables "
+                   "WHERE database = 'default' AND name = 'krateo_audit_seal'").strip()
+    check(win not in ("", "0"), f"audit_sealer: the seal table has its deduplication window now ({win})")
+    check(ch(kube, "SELECT count() FROM default.krateo_audit_seal").strip() == "1", "audit_sealer: the run wrote seal 1")
 
 
 def free_port():
@@ -3125,6 +3159,8 @@ def main():
         check(after["cmp"] == "cmp\tAtomic", "database cmp present")
         ddl_pw = user_secret(kube, "chart_ddl")
         check(bool(ddl_pw) and login_as(kube, "chart_ddl", ddl_pw), "chart_ddl: logs in with the password in Secret clickhouse-chart-ddl-credentials")
+        if "audit-sealer-setting" in a.expect_change and os.environ.get("AUDIT_WORM_CHART"):
+            audit_sealer_run(kube, os.environ["AUDIT_WORM_CHART"])
         if "audit-immutability" in a.expect_change:
             exp_pw = user_secret(kube, "audit_exporter")
             check(bool(exp_pw) and login_as(kube, "audit_exporter", exp_pw),
