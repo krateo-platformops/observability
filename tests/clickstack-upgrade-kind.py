@@ -358,52 +358,45 @@ def ch(kube, sql, fmt="TSVRaw"):  # noqa: D401
 
 
 def audit_sealer_run(kube, chart):
-    """audit-sealer-setting, after the upgrade: one REAL seal run of krateo-audit-worm (the chart at `chart`) as audit_sealer, inside the server pod,
-    against a seal table made the way an earlier release made it (no deduplication window). With the right the upgrade gave it, the run sets the
-    window itself and says nothing about a missing guard (seal_unguarded). The scripts are the chart's own, rendered here; only their two directories move."""
-    import yaml
-    cm = run("helm", "template", "aw", chart, "--set", "seal.lagSeconds=0", "--show-only", "templates/configmap-scripts.yaml").stdout
-    files = yaml.safe_load(cm)["data"]
-    base = "/tmp/aw"
-    pod = ["exec", "-i", CH_POD, "-c", "clickhouse-server", "--"]
-    kube.kn(*pod, "sh", "-c", f"mkdir -p {base}/scripts {base}/work")
-    for name, body in files.items():
-        body = body.replace("/scripts", f"{base}/scripts").replace("/work", f"{base}/work")
-        kube.kn(*pod, "sh", "-c", 'cat > "$0"', f"{base}/scripts/{name}", input_=body)
+    """audit-sealer-setting, after the upgrade: the way the platform seals. krateo-audit-worm (the chart at `chart`, its defaults: its own Secret
+    clickhouse-audit-sealer-credentials, the headless ClickHouse Service) is installed in this cluster, its schedules on a date that never comes, and ONE Job
+    is made from its seal CronJob, a pod of its own. The seal table is the one an earlier release made (no deduplication window). With the right the upgrade
+    gave audit_sealer the first run sets the window and says nothing about a missing guard (seal_unguarded); a second run changes nothing about the setting."""
     for tname in ("krateo_audit_seal", "krateo_audit_worm_mv", "krateo_audit_worm", "krateo_audit"):
         ch(kube, f"DROP TABLE IF EXISTS default.{tname} SYNC")
     ch(kube, "CREATE TABLE default.krateo_audit (Timestamp DateTime64(9), TraceId String, SpanId String, SeverityText LowCardinality(String), ServiceName LowCardinality(String), "
              "Body String, ResourceAttributes Map(LowCardinality(String), String), LogAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY Timestamp")
     ch(kube, "CREATE TABLE default.krateo_audit_seal (seal_seq UInt64, window_start DateTime64(9), window_end DateTime64(9), row_count UInt64, segment_hash String, "
              "prev_seal_hash String, seal_hash String, sealed_at DateTime64(9)) ENGINE = MergeTree ORDER BY seal_seq")
-    ch(kube, "INSERT INTO default.krateo_audit SELECT now64(9), 'a', 'b', 'INFO', 'audit', concat('row ', toString(number)), map('a','1'), map('b','2') FROM numbers(3)")
-    pw = user_secret(kube, "audit_sealer")
-    check(bool(pw), "audit_sealer: its Secret has a password")
-    host = None
-    for h in ("localhost", "::1", "127.0.0.1", ""):
-        hf = f"--host {h} " if h else ""
-        e = kube.kn(*pod, "sh", "-c", f'clickhouse-client {hf}--user audit_sealer --password "$0" -q "SELECT currentUser()"', pw or "", check_=False)
-        ok = e.returncode == 0 and e.stdout.strip() == "audit_sealer"
-        print(f"     audit_sealer logs in with host {h or '(none)'}: {ok}")
-        if ok and host is None:
-            host = h or "localhost"
-    e = kube.kn(*pod, "sh", "-c", f'CLICKHOUSE_USER=audit_sealer CLICKHOUSE_PASSWORD="$0" clickhouse-client --host {host or "localhost"} -q "SELECT currentUser()"', pw or "", check_=False)
-    env_ok = e.returncode == 0 and e.stdout.strip() == "audit_sealer"
-    print(f"     the server pod's clickhouse-client reads the login from the environment: {env_ok}")
-    if not env_ok:  # the pod's own client carries a login that beats the environment: put the login on the command line, for this test only
-        body = files["seal.sh"].replace("/scripts", f"{base}/scripts").replace("/work", f"{base}/work")
-        body = body.replace("clickhouse-client --host", 'clickhouse-client --user audit_sealer --password "$CLICKHOUSE_PASSWORD" --host')
-        kube.kn(*pod, "sh", "-c", 'cat > "$0"', f"{base}/scripts/seal.sh", input_=body)
-    # the login of the environment, as the chart's Jobs give it, through whichever address the user is let in at
-    r = kube.kn(*pod, "sh", "-c", f'CH_HOST={host or "localhost"} CH_PORT=9000 CH_DB=default CLICKHOUSE_USER=audit_sealer CLICKHOUSE_PASSWORD="$0" LAG_SECONDS=0 sh {base}/scripts/seal.sh',
-                pw or "", check_=False)
-    out = r.stdout + r.stderr
-    check(r.returncode == 0, f"audit_sealer: a real seal run of krateo-audit-worm exits 0 ({r.returncode}: {out[-300:]})")
-    check("seal_unguarded" not in out, "audit_sealer: the run does not say seal_unguarded: the grant let it set the window")
-    win = ch(kube, "SELECT toUInt64OrZero(extract(engine_full, 'non_replicated_deduplication_window = ([0-9]+)')) FROM system.tables "
-                   "WHERE database = 'default' AND name = 'krateo_audit_seal'").strip()
-    check(win not in ("", "0"), f"audit_sealer: the seal table has its deduplication window now ({win})")
-    check(ch(kube, "SELECT count() FROM default.krateo_audit_seal").strip() == "1", "audit_sealer: the run wrote seal 1")
+    r = kube.helm("install", "aw", chart, "-n", NS, "--set", "seal.lagSeconds=0", "--set", "seal.schedule=0 0 31 2 *", "--set", "verify.schedule=0 0 31 2 *",
+                  "--set", "alerts.enabled=false", "--wait", "--timeout", "5m", check_=False)
+    check(r.returncode == 0, f"krateo-audit-worm installs in the cluster ({r.stderr.strip()[-300:]})")
+    if r.returncode != 0:
+        return
+
+    def window():
+        return ch(kube, "SELECT toUInt64OrZero(extract(engine_full, 'non_replicated_deduplication_window = ([0-9]+)')) FROM system.tables "
+                        "WHERE database = 'default' AND name = 'krateo_audit_seal'").strip()
+
+    def seal_job(name):
+        ch(kube, "INSERT INTO default.krateo_audit SELECT now64(9), 'a', 'b', 'INFO', 'audit', concat('row ', toString(number)), map('a','1'), map('b','2') FROM numbers(3)")
+        time.sleep(2)
+        kube.kn("create", "job", name, f"--from=cronjob/{seal_cj}")
+        w = kube.kn("wait", "--for=condition=complete", f"job/{name}", "--timeout=300s", check_=False)
+        logs = kube.kn("logs", f"job/{name}", "--all-containers", "--tail=200", check_=False)
+        return w.returncode == 0, logs.stdout + logs.stderr
+    seal_cj = next(c["metadata"]["name"] for c in kube.json("get", "cronjob")["items"] if c["metadata"]["name"].endswith("-seal"))
+    check(window() == "0", f"before: the seal table has no deduplication window ({window()})")
+    done, out = seal_job("aw-seal-1")
+    check(done, f"the chart's own seal Job completes ({out[-400:]})")
+    check("seal_unguarded" not in out, "the first run does not say seal_unguarded: the grant let it set the window")
+    w1 = window()
+    check(w1 not in ("", "0"), f"the first run set the deduplication window ({w1})")
+    check(ch(kube, "SELECT count() FROM default.krateo_audit_seal").strip() == "1", "the first run wrote exactly one seal")
+    done, out = seal_job("aw-seal-2")
+    check(done and "seal_unguarded" not in out, f"a second Job completes without a warning ({out[-300:]})")
+    check(window() == w1, f"the second run leaves the setting as it was ({window()})")
+    check(ch(kube, "SELECT count() FROM default.krateo_audit_seal").strip() == "2", "the second run wrote the second seal")
 
 
 def free_port():
