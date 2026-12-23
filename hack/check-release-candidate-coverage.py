@@ -34,6 +34,8 @@ CHECKOUT_REF = "${{ inputs.ref || github.sha }}"
 MAX_CALLED = 50
 
 EXCLUDED = {
+    "preflight-refs.yaml": "the gate calls the shared reference check directly (job preflight-refs), because GitHub "
+                           "starts no workflow that references more than 50 others, nested ones included",
     "release-oci.yaml": "publishes the charts; a gate must not publish",
     "release-notes.yaml": "publishes the release body and CHANGELOG; a gate must not publish",
     "security.yml": "org-wide shared scan: takes no ref (scans the triggering commit), needs the org's credentials, "
