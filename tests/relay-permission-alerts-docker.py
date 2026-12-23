@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The session relay's permission alerts (krateo-observability 0.1.119).
 
-Source of the log lines: agentgateway-policies, branch feat/external-permission at commit 6cecf1449b5dd9bf2f312ddfd8936ec1d87a4d58 (planned as 0.8.34), file
+Source of the log lines: agentgateway-policies 0.8.34 (planned), file
 realtime-relay-hop/internal/permissions/watcher.go (event names at lines 41-42, the lines at 198-211) and watcher_test.go (the sequence of lines and levels at
 394-396). The relay logs JSON to stderr (main.go:39, slog JSON handler), so the line is the Body of a container log row. Compare the names again when 0.8.34 is
 tagged: this test pins them.
