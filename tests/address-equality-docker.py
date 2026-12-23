@@ -95,15 +95,49 @@ PROCS = {"log": ("transform/address-minimise-log", "log_statements", "logs"),
          "trace": ("transform/address-minimise-trace", "trace_statements", "traces")}
 
 
+def pattern_literals(stmt):
+    """The regular-expression literals of one statement: the second argument of IsMatch, replace_pattern, ExtractPatterns and replace_all_patterns."""
+    out = []
+    for m in re.finditer(r"\b(?:IsMatch|replace_pattern|ExtractPatterns|replace_all_patterns)\(", stmt):
+        i, depth, args, cur, inq = m.end(), 1, [], "", False
+        while i < len(stmt) and depth:
+            c = stmt[i]
+            if inq:
+                cur += c
+                if c == "\\":
+                    i += 1
+                    cur += stmt[i] if i < len(stmt) else ""
+                elif c == '"':
+                    inq = False
+            elif c == '"':
+                inq, cur = True, cur + c
+            elif c in "([{":
+                depth += 1
+                cur += c
+            elif c in ")]}":
+                depth -= 1
+                if depth:
+                    cur += c
+            elif c == "," and depth == 1:
+                args.append(cur.strip())
+                cur = ""
+            else:
+                cur += c
+            i += 1
+        args.append(cur.strip())
+        if len(args) >= 2 and args[1].startswith('"') and args[1].endswith('"'):
+            out.append(args[1])
+    return out
+
+
 def stats(relay_text):
     relay = yaml.safe_load(relay_text)
     res = {}
     for key, (name, field, _) in PROCS.items():
         groups = relay["processors"][name][field]
-        stmts = [s for g in groups for s in g["statements"]]
-        text = json.dumps(groups)
-        pats = re.findall(r'(?:IsMatch|replace_pattern|ExtractPatterns|replace_all_patterns)\([^"]*?, \\"((?:[^"\\]|\\\\.)*?)\\"', text)
-        res[key] = (len(text), len(stmts), len(pats), len(set(pats)))
+        stmts = [s for g in groups for s in g["statements"]] + [c for g in groups for c in g.get("conditions", [])]
+        pats = [p for s in stmts for p in pattern_literals(s)]
+        res[key] = (len(json.dumps(groups)), len(stmts), len(pats), len(set(pats)))
     return res
 
 
@@ -445,8 +479,11 @@ def main():
     # the guard
     big = [{"group": f"g{i}.invalid", "resource": f"r{i}", "verbs": ["get", "list", "watch"], "namespace": f"n{i}", "subresource": "status"} for i in range(4000)]
     try:
-        p = subprocess.run(["helm", "template", "eq", str(new_root / CHART), "-n", "krateo-system", "--set-json",
-                            "opentelemetry-collector.config.addressMinimisation.audit.exactAddress.resources=" + json.dumps(big)], capture_output=True, text=True)
+        # as a values file: 4000 entries are too long for a command line
+        vf = pathlib.Path(tempfile.mkdtemp(prefix="addrbig-")) / "big.yaml"
+        vf.write_text(json.dumps({"opentelemetry-collector": {"config": {"addressMinimisation": {"audit": {"exactAddress": {"resources": big}}}}}}))
+        p = subprocess.run(["helm", "template", "eq", str(new_root / CHART), "-n", "krateo-system", "-f", str(vf)], capture_output=True, text=True)
+        shutil.rmtree(vf.parent, ignore_errors=True)
         msg = p.stderr
         check(p.returncode != 0 and "950000" in msg and "1048576" in msg and "exactAddress.resources" in msg and re.search(r"would hold \d+ bytes", msg),
               "the chart refuses 4000 entries with a sentence that has the size, the limit 950000 and the setting that grows it")
@@ -483,7 +520,7 @@ def main():
             continue
         try:
             out = sh("helm", "template", "eq", str(root / CHART), "-n", "krateo-system", "--set", "hostAgent.enabled=false", "--set", "tenantShipper.enabled=true",
-                     "--set", "tenantShipper.name=ts", "--set", "tenantShipper.tenantNamespace=tn", "--set", "tenantShipper.childName=child", "--set", "tenantShipper.endpoint=http://x.invalid:4318",
+                     "--set", "tenantShipper.name=ts", "--set", "tenantShipper.tenantNamespace=tn", "--set", "tenantShipper.childName=child", "--set", "tenantShipper.endpoint=ch.tn.svc:9000",
                      "--set", "tenantShipper.secretName=sec", "--set", "global.compositionId=cid", check_=False)
             docs = [d for d in yaml.safe_load_all(out.stdout) if d] if out.returncode == 0 else []
             cms = [d for d in docs if d["kind"] == "ConfigMap"]
