@@ -242,8 +242,16 @@ stage resolves the name once, at its start, and uses that one address for every 
 
 Keep backups for a **short recovery window** (35 days in the examples), not as long as the data. A backup is a full copy of the
 table, so a row deleted from the table by its row TTL after N days is still in every backup taken before that, for as long as the
-backup is kept (M days): a row can live up to **N + M days, plus one chain** (the chain is pruned whole, when its newest backup
-is older than `retentionDays`). A long `retentionDays`, or a bucket lock for as long as the data's own retention, therefore does not
+backup is kept: a row can live up to **N + `retentionDays` + the length of one chain** ("up to six weeks" with the examples' 35 days
+is not a fixed number, it is that sum). A chain is pruned whole, when its **newest** backup is older than `retentionDays`, so the
+last copy of a row leaves the store only when the chain holding it has ended and then aged out. The length of a chain is the set's
+`fullEvery` (7 days by default: a new full starts a new chain) plus any delay before a full succeeds; with the example's 35 days and the default weekly `fullEvery` a row is
+gone from the backups at the latest N + 35 + 7 = N + 42 days after it was written, plus up to one schedule interval, because
+pruning runs only at the end of a successful run. **What makes it longer:** a full backup that fails. The old chain then keeps
+growing and is the newest complete chain, which pruning never deletes whatever its age, and nothing in the chart sets an upper limit:
+the bound above holds only while full backups succeed (the `failed` and `maxAge` alerts are what tell you when they do not). The
+leftovers of a failed full (no `metadata.json`) are removed after two days and do not count.
+A long `retentionDays`, or a bucket lock for as long as the data's own retention, therefore does not
 shorten anything, it lengthens how long data that should be gone can still be read. Long-term evidence belongs in a separate
 write-once export of the rows themselves, not in backups. Choose `retentionDays` for the longest time back you would restore to
 (plus `fullEvery`, because a chain is only pruned whole), and lock a bucket, if at all, for that time.
@@ -378,6 +386,19 @@ Pick the backup: the newest chain is the greatest id under `<prefix>/<set>/`; it
 `metadata.json`. The backup's `<url>` is `<endpoint>/<bucket>/<prefix>/<set>/<chain>/<backup>`. An incremental restores the full
 state in ONE `RESTORE` (ClickHouse reads its base itself, so the store key needs to read both); never restore the full and then the
 incrementals on top of it. A restore needs only a store key that can **list and read** (the policy below); it was measured with such a key.
+
+Three things a restore script must get right (each was a real fault in a first version of the restore test, which a green count did not show):
+
+1. **Reading `metadata.json` into a query.** The file is pretty-printed JSON. Handed to ClickHouse as a query parameter it is read in the escaped
+   text form, where a raw line break ends the value, so the query answers "lists no table" and nothing is restored. Double the backslashes and turn
+   line breaks and tabs into spaces first (outside a JSON string they mean nothing; inside one JSON writes them as `\n` and `\t`), then check
+   `isValidJSON` before reading any field, and stop with a message if it is not valid.
+2. **Room, checked before the restore and never skipped silently.** The need is about 1.5 times the sum of `size_bytes` of the chain's `metadata.json`
+   files up to the backup being restored, plus 1 GiB. Compare it with the volume's limit and with the free space of the node's volume, print all three, and stop
+   with a code of its own when it does not fit. If a number cannot be worked out (the free space came out empty, or awk printed a large product as `9.4e+10`), stop:
+   a check that cannot run must not read as a check that passed. Multiply in the shell, not in awk.
+3. **Read the whole log of the good case.** A summary of "N of N checks passed" proves only that the checks ran; the good case's log shows what was restored
+   (tables, rows against `metadata.json`, first and last record, parts that did not pass `CHECK TABLE`) and is read by a person once, top to bottom.
 
 The restore the weekly check does is on its OWN throwaway server, never the platform's. Two cases, both measured
 (`tests/backup-replicated-docker.py`, ClickHouse 26.10.3.7) on tables of a DatabaseReplicated database with Replicated engines:
