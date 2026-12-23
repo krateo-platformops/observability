@@ -315,6 +315,7 @@ defaultAlerts:
   #     and reads as a healthy gateway. Turn it on once the name is confirmed. The log alert sre-gateway-config-rejected needs no switch.
   gates:
     gatewayRejectsMetric: false
+    postgresBackupCheck: false
 
   # Ship the default alert set. Requires the Alert and Metric CRDs from alert-provider-crd; set
   # false when installing this chart standalone without them.
@@ -970,6 +971,38 @@ defaultAlerts:
       thresholdType: above
       interval: 1h
       description: Something logged an expired, expiring or untrusted TLS certificate.
+    # POSTGRES BACKUPS (two alerts, from the krateo-postgres-backup-check chart's lines; OFF until defaultAlerts.gates.postgresBackupCheck,
+    # because without the check the second one would fire for ever). The check logs one line per CloudNativePG database an hour
+    # (event krateo.postgres.backup.check, result ok | young | excluded | stale | never | last_failed | archiving_failed | not_configured |
+    # unknown) and one run line (event krateo.postgres.backup.run, result success | kinds_not_served | unknown). The alerts are on LOG
+    # lines on purpose: a metric alert opens no incident, and a database that was never backed up has no series at all. The check runs at
+    # minute 17, so a 1h window always holds the last run (HyperDX evaluates once per full interval, on the clock).
+    - name: sre-postgres-backup-bad
+      # a database without a recent good backup cannot be restored to today; fix within the day. One bad line per database per hour.
+      severity: High
+      tier: core
+      signal: containerLogs
+      gate: gates.postgresBackupCheck
+      displayName: A Postgres database has no recent good backup
+      where: "ServiceName = 'krateo-postgres-backup-check' AND ((JSONExtractString(Body, 'event') = 'krateo.postgres.backup.check' AND JSONExtractString(Body, 'result') NOT IN ('ok', 'young', 'excluded')) OR (JSONExtractString(Body, 'event') = 'krateo.postgres.backup.run' AND JSONExtractString(Body, 'result') = 'unknown'))"
+      threshold: 1
+      thresholdType: above
+      interval: 1h
+      description: "krateo-postgres-backup-check found a database whose newest good backup is too old, missing, failed after the last success, or whose WAL archiving stopped, or it could not read what it needed (result unknown, never read as fine)."
+      runbook: "The lines name the database: SELECT Timestamp, JSONExtractString(Body, 'namespace') AS ns, JSONExtractString(Body, 'cluster') AS cluster, JSONExtractString(Body, 'result') AS result, JSONExtractString(Body, 'detail') AS detail, JSONExtractString(Body, 'age_hours') AS age_hours, JSONExtractString(Body, 'limit_hours') AS limit_hours FROM otel_logs WHERE ServiceName = 'krateo-postgres-backup-check' AND JSONExtractString(Body, 'event') = 'krateo.postgres.backup.check' AND JSONExtractString(Body, 'result') NOT IN ('ok', 'young', 'excluded') AND Timestamp >= now() - INTERVAL 2 HOUR ORDER BY Timestamp DESC. stale: the newest good backup is older than limit_hours (a weekly base backup needs an override in the check's values); never: the plugin's ObjectStore has no success time for that server name; last_failed: a backup failed after the last success, see the backup job's events; archiving_failed: the Cluster condition ContinuousArchiving is not True; not_configured: no backup setup (list the database in the check's exclude with a reason if that is intended); unknown: detail says what could not be read."
+    - name: sre-postgres-backup-check-silent
+      # the check that watches the backups is not running, so nobody knows; look within the day.
+      severity: Medium
+      tier: core
+      signal: containerLogs
+      gate: gates.postgresBackupCheck
+      displayName: The Postgres backup check has not finished a run
+      where: "(SELECT count() FROM otel_logs WHERE ServiceName = 'krateo-postgres-backup-check' AND JSONExtractString(Body, 'event') = 'krateo.postgres.backup.run' AND JSONExtractString(Body, 'result') IN ('success', 'kinds_not_served') AND Timestamp >= now() - INTERVAL 10800 SECOND) > 0"
+      threshold: 1
+      thresholdType: below
+      interval: 15m
+      description: "No run line of krateo-postgres-backup-check with result success or kinds_not_served in the last 3 hours: the CronJob is suspended, deleted, failing or its lines do not reach the store. Databases may be unprotected and nobody would know."
+      runbook: "Check the CronJob krateo-postgres-backup-check and its last Job's pod logs (the last line is the run line, with result and detail). If sre-telemetry-pipeline-stalled fires too, start there."
     # THE GATEWAY CONFIGURATION THAT DID NOT TAKE EFFECT (two alerts, from the agentgateway controller's xDS log).
     # The controller hands each proxy its configuration over xDS and writes ONE warn line per answer when it
     # leaves something out: {"level":"warn","msg":"ADS: CONFIG WARNING","component":"krtxds","type":"RDS",
