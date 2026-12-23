@@ -73,6 +73,23 @@ expect "$(verify)" "0 ok " "verify: ok"
 expect "$(attr checked_seals)" "4" "4 seals checked"
 expect "$(attr head_seal_seq)" "4" "chain head is seal 4"
 CH -q "CREATE TABLE good_seal AS krateo_audit_seal"; CH -q "INSERT INTO good_seal SELECT * FROM krateo_audit_seal"
+# A section that swaps a table or a view for something else must put the original back. Every such section ends with `original_back`, and the test STOPS if it is not:
+# what comes after would otherwise be built on a stub (a view that mirrors nothing made every later chain empty and every row check vacuous).
+MVDEF0=$(CH -q "SHOW CREATE TABLE krateo_audit_worm_mv FORMAT TSVRaw")
+case "$MVDEF0" in *"FROM krateo_audit"*) ;; *) echo "FAIL  could not read the real mirroring view's definition"; exit 1 ;; esac
+original_back() { # SECTION
+  local mv eng cnt
+  mv=$(CH -q "SHOW CREATE TABLE krateo_audit_worm_mv FORMAT TSVRaw" 2>&1)
+  eng=$(CH -q "SELECT engine FROM system.tables WHERE database = currentDatabase() AND name = 'krateo_audit_seal'" 2>&1)
+  if [ "$mv" != "$MVDEF0" ]; then echo "FAIL  after '$1' the mirroring view is not the original: the test stops"; exit 1; fi
+  case "$eng" in *View*) echo "FAIL  after '$1' the seal table is still a view: the test stops"; exit 1 ;; esac
+  # and it mirrors: a marked row written to the source arrives in the worm table, and is removed again
+  CH -q "INSERT INTO krateo_audit SELECT now64(9), 'guard', 'guard', 'INFO', 'audit', 'guard-probe', map(), map()"
+  cnt=$(CH -q "SELECT count() FROM krateo_audit_worm WHERE Body = 'guard-probe'")
+  [ "$cnt" = "1" ] || { echo "FAIL  after '$1' a row written to the source does not arrive in the worm table: the test stops"; exit 1; }
+  CH -q "ALTER TABLE krateo_audit_worm DELETE WHERE Body = 'guard-probe' SETTINGS mutations_sync = 2"
+  pass "after '$1' the original view and table are back and mirroring"
+}
 
 echo "== a restored copy (AUDIT_VERIFY_RESTORED=true) =="
 expect "$(rverify)" "0 ok krateo-audit-restore-check -" "restored mode on a clean chain: ok, and the line is not the verifier's"
@@ -81,6 +98,7 @@ expect "$(rverify)" "0 ok krateo-audit-restore-check -" "a restored copy without
 expect "$(verify | cut -d' ' -f1,2)" "1 unprotected" "the default mode on the same data: unchanged, still unprotected"
 CH -q "RENAME TABLE mv_aside TO krateo_audit_worm_mv"
 expect "$(verify)" "0 ok " "the default mode with the view back: unchanged, ok"
+original_back "a restored copy"
 
 echo "== damage to a seal =="
 BAD="repeat('0', 64)"
@@ -157,6 +175,7 @@ R=$(verify)
 expect "${R#* }" "unreadable " "the chain query errors: the line says unreadable, never ok"
 [ "${R%% *}" != "0" ] && pass "the chain query errors: the Job fails" || fail "the chain query errored and the Job passed"
 CH -q "DROP VIEW krateo_audit_seal"; CH -q "RENAME TABLE seal_aside TO krateo_audit_seal"
+original_back "a query that fails"
 
 echo "== an unreachable or failing ClickHouse is an error, never 'does not exist yet' =="
 # A query inside a test ([ "$(has T)" != "1" ]) hides its failure from set -e: it reads as an empty
@@ -179,8 +198,7 @@ OUT=$(docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=empty_db -e CLIC
 CH -q "DROP DATABASE empty_db"
 
 echo "== a long chain inside the deadline =="
-MVDEF=$(CH -q "SHOW CREATE TABLE krateo_audit_worm_mv FORMAT TSVRaw")   # the real view; it is replaced by an empty one below and put back before the sections that need rows
-[ -n "$MVDEF" ] || fail "could not read the mirroring view's definition"
+# the real view (MVDEF0) is replaced by an empty one below and put back before the sections that need rows
 CH -q "TRUNCATE TABLE krateo_audit_seal"; CH -q "TRUNCATE TABLE krateo_audit_worm"; CH -q "DROP TABLE krateo_audit_worm_mv"
 CH -q "INSERT INTO krateo_audit SELECT now64(9), lower(hex(rand64())), lower(hex(rand64())), 'INFO', 'audit', toString(number), map('a','1'), map('b','2') FROM numbers($LONG_CHAIN)"
 python3 "$HERE/gen-chain.py" "$LONG_CHAIN" "$NAME"
@@ -217,7 +235,8 @@ expect "$(attr problem_seal_count)" "$((SEALS_NOW * 3 - 1))" "the count isn't ca
 
 echo "== the two speeds: batches, a window, and the boundaries between batches =="
 # the sections from here on build chains from rows: the mirroring view the long chain replaced by an empty one is the real one again (without it `mini` had no rows at all)
-CH -q "DROP TABLE krateo_audit_worm_mv" && CH -q "$MVDEF" || fail "could not put the mirroring view back"
+CH -q "DROP TABLE krateo_audit_worm_mv" && CH -q "$MVDEF0" || { echo "FAIL  could not put the mirroring view back: the test stops"; exit 1; }
+original_back "the long chain"
 mini
 expect "$(CH -q "SELECT count() FROM krateo_audit_worm")" "6" "the three-seal chain has its six rows (the view is the real one)"
 # A chain of three seals made by hand, with a row sitting EXACTLY on each window's end and another right after it, so that a boundary between two batches is a boundary of rows too:
