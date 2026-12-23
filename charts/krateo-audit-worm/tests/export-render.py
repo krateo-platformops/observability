@@ -271,6 +271,11 @@ if fast and full:
     check(full["spec"]["concurrencyPolicy"] == "Forbid" and full["spec"]["jobTemplate"]["spec"]["activeDeadlineSeconds"] == 14400, "the full run has its own deadline and Forbid")
     check(fast["spec"]["jobTemplate"]["spec"]["activeDeadlineSeconds"] == 300, "the fast run keeps its deadline")
     check(fast["spec"]["suspend"] is False and full["spec"]["suspend"] is False, "both render suspend: false")
+    # the alerts select on the service name the pod template carries; the schedule is read in the configured zone
+    for cj, nm in ((fast, "verify"), (full, "verify-full")):
+        ann = cj["spec"]["jobTemplate"]["spec"]["template"]["metadata"].get("annotations", {}).get("resource.opentelemetry.io/service.name")
+        check(ann == "krateo-audit-worm", f"the {nm} CronJob's pod template carries service.name krateo-audit-worm: {ann}")
+        check(cj["spec"].get("timeZone") == "Etc/UTC", f"the {nm} CronJob carries spec.timeZone Etc/UTC: {cj['spec'].get('timeZone')}")
 for args, why in ((["--set", "verify.fastWindowHours=24"], "a fast window shorter than the gap a daily full run can leave"),):
     xd, xe = render(*args)
     check(xd is None and "fastWindowHours" in (xe or ""), f"refused: {why}")
