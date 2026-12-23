@@ -37,7 +37,9 @@ def check(ok, msg):
 def main():
     found = {}
     for chart in CHARTS:
-        relay, _, _ = L.render_chart(ROOT, chart, L.export_values())
+        # auditEndpoint is a setting of the daemonset only; the other charts' schema refuses it
+        values = L.export_values() if chart == "otel-collector-daemonset" else L.export_values(audit=None)
+        relay, _, _ = L.render_chart(ROOT, chart, values)
         ids = sorted(k for k in relay.get("exporters", {}) if re.fullmatch(r"[a-z_]+/export(-audit)?", k))
         found[chart] = ids
         check(bool(ids), f"{chart} renders an export exporter with the copy on: {ids}")
