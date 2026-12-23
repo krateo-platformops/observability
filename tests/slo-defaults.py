@@ -41,8 +41,8 @@ STANDARD_LABELS = {
     "krateo.io/defaults-set": "krateo-observability",
 }
 COUNTS = {  # (Alerts, Metrics)
-    "default": (50, 11),
-    "extended": (57, 11),
+    "default": (55, 11),
+    "extended": (62, 11),
     "disabled": (0, 0),
 }
 
