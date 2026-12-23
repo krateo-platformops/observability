@@ -75,7 +75,7 @@ def main():
     ref = on["sre-session-relay-creditstate-corrupt"]
     for k in ("aggregation", "threshold", "thresholdType", "interval", "labels"):
         da.check(c.get(k) == ref.get(k), f"{CORRUPT}: {k} equals the credit-state corrupt alert's ({c.get(k)!r})")
-    da.check(c.get("metricRef") == "relay-permissions-corrupt-entries", f"{CORRUPT}: metricRef is relay-permissions-corrupt-entries")
+    da.check((c.get("metricRef") or {}).get("name") == "relay-permissions-corrupt-entries", f"{CORRUPT}: metricRef is relay-permissions-corrupt-entries")
     rendered_metrics = {}
     import subprocess, yaml
     out = subprocess.run(["helm", "template", "x", str(root / da.CHART), "-n", da.NS], check=True, capture_output=True, text=True).stdout
@@ -167,7 +167,10 @@ def main():
         tfires(hourly(25, 0.1, "relay-0") + hourly(10, 0.1, "relay-1"), "on for 25 hours across two pods", True)
         tfires(hourly(25, 12) + hourly(11.9, 0.1, "relay-1"), "on for 25 hours, the pod restarted (the new pod has its own lines)", True)
         tfires(hourly(30, 2), "on for 28 hours, off for the last 2 hours (the relay's last line is 2 h old)", False)
-        tfires(hourly(30, 1.4), "off 1.4 hours ago: the last line is still inside the 90 minutes", True)
+        # hourly() steps 60 min 20 s, so it ends at an arbitrary age; the last line is placed by hand here
+        tfires(hourly(30, 2.5) + [trial(now - 84 * MIN)], "the last line 84 minutes ago, inside the 90 minutes", True)
+        tfires(hourly(30, 2.5) + [trial(now - 61 * MIN)], "the last line 61 minutes ago (one report is missing)", True)
+        tfires(hourly(30, 2.5) + [trial(now - 95 * MIN)], "the last line 95 minutes ago, outside the 90 minutes", False)
         tfires(hourly(30, 8), "off for 8 hours after 22 hours", False)
         tfires(hourly(60, 40) + hourly(2, 0.1), "on again after a long break (old lines are 40 h and more away)", False)
         # a limit, written down as accepted: the old lines are inside the 26 hour look-back
