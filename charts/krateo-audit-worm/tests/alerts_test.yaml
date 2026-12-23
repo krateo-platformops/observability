@@ -33,7 +33,7 @@ tests:
         documentIndex: 7
       - matchRegex:
           path: spec.where
-          pattern: krateo.audit.verify.mode'\) = 'full'
+          pattern: krateo.audit.verify.mode'\) IN \('full', ''\)
         documentIndex: 7
   - it: renders the chain Alerts, the store Alert, the full-pass Alert, the unreadable Alert and the sealer Alert when checkpoints are off (the default)
     set:

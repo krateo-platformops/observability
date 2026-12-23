@@ -13,12 +13,13 @@
 {{- /* NOTE: where the condition is a subquery over the whole table, once it is true EVERY row of the window counts, so the number in an incident is the number of log lines, not of errors. A fire is value >= 1. */ -}}
 {{- $status := "JSONExtractString(Body, 'attributes', 'krateo.audit.status')" }}
 {{- $lookSeconds := 86400 }}
-{{- $verifier := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-verifier'" (include "krateo-audit-worm.name" .) }}
+{{- /* A verifier line is one with a status: the export's verify Job writes under the same service name but has no krateo.audit.status, and its line must never be the "newest" one an argMax picks. */ -}}
+{{- $verifier := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-verifier' AND %s != ''" (include "krateo-audit-worm.name" .) $status }}
 {{- $sealer := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-sealer'" (include "krateo-audit-worm.name" .) }}
 {{- $vNow := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND)" $status $verifier $lookSeconds }}
-{{- /* The fast and the full run keep a state each: a clean hourly line must not clear what the daily full pass found, so a state Alert reads the newest line of each mode. */ -}}
-{{- $vFast := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') = 'fast' AND Timestamp >= now() - INTERVAL %d SECOND)" $status $verifier $lookSeconds }}
-{{- $vFull := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') = 'full' AND Timestamp >= now() - INTERVAL %d SECOND)" $status $verifier (int (mul .Values.verify.full.maxAgeHours 3600)) }}
+{{- /* A line without a mode is 0.2.1's hourly run, which checked the whole chain: it counts as BOTH until a newer line of each mode exists. The fast and the full run keep a state each: a clean hourly line must not clear what the daily full pass found, so a state Alert reads the newest line of each mode. */ -}}
+{{- $vFast := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') IN ('fast', '') AND Timestamp >= now() - INTERVAL %d SECOND)" $status $verifier $lookSeconds }}
+{{- $vFull := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') IN ('full', '') AND Timestamp >= now() - INTERVAL %d SECOND)" $status $verifier (int (mul .Values.verify.full.maxAgeHours 3600)) }}
 {{- $sNow := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND)" $status $sealer $lookSeconds }}
 ---
 apiVersion: observability.krateo.io/v1alpha1
@@ -52,7 +53,7 @@ spec:
   severity: High
   # Fires when no FAST verifier line has come for verify.silentAfterSeconds (a gate, so it does not wait for an hour to end), and clears at the first line after that.
   # Only the fast run's lines count: the hourly run is the one whose silence matters within the hour (a daily full line must not hide it); the full run has its own Alert.
-  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') = 'fast' AND Timestamp >= now() - INTERVAL %d SECOND) > 0" $verifier (int .Values.verify.silentAfterSeconds) | quote }}
+  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') IN ('fast', '') AND Timestamp >= now() - INTERVAL %d SECOND) > 0" $verifier (int .Values.verify.silentAfterSeconds) | quote }}
   threshold: 1
   thresholdType: below
   interval: 15m
@@ -160,7 +161,7 @@ spec:
   severity: High
   # A gate, not a long interval: HyperDX looks once per interval, so a 48 h interval would report a missing pass up to 48 h late. It counts clean full lines inside the age
   # (the table's order key narrows it to this chart's lines first) and fires when there are none.
-  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') = 'full' AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('ok', 'anchor_pending', 'signer_unavailable') AND Timestamp >= now() - INTERVAL %d SECOND) > 0" $verifier (int (mul .Values.verify.full.maxAgeHours 3600)) | quote }}
+  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') IN ('full', '') AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('ok', 'anchor_pending', 'signer_unavailable') AND Timestamp >= now() - INTERVAL %d SECOND) > 0" $verifier (int (mul .Values.verify.full.maxAgeHours 3600)) | quote }}
   threshold: 1
   thresholdType: below
   interval: 15m

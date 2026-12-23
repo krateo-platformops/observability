@@ -76,6 +76,9 @@ type: application
 # hourly line cannot clear what the daily full pass found; the full-pass Alert is a 15-minute gate over verify.full.maxAgeHours, not a 48-hour interval. A new Alert, sealer-error, on the sealer's
 # own failed checks (seal_not_written, seal_not_unique). New values: verify.fastWindowHours, batchSeals, batchSleepSeconds, expiry.retentionDays, full.{schedule,activeDeadlineSeconds,maxAgeHours};
 # a third CronJob (verify-full). Roll note: the first full pass runs at 04:30 UTC; until a full line with a clean chain exists the full-pass Alert holds (the alert provider's absence warm-up applies).
+# A full pass reads the newest seal and the database's clock together at its start and asks every "how old" question against that instant, so a pass of hours cannot call rows unsealed (or the signed head stale)
+# because seals were written while it ran. After the upgrade from 0.2.1, whose hourly line has no `krateo.audit.verify.mode`, such a line counts as BOTH modes in every Alert until a newer line of each mode exists
+# (a 0.2.1 `tampered` stays red; a 0.2.1 `ok` keeps the absence Alerts quiet); a line with no status (the export's verify Job writes under the verifier's service name) is never a verifier line.
 version: 0.2.2
 keywords:
   - audit

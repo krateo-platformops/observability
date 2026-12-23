@@ -395,6 +395,32 @@ expect "$(vrun | cut -d' ' -f1-2)" "1 tampered" "rows missing because a part was
 CH -q "ALTER TABLE krateo_audit_worm ATTACH PART '$PART'" && pass "the part attached again" || fail "could not attach the part"
 expect "$(vrun | cut -d' ' -f1-2)" "0 ok" "the part back: ok again"
 
+# A full run can take hours. The newest seal and the database's clock are read together at its START, and every "how old is this" question of the run is asked against that
+# instant: rows that were sealed by seals written WHILE it ran (above the newest seal it read, so not loaded) must not read as "old and outside every seal". staleAfterSeconds is
+# turned down to 8 s here (the number is rendered into the script) and the run is slowed to about 12 s by a sleep between batches.
+echo "== a full run that outlasts staleAfterSeconds, with seals written while it runs =="
+cp "$W/scripts/verify.sh" "$W/verify.sh.keep"
+if mutated stale8 verify.sh 's/INTERVAL 5400 SECOND/INTERVAL 8 SECOND/'; then
+  longrun() { # SEAL_DURING (1|0) SLEEP_BEFORE_SECONDS: three fresh rows, then the full run in batches of 1 with 6 s between them; the first status word
+    mini; insert 3; [ "${2:-0}" = 0 ] || sleep "$2"
+    vstart -e VERIFY_MODE=full
+    if [ "$1" = 1 ]; then
+      for _ in $(seq 1 40); do grep -q "^batch 1:" "$W/exp.out" 2>/dev/null && break; sleep 0.5; done
+      seal; insert 2; seal
+    fi
+    wait "$(cat "$W/exp.pid")" 2>/dev/null
+    lastline "$W/exp.out" | cut -d' ' -f1
+  }
+  expect "$(longrun 1)" "ok" "a run longer than staleAfterSeconds, two seals written during it: ok (the rows they seal were younger than that when the run began)"
+  expect "$([ "$(CH -q "SELECT max(seal_seq) FROM krateo_audit_seal")" -ge 5 ] && echo yes || echo no)" "yes" "...and the sealer did write seals 4 and 5 while it ran (the test is not vacuous)"
+  if mutated now64 verify.sh 's/ingested_at < \$RUN_T - INTERVAL 8 SECOND/ingested_at < now64(9) - INTERVAL 8 SECOND/'; then
+    expect "$(longrun 1)" "unsealed" "CONTROL: the same run with the clock read at the END (the old script) says unsealed for rows that were sealed properly"
+    restore_script verify.sh
+  fi
+  expect "$(longrun 0 10)" "unsealed" "and rows that were already older than staleAfterSeconds when the run began, with nothing sealing them, are still unsealed"
+fi
+cp "$W/verify.sh.keep" "$W/scripts/verify.sh"
+
 echo
 [ "$FAILS" -gt 0 ] && { echo "$FAILS check(s) failed"; exit 1; }
 echo "all verify checks passed"

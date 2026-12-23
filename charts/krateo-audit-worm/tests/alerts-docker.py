@@ -269,6 +269,34 @@ try:
             plant(look + 600, g)
             plant(100, g)
             check(not fires(name), f"{name}: an old line and a new one: quiet; the way back after a fire")
+    # ---- after an upgrade from 0.2.1: its hourly line has no krateo.audit.verify.mode and checked the whole chain, so it counts as BOTH modes until a newer line of each
+    # exists; and the export's verify Job writes under the verifier's service name with no status at all, which must never be the line that clears or hides a state.
+    print("\n== lines of 0.2.1 (no mode) and of the export's verify Job (no status) ==")
+    legacy = lambda st: job_line("krateo-audit-verifier", st)  # noqa: E731
+    exv = lambda: real(". /export/export-lib.sh; EVENT_SERVICE=krateo-audit-verifier EVENT_NAME=krateo.audit.export.verify emit_line INFO success '' 't' ''")  # noqa: E731
+    reset()
+    plant(100, legacy("tampered"))
+    check(fires("chain-not-ok"), "an old tampered line (no mode) fires chain-not-ok")
+    plant(50, verifier("ok", "fast"))
+    check(fires("chain-not-ok"), "and a newer fast ok line does not clear it: the full state is still the old tampered line")
+    plant(20, verifier("ok", "full"))
+    check(not fires("chain-not-ok"), "a newer line of each mode clears it")
+    reset()
+    plant(100, legacy("ok"))
+    check(not fires("verifier-silent"), "an old ok line (no mode) keeps verifier-silent quiet")
+    check(not fires("verifier-full-pass-stale"), "and keeps verifier-full-pass-stale quiet")
+    check(not fires("chain-not-ok") and not fires("chain-unreadable"), "and fires nothing else")
+    reset()
+    plant(300, verifier("tampered", "fast"))
+    plant(100, exv())
+    check(fires("chain-not-ok"), "the export verifier's line (no status) does not hide a tampered fast line")
+    reset()
+    plant(300, verifier("checkpoint_invalid"))
+    plant(100, exv())
+    check(fires("checkpoint-invalid"), "nor a checkpoint_invalid line")
+    reset()
+    plant(100, exv())
+    check(fires("verifier-silent"), "and it does not count as a verifier line: verifier-silent still fires")
 finally:
     dk("rm", "-f", NAME, check_rc=False)
 

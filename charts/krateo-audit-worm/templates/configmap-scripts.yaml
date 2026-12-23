@@ -673,22 +673,28 @@ data:
     HEAD_HASH=""
     LAST_END="1970-01-01 00:00:00"
     MISMATCHED=0
+    RUN_T="now64(9)"   # replaced by the instant read together with the newest seal, when there is a seal table to read
     BATCHES=0
     CHAIN_FROM=0
     EXPIRED_FROM=0
     FRONT_MISSING=0
     UNKNOWN_REASON=""
     if [ "$HAS_WORM" = "1" ] && [ "$HAS_SEAL" = "1" ]; then
-      AGE=$(CHQ -q "SELECT ifNull(toUInt64(dateDiff('second', max(sealed_at), now64(9))), 4294967295) FROM {{ .Values.sealTable }}")
+      # The newest seal and the database's clock are read TOGETHER, in one query, and that instant (RUN_T) stands for "now" in every comparison below that is about the
+      # seals read here: a pass of hours must not call a row unsealed because new seals (above MAXSEQ, not loaded) were written while it ran. Only IMPOSSIBLE keeps the real clock.
+      _mt=$(CHQ -q "SELECT ifNull(max(seal_seq), 0), toUnixTimestamp64Nano(now64(9)) FROM {{ .Values.sealTable }}")
+      MAXSEQ=${_mt%%[[:space:]]*}; RUN_NS=${_mt##*[[:space:]]}
+      need_num MAXSEQ "$MAXSEQ"; need_num RUN_NS "$RUN_NS"
+      RUN_T="fromUnixTimestamp64Nano(toInt64($RUN_NS))"
+      AGE=$(CHQ -q "SELECT ifNull(toUInt64(greatest(dateDiff('second', max(sealed_at), $RUN_T), 0)), 4294967295) FROM {{ .Values.sealTable }}")
       LAST_SEAL_AT=$(CHQ -q "SELECT ifNull(formatDateTime(max(sealed_at), '%Y-%m-%dT%H:%i:%SZ', 'UTC'), '') FROM {{ .Values.sealTable }}")
-      MAXSEQ=$(CHQ -q "SELECT ifNull(max(seal_seq), 0) FROM {{ .Values.sealTable }}"); need_num MAXSEQ "$MAXSEQ"
       need_num AGE "$AGE"
       PREV_SEQ=0
       PREV_HASH=$(CHQ -q "SELECT lower(hex(SHA256('krateo-audit-genesis')))")
       PREV_END="1970-01-01 00:00:00.000000000"
       if [ "$MODE" = "fast" ] && [ "$MAXSEQ" != "0" ]; then
         # the first seal whose window ended inside the fast window (the newest one when none did: sealing has stopped, which is `stale`'s to say), and the seal before it as stored
-        FIRST=$(CHQ -q "SELECT ifNull(nullIf(min(seal_seq), 0), $MAXSEQ) FROM {{ .Values.sealTable }} WHERE window_end > now64(9) - toIntervalHour($FASTH)"); need_num FIRST "$FIRST"
+        FIRST=$(CHQ -q "SELECT ifNull(nullIf(min(seal_seq), 0), $MAXSEQ) FROM {{ .Values.sealTable }} WHERE window_end > $RUN_T - toIntervalHour($FASTH)"); need_num FIRST "$FIRST"
         if [ "$FIRST" -gt 1 ]; then
           PREV_SEQ=$((FIRST - 1))
           PREV_HASH=$(CHQ -q "SELECT ifNull(any(seal_hash), '') FROM {{ .Values.sealTable }} WHERE seal_seq = $PREV_SEQ")
@@ -773,7 +779,7 @@ data:
     # otherwise verify as "ok" or merely "stale". A fresh install has no such rows.
     UNSEALED=0
     if [ "$HAS_WORM" = "1" ]; then
-      UNSEALED=$(CHQ -q "SELECT count() FROM {{ .Values.wormTable }} WHERE ingested_at > '$LAST_END' AND ingested_at < now64(9) - INTERVAL {{ .Values.verify.staleAfterSeconds }} SECOND")
+      UNSEALED=$(CHQ -q "SELECT count() FROM {{ .Values.wormTable }} WHERE ingested_at > '$LAST_END' AND ingested_at < $RUN_T - INTERVAL {{ .Values.verify.staleAfterSeconds }} SECOND")
       # ingested_at is the MV's now64(9), so a row before the first window or from the future
       # was not written by the mirror, however valid its row_hash is. A row past the last window
       # can be waiting for the next seal, but neither of these can.
@@ -808,7 +814,7 @@ data:
             # no record: the first anchor is yet to come, unless copies of heads exist (a record that was deleted for good)
             if [ "$CP_COPIES" != "0" ]; then CP_HEAD_MISSING=1
             elif [ "$HAS_SEAL" = "1" ]; then
-              CP_OVERDUE=$(CHQ -q "SELECT count() FROM $SEALT WHERE window_end < now64(9) - toIntervalSecond($((LAGS + G)))")
+              CP_OVERDUE=$(CHQ -q "SELECT count() FROM $SEALT WHERE window_end < $RUN_T - toIntervalSecond($((LAGS + G)))")
             fi ;;
           missing) CP_HEAD_MISSING=1 ;;
           exists)
@@ -827,8 +833,8 @@ data:
               H_PSEQ=$(msgf /work/svc/head.msg prev_head_seq); case "$H_PSEQ" in ''|*[!0-9]*) H_PSEQ=0 ;; esac
               CP_REGRESS=$((CP_REGRESS + $(awk -F'\t' -v h="$H_SEQ" -v p="$H_PSEQ" '$1 != "head" && $2 == "ok" && $3 == "1" && ($1 + 0 > h + 0 || ($1 + 0 > p + 0 && $1 + 0 < h + 0))' /work/sig.tsv | wc -l)))
               # behind: seals above the head. Owed once their window ended more than the seal lag and the grace ago (window_end is in the hash chain, through the rows it holds)
-              CP_BEHIND=$(CHQ -q "SELECT count() FROM $SEALT WHERE seal_seq > $H_SEQ AND window_end < now64(9) - toIntervalSecond($((LAGS + G)))")
-              CP_PENDING=$(CHQ -q "SELECT count() FROM $SEALT WHERE seal_seq > $H_SEQ AND window_end >= now64(9) - toIntervalSecond($((LAGS + G)))")
+              CP_BEHIND=$(CHQ -q "SELECT count() FROM $SEALT WHERE seal_seq > $H_SEQ AND window_end < $RUN_T - toIntervalSecond($((LAGS + G)))")
+              CP_PENDING=$(CHQ -q "SELECT count() FROM $SEALT WHERE seal_seq > $H_SEQ AND window_end >= $RUN_T - toIntervalSecond($((LAGS + G)))")
             fi ;;
           *) CP_HEAD_INVALID=1 ;;
         esac
