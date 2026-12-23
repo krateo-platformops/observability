@@ -33,7 +33,7 @@ jobs:
     steps:
       - run: sleep 20
   gate:
-    name: ${{ needs.plan.outputs.go != 'true' && 'exp gate: ignored label' || (needs.plan.outputs.full == 'true' && 'exp gate: long parts' || 'exp gate: long parts NOT RUN (draft)') }}
+    name: "${{ needs.plan.outputs.go != 'true' && 'exp gate: ignored label' || (needs.plan.outputs.full == 'true' && 'exp gate: long parts' || 'exp gate: long parts NOT RUN (draft)') }}"
     needs: [plan, long]
     if: ${{ always() }}
     runs-on: ubuntu-latest
