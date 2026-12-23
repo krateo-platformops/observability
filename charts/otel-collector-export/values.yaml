@@ -80,6 +80,8 @@ scope:
   # attribute only has to be present. A resource that lacks the attribute does not leave. Example: only what a team owns
   #   - attribute: example.com/export
   #     matches: "true"
+  # An entry can name the kinds it applies to: `signals: [metrics]` (logs, metrics, traces; audit records are log records and follow
+  # logs). Without `signals` it applies to all three. So a program's CPU and memory can leave while its logs do not.
   include: []
   # Telemetry that carries no k8s.namespace.name (node and cluster level: host metrics, the cluster collector's own
   # metrics). false drops it. The same scope applies to audit records.

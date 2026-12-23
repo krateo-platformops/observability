@@ -130,7 +130,9 @@ Two separate rules, both off by default, for an operator who needs less than "ev
 
 **`scope.include`** narrows WHICH resources leave: only those that carry every listed attribute with a value that fully matches
 its pattern (for example a label the owner puts on what may leave). It is one more drop condition per entry, evaluated with the others on the
-complete data, and a missing attribute drops the resource.
+complete data, and a missing attribute drops the resource. An entry may carry `signals: [metrics]` (any of `logs`, `metrics`, `traces`; audit
+records are log records and follow `logs`): it is then a condition of those kinds only, so one program's metrics can leave while its logs
+and traces do not. Without `signals` it applies to all three.
 
 **`fields`** narrows WHAT of a resource that leaves. Per kind (`logs`, `metrics`, `traces`, `audit` - audit being log records on 4319), a kind that is
 **listed** keeps **only what it allows**: every resource attribute, attribute and descriptive string the chart can remove is removed unless named.

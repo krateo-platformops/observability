@@ -520,6 +520,10 @@ def main():
         ("include: an entry without attribute", v6(scope={"include": [{"matches": "x"}]}), None),
         ("include: a pattern RE2 cannot parse", v6(scope={"include": [{"attribute": "a", "matches": "("}]}), "error parsing regexp"),
         ("include: an empty pattern", v6(scope={"include": [{"attribute": "a", "matches": ""}]}), "must be a non-empty full-match RE2 pattern"),
+        ("include: signals with an unknown kind", v6(scope={"include": [{"attribute": "a", "signals": ["audit"]}]}), None),
+        ("include: signals empty", v6(scope={"include": [{"attribute": "a", "signals": []}]}), "non-empty list"),
+        ("include: signals not a list", v6(scope={"include": [{"attribute": "a", "signals": "metrics"}]}), None),
+        ("include: a kind listed twice", v6(scope={"include": [{"attribute": "a", "signals": ["logs", "logs"]}]}), "twice"),
     ]
     for what, vals, needle in bad6:
         r = render(root, vals)
@@ -527,6 +531,13 @@ def main():
     check(render(root, v6(scope={"include": [{"attribute": "a"}]}, fields={"logs": {}})).returncode == 0,
           "CONTROL: an include entry with no pattern, and a listed kind with nothing allowed, render")
 
+    check(render(root, v6(scope={"include": [{"attribute": "a", "signals": ["metrics"]}, {"attribute": "b", "signals": ["logs", "traces"]}]})).returncode == 0,
+          "CONTROL: include entries with signals render")
+    rs6 = render(root, v6(scope={"include": [{"attribute": "a", "matches": "m", "signals": ["metrics"]}, {"attribute": "b"}]}))
+    cs = relay(docs_of(rs6))["processors"]["filter/scope"]
+    check(len(cs["metrics"]["metric"]) == len(cs["logs"]["log_record"]) + 1 == len(cs["traces"]["span"]) + 1
+          and cs["metrics"]["metric"][-2].startswith('resource.attributes["a"] == nil') and cs["logs"]["log_record"][-1] == 'resource.attributes["b"] == nil',
+          "include: an entry with signals: [metrics] is a condition of the metrics section only, an entry without signals is in all three")
     cfg = relay(docs_of(r6))
     procs, pipes = cfg["processors"], cfg["service"]["pipelines"]
     conds = [c for c in procs["filter/scope"]["logs"]["log_record"] if "error_full" not in c]  # the built-in error_full condition is the last one, checked above
