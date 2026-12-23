@@ -71,6 +71,7 @@ CASES = [
     ("warn-route", "agentgateway", json.dumps({**WARN, "message": [{"key": "route/krateo-system/portal:default", "warn": "invalid regex pattern; skipping"}]}), "", "sre-gateway-config-skipped"),
     ("warn-route-group", "agentgateway", json.dumps({**WARN, "message": [{"key": "route_group/krateo-system/g:default", "warn": "invalid header name; ignoring"}]}), "", "sre-gateway-config-skipped"),
     ("warn-tcp-route", "agentgateway", json.dumps({**WARN, "message": [{"key": "tcp_route/krateo-system/t:default", "warn": "x; ignoring"}]}), "", "sre-gateway-config-skipped"),
+    ("warn-udp-route", "agentgateway", json.dumps({**WARN, "message": [{"key": "udp_route/krateo-system/u:default", "warn": "x; ignoring"}]}), "", "sre-gateway-config-skipped"),
     ("warn-model-route", "agentgateway", json.dumps({**WARN, "message": [{"key": "model_route/krateo-system/m:default", "warn": "x; ignoring"}]}), "", "sre-gateway-config-skipped"),
     ("warn-listener-and-policy", "agentgateway", json.dumps({**WARN, "message": [
         {"key": "listener/krateo-system/edge/https-made-up:default", "warn": "TLS certificate is invalid: no certificate or key found"},
