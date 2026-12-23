@@ -26,6 +26,15 @@ What it adds for the test:
     statuses in order (202 once the list is empty); with "rotate" the token file is replaced after every request
     that was authorized, the way the kubelet rewrites a projected token;
   - /state/requests.jsonl: one line per request, with the raw body.
+For the catch-up and the ledger check (krateo-llm-usage-writer catchUp, ledgerCheck):
+  - GET /v1/feeds?tenant=<t>: {"items": [{feed, tenant, status, lastObservedAt}]} from the heartbeats; lastObservedAt moves only on a
+    heartbeat with status ok, as showback's feed state does (null until then). No credential, like showback's tenant read. The
+    scenario's "feeds_status" answers that status instead (a scripted failure), "feeds_garbage" answers 200 with a body that is not
+    JSON, and "feeds_last_observed" replaces lastObservedAt. The status is that of the NEWEST heartbeat (it may be `unreachable`) while
+    lastObservedAt is the last good time, as showback answers; POST /v1/observed refuses more than 20000 rows (400), as showback does;
+  - GET /v1/usage/sum?tenant&metric&from&to[&source]: the sum of the ledger's records with that tenant and metric whose windowStart
+    is in [from, to) (and that source when given), {"quantity", "records", ...}. Needs the bearer token (401) like showback; the
+    scenario's "sum_status" (for example 403, a caller that is not a reader) answers that status instead.
 """
 import hashlib
 import json
@@ -40,6 +49,7 @@ FIELDS = {"recordId", "org", "tenant", "blueprint", "resourceId", "metric", "qua
 N = [0]
 OBSERVED = {}   # (feed, tenant, metric, window_start) -> row
 HEARTBEATS = {}  # (feed, tenant) -> heartbeat
+LAST_OK = {}  # (feed, tenant) -> observed_at of the newest heartbeat with status ok (showback's feed_state.last_observed_at)
 OBS_FIELDS = {"feed", "tenant", "metric", "window_start", "window_end", "quantity", "unit"}
 HB_STATUSES = ("ok", "unreachable", "unauthorized", "forbidden_kind", "no_credential", "never_observed")  # exactly showback's; anything else is a 400
 HB_FIELDS ={"feed", "tenant", "observed_at", "status", "detail"}
@@ -101,7 +111,61 @@ class H(BaseHTTPRequestHandler):
             return self.reply(200, [v for _, v in sorted(HEARTBEATS.items())])
         if self.path.startswith("/api/v1/namespaces"):
             return self.namespaces()
+        if self.path.startswith("/v1/feeds"):
+            return self.feeds()
+        if self.path.startswith("/v1/usage/sum"):
+            return self.usage_sum()
         self.reply(200 if self.path == "/healthz" else 404, {})
+
+    def log_get(self, code):
+        with open(f"{STATE}/requests.jsonl", "a") as f:
+            f.write(json.dumps({"n": 0, "method": "GET", "path": self.path, "authorization": self.headers.get("Authorization", ""), "status": code, "body": ""}) + "\n")
+
+    def feeds(self):
+        sc = scenario()
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        tenant = q.get("tenant", [""])[0]
+        if sc.get("feeds_garbage"):   # a 200 whose body is not JSON
+            self.log_get(200)
+            raw = b"this is not json"
+            self.send_response(200); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+            return
+        if sc.get("feeds_status"):
+            self.log_get(sc["feeds_status"])
+            return self.reply(sc["feeds_status"], {"error": "scripted"})
+        items = []
+        for (feed, t), hb in sorted(HEARTBEATS.items()):
+            if tenant and t != tenant:
+                continue
+            last = sc.get("feeds_last_observed") or LAST_OK.get((feed, t))
+            items.append({"feed": feed, "tenant": t, "status": hb["status"], "lastObservedAt": last})
+        self.log_get(200)
+        self.reply(200, {"items": items})
+
+    def usage_sum(self):
+        sc = scenario()
+        want = current_token()
+        auth = self.headers.get("Authorization", "")
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if not want or auth != f"Bearer {want}":
+            code, out = 401, {"error": "invalid token"}
+        elif sc.get("sum_status"):
+            code, out = sc["sum_status"], {"error": "scripted"}
+        else:
+            g = lambda k: q.get(k, [""])[0]
+            tot, n = 0.0, 0
+            for r in LEDGER.values():
+                if r.get("tenant") != g("tenant") or r.get("metric") != g("metric"):
+                    continue
+                if g("source") and (r.get("source") or "adapter") != g("source"):
+                    continue
+                if not (g("from") <= r.get("windowStart", "") < g("to")):
+                    continue
+                tot, n = tot + r["quantity"], n + 1
+            code, out = 200, {"tenant": g("tenant"), "metric": g("metric"), "source": g("source"), "from": g("from"), "to": g("to"),
+                              "quantity": tot, "unit": "USD", "records": n}
+        self.log_get(code)
+        self.reply(code, out)
 
     def namespaces(self):
         sc = scenario()
@@ -168,6 +232,8 @@ class H(BaseHTTPRequestHandler):
             return 400, {"error": str(e)}
         if not isinstance(body, dict) or set(body) != {"rows"} or not isinstance(body["rows"], list) or not body["rows"]:
             return 400, {"error": "want {\"rows\": [..]}"}
+        if len(body["rows"]) > 20000:   # showback's maxBatch
+            return 400, {"error": "more than 20000 rows in one request"}
         for i, r in enumerate(body["rows"]):
             if not isinstance(r, dict) or set(r) != OBS_FIELDS:
                 return 400, {"error": f"row {i}: fields must be exactly {sorted(OBS_FIELDS)}"}
@@ -187,6 +253,8 @@ class H(BaseHTTPRequestHandler):
         if not r["tenant"] or r["status"] not in HB_STATUSES:
             return 400, {"error": f"invalid heartbeat status {r['status']!r}"}
         HEARTBEATS[(r["feed"], r["tenant"])] = r
+        if r["status"] == "ok" and r["observed_at"] > (LAST_OK.get((r["feed"], r["tenant"])) or ""):
+            LAST_OK[(r["feed"], r["tenant"])] = r["observed_at"]
         return 202, {}
 
     def ingest(self, raw, validate):

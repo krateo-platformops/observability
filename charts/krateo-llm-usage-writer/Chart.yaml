@@ -68,7 +68,23 @@ type: application
 # 0.3.3: the CronJob renders `suspend: false`. A field a chart does not render keeps a value set by hand, so a writer suspended for a restore stayed off after the
 # composition was resumed. The ClickHouse login reaches clickhouse-client as CLICKHOUSE_USER and CLICKHOUSE_PASSWORD in its environment, not as --user and --password arguments
 # (an argument is visible in the process list). Nothing else in the render changes.
-version: 0.3.3
+# 0.4.0: a pass continues from the last window this writer wrote completely, not only from the fixed look-back. New values `catchUp`
+# (enabled true, maxWindowsPerPass 288, retentionHours 168, retentionMarginMinutes 60), `ledgerCheck` (enabled false, hours 24, toleranceUsd, maxOwners 200)
+# and `alerts` (enabled true). The checkpoint is showback's own feed state (GET /v1/feeds?tenant=_unknown: the heartbeat every observed pass sends, ok
+# only when both posts worked), so catch-up works with observed.enabled and with it false behaves exactly as 0.3.3. A gap is sent from the checkpoint,
+# at most one slice of maxWindowsPerPass per pass and never from before the store's retention; beyond it the pass logs an error line, which the new Alert
+# `-gap-lost` reads. ledgerCheck (off by default) compares, per owner, the store's sum with showback's GET /v1/usage/sum after a pass that worked, and logs one
+# "ledger check" line (ok or mismatch, counts and totals only) read by the Alert `-ledger-differs`; showback must list the writer under auth.readers for llm_cost_usd.
+# A third Alert, `-unpriced` (Medium, one hour), reads the writer's existing `unpriced` warning (calls with model tokens and no usable price, which every sum counts as
+# zero and which never block anybody). The Alerts are rendered only where the cluster serves observability.krateo.io/v1alpha1 Alert; without it nothing is rendered, the install does not fail and helm's notes say so.
+# With catchUp, ledgerCheck and alerts left as they are the records the pass sends are unchanged; the log line "pass start" gains a catch_up field.
+# 0.4.0 (review fixes): the checkpoint read ignores the status of showback's newest heartbeat (only lastObservedAt, the last good time); it is
+# repeated like a post and, when it can not be read, the pass sends the usual windows and reports unreachable, never ok (404/405/501 = an
+# older showback: the old behaviour with a warning). The usual windows are always sent first, the gap after them; requests are cut at
+# maxBatchRows (showback refuses more than 20000 observed rows), the gap by catchUp.maxRowsPerPass too; the heartbeat reports how far
+# the ledger is complete. ledgerCheck looks at the retention (168 h) once an hour, so a difference stays until corrected. The render
+# refuses a retention margin that leaves nothing to read, a ledger range longer than the retention and maxBatchRows above 19000.
+version: 0.4.0
 keywords:
   - llm
   - usage

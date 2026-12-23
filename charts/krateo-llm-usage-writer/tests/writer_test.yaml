@@ -5,6 +5,7 @@ templates:
   - cronjob.yaml
   - clusterrole.yaml
   - guards.yaml
+  - alerts.yaml
 tests:
   - it: renders nothing by default (enabled is false)
     asserts:
@@ -858,7 +859,7 @@ tests:
           pattern: '/v1/heartbeat'
       - matchRegex:
           path: data["run.sh"]
-          pattern: 'observed_pass ok\n\s+exit "\$OBS_RC"'
+          pattern: 'observed_pass "\$PASS_ST" "\$PASS_DT"\n\s+exit "\$OBS_RC"'
       - notMatchRegex:
           path: data["run.sh"]
           pattern: 'log [a-z]+ .*\$_kt'
@@ -903,3 +904,253 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "userLabel"
+  - it: the catch-up is configured by values, with the defaults a week of retention and a day per pass
+    set:
+      enabled: true
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          content: {name: RETENTION_SECONDS, value: "604800"}
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+      - contains:
+          content: {name: RETENTION_MARGIN_SECONDS, value: "3600"}
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+      - contains:
+          content: {name: CATCHUP_MAX_WINDOWS, value: "288"}
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+  - it: the catch-up values change the env
+    set:
+      enabled: true
+      catchUp.maxWindowsPerPass: 12
+      catchUp.retentionHours: 48
+      catchUp.retentionMarginMinutes: 30
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          content: {name: RETENTION_SECONDS, value: "172800"}
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+      - contains:
+          content: {name: RETENTION_MARGIN_SECONDS, value: "1800"}
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+      - contains:
+          content: {name: CATCHUP_MAX_WINDOWS, value: "12"}
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+  - it: the script reads the checkpoint only with observed.enabled and catchUp.enabled
+    set:
+      enabled: true
+      observed.enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'v1/feeds\?tenant=_unknown'
+  - it: with observed off the script has no checkpoint read (the render is the one of 0.3.3 apart from the env)
+    set:
+      enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - notMatchRegex:
+          path: data["run.sh"]
+          pattern: 'v1/feeds'
+  - it: with catchUp off the script has no checkpoint read even with observed on
+    set:
+      enabled: true
+      observed.enabled: true
+      catchUp.enabled: false
+    template: configmap-scripts.yaml
+    asserts:
+      - notMatchRegex:
+          path: data["run.sh"]
+          pattern: 'v1/feeds'
+  - it: the ledger check is off by default, no function and no env
+    set:
+      enabled: true
+    asserts:
+      - notMatchRegex:
+          path: data["run.sh"]
+          pattern: 'ledger_check'
+        template: configmap-scripts.yaml
+      - notContains:
+          content: {name: LEDGER_MAX_OWNERS, value: "200"}
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+        template: cronjob.yaml
+  - it: the ledger check, when on, is called after the pass and carries its values
+    set:
+      enabled: true
+      observed.enabled: true
+      ledgerCheck.enabled: true
+      ledgerCheck.hours: 6
+      ledgerCheck.maxOwners: 50
+    asserts:
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'usage/sum\?tenant='
+        template: configmap-scripts.yaml
+      - contains:
+          content: {name: LEDGER_CHECK_SECONDS, value: "21600"}
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+        template: cronjob.yaml
+      - contains:
+          content: {name: LEDGER_MAX_OWNERS, value: "50"}
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+        template: cronjob.yaml
+  - it: by default two Alerts are rendered where the kind is served, the lost gap first, and it reads the writer's own error line
+    set:
+      enabled: true
+    template: alerts.yaml
+    capabilities:
+      apiVersions: [observability.krateo.io/v1alpha1/Alert]
+    asserts:
+      - hasDocuments:
+          count: 2
+      - isKind:
+          of: Alert
+      - equal:
+          path: metadata.name
+          value: krateo-llm-usage-writer-gap-lost
+        documentIndex: 0
+      - matchRegex:
+          path: spec.where
+          pattern: "krateo-llm-usage-writer"
+        documentIndex: 0
+      - matchRegex:
+          path: spec.where
+          pattern: "gap beyond the store%"
+        documentIndex: 0
+  - it: the unpriced Alert is Medium, one hour, and reads the writer's unpriced warning
+    set:
+      enabled: true
+    template: alerts.yaml
+    capabilities:
+      apiVersions: [observability.krateo.io/v1alpha1/Alert]
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: metadata.name
+          value: krateo-llm-usage-writer-unpriced
+      - equal:
+          path: spec.severity
+          value: Medium
+      - equal:
+          path: spec.interval
+          value: 1h
+      - matchRegex:
+          path: spec.where
+          pattern: "JSONExtractString\\(Body, 'msg'\\) = 'unpriced'"
+  - it: with the ledger check on a third Alert reads the newest verdict
+    set:
+      enabled: true
+      ledgerCheck.enabled: true
+    template: alerts.yaml
+    capabilities:
+      apiVersions: [observability.krateo.io/v1alpha1/Alert]
+    asserts:
+      - hasDocuments:
+          count: 3
+      - equal:
+          path: metadata.name
+          value: krateo-llm-usage-writer-ledger-differs
+        documentIndex: 2
+      - matchRegex:
+          path: spec.where
+          pattern: "argMax\\(JSONExtractString\\(Body, 'status'\\), Timestamp\\).*= 'mismatch'"
+        documentIndex: 2
+  - it: a cluster that does not serve the Alert kind gets no Alert and the install does not fail
+    set:
+      enabled: true
+      ledgerCheck.enabled: true
+    template: alerts.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: alerts.enabled false renders no Alert
+    set:
+      enabled: true
+      ledgerCheck.enabled: true
+      alerts.enabled: false
+    template: alerts.yaml
+    capabilities:
+      apiVersions: [observability.krateo.io/v1alpha1/Alert]
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: disabled renders no Alert
+    template: alerts.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: refuses a catch-up slice that is not a number
+    set:
+      enabled: true
+      catchUp.maxWindowsPerPass: "many"
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "maxWindowsPerPass"
+  - it: refuses a ledger check tolerance below zero
+    set:
+      enabled: true
+      ledgerCheck.toleranceUsd: -1
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "toleranceUsd"
+  - it: the row and batch limits are env values with their defaults
+    set:
+      enabled: true
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          content: {name: CATCHUP_MAX_ROWS, value: "10000"}
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+      - contains:
+          content: {name: MAX_BATCH_ROWS, value: "5000"}
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+  - it: the ledger check runs hourly over the retention by default
+    set:
+      enabled: true
+      ledgerCheck.enabled: true
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          content: {name: LEDGER_EVERY_MINUTES, value: "60"}
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+      - contains:
+          content: {name: LEDGER_CHECK_SECONDS, value: "604800"}
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+  - it: refuses a retention margin that leaves nothing to read
+    set:
+      enabled: true
+      catchUp.retentionHours: 2
+      catchUp.retentionMarginMinutes: 120
+    template: guards.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "retentionMarginMinutes"
+  - it: refuses a retention shorter than the look-back
+    set:
+      enabled: true
+      catchUp.retentionHours: 2
+      catchUp.retentionMarginMinutes: 60
+      lookbackWindows: 24
+    template: guards.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "lookbackWindows"
+  - it: refuses a ledger check range longer than the retention
+    set:
+      enabled: true
+      ledgerCheck.enabled: true
+      ledgerCheck.hours: 200
+    template: guards.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "ledgerCheck.hours"
+  - it: refuses a batch size showback would refuse
+    set:
+      enabled: true
+      maxBatchRows: 25000
+    template: guards.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "maxBatchRows"
