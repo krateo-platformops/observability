@@ -14,3 +14,6 @@ ledgerCheck.enabled: showback must list ServiceAccount {{ .Values.serviceAccount
 {{- else }}
 enabled is false: nothing is rendered. Set enabled=true to turn it on (showback.url, org and audience must stay non-empty).
 {{- end }}
+{{- if and .Values.enabled .Values.alerts.enabled (not (.Capabilities.APIVersions.Has "observability.krateo.io/v1alpha1/Alert")) }}
+alerts.enabled is true but the cluster does not serve observability.krateo.io/v1alpha1 Alert (alert-provider-crd is not installed yet): no Alert was rendered. Install it and the next reconcile renders them.
+{{- end }}

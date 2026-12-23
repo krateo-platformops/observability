@@ -257,6 +257,11 @@ day, so it opens on a mismatch and closes by itself at the first pass that finds
 - It never changes the pass's exit code: the ledger is what it is, the check only says so. A mismatch caused by a line that arrived
   after its window left the look-back stays a mismatch until the window is sent again (a catch-up from before it does that).
 
+**Calls without a price.** A call with model tokens and no usable price counts as zero in every sum and never blocks anybody; the pass logs one
+`unpriced` warning per window that had some (the lines carry `cost_status` unpriced or missing). The Alert `<release>-unpriced` (Medium, interval one hour) fires when
+an hour held such a warning: the operator prices the model. The Alerts of this chart are rendered only where the cluster serves the Alert kind
+(`observability.krateo.io/v1alpha1`); without it nothing is rendered and the install does not fail (helm's notes say so).
+
 ## What is not in the ledger
 
 - **Spend before the writer** is not there: the writer starts at the end of the last window it wrote completely (see

@@ -3,7 +3,8 @@
   and not SeverityNumber. REQUIRES the Alert CRD, which alert-provider-crd owns, so this chart must install after it, or set
   alerts.enabled=false. Every Alert evaluates every 15 minutes.
 */ -}}
-{{- if and .Values.enabled .Values.alerts.enabled }}
+{{- /* Only where the cluster serves the Alert kind: an install without alert-provider-crd renders no Alert and does not fail (the notes say so). */ -}}
+{{- if and .Values.enabled .Values.alerts.enabled (.Capabilities.APIVersions.Has "observability.krateo.io/v1alpha1/Alert") }}
 {{- /* hasAllTokens first: the day-long reads below use the table's text index (idx_lower_body) before they parse any Body (hack/check-alert-thresholds.py). */ -}}
 {{- $writer := `hasAllTokens(lower(Body), ['krateo', 'llm', 'usage', 'writer']) AND Body LIKE '%"component":"krateo-llm-usage-writer"%'` }}
 ---
@@ -24,6 +25,24 @@ spec:
   thresholdType: above
   interval: 15m
   description: "The usage writer was behind for longer than the store keeps the gateway's log rows. The windows in that gap can not be sent: the ledger is short by what was spent in them."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-llm-usage-writer.fullname" . }}-unpriced
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-llm-usage-writer.labels" . | nindent 4 }}
+spec:
+  displayName: "LLM calls without a price"
+  # An unpriced call counts as zero in every sum and never blocks anybody: the amounts are short by what those calls cost. The operator prices the model.
+  severity: Medium
+  # The writer logs one "unpriced" warning per window that had such calls (model tokens, no usable price). One clock-aligned hour: it fires when the hour held one.
+  where: {{ printf "hasAllTokens(lower(Body), ['krateo', 'llm', 'usage', 'writer', 'unpriced']) AND %s AND JSONExtractString(Body, 'msg') = 'unpriced'" $writer | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 1h
+  description: "The gateway served calls whose model has no price, so the usage ledger counts them as zero. The amounts shown to customers are short by what those calls cost; set the model's price."
 {{- if .Values.ledgerCheck.enabled }}
 {{- /* A state gate: the newest "ledger check" line of the last day says mismatch. It holds until a later pass finds the sums equal. */ -}}
 {{- $state := printf "(SELECT argMax(JSONExtractString(Body, 'status'), Timestamp) FROM otel_logs WHERE %s AND hasAllTokens(lower(Body), ['ledger', 'check']) AND JSONExtractString(Body, 'msg') = 'ledger check' AND Timestamp >= now() - INTERVAL 86400 SECOND)" $writer }}

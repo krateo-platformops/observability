@@ -75,6 +75,8 @@ type: application
 # at most one slice of maxWindowsPerPass per pass and never from before the store's retention; beyond it the pass logs an error line, which the new Alert
 # `-gap-lost` reads. ledgerCheck (off by default) compares, per owner, the store's sum with showback's GET /v1/usage/sum after a pass that worked, and logs one
 # "ledger check" line (ok or mismatch, counts and totals only) read by the Alert `-ledger-differs`; showback must list the writer under auth.readers for llm_cost_usd.
+# A third Alert, `-unpriced` (Medium, one hour), reads the writer's existing `unpriced` warning (calls with model tokens and no usable price, which every sum counts as
+# zero and which never block anybody). The Alerts are rendered only where the cluster serves observability.krateo.io/v1alpha1 Alert; without it nothing is rendered, the install does not fail and helm's notes say so.
 # With catchUp, ledgerCheck and alerts left as they are the records the pass sends are unchanged; the log line "pass start" gains a catch_up field.
 version: 0.4.0
 keywords:

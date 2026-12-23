@@ -994,46 +994,83 @@ tests:
           content: {name: LEDGER_MAX_OWNERS, value: "50"}
           path: spec.jobTemplate.spec.template.spec.containers[0].env
         template: cronjob.yaml
-  - it: by default one Alert is rendered, the lost gap, and it reads the writer's own error line
+  - it: by default two Alerts are rendered where the kind is served, the lost gap first, and it reads the writer's own error line
     set:
       enabled: true
     template: alerts.yaml
+    capabilities:
+      apiVersions: [observability.krateo.io/v1alpha1/Alert]
     asserts:
       - hasDocuments:
-          count: 1
+          count: 2
       - isKind:
           of: Alert
       - equal:
           path: metadata.name
           value: krateo-llm-usage-writer-gap-lost
+        documentIndex: 0
       - matchRegex:
           path: spec.where
           pattern: "krateo-llm-usage-writer"
+        documentIndex: 0
       - matchRegex:
           path: spec.where
           pattern: "gap beyond the store%"
-  - it: with the ledger check on a second Alert reads the newest verdict
+        documentIndex: 0
+  - it: the unpriced Alert is Medium, one hour, and reads the writer's unpriced warning
+    set:
+      enabled: true
+    template: alerts.yaml
+    capabilities:
+      apiVersions: [observability.krateo.io/v1alpha1/Alert]
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: metadata.name
+          value: krateo-llm-usage-writer-unpriced
+      - equal:
+          path: spec.severity
+          value: Medium
+      - equal:
+          path: spec.interval
+          value: 1h
+      - matchRegex:
+          path: spec.where
+          pattern: "JSONExtractString\\(Body, 'msg'\\) = 'unpriced'"
+  - it: with the ledger check on a third Alert reads the newest verdict
+    set:
+      enabled: true
+      ledgerCheck.enabled: true
+    template: alerts.yaml
+    capabilities:
+      apiVersions: [observability.krateo.io/v1alpha1/Alert]
+    asserts:
+      - hasDocuments:
+          count: 3
+      - equal:
+          path: metadata.name
+          value: krateo-llm-usage-writer-ledger-differs
+        documentIndex: 2
+      - matchRegex:
+          path: spec.where
+          pattern: "argMax\\(JSONExtractString\\(Body, 'status'\\), Timestamp\\).*= 'mismatch'"
+        documentIndex: 2
+  - it: a cluster that does not serve the Alert kind gets no Alert and the install does not fail
     set:
       enabled: true
       ledgerCheck.enabled: true
     template: alerts.yaml
     asserts:
       - hasDocuments:
-          count: 2
-      - equal:
-          path: metadata.name
-          value: krateo-llm-usage-writer-ledger-differs
-        documentIndex: 1
-      - matchRegex:
-          path: spec.where
-          pattern: "argMax\\(JSONExtractString\\(Body, 'status'\\), Timestamp\\).*= 'mismatch'"
-        documentIndex: 1
+          count: 0
   - it: alerts.enabled false renders no Alert
     set:
       enabled: true
       ledgerCheck.enabled: true
       alerts.enabled: false
     template: alerts.yaml
+    capabilities:
+      apiVersions: [observability.krateo.io/v1alpha1/Alert]
     asserts:
       - hasDocuments:
           count: 0
