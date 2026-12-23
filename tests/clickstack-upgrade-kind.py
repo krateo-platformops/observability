@@ -125,6 +125,13 @@ After the upgrade it checks:
                      checksum/configuration annotation does not move), so it rides another named change's restart. Name it BEFORE
                      showback-alter-grant: it puts the statement back to the one that class expects (the old release is 0.1.84-0.1.103 for it);
                      it is refused when the old spec has no showback_app (showback-user adds the user whole) or already has the new statement;
+       audit-sealer-setting
+                     ClickHouse (0.1.116, from any older release with audit_sealer): audit_sealer's ONE grants item gains exactly
+                     ALTER MODIFY SETTING ON default.krateo_audit_seal (krateo-audit-worm 0.2.1 sets the seal table's deduplication window with it),
+                     nothing else of the user changes. It adds no variable and users.d is reloaded live, so it rides another named change's restart.
+                     Name it BEFORE audit-immutability: it puts the item back to the 0.1.108 statement (old statement plus the checkpoint tables), which
+                     audit-immutability then expects. It is refused when the old spec's item already has the setting right, or is neither the 0.1.108
+                     statement nor the statement before it.
        audit-immutability
                      ClickHouse (0.1.108, from any older release that has audit_sealer and audit_verifier, 0.1.42 and later): the env variable
                      CLICKHOUSE_USER_AUDIT_EXPORTER_SHA256 (Secret clickhouse-audit-exporter-credentials) and the user audit_exporter are added
@@ -1471,6 +1478,34 @@ def _strip_audit_immutability(old, new):
     return problems
 
 
+AUDIT_SEALER_SETTING = ", ALTER MODIFY SETTING ON default.krateo_audit_seal"
+
+
+def _strip_audit_sealer_setting(old, new):
+    """0.1.116 (from a release with audit_sealer). audit_sealer's ONE grants item becomes the 0.1.108 statement plus exactly
+    ALTER MODIFY SETTING ON default.krateo_audit_seal; nothing else of the user changes. The new spec's item is put back to the 0.1.108
+    statement, so that audit-immutability, named AFTER this one, composes for a release before 0.1.108, and has nothing left to explain
+    for one that already has it. No variable changes and users.d is reloaded live, so it rides another named change's restart."""
+    problems = []
+    old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    o, n = old_users.get("audit_sealer"), new_users.get("audit_sealer")
+    if o is None or n is None:
+        return [f"user audit_sealer missing (old {o is not None}, new {n is not None})"]
+    stmt_108 = AUDIT_SEALER_OLD + AUDIT_SEALER_SUFFIX
+    if o.get("grants") == [{"query": stmt_108 + AUDIT_SEALER_SETTING}]:
+        problems.append("the old audit_sealer.grants already has ALTER MODIFY SETTING")
+    elif o.get("grants") not in ([{"query": AUDIT_SEALER_OLD}], [{"query": stmt_108}]):
+        problems.append(f"the old audit_sealer.grants is {json.dumps(o.get('grants'))[:300]}, want one item: {AUDIT_SEALER_OLD} (or with the checkpoint tables)")
+    if n.get("grants") != [{"query": stmt_108 + AUDIT_SEALER_SETTING}]:
+        problems.append(f"audit_sealer.grants is {json.dumps(n.get('grants'))[:300]}, want one item: {stmt_108 + AUDIT_SEALER_SETTING}")
+    if {k: v for k, v in o.items() if k != "grants"} != {k: v for k, v in n.items() if k != "grants"}:
+        problems.append("audit_sealer differs beyond its grants")
+    if not problems:
+        n["grants"] = [{"query": stmt_108}]
+    return problems
+
+
 AEU = {"audit_export_verifier": ("CLICKHOUSE_USER_AUDIT_EXPORT_VERIFIER_SHA256", "clickhouse-audit-export-verifier-credentials", "default"),
        "audit_export_reader": ("CLICKHOUSE_USER_AUDIT_EXPORT_READER_SHA256", "clickhouse-audit-export-reader-credentials", "audit_readonly")}
 
@@ -1762,6 +1797,7 @@ CHANGES = {
     "usage-ddl-grant": ("clickhouse", _strip_usage_ddl_grant),
     "showback-migrate-grants": ("clickhouse", _strip_showback_migrate_grants),
     "showback-alter-grant": ("clickhouse", _strip_showback_alter_grant),
+    "audit-sealer-setting": ("clickhouse", _strip_audit_sealer_setting),
     "audit-immutability": ("clickhouse", _strip_audit_immutability),
     "maintenance-windows": ("clickhouse", _strip_maintenance_windows),
     "slo-maintenance-grants": ("clickhouse", _strip_slo_maintenance_grants),
@@ -2017,6 +2053,15 @@ def self_test():
         if grants:
             ai_users(n)["audit_sealer"]["grants"][0]["query"] += AUDIT_SEALER_SUFFIX
             ai_users(n)["audit_verifier"]["grants"][0]["query"] += AUDIT_VERIFIER_SUFFIX
+        fn(n)
+        return n
+    ASS = ["audit-sealer-setting"]
+    ass_stmt = AUDIT_SEALER_OLD + AUDIT_SEALER_SUFFIX
+    ass_old = with_ai()   # a release with the 0.1.108 statement
+
+    def with_ass(fn=lambda n: None, base=None):
+        n = copy.deepcopy(base or ass_old)
+        ai_users(n)["audit_sealer"]["grants"][0]["query"] = ass_stmt + AUDIT_SEALER_SETTING
         fn(n)
         return n
     MW = ["maintenance-windows"]
@@ -2481,6 +2526,17 @@ def self_test():
         ("showback-migrate-grants: named beside showback-user (which adds the user whole, so nothing to migrate)", "clickhouse", ch47, with_sb(ch47, lambda n: sag_users(n).update({"profile": "default", "grants": [{"query": SHOWBACK_MIGRATE_GRANT}]})), SBK + SMG_, False),
         ("showback-user: the user is added with the current statement", "clickhouse", ch47, with_sb(ch47, lambda n: sag_users(n).update({"profile": "default", "grants": [{"query": SHOWBACK_MIGRATE_GRANT}]})), SBK, True),
         ("showback-migrate-grants: another user as well", "clickhouse", sag_new, with_smg_(sag_new, lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), SMG_, False),
+        ("audit-sealer-setting: exactly the new statement", "clickhouse", ass_old, with_ass(), ASS, True),
+        ("audit-sealer-setting: beside gateway-writer", "clickhouse", ass_old, with_gateway(with_ass()), ASS + GW, True),
+        ("audit-sealer-setting: from a release before 0.1.108, named before audit-immutability", "clickhouse", ai_old, with_ass(base=ai_old, fn=lambda n: n["containerTemplate"]["env"].append({"name": AUDIT_IMM_ENV, "valueFrom": {"secretKeyRef": {"name": AUDIT_IMM_SECRET, "key": "password_sha256_hex"}}}) or ai_users(n).update({"audit_exporter": {"password_sha256_hex": {"@from_env": AUDIT_IMM_ENV}, "profile": "default", "grants": copy.deepcopy(exporter_grants)}}) or ai_users(n)["audit_verifier"]["grants"][0].update({"query": AUDIT_VERIFIER_OLD + AUDIT_VERIFIER_SUFFIX})), ASS + AI, True),
+        ("audit-sealer-setting: changed, not named", "clickhouse", ass_old, with_ass(), [], False),
+        ("audit-sealer-setting: named, no change", "clickhouse", ass_old, ass_old, ASS, False),
+        ("audit-sealer-setting: the old spec already has it", "clickhouse", with_ass(), with_ass(), ASS, False),
+        ("audit-sealer-setting: a broader statement (ALTER DELETE)", "clickhouse", ass_old, with_ass(lambda n: ai_users(n)["audit_sealer"]["grants"][0].update({"query": ass_stmt + AUDIT_SEALER_SETTING + ", ALTER DELETE ON default.krateo_audit_seal"})), ASS, False),
+        ("audit-sealer-setting: on another table", "clickhouse", ass_old, with_ass(lambda n: ai_users(n)["audit_sealer"]["grants"][0].update({"query": ass_stmt + ", ALTER MODIFY SETTING ON default.krateo_audit_worm"})), ASS, False),
+        ("audit-sealer-setting: a second grants item", "clickhouse", ass_old, with_ass(lambda n: ai_users(n)["audit_sealer"]["grants"].append({"query": "GRANT SELECT ON default.otel_traces"})), ASS, False),
+        ("audit-sealer-setting: the sealer changed beyond its grants", "clickhouse", ass_old, with_ass(lambda n: ai_users(n)["audit_sealer"].update({"profile": "ingest"})), ASS, False),
+        ("audit-sealer-setting: the old spec has no audit_sealer", "clickhouse", ch47, with_ass(), ASS, False),
         ("audit-immutability: exactly its changes", "clickhouse", ai_old, with_ai(), AI, True),
         ("audit-immutability: beside gateway-writer", "clickhouse", ai_old, with_gateway(with_ai()), AI + GW, True),
         ("audit-immutability: beside showback-user and llm-usage-writer", "clickhouse", ai_old, with_sb(with_llm(with_ai())), AI + SBK + LU, True),
