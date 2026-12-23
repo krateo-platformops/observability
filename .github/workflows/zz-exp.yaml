@@ -1,0 +1,42 @@
+# THROWAWAY experiment on how GitHub shows a skipped job of a later run next to a failed job of an earlier run, and a job name that follows an expression. Never merged.
+name: zz-exp
+permissions:
+  contents: read
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+concurrency:
+  group: zz-exp.yaml-${{ github.event.pull_request.number || github.run_id }}-${{ (github.event.action == 'labeled' && github.event.label.name != 'full-tests') && 'other-label' || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      go: ${{ github.event.action != 'labeled' || github.event.label.name == 'full-tests' }}
+      full: ${{ github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'full-tests') }}
+    steps:
+      - run: echo "plan"
+  short:
+    needs: plan
+    if: ${{ needs.plan.outputs.go == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v7
+      - run: test ! -f exp-fail.txt
+  long:
+    needs: plan
+    if: ${{ needs.plan.outputs.go == 'true' && needs.plan.outputs.full == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: sleep 20
+  gate:
+    name: ${{ needs.plan.outputs.go != 'true' && 'exp gate: ignored label' || (needs.plan.outputs.full == 'true' && 'exp gate: long parts' || 'exp gate: long parts NOT RUN (draft)') }}
+    needs: [plan, long]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "gate ${{ needs.long.result }}"
