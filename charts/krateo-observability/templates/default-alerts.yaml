@@ -45,6 +45,24 @@
 {{- if hasKey $seen $e.name }}{{ fail (printf "defaultAlerts.extraAlerts: %q is listed twice" $e.name) }}{{ end }}
 {{- $_ := set $seen $e.name true }}
 {{- end }}
+{{- /* defaultAlerts.foreignWorkloads (0.1.118): entries {namespace, name}, each a full-match RE2 pattern, both required. An event of an alert that
+       carries `skipsForeignWorkloads: true` is left out when its involvedObject.namespace matches an entry's namespace AND its involvedObject.name
+       matches the same entry's name, and only then (the clause is built below, once per alert). Validated here, once, whether or not an alert carries
+       the marker: a bad entry must not wait for the day an alert uses it. mustRegexMatch fails on a pattern RE2 cannot parse, and Go's message names it. */}}
+{{- $fwSeen := dict }}
+{{- range $i, $e := .Values.defaultAlerts.foreignWorkloads | default list }}
+{{- if not (kindIs "map" $e) }}{{ fail (printf "defaultAlerts.foreignWorkloads[%d]: an entry is {namespace: <pattern>, name: <pattern>}, got %s" $i (toString $e | quote)) }}{{ end }}
+{{- range $k, $_ := $e }}{{ if not (has $k (list "namespace" "name" "exceptName")) }}{{ fail (printf "defaultAlerts.foreignWorkloads[%d]: unknown key %q (an entry has namespace, name and, optionally, exceptName)" $i $k) }}{{ end }}{{ end }}
+{{- range $f := (hasKey $e "exceptName" | ternary (list "namespace" "name" "exceptName") (list "namespace" "name")) }}
+{{- $p := index $e $f }}
+{{- if not (and (kindIs "string" $p) (ne (trim $p) "")) }}{{ fail (printf "defaultAlerts.foreignWorkloads[%d].%s must be a non-empty full-match RE2 pattern (namespace and name are required; write \".*\" to mean every one), got %s" $i $f (toString $p | quote)) }}{{ end }}
+{{- if contains "{{" $p }}{{ fail (printf "defaultAlerts.foreignWorkloads[%d].%s: %q contains '{{', which HyperDX compiles as Handlebars in the alert's message" $i $f $p) }}{{ end }}
+{{- $_ := mustRegexMatch $p "" }}
+{{- end }}
+{{- $key := printf "%s\x00%s\x00%s" $e.namespace $e.name ($e.exceptName | default "") }}
+{{- if hasKey $fwSeen $key }}{{ fail (printf "defaultAlerts.foreignWorkloads lists namespace %q with name %q and exceptName %q twice" $e.namespace $e.name ($e.exceptName | default "")) }}{{ end }}
+{{- $_ := set $fwSeen $key true }}
+{{- end }}
 {{- $all := list }}
 {{- range .Values.defaultAlerts.alerts }}{{ if not (has .name ($.Values.defaultAlerts.disabled | default list)) }}{{ $all = append $all . }}{{ end }}{{ end }}
 {{- range .Values.defaultAlerts.extraAlerts | default list }}{{ $all = append $all . }}{{ end }}
@@ -87,6 +105,33 @@ spec:
          Ready keeps an earlier value, e.g. True Available). Exactly those two triples. */}}
   {{- $notPaused := "NOT arrayExists(c -> (JSONExtractString(c, 'type') = 'Synced' AND JSONExtractString(c, 'status') = 'False' AND JSONExtractString(c, 'reason') = 'ReconcilePaused') OR (JSONExtractString(c, 'type') = 'Ready' AND JSONExtractString(c, 'status') = 'Unknown' AND JSONExtractString(c, 'reason') = 'ReconcilePaused'), JSONExtractArrayRaw(Body, 'status', 'conditions'))" }}
   {{- $where := (.where | default "") | replace "%NOT_PAUSED%" $notPaused | replace "%SESSION_RELAY_SERVICE%" $.Values.defaultAlerts.sessionRelay.serviceName | replace "%CERT_PROBE_MAX_AGE_HOURS%" (printf "%d" (int (($.Values.defaultAlerts.certificateProbe | default dict).maxAgeHours | default 13))) | replace "%CERT_PROBE_NAMESPACE%" ((($.Values.defaultAlerts.certificateProbe | default dict).namespace | default $.Release.Namespace) | replace "'" "")  | replace "%CERT_PROBE_EXPECTED%" (ternary "1" "0" (($.Values.defaultAlerts.certificateProbe | default dict).expected | default false)) | replace "%POSTGRES_BACKUP_CHECK_NAMESPACE%" (($.Values.defaultAlerts.postgresBackupCheck | default dict).namespace | default $.Release.Namespace) }}
+  {{- /* The foreign-workload clause (0.1.118), only on an alert that carries skipsForeignWorkloads and only when the list is not empty (an empty
+         list changes nothing: the where and the description are the bytes of values.yaml). A row is left out only when it HAS a namespace and a
+         name AND both match one entry; a row without either stays. Patterns are matched whole (^(?:...)$) with ClickHouse's match (RE2), and written
+         as ClickHouse string literals (backslash and quote escaped). The description says that rows are left out and which, so silence is not read as health. */}}
+  {{- $desc := .description | default "" }}
+  {{- $fwList := $.Values.defaultAlerts.foreignWorkloads | default list }}
+  {{- if and $fwList .skipsForeignWorkloads }}
+  {{- $fwTerms := list }}
+  {{- $fwText := list }}
+  {{- $fwAnyExcept := false }}
+  {{- range $fwList }}
+  {{- if .exceptName }}{{ $fwAnyExcept = true }}{{ end }}
+  {{- $fwExcept := "" }}
+  {{- if .exceptName }}{{ $fwExcept = printf " AND NOT match(JSONExtractString(Body, 'object', 'involvedObject', 'name'), '^(?:%s)$')" (.exceptName | replace "\\" "\\\\" | replace "'" "\\'") }}{{ end }}
+  {{- $fwTerms = append $fwTerms (printf "(match(JSONExtractString(Body, 'object', 'involvedObject', 'namespace'), '^(?:%s)$') AND match(JSONExtractString(Body, 'object', 'involvedObject', 'name'), '^(?:%s)$')%s)" (.namespace | replace "\\" "\\\\" | replace "'" "\\'") (.name | replace "\\" "\\\\" | replace "'" "\\'") $fwExcept) }}
+  {{- $fwText = append $fwText (printf "namespace %q with name %q%s" .namespace .name (ternary (printf ", except name %q" (.exceptName | default "")) "" (ne (.exceptName | default "") ""))) }}
+  {{- end }}
+  {{- /* skipsForeignWorkloadsWhere (optional, an SQL condition on the row) and skipsForeignWorkloadsNote (the words for the description, "that ...") narrow what is left out: only a row of a matching object that ALSO satisfies the condition. Without them the clause is the one above, byte for byte. */}}
+  {{- $fwCond := "" }}
+  {{- if .skipsForeignWorkloadsWhere }}{{ $fwCond = printf " AND (%s)" .skipsForeignWorkloadsWhere }}{{ end }}
+  {{- $where = printf "%s AND NOT (JSONExtractString(Body, 'object', 'involvedObject', 'namespace') != '' AND JSONExtractString(Body, 'object', 'involvedObject', 'name') != '' AND (%s)%s)" $where (join " OR " $fwTerms) $fwCond }}
+  {{- if .skipsForeignWorkloadsWhere }}
+  {{- $desc = printf "%s Of the events about an object whose namespace and name both match one of these full-match patterns%s, the ones %s are left out (defaultAlerts.foreignWorkloads): %s. Those objects belong to a customer platform that raises its own alerts, so silence here says nothing about them." $desc (ternary " (an entry with exceptName keeps the events whose name matches it)" "" $fwAnyExcept) (.skipsForeignWorkloadsNote | default "that match the alert's own condition") (join "; " $fwText) }}
+  {{- else }}
+  {{- $desc = printf "%s Events about an object whose namespace and name both match one of these full-match patterns%s are left out (defaultAlerts.foreignWorkloads): %s. Those objects belong to a customer platform that raises its own alerts, so silence here says nothing about them." $desc (ternary " (an entry with exceptName keeps the events whose name matches it)" "" $fwAnyExcept) (join "; " $fwText) }}
+  {{- end }}
+  {{- end }}
   {{- if .withConvergenceBounds }}
   {{- $terms := list }}
   {{- range $reason, $b := $.Values.defaultAlerts.definitionConvergenceBounds }}
@@ -160,7 +205,7 @@ spec:
   {{- with .severity }}
   severity: {{ . }}
   {{- end }}
-  {{- with .description }}
+  {{- with $desc }}
   description: {{ . | quote }}
   {{- end }}
   {{- with .runbook }}
@@ -169,7 +214,7 @@ spec:
          refuses what would break it there rather than letting HyperDX reject or mangle it. */}}
   {{- if contains "{{" . }}{{ fail (printf "defaultAlerts %s: runbook contains '{{', which HyperDX compiles as Handlebars" $a.name) }}{{ end }}
   {{- if regexMatch "(^|\\s)@[A-Za-z]" . }}{{ fail (printf "defaultAlerts %s: runbook has an @word after whitespace, which HyperDX turns into a notify helper" $a.name) }}{{ end }}
-  {{- if gt (add (len ($a.description | default "")) 2 (len .)) 4096 }}{{ fail (printf "defaultAlerts %s: description + 2 + runbook exceeds HyperDX's 4096-character message" $a.name) }}{{ end }}
+  {{- if gt (add (len $desc) 2 (len .)) 4096 }}{{ fail (printf "defaultAlerts %s: description + 2 + runbook exceeds HyperDX's 4096-character message" $a.name) }}{{ end }}
   runbook: {{ . | quote }}
   {{- end }}
 {{- end }}

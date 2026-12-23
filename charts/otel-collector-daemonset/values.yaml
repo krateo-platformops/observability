@@ -366,6 +366,17 @@ opentelemetry-collector:
             - idp.admin.update
             - idp.admin.delete
             - idp.admin.action
+            # sign-in and administration records of the audit schema (audit 0.29.0): a delegated or exchanged token, the end or unblocking of a
+            # session, the reservation and release of a username, and the creation, description and deletion of a group.
+            - authn.delegate
+            - token.exchange
+            - authn.session.end
+            - authn.session.unblock
+            - authn.username.reserve
+            - authn.username.release
+            - group.create
+            - group.describe
+            - group.delete
           # Entries {group, resource, subresource (optional), namespace (optional), verbs: [...]}, compared with krateo.audit.object_ref.api_group,
           # .resource, .subresource, k8s.namespace.name (an exact name; missing = any namespace; a record without one never matches an entry
           # that names one) and krateo.audit.verb. The core group is "" and matches a record whose api_group is missing or empty; an entry
@@ -710,6 +721,50 @@ opentelemetry-collector:
               # so proxy-authorization and set-cookie go too.
               - 'delete_matching_keys(attributes, "(?i)(authorization|cookie)")'
               - 'set(attributes["krateo.io/composition-id"], resource.attributes["k8s.pod.labels.krateo.io/composition-id"]) where resource.attributes["k8s.pod.labels.krateo.io/composition-id"] != nil'
+          # error_full NEVER REACHES THE STORE (built in, always, not a value). The log field `error_full` is
+          # removed here, before anything is written, and every later reader of the store is covered at once.
+          # The rule, one for all collectors: docs/error-full.md.
+          #   1. the attribute `error_full` is deleted, on the record and on its resource, also inside a map or group (flattened first);
+          #   2. a body that is a JSON object loses the top-level key `error_full`: it is parsed, the key deleted, the object written back
+          #      (so a record that had the key comes out compact, with its keys in sorted order);
+          #   3. what still holds the name afterwards (a nested key, a spelling with a \uXXXX escape in the name, JSON that does not
+          #      parse, the name inside another field's text) has its Body replaced by a fixed text. The record is kept, with its time,
+          #      resource and level, so an error line is not lost.
+          # COST: every record passes a plain substring search for `error_full` and one for `\u00`; only a record that holds one of them
+          # is parsed or matched against the long pattern.
+          # LIMIT: a line over max_log_size (102400 bytes) is cut by the receiver, and a field whose name falls on the cut leaves its value
+          # in the next record with no name; the field is far shorter than that.
+          - context: log
+            statements:
+              - 'delete_key(attributes, "error_full")'
+              - 'delete_key(resource.attributes, "error_full")'
+          # A field inside a group arrives over OTLP as an attribute whose value is a map (or a list holding maps), on the record or on its
+          # resource. Only a record whose attributes, written as text, hold the name is touched: its attributes are flattened (a.b.c keys),
+          # every key that has the name as a whole part is deleted, and if the name is still in them (a value, a list holding a map) all
+          # the record's attributes are deleted; the record itself stays. The same for the resource's attributes.
+          - context: log
+            conditions:
+              - 'IsMatch(String(attributes), "error_full")'
+            statements:
+              - 'flatten(attributes)'
+              - 'delete_matching_keys(attributes, "(?:^|\\.)error_full(?:\\.|$$)")'
+              - 'delete_matching_keys(attributes, ".*") where IsMatch(String(attributes), "error_full")'
+          - context: log
+            conditions:
+              - 'IsMatch(String(resource.attributes), "error_full")'
+            statements:
+              - 'flatten(resource.attributes)'
+              - 'delete_matching_keys(resource.attributes, "(?:^|\\.)error_full(?:\\.|$$)")'
+              - 'delete_matching_keys(resource.attributes, ".*") where IsMatch(String(resource.attributes), "error_full")'
+          - context: log
+            conditions:
+              - '(IsMatch(body.string, "error_full") or IsMatch(body.string, "\\\\u00")) and IsMatch(body.string, "(?:e|\\\\u0065)(?:r|\\\\u0072)(?:r|\\\\u0072)(?:o|\\\\u006[fF])(?:r|\\\\u0072)(?:_|\\\\u005[fF])(?:f|\\\\u0066)(?:u|\\\\u0075)(?:l|\\\\u006[cC])(?:l|\\\\u006[cC])")'
+            statements:
+              - 'set(attributes["krateo.error-full-tmp"], ParseJSON(body.string)) where IsMatch(body.string, "^\\s*\\{")'
+              - 'delete_key(attributes["krateo.error-full-tmp"], "error_full") where attributes["krateo.error-full-tmp"] != nil'
+              - 'set(body, String(attributes["krateo.error-full-tmp"])) where attributes["krateo.error-full-tmp"] != nil'
+              - 'delete_key(attributes, "krateo.error-full-tmp")'
+              - 'set(body, "log line withheld: it contained a field that is not stored") where IsMatch(body.string, "(?:e|\\\\u0065)(?:r|\\\\u0072)(?:r|\\\\u0072)(?:o|\\\\u006[fF])(?:r|\\\\u0072)(?:_|\\\\u005[fF])(?:f|\\\\u0066)(?:u|\\\\u0075)(?:l|\\\\u006[cC])(?:l|\\\\u006[cC])")'
         trace_statements:
           - context: span
             statements:

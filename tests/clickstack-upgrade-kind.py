@@ -919,6 +919,27 @@ def extra_config_logger_problems(extra_yaml):
     return ["99-extra-config.yaml still has a `logger` key (a second definition)"] if re.search(r"(?m)^[\"']?logger[\"']?\s*:", extra_yaml) else []
 
 
+KEEPER_POD = "krateo-clickstack-keeper-keeper-0-0"
+# Read from the source, not assumed: the operator (v0.0.7, internal/controller/keeper) sets KEEPER_CONFIG=/etc/clickhouse-keeper/config.yaml and the keeper's `path` to
+# KeeperDataPath = /var/lib/clickhouse (internal/validation_constants.go); BaseDaemon.cpp:140 sets the main config directory to the config file's parent, and
+# BaseDaemon.cpp:294 calls savePreprocessedConfig(loaded_config, ""), which (ConfigProcessor.cpp, v26.10.3.7-stable) writes <path>/preprocessed_configs/<name with .xml>:
+# /var/lib/clickhouse/preprocessed_configs/config.xml, the merged result including config.d/00-config.yaml and 99-extra-config.yaml.
+KEEPER_CONFIGS = "/var/lib/clickhouse/preprocessed_configs/config.xml"
+
+
+def keeper_crash_report_problems(config_xml):
+    """0.1.118. Keeper's FINISHED configuration must not send crash reports to the maker: no <send_crash_reports> at all (the server's code leaves it off when
+    the block is missing, which is what is MEASURED here), or <enabled> false. Pure: takes the file's text; [] when it holds."""
+    import xml.etree.ElementTree as ET
+    try:
+        root = ET.fromstring(config_xml)
+    except ET.ParseError as e:
+        return [f"keeper config does not parse: {e}"]
+    blocks = root.findall(".//send_crash_reports")
+    bad = [(b.findtext("enabled") or "").strip().lower() for b in blocks]
+    return [f"keeper config has send_crash_reports with enabled={v!r}" for v in bad if v != "false"]
+
+
 def _strip_default_user(old, new):
     """0.1.68. Remove from `new` (in place) what the change adds; return what is wrong with how it adds it."""
     problems = []
@@ -2245,6 +2266,11 @@ def self_test():
             ("effective logger: console false fails", bool(effective_logger_problems(cfg(console="false")))),
             ("effective logger: another log path fails", bool(effective_logger_problems(cfg(log="/tmp/x.log")))),
             ("effective logger: not XML fails", bool(effective_logger_problems("nope"))),
+            ("keeper crash reports: no block is fine", not keeper_crash_report_problems("<clickhouse><logger/></clickhouse>")),
+            ("keeper crash reports: enabled false is fine", not keeper_crash_report_problems("<clickhouse><send_crash_reports><enabled>false</enabled></send_crash_reports></clickhouse>")),
+            ("keeper crash reports: enabled true fails", bool(keeper_crash_report_problems("<clickhouse><send_crash_reports><enabled>true</enabled></send_crash_reports></clickhouse>"))),
+            ("keeper crash reports: a block with no enabled fails", bool(keeper_crash_report_problems("<clickhouse><send_crash_reports/></clickhouse>"))),
+            ("keeper crash reports: not XML fails", bool(keeper_crash_report_problems("nope"))),
             ("extra config: no logger key passes", not extra_config_logger_problems("max_connections: 4096\nquery_log:\n  ttl: x\n")),
             ("extra config: a top-level logger key fails", bool(extra_config_logger_problems("max_connections: 4096\nlogger:\n  count: 5\n"))),
             ("extra config: a nested key named logger is not a second definition", not extra_config_logger_problems("a:\n  logger: 1\n"))):
@@ -3264,6 +3290,12 @@ def main():
             lp2 = fn(r.stdout) if r.returncode == 0 else [f"cannot read {path}: {r.stderr.strip()[-200:]}"]
             check(not lp2, f"ClickHouse {what} ({path}): " + ("one logger " + str(EFFECTIVE_LOGGER) if fn is effective_logger_problems
                                                               else "no logger key") + ("" if not lp2 else f" ({'; '.join(lp2)})"))
+        # 0.1.118: Keeper's FINISHED configuration on the running pod, read only (cat): no send_crash_reports there, or enabled false. By the source it is
+        # off when the block is missing; this measures it. A file that cannot be read is a failure, not a pass.
+        wait("Keeper Ready for the config read", lambda: pod_ready(kube, KEEPER_POD), timeout=600)
+        r = kube.kn("exec", KEEPER_POD, "--", "sh", "-c", f"for f in {KEEPER_CONFIGS}; do [ -f \"$f\" ] && cat \"$f\" && exit 0; done; exit 3", check_=False)
+        kp = keeper_crash_report_problems(r.stdout) if r.returncode == 0 else [f"cannot read Keeper's finished configuration ({KEEPER_CONFIGS}): {r.stderr.strip()[-200:] or 'no such file'}"]
+        check(not kp, "Keeper's finished configuration sends no crash reports (no send_crash_reports, or enabled false)" + ("" if not kp else f" ({'; '.join(kp)})"))
         if a.expect_no_restart:
             for n, (uid, rs) in sorted(uids_before.items()):
                 now = uids_after.get(n)
