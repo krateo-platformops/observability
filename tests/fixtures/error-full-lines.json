@@ -1,0 +1,67 @@
+{
+  "_comment": "The sample lines for the error_full rule (docs/error-full.md), the same in every program that applies it. `sample` is the text that must never come out. `expect` is what the collector at intake does: removed = the line comes out without the field and with its other fields; withheld = Body is the fixed text; unchanged = byte for byte.",
+  "sample": "SAMPLE TEXT not for the store",
+  "withheldText": "log line withheld: it contained a field that is not stored",
+  "lines": [
+    {
+      "name": "sample diagnostic line",
+      "line": "{\"level\":\"info\",\"msg\":\"sample diagnostic line\",\"kind\":\"example\",\"error_full\":\"SAMPLE TEXT not for the store\"}",
+      "expect": "removed"
+    },
+    {
+      "name": "sample diagnostic line, with groups and the other fields",
+      "line": "{\"timestamp\":\"2026-12-23T10:50:12.123456789Z\",\"level\":\"INFO\",\"msg\":\"sample diagnostic line\",\"service.name\":\"example-provider\",\"service\":\"example-provider\",\"request\":{\"Namespace\":\"demo\",\"Name\":\"w\"},\"detail\":\"example\",\"error_full\":\"SAMPLE TEXT not for the store\",\"SeverityNumber\":9}",
+      "expect": "removed"
+    },
+    {
+      "name": "sample diagnostic line, with more fields",
+      "line": "{\"timestamp\":\"2026-12-23T11:34:42.036468224Z\",\"level\":\"INFO\",\"msg\":\"sample diagnostic line\",\"service.name\":\"sample\",\"service\":\"sample\",\"request\":{\"Namespace\":\"demo\",\"Name\":\"w\"},\"uid\":\"uid-w\",\"version\":\"999\",\"external-name\":\"\",\"detail\":\"example\",\"error_full\":\"SAMPLE TEXT not for the store\",\"SeverityNumber\":9}",
+      "expect": "removed"
+    },
+    {
+      "name": "field first, spaces after the colon",
+      "line": "{\"error_full\": \"SAMPLE TEXT not for the store\", \"level\": \"error\", \"msg\": \"x\"}",
+      "expect": "removed"
+    },
+    {
+      "name": "key written with an escape",
+      "line": "{\"level\":\"error\",\"error\\u005ffull\":\"SAMPLE TEXT not for the store\"}",
+      "expect": "removed"
+    },
+    {
+      "name": "field nested",
+      "line": "{\"level\":\"error\",\"detail\":{\"error_full\":\"SAMPLE TEXT not for the store\"}}",
+      "expect": "withheld"
+    },
+    {
+      "name": "JSON cut in the middle",
+      "line": "{\"level\":\"error\",\"msg\":\"x\",\"error_full\":\"SAMPLE TEXT not for the store",
+      "expect": "withheld"
+    },
+    {
+      "name": "broken JSON, key with an escape",
+      "line": "{\"level\":\"error\",\"error\\u005ffull\":\"SAMPLE TEXT not for the store\"",
+      "expect": "withheld"
+    },
+    {
+      "name": "name in another field's text",
+      "line": "{\"level\":\"error\",\"msg\":\"see error_full: SAMPLE TEXT not for the store\"}",
+      "expect": "withheld"
+    },
+    {
+      "name": "plain text line",
+      "line": "time=2026-12-23 level=error error_full=SAMPLE TEXT not for the store",
+      "expect": "withheld"
+    },
+    {
+      "name": "no field",
+      "line": "{\"level\":\"error\",\"msg\":\"ordinary\",\"error\":\"example failure\"}",
+      "expect": "unchanged"
+    },
+    {
+      "name": "an escape that is not the field",
+      "line": "{\"level\":\"info\",\"msg\":\"a \\u0026 b\"}",
+      "expect": "unchanged"
+    }
+  ]
+}

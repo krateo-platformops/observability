@@ -18,6 +18,7 @@
 
 Run: python3 tests/collector-export-render.py [repo-root]    (needs helm and PyYAML; nothing is downloaded)
 """
+import re
 import copy
 import json
 import pathlib
@@ -244,10 +245,14 @@ def main():
     flt = cfg["processors"]["filter/scope"]
     check(flt["error_mode"] == "propagate", "filter/scope fails closed: error_mode propagate")
     conds = flt["logs"]["log_record"]
+    check("error_full" in conds[-1] and all("error_full" not in c for c in conds[:-1]) and all("error_full" not in c for c in flt["metrics"]["metric"] + flt["traces"]["span"]),
+          "the built-in error_full condition is the LAST of the logs filter and is in no metrics or traces filter")
+    conds = [c for c in conds if "error_full" not in c]
     check(len(conds) == 2 and '"^(?:(?:krateo-system))$"' in conds[1],
           "default scope is the release namespace only, anchored; unscoped true and no exclude add no other condition")
     r2 = render(root, {**base, "scope": {"namespaces": ["a", "b"], "unscoped": False}})
     c2 = relay(docs_of(r2))["processors"]["filter/scope"]
+    c2 = {**c2, "logs": {"log_record": [c for c in c2["logs"]["log_record"] if "error_full" not in c]}}  # the built-in error_full condition is checked above
     check('"^(?:(?:a)|(?:b))$"' in c2["logs"]["log_record"][1] and len(c2["logs"]["log_record"]) == 3 and "== nil" in c2["logs"]["log_record"][2]
           and c2["logs"] == {"log_record": c2["logs"]["log_record"]} and c2["metrics"]["metric"] == c2["logs"]["log_record"] == c2["traces"]["span"],
           "scope.namespaces [a, b] and unscoped false: two conditions (not in the list; no namespace), the same for logs, metrics, traces")
@@ -255,7 +260,7 @@ def main():
         {"attribute": "k8s.namespace.name", "matches": "platform-sandbox.*"},
         {"attribute": "example.com/third-party"},
         {"attribute": 'we"ird\\name', "matches": 'a"b\\.c'}]}})
-    cx = relay(docs_of(rx))["processors"]["filter/scope"]["logs"]["log_record"]
+    cx = [c for c in relay(docs_of(rx))["processors"]["filter/scope"]["logs"]["log_record"] if "error_full" not in c]
     cx = cx[1:]  # [0] is the built-in unverified rule
     check(len(cx) == 4 and cx[0] == 'resource.attributes["k8s.namespace.name"] != nil and IsMatch(String(resource.attributes["k8s.namespace.name"]), "^(?:platform-sandbox.*)$")'
           and cx[1] == 'resource.attributes["example.com/third-party"] != nil'
@@ -439,13 +444,28 @@ def main():
         if arch.returncode != 0:
             check(False, f"the baseline chart at {BASELINE_REF} is available (git history needed: fetch-depth 0): {arch.stderr.strip()[-200:]}")
         else:
+            def without_error_full(text):
+                """The render as sorted YAML objects, minus the ONE intended difference of 0.1.4 against a base that predates it: the built-in
+                error_full condition at the end of the logs filter (so any other difference still shows)."""
+                out = []
+                for d in yaml.safe_load_all(text):
+                    if d and d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
+                        rl = yaml.safe_load(d["data"]["relay"])
+                        lg = (((rl.get("processors") or {}).get("filter/scope") or {}).get("logs") or {})
+                        if "log_record" in lg:
+                            lg["log_record"] = [c for c in lg["log_record"] if "error_full" not in c]
+                        d["data"]["relay"] = rl
+                    if d:
+                        out.append(d)
+                return yaml.safe_dump_all(out, sort_keys=True)
+
             def norm(text, old):
                 # the version appears in the helm.sh/chart label, and the label feeds checksum/config
-                text = text.replace("otel-collector-export-" + old, "otel-collector-export-VERSION")
-                return "\n".join(l for l in text.splitlines() if "checksum/config" not in l)
+                text = re.sub(r"otel-collector-export-\d+\.\d+\.\d+", "otel-collector-export-VERSION", text)  # whatever the versions are
+                return "\n".join(l for l in without_error_full(text).splitlines() if "checksum/config" not in l)
 
             def cm_text(text):
-                return [d["data"] for d in yaml.safe_load_all(text) if d and d["kind"] == "ConfigMap"]
+                return [d["data"] for d in yaml.safe_load_all(without_error_full(text)) if d and d["kind"] == "ConfigMap"]
             for label, vals in (("destinations only", {"destinations": [dest(), grpc(signals=["audit"])]}),
                                 ("the CI fixture", fixture),
                                 ("scope and egress", {**base, "scope": {"namespaces": ["a-.*"], "exclude": [{"attribute": "x"}]},
@@ -459,13 +479,13 @@ def main():
                 finally:
                     pathlib.Path(f.name).unlink()
                 check(old.returncode == 0 and absent.returncode == 0 and empty.returncode == 0, f"{label}: baseline, absent and empty render")
-                check(norm(old.stdout, "0.1.2") == norm(absent.stdout, "0.1.3") == norm(empty.stdout, "0.1.3") and old.stdout.count("\n---") == empty.stdout.count("\n---"),
+                check(norm(old.stdout, "0.1.2") == norm(absent.stdout, "0.1.4") == norm(empty.stdout, "0.1.4") and old.stdout.count("\n---") == empty.stdout.count("\n---"),
                       f"{label}: with externalSecrets absent or [] the render equals 0.1.2 except the version in the labels and checksum/config")
                 check(cm_text(old.stdout) == cm_text(empty.stdout), f"{label}: the ConfigMap is identical")
                 check(not kind(docs_of(empty), "ExternalSecret"), f"{label}: no ExternalSecret rendered")
             ctl = subprocess.run(["helm", "template", "x", str(tmp / CHART), "-n", "krateo-system", "-f", str(root / FIXTURE)], capture_output=True, text=True)
             withes = render(root, {**fixture, "externalSecrets": [es_item]})
-            check(norm(ctl.stdout, "0.1.2") != norm(withes.stdout, "0.1.3"), "CONTROL: the identity comparison fails once an item is set")
+            check(norm(ctl.stdout, "0.1.2") != norm(withes.stdout, "0.1.4"), "CONTROL: the identity comparison fails once an item is set")
 
     print(f"{len(failures)} failure(s)")
     return 1 if failures else 0
