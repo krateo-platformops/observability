@@ -477,9 +477,14 @@ No secret value is ever in this text, so it is safe in a ConfigMap.
 {{- $conds = append $conds (printf "%s == nil" $path) -}}
 {{- end -}}
 {{- end -}}
+{{- /* BUILT IN, not a value, logs only: a log record that still carries the field error_full never leaves, on any destination. The node
+       agent removes the field at intake; this is the backstop for records that come from somewhere else (docs/error-full.md). Here the
+       record is DROPPED, not rewritten: the export sees records it did not shape. The name is a key in the record's or the resource's attributes at any depth (the attributes written as text hold it),
+       or appears in the body in any spelling (plain, or with a \uXXXX escape for any of its letters). */ -}}
+{{- $errFull := "IsMatch(String(attributes), \"error_full\") or IsMatch(String(resource.attributes), \"error_full\") or IsMatch(body.string, \"(?:e|\\\\\\\\u0065)(?:r|\\\\\\\\u0072)(?:r|\\\\\\\\u0072)(?:o|\\\\\\\\u006[fF])(?:r|\\\\\\\\u0072)(?:_|\\\\\\\\u005[fF])(?:f|\\\\\\\\u0066)(?:u|\\\\\\\\u0075)(?:l|\\\\\\\\u006[cC])(?:l|\\\\\\\\u006[cC])\")" -}}
 {{- $processors := dict
   "memory_limiter" (dict "check_interval" "5s" "limit_percentage" 80 "spike_limit_percentage" 25)
-  "filter/scope" (dict "error_mode" "propagate" "logs" (dict "log_record" $conds) "metrics" (dict "metric" $conds) "traces" (dict "span" $conds))
+  "filter/scope" (dict "error_mode" "propagate" "logs" (dict "log_record" (append $conds $errFull)) "metrics" (dict "metric" $conds) "traces" (dict "span" $conds))
   "batch" (dict "send_batch_size" 2000 "send_batch_max_size" 4000 "timeout" "5s") -}}
 {{- $chain := list "memory_limiter" "filter/scope" "batch" -}}
 {{- /* fields: after the scope decision (which read the complete data), before batch. Only a listed kind gets its processors. */ -}}
