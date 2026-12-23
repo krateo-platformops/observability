@@ -207,12 +207,12 @@ def main():
         da.check(vdefault["where"] == vol_base["where"] and vdefault.get("description") == vol_base.get("description"), f"{VOLUME}: with no list, the where and the description are the bytes of values.yaml")
         da.check(vlist["where"].startswith(vol_base["where"] + " AND NOT (") and vol_base["skipsForeignWorkloadsWhere"] in vlist["where"], f"{VOLUME}: the clause carries the condition inside the NOT")
         da.check(vlist["description"].startswith(vol_base["description"]) and "defaultAlerts.foreignWorkloads" in vlist["description"] and ENTRY["namespace"] in vlist["description"]
-                 and "Secret or ConfigMap" in vlist["description"] and "an attach error and every other mount error still count" in vlist["description"],
+                 and "Secret or ConfigMap" in vlist["description"] and "a grouped row alone still count" in vlist["description"],
                  f"{VOLUME}: the description names the entries and what is left out")
         da.check(len(vlist["description"]) + 2 + len(vlist.get("runbook", "")) <= 4096, f"{VOLUME}: description and runbook still fit 4096 characters")
 
-        def vevent(ts, ns, name, reason, message):
-            inv = {"kind": "Pod", "uid": "11111111-2222-3333-4444-555555555555"}
+        def vevent(ts, ns, name, reason, message, uid="11111111-2222-3333-4444-555555555555"):
+            inv = {"kind": "Pod", "uid": uid}
             if ns is not None:
                 inv["namespace"] = ns
             if name is not None:
@@ -242,9 +242,22 @@ def main():
                  f"{VOLUME} (c): another object kind 'not found' fires")
         da.check(count(VOLUME, [vevent(now, VC_NS, SYNCED, "FailedMount", 'note: MountVolume.SetUp failed for volume "v" : secret "x" not found')], vw) >= 1,
                  f"{VOLUME} (c): the wording must be the whole message")
-        # (d) the kubelet groups the volumes of a pod into one row that names them and not the cause: left out for a foreign pod (the cause row, if there is a storage cause, stays)
-        da.check(count(VOLUME, [vevent(now, VC_NS, SYNCED, "FailedMount", GROUPED)], vw) == 0, f"{VOLUME} (d): the grouped row of a foreign pod is left out")
+        # (d) the kubelet groups the volumes of a pod into one row that names them and not the cause. It is left out for a foreign pod ONLY when the same pod also has a "not found" row
+        # in the last 25 minutes; a volume that merely hangs gives that grouped row alone, and it counts.
+        da.check(count(VOLUME, [vevent(now, VC_NS, SYNCED, "FailedMount", GROUPED)], vw) >= 1, f"{VOLUME} (d): a foreign pod with ONLY the grouped row fires (a hanging volume)")
         da.check(count(VOLUME, [vevent(now, "tenant-x", "plain-pod", "FailedMount", GROUPED)], vw) >= 1, f"{VOLUME} (d): the grouped row of an ordinary pod fires")
+        da.check(count(VOLUME, [vevent(now, VC_NS, SYNCED, "FailedMount", GROUPED), vevent(now, VC_NS, SYNCED, "FailedMount", SECRET_MISSING)], vw) == 0,
+                 f"{VOLUME} (d): the grouped row of a foreign pod that also has a missing-Secret row is left out")
+        da.check(count(VOLUME, [vevent(now, VC_NS, SYNCED, "FailedMount", GROUPED), vevent(now, VC_NS, SYNCED, "FailedMount", CM_MISSING)], vw) == 0,
+                 f"{VOLUME} (d): the same with a missing ConfigMap")
+        da.check(count(VOLUME, [vevent(now, VC_NS, SYNCED, "FailedMount", GROUPED), vevent(now, VC_NS, SYNCED + "2", "FailedMount", SECRET_MISSING)], vw) == 1,
+                 f"{VOLUME} (d): a missing-Secret row of ANOTHER pod in the same namespace does not excuse the grouped row")
+        da.check(count(VOLUME, [vevent(now, VC_NS, SYNCED, "FailedMount", GROUPED), vevent(now - dt.timedelta(minutes=5), VC_NS, SYNCED, "FailedMount", SECRET_MISSING)], vw) == 0,
+                 f"{VOLUME} (d): the pod's own missing-Secret row 5 minutes earlier still excuses the grouped row")
+        da.check(count(VOLUME, [vevent(now, VC_NS, SYNCED, "FailedMount", GROUPED), vevent(now - dt.timedelta(minutes=30), VC_NS, SYNCED, "FailedMount", SECRET_MISSING)], vw) >= 1,
+                 f"{VOLUME} (d): a missing-Secret row 30 minutes old (past the 25-minute lookback) does not")
+        da.check(count(VOLUME, [vevent(now, VC_NS, SYNCED, "FailedMount", GROUPED), vevent(now, VC_NS, SYNCED, "FailedMount", SECRET_MISSING, uid="99999999-2222-3333-4444-555555555555")], vw) >= 1,
+                 f"{VOLUME} (d): the same name with another uid (a recreated pod) does not excuse the grouped row")
         # (e) mixed: one foreign pod with a missing Secret AND a storage problem: the storage row keeps it on, the Secret row and the grouped row do not
         mixed = [vevent(now, VC_NS, SYNCED, "FailedMount", SECRET_MISSING), vevent(now, VC_NS, SYNCED, "FailedMount", GROUPED), vevent(now, VC_NS, SYNCED, "FailedMount", STORAGE)]
         da.check(count(VOLUME, mixed, vw) == 1, f"{VOLUME} (e): missing Secret + grouped row + storage error of one foreign pod count 1")
