@@ -54,8 +54,8 @@ data:
     ENGINE = MergeTree
     ORDER BY seal_seq
     -- A seal's number is read and then inserted, so two sealers at once would write two seals with one number. seal.sh inserts each
-    -- seal with the token 'seal-<number>', and with this window the server drops the second insert of one token. Without the
-    -- setting seal.sh refuses to seal.
+    -- seal with a token of its number and the previous seal's hash, and with this window the server drops the second insert of one
+    -- token. Without the setting seal.sh seals as before and says seal_unguarded.
     SETTINGS non_replicated_deduplication_window = 1000;
 
   # The whole chain in one statement. It used to be two clickhouse-client processes per seal,
@@ -420,8 +420,9 @@ data:
       # (each sealer draws its own genesis); only that case uses a fixed token.
       if [ "$RESET" = "1" ]; then TOKEN="seal-$NEXT-reset"; else TOKEN="seal-$NEXT-$PREV_HASH"; fi
       CHQ --insert_deduplicate=1 --insert_deduplication_token="$TOKEN" -q "INSERT INTO {{ .Values.sealTable }} (seal_seq,window_start,window_end,row_count,segment_hash,prev_seal_hash,seal_hash,sealed_at) VALUES ($NEXT,'$PREV_END','$WM',$CNT,'$SEG','$PREV_HASH','$SEAL',now64(9))"
-      # The server drops the insert when another sealer wrote this number first. Read the number back: the seal is mine only if the row is.
-      HAVE=$(CHQ -q "SELECT count(), countIf(seal_hash = '$SEAL') FROM {{ .Values.sealTable }} WHERE seal_seq = $NEXT") || HAVE=""
+      # The server drops the insert when another sealer wrote this number first. Read the number back: the seal is mine only if the row is. The hash alone is not enough:
+      # two sealers that cover the same rows (a quiet platform, an empty window) have the same hash and differ only in the end of the window.
+      HAVE=$(CHQ -q "SELECT count(), countIf(seal_hash = '$SEAL' AND window_end = toDateTime64('$WM', 9)) FROM {{ .Values.sealTable }} WHERE seal_seq = $NEXT") || HAVE=""
       case "$HAVE" in
         "1	1")
           echo "sealed seq=$NEXT rows=$CNT window_end=$WM"

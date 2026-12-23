@@ -55,6 +55,21 @@ echo "rounds with two seals of the same number: $dup_rounds of $ROUNDS; verify n
 [ "$bad_status" -eq 0 ] && pass "verify stayed ok after every race" || fail "verify said something other than ok after $bad_status of $ROUNDS races"
 [ "$one_lost" -eq 0 ] && pass "a seal 2 exists after every race" || fail "no seal 2 after $one_lost races"
 
+echo "== two sealers at once over the SAME rows (an empty window): the same hash, a different end of the window =="
+Q="${QUIET_ROUNDS:-10}"; q_bad=0
+for r in $(seq 1 "$Q"); do
+  CH -q "TRUNCATE TABLE IF EXISTS krateo_audit_seal"; CH -q "TRUNCATE TABLE IF EXISTS krateo_audit_worm"; CH -q "TRUNCATE TABLE krateo_audit"
+  script seal >"$W/s1.out"; sleep 1.1
+  script seal >"$W/a.out" & PA=$!
+  script seal >"$W/b.out" & PB=$!
+  wait $PA; RA=$?; wait $PB; RB=$?
+  N=$(CH -q "SELECT count() FROM krateo_audit_seal WHERE seal_seq = 2")
+  H=$(cat "$W/a.out" "$W/b.out" | grep -c '"body":"audit seal written"'); RC=$(cat "$W/a.out" "$W/b.out" | grep -c '"krateo.audit.status":"seal_race"')
+  echo "quiet round $r: seals numbered 2: $N; seal events: $H; seal_race lines: $RC; sealer exits $RA $RB"
+  [ "$N" = "1" ] && [ "$H" = "1" ] && [ "$RC" = "1" ] && [ "$RA$RB" = "00" ] || q_bad=$((q_bad+1))
+done
+[ "$q_bad" -eq 0 ] && pass "over the same rows: one seal, ONE seal event, one seal_race, both exit 0, in every round" || fail "over the same rows: $q_bad of $Q rounds without exactly one seal, one seal event and one seal_race"
+
 echo "== a seal table made by an earlier release (no deduplication window), and the user the chart gives the sealer =="
 CH -q "DROP TABLE IF EXISTS krateo_audit_seal"; CH -q "TRUNCATE TABLE IF EXISTS krateo_audit_worm"; CH -q "TRUNCATE TABLE krateo_audit"
 legacy_seal() { CH -q "DROP TABLE IF EXISTS krateo_audit_seal"; CH -q "CREATE TABLE krateo_audit_seal (seal_seq UInt64, window_start DateTime64(9), window_end DateTime64(9), row_count UInt64, segment_hash String, prev_seal_hash String, seal_hash String, sealed_at DateTime64(9)) ENGINE = MergeTree ORDER BY seal_seq"; }
