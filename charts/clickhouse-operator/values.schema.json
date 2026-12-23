@@ -25,6 +25,17 @@
           "type": "object",
           "additionalProperties": true,
           "properties": { "enable": { "type": "boolean" } }
+        },
+        "manager": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "args": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Operator manager arguments. Replaces upstream's default list (--leader-elect), so keep --leader-elect."
+            }
+          }
         }
       }
     }

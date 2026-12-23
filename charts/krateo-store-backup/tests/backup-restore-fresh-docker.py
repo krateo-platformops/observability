@@ -321,9 +321,13 @@ try:
     ok(rc == 0 and v["status"] == "ok" and v["checked"] == "5", "CONTROL the old cluster's chain verifies (real verify.sh): 5 seals", (rc, v))
     print("INFO  the old cluster:", src, flush=True)
     # CONTROL for the physical count: one more fenced usage row on the old cluster makes the view insert one more row
+    t_ctl = old.ok("SELECT toString(now64(6))")
     old.ok("INSERT INTO showback.usage_records (record_id, org, tenant, blueprint, resource_id, metric, quantity, unit, window_start, window_end, tags, source, piece_start, piece_end, piece_epoch, piece_lease, piece_lease_at) "
            "VALUES ('ctl', 'o', 'ctl', 'bp', 'res', 'cpu', 1, 'core-h', toDateTime('2020-02-01 00:00:00'), toDateTime('2020-02-01 01:00:00'), map(), 'adapter', toDateTime('2020-02-01 00:00:00'), toDateTime('2020-02-01 01:00:00'), 1, 'lease-ctl', 1)")
     ok(fence_rows(old) == fence_old + 1, "CONTROL the physical count is not blind: one more fenced usage row adds one row to the fence table", (fence_rows(old), fence_old))
+    old.ok("SYSTEM FLUSH LOGS")
+    fired_old = int(old.ok(f"SELECT count() FROM system.query_views_log WHERE view_name LIKE '%fence%' AND event_time_microseconds >= parseDateTime64BestEffort('{t_ctl}', 6)"))
+    ok(fired_old >= 1, "CONTROL the views log is not blind: the same insert shows the fence view firing in system.query_views_log", fired_old)
 
     def newest(n):
         chain = sorted({k.split("/")[2] for k in L.keys(f"pre/{n}/")})[-1]
@@ -439,12 +443,33 @@ try:
     lab.sh("docker", "rm", "-f", "-v", BUSY.name)
     # the fresh one: dropped and restored whole
     grants = F.ok(f"SHOW GRANTS FOR {PROBE_USER}")
+    # Merges stopped on the whole server BEFORE the restore: the restored table is created by the restore, so a stop of its own name can only come after, and the new
+    # server merges the restored parts in between (CI, 10 rows against 15). A stop without a table name reaches the tables that exist when it runs; whether it reaches the
+    # ones created later is shown below, and the proof that does not depend on it is the views log.
+    F.ok("SYSTEM STOP MERGES")
+    t_restore = F.ok("SELECT toString(now64(6))")
     done, o = restore_showback(F, S("billing"))
     ok(done, "recipe step 6: DROP DATABASE showback SYNC, then RESTORE DATABASE showback as a whole, with the reader key", o)
+    fence_new = fence_rows(F)       # first thing after the restore, before any stop by name
+    # PROBE: does the whole-server stop reach a table the restore created? OPTIMIZE ... FINAL has to merge the fence table's parts (it has several), so if the
+    # merges of this table are blocked it is refused ("Cancelled merging parts"), and if it is not blocked it merges and succeeds.
+    rcp, op = F.q("OPTIMIZE TABLE showback.fence_candidates FINAL SETTINGS optimize_skip_merged_partitions = 0, optimize_throw_if_noop = 1")
+    stop_reaches = rcp != 0 and ("ancel" in op or "ABORTED" in op or "(236)" in op or "Code: 236" in op)
+    print(f"INFO  the whole-server SYSTEM STOP MERGES {'DOES' if stop_reaches else 'does NOT'} reach the table the restore created (OPTIMIZE FINAL: rc={rcp}, {op[:140]})", flush=True)
     F.ok("SYSTEM STOP MERGES showback.fence_candidates")
-    fence_new = fence_rows(F)
+    F.ok("SYSTEM FLUSH LOGS")
+    fired_new = int(F.ok(f"SELECT count() FROM system.query_views_log WHERE view_name LIKE '%fence%' AND event_time_microseconds >= parseDateTime64BestEffort('{t_restore}', 6)"))
+    ok(fired_new == 0, "the fence table's view did NOT fire on the restore: system.query_views_log has no entry for it since the restore began (no dependence on merges)", fired_new)
+    for t in F.ok("SELECT groupArray(name) FROM system.tables WHERE database = 'showback' AND name != 'fence_candidates' AND engine LIKE '%MergeTree%'").strip("[]").replace("'", "").split(","):
+        if t:
+            F.ok(f"SYSTEM START MERGES showback.{t}")        # only what the whole-server stop covered; the audit tables stay stopped until recipe step 8
     st = sb_state(F)
-    ok(fence_old > 0 and fence_new == fence_old, "the fence table's view did NOT fire on the restore: the physical row count (merges stopped) is the backup's", (fence_new, fence_old))
+    if stop_reaches:
+        ok(fence_old > 0 and fence_new == fence_old, "the fence table's view did NOT fire on the restore: the physical row count (merges stopped before the restore) is the backup's", (fence_new, fence_old))
+    else:
+        # The stop did not reach the table the restore created, so the new server may merge the restored parts before the count and a physical count proves
+        # nothing here (in CI: 10 against 15, ten being the merged keys). The views log above is the assertion; both numbers are printed for the reader.
+        print(f"INFO  the physical row count of the fence table is not an assertion here (merges can run on a table the restore created): restored {fence_new}, backup {fence_old}", flush=True)
     ok(st == sb_old, "every table and the total cost equal the backup: the materialized views did NOT fire on the restore (nothing rated twice)", (st, sb_old))
     ok(not st["fence_candidates"].startswith("0:") and st["fence_candidates"] == sb_old["fence_candidates"], "including the content of the fence table the other materialized view fills (count of keys and a hash over their merged values)", st["fence_candidates"])
     ok(F.ok("SELECT groupArray(price_list_id) FROM showback.price_list FINAL") == "['pl-old']" and st["price_list"] == 1,
@@ -519,6 +544,7 @@ try:
         showback_create(X, "0.15.0")
         done, o = restore_showback(X, S("billing"))
         ok(done, f"{label}: the 0.13.3 backup is restored whole", o)
+        X.ok("SYSTEM STOP MERGES showback.resource_revisions")      # the physical counts below are compared with each other: a background merge between them would be a false red
         rc, got = X.stdin_q(OPEN)
         ok(rc == 0 and got.split() == ["ta", "1", "tb", "1"], f"{label}: the README's check shows one open row for each of the two tenants before anything is done", (rc, got))
         if step:
