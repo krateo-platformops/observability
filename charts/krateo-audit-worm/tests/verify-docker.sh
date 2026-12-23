@@ -85,10 +85,13 @@ original_back() { # SECTION
   if [ "$mv" != "$MVDEF0" ]; then echo "FAIL  after '$1' the mirroring view is not the original: the test stops"; exit 1; fi
   case "$eng" in *View*) echo "FAIL  after '$1' the seal table is still a view: the test stops"; exit 1 ;; esac
   # and it mirrors: a marked row written to the source arrives in the worm table, and is removed again
-  CH -q "INSERT INTO krateo_audit SELECT now64(9), 'guard', 'guard', 'INFO', 'audit', 'guard-probe', map(), map()"
-  cnt=$(CH -q "SELECT count() FROM krateo_audit_worm WHERE Body = 'guard-probe'")
-  [ "$cnt" = "1" ] || { echo "FAIL  after '$1' a row written to the source does not arrive in the worm table: the test stops"; exit 1; }
-  CH -q "ALTER TABLE krateo_audit_worm DELETE WHERE Body = 'guard-probe' SETTINGS mutations_sync = 2"
+  # one marker per call, removed from BOTH tables afterwards (a probe left in the source would be copied into the worm table by the long chain's rebuild)
+  local probe="guard-probe-$RANDOM$RANDOM"
+  ins=$(CH -q "INSERT INTO krateo_audit SELECT now64(9), 'guard', 'guard', 'INFO', 'audit', '$probe', map(), map()" 2>&1)
+  cnt=$(CH -q "SELECT count() FROM krateo_audit_worm WHERE Body = '$probe'" 2>&1)
+  [ "$cnt" = "1" ] || { echo "FAIL  after '$1' a row written to the source does not arrive in the worm table: the test stops (insert said: '$ins'; worm rows with the probe: '$cnt'; source rows with the probe: '$(CH -q "SELECT count() FROM krateo_audit WHERE Body = '$probe'" 2>&1)'; worm rows: '$(CH -q "SELECT count() FROM krateo_audit_worm" 2>&1)'; views: '$(CH -q "SELECT name, engine FROM system.tables WHERE name LIKE 'krateo_audit%' FORMAT CSV" 2>&1 | tr '\n' ' ')')"; exit 1; }
+  CH -q "ALTER TABLE krateo_audit_worm DELETE WHERE Body = '$probe' SETTINGS mutations_sync = 2"
+  CH -q "ALTER TABLE krateo_audit DELETE WHERE Body = '$probe' SETTINGS mutations_sync = 2"
   pass "after '$1' the original view and table are back and mirroring"
 }
 
@@ -238,8 +241,6 @@ echo "== the two speeds: batches, a window, and the boundaries between batches =
 # the sections from here on build chains from rows: the mirroring view the long chain replaced by an empty one is the real one again (without it `mini` had no rows at all)
 CH -q "DROP TABLE krateo_audit_worm_mv" && CH -q "$MVDEF0" || { echo "FAIL  could not put the mirroring view back: the test stops"; exit 1; }
 original_back "the long chain"
-mini
-expect "$(CH -q "SELECT count() FROM krateo_audit_worm")" "6" "the three-seal chain has its six rows (the view is the real one)"
 # A chain of three seals made by hand, with a row sitting EXACTLY on each window's end and another right after it, so that a boundary between two batches is a boundary of rows too:
 #   rows at t1..t6 (one second apart); seals (t0,t2], (t2,t4], (t4,t6]
 mini() {
@@ -261,6 +262,8 @@ mini() {
     prev=$seal
   done
 }
+mini
+expect "$(CH -q "SELECT count() FROM krateo_audit_worm")" "6" "the three-seal chain has its six rows (the view is the real one)"
 vrun() { # ENV=VALUE... : the verifier with extra settings, the status line's attributes as "<exit> <status> <mode> <checked> <batches> <problems>"
   local out rc; out=$(docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$@" "$NAME" sh /scripts/verify.sh 2>&1); rc=$?
   echo "$rc $(echo "$out" | grep '"krateo.audit.status"' | tail -1 | python3 -c 'import json,sys
@@ -373,8 +376,10 @@ for B in 1 3; do expect "$(vrun -e VERIFY_BATCH_SEALS=$B | cut -d' ' -f1-2)" "1 
 
 # a query that FAILS must end the run: never ok, never an expiry. A user whose settings profile makes the big queries throw (more rows than it may read), for each speed and for the front case
 CH -q "CREATE USER IF NOT EXISTS limu IDENTIFIED WITH sha256_password BY 'limpw' SETTINGS max_rows_to_read = 4, read_overflow_mode = 'throw'" && CH -q "GRANT CURRENT GRANTS ON *.* TO limu" || fail "could not create the limited user"
+# a second one for the front case: after drop_front one seal and two rows are left, so only a limit of 1 row makes a query throw there
+CH -q "CREATE USER IF NOT EXISTS limu1 IDENTIFIED WITH sha256_password BY 'limpw' SETTINGS max_rows_to_read = 1, read_overflow_mode = 'throw'" && CH -q "GRANT CURRENT GRANTS ON *.* TO limu1" || fail "could not create the second limited user"
 limrun() { # ENV...: the verifier as the limited user, output in $W/lim.out; prints "<exit> <lines with a status>"
-  docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=limu -e CLICKHOUSE_PASSWORD=limpw -e LAG_SECONDS=0 -e VERIFY_BATCH_SEALS=2 "$@" "$NAME" sh /scripts/verify.sh >"$W/lim.out" 2>&1
+  docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=${LIMU:-limu} -e CLICKHOUSE_PASSWORD=limpw -e LAG_SECONDS=0 -e VERIFY_BATCH_SEALS=2 "$@" "$NAME" sh /scripts/verify.sh >"$W/lim.out" 2>&1
   echo "$? $(grep -c '"krateo.audit.status"' "$W/lim.out")"
 }
 mini
@@ -387,8 +392,8 @@ case "$(last_status)" in *"code=158 name=TOO_MANY_ROWS"*) pass "...and names Cli
 expect "$(limrun -e VERIFY_MODE=fast -e VERIFY_FAST_WINDOW_HOURS=1000000)" "1 1" "a failing query in the fast run: the Job fails with one status line"
 expect "$(last_status | cut -d' ' -f1-2)" "unreadable fast" "...unreadable, in the fast mode"
 mini; drop_front
-expect "$(limrun -e VERIFY_EXPIRY_RETENTION_DAYS=30)" "1 1" "a failing query where the front is missing and an expiry is configured: one line, never expired"
-case "$(last_status)" in unreadable*) pass "...and it is unreadable" ;; *) fail "front case: '$(last_status)'" ;; esac
+expect "$(LIMU=limu1 limrun -e VERIFY_EXPIRY_RETENTION_DAYS=30)" "1 1" "a failing query where the front is missing and an expiry is configured: one line, never expired"
+case "$(last_status)" in unreadable*) pass "...and it is unreadable" ;; *) fail "front case: '$(last_status)' (output: $(cut -c1-300 "$W/lim.out" | head -5 | tr '\n' ' '))" ;; esac
 # an answer that is EMPTY (the query ran, said nothing): simulated by emptying the value the verifier reads at the start; need_num must stop the run, and without it the run reads ok
 mini
 if mutated empty verify.sh 's/^    OLDEST=\$(CHQ.*; need_num OLDEST "\$OLDEST"$/    OLDEST=""; need_num OLDEST "$OLDEST"/'; then
@@ -451,16 +456,16 @@ expect "$(vline | vfield)" "ok 1 - 0" "the seal table not created yet, the other
 CH -q "DROP TABLE krateo_audit_worm_mv"
 expect "$(vline | vfield)" "ok 1 - 0" "only the log table created so far: ok, initializing=1"
 # 2. an OLD log table and no seal table: what somebody who deleted the seals leaves behind. (The age limit is set to one second here, because a test's tables are minutes old at most.)
-mini; CH -q "DROP TABLE krateo_audit_seal"; sleep 3
+rebuild; mini; CH -q "DROP TABLE krateo_audit_seal"; sleep 3
 expect "$(vline -e VERIFY_INIT_SECONDS=1 | vfield | cut -d' ' -f1)" "tampered" "an old log table, the seal table dropped: tampered at once"
 case "$(vline -e VERIFY_INIT_SECONDS=1 | vfield)" in *seal_table:missing*) pass "...naming seal_table:missing" ;; *) fail "...naming seal_table:missing" ;; esac
 # 3. the seal table is there WITH seals, the log table (and its view) dropped: tampered, however young the tables are
-mini; CH -q "DROP TABLE krateo_audit_worm_mv"; CH -q "DROP TABLE krateo_audit_worm"
+rebuild; mini; CH -q "DROP TABLE krateo_audit_worm_mv"; CH -q "DROP TABLE krateo_audit_worm"
 R=$(vline | vfield); expect "${R%% *}" "tampered" "seals exist, the log table dropped: tampered with the default age limit too"
 case "$R" in *worm_table:missing*) pass "...naming worm_table:missing" ;; *) fail "...naming worm_table:missing ($R)" ;; esac
 # 4. everything dropped after seals existed: the three tables come back new and EMPTY, which looks like a new installation. Recorded here as it is: what the verifier says, what the sealer says
 # on its next run (a chain reset needs rows in the log table and no seal, and there are none), and what the verifier says after that. The chain-shorter Alert is the one trace.
-mini; CH -q "DROP TABLE krateo_audit_worm_mv"; CH -q "DROP TABLE krateo_audit_worm"; CH -q "DROP TABLE krateo_audit_seal"
+rebuild; mini; CH -q "DROP TABLE krateo_audit_worm_mv"; CH -q "DROP TABLE krateo_audit_worm"; CH -q "DROP TABLE krateo_audit_seal"
 R=$(vline | vfield); echo "INFO  all three dropped after seals existed, verifier: '$R'"
 expect "${R%% *}" "ok" "all three dropped: the verifier says ok (not initialized yet)"
 script seal >"$W/seal-dropped.out" || true; echo "INFO  ...then the sealer says: $(grep -o '"krateo.audit.status":"[^"]*"' "$W/seal-dropped.out" | sort | uniq -c | tr '\n' ' ')"

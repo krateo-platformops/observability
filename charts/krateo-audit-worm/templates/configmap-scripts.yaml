@@ -333,13 +333,19 @@ data:
       if [ "$_rc" != "0" ] && [ "${STORE_REPORTED:-0}" != "1" ] && [ "${SVC:-}" = "krateo-audit-verifier" ] && [ "${VERIFY_LINE:-0}" != "1" ] && command -v clickhouse-client >/dev/null 2>&1 && ( unset CHERR; CHQ -q "SELECT 1" ) >/dev/null 2>&1; then
         _t=none; _c=none; _n=none
         if [ -n "${CHERR:-}" ] && [ -s "$CHERR" ]; then
+          # The error text of a failed read often names no table (a checksum error names a file), and the echoed query names several. Of the tables the text mentions, the first
+          # that cannot be read ON ITS OWN is the one named; when none fails alone (a damage that only a join sees) the first one mentioned is. The probe runs only on this
+          # failure path, reads one table, and its own error text never replaces the original (CHERR is unset in the subshell).
           for _tb in {{ .Values.sealTable }} {{ .Values.wormTable }} {{ .Values.checkpointTable }}; do
-            if grep -q "$_tb" "$CHERR"; then _t=$_tb; break; fi
+            grep -q "$_tb" "$CHERR" || continue
+            [ "$_t" = "none" ] && _t=$_tb
+            if ! ( unset CHERR; CHQ -q "SELECT count() FROM $_tb WHERE NOT ignore(*) SETTINGS max_execution_time = 60" ) >/dev/null 2>&1; then _t=$_tb; break; fi
           done
           _c=$(sed -n 's/.*Code: \([0-9][0-9]*\).*/\1/p' "$CHERR" | head -1); [ -n "$_c" ] || _c=none
           _n=$(grep -o '([A-Z][A-Z_0-9]*)' "$CHERR" | tail -1 | tr -d '()'); [ -n "$_n" ] || _n=none
         fi
         emit_local krateo-audit-verifier unreadable ERROR 17 "audit chain could not be read; nothing was concluded" "table=$_t code=$_c name=$_n exit=$_rc"
+        [ "$_rc" = "2" ] || _rc=1   # the documented exit code of the status (2 stays for "the answer was empty"); the client's own code (40, 158, ...) is on the line as exit=
       fi
       exit "$_rc"
     }
