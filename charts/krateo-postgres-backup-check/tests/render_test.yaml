@@ -179,6 +179,17 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: maxAgeHours
+  - it: points kubectl's cache at the writable work directory
+    set:
+      enabled: true
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: HOME
+            value: /work
   - it: meets the restricted Pod Security Standard
     set:
       enabled: true

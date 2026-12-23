@@ -44,6 +44,9 @@ spec:
                   value: /scripts/evaluate.jq
                 - name: WORK_DIR
                   value: /work
+                # kubectl writes its cache under $HOME at every call, and the root file system is read-only.
+                - name: HOME
+                  value: /work
               volumeMounts:
                 - name: scripts
                   mountPath: /scripts

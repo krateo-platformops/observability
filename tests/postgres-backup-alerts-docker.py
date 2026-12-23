@@ -89,6 +89,8 @@ def render(root):
         for k, want in (("severity", sev), ("threshold", 1), ("thresholdType", ttype), ("interval", interval)):
             check(spec.get(k) == want, f"{name}: spec.{k} = {spec.get(k)!r}, want {want!r}")
         check(not any(k in spec for k in ("groupBy", "metricRef", "aggregation")), f"{name}: a plain count of log rows (an alert on a metric opens no incident)")
+        if name.endswith("silent"):
+            check(f"ResourceAttributes['k8s.namespace.name'] = '{NS}'" in spec["where"], f"{name}: counts only the release's namespace ({NS}) by default")
         check(len(spec.get("description", "")) + len(spec.get("runbook", "")) <= 4000, f"{name}: description and runbook fit what HyperDX sends")
         check("{{" not in spec.get("runbook", "") + spec.get("description", ""), f"{name}: no Handlebars opening in the text")
         specs[name] = spec
@@ -112,9 +114,9 @@ def insert(port, rows):
     ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow", "\n".join(json.dumps(r) for r in rows))
 
 
-def row(ts, service, body, case):
+def row(ts, service, body, case, ns=NS):
     return {"Timestamp": ts.strftime("%Y-%m-%d %H:%M:%S.%f"), "ServiceName": service, "Body": body, "SeverityText": "",
-            "ResourceAttributes": {"k8s.namespace.name": NS, "service.name": service, "telemetry.source": ""}, "LogAttributes": {"case": case}}
+            "ResourceAttributes": {"k8s.namespace.name": ns, "service.name": service, "telemetry.source": ""}, "LogAttributes": {"case": case}}
 
 
 def count(port, where):
@@ -144,6 +146,17 @@ def replay(root, specs):
         got = {k: int(n) for k, n in (l.split("\t") for l in ch(port, f"SELECT LogAttributes['case'], count() FROM otel_logs WHERE ({bad}) GROUP BY 1 FORMAT TSV").split("\n") if l)}
         for cid, _, _, must in CASES:
             check((got.get(cid, 0) > 0) == must, f"bad: {cid} {'counts' if got.get(cid) else 'does not count'}, {'must count' if must else 'must NOT count'}")
+        # the runbook's query runs, and its numbers are numbers (JSONExtractString gives '' for them)
+        rb = specs["sre-postgres-backup-bad"].get("runbook", "")
+        m = re.search(r"SELECT .*? ORDER BY Timestamp DESC", rb)
+        check(m is not None, "bad: the runbook holds a query")
+        if m:
+            out = ch(port, m.group(0).replace("INTERVAL 2 HOUR", "INTERVAL 1 DAY") + " FORMAT TSV")
+            rows = [l.split("\t") for l in out.split("\n") if l]
+            check(len(rows) == 6, f"bad: the runbook query returns the six bad check lines: {len(rows)}")
+            stale = [r for r in rows if r[3] == "stale"]
+            check(bool(stale) and stale[0][6] == "26" and stale[0][5] == "30.1", f"bad: the runbook query shows age_hours and limit_hours as numbers: {stale}")
+            check(all(len(r) == 9 for r in rows), "bad: the runbook query names the pod's namespace as its last column")
         silent = specs["sre-postgres-backup-check-silent"]["where"]
         total = len(CASES)
         # the cases hold a run line with success and one with kinds_not_served, 30 minutes old: the gate is true, every row counts
@@ -156,6 +169,20 @@ def replay(root, specs):
         insert(port, [row(ts + dt.timedelta(seconds=i), s, b, c) for i, (c, s, b) in enumerate(only_bad)])
         n = count(port, silent)
         check(n == 0, f"silent: only an unknown run line, a check line and a success line of another service: no row counts (fires): {n}")
+        ch(port, "TRUNCATE TABLE otel_logs")
+        # a copy of a customer platform's pod writes the same service name from ANOTHER namespace: it must not keep our alert green
+        insert(port, [row(ts, SVC, run("success"), "customer-success", ns="tenant-x-krateo-system-x-vc"), row(ts, SVC, run("kinds_not_served"), "customer-kns", ns="tenant-y")])
+        n = count(port, silent)
+        check(n == 0, f"silent: run lines of another namespace only (a customer platform's copy): no row counts (fires): {n}")
+        insert(port, [row(ts, SVC, run("success"), "ours")])
+        n = count(port, silent)
+        check(n == 3, f"silent: our own namespace's success line makes every row count again (quiet): {n}, want 3")
+        # the bad alert has no such limit: a customer's database is meant to reach us
+        n = count(port, bad)
+        check(n == 0, f"bad: the success lines count none: {n}")
+        insert(port, [row(ts, SVC, line("stale"), "customer-stale", ns="tenant-x-krateo-system-x-vc")])
+        n = count(port, bad)
+        check(n == 1, f"bad: a stale line from a customer platform's copy counts: {n}")
         ch(port, "TRUNCATE TABLE otel_logs")
         insert(port, [row(ts, SVC, run("kinds_not_served"), "kns")])
         n = count(port, silent)

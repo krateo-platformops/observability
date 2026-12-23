@@ -34,7 +34,7 @@ def ago(hours):
     return (NOW - datetime.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def cluster(ns, name, created=500, plugin=None, server=None, intree=None, status=None, enabled=None):
+def cluster(ns, name, created=500, plugin=None, server=None, intree=None, status=None, enabled=None, noarch=False):
     spec = {}
     if plugin is not None:
         p = {"name": PLUGIN, "isWALArchiver": True, "parameters": {"barmanObjectName": plugin}}
@@ -45,7 +45,10 @@ def cluster(ns, name, created=500, plugin=None, server=None, intree=None, status
         spec["plugins"] = [p]
     if intree is not None:
         spec["backup"] = {"barmanObjectStore": {"destinationPath": "s3://example"}}
-    return {"metadata": {"namespace": ns, "name": name, "creationTimestamp": ago(created)}, "spec": spec, "status": status or {}}
+    st = dict(status or {})
+    if not noarch:
+        st.setdefault("conditions", archiving(True)["conditions"])   # a healthy Cluster reports the condition
+    return {"metadata": {"namespace": ns, "name": name, "creationTimestamp": ago(created)}, "spec": spec, "status": st}
 
 
 def store(ns, name, windows=None):
@@ -92,6 +95,10 @@ MAIN_CLUSTERS = [
     cluster("a", "weekly", plugin="st-weekly"),
     cluster("a", "daily", plugin="st-daily"),
     cluster("a", "excluded", plugin="st-ok"),
+    cluster("a", "noarch", plugin="st-noarch", noarch=True),
+    cluster("a", "noarch-young", created=2, plugin="st-noarch-young", noarch=True),
+    cluster("a", "future", plugin="st-future"),
+    cluster("a", "ahead", plugin="st-ahead"),
     cluster("a", "disabled", plugin="st-ok", enabled=False),
     cluster("b", "intree-ok", intree=True, status={"lastSuccessfulBackup": ago(2)}),
     cluster("b", "intree-stale", intree=True, status={"lastSuccessfulBackup": ago(40)}),
@@ -116,6 +123,10 @@ MAIN_STORES = [
     store("a", "st-dep", {"deprecated": {}}),
     store("a", "st-weekly", {"weekly": win(100)}),
     store("a", "st-daily", {"daily": win(100)}),
+    store("a", "st-noarch", {"noarch": win(3)}),
+    store("a", "st-noarch-young", {"noarch-young": win(1)}),
+    store("a", "st-future", {"future": win(-2)}),
+    store("a", "st-ahead", {"ahead": win(-0.5)}),
 ]
 
 # <scenario>: (clusters, stores, env, config, expectations)
@@ -241,7 +252,7 @@ def assert_cases(res):
         ("a", "nostore"): "unknown", ("a", "garbage"): "unknown", ("a", "named"): "ok", ("a", "deprecated"): "never", ("a", "weekly"): "ok",
         ("a", "daily"): "stale", ("a", "excluded"): "excluded", ("a", "disabled"): "not_configured", ("b", "intree-ok"): "ok",
         ("b", "intree-stale"): "stale", ("b", "intree-never"): "never", ("b", "nobackup"): "not_configured", ("b", "nobackup-young"): "young",
-        ("b", "noname"): "unknown",
+        ("b", "noname"): "unknown", ("a", "noarch"): "unknown", ("a", "noarch-young"): "ok", ("a", "future"): "unknown", ("a", "ahead"): "ok",
     }
     for k, v in want.items():
         got = m.get(k, {}).get("result")
@@ -270,6 +281,13 @@ def assert_cases(res):
         bad("main a/young: grace_until %s" % gu)
     if f(("a", "recovered"), "last_failed") is None:
         bad("main a/recovered: an old failure stays in the line")
+    if f(("a", "archiving"), "archiving") != "failed" or f(("a", "ok"), "archiving") != "ok" or f(("a", "noarch"), "archiving") != "not_reported" \
+            or f(("a", "noarch-young"), "archiving") != "not_reported":
+        bad("main: every line says what the archiving condition said (ok | failed | not_reported)")
+    if m.get(("a", "noarch"), {}).get("detail") != "archiving_not_reported" or m.get(("a", "future"), {}).get("detail") != "time_in_future":
+        bad("main: the detail of the two new unknown results")
+    if f(("a", "ahead"), "age_hours") != 0.0:
+        bad("main a/ahead: a success a little ahead of the clock is age 0, got %s" % f(("a", "ahead"), "age_hours"))
     if f(("a", "stale"), "age_hours") != 30.0:
         bad("main a/stale: age_hours %s" % f(("a", "stale"), "age_hours"))
     if "detail" not in m.get(("a", "nostore"), {}) or m[("a", "nostore")]["detail"] != "object_store_not_found" or m[("a", "noname")]["detail"] != "no_object_store_name" \
@@ -314,6 +332,8 @@ MUTANTS = [
     ("evaluate.jq", "a plugin database reads the Cluster's deprecated field",
      "{succ: ($w.lastSuccessfulBackupTime | ts), fail: ($w.lastFailedBackupTime | ts)}", "{succ: ($cl.status.lastSuccessfulBackup | ts), fail: ($w.lastFailedBackupTime | ts)}"),
     ("evaluate.jq", "no backup at all is ok", 'else {result: "never"} end)', 'else {result: "ok"} end)'),
+    ("evaluate.jq", "a missing archiving condition counts as archiving", 'if $arch == null then "not_reported"', 'if $arch == null then "ok"'),
+    ("evaluate.jq", "a success in the future is fine", "$succ > ($now + 3600)", "false"),
     ("evaluate.jq", "an old backup is never stale", "($now - $succ) > ($limit * 3600)", "false"),
     ("evaluate.jq", "a failure after the last success is ignored", "($fail != null and $fail > $succ)", "false"),
     ("evaluate.jq", "a stopped WAL archive is ignored", "($archiving | not)", "false"),

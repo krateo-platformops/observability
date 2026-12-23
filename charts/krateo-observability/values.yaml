@@ -309,6 +309,14 @@ defaultAlerts:
     # no data does not fire them.
     enabled: false
 
+  # The namespace the krateo-postgres-backup-check CronJob of THIS platform runs in (token %POSTGRES_BACKUP_CHECK_NAMESPACE% in the where of
+  # sre-postgres-backup-check-silent; empty = this release's namespace). Needed because our node collectors also read the logs of pods that
+  # are copies of a customer platform's pods, and such a pod's lines carry the same service name: without the namespace, a customer's own
+  # run line would keep the silent alert green while our check is dead. sre-postgres-backup-bad has no such limit: a customer's bad
+  # database is meant to reach us.
+  postgresBackupCheck:
+    namespace: ""
+
   # Switches for single alerts that ship OFF: an entry with `gate: gates.<name>` renders only when defaultAlerts.gates.<name> is true.
   #   gatewayRejectsMetric: sre-gateway-config-rejected-metric. The controller's counter name agentgateway_xds_rejects_total is known from the
   #     source only, not yet read from a live /metrics page (agentgateway_xds_warnings_total was); an alert on a name that never appears sits at OK
@@ -989,7 +997,7 @@ defaultAlerts:
       thresholdType: above
       interval: 1h
       description: "krateo-postgres-backup-check found a database whose newest good backup is too old, missing, failed after the last success, or whose WAL archiving stopped, or it could not read what it needed (result unknown, never read as fine)."
-      runbook: "The lines name the database: SELECT Timestamp, JSONExtractString(Body, 'namespace') AS ns, JSONExtractString(Body, 'cluster') AS cluster, JSONExtractString(Body, 'result') AS result, JSONExtractString(Body, 'detail') AS detail, JSONExtractString(Body, 'age_hours') AS age_hours, JSONExtractString(Body, 'limit_hours') AS limit_hours FROM otel_logs WHERE ServiceName = 'krateo-postgres-backup-check' AND JSONExtractString(Body, 'event') = 'krateo.postgres.backup.check' AND JSONExtractString(Body, 'result') NOT IN ('ok', 'young', 'excluded') AND Timestamp >= now() - INTERVAL 2 HOUR ORDER BY Timestamp DESC. stale: the newest good backup is older than limit_hours (a weekly base backup needs an override in the check's values); never: the plugin's ObjectStore has no success time for that server name; last_failed: a backup failed after the last success, see the backup job's events; archiving_failed: the Cluster condition ContinuousArchiving is not True; not_configured: no backup setup (list the database in the check's exclude with a reason if that is intended); unknown: detail says what could not be read."
+      runbook: "The lines name the database: SELECT Timestamp, JSONExtractString(Body, 'namespace') AS ns, JSONExtractString(Body, 'cluster') AS cluster, JSONExtractString(Body, 'result') AS result, JSONExtractString(Body, 'detail') AS detail, JSONExtractFloat(Body, 'age_hours') AS age_hours, JSONExtractFloat(Body, 'limit_hours') AS limit_hours, JSONExtractString(Body, 'archiving') AS archiving, ResourceAttributes['k8s.namespace.name'] AS pod_namespace FROM otel_logs WHERE ServiceName = 'krateo-postgres-backup-check' AND JSONExtractString(Body, 'event') = 'krateo.postgres.backup.check' AND JSONExtractString(Body, 'result') NOT IN ('ok', 'young', 'excluded') AND Timestamp >= now() - INTERVAL 2 HOUR ORDER BY Timestamp DESC. stale: the newest good backup is older than limit_hours (a weekly base backup needs an override in the check's values); never: the plugin's ObjectStore has no success time for that server name; last_failed: a backup failed after the last success, see the backup job's events; archiving_failed: the Cluster condition ContinuousArchiving is not True; not_configured: no backup setup (list the database in the check's exclude with a reason if that is intended); unknown: detail says what could not be read (object_store_not_found, no_object_store_name, time_unreadable, time_in_future, archiving_not_reported). pod_namespace is where the check runs: a customer platform's check is a copy in its own namespace."
     - name: sre-postgres-backup-check-silent
       # the check that watches the backups is not running, so nobody knows; look within the day.
       severity: Medium
@@ -997,7 +1005,7 @@ defaultAlerts:
       signal: containerLogs
       gate: gates.postgresBackupCheck
       displayName: The Postgres backup check has not finished a run
-      where: "(SELECT count() FROM otel_logs WHERE ServiceName = 'krateo-postgres-backup-check' AND JSONExtractString(Body, 'event') = 'krateo.postgres.backup.run' AND JSONExtractString(Body, 'result') IN ('success', 'kinds_not_served') AND Timestamp >= now() - INTERVAL 10800 SECOND) > 0"
+      where: "(SELECT count() FROM otel_logs WHERE ServiceName = 'krateo-postgres-backup-check' AND ResourceAttributes['k8s.namespace.name'] = '%POSTGRES_BACKUP_CHECK_NAMESPACE%' AND JSONExtractString(Body, 'event') = 'krateo.postgres.backup.run' AND JSONExtractString(Body, 'result') IN ('success', 'kinds_not_served') AND Timestamp >= now() - INTERVAL 10800 SECOND) > 0"
       threshold: 1
       thresholdType: below
       interval: 15m

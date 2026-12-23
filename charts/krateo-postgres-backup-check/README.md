@@ -23,7 +23,7 @@ A Cluster that uses the built-in `spec.backup.barmanObjectStore` instead has its
 One flat JSON object per line on stdout, nothing else. Unknown values are left out, never `null`.
 
 ```json
-{"event":"krateo.postgres.backup.check","namespace":"team-a","cluster":"db","source":"plugin","result":"ok","limit_hours":26,"age_hours":3.4,"last_success":"2026-12-24T02:00:11Z","last_failed":"2026-12-23T02:00:09Z"}
+{"event":"krateo.postgres.backup.check","namespace":"team-a","cluster":"db","source":"plugin","result":"ok","archiving":"ok","limit_hours":26,"age_hours":3.4,"last_success":"2026-12-24T02:00:11Z","last_failed":"2026-12-23T02:00:09Z"}
 {"event":"krateo.postgres.backup.check","namespace":"team-a","cluster":"new-db","source":"plugin","result":"young","limit_hours":26,"grace_until":"2026-12-25T09:12:00Z"}
 {"event":"krateo.postgres.backup.run","result":"success","checked":12,"bad":1,"excluded":1,"young":1}
 ```
@@ -34,9 +34,9 @@ One flat JSON object per line on stdout, nothing else. Unknown values are left o
 | `stale` | the newest good backup is older than the limit (`limit_hours`, `age_hours`) | yes |
 | `never` | no good backup is recorded: the ObjectStore has no entry or an entry with no success time (or the Cluster has none, in-tree), and the database is older than the grace period | yes |
 | `last_failed` | a backup failed AFTER the last success (an early warning: the last success may still be young). It turns `ok` with the next success; both times are in the line | yes |
-| `archiving_failed` | the Cluster's `ContinuousArchiving` condition is not `True`: the backups exist but the log between them is not being kept | yes |
+| `archiving_failed` | the Cluster's `ContinuousArchiving` condition is `False`: the backups exist but the log between them is not being kept | yes |
 | `not_configured` | the database has no backup setup at all (no barman plugin, no built-in object store), and it is not new | yes |
-| `unknown` | something could not be read: the ObjectStore the plugin names does not exist (`detail: object_store_not_found`), names none (`no_object_store_name`), or a time does not parse (`time_unreadable`). Never read as fine | yes |
+| `unknown` | something could not be read or does not add up: the ObjectStore the plugin names does not exist (`detail: object_store_not_found`), names none (`no_object_store_name`), a time does not parse (`time_unreadable`) or is more than an hour in the future (`time_in_future`), or the Cluster does not report the `ContinuousArchiving` condition at all (`archiving_not_reported`, after the grace period). Never read as fine | yes |
 | `young` | the database is younger than `graceHours` and has no good backup yet; the line says until when (`grace_until`) | no |
 | `excluded` | listed in `exclude`; the line carries the `reason` | no |
 
@@ -69,7 +69,7 @@ Nothing in the chart names a namespace, a cluster or an address of ours. `networ
 
 ## What it does not prove
 
-That a backup exists and is recent; not that it restores. A database's restore needs its own test. A Cluster that is deliberately not backed up (a replica cluster) must be listed in `exclude` with its reason, or it is `not_configured`.
+That a backup exists and is recent; not that it restores. A database's restore needs its own test. A Cluster that makes no backups of its own (a replica cluster, or a hibernated one) is reported like any other without a recent backup; that is what `exclude` with a reason is for.
 
 ## Tests
 

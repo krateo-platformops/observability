@@ -502,6 +502,17 @@
             }
           }
         },
+        "postgresBackupCheck": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "namespace": {
+              "type": "string",
+              "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
+              "description": "The namespace the krateo-postgres-backup-check CronJob of this platform runs in; sre-postgres-backup-check-silent counts only run lines from it, so a run line of a customer platform's copy cannot keep it green. Empty = the release's namespace."
+            }
+          }
+        },
         "sessionRelay": {
           "type": "object",
           "additionalProperties": false,

@@ -10,6 +10,8 @@
 #   source in_tree   spec.backup.barmanObjectStore (the built-in way): the Cluster's own status.lastSuccessfulBackup / lastFailedBackup.
 #   source none      neither: not_configured.
 # Results: ok | stale | never | last_failed | archiving_failed | not_configured | unknown | young | excluded.
+# unknown carries a detail: object_store_not_found, no_object_store_name, time_unreadable, time_in_future (a success more than an hour
+# ahead of the clock), archiving_not_reported (the Cluster does not report the ContinuousArchiving condition, after the grace period).
 # Everything except ok, young and excluded is bad (check.sh counts them).
 
 # RFC 3339 time -> epoch seconds; null stays null; text that does not parse is "bad" (and becomes result unknown, never ok).
@@ -49,15 +51,18 @@ def clean: with_entries(select(.value != null));
     {succ: ($cl.status.lastSuccessfulBackup | ts), fail: ($cl.status.lastFailedBackup | ts)}
   else {} end) as $t
 | (($cl.status.conditions // []) | map(select(.type == "ContinuousArchiving")) | first // null) as $arch
-| (if $arch == null then true else $arch.status == "True" end) as $archiving
+# ok | failed | not_reported. A Cluster that does not report the condition at all is not "archiving": missing is never fine.
+| (if $arch == null then "not_reported" elif $arch.status == "True" then "ok" else "failed" end) as $archiving
 | ($t.succ) as $succ | ($t.fail) as $fail
 | (if $excluded != null then {result: "excluded"}
    elif $source == "none" then (if $young then {result: "young"} else {result: "not_configured"} end)
    elif $t.err != null then {result: "unknown", detail: $t.err}
    elif ($succ == "bad" or $fail == "bad") then {result: "unknown", detail: "time_unreadable"}
+   elif ($succ | known) and $succ > ($now + 3600) then {result: "unknown", detail: "time_in_future"}
    elif $succ == null then (if $young then {result: "young"} else {result: "never"} end)
    elif ($now - $succ) > ($limit * 3600) then {result: "stale"}
-   elif ($archiving | not) then {result: "archiving_failed"}
+   elif $archiving == "failed" then {result: "archiving_failed"}
+   elif ($archiving == "not_reported" and ($young | not)) then {result: "unknown", detail: "archiving_not_reported"}
    elif ($fail != null and $fail > $succ) then {result: "last_failed"}
    else {result: "ok"} end) as $r
 | {
@@ -67,7 +72,8 @@ def clean: with_entries(select(.value != null));
     source: $source,
     result: $r.result,
     limit_hours: $limit,
-    age_hours: (if ($succ | known) then ((($now - $succ) / 360 | floor) / 10) else null end),
+    age_hours: (if ($succ | known) then (([((($now - $succ) / 360 | floor) / 10), 0] | max)) else null end),
+    archiving: $archiving,
     last_success: (if ($succ | known) then ($succ | todate) else null end),
     last_failed: (if ($fail | known) then ($fail | todate) else null end),
     grace_until: (if $r.result == "young" then ($graceEnd | todate) else null end),
