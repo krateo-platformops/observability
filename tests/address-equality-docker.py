@@ -45,7 +45,7 @@ A = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(A)
 
 CHART = "charts/otel-collector-daemonset"
-SIZE_CAP = 450_000  # bytes of the node agent's ConfigMap with 40 resource entries (set from the first measurement)
+SIZE_CAP = 400_000  # bytes of the node agent ConfigMap with 40 resource entries: measured 383,645, a little above
 FAILED = []
 
 
