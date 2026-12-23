@@ -215,7 +215,7 @@ tests:
           path: spec.jobTemplate.spec.template.spec.hostNetwork
       - notExists:
           path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.privileged
-  - it: names no namespace of its own: it runs in the release's namespace and takes the API server's address and port from values
+  - it: names no namespace of its own, runs in the release's namespace and takes the API server's address and port from values
     set:
       enabled: true
       networkPolicy.apiServerCidrs: [198.51.100.7/32]

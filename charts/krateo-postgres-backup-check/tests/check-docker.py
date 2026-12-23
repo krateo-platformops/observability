@@ -290,7 +290,7 @@ def assert_cases(res):
         bad("main a/ahead: a success a little ahead of the clock is age 0, got %s" % f(("a", "ahead"), "age_hours"))
     if f(("a", "stale"), "age_hours") != 30.0:
         bad("main a/stale: age_hours %s" % f(("a", "stale"), "age_hours"))
-    if "detail" not in m.get(("a", "nostore"), {}) or m[("a", "nostore")]["detail"] != "object_store_not_found" or m[("a", "noname")]["detail"] != "no_object_store_name" \
+    if "detail" not in m.get(("a", "nostore"), {}) or m[("a", "nostore")]["detail"] != "object_store_not_found" or m[("b", "noname")]["detail"] != "no_object_store_name" \
             or m[("a", "garbage")]["detail"] != "time_unreadable":
         bad("main: the reason of an unknown result is in the line")
     # a line that cannot say null
