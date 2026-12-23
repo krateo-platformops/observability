@@ -1,0 +1,15 @@
+{{- if .Values.enabled }}
+{{- include "krateo-postgres-backup-check.guard" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "krateo-postgres-backup-check.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-postgres-backup-check.labels" . | nindent 4 }}
+data:
+  check.sh: |
+    {{- .Files.Get "files/check.sh" | nindent 4 }}
+  evaluate.jq: |
+    {{- .Files.Get "files/evaluate.jq" | nindent 4 }}
+{{- end }}

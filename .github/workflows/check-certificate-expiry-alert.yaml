@@ -12,8 +12,10 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "charts/krateo-certificate-probe/**"
+      - "charts/krateo-postgres-backup-check/**"
       - "tests/certificate-expiry-alert-docker.py"
       - "tests/gateway-config-alerts-docker.py"
+      - "tests/postgres-backup-alerts-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
       - ".github/workflows/check-certificate-expiry-alert.yaml"
@@ -22,8 +24,10 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "charts/krateo-certificate-probe/**"
+      - "charts/krateo-postgres-backup-check/**"
       - "tests/certificate-expiry-alert-docker.py"
       - "tests/gateway-config-alerts-docker.py"
+      - "tests/postgres-backup-alerts-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
   workflow_dispatch:
@@ -64,6 +68,8 @@ jobs:
         run: python3 tests/certificate-expiry-alert-docker.py .
       - name: Render the gateway configuration Alerts and run their where over the controller's xDS lines
         run: python3 tests/gateway-config-alerts-docker.py .
+      - name: Render the Postgres backup Alerts and run their where over the check's lines
+        run: python3 tests/postgres-backup-alerts-docker.py .
 
   # The probe that feeds the alert with what the public addresses really serve (charts/krateo-certificate-probe).
   probe-unit:
@@ -91,3 +97,31 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
       - name: The script in the chart's image against real TLS servers, then against its mutants
         run: python3 -u charts/krateo-certificate-probe/tests/probe-docker.py
+
+  # The check that reads every CloudNativePG database's backup (charts/krateo-postgres-backup-check). It lives in this workflow
+  # because the release run is at GitHub's limit of referenced workflows; its alerts are tested with the other alerts.
+  postgres-backup-check-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install helm-unittest
+        uses: ./.github/actions/install-helm-unittest
+      - name: helm unittest
+        run: helm unittest charts/krateo-postgres-backup-check
+      - name: No open object in the schema
+        run: python3 charts/krateo-postgres-backup-check/tests/schema-typed.py
+
+  postgres-backup-check-flow:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - name: The script in the chart's image against a fake API, then against its mutants
+        run: python3 -u charts/krateo-postgres-backup-check/tests/check-docker.py
