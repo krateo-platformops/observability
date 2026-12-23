@@ -289,8 +289,8 @@ tests:
           value: 1
       - matchRegex:
           path: spec.where
-          pattern: ^\(SELECT count\(\) FROM otel_logs WHERE .*'result'\) = 'success' AND Timestamp >= now\(\) - INTERVAL 7200 SECOND\) > 0$
-  - it: the failed alert is above 1 (HyperDX's above is value >= threshold, so 0 would be red for ever), every 15 minutes, gated on an unresolved failure in the last maxAge
+          pattern: ^\(SELECT count\(\) FROM otel_logs WHERE .*'result'\) = 'success' AND ResourceAttributes\['k8s.namespace.name'\] = '[^']+' AND Timestamp >= now\(\) - INTERVAL 7200 SECOND\) > 0$
+  - it: the failed alert is above 1 (HyperDX's above is value >= threshold, so 0 would be red for ever), every 15 minutes, gated on an unresolved failure in the last maxAge, paired with a later success by namespace
     set: *two
     template: alerts.yaml
     documentIndex: 0
@@ -306,7 +306,7 @@ tests:
           value: 15m
       - matchRegex:
           path: spec.where
-          pattern: ^\(SELECT count\(\) FROM otel_logs WHERE .*'result'\) = 'failed' AND Timestamp > \(SELECT max\(Timestamp\) FROM otel_logs WHERE .*'success'\) AND Timestamp >= now\(\) - INTERVAL 7200 SECOND\) > 0$
+          pattern: ^\(SELECT count\(\) FROM otel_logs WHERE .*'result'\) = 'failed' AND Timestamp >= now\(\) - INTERVAL 7200 SECOND AND ResourceAttributes\['k8s.namespace.name'\] NOT IN \(SELECT ResourceAttributes\['k8s.namespace.name'\] FROM otel_logs WHERE .* GROUP BY ResourceAttributes\['k8s.namespace.name'\] HAVING maxIf\(Timestamp, .*'success'\) > maxIf\(Timestamp, .*'failed'\)\)\) > 0$
   - it: alerting.failedWindow is still accepted and has no effect
     set:
       <<: *two

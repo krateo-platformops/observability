@@ -32,6 +32,9 @@ import uuid
 
 import yaml
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import lab  # noqa: E402
+
 ROOT = pathlib.Path(next((a for a in sys.argv[1:] if not a.startswith("--")), pathlib.Path(__file__).resolve().parents[3])).resolve()
 sys.path.insert(0, str(ROOT / "tests"))
 spec = importlib.util.spec_from_file_location("eik", ROOT / "tests" / "export-identity-kind.py")
@@ -121,6 +124,9 @@ def pull(image, tries=4):
         if r.returncode == 0:
             return
         print(f"pull of {image} failed (try {n + 1} of {tries}): {(r.stderr or r.stdout).strip()[-200:]}", flush=True)
+        if image == lab.S3CLI:
+            lab.ensure_s3cli()  # its registry has an anonymous data limit; for that refusal the same image comes from Docker Hub
+            return
         time.sleep(5 * (n + 1))
     raise SystemExit(f"cannot pull {image}")
 

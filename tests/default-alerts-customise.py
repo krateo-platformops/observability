@@ -123,7 +123,7 @@ def main():
 
     print("\n== 6. severity")
     levels = ("Critical", "High", "Medium", "Low")
-    every = alerts(root, "--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true", "--set", "defaultAlerts.gates.gatewayRejectsMetric=true")
+    every = alerts(root, "--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true", "--set", "defaultAlerts.gates.gatewayRejectsMetric=true", "--set", "defaultAlerts.gates.gatewayWarningsMetric=true")
     check(len(every) == len(da["alerts"]), f"every defaultAlerts.alerts entry renders with extended, sessionRelay and the gates on ({len(every)})")
     bad = sorted(n for n, d in every.items() if d["spec"].get("severity") not in levels)
     check(not bad, f"every default alert renders a spec.severity of Critical, High, Medium or Low (bad: {bad})")

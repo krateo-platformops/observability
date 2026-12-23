@@ -397,6 +397,24 @@ def undo_url_masking(relay, statements=True, controller_job=True):
     return undo_address_minimisation(cfg)
 
 
+NINE_ACTIONS = ("authn.delegate", "token.exchange", "authn.session.end", "authn.session.unblock", "authn.username.reserve", "authn.username.release",
+                "group.create", "group.describe", "group.delete")
+
+
+def undo_error_full(relay):
+    """0.1.61 (otel-collector-daemonset): the declared change of that release, undone; nothing else is touched. The built-in log statement
+    groups of `transform` that handle the field error_full, and the nine more names in the default of audit.exactAddress.actions."""
+    cfg = copy.deepcopy(relay)
+    procs = cfg.get("processors") or {}
+    for name in ("transform", "transform/definitions"):
+        tr = procs.get(name)
+        if tr and tr.get("log_statements"):
+            tr["log_statements"] = [b for b in tr["log_statements"] if not any("error_full" in x for x in list(b.get("statements", [])) + list(b.get("conditions", [])))]
+    for block in (procs.get("transform/address-minimise-audit") or {}).get("log_statements") or []:
+        block["statements"] = [x for x in block.get("statements", []) if not any(f'"{n}"' in x for n in NINE_ACTIONS)]
+    return cfg
+
+
 def undo_address_minimisation(relay):
     """0.1.59: the processors that shorten a visitor's address (and their place in the pipelines), and the gateway audit's
     preference for raw_peer_address, are the declared change of that release. Undone; nothing else is touched."""
