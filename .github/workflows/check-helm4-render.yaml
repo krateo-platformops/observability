@@ -34,6 +34,7 @@ on:
       - "charts/otel-collector-export/**"
       - "charts/otel-collector-daemonset/**"
       - "tests/helm4-render.py"
+      - "tests/reports-to-makers-render.py"
       - "tests/collector-helm4-render.py"
       - "tests/tenant-shipper-render.py"
       - "tests/export_senders_lib.py"
@@ -52,6 +53,7 @@ on:
       - "charts/otel-collector-export/**"
       - "charts/otel-collector-daemonset/**"
       - "tests/helm4-render.py"
+      - "tests/reports-to-makers-render.py"
       - "tests/collector-helm4-render.py"
       - "tests/tenant-shipper-render.py"
       - "tests/export_senders_lib.py"
@@ -111,6 +113,9 @@ jobs:
           python3 tests/helm4-render.py .
           "$RUNNER_TEMP/helm3/linux-amd64/helm"
           "$RUNNER_TEMP/helm4/linux-amd64/helm"
+      - name: Nothing goes to the makers unless asked (usage figures, crash reports)
+        if: ${{ !cancelled() }}
+        run: python3 tests/reports-to-makers-render.py . "$RUNNER_TEMP/helm3/linux-amd64/helm"
       - name: Render the collector charts under both and compare
         if: ${{ !cancelled() }}
         run: >-
