@@ -96,6 +96,7 @@ def main():
     trb = t.get("runbook", "")
     da.check(bool(trb) and "{{" not in trb and "@" not in trb and len(t["description"]) + 2 + len(trb) <= 4096 and "writers.enforce" in trb and "does not read the rule" in trb,
              f"{TRIAL}: runbook is set, HyperDX-safe, says enforce and names the limit ({len(trb)} characters)")
+    da.check("90 to 150 minutes" in t["description"], f"{TRIAL}: the description says how long it takes to end")
     twhere = t["where"]
     da.check("%" not in twhere and "hasAllTokens" in twhere, f"{TRIAL}: no token left, and the text index is used")
     da.check("%" not in where, "no template token is left in the where")
