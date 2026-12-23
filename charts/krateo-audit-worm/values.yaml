@@ -111,6 +111,10 @@ status:
 
 # Sealing: seal rows whose ingestion time is older than lagSeconds (a watermark
 # that lets late/retried/post-outage rows settle before their window is sealed).
+# The time zone every CronJob's schedule is read in (the CronJobs' spec.timeZone, an IANA name; Kubernetes 1.27 or later). Without one the clock of the control
+# plane decides, and the export's days are UTC days. One value for the seal, verify, export and export verify CronJobs.
+timeZone: Etc/UTC
+
 seal:
   schedule: "*/15 * * * *"
   lagSeconds: 300

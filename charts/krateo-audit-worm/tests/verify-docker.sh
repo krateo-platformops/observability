@@ -9,7 +9,8 @@
 set -uo pipefail
 CHART="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-IMAGE="clickhouse/clickhouse-server:24.8.14.39-alpine"  # the chart's image.tag
+# The server the platform runs by default; IMAGE=...:24.8.14.39-alpine runs the chart's client version. The scripts run in the server's own container.
+IMAGE="${IMAGE:-clickhouse/clickhouse-server:26.10.3.7-alpine}"
 NAME="audit-verify-$$"
 LONG_CHAIN="${LONG_CHAIN:-5000}"
 LIMIT=60
@@ -31,6 +32,10 @@ PY
 docker run -d --name "$NAME" -e TZ="${SERVER_TZ:-UTC}" -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 -v "$W/scripts:/scripts:ro" "$IMAGE" >/dev/null
 CH() { docker exec -i "$NAME" clickhouse-client --user e2e --password e2e "$@"; }
 for _ in $(seq 1 60); do CH -q "SELECT 1" >/dev/null 2>&1 && break; sleep 1; done
+WANT_VERSION="${IMAGE##*:}"; WANT_VERSION="${WANT_VERSION%-alpine}"
+GOT_VERSION="$(CH -q "SELECT version()" 2>/dev/null | tr -d '\r')"
+if [ "$GOT_VERSION" != "$WANT_VERSION" ]; then echo "FAIL  the server says '$GOT_VERSION', the image says '$WANT_VERSION'"; exit 1; fi
+echo "server version: $GOT_VERSION"
 script() { docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS="${LAG:-0}" "$NAME" sh "/scripts/$1.sh" 2>&1; }
 # verify -> "<exit> <status> <problem_seals>"
 verify() {

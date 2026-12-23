@@ -23,7 +23,10 @@ set -uo pipefail
 CHART="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 : "${KUBECONFIG:?point KUBECONFIG at a disposable kind cluster}"
 NS=audit-e2e; REL=krateo-audit-worm
-CH_IMAGE="clickhouse/clickhouse-server:24.8.14.39-alpine"  # the chart's image.tag
+NEVER="0 0 31 2 *"   # a schedule that is never due: no run starts unless the test starts it
+# The SERVER is the version the platform runs. The CLIENT (what the chart's Jobs run, image.tag, 24.8.14.39-alpine) is a different image: do not mix them up.
+CH_IMAGE="clickhouse/clickhouse-server:26.10.3.7-alpine"
+CH_SERVER_VERSION="26.10.3.7"
 STALE=60
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
 export HELM_CONFIG_HOME="$W/helm/config" HELM_CACHE_HOME="$W/helm/cache" HELM_DATA_HOME="$W/helm/data"
@@ -79,19 +82,22 @@ metadata: {name: clickhouse}
 spec: {selector: {app: clickhouse}, ports: [{port: 9000, targetPort: 9000}]}
 EOF
 k rollout status deploy/clickhouse --timeout=300s >/dev/null && pass "clickhouse up" || { fail "clickhouse"; exit 1; }
+GOT_VERSION="$(CH "SELECT version()" 2>/dev/null | tr -d '\r')"
+expect "$GOT_VERSION" "$CH_SERVER_VERSION" "the server is the version the platform runs (SELECT version())"
+[ "$GOT_VERSION" = "$CH_SERVER_VERSION" ] || exit 1
 CH "CREATE TABLE krateo_audit (Timestamp DateTime64(9), TraceId String, SpanId String, SeverityText LowCardinality(String), ServiceName LowCardinality(String), Body String, ResourceAttributes Map(LowCardinality(String), String), LogAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY Timestamp" \
   && pass "source table krateo_audit" || { fail "source table"; exit 1; }
 
 step "1. The chart ($(grep '^version:' "$CHART/Chart.yaml" | awk '{print $2}')), short timings"
 helm upgrade --install $REL "$CHART" -n $NS --wait \
   --set clickhouse.host=clickhouse.$NS.svc --set seal.lagSeconds=5 --set verify.staleAfterSeconds=$STALE \
-  --set clickhouse.credentialsSecret.name=otel-clickhouse-credentials --set alerts.enabled=false --set checkpoint.enabled=false >/dev/null 2>"$W/h.err" \
+  --set clickhouse.credentialsSecret.name=otel-clickhouse-credentials --set alerts.enabled=false --set checkpoint.enabled=false --set seal.schedule="$NEVER" --set verify.schedule="$NEVER" >/dev/null 2>"$W/h.err" \
   && pass "chart installed" || { fail "chart install"; cat "$W/h.err"; exit 1; }
-# Every run below is triggered by hand: suspend the schedules so a CronJob firing on its
-# own (*/15 seal, hourly verify) can never change the state between steps. In D this IS
-# the scenario: "the sealer is stopped".
-for cj in seal verify; do k patch cronjob "$REL-$cj" -p '{"spec":{"suspend":true}}' >/dev/null; done
-expect "$(k get cronjob $REL-seal $REL-verify -o jsonpath='{.items[*].spec.suspend}')" "true true" "seal and verify schedules suspended"
+# Every run below is triggered by hand: the schedules are a date that never comes (the 31st of February), so a CronJob firing on its
+# own (*/15 seal, hourly verify) can never change the state between steps, and never runs beside a run made here: two sealers at once
+# is a fault the chart guards against, not a state to test by accident. Nothing is suspended by a patch: a patch lands after the
+# install, and a CronJob that is due at that moment starts at once. In D this IS the scenario: "the sealer is stopped".
+expect "$(k get cronjob $REL-seal $REL-verify -o jsonpath='{.items[*].spec.schedule}')" "$NEVER $NEVER" "seal and verify are scheduled for a date that never comes"
 
 step "A. Fresh install"
 expect "$(run verify v-fresh)" "Complete ok" "verify before the first seal: ok"
@@ -181,13 +187,12 @@ expect "$(head -1 "$W/key1.pem")" "-----BEGIN PUBLIC KEY-----" "the key's public
 CH "DROP TABLE IF EXISTS krateo_audit_worm_mv"; for t in krateo_audit_worm krateo_audit_seal krateo_audit_checkpoint krateo_audit_signer_state; do CH "DROP TABLE IF EXISTS $t"; done
 helm upgrade --install $REL "$CHART" -n $NS --wait \
   --set clickhouse.host=clickhouse.$NS.svc --set seal.lagSeconds=5 --set verify.staleAfterSeconds=$STALE \
-  --set clickhouse.credentialsSecret.name=otel-clickhouse-credentials --set alerts.enabled=false --set checkpoint.enabled=true --set checkpoint.graceSeconds=60 \
+  --set clickhouse.credentialsSecret.name=otel-clickhouse-credentials --set alerts.enabled=false --set seal.schedule="$NEVER" --set verify.schedule="$NEVER" --set checkpoint.enabled=true --set checkpoint.graceSeconds=60 \
   --set checkpoint.signer.transit.address=http://openbao.$NS.svc:8200 --set checkpoint.signer.transit.keyName=$KEYN \
   --set checkpoint.signer.transit.auth.sealRole=audit-seal --set checkpoint.signer.transit.auth.verifyRole=audit-verify \
   --set checkpoint.signer.transit.auth.audience=$AUD \
   --set checkpoint.publicKeys[0].keyId=$KEYN.v1 --set-file checkpoint.publicKeys[0].pem="$W/key1.pem" >/dev/null 2>"$W/h.err" \
   && pass "chart upgraded with checkpoints on" || { fail "chart upgrade"; cat "$W/h.err"; exit 1; }
-for cj in seal verify; do k patch cronjob "$REL-$cj" -p '{"spec":{"suspend":true}}' >/dev/null; done
 expect "$(run seal e-s1 | cut -d' ' -f1)" "Complete" "first seal on a fresh chain: the pod logs in, signs, checks and writes the head"
 expect "$(CH "SELECT arrayStringConcat(groupArray(kind), ',') FROM krateo_audit_checkpoint")" "anchor" "ONE anchor over the newest seal"
 insert 3; sleep 8

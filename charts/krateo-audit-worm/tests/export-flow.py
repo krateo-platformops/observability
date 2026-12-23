@@ -543,7 +543,23 @@ def s_versions(lab, chk):
     # rerun put the same objects again, and the store keeps both as versions
     proxy = lab.strip_proxy("If-None-Match", key, secret)
     vals = lambda: lab.values(bucket, "v", s3={"endpoint": proxy}, lock=LOCK_ONE, **WO)
-    r = lab.run_export(vals(), key=key, secret=secret, on_start=lambda names, err: lab.kill_after(3, names, err))
+    # The kill must land BEFORE the day is recorded, or the rerun has nothing to put again (seen in CI: the third object was the day's manifest, and the
+    # row was written before the kill arrived). So the store container holds after a manifest is in the store and before it says so to the producer.
+    said = 'echo "ship: put $key existed=$existed readback=not_verified" >&2'
+
+    before = lab.mutate.get("export-ship.sh", lambda t: t)          # a mutant under test stays in place, now and after
+
+    def hold(text):
+        text = before(text)
+        assert text.count(said) == 1, "the store script's line after an unverified put has changed: update this hold"
+        return text.replace(said, said + '\n    case "$key" in *manifest.json) sleep 600 ;; esac')
+
+    lab.mutate["export-ship.sh"] = hold
+    try:
+        r = lab.run_export(vals(), key=key, secret=secret, on_start=lambda names, err: lab.kill_after(3, names, err))
+    finally:
+        lab.mutate["export-ship.sh"] = before
+    chk(not table_days(lab), "CONTROL the kill landed before any day was recorded", table_days(lab))
     r2 = lab.run_export(vals(), key=key, secret=secret)
     chk(r2.rc.get("produce") == 0 and r2.result() == "success", "killed after 3 objects and run again with the read-less writer: completes", (r2.line, r2.err))
     versions = lab.list_versions(bucket, "v/")

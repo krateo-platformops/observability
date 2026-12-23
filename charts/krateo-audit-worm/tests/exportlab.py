@@ -196,14 +196,19 @@ class Lab:
         sh("docker", "run", "-d", "--name", self.srv, "--network", self.net, "-e", f"TZ={self.tz}",
            "-v", f"{self.tmp}/users.yaml:/etc/clickhouse-server/users.d/t.yaml:ro", SERVER)
         self.created.append(("container", self.srv))
-        self.port = sh("docker", "port", self.s3, "9000/tcp").stdout.split(":")[-1].strip()
+        pr = sh("docker", "port", self.s3, "9000/tcp", check=False)
+        if pr.returncode != 0 or not pr.stdout.strip():
+            self.diagnose(self.s3, "docker has no port mapping for the store (the container did not start or has exited)", with_port=True)
+        self.port = pr.stdout.split(":")[-1].strip()
         self.wait_store()
         for _ in range(120):
             if self.ch("SELECT 1", check=False) == "1":
                 break
+            if self.container_gone(self.srv):
+                self.diagnose(self.srv, "the ClickHouse container is not running")
             time.sleep(1)
         else:
-            raise RuntimeError("the ClickHouse server did not answer SELECT 1 in 120 s: " + sh("docker", "logs", "--tail", "20", self.srv, check=False).stderr[-400:])
+            self.diagnose(self.srv, "the ClickHouse server did not answer SELECT 1 in 120 s")
         # the audit tables, as the chart's own schema.sql defines them (and the source table the collector would have made)
         docs = self.render({})
         schema = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-scripts") and "schema.sql" in d["data"])["data"]["schema.sql"]
@@ -236,7 +241,11 @@ class Lab:
         for _ in range(90):
             if subprocess.run(["docker", "exec", "-e", "BAO_ADDR=http://127.0.0.1:8200", self.bao_name, "bao", "status"], capture_output=True).returncode == 0:
                 break
+            if self.container_gone(self.bao_name):
+                self.diagnose(self.bao_name, "the key service container is not running")
             time.sleep(1)
+        else:
+            self.diagnose(self.bao_name, "the key service did not answer `bao status` in 90 s")
         self.bao("secrets", "enable", "-path=transit", "transit")
         for k in (MKEY, HKEY):
             self.bao("write", "-f", f"transit/keys/{k}", "type=ecdsa-p256", "exportable=false", "allow_plaintext_backup=false")
@@ -296,6 +305,29 @@ class Lab:
                                "publicKeys": [{"keyId": f"{HKEY}.v1", "pem": self.key_pem(HKEY)}]},
                 "export": {"signing": sig}}
 
+    def container_state(self, name):
+        """(status, exit code) of a container, or (None, None) when docker cannot say."""
+        r = sh("docker", "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", name, check=False)
+        parts = r.stdout.split()
+        return (parts[0], parts[1]) if r.returncode == 0 and len(parts) == 2 else (None, None)
+
+    def container_gone(self, name):
+        """True when the container is no longer running (exited, dead, removed): waiting longer can only waste the time."""
+        status, _ = self.container_state(name)
+        return status in (None, "exited", "dead")
+
+    def diagnose(self, name, what, with_port=False):
+        """Raise with everything that tells why a container is not answering: its state and exit code, the last 50 lines of its log (both streams), the
+        port mapping, and every container docker knows. No retry and no longer timeout: the next failure says its reason."""
+        status, code = self.container_state(name)
+        log = sh("docker", "logs", "--tail", "50", name, check=False)
+        parts = [f"{what}: container {name} state={status} exit_code={code}"]
+        if with_port:
+            parts.append("port mapping: " + (sh("docker", "port", name, check=False).stdout.strip() or "(none)"))
+        parts.append("last 50 log lines:\n" + ((log.stdout + log.stderr).strip() or "(empty)"))
+        parts.append("docker ps -a:\n" + sh("docker", "ps", "-a", "--format", "{{.Names}}\t{{.Status}}\t{{.Image}}", check=False).stdout.strip())
+        raise RuntimeError("\n".join(parts))
+
     def wait_store(self):
         for _ in range(120):
             try:
@@ -303,8 +335,10 @@ class Lab:
                     return
             except Exception:
                 pass
+            if self.container_gone(self.s3):
+                self.diagnose(self.s3, "the store container is not running", with_port=True)
             time.sleep(1)
-        raise RuntimeError("the store did not become ready")
+        self.diagnose(self.s3, "the store did not become ready in 120 s", with_port=True)
 
     def stop(self):
         for kind, name in reversed(self.created):
