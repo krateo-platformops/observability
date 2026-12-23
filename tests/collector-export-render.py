@@ -445,7 +445,7 @@ def main():
             check(False, f"the baseline chart at {BASELINE_REF} is available (git history needed: fetch-depth 0): {arch.stderr.strip()[-200:]}")
         else:
             def without_error_full(text):
-                """The render as sorted YAML objects, minus the ONE intended difference of 0.1.4 against a base that predates it: the built-in
+                """The render as sorted YAML objects, minus the ONE intended difference of 0.1.6 against a base that predates it: the built-in
                 error_full condition at the end of the logs filter (so any other difference still shows)."""
                 out = []
                 for d in yaml.safe_load_all(text):
@@ -479,13 +479,13 @@ def main():
                 finally:
                     pathlib.Path(f.name).unlink()
                 check(old.returncode == 0 and absent.returncode == 0 and empty.returncode == 0, f"{label}: baseline, absent and empty render")
-                check(norm(old.stdout, "0.1.2") == norm(absent.stdout, "0.1.4") == norm(empty.stdout, "0.1.4") and old.stdout.count("\n---") == empty.stdout.count("\n---"),
+                check(norm(old.stdout, "0.1.2") == norm(absent.stdout, "0.1.6") == norm(empty.stdout, "0.1.6") and old.stdout.count("\n---") == empty.stdout.count("\n---"),
                       f"{label}: with externalSecrets absent or [] the render equals 0.1.2 except the version in the labels and checksum/config")
                 check(cm_text(old.stdout) == cm_text(empty.stdout), f"{label}: the ConfigMap is identical")
                 check(not kind(docs_of(empty), "ExternalSecret"), f"{label}: no ExternalSecret rendered")
             ctl = subprocess.run(["helm", "template", "x", str(tmp / CHART), "-n", "krateo-system", "-f", str(root / FIXTURE)], capture_output=True, text=True)
             withes = render(root, {**fixture, "externalSecrets": [es_item]})
-            check(norm(ctl.stdout, "0.1.2") != norm(withes.stdout, "0.1.4"), "CONTROL: the identity comparison fails once an item is set")
+            check(norm(ctl.stdout, "0.1.2") != norm(withes.stdout, "0.1.6"), "CONTROL: the identity comparison fails once an item is set")
 
     print(f"{len(failures)} failure(s)")
     return 1 if failures else 0

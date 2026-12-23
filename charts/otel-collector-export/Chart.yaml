@@ -17,8 +17,8 @@ type: application
 # that also takes the queries sent to the kube-dns Service IP); without it every lookup timed out there.
 # 0.1.2: the default collector image is the upstream project's own registry address, ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib (same tag, same image), not Docker Hub: anonymous Docker Hub pulls are rate-limited and every node pulls this image. An install that sets image.repository is unaffected.
 # 0.1.3: `externalSecrets` (default empty list: the render is byte-identical to 0.1.2 apart from this version in the labels and the checksum/config annotation they feed) renders ExternalSecrets (external-secrets.io/v1) that create the Secrets the destinations' secretKeyRef, caSecretRef and clientCertSecretRef name. The render refuses an item without a name, store name or data, a repeated name or secretKey, a data entry without a remote key, and a reference to a rendered Secret's key the item does not produce. The pod waits until the Secret is synced; a rotated value is read after a restart.
-# 0.1.4: a log record that still carries error_full (attribute, resource attribute, or the name in the body in any spelling) is dropped on every destination, built in. docs/error-full.md.
-version: 0.1.4
+# 0.1.6 (0.1.5 is another change; there is no 0.1.4 of this chart): a log record that still carries error_full (attribute, resource attribute, or the name in the body in any spelling) is dropped on every destination, built in. docs/error-full.md.
+version: 0.1.6
 # The collector this chart runs: keep equal to the other collector charts' appVersion.
 appVersion: "0.158.0"
 home: https://krateo.io
