@@ -179,3 +179,41 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: maxAgeHours
+  - it: meets the restricted Pod Security Standard
+    set:
+      enabled: true
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+    template: cronjob.yaml
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.securityContext.seccompProfile.type
+          value: RuntimeDefault
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation
+          value: false
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.capabilities.drop
+          value: [ALL]
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - notExists:
+          path: spec.jobTemplate.spec.template.spec.hostNetwork
+      - notExists:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.privileged
+  - it: names no namespace of its own: it runs in the release's namespace and takes the API server's address and port from values
+    set:
+      enabled: true
+      networkPolicy.apiServerCidrs: [198.51.100.7/32]
+      networkPolicy.apiServerPort: 6443
+    template: networkpolicy.yaml
+    asserts:
+      - equal:
+          path: spec.egress[1].to[0].ipBlock.cidr
+          value: 198.51.100.7/32
+      - equal:
+          path: spec.egress[1].ports[0].port
+          value: 6443

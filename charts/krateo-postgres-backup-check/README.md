@@ -56,6 +56,17 @@ If the ObjectStore kind is not served but Clusters are, plugin databases are `un
 - `networkPolicy.apiServerCidrs` is **required** (the check reaches only DNS and the Kubernetes API server): name the API server's address, or switch the policy off and provide your own.
 - Rights: `get` and `list` on `clusters.postgresql.cnpg.io` and `objectstores.barmancloud.cnpg.io`, and `get` on the discovery documents of the two groups. No Secrets.
 
+## Before you switch it on
+
+The check reads two kinds, so both must be served **in the cluster it runs in** (a customer's platform that runs in a vcluster is its own cluster: the operator and the plugin of the host cluster are not seen from inside it):
+
+- the CloudNativePG operator (kind `clusters.postgresql.cnpg.io`), and
+- for databases that use the barman-cloud plugin, the plugin (kind `objectstores.barmancloud.cnpg.io`).
+
+Without the first the run line says `kinds_not_served` and nothing else happens, which is the right answer on a platform with no databases. It is off by default (`enabled: false`): switch it on in a platform when that platform's databases are meant to be backed up, and list the ones that deliberately are not in `exclude`, each with its reason. A platform that switches it on before its backups exist gets `not_configured` for every database after the grace period.
+
+Nothing in the chart names a namespace, a cluster or an address of ours. `networkPolicy.apiServerCidrs` and `networkPolicy.apiServerPort` are values (a vcluster's API server is another address and may be another port). The pod meets the Pod Security Standard **restricted** (non-root, no privilege escalation, all capabilities dropped, seccomp RuntimeDefault, read-only root file system), so a namespace that enforces `baseline` or `restricted` admits it. The alerts that read its lines belong to the platform's own alert set (`defaultAlerts.gates.postgresBackupCheck` in krateo-observability) and are switched on together with the chart.
+
 ## What it does not prove
 
 That a backup exists and is recent; not that it restores. A database's restore needs its own test. A Cluster that is deliberately not backed up (a replica cluster) must be listed in `exclude` with its reason, or it is `not_configured`.
