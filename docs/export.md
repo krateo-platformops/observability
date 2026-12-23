@@ -79,6 +79,8 @@ render itself checks everything the schema cannot (below).
 | `scope.exclude` | list of objects | `[]` | Resources that **never leave**, whatever `namespaces` and `unscoped` say. |
 | `scope.exclude[].attribute` | string | none | **Required.** A resource attribute name; dots and slashes are fine (`example.com/third-party`). It is whatever the senders stamp as a resource attribute; for a pod label that is the label key itself (a pod labelled `example.com/third-party=true` carries the attribute `example.com/third-party`). |
 | `scope.exclude[].matches` | string | none | A full-match RE2 pattern on the attribute's value. Omitted: any resource that carries the attribute is excluded. |
+| `scope.include` | list of objects | `[]` | A resource leaves only if **every** entry matches (an extra condition, checked after the rules above). Same entry shape as `exclude`: `attribute` (required) and `matches` (a full-match RE2 pattern; omitted = the attribute only has to be present). A resource that lacks the attribute does not leave. |
+| `fields` | object | `{}` | Per kind **allow lists** for what of a resource that may leave leaves (below). Off by default; with it empty the render is byte-identical to 0.1.3 apart from the chart version. |
 | `scope.unscoped` | boolean | `true` | Telemetry that carries no `k8s.namespace.name` (node and cluster level). `false` drops it. Some platform-level series carry no namespace by construction (span-metric aggregates, gateway audit rows, counters, host and node metrics), so they travel under `unscoped`; `false` drops them along with anything else that has none. |
 | `delivery.queueSize` | integer | `1000` | Each exporter's queue, in batches. |
 | `delivery.numConsumers` | integer | `4` | Concurrent senders per exporter. |
@@ -116,6 +118,63 @@ The senders mark telemetry whose source they could not identify from the connect
 namespace it claims cannot be trusted for the scope decision. This collector drops **any resource that carries the
 attribute, with any value** (`"false"` too: presence is the rule), on all four pipelines, **before** every other scope
 rule. It is built in: not a value, not part of `scope.exclude`, and nothing in `scope` can let such data through.
+
+## Allow lists: `scope.include` and `fields`
+
+Two separate rules, both off by default, for an operator who needs less than "everything of a namespace".
+
+**`scope.include`** narrows WHICH resources leave: only those that carry every listed attribute with a value that fully matches
+its pattern (for example a label the owner puts on what may leave). It is one more drop condition per entry, evaluated with the others on the
+complete data, and a missing attribute drops the resource.
+
+**`fields`** narrows WHAT of a resource that leaves. Per kind (`logs`, `metrics`, `traces`, `audit` - audit being log records on 4319), a kind that is
+**listed** keeps **only what it allows**: every resource attribute, attribute and descriptive string the chart can remove is removed unless named.
+A kind that is not listed is untouched. One list for all destinations (it is one policy point; a destination that may receive other fields is a second
+release of this chart): that keeps one pipeline per signal, one batch, and no copy of the data per destination.
+
+Order, per record: the scope decision (marker, exclude, namespaces, unscoped, include) on the **complete** data; then the fields are removed; then batching. So a rule can
+use an attribute that is not allowed to leave (`scope.include` on `team`, with `team` absent from `resourceAttributes`).
+
+What OTLP carries, and what happens to it for a listed kind (`R` removed unless allowed, `K` kept as sent):
+
+| OTLP field | Logs / audit | Traces | Metrics |
+|---|---|---|---|
+| resource attributes | only `resourceAttributes` | same | same |
+| resource `schema_url` | **K** (see below) | **K** | **K** |
+| scope name, version | R unless `scope: true` | same | same |
+| scope attributes | **R always** | **R always** | **R always** |
+| scope `schema_url` | **K** (see below) | **K** | **K** |
+| attributes of the record / span / data point | only `attributes` | only `attributes` | only `attributes` (every data point type: gauge, sum, histogram, exponential histogram, summary) |
+| log body | R unless `body: true` | - | - |
+| log severity text, event name | R unless `metadata: true` | - | - |
+| log severity number, times, trace id, span id, flags | K | - | - |
+| span name | - | R unless `spanName: true` | - |
+| span events | - | unless `events: true` each event is **emptied** (name and attributes removed; its time and the count remain: a processor cannot delete an event); an allowed event keeps its name and the attributes listed in `attributes` | - |
+| span links | - | a span that carries links **does not leave** unless `links: true` (a processor cannot remove a link); with `links: true` a link leaves **as sent**, trace state and attributes too | - |
+| span status message | - | R unless `statusMessage: true` | - |
+| span status code, kind, ids, times | - | K | - |
+| span trace state | - | R unless `metadata: true` | - |
+| metric name | - | - | a metric leaves only if its name fully matches a pattern in `names` (**required**, non-empty) |
+| metric description, unit, metadata | - | - | R unless `metadata: true` |
+| exemplars | - | - | a data point that carries an exemplar **does not leave** unless `exemplars: true` (a processor cannot remove an exemplar); with `exemplars: true` it leaves **as sent**, its attributes too |
+| values, times, buckets, type, temporality, dropped counts | K | K | K |
+
+**What a processor cannot do at 0.158, and what the chart does instead.** OTTL can read a span's links and a data point's exemplars but cannot remove them (`set(..., nil)` is a
+no-operation by design), cannot delete a span event (only empty it), and has no path for the schema URL of a resource or a scope. So: links and exemplars are
+allowed or the record carrying them does not leave (fail closed, a loss that is visible in the filter's `..._filtered` counters), events are emptied, and the schema URL is kept:
+
+**What no allow list reaches: `schema_url`.** The collector's processors have no path for the schema URL of a resource or a scope (checked in the OTTL
+documentation of 0.158.0), so it leaves as sent. The platform's own senders set none; a sender that puts text there is not contained by this chart. Test
+`tests/export-fields-docker.py` asserts it, by name, so a later collector version that can reach it turns the test red and the row can change.
+
+**An allowed field leaves with its FULL content.** The list says WHICH fields leave, never that their values are harmless: a value of an allowed field (a span name,
+a log body) can carry a name, an address or a path. So before a field is added to the list, look at real or realistic values of it. And what a sender sends by
+OTLP in log form is not in the store for most sources (the node agent stores only audit, gateway and `extraOtlpLogSources`), so the export carries those
+logs only if they are among them: expect container logs (read from files by the node agent), not every OTLP log line.
+
+Both rules fail closed: the transform statements run with `error_mode: propagate`, so a statement that cannot be evaluated refuses the batch instead of
+passing it unchanged. The render refuses an unknown kind or key, a kind that no destination's `signals` lists (the rule would never run), a list that is not a list of
+non-empty strings, a name listed twice, a flag that is not true/false, `fields.metrics` without `names`, and a pattern RE2 cannot parse.
 
 ## Credentials and key material
 
@@ -156,7 +215,8 @@ Leaves, to each destination, only what that destination's `signals` list, and on
 - logs, metrics and traces received on 4317 whose resource carries a `k8s.namespace.name` that fully matches one of
   `scope.namespaces` (default: the release namespace), and that no `scope.exclude` rule hits, plus, while `scope.unscoped` is `true`, those that carry no namespace at all (a missing or empty
   value);
-- audit records received on 4319, to the destinations that list `audit`, under **the same scope**.
+- audit records received on 4319, to the destinations that list `audit`, under **the same scope**;
+- with `scope.include` set, only resources that match every entry; with `fields` set, only the fields a listed kind allows (previous section).
 
 Never leaves:
 
@@ -256,7 +316,12 @@ with the same image, port conventions and labels as its siblings.
 
 - `tests/collector-export-render.py` (`helm template` only): every render-guard case with a control, the config shape,
   the scope filter, no credential in any ConfigMap, the NetworkPolicy, and `externalSecrets` (the ExternalSecrets rendered, each
-  guard, a destination naming a key the item does not produce, and a render byte-identical to 0.1.2 with the list empty).
+  guard, a destination naming a key the item does not produce, and a render byte-identical to 0.1.2 with the list empty) and
+  `scope.include` and `fields` (each guard with a control, the statements per allowed and removed thing, and a render byte-identical to 0.1.3 with both unset).
+- `tests/export-fields-docker.py` (workflow `check-export`): a person's name planted in every place OTLP has for text (resource, scope, record, span, event,
+  link, status, metric, data point of all five types, exemplar), read at the receiving end: with no rule everything arrives (the control that makes the rest
+  mean something), with a minimal allow list only the allowed values and keys arrive, with every flag true only the allowed places, `scope.include` lets only the matching
+  resource through and its decision attributes are gone afterwards.
 - `tests/export-docker.py` (workflow `check-export`): the collector as rendered, in front of two stand-in receivers
   that need TLS (one a client certificate) and a header credential, made at run time. It proves delivery of all four
   signals, refusal of a missing or wrong credential, the scope both ways with a control in the same run (exact names, a prefix pattern, anchoring, a carve-out by namespace and one by a label attribute, for all four signals), audit by port

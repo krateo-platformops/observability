@@ -109,6 +109,17 @@
         }
       }
     },
+    "fields": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Per kind ALLOW LISTS, applied after the scope decision and before batching. A kind that is not listed is untouched. A kind that is listed keeps ONLY what it allows: every resource attribute, attribute and descriptive field the chart can remove is removed unless allowed here. Checked by the render (the kind needs a destination that lists its signal; metrics.names is required and non-empty).",
+      "properties": {
+        "logs": {"type": "object", "additionalProperties": false, "properties": {"resourceAttributes": {"type": "array", "items": {"type": "string"}}, "attributes": {"type": "array", "items": {"type": "string"}}, "body": {"type": "boolean"}, "scope": {"type": "boolean"}, "metadata": {"type": "boolean"}}},
+        "audit": {"type": "object", "additionalProperties": false, "properties": {"resourceAttributes": {"type": "array", "items": {"type": "string"}}, "attributes": {"type": "array", "items": {"type": "string"}}, "body": {"type": "boolean"}, "scope": {"type": "boolean"}, "metadata": {"type": "boolean"}}},
+        "traces": {"type": "object", "additionalProperties": false, "properties": {"resourceAttributes": {"type": "array", "items": {"type": "string"}}, "attributes": {"type": "array", "items": {"type": "string"}}, "spanName": {"type": "boolean"}, "events": {"type": "boolean"}, "links": {"type": "boolean"}, "statusMessage": {"type": "boolean"}, "scope": {"type": "boolean"}, "metadata": {"type": "boolean"}}},
+        "metrics": {"type": "object", "additionalProperties": false, "properties": {"resourceAttributes": {"type": "array", "items": {"type": "string"}}, "attributes": {"type": "array", "items": {"type": "string"}}, "names": {"type": "array", "items": {"type": "string"}}, "scope": {"type": "boolean"}, "metadata": {"type": "boolean"}, "exemplars": {"type": "boolean"}}}
+      }
+    },
     "scope": {
       "type": "object",
       "additionalProperties": false,
@@ -118,6 +129,19 @@
         "exclude": {
           "type": "array",
           "description": "A resource that carries the attribute (and, when matches is set, a value that fully matches it) never leaves.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["attribute"],
+            "properties": {
+              "attribute": {"type": "string"},
+              "matches": {"type": "string"}
+            }
+          }
+        },
+        "include": {
+          "type": "array",
+          "description": "A resource leaves only if EVERY entry matches: the attribute is present and, when matches is set, its value fully matches the RE2 pattern. A missing attribute does not match.",
           "items": {
             "type": "object",
             "additionalProperties": false,
