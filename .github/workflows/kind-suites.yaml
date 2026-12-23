@@ -16,11 +16,18 @@
 #
 # The kind suites that run on pull requests (audit-collector-kind.py, mongodb-skip-guard-kind.py)
 # stay in their own check-* workflows.
+#
+# Short and long parts (this file's `plan` job): on a DRAFT pull request only the short jobs run. The long parts (audit-worm-e2e, slo-rollup-e2e, slo-dashboard and clickstack-upgrade) run when the pull request is
+# ready for review (the ready_for_review event runs them on exactly that commit), when it carries the label full-tests, and ALWAYS and completely
+# on a push to main, a schedule, a dispatch and in release-candidate.yaml. kind-suites-long-parts is red when a ready or labelled head's long
+# part did not succeed (skipped and cancelled count as not succeeded), so a ready pull request cannot go green with a long part missing; on a draft
+# it passes with a warning, because a draft cannot be merged. Add a new long job to its `needs`.
 
 name: kind-suites
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
     paths:
       - ".github/workflows/kind-suites.yaml"
       - ".github/actions/install-kind/**"
@@ -59,7 +66,24 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Decides whether the long parts run. They run on every event except a DRAFT pull request without the label full-tests: a push to main, a
+  # schedule, a dispatch and the call from release-candidate.yaml (where the event is the caller's) always run everything, and so does a pull
+  # request that is ready for review (its ready_for_review event runs on exactly the commit that is marked ready) or carries the label.
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      full: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'full-tests') }}
+    steps:
+      - name: Say what runs
+        env:
+          FULL: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'full-tests') }}
+          EVENT: ${{ github.event_name }}
+        run: echo "long parts on this run = $FULL (event $EVENT)"
+
   audit-worm-e2e:
+    needs: plan
+    if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -85,6 +109,8 @@ jobs:
         run: bash charts/krateo-audit-worm/tests/e2e-kind.sh
 
   slo-rollup-e2e:
+    needs: plan
+    if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -163,6 +189,8 @@ jobs:
         run: bash charts/krateo-store-backup/tests/e2e-kind.sh
 
   slo-dashboard:
+    needs: plan
+    if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -206,6 +234,8 @@ jobs:
       - name: A real FailedMount event from a kind cluster through sre-volume-attach-failure
         run: python3 tests/volume-events-kind.py
   clickstack-upgrade:
+    needs: plan
+    if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     # Seven old charts, one job each, each with the intended changes its release implies, named with
@@ -338,3 +368,33 @@ jobs:
           python3 tests/vendored.py seed-old "$RUNNER_TEMP/old/charts/krateo-observability" charts/krateo-observability
       - name: Upgrade the old chart to this checkout's on kind, with data in place
         run: python3 tests/clickstack-upgrade-kind.py --from "$RUNNER_TEMP/old/charts/krateo-observability" --old-tag ${{ matrix.old-tag }} ${{ matrix.flags }}
+
+  # Red when this head is meant to be fully tested (ready for review, labelled, or any event but a draft pull request) and a long part did not
+  # succeed, which includes "skipped" and "cancelled": a pull request cannot go green with its long parts missing. On a draft without the label
+  # it passes with a warning, because a draft cannot be merged and the ready_for_review event runs the long parts on exactly the commit it marks.
+  kind-suites-long-parts:
+    needs: [plan, audit-worm-e2e, slo-rollup-e2e, slo-dashboard, clickstack-upgrade]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Every long part ran, and passed, on this head
+        env:
+          FULL: ${{ needs.plan.outputs.full }}
+          PLAN: ${{ needs.plan.result }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          if [ "$PLAN" != "success" ]; then
+            echo "::error::the plan job did not succeed ($PLAN), so nothing says which parts had to run"
+            exit 1
+          fi
+          if [ "$FULL" != "true" ]; then
+            echo "::warning::Draft pull request without the label full-tests: the long parts did NOT run on this head, so it is not fully tested. Mark it ready for review (or add the label full-tests) and they run on exactly this commit."
+            exit 0
+          fi
+          bad="$(printf '%s' "$NEEDS" | jq -r 'to_entries[] | select(.key != "plan" and .value.result != "success") | "\(.key)=\(.value.result)"')"
+          if [ -n "$bad" ]; then
+            echo "::error::long parts that did not succeed on this head: $(echo "$bad" | tr '\n' ' ')"
+            exit 1
+          fi
+          echo "every long part succeeded on this head"

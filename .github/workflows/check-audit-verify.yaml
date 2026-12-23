@@ -26,11 +26,18 @@
 #   store-backup-retry     the store retry (visible, bounded, never on a refusal) and totals above 2^31
 #   store-backup-profile   the platform's backup-user profile (6 h limit, 2 GiB, 4 threads), two sets at once, and a profile timeout
 #   store-backup-alerts    both Alerts' where, run in ClickHouse, including a set that never succeeded
+#
+# Short and long parts (this file's `plan` job): on a DRAFT pull request only the short jobs run. The long parts (seal-race, checkpoints, export, store-backup-buckets and store-backup-restore-fresh) run when the pull request is
+# ready for review (the ready_for_review event runs them on exactly that commit), when it carries the label full-tests, and ALWAYS and completely
+# on a push to main, a schedule, a dispatch and in release-candidate.yaml. audit-verify-long-parts is red when a ready or labelled head's long
+# part did not succeed (skipped and cancelled count as not succeeded), so a ready pull request cannot go green with a long part missing; on a draft
+# it passes with a warning, because a draft cannot be merged. Add a new long job to its `needs`.
 
 name: check-audit-verify
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
     paths:
       - "charts/krateo-audit-worm/**"
       - "charts/krateo-store-backup/**"
@@ -61,6 +68,21 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Decides whether the long parts run. They run on every event except a DRAFT pull request without the label full-tests: a push to main, a
+  # schedule, a dispatch and the call from release-candidate.yaml (where the event is the caller's) always run everything, and so does a pull
+  # request that is ready for review (its ready_for_review event runs on exactly the commit that is marked ready) or carries the label.
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      full: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'full-tests') }}
+    steps:
+      - name: Say what runs
+        env:
+          FULL: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'full-tests') }}
+          EVENT: ${{ github.event_name }}
+        run: echo "long parts on this run = $FULL (event $EVENT)"
+
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -143,6 +165,8 @@ jobs:
   # Two sealers at once: each starts from the same seal number, and the server must let exactly one insert stand (the version the platform runs, then the chart's client version).
   # The suites read SELECT version() and fail if it is not the image's tag. One job a server, beside `verify`: in one row with it they passed its time limit.
   seal-race:
+    needs: plan
+    if: ${{ needs.plan.outputs.full == 'true' }}
     name: seal race (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -181,6 +205,8 @@ jobs:
   # checkpoints are back-filled as late; the anchor on an existing chain; the verifier with the key service stopped.
   # The second job: the first window starts at the epoch in the server's own time zone, which is in the signed message.
   checkpoints:
+    needs: plan
+    if: ${{ needs.plan.outputs.full == 'true' }}
     name: signed checkpoints (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -214,6 +240,8 @@ jobs:
   # Every retention is ONE day on a throwaway store; no real bucket is ever touched. The mutant jobs run a scenario twice, with the script
   # as it is (must pass) and with one guard cut out (must fail): the test for that guard is proven to cover it.
   export:
+    needs: plan
+    if: ${{ needs.plan.outputs.full == 'true' }}
     name: export (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 50
@@ -346,6 +374,8 @@ jobs:
         run: python3 charts/krateo-store-backup/tests/backup-replicated-docker.py
 
   store-backup-buckets:
+    needs: plan
+    if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -498,6 +528,8 @@ jobs:
         run: python3 charts/krateo-store-backup/tests/backup-retry-docker.py
 
   store-backup-restore-fresh:
+    needs: plan
+    if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -515,3 +547,33 @@ jobs:
         run: pip install --quiet pyyaml
       - name: The backup restored into a freshly installed platform (seal chain, TTL, first backup)
         run: python3 charts/krateo-store-backup/tests/backup-restore-fresh-docker.py
+
+  # Red when this head is meant to be fully tested (ready for review, labelled, or any event but a draft pull request) and a long part did not
+  # succeed, which includes "skipped" and "cancelled": a pull request cannot go green with its long parts missing. On a draft without the label
+  # it passes with a warning, because a draft cannot be merged and the ready_for_review event runs the long parts on exactly the commit it marks.
+  audit-verify-long-parts:
+    needs: [plan, seal-race, checkpoints, export, store-backup-buckets, store-backup-restore-fresh]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Every long part ran, and passed, on this head
+        env:
+          FULL: ${{ needs.plan.outputs.full }}
+          PLAN: ${{ needs.plan.result }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          if [ "$PLAN" != "success" ]; then
+            echo "::error::the plan job did not succeed ($PLAN), so nothing says which parts had to run"
+            exit 1
+          fi
+          if [ "$FULL" != "true" ]; then
+            echo "::warning::Draft pull request without the label full-tests: the long parts did NOT run on this head, so it is not fully tested. Mark it ready for review (or add the label full-tests) and they run on exactly this commit."
+            exit 0
+          fi
+          bad="$(printf '%s' "$NEEDS" | jq -r 'to_entries[] | select(.key != "plan" and .value.result != "success") | "\(.key)=\(.value.result)"')"
+          if [ -n "$bad" ]; then
+            echo "::error::long parts that did not succeed on this head: $(echo "$bad" | tr '\n' ' ')"
+            exit 1
+          fi
+          echo "every long part succeeded on this head"
