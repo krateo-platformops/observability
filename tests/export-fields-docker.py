@@ -92,16 +92,16 @@ def logs_req(res=None, audit=False):
                               "scopeLogs": [{"scope": scope("logs"), "schemaUrl": P("scope.schemaUrl"), "logRecords": [rec]}]}]}
 
 
-def traces_req(res=None):
-    span = {"traceId": TID, "spanId": SID, "name": P("span.name"), "kind": 2, "traceState": f"plant={P('span.trace_state')}",
-            "startTimeUnixNano": now(), "endTimeUnixNano": now(),
-            "attributes": [kv("http.method", A("span.attr")), kv("plant.span", P("span.attr"))],
-            "events": [{"timeUnixNano": now(), "name": P("event.name"),
-                        "attributes": [kv("http.method", A("event.attr")), kv("plant.ev", P("event.attr"))]}],
-            "links": [{"traceId": TID, "spanId": SID, "traceState": f"plant={P('link.trace_state')}", "attributes": [kv("plant.link", P("link.attr"))]}],
-            "status": {"message": P("status.message"), "code": 2}}
+def traces_req(res=None, links=True):
+    """Span A has events and no links; span B has links (and, to find it, an allowed attribute of its own)."""
+    base = {"traceId": TID, "spanId": SID, "name": P("span.name"), "kind": 2, "traceState": f"plant={P('span.trace_state')}",
+            "startTimeUnixNano": now(), "endTimeUnixNano": now(), "status": {"message": P("status.message"), "code": 2}}
+    sa = {**base, "attributes": [kv("http.method", A("span.attr")), kv("plant.span", P("span.attr"))],
+          "events": [{"timeUnixNano": now(), "name": P("event.name"), "attributes": [kv("http.method", A("event.attr")), kv("plant.ev", P("event.attr"))]}]}
+    sb = {**base, "spanId": "fedcba9876543210", "attributes": [kv("http.method", A("span.attr.links"))],
+          "links": [{"traceId": TID, "spanId": SID, "traceState": f"plant={P('link.trace_state')}", "attributes": [kv("plant.link", P("link.attr"))]}]}
     return {"resourceSpans": [{"resource": res or resource(), "schemaUrl": P("res.schemaUrl"),
-                               "scopeSpans": [{"scope": scope("traces"), "schemaUrl": P("scope.schemaUrl"), "spans": [span]}]}]}
+                               "scopeSpans": [{"scope": scope("traces"), "schemaUrl": P("scope.schemaUrl"), "spans": [sa] + ([sb] if links else [])}]}]}
 
 
 def metrics_req(res=None):
@@ -114,11 +114,12 @@ def metrics_req(res=None):
     def metric(name, **body):
         return {"name": name, "description": P("metric.description"), "unit": P("metric.unit"), "metadata": [kv("plant.meta", P("metric.metadata"))], **body}
     ms = [
-        metric("krateo.gauge", gauge={"dataPoints": [dp("gauge", asDouble=1.0, exemplars=ex)]}),
-        metric("krateo.sum", sum={"aggregationTemporality": 2, "isMonotonic": True, "dataPoints": [dp("sum", asInt="3", exemplars=ex)]}),
-        metric("krateo.hist", histogram={"aggregationTemporality": 2, "dataPoints": [dp("hist", count="2", sum=3.0, bucketCounts=["1", "1"], explicitBounds=[1.0], exemplars=ex)]}),
+        metric("krateo.gauge", gauge={"dataPoints": [dp("gauge", asDouble=1.0)]}),
+        metric("krateo.sum", sum={"aggregationTemporality": 2, "isMonotonic": True, "dataPoints": [dp("sum", asInt="3")]}),
+        metric("krateo.hist", histogram={"aggregationTemporality": 2, "dataPoints": [dp("hist", count="2", sum=3.0, bucketCounts=["1", "1"], explicitBounds=[1.0])]}),
         metric("krateo.exphist", exponentialHistogram={"aggregationTemporality": 2, "dataPoints": [dp("exphist", count="2", sum=3.0, scale=0, zeroCount="0",
-                                                                                                     positive={"offset": 0, "bucketCounts": ["1", "1"]}, exemplars=ex)]}),
+                                                                                                     positive={"offset": 0, "bucketCounts": ["1", "1"]})]}),
+        metric("krateo.exemplar", gauge={"dataPoints": [dp("exemplar", asDouble=1.0, exemplars=ex)]}),   # a data point that carries an exemplar
         metric("krateo.summary", summary={"dataPoints": [dp("summary", count="2", sum=3.0, quantileValues=[{"quantile": 0.5, "value": 1.0}])]}),
         metric(P("metric.name"), gauge={"dataPoints": [dp("othername", asDouble=1.0)]}),   # a metric whose NAME is not allowed
     ]
@@ -129,7 +130,7 @@ def metrics_req(res=None):
 PLACES_ALL = sorted({"res.attr", "res.schemaUrl", "scope.name", "scope.version", "scope.attr", "scope.schemaUrl", "log.body", "log.attr", "log.severityText",
                      "log.eventName", "span.name", "span.attr", "span.trace_state", "status.message", "event.name", "event.attr", "link.trace_state", "link.attr",
                      "metric.name", "metric.description", "metric.unit", "metric.metadata", "exemplar.attr"}
-                    | {f"dp.attr.{k}" for k in ("gauge", "sum", "hist", "exphist", "summary", "othername")})
+                    | {f"dp.attr.{k}" for k in ("gauge", "sum", "hist", "exphist", "summary", "othername", "exemplar")})
 # what no processor can reach: OTTL has no path for a schema URL (checked at 0.158), so it leaves as sent. Named, not hidden.
 UNREACHABLE = {"res.schemaUrl", "scope.schemaUrl"}
 
@@ -298,10 +299,12 @@ def main():
         check(NAME not in text.replace(P("res.schemaUrl"), "").replace(P("scope.schemaUrl"), ""), "the person's name appears nowhere else in what arrived (not in a key, a name or a value)")
         keys = attr_keys(docs)
         check(keys <= ALLOWED_KEYS and {"event.name", "http.method", "status", "service.name", "k8s.namespace.name"} <= keys, f"only the allowed attribute keys arrive: {sorted(keys)}")
-        check(metric_names(docs) == {"krateo.gauge", "krateo.sum", "krateo.hist", "krateo.exphist", "krateo.summary"}, f"only the allowed metric names arrive: {sorted(metric_names(docs))}")
+        check(metric_names(docs) == {"krateo.gauge", "krateo.sum", "krateo.hist", "krateo.exphist", "krateo.summary"},
+              f"only the allowed metric names arrive, and not the metric whose data point carries an exemplar: {sorted(metric_names(docs))}")
         for v in (A("log.attr"), A("span.attr"), A("dp.attr.gauge"), A("dp.attr.sum"), A("dp.attr.hist"), A("dp.attr.exphist"), A("dp.attr.summary")):
             check(v in text, f"the allowed value {v} arrives")
-        check('"exemplars"' not in text and '"events"' not in text and '"links"' not in text, "no exemplar, event or link arrives")
+        check('"exemplars"' not in text and '"links"' not in text and A("span.attr.links") not in text, "no exemplar and no link arrives: the span with links and the data point with an exemplar do not leave")
+        check(A("span.attr") in text and '"events"' in text and P("event.name") not in text and A("event.attr") not in text, "the span without links leaves; its event is emptied (still there, no name, no attribute)")
         check(text.count(A("log.attr")) == 2, "audit (its own allow list) and logs both deliver their allowed attribute: exactly one record each")
     finally:
         rig.stop()
@@ -310,17 +313,18 @@ def main():
     allow = {"logs": {"resourceAttributes": ["k8s.namespace.name", "service.name", "plant.res"], "attributes": ["event.name", "plant.log"], "body": True, "scope": True, "metadata": True},
              "traces": {"resourceAttributes": ["k8s.namespace.name", "service.name", "plant.res"], "attributes": ["http.method", "plant.span"], "spanName": True, "events": True,
                         "links": True, "statusMessage": True, "scope": True, "metadata": True},
-             "metrics": {"resourceAttributes": ["k8s.namespace.name", "service.name", "plant.res"], "attributes": ["status", "plant.dp"], "names": ["krateo\\..*"], "scope": True, "metadata": True}}
+             "metrics": {"resourceAttributes": ["k8s.namespace.name", "service.name", "plant.res"], "attributes": ["status", "plant.dp"], "names": ["krateo\\..*"], "scope": True, "metadata": True,
+                         "exemplars": True}}
     rig = Rig(root, {**BASE, "fields": allow}, "all")
     try:
         rig.send(logs=logs_req(), traces=traces_req(), metrics=metrics_req())
         text, docs = rig.received()
         got = found(text)
-        want = set(PLACES_ALL) - {"scope.attr", "exemplar.attr", "event.attr", "metric.name", "dp.attr.othername"}
+        want = set(PLACES_ALL) - {"scope.attr", "event.attr", "metric.name", "dp.attr.othername"}
         check(got == want, "what is allowed arrives, and only that" + ("" if got == want else f" (LEAKED: {sorted(got - want)}; MISSING: {sorted(want - got)})"))
         check(A("event.attr") in text and P("event.attr") not in text, "an allowed event keeps the attributes in the list and loses the others")
-        check(P("link.attr") in text, "links: true leaves a link as sent, its attributes too (documented)")
-        check("plant.scope" not in attr_keys(docs) and "plant.ex" not in attr_keys(docs), "scope attributes and exemplars never arrive")
+        check(P("link.attr") in text and P("exemplar.attr") in text, "links: true and exemplars: true leave a link and an exemplar as sent, their attributes too (documented)")
+        check("plant.scope" not in attr_keys(docs), "scope attributes never arrive")
     finally:
         rig.stop()
 
@@ -337,7 +341,7 @@ def main():
                                        {**BASE, "scope": {**BASE["scope"], **inc}, "fields": {k: v for k, v in MIN.items() if k != "audit"}}, {"k8s.namespace.name", "service.name"})):
         rig = Rig(root, vals, "inc")
         try:
-            rig.send(logs=many(logs_req, "resourceLogs"), traces=many(traces_req, "resourceSpans"), metrics=many(metrics_req, "resourceMetrics"))
+            rig.send(logs=many(logs_req, "resourceLogs"), traces=many(lambda r: traces_req(r, links=False), "resourceSpans"), metrics=many(metrics_req, "resourceMetrics"))
             text, docs = rig.received()
             for key, sig in (("resourceLogs", "logs"), ("resourceSpans", "traces"), ("resourceMetrics", "metrics")):
                 sv = services(docs, key)

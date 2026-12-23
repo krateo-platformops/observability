@@ -482,7 +482,7 @@ def main():
     ok6 = v6(scope={"include": [{"attribute": "team", "matches": "a.*"}, {"attribute": "needed"}]},
              fields={"logs": {"resourceAttributes": ["k8s.namespace.name"], "attributes": ["event.name"]},
                      "metrics": {"names": ["krateo\\..*", "up"], "attributes": ["status"]},
-                     "traces": {"attributes": ["http.method"], "events": True},
+                     "traces": {"attributes": ["http.method"], "events": True, "links": True},
                      "audit": {"body": True}})
     r6 = render(root, ok6)
     check(r6.returncode == 0, "CONTROL: include and the four kinds render" + ("" if r6.returncode == 0 else f": {r6.stderr[-300:]}"))
@@ -516,10 +516,12 @@ def main():
     check(conds[0] == 'resource.attributes["krateo.identity.unverified"] != nil', "include: the unverified-sender rule is still first")
     check(procs["filter/scope"]["logs"] == {"log_record": conds} and procs["filter/scope"]["metrics"]["metric"] == conds == procs["filter/scope"]["traces"]["span"],
           "include: the same conditions on logs, metrics and traces")
-    for pl, kindname in (("logs", "logs"), ("logs/audit", "audit"), ("traces", "traces")):
+    for pl, kindname in (("logs", "logs"), ("logs/audit", "audit")):
         check(pipes[pl]["processors"] == ["memory_limiter", "filter/scope", f"transform/fields-{kindname}", "batch"], f"{pl}: scope first, then the fields, then batch")
-    check(pipes["metrics"]["processors"] == ["memory_limiter", "filter/scope", "filter/names-metrics", "transform/fields-metrics", "batch"],
-          "metrics: scope, the name allow list, the fields, then batch")
+    check(pipes["metrics"]["processors"] == ["memory_limiter", "filter/scope", "filter/names-metrics", "filter/fields-exemplars", "transform/fields-metrics", "batch"],
+          "metrics: scope, the name allow list, the exemplar filter, the fields, then batch")
+    check(pipes["traces"]["processors"] == ["memory_limiter", "filter/scope", "transform/fields-traces", "batch"],
+          "traces with links: true: scope, the fields, then batch (no link filter)")
     check(procs["filter/names-metrics"]["metrics"]["metric"] == ['not IsMatch(metric.name, "^(?:(?:krateo\\\\..*)|(?:up))$")'], "metrics: a metric leaves only if its name fully matches a listed pattern")
 
     def stmts(name, key):
@@ -532,18 +534,28 @@ def main():
     au = stmts("transform/fields-audit", "log_statements")
     check('set(log.body, "")' not in au["log"] and au["resource"] == ['delete_matching_keys(resource.attributes, ".*")'], "audit: body: true keeps the text; no resource attribute listed removes them all")
     tr = stmts("transform/fields-traces", "trace_statements")
-    check(tr["span"] == ['keep_keys(span.attributes, ["http.method"])', 'set(span.name, "")', 'set(span.status.message, "")', 'set(span.trace_state, "")', 'set(span.links, nil)'],
-          "traces: events: true keeps the events and removes nothing of them; name, status message, trace state and links go")
+    check(tr["span"] == ['keep_keys(span.attributes, ["http.method"])', 'set(span.name, "")', 'set(span.status.message, "")', 'set(span.trace_state, "")'],
+          "traces: name, status message and trace state go; links: true and events: true add no statement to the span")
     check(tr["spanevent"] == ['keep_keys(spanevent.attributes, ["http.method"])'], "traces: an allowed event keeps only the listed attributes")
+    nolinks = relay(docs_of(render(root, v6(fields={"traces": {"attributes": ["a"]}}))))
+    check(nolinks["service"]["pipelines"]["traces"]["processors"] == ["memory_limiter", "filter/scope", "filter/fields-links", "transform/fields-traces", "batch"]
+          and nolinks["processors"]["filter/fields-links"]["traces"]["span"] == ["Len(span.links) > 0"],
+          "traces: with links not allowed a span that carries links does not leave (a processor cannot remove a link)")
+    nt = {g["context"]: g["statements"] for g in nolinks["processors"]["transform/fields-traces"]["trace_statements"]}
+    check(nt["spanevent"] == ['delete_matching_keys(spanevent.attributes, ".*")', 'set(spanevent.name, "")'],
+          "traces: with events not allowed an event is emptied (name and attributes), not deleted: a processor cannot delete one")
     mt = stmts("transform/fields-metrics", "metric_statements")
-    check(mt["metric"][:2] == ['set(metric.description, "")', 'set(metric.unit, "")'] and mt["datapoint"][0] == 'keep_keys(datapoint.attributes, ["status"])'
-          and mt["datapoint"][1].startswith("set(datapoint.exemplars, nil)"), "metrics: description, unit, exemplars removed; only the listed data point attributes kept")
-    allow = v6(fields={"traces": {"spanName": True, "statusMessage": True, "metadata": True, "links": True, "scope": True},
-                       "metrics": {"names": ["a"], "metadata": True}, "logs": {"body": True, "metadata": True, "scope": True}})
+    check(mt["metric"][:2] == ['set(metric.description, "")', 'set(metric.unit, "")'] and mt["datapoint"] == ['keep_keys(datapoint.attributes, ["status"])'],
+          "metrics: description and unit removed; only the listed data point attributes kept")
+    check(procs["filter/fields-exemplars"]["metrics"]["datapoint"] == ["metric.type != METRIC_DATA_TYPE_SUMMARY and Len(datapoint.exemplars) > 0"],
+          "metrics: a data point that carries an exemplar does not leave unless exemplars: true (a processor cannot remove an exemplar)")
+    allow = v6(fields={"traces": {"spanName": True, "statusMessage": True, "metadata": True, "links": True, "events": True, "scope": True},
+                       "metrics": {"names": ["a"], "metadata": True, "exemplars": True}, "logs": {"body": True, "metadata": True, "scope": True}})
     pa = relay(docs_of(render(root, allow)))["processors"]
     ts = {g["context"]: g["statements"] for g in pa["transform/fields-traces"]["trace_statements"]}
-    check(ts["span"] == ['delete_matching_keys(span.attributes, ".*")', 'set(span.events, nil)'] and ts["scope"] == ['delete_matching_keys(scope.attributes, ".*")'],
-          "traces: every flag true leaves only the removal of attributes and events; scope attributes are always removed")
+    check(ts["span"] == ['delete_matching_keys(span.attributes, ".*")'] and ts["scope"] == ['delete_matching_keys(scope.attributes, ".*")']
+          and "filter/fields-links" not in pa and "filter/fields-exemplars" not in pa,
+          "every flag true leaves only the removal of attributes; scope attributes are always removed; no link or exemplar filter")
     check(not any(g["context"] == "metric" for g in pa["transform/fields-metrics"]["metric_statements"]) and
           {g["context"]: g["statements"] for g in pa["transform/fields-logs"]["log_statements"]}["log"] == ['delete_matching_keys(log.attributes, ".*")'],
           "metrics and logs: metadata/body/scope true remove nothing of those")

@@ -99,12 +99,14 @@ scope:
 #               severity text, event name ... removed unless metadata: true;  severity number, time, trace and span id, flags kept
 #   traces:     attributes ..... kept only the names in attributes (span events keep only these names too, when events is true)
 #               name ........... removed unless spanName: true
-#               events, links .. removed unless events: true / links: true (a link's own attributes then stay as sent)
+#               events ......... emptied (name, attributes) unless events: true; a processor cannot delete one
+#               links .......... a span that carries links does NOT LEAVE unless links: true (a processor cannot remove a link; allowed, a link leaves as sent)
 #               status message . removed unless statusMessage: true;  status code, kind, ids, times kept
 #               trace state .... removed unless metadata: true
 #   metrics:    name ........... a metric leaves only if its name fully matches a pattern in names (REQUIRED, non-empty)
 #               data point attributes ... kept only the names in attributes
-#               description, unit, metadata ... removed unless metadata: true;  exemplars: always removed
+#               description, unit, metadata ... removed unless metadata: true
+#               exemplars ...... a data point that carries one does NOT LEAVE unless exemplars: true (a processor cannot remove one; allowed, it leaves as sent)
 #               values, times, buckets, type, temporality kept
 # Dropped-count fields are numbers and stay.
 #   fields:

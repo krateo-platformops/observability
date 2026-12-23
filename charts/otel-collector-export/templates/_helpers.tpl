@@ -343,7 +343,7 @@ values.yaml, because Helm replaces a list whole: an entry the user writes never 
 {{- end -}}
 {{- $fraw := .Values.fields | default dict -}}
 {{- $listKeys := dict "logs" (list "resourceAttributes" "attributes") "audit" (list "resourceAttributes" "attributes") "traces" (list "resourceAttributes" "attributes") "metrics" (list "resourceAttributes" "attributes" "names") -}}
-{{- $boolKeys := dict "logs" (list "body" "scope" "metadata") "audit" (list "body" "scope" "metadata") "traces" (list "spanName" "events" "links" "statusMessage" "scope" "metadata") "metrics" (list "scope" "metadata") -}}
+{{- $boolKeys := dict "logs" (list "body" "scope" "metadata") "audit" (list "body" "scope" "metadata") "traces" (list "spanName" "events" "links" "statusMessage" "scope" "metadata") "metrics" (list "scope" "metadata" "exemplars") -}}
 {{- $sigOn := dict -}}
 {{- range $dd := $out -}}{{- range $sg := $dd.signals -}}{{- $_ := set $sigOn $sg true -}}{{- end -}}{{- end -}}
 {{- range $k, $v := $fraw -}}
@@ -493,6 +493,15 @@ No secret value is ever in this text, so it is safe in a ConfigMap.
 {{- $_ := set $processors "filter/names-metrics" (dict "error_mode" "propagate" "metrics" (dict "metric" (list (printf "not IsMatch(metric.name, \"^(?:%s)$\")" (join "|" $alts))))) -}}
 {{- $ids = append $ids "filter/names-metrics" -}}
 {{- end -}}
+{{- /* OTTL (0.158) has no way to remove an exemplar or a span link, only to read them: a span with links, or a data point with exemplars, does not leave unless `links` / `exemplars` is true. */ -}}
+{{- if and (eq $kind "traces") (not $f.links) -}}
+{{- $_ := set $processors "filter/fields-links" (dict "error_mode" "propagate" "traces" (dict "span" (list "Len(span.links) > 0"))) -}}
+{{- $ids = append $ids "filter/fields-links" -}}
+{{- end -}}
+{{- if and (eq $kind "metrics") (not $f.exemplars) -}}
+{{- $_ := set $processors "filter/fields-exemplars" (dict "error_mode" "propagate" "metrics" (dict "datapoint" (list "metric.type != METRIC_DATA_TYPE_SUMMARY and Len(datapoint.exemplars) > 0"))) -}}
+{{- $ids = append $ids "filter/fields-exemplars" -}}
+{{- end -}}
 {{- $res := list (include "otel-collector-export.keep" (dict "path" "resource.attributes" "keys" $f.resourceAttributes)) -}}
 {{- $sc := list (include "otel-collector-export.keep" (dict "path" "scope.attributes" "keys" (list))) -}}
 {{- if not $f.scope -}}{{- $sc = concat $sc (list "set(scope.name, \"\")" "set(scope.version, \"\")") -}}{{- end -}}
@@ -509,18 +518,17 @@ No secret value is ever in this text, so it is safe in a ConfigMap.
 {{- if not $f.spanName -}}{{- $t = append $t "set(span.name, \"\")" -}}{{- end -}}
 {{- if not $f.statusMessage -}}{{- $t = append $t "set(span.status.message, \"\")" -}}{{- end -}}
 {{- if not $f.metadata -}}{{- $t = append $t "set(span.trace_state, \"\")" -}}{{- end -}}
-{{- if not $f.events -}}{{- $t = append $t "set(span.events, nil)" -}}{{- end -}}
-{{- if not $f.links -}}{{- $t = append $t "set(span.links, nil)" -}}{{- end -}}
 {{- $groups = append $groups (dict "context" "span" "statements" $t) -}}
-{{- if $f.events -}}
-{{- $groups = append $groups (dict "context" "spanevent" "statements" (list (include "otel-collector-export.keep" (dict "path" "spanevent.attributes" "keys" $f.attributes)))) -}}
-{{- end -}}
+{{- /* An event cannot be deleted by a processor: with events false it is emptied (name and attributes), its time and the count remain. */ -}}
+{{- $ev := list (include "otel-collector-export.keep" (dict "path" "spanevent.attributes" "keys" (ternary $f.attributes (list) $f.events))) -}}
+{{- if not $f.events -}}{{- $ev = append $ev "set(spanevent.name, \"\")" -}}{{- end -}}
+{{- $groups = append $groups (dict "context" "spanevent" "statements" $ev) -}}
 {{- else -}}
 {{- $key = "metric_statements" -}}
 {{- $mm := list -}}
 {{- if not $f.metadata -}}{{- $mm = list "set(metric.description, \"\")" "set(metric.unit, \"\")" (include "otel-collector-export.keep" (dict "path" "metric.metadata" "keys" (list))) -}}{{- end -}}
 {{- if $mm -}}{{- $groups = append $groups (dict "context" "metric" "statements" $mm) -}}{{- end -}}
-{{- $groups = append $groups (dict "context" "datapoint" "statements" (list (include "otel-collector-export.keep" (dict "path" "datapoint.attributes" "keys" $f.attributes)) "set(datapoint.exemplars, nil) where metric.type != METRIC_DATA_TYPE_SUMMARY")) -}}
+{{- $groups = append $groups (dict "context" "datapoint" "statements" (list (include "otel-collector-export.keep" (dict "path" "datapoint.attributes" "keys" $f.attributes)))) -}}
 {{- end -}}
 {{- $_ := set $processors (printf "transform/fields-%s" $kind) (dict "error_mode" "propagate" $key $groups) -}}
 {{- $ids = append $ids (printf "transform/fields-%s" $kind) -}}

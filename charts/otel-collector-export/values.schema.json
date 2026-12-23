@@ -117,7 +117,7 @@
         "logs": {"type": "object", "additionalProperties": false, "properties": {"resourceAttributes": {"type": "array", "items": {"type": "string"}}, "attributes": {"type": "array", "items": {"type": "string"}}, "body": {"type": "boolean"}, "scope": {"type": "boolean"}, "metadata": {"type": "boolean"}}},
         "audit": {"type": "object", "additionalProperties": false, "properties": {"resourceAttributes": {"type": "array", "items": {"type": "string"}}, "attributes": {"type": "array", "items": {"type": "string"}}, "body": {"type": "boolean"}, "scope": {"type": "boolean"}, "metadata": {"type": "boolean"}}},
         "traces": {"type": "object", "additionalProperties": false, "properties": {"resourceAttributes": {"type": "array", "items": {"type": "string"}}, "attributes": {"type": "array", "items": {"type": "string"}}, "spanName": {"type": "boolean"}, "events": {"type": "boolean"}, "links": {"type": "boolean"}, "statusMessage": {"type": "boolean"}, "scope": {"type": "boolean"}, "metadata": {"type": "boolean"}}},
-        "metrics": {"type": "object", "additionalProperties": false, "properties": {"resourceAttributes": {"type": "array", "items": {"type": "string"}}, "attributes": {"type": "array", "items": {"type": "string"}}, "names": {"type": "array", "items": {"type": "string"}}, "scope": {"type": "boolean"}, "metadata": {"type": "boolean"}}}
+        "metrics": {"type": "object", "additionalProperties": false, "properties": {"resourceAttributes": {"type": "array", "items": {"type": "string"}}, "attributes": {"type": "array", "items": {"type": "string"}}, "names": {"type": "array", "items": {"type": "string"}}, "scope": {"type": "boolean"}, "metadata": {"type": "boolean"}, "exemplars": {"type": "boolean"}}}
       }
     },
     "scope": {

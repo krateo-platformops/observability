@@ -149,15 +149,19 @@ What OTLP carries, and what happens to it for a listed kind (`R` removed unless 
 | log severity text, event name | R unless `metadata: true` | - | - |
 | log severity number, times, trace id, span id, flags | K | - | - |
 | span name | - | R unless `spanName: true` | - |
-| span events | - | R unless `events: true`; an allowed event keeps its name, time and the attributes listed in `attributes` | - |
-| span links | - | R unless `links: true`; an allowed link keeps its trace and span id, trace state and attributes **as sent** | - |
+| span events | - | unless `events: true` each event is **emptied** (name and attributes removed; its time and the count remain: a processor cannot delete an event); an allowed event keeps its name and the attributes listed in `attributes` | - |
+| span links | - | a span that carries links **does not leave** unless `links: true` (a processor cannot remove a link); with `links: true` a link leaves **as sent**, trace state and attributes too | - |
 | span status message | - | R unless `statusMessage: true` | - |
 | span status code, kind, ids, times | - | K | - |
 | span trace state | - | R unless `metadata: true` | - |
 | metric name | - | - | a metric leaves only if its name fully matches a pattern in `names` (**required**, non-empty) |
 | metric description, unit, metadata | - | - | R unless `metadata: true` |
-| exemplars | - | - | **R always** (their attributes are free text, their ids point at traces that may not leave) |
+| exemplars | - | - | a data point that carries an exemplar **does not leave** unless `exemplars: true` (a processor cannot remove an exemplar); with `exemplars: true` it leaves **as sent**, its attributes too |
 | values, times, buckets, type, temporality, dropped counts | K | K | K |
+
+**What a processor cannot do at 0.158, and what the chart does instead.** OTTL can read a span's links and a data point's exemplars but cannot remove them (`set(..., nil)` is a
+no-operation by design), cannot delete a span event (only empty it), and has no path for the schema URL of a resource or a scope. So: links and exemplars are
+allowed or the record carrying them does not leave (fail closed, a loss that is visible in the filter's `..._filtered` counters), events are emptied, and the schema URL is kept:
 
 **What no allow list reaches: `schema_url`.** The collector's processors have no path for the schema URL of a resource or a scope (checked in the OTTL
 documentation of 0.158.0), so it leaves as sent. The platform's own senders set none; a sender that puts text there is not contained by this chart. Test
