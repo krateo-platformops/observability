@@ -4,6 +4,13 @@ Every pass ({{ .Values.schedule }}) reads {{ .Values.clickhouse.view }} and post
 to {{ .Values.showback.url }}/v1/usage as ServiceAccount {{ .Values.serviceAccount.name }} (token audience {{ .Values.showback.audience }}).
 showback must list that ServiceAccount as a writer for source "{{ .Values.record.source }}".
 Lines without an owner are not posted; each pass logs how many it saw, per window (msg "unattributable").
+{{- if and .Values.catchUp.enabled (not .Values.observed.enabled) }}
+catchUp.enabled is true but observed.enabled is false: the place where the last complete pass is recorded is the heartbeat, which is only
+sent with observed.enabled, so the writer sends the last {{ .Values.lookbackWindows }} windows and nothing more. A gap older than that is NOT filled.
+{{- end }}
+{{- if and .Values.ledgerCheck.enabled }}
+ledgerCheck.enabled: showback must list ServiceAccount {{ .Values.serviceAccount.name }} under auth.readers with the metric {{ .Values.record.metric }}, or the check logs "ledger check not done" (403).
+{{- end }}
 {{- else }}
 enabled is false: nothing is rendered. Set enabled=true to turn it on (showback.url, org and audience must stay non-empty).
 {{- end }}

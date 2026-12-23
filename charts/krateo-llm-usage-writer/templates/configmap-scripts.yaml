@@ -107,12 +107,70 @@ data:
         --history_file=/dev/null "$@"
     }
 
+    mkdir -p /work || exit 4
     NOW=${LLM_USAGE_NOW:-$(date -u +%s)}
     END=$(( NOW / W * W ))
     START=$(( END - LOOKBACK_WINDOWS * W ))
-    log info "pass start" "$(S window_start "$(iso $START)")" "$(N windows "$LOOKBACK_WINDOWS")" "$(S window_end "$(iso $END)")"
+{{- if and .Values.catchUp.enabled .Values.observed.enabled }}
 
-    mkdir -p /work || exit 4
+    # ---- catch-up: continue from the last window this writer wrote completely, not from a fixed look-back ----
+    # The fixed look-back (the last LOOKBACK_WINDOWS windows) only heals a pass that was missed a few windows ago. A writer that was
+    # down, refused or cut off for longer left a hole in the ledger that nothing ever filled: the credit cap read the missing spend
+    # as zero. The place where the last complete pass is recorded is showback's own feed state: a pass sends its heartbeats with
+    # status ok only when /v1/usage and /v1/observed both answered 2xx, and observed_at is the END of the newest window it sent
+    # (data time), so GET /v1/feeds?tenant=_unknown (the `_unknown` tenant is reported by every pass) says where the ledger is complete.
+    # The pass then starts at the older of that instant and the usual look-back, so late lines still correct the last windows as before.
+    #   - The start is never older than the store keeps its rows (RETENTION_SECONDS, less RETENTION_MARGIN_SECONDS): what the store has
+    #     dropped cannot be sent. When the checkpoint is older than that, the pass logs one error line (the Alert on it stays for a day)
+    #     and starts at the oldest window the store still holds.
+    #   - One pass sends at most CATCHUP_MAX_WINDOWS windows, so a long outage is worked off over several passes (each one moves the
+    #     checkpoint by the windows it sent) and never as one batch that outgrows the pass's deadline. END is then the end of that
+    #     slice, which is also what the heartbeats report.
+    #   - When the checkpoint cannot be read (showback down, no heartbeat yet) the pass uses the fixed look-back, as before, and says so.
+    CATCHUP_NOTE=""
+    CP=0
+    TOKEN=$(cat "$TOKEN_FILE" 2>/dev/null | tr -d ' \r\n\t')
+    : > /work/feeds.json
+    if [ -n "$TOKEN" ]; then
+      wget -S -q -T "$REQUEST_TIMEOUT" -O /work/feeds.json --header "Authorization: Bearer $TOKEN" "$URL/v1/feeds?tenant=_unknown" > /work/hdr 2>&1
+      CPRC=$?
+      CPCODE=$(awk '{ for (i = 1; i < NF; i++) if ($i ~ /^HTTP\/[0-9.]+$/ && $(i+1) ~ /^[0-9][0-9][0-9]$/) c = $(i+1) } END { print c + 0 }' /work/hdr)
+      if [ "$CPCODE" -eq 0 ] && [ $CPRC -eq 0 ]; then CPCODE=200; fi
+    else
+      CPCODE=0
+    fi
+    TOKEN=""
+    if [ "$CPCODE" -ge 200 ] && [ "$CPCODE" -lt 300 ]; then
+      CP=$(TMPDIR=/work clickhouse local --input-format JSONAsString --structure 'line String' -q "
+        SELECT ifNull(max(toUnixTimestamp(parseDateTimeBestEffortOrNull(JSONExtractString(i, 'lastObservedAt')))), 0)
+        FROM (SELECT arrayJoin(JSONExtractArrayRaw(line, 'items')) AS i FROM table)
+        WHERE JSONExtractString(i, 'feed') = 'llm' AND JSONExtractString(i, 'status') = 'ok'" < /work/feeds.json 2> /work/cp.err) || CP=0
+      case $CP in ''|*[!0-9]*) CP=0 ;; esac
+      CP=$(( CP / W * W ))
+      if [ "$CP" -eq 0 ]; then CATCHUP_NOTE="no complete pass recorded yet: fixed look-back"; fi
+    else
+      CATCHUP_NOTE="the last complete window could not be read (http $CPCODE): fixed look-back"
+      log warn "catch-up checkpoint unavailable: the fixed look-back is used" "$(N http_status "$CPCODE")"
+    fi
+    if [ "$CP" -gt 0 ] && [ "$CP" -lt "$START" ]; then
+      FLOOR=$(( NOW - RETENTION_SECONDS + RETENTION_MARGIN_SECONDS ))
+      FLOOR=$(( (FLOOR + W - 1) / W * W ))
+      if [ "$CP" -lt "$FLOOR" ]; then
+        log error "gap beyond the store's retention: the windows between the last complete pass and the oldest row the store still holds can not be sent" \
+          "$(S last_complete_window_end "$(iso $CP)")" "$(S oldest_window_start "$(iso $FLOOR)")" "$(N lost_windows $(( (FLOOR - CP) / W )))"
+        START=$FLOOR
+      else
+        START=$CP
+      fi
+      CATCHUP_NOTE="catching up from the last complete window"
+      if [ $(( END - START )) -gt $(( CATCHUP_MAX_WINDOWS * W )) ]; then
+        END=$(( START + CATCHUP_MAX_WINDOWS * W ))
+        CATCHUP_NOTE="catching up from the last complete window, one slice of $CATCHUP_MAX_WINDOWS windows"
+      fi
+    fi
+{{- end }}
+    log info "pass start" "$(S window_start "$(iso $START)")" "$(N windows $(( (END - START) / W )))" "$(S window_end "$(iso $END)")"{{ if and .Values.catchUp.enabled .Values.observed.enabled }} "$(S catch_up "${CATCHUP_NOTE:-not needed}")"{{ end }}
+
     # The one place a cost is read: priced and usable means a finite number greater than 0. A cost of exactly 0 is
     # UNPRICED (a model outside the gateway's cost catalog prices at 0 with no error), never a free call: it is
     # counted as unpriced and never posted. Anything else that is not usable (text, negative, nan, inf) is counted as
@@ -142,6 +200,66 @@ data:
       CHQ --param_start="$START" --param_end="$END" --param_org="$SHOWBACK_ORG" --param_blueprint="$REC_BLUEPRINT" \
         --param_metric="$REC_METRIC" --param_unit="$REC_UNIT" --param_source="$REC_SOURCE" "$@"
     }
+{{- if .Values.ledgerCheck.enabled }}
+
+    # ---- ledgerCheck.enabled: does the ledger hold what the store holds? ----
+    # After a pass that worked, the sum per owner of the last LEDGER_CHECK_SECONDS of complete windows is read twice: from the store (the
+    # view, with the same rules as the records: usable cost, deduplicated) and from showback (GET /v1/usage/sum, the ledger's own total
+    # for the owner). Owners whose two sums differ by more than LEDGER_TOLERANCE_USD are counted, and the pass logs ONE line "ledger check"
+    # with status ok or mismatch (counts and totals, never an owner's name). The Alert on a mismatch reads the newest such line, so it
+    # clears by itself when a later pass finds the two equal. A check that could not be done (the writer is not a reader in showback
+    # (403), showback unreachable, more owners than LEDGER_MAX_OWNERS) logs "ledger check not done" and leaves the last verdict as it was.
+    # The check never changes the pass's exit code: the ledger is what it is, the check only says so.
+    ledger_check() {
+      VSTART=$(( END - LEDGER_CHECK_SECONDS ))
+      VSRC=$(printf '%s' "$SRC" | sed 's/{start:UInt32}/{vstart:UInt32}/; s/{end:UInt32}/{vend:UInt32}/')
+      CHQ --param_vstart="$VSTART" --param_vend="$END" --format TSVRaw -q "
+        SELECT owner, round(sum(c), 12) FROM ($VSRC) WHERE owner != '' AND $OK GROUP BY owner ORDER BY owner LIMIT $(( LEDGER_MAX_OWNERS + 1 ))" > /work/store-sums.tsv 2> /work/ch.err
+      _rc=$?
+      if [ $_rc -ne 0 ]; then
+        log warn "ledger check not done" "$(S reason "clickhouse query failed")" "$(S error "$(head -c 300 /work/ch.err)")"
+        return 0
+      fi
+      _owners=$(wc -l < /work/store-sums.tsv | tr -d ' ')
+      if [ "$_owners" -gt "$LEDGER_MAX_OWNERS" ]; then
+        log warn "ledger check not done" "$(S reason "more owners than ledgerCheck.maxOwners")" "$(N max_owners "$LEDGER_MAX_OWNERS")"
+        return 0
+      fi
+      _from=$(iso $VSTART); _to=$(iso $END)
+      : > /work/ledger-sums.tsv
+      while IFS="$(printf '\t')" read -r _o _store <&3; do
+        [ -n "$_o" ] || continue
+        _enc=$(TMPDIR=/work clickhouse local --param_o="$_o" -q "SELECT encodeURLComponent({o:String})" 2>/dev/null)
+        TOKEN=$(cat "$TOKEN_FILE" 2>/dev/null | tr -d ' \r\n\t')
+        if [ -z "$TOKEN" ]; then log warn "ledger check not done" "$(S reason "token file missing or empty")"; return 0; fi
+        : > /work/sum.json
+        wget -S -q -T "$REQUEST_TIMEOUT" -O /work/sum.json --header "Authorization: Bearer $TOKEN" \
+          "$URL/v1/usage/sum?tenant=$_enc&metric=$REC_METRIC&source=$REC_SOURCE&from=$_from&to=$_to" > /work/hdr 2>&1
+        _wrc=$?
+        TOKEN=""
+        _code=$(awk '{ for (i = 1; i < NF; i++) if ($i ~ /^HTTP\/[0-9.]+$/ && $(i+1) ~ /^[0-9][0-9][0-9]$/) c = $(i+1) } END { print c + 0 }' /work/hdr)
+        if [ "$_code" -eq 0 ] && [ $_wrc -eq 0 ]; then _code=200; fi
+        case $_code in
+          2??) ;;
+          403) log warn "ledger check not done" "$(S reason "the writer's service account is not a reader of $REC_METRIC in showback (auth.readers)")" "$(N http_status "$_code")"; return 0 ;;
+          *) log warn "ledger check not done" "$(S reason "showback did not answer the sum")" "$(N http_status "$_code")"; return 0 ;;
+        esac
+        _ledger=$(TMPDIR=/work clickhouse local --input-format JSONAsString --structure 'line String' -q "SELECT ifNull(JSONExtractFloat(line, 'quantity'), 0) FROM table" < /work/sum.json 2>/dev/null)
+        printf '%s\t%s\n' "$_store" "${_ledger:-0}" >> /work/ledger-sums.tsv
+      done 3< /work/store-sums.tsv
+      _res=$(awk -F '\t' -v tol="$LEDGER_TOLERANCE_USD" '
+        { d = $1 - $2; if (d < 0) d = -d; st += $1; lg += $2; n++; if (d > tol) { bad++; if (d > mx) mx = d } }
+        END { printf "%d %d %.12f %.12f %.12f", n, bad, st, lg, mx }' /work/ledger-sums.tsv)
+      set -- $_res
+      if [ "$2" -gt 0 ]; then
+        log warn "ledger check" "$(S status mismatch)" "$(N owners_checked "$1")" "$(N owners_differing "$2")" "$(N store_usd "$3")" "$(N ledger_usd "$4")" "$(N largest_difference_usd "$5")" \
+          "$(S window_start "$_from")" "$(S window_end "$_to")"
+      else
+        log info "ledger check" "$(S status ok)" "$(N owners_checked "$1")" "$(N owners_differing 0)" "$(N store_usd "$3")" "$(N ledger_usd "$4")" "$(N largest_difference_usd 0)" \
+          "$(S window_start "$_from")" "$(S window_end "$_to")"
+      fi
+    }
+{{- end }}
 {{- if .Values.observed.enabled }}
 
     # ---- observed.enabled: per-window gateway totals alongside the attributed records, and per-tenant pass heartbeats ----
@@ -379,8 +497,14 @@ data:
       log info "nothing to send" "$(N lines "$LINES")" "$(N unattributable_lines "$UNATTR")" "$(N unpriced_lines "$UNPRICED")" "$(N not_model_call_lines "$NOMODEL")" "$(N unusable_cost_lines "$UNUSABLE")" "$(N duplicate_lines "$DUPS")"
 {{- if .Values.observed.enabled }}
       observed_pass ok
+{{- if .Values.ledgerCheck.enabled }}
+      [ "$OBS_RC" -eq 0 ] && ledger_check
+{{- end }}
       exit "$OBS_RC"
 {{- else }}
+{{- if .Values.ledgerCheck.enabled }}
+      ledger_check
+{{- end }}
       exit 0
 {{- end }}
     fi
@@ -412,8 +536,14 @@ data:
             "$(S window_start "$(iso $START)")" "$(S window_end "$(iso $END)")"
 {{- if .Values.observed.enabled }}
           observed_pass ok
+{{- if .Values.ledgerCheck.enabled }}
+          [ "$OBS_RC" -eq 0 ] && ledger_check
+{{- end }}
           exit "$OBS_RC" ;;
 {{- else }}
+{{- if .Values.ledgerCheck.enabled }}
+          ledger_check
+{{- end }}
           exit 0 ;;
 {{- end }}
         401|403)

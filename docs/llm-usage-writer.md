@@ -213,13 +213,58 @@ Log lines in the pass's existing structured style: `observed rows sent` (rows, w
 token. A failure on the observed side makes the pass exit non-zero like a usage failure (1 retries exhausted, 2 refused
 token, 3 refused rows, 4 ClickHouse).
 
+## Catching up after a gap (`catchUp`) and checking the ledger (`ledgerCheck`)
+
+A pass always re-sends the last `lookbackWindows` windows (so a late line corrects its window). That alone only heals a pass missed a few
+windows ago: a writer that was down, refused or cut off for longer left a hole in the ledger, and the credit cap read the missing spend as
+zero. A longer look-back is not the fix (it re-sends the same days on every pass and still ends somewhere); the writer has to know where it
+last stopped.
+
+**Where it stopped.** With `observed.enabled`, a pass sends its per-tenant heartbeats with status `ok` only when `/v1/usage` and
+`/v1/observed` both answered 2xx, and `observed_at` is the end of the newest window it sent. showback keeps that as the feed's
+`lastObservedAt` (it moves only on an `ok` heartbeat). A pass reads it first: `GET <showback.url>/v1/feeds?tenant=_unknown` (the
+`_unknown` tenant is reported by every pass; the read of one named tenant carries no credential), and starts at the older of that
+instant and the usual look-back.
+
+- **At most `catchUp.maxWindowsPerPass` windows (default 288, a day) per pass.** A longer gap is worked off over several passes; each
+  one reports the end of its slice as its heartbeat, which is where the next one starts. The pass-start log line says `catching up
+  from the last complete window` (and `one slice of N windows` when it was cut).
+- **Never from before the store keeps its rows.** `catchUp.retentionHours` (default 168: `otel_logs` keeps 7 days) less
+  `catchUp.retentionMarginMinutes` (default 60). If the last complete window is older than that, the pass logs one **error** line,
+  `gap beyond the store's retention` (fields `last_complete_window_end`, `oldest_window_start`, `lost_windows`), and starts at the oldest
+  window the store still holds. Those windows can not be recovered. The pass logs the line once (its heartbeat then moves the
+  checkpoint past the gap); the Alert `<release>-gap-lost` reads the lines of the last day, so it stays open for a day.
+- **When the checkpoint can not be read** (showback down, no heartbeat yet) the pass uses the fixed look-back and logs one warning,
+  `catch-up checkpoint unavailable` with the HTTP status; with no heartbeat recorded yet it says `no complete pass recorded yet` in the
+  pass-start line.
+- **Without `observed.enabled` there is no such record** and the writer sends the last `lookbackWindows` windows, exactly as before
+  (helm's notes say so). `catchUp.enabled: false` does the same with observed on.
+
+**Does the ledger hold what the store holds? (`ledgerCheck.enabled`, off by default).** After a pass that worked, the sum per owner of the
+last `ledgerCheck.hours` (default 24) of complete windows is read from the store (the view, same validity and dedupe rules as the
+records) and from showback (`GET /v1/usage/sum?tenant=<owner>&metric=llm_cost_usd&source=<record.source>&from&to`, the ledger's own
+total). The pass logs ONE line, `ledger check`, with `status` `ok` or `mismatch` and the counts and totals (`owners_checked`,
+`owners_differing`, `store_usd`, `ledger_usd`, `largest_difference_usd`, the window), never an owner's name. Two sums closer than
+`ledgerCheck.toleranceUsd` (default 0.000001) are equal. The Alert `<release>-ledger-differs` reads the newest such line of the last
+day, so it opens on a mismatch and closes by itself at the first pass that finds the sums equal.
+
+- showback must list the writer's ServiceAccount under `auth.readers` with the metric `llm_cost_usd`. Without it showback answers 403,
+  and the pass logs `ledger check not done` (reason naming `auth.readers`, never a verdict), so the last verdict stays as it was.
+  The same line is logged when ClickHouse can not be read, when showback does not answer, or when there are more owners than
+  `ledgerCheck.maxOwners` (default 200; each owner is one request).
+- The check compares the owners the store has rows for. An owner that is in the ledger and not in the store (a record from a
+  window older than the store keeps) is not looked at.
+- It never changes the pass's exit code: the ledger is what it is, the check only says so. A mismatch caused by a line that arrived
+  after its window left the look-back stays a mismatch until the window is sent again (a catch-up from before it does that).
+
 ## What is not in the ledger
 
-- **Spend before the writer** is not there: the writer sends the last 30 minutes on every pass and never
-  backfills. `otel_logs` keeps 7 days, so a one-off backfill of that period is possible with `lookbackWindows`
-  raised for one run (up to 288, a day), but nothing older than the table's retention exists to read.
+- **Spend before the writer** is not there: the writer starts at the end of the last window it wrote completely (see
+  [Catching up](#catching-up-after-a-gap-catchup-and-checking-the-ledger-ledgercheck)), and with no such record yet it sends the
+  last 30 minutes. `otel_logs` keeps 7 days; nothing older than the table's retention exists to read, and a gap that grew past
+  it is logged as `gap beyond the store's retention`.
 - Lines without `owner` (above), and lines the gateway did not price (0 or no `cost_usd` with model tokens): logged as `unpriced`, never posted.
-- A line that arrives later than `lookbackWindows` windows after its window is not corrected.
+- A line that arrives later than `lookbackWindows` windows after its window is not corrected, unless a catch-up starts before that window.
 - Anything the collectors dropped before it reached `otel_logs`.
 
 ## Tests

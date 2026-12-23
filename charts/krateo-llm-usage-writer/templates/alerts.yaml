@@ -1,0 +1,48 @@
+{{- /*
+  The two ways the ledger stops being complete. They read the writer's own log lines (a JSON line per event, its fields under Body)
+  and not SeverityNumber. REQUIRES the Alert CRD, which alert-provider-crd owns, so this chart must install after it, or set
+  alerts.enabled=false. Every Alert evaluates every 15 minutes.
+*/ -}}
+{{- if and .Values.enabled .Values.alerts.enabled }}
+{{- /* hasAllTokens first: the day-long reads below use the table's text index (idx_lower_body) before they parse any Body (hack/check-alert-thresholds.py). */ -}}
+{{- $writer := `hasAllTokens(lower(Body), ['krateo', 'llm', 'usage', 'writer']) AND Body LIKE '%"component":"krateo-llm-usage-writer"%'` }}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-llm-usage-writer.fullname" . }}-gap-lost
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-llm-usage-writer.labels" . | nindent 4 }}
+spec:
+  displayName: "LLM usage ledger has a gap the store no longer holds"
+  # The writer was behind by more than the store keeps its rows: the windows in between can not be sent any more, so the ledger (and the credit cap that reads it) is short by what was spent in them.
+  severity: High
+  # A gate on the last day: the pass that finds the gap logs the line once (its heartbeat then moves the checkpoint past the gap), so the Alert holds for a day.
+  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND hasAllTokens(lower(Body), ['gap', 'beyond', 'retention']) AND JSONExtractString(Body, 'msg') LIKE 'gap beyond the store%%' AND Timestamp >= now() - INTERVAL 86400 SECOND) > 0" $writer | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 15m
+  description: "The usage writer was behind for longer than the store keeps the gateway's log rows. The windows in that gap can not be sent: the ledger is short by what was spent in them."
+{{- if .Values.ledgerCheck.enabled }}
+{{- /* A state gate: the newest "ledger check" line of the last day says mismatch. It holds until a later pass finds the sums equal. */ -}}
+{{- $state := printf "(SELECT argMax(JSONExtractString(Body, 'status'), Timestamp) FROM otel_logs WHERE %s AND hasAllTokens(lower(Body), ['ledger', 'check']) AND JSONExtractString(Body, 'msg') = 'ledger check' AND Timestamp >= now() - INTERVAL 86400 SECOND)" $writer }}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-llm-usage-writer.fullname" . }}-ledger-differs
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-llm-usage-writer.labels" . | nindent 4 }}
+spec:
+  displayName: "LLM usage ledger differs from the gateway's log"
+  # For at least one owner the ledger's sum over the last ledgerCheck.hours is not the store's sum.
+  severity: High
+  where: {{ printf "%s = 'mismatch'" $state | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 15m
+  description: "For at least one owner the usage ledger's total differs from what the gateway's log holds. The credit cap reads the ledger: see the writer's 'ledger check' line for the counts."
+{{- end }}
+{{- end }}

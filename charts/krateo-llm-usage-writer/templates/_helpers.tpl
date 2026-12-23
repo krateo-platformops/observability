@@ -110,6 +110,20 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
   value: {{ .Values.record.unit | quote }}
 - name: LOOKBACK_WINDOWS
   value: {{ .Values.lookbackWindows | quote }}
+- name: RETENTION_SECONDS
+  value: {{ mul (int .Values.catchUp.retentionHours) 3600 | quote }}
+- name: RETENTION_MARGIN_SECONDS
+  value: {{ mul (int .Values.catchUp.retentionMarginMinutes) 60 | quote }}
+- name: CATCHUP_MAX_WINDOWS
+  value: {{ .Values.catchUp.maxWindowsPerPass | quote }}
+{{- if .Values.ledgerCheck.enabled }}
+- name: LEDGER_CHECK_SECONDS
+  value: {{ mul (int .Values.ledgerCheck.hours) 3600 | quote }}
+- name: LEDGER_TOLERANCE_USD
+  value: {{ .Values.ledgerCheck.toleranceUsd | quote }}
+- name: LEDGER_MAX_OWNERS
+  value: {{ .Values.ledgerCheck.maxOwners | quote }}
+{{- end }}
 - name: RETRY_ATTEMPTS
   value: {{ .Values.retry.attempts | quote }}
 - name: RETRY_INITIAL_BACKOFF

@@ -97,6 +97,39 @@ tenants:
 schedule: "*/5 * * * *"
 lookbackWindows: 6
 
+# Catch-up: a pass also starts at the end of the last window this writer wrote COMPLETELY, when that is older than the
+# look-back above, so a gap (the job was down, refused or cut off) is filled and not left as zero spend in the ledger.
+# "Wrote completely" is read from showback's feed state: the heartbeat `_unknown` that every pass sends, with status ok only
+# when /v1/usage and /v1/observed both answered 2xx, and observed_at the end of the newest window sent. So this needs
+# observed.enabled: with it false there is no such record and the fixed look-back is all there is (nothing is logged each pass;
+# helm's notes say so).
+catchUp:
+  enabled: true
+  # How many windows one pass sends at most while it catches up (288 = a day). A longer gap is worked off over several passes.
+  maxWindowsPerPass: 288
+  # How long the store keeps the gateway's log rows (krateo-observability's otel_logs keeps 7 days). The catch-up never asks for
+  # older rows: what the store has dropped cannot be sent, and the pass then logs one error line that the lost-gap Alert reads.
+  retentionHours: 168
+  # Rows this close to the end of that retention are not relied on (a pass must read them before they go).
+  retentionMarginMinutes: 60
+
+# Does the ledger hold what the store holds? After a pass that worked, the sum per owner of the last `hours` of complete windows is
+# read from the store and from showback's GET /v1/usage/sum and compared; the pass logs one line "ledger check" with status ok or
+# mismatch (counts and totals only) that the Alert reads. Off by default because showback must first list this ServiceAccount
+# under auth.readers with the metric llm_cost_usd (without it showback answers 403 and the check says "not done" in the log).
+ledgerCheck:
+  enabled: false
+  hours: 24
+  # Two sums closer than this (USD) are equal.
+  toleranceUsd: 0.000001
+  # More owners than this in the range: the check is not done (and says so). Each owner is one request to showback.
+  maxOwners: 200
+
+# Two Alerts (observability.krateo.io Alert, which alert-provider-crd owns): the catch-up lost windows it could not send (always),
+# and the ledger check found a difference (only with ledgerCheck.enabled). Needs that CRD, so install after it or set false.
+alerts:
+  enabled: true
+
 # A retryable failure (5xx, 408, 429, connection error, unreadable token) is tried again with a doubling delay,
 # capped, up to `attempts` tries in all; then the run exits non-zero. 401, 403 and other 4xx never retry.
 retry:

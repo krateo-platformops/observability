@@ -30,6 +30,9 @@ script reads it again for every request. It runs on the ClickHouse client image,
 | `record.*` | `gateway`, blueprint `_gateway`, `llm_cost_usd`, `USD` | blueprint, metric and unit are fixed (the schema refuses any other value: showback's price list matches them exactly and never rates a different one); `source` may differ; target showback >= 0.4.0 |
 | `schedule` | `*/5 * * * *` | |
 | `lookbackWindows` | `6` | complete 5-minute windows re-sent on every pass |
+| `catchUp.*` | enabled `true`, `maxWindowsPerPass` 288, `retentionHours` 168, `retentionMarginMinutes` 60 | a pass also starts at the end of the last window written completely (showback's feed state; needs `observed.enabled`), never from before the store's retention; see [Catching up](../../docs/llm-usage-writer.md#catching-up-after-a-gap-catchup-and-checking-the-ledger-ledgercheck) |
+| `ledgerCheck.*` | enabled `false`, `hours` 24, `toleranceUsd` 0.000001, `maxOwners` 200 | compare the store's sum per owner with showback's ledger; showback must list the writer under `auth.readers` for `llm_cost_usd` |
+| `alerts.enabled` | `true` | the Alerts `-gap-lost` and (with `ledgerCheck.enabled`) `-ledger-differs`; need the Alert CRD of alert-provider-crd |
 | `retry.*`, `requestTimeoutSeconds` | 5 tries, 2 s doubling to 30 s, 20 s | retryable failures only |
 | `observed.enabled` | `false` | per-window gateway totals (`POST /v1/observed`) and a heartbeat per tenant (`POST /v1/heartbeat`) on every pass; renders a ClusterRole and binding (`get`, `list` on `namespaces`) and a second projected token. With it off the render is unchanged. See [Observed totals and heartbeats](#observed-totals-and-heartbeats) |
 | `tenants.namespaceSelector`, `tenants.userLabel` | `krateo.io/tenant=true`, `krateo.io/tenant-user` | used only with `observed.enabled`: the namespaces that are tenants and the label whose value names the tenant |
