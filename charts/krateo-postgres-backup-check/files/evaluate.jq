@@ -1,0 +1,77 @@
+# One line per CloudNativePG Cluster: is its newest good backup recent enough? Pure function of its inputs, run by check.sh as
+#   jq -nc -f evaluate.jq --slurpfile clusters <list> --slurpfile stores <list> --argjson cfg <config> --argjson now <epoch seconds>
+# Output: one flat JSON object per Cluster, in the order of the list, nothing else. A missing or unreadable value is never "ok".
+#
+# Where the newest good backup is read from (what the maker's code writes, checked in plugin-barman-cloud v0.16.0):
+#   source plugin    the ObjectStore the Cluster's barman-cloud plugin names (parameter barmanObjectName, same namespace), key
+#                    status.serverRecoveryWindow[serverName] (parameter serverName, else the Cluster's own name):
+#                    lastSuccessfulBackupTime, lastFailedBackupTime. The Cluster's own status.lastSuccessfulBackup is NOT read for
+#                    these: CloudNativePG documents it as "not set for backup plugins", so it would read as "never" forever.
+#   source in_tree   spec.backup.barmanObjectStore (the built-in way): the Cluster's own status.lastSuccessfulBackup / lastFailedBackup.
+#   source none      neither: not_configured.
+# Results: ok | stale | never | last_failed | archiving_failed | not_configured | unknown | young | excluded.
+# Everything except ok, young and excluded is bad (check.sh counts them).
+
+# RFC 3339 time -> epoch seconds; null stays null; text that does not parse is "bad" (and becomes result unknown, never ok).
+def ts: if . == null or . == "" then null
+        elif type != "string" then "bad"
+        else (sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch "bad") end;
+def known: type == "number";
+def clean: with_entries(select(.value != null));
+
+($cfg.maxAgeHours) as $default
+| (if ($cfg.graceHours // null) == null then $default else $cfg.graceHours end) as $grace
+| ($clusters[0].items // []) as $items
+| ($stores[0].items // []) as $objectstores
+| $items[]
+| . as $cl
+| ($cl.metadata.namespace) as $ns
+| ($cl.metadata.name) as $name
+| (first($cfg.exclude[]? | select(.namespace == $ns and .cluster == $name)) // null) as $excluded
+| (first($cfg.overrides[]? | select(.namespace == $ns and .cluster == $name)) // null) as $override
+| (if $override then $override.maxAgeHours else $default end) as $limit
+| ($cl.metadata.creationTimestamp | ts) as $created
+| (if ($created | known) then $created + $grace * 3600 else null end) as $graceEnd
+| (($graceEnd != null) and ($now < $graceEnd)) as $young
+| ((($cl.spec.plugins // []) | map(select(.name == "barman-cloud.cloudnative-pg.io" and (.enabled != false))) | first) // null) as $plugin
+| ($cl.spec.backup.barmanObjectStore // null) as $intree
+| (if $plugin != null then "plugin" elif $intree != null then "in_tree" else "none" end) as $source
+# the two times and, when the data could not be reached, why
+| (if $source == "plugin" then
+    (($plugin.parameters.barmanObjectName // "") as $on
+     | (($plugin.parameters.serverName // "") | if . == "" then $name else . end) as $server
+     | if $on == "" then {err: "no_object_store_name"}
+       else (first($objectstores[] | select(.metadata.namespace == $ns and .metadata.name == $on)) // null) as $store
+         | if $store == null then {err: "object_store_not_found"}
+           else ($store.status.serverRecoveryWindow[$server] // {}) as $w
+             | {succ: ($w.lastSuccessfulBackupTime | ts), fail: ($w.lastFailedBackupTime | ts)} end end)
+  elif $source == "in_tree" then
+    {succ: ($cl.status.lastSuccessfulBackup | ts), fail: ($cl.status.lastFailedBackup | ts)}
+  else {} end) as $t
+| (($cl.status.conditions // []) | map(select(.type == "ContinuousArchiving")) | first // null) as $arch
+| (if $arch == null then true else $arch.status == "True" end) as $archiving
+| ($t.succ) as $succ | ($t.fail) as $fail
+| (if $excluded != null then {result: "excluded"}
+   elif $source == "none" then (if $young then {result: "young"} else {result: "not_configured"} end)
+   elif $t.err != null then {result: "unknown", detail: $t.err}
+   elif ($succ == "bad" or $fail == "bad") then {result: "unknown", detail: "time_unreadable"}
+   elif $succ == null then (if $young then {result: "young"} else {result: "never"} end)
+   elif ($now - $succ) > ($limit * 3600) then {result: "stale"}
+   elif ($archiving | not) then {result: "archiving_failed"}
+   elif ($fail != null and $fail > $succ) then {result: "last_failed"}
+   else {result: "ok"} end) as $r
+| {
+    event: "krateo.postgres.backup.check",
+    namespace: $ns,
+    cluster: $name,
+    source: $source,
+    result: $r.result,
+    limit_hours: $limit,
+    age_hours: (if ($succ | known) then ((($now - $succ) / 360 | floor) / 10) else null end),
+    last_success: (if ($succ | known) then ($succ | todate) else null end),
+    last_failed: (if ($fail | known) then ($fail | todate) else null end),
+    grace_until: (if $r.result == "young" then ($graceEnd | todate) else null end),
+    detail: $r.detail,
+    reason: (if $excluded != null then $excluded.reason else null end),
+    override_reason: (if $override != null then $override.reason else null end)
+  } | clean

@@ -1,0 +1,181 @@
+suite: krateo-postgres-backup-check render, guards and schema
+templates:
+  - configmap.yaml
+  - cronjob.yaml
+  - rbac.yaml
+  - networkpolicy.yaml
+tests:
+  - it: renders nothing by default
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: configmap.yaml
+      - hasDocuments:
+          count: 0
+        template: cronjob.yaml
+      - hasDocuments:
+          count: 0
+        template: rbac.yaml
+      - hasDocuments:
+          count: 0
+        template: networkpolicy.yaml
+  - it: refuses a network policy with no API server address
+    set:
+      enabled: true
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: apiServerCidrs is required
+  - it: with an API server address renders the CronJob, ConfigMap and policy
+    set:
+      enabled: true
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+    asserts:
+      - hasDocuments:
+          count: 1
+        template: cronjob.yaml
+      - hasDocuments:
+          count: 1
+        template: configmap.yaml
+      - hasDocuments:
+          count: 1
+        template: networkpolicy.yaml
+  - it: runs one upstream image pinned by digest, non-root, read-only root
+    set:
+      enabled: true
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+    template: cronjob.yaml
+    asserts:
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].image
+          pattern: '@sha256:[0-9a-f]{64}$'
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation
+          value: false
+      - equal:
+          path: spec.concurrencyPolicy
+          value: Forbid
+      - equal:
+          path: spec.schedule
+          value: "17 * * * *"
+  - it: carries the limit, the grace period and both lists to the script as one JSON document
+    set:
+      enabled: true
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+      exclude:
+        - {namespace: team-a, cluster: scratch, reason: throwaway}
+      overrides:
+        - {namespace: team-a, cluster: reporting, maxAgeHours: 192, reason: weekly}
+    template: cronjob.yaml
+    asserts:
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[0].value
+          pattern: '"maxAgeHours":26'
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[0].value
+          pattern: '"graceHours":null'
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[0].value
+          pattern: '"reason":"throwaway"'
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[0].value
+          pattern: '"maxAgeHours":192'
+  - it: gives the role get and list on exactly the two kinds, get on the discovery documents, and nothing else, no Secret
+    set:
+      enabled: true
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+    template: rbac.yaml
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [postgresql.cnpg.io]
+              resources: [clusters]
+              verbs: [get, list]
+            - apiGroups: [barmancloud.cnpg.io]
+              resources: [objectstores]
+              verbs: [get, list]
+            - nonResourceURLs: [/apis, /apis/postgresql.cnpg.io/*, /apis/barmancloud.cnpg.io/*]
+              verbs: [get]
+  - it: renders no role or binding when rbac.create is false
+    set:
+      enabled: true
+      rbac.create: false
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+    template: rbac.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: ServiceAccount
+  - it: egress is DNS and the API server only
+    set:
+      enabled: true
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+    template: networkpolicy.yaml
+    asserts:
+      - lengthEqual:
+          path: spec.egress
+          count: 2
+      - equal:
+          path: spec.egress[1].to[0].ipBlock.cidr
+          value: 203.0.113.10/32
+  - it: refuses an exclusion without a reason
+    set:
+      enabled: true
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+      exclude:
+        - {namespace: team-a, cluster: scratch}
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: reason
+  - it: refuses an override without a reason
+    set:
+      enabled: true
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+      overrides:
+        - {namespace: team-a, cluster: reporting, maxAgeHours: 192}
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: reason
+  - it: refuses an override without a limit
+    set:
+      enabled: true
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+      overrides:
+        - {namespace: team-a, cluster: reporting, reason: weekly}
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: maxAgeHours
+  - it: refuses the same Cluster twice in a list
+    set:
+      enabled: true
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+      exclude:
+        - {namespace: team-a, cluster: scratch, reason: one}
+        - {namespace: team-a, cluster: scratch, reason: two}
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: listed twice
+  - it: refuses a limit of zero
+    set:
+      enabled: true
+      maxAgeHours: 0
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: maxAgeHours
