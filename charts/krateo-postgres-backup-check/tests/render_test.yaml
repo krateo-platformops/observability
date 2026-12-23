@@ -166,10 +166,22 @@ tests:
       exclude:
         - {namespace: team-a, cluster: scratch, reason: one}
         - {namespace: team-a, cluster: scratch, reason: two}
-    template: cronjob.yaml
+    # the guard's own message is raised where the render first reaches it, which is the network policy template
+    template: networkpolicy.yaml
     asserts:
       - failedTemplate:
-          errorPattern: listed twice
+          errorPattern: listed twice in exclude
+  - it: refuses the same Cluster twice in the overrides
+    set:
+      enabled: true
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+      overrides:
+        - {namespace: team-a, cluster: db, maxAgeHours: 48, reason: one}
+        - {namespace: team-a, cluster: db, maxAgeHours: 72, reason: two}
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: listed twice in overrides
   - it: refuses a limit of zero
     set:
       enabled: true
