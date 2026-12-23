@@ -78,7 +78,8 @@ probe() {
   case "${rc}" in 124|137|143) fail timeout; return ;; esac
   leaf="$(printf '%s\n' "${out}" | awk '/-----BEGIN CERTIFICATE-----/{p=1} p{print} /-----END CERTIFICATE-----/{exit}')"
   if [ -z "${leaf}" ]; then
-    if printf '%s\n' "${out}" | grep -q '^Verify return code:'; then fail no_certificate; else fail tls_handshake; fi
+    # A handshake that never negotiated a cipher failed; one that did and still sent no certificate is no_certificate.
+    if printf '%s\n' "${out}" | grep -qE 'Cipher is \(NONE\)|Cipher +: 0000'; then fail tls_handshake; else fail no_certificate; fi
     return
   fi
   ends="$(printf '%s\n' "${leaf}" | openssl x509 -noout -enddate 2>/dev/null)" || { fail no_certificate; return; }

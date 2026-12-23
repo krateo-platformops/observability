@@ -22,7 +22,7 @@ tests:
   - it: refuses a network policy with no API server address
     set:
       enabled: true
-    template: cronjob.yaml
+    template: networkpolicy.yaml
     asserts:
       - failedTemplate:
           errorPattern: apiServerCidrs is required
@@ -100,7 +100,7 @@ tests:
       connectTimeoutSeconds: 10
       activeDeadlineSeconds: 900
       networkPolicy.apiServerCidrs: [203.0.113.10/32]
-    template: cronjob.yaml
+    template: networkpolicy.yaml
     asserts:
       - failedTemplate:
           errorPattern: does not fit in activeDeadlineSeconds

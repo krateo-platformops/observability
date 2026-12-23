@@ -22,7 +22,7 @@ addresses: []
 #   activeDeadlineSeconds   the whole run; the render refuses a maxAddresses that cannot fit in it
 connectTimeoutSeconds: 5
 maxAddresses: 100
-activeDeadlineSeconds: 900
+activeDeadlineSeconds: 1800
 
 # Trust: empty uses the image's system roots. For a private CA name a ConfigMap (a CA certificate is not a secret) and its key.
 trust:
