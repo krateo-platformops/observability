@@ -7,6 +7,9 @@
 KUBECTL="${KUBECTL:-kubectl}"
 WORK_DIR="${WORK_DIR:-/work}"
 rm -f "${WORK_DIR}/discover.status"
+# Both files always exist and always parse, so the probe never trips over a missing file: only discover.status says whether
+# what they hold is to be believed.
+for kind in gateways httproutes; do echo '{"items":[]}' >"${WORK_DIR}/${kind}.json"; done
 fail() { echo failed >"${WORK_DIR}/discover.status"; exit 0; }
 
 served="$("${KUBECTL}" api-resources --api-group=gateway.networking.k8s.io -o name)" || fail
