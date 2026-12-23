@@ -124,7 +124,7 @@ conditional and no nested `required` (a custom resource built from it is sparse)
   "livenessMaxStaleSeconds" (int $v.liveness.maxStaleSeconds)
   "userAgentSuffix" ($v.userAgentSuffix | default (printf "KrateoPageMonitor/%s" .Chart.Version))
   "browserLanguage" ($v.browserLanguage | default "")
-  "chromeArgs" (list "--headless=new" "--no-sandbox" "--disable-gpu" "--window-size=1366,900" "--disable-extensions" "--no-first-run")
+  "chromeArgs" (list "--headless=new" "--no-sandbox" "--disable-gpu" "--window-size=1366,900" "--disable-extensions" "--no-first-run" "--disable-component-update" "--safebrowsing-disable-auto-update")
 -}}
 {{- $cfg | toPrettyJson -}}
 {{- end -}}

@@ -188,6 +188,9 @@ container logs or the OTLP export in the log store.
 * **NetworkPolicy** (default on): egress to DNS, to the **portal's port**, to the form origin's port when it differs, and when
   `otlp.endpoint` is set to its port; nothing else, and no ingress. A NetworkPolicy cannot follow a host name, so the rule is
   **by port, to any address**; name the addresses in `networkPolicy.portalCidrs`, `formOriginCidrs` and `otlpCidrs` to narrow it.
+  Without `portalCidrs` the pod can reach any address on the portal's port. The browser is started with `--disable-component-update`
+  and `--safebrowsing-disable-auto-update` (and the driver adds `--disable-background-networking`), so it does not contact the
+  browser maker's update or Safe Browsing servers on its own; set `portalCidrs` so that the policy, not only the switches, holds.
 * The user agent carries `userAgentSuffix` (default `KrateoPageMonitor/<chart version>`) where the browser allows it (best effort), and the account is a
   declared monitoring user: tell the portal's operator.
 

@@ -10,7 +10,10 @@ type: application
 # (the driver is on localhost, started alone: no Grid, no Java) and
 # the script, which runs in a second container of the SAME image on its python3, is this chart's ConfigMap.
 # 0.1.0: first release.
-version: 0.1.0
+# 0.1.1: the browser is started with --disable-component-update and --safebrowsing-disable-auto-update, so it no longer asks Google's
+# component-update and Safe Browsing servers for anything in the background (chromedriver already turns off the other background
+# traffic). The portalCidrs note says that without it the pod may reach any address on the portal's port.
+version: 0.1.1
 keywords:
   - monitoring
   - synthetic
