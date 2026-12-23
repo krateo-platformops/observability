@@ -18,8 +18,6 @@ charts/krateo-slo-rollup/tests/e2e-kind.sh B11 shell variable: the fixture's 11 
 charts/krateo-sse-proxy/values.yaml L4 network layer 4: an L4 (TCP) LoadBalancer
 docs/configuration.md L4 network layer 4: an L4 (TCP) LoadBalancer
 charts/otel-collector-daemonset/values.yaml DEBUG-4 a Go slog level (DEBUG minus 4), how slog prints a custom TRACE level
-hack/preflight-refs.py Z0 part of the regex character class a-zA-Z0-9
-hack/preflight-refs.py Z0-9 part of the regex character class a-zA-Z0-9
 tests/audit-reconcile-join-docker.py T0 Python variable: the fixture's first hour, relative to now
 tests/audit-reconcile-join-docker.py T1 Python variable: the fixture's first hour + 1 hour
 tests/audit-reconcile-join-docker.py T2 Python variable: the fixture's first hour + 2 hours

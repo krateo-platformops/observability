@@ -43,7 +43,7 @@ kind: Pod
 metadata: {name: waits-for-a-secret, namespace: default}
 spec:
   containers:
-  - {name: c, image: registry.k8s.io/pause:3.10, volumeMounts: [{name: cert, mountPath: /cert}]}
+  - {name: c, image: busybox:1.36, command: ["sleep", "3600"], volumeMounts: [{name: cert, mountPath: /cert}]}
   volumes:
   - {name: cert, secret: {secretName: does-not-exist-yet}}
 """
