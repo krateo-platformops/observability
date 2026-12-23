@@ -19,10 +19,12 @@ FILES = os.path.join(CHART, "files")
 
 
 def image(name):
-    m = re.search(r"^\s+(%s:\S+@sha256:[0-9a-f]{64})\s*$" % re.escape(name), open(os.path.join(CHART, "Chart.yaml")).read(), re.M)
+    """The image a chart runs, from values.yaml: the repository and its tag with the digest (Chart.yaml's annotation has no digest)."""
+    m = re.search(r"repository:\s*(%s)\s*\n\s*tag:\s*\"([^\"]*@sha256:[0-9a-f]{64})\"" % re.escape(name),
+                  open(os.path.join(CHART, "values.yaml")).read())
     if not m:
-        sys.exit("FAIL: no pinned %s image in Chart.yaml annotations" % name)
-    return m.group(1)
+        sys.exit("FAIL: no digest-pinned %s image in values.yaml" % name)
+    return "%s:%s" % (m.group(1), m.group(2))
 
 
 def fmt(t):
