@@ -167,6 +167,11 @@ allowed or the record carrying them does not leave (fail closed, a loss that is 
 documentation of 0.158.0), so it leaves as sent. The platform's own senders set none; a sender that puts text there is not contained by this chart. Test
 `tests/export-fields-docker.py` asserts it, by name, so a later collector version that can reach it turns the test red and the row can change.
 
+**An allowed field leaves with its FULL content.** The list says WHICH fields leave, never that their values are harmless: a value of an allowed field (a span name,
+a log body) can carry a name, an address or a path. So before a field is added to the list, look at real or realistic values of it. And what a sender sends by
+OTLP in log form is not in the store for most sources (the node agent stores only audit, gateway and `extraOtlpLogSources`), so the export carries those
+logs only if they are among them: expect container logs (read from files by the node agent), not every OTLP log line.
+
 Both rules fail closed: the transform statements run with `error_mode: propagate`, so a statement that cannot be evaluated refuses the batch instead of
 passing it unchanged. The render refuses an unknown kind or key, a kind that no destination's `signals` lists (the rule would never run), a list that is not a list of
 non-empty strings, a name listed twice, a flag that is not true/false, `fields.metrics` without `names`, and a pattern RE2 cannot parse.
