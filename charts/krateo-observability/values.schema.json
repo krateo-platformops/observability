@@ -573,6 +573,35 @@
               }
             }
           }
+        },
+        "foreignWorkloads": {
+          "type": "array",
+          "description": "Objects of other platforms that run on this cluster, left out of the alerts that carry skipsForeignWorkloads. An entry is {namespace, name}, each a full-match RE2 pattern, both required; an event is left out only when the involved object's namespace and name match the same entry. Default [] changes nothing.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "namespace",
+              "name"
+            ],
+            "properties": {
+              "namespace": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Full-match RE2 pattern over involvedObject.namespace."
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Full-match RE2 pattern over involvedObject.name. Required on purpose: write \".*\" to mean every object in the namespace."
+              },
+              "exceptName": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Optional full-match RE2 pattern over involvedObject.name: an event whose name matches it is not left out, even when namespace and name match. An empty string is refused."
+              }
+            }
+          }
         }
       }
     },
@@ -825,6 +854,18 @@
         "withConvergenceBounds": {
           "type": "boolean",
           "description": "Append, to where, the clause that reads defaultAlerts.definitionConvergenceBounds: a Ready condition in one of those reasons and statuses, older than its bound."
+        },
+        "skipsForeignWorkloads": {
+          "type": "boolean",
+          "description": "The alert leaves out events about the objects defaultAlerts.foreignWorkloads lists. Only for an alert whose where reads the event's involvedObject."
+        },
+        "skipsForeignWorkloadsWhere": {
+          "type": "string",
+          "description": "With skipsForeignWorkloads: an SQL condition on the row. Only an event of a listed object that ALSO satisfies it is left out; the others keep counting."
+        },
+        "skipsForeignWorkloadsNote": {
+          "type": "string",
+          "description": "With skipsForeignWorkloadsWhere: the words that follow 'the ones' in the description, saying which events are left out."
         }
       }
     }
