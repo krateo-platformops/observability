@@ -160,7 +160,11 @@ try:
     V_BAD = lambda s: (lambda: verifier(s))  # noqa: E731
     V_OK = lambda: verifier("ok")  # noqa: E731
     S_OK = lambda: sealer("ok")  # noqa: E731
-    state("chain-not-ok", DAY, [(V_BAD("tampered"), V_OK)], other=[lambda: sealer("head_detached"), V_BAD("checkpoint_key_unpinned")], keep=[S_OK])
+    FULL_AGE = values["verify"]["full"]["maxAgeHours"] * 3600
+    # A clean hourly line must not clear what the daily full pass found: the full pair's KEEP line is a newer fast "ok".
+    state("chain-not-ok", DAY, [(V_BAD("tampered"), V_OK),
+                                (lambda: verifier("tampered", "full"), lambda: verifier("ok", "full"), FULL_AGE)],
+          other=[lambda: sealer("head_detached"), V_BAD("checkpoint_key_unpinned")], keep=[S_OK, V_OK])
     state("checkpoint-invalid", DAY, [(V_BAD("checkpoint_invalid"), V_OK), (lambda: sealer("head_detached"), S_OK)],
           other=[V_BAD("tampered"), S_OK, V_OK], keep=[lambda: export("success", extra=ex_key("days_exported", 1))])
     state("checkpoint-key-unpinned", DAY, [(V_BAD("checkpoint_key_unpinned"), V_OK)], other=[V_BAD("checkpoint_invalid"), S_OK], keep=[S_OK])
@@ -168,7 +172,9 @@ try:
     state("head-stale", DAY, [(V_BAD("stale_head"), V_OK), (V_BAD("anchor_overdue"), V_OK)], other=[V_BAD("signer_unavailable"), S_OK], keep=[S_OK])
     state("store-unreachable", DAY, [(lambda: local_line("krateo-audit-verifier", "store_unreachable"), V_OK), (lambda: local_line("krateo-audit-sealer", "store_unreachable"), S_OK)],
           other=[V_BAD("tampered")], keep=[])
-    absence("verifier-silent", SILENT, V_OK, other=[S_OK, lambda: export("success", extra=ex_key("days_exported", 1))])
+    absence("verifier-silent", SILENT, V_OK, other=[S_OK, lambda: export("success", extra=ex_key("days_exported", 1)), lambda: verifier("ok", "full")])
+    # A clean FULL line keeps it quiet; a fast one, a full one with the chain not ok, and the sealer's do not.
+    absence("verifier-full-pass-stale", FULL_AGE, lambda: verifier("ok", "full"), other=[V_OK, lambda: verifier("tampered", "full"), S_OK])
     FAILED = lambda: export("failed", "store_unreachable")  # noqa: E731
     OKRUN = lambda: export("success", extra=ex_key("days_exported", 0))  # noqa: E731
     state("export-failed", LOOK_FAILED, [(FAILED, OKRUN)], other=[V_BAD("tampered"), OKRUN], keep=[V_OK])
@@ -198,7 +204,9 @@ try:
             check(not fires(name), f"{name}: no line at all, nothing at all in the table: quiet (max()/argMax of nothing)")
             reset()
             check(not fires(name), f"{name}: only another service's row: quiet")
-            for bad_fn, clear_fn in c["pairs"]:
+            for pair in c["pairs"]:
+                bad_fn, clear_fn = pair[0], pair[1]
+                look = pair[2] if len(pair) > 2 else c["look"]   # the full run's state is looked up over verify.full.maxAgeHours, not a day
                 b, ok_line = bad_fn(), clear_fn()
                 reset()   # each pair starts from a clean table: the other pair's leftover lines would keep an Alert with two parts (verifier OR sealer) firing
                 plant(100, b)

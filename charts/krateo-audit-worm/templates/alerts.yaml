@@ -16,6 +16,9 @@
 {{- $verifier := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-verifier'" (include "krateo-audit-worm.name" .) }}
 {{- $sealer := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-sealer'" (include "krateo-audit-worm.name" .) }}
 {{- $vNow := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND)" $status $verifier $lookSeconds }}
+{{- /* The fast and the full run keep a state each: a clean hourly line must not clear what the daily full pass found, so a state Alert reads the newest line of each mode. */ -}}
+{{- $vFast := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') = 'fast' AND Timestamp >= now() - INTERVAL %d SECOND)" $status $verifier $lookSeconds }}
+{{- $vFull := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') = 'full' AND Timestamp >= now() - INTERVAL %d SECOND)" $status $verifier (int (mul .Values.verify.full.maxAgeHours 3600)) }}
 {{- $sNow := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND)" $status $sealer $lookSeconds }}
 ---
 apiVersion: observability.krateo.io/v1alpha1
@@ -29,7 +32,8 @@ spec:
   displayName: "Audit chain failed verification"
   # the audit chain failed its integrity check, so the log may have been tampered with.
   severity: Critical
-  where: {{ printf "%s IN ('tampered', 'unprotected', 'unsealed', 'stale', 'unknown')" $vNow | quote }}
+  # The newest line of the fast run or the newest line of the full run: either one in a bad status holds the Alert until a newer line of the SAME mode says otherwise.
+  where: {{ printf "%s IN ('tampered', 'unprotected', 'unsealed', 'stale', 'unknown') OR %s IN ('tampered', 'unprotected', 'unsealed', 'stale', 'unknown')" $vFast $vFull | quote }}
   threshold: 1
   thresholdType: above
   interval: 15m
@@ -154,9 +158,11 @@ spec:
   # The hourly verifier checks the newest seals and the signed head; the daily FULL pass is what finds a changed old row. With no clean full pass for this long an "ok"
   # on the hourly line means less than it says. An absence Alert: it needs a line of the full run (mode full) whose chain was clean (a status that exits 0).
   severity: High
-  where: {{ printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') = 'full' AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('ok', 'anchor_pending', 'signer_unavailable')" $verifier | quote }}
+  # A gate, not a long interval: HyperDX looks once per interval, so a 48 h interval would report a missing pass up to 48 h late. It counts clean full lines inside the age
+  # (the table's order key narrows it to this chart's lines first) and fires when there are none.
+  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') = 'full' AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('ok', 'anchor_pending', 'signer_unavailable') AND Timestamp >= now() - INTERVAL %d SECOND) > 0" $verifier (int (mul .Values.verify.full.maxAgeHours 3600)) | quote }}
   threshold: 1
   thresholdType: below
-  interval: {{ .Values.verify.full.maxAgeHours }}h
+  interval: 15m
   description: "The full verification of the audit log (which recomputes every seal and every row) has not completed with a clean chain recently: a row changed long ago would not be found by the hourly check."
 {{- end }}
