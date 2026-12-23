@@ -5,8 +5,9 @@ description: >-
   days left, whether the name matches, whether the chain is valid, issuer. Addresses come from the Gateway API (listeners and
   the hostnames of attached HTTPRoutes, in every namespace), so tenants' addresses are covered. A CronJob, off by default.
 type: application
-# No appVersion: this chart ships no first-party image. The logic is a script and a jq program in the chart's own ConfigMap, run on
-# an upstream image that has kubectl, openssl, jq and bash (alpine/k8s), pinned by digest.
+# No appVersion: this chart ships no first-party image. The logic is two scripts and a jq program in the chart's own ConfigMap, run on
+# two upstream images pinned by digest: alpine/k8s (kubectl, to list the Gateways and routes; it has no openssl binary) and
+# nicolaka/netshoot (openssl, jq, bash, to read the certificates; it has no kubectl).
 # 0.1.0: first release.
 version: 0.1.0
 keywords:
@@ -20,3 +21,4 @@ annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
     alpine/k8s:1.38.0@sha256:458c9a0c7d1d2b41405b932f03a55d0564b303d29ef65b6e7fbfdd0c989b47a9
+    nicolaka/netshoot:v0.17@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Runs inside the chart's image (probe-docker.py starts it). Builds a CA, certificates of every kind and TLS servers on
+# Runs inside the probe image (probe-docker.py starts it; discover.sh runs there too, against the same fake kubectl). Builds a CA, certificates of every kind and TLS servers on
 # 127.0.0.1, a fake kubectl that serves hand-written Gateways and routes, runs files/probe.sh against them and asserts the lines.
 # Environment from the wrapper: FILES (the chart's files/ directory), END5, EXPIRED_END, START (openssl dates, YYYYMMDDHHMMSSZ).
 set -uo pipefail
 T=/tmp/t; rm -rf "$T"; mkdir -p "$T/newcerts"; cd "$T"
 FAILS=0
 bad() { echo "FAIL: $*"; FAILS=$((FAILS + 1)); }
-for tool in openssl jq timeout getent nc bash awk sed; do
+for tool in openssl jq timeout getent socat bash awk sed grep; do
   command -v "$tool" >/dev/null || { echo "FAIL: the image has no $tool"; exit 2; }
 done
 
@@ -47,10 +47,10 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout self.key -out self.crt -subj "
 PIDS=()
 serve() { openssl s_server -accept "127.0.0.1:$1" -cert "$2.crt" -key "$2.key" -www -quiet >/dev/null 2>&1 & PIDS+=($!); }
 serve 9101 ok5; serve 9102 wrong; serve 9103 self; serve 9104 expired; serve 9105 wild; serve 9109 static; serve 9110 shared
-nc -ll -p 9107 -e sleep 30 >/dev/null 2>&1 & PIDS+=($!)                 # accepts every connection and says nothing
-nc -ll -p 9108 -e sh -c "printf 'HTTP/1.1 400 Bad Request\r\n\r\n'" >/dev/null 2>&1 & PIDS+=($!)   # answers, but not TLS
+socat TCP-LISTEN:9107,bind=127.0.0.1,fork,reuseaddr SYSTEM:"sleep 30" >/dev/null 2>&1 & PIDS+=($!)   # accepts and says nothing
+socat TCP-LISTEN:9108,bind=127.0.0.1,fork,reuseaddr SYSTEM:"printf 'HTTP/1.1 400 Bad Request\r\n\r\n'" >/dev/null 2>&1 & PIDS+=($!)   # answers, but not TLS
 trap 'kill "${PIDS[@]}" 2>/dev/null' EXIT
-for p in 9101 9102 9103 9104 9105 9107 9109 9110; do
+for p in 9101 9102 9103 9104 9105 9107 9108 9109 9110; do
   for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null && break; sleep 0.2; done
 done
 echo "127.0.0.1 static.example.test" >>/etc/hosts
@@ -106,10 +106,13 @@ esac
 K
 chmod +x kubectl
 
-run() { # <outfile> <env assignments>... ; the exit code is left in $RC
+run() { # <outfile> <env assignments>... ; the probe's exit code is left in $RC, discover.sh's in $DRC
   local out="$1"; shift
-  env KUBECTL="$T/kubectl" FAKE_DIR="$T" CONNECT_TIMEOUT=2 CONNECT_VIA=gateway-status CA_FILE="$T/ca.crt" TARGETS_JQ="$FILES/targets.jq" "$@" \
+  local w; w="$(mktemp -d)"
+  env KUBECTL="$T/kubectl" FAKE_DIR="$T" WORK_DIR="$w" "$@" sh "$FILES/discover.sh" >/dev/null; DRC=$?
+  env WORK_DIR="$w" CONNECT_TIMEOUT=2 CONNECT_VIA=gateway-status CA_FILE="$T/ca.crt" TARGETS_JQ="$FILES/targets.jq" "$@" \
     bash "$FILES/probe.sh" >"$out"; RC=$?
+  [ "$DRC" = 0 ] || bad "discover.sh exited $DRC: it must always exit 0, or the pod never reaches the probe"
 }
 q() { jq -e "$2" "$1" >/dev/null 2>&1; } # <file> <jq filter>
 line() { jq -c "select(.address == \"$2\")" "$1"; }

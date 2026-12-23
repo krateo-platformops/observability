@@ -18,10 +18,10 @@ CHART = os.path.dirname(HERE)
 FILES = os.path.join(CHART, "files")
 
 
-def image():
-    m = re.search(r"^\s+(alpine/k8s:\S+@sha256:[0-9a-f]{64})\s*$", open(os.path.join(CHART, "Chart.yaml")).read(), re.M)
+def image(name):
+    m = re.search(r"^\s+(%s:\S+@sha256:[0-9a-f]{64})\s*$" % re.escape(name), open(os.path.join(CHART, "Chart.yaml")).read(), re.M)
     if not m:
-        sys.exit("FAIL: no pinned image in Chart.yaml annotations")
+        sys.exit("FAIL: no pinned %s image in Chart.yaml annotations" % name)
     return m.group(1)
 
 
@@ -46,6 +46,9 @@ def run_cases(img, files_dir):
 
 
 MUTANTS = [
+    ("discover.sh", "a failed listing fails the init container", 'fail() { echo failed >"${WORK_DIR}/discover.status"; exit 0; }', 'fail() { echo failed >"${WORK_DIR}/discover.status"; exit 1; }'),
+    ("discover.sh", "a missing Gateway API is an error", 'echo \'{"items":[]}\' >"${WORK_DIR}/${kind}.json"', 'fail'),
+    ("probe.sh", "a failed discovery is ignored", '[ "$(cat "${WORK_DIR}/discover.status" 2>/dev/null)" = ok ] || exit 1', ":"),
     ("probe.sh", "chain judged with the clock", " -no_check_time", ""),
     ("probe.sh", "days rounded up", "/ 86400 | floor)", "/ 86400 | ceil)"),
     ("probe.sh", "name match always true", "grep -q 'does match certificate'", "grep -q 'certificate'"),
@@ -61,8 +64,16 @@ MUTANTS = [
 
 
 def main():
-    img = image()
-    print("image", img)
+    img = image("nicolaka/netshoot")
+    kimg = image("alpine/k8s")
+    print("probe image", img, "\ndiscover image", kimg)
+    # The discover container runs the real kubectl in the cluster only; here its image must at least have what discover.sh uses.
+    p = subprocess.run(["docker", "run", "--rm", "--entrypoint", "sh", kimg, "-c",
+                        "kubectl version --client >/dev/null && command -v grep >/dev/null && command -v sh >/dev/null"],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        print("FAIL: the discover image lacks kubectl, sh or grep:", p.stdout + p.stderr)
+        return 1
     code, out = run_cases(img, FILES)
     print(out)
     if code != 0:

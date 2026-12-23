@@ -40,7 +40,7 @@ tests:
       - hasDocuments:
           count: 1
         template: networkpolicy.yaml
-  - it: runs one container on the pinned image, non-root, read-only root
+  - it: runs two upstream images pinned by digest, non-root, read-only root
     set:
       enabled: true
       networkPolicy.apiServerCidrs: [203.0.113.10/32]
@@ -49,6 +49,12 @@ tests:
       - matchRegex:
           path: spec.jobTemplate.spec.template.spec.containers[0].image
           pattern: '@sha256:[0-9a-f]{64}$'
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].image
+          pattern: '@sha256:[0-9a-f]{64}$'
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].securityContext.readOnlyRootFilesystem
+          value: true
       - equal:
           path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
           value: true
@@ -138,7 +144,7 @@ tests:
     template: cronjob.yaml
     asserts:
       - matchRegex:
-          path: spec.jobTemplate.spec.template.spec.containers[0].env[4].value
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[5].value
           pattern: 'www.example.com:8443\napi.example.com:443'
   - it: the schema refuses an unknown key and a bad connectVia
     set:
@@ -156,6 +162,9 @@ tests:
       - matchRegex:
           path: data["probe.sh"]
           pattern: krateo.certificate.probe.run
+      - matchRegex:
+          path: data["discover.sh"]
+          pattern: discover.status
       - matchRegex:
           path: data["targets.jq"]
           pattern: certificateRefs

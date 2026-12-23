@@ -56,9 +56,15 @@ networkPolicy:
     - 100.64.0.0/10
     - 169.254.0.0/16
 
+# Two upstream images, both pinned by digest. discover (kubectl) lists the Gateways and routes in an init container and always
+# succeeds; probe (openssl, jq, bash) reads the certificates and writes the lines. Neither is ours.
 image:
-  repository: alpine/k8s
-  tag: "1.38.0@sha256:458c9a0c7d1d2b41405b932f03a55d0564b303d29ef65b6e7fbfdd0c989b47a9"
+  discover:
+    repository: alpine/k8s
+    tag: "1.38.0@sha256:458c9a0c7d1d2b41405b932f03a55d0564b303d29ef65b6e7fbfdd0c989b47a9"
+  probe:
+    repository: nicolaka/netshoot
+    tag: "v0.17@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a"
   pullPolicy: IfNotPresent
 
 successfulJobsHistoryLimit: 1

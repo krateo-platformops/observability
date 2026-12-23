@@ -56,5 +56,5 @@ An alert on silence is the point of the run line: no run line in a day means the
 
 `helm unittest charts/krateo-certificate-probe`, and `tests/probe-docker.py`, which runs the real script in the chart's image
 against TLS servers it starts (5 days left, wrong name, self-signed, expired, wildcard, shared certificate, refused, silent,
-not TLS, no DNS record, the cap, no Gateway API, a program that cannot list), then against eleven mutants of the script and the
+not TLS, no DNS record, the cap, no Gateway API, a program that cannot list), then against fourteen mutants of the script and the
 jq program, each of which must make a case fail.

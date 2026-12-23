@@ -6,7 +6,7 @@
 #                                 or result=failed with reason: dns | connect | timeout | tls_handshake | no_certificate
 #   krateo.certificate.probe.run  result success|failed, checked, failed, skipped    (exactly one per run, always)
 # "ok" means the probe read a certificate, not that the certificate is good. Unknown fields are left out, never null.
-# The run is "failed" when the program could not do its job (it could not list Gateways or routes, or it broke); an address that
+# The run is "failed" when the program could not do its job (discover.sh could not list Gateways or routes, or it broke); an address that
 # does not answer is a failed probe line and the run is still "success". "skipped" counts the certificates with no concrete name
 # to ask for and the addresses past the cap; a run with skipped > 0 did not look at everything.
 #
@@ -14,7 +14,7 @@
 # header and no body is ever read or followed. The name it asks for comes from the Gateways and routes it is allowed to read.
 #
 # Environment (all set by the chart; the defaults are for running it by hand):
-#   KUBECTL           the kubectl command                             (default kubectl)
+#   WORK_DIR          where discover.sh left gateways.json, httproutes.json and discover.status (default /work)
 #   CONNECT_TIMEOUT   seconds for each of: connect, handshake          (default 5)
 #   MAX_ADDRESSES     certificates probed per run; the rest are skipped (default 100)
 #   CONNECT_VIA       dns: resolve the name; gateway-status: connect to the address in the Gateway's status (default dns)
@@ -23,7 +23,7 @@
 #   TARGETS_JQ        path of targets.jq                              (default next to this script)
 set -uo pipefail
 
-KUBECTL="${KUBECTL:-kubectl}"
+WORK_DIR="${WORK_DIR:-/work}"
 CONNECT_TIMEOUT="${CONNECT_TIMEOUT:-5}"
 MAX_ADDRESSES="${MAX_ADDRESSES:-100}"
 CONNECT_VIA="${CONNECT_VIA:-dns}"
@@ -42,18 +42,6 @@ emit_run() {
 # Whatever happens, the run line is written once: a program that dies silently is the failure this exists to prevent.
 finish() { rc=$?; rm -rf "${work}"; if [ "${run_done}" = 0 ]; then emit_run failed; exit 1; fi; exit "${rc}"; }
 trap finish EXIT
-
-# A listing of one resource kind as JSON. A cluster without the Gateway API has no Gateways, which is an answer, not an error:
-# it is told apart by asking which kinds the API serves, not by reading an error message.
-list_kind() { # <plural> <file>
-  local served
-  served="$("${KUBECTL}" api-resources --api-group=gateway.networking.k8s.io -o name)" || return 1
-  if ! printf '%s\n' "${served}" | grep -qx "$1.gateway.networking.k8s.io"; then
-    echo '{"items":[]}' >"$2"; return 0
-  fi
-  "${KUBECTL}" get "$1.gateway.networking.k8s.io" --all-namespaces -o json >"$2"
-}
-
 
 # One certificate. Arguments: gateway (may be empty), name, port, connect host.
 probe() {
@@ -111,9 +99,9 @@ probe() {
            issuer: $issuer, not_after: ($end | todate), result: "ok"}'
 }
 
-list_kind gateways "${work}/gateways.json" || exit 1
-list_kind httproutes "${work}/routes.json" || exit 1
-jq -r -n --slurpfile g "${work}/gateways.json" --slurpfile r "${work}/routes.json" -f "${TARGETS_JQ}" >"${work}/targets.tsv" || exit 1
+# The init container (discover.sh) listed the Gateways and routes. Anything but "ok" means the program could not do its job.
+[ "$(cat "${WORK_DIR}/discover.status" 2>/dev/null)" = ok ] || exit 1
+jq -r -n --slurpfile g "${WORK_DIR}/gateways.json" --slurpfile r "${WORK_DIR}/httproutes.json" -f "${TARGETS_JQ}" >"${work}/targets.tsv" || exit 1
 if [ -n "${STATIC_ADDRESSES}" ]; then
   printf '%s\n' "${STATIC_ADDRESSES}" | awk -F: 'NF==2{printf "-\t%s\t%s\t-\n", $2, $1}' >>"${work}/targets.tsv"
 fi
