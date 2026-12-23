@@ -24,7 +24,9 @@ CHART="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 : "${KUBECONFIG:?point KUBECONFIG at a disposable kind cluster}"
 NS=audit-e2e; REL=krateo-audit-worm
 NEVER="0 0 31 2 *"   # a schedule that is never due: no run starts unless the test starts it
-CH_IMAGE="clickhouse/clickhouse-server:24.8.14.39-alpine"  # the chart's image.tag
+# The SERVER is the version the platform runs. The CLIENT (what the chart's Jobs run, image.tag, 24.8.14.39-alpine) is a different image: do not mix them up.
+CH_IMAGE="clickhouse/clickhouse-server:26.10.3.7-alpine"
+CH_SERVER_VERSION="26.10.3.7"
 STALE=60
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
 export HELM_CONFIG_HOME="$W/helm/config" HELM_CACHE_HOME="$W/helm/cache" HELM_DATA_HOME="$W/helm/data"
@@ -80,6 +82,9 @@ metadata: {name: clickhouse}
 spec: {selector: {app: clickhouse}, ports: [{port: 9000, targetPort: 9000}]}
 EOF
 k rollout status deploy/clickhouse --timeout=300s >/dev/null && pass "clickhouse up" || { fail "clickhouse"; exit 1; }
+GOT_VERSION="$(CH "SELECT version()" 2>/dev/null | tr -d '\r')"
+expect "$GOT_VERSION" "$CH_SERVER_VERSION" "the server is the version the platform runs (SELECT version())"
+[ "$GOT_VERSION" = "$CH_SERVER_VERSION" ] || exit 1
 CH "CREATE TABLE krateo_audit (Timestamp DateTime64(9), TraceId String, SpanId String, SeverityText LowCardinality(String), ServiceName LowCardinality(String), Body String, ResourceAttributes Map(LowCardinality(String), String), LogAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY Timestamp" \
   && pass "source table krateo_audit" || { fail "source table"; exit 1; }
 

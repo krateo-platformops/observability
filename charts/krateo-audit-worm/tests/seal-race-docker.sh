@@ -8,7 +8,8 @@
 # Each round starts from empty tables, writes seal 1 alone, then starts two sealers at the same moment for seal 2.
 set -uo pipefail
 CHART="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
-IMAGE="${IMAGE:-clickhouse/clickhouse-server:24.8.14.39-alpine}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+IMAGE="${IMAGE:-clickhouse/clickhouse-server:26.10.3.7-alpine}"
 ROUNDS="${ROUNDS:-20}"
 NAME="audit-race-$$"
 W="$(mktemp -d)"
@@ -25,10 +26,13 @@ w = sys.argv[1]
 for name, body in yaml.safe_load(open(f"{w}/cm.yaml"))["data"].items():
     open(f"{w}/scripts/{name}", "w").write(body)
 PY
-docker run -d --name "$NAME" -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 -v "$W/scripts:/scripts:ro" "$IMAGE" >/dev/null
+docker run -d --name "$NAME" -e TZ="${SERVER_TZ:-UTC}" -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 -v "$W/scripts:/scripts:ro" "$IMAGE" >/dev/null
 CH() { docker exec -i "$NAME" clickhouse-client --user e2e --password e2e "$@"; }
 for _ in $(seq 1 60); do CH -q "SELECT 1" >/dev/null 2>&1 && break; sleep 1; done
-echo "server: $(CH -q 'SELECT version()')"
+GOT_VERSION="$(CH -q 'SELECT version()' 2>/dev/null | tr -d '\r')"
+WANT_VERSION="${IMAGE##*:}"; WANT_VERSION="${WANT_VERSION%-alpine}"
+echo "server: $GOT_VERSION"
+if [ "$GOT_VERSION" != "$WANT_VERSION" ]; then echo "FAIL  the server says '$GOT_VERSION', the image says '$WANT_VERSION'"; exit 1; fi
 script() { docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh "/scripts/$1.sh" 2>&1; }
 insert() { CH -q "INSERT INTO krateo_audit SELECT now64(9), lower(hex(rand64())), lower(hex(rand64())), 'INFO', 'audit', concat('row ', toString(number), ' ', toString(rand())), map('a','1'), map('b','2') FROM numbers($1)"; }
 CH -q "CREATE TABLE krateo_audit (Timestamp DateTime64(9), TraceId String, SpanId String, SeverityText LowCardinality(String), ServiceName LowCardinality(String), Body String, ResourceAttributes Map(LowCardinality(String), String), LogAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY Timestamp"
@@ -55,20 +59,62 @@ echo "rounds with two seals of the same number: $dup_rounds of $ROUNDS; verify n
 [ "$bad_status" -eq 0 ] && pass "verify stayed ok after every race" || fail "verify said something other than ok after $bad_status of $ROUNDS races"
 [ "$one_lost" -eq 0 ] && pass "a seal 2 exists after every race" || fail "no seal 2 after $one_lost races"
 
-echo "== two sealers at once over the SAME rows (an empty window): the same hash, a different end of the window =="
-Q="${QUIET_ROUNDS:-10}"; q_bad=0
-for r in $(seq 1 "$Q"); do
+# One quiet round: no rows between the sealers, so two sealers that overlap build the same segment and the same hash. $1 is the seal script to run (the chart's
+# own, or a mutant of it), $2 "race" (both start at once) or "late" (the second starts after the first has ended). Prints the rule's verdict
+# (tests/seal-race-rules.py): the table and the sealers' own lines agree, every seal has exactly one event, the window_end each printed is the table's.
+quiet_round() {
+  local script="$1" mode="$2"
   CH -q "TRUNCATE TABLE IF EXISTS krateo_audit_seal"; CH -q "TRUNCATE TABLE IF EXISTS krateo_audit_worm"; CH -q "TRUNCATE TABLE krateo_audit"
-  script seal >"$W/s1.out"; sleep 1.1
-  script seal >"$W/a.out" & PA=$!
-  script seal >"$W/b.out" & PB=$!
-  wait $PA; RA=$?; wait $PB; RB=$?
-  N=$(CH -q "SELECT count() FROM krateo_audit_seal WHERE seal_seq = 2")
-  H=$(cat "$W/a.out" "$W/b.out" | grep -c '"body":"audit seal written"'); RC=$(cat "$W/a.out" "$W/b.out" | grep -c '"krateo.audit.status":"seal_race"')
-  echo "quiet round $r: seals numbered 2: $N; seal events: $H; seal_race lines: $RC; sealer exits $RA $RB"
-  [ "$N" = "1" ] && [ "$H" = "1" ] && [ "$RC" = "1" ] && [ "$RA$RB" = "00" ] || q_bad=$((q_bad+1))
+  docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh /scripts/seal.sh >"$W/s1.out" 2>&1; sleep 1.1
+  if [ "$mode" = "late" ]; then
+    docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh "$script" >"$W/a.out" 2>&1; sleep 1.1
+    docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh "$script" >"$W/b.out" 2>&1
+  else
+    docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh "$script" >"$W/a.out" 2>&1 & local PA=$!
+    docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh "$script" >"$W/b.out" 2>&1 & local PB=$!
+    wait $PA; wait $PB
+  fi
+  CH -q "SELECT seal_seq, seal_hash, toString(window_end) FROM krateo_audit_seal ORDER BY seal_seq FORMAT TSV" >"$W/seals.tsv"
+  python3 "$HERE/seal-race-rules.py" "$W/seals.tsv" "$W/s1.out" "$W/a.out" "$W/b.out"
+}
+# Load beside the rounds, so that the two starts drift apart the way they do on a busy runner.
+start_load() { docker exec "$NAME" rm -f /tmp/stop-load; for _ in 1 2 3 4; do docker exec -d "$NAME" nice -n 19 sh -c 'while [ ! -f /tmp/stop-load ]; do :; done'; done; }
+stop_load() { docker exec "$NAME" touch /tmp/stop-load >/dev/null 2>&1; sleep 1; }
+
+echo "== two sealers at once over the SAME rows (an empty window): the table and the sealers' own lines must agree =="
+Q="${QUIET_ROUNDS:-30}"; q_bad=0; q_race=0; q_late=0
+start_load
+for r in $(seq 1 "$Q"); do
+  v=$(quiet_round /scripts/seal.sh race)
+  echo "quiet round $r: $v"
+  case "$v" in "ok race") q_race=$((q_race+1));; "ok late") q_late=$((q_late+1));; *) q_bad=$((q_bad+1));; esac
 done
-[ "$q_bad" -eq 0 ] && pass "over the same rows: one seal, ONE seal event, one seal_race, both exit 0, in every round" || fail "over the same rows: $q_bad of $Q rounds without exactly one seal, one seal event and one seal_race"
+stop_load
+echo "quiet rounds: $q_race real races, $q_late where the second started after the first had ended, $q_bad bad"
+[ "$q_bad" -eq 0 ] && pass "over the same rows: every seal has exactly one event, no number twice, the printed window_end is the table's, in every round" || fail "over the same rows: $q_bad of $Q rounds break the rule"
+[ $((q_race * 2)) -ge "$Q" ] && pass "at least half the rounds were real races ($q_race of $Q)" || fail "not enough races: $q_race of $Q rounds had two sealers overlap (the rest started one after the other)"
+
+echo "== the second sealer starts after the first has ended: that is not a race, it is the next seal =="
+l_bad=0
+for r in 1 2 3 4 5; do
+  v=$(quiet_round /scripts/seal.sh late); n=$(CH -q "SELECT count() FROM krateo_audit_seal"); s=$(CH -q "SELECT arrayStringConcat(groupArray(toString(seal_seq)), ',') FROM (SELECT seal_seq FROM krateo_audit_seal ORDER BY seal_seq)")
+  echo "late round $r: $v; seals $s"
+  [ "$v" = "ok late" ] && [ "$s" = "1,2,3" ] || l_bad=$((l_bad+1))
+done
+[ "$l_bad" -eq 0 ] && pass "a later sealer writes seal 3: 3 seals, 3 events, no seal_race" || fail "a later sealer did not simply write the next seal in $l_bad of 5 rounds"
+
+echo "== counter-check: the read-back by hash alone (before it compared the window end) must break the rule =="
+docker exec "$NAME" sh -c "mkdir -p /scripts-mut && sed \"s/ AND window_end = toDateTime64('\\\$WM', 9)//\" /scripts/seal.sh > /scripts-mut/seal.sh && chmod +x /scripts-mut/seal.sh"
+if docker exec "$NAME" sh -c "grep -q \"window_end = toDateTime64\" /scripts-mut/seal.sh"; then fail "the mutant still compares the window end: the counter-check proves nothing"; else pass "the mutant seal.sh compares the hash only"; fi
+m_bad=0; M="${MUTANT_ROUNDS:-30}"
+start_load
+for r in $(seq 1 "$M"); do
+  v=$(quiet_round /scripts-mut/seal.sh race)
+  case "$v" in BAD*) m_bad=$((m_bad+1));; esac
+done
+stop_load
+echo "mutant rounds that broke the rule: $m_bad of $M"
+[ "$m_bad" -gt 0 ] && pass "with the hash alone the rule goes red ($m_bad of $M rounds): the test sees the fault" || fail "the hash-only mutant never broke the rule in $M rounds: the test cannot tell the two apart"
 
 echo "== a seal table made by an earlier release (no deduplication window), and the user the chart gives the sealer =="
 CH -q "DROP TABLE IF EXISTS krateo_audit_seal"; CH -q "TRUNCATE TABLE IF EXISTS krateo_audit_worm"; CH -q "TRUNCATE TABLE krateo_audit"
