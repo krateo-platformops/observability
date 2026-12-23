@@ -51,7 +51,7 @@ MUTANTS = [
     ("probe.sh", "a failed discovery is ignored", '[ "$(cat "${WORK_DIR}/discover.status" 2>/dev/null)" = ok ] || exit 1', ":"),
     ("probe.sh", "chain judged with the clock", " -no_check_time", ""),
     ("probe.sh", "days rounded up", "/ 86400 | floor)", "/ 86400 | ceil)"),
-    ("probe.sh", "name match always true", "grep -q 'does match certificate'", "grep -q 'certificate'"),
+    ("probe.sh", "name match always true", "if printf '%s\\n' \"${leaf}\" | openssl x509 -noout -checkhost \"${name}\" 2>/dev/null | grep -q 'does match certificate'; then", "if true; then"),
     ("probe.sh", "no run line when it breaks", "trap finish EXIT", ":"),
     ("probe.sh", "failures not counted", "failed=$((failed + 1))", ":"),
     ("probe.sh", "no timeout on the handshake", 'timeout "$((CONNECT_TIMEOUT * 2))" openssl', "openssl"),

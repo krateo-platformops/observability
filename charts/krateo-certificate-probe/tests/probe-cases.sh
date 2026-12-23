@@ -87,7 +87,7 @@ RT() { # <ns> <name> <gateway ns> <gateway name> <hostname>
 {
   RT ns2 r1 ns2 gw-wild app.wild.example.test
   RT ns2 r2 ns2 gw-wild '*.wild.example.test'
-  RT ns9 other ns9 gw-elsewhere aaa.wild.example.test
+  RT ns2 other ns2 gw-elsewhere aaa.wild.example.test
 } | jq -sc '{items:.}' >routes.json
 cat >kubectl <<'K'
 #!/bin/sh
@@ -98,6 +98,8 @@ case "$1" in
     printf 'gateways.gateway.networking.k8s.io\nhttproutes.gateway.networking.k8s.io\n' ;;
   get)
     [ -n "${FAKE_BROKEN:-}" ] && { echo 'not json {'; exit 0; }
+    # A listing that fails after printing a complete, valid answer: only the exit status says it did not work.
+    [ -n "${FAKE_GETFAIL:-}" ] && { echo '{"items":[]}'; exit 1; }
     case "$2" in
       gateways.*) cat "$FAKE_DIR/gateways.json" ;;
       httproutes.*) cat "$FAKE_DIR/routes.json" ;;
@@ -178,6 +180,11 @@ expect "api-resources fails: exactly one line, result failed" fail.jsonl \
 run broken.jsonl FAKE_BROKEN=1
 [ "$RC" = 1 ] || bad "unreadable listing: exit $RC, want 1"
 expect "a listing that is not JSON: exactly one line, result failed" broken.jsonl \
+  'length == 1 and .[0].result == "failed"'
+
+run getfail.jsonl FAKE_GETFAIL=1
+[ "$RC" = 1 ] || bad "kubectl get fails: exit $RC, want 1"
+expect "kubectl get exits non-zero after a complete answer: still one failed line, nothing probed" getfail.jsonl \
   'length == 1 and .[0].result == "failed"'
 
 echo
