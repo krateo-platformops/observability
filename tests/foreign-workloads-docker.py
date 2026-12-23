@@ -27,6 +27,8 @@ Run: python3 tests/foreign-workloads-docker.py [repo-root]       (needs Docker a
 Exit 0 = every expectation held, 1 = at least one did not.
 """
 import datetime as dt
+import hashlib
+import re
 import importlib.util
 import json
 import pathlib
@@ -54,6 +56,19 @@ MARKED = {
 SYNCED = "web-app-5d8-x-default-x-a"
 VC_NS = "vcluster-a"
 ENTRY = {"namespace": "vcluster-.+", "name": ".+-x-.+-x-.+"}
+# a host namespace of a customer: the customer's own workloads are left out, the programs we run INSIDE the customer's platform are not
+EXC = {"namespace": "tenant-.+", "name": ".+-x-.+-x-.+", "exceptName": ".+-x-(krateo-system|kyverno|cert-manager)-x-.+"}
+TN = "tenant-a"
+
+
+def safe_concat(*parts):
+    """vcluster v0.37.9 pkg/util/translate/translate.go SafeConcatName, written out: a join over 63 characters is cut to 52, then "-" and 10 hex digits
+    of the SHA-256 of the whole; ".-" becomes "-"."""
+    full = "-".join(parts)
+    if len(full) > 63:
+        digest = hashlib.sha256(full.encode()).hexdigest()
+        return (full[0:52] + "-" + digest[0:10]).replace(".-", "-")
+    return full
 
 
 def helm(root, values, *extra, fail=False):
@@ -107,6 +122,16 @@ def main():
         da.check("defaultAlerts.foreignWorkloads" in d and ENTRY["namespace"] in d and ENTRY["name"] in d and d.startswith(base[n]["description"]),
                  f"{n}: the description names the entries and says rows are left out")
         da.check(len(d) + 2 + len(with_list[n].get("runbook", "")) <= 4096, f"{n}: description and runbook still fit HyperDX's 4096 characters")
+    with_exc = helm(root, {"foreignWorkloads": [EXC]})
+    for n in MARKED:
+        d = with_exc[n]["description"]
+        da.check("except name" in d and EXC["exceptName"] in d and "exceptName" in d, f"{n}: with exceptName, the description names it")
+        da.check("exceptName" not in with_list[n]["description"], f"{n}: without exceptName the description does not mention it")
+        # an entry without exceptName renders the clause it rendered before the field existed (6a990cc); the run script also diffs a whole render against that commit
+        ns_p, nm_p = ENTRY["namespace"], ENTRY["name"]
+        old_clause = (f" AND NOT (JSONExtractString(Body, 'object', 'involvedObject', 'namespace') != '' AND JSONExtractString(Body, 'object', 'involvedObject', 'name') != '' AND "
+                      f"((match(JSONExtractString(Body, 'object', 'involvedObject', 'namespace'), '^(?:{ns_p})$') AND match(JSONExtractString(Body, 'object', 'involvedObject', 'name'), '^(?:{nm_p})$'))))")
+        da.check(with_list[n]["where"] == base[n]["where"] + old_clause, f"{n}: an entry without exceptName renders exactly the 6a990cc clause")
     extra = {"name": "x-extra", "displayName": "x", "where": "ResourceAttributes['telemetry.source'] = 'k8s-events'", "threshold": 1,
              "thresholdType": "above", "interval": "5m", "skipsForeignWorkloads": True}
     ex = helm(root, {"foreignWorkloads": [ENTRY], "extraAlerts": [extra]})
@@ -122,6 +147,12 @@ def main():
         "unknown key": ([{"namespace": "a", "name": "b", "label": "c"}], "label"),
         "twice": ([{"namespace": "a", "name": "b"}, {"namespace": "a", "name": "b"}], "twice"),
         "handlebars": ([{"namespace": "a{{b", "name": "b"}], "{{"),
+        "empty exceptName": ([{"namespace": "a", "name": "b", "exceptName": ""}], "exceptName"),
+        "blank exceptName": ([{"namespace": "a", "name": "b", "exceptName": " "}], "exceptName"),
+        "exceptName not a string": ([{"namespace": "a", "name": "b", "exceptName": 5}], "exceptName"),
+        "exceptName not a pattern": ([{"namespace": "a", "name": "b", "exceptName": "x("}], "x("),
+        "exceptName without name": ([{"namespace": "a", "exceptName": "b"}], "name"),
+        "exceptName twice": ([{"namespace": "a", "name": "b", "exceptName": "c"}, {"namespace": "a", "name": "b", "exceptName": "c"}], "twice"),
     }
     for label, (lst, word) in bad.items():
         p = helm(root, {"foreignWorkloads": lst}, fail=True)
@@ -189,6 +220,37 @@ def main():
             da.check(count(n, [event(now, n, "ns", "a.b")], w) == 0, f"{n} (8): 'a\\.b' leaves out 'a.b'")
             da.check(count(n, [event(now, n, "ns", "axb")], w) >= 1, f"{n} (8): 'a\\.b' keeps 'axb' (the backslash was not lost)")
             da.check(count(n, [event(now, n, "ns", "it's")], w) == 0, f"{n} (8): a quote in a pattern matches the quote")
+        # (9) exceptName: the customer's own workloads are left out, our programs inside the customer's platform are not
+        exc = wh([EXC])
+        long_vc = "customer-platform-alpha-with-a-very-long-name-indeed"
+        shown_both_ours = safe_concat("kc", "x", "krateo-system", "x", long_vc)
+        shown_both_theirs = safe_concat("customer-app", "x", "default", "x", long_vc)
+        hidden = safe_concat("inventory-service-backend-7d9f8c6b5-x7k2p", "x", "default", "x", "customer-platform-alpha")
+        full_name = lambda pat, name: re.fullmatch(pat, name) is not None
+        da.check(len(shown_both_ours) == 63 and len(shown_both_theirs) == 63 and len(hidden) == 63, "the cut names are 63 characters, computed as SafeConcatName does")
+        da.check(full_name(EXC["name"], shown_both_ours) and full_name(EXC["name"], shown_both_theirs) and not full_name(EXC["name"], hidden),
+                 "a cut name that still shows both -x- matches the entry; one that no longer shows them does not")
+        da.check(full_name(EXC["exceptName"], shown_both_ours) and not full_name(EXC["exceptName"], shown_both_theirs),
+                 "the inner namespace of a cut name that shows both -x- is still read (krateo-system yes, default no)")
+        for n in MARKED:
+            w = exc[n]["where"]
+            da.check(count(n, [event(now, n, TN, "web-app-5d8-x-default-x-a")], w) == 0, f"{n} (9): the customer's pod in default is left out")
+            for inner in ("krateo-system", "kyverno", "cert-manager"):
+                da.check(count(n, [event(now, n, TN, f"kc-5d8-x-{inner}-x-a")], w) >= 1, f"{n} (9): the same kind of pod in {inner} inside the customer's platform fires")
+            da.check(count(n, [event(now, n, TN, "krateo-system-x-default-x-a")], w) == 0, f"{n} (9): a pod named after it but in default is left out")
+            for ours in ("a-0", "a-etcd-0", "a-etcd-snapshot-28912345-x7k2p", "a-edge-gateway-7d9f8c6b5-x7k2p"):
+                da.check(count(n, [event(now, n, TN, ours)], w) >= 1, f"{n} (9): {ours} (control plane, etcd, snapshot or edge gateway) fires")
+            da.check(count(n, [event(now, n, TN, shown_both_theirs)], w) == 0, f"{n} (9): a cut name that still shows both -x- and says default is left out")
+            da.check(count(n, [event(now, n, TN, shown_both_ours)], w) >= 1, f"{n} (9): a cut name that still shows both -x- and says krateo-system fires")
+            da.check(count(n, [event(now, n, TN, hidden)], w) >= 1, f"{n} (9): a cut name that no longer shows the inner namespace fires, on purpose")
+            da.check(count(n, [event(now, n, "other", "kc-5d8-x-krateo-system-x-a")], w) >= 1, f"{n} (9): outside the tenant namespaces it fires anyway")
+            da.check(count(n, [event(now, n, TN, None)], w) >= 1, f"{n} (9): no name fires")
+            da.check(count(n, [event(now, n, TN, "web-app-5d8-x-default-x-a")], with_list[n]["where"]) >= 1, f"{n} (9): the first entry shape does not apply to tenant- namespaces")
+        # an exception that belongs to its own entry only
+        two_e = wh([{"namespace": "tenant-a", "name": ".+-x-.+-x-.+", "exceptName": ".+-x-kyverno-x-.+"}, {"namespace": "tenant-b", "name": ".+-x-.+-x-.+"}])
+        for n in MARKED:
+            da.check(count(n, [event(now, n, "tenant-b", "k-x-kyverno-x-b")], two_e[n]["where"]) == 0, f"{n} (9): an exception of entry 1 does not keep entry 2's pod")
+            da.check(count(n, [event(now, n, "tenant-a", "k-x-kyverno-x-a")], two_e[n]["where"]) >= 1, f"{n} (9): entry 1's exception keeps its own pod")
         # one alert's rows never reach another's where: a DELETED row stays out for the alert's own reason
         deleted = json.loads(event(now, "sre-pod-crashloop", "tenant-x", "p")["Body"])
         deleted["type"] = "DELETED"

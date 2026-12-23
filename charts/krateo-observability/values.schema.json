@@ -583,6 +583,11 @@
                 "type": "string",
                 "minLength": 1,
                 "description": "Full-match RE2 pattern over involvedObject.name. Required on purpose: write \".*\" to mean every object in the namespace."
+              },
+              "exceptName": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Optional full-match RE2 pattern over involvedObject.name: an event whose name matches it is not left out, even when namespace and name match. An empty string is refused."
               }
             }
           }

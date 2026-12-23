@@ -52,15 +52,15 @@
 {{- $fwSeen := dict }}
 {{- range $i, $e := .Values.defaultAlerts.foreignWorkloads | default list }}
 {{- if not (kindIs "map" $e) }}{{ fail (printf "defaultAlerts.foreignWorkloads[%d]: an entry is {namespace: <pattern>, name: <pattern>}, got %s" $i (toString $e | quote)) }}{{ end }}
-{{- range $k, $_ := $e }}{{ if not (has $k (list "namespace" "name")) }}{{ fail (printf "defaultAlerts.foreignWorkloads[%d]: unknown key %q (an entry has namespace and name only)" $i $k) }}{{ end }}{{ end }}
-{{- range $f := list "namespace" "name" }}
+{{- range $k, $_ := $e }}{{ if not (has $k (list "namespace" "name" "exceptName")) }}{{ fail (printf "defaultAlerts.foreignWorkloads[%d]: unknown key %q (an entry has namespace, name and, optionally, exceptName)" $i $k) }}{{ end }}{{ end }}
+{{- range $f := (hasKey $e "exceptName" | ternary (list "namespace" "name" "exceptName") (list "namespace" "name")) }}
 {{- $p := index $e $f }}
-{{- if not (and (kindIs "string" $p) (ne (trim $p) "")) }}{{ fail (printf "defaultAlerts.foreignWorkloads[%d].%s is required: a non-empty full-match RE2 pattern (write \".*\" to mean every one), got %s" $i $f (toString $p | quote)) }}{{ end }}
+{{- if not (and (kindIs "string" $p) (ne (trim $p) "")) }}{{ fail (printf "defaultAlerts.foreignWorkloads[%d].%s must be a non-empty full-match RE2 pattern (namespace and name are required; write \".*\" to mean every one), got %s" $i $f (toString $p | quote)) }}{{ end }}
 {{- if contains "{{" $p }}{{ fail (printf "defaultAlerts.foreignWorkloads[%d].%s: %q contains '{{', which HyperDX compiles as Handlebars in the alert's message" $i $f $p) }}{{ end }}
 {{- $_ := mustRegexMatch $p "" }}
 {{- end }}
-{{- $key := printf "%s\x00%s" $e.namespace $e.name }}
-{{- if hasKey $fwSeen $key }}{{ fail (printf "defaultAlerts.foreignWorkloads lists namespace %q with name %q twice" $e.namespace $e.name) }}{{ end }}
+{{- $key := printf "%s\x00%s\x00%s" $e.namespace $e.name ($e.exceptName | default "") }}
+{{- if hasKey $fwSeen $key }}{{ fail (printf "defaultAlerts.foreignWorkloads lists namespace %q with name %q and exceptName %q twice" $e.namespace $e.name ($e.exceptName | default "")) }}{{ end }}
 {{- $_ := set $fwSeen $key true }}
 {{- end }}
 {{- $all := list }}
@@ -114,12 +114,16 @@ spec:
   {{- if and $fwList .skipsForeignWorkloads }}
   {{- $fwTerms := list }}
   {{- $fwText := list }}
+  {{- $fwAnyExcept := false }}
   {{- range $fwList }}
-  {{- $fwTerms = append $fwTerms (printf "(match(JSONExtractString(Body, 'object', 'involvedObject', 'namespace'), '^(?:%s)$') AND match(JSONExtractString(Body, 'object', 'involvedObject', 'name'), '^(?:%s)$'))" (.namespace | replace "\\" "\\\\" | replace "'" "\\'") (.name | replace "\\" "\\\\" | replace "'" "\\'")) }}
-  {{- $fwText = append $fwText (printf "namespace %q with name %q" .namespace .name) }}
+  {{- if .exceptName }}{{ $fwAnyExcept = true }}{{ end }}
+  {{- $fwExcept := "" }}
+  {{- if .exceptName }}{{ $fwExcept = printf " AND NOT match(JSONExtractString(Body, 'object', 'involvedObject', 'name'), '^(?:%s)$')" (.exceptName | replace "\\" "\\\\" | replace "'" "\\'") }}{{ end }}
+  {{- $fwTerms = append $fwTerms (printf "(match(JSONExtractString(Body, 'object', 'involvedObject', 'namespace'), '^(?:%s)$') AND match(JSONExtractString(Body, 'object', 'involvedObject', 'name'), '^(?:%s)$')%s)" (.namespace | replace "\\" "\\\\" | replace "'" "\\'") (.name | replace "\\" "\\\\" | replace "'" "\\'") $fwExcept) }}
+  {{- $fwText = append $fwText (printf "namespace %q with name %q%s" .namespace .name (ternary (printf ", except name %q" (.exceptName | default "")) "" (ne (.exceptName | default "") ""))) }}
   {{- end }}
   {{- $where = printf "%s AND NOT (JSONExtractString(Body, 'object', 'involvedObject', 'namespace') != '' AND JSONExtractString(Body, 'object', 'involvedObject', 'name') != '' AND (%s))" $where (join " OR " $fwTerms) }}
-  {{- $desc = printf "%s Events about an object whose namespace and name both match one of these full-match patterns are left out (defaultAlerts.foreignWorkloads): %s. Those objects belong to a customer platform that raises its own alerts, so silence here says nothing about them." $desc (join "; " $fwText) }}
+  {{- $desc = printf "%s Events about an object whose namespace and name both match one of these full-match patterns%s are left out (defaultAlerts.foreignWorkloads): %s. Those objects belong to a customer platform that raises its own alerts, so silence here says nothing about them." $desc (ternary " (an entry with exceptName keeps the events whose name matches it)" "" $fwAnyExcept) (join "; " $fwText) }}
   {{- end }}
   {{- if .withConvergenceBounds }}
   {{- $terms := list }}

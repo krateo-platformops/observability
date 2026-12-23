@@ -333,10 +333,14 @@ defaultAlerts:
   # shares the host namespace, and anything else of ours there (collectors, gateways, databases) keeps firing. Write ".*" for "every one"; it is
   # never implied. A row with no namespace or no name is never left out. Default [] changes nothing: every where and description is what it was.
   #   foreignWorkloads:
-  #     - namespace: "vcluster-.+"          # the host namespace the customer's vcluster syncs into
+  #     - namespace: "tenant-.+"            # a host namespace where a customer's platform runs
   #       name: ".+-x-.+-x-.+"              # vcluster's name for a synced object: <name>-x-<namespace>-x-<vcluster>
-  # (vcluster 0.37.9 pkg/util/translate/translate.go SafeConcatName: a name over 63 characters is cut to its first 52 characters, then "-" and the first
-  # 10 hex digits of a SHA-256 of the full name. That cut often loses "-x-<vcluster>", so ".+-x-.+-x-.+" does not match it, and such a row stays visible: the safe direction.)
+  #       exceptName: ".+-x-(krateo-system|kyverno|cert-manager)-x-.+"   # optional: programs of ours inside the customer's platform keep firing
+  # exceptName (optional, full-match RE2 like the others): an event whose object name matches it is NOT left out, even when namespace and name match
+  # (RE2 has no negative lookahead, so it is a field of its own). An empty string is refused, never read as "matches nothing".
+  # A synced name over 63 characters is cut by vcluster (v0.37.9 SafeConcatName: its first 52 characters, "-", ten hex digits of a SHA-256). A cut name that
+  # no longer shows both "-x-" does not match the entry above, so its alert stays, ON PURPOSE: nothing can say which namespace it came from. One that
+  # still shows both is judged by the namespace inside it.
   # Which alerts: sre-pod-crashloop, sre-pod-oomkilled, sre-image-pull-failure, sre-pod-evicted, sre-probe-failing, sre-job-failed, sre-kubernetes-warning-burst
   # (docs/alerts.md). The alert's description names the entries when the list is not empty, so silence is not read as health. An extraAlerts entry may carry the marker
   # too; its where must read the event's involvedObject. A metric alert cannot (alert-provider's labels match a value, not a pattern): sre-container-not-ready is not filtered.
