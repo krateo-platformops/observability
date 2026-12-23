@@ -512,6 +512,23 @@ def s_nolock(lab, chk):
     on = lab.trace_stop()
     chk(on["lock_headers"] > 0, f"control: with the lock on the same trace shows the lock headers ({on['lock_headers']})", on)
     chk(on["retention_calls"] == 0, "and the lock rides in the put: no separate retention call for a fresh day", on)
+    # the same without a lock decided, as it will run: the writer's key may only put (no PutObjectRetention at all), the reader's key may not read a
+    # retention. Nothing may ask for one: the export succeeds, no retention call is seen, and the verifier ends `verified` (not `incomplete`).
+    lab.reset_export()
+    bucket2 = lab.bucket(lock=True)
+    wk, ws, _ = lab.user("writer", ["s3:PutObject"], bucket2)
+    rk, rs, _ = lab.user("reader", [a for a in READER if a != "s3:GetObjectRetention"], bucket2)
+    off_lock = {"enabled": False, "retentionDays": 1, "allowShortRetention": True}
+    lab.trace_start()
+    r = run(lab, bucket2, "audit", key=wk, secret=ws, lock=off_lock, **WO)
+    chk(r.result() == "success" and r.attr("lock") == "unlocked", "lock off, a writer that may only PutObject: the export succeeds", (r.line, r.err))
+    v = verify_run(lab, bucket2, "audit", rk, rs, lock=off_lock, **WO)
+    both = lab.trace_stop()
+    chk(both["retention_calls"] == 0 and both["lock_headers"] == 0, "no retention call and no lock header, in the export or in the verifier", both)
+    exp = expect(seals)
+    chk(v.attr("verify.verified") == str(len(exp)) and v.attr("verify.findings") == "0",
+        "and the verifier, whose key may not read a retention, ends every day verified with no finding", (v.line, v.err))
+    chk(not any(vrow(lab, e["day"]).startswith("incomplete|") for e in exp if e["row_count"] > 0), "no day is `incomplete`", vstate(lab))
 
 
 def s_rangeguard(lab, chk):
