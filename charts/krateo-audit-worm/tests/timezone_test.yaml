@@ -1,0 +1,69 @@
+suite: every CronJob carries the time zone, so the control plane's clock never decides when a schedule is
+templates:
+  - templates/cronjob-seal.yaml
+  - templates/cronjob-verify.yaml
+  - templates/cronjob-export.yaml
+  - templates/cronjob-export-verify.yaml
+release:
+  name: audit
+  namespace: obs
+tests:
+  - it: the seal and verify CronJobs read their schedule in Etc/UTC by default
+    asserts:
+      - equal:
+          path: spec.timeZone
+          value: Etc/UTC
+        template: templates/cronjob-seal.yaml
+      - equal:
+          path: spec.timeZone
+          value: Etc/UTC
+        template: templates/cronjob-verify.yaml
+
+  - it: the export and its verifier read theirs in Etc/UTC by default (an export day is a UTC day)
+    values:
+      - ../ci/enabled-values.yaml
+    set:
+      export.verify.enabled: true
+      export.verify.credentials.existingSecret.name: audit-export-reader-keys
+    asserts:
+      - equal:
+          path: spec.timeZone
+          value: Etc/UTC
+        template: templates/cronjob-export.yaml
+      - equal:
+          path: spec.timeZone
+          value: Etc/UTC
+        template: templates/cronjob-export-verify.yaml
+
+  - it: one value sets the zone of all four
+    values:
+      - ../ci/enabled-values.yaml
+    set:
+      timeZone: Europe/Rome
+      export.verify.enabled: true
+      export.verify.credentials.existingSecret.name: audit-export-reader-keys
+    asserts:
+      - equal:
+          path: spec.timeZone
+          value: Europe/Rome
+        template: templates/cronjob-seal.yaml
+      - equal:
+          path: spec.timeZone
+          value: Europe/Rome
+        template: templates/cronjob-verify.yaml
+      - equal:
+          path: spec.timeZone
+          value: Europe/Rome
+        template: templates/cronjob-export.yaml
+      - equal:
+          path: spec.timeZone
+          value: Europe/Rome
+        template: templates/cronjob-export-verify.yaml
+
+  - it: an empty time zone is refused by the schema, never left out
+    set:
+      timeZone: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: timeZone
+        template: templates/cronjob-seal.yaml

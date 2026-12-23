@@ -65,10 +65,11 @@ type: application
 # ServiceAccount, the export-unsigned Alert. audit-verify-day.sh gains --manifest-pubkey, --head-pubkey, --chain-origin, --installation and the problem class `signature`.
 # Every container of every Job runs with seccompProfile RuntimeDefault and runAsGroup 65534 (podSecurityContext / containerSecurityContext defaults): a values default change, no template change.
 # 0.2.1: two sealers at once could write two seals with one number, and the chain could never recompute again (found when a seal Job made by hand ran beside the CronJob's own run). The seal table now
-# carries non_replicated_deduplication_window and every seal is inserted with the token seal-<number>, so the server drops the second insert; the sealer reads the number back and a seal that is another's is a
-# seal_race (WARN, nothing written, signed or anchored by that run). A seal table made by 0.2.0 gets the setting from the first run, which needs the right ALTER MODIFY SETTING on the seal table
-# (krateo-observability: audit_sealer) live FIRST; without it the run refuses to seal (seal_unsafe, ERROR) and writes nothing. New statuses: seal_race, seal_unsafe, seal_not_unique. README: "Two sealers at once"
-# (what to do about a chain that broke this way). No new value.
+# carries non_replicated_deduplication_window and every seal is inserted with the token seal-<number>-<previous seal's hash>, so the server drops the second insert; the sealer reads the number back and a
+# seal that is another's is a seal_race (WARN, nothing written, signed or anchored by that run). A seal table made by 0.2.0 gets the setting from the first run, which needs the right ALTER MODIFY SETTING
+# on the seal table (krateo-observability 0.1.116: audit_sealer); without it the run seals as before and says seal_unguarded (WARN) once, so this release can roll before the grant. A number that is
+# twice in the table after the insert is seal_not_unique (ERROR, exit 1), one that is not there is seal_not_written (ERROR, exit 1). README: "Two sealers at once" (what to do about a chain that broke this way).
+# New value: timeZone (default Etc/UTC), set as spec.timeZone on all four CronJobs, so the control plane's clock never decides when a schedule is.
 version: 0.2.1
 keywords:
   - audit
