@@ -18,6 +18,7 @@ FAILS=0
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
 
+python3 "$HERE/seal-race-rules.py" --self-test && pass "the rule itself: allowed and forbidden cases" || fail "the rule itself is wrong"
 mkdir -p "$W/scripts"
 helm template t "$CHART" --set seal.lagSeconds=0 --show-only templates/configmap-scripts.yaml > "$W/cm.yaml"
 python3 - "$W" <<'PY'
