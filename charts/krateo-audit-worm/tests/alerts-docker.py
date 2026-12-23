@@ -304,9 +304,9 @@ try:
     WEEK = 7 * 86400
 
     def hl(n, mode="fast", status="ok", service="krateo-audit-verifier"):
-        return job_line(service, status, extra=f",'krateo.audit.verify.mode','{mode}','krateo.audit.head_seal_seq','{n}'")
+        return job_line(service, status, extra=f",'krateo.audit.verify.mode','{mode}','krateo.audit.checked_seals','3','krateo.audit.head_seal_seq','{n}'")
 
-    nohead = lambda: job_line("krateo-audit-verifier", "ok", extra=",'krateo.audit.verify.mode','fast','krateo.audit.verify.initializing','1'")  # noqa: E731
+    nohead = lambda: job_line("krateo-audit-verifier", "ok", extra=",'krateo.audit.verify.mode','fast','krateo.audit.checked_seals','0','krateo.audit.verify.initializing','1'")  # noqa: E731
     reset(heartbeat=False)
     check(not fires("chain-shorter"), "chain-shorter: an empty table: quiet")
     reset()
@@ -352,6 +352,14 @@ try:
     reset()
     plant(3600, hl(50)); plant(100, local_line("krateo-audit-verifier", "unreadable"))
     check(not fires("chain-shorter"), "...also the one written without the database: quiet")
+    reset()
+    plant(3600, hl(50)); plant(100, local_line("krateo-audit-verifier", "store_unreachable"))
+    check(not fires("chain-shorter"), "the database away at minute 7 (store_unreachable, no verdict): quiet")
+    plant(50, nohead())
+    check(fires("chain-shorter"), "...and a 'not initialized yet' line after it: fires")
+    reset()
+    plant(300, local_line("krateo-audit-verifier", "store_unreachable")); plant(100, local_line("krateo-audit-verifier", "store_unreachable"))
+    check(not fires("chain-shorter"), "only store_unreachable lines: quiet")
     reset()
     plant(3600, hl(50)); plant(100, hl("abc"))
     check(fires("chain-shorter"), "a head that is not a number counts as 0 and never raises an error: fires")

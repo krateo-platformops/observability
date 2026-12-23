@@ -215,10 +215,11 @@ spec:
   # The newest verifier line reports a chain head (krateo.audit.head_seal_seq) lower than the highest one of the last seven days. Dropping the log, its mirroring view and the seal table
   # together leaves new, EMPTY tables: that looks like a new installation to both jobs and the verifier says ok, so the length is the only trace. A line without the number counts as 0
   # (the "not initialized yet" line too); a number that is not a number counts as 0 and never raises an error. A real new installation has no higher number before it, so it stays quiet.
-  # A restore to an earlier point fires it, rightly: acknowledge it (README, "When the chain is shorter than before"); it clears by itself after seven days. Lines the verifier could
-  # not write a head for (status unreadable) are left out: a failed read is not a shorter chain.
+  # A restore to an earlier point fires it, rightly: acknowledge it (README, "When the chain is shorter than before"); it clears by itself after seven days. Only lines where the verifier
+  # reached a verdict count (they carry krateo.audit.checked_seals: the normal line, "not initialized yet" and "initializing"): store_unreachable and unreadable have no head and are not a shorter
+  # chain, and a future status without a verdict is left out by itself.
   severity: Critical
-  where: {{ printf "(SELECT argMax(toUInt64OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.head_seal_seq')), Timestamp) FROM otel_logs WHERE %s AND %s != 'unreadable' AND Timestamp >= now() - INTERVAL 604800 SECOND) < (SELECT max(toUInt64OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.head_seal_seq'))) FROM otel_logs WHERE %s AND %s != 'unreadable' AND Timestamp >= now() - INTERVAL 604800 SECOND)" $verifier $status $verifier $status | quote }}
+  where: {{ printf "(SELECT argMax(toUInt64OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.head_seal_seq')), Timestamp) FROM otel_logs WHERE %s AND JSONHas(Body, 'attributes', 'krateo.audit.checked_seals') AND Timestamp >= now() - INTERVAL 604800 SECOND) < (SELECT max(toUInt64OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.head_seal_seq'))) FROM otel_logs WHERE %s AND JSONHas(Body, 'attributes', 'krateo.audit.checked_seals') AND Timestamp >= now() - INTERVAL 604800 SECOND)" $verifier $verifier | quote }}
   threshold: 1
   thresholdType: above
   interval: 15m
