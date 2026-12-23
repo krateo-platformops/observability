@@ -122,8 +122,15 @@ spec:
   {{- $fwTerms = append $fwTerms (printf "(match(JSONExtractString(Body, 'object', 'involvedObject', 'namespace'), '^(?:%s)$') AND match(JSONExtractString(Body, 'object', 'involvedObject', 'name'), '^(?:%s)$')%s)" (.namespace | replace "\\" "\\\\" | replace "'" "\\'") (.name | replace "\\" "\\\\" | replace "'" "\\'") $fwExcept) }}
   {{- $fwText = append $fwText (printf "namespace %q with name %q%s" .namespace .name (ternary (printf ", except name %q" (.exceptName | default "")) "" (ne (.exceptName | default "") ""))) }}
   {{- end }}
-  {{- $where = printf "%s AND NOT (JSONExtractString(Body, 'object', 'involvedObject', 'namespace') != '' AND JSONExtractString(Body, 'object', 'involvedObject', 'name') != '' AND (%s))" $where (join " OR " $fwTerms) }}
+  {{- /* skipsForeignWorkloadsWhere (optional, an SQL condition on the row) and skipsForeignWorkloadsNote (the words for the description, "that ...") narrow what is left out: only a row of a matching object that ALSO satisfies the condition. Without them the clause is the one above, byte for byte. */}}
+  {{- $fwCond := "" }}
+  {{- if .skipsForeignWorkloadsWhere }}{{ $fwCond = printf " AND (%s)" .skipsForeignWorkloadsWhere }}{{ end }}
+  {{- $where = printf "%s AND NOT (JSONExtractString(Body, 'object', 'involvedObject', 'namespace') != '' AND JSONExtractString(Body, 'object', 'involvedObject', 'name') != '' AND (%s)%s)" $where (join " OR " $fwTerms) $fwCond }}
+  {{- if .skipsForeignWorkloadsWhere }}
+  {{- $desc = printf "%s Of the events about an object whose namespace and name both match one of these full-match patterns%s, the ones %s are left out (defaultAlerts.foreignWorkloads): %s. Those objects belong to a customer platform that raises its own alerts, so silence here says nothing about them." $desc (ternary " (an entry with exceptName keeps the events whose name matches it)" "" $fwAnyExcept) (.skipsForeignWorkloadsNote | default "that match the alert's own condition") (join "; " $fwText) }}
+  {{- else }}
   {{- $desc = printf "%s Events about an object whose namespace and name both match one of these full-match patterns%s are left out (defaultAlerts.foreignWorkloads): %s. Those objects belong to a customer platform that raises its own alerts, so silence here says nothing about them." $desc (ternary " (an entry with exceptName keeps the events whose name matches it)" "" $fwAnyExcept) (join "; " $fwText) }}
+  {{- end }}
   {{- end }}
   {{- if .withConvergenceBounds }}
   {{- $terms := list }}

@@ -349,7 +349,8 @@ defaultAlerts:
   # A synced name over 63 characters is cut by vcluster (v0.37.9 SafeConcatName: its first 52 characters, "-", ten hex digits of a SHA-256). A cut name that
   # no longer shows both "-x-" does not match the entry above, so its alert stays, ON PURPOSE: nothing can say which namespace it came from. One that
   # still shows both is judged by the namespace inside it.
-  # Which alerts: sre-pod-crashloop, sre-pod-oomkilled, sre-image-pull-failure, sre-pod-evicted, sre-probe-failing, sre-job-failed, sre-kubernetes-warning-burst
+  # Which alerts: sre-pod-crashloop, sre-pod-oomkilled, sre-image-pull-failure, sre-pod-evicted, sre-probe-failing, sre-job-failed, sre-kubernetes-warning-burst, and (only the rows that say a Secret or ConfigMap volume
+  # does not exist) sre-volume-attach-failure
   # (docs/alerts.md). The alert's description names the entries when the list is not empty, so silence is not read as health. An extraAlerts entry may carry the marker
   # too; its where must read the event's involvedObject. A metric alert cannot (alert-provider's labels match a value, not a pattern): sre-container-not-ready is not filtered.
   foreignWorkloads: []
@@ -630,6 +631,14 @@ defaultAlerts:
       # firstTimestamp, eventTime and series.lastObservedTime instead) is read too; a row with no usable pair counts nothing. A pod that waits for ever fires
       # within about 12 minutes and stays on while its event is updated; one that heals after a minute never fires.
       where: 'ResourceAttributes[''telemetry.source''] = ''k8s-events'' AND JSONExtractString(Body, ''type'') != ''DELETED'' AND JSONExtractString(Body, ''object'', ''reason'') IN (''FailedMount'', ''FailedAttachVolume'') AND JSONExtractString(Body, ''object'', ''involvedObject'', ''namespace'') != ''krateo-incident-checks'' AND toUnixTimestamp(parseDateTimeBestEffortOrZero(coalesce(nullIf(JSONExtractString(Body, ''object'', ''firstTimestamp''), ''''), nullIf(JSONExtractString(Body, ''object'', ''eventTime''), '''')))) > 0 AND toUnixTimestamp(parseDateTimeBestEffortOrZero(coalesce(nullIf(JSONExtractString(Body, ''object'', ''series'', ''lastObservedTime''), ''''), nullIf(JSONExtractString(Body, ''object'', ''lastTimestamp''), '''')))) - toUnixTimestamp(parseDateTimeBestEffortOrZero(coalesce(nullIf(JSONExtractString(Body, ''object'', ''firstTimestamp''), ''''), nullIf(JSONExtractString(Body, ''object'', ''eventTime''), '''')))) >= 600 AND toUnixTimestamp(parseDateTimeBestEffortOrZero(coalesce(nullIf(JSONExtractString(Body, ''object'', ''series'', ''lastObservedTime''), ''''), nullIf(JSONExtractString(Body, ''object'', ''lastTimestamp''), '''')))) >= toUnixTimestamp(Timestamp) - 360'
+      # 0.1.118: a customer's pod that waits for a Secret or ConfigMap that does not exist is the customer's own fault. With defaultAlerts.foreignWorkloads set, a FOREIGN pod's
+      # FailedMount rows whose message says so are left out (skipsForeignWorkloadsWhere); FailedAttachVolume and every other mount error of a foreign pod keep counting,
+      # and so does everything in a namespace no entry matches. The kubelet also writes a grouped row, "Unable to attach or mount volumes: unmounted volumes=[...] ...", that names
+      # the volumes and not the cause: it is left out too for a foreign pod, because it would keep this alert on after the cause row is gone from the rule. A storage problem has its
+      # own row with its cause (MountVolume.SetUp failed ... : <cause>, or FailedAttachVolume) that stays.
+      skipsForeignWorkloads: true
+      skipsForeignWorkloadsWhere: 'JSONExtractString(Body, ''object'', ''reason'') = ''FailedMount'' AND (match(JSONExtractString(Body, ''object'', ''message''), ''^MountVolume[.]SetUp failed for volume "[^"]*" : (secret|configmap) "[^"]*" not found$'') OR startsWith(JSONExtractString(Body, ''object'', ''message''), ''Unable to attach or mount volumes: ''))'
+      skipsForeignWorkloadsNote: "that say a Secret or ConfigMap volume does not exist, or that only list the volumes that did not mount (an attach error and every other mount error still count)"
       threshold: 1
       thresholdType: above
       interval: 15m

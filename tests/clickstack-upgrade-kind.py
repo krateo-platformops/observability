@@ -920,7 +920,11 @@ def extra_config_logger_problems(extra_yaml):
 
 
 KEEPER_POD = "krateo-clickstack-keeper-keeper-0-0"
-KEEPER_CONFIGS = "/var/lib/clickhouse*/preprocessed_configs/config.xml /var/lib/clickhouse-keeper/preprocessed_configs/config.xml"
+# Read from the source, not assumed: the operator (v0.0.7, internal/controller/keeper) sets KEEPER_CONFIG=/etc/clickhouse-keeper/config.yaml and the keeper's `path` to
+# KeeperDataPath = /var/lib/clickhouse (internal/validation_constants.go); BaseDaemon.cpp:140 sets the main config directory to the config file's parent, and
+# BaseDaemon.cpp:294 calls savePreprocessedConfig(loaded_config, ""), which (ConfigProcessor.cpp, v26.10.3.7-stable) writes <path>/preprocessed_configs/<name with .xml>:
+# /var/lib/clickhouse/preprocessed_configs/config.xml, the merged result including config.d/00-config.yaml and 99-extra-config.yaml.
+KEEPER_CONFIGS = "/var/lib/clickhouse/preprocessed_configs/config.xml"
 
 
 def keeper_crash_report_problems(config_xml):

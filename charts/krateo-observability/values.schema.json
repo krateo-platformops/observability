@@ -858,6 +858,14 @@
         "skipsForeignWorkloads": {
           "type": "boolean",
           "description": "The alert leaves out events about the objects defaultAlerts.foreignWorkloads lists. Only for an alert whose where reads the event's involvedObject."
+        },
+        "skipsForeignWorkloadsWhere": {
+          "type": "string",
+          "description": "With skipsForeignWorkloads: an SQL condition on the row. Only an event of a listed object that ALSO satisfies it is left out; the others keep counting."
+        },
+        "skipsForeignWorkloadsNote": {
+          "type": "string",
+          "description": "With skipsForeignWorkloadsWhere: the words that follow 'the ones' in the description, saying which events are left out."
         }
       }
     }

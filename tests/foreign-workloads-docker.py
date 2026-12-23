@@ -53,6 +53,12 @@ MARKED = {
     "sre-job-failed": ("BackoffLimitExceeded", "Job has reached the specified backoff limit", "Job", "Warning"),
     "sre-kubernetes-warning-burst": ("FailedSomething", "Something warned", "Pod", "Warning"),
 }
+VOLUME = "sre-volume-attach-failure"
+# the kubelet's own wording (kubernetes v1.32.2: pkg/volume/util/operationexecutor generateVolumeMsg "%v for volume %q %v" with ": <err>"; pkg/kubelet/kubelet.go "Unable to attach or mount volumes: %v";
+# volume_manager.go "unmounted volumes=%v, unattached volumes=%v, failed to process volumes=%v: %w"); the pull25 run reads the same rows from a real node
+SECRET_MISSING = 'MountVolume.SetUp failed for volume "v" : secret "krateo-no-such-secret-25" not found'
+CM_MISSING = 'MountVolume.SetUp failed for volume "v" : configmap "krateo-no-such-cm-25" not found'
+GROUPED = 'Unable to attach or mount volumes: unmounted volumes=[v], unattached volumes=[v kube-api-access-x], failed to process volumes=[]: context deadline exceeded'
 SYNCED = "web-app-5d8-x-default-x-a"
 VC_NS = "vcluster-a"
 ENTRY = {"namespace": "vcluster-.+", "name": ".+-x-.+-x-.+"}
@@ -105,7 +111,7 @@ def main():
 
     # ---------------- 1. render
     marked = sorted(n for n, a in base.items() if a.get("skipsForeignWorkloads"))
-    da.check(marked == sorted(MARKED), f"values.yaml: exactly the seven alerts carry skipsForeignWorkloads ({marked})")
+    da.check(marked == sorted([*MARKED, VOLUME]), f"values.yaml: exactly the seven workload alerts and the volume alert carry skipsForeignWorkloads ({marked})")
     da.check(values["foreignWorkloads"] == [], "values.yaml: foreignWorkloads defaults to []")
     default = helm(root, {})
     explicit = helm(root, {"foreignWorkloads": []})
@@ -115,7 +121,7 @@ def main():
         da.check(a is not None and a["where"] == base[n]["where"] and a.get("description") == base[n].get("description"),
                  f"{n}: with no list, the where and the description are the bytes of values.yaml")
     with_list = helm(root, {"foreignWorkloads": [ENTRY]})
-    da.check(all(with_list[n] == default[n] for n in default if n not in MARKED), "every unmarked Alert renders the same with a list")
+    da.check(all(with_list[n] == default[n] for n in default if n not in MARKED and n != VOLUME), "every unmarked Alert renders the same with a list")
     for n in MARKED:
         w, d = with_list[n]["where"], with_list[n]["description"]
         da.check(w.startswith(base[n]["where"] + " AND NOT ("), f"{n}: the clause is appended to the where, which is otherwise unchanged")
@@ -192,6 +198,61 @@ def main():
             # a mix: left-out and kept rows together count only the kept
             mixed = [event(now, n, VC_NS, SYNCED), event(now, n, VC_NS, "a-0"), event(now, n, VC_NS, SYNCED + "2")]
             da.check(count(n, mixed, w) == 1, f"{n}: two synced events and one control plane event count 1")
+
+
+        # ---- the volume alert: a foreign pod that waits for a Secret or ConfigMap that does not exist is the customer's own fault; nothing else of a foreign pod, and nothing of ours, is left out
+        vol_base = base[VOLUME]
+        da.check(vol_base.get("skipsForeignWorkloadsWhere") and vol_base.get("skipsForeignWorkloadsNote"), f"{VOLUME}: carries the condition and its words")
+        vdefault, vlist = default[VOLUME], with_list[VOLUME]
+        da.check(vdefault["where"] == vol_base["where"] and vdefault.get("description") == vol_base.get("description"), f"{VOLUME}: with no list, the where and the description are the bytes of values.yaml")
+        da.check(vlist["where"].startswith(vol_base["where"] + " AND NOT (") and vol_base["skipsForeignWorkloadsWhere"] in vlist["where"], f"{VOLUME}: the clause carries the condition inside the NOT")
+        da.check(vlist["description"].startswith(vol_base["description"]) and "defaultAlerts.foreignWorkloads" in vlist["description"] and ENTRY["namespace"] in vlist["description"]
+                 and "Secret or ConfigMap" in vlist["description"] and "an attach error and every other mount error still count" in vlist["description"],
+                 f"{VOLUME}: the description names the entries and what is left out")
+        da.check(len(vlist["description"]) + 2 + len(vlist.get("runbook", "")) <= 4096, f"{VOLUME}: description and runbook still fit 4096 characters")
+
+        def vevent(ts, ns, name, reason, message):
+            inv = {"kind": "Pod", "uid": "11111111-2222-3333-4444-555555555555"}
+            if ns is not None:
+                inv["namespace"] = ns
+            if name is not None:
+                inv["name"] = name
+            f = (ts - dt.timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            la = (ts - dt.timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            obj = {"type": "Warning", "reason": reason, "message": message, "count": 9, "firstTimestamp": f, "lastTimestamp": la, "involvedObject": inv,
+                   "source": {"component": "kubelet", "host": "node-1"}}
+            return da.log_row(ts, {"type": "MODIFIED", "object": obj}, "", "k8s-events")
+
+        vw = vlist["where"]
+        STORAGE = 'MountVolume.SetUp failed for volume "v" : mount failed: exit status 32'
+        ATTACH = 'AttachVolume.Attach failed for volume "pvc-1" : rpc error: code = Internal desc = timeout'
+        da.check(count(VOLUME, [vevent(now, "tenant-x", "plain-pod", "FailedMount", SECRET_MISSING)], vol_base["where"]) >= 1, f"{VOLUME}: control, the row counts with no list")
+        da.check(count(VOLUME, [vevent(now, VC_NS, SYNCED, "FailedMount", SECRET_MISSING)], vol_base["where"]) >= 1, f"{VOLUME}: control, the foreign missing-Secret row counts with no list")
+        da.check(count(VOLUME, [vevent(now, VC_NS, SYNCED, "FailedMount", SECRET_MISSING)], vw) == 0, f"{VOLUME} (a): foreign pod + missing Secret is left out")
+        da.check(count(VOLUME, [vevent(now, VC_NS, SYNCED, "FailedMount", CM_MISSING)], vw) == 0, f"{VOLUME} (a): foreign pod + missing ConfigMap is left out")
+        da.check(count(VOLUME, [vevent(now, "tenant-x", "plain-pod", "FailedMount", SECRET_MISSING)], vw) >= 1, f"{VOLUME} (b): an ordinary pod + missing Secret fires")
+        da.check(count(VOLUME, [vevent(now, VC_NS, "a-0", "FailedMount", SECRET_MISSING)], vw) >= 1, f"{VOLUME} (b): the control plane pod + missing Secret fires")
+        da.check(count(VOLUME, [vevent(now, "tenant-other", SYNCED, "FailedMount", SECRET_MISSING)], vw) >= 1, f"{VOLUME} (b): the same name in another namespace fires")
+        da.check(count(VOLUME, [vevent(now, VC_NS, SYNCED, "FailedAttachVolume", ATTACH)], vw) >= 1, f"{VOLUME} (c): foreign pod + attach error fires")
+        da.check(count(VOLUME, [vevent(now, VC_NS, SYNCED, "FailedAttachVolume", SECRET_MISSING)], vw) >= 1, f"{VOLUME} (c): the reason must be FailedMount to be left out")
+        da.check(count(VOLUME, [vevent(now, VC_NS, SYNCED, "FailedMount", STORAGE)], vw) >= 1, f"{VOLUME} (c): foreign pod + a storage mount error fires")
+        da.check(count(VOLUME, [vevent(now, VC_NS, SYNCED, "FailedMount", 'MountVolume.SetUp failed for volume "v" : persistentvolumeclaim "c" not found')], vw) >= 1,
+                 f"{VOLUME} (c): a missing claim is a storage problem and fires")
+        da.check(count(VOLUME, [vevent(now, VC_NS, SYNCED, "FailedMount", 'MountVolume.SetUp failed for volume "v" : failed to fetch token: serviceaccounts "x" not found')], vw) >= 1,
+                 f"{VOLUME} (c): another object kind 'not found' fires")
+        da.check(count(VOLUME, [vevent(now, VC_NS, SYNCED, "FailedMount", 'note: MountVolume.SetUp failed for volume "v" : secret "x" not found')], vw) >= 1,
+                 f"{VOLUME} (c): the wording must be the whole message")
+        # (d) the kubelet groups the volumes of a pod into one row that names them and not the cause: left out for a foreign pod (the cause row, if there is a storage cause, stays)
+        da.check(count(VOLUME, [vevent(now, VC_NS, SYNCED, "FailedMount", GROUPED)], vw) == 0, f"{VOLUME} (d): the grouped row of a foreign pod is left out")
+        da.check(count(VOLUME, [vevent(now, "tenant-x", "plain-pod", "FailedMount", GROUPED)], vw) >= 1, f"{VOLUME} (d): the grouped row of an ordinary pod fires")
+        # (e) mixed: one foreign pod with a missing Secret AND a storage problem: the storage row keeps it on, the Secret row and the grouped row do not
+        mixed = [vevent(now, VC_NS, SYNCED, "FailedMount", SECRET_MISSING), vevent(now, VC_NS, SYNCED, "FailedMount", GROUPED), vevent(now, VC_NS, SYNCED, "FailedMount", STORAGE)]
+        da.check(count(VOLUME, mixed, vw) == 1, f"{VOLUME} (e): missing Secret + grouped row + storage error of one foreign pod count 1")
+        da.check(count(VOLUME, mixed[:2], vw) == 0, f"{VOLUME} (e): missing Secret + grouped row alone count 0")
+        # an exceptName keeps its own pods
+        vexc = helm(root, {"foreignWorkloads": [EXC]})[VOLUME]["where"]
+        da.check(count(VOLUME, [vevent(now, TN, "kc-x-krateo-system-x-a", "FailedMount", SECRET_MISSING)], vexc) >= 1, f"{VOLUME}: a krateo-system pod inside the customer's platform fires (exceptName)")
+        da.check(count(VOLUME, [vevent(now, TN, SYNCED, "FailedMount", SECRET_MISSING)], vexc) == 0, f"{VOLUME}: the customer's own pod with exceptName set is left out")
 
         # (5) under patterns that match everything, a row without a namespace or a name is still never left out
         all_w = wh([{"namespace": ".*", "name": ".*"}])

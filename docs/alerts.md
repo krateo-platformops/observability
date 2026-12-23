@@ -785,7 +785,8 @@ defaultAlerts:
 | `sre-container-not-ready` | no | a metric alert: its `labels` match a value, not a pattern, so it cannot take the filter |
 | `sre-pod-unschedulable`, `sre-pod-sandbox-failure` | no | the cause is often the platform's capacity or node |
 | `sre-app-panic`, `sre-app-out-of-memory` | no | read container logs; a customer's platform does not collect them by default (`containerLogs` false), so nobody else would see these |
-| the node, storage, volume, load balancer, Krateo, telemetry, gateway, SLO and security alerts | no | not a workload's own fault |
+| `sre-volume-attach-failure` | only some rows | a foreign pod that waits for a Secret or ConfigMap that does not exist is the customer's own fault: its `FailedMount` rows whose message is the kubelet's `MountVolume.SetUp failed for volume "v" : secret "x" not found` (or `configmap`), and the grouped row `Unable to attach or mount volumes: unmounted volumes=[...] ...` (it names the volumes, not the cause), are left out. `FailedAttachVolume`, every other mount error (a storage problem has its own row with its cause) and every row of a namespace no entry matches keep counting. Wording read from kubernetes v1.32.2 (`pkg/volume/util/operationexecutor`, `pkg/kubelet/kubelet.go`, `pkg/kubelet/volumemanager`); confirmed on a real node. Done with `skipsForeignWorkloadsWhere` (an SQL condition that narrows what is left out) and `skipsForeignWorkloadsNote` (the words in the description) |
+| the node, storage (other than the above), load balancer, Krateo, telemetry, gateway, SLO and security alerts | no | not a workload's own fault |
 
 **Silence is not health.** When the list is not empty, the description of each filtered alert says so and names the entries.
 
