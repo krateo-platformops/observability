@@ -1988,7 +1988,8 @@ def change_problems(cr, old, new, names):
             # The old release's startup scripts are not carried into 0.1.99; _strip_schema_job holds that the new spec has none.
             old = copy.deepcopy(old)
             ((old.get("settings") or {}).get("extraConfig") or {}).pop("startup_scripts", None)
-        for n in names:
+        # portal-wait-end adds keys to a profile that ops-users holds to its old key set, so it is taken out first, wherever it is named.
+        for n in sorted(names, key=lambda n: n != "portal-wait-end"):
             if CHANGES[n][0] == cr:
                 problems += [f"{n}: {line}" for line in CHANGES[n][1](old, rest)]
         if problems:
@@ -2752,6 +2753,9 @@ def self_test():
         ("assistants-login-grant: the user changed beyond its grants", "clickhouse", alg_old, with_alg(lambda n: ai_users(n)["mcp_reader"].update({"profile": "analyst"})), ALG, False),
         ("assistants-login-grant: the old spec has no mcp_reader", "clickhouse", ch47, with_alg(base=alg_old), ALG, False),
         ("portal-wait-end: exactly the three values (two keys, 9 s)", "clickhouse", ch47, with_pwe(), PWE, True),
+        ("portal-wait-end: with ops-users, from before both, named last", "clickhouse", ch45_old, with_pwe(base=ch45_new(uc=False)), OU + PWE, True),
+        ("portal-wait-end: with ops-users, a further key in the profile", "clickhouse", ch45_old, with_pwe(lambda n: pwe_prof(n).update({"x": 1}), base=ch45_new(uc=False)), OU + PWE, False),
+        ("portal-wait-end: with ops-users, itself not named", "clickhouse", ch45_old, with_pwe(base=ch45_new(uc=False)), OU, False),
         ("portal-wait-end: beside gateway-writer", "clickhouse", ch47, with_gateway(with_pwe()), PWE + GW, True),
         ("portal-wait-end: changed, not named", "clickhouse", ch47, with_pwe(), [], False),
         ("portal-wait-end: named, no change", "clickhouse", ch47, ch47, PWE, False),
