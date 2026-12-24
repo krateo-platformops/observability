@@ -22,14 +22,14 @@ the pipelines read only event.name and the resource, so what is compared is the 
      nat      a source NAT (iptables MASQUERADE on node A, from the sender's address to the copies' addresses): the Service path must give
               the marker (fail closed), the agent path (no NAT there) must still be verified. Not built when iptables refuses: printed as NOT BUILT.
   3. churn. A sender sends 20 records a second for 60 s through the Service; 15 s in, a copy is replaced (rollout restart; delete of one pod). Counted
-     exactly: sent, http errors, stored (distinct), duplicates, lost, rows marked krateo.identity.unverified. A calibration run without an event
+     exactly: sent, http errors, stored (distinct), duplicates, difference (sent minus stored), rows marked krateo.identity.unverified. A calibration run without an event
      comes first: its counts are the baseline of the counting itself.
-  4. kill. The same, with one copy deleted at once (grace period 0). Records in a killed copy are lost: the count is reported, not asserted.
+  4. kill. The same, with one copy deleted at once (grace period 0); the counts are reported, not asserted.
   6. gRPC (phases grpc, grpc-conn, grpc-gw; the gateway and the PAM hop send over port 4317 on one long-lived connection):
      grpc       the same identity cases over gRPC through the agent and the Service; the gateway's own access-log form (tests/fixtures/gateway-access-log.otlp.jsonl)
                 through each way, rows of krateo_audit and otel_logs compared field by field, differences by name.
      grpc-conn  20 records a second for 60 s over ONE connection to the Service; the copy that holds it is deleted (graceful, then grace 0): sent, errors,
-                stored, duplicates, lost, and the seconds at which the sender saw the state change.
+                stored, duplicates, difference, and the seconds at which the sender saw the state change.
      grpc-gw    the real agentgateway (v1.8.1) with its access log over OTLP/gRPC to the Service: 200 requests give 200 rows; again with its copy deleted.
                 Best effort: the gateway's config syntax is from memory, and a gateway that does not start is reported as NOT MEASURED.
   7. kill9   SIGKILL (from the node: crictl to find the process, kill -9) at the audit copy that holds the sender's connection and at the node agent on the sender's
@@ -616,21 +616,21 @@ def stream(name, node, secs, event=None, rate=20, url=None, grpc=False):
     errs = re.search(r"errors (\d+)", log[-1] if log else "")
     trans = [l for l in log if l.startswith("TRANS ")]
     return {"tag": tag, "phase": ph, "sent": n, "transitions": trans, "http_errors": int(errs.group(1)) if errs else None, "stored": got, "rows": rows,
-            "duplicates": rows - got, "lost": n - got, "marked": marked}
+            "duplicates": rows - got, "difference": n - got, "marked": marked}
 
 
 def phase_churn(a, b):
     r = stream("calib", a, 10)
     result(f"churn calibration (no event, 20/s for 10 s): {r}")
-    check(r["lost"] == 0 and r["marked"] == 0 and r["phase"] == "Succeeded", f"calibration: sent {r['sent']}, stored {r['stored']}, lost {r['lost']}, marked {r['marked']}")
+    check(r["difference"] == 0 and r["marked"] == 0 and r["phase"] == "Succeeded", f"calibration: sent {r['sent']}, stored {r['stored']}, difference {r['difference']}, marked {r['marked']}")
     r = stream("roll", a, 60, event=lambda: kc("rollout", "restart", f"deploy/{REL}-audit"))
     result(f"churn rollout restart (both copies replaced, one after the other), 20/s for 60 s: {r}")
-    check(r["lost"] == 0, f"rollout restart: sent {r['sent']}, http errors {r['http_errors']}, stored {r['stored']}, lost {r['lost']}")
+    check(r["difference"] == 0, f"rollout restart: sent {r['sent']}, http errors {r['http_errors']}, stored {r['stored']}, difference {r['difference']}")
     check(r["marked"] == 0, f"rollout restart: rows marked {MARK}: {r['marked']} of {r['rows']} (want 0)")
     ensure_copies_on(*worker_nodes())
     r = stream("one", a, 60, event=lambda: kc("delete", "pod", sorted(copies())[0], "--wait=false"))
     result(f"churn one copy deleted (graceful), 20/s for 60 s: {r}")
-    check(r["lost"] == 0, f"one copy replaced: sent {r['sent']}, http errors {r['http_errors']}, stored {r['stored']}, lost {r['lost']}")
+    check(r["difference"] == 0, f"one copy replaced: sent {r['sent']}, http errors {r['http_errors']}, stored {r['stored']}, difference {r['difference']}")
     check(r["marked"] == 0, f"one copy replaced: rows marked {MARK}: {r['marked']} of {r['rows']} (want 0)")
     ensure_copies_on(*worker_nodes())
 
@@ -652,7 +652,7 @@ def phase_churn_old(a, b):
     for way, url in (("host", "http://{HOST_IP}:4318/v1/logs"), ("local", f"http://{REL}-local.{NS}.svc.cluster.local:4318/v1/logs")):
         r = stream(f"oldroll-{way}", a, 60, event=lambda: kc("delete", "pod", agent_pod(a), "--wait=false"), url=url)
         result(f"{label()} old way ({way}): agent on the sender's node deleted (graceful), 20/s for 60 s: {r}")
-        check(r["phase"] == "Succeeded", f"old way ({way}) graceful: sender finished; sent {r['sent']}, http errors {r['http_errors']}, stored {r['stored']}, lost {r['lost']}, marked {r['marked']} (reported)")
+        check(r["phase"] == "Succeeded", f"old way ({way}) graceful: sender finished; sent {r['sent']}, http errors {r['http_errors']}, stored {r['stored']}, difference {r['difference']}, marked {r['marked']} (reported)")
         wait_agent(a)
 
 
@@ -660,14 +660,14 @@ def phase_kill_old(a, b):
     for way, url in (("host", "http://{HOST_IP}:4318/v1/logs"), ("local", f"http://{REL}-local.{NS}.svc.cluster.local:4318/v1/logs")):
         r = stream(f"oldkill-{way}", a, 60, event=lambda: kc("delete", "pod", agent_pod(a), "--grace-period=0", "--force", "--wait=false"), url=url)
         result(f"{label()} old way ({way}): agent on the sender's node killed at once, 20/s for 60 s: {r}")
-        check(r["phase"] == "Succeeded", f"old way ({way}) kill: sender finished; sent {r['sent']}, http errors {r['http_errors']}, stored {r['stored']}, lost {r['lost']}, marked {r['marked']} (reported)")
+        check(r["phase"] == "Succeeded", f"old way ({way}) kill: sender finished; sent {r['sent']}, http errors {r['http_errors']}, stored {r['stored']}, difference {r['difference']}, marked {r['marked']} (reported)")
         wait_agent(a)
 
 
 def phase_kill(a, b):
     r = stream("kill", a, 60, event=lambda: kc("delete", "pod", sorted(copies())[0], "--grace-period=0", "--force", "--wait=false"))
     result(f"kill one copy at once (grace 0), 20/s for 60 s: {r}")
-    check(r["rows"] >= 1 and r["stored"] <= r["sent"], f"kill: sent {r['sent']}, http errors {r['http_errors']}, stored {r['stored']}, lost {r['lost']}, marked {r['marked']} (reported, not asserted)")
+    check(r["rows"] >= 1 and r["stored"] <= r["sent"], f"kill: sent {r['sent']}, http errors {r['http_errors']}, stored {r['stored']}, difference {r['difference']}, marked {r['marked']} (reported, not asserted)")
     ensure_copies_on(*worker_nodes())
 
 
@@ -847,7 +847,7 @@ def phase_grpc_conn(a, b):
         c = copies()
         info["after"] = {p: accepted(v[1]) for p, v in c.items()}
         result(f"{label()} grpc one connection, holder deleted ({'grace 0' if grace else 'graceful'}), 20/s for 60 s: {r}; counters {info}")
-        check(r["phase"] == "Succeeded" and r["stored"] > 0, f"{name}: sent {r['sent']}, errors {r['http_errors']}, stored {r['stored']}, lost {r['lost']}, duplicates {r['duplicates']}, marked {r['marked']} (reported); transitions {r.get('transitions')}")
+        check(r["phase"] == "Succeeded" and r["stored"] > 0, f"{name}: sent {r['sent']}, errors {r['http_errors']}, stored {r['stored']}, difference {r['difference']}, duplicates {r['duplicates']}, marked {r['marked']} (reported); transitions {r.get('transitions')}")
         ensure_copies_on(*worker_nodes())
 
 
@@ -927,13 +927,13 @@ def phase_grpc_gw(a, b):
         time.sleep(3)
     glog = kc("logs", "idt-gw", ns="ns-send", check=False).strip().splitlines()
     errs = [l[:200] for l in glog if any(k in l.lower() for k in ("otlp", "export", "grpc")) and any(k in l.lower() for k in ("error", "warn", "fail"))]
-    result(f"{label()} real gateway: copy it hangs on ({holder}) deleted in the middle: 200 requests, rows {got2}, lost {200 - got2}; gateway log lines about export trouble: {len(errs)} {errs[:3]}")
-    check(got2 > 0, f"real gateway with a copy deleted: rows {got2} of 200 (reported), lost {200 - got2}")
+    result(f"{label()} real gateway: copy it hangs on ({holder}) deleted in the middle: 200 requests, rows {got2}, difference {200 - got2}; gateway log lines about export trouble: {len(errs)} {errs[:3]}")
+    check(got2 > 0, f"real gateway with a copy deleted: rows {got2} of 200 (reported), difference {200 - got2}")
     ensure_copies_on(*worker_nodes())
 
 
 def sigkill(node, pod):
-    """SIGKILL the pod's main process from the node (no SIGTERM, no preStop, no drain): what a crash or a lost node does to the program. The container runtime then restarts it."""
+    """SIGKILL the pod's main process from the node (no SIGTERM, no preStop, no drain): the container runtime then restarts it."""
     pid = node_exec(node, "sh", "-c",
                     f"p=$(crictl pods --name '^{pod}$' -q | head -1); c=$(crictl ps --pod $p -q | head -1); crictl inspect -o go-template --template '{{{{.info.pid}}}}' $c").strip()
     assert pid.isdigit(), f"no pid for {pod} on {node}: {pid!r}"
@@ -967,7 +967,7 @@ def phase_kill9(a, b):
         info = {}
         r = stream(name, a, 60, event=ev(info), url=url, grpc=g)
         result(f"{label()} SIGKILL {name}, 20/s for 60 s: {r}; {info}")
-        check(r["phase"] == "Succeeded", f"{name}: sender finished; sent {r['sent']}, errors {r['http_errors']}, stored {r['stored']}, lost {r['lost']}, duplicates {r['duplicates']}, marked {r['marked']} (reported); transitions {r.get('transitions')}")
+        check(r["phase"] == "Succeeded", f"{name}: sender finished; sent {r['sent']}, errors {r['http_errors']}, stored {r['stored']}, difference {r['difference']}, duplicates {r['duplicates']}, marked {r['marked']} (reported); transitions {r.get('transitions')}")
         ensure_copies_on(*worker_nodes())
         wait_agent(a)
 
