@@ -68,6 +68,7 @@ docker rm -f chl-listen >/dev/null 2>&1 </dev/null
 docker run -d --name chl-listen --entrypoint sleep -v "$W:/w:ro" "$IMAGE" 3000 >/dev/null 2>&1 </dev/null || { fail "cannot start the listener container ($IMAGE)"; exit 1; }
 docker exec -d chl-listen sh -c 'sleep 600 | nc -l -p 9997 >/dev/null 2>&1; sleep 600 | nc -l -p 9997 >/dev/null 2>&1' </dev/null
 sleep 2
+docker exec chl-listen mkdir -p /work </dev/null   # the Jobs' emptyDir
 for c in "${CASES[@]}"; do
   f=${c%%:*}; fn=${c##*:}
   # a fresh listener per case: nc takes one connection
