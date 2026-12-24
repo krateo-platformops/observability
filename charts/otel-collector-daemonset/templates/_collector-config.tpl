@@ -226,7 +226,7 @@ Empty or unset: this template is not called and the config is the one built befo
       "(instrumentation_scope.name == \"request\" or instrumentation_scope.name == \"agentgateway.access\") and attributes[\"gateway\"] != nil"))) }}
 {{- $_ := set $cfg "processors" $processors }}
 {{- $pipelines := $cfg.service.pipelines | default dict }}
-{{- $_ := set $pipelines "logs/otlp-sources" (dict "receivers" (list "otlp") "processors" (list "memory_limiter" "k8sattributes" "transform" "filter/otlp-sources" "batch") "exporters" (list "clickhouse")) }}
+{{- $_ := set $pipelines "logs/otlp-sources" (dict "receivers" (list "otlp") "processors" (list "memory_limiter" "k8sattributes" "transform" "transform/event-name" "filter/otlp-sources") "exporters" (list "clickhouse")) }}
 {{- toYaml $cfg }}
 {{- end }}
 
@@ -396,26 +396,29 @@ and only the export copy is lost.
 {{- end }}
 {{- $_ := set $cfg "exporters" $exporters }}
 {{- $pipelines := $cfg.service.pipelines | default dict }}
-{{- range $name := list "logs" "logs/gateway" "logs/otlp-sources" "metrics" "metrics/otlp" "metrics/slo" "metrics/agentgateway" "metrics/clickhouse" "metrics/gateway-audit-excluded" "metrics/gateway-refused-hop" }}
+{{- $connectors := $cfg.connectors | default dict }}
+{{- /* A pipeline that ends in `batch` hands the export exporter its batches directly (a refusal stops at batch). A pipeline that
+       does not (the ones that write ClickHouse through the exporter's own batching) gets the copy through a forward connector
+       into a pipeline of its own: memory_limiter-free, batch, export exporter. The refusal of a full export queue then ends at
+       that batch processor and never travels back to the receiver, exactly as before. */}}
+{{- range $pair := list (list "otlp_grpc/export" (list "logs" "logs/gateway" "logs/otlp-sources" "metrics" "metrics/otlp" "metrics/slo" "metrics/agentgateway" "metrics/clickhouse" "metrics/gateway-audit-excluded" "metrics/gateway-refused-hop")) (list "otlp_grpc/export-audit" (ternary (list "logs/audit" "logs/gateway-audit") (list) (not (not $ec.auditEndpoint)))) }}
+{{- $exp := index $pair 0 }}
+{{- range $name := index $pair 1 }}
   {{- if hasKey $pipelines $name }}
   {{- $p := index $pipelines $name }}
-  {{- if or (not $p.processors) (ne (last $p.processors) "batch") }}
-  {{- fail (printf "opentelemetry-collector.config.exportCollector is set and pipeline %s does not end its processors in batch (%s): without the batch processor an export queue that refuses a batch sends the refusal back to the receiver, whose client sends it again, and ClickHouse is written twice. Put batch last in the pipeline's processors, or clear exportCollector.endpoint." $name (join ", " ($p.processors | default list))) }}
+  {{- if and $p.processors (eq (last $p.processors) "batch") }}
+  {{- $_ := set $p "exporters" (append $p.exporters $exp) }}
+  {{- else }}
+  {{- $slug := replace "/" "-" $name }}
+  {{- $conn := printf "forward/export-%s" $slug }}
+  {{- $_ := set $connectors $conn dict }}
+  {{- $_ := set $p "exporters" (append $p.exporters $conn) }}
+  {{- $_ := set $pipelines (printf "%s/export-%s" (index (splitList "/" $name) 0) $slug) (dict "receivers" (list $conn) "processors" (list "batch") "exporters" (list $exp)) }}
   {{- end }}
-  {{- $_ := set $p "exporters" (append $p.exporters "otlp_grpc/export") }}
-  {{- end }}
-{{- end }}
-{{- if $ec.auditEndpoint }}
-{{- range $name := list "logs/audit" "logs/gateway-audit" }}
-  {{- if hasKey $pipelines $name }}
-  {{- $p := index $pipelines $name }}
-  {{- if or (not $p.processors) (ne (last $p.processors) "batch") }}
-  {{- fail (printf "opentelemetry-collector.config.exportCollector is set and pipeline %s does not end its processors in batch (%s): without the batch processor an export queue that refuses a batch sends the refusal back to the receiver, whose client sends it again, and ClickHouse is written twice. Put batch last in the pipeline's processors, or clear exportCollector.endpoint." $name (join ", " ($p.processors | default list))) }}
-  {{- end }}
-  {{- $_ := set $p "exporters" (append $p.exporters "otlp_grpc/export-audit") }}
   {{- end }}
 {{- end }}
 {{- end }}
+{{- $_ := set $cfg "connectors" $connectors }}
 {{- toYaml $cfg }}
 {{- end }}
 
@@ -547,7 +550,7 @@ clickhouse/audit exporter, which is what creates krateo_audit in the child.
       "attributes[\"event.name\"] == \"audit\""
       "(instrumentation_scope.name == \"request\" or instrumentation_scope.name == \"agentgateway.access\") and attributes[\"gateway\"] != nil"))) }}
 {{- $_ := set $cfg "processors" $processors }}
-{{- $_ := set $pipelines "logs/otlp-pods" (dict "receivers" (list "otlp") "processors" (list "memory_limiter" "filter/otlp-pods" "k8sattributes" "transform" "batch") "exporters" (list "clickhouse")) }}
+{{- $_ := set $pipelines "logs/otlp-pods" (dict "receivers" (list "otlp") "processors" (list "memory_limiter" "filter/otlp-pods" "k8sattributes" "transform" "transform/event-name") "exporters" (list "clickhouse")) }}
 {{- $out := toYaml $cfg }}
 {{- if regexMatch "\\$\\{env:K8S_NODE_(NAME|IP)\\}" $out }}
 {{- fail "child mode: the collector config still references ${env:K8S_NODE_NAME} or ${env:K8S_NODE_IP}, which only the daemonset sets. Remove the reference (a node-scoped selector or endpoint) from the values." }}

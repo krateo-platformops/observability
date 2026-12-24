@@ -258,9 +258,9 @@ opentelemetry-collector:
         endpoint: "${env:CH_ENDPOINT}"
         database: default
         metrics_table_name: otel_metrics
-        # NEVER create tables here: gateway-writer has INSERT only. The tables come from the node
-        # collectors' exporters (otel-collector-daemonset, create_schema true), so a fresh install has
-        # them as soon as that chart's metrics exporter has started.
+        # NEVER create tables here: gateway-writer has INSERT only. The tables come from krateo-observability's schema Job
+        # (0.1.122 and later; before that, from the node collectors' exporters), so install that chart first: without the
+        # tables every insert fails.
         create_schema: false
         timeout: 10s
         retry_on_failure:

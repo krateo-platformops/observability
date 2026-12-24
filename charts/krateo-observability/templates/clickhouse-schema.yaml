@@ -27,8 +27,10 @@
   (ALTER TABLE ... MODIFY QUERY, then MODIFY COMMENT): that is how an install that already has a view gets a new definition.
 */}}
 {{- $window := int (dig "otelDedup" "window" 30000 .Values.global) }}
+{{- $ttlDays := int (dig "otelRetention" "days" 7 .Values.global) }}
+{{- $auditTtlDays := int (dig "otelRetention" "auditDays" 732 .Values.global) }}
 {{- $steps := list }}
-{{- range $s := (tpl (.Files.Get "files/clickhouse-schema.yaml") (dict "window" $window) | fromYamlArray) }}
+{{- range $s := (tpl (.Files.Get "files/clickhouse-schema.yaml") (dict "window" $window "ttlDays" $ttlDays "auditTtlDays" $auditTtlDays) | fromYamlArray) }}
 {{- if eq (default "" $s.kind) "view" }}
 {{- $parts := splitList "." $s.view }}
 {{- $tparts := splitList "." $s.target }}

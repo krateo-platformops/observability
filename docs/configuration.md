@@ -370,7 +370,7 @@ exporter's `internal/sqltemplates`.
 
 `writers` is the collector pods that insert into the table, `horizon` is 300 s, and `minimum flush interval` is the shortest gap between two
 inserts of one writer: 200 ms, the batch processor's default timeout (the tail sampler runs `batch: {}`; the other collectors set 5 s, which
-only lowers the real need). The 2 is headroom. A production cluster runs 5 writers (3 daemonset agents, 1 deployment collector, 1 tail sampler, on 3
+only lowers the real need; since otel-collector-daemonset 0.1.64 and tailsampling 0.1.29 the exporters batch themselves, flushing at 1 MiB or after 5 s, and a writer would have to produce more than 5 MiB a second into one table to flush faster than every 200 ms). The 2 is headroom. A production cluster runs 5 writers (3 daemonset agents, 1 deployment collector, 1 tail sampler, on 3
 nodes): `5 x (300 / 0.2) x 2 = 5 x 1500 x 2 = 15000`. The default, 30000, covers a cluster about twice that (10 writers). Re-do the sum when
 collectors are added or a collector's retry horizon or flush interval changes.
 

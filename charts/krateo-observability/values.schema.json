@@ -9,6 +9,25 @@
       "additionalProperties": true,
       "description": "Global values propagated to clickstack and its subcharts. global.storageClassName is not read and clickstack 3.6.0 refuses it: set a volume's class in its volume claim spec.",
       "properties": {
+        "otelRetention": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Retention, in days, written into the TTL of the collector tables the schema Job creates (values.yaml, global.otelRetention). Applies to a table that is created, never to one that exists.",
+          "properties": {
+            "days": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 36500,
+              "description": "otel_logs, otel_traces, otel_traces_trace_id_ts and the otel_metrics_* tables."
+            },
+            "auditDays": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 36500,
+              "description": "krateo_audit. Keep equal to the retention of krateo-audit-worm."
+            }
+          }
+        },
         "otelDedup": {
           "type": "object",
           "additionalProperties": false,

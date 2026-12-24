@@ -197,7 +197,11 @@ USERS = {
                   {"cmp.*": "CREATE DATABASE", "showback.*": "CREATE DATABASE", "llm_usage.*": "CREATE DATABASE",
                    "default.otel_logs": "CREATE TABLE, ALTER ADD COLUMN, ALTER MODIFY SETTING",
                    **{f"default.{x}": "CREATE TABLE, ALTER MODIFY SETTING" for x in
-                      ("otel_traces", "otel_metrics_histogram", "otel_metrics_exponential_histogram", "otel_metrics_summary")},
+                      ("otel_metrics_histogram", "otel_metrics_exponential_histogram", "otel_metrics_summary")},
+                   "default.otel_traces": "SELECT, CREATE TABLE, ALTER MODIFY SETTING",
+                   "default.otel_traces_trace_id_ts": "SELECT, INSERT, CREATE TABLE",
+                   "default.otel_traces_trace_id_ts_mv": "CREATE VIEW",
+                   "default.krateo_audit": "CREATE TABLE",
                    "default.otel_metrics_gauge": "SELECT, CREATE TABLE, ALTER MODIFY SETTING",
                    "default.otel_metrics_sum": "SELECT, CREATE TABLE, ALTER MODIFY SETTING",
                    "showback.usage_records": "SELECT, INSERT, CREATE TABLE", "cmp.health_records": "SELECT, INSERT, CREATE TABLE",

@@ -20,6 +20,11 @@
 {{- if hasKey $full.service.pipelines "metrics/self-audit" }}
 {{- $names = concat $names (list "metrics/self-audit" "metrics/self-loss" "metrics/self-queue") }}
 {{- end }}
+{{- /* An export copy is made through a pipeline of its own (forward connector, batch, export exporter): it travels with the pipeline it belongs to. */}}
+{{- range $n := $names }}
+  {{- $shield := printf "%s/export-%s" (index (splitList "/" $n) 0) (replace "/" "-" $n) }}
+  {{- if hasKey $full.service.pipelines $shield }}{{ $names = append $names $shield }}{{ end }}
+{{- end }}
 {{- $pipelines := dict }}
 {{- $used := dict "receivers" dict "processors" dict "exporters" dict "connectors" dict }}
 {{- range $n := $names }}

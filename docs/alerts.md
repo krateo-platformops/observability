@@ -138,11 +138,12 @@ about whether your cluster has that problem.
 | `sre-certificate-probe-not-running` | core | logs, the probe's run line: last run failed, or none in 13 h | above 1 | 15m | n/a (0.1.117) |
 | `sre-collector-audit-records-lost` | core | logs, a gate on `otel_metrics_sum`: a series of `krateo_collector_audit_records_lost` rose in the last 24 h | above 1 | 15m | n/a (needs otel-collector-daemonset 0.1.60) |
 | `sre-collector-losing-data` | core | logs, a gate on `otel_metrics_sum`: a series of `krateo_collector_records_lost` rose in the last 24 h | above 1 | 15m | n/a (needs otel-collector-daemonset 0.1.60) |
+| `sre-collector-queue-filling` | core | logs, a gate on `otel_metrics_gauge`: an exporter's `otelcol_exporter_queue_size` / `queue_capacity` stayed above 0.5 for 15 minutes (12 of 15 readings) | above 1 | 15m | n/a (needs otel-collector-daemonset 0.1.64; cannot be evaluated while ClickHouse is away) |
 | `sre-collector-export-copies-dropped` | core | logs, a gate on `otel_metrics_sum`: a series of `krateo_collector_records_lost` of an export exporter rose in the last hour | above 1 | 15m | n/a (0.1.117) |
 | `sre-jwt-in-telemetry` | core | logs | above 1 | 15m | 0 (see below) |
 | `sre-jwt-in-traces` | core | traces | above 1 | 15m | 0 of 45,180 spans |
 | `sre-credential-header-in-traces` | core | traces | above 1 | 15m | 0 in 7 days (0.1.38) |
-| `sre-clickhouse-disk-headroom` | core | metric `ClickHouseAsyncMetrics_FilesystemMainPathAvailableBytes`, max | below 3 GiB | 15m | n/a (0.1.30; source changed in 0.1.60, max since 0.1.66) |
+| `sre-clickhouse-disk-headroom` | core | metric `ClickHouseAsyncMetrics_FilesystemMainPathAvailableBytes`, max | below 3 GiB | 5m, two windows in a row | n/a (0.1.30; source changed in 0.1.60, max since 0.1.66, 5m x 2 since 0.1.122) |
 | `sre-volume-filling` | core | metric `k8s.volume.used_percent`, min per namespace and claim | above 80 for 2 consecutive 15m windows | 15m | n/a (0.1.115, needs otel-collector-daemonset 0.1.60) |
 | `sre-volume-almost-full` | core | metric `k8s.volume.used_percent`, min per namespace and claim | above 90 | 15m | n/a (0.1.115, needs otel-collector-daemonset 0.1.60) |
 | `sre-alert-refused` | core | logs, alert-provider's refusal line, with a 24 h look-back gate | above 1 | 15m | n/a (0.1.115) |
@@ -245,7 +246,7 @@ in `values.yaml` and in this table:
 | `sre-gateway-config-skipped` | core | Medium | the policy shows Accepted while part of it is skipped, so a protection may be missing. |
 | `sre-gateway-config-rejected-metric` | core | High | the same refusal, from the controller's counter. |
 | `sre-gateway-config-skipped-metric` | core | Medium | the same skip, from the controller's counter. |
-| `sre-collector-audit-records-lost` | core | Critical | audit records are gone (an audit exporter failed or its queue was full); the loss cannot be recovered. |
+| `sre-collector-audit-records-lost` | core | Critical | audit records were refused or lost by a collector (an audit exporter failed, or its queue was full and the sender was told to repeat); a refused record is repeated by its sender, a failed send is gone. |
 | `sre-collector-losing-data` | core | High | a collector failed to send, queue or accept telemetry; ClickHouse or the memory limit is the usual cause. |
 | `sre-jwt-in-telemetry` | core | Critical | an access token is stored unredacted in the logs, a credential leak in progress that must be rotated now. |
 | `sre-jwt-in-traces` | core | Critical | an access token is stored unredacted in the traces, a credential leak in progress that must be rotated now. |
@@ -485,16 +486,20 @@ runbook are unchanged, and there is no claim label to pin. Two consequences: the
 rolled to 0.1.39 **before** this chart (with alert-provider older than 0.2.90 the metric does not
 exist yet and the alert fires on the empty window; see "No data" below).
 
-**Sustained low, since 0.1.66.** The aggregation is `max`, not `min`. ClickHouse reports one sample
-of 0 when it restarts: on a production cluster the metric read 0 at 21:12:30Z on 2026-11-29 (a pod roll) and at
-08:48:07Z the same day, and 7.3-7.5 GiB in every other sample of the 24 hours (1441 samples). The
-15-minute minimum made that one sample fire the alert at 21:19:01Z, and would on every roll. With
-`max` the alert fires only when even the highest sample in the window is below 3 GiB, so a disk that
-stays low or keeps filling still fires, and a restart's single zero does not. Zeros are not filtered
-out: a truly full disk reports about 0, and that is a sustained low. **Trade-off:** a disk that fills
-suddenly is seen up to one window (15 minutes) later, when the last sample above 3 GiB has left the
-window; a slow fill is detected at the same point as before. `tests/disk-headroom-alert-docker.py`
-holds both controls (one 0 among 7 GiB samples does not fire, a whole window below 3 GiB does).
+**Sustained low (0.1.66, corrected in 0.1.122).** ClickHouse reports one sample of 0 when it restarts: on a
+production cluster the metric read 0 at 21:12:30Z on 2026-11-29 (a pod roll) and at 08:48:07Z the same day, and 7.3-7.5 GiB
+in every other sample of the 24 hours (1441 samples), a reading a minute (`scrape_interval` 60 s). HyperDX reads a gauge as
+each series' **last reading in an interval** (measured on 2.46.0, 24 December: `last_value(Value)` per series and interval in
+`renderChartConfig.ts`), not as the highest or lowest reading in it, so neither `min` nor `max` over a window ever looked at
+the readings inside it. Until 0.1.121 the alert was `max` over 15 minutes and its text claimed that it fired only when even the
+highest sample in the window was below 3 GiB; in fact a restart's zero that was the last reading of a window fired it. Since
+0.1.122 it is interval 5m with `consecutiveWindows: 2`: it fires when the last reading of each of two 5-minute windows in a
+row is below 3 GiB (about 10 minutes). The restart's zero is followed by an ordinary reading in the same window, so it cannot
+be the last reading of two windows. A window with no reading is no data: it does not fire and it restarts the count (HyperDX
+skips an interval without data). Zeros are not filtered out: a truly full disk reports about 0 and fires after two windows.
+**Trade-off:** a disk that fills suddenly is seen up to about 10 minutes later; a slow fill is detected at the same point as
+before. `tests/disk-headroom-alert-docker.py` holds the controls (one 0 among 7 GiB samples, wherever it falls, does not fire;
+the same fixture read over one window fires; a fill that has lasted 6 minutes does).
 
 **No data, since 0.1.72.** A window with no points does not fire the alert. HyperDX has no no-data
 option: its alert checker reads a window with no rows as the value 0 and compares that with the
@@ -723,8 +728,8 @@ Occasion: a database's volume was 59 percent full and nothing would ever have sa
   (docs/configuration.md, "Percent of a claim in use"). One series per claim; the resource attributes are `k8s.namespace.name` and `k8s.persistentvolumeclaim.name`.
 - **What the percent means.** The share of the volume that is *not available to the workload*, as the kubelet reports it. It includes the blocks the file system reserves for itself, so it reads slightly higher than `df`:
   the safe side.
-- **The alerts.** `sre-volume-filling` (High) above 80 and `sre-volume-almost-full` (Critical) above 90 (`above` is `>=`), interval 15m, aggregation `min`, grouped by namespace and claim. `min` over the window: one short
-  peak (a restore, a compaction) does not fire it, only a window whose lowest reading is over the threshold does. The 80 alert needs two such windows in a row (`consecutiveWindows: 2`, 30 minutes); the 90 alert needs one.
+- **The alerts.** `sre-volume-filling` (High) above 80 and `sre-volume-almost-full` (Critical) above 90 (`above` is `>=`), interval 15m, aggregation `min`, grouped by namespace and claim. A gauge is read as each claim's last reading in the window (HyperDX), and `min` only combines the claims of one group: a short
+  peak (a restore, a compaction) that is over before the window ends does not fire it, a reading that is high when the window ends does. The 80 alert needs the last reading of two windows in a row to be over (`consecutiveWindows: 2`, 30 minutes); the 90 alert needs one.
   A window with no point does not fire (an `above` rule). The thresholds are the two entries' `threshold`: change them with `defaultAlerts.disabled` plus an `extraAlerts` entry (tested in `tests/volume-alerts-render.py`).
 - **The runbook** says how to grow a claim, and that a claim an operator owns is changed in the operator's object, not in the claim: CloudNativePG (`spec.storage.size` of the Cluster), ClickHouse (the storage request of the
   ClickHouseInstallation's volume claim template; here through the Installer CR), MongoDB (the storage request of the MongoDB resource). If the storage class does not allow expansion (`allowVolumeExpansion` false) it says to create a
@@ -852,8 +857,8 @@ and the CMP team's deliberate test. A count of events can't tell a 2-minute dip 
 that stays out of its Service, and it can't name the container.
 
 `sre-container-not-ready` watches the readiness metric instead, one series per namespace, pod and
-container (`groupBy`, alert-provider 0.2.64). It fires when a container's highest readiness value
-stays below 1 for 5 consecutive 1-minute windows (`consecutiveWindows: 5`), and HyperDX's `Group:` line
+container (`groupBy`, alert-provider 0.2.64). It fires when a container's last readiness reading in a 1-minute window
+is below 1 for 5 consecutive windows (`consecutiveWindows: 5`), and HyperDX's `Group:` line
 names the container. A window with no points restarts the count, so a deleted pod stops counting
 rather than firing. Over the same 7 days it would have fired once, for the CMP team's test pod (10 minutes
 unready), and never for a roll.
@@ -1302,18 +1307,21 @@ every 60 s). Each has a Metric CR (`relay-metering-dropped`, `relay-creditstate-
 | Alert | Metric (table) | Aggregation | Fires when |
 |---|---|---|---|
 | `sre-session-relay-metering-dropped` | `relay.metering.dropped` (sum, `otel_metrics_sum`) | `increase` | the counter rose by 1 or more in the window: billing records failed to export or were dropped, so session time is unbilled |
-| `sre-session-relay-creditstate-missing` | `relay.creditstate.missing` (gauge, `otel_metrics_gauge`) | `max` | the highest reading is 1: the credit-state ConfigMap vanished after it was read, so suspensions cannot be enforced |
-| `sre-session-relay-creditstate-corrupt` | `relay.creditstate.corrupt_entries` (gauge) | `max` | the highest count is 1 or more: an owner whose entry is corrupt cannot be suspended |
-| `sre-session-relay-creditstate-unhealthy` | `relay.creditstate.unhealthy` (gauge) | `min`, per pod, over 5m | the lowest reading of a pod in 5 minutes is 1: that pod refuses new sessions (`creditstate_unhealthy`) |
+| `sre-session-relay-creditstate-missing` | `relay.creditstate.missing` (gauge, `otel_metrics_gauge`) | `max` | the last reading of a 15-minute window is 1: the credit-state ConfigMap vanished after it was read, so suspensions cannot be enforced |
+| `sre-session-relay-creditstate-corrupt` | `relay.creditstate.corrupt_entries` (gauge) | `max` | the last reading of a 15-minute window is 1 or more: an owner whose entry is corrupt cannot be suspended |
+| `sre-session-relay-creditstate-unhealthy` | `relay.creditstate.unhealthy` (gauge) | `min`, per pod, 5m, two windows in a row | the last reading of a pod is 1 in each of two 5-minute windows (about 10 minutes): that pod refuses new sessions (`creditstate_unhealthy`) |
 
-**`unhealthy` is a sustained, per-pod minimum.** The relay sets `relay.creditstate.unhealthy` to 1 from process start
+**`unhealthy` is a sustained, per-pod reading (0.1.122).** The relay sets `relay.creditstate.unhealthy` to 1 from process start
 until its first successful credit-state read (seconds), then to 0 or 1 by health, so a maximum over 15 minutes would
-fire on every restart and rollout. The alert takes the minimum over 5 minutes, one series per pod (`groupBy`
-`k8s.pod.name`, which the node agent's k8sattributes puts on the resource when the relay exports through it), and
-fires when a pod's minimum is 1: a startup blip of seconds has a minimum of 0 and stays quiet, one healthy replica
-cannot mask an unhealthy one, and the runbook says a few seconds of 1 at startup is expected. If the relay's points
-carry no pod name the group is one series and a healthy replica masks. `relay.creditstate.missing` and
-`corrupt_entries` start at 0 and become non-zero only on a real condition, so they keep the 15-minute maximum.
+fire on every restart and rollout. HyperDX reads a gauge as each series' last reading in an interval, so the earlier
+text "the minimum over 5 minutes" was not what ran (a startup 1 that was the last reading of a window fired). The
+alert takes the last reading of each of two 5-minute windows in a row (`consecutiveWindows: 2`), one series per pod
+(`groupBy` `k8s.pod.name`, which the node agent's k8sattributes puts on the resource when the relay exports through it),
+and fires when a pod's reading is 1 in both: the relay reports every 60 s, so a startup 1 of seconds is followed by a 0
+in the same window and stays quiet, one healthy replica cannot mask an unhealthy one, and the runbook says a few
+seconds of 1 at startup is expected. If the relay's points carry no pod name the group is one series and a healthy
+replica masks. `relay.creditstate.missing` and
+`corrupt_entries` start at 0 and become non-zero only on a real condition, so they keep one 15-minute window.
 
 **Which service.** The alerts' `labels` select the relay's points by the resource attribute `service.name`, written
 once as `defaultAlerts.sessionRelay.serviceName` (default `krateo-llm-relay`); the four alerts carry the token

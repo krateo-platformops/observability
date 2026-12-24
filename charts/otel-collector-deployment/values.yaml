@@ -394,7 +394,7 @@ opentelemetry-collector:
         send_batch_size: 10000
         timeout: 5s
       memory_limiter:
-        check_interval: 5s
+        check_interval: 1s
         limit_percentage: 75
         spike_limit_percentage: 20
       k8sattributes:
@@ -481,24 +481,28 @@ opentelemetry-collector:
         logs_table_name: otel_logs
         traces_table_name: otel_traces
         metrics_table_name: otel_metrics
-        create_schema: true
-        # RETENTION — DO NOT REMOVE. Incident 2026-07: with no TTL the otel_* tables grew
-        # unbounded and filled the 10Gi ClickHouse volume in 8 days → every insert failed
-        # with code 243 (NOT_ENOUGH_SPACE) → the collectors buffered and OOM-crash-looped →
-        # telemetry dead. ttl: 168h stamps a native 7-day TTL into the CREATE TABLE the
-        # exporter issues, so FRESH installs are bounded from day one. NOTE: create_schema
-        # is CREATE ... IF NOT EXISTS — this ttl only applies at table CREATION; tables that
-        # already exist (e.g. the live bench) were fixed with a live
-        # `ALTER TABLE ... MODIFY TTL` (7 days) and are untouched by this setting.
-        # Disk-size sibling fixes: krateo-observability 0.1.9 (15Gi volume + 3-day
-        # system-log ttl via cluster.spec.settings.extraConfig).
-        ttl: 168h
+        # NO TABLE IS CREATED HERE (krateo-observability >= 0.1.122 makes them): create_schema false, so this collector starts and
+        # stays ready while ClickHouse is away. The tables, their TTL (global.otelRetention) and the trace-id lookup table and view
+        # come from krateo-observability's schema Job. Install or upgrade krateo-observability BEFORE this chart: until the tables
+        # exist every insert fails and waits for them (6 h, see retry_on_failure).
+        create_schema: false
         timeout: 10s
         retry_on_failure:
           enabled: true
           initial_interval: 5s
           max_interval: 30s
-          max_elapsed_time: 300s
+          # 6 h, bounded: a request waits while ClickHouse is away, and one ClickHouse always refuses cannot hold a consumer
+          # for ever. Still lost: what a pod's memory holds when the pod is deleted during an outage, an outage longer than
+          # 6 h, a log file rotated away before it was read.
+          max_elapsed_time: 6h
+        # COUNTED IN BATCHES, not bytes: this image (core v0.118.0) has no byte sizer and calls the switch `blocking`. A batch leaves every
+        # 5 s even when small, and this collector only reads events and cluster state, so a batch is a few KB. 600 batches hold about 50 minutes of the two log pipelines at that rate.
+        # A full queue blocks instead of dropping: the receivers here pull (the API server watch), so a pause loses nothing.
+        # hack/check-queue-budget.py bounds the worst case against the memory limiter.
+        sending_queue:
+          enabled: true
+          queue_size: 600
+          blocking: true
       # METRICS ONLY, a named instance of the exporter above with ONE extra setting on its connection:
       # materialized_views_ignore_errors=1 (connection_params, which the exporter adds to the DSN as ClickHouse
       # settings). A metric insert must not fail because a materialized view hanging off a metric table broke
@@ -513,10 +517,11 @@ opentelemetry-collector:
         password: "${env:CH_PASSWORD}"
         database: default
         metrics_table_name: otel_metrics
-        create_schema: true
-        # The same RETENTION as `clickhouse` above, for the metric tables this instance creates (the exporter
-        # creates only its own signal's tables at start): DO NOT REMOVE, see the 2026-07 incident there.
-        ttl: 168h
+        # NO TABLE IS CREATED HERE (krateo-observability >= 0.1.122 makes them): create_schema false, so this collector starts and
+        # stays ready while ClickHouse is away. The tables, their TTL (global.otelRetention) and the trace-id lookup table and view
+        # come from krateo-observability's schema Job. Install or upgrade krateo-observability BEFORE this chart: until the tables
+        # exist every insert fails and waits for them (6 h, see retry_on_failure).
+        create_schema: false
         timeout: 10s
         connection_params:
           materialized_views_ignore_errors: "1"
@@ -524,7 +529,18 @@ opentelemetry-collector:
           enabled: true
           initial_interval: 5s
           max_interval: 30s
-          max_elapsed_time: 300s
+          # 6 h, bounded: a request waits while ClickHouse is away, and one ClickHouse always refuses cannot hold a consumer
+          # for ever. Still lost: what a pod's memory holds when the pod is deleted during an outage, an outage longer than
+          # 6 h, a log file rotated away before it was read.
+          max_elapsed_time: 6h
+        # COUNTED IN BATCHES, not bytes: this image (core v0.118.0) has no byte sizer and calls the switch `blocking`. A batch leaves every
+        # 5 s even when small, and this collector only reads events and cluster state, so a batch is a few KB. 300 batches hold about 25 minutes of the metrics pipeline at that rate.
+        # A full queue blocks instead of dropping: the receivers here pull (the API server watch), so a pause loses nothing.
+        # hack/check-queue-budget.py bounds the worst case against the memory limiter.
+        sending_queue:
+          enabled: true
+          queue_size: 300
+          blocking: true
 
     service:
       pipelines:

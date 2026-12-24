@@ -149,6 +149,11 @@ def main():
         if subprocess.run(["docker", "exec", f"{net}-ch", "clickhouse-client", "-q", "SELECT 1"], capture_output=True).returncode == 0:
             break
         time.sleep(1)
+    sys.path.insert(0, str(root / "tests"))
+    import chart_schema  # the metric tables come from the chart's schema Job: the chart's exporter creates none
+    rc_schema, log_schema = chart_schema.make_tables(f"{net}-ch", root)
+    if rc_schema != 0:
+        raise SystemExit("the chart's schema Job failed: " + log_schema[-300:])
     cfg = {
         "receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}},
         "processors": {p: relay["processors"][p] for p in [*pipe["processors"], *keep_procs]},

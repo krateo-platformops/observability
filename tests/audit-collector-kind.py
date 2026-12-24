@@ -32,6 +32,7 @@ import uuid
 
 import yaml
 from vendored import require as require_vendored
+import chart_schema
 
 CHART = "charts/otel-collector-daemonset"
 NS, REL, CLUSTER = "krateo-system", "audit-test", "audit-" + uuid.uuid4().hex[:6]
@@ -216,6 +217,9 @@ def main():
         sh("kubectl", "--kubeconfig", KC, "--context", f"kind-{CLUSTER}", "create", "ns", NS)
         k("apply", "-f", "-", input=manifests(secrets.token_hex(12)))
         k("rollout", "status", "deploy/ch", "--timeout=180s")
+        # The collectors create no table (0.1.64): the chart's own schema Job makes them, as it does on a platform. otel_writer is this server's one user.
+        rc_, log_ = chart_schema.make_tables_kube(["kubectl", "--kubeconfig", KC, "--context", f"kind-{CLUSTER}", "-n", NS, "exec", "-i", "deploy/ch", "--"], root, "otel_writer")
+        check(rc_ == 0, f"the schema Job's script made the collector tables ({log_.strip()[-200:]})")
         # Only the audit collector is under test: the agents need a node's log and host paths.
         sh("helm", "--kubeconfig", KC, "--kube-context", f"kind-{CLUSTER}", "-n", NS, "install", REL, str(root / CHART),
            "--set", "auditCollector.enabled=true", "--set", "opentelemetry-collector.nodeSelector.none=none")

@@ -17,6 +17,13 @@ holds a stale state in between. No alert may have one unless its file is in LONG
 every `interval: <value>` that sits next to a `thresholdType:` (within four lines, either order) and refuses 6h, 12h and 1d. A
 templated interval is not judged.
 
+A fourth rule, on what a gauge alert says it reads (0.1.122): HyperDX reads a gauge as each series' LAST reading in an interval (measured on
+2.46.0, 24 December: last_value(Value) per series and interval), so `min`/`max` combine series and never look at the readings inside
+a window. A default Alert on a metric (metricRef) with aggregation min, max or avg may not say in its description or runbook that it
+reads "the lowest/highest reading" (also value, sample, count, figure), and may not claim "the whole window" (or "a whole N-minute
+window", "the whole last N minutes") unless it has consecutiveWindows >= 2, where the claim is about intervals in a row.
+0.1.121 and before said both, and two guards (a restart's zero on the disk alert, a startup 1 on the relay alert) did not do what the text said.
+
 Run: python3 hack/check-alert-thresholds.py [repo-root]      python3 hack/check-alert-thresholds.py --self-test
 Exit 0 = nothing new.
 """
@@ -96,7 +103,36 @@ def scan_intervals(text):
     return out
 
 
+CLAIM_EXTREME = re.compile(r"\b(lowest|highest|minimum|maximum)\s+(reading|value|sample|count|figure)s?\b", re.I)
+CLAIM_WHOLE = re.compile(r"\bwhole\s+(last\s+)?(\d+-minute\s+)?(window|\d+\s+minutes)\b", re.I)
+
+
+def scan_gauge_text(alerts):
+    """alerts: the defaultAlerts list. Returns (name, why) for each Alert on a metric whose text claims what a gauge alert cannot read."""
+    out = []
+    for a in alerts:
+        if not a.get("metricRef") or a.get("aggregation") not in ("min", "max", "avg"):
+            continue
+        text = str(a.get("description", "")) + " " + str(a.get("runbook", ""))
+        if CLAIM_EXTREME.search(text):
+            out.append((a["name"], "says it reads the lowest/highest reading: a gauge alert reads each series' last reading in an interval"))
+        if CLAIM_WHOLE.search(text) and int(a.get("consecutiveWindows") or 1) < 2:
+            out.append((a["name"], "says the whole window without consecutiveWindows >= 2: it reads the last reading of one interval"))
+    return out
+
+
 def self_test():
+    gcases = [
+        ({"name": "x", "metricRef": "m", "aggregation": "max", "description": "the highest reading in the window is 1"}, 1),
+        ({"name": "x", "metricRef": "m", "aggregation": "min", "description": "its lowest reading in the window is 1"}, 1),
+        ({"name": "x", "metricRef": "m", "aggregation": "max", "runbook": "the alert clears when the whole window is back to 0"}, 1),
+        ({"name": "x", "metricRef": "m", "aggregation": "min", "description": "below for the whole last 15 minutes"}, 1),
+        ({"name": "x", "metricRef": "m", "aggregation": "max", "consecutiveWindows": 2, "description": "held for the whole last 10 minutes"}, 0),
+        ({"name": "x", "metricRef": "m", "aggregation": "max", "consecutiveWindows": 2, "description": "the highest count is 1"}, 1),
+        ({"name": "x", "metricRef": "m", "aggregation": "max", "description": "the last reading of each window is 1"}, 0),
+        ({"name": "x", "metricRef": "m", "aggregation": "increase", "description": "the highest reading in the whole window"}, 0),
+        ({"name": "x", "aggregation": "max", "description": "the highest reading"}, 0),
+    ]
     cases = [
         ("threshold: 0\nthresholdType: above\n", 1),
         ("thresholdType: above\n  threshold: 0\n", 1),
@@ -127,6 +163,11 @@ def self_test():
         ("      where: '(SELECT count() FROM otel_metrics_sum WHERE x AND INTERVAL 86400 SECOND) > 0'\n", 0),
         ("      runbook: \"SELECT count() FROM otel_logs WHERE x AND INTERVAL 1 DAY\"\n", 0),
     ]
+    for a, want in gcases:
+        got = len(scan_gauge_text([a]))
+        if got != want:
+            print(f"self-test FAIL (gauge text): {a!r} -> {got}, want {want}")
+            fails += 1
     for text, want in dcases:
         got = len(scan_day(text))
         if got != want:
@@ -205,6 +246,11 @@ def main():
         if rel not in slow:
             print(f"FAIL  {rel}: no slow alert left, remove it from LONG_INTERVAL")
             fails += 1
+    import yaml
+    alerts = yaml.safe_load((root / "charts/krateo-observability/values.yaml").read_text())["defaultAlerts"]["alerts"]
+    for name, why in scan_gauge_text(alerts):
+        print(f"FAIL  {name}: {why}")
+        fails += 1
     print(f"{templated_total} threshold(s) are template expressions and were not judged")
     print("FAILED" if fails else "ok")
     return 1 if fails else 0

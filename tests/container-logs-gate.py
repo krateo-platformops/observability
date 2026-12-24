@@ -37,7 +37,7 @@ CONTAINER_LOG = {
     "sre-certificate-expires-soon", "sre-certificate-expires-very-soon", "sre-certificate-wrong-name-or-chain",
     "sre-certificate-not-served", "sre-certificate-probe-not-running", "sre-collector-export-copies-dropped",
     "sre-postgres-backup-bad", "sre-postgres-backup-check-silent", "sre-session-relay-permissions-unhealthy",
-    "sre-maintenance-window-open-too-long",
+    "sre-maintenance-window-open-too-long", "sre-collector-queue-filling",
 }
 FILELOG = "ResourceAttributes['telemetry.source'] = ''"
 failures = []
