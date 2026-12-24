@@ -398,7 +398,7 @@ def verify(rig, client, files_expected, flood_files=0):
     out = rig.q(f"SELECT Body, count() FROM otel_logs WHERE Body LIKE 'F-{RUN}-%' GROUP BY Body FORMAT TSV")
     got = {l.split("\t")[0]: int(l.split("\t")[1]) for l in out.splitlines() if "\t" in l}
     miss, dups = sorted(exp_f - set(got)), {k: v for k, v in got.items() if v > 1}
-    check(not miss and not dups and len(got) == len(exp_f), f"file log lines: {len(exp_f)} written, {len(got)} stored, {len(miss)} missing, {len(dups)} twice {miss[:3]} {list(dups)[:3]}")
+    check(len(exp_f) >= 30 and not miss and not dups and len(got) == len(exp_f), f"file log lines: {len(exp_f)} written, {len(got)} stored, {len(miss)} missing, {len(dups)} twice {miss[:3]} {list(dups)[:3]}")
     nw = int(rig.q(f"SELECT count() FROM otel_logs WHERE Body LIKE 'FW-{RUN}-%' AND length(Body) > 16000").strip() or 0)
     uw = int(rig.q(f"SELECT uniqExact(Body) FROM otel_logs WHERE Body LIKE 'FW-{RUN}-%' AND length(Body) > 16000").strip() or 0)
     check(client.wide_n > 0 and nw == client.wide_n and uw == client.wide_n, f"the 16 kB file lines: {client.wide_n} written, {nw} stored whole, {uw} different")
@@ -420,6 +420,9 @@ def verify(rig, client, files_expected, flood_files=0):
     for kind, table, col, prefix in (("audit", "krateo_audit", "LogAttributes['test.id']", "A"), ("flood", "krateo_audit", "LogAttributes['test.id']", "FL"),
                                      ("event", "otel_logs", "LogAttributes['test.id']", "E"), ("metric", "otel_metrics_gauge", "Attributes['test.id']", "M"),
                                      ("trace", "otel_traces", "SpanAttributes['test.id']", "T")):
+        # A pass over zero records proves nothing: each kind must have had a minimum accepted (flood: at least one request from each of the 6 clients).
+        floor = {"flood": 6 * 1500 if flood_files else 0, "floodevt": 6 if flood_files else 0, "audit": 30, "event": 3, "metric": 30, "trace": 30}[kind]
+        check(len(client.accepted[kind]) >= floor, f"{kind}: at least {floor} accepted for the count to mean anything ({len(client.accepted[kind])})")
         miss, dups, extra = count_ids(rig, table, col, prefix, client.accepted[kind])
         check(not miss and not dups and not extra,
               f"{kind}: {len(client.accepted[kind])} accepted, {len(miss)} missing, {len(dups)} stored twice, {len(extra)} not accepted but stored {miss[:2]} {list(dups)[:2]}")
