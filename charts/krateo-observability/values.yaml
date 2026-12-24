@@ -74,6 +74,16 @@ global:
   otelDedup:
     window: 30000
 
+  # otelRetention: how long the tables the collectors write keep their rows, as days in the TTL of the CREATE TABLE the schema Job
+  # issues. ONE source: the collector charts no longer carry a ttl (they create no table). It applies to a table CREATED by the Job
+  # (a new installation, or a table that was dropped); a table that already exists is never altered, so a changed value does NOT
+  # change the TTL of an existing table (run ALTER TABLE ... MODIFY TTL by hand as a user allowed to). days: otel_logs, otel_traces,
+  # otel_traces_trace_id_ts and the five otel_metrics_* tables. auditDays: krateo_audit (732 days = 24 months, always fits across
+  # 29 February 2028); krateo-audit-worm's retention must match it, see that chart's values.
+  otelRetention:
+    days: 7
+    auditDays: 732
+
 # ---------------------------------------------------------------------------
 # Krateo additions (rendered by this chart's own templates)
 # ---------------------------------------------------------------------------
@@ -2803,11 +2813,13 @@ clickstack:
               # chart_ddl: the schema Job and CronJob (0.1.99, templates/clickhouse-schema.yaml), the only user that creates
               # the chart's own schema. ONE grants item, ONE statement (users.d applies only the first); exactly what the DDL needs:
               #   CREATE DATABASE on cmp, showback and llm_usage; CREATE TABLE, ALTER ADD COLUMN and ALTER MODIFY SETTING on the
-              #   seven collector tables of `default`; CREATE TABLE on the two billing target tables and (0.1.109) on krateo_maintenance_windows; CREATE VIEW, ALTER VIEW MODIFY
+              #   seven collector tables of `default`; CREATE TABLE on the two billing target tables and (0.1.109) on krateo_maintenance_windows;
+              #   (collectors without create_schema) CREATE TABLE on krateo_audit and otel_traces_trace_id_ts, CREATE VIEW on its view otel_traces_trace_id_ts_mv,
+              #   and SELECT on otel_traces plus SELECT and INSERT on otel_traces_trace_id_ts, which ClickHouse demands of whoever creates that view; CREATE VIEW, ALTER VIEW MODIFY
               #   QUERY and ALTER MODIFY COMMENT on the three billing views; SET DEFINER on billing-mv-definer (a view with
               #   DEFINER = that user is refused without it). ClickHouse also demands SELECT on the views' source tables and
               #   SELECT and INSERT on their target tables of whoever creates a view (verified on 26.10.3.7). Not granted: DROP,
-              #   TRUNCATE, ALTER DELETE or UPDATE, any grant option, anything on logs-only tables, krateo_audit or system.
+              #   TRUNCATE, ALTER DELETE or UPDATE, any grant option, anything on logs-only tables, any other right on krateo_audit, or system.
               #   Any privilege on a table also lets it see it in system.tables / system.columns, which the steps' guards read.
               chart_ddl:
                 password_sha256_hex:
@@ -2830,7 +2842,12 @@ clickstack:
                       CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON showback.mv_otel_usage_sum,
                       CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON cmp.mv_otel_health,
                       SET DEFINER ON `billing-mv-definer`,
-                      CREATE TABLE ON default.krateo_maintenance_windows
+                      CREATE TABLE ON default.krateo_maintenance_windows,
+                      CREATE TABLE ON default.krateo_audit,
+                      CREATE TABLE ON default.otel_traces_trace_id_ts,
+                      CREATE VIEW ON default.otel_traces_trace_id_ts_mv,
+                      SELECT ON default.otel_traces,
+                      SELECT, INSERT ON default.otel_traces_trace_id_ts
               # maintenance_sync: the maintenance-window sync CronJob (0.1.109, templates/maintenance-sync.yaml). It reads the
               # declared windows from the Kubernetes API and writes their state into krateo_maintenance_windows, which chart_ddl
               # creates: SELECT (the job compares what it read with the latest stored state) and INSERT on that one table, no

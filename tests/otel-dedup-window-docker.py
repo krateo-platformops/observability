@@ -10,14 +10,14 @@ renders the chart (helm template) and loads those scripts, with the chart's user
      the reference.
   B. FRESH INSTALL. A ClickHouse with the chart's rendered startup scripts and no table. SHOW CREATE TABLE of every one of the seven must
      equal the reference plus exactly `non_replicated_deduplication_window = N` (the DRIFT GUARD: a collector bump that changes the
-     exporter's DDL fails here; regenerate the scripts from the new exporter's sqltemplates). krateo_audit is not created by the scripts.
-     The collector, started AFTER the server (create_schema true: its CREATE ... IF NOT EXISTS is a no-op), then writes logs, traces and
+     exporter's DDL fails here; regenerate the scripts from the new exporter's sqltemplates). The scripts also create krateo_audit and the trace-id lookup table and view (0.1.121), without a window.
+     The collector, started AFTER the server with create_schema false (as the collector charts run since 0.1.121), then writes logs, traces and
      metrics through OTLP and rows land in otel_logs, otel_traces and otel_metrics_gauge; the tables are still the same, and krateo_audit,
      which only the exporter makes, has no window.
   C. UPGRADE. A server on a volume whose tables the exporter made WITHOUT the setting (with rows in them), then restarted with the
      startup scripts: every one of the seven shows the window, the rows are still there, krateo_audit does not. An older value (100)
      is replaced by the chart's at the next start.
-  D. WINDOW 0 (--set global.otelDedup.window=0): every dedup script is skipped; a fresh server has none of the tables.
+  D. WINDOW 0 (--set global.otelDedup.window=0): the window steps are skipped; every table is still created, with no window.
   E. THE REGRESSION. On B's server: the same block inserted twice leaves ONE copy; a second block sharing one row with the first is kept
      whole; the same under the exporter's async_insert=1, async_insert_deduplicate=0. The control: krateo_audit has no window and stores
      the same block twice.
@@ -58,6 +58,8 @@ PID = os.getpid()
 NET = f"dedup-net-{PID}"
 SEVEN = ["otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
          "otel_metrics_exponential_histogram", "otel_metrics_summary"]
+# Tables and the view the exporter makes besides the seven; the chart creates them too (0.1.121), without a window.
+EXTRA = ["otel_traces_trace_id_ts", "otel_traces_trace_id_ts_mv", "krateo_audit"]
 SETTING = re.compile(r", non_replicated_deduplication_window = \d+")
 # The ONE column the chart adds to otel_logs (0.1.89), as SHOW CREATE TABLE prints it.
 EXTRA_COL = "    `TimestampTime` DateTime DEFAULT toDateTime(Timestamp),\n"
@@ -172,7 +174,7 @@ class Env:
             self.applied[name] = chusers.apply_schema(name, startup["cm"], "chart_ddl", self.pws["chart_ddl"])[0]
         return port if check(ok, f"[{name}] ClickHouse answers") else None
 
-    def collector(self, name, alias, otlp_port=None):
+    def collector(self, name, alias, otlp_port=None, create_schema=True):
         self.n += 1
         cfg = self.work / f"coll{self.n}.yaml"
         ep = f"tcp://{alias}:9000"
@@ -181,9 +183,9 @@ class Env:
             "exporters": {
                 # the settings of the collector charts: the tables, create_schema, ttl 168h, MergeTree by default
                 "clickhouse": {"endpoint": ep, "database": "default", "logs_table_name": "otel_logs", "traces_table_name": "otel_traces",
-                               "metrics_table_name": "otel_metrics", "create_schema": True, "ttl": "168h", "timeout": "10s"},
+                               "metrics_table_name": "otel_metrics", "create_schema": create_schema, "ttl": "168h", "timeout": "10s"},
                 "clickhouse/audit": {"endpoint": ep, "database": "default", "logs_table_name": "krateo_audit",
-                                     "create_schema": True, "ttl": "17568h", "timeout": "10s"}},
+                                     "create_schema": create_schema, "ttl": "17568h", "timeout": "10s"}},
             "service": {"pipelines": {
                 "logs": {"receivers": ["otlp"], "exporters": ["clickhouse", "clickhouse/audit"]},
                 "traces": {"receivers": ["otlp"], "exporters": ["clickhouse"]},
@@ -276,10 +278,10 @@ def main():
         if pa is None:
             return 1
         env.collector(f"dedup-ca-{PID}", "dedup-a")
-        if not check(wait_tables(pa, SEVEN + ["krateo_audit"]), "[A] the exporter made the seven tables and krateo_audit"):
+        if not check(wait_tables(pa, SEVEN + EXTRA), "[A] the exporter made the seven tables, the trace-id lookup table and view, and krateo_audit"):
             print(sh("docker", "logs", f"dedup-ca-{PID}").stderr[-1500:])
             return 1
-        ref = {t: show(pa, t) for t in SEVEN}
+        ref = {t: show(pa, t) for t in SEVEN + EXTRA}
         check(all(ref.values()) and all("non_replicated_deduplication_window" not in v for v in ref.values()),
               "[A] reference: SHOW CREATE TABLE of the exporter's seven tables, with no window")
         check("TYPE text(" in ref["otel_logs"], "[A] the exporter picked the text indexes on 26.10 (what the scripts copy)")
@@ -298,7 +300,13 @@ def main():
                   f"[B] drift guard, {t}: SHOW CREATE TABLE equals the real exporter's plus exactly the window {WINDOW}")
             if got is not None and not same:
                 print("\n".join(list(difflib.unified_diff(ref[t].splitlines(), normalise(t, got).splitlines(), "exporter", "chart", lineterm=""))[:12]))
-        check(show(pb, "krateo_audit") is None, "[B] krateo_audit is not created by the scripts")
+        for t in EXTRA:
+            got = show(pb, t)
+            same = got is not None and normalise(t, got) == ref[t]
+            check(same and "non_replicated_deduplication_window" not in got,
+                  f"[B] drift guard, {t}: SHOW CREATE TABLE equals the real exporter's, with no window")
+            if got is not None and not same:
+                print("\n".join(list(difflib.unified_diff(ref[t].splitlines(), normalise(t, got).splitlines(), "exporter", "chart", lineterm=""))[:12]))
         logs_text = show(pb, "otel_logs") or ""
         check(logs_text.index("`Timestamp` ") < logs_text.index(EXTRA_COL) < logs_text.index("`TraceId`"),
               "[B] otel_logs: TimestampTime is the second column, right after Timestamp")
@@ -318,11 +326,11 @@ def main():
         check(ch(pb, "SELECT count() FROM system.tables WHERE database = 'showback' AND name IN ('mv_otel_usage_gauge', 'mv_otel_usage_sum')") == (True, "2"),
               "[B] the billing views exist after the FIRST start (the metric tables they read are made before them)")
         coll_b, otlp_port = f"dedup-cb-{PID}", free_port()
-        env.collector(coll_b, "dedup-b", otlp_port)
-        check(wait_tables(pb, ["krateo_audit"]), "[B] the collector (create_schema) made krateo_audit")
+        env.collector(coll_b, "dedup-b", otlp_port, create_schema=False)
+        check(wait_tables(pb, ["krateo_audit"]), "[B] krateo_audit exists (made by the scripts; the collector runs with create_schema false)")
         check(window_of(pb, "krateo_audit") is None, "[B] krateo_audit has no window")
         check(all(show(pb, t) is not None and normalise(t, show(pb, t)) == ref[t] and window_of(pb, t) == WINDOW for t in SEVEN),
-              "[B] the collector's create_schema changed nothing: the seven tables are as the scripts made them")
+              "[B] the seven tables are as the scripts made them")
         now = int(time.time() * 1e9)
         res = {"attributes": [{"key": "service.name", "value": {"stringValue": "dedup-e2e"}}]}
         st = [otlp(otlp_port, "/v1/logs", {"resourceLogs": [{"resource": res, "scopeLogs": [{"logRecords": [
@@ -509,8 +517,9 @@ def main():
         if pd is None:
             return 1
         check(env.applied.get(f"dedup-d-{PID}") == 0, "[D] the schema applier succeeded with window 0")
-        check(ch(pd, "SELECT groupArray(name) FROM system.tables WHERE database = 'default' AND name LIKE 'otel%' FORMAT TSVRaw") == (True, "['otel_logs']"),
-              "[D] window 0: the only otel_* table the scripts create is otel_logs (the column), and they alter no setting")
+        check(all(show(pd, t) is not None and normalise(t, show(pd, t)) == ref[t] for t in SEVEN + EXTRA),
+              "[D] window 0: every table is created, equal to the real exporter's, and no setting is altered")
+        check(all(window_of(pd, t) == 0 or window_of(pd, t) is None for t in SEVEN + EXTRA), "[D] window 0: no table carries a window")
         check(ch(pd, "SELECT count() FROM system.columns WHERE database = 'default' AND table = 'otel_logs' AND name = 'TimestampTime'") == (True, "1"),
               "[D] window 0: otel_logs has TimestampTime (its scripts do not depend on the window)")
         check(window_of(pd, "otel_logs") == 0, "[D] window 0: the otel_logs table has window 0 (the default, no deduplication)")
