@@ -593,7 +593,7 @@ def check_guard(root):
     pub = next(iter(sorted(v for k, v in published_secrets(root / CHART).items() if k != "HYPERDX_API_KEY")))
     overlay({"otelCredentials": {"password": pub}}, "otelCredentials.password is a published default", "otelCredentials.password set to a published default fails the render")
     overlay({"otelCredentials": {"password": ""}} | {"clickstack": {"hyperdx": {"deployment": {"defaultConnections": "[]"}}}},
-            "defaultConnections must stay empty", "a non-empty defaultConnections (upstream's, with the password in the pod spec) fails the render")
+            "/clickstack/hyperdx/deployment/defaultConnections': maxLength", "a non-empty defaultConnections (upstream's, with the password in the pod spec) fails the render")
     overlay({"clickstack": {"hyperdx": {"deployment": {"initContainers": [{"name": "wait-for-mongodb-auth", "image": "x"}]}}}},
             "initContainers", "an initContainers override that drops wait-for-clickhouse-connection fails the render")
     ok = render(root, "--set", "otelCredentials.password=" + "p" * 20)
