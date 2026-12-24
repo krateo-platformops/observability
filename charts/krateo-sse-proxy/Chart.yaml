@@ -128,7 +128,8 @@ type: application
 # sign-ins are ended and not only when its token expires. Empty = nothing is asked, behaviour as 1.10.0. The chart has no NetworkPolicy and adds
 # none (a first egress policy on a pod blocks everything it does not name): where network rules are enforced, sse-proxy needs a way out to that
 # address and the one that answers needs a way in from sse-proxy. Only the causes named in auth.sessionCheckEndingCauses (default SessionEnded, TokenExpired, TokenInvalid, KeyNotPublished) end a stream; any other cause is no answer, with a warning in the log. The address must be snowplow 1.12.98 or later. Needs the 1.11.1 image to exist; roll with the value empty first.
-version: 0.1.39
+# 0.1.40: service.nodePort is written to the Service only when service.type is NodePort (sse-proxy#54). Before, a nodePort set with another type made the apiserver refuse the whole Service; authn and frontend already gate it on the type. With type NodePort, or with no nodePort set, the render is unchanged; with another type the nodePort is now ignored.
+version: 0.1.40
 appVersion: "1.11.1"
 home: https://krateo.io
 icon: https://github.com/krateoplatformops/krateo/blob/main/docs/media/logo.svg
