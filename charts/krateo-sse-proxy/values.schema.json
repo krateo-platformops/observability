@@ -95,6 +95,20 @@
         "urlAuthn": {
           "type": "string",
           "description": "authn base URL for RS256/JWKS verification of end-user JWTs on /events and /notifications; the JWKS document is fetched from <urlAuthn>/.well-known/jwks.json. Empty defaults to authn in this release's namespace. Verification is mandatory by design (no open mode); set this only to point at a non-co-located authn."
+        },
+        "sessionCheckUrl": {
+          "type": "string",
+          "description": "Optional sign-in check (sse-proxy 1.11.0). Absolute http(s) URL, with a host and no user info, query or fragment, that the person's own token is shown to. Empty = off."
+        },
+        "sessionCheckInterval": {
+          "type": "string",
+          "pattern": "^$|^[0-9]+(\\.[0-9]+)?(ms|s|m|h)$",
+          "description": "How often an open stream asks again (a Go duration). Empty = 30s."
+        },
+        "sessionCheckGiveUpAfter": {
+          "type": "string",
+          "pattern": "^$|^[0-9]+(\\.[0-9]+)?(ms|s|m|h)$",
+          "description": "An open stream ends after this long without a clear answer. Empty = 5m."
         }
       }
     },

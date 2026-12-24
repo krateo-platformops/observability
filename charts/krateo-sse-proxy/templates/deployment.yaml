@@ -58,6 +58,20 @@ spec:
             # a non-co-located authn.
             - name: URL_AUTHN
               value: {{ .Values.auth.urlAuthn | default (printf "http://authn.%s.svc.cluster.local:8082" .Release.Namespace) | quote }}
+          {{- if .Values.auth.sessionCheckUrl }}
+            # Optional sign-in check (sse-proxy 1.11.0): off unless auth.sessionCheckUrl is set. Each knob is emitted only
+            # when set, so an unset value leaves the binary's own default.
+            - name: SIGN_IN_CHECK_URL
+              value: {{ .Values.auth.sessionCheckUrl | quote }}
+          {{- if .Values.auth.sessionCheckInterval }}
+            - name: SIGN_IN_CHECK_INTERVAL
+              value: {{ .Values.auth.sessionCheckInterval | quote }}
+          {{- end }}
+          {{- if .Values.auth.sessionCheckGiveUpAfter }}
+            - name: SIGN_IN_CHECK_GIVE_UP_AFTER
+              value: {{ .Values.auth.sessionCheckGiveUpAfter | quote }}
+          {{- end }}
+          {{- end }}
           {{- if eq (include "krateo-sse-proxy.otelAnySignal" .) "true" }}
             # OTLP export (telemetry.go). EVERY var below is emitted ONLY when the
             # corresponding value is set, so an unset value leaves the BINARY's own default

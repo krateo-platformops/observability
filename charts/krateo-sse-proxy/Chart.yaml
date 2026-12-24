@@ -123,8 +123,13 @@ type: application
 # another start for named namespaces, rendered as NAMESPACE_SINCE with rbacScoping.enabled; a key that is
 # not a namespace name or a time that is not UTC to the second is refused when the chart renders. The entry applies to the name,
 # whatever the namespace's creation time; remove it when the namespace is deleted.
-version: 0.1.38
-appVersion: "1.10.0"
+# 0.1.39: bump the sse-proxy image to 1.11.0, and new values auth.sessionCheckUrl, .sessionCheckInterval and .sessionCheckGiveUpAfter (off by default). With auth.sessionCheckUrl set, sse-proxy shows
+# the person's own token to that ONE address when a stream opens and at an interval while it is open, so a stream ends soon after the person's
+# sign-ins are ended and not only when its token expires. Empty = nothing is asked, behaviour as 1.10.0. The chart has no NetworkPolicy and adds
+# none (a first egress policy on a pod blocks everything it does not name): where network rules are enforced, sse-proxy needs a way out to that
+# address and the one that answers needs a way in from sse-proxy. Needs the 1.11.0 image to exist; roll with the value empty first.
+version: 0.1.39
+appVersion: "1.11.0"
 home: https://krateo.io
 icon: https://github.com/krateoplatformops/krateo/blob/main/docs/media/logo.svg
 keywords:
@@ -138,4 +143,4 @@ sources:
 annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
-    ghcr.io/krateo-platformops/sse-proxy:1.10.0
+    ghcr.io/krateo-platformops/sse-proxy:1.11.0
