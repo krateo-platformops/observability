@@ -1,0 +1,5 @@
+{{- if and .Values.enabled .Values.networkPolicy.enabled (eq .Values.networkPolicy.apiServerEgress "port") }}
+Network policy: the Kubernetes API server is named by its port alone ({{ join ", " .Values.networkPolicy.apiServerPorts }}), no address. That opens
+the port on every host, inside and outside the cluster, and nothing else; it works on every CNI. On Cilium, apiServerEgress: cilium opens nothing else (measured only where the API server is a node); address names CIDRs, and Cilium does not match
+an address that belongs to a node (on a managed cluster this has not been measured).
+{{- end }}

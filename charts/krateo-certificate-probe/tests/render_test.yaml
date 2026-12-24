@@ -19,17 +19,152 @@ tests:
       - hasDocuments:
           count: 0
         template: networkpolicy.yaml
-  - it: refuses a network policy with no API server address
+  - it: names the API server by its port alone by default, no address (port mode)
     set:
       enabled: true
     template: networkpolicy.yaml
     asserts:
+      - equal:
+          path: spec.egress[1]
+          value:
+            ports:
+              - protocol: TCP
+                port: 6443
+  - it: address mode with an empty list is refused, and says what it does not select
+    set:
+      enabled: true
+      networkPolicy.apiServerEgress: address
+    template: networkpolicy.yaml
+    asserts:
       - failedTemplate:
-          errorPattern: apiServerCidrs is required
-  - it: with an API server address renders the CronJob, ConfigMap and policy
+          errorPattern: Cilium does not match an address that belongs to a node
+  - it: address mode names the CIDRs and the ports
+    set:
+      enabled: true
+      networkPolicy.apiServerEgress: address
+      networkPolicy.apiServerCIDRs: [203.0.113.10/32]
+    template: networkpolicy.yaml
+    asserts:
+      - equal:
+          path: spec.egress[1].to
+          value:
+            - ipBlock:
+                cidr: 203.0.113.10/32
+      - equal:
+          path: spec.egress[1].ports
+          value:
+            - protocol: TCP
+              port: 6443
+  - it: cilium mode renders a CiliumNetworkPolicy by entity next to the standard policy
+    capabilities:
+      apiVersions:
+        - cilium.io/v2/CiliumNetworkPolicy
+    set:
+      enabled: true
+      networkPolicy.apiServerEgress: cilium
+    template: networkpolicy.yaml
+    asserts:
+      - hasDocuments:
+          count: 2
+      - isKind:
+          of: CiliumNetworkPolicy
+        documentIndex: 1
+      - equal:
+          path: spec.egress
+          value:
+            - toEntities:
+                - kube-apiserver
+              toPorts:
+                - ports:
+                    - port: "6443"
+                      protocol: TCP
+        documentIndex: 1
+      - equal:
+          path: spec.egress[1].ports
+          value:
+            - protocol: TCP
+              port: 443
+        documentIndex: 0
+  - it: cilium mode without the CRD fails with a clear sentence
+    set:
+      enabled: true
+      networkPolicy.apiServerEgress: cilium
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: needs Cilium's CiliumNetworkPolicy CRD
+  - it: cilium mode refuses CIDRs
+    capabilities:
+      apiVersions:
+        - cilium.io/v2/CiliumNetworkPolicy
+    set:
+      enabled: true
+      networkPolicy.apiServerEgress: cilium
+      networkPolicy.apiServerCIDRs: [203.0.113.10/32]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: apiServerCIDRs must be empty with apiServerEgress cilium
+  - it: port mode refuses addresses (a lost mode must not silently change the rule)
+    set:
+      enabled: true
+      networkPolicy.apiServerCIDRs: [203.0.113.10/32]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: apiServerCIDRs must be empty with apiServerEgress port
+  - it: port mode refuses 443, with the reason
+    set:
+      enabled: true
+      networkPolicy.apiServerPorts: [443]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: lists 443 with apiServerEgress port.*lift the block on private addresses
+  - it: port mode refuses a port that is also a listener port
+    set:
+      enabled: true
+      networkPolicy.ports: [443, 8443]
+      networkPolicy.apiServerPorts: [8443]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: lists 8443 with apiServerEgress port
+  - it: the old keys are refused with the new key named
     set:
       enabled: true
       networkPolicy.apiServerCidrs: [203.0.113.10/32]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: apiServerCidrs was removed in 0.1.1; use networkPolicy.apiServerEgress
+  - it: the old port key is refused with the new key named
+    set:
+      enabled: true
+      networkPolicy.apiServerPort: 443
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: apiServerPort was removed in 0.1.1; use networkPolicy.apiServerPorts
+  - it: a listener on a private address stays blocked on its port; the API server port does not open it
+    set:
+      enabled: true
+    template: networkpolicy.yaml
+    asserts:
+      - equal:
+          path: spec.egress[2].ports
+          value:
+            - protocol: TCP
+              port: 443
+      - contains:
+          path: spec.egress[2].to[0].ipBlock.except
+          content: 10.0.0.0/8
+      - contains:
+          path: spec.egress[2].to[0].ipBlock.except
+          content: 169.254.0.0/16
+  - it: with defaults renders the CronJob, ConfigMap and policy
+    set:
+      enabled: true
     asserts:
       - hasDocuments:
           count: 1
@@ -43,7 +178,6 @@ tests:
   - it: runs two upstream images pinned by digest, non-root, read-only root
     set:
       enabled: true
-      networkPolicy.apiServerCidrs: [203.0.113.10/32]
     template: cronjob.yaml
     asserts:
       - matchRegex:
@@ -70,7 +204,6 @@ tests:
   - it: gives the role get and list on gateways and httproutes, get on two discovery documents, and nothing else, no Secret
     set:
       enabled: true
-      networkPolicy.apiServerCidrs: [203.0.113.10/32]
     template: rbac.yaml
     documentSelector:
       path: kind
@@ -88,7 +221,6 @@ tests:
     set:
       enabled: true
       rbac.create: false
-      networkPolicy.apiServerCidrs: [203.0.113.10/32]
     template: rbac.yaml
     asserts:
       - hasDocuments:
@@ -101,7 +233,6 @@ tests:
       maxAddresses: 100
       connectTimeoutSeconds: 10
       activeDeadlineSeconds: 900
-      networkPolicy.apiServerCidrs: [203.0.113.10/32]
     template: networkpolicy.yaml
     asserts:
       - failedTemplate:
@@ -109,7 +240,6 @@ tests:
   - it: egress to the listeners' ports excepts private and metadata ranges
     set:
       enabled: true
-      networkPolicy.apiServerCidrs: [203.0.113.10/32]
     template: networkpolicy.yaml
     asserts:
       - equal:
@@ -127,7 +257,6 @@ tests:
     set:
       enabled: true
       trust.caConfigMap.name: my-ca
-      networkPolicy.apiServerCidrs: [203.0.113.10/32]
     template: cronjob.yaml
     asserts:
       - contains:
@@ -142,7 +271,6 @@ tests:
         - name: www.example.com
           port: 8443
         - name: api.example.com
-      networkPolicy.apiServerCidrs: [203.0.113.10/32]
     template: cronjob.yaml
     asserts:
       - matchRegex:
@@ -158,7 +286,6 @@ tests:
   - it: ships the script and the jq program in the ConfigMap, and names no vendor
     set:
       enabled: true
-      networkPolicy.apiServerCidrs: [203.0.113.10/32]
     template: configmap.yaml
     asserts:
       - matchRegex:

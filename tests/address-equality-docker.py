@@ -315,7 +315,7 @@ def run(image, cfg, requests, signal, limits=None):
                 break
         st = sh("docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", name, check_=False).stdout.strip()
         oom = sh("docker", "inspect", "-f", "{{.State.OOMKilled}}", name, check_=False).stdout.strip()
-        rows = out.read_text().splitlines() if out.exists() else []
+        rows = out.read_text().rpartition("\n")[0].splitlines() if out.exists() else []  # whole lines only: the collector may be writing the last one
         return rows, up, st, oom
     finally:
         sh("docker", "rm", "-f", name, check_=False)

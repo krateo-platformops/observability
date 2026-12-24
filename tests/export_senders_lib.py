@@ -13,6 +13,7 @@ import json
 import os
 import pathlib
 import secrets
+import sys
 import socket
 import subprocess
 import tempfile
@@ -92,6 +93,26 @@ def export_values(endpoint=EXPORT_HOST + ":4317", audit=EXPORT_HOST + ":4319"):
 
 
 # ------------------------------------------------------------------------------------- config reduction --
+def export_route(cfg, pipeline):
+    """How the export copy leaves `pipeline` in a (reduced or rendered) config: ("direct", exporter) when the pipeline itself names an export
+    exporter, ("shield", exporter, reader_pipeline, reader_processors) when it names a forward/export-* connector whose reader pipeline
+    holds the export exporter, None when there is no copy. A pipeline without a batch processor of its own (the ClickHouse exporters batch)
+    sends the copy through its own shield pipeline, so a refusal of the export reaches the receiver only if that pipeline loses its batch."""
+    pipes = cfg["service"]["pipelines"]
+    ex = pipes[pipeline]["exporters"]
+    direct = [e for e in ex if e.startswith(("otlp/export", "otlp_grpc/export"))]
+    if direct:
+        return ("direct", direct[0])
+    for c in ex:
+        if c.startswith("forward/export-"):
+            for n, q in pipes.items():
+                if q["receivers"] == [c]:
+                    e = [x for x in q["exporters"] if x.startswith(("otlp/export", "otlp_grpc/export"))]
+                    if e:
+                        return ("shield", e[0], n, list(q.get("processors", [])))
+    return None
+
+
 def reduce_config(relay, pipelines, *, file_sd=None, batch=None, keep_filelog_storage=False, no_batch=()):
     """The rendered config, cut to `pipelines`, changed only where a container needs it.
 
@@ -106,6 +127,18 @@ def reduce_config(relay, pipelines, *, file_sd=None, batch=None, keep_filelog_st
     """
     cfg = copy.deepcopy(relay)
     pipes = {}
+    # A pipeline whose export copy goes through a forward connector (it has no batch processor of its own: the ClickHouse exporter batches) brings
+    # the pipeline that reads the connector along, so the cut config is whole; no_batch on the pipeline then takes the batch out of that one.
+    pipelines = list(pipelines)
+    shield_of = {}
+    for name in list(pipelines):
+        for e in cfg["service"]["pipelines"].get(name, {}).get("exporters", []):
+            if e.startswith("forward/export-"):
+                reader = [n for n, q in cfg["service"]["pipelines"].items() if q["receivers"] == [e]]
+                if reader and reader[0] not in pipelines:
+                    pipelines.append(reader[0])
+                    shield_of[name] = reader[0]
+    no_batch = set(no_batch) | {shield_of[n] for n in no_batch if n in shield_of}
     for name in pipelines:
         if name not in cfg["service"]["pipelines"]:
             raise SystemExit(f"rendered config has no pipeline {name}")
@@ -235,6 +268,14 @@ class ClickHouse:
         if r.returncode != 0:
             raise RuntimeError(r.stderr.strip()[:300])
         return r.stdout.strip()
+
+    def make_tables(self, root):
+        """The collector tables, from the chart's own schema Job (the collector charts create none, 0.1.64). Raises when the script fails."""
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        import chart_schema
+        rc, log = chart_schema.make_tables(self.container, root, self.user, self.password)
+        if rc != 0:
+            raise RuntimeError("the schema Job's script failed: " + log[-300:])
 
     def tables(self):
         return set(self.q("SELECT name FROM system.tables WHERE database = 'default'").split())
@@ -523,3 +564,68 @@ def undo_collector_statistics(relay):
                             out.append(OLD_ROLES if x == NEW_ROLES else x)
                         block["statements"] = out
     return cfg
+
+
+def undo_exporter_batching(relay):
+    """0.1.64 (otel-collector-daemonset), 0.1.29 (tailsampling): the ClickHouse exporters batch (sending_queue.batch) and no batch processor
+    stands in front of them. Undone: the processor goes back at the end of every pipeline that is fed by a receiver (not a connector) and writes
+    ClickHouse, the exporters' queue blocks again and loses its batch, and the limits that bound one request (the OTLP receivers', the recombine's)
+    go away. Nothing else is touched."""
+    cfg = copy.deepcopy(relay)
+    conns = set((cfg.get("connectors") or {}).keys())
+    ch = {n for n in (cfg.get("exporters") or {}) if n == "clickhouse" or n.startswith("clickhouse/")}
+    for pipe in ((cfg.get("service") or {}).get("pipelines") or {}).values():
+        procs = pipe.get("processors", [])
+        if any(e in ch for e in pipe.get("exporters", [])) and not all(r in conns for r in pipe.get("receivers", [])) \
+                and "batch" not in procs and "batch/self" not in procs and procs:
+            pipe["processors"] = procs + ["batch"]
+    for proto in (((cfg.get("receivers") or {}).get("otlp") or {}).get("protocols") or {}).values():
+        for k in ("max_recv_msg_size_mib", "max_request_body_size"):
+            proto.pop(k, None)
+    for op in (((cfg.get("receivers") or {}).get("filelog") or {}).get("operators") or []):
+        if op.get("type") == "recombine":
+            op.pop("max_log_size", None)
+    for name, ex in (cfg.get("exporters") or {}).items():
+        q = ex.get("sending_queue") if isinstance(ex, dict) and (name == "clickhouse" or name.startswith("clickhouse/")) else None
+        if isinstance(q, dict) and "batch" in q:
+            q.pop("batch")
+            q["block_on_overflow"] = True
+    return cfg
+
+
+def undo_start_without_clickhouse(relay):
+    """0.1.64 (otel-collector-daemonset), 0.3.36 (deployment), 0.1.29 (tailsampling): the collectors start without ClickHouse. Applied to BOTH
+    sides, so a base that has the change loses the same lines: every ClickHouse exporter loses create_schema, ttl, the retry's max_elapsed_time and
+    the sending_queue, the memory limiter loses check_interval, and the processor transform/event-name leaves the config and the pipelines."""
+    cfg = copy.deepcopy(relay)
+    for name, ex in (cfg.get("exporters") or {}).items():
+        if isinstance(ex, dict) and (name == "clickhouse" or name.startswith("clickhouse/")):
+            for k in ("create_schema", "ttl", "sending_queue"):
+                ex.pop(k, None)
+            (ex.get("retry_on_failure") or {}).pop("max_elapsed_time", None)
+    ((cfg.get("processors") or {}).get("memory_limiter") or {}).pop("check_interval", None)
+    (cfg.get("processors") or {}).pop("transform/event-name", None)
+    ((cfg.get("receivers") or {}).get("filelog") or {}).get("retry_on_failure", {}).pop("max_elapsed_time", None)
+    for pipe in ((cfg.get("service") or {}).get("pipelines") or {}).values():
+        pipe["processors"] = [x for x in pipe.get("processors", []) if x != "transform/event-name"]
+    cfg = undo_exporter_batching(cfg)
+    return cfg
+
+
+A2A_NEW = ' and (attributes["a2a.method"] == nil or attributes["a2a.method"] == "")'
+A2A_OLD = ' and attributes["a2a.method"] == nil'
+
+
+def undo_a2a_empty_method(relay):
+    """0.1.64 (otel-collector-daemonset), the gateway audit projection: an a2a request with an EMPTY a2a.method is excluded like one with none.
+    Applied to BOTH sides, so a base that has the change loses nothing. It puts back exactly that one condition, as text, wherever it stands; any
+    other difference stays a difference (tests/export-senders-render.py holds the controls)."""
+    def walk(x):
+        if isinstance(x, str):
+            return x.replace(A2A_NEW, A2A_OLD)
+        if isinstance(x, list):
+            return [walk(i) for i in x]
+        if isinstance(x, dict):
+            return {k: walk(v) for k, v in x.items()}
+        return x
+    return walk(relay)

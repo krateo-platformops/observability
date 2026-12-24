@@ -47,6 +47,21 @@ An alert on silence is the point of the run line: no run line in a day means the
   that port, nowhere else; the network policy excepts private, link-local and metadata ranges by default (`networkPolicy.except`)
   and opens only `networkPolicy.ports`. If your gateways sit on a private address, remove that range from `except`, or use
   `connectVia: gateway-status`.
+- **How the policy names the API server** (`networkPolicy.apiServerEgress`, the same names as the platform's own charts):
+  - `port` (default): the API server's own TCP port(s), `apiServerPorts: [6443]`, to any destination, with no address. It works on every CNI.
+    **It opens that port on every host, inside the cluster and outside (every pod and the internet), and nothing else.** Measured on Cilium 1.20 in
+    kind, with kube-proxy and with its replacement: the probe reaches the API server through its Service address and through its node address;
+    another port on another pod, the kubelet's port and the Service on port 80 stay blocked. The chart refuses 443 (and any port of
+    `networkPolicy.ports`) in this mode, because a port with no address would lift the block on private addresses for the listeners' port, and that
+    block protects against a route that points at an inner address. A platform whose API server listens on 443 needs `address`, `cilium` or its own policy.
+    Read the port, read-only: `kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[0].ports[0].port}'`.
+  - `address`: those ports to the CIDRs in `apiServerCIDRs` (an empty list is refused). **Cilium does not match an address that belongs to a node**
+    (measured in kind, where the API server is a node: blocked with `/32` addresses, with whole ranges and with `policyCIDRMatchMode=nodes`, also
+    after an API server restart); on a managed cluster, where the API server is not a node, this has not been measured.
+  - `cilium`: a `CiliumNetworkPolicy` with `toEntities: [kube-apiserver]` on `apiServerPorts`, next to the standard policy (which keeps DNS and the
+    listeners). It opens nothing else. The install fails with a clear sentence when the cluster does not serve `cilium.io/v2` `CiliumNetworkPolicy`.
+    It was measured only where the API server is a node (kind); on a managed cluster it has not been measured.
+  - `apiServerCidrs` and `apiServerPort` (0.1.0) are gone; setting one is refused and names the new key.
 - A connect and a handshake each have `connectTimeoutSeconds`; one certificate costs at most about three times that;
   `maxAddresses` caps the run and the render refuses a cap that cannot fit in `activeDeadlineSeconds`.
 - Non-root, read-only root filesystem, no capabilities, small resource limits.

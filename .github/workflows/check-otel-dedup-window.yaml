@@ -13,6 +13,11 @@ on:
       - "tests/otel-dedup-window-docker.py"
       - "tests/clickhouse-users-docker.py"
       - "tests/vendored.py"
+      - "charts/otel-collector-daemonset/**"
+      - "charts/otel-collector-deployment/**"
+      - "charts/otel-collector-tailsampling/**"
+      - "tests/collector-start-without-clickhouse-docker.py"
+      - "tests/chart_schema.py"
       - ".github/workflows/check-otel-dedup-window.yaml"
   push:
     branches: [main]
@@ -20,6 +25,10 @@ on:
       - "charts/krateo-observability/**"
       - "tests/otel-dedup-window-docker.py"
       - "tests/clickhouse-users-docker.py"
+      - "charts/otel-collector-daemonset/**"
+      - "charts/otel-collector-deployment/**"
+      - "charts/otel-collector-tailsampling/**"
+      - "tests/collector-start-without-clickhouse-docker.py"
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -57,3 +66,26 @@ jobs:
         run: pip install --quiet pyyaml
       - name: The job, the user and the regression, in Docker
         run: python3 tests/otel-dedup-window-docker.py .
+
+  # The collectors start without ClickHouse (otel-collector-daemonset 0.1.64): the real collector with the charts' own exporters, an outage of
+  # seven minutes with a steady trickle and a flood, a new installation with the collector first, every accepted record counted exactly. A job of
+  # this workflow, not a workflow of its own: the release gate references at most 50 workflows (hack/check-release-candidate-coverage.py).
+  start-without-clickhouse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0 # the release before is read from history
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Start without ClickHouse, wait, deliver exactly once, in Docker
+        run: python3 tests/collector-start-without-clickhouse-docker.py .

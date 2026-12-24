@@ -99,8 +99,8 @@ def main():
         for _ in range(20):
             time.sleep(1)
             t, l = work / "out" / "traces.json", work / "out" / "logs.json"
-            if t.exists() and l.exists() and t.read_text().strip() and l.read_text().strip():
-                raw_t, raw_l = t.read_text(), l.read_text(); break
+            if t.exists() and l.exists() and "\n" in t.read_text() and "\n" in l.read_text():  # whole lines only: the collector may be writing the last one
+                raw_t, raw_l = (x.read_text().rpartition("\n")[0] for x in (t, l)); break
         if not raw_t:
             print(subprocess.run(["docker", "logs", name], capture_output=True, text=True).stderr[-2000:])
     finally:

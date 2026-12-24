@@ -43,6 +43,7 @@ import tempfile
 import time
 import uuid
 from vendored import require as require_vendored
+import chart_schema
 
 CHART = "charts/otel-collector-daemonset"
 CHILD_VALUES = "tests/fixtures/collector-child-values.yaml"
@@ -178,6 +179,9 @@ def main():
         pw = secrets.token_hex(12)
         kc("apply", "-f", "-", input=manifests(pw))
         kc("rollout", "status", "deploy/ch", "--timeout=180s")
+        # The collectors create no table (0.1.64): the chart's own schema Job makes them, as it does on a platform. otel_writer is this server's one user.
+        rc_, log_ = chart_schema.make_tables_kube(["kubectl", "--kubeconfig", KC, "--context", f"kind-{CLUSTER}", "-n", NS, "exec", "-i", "deploy/ch", "--"], root, "otel_writer")
+        check(rc_ == 0, f"the schema Job's script made the collector tables ({log_.strip()[-200:]})")
 
         # 1-4. The child.
         helm("install", REL, str(root / CHART), "-f", str(root / CHILD_VALUES))

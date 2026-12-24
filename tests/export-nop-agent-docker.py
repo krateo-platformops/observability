@@ -81,7 +81,8 @@ def agent_config(root):
         f'set(attributes["k8s.namespace.name"], "{L.NAMESPACE}")']}]}
     procs.insert(procs.index("transform/identity-claim") + 1, "transform/stand-in-k8sattributes")
     for p in cfg["service"]["pipelines"].values():
-        p["exporters"] = list(dict.fromkeys(e if e.startswith("otlp_grpc/export") else "nop" for e in p["exporters"]))
+        # the forward connector of the export copy stays: that is how the copy reaches its export pipeline when the pipeline has no batch
+        p["exporters"] = list(dict.fromkeys(e if (e.startswith("otlp_grpc/export") or e in cfg.get("connectors", {})) else "nop" for e in p["exporters"]))
     return cfg, image
 
 

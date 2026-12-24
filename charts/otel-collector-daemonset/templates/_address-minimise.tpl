@@ -489,10 +489,13 @@ skipped statement leaves the placeholder, never the original (see the header of 
   {{- if hasKey $pipelines $name }}
   {{- $p := index $pipelines $name }}
   {{- $new := list }}
+  {{- $placed := false }}
   {{- range $x := ($p.processors | default list) }}
-    {{- if eq $x "batch" }}{{ $new = append $new "transform/address-minimise-audit" }}{{ end }}
+    {{- if eq $x "batch" }}{{ $new = append $new "transform/address-minimise-audit" }}{{ $placed = true }}{{ end }}
     {{- $new = append $new $x }}
   {{- end }}
+  {{- /* No batch processor in front of the ClickHouse exporter any more (the exporter batches): the statements run last. */}}
+  {{- if not $placed }}{{ $new = append $new "transform/address-minimise-audit" }}{{ end }}
   {{- $_ := set $p "processors" $new }}
   {{- end }}
 {{- end }}

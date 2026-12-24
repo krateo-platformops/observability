@@ -160,11 +160,11 @@ def main():
         for _ in range(20):
             time.sleep(1)
             t, l = work / "out" / "traces.json", work / "out" / "logs.json"
-            if t.exists() and l.exists() and t.read_text().strip() and l.read_text().strip():
-                sp = json.loads(t.read_text().splitlines()[-1])["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+            if t.exists() and l.exists() and "\n" in t.read_text() and "\n" in l.read_text():  # whole lines only: the collector may be writing the last one
+                sp = json.loads(t.read_text().rpartition("\n")[0].splitlines()[-1])["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
                 span_attrs = {a["key"] for a in sp.get("attributes", [])}
                 event_attrs = {a["key"] for a in sp["events"][0].get("attributes", [])}
-                lr = json.loads(l.read_text().splitlines()[-1])["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]
+                lr = json.loads(l.read_text().rpartition("\n")[0].splitlines()[-1])["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]
                 log_attrs = {a["key"] for a in lr.get("attributes", [])}
                 break
         if span_attrs is None:

@@ -110,7 +110,7 @@ def main():
             path = work / "out" / "metrics.json"
             if path.exists() and path.read_text().strip():
                 got = {}
-                for line in path.read_text().splitlines():
+                for line in path.read_text().rpartition("\n")[0].splitlines():  # whole lines only: the collector may be writing the last one
                     for rm in json.loads(line).get("resourceMetrics", []):
                         a = {x["key"]: x["value"]["stringValue"] for x in rm["resource"]["attributes"]}
                         names = [m["name"] for sm in rm["scopeMetrics"] for m in sm["metrics"]]

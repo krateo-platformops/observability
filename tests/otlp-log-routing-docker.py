@@ -69,6 +69,7 @@ def check(cond, msg):
     print(("PASS " if cond else "FAIL ") + msg)
     if not cond:
         FAILS.append(msg)
+    return cond
 
 
 def sh(*args, check=True, **kw):
@@ -179,7 +180,7 @@ def read_out(path):
     recs = []
     if not path.exists():
         return recs
-    for line in path.read_text().splitlines():
+    for line in path.read_text().rpartition("\n")[0].splitlines():  # whole lines only: the collector may be writing the last one
         if not line.strip():
             continue
         for rl in json.loads(line).get("resourceLogs", []):
@@ -194,7 +195,7 @@ def read_full(path, tid):
     """The scope name and attribute keys of the record tagged tid, as the collector wrote it."""
     if not path.exists():
         return None
-    for line in path.read_text().splitlines():
+    for line in path.read_text().rpartition("\n")[0].splitlines():  # whole lines only: the collector may be writing the last one
         if not line.strip():
             continue
         for rl in json.loads(line).get("resourceLogs", []):
@@ -300,10 +301,10 @@ def created_ttl_days(chname, table, pw):
 
 
 def test_created_ttl(root):
-    """The chart's own clickhouse and clickhouse/audit exporters, unchanged but for the endpoint and the credentials, run
-    against a real ClickHouse and CREATE their tables (create_schema). krateo_audit is created with a 732-day TTL, otel_logs
-    with 7, each read back from the server."""
-    print("--- tables created by the chart's exporters: the TTL the server holds")
+    """The chart's schema Job makes the tables (krateo-observability, global.otelRetention); the chart's own clickhouse and clickhouse/audit
+    exporters, unchanged but for the endpoint and the credentials, create nothing (create_schema false) and run against them.
+    krateo_audit is created with a 732-day TTL, otel_logs with 7, each read back from the server."""
+    print("--- tables created by the chart's schema Job: the TTL the server holds")
     relay, image = render(root, False)
     net = "ttlnet-" + uuid.uuid4().hex[:6]
     ch = "ttlch-" + uuid.uuid4().hex[:6]
@@ -320,6 +321,10 @@ def test_created_ttl(root):
             time.sleep(1)
         else:
             return check(False, "ClickHouse answered")
+        import chart_schema
+        rc, log = chart_schema.make_tables(ch, root, "ttl", pw)
+        if not check(rc == 0, f"the chart's schema Job made the collector tables ({log.strip().splitlines()[-1:] if rc else 'ok'})"):
+            return
         exporters = {}
         for name in ("clickhouse", "clickhouse/audit"):
             e = copy.deepcopy(relay["exporters"][name])
@@ -328,7 +333,8 @@ def test_created_ttl(root):
             (e.get("sending_queue") or {}).pop("storage", None)
             exporters[name] = e
         check(exporters["clickhouse/audit"].get("logs_table_name") == "krateo_audit"
-              and exporters["clickhouse/audit"].get("create_schema") is True, "the audit exporter is the chart's, writes krateo_audit, creates its schema")
+              and exporters["clickhouse/audit"].get("create_schema") is False and "ttl" not in exporters["clickhouse/audit"],
+              "the audit exporter is the chart's, writes krateo_audit, creates no table and carries no ttl")
         cfg = {"receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}}, "exporters": exporters,
                "service": {"pipelines": {"logs": {"receivers": ["otlp"], "exporters": ["clickhouse", "clickhouse/audit"]}}}}
         (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False)); os.chmod(work / "otel.yaml", 0o644)
@@ -341,8 +347,8 @@ def test_created_ttl(root):
             time.sleep(1)
         else:
             print(sh("docker", "logs", "--tail", "40", col, check=False).stderr[-3000:])
-        check(got.get("krateo_audit") == 732, f"krateo_audit was created with a 732-day TTL, as the server reports it ({got.get('krateo_audit')})")
-        check(got.get("otel_logs") == 7, f"otel_logs was created with a 7-day TTL, as the server reports it ({got.get('otel_logs')})")
+        check(got.get("krateo_audit") == 732, f"krateo_audit was created by the Job with a 732-day TTL, as the server reports it ({got.get('krateo_audit')})")
+        check(got.get("otel_logs") == 7, f"otel_logs was created by the Job with a 7-day TTL, as the server reports it ({got.get('otel_logs')})")
     finally:
         sh("docker", "rm", "-f", col, ch, check=False)
         sh("docker", "network", "rm", net, check=False)
@@ -684,6 +690,18 @@ def test_url_masking(root):
     try:
         ch = start_ch(net)
         names.append(ch["name"])
+        # The collectors create no table (0.1.64): the chart's own schema Job makes them; the "before" collector writes beside them, to copies
+        # (same engine, TTL and settings) named with the suffix. The table names are read from the rendered exporters.
+        import chart_schema
+        rc_, log_ = chart_schema.make_tables(ch["name"], root, "ttl", ch["pw"])
+        check(rc_ == 0, f"the schema Job's script made the collector tables ({log_.strip()[-200:] if rc_ else 'ok'})")
+        if rc_ != 0:
+            return
+        exp_ = relay["exporters"]
+        tables = sorted({exp_["clickhouse"]["logs_table_name"], exp_["clickhouse"]["traces_table_name"], exp_["clickhouse/audit"]["logs_table_name"]})
+        for t_ in tables:
+            ok_ = "" == ch_query(ch, f"CREATE TABLE default.{t_}_before AS default.{t_}") and ch_query(ch, f"EXISTS TABLE default.{t_}_before").strip() == "1"
+            check(ok_, f"(setup) default.{t_}_before, a copy of the chart's table, for the collector without the masking statements")
         ips = {}
         for tag, suffix, drop in (("after", "", False), ("before", "_before", True)):
             nm = f"mask{tag}-" + uuid.uuid4().hex[:6]
@@ -735,6 +753,9 @@ def test_url_masking(root):
             time.sleep(1)
         for key, r in rows.items():
             check(len(r) >= want_rows, f"{key[0]} {key[1]}: every record arrived ({len(r)}/{want_rows})")
+        if any(len(r) < want_rows for r in rows.values()):
+            print("     stopping here: rows are missing, so the comparisons below would only repeat it")
+            return
         for table in ("otel_logs", "krateo_audit"):
             a, b = rows[("after", table)], rows[("before", table)]
             for i, body, attrs, kind, want in cases + [("audit-clean", "", {}, "clean", None), ("audit-leak", "", {}, "mask", None)]:
