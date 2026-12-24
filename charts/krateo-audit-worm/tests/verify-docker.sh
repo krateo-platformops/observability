@@ -481,6 +481,7 @@ original_back "the missing-table cases"
 # arrival, so it lies after the last seal, outside every sealed window, and the chain stays ok (the next seal then covers it). That is why a late record never turns the chain red.
 echo "== a row added inside a sealed window =="
 rebuild
+seal # the first window, empty, as on a new installation: rows in the log table with no seal at all would rightly be reported as a chain that was removed (chain_reset)
 insert 2; seal; insert 2; seal; insert 2; seal
 expect "$(CH -q "SELECT count() FROM krateo_audit_seal")" "4" "four seals by the sealer on the real view: an empty first window, then three windows with rows (read back)"
 expect "$(verify | cut -d' ' -f1,2)" "0 ok" "(a) CONTROL: three sealed windows, untouched: ok, exit 0"
