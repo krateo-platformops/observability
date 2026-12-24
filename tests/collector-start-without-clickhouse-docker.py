@@ -40,6 +40,9 @@ import uuid
 import yaml
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else ".").resolve()
+# The release before the tables moved to the schema Job: otel-collector-daemonset 0.1.63, krateo-observability 0.1.121. A fixed commit, not the
+# merge base with main: after the merge that is this change itself. Read from history, so the checkout needs fetch-depth 0.
+BASE_SHA = "6d12d818cfcce8ac172a9ee67fe14cbdf942a428"
 sys.path.insert(0, str(ROOT / "tests"))
 import chart_schema  # noqa: E402
 
@@ -484,7 +487,7 @@ def phase_twostep():
     rig = Rig("two")
     stop = threading.Event()
     try:
-        base_sha = os.environ.get("BASE_SHA") or sh("git", "-C", str(ROOT), "merge-base", "HEAD", "origin/main").stdout.strip()
+        base_sha = os.environ.get("BASE_SHA") or BASE_SHA
         oldroot = pathlib.Path(tempfile.mkdtemp(prefix="cswc-base-"))
         sh("sh", "-c", f"git -C {ROOT} archive {base_sha} charts/otel-collector-daemonset charts/otel-collector-tailsampling | tar -x -C {oldroot}")
         if not (oldroot / "charts/otel-collector-daemonset/Chart.yaml").exists():
