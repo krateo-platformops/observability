@@ -195,6 +195,7 @@ def run_scenario(root, label, mode, kind):
             check(has == want_export, f"[{label}] pipeline {p}: otlp_grpc/export {'present' if want_export else 'absent'} in the config under test")
     with L.Rig("expiso") as rig:
         ch = L.ClickHouse(rig)
+        ch.make_tables(root)
         work = rig.tmpdir()
         pods = rig.tmpdir()
         (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))

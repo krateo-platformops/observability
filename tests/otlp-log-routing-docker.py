@@ -69,6 +69,7 @@ def check(cond, msg):
     print(("PASS " if cond else "FAIL ") + msg)
     if not cond:
         FAILS.append(msg)
+    return cond
 
 
 def sh(*args, check=True, **kw):
@@ -689,6 +690,18 @@ def test_url_masking(root):
     try:
         ch = start_ch(net)
         names.append(ch["name"])
+        # The collectors create no table (0.1.64): the chart's own schema Job makes them; the "before" collector writes beside them, to copies
+        # (same engine, TTL and settings) named with the suffix. The table names are read from the rendered exporters.
+        import chart_schema
+        rc_, log_ = chart_schema.make_tables(ch["name"], root, "ttl", ch["pw"])
+        check(rc_ == 0, f"the schema Job's script made the collector tables ({log_.strip()[-200:] if rc_ else 'ok'})")
+        if rc_ != 0:
+            return
+        exp_ = relay["exporters"]
+        tables = sorted({exp_["clickhouse"]["logs_table_name"], exp_["clickhouse"]["traces_table_name"], exp_["clickhouse/audit"]["logs_table_name"]})
+        for t_ in tables:
+            ok_ = "" == ch_query(ch, f"CREATE TABLE default.{t_}_before AS default.{t_}") and ch_query(ch, f"EXISTS TABLE default.{t_}_before").strip() == "1"
+            check(ok_, f"(setup) default.{t_}_before, a copy of the chart's table, for the collector without the masking statements")
         ips = {}
         for tag, suffix, drop in (("after", "", False), ("before", "_before", True)):
             nm = f"mask{tag}-" + uuid.uuid4().hex[:6]
@@ -740,6 +753,9 @@ def test_url_masking(root):
             time.sleep(1)
         for key, r in rows.items():
             check(len(r) >= want_rows, f"{key[0]} {key[1]}: every record arrived ({len(r)}/{want_rows})")
+        if any(len(r) < want_rows for r in rows.values()):
+            print("     stopping here: rows are missing, so the comparisons below would only repeat it")
+            return
         for table in ("otel_logs", "krateo_audit"):
             a, b = rows[("after", table)], rows[("before", table)]
             for i, body, attrs, kind, want in cases + [("audit-clean", "", {}, "clean", None), ("audit-leak", "", {}, "mask", None)]:

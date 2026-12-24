@@ -13,6 +13,7 @@ import json
 import os
 import pathlib
 import secrets
+import sys
 import socket
 import subprocess
 import tempfile
@@ -235,6 +236,14 @@ class ClickHouse:
         if r.returncode != 0:
             raise RuntimeError(r.stderr.strip()[:300])
         return r.stdout.strip()
+
+    def make_tables(self, root):
+        """The collector tables, from the chart's own schema Job (the collector charts create none, 0.1.64). Raises when the script fails."""
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        import chart_schema
+        rc, log = chart_schema.make_tables(self.container, root, self.user, self.password)
+        if rc != 0:
+            raise RuntimeError("the schema Job's script failed: " + log[-300:])
 
     def tables(self):
         return set(self.q("SELECT name FROM system.tables WHERE database = 'default'").split())
