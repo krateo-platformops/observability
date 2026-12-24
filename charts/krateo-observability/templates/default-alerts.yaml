@@ -65,7 +65,8 @@
 {{- end }}
 {{- $all := list }}
 {{- range .Values.defaultAlerts.alerts }}{{ if not (has .name ($.Values.defaultAlerts.disabled | default list)) }}{{ $all = append $all . }}{{ end }}{{ end }}
-{{- range .Values.defaultAlerts.extraAlerts | default list }}{{ $all = append $all . }}{{ end }}
+{{- $extraNames := list }}
+{{- range .Values.defaultAlerts.extraAlerts | default list }}{{ $all = append $all . }}{{ $extraNames = append $extraNames .name }}{{ end }}
 {{- range $a := $all }}
 {{- /* Tier gate: `core` always ships; `extended` only when defaultAlerts.extended is set. An entry
        with no tier is treated as core, so a values override that predates tiering keeps working. */}}
@@ -87,6 +88,15 @@ metadata:
     {{- with .metadataLabels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+  {{- /* Every SHIPPED alert (not an extraAlerts entry) says it is about the platform, not about the composition
+         the controller stamped it into: the portal reads this annotation. An entry's own metadataAnnotations win. */}}
+  {{- $ann := dict }}
+  {{- if not (has .name $extraNames) }}{{ $_ := set $ann "observability.krateo.io/about-composition" "false" }}{{ end }}
+  {{- range $k, $v := (.metadataAnnotations | default dict) }}{{ $_ := set $ann $k $v }}{{ end }}
+  {{- with $ann }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   displayName: {{ .displayName | default .name | quote }}
   {{- with .source }}

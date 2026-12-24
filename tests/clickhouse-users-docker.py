@@ -57,6 +57,7 @@ Run: python3 tests/clickhouse-users-docker.py [repo-root]   (--render-only skips
 Exit 0 = every check passed, 1 = at least one did not.
 """
 import base64
+import copy
 import hashlib
 import json
 import os
@@ -110,7 +111,7 @@ USERS = {
                  "cmp.health_records": "SELECT", "showback.usage_records": "SELECT",
                  **d("krateo_slo_daily", "krateo_maintenance_windows")}),
     "mcp_reader": ("CLICKHOUSE_USER_MCP_READER_SHA256", "clickhouse-mcp-reader-credentials", "mcp_reader",
-                   d(*TELEMETRY6)),
+                   d(*TELEMETRY6[:-1])),   # 0.1.119: telemetry only, no krateo_audit
     "nightly_reader": ("CLICKHOUSE_USER_NIGHTLY_READER_SHA256", "clickhouse-nightly-reader-credentials",
                        "batch_reader", d("otel_logs")),
     "audit_sealer": ("CLICKHOUSE_USER_AUDIT_SEALER_SHA256", "clickhouse-audit-sealer-credentials", "default",
@@ -1413,6 +1414,82 @@ def check_backup_user(port, k):
           and ch(port, "SELECT 1 SETTINGS max_execution_time=21601", u, k)[0] is False, f"[ch] {u}: max_execution_time cannot be raised above 6 h")
 
 
+def check_assistants_login(port, pws, usersd):
+    """0.1.119: the assistants' login (mcp_reader) reads telemetry only. On the real server, with its own password and the per-query
+    readonly=1 clickhouse-mcp-server sends: it reads logs, traces and the three metric tables, and is refused (497, ACCESS_DENIED) on the audit
+    record; control: analyst reads the same audit table, so the refusal is the grant and not a missing table."""
+    for t in ("otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram", "krateo_audit"):
+        ch(port, f"CREATE TABLE IF NOT EXISTS default.{t} (x UInt8) ENGINE = MergeTree ORDER BY x")  # a stand-in only where a table is missing
+    k = pws["mcp_reader"]
+    for t in ("otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram"):
+        ok, out = ch(port, f"SELECT count() FROM default.{t} SETTINGS readonly=1", "mcp_reader", k)
+        check(ok, f"[ch] mcp_reader reads {t} with readonly=1 ({out[:60]})")
+    for sql in ("SELECT count() FROM default.krateo_audit SETTINGS readonly=1", "SELECT * FROM default.krateo_audit LIMIT 1"):
+        check(ch(port, sql, "mcp_reader", k) == (False, "497"), f"[ch] mcp_reader is refused: {sql.split(' FROM ')[1][:40]} (497)")
+    ok, out = ch(port, "SHOW GRANTS", "mcp_reader", k)
+    check(ok and "krateo_audit" not in out, "[ch] mcp_reader: SHOW GRANTS names no audit table")
+    ok, out = ch(port, "SELECT count() FROM default.krateo_audit", "analyst", pws["analyst"])
+    check(ok, f"[ch] control: analyst reads krateo_audit ({out[:60]})")
+    check_assistants_open_session(port, pws, usersd)
+
+
+def check_assistants_open_session(port, pws, usersd):
+    """An OPEN connection follows a changed grant: users.d is reloaded while the server runs, and a kept-alive HTTP connection, which is what
+    clickhouse-mcp-server's client holds, gets the new rights with its next query (every request is authenticated again), like a new login.
+    The test widens mcp_reader's statement by one table, asks over the open connection (the control), puts the chart's own statement back and
+    asks again over the SAME connection."""
+    import http.client
+    k = pws["mcp_reader"]
+    orig = open(usersd).read()
+    chart = yaml.safe_load(orig)
+    wide = copy.deepcopy(chart)
+    g = wide["users"]["mcp_reader"]["grants"]
+    g[0]["query"] = " ".join(str(g[0]["query"]).split()) + ", SELECT ON default.krateo_audit"
+
+    def write(doc):
+        with open(usersd, "w") as f:  # in place: a single-file bind mount pins the inode
+            yaml.safe_dump(doc, f, sort_keys=True)
+
+    def settle(pred):
+        for _ in range(40):
+            if pred():
+                return True
+            time.sleep(1)
+        return False
+    sql = "SELECT count() FROM default.krateo_audit"
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    hdr = {"X-ClickHouse-User": "mcp_reader", "X-ClickHouse-Key": k}
+
+    def ask(q=sql):
+        """The answer and the local port: the same port twice is the same connection."""
+        try:
+            conn.request("POST", "/?readonly=1", body=q, headers=hdr)
+            local = conn.sock.getsockname()[1] if conn.sock else None
+            r = conn.getresponse()
+            body = r.read().decode(errors="replace")
+        except Exception as e:  # a connection the server closed
+            return f"error {type(e).__name__}", None
+        m = re.search(r"Code: (\d+)", body)
+        return (f"refused {m.group(1)}" if r.status != 200 and m else ("answered" if r.status == 200 else f"status {r.status}")), local
+    try:
+        write(wide)
+        check(settle(lambda: ch(port, sql, "mcp_reader", k)[0]), "[ch] (control) with one more table in the statement mcp_reader reads it")
+        before = ask()
+        check(before[0] == "answered", f"[ch] (control) the open connection reads it too ({before[0]})")
+        write(chart)
+        # `SELECT 1` once a second keeps the open connection from being closed as idle while the server reloads
+        check(settle(lambda: ask("SELECT 1")[0] == "answered" and ch(port, sql, "mcp_reader", k) == (False, "497")),
+              "[ch] the chart's own statement is back without a restart: a new login is refused (497)")
+        after = ask()
+        check(after[0] == "refused 497", f"[ch] the open connection is refused with its next query ({after[0]})")
+        check(before[1] is not None and before[1] == after[1], "[ch] both answers came over the same connection")
+    finally:
+        conn.close()
+        with open(usersd, "w") as f:
+            f.write(orig)
+        settle(lambda: ch(port, sql, "mcp_reader", k) == (False, "497"))  # later checks read SHOW GRANTS: wait for the chart's statement
+
+
 def check_clickhouse(euc, schema_data):
     pws = all_passwords()  # `default`'s is read only by CLOSED; this server is OPEN
     work = tempfile.mkdtemp(prefix="ch-users-")
@@ -1443,6 +1520,7 @@ def check_clickhouse(euc, schema_data):
         check_showback_app(port, pws["showback_app"])
         check_audit_immutability(port, pws)
         check_audit_export_users(port, pws)
+        check_assistants_login(port, pws, usersd)
         check_backup_user(port, pws["backup"])
         check_published_refused(port, pws)
         # upstream's app and otelcollector log in with the password in the rendered config.

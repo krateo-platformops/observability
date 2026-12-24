@@ -262,6 +262,8 @@ in `values.yaml` and in this table:
 | `sre-session-relay-creditstate-corrupt` | core | Critical | an owner whose credit entry is corrupt cannot be suspended or credited correctly, so billing control is lost. |
 | `sre-session-relay-creditstate-unhealthy` | core | Critical | a relay pod is refusing new sessions, a user-facing outage in progress. |
 | `sre-session-relay-silent` | core, needs sessionRelay.enabled | Critical | the relay sends no heartbeat, so it is down or cannot report, and session billing stops. |
+| `sre-session-relay-permissions-unhealthy` | core, needs sessionRelay.enabled | Critical | a relay pod has not known for more than 2 minutes which tenants may use a provider outside the cluster (log lines event relay.permissions.unhealthy, reason too_old or never_read); sessions end with 4405, new ones get 503 |
+| `sre-session-relay-permissions-corrupt` | core, needs sessionRelay.enabled | High | the relay found permission entries without a tenant uid (metric relay.permissions.corrupt_entries) |
 | `cmp-slo-api-p95` | core | Medium | the latency objective is missed over 1h; users are slower, not blocked. |
 | `cmp-slo-api-error-ratio` | core | High | users are getting failed requests above the objective over 1h. |
 | `cmp-slo-metrics-overflow` | core | Low | the SLI metrics under-count until the cap is raised; hygiene of the measurement, not of the service. |
@@ -347,6 +349,11 @@ deliberate: a name that silently did nothing would read as an alert that is swit
 from `extraAlerts`. The refusals run when `defaultAlerts.enabled` is true. Both keys are declared in
 `values.schema.json`, `extraAlerts` with the same item schema as `alerts` (`$defs/defaultAlert`).
 `tests/default-alerts-customise.py` holds all of it, including that the default render is unchanged.
+
+Every Alert the chart ships carries the annotation `observability.krateo.io/about-composition: "false"` (0.1.119): the
+composition controller stamps its labels on every object a chart brings, and the portal reads the annotation to tell an
+alert about the platform from one about the composition. An `extraAlerts` entry gets no such annotation; its optional
+`metadataAnnotations` (strings) are its only ones, and on a shipped entry they win over the chart's.
 
 ## What a threshold means
 

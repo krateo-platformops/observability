@@ -264,6 +264,12 @@ defaultMetrics:
     unit: "{entry}"
     collectedBy: krateo-llm-relay (OTLP)
     description: Entries of the credit state the relay could not parse. An owner whose entry is corrupt cannot be suspended.
+  - name: relay-permissions-corrupt-entries
+    metricName: relay.permissions.corrupt_entries
+    type: gauge
+    unit: "{entry}"
+    collectedBy: krateo-llm-relay (OTLP)
+    description: Permission entries (the external-provider permission the relay reads per tenant) that carry no tenant uid, so an entry meant to withdraw a permission does not do so. The metric exists only on a relay with a route that needs the permission.
   - name: relay-creditstate-unhealthy
     metricName: relay.creditstate.unhealthy
     type: gauge
@@ -1552,6 +1558,46 @@ defaultAlerts:
       interval: 15m
       description: "The session relay has sent no heartbeat in the last 15 minutes (it sends one a minute from every replica), so it is down or cannot reach the collector, and session billing records may be lost."
       runbook: "1. Check the session relay's pods (kubectl get pods in its namespace: Ready, restarts, OOMKilled) and its log. 2. Check the telemetry collector Service the relay exports to: it has endpoints, and sre-telemetry-pipeline-stalled is not firing; if it is, start there, the heartbeat rows come through the same pipeline. 3. Billing records written while the relay cannot export may be lost: check sre-session-relay-metering-dropped too, and treat the silent window as unbilled until the relay's own record count says otherwise. 4. The alert clears when a heartbeat arrives, at the next evaluation after the relay is back."
+    # The relay's permission to use a provider outside the cluster (agentgateway-policies 0.8.34). Two alerts,
+    # both behind defaultAlerts.sessionRelay.enabled (a relay without that route has neither the log lines nor the metric).
+    # (1) The relay writes one JSON log line to stderr per change of the permission entries' health, and repeats the ERROR ones every 5 minutes
+    # (realtime-relay-hop/internal/permissions/watcher.go:41-42 the event names, :198-211 the lines): event relay.permissions.unhealthy with reason list_failed
+    # (WARN, the last view still stands, NOT an incident), too_old or never_read (ERROR: nobody is permitted, running sessions end with 4405 and new ones get 503),
+    # and event relay.permissions.healthy. The alert reads the LAST line of each relay pod in the last 15 minutes: an unhealthy ERROR line whose streak (the
+    # first ERROR line after the last healthy line) is at least 2 minutes old. A healthy line ends it. 15 minutes is more than the 5.5 minutes between two
+    # repeats, so a window holds a line as long as the problem lasts. It is a log alert and not the gauge relay.permissions.unhealthy because a log alert
+    # opens an Incident with every alert-provider version; there is no second alert on the gauge for the same condition.
+    - name: sre-session-relay-permissions-unhealthy
+      # the relay cannot tell which tenants may use an outside provider: nobody is permitted, running sessions end and new ones are refused.
+      severity: Critical
+      tier: core
+      signal: containerLogs
+      gate: sessionRelay
+      displayName: Session relay does not know who may use an outside provider
+      where: '(SELECT count() FROM (SELECT pod, maxIf(ts, ok) AS last_ok, argMax(bad, ts) AS last_bad, groupArrayIf(ts, bad) AS bad_times FROM (SELECT ResourceAttributes[''k8s.pod.name''] AS pod, Timestamp AS ts, (JSONExtractString(Body, ''event'') = ''relay.permissions.unhealthy'' AND JSONExtractString(Body, ''reason'') IN (''too_old'', ''never_read'')) AS bad, (JSONExtractString(Body, ''event'') = ''relay.permissions.healthy'') AS ok FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND hasAllTokens(lower(Body), [''relay'', ''permissions'']) AND JSONExtractString(Body, ''event'') IN (''relay.permissions.unhealthy'', ''relay.permissions.healthy'') AND Timestamp >= now() - INTERVAL 15 MINUTE) GROUP BY pod) WHERE last_bad AND arrayExists(t -> t > last_ok AND t <= now() - INTERVAL 2 MINUTE, bad_times)) > 0'
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "At least one session relay pod has not known for more than 2 minutes which tenants may use a provider outside the cluster (reason too_old: no successful read of the permission entries for longer than permissions.failClosedAfterSeconds; reason never_read: nothing has been read since the pod started). Nobody is permitted meanwhile: running sessions with such a provider end with close code 4405, new ones get 503. The query in this alert's where only checks that such a line exists, so the rows HyperDX shows with it are not the cause; the evidence is the query in the runbook. It closes by itself after the relay writes relay.permissions.healthy."
+      runbook: "The rows HyperDX shows with this alert are not the cause; this query is: SELECT Timestamp, ResourceAttributes['k8s.pod.name'] AS pod, JSONExtractString(Body, 'event') AS event, JSONExtractString(Body, 'reason') AS reason FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND hasAllTokens(lower(Body), ['relay', 'permissions']) AND JSONExtractString(Body, 'event') IN ('relay.permissions.unhealthy', 'relay.permissions.healthy') AND Timestamp >= now() - INTERVAL 1 HOUR ORDER BY Timestamp DESC LIMIT 30 . 1. reason never_read: the pod started and could not list the permission ConfigMaps yet: kubectl get pods and kubectl logs of the relay, and its ServiceAccount's right to get, list and watch ConfigMaps in the permissions namespace (kubectl auth can-i list configmaps -n NAMESPACE --as system:serviceaccount:NAMESPACE:NAME). 2. reason too_old: the pod read them before and then could not for longer than the limit: look at the Kubernetes API server (is it reachable from the relay pod: NetworkPolicy, API server restart) and at the relay's log lines just before the first too_old line. 3. A line with reason list_failed (WARN) is the first sign: one failed list while the last view still stands, not an incident. 4. Do not paste the ConfigMaps into a ticket: they name tenants. 5. The alert clears when the relay writes relay.permissions.healthy; sessions that already ended stay ended. 6. A pod that is deleted while unhealthy writes no healthy line: the alert stays on until its last line is 15 minutes old and then goes quiet by itself; if the cause is still there, the new pod writes its own never_read line and the alert returns about 2 minutes later."
+    # (2) The same relay counts the entries it cannot use (no tenant uid): a withdrawal written without the uid does not take effect. The metric exists only on a relay
+    # that needs the permission; no points means OK. A metric alert opens no Incident until alert-provider has spec.opensIncident (0.2.110): set it to true here
+    # when that field is final.
+    - name: sre-session-relay-permissions-corrupt
+      # an entry meant to withdraw a permission does not do so without its tenant uid.
+      severity: High
+      tier: core
+      gate: sessionRelay
+      displayName: Session relay has permission entries without a tenant uid
+      metricRef: relay-permissions-corrupt-entries
+      aggregation: max
+      labels:
+        service.name: "%SESSION_RELAY_SERVICE%"
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The session relay found at least one permission entry without a tenant uid (the highest count in the last 15 minutes is 1 or more). Such an entry cannot be assigned to a tenant, so an entry that was meant to withdraw a permission does not withdraw it. A window with no points does not fire it."
+      runbook: "1. The metric only counts the entries and names no tenant. List the ConfigMaps with the label krateo.io/llm-permissions in the permissions namespace and look for the ones without the key tenantUid: kubectl get configmap -n NAMESPACE -l krateo.io/llm-permissions=true -o name, then read each one's keys. Do not paste an entry into a ticket: it names a tenant. 2. Correct the entry at its source, the component that writes the permission entries; the relay's log line 'permission entries without a tenant uid changed' says how many there are and how many there were. 3. The alert clears about 15 minutes after the count is back to 0."
     # THE SLO ALERTS (0.1.52), the CMP API objectives over the span metrics above, each judged on
     # the last hour. Their specs are the CMP team's SLO generator output, the objects proven on
     # a production cluster on 2026-11-10; the chart is now their only source. Keep them equal to
@@ -2331,7 +2377,8 @@ clickstack:
                       SELECT ON default.otel_metrics_summary, SELECT ON default.krateo_audit,
                       SELECT ON cmp.health_records, SELECT ON showback.usage_records,
                       SELECT ON default.krateo_slo_daily, SELECT ON default.krateo_maintenance_windows
-              # mcp_reader: clickhouse-mcp-server's run_query for clickstack-agent and incident-agent.
+              # mcp_reader: clickhouse-mcp-server's run_query for clickstack-agent and incident-agent. Telemetry only
+              # (0.1.119): the assistants' login reads telemetry only (logs, traces and metrics).
               mcp_reader:
                 password_sha256_hex:
                   "@from_env": CLICKHOUSE_USER_MCP_READER_SHA256
@@ -2340,7 +2387,7 @@ clickstack:
                   - query: >-
                       GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces,
                       SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum,
-                      SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit
+                      SELECT ON default.otel_metrics_histogram
               # nightly_reader: nightly-review reads otel_logs only (a production cluster query_log, 3 days).
               nightly_reader:
                 password_sha256_hex:

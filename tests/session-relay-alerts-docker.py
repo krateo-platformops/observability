@@ -255,7 +255,7 @@ def main():
         check(spec.get("labels") == {"service.name": DEFAULT_SERVICE},
               f"{name}: labels = {spec.get('labels')!r}, want the default service name only")
         check(bool(spec.get("runbook")) and "{{" not in spec["runbook"], f"{name}: has a runbook HyperDX accepts")
-    check(len(alerts) == 55 and len(metrics) == 11, f"the default render has 55 Alerts and 11 Metrics ({len(alerts)}, {len(metrics)})")
+    check(len(alerts) == 55 and len(metrics) == 12, f"the default render has 55 Alerts and 12 Metrics ({len(alerts)}, {len(metrics)})")
 
     alerts2, _, text2 = render(root, f"defaultAlerts.sessionRelay.serviceName={OTHER_SERVICE}")
     check(all(alerts2[n].get("labels") == {"service.name": OTHER_SERVICE} for n in WANT),
@@ -267,7 +267,7 @@ def main():
     # 1b. the silence alert: gated, and rendered from the same service-name value
     check(SILENT not in alerts, f"{SILENT} is not rendered by default (defaultAlerts.sessionRelay.enabled is false)")
     on, _, _ = render(root, "defaultAlerts.sessionRelay.enabled=true")
-    check(SILENT in on and len(on) == 56, f"{SILENT} renders with the switch on (56 Alerts: {len(on)})")
+    check(SILENT in on and len(on) == 58, f"{SILENT} renders with the switch on (58 Alerts: {len(on)})")
     silent = on[SILENT]
     for k, v in {"thresholdType": "below", "threshold": 1, "interval": "15m"}.items():
         check(silent.get(k) == v, f"{SILENT}: spec.{k} = {silent.get(k)!r}, want {v!r}")

@@ -13,11 +13,11 @@ from drifting apart:
    names without being in the fixture.
 2. Metadata. Each of the five carries exactly the chart's standard labels
    (app.kubernetes.io/managed-by: Helm, app.kubernetes.io/part-of: krateo-observability,
-   krateo.io/defaults-set: krateo-observability) and nothing else, and no annotations (Helm adds its own
+   krateo.io/defaults-set: krateo-observability) and nothing else, and, on an Alert, only the about-composition annotation (Helm adds its own
    ownership metadata when it applies them).
 3. References. Every rendered metric Alert names a rendered Metric (alert-provider refuses one whose
    Metric is missing).
-4. Counts and gates. Default render: 55 Alerts (the core tier) and 11 Metrics; with defaultAlerts.extended,
+4. Counts and gates. Default render: 55 Alerts (the core tier) and 12 Metrics; with defaultAlerts.extended,
    62 Alerts; with defaultAlerts.enabled=false, none of either.
 5. Threshold. The `threshold` of every rendered Alert is a YAML number, and only the ratio alert's is a
    fraction.
@@ -41,8 +41,8 @@ STANDARD_LABELS = {
     "krateo.io/defaults-set": "krateo-observability",
 }
 COUNTS = {  # (Alerts, Metrics)
-    "default": (55, 11),
-    "extended": (62, 11),
+    "default": (55, 12),
+    "extended": (62, 12),
     "disabled": (0, 0),
 }
 
@@ -114,7 +114,9 @@ def main():
         check(not d, f"{key[1]}: spec equals the generator's" + ("" if not d else ": " + "; ".join(d)))
         check(got["metadata"].get("labels") == STANDARD_LABELS,
               f"{key[1]}: labels are exactly the chart's standard three ({got['metadata'].get('labels')})")
-        check(not got["metadata"].get("annotations"), f"{key[1]}: no annotations in the render")
+        # an Alert carries exactly the chart's about-composition annotation (0.1.119); a Metric none
+        want_ann = {"observability.krateo.io/about-composition": "false"} if key[0] == "Alert" else None
+        check((got["metadata"].get("annotations") or None) == want_ann, f"{key[1]}: annotations are {want_ann} in the render")
 
     stray = sorted(n for (k, n) in by_key if (n.startswith("cmp-slo-") or n.startswith("slo-span-")) and n not in names)
     check(not stray, f"no cmp-slo-*/slo-span-* object outside the fixture ({stray})")
