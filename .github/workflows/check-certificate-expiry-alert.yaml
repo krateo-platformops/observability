@@ -97,6 +97,8 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
       - name: The script in the chart's image against real TLS servers, then against its mutants
         run: python3 -u charts/krateo-certificate-probe/tests/probe-docker.py
+      - name: The signing-key check in the chart's image against real HTTPS servers, then against its mutants
+        run: python3 -u charts/krateo-certificate-probe/tests/jwks-docker.py
 
   # The check that reads every CloudNativePG database's backup (charts/krateo-postgres-backup-check). It lives in this workflow
   # because the release run is at GitHub's limit of referenced workflows; its alerts are tested with the other alerts.

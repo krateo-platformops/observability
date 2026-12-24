@@ -66,6 +66,19 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- if .Values.jwksDuplicates.enabled -}}
+{{- $j := .Values.jwksDuplicates -}}
+{{- if gt (mul (int $j.maxPlatforms) (int $j.totalTimeoutSeconds)) (int $j.activeDeadlineSeconds) -}}
+{{- fail (printf "krateo-certificate-probe: jwksDuplicates.maxPlatforms %d x totalTimeoutSeconds %d = %d s does not fit in jwksDuplicates.activeDeadlineSeconds %d; lower the first two or raise the third" (int $j.maxPlatforms) (int $j.totalTimeoutSeconds) (mul (int $j.maxPlatforms) (int $j.totalTimeoutSeconds)) (int $j.activeDeadlineSeconds)) -}}
+{{- end -}}
+{{- $names := dict -}}
+{{- range $j.extraPlatforms -}}
+{{- if hasKey $names .name -}}
+{{- fail (printf "krateo-certificate-probe: jwksDuplicates.extraPlatforms names %q twice: a platform must be listed once, or it would be compared with itself" .name) -}}
+{{- end -}}
+{{- $_ := set $names .name true -}}
+{{- end -}}
+{{- end -}}
 {{- if and .Values.trust.caConfigMap.name (not .Values.trust.caConfigMap.key) -}}
 {{- fail "krateo-certificate-probe: trust.caConfigMap.key is empty" -}}
 {{- end -}}

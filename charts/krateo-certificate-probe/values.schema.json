@@ -64,6 +64,65 @@
       "type": "integer",
       "minimum": 60
     },
+    "jwksDuplicates": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The check that two platforms do not publish the same signing key (a second CronJob). Off by default.",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "schedule": {
+          "type": "string",
+          "minLength": 9
+        },
+        "maxPlatforms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "totalTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 60
+        },
+        "maxBytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 1048576
+        },
+        "activeDeadlineSeconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 86400
+        },
+        "authnAppName": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$"
+        },
+        "extraPlatforms": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "url"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?$"
+              },
+              "url": {
+                "type": "string",
+                "pattern": "^https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?/[A-Za-z0-9._~/-]*$"
+              }
+            }
+          }
+        }
+      }
+    },
     "trust": {
       "type": "object",
       "additionalProperties": false,
@@ -215,7 +274,11 @@
         },
         "apiServerEgress": {
           "type": "string",
-          "enum": ["port", "address", "cilium"]
+          "enum": [
+            "port",
+            "address",
+            "cilium"
+          ]
         },
         "apiServerPorts": {
           "type": "array",

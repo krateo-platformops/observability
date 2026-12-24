@@ -9,7 +9,7 @@ WORK_DIR="${WORK_DIR:-/work}"
 rm -f "${WORK_DIR}/discover.status"
 # Both files always exist and always parse, so the probe never trips over a missing file: only discover.status says whether
 # what they hold is to be believed.
-for kind in gateways httproutes; do printf '{"items":[]}\n' >"${WORK_DIR}/${kind}.json"; done
+for kind in gateways httproutes services; do printf '{"items":[]}\n' >"${WORK_DIR}/${kind}.json"; done
 fail() { echo failed >"${WORK_DIR}/discover.status"; exit 0; }
 
 # Ask the API server what it serves, with two reads of its discovery documents. `kubectl api-resources` is not used: it asks EVERY
@@ -32,4 +32,11 @@ for kind in gateways httproutes; do
     echo '{"items":[]}' >"${WORK_DIR}/${kind}.json"
   fi
 done
+# Only for the check that every platform has a signing key of its own (WITH_SERVICES=1): the Services, cut down to their
+# namespace, name, labels and selector (nothing else of a Service is kept), so a route's backend can be told to be an authn.
+if [ "${WITH_SERVICES:-0}" = 1 ]; then
+  svc="$("${KUBECTL}" get services --all-namespaces -o json)" || fail
+  printf '%s' "${svc}" | jq -c '{items: [.items[]? | {metadata: {namespace: .metadata.namespace, name: .metadata.name, labels: (.metadata.labels // {})}, spec: {selector: (.spec.selector // {})}}]}' \
+    >"${WORK_DIR}/services.json" || fail
+fi
 echo ok >"${WORK_DIR}/discover.status"

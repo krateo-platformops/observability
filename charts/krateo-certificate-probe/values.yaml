@@ -24,13 +24,36 @@ connectTimeoutSeconds: 5
 maxAddresses: 100
 activeDeadlineSeconds: 1800
 
+# A second CronJob: a check that every platform has a signing key of its own. Off by default. It reads each platform's public
+# signing-key document (https://<authn host>/.well-known/jwks.json) and writes one run line per run (krateo.jwks.duplicates.run) plus a
+# line for each finding (krateo.jwks.duplicates.shared) and each platform it could not read (krateo.jwks.duplicates.unknown). A
+# fingerprint is written with 16 characters, never a key. Run it on the MAIN platform only: it lists every Gateway, route and Service
+# of the cluster, so the platforms are found without a list kept by hand. The sentence the probe README had ("no HTTP request
+# is sent") does not hold for this job: it sends ONE bounded GET (https only, no redirect, nothing sent but the request itself, a body
+# of at most maxBytes) to each platform's authn address, which is a public document.
+#   authnAppName    a route counts as a platform's authn when its backend Service has this app.kubernetes.io/name as label or selector
+#   extraPlatforms  platforms with no route in this cluster, each a name (no slash) and an https URL of their document, e.g. the main
+#                   platform when its authn is not behind a Gateway of this cluster. Two with one name, or one hostname twice, are refused
+#                   at run time and read as unknown, never compared with themselves.
+jwksDuplicates:
+  enabled: false
+  schedule: "17 * * * *"
+  maxPlatforms: 100
+  totalTimeoutSeconds: 10
+  maxBytes: 65536
+  activeDeadlineSeconds: 1800
+  authnAppName: authn
+  extraPlatforms: []
+#  - name: main
+#    url: https://authn.example.com/.well-known/jwks.json
+
 # Trust: empty uses the image's system roots. For a private CA name a ConfigMap (a CA certificate is not a secret) and its key.
 trust:
   caConfigMap:
     name: ""
     key: ca.crt
 
-# Read-only rights, cluster wide, on gateways and httproutes only: nothing on Secrets, nothing that writes. Switch it off to
+# Read-only rights, cluster wide, on gateways and httproutes (and services, only with jwksDuplicates.enabled): nothing on Secrets, nothing that writes. Switch it off to
 # bind your own role to the ServiceAccount.
 rbac:
   create: true
