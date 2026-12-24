@@ -225,7 +225,7 @@ def normalise(r, ver, undo, unmask=False, job=False, addr=False, stats=False):
                 d["data"]["relay"] = L.undo_address_minimisation(d["data"]["relay"])
             if stats:
                 d["data"]["relay"] = L.undo_collector_statistics(d["data"]["relay"])
-            d["data"]["relay"] = L.undo_audit_release_3_1_203(L.undo_a2a_empty_method(L.undo_start_without_clickhouse(L.undo_agent_content(L.undo_address_form(L.undo_error_full(d["data"]["relay"]))))))  # 0.1.61, 0.1.62, 0.1.63 and 0.1.64 (collectors start without ClickHouse), declared; a base that has them loses the same lines
+            d["data"]["relay"] = L.undo_signal_attribute(L.undo_audit_release_3_1_203(L.undo_a2a_empty_method(L.undo_start_without_clickhouse(L.undo_agent_content(L.undo_address_form(L.undo_error_full(d["data"]["relay"])))))))  # the signal attribute of the loss counters (0.1.65), 0.1.61, 0.1.62, 0.1.63 and 0.1.64 (collectors start without ClickHouse), declared; a base that has them loses the same lines
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)
@@ -508,6 +508,19 @@ def a2a_undo_controls():
     check(L.undo_a2a_empty_method(third) != old, "(control) a different change to that same condition is still a difference")
 
 
+def signal_undo_controls():
+    """The declared 0.1.65 difference (the `signal` attribute of the loss counters) is undone as exactly those statements."""
+    print("--- the signal attribute undo: exactly the three statements")
+    base = {"processors": {"transform/self-loss": {"metric_statements": [{"context": "datapoint", "statements": ['set(attributes["reason"], "refused")']}, {"context": "metric", "statements": ['set(name, "x")']}]}}}
+    new = copy.deepcopy(base)
+    new["processors"]["transform/self-loss"]["metric_statements"][0]["statements"] += ['set(attributes["signal"], "logs") where IsMatch(metric.name, "_log_records$")', 'set(attributes["signal"], "traces") where IsMatch(metric.name, "_spans$")']
+    check(L.undo_signal_attribute(new) == base, "the signal statements are undone to the base")
+    check(L.undo_signal_attribute(base) == base, "a base without them is unchanged")
+    other = copy.deepcopy(new)
+    other["processors"]["transform/self-loss"]["metric_statements"][0]["statements"].append('set(attributes["other"], "y")')
+    check(L.undo_signal_attribute(other) != base, "(control) another statement is still a difference")
+
+
 def release_3_1_203_undo_controls():
     """The declared 0.1.65 differences (rights keys, the source_ips mark, refused requests) are undone as exactly those, nothing more."""
     print("--- the 0.1.65 undo: exactly the declared differences")
@@ -539,6 +552,7 @@ def main():
     try:
         a2a_undo_controls()
         release_3_1_203_undo_controls()
+        signal_undo_controls()
         identity()
         if base is not None:
             off_by_default(base)

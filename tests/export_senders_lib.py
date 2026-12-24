@@ -666,3 +666,18 @@ def undo_audit_release_3_1_203(relay):
     if metrics.get("level") == "detailed":
         metrics.pop("level")
     return cfg
+
+
+def undo_signal_attribute(relay):
+    """0.1.65 (otel-collector-daemonset; the same statements in the deployment, gateway and tailsampling charts): the collector's loss counters carry the attribute `signal`: the three
+    `set(attributes["signal"], ...)` statements in the data point statements of transform/self-audit and transform/self-loss. Undone as exactly
+    those statements; nothing else is touched."""
+    cfg = copy.deepcopy(relay)
+    for name in ("transform/self-audit", "transform/self-loss"):
+        conf = (cfg.get("processors") or {}).get(name)
+        if not isinstance(conf, dict):
+            continue
+        for block in conf.get("metric_statements") or []:
+            if isinstance(block, dict) and isinstance(block.get("statements"), list):
+                block["statements"] = [x for x in block["statements"] if not (isinstance(x, str) and x.startswith('set(attributes["signal"], '))]
+    return cfg

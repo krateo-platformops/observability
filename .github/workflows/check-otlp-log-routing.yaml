@@ -18,6 +18,7 @@ on:
       - "tests/otlp-log-routing-docker.py"
       - "tests/collector-self-telemetry-docker.py"
       - "tests/collector-loss-window-docker.py"
+      - "tests/collector-signal-docker.py"
       - "tests/collector-queue-filling-docker.py"
       - "charts/otel-collector-*/**"
       - "hack/templates/_self-telemetry.tpl"
@@ -34,6 +35,7 @@ on:
       - "tests/otlp-log-routing-docker.py"
       - "tests/collector-self-telemetry-docker.py"
       - "tests/collector-loss-window-docker.py"
+      - "tests/collector-signal-docker.py"
       - "tests/collector-queue-filling-docker.py"
       - "charts/otel-collector-*/**"
       - "hack/templates/_self-telemetry.tpl"
@@ -89,3 +91,6 @@ jobs:
       - name: The 15-minute rule of the collector queue alert
         if: ${{ !cancelled() }}
         run: python3 tests/collector-queue-filling-docker.py .
+      - name: The loss counters tell signals and transports apart (a real collector)
+        if: ${{ !cancelled() }}
+        run: python3 tests/collector-signal-docker.py .
