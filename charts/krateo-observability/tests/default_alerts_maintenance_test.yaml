@@ -69,13 +69,13 @@ tests:
           maintenancePolicy: Never
     asserts:
       - failedTemplate: {}
-  - it: sre-maintenance-window-open-too-long is one of 59 default Alerts, Medium and Ignore, with the default 24 hours in its where
+  - it: sre-maintenance-window-open-too-long is one of 60 default Alerts, Medium and Ignore, with the default 24 hours in its where
     template: default-alerts.yaml
     documentSelector:
       path: metadata.name
       value: sre-maintenance-window-open-too-long
     asserts:
-      - hasDocuments: {count: 59}
+      - hasDocuments: {count: 60}
       - equal: {path: spec.maintenancePolicy, value: Ignore}
       - equal: {path: spec.severity, value: Medium}
       - equal: {path: spec.interval, value: 1h}
@@ -90,18 +90,18 @@ tests:
       value: sre-maintenance-window-open-too-long
     asserts:
       - matchRegex: {path: spec.where, pattern: "INTERVAL 48 HOUR"}
-  - it: "it is not rendered where the table it reads is not made (maintenanceSync off, 58 Alerts)"
+  - it: "it is not rendered where the table it reads is not made (maintenanceSync off, 59 Alerts)"
     template: default-alerts.yaml
     set:
       maintenanceSync.enabled: false
     asserts:
-      - hasDocuments: {count: 58}
-  - it: "it is not rendered with the schema applier off (58 Alerts)"
+      - hasDocuments: {count: 59}
+  - it: "it is not rendered with the schema applier off (59 Alerts)"
     template: default-alerts.yaml
     set:
       schemaApplier.enabled: false
     asserts:
-      - hasDocuments: {count: 58}
+      - hasDocuments: {count: 59}
   - it: openMaxHours below 1 is refused by the schema
     template: default-alerts.yaml
     set:

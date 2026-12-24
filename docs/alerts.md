@@ -151,6 +151,7 @@ about whether your cluster has that problem.
 | `sre-alert-refused` | core | logs, alert-provider's refusal line, with a 24 h look-back gate | above 1 | 15m | n/a (0.1.115) |
 | `sre-widget-request-loop` | core | traces, the span `krateo.widget.read.loop` of `krateo-frontend` | above 1 | 15m | n/a (0.1.115, silent until the portal writes the span) |
 | `sre-audit-export-failing` | core | logs, a program's failure line newer than its recovery line (per service, last 2 h), or a `dropped: the export queue was full` line of the last 24 h | above 1 | 15m | n/a (0.1.115, silent until core-provider 2.13.185) |
+| `sre-audit-queue-not-sent` | core | logs, a gate on `otel_metrics_sum`: a series of `krateo.audit.queue.not_sent` (per program, namespace, pod and reason) rose in the last 24 h, or the program's own shutdown line `audit queue: records could not be sent before shutdown` (container log) is that new | above 1 | 15m | n/a (0.1.125, silent until a program writes the counter or the line) |
 | `cmp-slo-api-p95` | core | metric `traces.span.metrics.duration` (snowplow), p95 | above 500 ms | 1h | n/a (0.1.52, see below) |
 | `cmp-slo-api-error-ratio` | core | metric `traces.span.metrics.calls` (snowplow), share with `krateo.sli.error` = "true" | above 0.001 | 1h | n/a (0.1.52) |
 | `cmp-slo-metrics-overflow` | core | metric `traces.span.metrics.calls`, overflow rows | above 1 | 1h | n/a (0.1.52) |
@@ -258,6 +259,7 @@ in `values.yaml` and in this table:
 | `sre-incident-checks-unknown` | core | Medium | an incident cannot move on by itself and waits for a person; needs attention within a day. |
 | `sre-alert-refused` | core | Medium | an Alert object exists but nobody evaluates it, so what it watches is unwatched and looks healthy. |
 | `sre-audit-export-failing` | core | High | a program's audit records do not reach the OTLP endpoint and the records of that time are lost for good. |
+| `sre-audit-queue-not-sent` | core | High | a program could not send audit records (its export queue counted them as not sent, by reason). |
 | `sre-widget-request-loop` | core | Medium | the portal stopped a widget's request loop: the widget kept sending requests that changed their own parameters, and shows stale data until it is fixed. |
 | `sre-volume-filling` | core | High | a volume is at least 80 percent full and is not yet full; growing it now is a planned change. |
 | `sre-volume-almost-full` | core | Critical | a volume is at least 90 percent full; writes fail soon after. |
@@ -310,9 +312,10 @@ without it. No Metric is dropped: none is read only by these rules. Pair `false`
 | `sre-incident-checks-unknown` | core | container-log | `incident-provider`'s own `reason=ChecksUnknown` stdout line, whose fields filelog leaves in `Body`; no `telemetry.source` predicate, classified by its signal, so the guard cannot see it and the marker is set by hand |
 | `sre-alert-refused` | core | container-log | alert-provider's own `[reconciler] Alert NAME refused: WHY` line (any service name: ServiceName is the instance label, so a hashed release name would blind the alert), `telemetry.source = ''`, with a 24 h look-back gate |
 | `sre-audit-export-failing` | core | container-log | a program's `audit records are not reaching the OTLP endpoint` line newer than its `audit records reach the OTLP endpoint again` line, compared per ServiceName and namespace, `telemetry.source = ''`, any service name |
+| `sre-audit-queue-not-sent` | core | gate | a gate on `otel_metrics_sum` (a counter series of `krateo.audit.queue.not_sent` rose in the last 24 h, or the shutdown line of the queue was written in that time); the rows counted are any log rows. Marked `containerLogs` like the collector loss alerts |
 | `sre-collector-audit-records-lost`, `sre-collector-losing-data` | core | gate | a gate on `otel_metrics_sum` (a counter series rose in the last 24 h); the rows counted are any log rows. Marked `containerLogs` so that an install with no log collection (a child cluster) does not render them (and, with the marker, they carry the container-log `evidenceWhere`) |
 | `sre-rbac-denied-burst` | extended | container-log | permission-denied text in any container's stdout, and snowplow's `err` object with status 403 from a user's request (`work_origin` `customer`, 0.1.75), `telemetry.source = ''` |
-| `sre-upstream-timeouts` | extended | container-log | timeout text in any container's stdout, and snowplow's `err` object with status 504 or 429 (0.1.73), `telemetry.source = ''` |
+| `sre-upstream-timeouts` | extended | container-log | timeout, refused and `DNS lookup failed` text in any container's stdout, and snowplow's `err` object with status 504 or 429 (0.1.73), `telemetry.source = ''` |
 | `sre-snowplow-credential-refused` | extended | container-log | snowplow's `err` object with status 401 or 403 and `err.deny_by` `apiserver` on a non-`customer` `work_origin` (0.1.76), without the message `prewarm.engine.seed.expected_deny` (0.1.120); or the message `prewarm.seed_loopback_token_unavailable` with an `err` text that begins `authn returned 401: ` or `authn returned 403: ` (0.1.120); no `telemetry.source` predicate |
 | `sre-telemetry-pipeline-stalled` | core | not | counts every log row of any source (k8s-objects and OTLP included), not container lines; `below 100` |
 | `sre-jwt-in-telemetry` | core | not | a redaction detector over every log row and attribute, whatever its source; it stays where logs exist |
