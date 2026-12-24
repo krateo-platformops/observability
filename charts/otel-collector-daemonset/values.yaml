@@ -386,6 +386,15 @@ opentelemetry-collector:
     # Receivers that listen: otlp only (upstream's default, deep-merged in), on ports otlp and
     # otlp-http above. A receiver added here that listens needs its port enabled there.
     receivers:
+      # What one OTLP request may weigh, below every byte queue it can land in (the smallest is the audit queue, 16 MiB): a
+      # request larger than a whole queue is refused for ever and its sender would repeat it for ever. Larger requests are
+      # refused here (HTTP 413, gRPC ResourceExhausted), which an OTLP client counts as not retryable and reports itself.
+      otlp:
+        protocols:
+          grpc:
+            max_recv_msg_size_mib: 4
+          http:
+            max_request_body_size: 4194304
       filelog:
         # While ClickHouse is away the exporters' queues fill and the memory limiter refuses; the receiver then WAITS and reads
         # nothing more, and the log files on the node are the buffer (its read position is kept in file_storage). With the
@@ -405,6 +414,10 @@ opentelemetry-collector:
             is_first_entry: 'body not matches "^  " and body not matches "^}"'
             source_identifier: attributes["log.file.path"]
             max_unmatched_batch_size: 100
+            # A merged entry is capped at 128 KiB (default 1 MiB). The receiver hands the queue up to 100 entries at once, and a
+            # single request larger than a whole exporter queue is refused for ever (hack/check-queue-budget.py: 100 x this cap
+            # must fit the smallest queue a filelog pipeline feeds). A longer merge is split, not dropped.
+            max_log_size: 131072
             overwrite_with: oldest
           # #54: promote severity and trace context out of JSON log lines. Without these, SeverityText
           # and TraceId stay empty on every filelog row. Separate operators, not one json_parser with
@@ -1484,15 +1497,24 @@ opentelemetry-collector:
           # for ever. Still lost: what a pod's memory holds when the pod is deleted during an outage, an outage longer than
           # 6 h, a log file rotated away before it was read.
           max_elapsed_time: 6h
-        # SIZED IN BYTES, and the last resort, not the limit: the memory limiter must refuse first, so a sender gets a clean,
-        # retryable refusal. The sum over this pod's ClickHouse exporters is checked by hack/check-queue-budget.py. A full queue
-        # blocks (block_on_overflow) instead of dropping; the batch processor ignores a caller's deadline, so a blocked call
-        # hangs and its sender's resend could store a record twice. That is why the budget keeps the refusal first.
+        # NO BATCH PROCESSOR IN FRONT OF THIS EXPORTER: the exporter batches (batch below: bytes, 1 to 2 MiB, flushed after 5 s)
+        # and the pipeline hands it every request as it arrives. The queue is SIZED IN BYTES and a request larger than the whole
+        # queue could never be stored, so the receivers bound what one request may weigh (otlp max_request_body_size, filelog
+        # max_log_size), hack/check-queue-budget.py checks the bounds against the queues, and batch.max_size stays far below the
+        # queue. A FULL QUEUE REFUSES (block_on_overflow false): the OTLP receiver answers Unavailable / 503, which a sender repeats,
+        # and filelog repeats the same batch without moving its checkpoint (retry_on_failure, no end). Nothing that was accepted is
+        # dropped while the process lives. (A batch processor in front accepted a request first and lost it when the queue
+        # refused: the measured loss that this replaces.) The sum over this pod's ClickHouse queues is checked for memory too.
         sending_queue:
           enabled: true
           sizer: bytes
           queue_size: 41943040
-          block_on_overflow: true
+          block_on_overflow: false
+          batch:
+            sizer: bytes
+            min_size: 1048576
+            max_size: 2097152
+            flush_timeout: 5s
       # METRICS ONLY, a named instance of the exporter above with ONE extra setting on its connection:
       # materialized_views_ignore_errors=1 (connection_params, which the exporter adds to the DSN as ClickHouse
       # settings). A metric insert must not fail because a materialized view hanging off a metric table broke
@@ -1523,15 +1545,24 @@ opentelemetry-collector:
           # for ever. Still lost: what a pod's memory holds when the pod is deleted during an outage, an outage longer than
           # 6 h, a log file rotated away before it was read.
           max_elapsed_time: 6h
-        # SIZED IN BYTES, and the last resort, not the limit: the memory limiter must refuse first, so a sender gets a clean,
-        # retryable refusal. The sum over this pod's ClickHouse exporters is checked by hack/check-queue-budget.py. A full queue
-        # blocks (block_on_overflow) instead of dropping; the batch processor ignores a caller's deadline, so a blocked call
-        # hangs and its sender's resend could store a record twice. That is why the budget keeps the refusal first.
+        # NO BATCH PROCESSOR IN FRONT OF THIS EXPORTER: the exporter batches (batch below: bytes, 1 to 2 MiB, flushed after 5 s)
+        # and the pipeline hands it every request as it arrives. The queue is SIZED IN BYTES and a request larger than the whole
+        # queue could never be stored, so the receivers bound what one request may weigh (otlp max_request_body_size, filelog
+        # max_log_size), hack/check-queue-budget.py checks the bounds against the queues, and batch.max_size stays far below the
+        # queue. A FULL QUEUE REFUSES (block_on_overflow false): the OTLP receiver answers Unavailable / 503, which a sender repeats,
+        # and filelog repeats the same batch without moving its checkpoint (retry_on_failure, no end). Nothing that was accepted is
+        # dropped while the process lives. (A batch processor in front accepted a request first and lost it when the queue
+        # refused: the measured loss that this replaces.) The sum over this pod's ClickHouse queues is checked for memory too.
         sending_queue:
           enabled: true
           sizer: bytes
           queue_size: 25165824
-          block_on_overflow: true
+          block_on_overflow: false
+          batch:
+            sizer: bytes
+            min_size: 1048576
+            max_size: 2097152
+            flush_timeout: 5s
       # A SECOND, NAMED instance for the Krateo audit record, so audit gets its OWN table and its
       # OWN retention instead of inheriting the 168h above, which is shared with every pod log on
       # the cluster. A 7-day audit trail that LOOKS like a working one is worse than none
@@ -1562,15 +1593,24 @@ opentelemetry-collector:
           # for ever. Still lost: what a pod's memory holds when the pod is deleted during an outage, an outage longer than
           # 6 h, a log file rotated away before it was read.
           max_elapsed_time: 6h
-        # SIZED IN BYTES, and the last resort, not the limit: the memory limiter must refuse first, so a sender gets a clean,
-        # retryable refusal. The sum over this pod's ClickHouse exporters is checked by hack/check-queue-budget.py. A full queue
-        # blocks (block_on_overflow) instead of dropping; the batch processor ignores a caller's deadline, so a blocked call
-        # hangs and its sender's resend could store a record twice. That is why the budget keeps the refusal first.
+        # NO BATCH PROCESSOR IN FRONT OF THIS EXPORTER: the exporter batches (batch below: bytes, 1 to 2 MiB, flushed after 5 s)
+        # and the pipeline hands it every request as it arrives. The queue is SIZED IN BYTES and a request larger than the whole
+        # queue could never be stored, so the receivers bound what one request may weigh (otlp max_request_body_size, filelog
+        # max_log_size), hack/check-queue-budget.py checks the bounds against the queues, and batch.max_size stays far below the
+        # queue. A FULL QUEUE REFUSES (block_on_overflow false): the OTLP receiver answers Unavailable / 503, which a sender repeats,
+        # and filelog repeats the same batch without moving its checkpoint (retry_on_failure, no end). Nothing that was accepted is
+        # dropped while the process lives. (A batch processor in front accepted a request first and lost it when the queue
+        # refused: the measured loss that this replaces.) The sum over this pod's ClickHouse queues is checked for memory too.
         sending_queue:
           enabled: true
           sizer: bytes
           queue_size: 16777216
-          block_on_overflow: true
+          block_on_overflow: false
+          batch:
+            sizer: bytes
+            min_size: 1048576
+            max_size: 2097152
+            flush_timeout: 5s
 
       # TRACES LEAVE THIS AGENT FOR THE TAIL SAMPLER (installer#402, observability#118 step 2).
       # Tail sampling decides per FINISHED trace, so every span of a trace must reach the same
@@ -1738,7 +1778,7 @@ opentelemetry-collector:
         # `otlp` all along and run clean, which is the empirical proof the receiver resolves.
         logs:
           receivers: [filelog]
-          processors: [memory_limiter, k8sattributes, transform, transform/event-name, batch]
+          processors: [memory_limiter, k8sattributes, transform, transform/event-name]
           exporters: [clickhouse]
         # THE AUDIT PIPELINE, deliberately SEPARATE from `logs` above rather than adding `otlp`
         # to it. Without an otlp-fed logs pipeline somewhere, an OTLP log export has NO CONSUMER
@@ -1765,7 +1805,7 @@ opentelemetry-collector:
         # an audit body, and the composition-id copy is guarded `where ... != nil`.
         logs/audit:
           receivers: [otlp]
-          processors: [memory_limiter, k8sattributes, transform, filter/audit-only, batch]
+          processors: [memory_limiter, k8sattributes, transform, filter/audit-only]
           exporters: [clickhouse/audit]
         # The gateway access logs' own home: same otlp receiver, a filter that keeps ONLY the
         # gateway's access log (filter/gateway-access-log, 0.1.30), and the 7-day
@@ -1780,7 +1820,7 @@ opentelemetry-collector:
         # as harmless.
         logs/gateway:
           receivers: [otlp]
-          processors: [memory_limiter, k8sattributes, transform, transform/event-name, filter/gateway-access-log, batch]
+          processors: [memory_limiter, k8sattributes, transform, transform/event-name, filter/gateway-access-log]
           exporters: [clickhouse]
         # THE GATEWAY'S AUDIT COPY (#138). A third consumer of the same otlp receiver, so
         # logs/gateway still writes every access-log record to otel_logs unchanged. This one keeps
@@ -1791,7 +1831,7 @@ opentelemetry-collector:
         # ScopeName and never needs to know this pipeline exists.
         logs/gateway-audit:
           receivers: [otlp]
-          processors: [memory_limiter, transform, transform/gateway-audit-classify, filter/gateway-audit-projected, transform/gateway-audit, batch]
+          processors: [memory_limiter, transform, transform/gateway-audit-classify, filter/gateway-audit-projected, transform/gateway-audit]
           exporters: [clickhouse/audit]
         # The excluded hops, counted (count/gateway-audit-excluded) and otherwise discarded here:
         # their record already lives in otel_logs through logs/gateway.
@@ -1826,7 +1866,7 @@ opentelemetry-collector:
         # traces below, which are fed by otlp alone and get the transforms in place.
         metrics:
           receivers: [hostmetrics, kubeletstats, otlp]
-          processors: [memory_limiter, filter/pvc-volumes, metricsgeneration/volume-used, metricsgeneration/volume-used-percent, filter/volume-used-intermediate, k8sattributes, batch]
+          processors: [memory_limiter, filter/pvc-volumes, metricsgeneration/volume-used, metricsgeneration/volume-used-percent, filter/volume-used-intermediate, k8sattributes]
           exporters: [clickhouse/metrics]
         # Issue #112, bug #1: wire OTLP traces -> ClickHouse. Apps/agents send OTLP spans to the
         # node-local agent (status.hostIP:4317 grpc / :4318 http, from chart-default otlp receiver);
@@ -1866,14 +1906,14 @@ opentelemetry-collector:
         # collector itself, and the receiver already names the namespace and pod from discovery.
         metrics/agentgateway:
           receivers: [prometheus/agentgateway]
-          processors: [memory_limiter, batch]
+          processors: [memory_limiter]
           exporters: [clickhouse/metrics]
         # The ClickHouse disk-headroom metrics (0.1.39), see prometheus/clickhouse above. Its own
         # pipeline, like the gateways', so it cannot change the `metrics` pipeline, and no
         # k8sattributes: the receiver names the namespace and pod from discovery.
         metrics/clickhouse:
           receivers: [prometheus/clickhouse]
-          processors: [memory_limiter, batch]
+          processors: [memory_limiter]
           exporters: [clickhouse/metrics]
 
   extraEnvs:

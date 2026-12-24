@@ -163,15 +163,24 @@ and only the export copy is lost.
       "sending_queue" (dict "enabled" true "queue_size" 100)) }}
 {{- $_ := set $cfg "exporters" $exporters }}
 {{- $pipelines := $cfg.service.pipelines | default dict }}
+{{- $connectors := $cfg.connectors | default dict }}
+{{- /* A pipeline that ends in `batch` hands the export exporter its batches directly (a refusal stops at batch). One that does not
+       (the ClickHouse exporter batches by itself) gets the copy through a forward connector into a pipeline of its own: batch, then
+       the export exporter, so the refusal of a full export queue ends at that batch processor and never reaches a sender. */}}
 {{- range $name := list "traces" }}
   {{- if hasKey $pipelines $name }}
   {{- $p := index $pipelines $name }}
-  {{- if or (not $p.processors) (ne (last $p.processors) "batch") }}
-  {{- fail (printf "opentelemetry-collector.config.exportCollector is set and pipeline %s does not end its processors in batch (%s): without the batch processor an export queue that refuses a batch sends the refusal back to the receiver, whose client sends it again, and ClickHouse is written twice. Put batch last in the pipeline's processors, or clear exportCollector.endpoint." $name (join ", " ($p.processors | default list))) }}
-  {{- end }}
+  {{- if and $p.processors (eq (last $p.processors) "batch") }}
   {{- $_ := set $p "exporters" (append $p.exporters "otlp_grpc/export") }}
+  {{- else }}
+  {{- $conn := printf "forward/export-%s" $name }}
+  {{- $_ := set $connectors $conn dict }}
+  {{- $_ := set $p "exporters" (append $p.exporters $conn) }}
+  {{- $_ := set $pipelines (printf "%s/export" $name) (dict "receivers" (list $conn) "processors" (list "batch") "exporters" (list "otlp_grpc/export")) }}
+  {{- end }}
   {{- end }}
 {{- end }}
+{{- $_ := set $cfg "connectors" $connectors }}
 {{- toYaml $cfg }}
 {{- end }}
 

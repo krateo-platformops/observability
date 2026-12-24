@@ -79,8 +79,50 @@ def docs_of(r):
     return [d for d in yaml.safe_load_all(r.stdout) if d]
 
 
-def relay(r, name_part=None):
-    return L.relay_of(docs_of(r), name_part)
+def flatten_shields(cfg):
+    """The export copy of a pipeline that has no batch processor travels through a forward connector into a pipeline of its own
+    (forward/export-<pipeline>: batch, then the export exporter). Folded back into the plain form (the export exporter appended to the
+    pipeline) so the comparisons with the branch point and with the key-unset render read the same; the shape itself is checked by shields()."""
+    cfg = copy.deepcopy(cfg)
+    pipes = cfg["service"]["pipelines"]
+    conns = {c for c in (cfg.get("connectors") or {}) if c.startswith("forward/export-")}
+    for c in conns:
+        q = [n for n, p in pipes.items() if p["receivers"] == [c]]
+        assert len(q) == 1, (c, q)
+        out = pipes.pop(q[0])["exporters"]
+        for p in pipes.values():
+            if c in p["exporters"]:
+                p["exporters"] = [e for x in p["exporters"] for e in (out if x == c else [x])]
+        del cfg["connectors"][c]
+    if not cfg.get("connectors"):
+        cfg.pop("connectors", None)
+    return cfg
+
+
+def shields(cfg):
+    """(problems, count): every forward/export-* connector is fed by exactly one pipeline and read by exactly one pipeline, whose processors
+    are [batch] and whose exporter is an export exporter; no pipeline that has no batch processor names an export exporter directly."""
+    bad, pipes = [], cfg["service"]["pipelines"]
+    conns = [c for c in (cfg.get("connectors") or {}) if c.startswith("forward/export-")]
+    for c in conns:
+        feeders = [n for n, p in pipes.items() if c in p["exporters"]]
+        readers = [n for n, p in pipes.items() if p["receivers"] == [c]]
+        if len(feeders) != 1 or len(readers) != 1:
+            bad.append(f"{c}: fed by {feeders}, read by {readers}")
+            continue
+        q = pipes[readers[0]]
+        if q["processors"] != ["batch"] or len(q["exporters"]) != 1 or not q["exporters"][0].startswith(("otlp/export", "otlp_grpc/export")):
+            bad.append(f"{readers[0]}: {q['processors']} -> {q['exporters']}")
+    for n, p in pipes.items():
+        direct = [e for e in p["exporters"] if e.startswith(("otlp/export", "otlp_grpc/export"))]
+        if direct and p["processors"][-1:] != ["batch"] and not n.split("/")[-1].startswith("export"):
+            bad.append(f"{n} names {direct} without a batch processor and without a shield")
+    return bad, len(conns)
+
+
+def relay(r, name_part=None, raw=False):
+    cfg = L.relay_of(docs_of(r), name_part)
+    return cfg if raw else flatten_shields(cfg)
 
 
 def merge(a, b):
@@ -299,7 +341,7 @@ def identity():
               f"{name}: no k8sattributes here, so {strip} (identity keys deleted, nothing set) follows memory_limiter")
     check(pp["metrics"]["receivers"] == ["hostmetrics", "kubeletstats"] and not [x for x in pp["metrics"]["processors"] if "identity" in x],
           "metrics: keeps hostmetrics and kubeletstats and no identity transform (they set pod identity themselves)")
-    check(pp["metrics/otlp"]["processors"] == pp["metrics"]["processors"][:pp["metrics"]["processors"].index("k8sattributes")] + [claim, "k8sattributes", verify, "batch"]
+    check(pp["metrics/otlp"]["processors"] == pp["metrics"]["processors"][:pp["metrics"]["processors"].index("k8sattributes")] + [claim, "k8sattributes", verify]
           and pp["metrics/otlp"]["exporters"] == pp["metrics"]["exporters"], "metrics/otlp: the processors and exporters of metrics, with the transforms around k8sattributes")
     for name in ("logs", "metrics/agentgateway", "metrics/clickhouse", "metrics/slo", "traces/slo", "metrics/gateway-audit-excluded", "metrics/gateway-refused-hop"):
         check(not [x for x in pp[name]["processors"] if "identity" in x], f"{name}: no identity transform (filelog, scrapers, connectors, span metrics are not pushed identity)")
@@ -335,6 +377,9 @@ def on(base):
         check(r.returncode == 0, f"{DS} [{label}] renders" + ("" if r.returncode == 0 else ": " + r.stderr[-300:]))
         if r.returncode:
             continue
+        raw = relay(r, raw=True)
+        bad, n = shields(raw)
+        check(not bad and n >= (9 if want_audit else 6), f"{DS} [{label}] {n} export copies go through a forward connector and a batch processor of their own, none around it ({bad})")
         cfg = relay(r)
         g, changed = gained(cfg, off)
         want = {p: [X] for p in DS_PIPES}
@@ -382,6 +427,8 @@ def on(base):
         check(r.returncode == 0, f"{chart_name} renders with the key set" + ("" if r.returncode == 0 else ": " + r.stderr[-300:]))
         if r.returncode:
             continue
+        bad, n = shields(relay(r, raw=True))
+        check(not bad, f"{chart_name} export copies: {n} through a shield ({bad})")
         cfg = relay(r)
         g, changed = gained(cfg, off)
         check(g == {p: [L.export_id(chart_name)] for p in pipes}, f"{chart_name} pipelines that gained otlp/export: {json.dumps(g, sort_keys=True)}")
@@ -417,10 +464,14 @@ def guards():
     fails("audit endpoint on a chart that has no audit path", DEP, [{"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": EP, "auditEndpoint": AUD}}}}], "auditEndpoint")
     fails("a Krateo collector image without the otlp exporter (1.0.10)", DEP, [ex(), {"opentelemetry-collector": {"image": {"tag": "1.0.10"}}}], "no otlp exporter", "ghcr.io/krateo-platformops/otel-collector:")
     nobatch = lambda procs: {"opentelemetry-collector": {"config": {"service": {"pipelines": {"traces": {"processors": procs}}}}}}  # noqa: E731
-    fails("a forwarded pipeline that does not end in batch", TS, [ex(), nobatch(["memory_limiter", "tail_sampling"])],
-          "pipeline traces does not end its processors in batch", "written twice")
-    check(helm(ROOT / "charts" / TS, [nobatch(["memory_limiter", "tail_sampling"])]).returncode == 0,
-          "otel-collector-tailsampling: the same pipeline without batch renders while the key is unset (the guard belongs to the export copy)")
+    # A pipeline with no batch processor (the ClickHouse exporter batches itself) is no longer refused: its export copy goes through a
+    # forward connector into a pipeline of its own that ends in batch, so a refusal of the export queue still ends there.
+    r = helm(ROOT / "charts" / TS, [ex(), nobatch(["memory_limiter", "tail_sampling"])])
+    bad, n = shields(relay(r, raw=True)) if r.returncode == 0 else (["did not render"], 0)
+    check(r.returncode == 0 and not bad and n == 1, f"{TS}: a forwarded pipeline without batch renders and its export copy has its own batch ({bad}, {n} shield)")
+    r = helm(ROOT / "charts" / TS, [ex(), nobatch(["memory_limiter", "tail_sampling", "batch"])])
+    bad, n = shields(relay(r, raw=True)) if r.returncode == 0 else (["did not render"], 0)
+    check(r.returncode == 0 and not bad and n == 0, f"{TS}: CONTROL a pipeline that ends in batch still gets the exporter directly ({bad}, {n} shield)")
     # the guard names the image, not the chart: another image, or a newer Krateo build, passes
     r = helm(ROOT / "charts" / DEP, [ex()])
     check(r.returncode == 0, "otel-collector-deployment: the shipped image (newer than 1.0.10) is not refused by the image guard" + ("" if r.returncode == 0 else ": " + r.stderr[-200:]))

@@ -2,21 +2,26 @@
 """The collectors start without ClickHouse, wait for it, and deliver everything exactly once (otel-collector-daemonset 0.1.64 and siblings).
 
 The ClickHouse exporters of the collector charts run with create_schema false: the tables come from krateo-observability's schema Job. This test runs
-the REAL contrib 0.158.0 collector with the chart's own exporters, memory limiter and batch processor (unchanged but for the endpoint, the login and
+the REAL contrib 0.158.0 collector with the chart's own exporters (which batch by themselves: no batch processor stands in front), memory limiter and receiver limits (unchanged but for the endpoint, the login and
 the file paths), the chart's own file log receiver and the chart's own processor transform/event-name, against a real ClickHouse 26.10.3.7.
 
   0. CONTROL. The same collector with create_schema true exits when ClickHouse is not there (the failure this change removes).
   1. OUTAGE. The collector starts with NO ClickHouse (its name does not resolve, as in the DNS timeout that restarted a collector). It is ready, and stays
      running. For OUTAGE_S seconds (default 420, longer than the 300 s the exporters used to retry) a steady trickle (one file log line, one OTLP audit
      record, one metric point and one span a second) and, from the second minute, a flood (OTLP audit records in large requests from several clients, then a
-     file with 100000 lines) go in. The clients behave like an SDK: a refusal or a timeout is sent again, an accepted request is never sent again. Then
+     file with 100000 lines) go in. The clients behave like an SDK: a refusal or a timeout is sent again (for up to 25 minutes), an accepted request is never sent again. Then
      ClickHouse starts and the chart's schema Job (its own script) makes the tables. EVERY id the clients had accepted, file lines included, must be in its
      table exactly once; the audit table must hold none of the event records (a record whose event_name is "audit" and has no attribute stays in otel_logs,
      where transform/event-name gives it the attribute event.name). During the flood the collector's memory (docker stats) stays under its limit, it is
-     never OOM-killed, and no client call times out (the memory limiter refuses first: a hanging call is what makes a sender send again).
+     never OOM-killed, and no client call times out. NO BATCH PROCESSOR stands in front of the exporters (the exporters batch); the audit queue (16 MiB) is
+     driven past full: the flood must be REFUSED (503 or 429, a status a sender repeats), refusals must be seen (otherwise the queue was never full), every
+     record the audit queue could not take must have been answered with a refusal (enqueue_failed against the receiver's refusals and the clients' own
+     count), and nothing a client was told was accepted may be missing afterwards. Also in the run: one audit record of 1 MB and file lines of 16 kB.
   2. NEW INSTALLATION. ClickHouse is up but EMPTY; the collector starts first; the Job runs INSTALL_S seconds later (default 360, longer than 300 s).
      Same trickle, same exact counts.
-  3. The cluster collector's image (core v0.118.0, a different exporter): `validate` accepts the chart's configuration (queue keys of that core).
+  3. The cluster collector's image (core v0.118.0, a different exporter): `validate` accepts the chart's configuration (queue keys of that core), without the
+     receivers that read the Kubernetes API (they need a real API server; said so in the output). Its queue counts requests (600), so no request can be larger
+     than it, and it keeps its batch processor.
 
 Run: python3 tests/collector-start-without-clickhouse-docker.py [repo-root]    OUTAGE_S=60 INSTALL_S=60 for a smoke run.
 Exit 0 = every check passed. Needs docker, helm, python3-yaml; pulls the collector images and clickhouse/clickhouse-server:26.10.3.7."""
@@ -73,7 +78,7 @@ def relay_of(chart, *args):
 
 
 def collector_config(create_schema, endpoint):
-    """The chart's exporters, memory limiter, batch processor, file log receiver and transform/event-name; our pipelines around them."""
+    """The chart's exporters (they batch themselves), memory limiter, request limit, file log receiver and transform/event-name; our pipelines around them, with NO batch processor, as the chart's."""
     ds, image = relay_of("otel-collector-daemonset")
     ts, _ = relay_of("otel-collector-tailsampling")
     ex = {n: copy.deepcopy(ds["exporters"][n]) for n in ("clickhouse", "clickhouse/audit", "clickhouse/metrics")}
@@ -84,25 +89,26 @@ def collector_config(create_schema, endpoint):
         e["create_schema"] = create_schema
     # the chart's value, kept: the retry horizon and the queue. (Not rewritten here: this is what is proven.)
     fl = copy.deepcopy(ds["receivers"]["filelog"])
-    procs = {"memory_limiter": copy.deepcopy(ds["processors"]["memory_limiter"]), "batch": copy.deepcopy(ds["processors"]["batch"]),
+    procs = {"memory_limiter": copy.deepcopy(ds["processors"]["memory_limiter"]),
              "filter/audit-only": copy.deepcopy(ds["processors"]["filter/audit-only"]),
              "transform/event-name": copy.deepcopy(ds["processors"]["transform/event-name"]),
              # only the event records enter otel_logs from OTLP here, so the audit records of the trickle do not
              "filter/events-only": {"error_mode": "ignore", "logs": {"log_record": ['attributes["test.kind"] != "evt"']}}}
     cfg = {
         "extensions": {"file_storage": {"directory": "/var/lib/otelcol"}, "health_check": {"endpoint": "0.0.0.0:13133"}},
-        "receivers": {"filelog": fl, "otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}},
+        "receivers": {"filelog": fl, "otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318",
+                                                                      "max_request_body_size": ds["receivers"]["otlp"]["protocols"]["http"]["max_request_body_size"]}}}},
         "processors": procs,
         "exporters": ex,
         "service": {
             "extensions": ["health_check", "file_storage"],
             "telemetry": {"metrics": {"readers": [{"pull": {"exporter": {"prometheus": {"host": "0.0.0.0", "port": 8888}}}}]}},
             "pipelines": {
-                "logs": {"receivers": ["filelog"], "processors": ["memory_limiter", "batch"], "exporters": ["clickhouse"]},
-                "logs/events": {"receivers": ["otlp"], "processors": ["memory_limiter", "filter/events-only", "transform/event-name", "batch"], "exporters": ["clickhouse"]},
-                "logs/audit": {"receivers": ["otlp"], "processors": ["memory_limiter", "filter/audit-only", "batch"], "exporters": ["clickhouse/audit"]},
-                "metrics": {"receivers": ["otlp"], "processors": ["memory_limiter", "batch"], "exporters": ["clickhouse/metrics"]},
-                "traces": {"receivers": ["otlp"], "processors": ["memory_limiter", "batch"], "exporters": ["clickhouse/traces"]},
+                "logs": {"receivers": ["filelog"], "processors": ["memory_limiter"], "exporters": ["clickhouse"]},
+                "logs/events": {"receivers": ["otlp"], "processors": ["memory_limiter", "filter/events-only", "transform/event-name"], "exporters": ["clickhouse"]},
+                "logs/audit": {"receivers": ["otlp"], "processors": ["memory_limiter", "filter/audit-only"], "exporters": ["clickhouse/audit"]},
+                "metrics": {"receivers": ["otlp"], "processors": ["memory_limiter"], "exporters": ["clickhouse/metrics"]},
+                "traces": {"receivers": ["otlp"], "processors": ["memory_limiter"], "exporters": ["clickhouse/traces"]},
             },
         },
     }
@@ -167,7 +173,7 @@ class Rig:
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{self.metrics_port}/metrics", timeout=5) as r:
                 for ln in r.read().decode().splitlines():
-                    if ln.startswith(("otelcol_receiver_refused", "otelcol_exporter_send_failed", "otelcol_exporter_enqueue_failed")):
+                    if ln.startswith(("otelcol_receiver_refused", "otelcol_receiver_accepted", "otelcol_exporter_send_failed", "otelcol_exporter_enqueue_failed")):
                         k, _, v = ln.rpartition(" ")
                         out[k] = out.get(k, 0) + float(v)
         except Exception as e:
@@ -191,6 +197,11 @@ class Rig:
             self.work.rmdir()
         except OSError:
             pass
+
+
+def csum(counters, name, label=None):
+    """Sum of the series whose metric name starts with `name` (the _total suffix included or not) and whose labels contain `label`."""
+    return sum(v for k, v in counters.items() if k.startswith(name) and (label is None or label in k) and k != "error")
 
 
 def free_port():
@@ -232,19 +243,25 @@ def logs_body(records, kind):
 
 class Client:
     """Like an SDK exporter: an accepted request is never sent again; a refusal or a timeout is sent again after a pause, up to TRIES times."""
-    TRIES = 400
+    TRIES = 1500  # a refused request waits for ClickHouse to come back (up to 25 minutes here), like an SDK with a long retry horizon
 
     def __init__(self, rig):
         self.rig, self.lock = rig, threading.Lock()
         self.accepted = {"audit": set(), "event": set(), "metric": set(), "trace": set(), "flood": set()}
         self.outcomes = {"ok": 0, "refused": 0, "timeout": 0, "gave_up": 0}
+        self.statuses = {}  # HTTP status -> answers
+        self.refused_log_records = 0  # log records in the requests that were refused (each is sent again)
         self.file_n = 0
+        self.wide_n = 0
 
-    def send(self, path, body, timeout=15):
+    def send(self, path, body, timeout=15, n_records=1):
         for _ in range(self.TRIES):
             st = post(self.rig.port, path, body, timeout)
             with self.lock:
                 self.outcomes["ok" if st == 200 else "timeout" if st == "timeout" else "refused"] += 1
+                self.statuses[st] = self.statuses.get(st, 0) + 1
+                if st not in (200, "timeout") and path == "/v1/logs":
+                    self.refused_log_records += n_records
             if st == 200:
                 return True
             time.sleep(1)
@@ -257,6 +274,11 @@ class Client:
         if self.send("/v1/logs", logs_body([(rid("A"), {"event.name": "audit"}, None)], "aud")):
             with self.lock:
                 self.accepted["audit"].add(rid("A"))
+        if n == 5:  # ONE record of 1 MB: larger than any batch the exporter builds from small ones, far below the request limit and the queue
+            big = f"A-{RUN}-big"
+            if self.send("/v1/logs", logs_body([(big, {"event.name": "audit", "_body": "b" * 1_000_000}, None)], "aud")):
+                with self.lock:
+                    self.accepted["audit"].add(big)
         if n % 10 == 0:  # an event record: event_name "audit" and NO attribute
             if self.send("/v1/logs", logs_body([(rid("E"), {}, "audit")], "evt")):
                 with self.lock:
@@ -275,6 +297,11 @@ class Client:
         # one file log line (written once; the receiver reads the file, nothing is sent again)
         with open(self.rig.work / "logs/ns_pod_uid/ctr/0.log", "a") as f:
             f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime())}.{now % 10**9:09d}Z stdout F F-{RUN}-{n}\n")
+        if n % 5 == 0:  # a wide line: 16 kB, ten times what a log line usually is
+            with open(self.rig.work / "logs/ns_pod_uid/ctr/0.log", "a") as f:
+                f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime())}.{now % 10**9:09d}Z stdout F FW-{RUN}-{n} {'w' * 16000}\n")
+            with self.lock:
+                self.wide_n += 1
         with self.lock:
             self.file_n = max(self.file_n, n)
 
@@ -286,7 +313,7 @@ class Client:
             seq = 0
             while time.time() < end:
                 recs = [(f"FL-{RUN}-{t}-{seq}-{i}", {"event.name": "audit", "_body": "x" * body_bytes}, None) for i in range(per_request)]
-                if self.send("/v1/logs", logs_body(recs, "flood"), timeout=15):
+                if self.send("/v1/logs", logs_body(recs, "flood"), timeout=15, n_records=per_request):
                     with self.lock:
                         self.accepted["flood"].update(r[0] for r in recs)
                 seq += 1
@@ -347,6 +374,9 @@ def verify(rig, client, files_expected, flood_files=0):
     got = {l.split("\t")[0]: int(l.split("\t")[1]) for l in out.splitlines() if "\t" in l}
     miss, dups = sorted(exp_f - set(got)), {k: v for k, v in got.items() if v > 1}
     check(not miss and not dups and len(got) == len(exp_f), f"file log lines: {len(exp_f)} written, {len(got)} stored, {len(miss)} missing, {len(dups)} twice {miss[:3]} {list(dups)[:3]}")
+    nw = int(rig.q(f"SELECT count() FROM otel_logs WHERE Body LIKE 'FW-{RUN}-%' AND length(Body) > 16000").strip() or 0)
+    uw = int(rig.q(f"SELECT uniqExact(Body) FROM otel_logs WHERE Body LIKE 'FW-{RUN}-%' AND length(Body) > 16000").strip() or 0)
+    check(client.wide_n > 0 and nw == client.wide_n and uw == client.wide_n, f"the 16 kB file lines: {client.wide_n} written, {nw} stored whole, {uw} different")
     if flood_files:
         n = int(rig.q(f"SELECT count() FROM otel_logs WHERE Body LIKE 'FF-{RUN}-%'").strip() or 0)
         u = int(rig.q(f"SELECT uniqExact(Body) FROM otel_logs WHERE Body LIKE 'FF-{RUN}-%'").strip() or 0)
@@ -406,25 +436,49 @@ def phase_outage():
         mem.start()
         t0 = time.time()
         n = 0
-        flood_threads, flood_file = [], 0
+        box = {"flood_threads": [], "flood_file": 0}
+
+        def schedule():
+            """Independent of the trickle: while the audit queue is full the trickle's own call waits for room, so nothing it would start can depend on it."""
+            def at(secs):
+                time.sleep(max(0, t0 + secs - time.time()))
+            at(min(120, OUTAGE_S / 3))
+            box["flood_threads"] = client.flood(min(60, OUTAGE_S / 4))
+            at(min(200, OUTAGE_S / 2))
+            box["flood_file"] = client.file_flood()
+            at(OUTAGE_S)
+            # What counts is what the collector said while it was away: the snapshot is taken right before ClickHouse starts.
+            box["counters"], box["outcomes"] = rig.counters(), dict(client.outcomes)
+            box["statuses"], box["refused_records"] = dict(client.statuses), client.refused_log_records
+            box["status"] = rig.status()
+            box["ch"] = rig.start_ch()
+            if box["ch"]:
+                box["rc"], box["log"] = chart_schema.make_tables(rig.ch, ROOT)
+        sched = threading.Thread(target=schedule)
+        sched.start()
         while time.time() - t0 < OUTAGE_S:
             n += 1
-            client.trickle_once(n)
-            el = time.time() - t0
-            if not flood_threads and el > min(120, OUTAGE_S / 3):
-                flood_threads = client.flood(min(60, OUTAGE_S / 4))
-            if not flood_file and el > min(200, OUTAGE_S / 2):
-                flood_file = client.file_flood()
+            client.trickle_once(n)  # waits (and sends again) while the queue is full, as an SDK does
             time.sleep(max(0, n - (time.time() - t0)))
-        [t.join(timeout=OUTAGE_S) for t in flood_threads]
-        print(f"     during the outage: {client.outcomes}; the collector's counters {rig.counters()}", flush=True)
-        st = rig.status()
+        sched.join()
+        flood_threads, flood_file = box["flood_threads"], box["flood_file"]
+        c, oc, stt = box["counters"], box["outcomes"], box["statuses"]
+        print(f"     during the outage: {oc} statuses {stt}; the collector's counters {c}", flush=True)
+        st = box["status"]
         check(st[0] == "running" and st[3] == "0", f"the collector ran through the outage without a restart ({st})")
-        check(client.outcomes["timeout"] == 0, f"no client call hung or timed out: the memory limiter refused first ({client.outcomes['timeout']} timeouts, {client.outcomes['refused']} refusals)")
+        check(oc["timeout"] == 0, f"no client call hung or timed out ({oc['timeout']} timeouts, {oc['refused']} refusals)")
+        check(oc["refused"] > 0, f"the flood reached the limit: {oc['refused']} requests were refused (otherwise the queue was never full and this proves nothing)")
+        check(set(stt) <= {200, 503, 429}, f"every refusal is one a sender repeats (503 or 429): statuses {stt}")
+        enq = csum(c, "otelcol_exporter_enqueue_failed_log_records", 'exporter="clickhouse/audit"')
+        rr = csum(c, "otelcol_receiver_refused_log_records")
+        check(enq == 0 or rr >= enq,
+              f"every log record the audit queue could not take was answered with a refusal: enqueue_failed {enq:.0f}, refused at the receiver {rr:.0f}")
+        check(box["refused_records"] >= enq,
+              f"no refused record is unaccounted: the clients saw {box['refused_records']} records refused, the audit queue failed {enq:.0f}")
+        check(box.get("ch"), "ClickHouse started")
+        check(box.get("rc") == 0, f"the chart's schema Job made the tables ({(box.get('log') or '').strip().splitlines()[-1:] if box.get('rc') else 'ok'})")
+        [t.join(timeout=600) for t in flood_threads]
         check(client.outcomes["gave_up"] == 0, f"no client gave up ({client.outcomes['gave_up']})")
-        check(rig.start_ch(), "ClickHouse started")
-        rc, log = chart_schema.make_tables(rig.ch, ROOT)
-        check(rc == 0, f"the chart's schema Job made the tables ({log.strip().splitlines()[-1:] if rc else 'ok'})")
         for k in range(60):  # a minute more of trickle after ClickHouse is back
             n += 1
             client.trickle_once(n)
@@ -479,6 +533,19 @@ def phase_install():
 def phase_validate_deployment():
     print("--- 3. the cluster collector's image accepts the chart's configuration (core v0.118.0 queue keys)")
     relay, image = relay_of("otel-collector-deployment")
+    # The receivers that read the Kubernetes API (k8sobjects, k8s_cluster) want a real API server while the file is validated (they list the
+    # resource kinds at start: "resource compositiondefinitions not found"), and a container here has none. They are taken out, and said so:
+    # what this phase proves is the exporters', processors' and queue keys of that core; the receivers' own keys are those of the same image
+    # that runs in the cluster and are covered by the chart's render tests.
+    relay = copy.deepcopy(relay)
+    dropped = [r for r in relay.get("receivers", {}) if r.startswith("k8s")]
+    for r in dropped:
+        del relay["receivers"][r]
+    relay["receivers"]["otlp"] = {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}  # stands in for them, so every pipeline, processor and exporter is still validated
+    for p in relay["service"]["pipelines"].values():
+        p["receivers"] = ["otlp" if r in dropped else r for r in p["receivers"]]
+    print(f"     NOT VALIDATED HERE: the receivers {', '.join(dropped) or 'none'} (they need a real API server); everything else of the chart's configuration is", flush=True)
+    check(bool(relay["service"]["pipelines"]) and any(n for n in relay["exporters"] if n.startswith("clickhouse")), "the reduced configuration still has pipelines and the ClickHouse exporters")
     work = pathlib.Path(tempfile.mkdtemp(prefix="cswc-val-"))
     os.chmod(work, 0o755)
     (work / "otel.yaml").write_text(yaml.safe_dump(relay, sort_keys=False))

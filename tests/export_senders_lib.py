@@ -534,6 +534,33 @@ def undo_collector_statistics(relay):
     return cfg
 
 
+def undo_exporter_batching(relay):
+    """0.1.64 (otel-collector-daemonset), 0.1.29 (tailsampling): the ClickHouse exporters batch (sending_queue.batch) and no batch processor
+    stands in front of them. Undone: the processor goes back at the end of every pipeline that is fed by a receiver (not a connector) and writes
+    ClickHouse, the exporters' queue blocks again and loses its batch, and the limits that bound one request (the OTLP receivers', the recombine's)
+    go away. Nothing else is touched."""
+    cfg = copy.deepcopy(relay)
+    conns = set((cfg.get("connectors") or {}).keys())
+    ch = {n for n in (cfg.get("exporters") or {}) if n == "clickhouse" or n.startswith("clickhouse/")}
+    for pipe in ((cfg.get("service") or {}).get("pipelines") or {}).values():
+        procs = pipe.get("processors", [])
+        if any(e in ch for e in pipe.get("exporters", [])) and not all(r in conns for r in pipe.get("receivers", [])) \
+                and "batch" not in procs and "batch/self" not in procs and procs:
+            pipe["processors"] = procs + ["batch"]
+    for proto in (((cfg.get("receivers") or {}).get("otlp") or {}).get("protocols") or {}).values():
+        for k in ("max_recv_msg_size_mib", "max_request_body_size"):
+            proto.pop(k, None)
+    for op in (((cfg.get("receivers") or {}).get("filelog") or {}).get("operators") or []):
+        if op.get("type") == "recombine":
+            op.pop("max_log_size", None)
+    for name, ex in (cfg.get("exporters") or {}).items():
+        q = ex.get("sending_queue") if isinstance(ex, dict) and (name == "clickhouse" or name.startswith("clickhouse/")) else None
+        if isinstance(q, dict) and "batch" in q:
+            q.pop("batch")
+            q["block_on_overflow"] = True
+    return cfg
+
+
 def undo_start_without_clickhouse(relay):
     """0.1.64 (otel-collector-daemonset), 0.3.36 (deployment), 0.1.29 (tailsampling): the collectors start without ClickHouse. Applied to BOTH
     sides, so a base that has the change loses the same lines: every ClickHouse exporter loses create_schema, ttl, the retry's max_elapsed_time and
@@ -549,6 +576,7 @@ def undo_start_without_clickhouse(relay):
     ((cfg.get("receivers") or {}).get("filelog") or {}).get("retry_on_failure", {}).pop("max_elapsed_time", None)
     for pipe in ((cfg.get("service") or {}).get("pipelines") or {}).values():
         pipe["processors"] = [x for x in pipe.get("processors", []) if x != "transform/event-name"]
+    cfg = undo_exporter_batching(cfg)
     return cfg
 
 

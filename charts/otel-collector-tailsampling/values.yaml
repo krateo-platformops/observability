@@ -127,6 +127,8 @@ opentelemetry-collector:
         protocols:
           grpc:
             endpoint: ${env:MY_POD_IP}:4317
+            # Below the queue below (64 MiB) by a wide margin; gRPC's own default is the same 4 MiB, written down so it stays.
+            max_recv_msg_size_mib: 4
     processors:
       memory_limiter:
         check_interval: 1s
@@ -342,22 +344,28 @@ opentelemetry-collector:
           # for ever. Still lost: what a pod's memory holds when the pod is deleted during an outage, an outage longer than
           # 6 h, a log file rotated away before it was read.
           max_elapsed_time: 6h
-        # SIZED IN BYTES, and the last resort, not the limit: the memory limiter must refuse first, so a sender gets a clean,
-        # retryable refusal. The sum over this pod's ClickHouse exporters is checked by hack/check-queue-budget.py. A full queue
-        # blocks (block_on_overflow) instead of dropping; the batch processor ignores a caller's deadline, so a blocked call
-        # hangs and its sender's resend could store a record twice. That is why the budget keeps the refusal first.
+        # NO BATCH PROCESSOR IN FRONT OF THIS EXPORTER: the exporter batches (batch below: bytes, 1 to 4 MiB, flushed after 5 s), so a
+        # decided trace is never one request larger than the queue (64 MiB) that holds it. The queue is SIZED IN BYTES; the sum over this
+        # pod's ClickHouse queues is checked by hack/check-queue-budget.py.
         sending_queue:
           enabled: true
           sizer: bytes
           queue_size: 67108864
+          # Blocking, not refusing: what calls the exporter here is the tail sampler's own decision loop, never a sender, so a
+          # refusal would only drop a decided trace, while blocking holds it (the sampler's memory is bounded by its own limits).
           block_on_overflow: true
+          batch:
+            sizer: bytes
+            min_size: 1048576
+            max_size: 4194304
+            flush_timeout: 5s
     service:
       # Traces only: upstream's default logs and metrics pipelines are left out
       # (templates/_collector-config.tpl).
       pipelines:
         traces:
           receivers: [otlp]
-          processors: [memory_limiter, tail_sampling, batch]
+          processors: [memory_limiter, tail_sampling]
           exporters: [clickhouse]
 
 # Ingress to the sampler's OTLP port (4317), by NetworkPolicy. OFF BY DEFAULT: with it on, a sender that is not a peer is refused,

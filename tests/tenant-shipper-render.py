@@ -249,10 +249,10 @@ _NS = {'auditCollector on': {'added': ['        create_schema: false', '        
                                  '          - set(attributes["event.name"], event_name)', '          max_elapsed_time: 0',
                                  '          - transform/event-name', '          - transform/event-name'],
                        'removed': ['        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 168h',
-                                   '        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 17520h',
+                                   '        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 17568h',
                                    '        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 168h',
                                    '        check_interval: 5s', '        create_schema: true', '          max_elapsed_time: 300s',
-                                   '        ttl: 168h', '        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 17520h',
+                                   '        ttl: 168h', '        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 17568h',
                                    '        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 168h',
                                    '        check_interval: 5s']},
  'child mode': {'added': ['        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
@@ -266,7 +266,7 @@ _NS = {'auditCollector on': {'added': ['        create_schema: false', '        
                           '          context: log', '          statements:', '          - set(attributes["event.name"], event_name)',
                           '          - transform/event-name', '          - transform/event-name'],
                 'removed': ['        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 168h', '        create_schema: true',
-                            '          max_elapsed_time: 300s', '        ttl: 17520h', '        create_schema: true',
+                            '          max_elapsed_time: 300s', '        ttl: 17568h', '        create_schema: true',
                             '          max_elapsed_time: 300s', '        ttl: 168h', '        check_interval: 5s']},
  'default values': {'added': ['        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
                               '          block_on_overflow: true', '          enabled: true', '          queue_size: 41943040',
@@ -280,7 +280,7 @@ _NS = {'auditCollector on': {'added': ['        create_schema: false', '        
                               '          - set(attributes["event.name"], event_name)', '          max_elapsed_time: 0',
                               '          - transform/event-name', '          - transform/event-name'],
                     'removed': ['        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 168h', '        create_schema: true',
-                                '          max_elapsed_time: 300s', '        ttl: 17520h', '        create_schema: true',
+                                '          max_elapsed_time: 300s', '        ttl: 17568h', '        create_schema: true',
                                 '          max_elapsed_time: 300s', '        ttl: 168h', '        check_interval: 5s']}}
 # 0.1.64 (the gateway audit projection): an a2a request with an EMPTY a2a.method is excluded like one with none. The condition's YAML-folded lines, once per
 # collector config in the render (the node agent or the child's Deployment, and the audit collector when it is on). Dead text once the base has it.
@@ -300,6 +300,21 @@ def without_url_masking(text):
             continue
         if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
             d["data"]["relay"] = undo_agent_content(undo_address_form(undo_error_full(undo_collector_statistics(undo_url_masking(yaml.safe_load(d["data"]["relay"]))))))
+        ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
+        if ann:
+            ann.pop("checksum/config", None)
+        out.append(d)
+    return out
+
+
+def without_exporter_batching(text):
+    from export_senders_lib import undo_exporter_batching
+    out = []
+    for d in yaml.safe_load_all(text):
+        if not d:
+            continue
+        if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
+            d["data"]["relay"] = undo_exporter_batching(yaml.safe_load(d["data"]["relay"]))
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)
@@ -338,6 +353,11 @@ def test_identity(root, new, tmp):
             # This revision's intended change (0.1.57), undone on the new side only: the base lacks it. Any other difference still shows.
             al = yaml.safe_dump_all(without_url_masking(a.stdout.replace(str(base.path), "X")), sort_keys=True).splitlines()
             bl = yaml.safe_dump_all(without_url_masking(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()
+        if rendered and "min_size: 1048576" not in a.stdout and "min_size: 1048576" in b.stdout:
+            # This revision's intended change (0.1.64, the ClickHouse exporters batch and no batch processor stands in front of them), undone on both
+            # sides through the one definition export_senders_lib.undo_exporter_batching; any other difference still shows.
+            al = yaml.safe_dump_all(without_exporter_batching(a.stdout.replace(str(base.path), "X")), sort_keys=True).splitlines()
+            bl = yaml.safe_dump_all(without_exporter_batching(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()
         diff = [l for l in difflib.unified_diff(al, bl, lineterm="", n=0) if not l.startswith(("---", "+++", "@@"))] if rendered else []
         # diff lines are "+text" / "-text"; the file headers were dropped above, so a real added "---" is "+---".
         added, removed = [l[1:] for l in diff if l[0] == "+"], [l[1:] for l in diff if l[0] == "-"]
@@ -353,7 +373,7 @@ def test_identity(root, new, tmp):
         if not (identical or declared) and rendered:
             for l in diff[:30]:
                 print("      " + l)
-            print(f"      unexpected added: {[l for l in added if l not in expected][:5]}; declared but missing: {[l for l in expected if l not in added][:5]}; removed: {removed[:5]}")
+            print(f"      unexpected added: {[l for l in added if l not in expected][:5]}; declared but missing: {[l for l in expected if l not in added][:5]}; removed not declared: {[l for l in removed if l not in expected_removed][:5]}; declared removed but missing: {[l for l in expected_removed if l not in removed][:5]}")
         if not rendered:
             print(f"      base: {a.stderr.strip()[:200]} / new: {b.stderr.strip()[:200]}")
 

@@ -3,13 +3,18 @@
 
 Renders the three collector charts that own ClickHouse exporters and asserts, per chart:
   1. every ClickHouse exporter has create_schema false (the tables come from krateo-observability's schema Job) and no ttl;
-  2. every one retries for 6 h and has a queue that blocks when full (the last resort), sized in BYTES where the image can (core >= 0.158),
-     in batches where it cannot (the deployment chart's image is core v0.118.0: `blocking`, no sizer);
+  2. every one retries for 6 h and has a queue sized in BYTES where the image can (core >= 0.158), in requests where it cannot (the
+     deployment chart's image is core v0.118.0: `blocking`, no sizer, a queue of 600 requests that no request can exceed). A byte queue
+     REFUSES when full (block_on_overflow false; the tail sampler's queue, called by its own decision loop and never by a sender, blocks),
+     batches in the exporter (sending_queue.batch, bytes, max_size at most a quarter of the queue) and has NO batch processor in front:
+     a batch processor accepts a request and answers the sender before the queue has taken it, so a refusal there loses the data;
   3. the record's event name is copied to the attribute event.name only in pipelines that write otel_logs, never in an audit pipeline;
   4. no exporter that is not ClickHouse blocks: a destination that is down must not stop our own storage;
-  5. the sum of the byte queues of one pod, counted at HEAP_FACTOR times their size and added to BASE_MIB, stays under 90 % of the container
-     memory limit (no out-of-memory kill) and above the memory limiter's soft limit (the limiter refuses first, so a sender gets a clean,
-     retryable refusal and not a call that hangs). HEAP_FACTOR and BASE_MIB are estimates: the flood test of the release measures them.
+  5. what one request may weigh stays far below the queue it lands in (a request larger than a whole queue is refused for ever): the OTLP
+     receivers' limits (HTTP body, gRPC message) and the filelog receiver's worst batch (100 entries of the recombine cap) are at most a
+     quarter (receivers) or half (filelog) of the smallest byte queue of any pipeline they feed;
+  6. the sum of the byte queues of one pod, counted at HEAP_FACTOR times their size and added to BASE_MIB, stays under 90 % of the container
+     memory limit (no out-of-memory kill). HEAP_FACTOR and BASE_MIB are estimates: the flood test of the release measures them.
 Needs helm. Run from the repository root."""
 import pathlib, re, subprocess, sys
 import yaml
@@ -53,9 +58,14 @@ def main():
             check(e.get("create_schema") is False and "ttl" not in e, f"{chart}/{name}: create_schema false and no ttl")
             check((e.get("retry_on_failure") or {}).get("max_elapsed_time") == HOURS6, f"{chart}/{name}: retries for {HOURS6}")
             if bytes_sizer:
-                check(q.get("enabled") is True and q.get("sizer") == "bytes" and q.get("block_on_overflow") is True and int(q.get("queue_size", 0)) > 0,
-                      f"{chart}/{name}: byte queue that blocks when full")
-                total += int(q.get("queue_size", 0)) / 1048576
+                qs = int(q.get("queue_size", 0))
+                bt = q.get("batch") or {}
+                blocks = chart == "otel-collector-tailsampling"
+                check(q.get("enabled") is True and q.get("sizer") == "bytes" and qs > 0 and q.get("block_on_overflow") is blocks,
+                      f"{chart}/{name}: byte queue that {'blocks' if blocks else 'refuses'} when full")
+                check(bt.get("sizer") == "bytes" and 0 < int(bt.get("min_size", 0)) <= int(bt.get("max_size", 0)) <= qs // 4 and bt.get("flush_timeout") == "5s",
+                      f"{chart}/{name}: batches in the exporter (bytes, max_size at most a quarter of the queue)")
+                total += qs / 1048576
             else:
                 check(q.get("enabled") is True and q.get("blocking") is True and "sizer" not in q and 0 < int(q.get("queue_size", 0)) <= 5000,
                       f"{chart}/{name}: batch queue that blocks when full (this image has no byte sizer)")
@@ -64,6 +74,33 @@ def main():
                 continue
             q = e.get("sending_queue") or {}
             check(not q.get("block_on_overflow") and not q.get("blocking"), f"{chart}/{name}: not ClickHouse, does not block")
+        if bytes_sizer:
+            pl = cfg["service"]["pipelines"]
+            conns = set((cfg.get("connectors") or {}).keys())
+            queue_of = {n: int((ch[n].get("sending_queue") or {}).get("queue_size", 0)) for n in ch}
+            bad = [n for n, p in pl.items() if "batch" in p["processors"] and any(e in ch for e in p["exporters"])
+                   and not all(r in conns for r in p["receivers"])]
+            check(not bad, f"{chart}: no batch processor in front of a ClickHouse exporter, unless fed by a connector ({', '.join(bad) or 'none'})")
+            # What one request may weigh: the smallest queue any pipeline fed by the receiver writes to.
+            fed = {}
+            for n, p in pl.items():
+                qs = [queue_of[e] for e in p["exporters"] if e in ch]
+                for r in p["receivers"]:
+                    if qs and r not in conns:
+                        fed[r] = min(fed.get(r, 1 << 60), min(qs))
+            rc = cfg["receivers"]
+            if "otlp" in fed:
+                prot = rc["otlp"]["protocols"]
+                lim = {"grpc": int(prot.get("grpc", {}).get("max_recv_msg_size_mib", 0)) * 1048576 if "grpc" in prot else None,
+                       "http": int(prot.get("http", {}).get("max_request_body_size", 0)) if "http" in prot else None}
+                for proto, v in lim.items():
+                    if v is not None:
+                        check(0 < v <= fed["otlp"] // 4, f"{chart}: otlp {proto} request limit {v} is at most a quarter of the smallest queue it feeds ({fed['otlp']})")
+            if "filelog" in fed:
+                rec = [o for o in rc["filelog"]["operators"] if o.get("type") == "recombine"]
+                cap = int(rec[0].get("max_log_size", 1048576)) if rec else 1048576
+                check(100 * cap <= fed["filelog"] // 2,
+                      f"{chart}: filelog worst batch 100 x {cap} fits the smallest queue it feeds ({fed['filelog']})")
         if chart == "otel-collector-daemonset":
             pl = cfg["service"]["pipelines"]
             with_it = [n for n, p in pl.items() if "transform/event-name" in p["processors"]]
@@ -79,7 +116,6 @@ def main():
             heap = BASE_MIB + HEAP_FACTOR * total
             print(f"     {chart}: queues {total:.0f} MiB, estimated heap when full {heap:.0f} MiB, soft limit {soft:.0f} MiB, container {lim:.0f} MiB")
             check(heap <= 0.9 * lim, f"{chart}: the full queues leave the pod under 90 % of its limit")
-            check(heap > soft, f"{chart}: the memory limiter's soft limit is reached before the queues are full")
     sys.exit(1 if fails else 0)
 
 
