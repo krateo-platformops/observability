@@ -194,8 +194,11 @@ def check_render(root, docs):
     cm = schema_cm(docs)
     scripts = steps_of(cm)
     # 0.1.87's collector tables and their ALTERs (tests/otel-dedup-window-docker.py) are not this test's subject.
-    q = [s for s in scripts if "non_replicated_deduplication_window" not in s["query"] and "ADD COLUMN IF NOT EXISTS TimestampTime" not in s["query"]
-         and "MODIFY QUERY" not in s["query"] and "MODIFY COMMENT" not in s["query"]]
+    # The collector tables (otel_*, krateo_audit, the trace-id lookup table and its view, their window and column steps) come from the same Job
+    # since 0.1.122; tests/otel-dedup-window-docker.py holds their DDL. This test is about the billing and health objects.
+    COLLECTOR = ("table-otel_", "table-krateo_audit", "view-otel_traces_trace_id_ts_mv", "setting-otel_", "column-otel_")
+    q = [s for s in scripts if not re.sub(r"^\d+-", "", s["name"]).startswith(COLLECTOR) and "non_replicated_deduplication_window" not in s["query"]
+         and "ADD COLUMN IF NOT EXISTS TimestampTime" not in s["query"] and "MODIFY QUERY" not in s["query"] and "MODIFY COMMENT" not in s["query"]]
     kind = [re.match(r"(CREATE (?:DATABASE|TABLE|MATERIALIZED VIEW)) IF NOT EXISTS ([\w.]+)", s["query"]) for s in q]
     check(all(kind), "every schema statement is CREATE DATABASE | TABLE | MATERIALIZED VIEW ... IF NOT EXISTS (or a view's MODIFY QUERY / MODIFY COMMENT)")
     check(all(re.match(r"SELECT .*system\.(tables|databases|columns)", s["guard"]) for s in scripts),
@@ -420,8 +423,27 @@ def run_checks(srv, sv, scripts, cm):
     check(srv.s("SELECT count() FROM system.databases WHERE name IN ('showback', 'cmp', 'llm_usage')") == "3", "the databases showback, cmp and llm_usage exist")
     check(srv.s("SELECT count() FROM system.tables WHERE (database, name) IN (('showback', 'usage_records'), ('cmp', 'health_records'))") == "2",
           "both target tables exist, made by the Job")
-    check(srv.s("SELECT count() FROM system.tables WHERE engine = 'MaterializedView' AND database IN ('showback', 'cmp')") == "0",
-          "no view yet: each is skipped by its guard while its source table does not exist (not a failure)")
+    # 0.1.122: the Job makes the collector tables (the metric tables the views read) BEFORE the views in the same run, so the views exist after the
+    # FIRST apply. Before, the first apply skipped them (their guards need the source tables) and a second apply, after the collectors had made
+    # the tables, created them: the rows of that gap were never billed. The guards stay: they keep the step idempotent and skip a view whose source
+    # table could not be made (the failed step is reported, the run exits 1).
+    check(srv.s("SELECT count() FROM system.tables WHERE database = 'default' AND name IN ('otel_logs', 'otel_traces', 'otel_metrics_gauge', 'otel_metrics_sum', "
+                "'otel_metrics_histogram', 'otel_metrics_exponential_histogram', 'otel_metrics_summary', 'krateo_audit', 'otel_traces_trace_id_ts')") == "9",
+          "the collector tables exist after the first run, made by the Job")
+    check(srv.s("SELECT arrayStringConcat(arraySort(groupArray(name)), ',') FROM system.tables WHERE engine = 'MaterializedView' AND database IN ('showback', 'cmp')")
+          == "mv_otel_health,mv_otel_usage_gauge,mv_otel_usage_sum", "all three billing and health views exist after the FIRST run")
+    first = prow(sv, "otel_metrics_gauge", "svc-first", "first.run", "count", "gauge", dt.datetime(2026, 11, 30, 12, 0, 0), 4)
+    check(all(ok for ok, _ in srv.plant([first])), "(setup) a production row inserted right after the first run")
+    check(srv.s("SELECT count(), sum(quantity) FROM showback.usage_records WHERE blueprint = 'svc-first'") in ("1\t4", "1\t4.0"),
+          "that row is billed exactly once by the view made in the first run (not skipped, not twice)")
+    srv.cli("TRUNCATE TABLE showback.usage_records")
+
+    print("\n== back to an install made by an older collector: the views and the collector tables dropped, the old tables recreated")
+    for v in VIEWS:
+        srv.cli(f"DROP VIEW IF EXISTS {v} SYNC")
+    for t in ("otel_traces_trace_id_ts_mv", "otel_traces_trace_id_ts", "otel_traces", "otel_logs", "krateo_audit", "otel_metrics_gauge", "otel_metrics_sum",
+              "otel_metrics_histogram", "otel_metrics_exponential_histogram", "otel_metrics_summary"):
+        srv.cli(f"DROP TABLE IF EXISTS default.{t} SYNC")
 
     print("\n== the collectors create the metric tables; a row exists BEFORE the views")
     for t in ("otel_metrics_gauge", "otel_metrics_sum"):

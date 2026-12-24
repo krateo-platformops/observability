@@ -257,7 +257,7 @@ def main():
     check(not any("krateo_" in s["query"] for s in window_q), "render: no dedup step names a krateo_* table")
     check(scripts[0]["query"].strip() == "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic" and scripts[-1]["query"].strip() == "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic",
           "render: cmp first, llm_usage last")
-    first_view = min(i for i, s in enumerate(scripts) if "MATERIALIZED VIEW" in s["query"])
+    first_view = min(i for i, s in enumerate(scripts) if "MATERIALIZED VIEW" in s["query"] and "otel_traces_trace_id_ts_mv" not in s["query"])  # the billing views; the trace-id view is a collector table
     check(max(scripts.index(s) for s in window_q) < first_view, "render: every dedup step comes before the billing views, whose guards need the metric tables")
     _, startup_x = render("--set", "global.otelDedup.window=12345")
     xs = [s for s in startup_x["scripts"] if "non_replicated_deduplication_window" in s["query"]]
@@ -265,8 +265,8 @@ def main():
     _, startup_0 = render("--set", "global.otelDedup.window=0")
     z = [s for s in startup_0["scripts"] if "non_replicated_deduplication_window" in s["query"]]
     zl = [s for s in startup_0["scripts"] if s["query"].lstrip().startswith("CREATE TABLE")]
-    check(len(z) == 1 and "`otel_logs`" in z[0]["query"] and re.search(r"non_replicated_deduplication_window = 0$", z[0]["query"].strip()) and len(zl) == 4,
-          "render: window 0 renders no dedup ALTER and no collector table but otel_logs (created with window 0); the other three CREATE TABLEs are the two billing targets and the maintenance windows table")
+    check(len(z) == 0 and len(zl) == 12 and all("non_replicated_deduplication_window" not in s["query"] for s in startup_0["scripts"]),
+          "render: window 0 renders no window clause and no dedup ALTER anywhere; the 12 CREATE TABLEs are the nine collector tables (the seven with the window, krateo_audit and the trace-id lookup table) and the three billing and maintenance tables")
     check(sh("helm", "template", "t", str(ROOT / "charts/krateo-observability"), "--set", "global.otelDedup.window=-1").returncode != 0,
           "render: a negative window is refused by the schema")
     WINDOW = 30000
@@ -328,6 +328,12 @@ def main():
         coll_b, otlp_port = f"dedup-cb-{PID}", free_port()
         env.collector(coll_b, "dedup-b", otlp_port, create_schema=False)
         check(wait_tables(pb, ["krateo_audit"]), "[B] krateo_audit exists (made by the scripts; the collector runs with create_schema false)")
+        # The tables exist before the collector does now, so the table wait no longer waits for it: wait until it answers OTLP.
+        for _ in range(90):
+            if otlp(otlp_port, "/v1/logs", {"resourceLogs": []}) == 200:
+                break
+            time.sleep(1)
+        check(otlp(otlp_port, "/v1/logs", {"resourceLogs": []}) == 200, "[B] the collector started with ClickHouse's tables in place and answers OTLP")
         check(window_of(pb, "krateo_audit") is None, "[B] krateo_audit has no window")
         check(all(show(pb, t) is not None and normalise(t, show(pb, t)) == ref[t] and window_of(pb, t) == WINDOW for t in SEVEN),
               "[B] the seven tables are as the scripts made them")
@@ -522,7 +528,7 @@ def main():
         check(all(window_of(pd, t) == 0 or window_of(pd, t) is None for t in SEVEN + EXTRA), "[D] window 0: no table carries a window")
         check(ch(pd, "SELECT count() FROM system.columns WHERE database = 'default' AND table = 'otel_logs' AND name = 'TimestampTime'") == (True, "1"),
               "[D] window 0: otel_logs has TimestampTime (its scripts do not depend on the window)")
-        check(window_of(pd, "otel_logs") == 0, "[D] window 0: the otel_logs table has window 0 (the default, no deduplication)")
+        check(window_of(pd, "otel_logs") in (0, None), "[D] window 0: the otel_logs table has no window clause (ClickHouse's default is 0, no deduplication)")
     finally:
         env.close()
     print(f"\n{len(failures)} failure(s)")
