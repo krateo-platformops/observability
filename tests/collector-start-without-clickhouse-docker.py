@@ -391,7 +391,7 @@ def wait_for_all(rig, client, expected_files, secs=600):
         time.sleep(10)
 
 
-def verify(rig, client, files_expected, flood_files=0):
+def verify(rig, client, files_expected, flood_files=0, event_attr=True):
     wait_for_all(rig, client, files_expected + flood_files)
     # file lines: the trickle (F) and the flood file (FF)
     exp_f = {f"F-{RUN}-{i}" for i in range(1, client.file_n + 1)}
@@ -426,10 +426,119 @@ def verify(rig, client, files_expected, flood_files=0):
         miss, dups, extra = count_ids(rig, table, col, prefix, client.accepted[kind])
         check(not miss and not dups and not extra,
               f"{kind}: {len(client.accepted[kind])} accepted, {len(miss)} missing, {len(dups)} stored twice, {len(extra)} not accepted but stored {miss[:2]} {list(dups)[:2]}")
+    if not event_attr:  # records that went through a collector before 0.1.64 (no transform/event-name) have no such attribute
+        return
     ev_attr = rig.q(f"SELECT count() FROM otel_logs WHERE LogAttributes['test.id'] LIKE 'E-{RUN}-%' AND LogAttributes['event.name'] = 'audit'").strip()
     check(ev_attr == str(len(client.accepted["event"])) and client.accepted["event"], f"every event record (event_name audit, no attribute) is in otel_logs with the attribute event.name ({ev_attr} of {len(client.accepted['event'])})")
     in_audit = rig.q(f"SELECT count() FROM krateo_audit WHERE LogAttributes['test.id'] LIKE 'E-{RUN}-%'").strip()
     check(in_audit == "0", f"no event record reached krateo_audit through its event name alone ({in_audit})")
+
+
+def relay_from(root, chart):
+    r = sh("helm", "template", "t", str(root / "charts" / chart))
+    if r.returncode != 0:
+        raise SystemExit(f"helm template {chart} (base) failed: {r.stderr[-300:]}")
+    docs = [d for d in yaml.safe_load_all(r.stdout) if d]
+    cm = next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in (d.get("data") or {}))
+    img = next(d["spec"]["template"]["spec"]["containers"][0]["image"] for d in docs if d["kind"] in ("Deployment", "DaemonSet"))
+    return yaml.safe_load(cm["data"]["relay"]), img
+
+
+def old_collector_config(oldroot, endpoint):
+    """The collector of the BASE revision (before this change): its own exporters with create_schema true, its batch processor, no transform/event-name."""
+    ds, image = relay_from(oldroot, "otel-collector-daemonset")
+    ts, _ = relay_from(oldroot, "otel-collector-tailsampling")
+    ex = {n: copy.deepcopy(ds["exporters"][n]) for n in ("clickhouse", "clickhouse/audit", "clickhouse/metrics")}
+    ex["clickhouse/traces"] = copy.deepcopy(ts["exporters"]["clickhouse"])
+    for e in ex.values():
+        e["endpoint"] = endpoint
+        e["username"], e["password"] = "default", ""
+    procs = {"memory_limiter": copy.deepcopy(ds["processors"]["memory_limiter"]), "batch": copy.deepcopy(ds["processors"]["batch"]),
+             "filter/audit-only": copy.deepcopy(ds["processors"]["filter/audit-only"]),
+             "filter/events-only": {"error_mode": "ignore", "logs": {"log_record": ['attributes["test.kind"] != "evt"']}}}
+    cfg = {"extensions": {"file_storage": {"directory": "/var/lib/otelcol"}, "health_check": {"endpoint": "0.0.0.0:13133"}},
+           "receivers": {"filelog": copy.deepcopy(ds["receivers"]["filelog"]), "otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}},
+           "processors": procs, "exporters": ex,
+           "service": {"extensions": ["health_check", "file_storage"],
+                       "telemetry": {"metrics": {"readers": [{"pull": {"exporter": {"prometheus": {"host": "0.0.0.0", "port": 8888}}}}]}},
+                       "pipelines": {
+                           "logs": {"receivers": ["filelog"], "processors": ["memory_limiter", "batch"], "exporters": ["clickhouse"]},
+                           "logs/events": {"receivers": ["otlp"], "processors": ["memory_limiter", "filter/events-only", "batch"], "exporters": ["clickhouse"]},
+                           "logs/audit": {"receivers": ["otlp"], "processors": ["memory_limiter", "filter/audit-only", "batch"], "exporters": ["clickhouse/audit"]},
+                           "metrics": {"receivers": ["otlp"], "processors": ["memory_limiter", "batch"], "exporters": ["clickhouse/metrics"]},
+                           "traces": {"receivers": ["otlp"], "processors": ["memory_limiter", "batch"], "exporters": ["clickhouse/traces"]}}}}
+    return cfg, image
+
+
+def schema_snapshot(rig):
+    return (rig.q("SELECT name, engine, create_table_query FROM system.tables WHERE database = 'default' ORDER BY name"),
+            rig.q("SELECT table, name, type FROM system.columns WHERE database = 'default' ORDER BY table, position"))
+
+
+def phase_twostep():
+    """The order installer takes: krateo-observability 0.1.122 first, the collectors later (a day apart), never both in one step."""
+    print("--- 5. the two steps: 0.1.122's tables with the BASE collectors, then the new collectors, then back")
+    rig = Rig("two")
+    stop = threading.Event()
+    try:
+        base_sha = os.environ.get("BASE_SHA") or sh("git", "-C", str(ROOT), "merge-base", "HEAD", "origin/main").stdout.strip()
+        oldroot = pathlib.Path(tempfile.mkdtemp(prefix="cswc-base-"))
+        sh("sh", "-c", f"git -C {ROOT} archive {base_sha} charts/otel-collector-daemonset charts/otel-collector-tailsampling | tar -x -C {oldroot}")
+        if not (oldroot / "charts/otel-collector-daemonset/Chart.yaml").exists():
+            return check(False, f"the base revision {base_sha} could not be unpacked")
+        print(f"     base collectors from {base_sha[:12]} (daemonset {sh('grep', '^version', str(oldroot / 'charts/otel-collector-daemonset/Chart.yaml')).stdout.strip()})", flush=True)
+        if not check(rig.start_ch(), "an empty ClickHouse started"):
+            return
+        rc, log = chart_schema.make_tables(rig.ch, ROOT)
+        check(rc == 0, "step 1: krateo-observability's schema Job (this revision) made the tables")
+        s0 = schema_snapshot(rig)
+        endpoint = f"tcp://{rig.alias}:9000"
+        client = Client(rig)
+        n = [0]
+
+        def trickle(secs):
+            end = time.time() + secs
+            while time.time() < end:
+                n[0] += 1
+                client.trickle_once(n[0])
+                time.sleep(1)
+
+        def start(cfg_image, label):
+            cfg, image = cfg_image
+            sh("docker", "rm", "-f", rig.col)
+            r = rig.start_collector(cfg, image)
+            ok = r.returncode == 0
+            for _ in range(60):
+                if ok and rig.ready():
+                    break
+                time.sleep(1)
+            check(ok and rig.ready() and rig.status()[0] == "running", f"{label}: the collector is ready ({rig.status()})")
+
+        start(old_collector_config(oldroot, endpoint), "step 1, base collector (create_schema true) after the new tables")
+        trickle(60)
+        check(schema_snapshot(rig) == s0, "the base collector created nothing different: tables, engines, create statements and columns are the same as the Job left them")
+        sh("docker", "restart", rig.col)
+        for _ in range(60):
+            if rig.ready():
+                break
+            time.sleep(1)
+        check(rig.ready() and rig.status()[0] == "running", "the base collector survives a restart")
+        trickle(30)
+        verify(rig, client, client.file_n, event_attr=False)
+        # step 2: the change to the new collector with ClickHouse up, the clients going on
+        start(collector_config(False, endpoint), "step 2, new collector (create_schema false), ClickHouse up")
+        trickle(60)
+        verify(rig, client, client.file_n, event_attr=False)
+        check(schema_snapshot(rig) == s0, "after the new collector the tables are still exactly the Job's")
+        # the way back: the base collector with 0.1.122's tables still there
+        start(old_collector_config(oldroot, endpoint), "way back: the base collector again, tables of this revision still there")
+        trickle(60)
+        verify(rig, client, client.file_n, event_attr=False)
+        check(schema_snapshot(rig) == s0, "after the way back the tables are still exactly the Job's")
+        print(rig.logs(10))
+    finally:
+        stop.set()
+        rig.close()
 
 
 def phase_control():
@@ -666,7 +775,7 @@ def phase_poison():
 
 def main():
     which = [a for a in sys.argv[1:] if a.startswith("--only=")]
-    only = which[0].split("=", 1)[1].split(",") if which else ["control", "outage", "install", "validate", "poison"]
+    only = which[0].split("=", 1)[1].split(",") if which else ["control", "outage", "install", "validate", "poison", "twostep"]
     if "control" in only:
         phase_control()
     if "validate" in only:
@@ -677,6 +786,8 @@ def main():
         phase_install()
     if "poison" in only:
         phase_poison()
+    if "twostep" in only:
+        phase_twostep()
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0
 
