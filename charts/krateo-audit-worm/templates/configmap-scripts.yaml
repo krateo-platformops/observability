@@ -554,7 +554,7 @@ data:
         # dropped or truncated. Restart from a RESET genesis, never the canonical
         # one, so verification can never come back green over the lost history.
         RESET=1
-        PREV_HASH=$(CHQ -q "SELECT lower(hex(SHA256(concat('krateo-audit-genesis-reset|', toString(now64(9))))))")
+        PREV_HASH=$(CHQ -q "SELECT lower(hex(SHA256(concat('krateo-audit-genesis-reset|', toString(now64(9)), '|', toString(rand64())))))")
       fi
     else
       PREV_END=$(CHQ -q "SELECT toString(window_end) FROM {{ .Values.sealTable }} WHERE seal_seq=$PREV_SEQ")
@@ -572,12 +572,15 @@ data:
       SEAL=$(CHQ -q "SELECT lower(hex(SHA256(concat('$SEG','$PREV_HASH'))))")
       # The token names the number AND its predecessor: two sealers racing for one number have the same predecessor, so the same token, while a number
       # that comes up again after a restore (a different predecessor) is never taken for a repeat. A chain restarted by reset has no common predecessor
-      # (each sealer draws its own genesis); only that case uses a fixed token.
+      # (each run draws its own genesis, from the clock and a random number); only that case uses a fixed token.
       if [ "$RESET" = "1" ]; then TOKEN="seal-$NEXT-reset"; else TOKEN="seal-$NEXT-$PREV_HASH"; fi
-      CHQ --insert_deduplicate=1 --insert_deduplication_token="$TOKEN" -q "INSERT INTO {{ .Values.sealTable }} (seal_seq,window_start,window_end,row_count,segment_hash,prev_seal_hash,seal_hash,sealed_at) VALUES ($NEXT,'$PREV_END','$WM',$CNT,'$SEG','$PREV_HASH','$SEAL',now64(9))"
+      # The sealing time of this run: the clock plus a random part below one millisecond (nothing recomputes it and the seal hash does not cover it). The read-back below asks for it,
+      # so a run recognises its own seal by its own sealing time.
+      SAT=$(CHQ -q "SELECT toString(now64(9) + toIntervalNanosecond(rand() % 1000000))")
+      CHQ --insert_deduplicate=1 --insert_deduplication_token="$TOKEN" -q "INSERT INTO {{ .Values.sealTable }} (seal_seq,window_start,window_end,row_count,segment_hash,prev_seal_hash,seal_hash,sealed_at) VALUES ($NEXT,'$PREV_END','$WM',$CNT,'$SEG','$PREV_HASH','$SEAL',toDateTime64('$SAT', 9))"
       # The server drops the insert when another sealer wrote this number first. Read the number back: the seal is mine only if the row is. The hash alone is not enough:
-      # two sealers that cover the same rows (a quiet platform, an empty window) have the same hash and differ only in the end of the window.
-      HAVE=$(CHQ -q "SELECT count(), countIf(seal_hash = '$SEAL' AND window_end = toDateTime64('$WM', 9)) FROM {{ .Values.sealTable }} WHERE seal_seq = $NEXT") || HAVE=""
+      # Two runs that cover the same rows (a quiet platform, an empty window) have the same hash; the end of the window and the run's own sealing time tell them apart.
+      HAVE=$(CHQ -q "SELECT count(), countIf(seal_hash = '$SEAL' AND window_end = toDateTime64('$WM', 9) AND sealed_at = toDateTime64('$SAT', 9)) FROM {{ .Values.sealTable }} WHERE seal_seq = $NEXT") || HAVE=""
       case "$HAVE" in
         "1	1")
           echo "sealed seq=$NEXT rows=$CNT window_end=$WM"

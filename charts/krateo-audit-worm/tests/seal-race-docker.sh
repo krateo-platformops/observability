@@ -66,10 +66,22 @@ two() { # KIND SCRIPT-PATH
     [ "$(docker inspect -f '{{.State.Running}}' "$NAME-a" 2>/dev/null)$(docker inspect -f '{{.State.Running}}' "$NAME-b" 2>/dev/null)" = "truetrue" ] && break
     sleep 0.2
   done
+  A_HOST=$(docker inspect -f '{{.Config.Hostname}}' "$NAME-a" 2>/dev/null); B_HOST=$(docker inspect -f '{{.Config.Hostname}}' "$NAME-b" 2>/dev/null)
   touch "$W/go/go"
   wait $PA; RA=$?; wait $PB; RB=$?
 }
 script() { jobrun "$1" "/scripts/$1.sh"; }
+# dump_round LABEL: a red round prints the whole output of both sealers (made-up test data) and keeps both files in $RES. Used by every part, so a
+# red round can always be read afterwards and not only counted.
+dump_round() {
+  echo "  ---- RED ROUND $1: sealer a exited $RA, sealer b exited $RB; full output follows ----"
+  local side
+  for side in a b; do
+    echo "  ---- sealer $side ----"; sed 's/^/    | /' "$W/$side.out"
+    cp "$W/$side.out" "$RES/$(echo "$1" | tr ' /' '__')-$side.out" 2>/dev/null || true
+  done
+  echo "  ---- end of round $1 ----"
+}
 # the rule of this file: a sealer that exits non-zero says why in its own output. Counts the unexplained ones in UNEXPLAINED and keeps their output.
 UNEXPLAINED=0
 explain() { # LABEL RA RB  (output in $W/a.out and $W/b.out)
@@ -77,8 +89,7 @@ explain() { # LABEL RA RB  (output in $W/a.out and $W/b.out)
   for side in a b; do
     rc=$RA; [ "$side" = "b" ] && rc=$RB
     if [ "$rc" != "0" ] && ! python3 "$HERE/seal-race-rules.py" --reason "$W/$side.out"; then
-      UNEXPLAINED=$((UNEXPLAINED+1)); echo "  UNEXPLAINED exit $rc of sealer $side in $1:"; sed 's/^/    | /' "$W/$side.out" | tail -15
-      cp "$W/$side.out" "$RES/$(echo "$1" | tr ' /' '__')-$side.out" 2>/dev/null || true
+      UNEXPLAINED=$((UNEXPLAINED+1)); echo "  UNEXPLAINED exit $rc of sealer $side in $1:"; dump_round "$1"
     fi
   done
 }
@@ -86,6 +97,7 @@ insert() { CH -q "INSERT INTO krateo_audit SELECT now64(9), lower(hex(rand64()))
 CH -q "CREATE TABLE krateo_audit (Timestamp DateTime64(9), TraceId String, SpanId String, SeverityText LowCardinality(String), ServiceName LowCardinality(String), Body String, ResourceAttributes Map(LowCardinality(String), String), LogAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY Timestamp"
 status() { script verify | grep -o '"krateo.audit.status":"[^"]*"' | tail -1 | cut -d'"' -f4; }
 
+if [ -z "${ONLY_RESET:-}${ONLY_FORCED:-}" ]; then   # ONLY_RESET=1 runs the reset rounds alone (repeated rounds), ONLY_FORCED=1 the same-clock rounds alone
 dup_rounds=0; bad_status=0; both_ok=0; one_lost=0
 for r in $(seq 1 "$ROUNDS"); do
   CH -q "TRUNCATE TABLE IF EXISTS krateo_audit_seal"; CH -q "TRUNCATE TABLE IF EXISTS krateo_audit_worm"; CH -q "TRUNCATE TABLE krateo_audit"
@@ -96,6 +108,7 @@ for r in $(seq 1 "$ROUNDS"); do
   N=$(CH -q "SELECT count() FROM krateo_audit_seal WHERE seal_seq = 2")
   S=$(status)
   echo "round $r: seals numbered 2: $N; sealer exits $RA $RB; verify: $S"
+  { [ "$N" != "1" ] || [ "$S" != "ok" ]; } && dump_round "round $r"
   [ "$N" -gt 1 ] && dup_rounds=$((dup_rounds+1))
   [ "$N" -eq 0 ] && one_lost=$((one_lost+1))
   [ "$S" != "ok" ] && bad_status=$((bad_status+1))
@@ -132,7 +145,7 @@ start_load
 for r in $(seq 1 "$Q"); do
   v=$(quiet_round /scripts/seal.sh race)
   echo "quiet round $r: $v"
-  case "$v" in "ok race") q_race=$((q_race+1));; "ok late") q_late=$((q_late+1));; *) q_bad=$((q_bad+1));; esac
+  case "$v" in "ok race") q_race=$((q_race+1));; "ok late") q_late=$((q_late+1));; *) q_bad=$((q_bad+1)); dump_round "quiet round $r";; esac
 done
 stop_load
 echo "quiet rounds: $q_race real races, $q_late where the second started after the first had ended, $q_bad bad"
@@ -144,13 +157,13 @@ l_bad=0
 for r in 1 2 3 4 5; do
   v=$(quiet_round /scripts/seal.sh late); n=$(CH -q "SELECT count() FROM krateo_audit_seal"); s=$(CH -q "SELECT arrayStringConcat(groupArray(toString(seal_seq)), ',') FROM (SELECT seal_seq FROM krateo_audit_seal ORDER BY seal_seq)")
   echo "late round $r: $v; seals $s"
-  [ "$v" = "ok late" ] && [ "$s" = "1,2,3" ] || l_bad=$((l_bad+1))
+  [ "$v" = "ok late" ] && [ "$s" = "1,2,3" ] || { l_bad=$((l_bad+1)); RA="-"; RB="-"; dump_round "late round $r"; }
 done
 [ "$l_bad" -eq 0 ] && pass "a later sealer writes seal 3: 3 seals, 3 events, no seal_race" || fail "a later sealer did not simply write the next seal in $l_bad of 5 rounds"
 
 echo "== counter-check: the read-back by hash alone (before it compared the window end) must break the rule =="
-sed "s/ AND window_end = toDateTime64('\$WM', 9)//" "$W/scripts/seal.sh" > "$W/scripts-mut/seal.sh" && chmod +x "$W/scripts-mut/seal.sh"
-if grep -q "window_end = toDateTime64" "$W/scripts-mut/seal.sh"; then fail "the mutant still compares the window end: the counter-check proves nothing"; else pass "the mutant seal.sh compares the hash only"; fi
+sed -e "s/ AND window_end = toDateTime64('\$WM', 9)//" -e "s/ AND sealed_at = toDateTime64('\$SAT', 9)//" "$W/scripts/seal.sh" > "$W/scripts-mut/seal.sh" && chmod +x "$W/scripts-mut/seal.sh"
+if grep -q "window_end = toDateTime64\|sealed_at = toDateTime64" "$W/scripts-mut/seal.sh"; then fail "the mutant still compares the window end or the run's own time: the counter-check proves nothing"; else pass "the mutant seal.sh compares the hash only"; fi
 m_bad=0; M="${MUTANT_ROUNDS:-30}"
 start_load
 for r in $(seq 1 "$M"); do
@@ -184,6 +197,7 @@ for r in $(seq 1 "$G"); do
   JU=sealer JP=sealer two seal /scripts/seal.sh; explain "unguarded round $r"
   N=$(CH -q "SELECT count() FROM krateo_audit_seal WHERE seal_seq = 2")
   echo "unguarded round $r: seals numbered 2: $N; sealer exits $RA $RB"
+  [ "$N" != "1" ] && [ "$g_dup" -lt 3 ] && dump_round "unguarded round $r"
   if [ "$N" -gt 1 ]; then
     g_dup=$((g_dup+1))
     { [ "$RA$RB" != "00" ] && cat "$W/a.out" "$W/b.out" | grep -q '"krateo.audit.status":"seal_not_unique"'; } || g_unseen=$((g_unseen+1))
@@ -225,6 +239,7 @@ for r in $(seq 1 "$FR"); do
   two seal /scripts/seal.sh; explain "first-run round $r"
   N=$(CH -q "SELECT count() FROM krateo_audit_seal WHERE seal_seq = 1" 2>/dev/null); S=$(status)
   echo "first-run round $r: seals numbered 1: $N; sealer exits $RA $RB; verify: $S"
+  { [ "$N" != "1" ] || [ "$S" != "ok" ]; } && dump_round "first-run round $r"
   [ "$N" != "1" ] && f_dup=$((f_dup+1))
   [ "$S" != "ok" ] && f_bad=$((f_bad+1))
   [ "$RA" -ne 0 ] || [ "$RB" -ne 0 ] && f_exit=$((f_exit+1))
@@ -234,24 +249,99 @@ done
 echo "first-run rounds in which a sealer exited non-zero: $f_exit of $FR"
 [ "$UNEXPLAINED" -eq 0 ] && pass "first run, two at once: every non-zero exit says why in the sealer's own line" || fail "first run, two at once: $UNEXPLAINED non-zero exits so far had no ERROR line with a status in their own output"
 
+fi   # ONLY_RESET
+# load beside the reset rounds (RESET_LOAD=1): busy loops in the server's container, nice 19, as on a busy runner
+start_load_reset() { docker exec "$NAME" rm -f /tmp/stop-load; for _ in 1 2 3 4; do docker exec -d "$NAME" nice -n 19 sh -c 'while [ ! -f /tmp/stop-load ]; do :; done'; done; }
+
+if [ -z "${ONLY_FORCED:-}" ]; then
 echo "== the chain restarted by reset, with two sealers at once (the seal table is gone, the WORM table holds rows) =="
-RR="${RESET_ROUNDS:-30}"; r_dup=0; r_resets=0; r_exit=0
+RR="${RESET_ROUNDS:-30}"; r_dup=0; r_resets=0; r_exit=0; r_hits=0; STOP_AFTER="${STOP_AFTER:-0}"   # STOP_AFTER=N: stop at the Nth red round (0: run all rounds)
+[ -n "${RESET_LOAD:-}" ] && start_load_reset
+# keep_hit N LABEL RS: everything the server and the two sealers said about a red round, in $RES/hit-N: both outputs in full, the server's query log of the two sealers
+# (by their container host names, from the start of the round) and the part log of the seal table, the tables' state, and the clock's resolution.
+keep_hit() {
+  local d="$RES/hit-$1"; mkdir -p "$d"
+  cp "$W/a.out" "$d/a.out"; cp "$W/b.out" "$d/b.out"
+  echo "a=$A_HOST exit $RA; b=$B_HOST exit $RB; round start $3" > "$d/who.txt"
+  CH -q "SYSTEM FLUSH LOGS" >/dev/null 2>&1
+  CH -q "SELECT event_time_microseconds, if(client_hostname = '$A_HOST', 'a', if(client_hostname = '$B_HOST', 'b', '?')) AS sealer, type, exception_code, query_duration_ms, written_rows, substring(replaceRegexpAll(query, '[\\n ]+', ' '), 1, 260) AS q FROM system.query_log WHERE event_time_microseconds >= toDateTime64('$3', 6) - 1 AND client_hostname IN ('$A_HOST', '$B_HOST') AND type != 'QueryStart' ORDER BY event_time_microseconds FORMAT TSVWithNames" > "$d/query_log.tsv" 2>&1
+  CH -q "SELECT event_time_microseconds, event_type, table, part_name, rows, error FROM system.part_log WHERE table = 'krateo_audit_seal' AND event_time_microseconds >= toDateTime64('$3', 6) - 1 ORDER BY event_time_microseconds FORMAT TSVWithNames" > "$d/part_log.tsv" 2>&1
+  CH -q "SELECT * FROM krateo_audit_seal FORMAT Vertical" > "$d/seal_table.txt" 2>&1
+  CH -q "SELECT now64(9) AS a, now64(9) AS b, now64(9) AS c, now64(9) AS d FROM numbers(5) FORMAT TSV" > "$d/clock.txt" 2>&1
+  echo "  ---- hit $1 kept in $d (who.txt, a.out, b.out, query_log.tsv, part_log.tsv, seal_table.txt, clock.txt)"
+}
 for r in $(seq 1 "$RR"); do
   for t in krateo_audit_seal krateo_audit_worm_mv krateo_audit_worm krateo_audit_checkpoint krateo_audit_signer_state; do CH -q "DROP TABLE IF EXISTS $t"; done
   CH -q "TRUNCATE TABLE krateo_audit"
   script seal >/dev/null; insert 3; sleep 1.1
   CH -q "TRUNCATE TABLE krateo_audit_seal"
+  RS=$(CH -q "SELECT toString(now64(6))")
   two seal /scripts/seal.sh; explain "reset round $r"
   N=$(CH -q "SELECT count() FROM krateo_audit_seal WHERE seal_seq = 1"); T=$(CH -q "SELECT count() FROM krateo_audit_seal")
   C=$(cat "$W/a.out" "$W/b.out" | grep -c '"krateo.audit.status":"chain_reset"')
   echo "reset round $r: seals: $T, numbered 1: $N; chain_reset lines: $C; sealer exits $RA $RB"
+  if [ "$N" != "1" ] || [ "$T" != "1" ] || [ "$C" != "1" ]; then
+    dump_round "reset round $r"
+    r_hits=$((r_hits+1)); keep_hit "$r_hits" "reset round $r" "$RS"
+    [ "$STOP_AFTER" -gt 0 ] && [ "$r_hits" -ge "$STOP_AFTER" ] && { echo "stopping after $r_hits red rounds (STOP_AFTER)"; break; }
+  fi
   [ "$N" != "1" ] || [ "$T" != "1" ] && r_dup=$((r_dup+1))
   [ "$C" != "1" ] && r_resets=$((r_resets+1))
 done
+[ -n "${RESET_LOAD:-}" ] && { docker exec "$NAME" touch /tmp/stop-load >/dev/null 2>&1; sleep 1; }
 [ "$r_dup" -eq 0 ] && pass "reset, two at once: exactly one seal in every round" || fail "reset, two at once: $r_dup of $RR rounds without exactly one seal"
 [ "$r_resets" -eq 0 ] && pass "reset, two at once: chain_reset is said once, by the sealer that wrote the seal" || fail "reset, two at once: chain_reset lines other than one in $r_resets of $RR rounds"
 
 [ "$UNEXPLAINED" -eq 0 ] && pass "reset, two at once: every non-zero exit says why in the sealer's own line" || fail "reset, two at once: $UNEXPLAINED non-zero exits in all parts had no ERROR line with a status in their own output"
+
+fi   # ONLY_FORCED
+
+# ---- two sealing runs with ONE clock, forced: every clock read of the script (now64(9)) is replaced by one value handed in by the test, so that both runs start from the
+# same clock reading; exactly one run
+# says "sealed", the other says seal_race, and the table has one row with the number. This part is in the normal run and has its control (the mutant without the check, above).
+echo "== two sealing runs started with the same clock (forced): one says sealed, the other seal_race =="
+fixed_script() { # FIXED-TIME [SOURCE-SCRIPT] -> $W/scripts-mut/seal-fixed.sh
+  sed "s/now64(9)/toDateTime64('$1', 9)/g" "${2:-$W/scripts/seal.sh}" > "$W/scripts-mut/seal-fixed.sh" && chmod +x "$W/scripts-mut/seal-fixed.sh"
+  grep -q "now64(9)" "$W/scripts-mut/seal-fixed.sh" && { fail "the same-clock script still reads the clock"; return 1; }
+  return 0
+}
+FC="${FORCED_ROUNDS:-5}"; fc_bad=0
+for kind in reset normal; do
+  for r in $(seq 1 "$FC"); do
+    for t in krateo_audit_seal krateo_audit_worm_mv krateo_audit_worm krateo_audit_checkpoint krateo_audit_signer_state; do CH -q "DROP TABLE IF EXISTS $t"; done
+    CH -q "TRUNCATE TABLE krateo_audit"
+    script seal >/dev/null; insert 3; sleep 1.1
+    [ "$kind" = "reset" ] && CH -q "TRUNCATE TABLE krateo_audit_seal"
+    FIXED=$(CH -q "SELECT toString(now64(9))")
+    fixed_script "$FIXED" || break 2
+    two seal /scripts-mut/seal-fixed.sh; explain "same-clock $kind round $r"
+    T=$(CH -q "SELECT count() FROM krateo_audit_seal"); SEQ=$([ "$kind" = "reset" ] && echo 1 || echo 2)
+    NS=$(CH -q "SELECT count() FROM krateo_audit_seal WHERE seal_seq = $SEQ")
+    CR=$(cat "$W/a.out" "$W/b.out" | grep -c '"krateo.audit.status":"chain_reset"')
+    SD=$(cat "$W/a.out" "$W/b.out" | grep -c "^sealed seq=")
+    RACE=$(cat "$W/a.out" "$W/b.out" | grep -c '"krateo.audit.status":"seal_race"')
+    echo "same-clock $kind round $r: seal rows with the number: $NS; 'sealed' lines: $SD; seal_race lines: $RACE; chain_reset lines: $CR; exits $RA $RB"
+    want_cr=0; [ "$kind" = "reset" ] && want_cr=1
+    if [ "$NS" != "1" ] || [ "$SD" != "1" ] || [ "$RACE" != "1" ] || [ "$CR" != "$want_cr" ]; then fc_bad=$((fc_bad+1)); dump_round "same-clock $kind round $r"; fi
+  done
+done
+# control: the same rounds with the check that compares the run's own time removed (the hash-only script above) must go red, or this part could not tell the two apart
+fcc_red=0; FCC="${FORCED_CONTROL_ROUNDS:-3}"
+sed -e "s/ AND window_end = toDateTime64('\$WM', 9)//" -e "s/ AND sealed_at = toDateTime64('\$SAT', 9)//" "$W/scripts/seal.sh" > "$W/scripts-mut/seal-hashonly.sh"
+if grep -q "window_end = toDateTime64\|sealed_at = toDateTime64" "$W/scripts-mut/seal-hashonly.sh"; then fail "the control script still compares the window end or the run's own time"; FCC=0; fi
+for r in $(seq 1 "$FCC"); do
+  for t in krateo_audit_seal krateo_audit_worm_mv krateo_audit_worm krateo_audit_checkpoint krateo_audit_signer_state; do CH -q "DROP TABLE IF EXISTS $t"; done
+  CH -q "TRUNCATE TABLE krateo_audit"
+  script seal >/dev/null; insert 3; sleep 1.1
+  FIXED=$(CH -q "SELECT toString(now64(9))")
+  fixed_script "$FIXED" "$W/scripts-mut/seal-hashonly.sh" || break
+  two seal /scripts-mut/seal-fixed.sh
+  SD=$(cat "$W/a.out" "$W/b.out" | grep -c "^sealed seq=")
+  echo "same-clock control round $r: 'sealed' lines: $SD"
+  [ "$SD" != "1" ] && fcc_red=$((fcc_red+1))
+done
+[ "$fcc_red" -eq "$FCC" ] && pass "control: without the check on the run's own time, the same-clock rounds go red ($fcc_red of $FCC)" || fail "control: the same-clock rounds without the check were red in only $fcc_red of $FCC rounds: this part cannot tell the two apart"
+[ "$fc_bad" -eq 0 ] && pass "same clock, restarted chain and normal seal: in every round one run says sealed, one says seal_race, one row has the number (a restarted chain is reported once)" || fail "same clock: $fc_bad of $((FC*2)) rounds where the outcome was not one sealed, one seal_race and one row"
 
 [ "$FAILS" -gt 0 ] && { echo "$FAILS check(s) failed"; exit 1; }
 echo "all seal-race checks passed"
