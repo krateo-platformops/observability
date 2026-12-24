@@ -74,7 +74,9 @@ data:
       _cq=0
       # shellcheck disable=SC2086
       $_cw clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --user "$CH_USER" --password "$CH_PASSWORD" --database "$CH_DB" --history_file=/dev/null --connect_timeout="$CH_CONNECT_TIMEOUT" --handshake_timeout_ms=$((CH_CONNECT_TIMEOUT * 1000)) --send_timeout=$((_qt + 10)) --receive_timeout=$((_qt + 10)) $_srv "$@" || _cq=$?
-      case "$_cq" in 124|137|143) echo "Code: 209. Timeout exceeded: the client was stopped after $_hard seconds without an answer (SOCKET_TIMEOUT); the run makes no further ClickHouse call" >&2; : > "${CH_WORK:-/work}/ch-timeout" 2>/dev/null || true ;; esac
+      case "$_cq" in 124|137|143) echo "Code: 209. Timeout exceeded: the client was stopped after $_hard seconds without an answer (SOCKET_TIMEOUT)" >&2; _cq=209 ;; esac
+      # 209 is also the client's own exit code when its connect, handshake or receive limit ended the call.
+      if [ "$_cq" = "209" ]; then echo "ClickHouse did not answer: the run makes no further ClickHouse call" >&2; : > "${CH_WORK:-/work}/ch-timeout" 2>/dev/null || true; fi
       return "$_cq"
     }
     # has NAME -> 1 if a table or view NAME exists in CH_DB, 0 if not; anything else is an error.

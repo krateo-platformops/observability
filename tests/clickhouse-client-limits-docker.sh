@@ -97,7 +97,7 @@ for spec in "krateo-slo-rollup slo" "krateo-portal-rollup portal"; do
   chmod -R a+rX "$W"
   docker exec chl-listen sh -c 'pkill nc; sleep 1; (sleep 600 | nc -l -p 9997 >/dev/null 2>&1 &)' >/dev/null 2>&1 </dev/null; sleep 2
   out=$(timeout 150 docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9997 -e CH_USER=default -e CH_PASSWORD=x -e CH_DB=default -e CH_QUERY_TIMEOUT=1 -e CH_CONNECT_TIMEOUT=3 chl-listen sh -c 'a=$(date +%s); sh /w/run-'"$pre"'/apply.sh; echo "RC=$? TOTAL=$(( $(date +%s) - a ))"' 2>&1 </dev/null)
-  tot=$(printf '%s\n' "$out" | sed -n 's/.*TOTAL=\([0-9]*\)$/\1/p'); n=$(printf '%s\n' "$out" | grep -c 'the client was stopped after')
+  tot=$(printf '%s\n' "$out" | sed -n 's/.*TOTAL=\([0-9]*\)$/\1/p'); n=$(printf '%s\n' "$out" | grep -c 'the run makes no further ClickHouse call')
   if [ -n "$tot" ] && [ "$tot" -le 30 ] && [ "$n" = "1" ] && ! printf '%s' "$out" | grep -q 'RC=0 '; then ok "whole run: $chart ends after ${tot}s against a silent server, one wait (a call per wait would be 11 or 12 x 18 s)"
   else fail "whole run: $chart total=${tot:-?}s waits=$n: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)"; fi
 done
@@ -107,7 +107,7 @@ docker rm -f chl-server >/dev/null 2>&1 </dev/null
 # The client runs in a container of its own, over a network: pausing the server must not freeze the client and its timeout with it.
 docker network create chl-net >/dev/null 2>&1 </dev/null
 docker rm -f chl-client >/dev/null 2>&1 </dev/null
-docker run -d --name chl-server --network chl-net -v "$W:/w:ro" "$IMAGE" >/dev/null 2>&1 </dev/null || { fail "cannot start the ClickHouse server"; }
+docker run -d --name chl-server --network chl-net -e CLICKHOUSE_SKIP_USER_SETUP=1 -v "$W:/w:ro" "$IMAGE" >/dev/null 2>&1 </dev/null || { fail "cannot start the ClickHouse server"; }
 docker run -d --name chl-client --network chl-net --entrypoint sleep -v "$W:/w:ro" "$IMAGE" 3000 >/dev/null 2>&1 </dev/null || { fail "cannot start the client container"; }
 for _ in $(seq 1 60); do docker exec chl-server clickhouse-client -q 'SELECT 1' >/dev/null 2>&1 </dev/null && break; sleep 2; done
 if docker exec chl-server clickhouse-client -q 'SELECT 1' >/dev/null 2>&1 </dev/null; then
