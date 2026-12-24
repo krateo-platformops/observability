@@ -165,6 +165,12 @@ sloDashboard:
 # on an install or an upgrade that changes the DDL, the image or the chart version.
 schemaApplier:
   enabled: true
+  # Seconds the job waits for a connection to be made, and the longest ONE statement or guard may run (the server stops it; the client
+  # gives up ten seconds later and the step is retried like any other transient error). Without them a ClickHouse that accepts a
+  # connection and never answers holds the job until its deadline (3600 s for the Job, 1800 s for the CronJob) kills it without a word.
+  # Twice queryTimeoutSeconds must stay below the CronJob's 1800 s.
+  connectTimeoutSeconds: 30
+  queryTimeoutSeconds: 300
   cronjob:
     enabled: true
     schedule: "*/15 * * * *"
@@ -3253,6 +3259,10 @@ clickstack:
       # the bundled collector is disabled, and the check-alerts CronJob is refused. Empty, not null (see MONGO_URI).
       CLICKHOUSE_PASSWORD: ""
       CLICKHOUSE_APP_PASSWORD: ""
+      # Not a secret, and not empty (0.1.123). Upstream's placeholder is a row of x's in the shape of a key, which scanners report. Nothing checks this
+      # value; HyperDX starts its own traces and metrics only when it is not empty (api/build/telemetry.js, decideSelfTelemetry), and sends it in an OTLP
+      # header, so it stays letters and dashes. Do NOT empty it: HyperDX would then stop its own telemetry.
+      HYPERDX_API_KEY: "not-a-secret-enables-own-telemetry"
 
     # HyperDX's DASHBOARD PROVISIONER is ON (0.1.67), confined to ONE dedicated namespace. Until
     # clickstack 3.8.0 it could not be: upstream's effectiveNamespaces always added the release
@@ -3369,6 +3379,18 @@ clickstack:
           value: traceidratio
         - name: OTEL_TRACES_SAMPLER_ARG
           value: "0.05"
+        # HyperDX may notify alert-provider inside the cluster (0.1.123). HyperDX 2.46 refuses a notification to a private address ("Webhook URL resolves to
+        # a private or reserved address") unless the host is listed here: a comma list of host names, each matched exactly or as a suffix with a dot. The default
+        # is the ONE service of alert-provider in the release namespace, in both spellings it can be called by (the short .svc form and the one with
+        # .cluster.local; they are two different names to HyperDX), and nothing wider: templates/hyperdx-webhook-guard.yaml refuses a wildcard, a bare
+        # suffix (svc, cluster.local) and a whole namespace. POD_NAMESPACE must stay above it ($(POD_NAMESPACE) is expanded by the kubelet). A componentValues
+        # override of env replaces the whole list: repeat both entries there, or HyperDX refuses the notification as before (NOTES.txt says so).
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: WEBHOOK_HOSTNAME_ALLOWLIST
+          value: krateo-alert-provider.$(POD_NAMESPACE).svc,krateo-alert-provider.$(POD_NAMESPACE).svc.cluster.local
         # MongoDB, from the generated Secret (see hyperdx.config above). The ConfigMap no longer
         # carries MONGO_URI. The template refuses to render without this entry: a componentValues
         # override of env replaces the whole list, so repeat it there.

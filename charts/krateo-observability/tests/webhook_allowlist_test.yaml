@@ -1,0 +1,61 @@
+suite: HyperDX may notify alert-provider inside the cluster (0.1.123)
+templates:
+  - templates/hyperdx-webhook-guard.yaml
+release:
+  name: krateo-observability
+  namespace: krateo-system
+tests:
+  - it: the default list is the one service in both spellings, and the guard renders nothing
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: an own value of the one service is accepted
+    set:
+      clickstack.hyperdx.deployment.env:
+        - {name: POD_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+        - {name: WEBHOOK_HOSTNAME_ALLOWLIST, value: "alert-provider.other-ns.svc"}
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: a missing entry is not an error
+    set:
+      clickstack.hyperdx.deployment.env:
+        - {name: HOST_IP, valueFrom: {fieldRef: {fieldPath: status.hostIP}}}
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: a bare suffix is refused
+    set:
+      clickstack.hyperdx.deployment.env:
+        - {name: WEBHOOK_HOSTNAME_ALLOWLIST, value: "svc"}
+    asserts:
+      - failedTemplate:
+          errorPattern: is too wide
+  - it: cluster.local is refused
+    set:
+      clickstack.hyperdx.deployment.env:
+        - {name: WEBHOOK_HOSTNAME_ALLOWLIST, value: "krateo-alert-provider.krateo-system.svc,cluster.local"}
+    asserts:
+      - failedTemplate:
+          errorPattern: is too wide
+  - it: a whole namespace is refused
+    set:
+      clickstack.hyperdx.deployment.env:
+        - {name: WEBHOOK_HOSTNAME_ALLOWLIST, value: "krateo-system.svc.cluster.local"}
+    asserts:
+      - failedTemplate:
+          errorPattern: is too wide
+  - it: a wildcard is refused
+    set:
+      clickstack.hyperdx.deployment.env:
+        - {name: WEBHOOK_HOSTNAME_ALLOWLIST, value: "*.krateo-system.svc"}
+    asserts:
+      - failedTemplate:
+          errorPattern: no wildcard
+  - it: an empty entry is refused
+    set:
+      clickstack.hyperdx.deployment.env:
+        - {name: WEBHOOK_HOSTNAME_ALLOWLIST, value: "krateo-alert-provider.krateo-system.svc,"}
+    asserts:
+      - failedTemplate:
+          errorPattern: empty entry

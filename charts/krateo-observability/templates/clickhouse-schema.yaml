@@ -58,6 +58,9 @@
 {{- $host := printf "%s-clickhouse-headless.%s.svc" (include "clickstack.clickhouse.fullname" (dict "Values" .Values.clickstack "Chart" (dict "Name" "clickstack") "Release" .Release)) .Release.Namespace }}
 {{- $hash := (printf "%s|%s|%s|%s" (toJson $data) $image $host .Chart.Version) | sha256sum | trunc 8 }}
 {{- $name := "krateo-observability-clickhouse-schema" }}
+{{- if or (ge (mul 2 (int .Values.schemaApplier.queryTimeoutSeconds)) 1800) (ge (mul 2 (int .Values.schemaApplier.connectTimeoutSeconds)) 1800) }}
+{{- fail (printf "schemaApplier.queryTimeoutSeconds is %d and schemaApplier.connectTimeoutSeconds is %d: twice each must stay below 1800, the deadline of the self-healing CronJob, so one hung call still leaves the run time to retry and to say what happened" (int .Values.schemaApplier.queryTimeoutSeconds) (int .Values.schemaApplier.connectTimeoutSeconds)) }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -88,7 +91,7 @@ spec:
         app.kubernetes.io/component: clickhouse-schema
         app.kubernetes.io/part-of: krateo-observability-stack
     spec:
-{{- include "krateo-observability.schemaPod" (dict "image" $image "host" $host "name" (printf "%s-%s" $name $hash)) | nindent 6 }}
+{{- include "krateo-observability.schemaPod" (dict "image" $image "host" $host "name" (printf "%s-%s" $name $hash) "connect" .Values.schemaApplier.connectTimeoutSeconds "query" .Values.schemaApplier.queryTimeoutSeconds) | nindent 6 }}
 {{- if .Values.schemaApplier.cronjob.enabled }}
 ---
 apiVersion: batch/v1
@@ -114,6 +117,6 @@ spec:
             app.kubernetes.io/component: clickhouse-schema
             app.kubernetes.io/part-of: krateo-observability-stack
         spec:
-{{- include "krateo-observability.schemaPod" (dict "image" $image "host" $host "name" (printf "%s-%s" $name $hash)) | nindent 10 }}
+{{- include "krateo-observability.schemaPod" (dict "image" $image "host" $host "name" (printf "%s-%s" $name $hash) "connect" .Values.schemaApplier.connectTimeoutSeconds "query" .Values.schemaApplier.queryTimeoutSeconds) | nindent 10 }}
 {{- end }}
 {{- end }}
