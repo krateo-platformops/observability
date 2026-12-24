@@ -186,13 +186,20 @@ class Rig:
         self.start("export", ["--read-only", "--cap-drop", "ALL", *env, "-v", f"{self.tmp / 'relay.yaml'}:/conf/relay.yaml:ro"], c["args"], alias="krateo-otel-export")
         self.sport, self.aport = free_port(), free_port()
         self.start("sender", ["-p", f"127.0.0.1:{self.sport}:4318", "-p", f"127.0.0.1:{self.aport}:4328", "-v", f"{self.tmp / 'sender.yaml'}:/c.yaml:ro"], ["--config=/c.yaml"], alias="sender")
-        for _ in range(60):
-            try:
-                urllib.request.urlopen(f"http://127.0.0.1:{self.sport}/", timeout=1)
-            except urllib.error.HTTPError:
-                break
-            except Exception:
-                time.sleep(0.5)
+        # Wait for an ANSWER on each published port (a 404 is one), not for the first reply of one of them: docker accepts the connection and
+        # resets it until the receiver inside listens, and the sender starts its audit receiver after the other, so the first POST to the
+        # audit port could be reset while the plain port already answered. A port that never answers fails the run here.
+        for port in (self.sport, self.aport):
+            for _ in range(120):
+                try:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=1)
+                    break
+                except urllib.error.HTTPError:
+                    break
+                except Exception:
+                    time.sleep(0.5)
+            else:
+                raise SystemExit(f"FAIL the sender's receiver on port {port} never answered")
 
     def start(self, name, extra, args, alias):
         a = ["run", "-d", "--name", f"{self.net}-{name}", "--network", self.net, "--network-alias", alias, "--user", "10001:10001", *extra, self.image, *args]

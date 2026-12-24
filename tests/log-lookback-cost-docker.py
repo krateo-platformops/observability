@@ -72,9 +72,10 @@ def rendered(root):
 
 
 def ddl(root):
-    steps = yaml.safe_load((root / CHART / "files/clickhouse-schema.yaml").read_text())
-    q = [s for s in steps if s["name"] == "table-otel_logs"][0]["query"]
-    q = re.sub(r"\{\{\s*\.window\s*\}\}", "0", q)
+    # the statement the schema Job runs: rendered from the chart (the file holds Go placeholders for the TTL and the dedup window)
+    from chart_schema import collector_schema
+    data = collector_schema(root)
+    q = next(v for k, v in data.items() if k.endswith("-table-otel_logs.sql"))
     return q.replace("CREATE TABLE IF NOT EXISTS", "CREATE TABLE")
 
 

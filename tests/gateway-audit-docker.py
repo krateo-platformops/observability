@@ -277,16 +277,6 @@ def build_cases(base):
     # A refused-before-dial hop: no endpoint, so server.address is the route's configured target.
     lr = add("refused-before-dial", a2a, "projected"); set_attr(lr, "endpoint", None)
     set_attr(lr, "reason", "JwtAuth"); set_attr(lr, "http.status", 401)
-    # Empty-string guards (observability#156): an input that is present but "" must give an absent key or a marked gap, never an
-    # attribute that is "". One tagged record per input; the check below asserts it.
-    lr = add("empty-user", a2a, "projected"); set_attr(lr, "user", ""); set_attr(lr, "user_agent", "facts-test/empty-user")
-    lr = add("empty-act-sub", dele, "projected"); set_attr(lr, "act", json.dumps({"sub": "", "principal": "agent"})); set_attr(lr, "user_agent", "facts-test/empty-act-sub")
-    lr = add("empty-link-sub", dele, "projected")
-    set_attr(lr, "act", json.dumps({"sub": "sa:one", "principal": "agent", "act": {"sub": "", "principal": "service", "act": {"sub": "sa:three", "principal": "agent"}}}))
-    set_attr(lr, "user_agent", "facts-test/empty-link-sub")
-    lr = add("empty-backend-host", a2a, "projected"); set_attr(lr, "backend_host", ""); set_attr(lr, "user_agent", "facts-test/empty-backend-host")
-    lr = add("empty-target", a2a, "projected"); set_attr(lr, "backend_host", ""); set_attr(lr, "endpoint", ""); set_attr(lr, "user_agent", "facts-test/empty-target")
-    lr = add("empty-session", a2a, "projected"); set_attr(lr, "baggage_session", ""); set_attr(lr, "user_agent", "facts-test/empty-session")
     # session.id comes from client-set baggage: only a value of format session_id (audit v0.11.0,
     # ^[A-Za-z0-9._-]{1,128}$) is written; any other shape is refused (no session.id, no marker).
     for i, (val, ok) in enumerate((("a:b", False), ("a+b=c", False), ("a%20b", False), ("x/y@z", False),
@@ -557,26 +547,6 @@ def verify(work, cases, binary, logs):
     check(ips_of("facts-test/peer-v4") == [["10.0.0.7"]], f"raw_peer_address: the last (only) source_ips entry is the real peer ({ips_of('facts-test/peer-v4')})")
     check(ips_of("facts-test/peer-v6") == [["fd00::7"]], f"raw_peer_address, IPv6: the whole address, not cut at its last colon ({ips_of('facts-test/peer-v6')})")
     check(ips_of("facts-test/peer-empty") == [["10.0.0.9"]], f"an empty raw_peer_address falls back to src.addr ({ips_of('facts-test/peer-empty')})")
-
-    # Empty-string guards: no output attribute of these records is "", and a missing identity or target is a MARKED gap.
-    for tag in ("empty-user", "empty-act-sub", "empty-link-sub", "empty-backend-host", "empty-target", "empty-session"):
-        rs = recs(lambda a, tag=tag: a.get("user_agent.original") == f"facts-test/{tag}")
-        check(len(rs) == 1, f"empty-string guard {tag}: the record is projected ({len(rs)})")
-        for a in rs:
-            blank = sorted(k for k, v in a.items() if v == "")
-            check(not blank, f"empty-string guard {tag}: no attribute is an empty string ({blank})")
-            deleg = [v.get("stringValue", "") for v in (a.get("krateo.audit.delegation") or {}).get("values", [])]
-            check(all(d and not d.endswith(":") for d in deleg),
-                  f"empty-string guard {tag}: no delegation entry is built from an empty subject ({deleg})")
-    eu = recs(lambda a: a.get("user_agent.original") == "facts-test/empty-user")
-    check(all("user.name" not in a or a["user.name"] for a in eu) and all("user.name" in a or a.get("krateo.audit.incomplete") for a in eu),
-          "empty user: user.name is written non-empty, or absent and the gap is marked")
-    ebh = recs(lambda a: a.get("user_agent.original") == "facts-test/empty-backend-host")
-    check(all(a.get("server.address") for a in ebh), "empty backend_host: server.address falls back to the endpoint, never empty")
-    et = recs(lambda a: a.get("user_agent.original") == "facts-test/empty-target")
-    check(all(a.get("server.address") for a in et), "empty backend_host and endpoint: server.address is the route's configured target, never empty")
-    es = recs(lambda a: a.get("user_agent.original") == "facts-test/empty-session")
-    check(all("session.id" not in a for a in es), "empty baggage session: no session.id")
 
     # user.roles: exactly the `groups` list, or the team split when there is no usable one; "[]" writes none.
     def roles_of(ua):

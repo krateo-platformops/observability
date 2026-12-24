@@ -304,7 +304,9 @@ def main():
     # 1b. the silence alert: gated, and rendered from the same service-name value
     check(SILENT not in alerts, f"{SILENT} is not rendered by default (defaultAlerts.sessionRelay.enabled is false)")
     on, _, _ = render(root, "defaultAlerts.sessionRelay.enabled=true")
-    check(SILENT in on and len(on) == 59, f"{SILENT} renders with the switch on (59 Alerts: {len(on)})")
+    added = sorted(set(on) - set(alerts))
+    check(SILENT in on and SILENT in added and set(alerts) <= set(on) and len(on) == len(alerts) + len(added),
+          f"{SILENT} renders with the switch on, and the switch only adds Alerts to the {len(alerts)} of the default render ({len(on)}: {added})")
     silent = on[SILENT]
     for k, v in {"thresholdType": "below", "threshold": 1, "interval": "15m"}.items():
         check(silent.get(k) == v, f"{SILENT}: spec.{k} = {silent.get(k)!r}, want {v!r}")

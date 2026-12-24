@@ -189,10 +189,22 @@ def run_scenario(root, label, mode, kind):
     cfg = L.reduce_config(relay, PIPES, file_sd={"prometheus/clickhouse": "2s"}, batch=STRESS_BATCH if stress else None,
                           no_batch=("logs/gateway",) if kind == "falsifier" else ())
     want_export = mode != "off"
-    for p in PIPES:
-        has = "otlp_grpc/export" in cfg["service"]["pipelines"][p]["exporters"]
-        if p in ("logs", "logs/gateway", "metrics/otlp", "metrics/clickhouse", "metrics/gateway-audit-excluded", "metrics/gateway-refused-hop"):
-            check(has == want_export, f"[{label}] pipeline {p}: otlp_grpc/export {'present' if want_export else 'absent'} in the config under test")
+    # Where the copy leaves: a pipeline with a batch processor of its own names the export exporter itself; one without (the ClickHouse
+    # exporters batch) sends it through a forward connector into a pipeline of its own (processors [batch], then the exporter). Both
+    # routes are checked for each pipeline that carries the copy, and the falsifier must really have taken the batch out of that route.
+    for p in ("logs", "logs/gateway", "metrics/otlp", "metrics/clickhouse", "metrics/gateway-audit-excluded", "metrics/gateway-refused-hop"):
+        route = L.export_route(cfg, p)
+        own_batch = "batch" in cfg["service"]["pipelines"][p].get("processors", [])
+        if not want_export:
+            check(route is None, f"[{label}] pipeline {p}: no export exporter and no export connector in the config under test ({route})")
+            continue
+        want = "direct" if own_batch else "shield"
+        check(route is not None and route[0] == want and route[1] == "otlp_grpc/export",
+              f"[{label}] pipeline {p}: the copy leaves by otlp_grpc/export, {want} ({route})")
+        if route is not None and route[0] == "shield":
+            gone = kind == "falsifier" and p == "logs/gateway"
+            check(("batch" not in route[3]) == gone and (gone or route[3] == ["batch"]),
+                  f"[{label}] pipeline {p}: its export pipeline {route[2]} has processors {route[3]}" + (" (the falsifier took the batch out)" if gone else " (batch, as rendered)"))
     with L.Rig("expiso") as rig:
         ch = L.ClickHouse(rig)
         ch.make_tables(root)

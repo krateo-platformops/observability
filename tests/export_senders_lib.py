@@ -93,6 +93,26 @@ def export_values(endpoint=EXPORT_HOST + ":4317", audit=EXPORT_HOST + ":4319"):
 
 
 # ------------------------------------------------------------------------------------- config reduction --
+def export_route(cfg, pipeline):
+    """How the export copy leaves `pipeline` in a (reduced or rendered) config: ("direct", exporter) when the pipeline itself names an export
+    exporter, ("shield", exporter, reader_pipeline, reader_processors) when it names a forward/export-* connector whose reader pipeline
+    holds the export exporter, None when there is no copy. A pipeline without a batch processor of its own (the ClickHouse exporters batch)
+    sends the copy through its own shield pipeline, so a refusal of the export reaches the receiver only if that pipeline loses its batch."""
+    pipes = cfg["service"]["pipelines"]
+    ex = pipes[pipeline]["exporters"]
+    direct = [e for e in ex if e.startswith(("otlp/export", "otlp_grpc/export"))]
+    if direct:
+        return ("direct", direct[0])
+    for c in ex:
+        if c.startswith("forward/export-"):
+            for n, q in pipes.items():
+                if q["receivers"] == [c]:
+                    e = [x for x in q["exporters"] if x.startswith(("otlp/export", "otlp_grpc/export"))]
+                    if e:
+                        return ("shield", e[0], n, list(q.get("processors", [])))
+    return None
+
+
 def reduce_config(relay, pipelines, *, file_sd=None, batch=None, keep_filelog_storage=False, no_batch=()):
     """The rendered config, cut to `pipelines`, changed only where a container needs it.
 

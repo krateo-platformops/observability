@@ -443,7 +443,12 @@ def main():
         ddl = (ROOT / "tests/fixtures/otel_logs.sql").read_text()
         check(ch(port, ddl)[0], "[ch] (setup) default.otel_logs, the collectors' real DDL")
         for f in ("otel_traces.sql", "krateo_audit.sql"):  # real tables, so a refusal below is ACCESS_DENIED and not UNKNOWN_TABLE
-            check(ch(port, (ROOT / "tests/fixtures" / f).read_text())[0], f"[ch] (setup) default.{f[:-4]}")
+            # The schema Job makes them from 0.1.122 (only otel_logs was dropped above); a server without them gets the fixture's DDL.
+            ok, have = ch(port, f"EXISTS TABLE default.{f[:-4]}")
+            if ok and have.strip() == "1":
+                check(True, f"[ch] (setup) default.{f[:-4]} exists, made by the schema Job")
+            else:
+                check(ch(port, (ROOT / "tests/fixtures" / f).read_text())[0], f"[ch] (setup) default.{f[:-4]}")
         payload = "\n".join(json.dumps(r) for r in ROWS)
         check(ch(port, "INSERT INTO default.otel_logs (Timestamp, ServiceName, ScopeName, SeverityText, Body, LogAttributes, TraceId, SpanId) FORMAT JSONEachRow\n"
                  + payload)[0], f"[ch] (setup) {len(ROWS)} gateway lines inserted")
