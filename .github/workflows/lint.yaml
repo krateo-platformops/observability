@@ -98,11 +98,13 @@ jobs:
           python3 hack/check-alert-thresholds.py
 
       # An OK alert is no proof of recovery for most of them: every default alert is marked ok-means-recovered or listed with the reason it is not.
-      - name: Every default alert is marked or listed as not safe to close
+      - name: Every default alert is decided (recovery mark, maintenance policy)
         if: ${{ !cancelled() }}
         run: |
           python3 hack/check-ok-means-recovered.py --self-test
           python3 hack/check-ok-means-recovered.py
+          python3 hack/check-maintenance-policy.py --self-test
+          python3 hack/check-maintenance-policy.py
 
       - name: Install Helm
         id: helm
@@ -110,6 +112,11 @@ jobs:
         uses: azure/setup-helm@v5
         with:
           version: v3.19.0
+
+      # A configuration that is not valid YAML is refused by name.
+      - name: A collector config that is not valid YAML is refused by name
+        if: ${{ !cancelled() && steps.helm.conclusion == 'success' }}
+        run: python3 hack/check-config-parse-message.py .
 
       - name: Lint, validate schema, render
         if: ${{ !cancelled() && steps.helm.conclusion == 'success' }}

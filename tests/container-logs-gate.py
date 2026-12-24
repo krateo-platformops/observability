@@ -37,6 +37,7 @@ CONTAINER_LOG = {
     "sre-certificate-expires-soon", "sre-certificate-expires-very-soon", "sre-certificate-wrong-name-or-chain",
     "sre-certificate-not-served", "sre-certificate-probe-not-running", "sre-collector-export-copies-dropped",
     "sre-postgres-backup-bad", "sre-postgres-backup-check-silent", "sre-session-relay-permissions-unhealthy",
+    "sre-maintenance-window-open-too-long",
 }
 FILELOG = "ResourceAttributes['telemetry.source'] = ''"
 failures = []
@@ -85,8 +86,11 @@ def main():
     check(marked == CONTAINER_LOG, f"the marked rules are the {len(CONTAINER_LOG)} named (extra {sorted(marked - CONTAINER_LOG)}, missing {sorted(CONTAINER_LOG - marked)})")
 
     print("\n== 3. render")
-    # an entry with `gate` waits for a values switch that is off by default (sre-session-relay-silent)
-    alerts = [a for a in alerts if not a.get("gate")]
+    # an entry with `gate` waits for a values switch: all are off by default (sre-session-relay-silent),
+    # except maintenanceSync, which is on
+    on_by_default = {"maintenanceSync"} if values["maintenanceSync"]["enabled"] else set()
+    waiting = {a["name"] for a in alerts if a.get("gate") and a["gate"] not in on_by_default}
+    alerts = [a for a in alerts if a["name"] not in waiting]
     core = {a["name"] for a in alerts if a.get("tier", "core") != "extended"}
     every = {a["name"] for a in alerts}
     for label, extra, universe in (("core", [], core), ("extended", ["--set", "defaultAlerts.extended=true"], every)):
@@ -114,7 +118,7 @@ def main():
     # the recovery time: container logs arrive through the node collectors, events through another collector,
     # so "any row" would let events vouch for container logs. From `signal`; never from the alert's own where.
     specs = render_specs(root, "--set", "defaultAlerts.extended=true")
-    marked_specs = {n: sp for n, sp in specs.items() if n in CONTAINER_LOG - {a["name"] for a in da["alerts"] if a.get("gate")}}
+    marked_specs = {n: sp for n, sp in specs.items() if n in CONTAINER_LOG - waiting}
     check(marked_specs and all(sp.get("evidenceWhere") == FILELOG for sp in marked_specs.values()),
           f"every container-log rule renders evidenceWhere = {FILELOG!r} ({sorted(n for n, sp in marked_specs.items() if sp.get('evidenceWhere') != FILELOG)})")
     others = sorted(n for n, sp in specs.items() if n not in CONTAINER_LOG and "evidenceWhere" in sp)

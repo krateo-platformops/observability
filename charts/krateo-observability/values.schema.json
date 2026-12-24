@@ -297,6 +297,10 @@
               "type": "object",
               "additionalProperties": true,
               "properties": {
+                "defaultConnections": {
+                  "type": "string",
+                  "maxLength": 0
+                },
                 "livenessProbe": {
                   "type": "object",
                   "additionalProperties": true,
@@ -514,6 +518,17 @@
               "type": "string",
               "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
               "description": "The namespace the krateo-postgres-backup-check CronJob of this platform runs in; sre-postgres-backup-check-silent counts only run lines from it, so a run line of a customer platform's copy cannot keep it green. Empty = the release's namespace."
+            }
+          }
+        },
+        "maintenanceWindows": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "openMaxHours": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "How many hours after it started a planned maintenance window may still be open (no end, or an end ahead) before sre-maintenance-window-open-too-long fires. Raise it for a window that is long on purpose; do not switch the alert off."
             }
           }
         },
@@ -768,6 +783,14 @@
           ],
           "description": "Rendered as the Alert's spec.severity (alert-provider's Alert CRD) when set, and copied to the incidents the alert opens. Critical: a user-facing outage, or data or billing loss, in progress. High: a degradation, or a risk that becomes an outage without action. Medium: needs attention within a day. Low: informational or hygiene. No default: absent renders no spec.severity."
         },
+        "maintenancePolicy": {
+          "type": "string",
+          "enum": [
+            "Suppress",
+            "Ignore"
+          ],
+          "description": "Rendered as the Alert's spec.maintenancePolicy (alert-provider-crds 0.2.97 or later; an older CRD drops it) when set. Unset renders nothing, and a declared MaintenanceWindow holds the Alert's incident back (Suppress). Ignore: windows are not consulted, for an alert that planned downtime cannot cause and that must be heard (docs/maintenance-windows.md, Alerts and windows)."
+        },
         "tier": {
           "type": "string",
           "enum": [
@@ -789,9 +812,10 @@
             "sessionRelay",
             "gates.gatewayRejectsMetric",
             "gates.postgresBackupCheck",
-            "gates.gatewayWarningsMetric"
+            "gates.gatewayWarningsMetric",
+            "maintenanceSync"
           ],
-          "description": "A values switch the entry waits for: sessionRelay = defaultAlerts.sessionRelay.enabled; gates.<name> = defaultAlerts.gates.<name>. Without the switch the entry is not rendered. Absent: not gated."
+          "description": "A values switch the entry waits for: sessionRelay = defaultAlerts.sessionRelay.enabled; gates.<name> = defaultAlerts.gates.<name>; maintenanceSync = ClickHouse, the schema applier and maintenanceSync all enabled (the table of declared maintenance windows exists). Without the switch the entry is not rendered. Absent: not gated."
         },
         "metricRef": {
           "type": "string",

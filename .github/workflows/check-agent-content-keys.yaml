@@ -11,6 +11,7 @@ on:
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/agent-content-keys-docker.py"
+      - "tests/agent-failure-text-docker.py"
       - "tests/vendored.py"
       - ".github/workflows/check-agent-content-keys.yaml"
   push:
@@ -55,3 +56,5 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Run the chart's transform on agent spans and events carrying content
         run: python3 tests/agent-content-keys-docker.py .
+      - name: Run the failure-text rule on model and tool spans, and the content keys on foreign OTLP logs
+        run: python3 tests/agent-failure-text-docker.py .

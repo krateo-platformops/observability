@@ -41,11 +41,13 @@ destination, the credentials, the TLS settings and the outbound NetworkPolicy.
   collector stamps nothing. A sender pipeline that does not set it on namespaced data would be exported as "no
   namespace" (see `scope.unscoped`); that is to be fixed in the sender, not here.
 
-A signal that no destination lists has **no pipeline here**, so data of that kind is **refused**, not dropped silently:
-the sender's exporter gets an error. Where some signal on 4317 is listed and another is not, the answer is gRPC
-`Unimplemented` for the unlisted one; where none of logs, metrics and traces is listed (an audit-only collector), the
-`otlp` receiver is not started and the connection is refused. The same holds for 4319 when no destination lists `audit`:
-the audit receiver is not started and the connection is refused. The Service and container ports are always
+A signal that no destination lists on 4317 (logs, metrics, traces) is **accepted and discarded** (0.1.8): it has a pipeline of its own that ends in the
+`nop` exporter, with no filter and no pattern, so nothing of it can reach a destination whatever `scope` or `fields` say, and the sender gets a success.
+That matters because the node agents forward their logs and metrics to this collector whenever `exportCollector.endpoint` is set, whatever the
+destinations list; before 0.1.8 an unlisted signal was answered with gRPC `Unimplemented` and every agent counted each batch as a failed send
+(`otelcol_exporter_send_failed_*`, which feeds `krateo_collector_records_lost` and the alert "Copies for the external export are being dropped").
+The `otlp` receiver on 4317 is now always started. The audit port is unchanged: when no destination lists `audit`, the audit receiver on 4319 is not
+started and the connection is refused. The Service and container ports are always
 declared, so a sender's configuration does not depend on the destinations.
 
 ## Values

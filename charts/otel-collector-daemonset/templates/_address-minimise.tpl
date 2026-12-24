@@ -439,7 +439,7 @@ skipped statement leaves the placeholder, never the original (see the header of 
 */}}
 {{- define "otel-collector-daemonset.withAddressMinimisation" -}}
 {{- $cfg := .config | fromYaml }}
-{{- if hasKey $cfg "Error" }}{{ fail (printf "address minimisation: the collector config does not parse: %s" $cfg.Error) }}{{ end }}
+{{- if hasKey $cfg "Error" }}{{ fail "address minimisation: opentelemetry-collector.config is not valid YAML" }}{{ end }}
 {{- $am := .am }}
 {{- $processors := $cfg.processors | default dict }}
 {{- if $am.enabled }}

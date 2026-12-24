@@ -303,3 +303,61 @@ Add the buckets of the rows counted (`yes`) element by element (never rows with 
   `/apis/observability.krateo.io/*` to the ServiceAccount (or install the CRD) there. Clusters with the CRD are not affected.
 - **Nothing alerts when the store itself is down**: alerts are evaluated against the store. That needs a check from outside the store and is tracked
   separately.
+
+## Alerts and windows
+
+Everything above is the SLO side. A declared window also reaches the **alerts**: alert-provider (alert-provider-crds 0.2.97 or later) holds back the
+incident of an Alert whose firing a window explains. This chart decides, for each of its default alerts, whether a window may do that.
+
+### What a window holds back
+
+- A default alert that sets nothing (policy *Suppress*, the default) opens no incident while a window reaches it. The firing is not hidden: the Alert's
+  `OpensIncidents` condition says `False`, reason `MaintenanceWindow`, with the window's name; an Event `SuppressedForMaintenance` and
+  `status.lastSuppressed` record the firing.
+- For how long: from `spec.start` until `spec.end`, plus `spec.settle` (default 10 minutes), plus **the alert's own interval**, because the alerting
+  backend judges the last interval and that interval still holds the downtime. A 15-minute alert is held back 25 minutes after a window ends with the
+  default settle; a 1-hour alert 1 hour 10 minutes. A real fault that begins inside a window is seen that long after it ends, at the earliest.
+- A window has no selector: it reaches every alert that does not opt out, cluster-wide. Declare it narrowly in time instead (below).
+
+### What it never does
+
+- It never holds back an alert whose `spec.maintenancePolicy` is `Ignore`: such an alert is judged as if no window existed, and its firing opens its
+  incident at once. Of the 70 default alerts, 29 set `Ignore`. They are the ones planned downtime cannot cause and that would hurt if missed:
+  tampering and leaked secrets (a JWT or a credential in telemetry or traces), refused or abused access and rights, lost audit, collector and billing records (a loss inside a window is still a loss), certificates (about to expire, a wrong
+  name or chain), an Alert that was refused, a full or filling volume and the telemetry store's disk, a backup that is not good, a gateway
+  configuration that was refused, and the session relay's credit state and permissions. The table, one reason each, is `hack/maintenance-policy.yaml`;
+  `hack/check-maintenance-policy.py` (in lint) fails for a default alert with no line in it, or one whose value in `values.yaml` differs.
+- It never changes what HyperDX says: `status.state` is what HyperDX reports. It never deletes or edits an Alert.
+- It never silences on a failure to read: if alert-provider cannot read the windows, a firing opens its incident as if none was declared, and the Alert
+  says so (`MaintenanceWindowsRead`).
+- A daily-interval alert that must be heard: a window every night leaves a `1d` alert never judged; give it `Ignore` or a shorter interval.
+
+### Changing it
+
+`maintenancePolicy` is an optional key of every alert entry (`Suppress` or `Ignore`), like `severity`: set it on an entry of `defaultAlerts.extraAlerts`,
+or on a copy of a default entry (list the default in `defaultAlerts.disabled` and add yours under a new name; a customer who replaces
+`defaultAlerts.alerts` carries the key on their entries). An unset key renders nothing. alert-provider-crds older than 0.2.97 drops the field
+(the Alert is then held back by a window, as before); alert-provider 0.2.97 or later is needed to act on it.
+
+### A window nobody closed
+
+An open window (no end) holds back every alert that does not set `Ignore`, for as long as nobody sets its end. The alert `sre-maintenance-window-open-too-long`
+(Medium, `Ignore`) fires when a window started more than `defaultAlerts.maintenanceWindows.openMaxHours` hours ago (24 by default, at least 1) and has no end or an
+end still ahead. It reads `krateo_maintenance_windows`, the table the sync fills every 5 minutes, so a window closed a moment ago may read open for that long, and it
+exists only where ClickHouse, the schema applier and `maintenanceSync` are on. Its runbook says how to close the window: read it, set the end (it can only move
+earlier, never later), or delete a window declared by mistake. A window that is long on purpose is a reason to raise the value, not to switch the alert off.
+It cannot see a window when ClickHouse is down, and nothing alerts when the store itself is down.
+
+### Declaring a window narrowly around a restart
+
+The window is cluster-scoped; only an administrator declares it. For a ClickHouse restart:
+
+1. Create it just before the roll, with a start and no end (an open window), a short reason, and a settle no longer than the store needs to come back:
+   `kubectl apply -f` an object with `spec.start` (now), `spec.settle: 5m`, `spec.reason: clickhouse restart`.
+2. When the pod is ready and the collectors have drained their buffers, set the end to now (`kubectl patch maintenancewindow NAME --type merge -p
+   '{"spec":{"end":"<RFC 3339 now>"}}'`). The end can only move earlier once set; an open window holds everything back until it is set, so do not leave it open.
+3. Its reach ends `settle` plus each alert's interval after that. Alerts that must stay loud need no window handling: they are the `Ignore` ones.
+4. The SLO figures leave the same interval out (the sections above); both read the same object.
+
+Do not declare a window for downtime that is not planned, and not for a longer time than the work takes: a real fault that begins inside it is seen only
+after it ends.

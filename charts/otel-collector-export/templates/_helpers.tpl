@@ -564,10 +564,18 @@ No secret value is ever in this text, so it is safe in a ConfigMap.
 
 {{- $receivers := dict -}}
 {{- $pipelines := dict -}}
+{{- /* The OTLP receiver serves all three signals, always. A signal that no destination lists gets a pipeline of its own that ends in the `nop`
+       exporter: the receiver accepts it and discards it, so a sender that forwards that signal anyway (the node agents forward logs and metrics
+       to this collector whether or not a destination lists logs) gets an answer instead of "Unimplemented", and counts no failed send. That pipeline
+       has no destination exporter, no filter and no pattern: nothing of it can reach a destination, whatever the scope or fields say. The audit
+       port is a receiver of its own and keeps being rendered only when a destination lists the audit signal. */ -}}
+{{- $_ := set $receivers "otlp" (dict "protocols" (dict "grpc" (dict "endpoint" "${env:MY_POD_IP}:4317"))) -}}
 {{- range $s := list "logs" "metrics" "traces" -}}
 {{- if index $bySignal $s -}}
-{{- $_ := set $receivers "otlp" (dict "protocols" (dict "grpc" (dict "endpoint" "${env:MY_POD_IP}:4317"))) -}}
 {{- $_ := set $pipelines $s (dict "receivers" (list "otlp") "processors" (index $chains $s) "exporters" (index $bySignal $s)) -}}
+{{- else -}}
+{{- $_ := set $exporters "nop" (dict) -}}
+{{- $_ := set $pipelines $s (dict "receivers" (list "otlp") "processors" (list "memory_limiter") "exporters" (list "nop")) -}}
 {{- end -}}
 {{- end -}}
 {{- if $bySignal.audit -}}

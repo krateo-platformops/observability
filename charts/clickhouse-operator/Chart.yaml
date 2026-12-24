@@ -17,7 +17,10 @@ type: application
 # 0.1.6: the operator no longer asks clickhouse.com for the release list once a day (--disable-version-update-checks, through
 # operator.manager.args, which keeps --leader-elect). That request told the maker the operator's version, OS, architecture and build hash.
 # The only rendered change is the manager Deployment's args, so the operator pod restarts once; the ClickHouse and Keeper pods are not touched.
-version: 0.1.6
+# 0.1.7: the operator logs at INFO (--zap-log-level=info, through operator.manager.args), not at the DEBUG its development-mode logger
+# defaults to; most of its log volume was DEBUG. WARN and ERROR lines and their stack traces are kept. The only rendered change is the
+# manager Deployment's args, so the operator pod restarts once; the ClickHouse and Keeper pods are not touched.
+version: 0.1.7
 appVersion: "0.0.7"
 home: https://krateo.io
 icon: https://raw.githubusercontent.com/krateo-platformops/.github/main/brand/logo.svg

@@ -445,6 +445,36 @@ def undo_address_minimisation(relay):
     return cfg
 
 
+# 0.1.63 (otel-collector-daemonset): the declared change of that release, undone; nothing else is touched. The agent-content families
+# a current GenAI library writes (more keys in the sweep of spans and span events, the OLD form of that sweep put back), the sweep of
+# the same families on foreign OTLP logs (one whole statement group), the failure text of a model or tool call (the statements that
+# set cache["lbl"] and write status.message from it), and the deletion of exception.message / exception.stacktrace / error.message on
+# such spans and their events.
+GENAI_MORE = r"|tool_calls|tool\\.definitions|tool\\.call\\.(arguments|result)|retrieval\\.(query\\.text|documents)"
+AGENT_FAMILIES = r'delete_matching_keys(attributes, "^(mcp\\.request\\.argument\\.|traceloop\\.entity\\.(input|output)($|\\.)|llm\\.(prompts|completions)($|\\.))")'
+FAILURE_TEXT_KEYS = ('delete_key(attributes, "exception.message") where (', 'delete_key(attributes, "exception.stacktrace") where (',
+                     'delete_key(attributes, "error.message") where (')
+
+
+def undo_agent_content(relay):
+    cfg = copy.deepcopy(relay)
+    procs = cfg.get("processors") or {}
+    for name in ("transform", "transform/definitions"):
+        tr = procs.get(name)
+        if not tr:
+            continue
+        if tr.get("log_statements"):
+            tr["log_statements"] = [b for b in tr["log_statements"] if not any('attributes["gateway"] == nil' in c for c in b.get("conditions", []))]
+        for block in tr.get("trace_statements") or []:
+            kept = []
+            for x in block.get("statements", []):
+                if x == AGENT_FAMILIES or 'cache["lbl"]' in x or x.startswith(FAILURE_TEXT_KEYS):
+                    continue
+                kept.append(x.replace(GENAI_MORE, ""))
+            block["statements"] = kept
+    return cfg
+
+
 OLD_ROLES = 'set(attributes["user.roles"], Split(attributes["team"], ",")) where attributes["team"] != nil and attributes["team"] != ""'
 NEW_ROLES = 'set(attributes["user.roles"], Split(attributes["team"], ",")) where cache["groups_mode"] == nil and attributes["team"] != nil and attributes["team"] != ""'
 LOOP_SPAN = 'name == "krateo.widget.read.loop"'

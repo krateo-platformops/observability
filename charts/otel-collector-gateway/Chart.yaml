@@ -32,7 +32,8 @@ type: application
 # app.kubernetes.io/instance it can copy. Hardening from the platform team, verified on a real tenant. The peers are a list with a default: an installation whose child collector runs outside the child's krateo-system
 # sets its own peers (see values.yaml networkPolicy). The sandbox peer is unchanged.
 # 0.1.6: the collector's own statistics. config.selfTelemetry (default on) makes the SDK push the collector's own metrics over OTLP to a receiver of its own (otlp/self on 127.0.0.1:4327, loopback only) and adds three pipelines that keep only the loss counters (send_failed, enqueue_failed, receiver_refused) as krateo_collector_records_lost{reason} and the exporter queue's size and capacity, written to the ClickHouse exporter. Until now a collector that dropped records said nothing. The pods roll once (the ConfigMap changes). templates/_self-telemetry.tpl is the one definition the collector charts share.
-version: 0.1.6
+# 0.1.7: a configuration that isn't valid YAML is refused by name: the render failure names the setting (opentelemetry-collector.config). Nothing else changes: the render with default values is byte-identical to the previous version.
+version: 0.1.7
 # The collector this chart renders: keep equal to the other collector charts' appVersion.
 appVersion: "0.158.0"
 dependencies:

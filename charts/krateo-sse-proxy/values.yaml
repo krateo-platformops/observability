@@ -19,7 +19,7 @@ image:
   # repository so a mirror/air-gap relocation only swaps the host and preserves the repo path.
   registry: ghcr.io
   repository: krateo-platformops/sse-proxy
-  tag: "1.10.0"
+  tag: "1.11.1"
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -43,6 +43,23 @@ auth:
   # design — there is no open mode; the proxy refuses to start if it cannot resolve a
   # JWKS source. Set this to point at a non-co-located authn.
   urlAuthn: ""
+  # Optional check that a person's sign-in still stands (sse-proxy 1.11.1, off by default). With sessionCheckUrl set,
+  # the person's own token is shown to that ONE address when a stream opens and at an interval while it is open
+  # (a GET with the bearer token and nothing else): a 401 ends the stream and is passed on, a 400 naming a missing
+  # parameter means the token counts, anything else is unknown (503 at the start after one retry; an open stream ends
+  # after sessionCheckGiveUpAfter without a clear answer). Empty = nothing is asked, as before. The token goes only to
+  # this address (no redirect is followed). Where network rules are enforced, sse-proxy needs a way out to it and the
+  # one that answers needs a way in from sse-proxy; this chart adds no NetworkPolicy. The value is the whole address
+  # that is asked, path included (snowplow: its /refreshes route on its http port).
+  sessionCheckUrl: ""
+  # How often an open stream asks again (a Go duration). Empty = the program's default, 30s.
+  sessionCheckInterval: ""
+  # An open stream ends after this long without a clear answer. Empty = the program's default, 5m.
+  sessionCheckGiveUpAfter: ""
+  # The causes of a 401 from that address that mean the token no longer counts: a comma list of names (letters and digits).
+  # Empty = the program's default, SessionEnded,TokenExpired,TokenInvalid,KeyNotPublished. Any other cause is no answer, with a
+  # warning that names it. The address must be snowplow 1.12.98 or later.
+  sessionCheckEndingCauses: ""
 
 clickhouse:
   url: "http://krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc:8123"

@@ -351,3 +351,22 @@ opentelemetry-collector:
           receivers: [otlp]
           processors: [memory_limiter, tail_sampling, batch]
           exporters: [clickhouse]
+
+# Ingress to the sampler's OTLP port (4317), by NetworkPolicy. OFF BY DEFAULT: with it on, a sender that is not a peer is refused,
+# its exports fail and the node collectors' export queue fills. Hygiene, not the trust boundary. The only sender the platform has is the
+# node collectors' loadbalancing exporter (otel-collector-daemonset): the pods of its DaemonSet have pod addresses (they open hostPorts but do not
+# run on the host network), so a pod selector matches them. The default peer is every pod labelled app.kubernetes.io/name=opentelemetry-collector
+# in this namespace, whatever the release is called (installations run releases with hashed names). That label cannot tell the node collector from
+# the other collectors of the same namespace (the gateway, this sampler, the export collector): they are admitted too. WHAT IT COULD CUT OFF: a node
+# collector in another namespace (list it in additionalPeers), and any other pod that sends here directly (none known in this repository).
+# `peers` replaces the default as a whole; `additionalPeers` adds to it. Before turning it on, check on the cluster:
+# kubectl get pods -A -l app.kubernetes.io/name=opentelemetry-collector. The kubelet's probes on 13133 come from the node, which the CNIs the platform
+# runs admit; where one does not, add a rule under extraIngress.
+networkPolicy:
+  enabled: false
+  peers:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: opentelemetry-collector
+  additionalPeers: []
+  extraIngress: []
