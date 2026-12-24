@@ -297,6 +297,10 @@
               "type": "object",
               "additionalProperties": true,
               "properties": {
+                "defaultConnections": {
+                  "type": "string",
+                  "maxLength": 0
+                },
                 "livenessProbe": {
                   "type": "object",
                   "additionalProperties": true,

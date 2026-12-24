@@ -1,0 +1,10 @@
+suite: a value with template syntax is refused by name
+templates:
+  - templates/hyperdx-clickhouse-connection.yaml
+tests:
+  - it: a non-empty defaultConnections is refused naming the key, never repeating the value
+    set:
+      clickstack.hyperdx.deployment.defaultConnections: "MADE-UP-VALUE-9f3 {{ not a function"
+    asserts:
+      - failedTemplate:
+          errorPattern: "^values don't meet the specifications of the schema\\(s\\) in the following chart\\(s\\):\\nkrateo-observability:\\n- at '/clickstack/hyperdx/deployment/defaultConnections': maxLength: got [0-9]+, want 0\\n?$"
