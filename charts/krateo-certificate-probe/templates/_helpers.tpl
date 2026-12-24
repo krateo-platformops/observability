@@ -34,8 +34,37 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- if gt $worst (int .Values.activeDeadlineSeconds) -}}
 {{- fail (printf "krateo-certificate-probe: maxAddresses %d x 3 x connectTimeoutSeconds %d = %d s does not fit in activeDeadlineSeconds %d; lower the first two or raise the third" (int .Values.maxAddresses) (int .Values.connectTimeoutSeconds) $worst (int .Values.activeDeadlineSeconds)) -}}
 {{- end -}}
-{{- if and .Values.networkPolicy.enabled (not .Values.networkPolicy.apiServerCidrs) -}}
-{{- fail "krateo-certificate-probe: networkPolicy.apiServerCidrs is required when the network policy is on (the probe has to reach the Kubernetes API server); name its address, or set networkPolicy.enabled=false and provide your own policy" -}}
+{{- if hasKey .Values.networkPolicy "apiServerCidrs" -}}
+{{- fail "krateo-certificate-probe: networkPolicy.apiServerCidrs was removed in 0.1.1; use networkPolicy.apiServerEgress (port, the default, address or cilium) with networkPolicy.apiServerCIDRs for the address form" -}}
+{{- end -}}
+{{- if hasKey .Values.networkPolicy "apiServerPort" -}}
+{{- fail "krateo-certificate-probe: networkPolicy.apiServerPort was removed in 0.1.1; use networkPolicy.apiServerPorts (a list; the API server's own port, 6443 by default)" -}}
+{{- end -}}
+{{- if .Values.networkPolicy.enabled -}}
+{{- $np := .Values.networkPolicy -}}
+{{- if eq $np.apiServerEgress "address" -}}
+{{- if not $np.apiServerCIDRs -}}
+{{- fail "krateo-certificate-probe: networkPolicy.apiServerCIDRs is required with apiServerEgress address (an empty list is refused). Cilium does not match an address that belongs to a node (measured in kind, where the API server is a node); on a managed cluster, where the API server is not a node, this has not been measured. apiServerEgress: port (the default) names no address, and cilium selects the API server by entity. Or set networkPolicy.enabled=false and provide your own policy" -}}
+{{- end -}}
+{{- else if eq $np.apiServerEgress "cilium" -}}
+{{- if $np.apiServerCIDRs -}}
+{{- fail "krateo-certificate-probe: networkPolicy.apiServerCIDRs must be empty with apiServerEgress cilium: the rule selects the API server by entity, not by address; use apiServerEgress: address to name addresses" -}}
+{{- end -}}
+{{- if not (.Capabilities.APIVersions.Has "cilium.io/v2/CiliumNetworkPolicy") -}}
+{{- fail "krateo-certificate-probe: apiServerEgress cilium needs Cilium's CiliumNetworkPolicy CRD (cilium.io/v2), which this cluster does not serve; use apiServerEgress: port, or address, or install Cilium" -}}
+{{- end -}}
+{{- else if eq $np.apiServerEgress "port" -}}
+{{- if $np.apiServerCIDRs -}}
+{{- fail "krateo-certificate-probe: networkPolicy.apiServerCIDRs must be empty with apiServerEgress port: the port form names no address; use apiServerEgress: address to name them" -}}
+{{- end -}}
+{{- $lp := list -}}
+{{- range $np.ports -}}{{- $lp = append $lp (int .) -}}{{- end -}}
+{{- range $p := $np.apiServerPorts -}}
+{{- if or (eq (int $p) 443) (has (int $p) $lp) -}}
+{{- fail (printf "krateo-certificate-probe: networkPolicy.apiServerPorts lists %d with apiServerEgress port: a port with no address would lift the block on private addresses (networkPolicy.except) for the listeners' port, which protects against a route that points at an inner address. Name the API server's own port (usually 6443), or use apiServerEgress: address, or your own policy (networkPolicy.enabled=false). A platform whose API server listens on 443 needs address or its own policy" (int $p)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- if and .Values.trust.caConfigMap.name (not .Values.trust.caConfigMap.key) -}}
 {{- fail "krateo-certificate-probe: trust.caConfigMap.key is empty" -}}
