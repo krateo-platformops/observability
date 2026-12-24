@@ -43,6 +43,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.sha }}
+          # the whole history and the tags: the chart-version check compares with the last release tag
+          fetch-depth: 0
+          fetch-tags: true
 
       # release-candidate.yaml must call every workflow, or say why not (hack/check-release-candidate-coverage.py),
       # so a new check cannot be left out of the gate that qualifies a commit for tagging.
@@ -64,6 +67,14 @@ jobs:
         run: |
           python3 hack/check-workflow-concurrency.py --self-test
           python3 hack/check-workflow-concurrency.py
+
+      # release-oci publishes a chart version once: a packaged file that changed (a comment in values.yaml too) under the version of the
+      # last release stops the release. This finds it in the pull request.
+      - name: A changed chart carries a new version
+        if: ${{ !cancelled() }}
+        run: |
+          python3 hack/check-chart-versions.py --self-test
+          python3 hack/check-chart-versions.py
 
       # The collectors' own statistics have ONE definition (hack/templates/_self-telemetry.tpl); every collector chart carries a copy.
       - name: Collector self-telemetry copies are in step with their source
