@@ -243,3 +243,107 @@ tests:
       - equal:
           path: spec.egress[1].ports[0].port
           value: 6443
+  - it: the default is the address form, as in 0.1.1 (a render with the 0.1.1 values is the same)
+    set:
+      enabled: true
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+    template: networkpolicy.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: spec.egress[1]
+          value:
+            to:
+              - ipBlock:
+                  cidr: 203.0.113.10/32
+            ports:
+              - protocol: TCP
+                port: 443
+  - it: port mode names the API server by its port alone, no address
+    set:
+      enabled: true
+      networkPolicy.apiServerEgress: port
+      networkPolicy.apiServerPort: 6443
+    template: networkpolicy.yaml
+    asserts:
+      - equal:
+          path: spec.egress[1]
+          value:
+            ports:
+              - protocol: TCP
+                port: 6443
+  - it: port mode refuses addresses
+    set:
+      enabled: true
+      networkPolicy.apiServerEgress: port
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+      networkPolicy.apiServerPort: 6443
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: apiServerCidrs must be empty with apiServerEgress port
+  - it: port mode with port 443 is refused as a public HTTPS egress
+    set:
+      enabled: true
+      networkPolicy.apiServerEgress: port
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: port 443 to any destination is a public HTTPS egress
+  - it: cilium mode renders a CiliumNetworkPolicy by entity next to the DNS rule, and no address rule
+    capabilities:
+      apiVersions:
+        - cilium.io/v2/CiliumNetworkPolicy
+    set:
+      enabled: true
+      networkPolicy.apiServerEgress: cilium
+      networkPolicy.apiServerPort: 6443
+    template: networkpolicy.yaml
+    asserts:
+      - hasDocuments:
+          count: 2
+      - isKind:
+          of: CiliumNetworkPolicy
+        documentIndex: 1
+      - equal:
+          path: spec.egress
+          value:
+            - toEntities:
+                - kube-apiserver
+              toPorts:
+                - ports:
+                    - port: "6443"
+                      protocol: TCP
+        documentIndex: 1
+      - lengthEqual:
+          path: spec.egress
+          count: 1
+        documentIndex: 0
+  - it: cilium mode without the CRD fails with a clear sentence
+    set:
+      enabled: true
+      networkPolicy.apiServerEgress: cilium
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: needs Cilium's CiliumNetworkPolicy CRD
+  - it: cilium mode refuses addresses
+    capabilities:
+      apiVersions:
+        - cilium.io/v2/CiliumNetworkPolicy
+    set:
+      enabled: true
+      networkPolicy.apiServerEgress: cilium
+      networkPolicy.apiServerCidrs: [203.0.113.10/32]
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: apiServerCidrs must be empty with apiServerEgress cilium
+  - it: a word that is not one of the three is refused by the schema
+    set:
+      enabled: true
+      networkPolicy.apiServerEgress: anything
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate: {}

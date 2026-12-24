@@ -26,6 +26,7 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+    {{- if eq .Values.networkPolicy.apiServerEgress "address" }}
     - to:
         {{- range .Values.networkPolicy.apiServerCidrs }}
         - ipBlock:
@@ -34,4 +35,31 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.networkPolicy.apiServerPort }}
+    {{- else if eq .Values.networkPolicy.apiServerEgress "port" }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.apiServerPort }}
+    {{- end }}
+{{- if eq .Values.networkPolicy.apiServerEgress "cilium" }}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "krateo-postgres-backup-check.fullname" . }}-api-server
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-postgres-backup-check.labels" . | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "krateo-postgres-backup-check.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  egress:
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - port: {{ .Values.networkPolicy.apiServerPort | quote }}
+              protocol: TCP
+{{- end }}
 {{- end }}

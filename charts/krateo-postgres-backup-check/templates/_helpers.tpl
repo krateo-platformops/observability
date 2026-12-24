@@ -68,7 +68,25 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- end -}}
 {{- $_ := set $seen2 $k true -}}
 {{- end -}}
-{{- if and .Values.networkPolicy.enabled (not .Values.networkPolicy.apiServerCidrs) -}}
+{{- if .Values.networkPolicy.enabled -}}
+{{- $np := .Values.networkPolicy -}}
+{{- if eq $np.apiServerEgress "cilium" -}}
+{{- if $np.apiServerCidrs -}}
+{{- fail "krateo-postgres-backup-check: networkPolicy.apiServerCidrs must be empty with apiServerEgress cilium: the rule selects the API server by entity, not by address; use apiServerEgress: address to name addresses" -}}
+{{- end -}}
+{{- if not (.Capabilities.APIVersions.Has "cilium.io/v2/CiliumNetworkPolicy") -}}
+{{- fail "krateo-postgres-backup-check: apiServerEgress cilium needs Cilium's CiliumNetworkPolicy CRD (cilium.io/v2), which this cluster does not serve; use apiServerEgress: port, or address, or install Cilium" -}}
+{{- end -}}
+{{- else if eq $np.apiServerEgress "port" -}}
+{{- if $np.apiServerCidrs -}}
+{{- fail "krateo-postgres-backup-check: networkPolicy.apiServerCidrs must be empty with apiServerEgress port: the port form names no address; use apiServerEgress: address to name them" -}}
+{{- end -}}
+{{- if eq (int $np.apiServerPort) 443 -}}
+{{- fail "krateo-postgres-backup-check: networkPolicy.apiServerPort is 443 with apiServerEgress port: port 443 to any destination is a public HTTPS egress, not an API server rule. Name the API server's own port (usually 6443; on a managed cluster read it from the kubernetes EndpointSlice in the default namespace), or use apiServerEgress: address or cilium" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.networkPolicy.enabled (eq .Values.networkPolicy.apiServerEgress "address") (not .Values.networkPolicy.apiServerCidrs) -}}
 {{- fail "krateo-postgres-backup-check: networkPolicy.apiServerCidrs is required when the network policy is on (the check has to reach the Kubernetes API server); name its address, or set networkPolicy.enabled=false and provide your own policy" -}}
 {{- end -}}
 {{- end -}}

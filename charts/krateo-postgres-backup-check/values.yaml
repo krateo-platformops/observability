@@ -48,7 +48,16 @@ serviceAccount:
 networkPolicy:
   enabled: true
   dnsPeers: []
-  # Where the Kubernetes API server is (it is not a pod): CIDRs, port 443 unless apiServerPort says otherwise. Required.
+  # How the policy names the Kubernetes API server (it is not a pod); the same three words as krateo-certificate-probe:
+  #   address  (default, what 0.1.0 and 0.1.1 did) apiServerPort to the CIDRs in apiServerCidrs (required; an empty list is refused). Cilium does
+  #            not match an address that belongs to a node (measured for krateo-certificate-probe in kind); on a managed cluster, where the API
+  #            server is not a node, this has not been measured.
+  #   port     apiServerPort to ANY destination, no address. Works on every CNI. PLAINLY: it opens that port on every host, inside and outside the
+  #            cluster, and nothing else. apiServerCidrs must be empty, and apiServerPort must not be 443: a public HTTPS egress is not an API server rule.
+  #            Use the API server's own port (kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[0].ports[0].port}').
+  #   cilium   a CiliumNetworkPolicy with toEntities kube-apiserver on apiServerPort, next to the DNS rule; it opens nothing else. apiServerCidrs must be
+  #            empty; the install fails with a clear sentence when the cluster does not serve cilium.io/v2 CiliumNetworkPolicy.
+  apiServerEgress: address
   apiServerCidrs: []
   apiServerPort: 443
 
