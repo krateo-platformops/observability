@@ -55,6 +55,7 @@ cat > "$W/call.sh" <<'SH'
 # call.sh BLOCKFILE FUNCTION [args]: env CH_* come from the caller
 blk=$1; fn=$2; shift 2
 export CH_HOST=${CH_HOST:-127.0.0.1} CH_PORT=${CH_PORT:-9997} CH_USER=default CH_PASSWORD="" CH_DB=default HOST=${CH_HOST:-127.0.0.1} CLICKHOUSE_PASSWORD=""
+rm -f "${CH_WORK:-/work}/ch-timeout" 2>/dev/null   # every call of this runner is a run of its own
 . "$blk"
 a=$(date +%s); "$fn" "$@"; rc=$?; b=$(date +%s)
 echo "RC=$rc ELAPSED=$((b - a))"
@@ -103,7 +104,7 @@ for spec in "krateo-slo-rollup slo" "krateo-portal-rollup portal"; do
   set -- $spec; chart=$1; pre=$2
   python3 -I "$W/dump.py" "$REPO/charts/$chart" "$W/run-$pre" || { fail "render $chart scripts"; continue; }
   chmod -R a+rX "$W"
-  docker exec chl-listen sh -c 'pkill nc; sleep 1; (sleep 600 | nc -l -p 9997 >/dev/null 2>&1 &)' >/dev/null 2>&1 </dev/null; sleep 2
+  docker exec chl-listen sh -c 'rm -f /work/ch-timeout; pkill nc; sleep 1; (sleep 600 | nc -l -p 9997 >/dev/null 2>&1 &)' >/dev/null 2>&1 </dev/null; sleep 2
   out=$(timeout 150 docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9997 -e CH_USER=default -e CH_PASSWORD=x -e CH_DB=default -e CH_QUERY_TIMEOUT=1 -e CH_CONNECT_TIMEOUT=3 chl-listen sh -c 'a=$(date +%s); sh /w/run-'"$pre"'/apply.sh; echo "RC=$? TOTAL=$(( $(date +%s) - a ))"' 2>&1 </dev/null)
   tot=$(printf '%s\n' "$out" | sed -n 's/.*TOTAL=\([0-9]*\)$/\1/p'); n=$(printf '%s\n' "$out" | grep -c 'the run makes no further ClickHouse call')
   if [ -n "$tot" ] && [ "$tot" -le 30 ] && [ "$n" = "1" ] && ! printf '%s' "$out" | grep -q 'RC=0 '; then ok "whole run: $chart ends after ${tot}s against a silent server, one wait (a call per wait would be 11 or 12 x 18 s)"
