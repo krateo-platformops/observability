@@ -35,6 +35,12 @@ the pipelines read only event.name and the resource, so what is compared is the 
   7. kill9   SIGKILL (from the node: crictl to find the process, kill -9) at the audit copy that holds the sender's connection and at the node agent on the sender's
              node, 20 a second for 60 s, over HTTP (central, hostPort, node-local Service) and gRPC (central, hostPort). "grace 0" in Kubernetes still gives the
              program a SIGTERM and about two seconds; this is the number for a crash. Counts only, nothing asserted but that the sender finished.
+  8. churn10 (chart 0.1.66 and later, CHART_REF=work): one sender, 10 records a second for 10 minutes through the Service; one copy is deleted ten times, each
+             time after both copies are Ready again. Counted: sent, stored, difference, rows marked krateo.identity.unverified (want 0 in all ten).
+  9. slowapi (chart 0.1.66 and later, CHART_REF=work): the API server is slow for the audit copies only (a small TCP proxy in the cluster holds every new
+             connection for 8 s; the copies' Deployment is patched to reach the API server through it, by a name the proxy passes through, so the certificate
+             still verifies). Control: with the wait removed from the config, a copy that restarts takes records before it knows the senders' pods and rows are
+             marked. With the wait (the chart's default), none are marked and the new copy is Ready only after the proxy's delay. Both are counted.
   5. MODE=nock (for chart 0.1.64 and later, run with ds-tol's checkout): no ClickHouse at all. The chart is installed, the audit Deployment and
      the agents must be Ready with no restart; 100 records are sent through the Service; ClickHouse and its tables are created later; exactly
      100 must arrive, once each.
@@ -972,6 +978,156 @@ def phase_kill9(a, b):
         wait_agent(a)
 
 
+PODLIST_PROXY = r"""
+import os, socket, threading, time
+D = float(os.environ["DELAY"]); H, P = os.environ["TARGET"].rsplit(":", 1)
+def pump(a, b):
+    try:
+        while True:
+            d = a.recv(65536)
+            if not d:
+                break
+            b.sendall(d)
+    except Exception:
+        pass
+    for s in (a, b):
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+def serve(c):
+    time.sleep(D)
+    u = socket.create_connection((H, int(P)))
+    threading.Thread(target=pump, args=(c, u), daemon=True).start()
+    pump(u, c)
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("0.0.0.0", 6443)); s.listen(64)
+print("proxy up", flush=True)
+while True:
+    c, _ = s.accept(); threading.Thread(target=serve, args=(c,), daemon=True).start()
+"""
+
+
+def ready_copies():
+    items = json.loads(kc("get", "pods", "-l", "component=audit-collector", "-o", "json"))["items"]
+    return [p["metadata"]["name"] for p in items if not p["metadata"].get("deletionTimestamp")
+            and any(c["type"] == "Ready" and c["status"] == "True" for c in p["status"].get("conditions", []))]
+
+
+def wait_ready_copies(n=2, timeout=240):
+    end = time.time() + timeout
+    while time.time() < end:
+        if len(ready_copies()) == n and len(copies()) == n:
+            return True
+        time.sleep(3)
+    return False
+
+
+def seconds_to_ready():
+    """For every copy now running: seconds from its container's start to the Ready condition (one-second clocks)."""
+    from datetime import datetime
+    f = "%Y-%m-%dT%H:%M:%SZ"
+    out = {}
+    for p in json.loads(kc("get", "pods", "-l", "component=audit-collector", "-o", "json"))["items"]:
+        if p["metadata"].get("deletionTimestamp"):
+            continue
+        st = (p["status"].get("containerStatuses") or [{}])[0].get("state", {}).get("running", {}).get("startedAt")
+        rd = next((c["lastTransitionTime"] for c in p["status"].get("conditions", []) if c["type"] == "Ready" and c["status"] == "True"), None)
+        if st and rd:
+            out[p["metadata"]["name"]] = int((datetime.strptime(rd, f) - datetime.strptime(st, f)).total_seconds())
+    return out
+
+
+def phase_churn10(a, b):
+    """One copy deleted ten times in a row under a steady stream: every row stored, none marked."""
+    if CHART_REF != "work":
+        result("churn10: NOT MEASURED (needs CHART_REF=work, the chart with auditCollector.waitForPods)")
+        return
+    done = {"n": 0}
+
+    def event():
+        for i in range(10):
+            names = sorted(ready_copies())
+            if not names:
+                break
+            kc("delete", "pod", names[i % len(names)], "--wait=false")
+            time.sleep(3)
+            if not wait_ready_copies():
+                break
+            done["n"] += 1
+            time.sleep(5)
+
+    r = stream("ten", a, 600, event=event, rate=10)
+    result(f"churn10 one copy deleted ten times (graceful), 10/s for 600 s: {r}; deletions completed {done['n']}")
+    check(done["n"] == 10, f"ten deletions each followed by two Ready copies ({done['n']} done)")
+    check(r["difference"] == 0, f"ten deletions: sent {r['sent']}, http errors {r['http_errors']}, stored {r['stored']}, difference {r['difference']}")
+    check(r["marked"] == 0, f"ten deletions: rows marked {MARK}: {r['marked']} of {r['rows']} (want 0)")
+    ensure_copies_on(*worker_nodes())
+
+
+def phase_slowapi(a, b):
+    """The API server is slow for the audit copies only. Control without the wait, then the chart's default."""
+    if CHART_REF != "work":
+        result("slowapi: NOT MEASURED (needs CHART_REF=work, the chart with auditCollector.waitForPods)")
+        return
+    delay = 8
+    kc("apply", "-f", "-", input=json.dumps({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "apislow", "labels": {"app": "apislow"}},
+        "spec": {"restartPolicy": "Always", "containers": [{"name": "p", "image": PY, "imagePullPolicy": "IfNotPresent", "command": ["python3", "-c", PODLIST_PROXY],
+                 "env": [{"name": "DELAY", "value": str(delay)}, {"name": "TARGET", "value": "kubernetes.default.svc:443"}]}]}}))
+    kc("wait", "--for=condition=Ready", "pod/apislow", "--timeout=180s")
+    ip = kc("get", "pod", "apislow", "-o", "jsonpath={.status.podIP}").strip()
+    name = f"{REL}-audit"
+    cm = json.loads(kc("get", "cm", name, "-o", "json"))
+    original = json.dumps(cm)
+    cfg = yaml.safe_load(cm["data"]["relay"])
+    ka = cfg["processors"]["k8sattributes"]
+    check(ka.get("wait_for_metadata") is True and bool(ka.get("wait_for_metadata_timeout")), f"the audit config has the wait ({ka.get('wait_for_metadata')}, {ka.get('wait_for_metadata_timeout')})")
+    patch = {"spec": {"template": {"spec": {"hostAliases": [{"ip": ip, "hostnames": ["kubernetes.default.svc"]}],
+             "containers": [{"name": "collector", "env": [{"name": "KUBERNETES_SERVICE_HOST", "value": "kubernetes.default.svc"}, {"name": "KUBERNETES_SERVICE_PORT", "value": "6443"}]}]}}}}
+    kc("patch", "deploy", name, "--type=strategic", "-p", json.dumps(patch))
+    kc("rollout", "status", f"deploy/{name}", "--timeout=300s")
+    check(wait_ready_copies(), "both copies Ready through the slowed API server (with the wait)")
+    ensure_copies_on(*worker_nodes())
+
+    def restart():
+        kc("rollout", "restart", f"deploy/{name}")
+
+    # with the wait (default)
+    r = stream("slowfix", a, 90, event=restart)
+    wait_ready_copies()
+    ready = seconds_to_ready()
+    result(f"slowapi WITH the wait: API server held {delay} s per connection; 20/s for 90 s, both copies replaced: {r}; seconds from start to Ready per copy {ready}")
+    check(r["marked"] == 0, f"with the wait: rows marked {MARK}: {r['marked']} of {r['rows']} (want 0)")
+    check(r["difference"] == 0, f"with the wait: sent {r['sent']}, stored {r['stored']}, difference {r['difference']}, http errors {r['http_errors']} (want 0)")
+    check(bool(ready) and max(ready.values()) >= delay - 1, f"with the wait: a new copy became Ready only after the API server's delay (seconds per copy {ready}, delay {delay})")
+    # control: the same config with the wait removed
+    del ka["wait_for_metadata"]
+    ka.pop("wait_for_metadata_timeout", None)
+    cm2 = json.loads(original)
+    for k in ("resourceVersion", "uid", "creationTimestamp"):
+        cm2["metadata"].pop(k, None)
+    cm2["data"]["relay"] = yaml.safe_dump(cfg)
+    kc("apply", "-f", "-", input=json.dumps(cm2))
+    kc("rollout", "restart", f"deploy/{name}")
+    kc("rollout", "status", f"deploy/{name}", "--timeout=300s")
+    wait_ready_copies()
+    r = stream("slowctl", a, 90, event=restart)
+    wait_ready_copies()
+    ready = seconds_to_ready()
+    result(f"slowapi CONTROL without the wait: the same, 20/s for 90 s: {r}; seconds from start to Ready per copy {ready}")
+    check(r["marked"] > 0, f"control: without the wait the rows are marked {MARK} ({r['marked']} of {r['rows']}); a control with none would prove nothing")
+    check(r["difference"] == 0, f"control: sent {r['sent']}, stored {r['stored']}, difference {r['difference']} (reported)")
+    # put everything back
+    cm3 = json.loads(original)
+    for k in ("resourceVersion", "uid", "creationTimestamp"):
+        cm3["metadata"].pop(k, None)
+    kc("apply", "-f", "-", input=json.dumps(cm3))
+    kc("patch", "deploy", name, "--type=strategic", "-p", json.dumps({"spec": {"template": {"spec": {"hostAliases": None,
+       "containers": [{"name": "collector", "env": [{"name": "KUBERNETES_SERVICE_HOST", "$patch": "delete"}, {"name": "KUBERNETES_SERVICE_PORT", "$patch": "delete"}]}]}}}}))
+    kc("rollout", "status", f"deploy/{name}", "--timeout=300s")
+    kc("delete", "pod", "apislow", "--wait=false", check=False)
+    ensure_copies_on(*worker_nodes())
+
+
 def make_tables(root):
     try:
         sys.path.insert(0, str(root / "tests"))
@@ -1074,7 +1230,7 @@ def main():
             time.sleep(20)
             for ph in PHASES:
                 print(f"--- phase {ph}", flush=True)
-                {"identity": phase_identity, "controls": phase_controls, "churn": phase_churn, "kill": phase_kill, "churn-old": phase_churn_old, "kill-old": phase_kill_old, "grpc": phase_grpc, "grpc-conn": phase_grpc_conn, "grpc-gw": phase_grpc_gw, "kill9": phase_kill9}[ph](a, b)
+                {"identity": phase_identity, "controls": phase_controls, "churn": phase_churn, "kill": phase_kill, "churn-old": phase_churn_old, "kill-old": phase_kill_old, "grpc": phase_grpc, "grpc-conn": phase_grpc_conn, "grpc-gw": phase_grpc_gw, "kill9": phase_kill9, "churn10": phase_churn10, "slowapi": phase_slowapi}[ph](a, b)
     finally:
         if "--keep" not in sys.argv:
             sh("kind", "delete", "cluster", "--name", CLUSTER, "--kubeconfig", KC, check=False)

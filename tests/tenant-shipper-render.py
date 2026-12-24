@@ -225,101 +225,13 @@ def without_pushed_identity(text, undo=True):
 # (the render is compared as sorted YAML, so a template's empty `annotations: {}` becomes `annotations:` plus the one line)
 FP_ADD = []  # 0.1.57's checksum/clickhouse-credentials annotation is in the base now
 FP_DEL = []
-# 0.1.65 (this revision, three topics in one render change; against a base that already has 0.1.64): the lines the render ADDS, and nothing is removed.
-#   - the node agent's and the audit collector's log `transform`: the block that deletes the keys the audit library writes for changes to role
-#     bindings and roles from every record that is not an audit record (12 keys, one statement);
-#   - transform/gateway-audit: the `source_ips` marker for a gateway audit record whose forwarded chain was left out (source_xff_omitted);
-#   - refused requests (templates/_refused-requests.tpl): telemetry level detailed with its views, the processors filter/self-refused-names, -status,
-#     -counts and transform/self-refused-count, -name (the pipeline's own name line is in service.pipelines and is the same text as the others').
-# One copy per collector config in the render: the node agent or the child's Deployment, and the audit collector when it is on (twice).
-# The 0.1.64 entries (create_schema, sending_queue, event-name, a2a) are gone: the base has them.
-RR_ADD = [
-    '      filter/self-refused-counts:',
-    '        error_mode: ignore',
-    '        metrics:',
-    '          metric:',
-    '          - not IsMatch(name, "_count$")',
-    '      filter/self-refused-names:',
-    '        error_mode: ignore',
-    '        metrics:',
-    '          metric:',
-    '          - not (name == "http.server.request.duration" or name == "rpc.server.call.duration")',
-    '      filter/self-refused-status:',
-    '        error_mode: ignore',
-    '        metrics:',
-    '          datapoint:',
-    '          - not ((metric.name == "http.server.request.duration" and (attributes["http.response.status_code"]',
-    '            == 400 or attributes["http.response.status_code"] == 413)) or (metric.name',
-    '            == "rpc.server.call.duration" and (attributes["rpc.response.status_code"]',
-    '            == "RESOURCE_EXHAUSTED" or attributes["rpc.response.status_code"] == "INVALID_ARGUMENT")))',
-    '        - conditions:',
-    '          - attributes["event.name"] != "audit"',
-    '          context: log',
-    '          statements:',
-    '          - delete_matching_keys(attributes, "^krateo\\\\.audit\\\\.(access\\\\.(recipients|recipients_before|role_name)|account\\\\.groups(_before)?|invitation\\\\.groups|origin_ref\\\\.(namespace|name)|affected_user\\\\.(name|uid)|acted_by\\\\.name|membership\\\\.group)$")',
-    '          - set(cache["gaps"], Concat([cache["gaps"], ",source_ips"], "")) where attributes["source_xff_omitted"]',
-    '            != nil and String(attributes["source_xff_omitted"]) == "true"',
-    '      transform/self-refused-count:',
-    '        error_mode: ignore',
-    '        metric_statements:',
-    '        - context: metric',
-    '          statements:',
-    '          - extract_count_metric(true)',
-    '      transform/self-refused-name:',
-    '        error_mode: ignore',
-    '        metric_statements:',
-    '        - context: datapoint',
-    '          statements:',
-    '          - set(attributes["transport"], "http") where IsMatch(metric.name, "^http\\\\.")',
-    '          - set(attributes["transport"], "grpc") where IsMatch(metric.name, "^rpc\\\\.")',
-    '          - keep_keys(attributes, ["transport", "http.route", "http.response.status_code",',
-    '            "rpc.response.status_code"])',
-    '        - context: metric',
-    '          statements:',
-    '          - set(description, "Requests a receiver of this collector refused as unreadable',
-    '            or over the size limit (HTTP 400, 413; gRPC RESOURCE_EXHAUSTED, INVALID_ARGUMENT),',
-    '            cumulative since the collector started. Nothing of such a request was',
-    '            stored; the sender was told.")',
-    '          - set(name, "krateo_collector_requests_refused")',
-    '          level: detailed',
-    '          views:',
-    '          - selector:',
-    '              instrument_name: http.server.request.duration',
-    '              meter_name: go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp',
-    '            stream:',
-    '              attribute_keys:',
-    '                included:',
-    '                - http.route',
-    '                - http.response.status_code',
-    '          - selector:',
-    '              instrument_name: http.server.request.body.size',
-    '              meter_name: go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp',
-    '            stream:',
-    '              aggregation:',
-    '                drop: {}',
-    '          - selector:',
-    '              instrument_name: http.server.response.body.size',
-    '              meter_name: go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp',
-    '            stream:',
-    '              aggregation:',
-    '                drop: {}',
-    '          - selector:',
-    '              instrument_name: rpc.server.call.duration',
-    '              meter_name: go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc',
-    '            stream:',
-    '              attribute_keys:',
-    '                included:',
-    '                - rpc.response.status_code',
-    '          - selector:',
-    '              instrument_name: otelcol_exporter_send_failed_*',
-    '              meter_name: go.opentelemetry.io/collector/exporter/exporterhelper',
-    '            stream:',
-    '              attribute_keys:',
-    '                excluded:',
-    '                - error.type',
-    '                - error.permanent',
+# 0.1.66 (this revision; against a base that already has 0.1.65): the audit collector's k8sattributes processor gains the two wait keys, and nothing
+# else changes in any render. The node agent's config, the child's and the default render are unchanged. (The 0.1.65 entries are gone: the base has them.)
+WAIT_ADD = [
+    '        wait_for_metadata: true',
+    '        wait_for_metadata_timeout: 30s',
 ]
-INTENDED_ADDED = {"default values": RR_ADD, "auditCollector on": RR_ADD * 2, "child mode": RR_ADD}
+INTENDED_ADDED = {"default values": [], "auditCollector on": WAIT_ADD, "child mode": []}
 INTENDED_REMOVED = {"default values": [], "auditCollector on": [], "child mode": []}
 
 

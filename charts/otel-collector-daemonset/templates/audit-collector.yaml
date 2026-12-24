@@ -47,8 +47,19 @@
   {{- end }}
 {{- end }}
 {{- /* The agents' k8sattributes watches its own node's pods only; a Deployment serves every node. */}}
+{{- /* A copy accepts OTLP only after the pod list is in: the receivers start after the processors (collector service graph, StartAll: receivers last), and with
+       wait_for_metadata the processor's Start does not return until the pod informer's handler has been given the whole first list (client-go: the registration's
+       HasSynced is "all corresponding events have been delivered"). Without it a copy would be Ready before it knows the sender's pod. Time limit
+       auditCollector.waitForPods: when the API server does not answer within it, Start returns an error, the collector process ends and is started again by the
+       kubelet; the other copy goes on receiving meanwhile. The node agents are NOT changed: their logs must not depend on the API server. */}}
+{{- $wait := toString (.Values.auditCollector.waitForPods | default "") }}
 {{- if hasKey $used.processors "k8sattributes" }}
-  {{- $_ := set $used.processors "k8sattributes" (omit (index $used.processors "k8sattributes") "filter") }}
+  {{- $ka := omit (index $used.processors "k8sattributes") "filter" }}
+  {{- if $wait }}
+    {{- $_ := set $ka "wait_for_metadata" true }}
+    {{- $_ := set $ka "wait_for_metadata_timeout" $wait }}
+  {{- end }}
+  {{- $_ := set $used.processors "k8sattributes" $ka }}
 {{- end }}
 {{- $ac := .Values.auditCollector }}
 {{- $disk := (($ac.queue | default dict).disk | default dict) }}
