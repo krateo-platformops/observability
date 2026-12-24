@@ -112,6 +112,9 @@ jobs:
       - name: The audit collector's queue on disk renders as designed, and the default render is unchanged
         if: ${{ !cancelled() }}
         run: python3 tests/audit-disk-queue-render.py .
+      - name: The keys for changes to role bindings and roles are deleted from records that are not audit records, and from nothing else
+        if: ${{ !cancelled() }}
+        run: python3 tests/audit-rights-keys-render.py .
       - name: The child config passes the pinned image's validate
         if: ${{ !cancelled() }}
         run: python3 tests/collector-child-validate-docker.py .

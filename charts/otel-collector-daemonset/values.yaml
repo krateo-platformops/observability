@@ -720,6 +720,15 @@ opentelemetry-collector:
             statements:
               - 'delete_matching_keys(attributes, "^gen_ai\\.(prompt|completion|input\\.messages|output\\.messages|system_instructions|tool_calls|tool\\.definitions|tool\\.call\\.(arguments|result)|retrieval\\.(query\\.text|documents))($|\\.)")'
               - 'delete_matching_keys(attributes, "^(mcp\\.request\\.argument\\.|traceloop\\.entity\\.(input|output)($|\\.)|llm\\.(prompts|completions)($|\\.))")'
+          # 0.1.66: the keys the audit library writes for changes to role bindings and roles name people and groups. They belong to the audit
+          # table only: every record that is not an audit record loses them here, so they reach no other stream (logs, traces, metrics). An
+          # EXPLICIT LIST, not the whole krateo.audit.* family: the audit check's own lines (event.name krateo.audit.integrity) carry other
+          # krateo.audit.* keys in the plain log and the alerts of krateo-audit-worm read them there (tests/audit-rights-keys-render.py holds both).
+          - context: log
+            conditions:
+              - 'attributes["event.name"] != "audit"'
+            statements:
+              - 'delete_matching_keys(attributes, "^krateo\\.audit\\.(access\\.(recipients|recipients_before|role_name)|account\\.groups(_before)?|invitation\\.groups|origin_ref\\.(namespace|name)|affected_user\\.(name|uid)|acted_by\\.name|membership\\.group)$")'
           - context: log
             statements:
               - 'replace_pattern(body, "\\x1b\\[[0-9;]*[mGKHFABCDsu]", "")'
