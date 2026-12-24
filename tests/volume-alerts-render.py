@@ -58,10 +58,12 @@ def main():
         check(s.get("severity") == sev and s.get("threshold") == thr and s.get("thresholdType") == "above" and s.get("interval") == "15m",
               f"{name}: {sev}, above {thr}, 15m")
         check(s.get("metricRef", {}).get("name") == "volume-used-percent" and s.get("aggregation") == "min",
-              f"{name}: reads volume-used-percent with aggregation min (a short peak does not fire it)")
+              f"{name}: reads volume-used-percent with aggregation min (read as the last reading of each window)")
         check(s.get("groupBy") == groups, f"{name}: grouped by namespace and claim, {s.get('groupBy')}")
         check(s.get("consecutiveWindows") == cw, f"{name}: consecutiveWindows {s.get('consecutiveWindows')!r}, want {cw!r}")
         text = s.get("description", "") + " " + s.get("runbook", "")
+        check("last reading" in s.get("description", "") and not re.search(r"\b(lowest|highest|whole window)\b", text),
+              f"{name}: the text says the last reading of a window, never the lowest or highest")
         check(not re.search(r"\bpod name|\bnode name|k8s\.pod|k8s\.node|hostname", text), f"{name}: the text names no pod or node")
         rb = s.get("runbook", "")
         for needle in ("CloudNativePG", "ClickHouse", "MongoDB", "allowVolumeExpansion"):

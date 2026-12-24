@@ -609,9 +609,10 @@ defaultAlerts:
     # A VOLUME THAT FILLS UP (0.1.115). Per claim: the percent not available to the workload (metric volume-used-percent;
     # otel-collector-daemonset >= 0.1.60 makes it on the node), one series per namespace and claim (groupBy), so the
     # alert names the claim. Every claim the kubelet reports is covered, not only ClickHouse's (sre-clickhouse-disk-headroom
-    # stays: it reads ClickHouse's own free bytes and needs no kubelet). The aggregation is min over the 15-minute window:
-    # a short peak (a compaction, a restore that is copying) does not fire it, only a window whose LOWEST reading is over
-    # the threshold does. The thresholds are these two entries' `threshold`: change them through defaultAlerts.disabled and
+    # stays: it reads ClickHouse's own free bytes and needs no kubelet). The aggregation is min over the 15-minute window,
+    # and a gauge is read as each series' LAST reading in the window (HyperDX), so what is compared is the last reading of each
+    # claim at the end of each window (0.1.122: the text said the lowest reading, which HyperDX never looks at). A peak that is over
+    # before the window ends (a compaction, a restore that is copying) does not fire it; a reading that is high when a window ends does. The thresholds are these two entries' `threshold`: change them through defaultAlerts.disabled and
     # extraAlerts (docs/alerts.md, "Customising the alert set"). A window with no points does not fire (an `above` rule).
     # A tenant's claims are on the main platform under the host's names, so these alerts see them too; the alert text names
     # only the namespace and the claim.
@@ -630,7 +631,7 @@ defaultAlerts:
       threshold: 80
       thresholdType: above
       interval: 15m
-      description: "A volume claim has been at least 80 percent full for the last 30 minutes (the lowest reading of each of two 15-minute windows; the figure is the share not available to the workload, so a little above df). The group names the namespace and the claim. Grow it before it fills."
+      description: "A volume claim has been at least 80 percent full for the last 30 minutes (the last reading of each of two 15-minute windows; the figure is the share not available to the workload, so a little above df). The group names the namespace and the claim. Grow it before it fills."
       runbook: "1. The group names the namespace (k8s.namespace.name) and the claim (k8s.persistentvolumeclaim.name). See what uses it: kubectl describe pvc CLAIM -n NAMESPACE (Used By, storage class, capacity). 2. Find out what grows before you grow the claim: a runaway writer fills any size. 3. Grow it. A claim an operator owns is changed in the operator's object, never in the claim (the operator reverts it): CloudNativePG, spec.storage.size of the Cluster; ClickHouse (Altinity), the storage request of the volume claim template in the ClickHouseInstallation (on this platform through the Installer CR, componentValues krateo-observability clickstack.clickhouse.cluster.spec.dataVolumeClaimSpec.resources.requests.storage); MongoDB, the storage request of the MongoDB resource (clickstack.mongodb.spec). Any other claim: raise spec.resources.requests.storage of the claim. 4. Expansion is one-way and needs a storage class with allowVolumeExpansion true (kubectl get storageclass); the file system may resize only when the pod restarts (FileSystemResizePending). 5. If the storage class does not allow expansion: create a larger claim, stop the writer, copy the data, point the workload at the new claim; for a database, restore a new instance from its backup instead. Never delete rows from the audit tables (krateo_audit, krateo_audit_seal, krateo_audit_worm) to make room."
     - name: sre-volume-almost-full
       # a volume is about to fill; writes fail soon after.
@@ -646,7 +647,7 @@ defaultAlerts:
       threshold: 90
       thresholdType: above
       interval: 15m
-      description: "A volume claim has been at least 90 percent full for a whole 15-minute window (the lowest reading in it; the figure is the share not available to the workload, so a little above df). The group names the namespace and the claim. Writes fail when it fills."
+      description: "A volume claim has been at least 90 percent full at the end of a 15-minute window (the last reading in it; the figure is the share not available to the workload, so a little above df). The group names the namespace and the claim. Writes fail when it fills."
       runbook: "1. The group names the namespace (k8s.namespace.name) and the claim (k8s.persistentvolumeclaim.name). Act now: kubectl describe pvc CLAIM -n NAMESPACE. 2. Make room or grow the claim: a claim an operator owns is changed in the operator's object, never in the claim (CloudNativePG, spec.storage.size of the Cluster; ClickHouse, the storage request of the ClickHouseInstallation's volume claim template, on this platform componentValues krateo-observability clickstack.clickhouse.cluster.spec.dataVolumeClaimSpec.resources.requests.storage in the Installer CR; MongoDB, the storage request of the MongoDB resource, clickstack.mongodb.spec); any other claim, spec.resources.requests.storage of the claim. 3. Expansion needs a storage class with allowVolumeExpansion true and may wait for a pod restart (FileSystemResizePending); if the class refuses it, create a larger claim, stop the writer, copy the data and switch, or restore a new instance from backup. 4. Find what grows, or the claim fills again. Never delete rows from the audit tables (krateo_audit, krateo_audit_seal, krateo_audit_worm)."
     - name: sre-volume-attach-failure
       # a pod waits on a volume; below High because the same pod shows up as unschedulable or not ready when it matters.
@@ -1489,13 +1490,16 @@ defaultAlerts:
     # window does not exceed; a disk that really is full still reports about 0 and fires. NEEDS alert-provider
     # 0.2.90: an older one fires on the empty window as before. The cost is that ClickHouse not answering its
     # metrics port is no longer this alert's to report (a wrongly empty scrape reads as no evidence).
-    # 0.1.66: aggregation max, was min. A ClickHouse restart reports ONE sample of 0 (a production cluster,
-    # 2026-11-29: 0 at 21:12:30Z and at 08:48:07Z, every other sample 7.3-7.5 GiB), and the min
-    # over the 15m window made that single sample fire the alert on every roll. With max it fires
-    # only when even the highest sample in the window is below 3 GiB: a disk that stays low or
-    # keeps filling still fires, a one-sample restart artefact does not. Zeros are not filtered
-    # (a truly full disk reports ~0). Cost: a sudden fill is seen up to one window (15m) later,
-    # once the last sample above 3 GiB has left the window.
+    # 0.1.122: interval 5m with consecutiveWindows 2, was max over 15m. HyperDX reads a gauge as each series' LAST
+    # reading in an interval (measured on 2.46.0, 24 December: renderChartConfig.ts last_value(Value) per series and
+    # interval), never the highest or lowest of the readings inside it, so the 0.1.66 text ("only when even the highest
+    # sample in the window is below 3 GiB") described a rule HyperDX does not run: one restart zero that was the last
+    # reading of a 15m window fired the alert. Now the alert fires when the last reading of each of two 5-minute windows
+    # in a row is below 3 GiB (about 10 minutes, was up to 15). ClickHouse reports one zero at a restart and a reading a
+    # minute (scrape_interval 60s), so that zero is followed by an ordinary reading within the same window and cannot be
+    # the last reading of two windows. A window with no reading (ClickHouse restarting, or not scraped) is no data: it
+    # does not fire and it restarts the count. Zeros are not filtered: a truly full disk reports ~0 and fires after
+    # two windows. Cost: a disk that fills suddenly is seen up to about 10 minutes later.
     - name: sre-clickhouse-disk-headroom
       # the telemetry database's disk is about to fill, which stops ingestion.
       severity: Critical
@@ -1506,8 +1510,9 @@ defaultAlerts:
       aggregation: max
       threshold: 3221225472
       thresholdType: below
-      interval: 15m
-      description: "The telemetry database's disk has had less than 3 GiB free for the whole last 15 minutes (the highest reading in the window is below 3 GiB); a window with no reading does not fire it, and a sudden fill is seen up to one window late, and one restart's zero reading does not fire it. Audit partitions must never be dropped to free space."
+      consecutiveWindows: 2
+      interval: 5m
+      description: "The telemetry database's disk has had less than 3 GiB free at the end of two 5-minute windows in a row (the last reading of each is below 3 GiB, about 10 minutes); a window with no reading does not fire it and restarts the count, and one restart's zero reading does not fire it. Audit partitions must never be dropped to free space."
       runbook: "1. Confirm the disk is the problem. A Ready ClickHouse pod is not evidence of a healthy disk. The definitive symptom is Code: 243 or 'Not enough space' in the ClickHouse log (kubectl logs -n krateo-system -l clickhouse.altinity.com/chi=krateo-clickstack-clickhouse --tail=200). 2. Find and stop the source first, or the disk fills again within the hour: SELECT ServiceName, count() FROM default.otel_logs WHERE Timestamp > now() - INTERVAL 1 HOUR GROUP BY ServiceName ORDER BY 2 DESC LIMIT 10 (works with the shipped otelcollector credentials). Rule out your own diagnostic Jobs, whose output the collectors scrape back into otel_logs. 3. Make room. Expand the volume through the Installer CR, componentValues krateo-observability clickstack.clickhouse.cluster.spec.dataVolumeClaimSpec.resources.requests.storage, never by editing the PVC (the reconciler reverts it). Expansion is one-way; FileSystemResizePending clears when the pod restarts. Or, with an ops principal, drop the oldest partition of otel_logs or otel_traces. 4. NEVER drop a partition of krateo_audit, krateo_audit_seal or krateo_audit_worm: the audit trail is sealed, and removing rows is indistinguishable from tampering. If the audit tables filled the disk, escalate instead. Full runbook: docs/clickhouse-disk-full.md in krateo-platformops/observability."
     - name: sre-maintenance-window-open-too-long
       # a planned maintenance window that nobody closed holds back the incidents of every alert that does not set Ignore. Reads krateo_maintenance_windows (the sync's table), so it renders only with maintenanceSync and the schema applier.
@@ -1563,8 +1568,8 @@ defaultAlerts:
       threshold: 1
       thresholdType: above
       interval: 15m
-      description: "The session relay reported that the credit-state ConfigMap it had read has vanished (the highest reading in the last 15 minutes is 1). With no credit state a suspension cannot be enforced. A window with no points does not fire it."
-      runbook: "1. Check that the credit-state ConfigMap exists in the relay's namespace (kubectl get configmap -n NAMESPACE), and who deleted it (the apiserver audit log, or the release that owns it). 2. Recreate it from its owner, the component that writes the credit state, not by hand: a hand-written one is overwritten on that owner's next pass. 3. The relay clears the reading on its next export after it reads the ConfigMap again; the alert clears when the whole window is back to 0, up to 15 minutes later. 4. Until then no owner can be suspended."
+      description: "The session relay reported that the credit-state ConfigMap it had read has vanished (the last reading in the last 15-minute window is 1). With no credit state a suspension cannot be enforced. A window with no points does not fire it."
+      runbook: "1. Check that the credit-state ConfigMap exists in the relay's namespace (kubectl get configmap -n NAMESPACE), and who deleted it (the apiserver audit log, or the release that owns it). 2. Recreate it from its owner, the component that writes the credit state, not by hand: a hand-written one is overwritten on that owner's next pass. 3. The relay clears the reading on its next export after it reads the ConfigMap again; the alert clears when the last reading of a window is back to 0, up to 15 minutes later. 4. Until then no owner can be suspended."
     - name: sre-session-relay-creditstate-corrupt
       # an owner whose credit entry is corrupt cannot be suspended or credited correctly, so billing control is lost.
       severity: Critical
@@ -1578,14 +1583,17 @@ defaultAlerts:
       threshold: 1
       thresholdType: above
       interval: 15m
-      description: "The session relay could not parse at least one entry of its credit state (the highest count in the last 15 minutes is 1 or more). An owner whose entry is corrupt cannot be suspended. A window with no points does not fire it."
-      runbook: "1. The metric only counts the entries, and names no owner. Read the credit-state ConfigMap in the relay's namespace and the relay's log for its parse errors, which name the entry's key. Do not paste an entry into a ticket: it names an owner. 2. Correct the entry at its source, the component that writes the credit state, so the next write replaces it; editing the ConfigMap by hand is overwritten. 3. The count falls to 0 on the relay's next read of a valid state; the alert clears when the whole window is back to 0, up to 15 minutes later."
+      description: "The session relay could not parse at least one entry of its credit state (the last reading in the last 15-minute window is 1 or more). An owner whose entry is corrupt cannot be suspended. A window with no points does not fire it."
+      runbook: "1. The metric only counts the entries, and names no owner. Read the credit-state ConfigMap in the relay's namespace and the relay's log for its parse errors, which name the entry's key. Do not paste an entry into a ticket: it names an owner. 2. Correct the entry at its source, the component that writes the credit state, so the next write replaces it; editing the ConfigMap by hand is overwritten. 3. The count falls to 0 on the relay's next read of a valid state; the alert clears when the last reading of a window is back to 0, up to 15 minutes later."
     # relay.creditstate.unhealthy is 1 from process start until the first successful credit-state read (seconds), then
     # 0 or 1 by health, so a max over 15 minutes would fire on every restart and rollout. This one fires only on a
-    # SUSTAINED unhealthy state, per pod: the minimum over 5 minutes, one series per pod (groupBy k8s.pod.name, which
-    # k8sattributes puts on the resource of metrics that pass through the node agent), so one healthy replica cannot
-    # mask an unhealthy one and a startup blip of seconds gives a minimum of 0. missing and corrupt_entries start at 0
-    # and become non-zero only on a real condition, so they keep max over 15 minutes.
+    # SUSTAINED unhealthy state, per pod: the last reading of each of two 5-minute windows in a row (consecutiveWindows 2,
+    # 0.1.122; HyperDX reads a gauge as each series' last reading in an interval, so the earlier text "the minimum over 5
+    # minutes" was not what ran and a startup 1 that was the last reading of one window fired), one series per pod (groupBy
+    # k8s.pod.name, which k8sattributes puts on the resource of metrics that pass through the node agent), so one healthy
+    # replica cannot mask an unhealthy one. The relay reports every 60 s, so a startup 1 of seconds is followed by a 0 in
+    # the same window. missing and corrupt_entries start at 0 and become non-zero only on a real condition, so they keep
+    # one window of 15 minutes.
     - name: sre-session-relay-creditstate-unhealthy
       # a relay pod is refusing new sessions, a user-facing outage in progress.
       severity: Critical
@@ -1600,9 +1608,10 @@ defaultAlerts:
         service.name: "%SESSION_RELAY_SERVICE%"
       threshold: 1
       thresholdType: above
+      consecutiveWindows: 2
       interval: 5m
-      description: "A session relay pod has been refusing new sessions for the last 5 minutes because its credit state is unhealthy (reason creditstate_unhealthy; its lowest reading in the window is 1, so a few seconds at startup do not fire it). Users cannot start sessions on that pod. A window with no points does not fire it."
-      runbook: "1. New sessions are being refused on the pod named in the alert. A few seconds of 1 at startup, before the first credit-state read, is expected and is not alerted. 2. Read why from the other two credit-state alerts first: sre-session-relay-creditstate-missing (the ConfigMap is gone) and sre-session-relay-creditstate-corrupt (entries do not parse) are the usual causes, and a stale credit state (its writer stopped) is the other. 3. Check the credit-state ConfigMap exists and was updated recently, and that its writer is running. 4. The relay accepts sessions again once its credit state is healthy; the alert clears when a window holds a 0, up to 5 minutes later."
+      description: "A session relay pod has been refusing new sessions for about 10 minutes because its credit state is unhealthy (reason creditstate_unhealthy; its last reading of each of two 5-minute windows in a row is 1, so a few seconds at startup do not fire it). Users cannot start sessions on that pod. A window with no points does not fire it."
+      runbook: "1. New sessions are being refused on the pod named in the alert. A few seconds of 1 at startup, before the first credit-state read, is expected and is not alerted. 2. Read why from the other two credit-state alerts first: sre-session-relay-creditstate-missing (the ConfigMap is gone) and sre-session-relay-creditstate-corrupt (entries do not parse) are the usual causes, and a stale credit state (its writer stopped) is the other. 3. Check the credit-state ConfigMap exists and was updated recently, and that its writer is running. 4. The relay accepts sessions again once its credit state is healthy; the alert clears when the last reading of a window is 0, up to 5 minutes later."
     # The relay's silence (0.1.105, defaultAlerts.sessionRelay.enabled). The relay writes one OTel log record per
     # process at start and then every 60 s: resource service.name the relay's, scope krateo.llm.relay, one attribute
     # event.name = relay.heartbeat, an empty body. This counts those rows in otel_logs over 15 minutes, across all
@@ -1662,7 +1671,7 @@ defaultAlerts:
       threshold: 1
       thresholdType: above
       interval: 15m
-      description: "The session relay found at least one permission entry without a tenant uid (the highest count in the last 15 minutes is 1 or more). Such an entry cannot be assigned to a tenant, so an entry that was meant to withdraw a permission does not withdraw it. A window with no points does not fire it."
+      description: "The session relay found at least one permission entry without a tenant uid (the last reading in the last 15-minute window is 1 or more). Such an entry cannot be assigned to a tenant, so an entry that was meant to withdraw a permission does not withdraw it. A window with no points does not fire it."
       runbook: "1. The metric only counts the entries and names no tenant. List the ConfigMaps with the label krateo.io/llm-permissions in the permissions namespace and look for the ones without the key tenantUid: kubectl get configmap -n NAMESPACE -l krateo.io/llm-permissions=true -o name, then read each one's keys. Do not paste an entry into a ticket: it names a tenant. 2. Correct the entry at its source, the component that writes the permission entries; the relay's log line 'permission entries without a tenant uid changed' says how many there are and how many there were. 3. The alert clears about 15 minutes after the count is back to 0."
     # THE SLO ALERTS (0.1.52), the CMP API objectives over the span metrics above, each judged on
     # the last hour. Their specs are the CMP team's SLO generator output, the objects proven on

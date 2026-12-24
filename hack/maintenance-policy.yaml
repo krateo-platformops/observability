@@ -60,7 +60,7 @@ sre-maintenance-window-open-too-long: {policy: Ignore, why: "it is the reminder 
 sre-session-relay-metering-dropped: {policy: Ignore, why: "billing records dropped after the retries are lost billing data, also inside a window"}
 sre-session-relay-creditstate-missing: {policy: Ignore, why: "the credit state vanished, so a suspension cannot be enforced; not caused by a restart"}
 sre-session-relay-creditstate-corrupt: {policy: Ignore, why: "corrupt credit entries are data damage, not downtime"}
-sre-session-relay-creditstate-unhealthy: {policy: Ignore, why: "it needs 5 minutes of refused sessions; the seconds of a restart are already left out by the rule"}
+sre-session-relay-creditstate-unhealthy: {policy: Ignore, why: "it needs about 10 minutes of refused sessions (the last reading of two 5-minute windows); the seconds of a restart are already left out by the rule"}
 sre-session-relay-silent: {policy: Suppress, why: "no heartbeat is what a relay restart gives"}
 sre-session-relay-permissions-unhealthy: {policy: Ignore, why: "rights: who may use an outside provider is unknown; not caused by a restart"}
 sre-session-relay-permissions-corrupt: {policy: Ignore, why: "rights: entries without a tenant are data damage, not downtime"}
