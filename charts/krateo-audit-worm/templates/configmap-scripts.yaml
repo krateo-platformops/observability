@@ -532,7 +532,7 @@ data:
       case "$DEDUP" in ''|*[!0-9]*) DEDUP=0 ;; esac
     fi
     if [ "$DEDUP" = "0" ]; then
-      # Not refused: refusing makes the evidence stop for certain, to avoid a risk that exists only while a second sealer runs. The seal is
+      # Not refused: refusing makes the sealing stop for certain, to avoid a risk that exists only while a second sealer runs. The seal is
       # written as before, the missing guard is said once per run, and the read-back after the insert still reports a doubled number at once.
       echo "seal table {{ .Values.sealTable }} has no non_replicated_deduplication_window and this user may not set it: sealing without the guard against a second sealer at the same time" >&2
       emit krateo-audit-sealer seal_unguarded WARN 13 "audit seal table has no deduplication window: nothing guards against two sealers at once" ""
@@ -677,7 +677,7 @@ data:
     # The first seal run on a new installation creates the log table, the view and the seal table one after the other: a verifier that looks in between sees one of them
     # missing. That is "not initialized yet", and ONLY when nothing could have been deleted: no seal exists, and every one of the tables that do exist was created in the
     # last ten minutes (metadata_modification_time). Every other missing table is `tampered` at once: an old log table without its seal table is what somebody who deleted
-    # the evidence leaves behind. No waiting and no second look (a wait would let the sealer create the table again and hide a deletion).
+    # the seals leaves behind. No waiting and no second look (a wait would let the sealer create the table again and hide a deletion).
     if [ "$HAS_WORM" != "1" ] || [ "$HAS_SEAL" != "1" ]; then
       _young_s=${VERIFY_INIT_SECONDS:-600}
       case "$_young_s" in ''|*[!0-9]*) echo "VERIFY_INIT_SECONDS '$_young_s' is not a number" >&2; exit 2 ;; esac
@@ -706,7 +706,7 @@ data:
     need_num() { case "$2" in ''|*[!0-9]*) echo "$1: the query answered '$2', not a number" >&2; exit 2 ;; esac; }
     RETENTION_DAYS=${VERIFY_EXPIRY_RETENTION_DAYS:-0}
     case "$RETENTION_DAYS" in ''|*[!0-9]*) echo "VERIFY_EXPIRY_RETENTION_DAYS '$RETENTION_DAYS' is not a number" >&2; exit 2 ;; esac
-    # front_check OLDEST: the chain begins at seal OLDEST, not at 1 (or the seal the run was carrying is gone). A missing front is the oldest evidence being DELETED unless an
+    # front_check OLDEST: the chain begins at seal OLDEST, not at 1 (or the seal the run was carrying is gone). A missing front is the oldest seals being DELETED unless an
     # expiry is configured AND every missing window ended longer ago than the retention, by the database's clock AND by the time of the newest signed head when there is one
     # (so a clock set forward does not open the door). Otherwise: front_missing, which is `tampered`. Either way the run goes on from the oldest seal left, from its stored
     # values, so the rest of the chain is still verified. The end of the last missing window is the window_start of the oldest seal left.
@@ -830,7 +830,7 @@ data:
         fi
         if [ "$BATCHES" -gt 0 ]; then
           # The seal this run carries is gone, with every older one: the oldest windows were removed while it ran. That is an expiry only if front_check says so (a configured
-          # retention that covers every missing window); otherwise the oldest evidence was deleted: front_missing. A seal missing from the MIDDLE is not this (the carried seal is
+          # retention that covers every missing window); otherwise the oldest seals were deleted: front_missing. A seal missing from the MIDDLE is not this (the carried seal is
           # still there) and stays a `sequence` problem.
           CARRIED=$(CHQ -q "SELECT count() FROM {{ .Values.sealTable }} WHERE seal_seq = $PREV_SEQ"); need_num CARRIED "$CARRIED"
           if [ "$CARRIED" = "0" ]; then

@@ -56,10 +56,8 @@ spec:
             {{- include "krateo-audit-worm.labels" $ | nindent 12 }}
         spec:
           restartPolicy: Never
-          {{- if $cp }}
           serviceAccountName: {{ $name }}-verify
           automountServiceAccountToken: false
-          {{- end }}
           {{- with $.Values.podSecurityContext }}
           securityContext:
             {{- toYaml . | nindent 12 }}

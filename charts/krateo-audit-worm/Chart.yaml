@@ -1,7 +1,8 @@
 apiVersion: v2
 name: krateo-audit-worm
 description: >-
-  Tamper-evidence (WORM) for the Krateo audit trail. Hash-chains the audit rows
+  Seals the Krateo audit records: stored records are sealed, so later changes
+  would be noticed. Hash-chains the audit rows
   the OTel collector writes to ClickHouse (krateo_audit) into an append-only seal
   chain, signs the newest seal with a key held outside the database and the cluster,
   and continuously verifies both so any retroactive edit or delete is detected.
@@ -93,11 +94,12 @@ type: application
 # already found wins (tampered); verifier-full-pass-stale keeps counting from the last complete pass; a new Alert, verifier-out-of-time (High), reads the budget stop (chain-not-ok does not). A run that has written its verdict line writes nothing after it. New values: clickhouse.connectTimeoutSeconds (30), seal.queryTimeoutSeconds (120), verify.queryTimeoutSeconds (120);
 # the render refuses a limit that leaves a verify run less than 30 s of budget (and a seal limit whose double reaches the seal Job's deadline). The seal Job mounts /work (a small memory volume) like the verify Jobs, and set_status can no longer change an exit code.
 # Roll note: the logins must be allowed to set max_execution_time (readonly 2 as in the platform's profiles; readonly 1 would also refuse the log_comment the verifier already sets).
-version: 0.2.3
+# 0.2.4: both ServiceAccounts (seal, verify) are always rendered and always named by their CronJobs, and the export's whenever the export is on, with the token mounted only for the signature. The comment above export.lock.retentionDays says how it relates to krateo-observability's auditDays (732 days from the row's own time; the copy's lock 730 days after the end of the covered day: the row outlives the lock by about two days). Wording. The texts of the chart say what the seal does (stored records are sealed, so later changes would be noticed). The auditors' script says "the record of this check" where it said "the evidence" (the line of the day verifier changes; its tests with it). The export copy is called write-once only while the bucket lock is on (export.lock.enabled, default false). Requests the store refuses for a short time are repeated by time (values export.s3.retry.seconds 60, pauseSeconds 3, attempts 3 (no mode value); AccessDenied and other 4xx end at once), the render refuses a Job deadline that is not above the longest single call, the Jobs have terminationGracePeriodSeconds 60, and a TERM at the Job's time limit writes the last line with reason `deadline`.
+version: 0.2.4
 keywords:
   - audit
   - worm
-  - tamper-evidence
+  - sealed-audit
   - clickhouse
   - observability
 annotations:

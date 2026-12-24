@@ -41,7 +41,9 @@ finish() {
     ENDED=1
     mktask 'op=end\n'
     _i=0
-    while [ ! -f "$W/ship.exited" ] && [ "$_i" -lt 3000 ]; do sleep 0.2; _i=$((_i + 1)); done
+    _max=3000
+    [ "${INTERRUPTED:-0}" != 1 ] || _max=50
+    while [ ! -f "$W/ship.exited" ] && [ "$_i" -lt "$_max" ]; do sleep 0.2; _i=$((_i + 1)); done
   fi
   _unl=$(CHQ -q "SELECT count() FROM (SELECT day, argMax(lock_state, recorded_at) AS s FROM $EXPORT_TABLE GROUP BY day) WHERE s != 'locked'" 2>/dev/null) || _unl=""
   case "$_unl" in '' | *[!0-9]*) _unl=unknown ;; esac
@@ -73,7 +75,18 @@ finish() {
 die() { FAIL_REASON=$1; FAIL_TEXT=${2:-}; finish; }
 # a failed ClickHouse call: the reason is the server's refusal, never silence
 chdie() { die "$1" "$(head -c 300 "$W/ch.err" 2>/dev/null)"; }
-trap 'if [ "$ENDED" = 0 ] && [ -z "$FAIL_REASON" ]; then FAIL_REASON=exporter_interrupted; finish; fi' INT TERM
+# A TERM is the kubelet's: the Job's time limit (activeDeadlineSeconds), a deletion or an eviction. It gives 30 s before it kills, so the line is written at once
+# (finish waits only about 10 s for the shipper, which may be stuck in a call to the store). With the Job's own limit as the cause (the script has run to within 90 s of JOB_DEADLINE_SECONDS) the reason is `deadline`.
+T_START=$(date -u +%s) # not $SECONDS: this script is POSIX sh
+# shellcheck disable=SC2317,SC2329 # called by the trap below, which shellcheck does not follow
+on_term() {
+  [ "$ENDED" = 0 ] && [ -z "$FAIL_REASON" ] || return 0
+  INTERRUPTED=1
+  if [ "${JOB_DEADLINE_SECONDS:-0}" -gt 0 ] && [ $(($(date -u +%s) - T_START)) -ge $((JOB_DEADLINE_SECONDS - 90)) ]; then FAIL_REASON=deadline; else FAIL_REASON=exporter_interrupted; fi
+  FAIL_TEXT="stopped by SIGTERM after $(($(date -u +%s) - T_START)) s; tasks given to the shipper: $TASKN, days exported: $DAYS_EXPORTED, last day: ${LAST_DAY:-none}"
+  finish
+}
+trap on_term INT TERM
 
 # ---------------------------------------------------------------- the queue
 # mktask FORMAT ARGS...: writes a task to the queue. (Not a pipe into a function: a pipeline's last command runs in a subshell and the

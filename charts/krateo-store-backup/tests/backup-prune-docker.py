@@ -128,9 +128,16 @@ try:
     shims.mkdir()
     shims.chmod(0o755)
     (shims / "aws").write_text('''#!/bin/sh
-if [ "$1" = "--endpoint-url" ]; then ep=$2; shift 2; fi
+ep=""; opts=""
+while :; do
+  case "$1" in
+    --endpoint-url) ep=$2; shift 2 ;;
+    --cli-read-timeout|--cli-connect-timeout) opts="$opts $1 $2"; shift 2 ;;
+    *) break ;;
+  esac
+done
 if [ "$1" = s3 ] && [ "$2" = rm ] && [ ! -e /work/rm255 ]; then touch /work/rm255; echo "simulated client-side error" >&2; exit 255; fi
-exec /usr/local/bin/aws --endpoint-url "$ep" "$@"
+exec /usr/local/bin/aws --endpoint-url "$ep" $opts "$@"
 ''')
     (shims / "aws").chmod(0o755)
     rc, l7, err = run(docs, shims=shims)

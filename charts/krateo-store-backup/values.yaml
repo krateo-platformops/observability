@@ -15,6 +15,15 @@ s3:
   region: ""
   # true: <endpoint>/<bucket>/<key> (MinIO, most self-hosted stores); false: <bucket>.<host>/<key> (virtual-hosted).
   pathStyle: true
+  # Short refusals by the store are retried (the plan stage's reads, the write of metadata.json, the prune): AWS_MAX_ATTEMPTS for every CLI call, and a
+  # read and a connect timeout per attempt (the calls are all small: a list, a head, one small file, a delete).
+  # The data upload of a backup is not the CLI: it is ClickHouse's own S3 client, which reads none of these (see the README, "Store retries").
+  # A call of the CLI (the plan's reads, the metadata.json write, the prune) that fails with an error that may pass (HTTP 500, 502, 503 or 504, SlowDown,
+  # ServiceUnavailable, InternalError, a timeout, a refused or reset connection) is repeated every pauseSeconds until `seconds` have passed since the call
+  # began, then it fails with the store's own error. AccessDenied, NoSuchKey and any other 4xx end the call at once. `maxAttempts` is the CLI's
+  # own retries inside one attempt of that loop. The longest one call can take is seconds + pauseSeconds + maxAttempts x (readTimeoutSeconds +
+  # connectTimeoutSeconds) + 10 s for the CLI's waits between attempts (measured at most 2.08 s).
+  retry: {seconds: 60, pauseSeconds: 3, maxAttempts: 3, readTimeoutSeconds: 30, connectTimeoutSeconds: 10}
 
 # The object-store key pair. Never inline: by reference to an existing Secret, or from an ExternalSecret this chart
 # renders. A set's own `credentials` block, if it has one, replaces this one for that set.
