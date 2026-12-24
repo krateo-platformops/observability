@@ -13,9 +13,13 @@
 {{- /* NOTE: where the condition is a subquery over the whole table, once it is true EVERY row of the window counts, so the number in an incident is the number of log lines, not of errors. A fire is value >= 1. */ -}}
 {{- $status := "JSONExtractString(Body, 'attributes', 'krateo.audit.status')" }}
 {{- $lookSeconds := 86400 }}
-{{- $verifier := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-verifier'" (include "krateo-audit-worm.name" .) }}
+{{- /* A verifier line is one with a status: the export's verify Job writes under the same service name but has no krateo.audit.status, and its line must never be the "newest" one an argMax picks. */ -}}
+{{- $verifier := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-verifier' AND %s != ''" (include "krateo-audit-worm.name" .) $status }}
 {{- $sealer := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-sealer'" (include "krateo-audit-worm.name" .) }}
 {{- $vNow := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND)" $status $verifier $lookSeconds }}
+{{- /* A line without a mode is 0.2.1's hourly run, which checked the whole chain: it counts as BOTH until a newer line of each mode exists. The fast and the full run keep a state each: a clean hourly line must not clear what the daily full pass found, so a state Alert reads the newest line of each mode. */ -}}
+{{- $vFast := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') IN ('fast', '') AND Timestamp >= now() - INTERVAL %d SECOND)" $status $verifier $lookSeconds }}
+{{- $vFull := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') IN ('full', '') AND Timestamp >= now() - INTERVAL %d SECOND)" $status $verifier (int (mul .Values.verify.full.maxAgeHours 3600)) }}
 {{- $sNow := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND)" $status $sealer $lookSeconds }}
 ---
 apiVersion: observability.krateo.io/v1alpha1
@@ -29,7 +33,8 @@ spec:
   displayName: "Audit chain failed verification"
   # the audit chain failed its integrity check, so the log may have been tampered with.
   severity: Critical
-  where: {{ printf "%s IN ('tampered', 'unprotected', 'unsealed', 'stale')" $vNow | quote }}
+  # The newest line of the fast run or the newest line of the full run: either one in a bad status holds the Alert until a newer line of the SAME mode says otherwise.
+  where: {{ printf "%s IN ('tampered', 'unprotected', 'unsealed', 'stale', 'unknown') OR %s IN ('tampered', 'unprotected', 'unsealed', 'stale', 'unknown')" $vFast $vFull | quote }}
   threshold: 1
   thresholdType: above
   interval: 15m
@@ -46,8 +51,9 @@ spec:
   displayName: "Audit chain not verified this hour"
   # the chain has gone an hour unverified, which is not the same as shown broken.
   severity: High
-  # Fires when no verifier line has come for verify.silentAfterSeconds (a gate, so it does not wait for an hour to end), and clears at the first line after that.
-  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND) > 0" $verifier (int .Values.verify.silentAfterSeconds) | quote }}
+  # Fires when no FAST verifier line has come for verify.silentAfterSeconds (a gate, so it does not wait for an hour to end), and clears at the first line after that.
+  # Only the fast run's lines count: the hourly run is the one whose silence matters within the hour (a daily full line must not hide it); the full run has its own Alert.
+  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') IN ('fast', '') AND Timestamp >= now() - INTERVAL %d SECOND) > 0" $verifier (int .Values.verify.silentAfterSeconds) | quote }}
   threshold: 1
   thresholdType: below
   interval: 15m
@@ -140,4 +146,82 @@ spec:
   thresholdType: above
   interval: 15m
   description: "The audit seal or verify Job could not reach the audit database (ClickHouse), so nothing was sealed or verified. This is an outage, not a sign of tampering; the next run that can connect catches up."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-verifier-full-pass-stale
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit chain: no clean full pass for {{ .Values.verify.full.maxAgeHours }} hours"
+  # The hourly verifier checks the newest seals and the signed head; the daily FULL pass is what finds a changed old row. With no clean full pass for this long an "ok"
+  # on the hourly line means less than it says. An absence Alert: it needs a line of the full run (mode full) whose chain was clean (a status that exits 0).
+  severity: High
+  # A gate, not a long interval: HyperDX looks once per interval, so a 48 h interval would report a missing pass up to 48 h late. It counts clean full lines inside the age
+  # (the table's order key narrows it to this chart's lines first) and fires when there are none.
+  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') IN ('full', '') AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') IN ('ok', 'anchor_pending', 'signer_unavailable') AND Timestamp >= now() - INTERVAL %d SECOND) > 0" $verifier (int (mul .Values.verify.full.maxAgeHours 3600)) | quote }}
+  threshold: 1
+  thresholdType: below
+  interval: 15m
+  description: "The full verification of the audit log (which recomputes every seal and every row) has not completed with a clean chain recently: a row changed long ago would not be found by the hourly check."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-chain-unreadable
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit chain could not be read"
+  # The verifier ended without a verdict although the database answers: a table could not be read (a damaged part, a failed query). Not tamper evidence and not an outage:
+  # the line names the table and the ClickHouse error code and carries no data. The runbook is in the README ("When the chain cannot be read"). Per mode, like chain-not-ok.
+  severity: High
+  where: {{ printf "%s = 'unreadable' OR %s = 'unreadable'" $vFast $vFull | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 15m
+  description: "The audit verifier could not read the audit tables, so it reached no verdict. Look at the table and ClickHouse error code on its line, then follow the README's runbook (CHECK TABLE, restore from backup, delete nothing)."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-sealer-error
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit sealer found its own seal missing or doubled"
+  # The sealer's own check after an insert failed: the seal it wrote is not in the table, or is there more than once (seal_not_written, seal_not_unique). The newest sealer line decides, so
+  # the next clean run puts it back. seal_unguarded is a state of the seal table, not an event, and has no Alert; seal_race is a warning the other sealer resolved.
+  severity: High
+  where: {{ printf "%s IN ('seal_not_written', 'seal_not_unique')" $sNow | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 15m
+  description: "The audit sealer's own check after an insert failed: the seal is missing from the table or present more than once. Look at the sealer's log lines; the verifier decides whether the chain still holds."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-chain-shorter
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "The audit chain is shorter than before"
+  # The newest verifier line reports a chain head (krateo.audit.head_seal_seq) lower than the highest one of the last seven days. Dropping the log, its mirroring view and the seal table
+  # together leaves new, EMPTY tables: that looks like a new installation to both jobs and the verifier says ok, so the length is the only trace. A line without the number counts as 0
+  # (the "not initialized yet" line too); a number that is not a number counts as 0 and never raises an error. A real new installation has no higher number before it, so it stays quiet.
+  # A restore to an earlier point fires it, rightly: acknowledge it (README, "When the chain is shorter than before"); it clears by itself after seven days. Only lines where the verifier
+  # reached a verdict count (they carry krateo.audit.checked_seals: the normal line, "not initialized yet" and "initializing"): store_unreachable and unreadable have no head and are not a shorter
+  # chain, and a future status without a verdict is left out by itself.
+  severity: Critical
+  where: {{ printf "(SELECT argMax(toUInt64OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.head_seal_seq')), Timestamp) FROM otel_logs WHERE %s AND JSONHas(Body, 'attributes', 'krateo.audit.checked_seals') AND Timestamp >= now() - INTERVAL 604800 SECOND) < (SELECT max(toUInt64OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.head_seal_seq'))) FROM otel_logs WHERE %s AND JSONHas(Body, 'attributes', 'krateo.audit.checked_seals') AND Timestamp >= now() - INTERVAL 604800 SECOND)" $verifier $verifier | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 15m
+  description: "The audit chain is shorter than it was in the last seven days: the seal table, the audit copy or the log may have been dropped or restored from an earlier state."
 {{- end }}

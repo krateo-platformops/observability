@@ -67,10 +67,26 @@ type: application
 # 0.2.1: two sealers at once could write two seals with one number, and the chain could never recompute again (found when a seal Job made by hand ran beside the CronJob's own run). The seal table now
 # carries non_replicated_deduplication_window and every seal is inserted with the token seal-<number>-<previous seal's hash>, so the server drops the second insert; the sealer reads the number back and a
 # seal that is another's is a seal_race (WARN, nothing written, signed or anchored by that run). A seal table made by 0.2.0 gets the setting from the first run, which needs the right ALTER MODIFY SETTING
-# on the seal table (krateo-observability 0.1.116: audit_sealer); without it the run seals as before and says seal_unguarded (WARN) once, so this release can roll before the grant. A number that is
+# on the seal table (krateo-observability 0.1.117 or later: audit_sealer); without it the run seals as before and says seal_unguarded (WARN) once, so this release can roll before the grant. A number that is
 # twice in the table after the insert is seal_not_unique (ERROR, exit 1), one that is not there is seal_not_written (ERROR, exit 1). README: "Two sealers at once" (what to do about a chain that broke this way).
 # New value: timeZone (default Etc/UTC), set as spec.timeZone on all four CronJobs, so the control plane's clock never decides when a schedule is.
-version: 0.2.1
+# 0.2.2: the verifier in two speeds (fast hourly, full daily in batches; see the README), and three ways the verifier and the sealer can now say what is wrong instead of going quiet.
+# A verifier that ends without a verdict although the database answers (a damaged part, a failed or empty query) writes the status `unreadable` (High, Alert chain-unreadable): the table, ClickHouse's
+# error code and its name, no data. A chain that does not begin with seal 1 is tampered (front_missing) unless verify.expiry covers it. chain-not-ok reads the newest line of EACH mode, so a clean
+# hourly line cannot clear what the daily full pass found; the full-pass Alert is a 15-minute gate over verify.full.maxAgeHours, not a 48-hour interval. A new Alert, sealer-error, on the sealer's
+# own failed checks (seal_not_written, seal_not_unique). New values: verify.fastWindowHours, batchSeals, batchSleepSeconds, expiry.retentionDays, full.{schedule,activeDeadlineSeconds,maxAgeHours};
+# a third CronJob (verify-full). Roll note: the first full pass runs at 04:37 UTC; until a full line with a clean chain exists the full-pass Alert holds (the alert provider's absence warm-up applies).
+# A full pass reads the newest seal and the database's clock together at its start and asks every "how old" question against that instant, so a pass of hours cannot call rows unsealed (or the signed head stale)
+# because seals were written while it ran. After the upgrade from 0.2.1, whose hourly line has no `krateo.audit.verify.mode`, such a line counts as BOTH modes in every Alert until a newer line of each mode exists
+# (a 0.2.1 `tampered` stays red; a 0.2.1 `ok` keeps the absence Alerts quiet); a line with no status (the export's verify Job writes under the verifier's service name) is never a verifier line.
+# A new installation said `tampered` (seal_table:missing, checked_seals 0) at its first hourly check: the seal Job and the verify Job both started at minute 0, and the first seal run creates the log table,
+# the view and the seal table one after the other, so the verifier looked in between. Two parts: verify.schedule is now minute 7 and verify.full.schedule 04:37 (the sealer runs at 0, 15, 30 and 45), and a
+# missing table is "not initialized yet" (status ok, `krateo.audit.verify.initializing` 1) ONLY when no seal exists and every table that is there was created in the last ten minutes
+# (system.tables.metadata_modification_time, `VERIFY_INIT_SECONDS`). Any other missing table is `tampered` at once, with no wait and no second look: an old log table without its seal table is what a deletion leaves behind.
+# With all three tables gone after seals existed they come back new and EMPTY, which looks like a new installation: the verifier says ok ("not initialized yet") and the sealer reports no chain reset
+# (that needs rows in the log table and no seal). The one trace is the new Alert chain-shorter (Critical): the newest verifier line's krateo.audit.head_seal_seq (absent = 0) is lower than the highest one of the last
+# seven days. A new installation never fires it; a restore to an earlier point does, rightly, and it clears by itself after seven days (README, "When the chain is shorter than before").
+version: 0.2.2
 keywords:
   - audit
   - worm

@@ -6,7 +6,7 @@
 {{- $ts := .Values.tenantShipper }}
 {{- $ns := include "otel-collector-daemonset.namespace" . }}
 {{- $name := include "otel-collector-daemonset.tenantShipperName" . }}
-{{- $relay := include "otel-collector-daemonset.tenantShipperConfig" . }}
+{{- $relay := include "otel-collector-daemonset.sizeGuarded" (dict "what" "the tenant shipper's ConfigMap" "text" (include "otel-collector-daemonset.tenantShipperConfig" .)) }}
 {{- $agent := index .Values "opentelemetry-collector" }}
 {{- $image := $agent.image | default dict }}
 {{- $resources := $ts.resources | default dict }}

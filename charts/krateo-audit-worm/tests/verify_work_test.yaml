@@ -1,0 +1,29 @@
+suite: the verify Jobs keep the error text of a failed query, so that `unreadable` names the table
+templates:
+  - templates/cronjob-verify.yaml
+tests:
+  - it: both verify Jobs mount a small writable /work in memory, with the default values
+    asserts:
+      - hasDocuments: {count: 2}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].volumeMounts
+          content: {name: work, mountPath: /work}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.volumes
+          content: {name: work, emptyDir: {medium: Memory, sizeLimit: 4Mi}}
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+  - it: with checkpoints on there is still exactly one volume of that name
+    set:
+      checkpoint.enabled: true
+      checkpoint.signer.transit.address: https://key-service.example:8200
+      checkpoint.signer.transit.keyName: audit-checkpoint
+      checkpoint.signer.transit.auth.sealRole: seal
+      checkpoint.signer.transit.auth.verifyRole: verify
+      checkpoint.signer.transit.auth.audience: audit-worm
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].volumeMounts
+          content: {name: work, mountPath: /work}
+          count: 1

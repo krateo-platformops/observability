@@ -18,13 +18,13 @@ runs:
       # Its default node image is already digest-pinned in the binary
       # (kindest/node:v1.35.0@sha256:452d707d...), so `kind create cluster` with no --image is pinned too.
       # /usr/local/bin is on PATH; a kind the runner image already has there is overwritten.
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
         ver=v0.31.0
         sha=eb244cbafcc157dff60cf68693c14c9a75c4e6e6fedaf9cd71c58117cb93e3fa
         f="${RUNNER_TEMP}/kind-linux-amd64"
-        curl -fsSL --retry 3 --retry-all-errors -o "${f}" \
-          "https://github.com/kubernetes-sigs/kind/releases/download/${ver}/kind-linux-amd64"
-        echo "${sha}  ${f}" | sha256sum -c -
+        bash "${GITHUB_ACTION_PATH}/fetch-release-asset.sh" kubernetes-sigs/kind "${ver}" kind-linux-amd64 "${sha}" "${f}"
         sudo install -m 0755 "${f}" /usr/local/bin/kind
         kind version | grep -E "^kind ${ver} "

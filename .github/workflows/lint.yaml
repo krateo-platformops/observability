@@ -78,6 +78,11 @@ jobs:
           python3 hack/check-pinned-installs.py --self-test
           python3 hack/check-pinned-installs.py
 
+      # The download step behind both installs, with a stand-in for curl.
+      - name: Release-asset download has a second way and an end
+        if: ${{ !cancelled() }}
+        run: bash .github/actions/install-kind/fetch-release-asset-test.sh
+
       # A schema `default` becomes the CRD default: it must equal values.yaml (core-provider's SchemaDefaultsMatchValues).
       - name: Schema defaults equal values.yaml
         if: ${{ !cancelled() }}

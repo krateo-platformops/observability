@@ -119,13 +119,20 @@ namespace it claims cannot be trusted for the scope decision. This collector dro
 attribute, with any value** (`"false"` too: presence is the rule), on all four pipelines, **before** every other scope
 rule. It is built in: not a value, not part of `scope.exclude`, and nothing in `scope` can let such data through.
 
+**Counting what the marker refuses.** Default: the rule is the first condition of `filter/scope`, whose counters (`otelcol_processor_filter_{logs,datapoints,spans}_filtered{filter="filter/scope"}`)
+also count every other scope drop. With `separateUnverifiedFilter: true` the same rule also runs as a processor of its own, first in every pipeline, and
+`{filter="filter/unverified"}` is then exactly the number of marked records refused per kind since the pod started (audit records are log records and add to logs; read the
+increase, the counters reset at a restart). The rule stays in `filter/scope` as well: nothing is weakened, a record is simply counted at the first place it is refused.
+
 ## Allow lists: `scope.include` and `fields`
 
 Two separate rules, both off by default, for an operator who needs less than "everything of a namespace".
 
 **`scope.include`** narrows WHICH resources leave: only those that carry every listed attribute with a value that fully matches
 its pattern (for example a label the owner puts on what may leave). It is one more drop condition per entry, evaluated with the others on the
-complete data, and a missing attribute drops the resource.
+complete data, and a missing attribute drops the resource. An entry may carry `signals: [metrics]` (any of `logs`, `metrics`, `traces`; audit
+records are log records and follow `logs`): it is then a condition of those kinds only, so one program's metrics can leave while its logs
+and traces do not. Without `signals` it applies to all three.
 
 **`fields`** narrows WHAT of a resource that leaves. Per kind (`logs`, `metrics`, `traces`, `audit` - audit being log records on 4319), a kind that is
 **listed** keeps **only what it allows**: every resource attribute, attribute and descriptive string the chart can remove is removed unless named.
@@ -311,6 +318,9 @@ The other collector charts wrap the upstream `opentelemetry-collector` chart. Th
 `checksum/config` annotation all derive from `destinations`, and a subchart can neither read its parent's values nor
 take a computed `extraEnvs`. So it renders its own Deployment, Service, ServiceAccount, ConfigMap and NetworkPolicy,
 with the same image, port conventions and labels as its siblings.
+
+## Load it was tested at
+Tested for 50 minutes at about 120 log lines, 350 data points and 6 traces a second, with the three sender charts and a ClickHouse on kind: that is the load of about one node, not of a whole platform. Export collector memory: 56 MiB with a scope that lets nothing through, at most 123 MiB while queueing to a destination that does not exist. CPU was not measured.
 
 ## Tested by
 

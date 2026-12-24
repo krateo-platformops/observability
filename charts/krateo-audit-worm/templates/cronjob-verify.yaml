@@ -7,46 +7,56 @@
   What is owed, and whether the database still holds what was last signed, is read from the key service; no status is chosen from a row the database
   writer can write. A read that fails is reported as signer_unavailable.
 */ -}}
-{{- $name := include "krateo-audit-worm.fullname" . }}
-{{- $image := printf "%s:%s" .Values.image.repository .Values.image.tag }}
-{{- $cp := .Values.checkpoint.enabled }}
-{{- $vrole := .Values.checkpoint.signer.transit.auth.verifyRole }}
+{{- /* The fast run starts fastWindowHours back; the full run must be able to leave no longer a gap than that. A schedule of the form "m h * * *" (once a day) is judged: it leaves up to 24 h. Another form is not judged here (see values.yaml). */ -}}
+{{- if and (regexMatch "^[0-9]+ [0-9]+ \\* \\* \\*$" (.Values.verify.full.schedule | trim)) (lt (int .Values.verify.fastWindowHours) 25) }}
+{{- fail (printf "verify.fastWindowHours is %d, but verify.full.schedule (%s) runs once a day and can leave a gap of 24 hours, which the fast run's window has to cover: use at least 25 (26 is the default)" (int .Values.verify.fastWindowHours) .Values.verify.full.schedule) }}
+{{- end }}
+{{- range $mode := list "fast" "full" }}
+{{- $suffix := ternary "" "-full" (eq $mode "fast") }}
+{{- $sched := ternary $.Values.verify.schedule $.Values.verify.full.schedule (eq $mode "fast") }}
+{{- $deadline := ternary $.Values.activeDeadlineSeconds $.Values.verify.full.activeDeadlineSeconds (eq $mode "fast") }}
+{{- $concurrency := ternary $.Values.concurrencyPolicy "Forbid" (eq $mode "fast") }}
+---
+{{- $name := include "krateo-audit-worm.fullname" $ }}
+{{- $image := printf "%s:%s" $.Values.image.repository $.Values.image.tag }}
+{{- $cp := $.Values.checkpoint.enabled }}
+{{- $vrole := $.Values.checkpoint.signer.transit.auth.verifyRole }}
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: {{ $name }}-verify
-  namespace: {{ .Release.Namespace }}
+  name: {{ $name }}-verify{{ $suffix }}
+  namespace: {{ $.Release.Namespace }}
   labels:
-    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+    {{- include "krateo-audit-worm.labels" $ | nindent 4 }}
 spec:
-  schedule: {{ .Values.verify.schedule | quote }}
-  timeZone: {{ .Values.timeZone | quote }}
+  schedule: {{ $sched | quote }}
+  timeZone: {{ $.Values.timeZone | quote }}
   suspend: false
-  concurrencyPolicy: {{ .Values.concurrencyPolicy }}
-  successfulJobsHistoryLimit: {{ .Values.successfulJobsHistoryLimit }}
-  failedJobsHistoryLimit: {{ .Values.failedJobsHistoryLimit }}
+  concurrencyPolicy: {{ $concurrency }}
+  successfulJobsHistoryLimit: {{ $.Values.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ $.Values.failedJobsHistoryLimit }}
   jobTemplate:
     spec:
       # The job FAILS (exit 1) when the chain is tampered/stale, so a breach also
       # surfaces as a failed Job, not only as the stdout alert line.
       backoffLimit: 0
-      activeDeadlineSeconds: {{ .Values.activeDeadlineSeconds }}
+      activeDeadlineSeconds: {{ $deadline }}
       template:
         metadata:
           # The collector names the service from the pod's labels, and app.kubernetes.io/instance (the release name, which under an operator can carry a suffix) comes before
           # app.kubernetes.io/name; an annotation comes after the labels and wins. The Alerts below select on this name.
           annotations:
-            resource.opentelemetry.io/service.name: {{ include "krateo-audit-worm.name" . | quote }}
+            resource.opentelemetry.io/service.name: {{ include "krateo-audit-worm.name" $ | quote }}
           labels:
-            app: {{ $name }}-verify
-            {{- include "krateo-audit-worm.labels" . | nindent 12 }}
+            app: {{ $name }}-verify{{ $suffix }}
+            {{- include "krateo-audit-worm.labels" $ | nindent 12 }}
         spec:
           restartPolicy: Never
           {{- if $cp }}
           serviceAccountName: {{ $name }}-verify
           automountServiceAccountToken: false
           {{- end }}
-          {{- with .Values.podSecurityContext }}
+          {{- with $.Values.podSecurityContext }}
           securityContext:
             {{- toYaml . | nindent 12 }}
           {{- end }}
@@ -54,11 +64,11 @@ spec:
           initContainers:
             - name: dump
               image: {{ $image | quote }}
-              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              imagePullPolicy: {{ $.Values.image.pullPolicy }}
               command: [sh, /scripts/dump.sh]
               env:
-                {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
-                {{- include "krateo-audit-worm.chEnv" (dict "root" . "secret" .Values.verify.credentialsSecret) | nindent 16 }}
+                {{- include "krateo-audit-worm.cpEnv" $ | nindent 16 }}
+                {{- include "krateo-audit-worm.chEnv" (dict "root" $ "secret" $.Values.verify.credentialsSecret) | nindent 16 }}
               volumeMounts:
                 - name: scripts
                   mountPath: /scripts
@@ -66,32 +76,32 @@ spec:
                 - name: work
                   mountPath: /work
               resources:
-                {{- toYaml .Values.resources | nindent 16 }}
-              {{- with .Values.containerSecurityContext }}
+                {{- toYaml $.Values.resources | nindent 16 }}
+              {{- with $.Values.containerSecurityContext }}
               securityContext:
                 {{- toYaml . | nindent 16 }}
               {{- end }}
             - name: crosscheck
-              image: "{{ .Values.images.keyService.repository }}:{{ .Values.images.keyService.tag }}"
-              imagePullPolicy: {{ .Values.images.keyService.pullPolicy }}
+              image: "{{ $.Values.images.keyService.repository }}:{{ $.Values.images.keyService.tag }}"
+              imagePullPolicy: {{ $.Values.images.keyService.pullPolicy }}
               command: [sh, /scripts/crosscheck.sh]
               env:
-                {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
-                {{- include "krateo-audit-worm.baoEnv" (dict "root" . "role" $vrole) | nindent 16 }}
+                {{- include "krateo-audit-worm.cpEnv" $ | nindent 16 }}
+                {{- include "krateo-audit-worm.baoEnv" (dict "root" $ "role" $vrole) | nindent 16 }}
               volumeMounts:
-                {{- include "krateo-audit-worm.baoMounts" . | nindent 16 }}
+                {{- include "krateo-audit-worm.baoMounts" $ | nindent 16 }}
               resources:
-                {{- toYaml .Values.resources | nindent 16 }}
-              {{- with .Values.containerSecurityContext }}
+                {{- toYaml $.Values.resources | nindent 16 }}
+              {{- with $.Values.containerSecurityContext }}
               securityContext:
                 {{- toYaml . | nindent 16 }}
               {{- end }}
             - name: sig
-              image: "{{ .Values.images.openssl.repository }}:{{ .Values.images.openssl.tag }}"
-              imagePullPolicy: {{ .Values.images.openssl.pullPolicy }}
+              image: "{{ $.Values.images.openssl.repository }}:{{ $.Values.images.openssl.tag }}"
+              imagePullPolicy: {{ $.Values.images.openssl.pullPolicy }}
               command: [sh, /scripts/sig.sh]
               env:
-                {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
+                {{- include "krateo-audit-worm.cpEnv" $ | nindent 16 }}
               volumeMounts:
                 - name: scripts
                   mountPath: /scripts
@@ -102,8 +112,8 @@ spec:
                   mountPath: /keys
                   readOnly: true
               resources:
-                {{- toYaml .Values.resources | nindent 16 }}
-              {{- with .Values.containerSecurityContext }}
+                {{- toYaml $.Values.resources | nindent 16 }}
+              {{- with $.Values.containerSecurityContext }}
               securityContext:
                 {{- toYaml . | nindent 16 }}
               {{- end }}
@@ -111,16 +121,26 @@ spec:
           containers:
             - name: verify
               image: {{ $image | quote }}
-              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              imagePullPolicy: {{ $.Values.image.pullPolicy }}
               command: [sh, /scripts/verify.sh]
               env:
-                {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
-                {{- include "krateo-audit-worm.chEnv" (dict "root" . "secret" .Values.verify.credentialsSecret) | nindent 16 }}
-                {{- with .Values.status.labels.database }}
+                - name: VERIFY_MODE
+                  value: {{ $mode | quote }}
+                - name: VERIFY_BATCH_SEALS
+                  value: {{ $.Values.verify.batchSeals | quote }}
+                - name: VERIFY_BATCH_SLEEP_SECONDS
+                  value: {{ $.Values.verify.batchSleepSeconds | quote }}
+                - name: VERIFY_EXPIRY_RETENTION_DAYS
+                  value: {{ $.Values.verify.expiry.retentionDays | quote }}
+                - name: VERIFY_FAST_WINDOW_HOURS
+                  value: {{ $.Values.verify.fastWindowHours | quote }}
+                {{- include "krateo-audit-worm.cpEnv" $ | nindent 16 }}
+                {{- include "krateo-audit-worm.chEnv" (dict "root" $ "secret" $.Values.verify.credentialsSecret) | nindent 16 }}
+                {{- with $.Values.status.labels.database }}
                 - name: LABEL_DATABASE
                   value: {{ . | quote }}
                 {{- end }}
-                {{- with .Values.status.labels.keyService }}
+                {{- with $.Values.status.labels.keyService }}
                 - name: LABEL_KEY_SERVICE
                   value: {{ . | quote }}
                 {{- end }}
@@ -128,13 +148,12 @@ spec:
                 - name: scripts
                   mountPath: /scripts
                   readOnly: true
-                {{- if $cp }}
+                # verify.sh keeps the error text of a failed query here: without it the status `unreadable` could name neither the table nor the error.
                 - name: work
                   mountPath: /work
-                {{- end }}
               resources:
-                {{- toYaml .Values.resources | nindent 16 }}
-              {{- with .Values.containerSecurityContext }}
+                {{- toYaml $.Values.resources | nindent 16 }}
+              {{- with $.Values.containerSecurityContext }}
               securityContext:
                 {{- toYaml . | nindent 16 }}
               {{- end }}
@@ -144,5 +163,11 @@ spec:
                 name: {{ $name }}-scripts
                 defaultMode: 0555
             {{- if $cp }}
-            {{- include "krateo-audit-worm.cpVolumes" (dict "root" . "token" true) | nindent 12 }}
+            {{- include "krateo-audit-worm.cpVolumes" (dict "root" $ "token" true) | nindent 12 }}
+            {{- else }}
+            - name: work
+              emptyDir:
+                medium: Memory
+                sizeLimit: 4Mi
             {{- end }}
+{{- end }}

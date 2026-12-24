@@ -576,5 +576,18 @@ metadata:
     {{- include "opentelemetry-collector.labels" . | nindent 4 }}
 data:
   relay: |
-    {{- include "otel-collector-daemonset.collectorConfig" . | nindent 4 }}
+    {{- include "otel-collector-daemonset.sizeGuarded" (dict "what" "the node agent's ConfigMap" "text" (include "otel-collector-daemonset.collectorConfig" .)) | nindent 4 }}
 {{ end -}}
+
+{{/*
+THE SIZE LIMIT. A ConfigMap holds at most 1,048,576 bytes; the collector's config grows with config.addressMinimisation (the unrolled
+address statements: audit.exactAddress.resources adds one statement per entry, traces.keys and textKeys add statements per key). The
+chart refuses to render above 950,000 bytes of config text, so the failure is a sentence at render time and not an object the
+API server refuses at install. Arguments: what (the name of the object), text (the config text). Returns the text.
+*/}}
+{{- define "otel-collector-daemonset.sizeGuarded" -}}
+{{- if gt (len .text) 950000 -}}
+{{- fail (printf "%s would hold %d bytes of collector config; a ConfigMap holds at most 1048576 and this chart refuses above 950000. What makes it grow: the entries of config.addressMinimisation.audit.exactAddress.resources (one statement each), config.addressMinimisation.traces.keys, config.addressMinimisation.textKeys and config.addressMinimisation.internalRanges. Remove entries or switch a part off (config.addressMinimisation.traces.enabled, .audit.enabled)." .what (len .text)) -}}
+{{- end -}}
+{{- .text -}}
+{{- end }}

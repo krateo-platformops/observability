@@ -148,7 +148,8 @@
             "required": ["attribute"],
             "properties": {
               "attribute": {"type": "string"},
-              "matches": {"type": "string"}
+              "matches": {"type": "string"},
+              "signals": {"type": "array", "items": {"type": "string", "enum": ["logs", "metrics", "traces"]}, "description": "The kinds this entry applies to; omitted = all three. Audit records are log records and follow logs."}
             }
           }
         },
@@ -186,6 +187,7 @@
     "affinity": {"type": "object", "additionalProperties": true},
     "podAnnotations": {"type": "object", "additionalProperties": {"type": "string"}},
     "priorityClassName": {"type": "string"},
+    "separateUnverifiedFilter": {"type": "boolean", "description": "Run the unverified-sender rule also as its own first processor, filter/unverified, so its filtered counters count exactly what the marker refused per kind. The rule stays first inside filter/scope too."},
     "networkPolicy": {
       "type": "object",
       "additionalProperties": false,

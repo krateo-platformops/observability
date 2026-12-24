@@ -333,7 +333,17 @@ values.yaml, because Helm replaces a list whole: an entry the user writes never 
 {{- $m = $x.matches -}}
 {{- $_ := mustRegexMatch $m "" -}}
 {{- end -}}
-{{- $include = append $include (dict "attribute" $attr "matches" $m) -}}
+{{- /* signals: the kinds this entry applies to (logs, metrics, traces; audit records are log records and follow logs). Omitted = all three. */ -}}
+{{- $sig := list -}}
+{{- if and (hasKey $x "signals") (not (kindIs "invalid" $x.signals)) -}}
+{{- if not (and (kindIs "slice" $x.signals) $x.signals) -}}{{- fail (printf "otel-collector-export: %s.signals must be a non-empty list of logs, metrics or traces (omit it to apply to all three)." $at) -}}{{- end -}}
+{{- range $v := $x.signals -}}
+{{- if not (has $v (list "logs" "metrics" "traces")) -}}{{- fail (printf "otel-collector-export: %s.signals has %v: allowed are logs, metrics and traces (audit records follow logs)." $at $v) -}}{{- end -}}
+{{- if has $v $sig -}}{{- fail (printf "otel-collector-export: %s.signals lists %v twice." $at $v) -}}{{- end -}}
+{{- $sig = append $sig $v -}}
+{{- end -}}
+{{- end -}}
+{{- $include = append $include (dict "attribute" $attr "matches" $m "signals" $sig) -}}
 {{- end -}}
 {{- end -}}
 {{- /* fields: the per-kind allow lists. A kind that is not listed is untouched; a kind that is listed keeps ONLY what it allows. */ -}}
@@ -389,7 +399,7 @@ values.yaml, because Helm replaces a list whole: an entry the user writes never 
 {{- if not (kindIs "bool" $unscoped) -}}
 {{- fail "otel-collector-export: scope.unscoped must be true or false." -}}
 {{- end -}}
-{{- dict "destinations" $out "namespaces" $ns "exclude" $exclude "include" $include "fields" $fields "unscoped" $unscoped | toJson -}}
+{{- dict "destinations" $out "namespaces" $ns "exclude" $exclude "include" $include "fields" $fields "separateUnverified" (eq (toString (.Values.separateUnverifiedFilter | default false)) "true") "unscoped" $unscoped | toJson -}}
 {{- end }}
 
 {{/* Where a destination's CA bundle and client certificate are mounted in the pod. */}}
@@ -468,13 +478,16 @@ No secret value is ever in this text, so it is safe in a ConfigMap.
 {{- if not $m.unscoped -}}
 {{- $conds = append $conds (printf "%s == nil or %s == \"\"" $nsAttr $nsAttr) -}}
 {{- end -}}
-{{- /* scope.include: drop the resource unless EVERY entry matches; a missing attribute does not match. Appended last, so nothing above moves. */ -}}
+{{- /* scope.include: drop the resource unless EVERY entry that applies to the kind matches; a missing attribute does not match. Appended last, so nothing above moves. */ -}}
+{{- $kconds := dict "logs" (list) "metrics" (list) "traces" (list) -}}
 {{- range $x := $m.include -}}
 {{- $path := printf "resource.attributes[\"%s\"]" (replace "\"" "\\\"" (replace "\\" "\\\\" $x.attribute)) -}}
+{{- $c := printf "%s == nil" $path -}}
 {{- if $x.matches -}}
-{{- $conds = append $conds (printf "%s == nil or not IsMatch(String(%s), \"^(?:%s)$\")" $path $path (replace "\"" "\\\"" (replace "\\" "\\\\" $x.matches))) -}}
-{{- else -}}
-{{- $conds = append $conds (printf "%s == nil" $path) -}}
+{{- $c = printf "%s == nil or not IsMatch(String(%s), \"^(?:%s)$\")" $path $path (replace "\"" "\\\"" (replace "\\" "\\\\" $x.matches)) -}}
+{{- end -}}
+{{- range $k := list "logs" "metrics" "traces" -}}
+{{- if or (not $x.signals) (has $k $x.signals) -}}{{- $_ := set $kconds $k (append (index $kconds $k) $c) -}}{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- /* BUILT IN, not a value, logs only: a log record that still carries the field error_full never leaves, on any destination. The node
@@ -484,9 +497,18 @@ No secret value is ever in this text, so it is safe in a ConfigMap.
 {{- $errFull := "IsMatch(String(attributes), \"error_full\") or IsMatch(String(resource.attributes), \"error_full\") or IsMatch(body.string, \"(?:e|\\\\\\\\u0065)(?:r|\\\\\\\\u0072)(?:r|\\\\\\\\u0072)(?:o|\\\\\\\\u006[fF])(?:r|\\\\\\\\u0072)(?:_|\\\\\\\\u005[fF])(?:f|\\\\\\\\u0066)(?:u|\\\\\\\\u0075)(?:l|\\\\\\\\u006[cC])(?:l|\\\\\\\\u006[cC])\")" -}}
 {{- $processors := dict
   "memory_limiter" (dict "check_interval" "5s" "limit_percentage" 80 "spike_limit_percentage" 25)
-  "filter/scope" (dict "error_mode" "propagate" "logs" (dict "log_record" (append $conds $errFull)) "metrics" (dict "metric" $conds) "traces" (dict "span" $conds))
+  "filter/scope" (dict "error_mode" "propagate" "logs" (dict "log_record" (append (concat $conds $kconds.logs) $errFull)) "metrics" (dict "metric" (concat $conds $kconds.metrics)) "traces" (dict "span" (concat $conds $kconds.traces)))
   "batch" (dict "send_batch_size" 2000 "send_batch_max_size" 4000 "timeout" "5s") -}}
-{{- $chain := list "memory_limiter" "filter/scope" "batch" -}}
+{{- /* separateUnverifiedFilter (default false): the marker rule ALSO runs as its own first processor, filter/unverified, so that
+       otelcol_processor_filter_{logs,datapoints,spans}_filtered{filter="filter/unverified"} counts, exactly, what the marker refused per kind (audit
+       records are log records and add to logs). The rule stays first inside filter/scope too: nothing is weakened, the count is an addition. Off, the render is unchanged. */ -}}
+{{- $unvIds := list -}}
+{{- if $m.separateUnverified -}}
+{{- $unv := list "resource.attributes[\"krateo.identity.unverified\"] != nil" -}}
+{{- $_ := set $processors "filter/unverified" (dict "error_mode" "propagate" "logs" (dict "log_record" $unv) "metrics" (dict "metric" $unv) "traces" (dict "span" $unv)) -}}
+{{- $unvIds = list "filter/unverified" -}}
+{{- end -}}
+{{- $chain := concat (list "memory_limiter") $unvIds (list "filter/scope" "batch") -}}
 {{- /* fields: after the scope decision (which read the complete data), before batch. Only a listed kind gets its processors. */ -}}
 {{- $chains := dict "logs" $chain "metrics" $chain "traces" $chain "audit" $chain -}}
 {{- range $kind, $f := $m.fields -}}
@@ -537,7 +559,7 @@ No secret value is ever in this text, so it is safe in a ConfigMap.
 {{- end -}}
 {{- $_ := set $processors (printf "transform/fields-%s" $kind) (dict "error_mode" "propagate" $key $groups) -}}
 {{- $ids = append $ids (printf "transform/fields-%s" $kind) -}}
-{{- $_ := set $chains $kind (concat (list "memory_limiter" "filter/scope") $ids (list "batch")) -}}
+{{- $_ := set $chains $kind (concat (list "memory_limiter") $unvIds (list "filter/scope") $ids (list "batch")) -}}
 {{- end -}}
 
 {{- $receivers := dict -}}

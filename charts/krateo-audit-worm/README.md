@@ -203,17 +203,69 @@ hash, seal hash, linkage), the hash of every row and that no row lies outside al
 restore has. The result is `ok` (exit 0) or `tampered` (exit 1); **a copy with no seal at all is `tampered` with `no_seals`**, because a restore without seals proves nothing. Its line carries
 `service.name` `krateo-audit-restore-check`, which no Alert of this chart selects.
 
+### The verifier in two speeds
+
+There are two CronJobs. The **fast** one (`verify.schedule`, hourly) checks the seals of the last `verify.fastWindowHours` (26), starting from the **stored** hash of the seal before them, every row of
+those seals' windows (recomputed, not just their stored hashes) and every row after the last seal; with checkpoints on it also checks the signed head against the chain as before. The **full** one
+(`verify.full.schedule`, daily at 04:37 UTC) checks the whole chain, in batches of `verify.batchSeals` seals, so the database's memory is bounded by one batch and not by the table. A batch starts from
+the hash the previous batch **recomputed**, never from the stored one, so a seal rewritten at a batch's edge is found at the start of the next. Both write the same status line; `krateo.audit.verify.mode`
+(`fast` or `full`), `krateo.audit.verify.chain_from_seq`, `batches`, `duration_seconds` and `expired_from_seq` say which it was and how far it looked.
+
+What that means, plainly: **a row or a seal changed long ago is found by the next full run, within a day, not within the hour.** "ok" on an hourly line is "ok since the last clean full pass", and the
+Alert `verifier-full-pass-stale` (`verify.full.maxAgeHours`, 48) fires when there has been no full line with a clean chain for that long, which also covers a full run that was killed (it writes no
+`ok`). On a fresh install it holds until the first full pass has run (start one by hand, below); the alert provider's warm-up for absence Alerts delays it as it does the others. Whoever reads the line (a portal tile, an Alert, a person) must read `mode`: "fast ok" is not "everything ok".
+**A chain that does not begin with seal 1 is `tampered` (`front_missing`, with the number it begins at), in both speeds and also when it happens between two batches of a run.** The chart removes
+nothing itself, so by default the only way the oldest seals can disappear is somebody deleting the oldest evidence. If a policy of yours expires the oldest sealed windows, say so with
+`verify.expiry.retentionDays` (default 0, meaning no expiry): a missing front is then accepted only when every missing window ended longer ago than that, by the database's clock **and** by the time of
+the newest signed head (so a clock set forward does not open it), and the line says `expired_from_seq`. A window removed earlier than that is still `front_missing`. The run goes on from the oldest seal
+left, from its stored values, so the rest of the chain is still verified. A seal missing from the middle is `tampered` as before.
+With checkpoints on, the database clock never decides alone: a signed head verified in that run must also say the windows are old, and without one (the key service unreadable, the record missing or
+its signature invalid) the status is `unknown` with `unknown_reason` `head_unavailable`: not `ok`, not an expiry. With checkpoints off the database's clock decides alone, which is weaker.
+`verify.fastWindowHours` has to cover the longest gap between full runs: the chart refuses a once-a-day schedule with less than 25, and leaves
+any other schedule form to you. To run the first full pass at once: `kubectl create job --from=cronjob/<release>-krateo-audit-worm-verify-full first-full -n <namespace>`.
+
+**A new installation.** The first seal run creates the log table, the view and the seal table one after the other. A verifier that looks in between sees one of them missing. That is reported as `ok` with `krateo.audit.verify.initializing` set to 1 ("not initialized yet") only when no seal exists and every table that is there was created in the last ten minutes; any other missing table is `tampered` at once, because an old log table without its seal table is what a deletion leaves behind. The verifier runs at minute 7 and the full run at 04:37, away from the sealer's minutes (0, 15, 30, 45). If all three tables are gone after seals existed, they come back new and empty: the verifier says "not initialized yet" and the sealer reports no chain reset (that needs rows in the log table), so the one trace is the `chain-shorter` Alert ("When the chain is shorter than before").
+
+### When the chain is shorter than before
+
+`chain-shorter` fires when the newest verifier line reports a chain head (`krateo.audit.head_seal_seq`) lower than the highest one of the last seven days. Dropping the audit copy, its view and the seal table together
+leaves three new, empty tables: that looks like a new installation to both Jobs, the verifier says `ok` ("not initialized yet") and the sealer reports no chain reset, so the length is the only trace left in the log stream.
+A real new installation has no higher number before it and stays quiet.
+
+1. Find out why. A restore to an earlier point (a backup put back over the tables) fires it, and that is right: the chain is shorter than it was, and what was sealed after the restore point is not in the tables.
+2. If it was a planned restore, acknowledge the Alert. It clears by itself seven days after the last higher line, and also as soon as the chain passes its old head.
+3. If nobody restored anything, treat it as the loss of evidence: the signed head (`checkpoint.enabled`) and the backups say what the chain was. Delete nothing more.
+
+Limit: whoever can also delete the verifier's log lines from the log store hides this Alert, and the signed head (with copies kept outside the cluster) is what covers that.
+
+### When the chain cannot be read
+
+`unreadable` means the verifier asked the database for a table and could not get it: a part that fails its checksum, a part that is gone, a query that failed or answered nothing. The line says which table and
+which ClickHouse error (for example `table=krateo_audit_worm code=40 name=CHECKSUM_DOESNT_MATCH`) and nothing from the rows. The verifier never calls that ok, and never tampered either: it did not read the chain.
+
+1. Run `CHECK TABLE <table>` on the table the line names (a read-only account is enough). It names the damaged part.
+2. A damaged or missing part is storage damage until shown otherwise. Restore the table from the backup that holds it (krateo-store-backup) into a database of its own and run the verifier there
+   (`AUDIT_VERIFY_RESTORED=true`, "Checking a restored copy"): if it says `ok`, the chain that was sealed is the chain in the backup.
+3. **Delete nothing.** Not the part, not the seal, not the row: removing what cannot be read removes the evidence that tells damage from forgery.
+
+A part that was **detached** (not damaged: taken out of the table, as an operator's `DETACH PART` or a failed merge can) is different: the rows are missing, and the verifier cannot tell that from a deletion. It says
+`tampered` with the seals whose segment no longer matches, and that can be damage and not forgery. `SELECT name, reason FROM system.detached_parts WHERE table = '<table>'` says whether a part is waiting; attaching
+it back (`ALTER TABLE <table> ATTACH PART '<name>'`) makes the next run `ok` if that was all.
+
 ### Statuses and events
 
 `krateo.audit.status` on the verifier's line, and the same field on the sealer's event lines. One table; the Alerts are `chain-not-ok` (Critical, the chain's own),
 `checkpoint-invalid` (Critical, the head and copy statuses of BOTH Jobs), `checkpoint-key-unpinned` (High), `head-stale` (High), `signer-unavailable` (High, the
-verifier's own read of the key service failed), `store-unreachable` (High, the database), `verifier-silent` (High, no verifier line).
+verifier's own read of the key service failed), `store-unreachable` (High, the database), `verifier-silent` (High, no fast verifier line), `verifier-full-pass-stale` (High, no clean full pass for `verify.full.maxAgeHours`), `chain-unreadable` (High, the verifier could not read a table), `sealer-error` (High, the sealer's own check after an insert failed) and `chain-shorter` (Critical, the chain's head is lower than it was in the last seven days).
 
 | status / event | emitted by | exit code | Alert | means |
 |---|---|---|---|---|
 | `ok` | verify | 0 | none | everything verified |
 | `checkpoints=off` (a field, not a status) | verify | 0 | none | checkpoints are not configured: the chain is unsigned |
 | `store_unreachable` | seal, verify (any step; the first query, or the database going away in the middle) | 1 | `store-unreachable` | the audit database could not be asked a question. **An outage: never tampering, and never the key service**; the line is written without the database |
+| `unreadable` | verify (also written without the database) | 1 | `chain-unreadable` | the verifier ended without a verdict although the database answers: a table could not be read. The line carries `table`, ClickHouse's error `code` and `name`, and no data. **Not tamper evidence and not an outage**: see "When the chain cannot be read" |
+| (any status; the head in the line) | verify | - | `chain-shorter` | the newest verifier line's `krateo.audit.head_seal_seq` (absent or not a number counts as 0, the "not initialized yet" line too) is lower than the highest one of the last seven days: see "When the chain is shorter than before"; only lines where the verifier reached a verdict count (they carry `krateo.audit.checked_seals`): `store_unreachable` and `unreadable` are left out |
+| `seal_not_written`, `seal_not_unique` | seal (event) | 1 (seal) | `sealer-error` | after its insert the sealer found its seal missing from the table, or more than once; the verifier decides whether the chain holds |
 | `tampered`, `unprotected`, `unsealed`, `stale` | verify | 1 | `chain-not-ok` | the chain is damaged, mirroring is off, rows lie outside every seal, or sealing stopped |
 | `checkpoint_mismatch` | verify | 1 | `checkpoint-invalid` | a copy of a head that verifies, over a seal that is not what the chain says: the chain was rewritten |
 | `checkpoint_invalid` | verify | 1 | `checkpoint-invalid` | the key service's head does not verify against a pinned key, or the signatures could not be checked at all |
@@ -352,6 +404,8 @@ version is restored with `bao kv undelete`. A restore is a new version in the ke
 
 ## When the seal chain is dropped
 
+(Dropping the seal table together with the log table and its view leaves nothing to reset: see "When the chain is shorter than before".)
+
 If the seal table is dropped or truncated while the WORM table still holds rows,
 the next seal run does **not** restart from the canonical genesis. It starts a
 new chain from a marked *reset* genesis, emits `chain_reset` (ERROR) and fails
@@ -421,8 +475,10 @@ tamper-resistance:
 - **A user who drops all three objects (WORM table, MV, seal table) resets to a
   fresh install.** A chain cannot detect its own complete erasure. Every verifier
   line carries `krateo.audit.head_seal_seq` / `head_seal_hash`, so this shows up
-  as the head going backwards in the integrity-line history. Alert on that in
-  HyperDX, together with ClickHouse's own query log of who ran the `DROP`.
+  as the head going backwards in the integrity-line history, which the
+  `chain-shorter` Alert reads. The verifier itself says `ok` ("not initialized yet") and the sealer
+  reports no reset, so that Alert is the only trace in the log stream; add ClickHouse's own query
+  log of who ran the `DROP`.
 - Physical prevention needs an external WORM anchor (object-lock storage), which
   this chart does not write to (the signed head, above, makes a rewrite detectable).
 
@@ -578,6 +634,8 @@ The writer cannot delete, so the **bucket** must expire the objects. The chart n
   {"ID": "audit-export-markers", "Status": "Enabled", "Filter": {"Prefix": "PREFIX/"}, "Expiration": {"ExpiredObjectDeleteMarker": true}}
 ]}
 ```
+
+**Old versions (`NoncurrentDays`): 1 day with the lock on, 7 days without one.** A locked version cannot be removed before its date whatever the rule says, so a short rule only tidies up. Without a lock the rule is the only thing that decides how long a replaced or deleted file can still be got back from an earlier version: seven days gives somebody time to notice (the daily check says `differs` the same night); set `"NoncurrentDays": 7` in the rule above for a bucket that has no lock. Expiry follows `export.lock.retentionDays`, or, with no lock, whatever period the platform's retention for the copy is (N in the rule).
 
 With N = 730 write `"Days": 731`. **Why N + 1 and not N:** a lifecycle rule counts from the object's creation and rounds to the next UTC midnight, while the retain-until counts from
 `covers_until`, which can be up to a day after the object was created. `N` days from creation could fall before the retain-until; `N + 1` never does. Locked versions are left alone by

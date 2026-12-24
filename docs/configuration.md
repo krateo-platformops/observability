@@ -1154,15 +1154,15 @@ opentelemetry-collector:
   port only, every rendered config passes `validate` in its image) and `tests/export-senders-isolation-docker.py`
   (workflow `check-export`).
 
-### `krateo_audit` retention (730 days, 0.1.56)
+### `krateo_audit` retention (732 days, 0.1.62)
 
-The `clickhouse/audit` exporter's `ttl` defaults to `17520h`, 730 days: two years, a common minimum for security
+The `clickhouse/audit` exporter's `ttl` defaults to `17568h`, 732 days (24 months always fit, across 29 February 2028; 730 days from 0.1.56 to 0.1.61): two years, a common minimum for security
 logs (`otel_logs` keeps 7). The exporter's `create_schema` is `CREATE TABLE IF NOT EXISTS`, so the value applies when
 the table is **created**. A `krateo_audit` that already exists keeps the TTL it was created with (365 days before
 0.1.56) until someone runs, once, as a user that holds ALTER MODIFY TTL on it:
 
 ```sql
-ALTER TABLE krateo_audit MODIFY TTL toDateTime(Timestamp) + toIntervalDay(730);
+ALTER TABLE krateo_audit MODIFY TTL toDateTime(Timestamp) + toIntervalMonth(24);
 ```
 
 Nothing in this chart alters a table, and no exporter or schema Job here re-applies a TTL. Read what the server holds
