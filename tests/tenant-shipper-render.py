@@ -282,8 +282,12 @@ _NS = {'auditCollector on': {'added': ['        create_schema: false', '        
                     'removed': ['        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 168h', '        create_schema: true',
                                 '          max_elapsed_time: 300s', '        ttl: 17520h', '        create_schema: true',
                                 '          max_elapsed_time: 300s', '        ttl: 168h', '        check_interval: 5s']}}
-INTENDED_ADDED = {"default values": FP_ADD + _NS["default values"]["added"], "auditCollector on": FP_ADD * 2 + _NS["auditCollector on"]["added"], "child mode": FP_ADD + _NS["child mode"]["added"]}
-INTENDED_REMOVED = {"default values": FP_DEL + _NS["default values"]["removed"], "auditCollector on": FP_DEL * 2 + _NS["auditCollector on"]["removed"], "child mode": FP_DEL + _NS["child mode"]["removed"]}
+# 0.1.64 (the gateway audit projection): an a2a request with an EMPTY a2a.method is excluded like one with none. The condition's YAML-folded lines, once per
+# collector config in the render (the node agent or the child's Deployment, and the audit collector when it is on). Dead text once the base has it.
+A2A_ADD = ['            == "projected" and attributes["protocol"] == "a2a" and (attributes["a2a.method"]', '            == nil or attributes["a2a.method"] == "")']
+A2A_DEL = ['            == "projected" and attributes["protocol"] == "a2a" and attributes["a2a.method"]', '            == nil']
+INTENDED_ADDED = {"default values": FP_ADD + A2A_ADD + _NS["default values"]["added"], "auditCollector on": FP_ADD * 2 + A2A_ADD * 2 + _NS["auditCollector on"]["added"], "child mode": FP_ADD + A2A_ADD + _NS["child mode"]["added"]}
+INTENDED_REMOVED = {"default values": FP_DEL + A2A_DEL + _NS["default values"]["removed"], "auditCollector on": FP_DEL * 2 + A2A_DEL * 2 + _NS["auditCollector on"]["removed"], "child mode": FP_DEL + A2A_DEL + _NS["child mode"]["removed"]}
 
 
 def without_url_masking(text):

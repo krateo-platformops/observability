@@ -541,3 +541,22 @@ def undo_start_without_clickhouse(relay):
     for pipe in ((cfg.get("service") or {}).get("pipelines") or {}).values():
         pipe["processors"] = [x for x in pipe.get("processors", []) if x != "transform/event-name"]
     return cfg
+
+
+A2A_NEW = ' and (attributes["a2a.method"] == nil or attributes["a2a.method"] == "")'
+A2A_OLD = ' and attributes["a2a.method"] == nil'
+
+
+def undo_a2a_empty_method(relay):
+    """0.1.64 (otel-collector-daemonset), the gateway audit projection: an a2a request with an EMPTY a2a.method is excluded like one with none.
+    Applied to BOTH sides, so a base that has the change loses nothing. It puts back exactly that one condition, as text, wherever it stands; any
+    other difference stays a difference (tests/export-senders-render.py holds the controls)."""
+    def walk(x):
+        if isinstance(x, str):
+            return x.replace(A2A_NEW, A2A_OLD)
+        if isinstance(x, list):
+            return [walk(i) for i in x]
+        if isinstance(x, dict):
+            return {k: walk(v) for k, v in x.items()}
+        return x
+    return walk(relay)

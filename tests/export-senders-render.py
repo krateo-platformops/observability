@@ -183,7 +183,7 @@ def normalise(r, ver, undo, unmask=False, job=False, addr=False, stats=False):
                 d["data"]["relay"] = L.undo_address_minimisation(d["data"]["relay"])
             if stats:
                 d["data"]["relay"] = L.undo_collector_statistics(d["data"]["relay"])
-            d["data"]["relay"] = L.undo_start_without_clickhouse(L.undo_agent_content(L.undo_address_form(L.undo_error_full(d["data"]["relay"]))))  # 0.1.61, 0.1.62, 0.1.63 and 0.1.64 (collectors start without ClickHouse), declared; a base that has them loses the same lines
+            d["data"]["relay"] = L.undo_a2a_empty_method(L.undo_start_without_clickhouse(L.undo_agent_content(L.undo_address_form(L.undo_error_full(d["data"]["relay"])))))  # 0.1.61, 0.1.62, 0.1.63 and 0.1.64 (collectors start without ClickHouse), declared; a base that has them loses the same lines
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)
@@ -442,9 +442,25 @@ def schema():
         check(vals == {k: "" for k in want}, f"{chart}: values.yaml carries the defaults ({vals})")
 
 
+def a2a_undo_controls():
+    """The declared 0.1.64 difference (an empty a2a.method is excluded like none) is undone as that one condition, not as a general exception."""
+    print("--- the a2a empty-method undo: exactly that condition")
+    new = {"a": ["x" + L.A2A_NEW + " y"], "b": {"c": 'attributes["a2a.method"] == "tasks/get"'}}
+    old = {"a": ["x" + L.A2A_OLD + " y"], "b": {"c": 'attributes["a2a.method"] == "tasks/get"'}}
+    check(L.undo_a2a_empty_method(new) == old, "the new condition is put back to the old one, wherever it stands")
+    check(L.undo_a2a_empty_method(old) == old, "a base that has only the old condition is unchanged")
+    other = copy.deepcopy(new)
+    other["b"]["c"] = 'attributes["a2a.method"] == "tasks/send"'
+    check(L.undo_a2a_empty_method(other) != old, "(control) a second difference elsewhere is still a difference")
+    third = copy.deepcopy(new)
+    third["a"] = ["x" + L.A2A_NEW.replace('== ""', '== "z"') + " y"]
+    check(L.undo_a2a_empty_method(third) != old, "(control) a different change to that same condition is still a difference")
+
+
 def main():
     base = base_dir()
     try:
+        a2a_undo_controls()
         identity()
         if base is not None:
             off_by_default(base)
