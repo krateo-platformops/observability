@@ -14,6 +14,11 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].args
           content: --health-probe-bind-address=:8081
+  - it: the operator logs at info, not at debug
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --zap-log-level=info
   - it: setting the list back to leader election only switches the check on again
     set:
       operator.manager.args:
@@ -25,6 +30,9 @@ tests:
       - notContains:
           path: spec.template.spec.containers[0].args
           content: --disable-version-update-checks
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --zap-log-level=info
   - it: the memory limit set earlier is unchanged
     asserts:
       - equal:

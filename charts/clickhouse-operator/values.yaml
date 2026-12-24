@@ -30,6 +30,11 @@ operator:
     # carries the operator's version, OS, architecture and build hash in its User-Agent (operator v0.0.7, internal/upgrade/fetcher.go).
     # It also removes the VersionUpgraded ("newer version available") condition from the ClickHouseCluster and KeeperCluster status; nothing here reads it. To switch the check on again, set
     # this list to `[--leader-elect]`. Changing it restarts the operator pod only.
+    # `--zap-log-level=info`: the operator builds its logger in development mode (cmd/main.go, zap.Options{Development: true}),
+    # whose default level is DEBUG; about four fifths of what a live platform's operator wrote were DEBUG lines. The flag
+    # is controller-runtime's (pkg/log/zap, BindFlags). INFO keeps INFO, WARN and ERROR lines, and the stack traces that
+    # development mode records from WARN up (`--zap-stacktrace-level` is not set). To see DEBUG again, use `--zap-log-level=debug`.
     args:
       - --leader-elect
       - --disable-version-update-checks
+      - --zap-log-level=info
