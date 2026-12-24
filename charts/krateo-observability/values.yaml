@@ -2776,7 +2776,7 @@ clickstack:
               # preset (0.1.63). It runs in the platform's krateo-tenant-logs namespace and inserts the
               # child's own pod logs into the child's ClickHouse, nothing else. ONE privilege on ONE
               # table: no SELECT (it never reads back), no CREATE (the shipper's exporter runs with
-              # create_schema false; the child's own collector made otel_logs), nothing on the other
+              # create_schema false; the schema Job of the child's krateo-observability makes otel_logs from 0.1.122, before it the child's own collector did), nothing on the other
               # telemetry tables or krateo_audit. Profile default: INSERT needs readonly=0.
               chlog-writer:
                 password_sha256_hex:
