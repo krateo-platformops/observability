@@ -59,14 +59,14 @@
        the receiver accepted (the answer to the sender is sent after the queue took it) is still there after the pod is replaced or killed.
        NOT after the loss of the volume itself: there is no second copy. At-least-once: a batch that was being sent when the pod died is
        sent again, so a record can be stored twice (krateo_audit has no id to drop it by). A full queue or a full file REFUSES (the sender
-       gets Unavailable and repeats); nothing accepted is dropped. */}}
+       gets Unavailable and repeats). */}}
 {{- $mult := dict "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 }}
 {{- $num := regexFind "^[0-9]+" (toString $disk.size) }}
 {{- $unit := regexFind "(Mi|Gi|Ti)$" (toString $disk.size) }}
 {{- if or (not $num) (not $unit) }}{{ fail (printf "auditCollector.queue.disk.size %q must be a whole number of Mi, Gi or Ti" (toString $disk.size)) }}{{ end }}
 {{- $volume := mul (int64 $num) (int64 (index $mult $unit)) }}
 {{- $qb := int64 $disk.queueBytes }}
-{{- /* The file's limit is 3 x the queue: bbolt works in 4 KiB pages (a request of 2,100 to 4,000 bytes takes a page of its own) and every read of the queue ALSO writes (collector 0.158.0 exporterhelper/internal/queue/persistent_queue.go: getNextItem, line 371, writes the read index; if that write fails because the file is full, the item is skipped and deleted at line 379-524 without being sent). So the FILE must never be full before the queue is. */}}
+{{- /* The file's limit is 3 x the queue: the file also grows while the queue is read (every read of the queue also writes), and bbolt works in 4 KiB pages (a request of 2,100 to 4,000 bytes takes a page of its own), so the file needs room beyond the queue. */}}
 {{- $fileMax := mul $qb 3 }}
 {{- /* The collector refuses to start when compaction's rebound threshold is above the file's max_size ("compaction rebound needed threshold cannot be greater than max size"), and the pod would loop. So the thresholds follow the size: a tenth of the file (at most 100 MiB) to rebound, a tenth of that (at least 1 MiB) to trigger. */}}
 {{- $fileMaxMiB := div $fileMax 1048576 }}
@@ -101,6 +101,18 @@
       "compaction" (dict "on_start" true "on_rebound" true "directory" "/var/lib/otelcol/queue" "cleanup_on_start" true
                          "rebound_needed_threshold_mib" $reboundNeeded "rebound_trigger_threshold_mib" $reboundTrigger "check_interval" "5s")) }}
 {{- $extList = append $extList "file_storage" }}
+{{- end }}
+{{- /* MEMORY with the queue on disk (values.yaml auditCollector.queue.disk.memory): the container's limit, GOMEMLIMIT, and a memory limiter that looks every
+       100 ms. Off, nothing here changes the render. */}}
+{{- $resources := deepCopy ($ac.resources | default dict) }}
+{{- $goMem := "" }}
+{{- if $disk.enabled }}
+{{- $mem := $disk.memory | default dict }}
+{{- if $mem.limit }}{{ $lim := ($resources.limits | default dict) }}{{ $_ := set $lim "memory" $mem.limit }}{{ $_ := set $resources "limits" $lim }}{{ end }}
+{{- $goMem = $mem.goMemLimit | default "" }}
+{{- if and $mem.limiterCheckInterval (hasKey $used.processors "memory_limiter") }}
+{{- $_ := set $used.processors "memory_limiter" (merge (dict "check_interval" $mem.limiterCheckInterval) (omit (index $used.processors "memory_limiter") "check_interval")) }}
+{{- end }}
 {{- end }}
 {{- $config := dict "receivers" $used.receivers "processors" $used.processors "exporters" $used.exporters "connectors" $used.connectors
       "extensions" $extensions
@@ -224,6 +236,9 @@ spec:
             - {name: OTEL_K8S_NODE_NAME, valueFrom: {fieldRef: {apiVersion: v1, fieldPath: spec.nodeName}}}
             - {name: OTEL_K8S_POD_IP, valueFrom: {fieldRef: {apiVersion: v1, fieldPath: status.podIP}}}
             - {name: OTEL_K8S_POD_NAME, valueFrom: {fieldRef: {apiVersion: v1, fieldPath: metadata.name}}}
+            {{- if $goMem }}
+            - {name: GOMEMLIMIT, value: {{ $goMem | quote }}}
+            {{- end }}
             {{- with $sub.Values.extraEnvs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -241,7 +256,7 @@ spec:
             periodSeconds: 2
             timeoutSeconds: 2
             failureThreshold: 2
-          resources: {{- toYaml $ac.resources | nindent 12 }}
+          resources: {{- toYaml $resources | nindent 12 }}
           volumeMounts:
             - {name: config, mountPath: /conf, readOnly: true}
             {{- if $disk.enabled }}

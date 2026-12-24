@@ -127,6 +127,25 @@ def main():
     check((need, trig) == (9, 1) and need <= mx, f"32 MiB queue (the schema's limit): thresholds {need}/{trig} MiB inside the {mx} MiB file")
     r = render(root, "auditCollector.queue.disk.enabled=true", "auditCollector.queue.disk.queueBytes=33554431")
     check(r.returncode != 0, "refused: one byte below the limit")
+    # MEMORY (0.1.65): the limit, GOMEMLIMIT and the limiter's interval change ONLY with the queue on disk.
+    def pod(ds):
+        w = [d for d in ds if d["kind"] in ("Deployment", "StatefulSet") and d["metadata"]["name"].endswith("-audit")][0]
+        c = w["spec"]["template"]["spec"]["containers"][0]
+        return c["resources"]["limits"]["memory"], [e["value"] for e in c["env"] if e["name"] == "GOMEMLIMIT"], relay(ds)["processors"]["memory_limiter"]["check_interval"]
+    check(pod(od) == ("512Mi", [], "1s"), f"memory OFF: limit 512Mi, no GOMEMLIMIT, limiter 1s, as before ({pod(od)})")
+    on = render(root, "auditCollector.queue.disk.enabled=true")
+    check(on.returncode == 0 and pod(docs(on)) == ("1Gi", ["800MiB"], "100ms"), f"memory ON: limit 1Gi, GOMEMLIMIT 800MiB, limiter 100ms ({pod(docs(on)) if on.returncode == 0 else on.stderr[-200:]})")
+    on2 = render(root, "auditCollector.queue.disk.enabled=true", "auditCollector.queue.disk.memory.limit=2Gi", "auditCollector.queue.disk.memory.goMemLimit=", "auditCollector.queue.disk.memory.limiterCheckInterval=250ms")
+    check(on2.returncode == 0 and pod(docs(on2)) == ("2Gi", [], "250ms"), f"memory ON, values changed: limit 2Gi, no GOMEMLIMIT, limiter 250ms ({pod(docs(on2)) if on2.returncode == 0 else on2.stderr[-200:]})")
+    # A person who sets auditCollector.resources without limits (or none at all) still gets the memory limit when the queue is on disk, and nothing when it is off.
+    for sets, label in ((("auditCollector.resources.limits=null",), "resources without limits"), (("auditCollector.resources=null",), "no resources")):
+        r1 = render(root, "auditCollector.queue.disk.enabled=true", *sets)
+        got = pod(docs(r1)) if r1.returncode == 0 else r1.stderr[-200:]
+        check(r1.returncode == 0 and got == ("1Gi", ["800MiB"], "100ms"), f"memory ON, {label}: limit 1Gi, GOMEMLIMIT 800MiB, limiter 100ms ({got})")
+        r0 = render(root, *sets)
+        w0 = [d for d in docs(r0) if d["kind"] in ("Deployment", "StatefulSet") and d["metadata"]["name"].endswith("-audit")][0] if r0.returncode == 0 else None
+        c0 = w0["spec"]["template"]["spec"]["containers"][0] if w0 else {}
+        check(r0.returncode == 0 and "memory" not in (c0.get("resources") or {}).get("limits", {}) and not [e for e in c0.get("env", []) if e["name"] == "GOMEMLIMIT"], f"memory OFF, {label}: no limit added, no GOMEMLIMIT")
     sys.exit(1 if failures else 0)
 
 

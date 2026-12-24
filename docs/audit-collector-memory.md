@@ -1,0 +1,65 @@
+---
+type: Reference
+title: observability — the audit collector's memory with the queue on disk
+description: >-
+  What the audit collector (otel-collector-daemonset, auditCollector) gets when its queue is kept on a volume: a 1 GiB memory limit, a Go memory
+  limit of 800 MiB and a memory limiter that looks every 100 ms. What was measured, what it means for senders, and how little margin a burst of
+  very large requests leaves.
+resource: oci://ghcr.io/krateo-platformops/charts/otel-collector-daemonset
+tags: [audit, collector, queue, memory, otlp]
+timestamp: 2026-12-24T00:00:00Z
+---
+
+# The audit collector's memory with the queue on disk
+
+With `auditCollector.queue.disk.enabled` on, the audit pod gets a memory limit of 1 GiB (the request stays 128 Mi), `GOMEMLIMIT` of 800 MiB, and a
+memory limiter that checks every 100 ms instead of every second. These are the values under `auditCollector.queue.disk.memory`
+(`limit`, `goMemLimit`, `limiterCheckInterval`). With the queue off nothing changes: 512 Mi, no `GOMEMLIMIT`, a limiter that checks every second.
+
+**What a sender sees.** Above what the pod can hold, the collector answers 503 (HTTP) or a refusal status (gRPC) instead of dying. A sender must repeat a
+refused request. Accepted records survive the crash of a pod or a node; they do not survive the loss of the volume. In these tests every accepted record was stored.
+
+Why: with the queue on disk and 512 Mi, 20 requests of 7.5 MB arriving at the same moment killed the pod (out of memory, exit 137) in 4 of 5 rounds. With the queue in memory and 512 Mi it did not die. The collector reads
+each request into memory before it can refuse it, and the limiter only looked once a second.
+
+## What was measured
+
+Each case on a fresh collector, a real ClickHouse, a real collector image, the chart's own rendered configuration (the limit, `GOMEMLIMIT` and the
+limiter come from the render, not from the test).
+
+| Case | Rounds | Result | Peak memory |
+|---|---|---|---|
+| HTTP, 20 requests of 7.5 MB at once | 5 | 100 of 100 answered 200 | 517 to 700 MiB |
+| HTTP, 40 requests of 7.5 MB at once | 5 | each answer 200 or 503, nobody died | 849 to 938 MiB of 1,024 |
+| HTTP, 40 requests of 4 MB at once | 5 | 200 of 200 answered 200 | up to 586 MiB |
+| gRPC, 20 requests of 7.5 MB at once | 3 | 60 of 60 OK | 170 to 238 MiB |
+| Ordinary load (100 kB records, 4 senders each at most 40 a second, about 133 a second in all, 3 minutes) | 1 | 24,005 of 24,005 stored, the limiter refused nothing | 82 MiB |
+| Storage away, queue full | 1 | 1,028 accepted, 1,028 stored, difference 0, none doubled | 608 MiB |
+| Restart with a queue 511 of 512 MiB full, then drain | 1 | 536 of 536 stored | 809 MiB |
+| Control: the 512 Mi settings, 20 requests of 7.5 MB | 5 | the pod died (exit 137) in 4 rounds, survived 1 | up to its limit |
+
+The control is judged over all its rounds: one surviving round does not mean the old settings are safe.
+
+## The margin
+
+40 requests of 7.5 MB at the same moment reach 938 of 1,024 MiB. 60 at once were not measured. A larger burst than that is not covered by these
+figures; raise `auditCollector.queue.disk.memory.limit` (and `goMemLimit`, which belongs below it) if senders can produce one. The chart already refuses
+a single request above 8 MiB (`max_request_body_size`, `max_recv_msg_size_mib`).
+
+## The queue file at its limit
+
+The queue file may grow to three times the queue size; the chart plans for that and the render refuses a volume that cannot hold it. Measured with the shipped
+values (queue 512 MiB): ClickHouse slowed so the queue sat at 90 % or more of its limit for 20 minutes (98 of 101 samples) while it was read and written all the time,
+with small and large records mixed. The file grew to at most 761 MiB, 1.5 times the queue (the plan is 3 times); the collector stayed up; requests were answered 200
+or, at the limit, 503. One machine, one 20-minute run, one volume size: a longer run, another size or another storage class may differ, so keep the room the render asks for. Switch the queue on in a trial first; it is off by default.
+
+A volume filled from outside to the last MiB while the collector worked was also tried once. In that run the number of accepted and stored records was the same (difference 0).
+
+A record can be stored more than once: a sender that repeats a request after a timeout, or a batch that was being sent when a pod stopped, arrives again. Count by
+the record's id, not by rows.
+
+## The test
+
+`tests/audit-collector-final-docker.py` runs the cases above. The short form runs in CI: the control for up to 8 rounds, stopping at its first death (one round in five survives, so a fixed few rounds could be red by chance; if all 8 survive the test is red because the fault could no longer be produced), the shipped
+settings for 2 rounds of 20 requests of 7.5 MB, and one restart with a full queue. `LONG=1` runs every case 5 times, plus storage away and the
+gRPC and ordinary-load cases, and is meant for a machine.

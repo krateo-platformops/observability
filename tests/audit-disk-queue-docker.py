@@ -7,23 +7,23 @@ mounted at /var/lib/otelcol). Two VARIANTS of the same render: DISK (auditCollec
 container) and MEMORY (the same chart with it off: 0.1.64's queue). A sender sends one audit record per request with an id and repeats a REFUSED or timed-out
 request (like an SDK); an accepted request (HTTP 200) is never sent again.
 
-For every scenario the output has the figures, id by id:  created, accepted, refused, stored (distinct ids in krateo_audit), lost (accepted and not stored),
+For every scenario the output has the figures, id by id:  created, accepted, refused, stored (distinct ids in krateo_audit), difference (accepted minus stored),
 double (rows beyond the first of an id), extra (stored and never accepted: a request that timed out on the client may have been taken).
   A  outage90-replace   ClickHouse away 90 s; the collector is stopped (graceful, 60 s) and replaced 30 s into it, same volume
   B  outage7min         ClickHouse away 7 min, the collector stays
   C  replace-up         the collector is replaced (graceful) while ClickHouse is up
   D  hardkill-outage    ClickHouse away 90 s; the collector is KILLED (SIGKILL) 30 s into it and started again
-  D2 hardkill-up        the collector is KILLED while ClickHouse is up and records flow
+  HARDKILL-UP hardkill-up        the collector is KILLED while ClickHouse is up and records flow
   E  two-replicas       two collectors, each with its own volume, behind a sender that moves to the other when one refuses; one after the other is killed and
                         started, ClickHouse away 90 s in the middle
-  F2 file-full          the file's max_size (20 MiB) is reached before the queue size (64 MiB): the answers are printed and must be refusals a sender repeats; nothing accepted is lost
-  F  queue-full         ClickHouse away; large records until the queue REFUSES (HTTP 503 / 429); then ClickHouse back; refused is counted, nothing accepted is lost
+  FILE-FULL file-full          the file's max_size (20 MiB) is reached before the queue size (64 MiB): the answers are printed and must be refusals a sender repeats; every accepted record is stored
+  F  queue-full         ClickHouse away; large records until the queue REFUSES (HTTP 503 / 429); then ClickHouse back; refused is counted, every accepted record is stored
   G  damaged-file       the queue file is overwritten with garbage while the collector is stopped; it must start, move the file aside (a *.backup next to it)
                         and log it; what the file held is counted (not in the table, said so); what came after is stored
   H  upgrade-and-back   MEMORY (0.1.64) -> DISK -> MEMORY -> DISK, ClickHouse up; then the way back with records on the volume: the memory variant does not
                         drain it, DISK again does (the drain step)
-RULES. A scenario counts only if its CONTROL (the MEMORY variant, same run, same actions) loses records; where nothing can be lost in memory (B, F, H) it
-is a plain count. The DISK variant must lose 0 accepted records, except G (said above). Doubles are PRINTED, not judged (at-least-once); for the kill the
+RULES. A scenario counts only if its CONTROL (the MEMORY variant, same run, same actions) stores fewer records than it accepted; where nothing can differ in memory (B, F, H) it
+is a plain count. The DISK variant must show a difference of 0, except G (said above). Doubles are PRINTED, not judged (at-least-once); for the kill the
 printed figure is next to the batch bound (the exporter's batch, records dispatched and not yet acknowledged).
 fsync cost: a last block sends 200 requests of 8 MiB-class (one 4 MB record) and 2000 requests of one small record, with fsync true and false: times printed.
 Run: python3 tests/audit-disk-queue-docker.py [repo-root]    SCALE=0.2 for a smoke run (outage times times SCALE).    Needs docker, helm, PyYAML."""
@@ -83,7 +83,15 @@ def render(disk, *extra):
     docs = [d for d in yaml.safe_load_all(r.stdout) if d]
     cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-audit"))
     wl = next(d for d in docs if d["kind"] in ("Deployment", "StatefulSet") and d["metadata"]["name"].endswith("-audit"))
-    return yaml.safe_load(cm["data"]["relay"]), wl["spec"]["template"]["spec"]["containers"][0]["image"]
+    return yaml.safe_load(cm["data"]["relay"]), wl["spec"]["template"]["spec"]["containers"][0]["image"], wl["spec"]["template"]["spec"]["containers"][0]
+
+
+def pod_limits(container):
+    """The container's memory limit (as docker takes it: 1Gi -> 1g, 512Mi -> 512m) and its GOMEMLIMIT, read from the RENDERED pod, so the test runs like the pod."""
+    mem = container["resources"]["limits"]["memory"]
+    mem = mem.replace("Gi", "g").replace("Mi", "m")
+    env = [f"{e['name']}={e['value']}" for e in container.get("env", []) if e["name"] == "GOMEMLIMIT"]
+    return mem, env
 
 
 def reduced(relay, endpoint):
@@ -115,8 +123,9 @@ class Stack:
         self.work = pathlib.Path(tempfile.mkdtemp(prefix=f"adq-{tag}-"))
         os.chmod(self.work, 0o755)
         sh("docker", "network", "create", self.net)
-        self.relay, self.image = render(disk, *extra)
-        self.cols = [dict(name=f"adq-col-{tag}-{i}-{PID}", vol=f"adq-vol-{tag}-{i}-{PID}", port=free_port(), health=free_port(), metrics=free_port()) for i in range(n)]
+        self.relay, self.image, self.container = render(disk, *extra)
+        self.mem, self.env = pod_limits(self.container)  # the pod's own memory limit and GOMEMLIMIT, from the render
+        self.cols = [dict(name=f"adq-col-{tag}-{i}-{PID}", vol=f"adq-vol-{tag}-{i}-{PID}", port=free_port(), health=free_port(), metrics=free_port(), pprof=free_port()) for i in range(n)]
         self.cfg_path = self.work / "otel.yaml"
         self.write_cfg()
         os.chmod(self.cfg_path, 0o644)
@@ -128,7 +137,8 @@ class Stack:
     def set_variant(self, disk, *extra):
         """Another render of the same chart (0.1.64's memory queue, or the disk queue) for the next start of the collectors."""
         self.disk = disk
-        self.relay, self.image = render(disk, *extra)
+        self.relay, self.image, self.container = render(disk, *extra)
+        self.mem, self.env = pod_limits(self.container)
         self.write_cfg()
 
     def write_cfg(self):
@@ -164,7 +174,8 @@ class Stack:
         c = self.cols[i]
         sh("docker", "rm", "-f", c["name"])
         cmd = ["docker", "run", "-d", "--name", c["name"], "--network", self.net, "--user", "10001", "--read-only", "--tmpfs", "/tmp",
-               "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "512m", "--memory-swap", "512m", "--cpus", "0.5",
+               "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", self.mem, "--memory-swap", self.mem, "--cpus", "0.5",
+               *[x for e in self.env for x in ("-e", e)], "-p", f"127.0.0.1:{c['pprof']}:1777",
                "-p", f"127.0.0.1:{c['port']}:4318", "-p", f"127.0.0.1:{c['health']}:13133", "-p", f"127.0.0.1:{c['metrics']}:8888",
                "-v", f"{self.cfg_path}:/cfg/otel.yaml:ro"]
         if self.disk:
@@ -337,13 +348,13 @@ def settle(stack, sender, secs=240):
 def figures(stack, sender, label):
     got = stored(stack, sender.prefix)
     acc = sender.accepted
-    lost = sorted(acc - set(got))
+    diff = sorted(acc - set(got))
     dbl = sum(v - 1 for v in got.values() if v > 1)
     extra = len(set(got) - acc)
     refused = sum(v for k, v in sender.statuses.items() if k != 200)
     print(f"     FIGURES {label}: created {len(sender.created)}, accepted {len(acc)}, answers that were not 200: {refused} {dict((str(k), v) for k, v in sender.statuses.items() if k != 200)}, "
-          f"stored {len(got)}, LOST {len(lost)}, DOUBLE {dbl}, extra {extra}", flush=True)
-    return dict(created=len(sender.created), accepted=len(acc), stored=len(got), lost=len(lost), double=dbl, extra=extra, refused=refused, lost_ids=lost[:3])
+          f"stored {len(got)}, DIFFERENCE {len(diff)}, DOUBLE {dbl}, extra {extra}", flush=True)
+    return dict(created=len(sender.created), accepted=len(acc), stored=len(got), diff=len(diff), double=dbl, extra=extra, refused=refused, diff_ids=diff[:3])
 
 
 def batching(stack, label):
@@ -404,11 +415,11 @@ def scenario(name, action, control_must_lose, must_refuse=False, **kw):
     d, m = res[True], res[False]
     check(d["accepted"] >= 100, f"{name}: DISK accepted at least 100 records for the count to mean anything ({d['accepted']})")
     if control_must_lose:
-        check(m["lost"] > 0, f"{name}: CONTROL (memory, same actions) lost {m['lost']} accepted records, so the scenario counts")
-    if name == "F2":
-        print(f"     F2 (PRINTED, not required to be 0: the chart excludes this case, the file limit is 3 x the queue): DISK lost {d['lost']} accepted records while the file was full", flush=True)
+        check(m["diff"] > 0, f"{name}: CONTROL (memory, same actions) stored {m['diff']} fewer records than it accepted, so the scenario counts")
+    if name == "FILE-FULL":
+        print(f"     FILE-FULL (PRINTED, not required to be 0: the chart excludes this case, the file limit is 3 x the queue): DISK: accepted minus stored = {d['diff']} while the file was full", flush=True)
     else:
-        check(d["lost"] == 0, f"{name}: DISK lost 0 accepted records (lost {d['lost']} {d['lost_ids']})")
+        check(d["diff"] == 0, f"{name}: DISK: difference 0 (accepted minus stored) (difference {d['diff']} {d['diff_ids']})")
     if must_refuse:
         check(d["refused"] > 0, f"{name}: DISK refused requests with a status a sender repeats ({d['refused']} answers that were not 200); without refusals the queue was never full")
     if name in ("C", "D"):
@@ -534,8 +545,8 @@ def g(st):
     got = stored(st, sd.prefix)
     miss_after = sorted(after - set(got))
     check(len(after) >= 50 and not miss_after, f"G: what was accepted AFTER the restart is all stored ({len(after)} accepted, {len(miss_after)} missing)")
-    print(f"     G: {f['lost']} accepted records were in the damaged file and are NOT in the table (accepted before the damage: {len(before)}; held in the file when stopped: about {held}). They are in the moved file for repair.", flush=True)
-    check(f["lost"] > 0, "G: the damage really hit records (otherwise the case proved nothing)")
+    print(f"     G: {f['diff']} accepted records were in the damaged file and are NOT in the table (accepted before the damage: {len(before)}; held in the file when stopped: about {held}). They are in the moved file for repair.", flush=True)
+    check(f["diff"] > 0, "G: the damage really hit records (the case needs real damage)")
 
 
 def h(st):
@@ -561,7 +572,7 @@ def h(st):
     time.sleep(sec(30))
     held = len(sd.accepted)
     snap = figures(st, sd, "H after the way back, before the drain")
-    check(snap["lost"] > 0, f"H: the records accepted while ClickHouse was away stay on the volume and are NOT delivered by the memory variant ({snap['lost']}): this is why NOTES.txt has a drain step")
+    check(snap["diff"] > 0, f"H: the records accepted while ClickHouse was away stay on the volume and are NOT delivered by the memory variant ({snap['diff']}): this is why NOTES.txt has a drain step")
     st.stop(0)
     st.set_variant(True)
     check(st.start(0), "H: DISK again (the drain)")
@@ -569,7 +580,7 @@ def h(st):
     sd.stop()
     settle(st, sd)
     f = figures(st, sd, "H after the drain")
-    check(f["lost"] == 0, f"H: after the drain every accepted record is stored (lost {f['lost']})")
+    check(f["diff"] == 0, f"H: after the drain every accepted record is stored (difference {f['diff']})")
 
 
 def cost(st):
@@ -657,17 +668,17 @@ def a_full_file(st, sd):
         if sum(v for k, v in sd.statuses.items() if k != 200 and k not in NETERR) > 20:
             break
         time.sleep(3)
-    print("     F2 the answers while the file was full: " + str({str(k): v for k, v in sd.statuses.items()}), flush=True)
-    print("     F2 the queue directory:\n" + st.volume_files(0), flush=True)
+    print("     FILE-FULL the answers while the file was full: " + str({str(k): v for k, v in sd.statuses.items()}), flush=True)
+    print("     FILE-FULL the queue directory:\n" + st.volume_files(0), flush=True)
     st.ch_up()
-    check(st.ready(0), "F2: the collector is still ready with a full file")
+    check(st.ready(0), "FILE-FULL: the collector is still ready with a full file")
     odd = sorted(str(k) for k in sd.statuses if k not in (200, 429, 503, *NETERR))
-    check(not odd, f"F2: every answer is 200 or a refusal a sender repeats (429, 503, connection refused); others: {odd}")
+    check(not odd, f"FILE-FULL: every answer is 200 or a refusal a sender repeats (429, 503, connection refused); others: {odd}")
     sd.full_file_statuses = {k: v for k, v in sd.statuses.items() if k != 200}
 
 
 def nodecrash():
-    """NODECRASH: an accepted record survives a NODE crash (the machine loses what was not written to its disk), with fsync on; with fsync off it does not.
+    """NODECRASH: an accepted record survives a NODE crash (the machine keeps only what was written to its disk), with fsync on; with fsync off it does not.
     The queue directory is on an ext4 on a loop device under a device-mapper device. Under load, with ClickHouse away, at a random moment the device is
     suspended without flushing (`dmsetup suspend --noflush --nolockfs`: every write that has not reached the device stays out) and the device is copied;
     the container is killed, the copy is mounted (the journal is replayed, as after a power cut), a collector starts on it and ClickHouse comes back.
@@ -698,7 +709,7 @@ def nodecrash():
         sudo("losetup", "-d", loop)
 
     for fsync, rounds in ((True, 10), (False, 5)):
-        lost_rounds, total_lost, total_acc, notstart = 0, 0, 0, 0
+        diff_rounds, total_diff, total_acc, notstart = 0, 0, 0, 0
         for rnd in range(rounds):
             tag = f"{'on' if fsync else 'off'}{rnd}"
             name = f"adqnc{os.getpid()}{tag}"
@@ -747,18 +758,18 @@ def nodecrash():
                     miss = acc - set(stored(stack, sd.prefix))
                     if miss:
                         time.sleep(5)
-                total_lost += len(miss); total_acc += len(acc); lost_rounds += 1 if miss else 0
+                total_diff += len(miss); total_acc += len(acc); diff_rounds += 1 if miss else 0
                 print(f"     NODECRASH {tag} fsync {'on' if fsync else 'off'}: accepted before the crash {len(acc)}, missing afterwards {len(miss)}", flush=True)
             finally:
                 stack.close()
                 if loop2:
                     detach(loop2, name2, mnt2)
                 sh("rm", "-f", str(img), str(snap))
-        print(f"     NODECRASH fsync {'on' if fsync else 'off'}: {rounds} rounds, {lost_rounds} with missing records, {total_lost} of {total_acc} accepted records missing, the collector did not start {notstart} times", flush=True)
+        print(f"     NODECRASH fsync {'on' if fsync else 'off'}: {rounds} rounds, {diff_rounds} with missing records, {total_diff} of {total_acc} accepted records missing, the collector did not start {notstart} times", flush=True)
         if fsync:
-            check(total_acc > 0 and total_lost == 0 and notstart == 0, f"NODECRASH fsync on: no accepted record missing after a node crash ({total_lost} of {total_acc}; {notstart} did not start)")
+            check(total_acc > 0 and total_diff == 0 and notstart == 0, f"NODECRASH fsync on: no accepted record missing after a node crash ({total_diff} of {total_acc}; {notstart} did not start)")
         else:
-            check(total_lost > 0, f"NODECRASH fsync off (the control): the test sees a loss ({total_lost} of {total_acc}); a control that loses nothing proves nothing")
+            check(total_diff > 0, f"NODECRASH fsync off (the control): the test sees a difference ({total_diff} of {total_acc}); a control with no difference proves nothing")
 
 
 def big_file(cfg):
@@ -831,10 +842,10 @@ def main():
     scenario("B", a_outage7, False)
     scenario("C", a_replace_up, False)
     scenario("D", a_hardkill_outage, True)
-    scenario("D2", a_hardkill_up, False)
+    scenario("HARDKILL-UP", a_hardkill_up, False)
     scenario("E", a_two, True, n=2)
     scenario("F", a_full, False, must_refuse=True, size=200_000, rate=40, extra=("--set", "auditCollector.queue.disk.queueBytes=33554432"))
-    scenario("F2", a_full_file, False, must_refuse=True, size=200_000, rate=40, mut=small_file,
+    scenario("FILE-FULL", a_full_file, False, must_refuse=True, size=200_000, rate=40, mut=small_file,
              extra=("--set", "auditCollector.queue.disk.queueBytes=67108864"))
     ratio()
     nodecrash()
@@ -846,4 +857,5 @@ def main():
     sys.exit(1 if failures else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()

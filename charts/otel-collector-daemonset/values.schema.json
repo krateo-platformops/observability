@@ -774,7 +774,17 @@
                 "size": {"type": "string", "pattern": "^[1-9][0-9]*(Mi|Gi|Ti)$"},
                 "storageClassName": {"type": "string"},
                 "queueBytes": {"type": "integer", "minimum": 33554432},
-                "fsync": {"type": "boolean"}
+                "fsync": {"type": "boolean"},
+                "memory": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "Memory while the queue is on disk: the container's limit, GOMEMLIMIT and the memory limiter's check interval. Applies only when enabled is true.",
+                  "properties": {
+                    "limit": {"type": "string", "pattern": "^[1-9][0-9]*(Mi|Gi)$"},
+                    "goMemLimit": {"type": "string", "pattern": "^$|^[1-9][0-9]*(MiB|GiB)$", "description": "Empty: no GOMEMLIMIT."},
+                    "limiterCheckInterval": {"type": "string", "pattern": "^[1-9][0-9]*(ms|s)$"}
+                  }
+                }
               }
             }
           }

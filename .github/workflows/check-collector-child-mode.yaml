@@ -33,6 +33,9 @@ on:
       - "tests/collector-child-pss-kind.py"
       - "tests/clickhouse-disk-scrape-docker.py"
       - "tests/refused-requests-docker.py"
+      - "tests/audit-collector-final-docker.py"
+      - "tests/audit-collector-load-docker.py"
+      - "tests/audit-disk-queue-docker.py"
       - "tests/address-idp-actions-render.py"
       - "tests/fixtures/collector-child-values.yaml"
       - "tests/fixtures/collector-child-gateway-values.yaml"
@@ -59,6 +62,9 @@ on:
       - "tests/collector-child-pss-kind.py"
       - "tests/clickhouse-disk-scrape-docker.py"
       - "tests/refused-requests-docker.py"
+      - "tests/audit-collector-final-docker.py"
+      - "tests/audit-collector-load-docker.py"
+      - "tests/audit-disk-queue-docker.py"
       - "tests/address-idp-actions-render.py"
       - "tests/fixtures/collector-child-values.yaml"
       - "tests/fixtures/collector-child-gateway-values.yaml"
@@ -136,6 +142,12 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 15
         run: python3 tests/refused-requests-docker.py .
+      # Short form (LONG=1 on a machine runs every case 5 times): the control (memory block set back) dies within up to 8 rounds of 20 requests of
+      # 7.5 MB at once, the shipped memory block survives 2 rounds, and a restart with a full queue drains inside its limit with every accepted record stored.
+      - name: The audit collector with the queue on disk survives a burst of large requests, and drains a full queue after a restart
+        if: ${{ !cancelled() }}
+        timeout-minutes: 45
+        run: python3 tests/audit-collector-final-docker.py .
 
   pss:
     runs-on: ubuntu-latest

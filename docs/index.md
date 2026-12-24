@@ -37,6 +37,7 @@ repos `krateo-platformops/otel-collector` and `krateo-platformops/sse-proxy`.
 - [release](./release.md) — how a release ships (semver tag → all first-class charts to GHCR).
 - [gateway](./gateway.md) — the host OTLP gateway for child clusters: what it trusts and drops, the
   namespace-label and Service contracts (`krateo-otel-gateway.krateo-system`, 4317/4318), the NetworkPolicy.
+- [audit-collector-memory](./audit-collector-memory.md) — the audit collector's memory with the queue on disk: limit, Go memory limit, limiter interval, what was measured, the margin.
 - [export](./export.md) — the egress collector: publishing the platform's telemetry (and, opt-in, audit records) to external
   OTLP endpoints; the Service and port contract the senders use (`krateo-otel-export`, 4317 and 4319), the namespace scope,
   credentials from Secrets, the NetworkPolicy, failure behaviour, the metrics to alert on.

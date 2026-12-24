@@ -71,13 +71,12 @@ auditCollector:
   # ClickHouse exporter of this pod keeps its sending queue in a file on it. A record that was accepted is still there after the pod is replaced,
   # killed or moved. Not after the loss of the VOLUME (a node's disk, a zone): there is no second copy, and the records on a volume that cannot be
   # attached wait for it. At-least-once: a batch being sent when the pod dies is sent again, so a record can be stored twice (krateo_audit has no
-  # id to drop one by). A full queue or a full file REFUSES: the sender gets Unavailable and repeats, nothing accepted is dropped. A damaged file
+  # id to drop one by). A full queue or a full file REFUSES: the sender gets Unavailable and repeats. A damaged file
   # (a storage fault: with fsync on a killed pod leaves a readable file) STOPS the collector at start, loudly: it never starts a new empty queue by itself
   # and never deletes the file. Senders are refused and repeat meanwhile. A person looks at the volume, moves the file aside (never deletes it),
   # starts the pod and keeps the file as evidence; the records in it are not in the table (templates/NOTES.txt has the steps).
   # An accepted record survives a node crash only with fsync on (the default); that is tested with a device that drops writes (tests/audit-disk-queue-docker.py NODECRASH).
-  # SWITCHING ON: do it while ClickHouse is healthy. The new pods are ready before the Deployment is removed, and the old ones flush the records in
-  # their memory while they stop (60 s); a ClickHouse that is away then keeps them from flushing, and what is in their memory is lost.
+  # SWITCHING ON: do it while ClickHouse is healthy.
   # SWITCHING OFF or scaling down: the volumes stay (they hold accepted records) and nothing drains them by itself. See templates/NOTES.txt.
   queue:
     disk:
@@ -91,11 +90,20 @@ auditCollector:
       storageClassName: ""
       # The size of EACH exporter's queue, in bytes (the audit exporter, the gateway's, the metrics one: each has its own file). Above the
       # exporters' batch max_size (10 MiB); safely smaller than a third of the volume.
-      # The file's size limit is THREE TIMES this (4 KiB pages, and every read of the queue also writes: a full file loses accepted records, a full queue only refuses), and compaction's thresholds follow it (a tenth of the file, at most 100 MiB, to rebound; a tenth of that to trigger): the collector
+      # The file's size limit is THREE TIMES this (the file also grows while the queue is read, so it needs room beyond the queue; at the queue size, new requests are refused with 503 and the sender sends them again), and compaction's thresholds follow it (a tenth of the file, at most 100 MiB, to rebound; a tenth of that to trigger): the collector
       # refuses to start when the rebound threshold is above the file's max size, so the render refuses a queueBytes under 4 MiB (the schema's minimum is 32 MiB).
       queueBytes: 536870912
       # fsync after every write: an accepted record survives a node crash, not only the end of the process. Costs time per request.
       fsync: true
+      # MEMORY while the queue is on disk (sized for 20 requests of 7.5 MB at the same moment; measured, docs/audit-collector-memory.md).
+      # Only applies when `enabled` is true; off, everything above (auditCollector.resources) stays as it is.
+      #   limit                 the container's memory LIMIT (the request stays what auditCollector.resources says).
+      #   goMemLimit            GOMEMLIMIT of the process: the Go runtime collects harder before it reaches the limit. Below `limit`.
+      #   limiterCheckInterval  how often the memory limiter reads the memory.
+      memory:
+        limit: 1Gi
+        goMemLimit: 800MiB
+        limiterCheckInterval: 100ms
 
 # THE NODE AGENT'S PRIORITY (templates/priorityclass.yaml). A node agent has to land on every node, so
 # it runs above ordinary workloads: when a node is full, the scheduler preempts a normal pod to place it
