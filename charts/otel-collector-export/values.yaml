@@ -80,6 +80,8 @@ scope:
   # attribute only has to be present. A resource that lacks the attribute does not leave. Example: only what a team owns
   #   - attribute: example.com/export
   #     matches: "true"
+  # An entry can name the kinds it applies to: `signals: [metrics]` (logs, metrics, traces; audit records are log records and follow
+  # logs). Without `signals` it applies to all three. So a program's CPU and memory can leave while its logs do not.
   include: []
   # Telemetry that carries no k8s.namespace.name (node and cluster level: host metrics, the cluster collector's own
   # metrics). false drops it. The same scope applies to audit records.
@@ -118,6 +120,11 @@ fields: {}
 # What a failing or slow destination may cost. Failed batches are retried for a bounded time, held in a bounded queue,
 # and when the queue is full the collector refuses new data at once (the sender's own exporter is configured not to
 # retry, so a refusal costs the sender nothing but that one copy). Nothing here can hold a sender back.
+# false (default): the render is unchanged. true: the marker rule krateo.identity.unverified also runs as a processor of its own, first in every pipeline, so
+# otelcol_processor_filter_{logs,datapoints,spans}_filtered{filter="filter/unverified"} is exactly the number of marked records refused per kind (audit records
+# are log records and add to logs). The rule stays first inside filter/scope as well; nothing is weakened, the count is an addition.
+separateUnverifiedFilter: false
+
 delivery:
   queueSize: 1000
   numConsumers: 4

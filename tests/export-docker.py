@@ -475,6 +475,33 @@ def main():
                 check(present == expect, f"{case}: {what} {'arrives' if expect else 'does NOT arrive'}")
         exp.stop()
 
+        print("== run 7b: separateUnverifiedFilter counts exactly the marked records per kind")
+        unv = {**base, "separateUnverifiedFilter": True, "scope": {"namespaces": ["team-a"], "unscoped": True}}
+        exp = Export(root, net, work, secrets, unv, "run7b")
+        created.append(exp)
+        h0, g0 = http_in.offset(), grpc_in.offset()
+        M = {"krateo.identity.unverified": "true"}
+        for sig in ("logs", "metrics", "traces"):
+            for i in range(3):
+                send(net, sig, 4317, f"r7b-{sig}-marked{i}", "team-a", attrs=M)
+            send(net, sig, 4317, f"r7b-{sig}-ok", "team-a")
+            send(net, sig, 4317, f"r7b-{sig}-other", "team-z")
+        for i in range(2):
+            send(net, "logs", 4319, f"r7b-audit-marked{i}", "team-a", audit_shape=True, attrs=M)
+        send(net, "logs", 4319, "r7b-audit-ok", "team-a", audit_shape=True)
+        wait_for(lambda: all(f"r7b-{s}-ok" in http_in.arrived(h0)[s] for s in ("logs", "metrics", "traces")) and "r7b-audit-ok" in grpc_in.arrived(g0)["logs"], 60)
+        time.sleep(7)
+        m7 = exp.metrics()
+        def filt(kind, which):
+            return sum(v for k, v in m7.items() if k.startswith(f"otelcol_processor_filter_{kind}_filtered") and f'filter="{which}"' in k)
+        a7 = http_in.arrived(h0)
+        check(not any("marked" in n for s in ("logs", "metrics", "traces") for n in a7[s]), "no marked record arrived outside")
+        # each send() writes the same number of records, so the exact count is a ratio: the one send of team-z is what filter/scope counts; the marked sends are 5 (logs: 3 + 2 audit), 3 and 3
+        for kind, nsends, label in (("logs", 5, "log records (3 sends on the logs port + 2 on the audit port)"), ("datapoints", 3, "metric data points"), ("spans", 3, "spans")):
+            u, sc = filt(kind, "filter/unverified"), filt(kind, "filter/scope")
+            check(sc > 0 and u == nsends * sc, f"filter/unverified counted exactly the marked {label}: {u:.0f} = {nsends} x {sc:.0f} (the {sc:.0f} that filter/scope counted are the one send of team-z)")
+        exp.stop()
+
         print("== run 3: a WRONG credential in the Secret (control for run 1)")
         exp = Export(root, net, work, wrong,
                      {**base, "delivery": {"queueSize": 1000, "numConsumers": 4, "retryInitialInterval": "1s",

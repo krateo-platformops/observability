@@ -350,6 +350,18 @@ def main():
             check(res_keys == expect_attrs, f"{label}: the resource attributes outside are {sorted(res_keys)}")
         finally:
             rig.stop()
+    sigs = {"include": [{"attribute": "team", "matches": "a.*", "signals": ["metrics"]}]}
+    rig = Rig(root, {**BASE, "scope": {**BASE["scope"], **sigs}}, "inc-sig")
+    try:
+        rig.send(logs=many(logs_req, "resourceLogs"), traces=many(lambda r: traces_req(r, links=False), "resourceSpans"), metrics=many(metrics_req, "resourceMetrics"))
+        text, docs = rig.received()
+        everyone = {s for s, _ in rs}
+        check(services(docs, "resourceLogs") == everyone and services(docs, "resourceSpans") == everyone,
+              "include with signals [metrics]: logs and traces are not narrowed (all four resources leave)")
+        check(services(docs, "resourceMetrics") == {"r1-match", "r4-no-needed"},
+              f"include with signals [metrics]: metrics are narrowed to the resources that have a matching team ({sorted(services(docs, 'resourceMetrics'))})")
+    finally:
+        rig.stop()
     rig = Rig(root, BASE, "inc-ctl")
     try:
         rig.send(logs=many(logs_req, "resourceLogs"))
