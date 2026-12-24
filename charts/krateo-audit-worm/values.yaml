@@ -12,6 +12,9 @@ clickhouse:
   # Database that holds krateo_audit (the collector's clickhouse/audit exporter
   # writes database `default`). The WORM + seal tables are created here too.
   database: default
+  # Seconds a job waits for a connection to be made. A server that accepts the connection and never answers ends a query at seal.queryTimeoutSeconds or
+  # verify.queryTimeoutSeconds (below), and the run says so (status store_unreachable, krateo.audit.timeout true) instead of standing still until its Job deadline.
+  connectTimeoutSeconds: 30
   # Empty name: each job logs in as its own user (seal.credentialsSecret, verify.credentialsSecret).
   # A name makes both jobs use that one Secret instead, for another ClickHouse.
   credentialsSecret:
@@ -122,6 +125,9 @@ seal:
   # SELECT on krateo_audit; SELECT, INSERT and CREATE on the two WORM tables and the view. It cannot
   # ALTER, DELETE, DROP or TRUNCATE anything.
   credentialsSecret: clickhouse-audit-sealer-credentials
+  # The longest ONE ClickHouse query of the seal job may run (the server stops it; the client waits ten seconds more for the answer). The chart refuses a value whose
+  # double is not below activeDeadlineSeconds: the job needs the time to say what happened. Needs a login that may set max_execution_time (readonly 2, as the platform's profiles are).
+  queryTimeoutSeconds: 120
 
 # Verification: recompute the chain and emit an OTel-shaped JSON line to stdout
 # every run (status ok|tampered|unprotected|unsealed|stale). The line is collected
@@ -136,6 +142,9 @@ verify:
   silentAfterSeconds: 5400
   # ClickHouse user audit_verifier (krateo-observability 0.1.42 and later): reads the three audit tables.
   credentialsSecret: clickhouse-audit-verifier-credentials
+  # The longest ONE ClickHouse query of the verifier may run, in either speed (see seal.queryTimeoutSeconds). A batch of the full pass is a few queries of a few seconds each
+  # whatever the table's size, so this is far above what a healthy server needs. A query that runs past it ends the run with status store_unreachable and krateo.audit.timeout true. The verifier's time budget is its Job's deadline less this limit less 30 s; the chart refuses a limit that leaves less than 30 s of it.
+  queryTimeoutSeconds: 120
   # THE TWO SPEEDS. The schedule above is the FAST run: the seals of the last fastWindowHours, from the stored hash of the seal before them, plus the signed head's seal
   # (with checkpoints), every time. A row that was changed before that window is found by the FULL run (below), once a day, which recomputes the whole chain in batches
   # of batchSeals seals so that its memory is bounded by one batch, not by the table. "ok" on an hourly line therefore means "ok since the last clean full pass", and a

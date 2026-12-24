@@ -108,6 +108,13 @@ jobs:
       - name: The auditors' script on good days and on tampered ones
         if: ${{ !cancelled() }}
         run: charts/krateo-audit-worm/tests/export-auditor.sh
+      # The second source for the Docker Hub images (tests/images.py), proven where it is needed: Docker Hub is made to refuse, the 24.8 ClickHouse image (not pulled by anything yet) must arrive from
+      # mirror.gcr.io under its own name with the pinned digest, and an image with no pin must still stop the run. Also red here if the mirror stops answering us.
+      - name: The second source for Docker Hub images works from this runner
+        if: ${{ !cancelled() }}
+        run: |
+          python3 charts/krateo-audit-worm/tests/images.py proof clickhouse/clickhouse-server:24.8.14.39-alpine
+          python3 charts/krateo-audit-worm/tests/images.py control
       - name: Run the verifier through each kind of damage
         if: ${{ !cancelled() }}
         run: charts/krateo-audit-worm/tests/verify-docker.sh

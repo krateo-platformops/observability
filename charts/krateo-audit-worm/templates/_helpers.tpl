@@ -27,6 +27,12 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
   value: {{ .root.Values.clickhouse.port | quote }}
 - name: CH_DB
   value: {{ .root.Values.clickhouse.database | quote }}
+- name: CH_CONNECT_TIMEOUT
+  value: {{ .root.Values.clickhouse.connectTimeoutSeconds | quote }}
+{{- if .qt }}
+- name: CH_QUERY_TIMEOUT
+  value: {{ .qt | quote }}
+{{- end }}
 - name: CLICKHOUSE_USER
   valueFrom:
     secretKeyRef:

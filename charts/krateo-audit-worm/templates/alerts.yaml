@@ -18,8 +18,10 @@
 {{- $sealer := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-sealer'" (include "krateo-audit-worm.name" .) }}
 {{- $vNow := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND)" $status $verifier $lookSeconds }}
 {{- /* A line without a mode is 0.2.1's hourly run, which checked the whole chain: it counts as BOTH until a newer line of each mode exists. The fast and the full run keep a state each: a clean hourly line must not clear what the daily full pass found, so a state Alert reads the newest line of each mode. */ -}}
-{{- $vFast := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') IN ('fast', '') AND Timestamp >= now() - INTERVAL %d SECOND)" $status $verifier $lookSeconds }}
-{{- $vFull := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') IN ('full', '') AND Timestamp >= now() - INTERVAL %d SECOND)" $status $verifier (int (mul .Values.verify.full.maxAgeHours 3600)) }}
+{{- /* A pass that stopped on its budget (status unknown, reason budget) is its own state here, out_of_time: nothing suspicious was found in the part it read, so it is not in chain-not-ok's list; verifier-out-of-time reads it. */ -}}
+{{- $effective := printf "if(%s = 'unknown' AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.unknown_reason') = 'budget', 'out_of_time', %s)" $status $status }}
+{{- $vFast := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') IN ('fast', '') AND Timestamp >= now() - INTERVAL %d SECOND)" $effective $verifier $lookSeconds }}
+{{- $vFull := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') IN ('full', '') AND Timestamp >= now() - INTERVAL %d SECOND)" $effective $verifier (int (mul .Values.verify.full.maxAgeHours 3600)) }}
 {{- $sNow := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND)" $status $sealer $lookSeconds }}
 ---
 apiVersion: observability.krateo.io/v1alpha1
@@ -33,6 +35,8 @@ spec:
   displayName: "Audit chain failed verification"
   # the audit chain failed its integrity check, so the log may have been tampered with.
   severity: Critical
+  # A declared MaintenanceWindow must never hold back this one: it reports damage that planned downtime does not cause (alert-provider-crds 0.2.97 or later).
+  maintenancePolicy: Ignore
   # The newest line of the fast run or the newest line of the full run: either one in a bad status holds the Alert until a newer line of the SAME mode says otherwise.
   where: {{ printf "%s IN ('tampered', 'unprotected', 'unsealed', 'stale', 'unknown') OR %s IN ('tampered', 'unprotected', 'unsealed', 'stale', 'unknown')" $vFast $vFull | quote }}
   threshold: 1
@@ -71,6 +75,8 @@ spec:
   displayName: "Audit signed head invalid, missing or contradicting the chain"
   # the signed head does not verify, is gone, or contradicts the chain, or a signed copy of it does: the chain may have been rewritten.
   severity: Critical
+  # A declared MaintenanceWindow must never hold back this one: it reports damage that planned downtime does not cause (alert-provider-crds 0.2.97 or later).
+  maintenancePolicy: Ignore
   # The tamper-class statuses of BOTH jobs: the verifier's, and the sealer's own events (the seal pod is the first to see the signed head contradict the chain).
   where: {{ printf "%s IN ('checkpoint_invalid', 'checkpoint_mismatch', 'checkpoint_key_changed', 'head_regression', 'head_missing', 'head_detached') OR %s IN ('head_detached', 'head_regression', 'head_missing', 'sign_refused', 'signature_invalid')" $vNow $sNow | quote }}
   threshold: 1
@@ -89,6 +95,8 @@ spec:
   displayName: "Audit signed head made with a key that is not pinned"
   # the head names a key version the release does not pin, usually after a key rotation: genuine (the key service vouches), not yet checkable offline.
   severity: High
+  # A declared MaintenanceWindow must never hold back this one: it reports damage that planned downtime does not cause (alert-provider-crds 0.2.97 or later).
+  maintenancePolicy: Ignore
   where: {{ printf "%s = 'checkpoint_key_unpinned'" $vNow | quote }}
   threshold: 1
   thresholdType: above
@@ -139,13 +147,14 @@ metadata:
     {{- include "krateo-audit-worm.labels" . | nindent 4 }}
 spec:
   displayName: "Audit jobs cannot reach the audit database"
-  # the seal or the verify Job could not ask ClickHouse a question: nothing was sealed or verified. An outage, not tampering and not the key service.
+  # the seal or the verify Job could not ask ClickHouse a question: nothing was sealed or verified. An outage, not tampering and not the key service. Since 0.2.3 it also
+  # covers a server that is up but does not answer in time: the line then carries krateo.audit.timeout true and the code, name and table of the query that was stopped.
   severity: High
   where: {{ printf "%s = 'store_unreachable' OR %s = 'store_unreachable'" $vNow $sNow | quote }}
   threshold: 1
   thresholdType: above
   interval: 15m
-  description: "The audit seal or verify Job could not reach the audit database (ClickHouse), so nothing was sealed or verified. This is an outage, not a sign of tampering; the next run that can connect catches up."
+  description: "The audit seal or verify Job could not reach the audit database (ClickHouse), or a query of it ran past its time limit (krateo.audit.timeout on the line), so nothing was sealed or verified. This is an outage or an overloaded server, not a sign of tampering; the next run that can connect catches up."
 ---
 apiVersion: observability.krateo.io/v1alpha1
 kind: Alert
@@ -179,11 +188,31 @@ spec:
   # The verifier ended without a verdict although the database answers: a table could not be read (a damaged part, a failed query). Not tamper evidence and not an outage:
   # the line names the table and the ClickHouse error code and carries no data. The runbook is in the README ("When the chain cannot be read"). Per mode, like chain-not-ok.
   severity: High
+  # A declared MaintenanceWindow must never hold back this one: it reports damage that planned downtime does not cause (alert-provider-crds 0.2.97 or later).
+  maintenancePolicy: Ignore
   where: {{ printf "%s = 'unreadable' OR %s = 'unreadable'" $vFast $vFull | quote }}
   threshold: 1
   thresholdType: above
   interval: 15m
   description: "The audit verifier could not read the audit tables, so it reached no verdict. Look at the table and ClickHouse error code on its line, then follow the README's runbook (CHECK TABLE, restore from backup, delete nothing)."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-verifier-out-of-time
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit verification ran out of time"
+  # The verifier stopped between two batches because its time budget was used up (status unknown, reason budget): it has not read the whole chain in this run. Nothing suspicious was
+  # found in the part it did read (damage there would have made the status tampered). Not an alarm about the data: the pass needs more time. Per mode, cleared by a newer finished line of the same mode.
+  severity: High
+  where: {{ printf "%s = 'out_of_time' OR %s = 'out_of_time'" $vFast $vFull | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 15m
+  description: "The audit verifier ran out of time and did not read the whole chain in its last run; nothing suspicious was found in the part it read. The pass needs more time: raise verify.full.activeDeadlineSeconds (or activeDeadlineSeconds for the hourly run), lower verify.batchSeals, or find out why the database is slow or overloaded. Until a run finishes, a change in the part that was not read is not found; verifier-full-pass-stale still counts from the last complete pass."
 ---
 apiVersion: observability.krateo.io/v1alpha1
 kind: Alert
@@ -197,6 +226,8 @@ spec:
   # The sealer's own check after an insert failed: the seal it wrote is not in the table, or is there more than once (seal_not_written, seal_not_unique). The newest sealer line decides, so
   # the next clean run puts it back. seal_unguarded is a state of the seal table, not an event, and has no Alert; seal_race is a warning the other sealer resolved.
   severity: High
+  # A declared MaintenanceWindow must never hold back this one: it reports damage that planned downtime does not cause (alert-provider-crds 0.2.97 or later).
+  maintenancePolicy: Ignore
   where: {{ printf "%s IN ('seal_not_written', 'seal_not_unique')" $sNow | quote }}
   threshold: 1
   thresholdType: above
@@ -212,6 +243,7 @@ metadata:
     {{- include "krateo-audit-worm.labels" . | nindent 4 }}
 spec:
   displayName: "The audit chain is shorter than before"
+  # A pass that ran out of time (krateo.audit.verify.complete 0) reports the head of the part it read, not the chain's: its lines are left out of both sides, or every budget stop would look like a shorter chain.
   # The newest verifier line reports a chain head (krateo.audit.head_seal_seq) lower than the highest one of the last seven days. Dropping the log, its mirroring view and the seal table
   # together leaves new, EMPTY tables: that looks like a new installation to both jobs and the verifier says ok, so the length is the only trace. A line without the number counts as 0
   # (the "not initialized yet" line too); a number that is not a number counts as 0 and never raises an error. A real new installation has no higher number before it, so it stays quiet.
@@ -219,7 +251,9 @@ spec:
   # reached a verdict count (they carry krateo.audit.checked_seals: the normal line, "not initialized yet" and "initializing"): store_unreachable and unreadable have no head and are not a shorter
   # chain, and a future status without a verdict is left out by itself.
   severity: Critical
-  where: {{ printf "(SELECT argMax(toUInt64OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.head_seal_seq')), Timestamp) FROM otel_logs WHERE %s AND JSONHas(Body, 'attributes', 'krateo.audit.checked_seals') AND Timestamp >= now() - INTERVAL 604800 SECOND) < (SELECT max(toUInt64OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.head_seal_seq'))) FROM otel_logs WHERE %s AND JSONHas(Body, 'attributes', 'krateo.audit.checked_seals') AND Timestamp >= now() - INTERVAL 604800 SECOND)" $verifier $verifier | quote }}
+  # A declared MaintenanceWindow must never hold back this one: it reports damage that planned downtime does not cause (alert-provider-crds 0.2.97 or later).
+  maintenancePolicy: Ignore
+  where: {{ printf "(SELECT argMax(toUInt64OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.head_seal_seq')), Timestamp) FROM otel_logs WHERE %s AND JSONHas(Body, 'attributes', 'krateo.audit.checked_seals') AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.complete') != '0' AND Timestamp >= now() - INTERVAL 604800 SECOND) < (SELECT max(toUInt64OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.head_seal_seq'))) FROM otel_logs WHERE %s AND JSONHas(Body, 'attributes', 'krateo.audit.checked_seals') AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.complete') != '0' AND Timestamp >= now() - INTERVAL 604800 SECOND)" $verifier $verifier | quote }}
   threshold: 1
   thresholdType: above
   interval: 15m

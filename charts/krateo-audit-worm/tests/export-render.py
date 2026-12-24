@@ -35,8 +35,8 @@ ENABLED = ["-f", str(CHART / "ci" / "enabled-values.yaml")]
 
 docs, _ = render()
 names = sorted(f"{d['kind']}/{d['metadata']['name']}" for d in docs)
-check(names == ["Alert/krateo-audit-worm-chain-not-ok", "Alert/krateo-audit-worm-chain-shorter", "Alert/krateo-audit-worm-chain-unreadable", "Alert/krateo-audit-worm-sealer-error", "Alert/krateo-audit-worm-store-unreachable", "Alert/krateo-audit-worm-verifier-full-pass-stale", "Alert/krateo-audit-worm-verifier-silent",
-                "ConfigMap/krateo-audit-worm-scripts", "CronJob/krateo-audit-worm-seal", "CronJob/krateo-audit-worm-verify", "CronJob/krateo-audit-worm-verify-full"], f"the default render is the seal, verify, scripts and seven Alerts: {names}")
+check(names == ["Alert/krateo-audit-worm-chain-not-ok", "Alert/krateo-audit-worm-chain-shorter", "Alert/krateo-audit-worm-chain-unreadable", "Alert/krateo-audit-worm-sealer-error", "Alert/krateo-audit-worm-store-unreachable", "Alert/krateo-audit-worm-verifier-full-pass-stale", "Alert/krateo-audit-worm-verifier-out-of-time", "Alert/krateo-audit-worm-verifier-silent",
+                "ConfigMap/krateo-audit-worm-scripts", "CronJob/krateo-audit-worm-seal", "CronJob/krateo-audit-worm-verify", "CronJob/krateo-audit-worm-verify-full"], f"the default render is the seal, verify, scripts and eight Alerts: {names}")
 check(not any("export" in n for n in names), "nothing named export in the default render")
 
 docs, _ = render(*ENABLED)
@@ -281,5 +281,55 @@ for args, why in ((["--set", "verify.fastWindowHours=24"], "a fast window shorte
     check(xd is None and "fastWindowHours" in (xe or ""), f"refused: {why}")
 xd, xe = render("--set", "verify.full.schedule=0 */6 * * *", "--set", "verify.fastWindowHours=3")
 check(xd is not None, "a schedule the chart cannot judge is not refused")
+
+# The line a job writes is built by SQL from a shell string: `emit SERVICE STATUS SEV NUM BODY ",'key','value',..."`. The shell can be right and the SQL wrong (a doubled quote made every verdict
+# unreadable in 0.2.3's first run, and nothing on a developer's machine saw it). Every emit argument of the three scripts must be an even run of 'key','value' entries that ends exactly at the
+# argument's closing quote; ${X:+...} counts as its text and every other expansion as one value. Run on the broken commit, this check fails on verify.sh.
+_cm = yaml.safe_load(subprocess.run(["helm", "template", "audit", str(CHART), "--show-only", "templates/configmap-scripts.yaml"], capture_output=True, text=True).stdout)["data"]
+_pairs = re.compile(r"^(,'[A-Za-z0-9_.]+','[^']*')*$")
+_emit = re.compile(r'\bemit\s+(?:"[^"]*"|\S+)\s+(?:"[^"]*"|\S+)\s+(?:"[^"]*"|\S+)\s+(?:"[^"]*"|\S+)\s+"[^"]*"\s+"(,\'.*)$')
+_seen = _bad = 0
+for _name in ("seal.sh", "verify.sh", "lib.sh"):
+    for _no, _line in enumerate(_cm[_name].split("\n"), 1):
+        _m = _emit.search(_line)
+        if not _m or _line.lstrip().startswith("#"):
+            continue
+        _arg = _m.group(1)
+        for _ in range(4):
+            _arg = re.sub(r"\$\{[A-Za-z_]+:\+([^{}]*)\}", r"\1", _arg)
+            _arg = re.sub(r"\$\([^()]*\)", "V", _arg)
+        _arg = re.sub(r"\$\{[^{}]*\}", "V", _arg)
+        _arg = re.sub(r"\$[A-Za-z_][A-Za-z_0-9]*", "V", _arg).split('"')[0]
+        _seen += 1
+        if not _pairs.match(_arg):
+            _bad += 1
+            check(False, f"{_name} line {_no}: the emit argument is not key/value pairs ending at its closing quote: ...{_arg[-100:]}")
+check(_seen >= 10 and _bad == 0, f"every emit argument of the scripts is well formed key/value pairs ({_seen} checked, {_bad} malformed)")
+
+# the images the tests pull: the words of a registry's refusal are recognised, every image the tests use has a pinned second source (offline)
+_im = subprocess.run([sys.executable, "-I", str(pathlib.Path(__file__).resolve().parent / "images.py"), "selftest"], capture_output=True, text=True)
+for _l in _im.stdout.splitlines():
+    if _l.startswith("FAIL"):
+        check(False, "images.py: " + _l[6:])
+check(_im.returncode == 0, "tests/images.py selftest passes (refusal words, pins for every image the tests use)")
+
+# 0.2.3: a declared MaintenanceWindow holds back the incident of every Alert that does not say maintenancePolicy: Ignore. Exactly the Alerts that report damage say it;
+# the ones whose ordinary cause is a restart or a slow database do not.
+IGNORE = {"chain-not-ok", "chain-shorter", "chain-unreadable", "sealer-error"}
+IGNORE_CP = {"checkpoint-invalid", "checkpoint-key-unpinned"}
+SUPPRESS = {"verifier-silent", "store-unreachable", "verifier-full-pass-stale", "verifier-out-of-time"}
+SUPPRESS_CP = {"signer-unavailable", "head-stale"}
+for label, args, want_ign, want_sup in (("default", [], IGNORE, SUPPRESS), ("signed head on", CP_ON, IGNORE | IGNORE_CP, SUPPRESS | SUPPRESS_CP)):
+    md, _ = render(*args)
+    al = {d["metadata"]["name"].removeprefix("krateo-audit-worm-"): d for d in md if d["kind"] == "Alert"}
+    got_ign = {n for n, d in al.items() if d["spec"].get("maintenancePolicy") == "Ignore"}
+    got_other = {n for n, d in al.items() if d["spec"].get("maintenancePolicy") not in (None, "Suppress")}
+    check(got_ign == want_ign and set(al) == want_ign | want_sup and got_other == got_ign,
+          f"{label}: Ignore on exactly {sorted(want_ign)}, not on {sorted(want_sup)} (rendered {sorted(al)}, Ignore {sorted(got_ign)})")
+
+docs0, _ = render()
+# 0.2.3: a pass cut short by its budget reports the head of the part it read; chain-shorter leaves such lines out of both of its sides
+cs = next(d for d in docs0 if d["kind"] == "Alert" and d["metadata"]["name"].endswith("-chain-shorter"))
+check(cs["spec"]["where"].count("krateo.audit.verify.complete') != '0'") == 2, "chain-shorter leaves lines of a cut-short pass out of both sides")
 
 sys.exit(1 if FAILS else 0)

@@ -15,6 +15,7 @@ another kind that must not count; and (for each Alert) no line at all. An Alert 
 
 Run: python3 charts/krateo-audit-worm/tests/alerts-docker.py        Needs docker, helm, PyYAML. Exit 0 = all passed.
 """
+import json
 import pathlib
 import re
 import subprocess
@@ -23,6 +24,9 @@ import tempfile
 import time
 
 import yaml
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import images  # noqa: E402  (one place that pulls the test images, with a second source for the ones that have it)
 
 CHART = pathlib.Path(__file__).resolve().parents[1]
 NAME = f"audit-alerts-{int(time.time())}"
@@ -78,6 +82,7 @@ for d in docs:
             (tmp / "export" / k).write_text(v)
 
 try:
+    images.pull_images([f"{values['image']['repository']}:{values['image']['tag']}"])
     dk("run", "-d", "--name", NAME, "-e", "CLICKHOUSE_USER=e2e", "-e", "CLICKHOUSE_PASSWORD=e2e", "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1",
        "-v", f"{tmp}/scripts:/scripts:ro", "-v", f"{tmp}/export:/export:ro", f"{values['image']['repository']}:{values['image']['tag']}")
     for _ in range(90):
@@ -161,17 +166,32 @@ try:
     V_OK = lambda: verifier("ok")  # noqa: E731
     S_OK = lambda: sealer("ok")  # noqa: E731
     FULL_AGE = values["verify"]["full"]["maxAgeHours"] * 3600
+    # A pass that ran past its budget (0.2.3) wrote status unknown with reason budget and complete 0: it is not tamper evidence (chain-not-ok must not ring for it), it must not count as a full pass
+    # (the age stays that of the last COMPLETE one), and verifier-out-of-time is the one that reads it.
+    BUDGET = lambda mode: job_line("krateo-audit-verifier", "unknown", extra=f",'krateo.audit.verify.mode','{mode}','krateo.audit.verify.unknown_reason','budget','krateo.audit.verify.complete','0'")  # noqa: E731
     # A clean hourly line must not clear what the daily full pass found: the full pair's KEEP line is a newer fast "ok".
     state("chain-not-ok", DAY, [(V_BAD("tampered"), V_OK),
                                 (lambda: verifier("tampered", "full"), lambda: verifier("ok", "full"), FULL_AGE, [V_OK])],
-          other=[lambda: sealer("head_detached"), V_BAD("checkpoint_key_unpinned")], keep=[S_OK])
+          other=[lambda: sealer("head_detached"), V_BAD("checkpoint_key_unpinned"), lambda: BUDGET("fast"), lambda: BUDGET("full")], keep=[S_OK])
+    state("verifier-out-of-time", DAY, [(lambda: BUDGET("fast"), V_OK), (lambda: BUDGET("full"), lambda: verifier("ok", "full"), FULL_AGE, [V_OK])],
+          other=[V_BAD("tampered"), V_BAD("unknown"), V_BAD("unreadable"), S_OK], keep=[S_OK])
     state("checkpoint-invalid", DAY, [(V_BAD("checkpoint_invalid"), V_OK), (lambda: sealer("head_detached"), S_OK)],
           other=[V_BAD("tampered"), S_OK, V_OK], keep=[lambda: export("success", extra=ex_key("days_exported", 1))])
     state("checkpoint-key-unpinned", DAY, [(V_BAD("checkpoint_key_unpinned"), V_OK)], other=[V_BAD("checkpoint_invalid"), S_OK], keep=[S_OK])
     state("signer-unavailable", DAY, [(V_BAD("signer_unavailable"), V_OK)], other=[V_BAD("checkpoint_invalid"), S_OK], keep=[S_OK])
     state("head-stale", DAY, [(V_BAD("stale_head"), V_OK), (V_BAD("anchor_overdue"), V_OK)], other=[V_BAD("signer_unavailable"), S_OK], keep=[S_OK])
-    state("store-unreachable", DAY, [(lambda: local_line("krateo-audit-verifier", "store_unreachable"), V_OK), (lambda: local_line("krateo-audit-sealer", "store_unreachable"), S_OK)],
+    def timeout_line(service):
+        """The line a query past its time limit leaves (0.2.3): store_unreachable with the timeout attributes, built by the script's own functions."""
+        return real(f". /scripts/lib.sh; CH_QUERY_TIMEOUT=120; emit_local {service} store_unreachable ERROR 17 {q('t')} {q('a time limit ended a query')} "
+                    f"\"$(timeout_attrs 'Code: 159. DB::Exception: Timeout exceeded: elapsed 120.1 seconds, maximum: 120. krateo_audit_worm (TIMEOUT_EXCEEDED)')\"")
+
+    state("store-unreachable", DAY, [(lambda: local_line("krateo-audit-verifier", "store_unreachable"), V_OK), (lambda: local_line("krateo-audit-sealer", "store_unreachable"), S_OK),
+                                     (lambda: timeout_line("krateo-audit-verifier"), V_OK), (lambda: timeout_line("krateo-audit-sealer"), S_OK)],
           other=[V_BAD("tampered")], keep=[])
+    _t = json.loads(timeout_line("krateo-audit-verifier"))["attributes"]
+    check(_t.get("krateo.audit.timeout") == "true" and _t.get("krateo.audit.timeout.code") == "159" and _t.get("krateo.audit.timeout.name") == "TIMEOUT_EXCEEDED"
+          and _t.get("krateo.audit.timeout.table") == "krateo_audit_worm" and _t.get("krateo.audit.timeout.seconds") == "120",
+          f"a timeout line is one parseable line with the code, the name, the table and the limit: {_t}")
     absence("verifier-silent", SILENT, V_OK, other=[S_OK, lambda: export("success", extra=ex_key("days_exported", 1)), lambda: verifier("ok", "full")])
     # unreadable is its own status: per mode, cleared by a newer clean line of the same mode; a tampered line or the sealer's lines do not fire it.
     state("chain-unreadable", DAY, [(V_BAD("unreadable"), V_OK), (lambda: verifier("unreadable", "full"), lambda: verifier("ok", "full"), FULL_AGE, [V_OK])],
@@ -180,7 +200,7 @@ try:
     state("sealer-error", DAY, [(lambda: sealer("seal_not_unique", "krateo.audit.seal"), S_OK), (lambda: sealer("seal_not_written", "krateo.audit.seal"), S_OK)],
           other=[lambda: sealer("seal_race", "krateo.audit.seal"), lambda: sealer("seal_unguarded", "krateo.audit.seal"), V_BAD("seal_not_unique")], keep=[V_OK])
     # A clean FULL line keeps it quiet; a fast one, a full one with the chain not ok, and the sealer's do not.
-    absence("verifier-full-pass-stale", FULL_AGE, lambda: verifier("ok", "full"), other=[V_OK, lambda: verifier("tampered", "full"), S_OK])
+    absence("verifier-full-pass-stale", FULL_AGE, lambda: verifier("ok", "full"), other=[V_OK, lambda: verifier("tampered", "full"), S_OK, lambda: BUDGET("full")])
     FAILED = lambda: export("failed", "store_unreachable")  # noqa: E731
     OKRUN = lambda: export("success", extra=ex_key("days_exported", 0))  # noqa: E731
     state("export-failed", LOOK_FAILED, [(FAILED, OKRUN)], other=[V_BAD("tampered"), OKRUN], keep=[V_OK])
@@ -328,6 +348,11 @@ try:
     check(fires("chain-shorter"), "...and goes on firing while the chain is shorter than 50")
     plant(20, hl(51))
     check(not fires("chain-shorter"), "...and is quiet again when the chain passes its old head")
+    reset()
+    plant(7200, hl(50)); plant(100, job_line("krateo-audit-verifier", "unknown", extra=",'krateo.audit.verify.mode','full','krateo.audit.verify.complete','0','krateo.audit.verify.unknown_reason','budget','krateo.audit.checked_seals','3','krateo.audit.head_seal_seq','20'"))
+    check(not fires("chain-shorter"), "a pass cut short by its budget reports the head of the part it read (20, the chain's is 50): quiet")
+    plant(50, hl(30))
+    check(fires("chain-shorter"), "CONTROL a finished pass whose head is lower (30 after 50): fires")
     reset()
     plant(7200, hl(50)); plant(100, hl(40))
     check(fires("chain-shorter"), "a copy restored to an earlier point (head 40 after 50): fires")

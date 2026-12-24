@@ -34,6 +34,9 @@ import uuid
 
 import yaml
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import images  # noqa: E402  (one place that pulls the test images, with a second source for the ones that have it)
+
 CHART = pathlib.Path(__file__).resolve().parent.parent
 VALUES = yaml.safe_load((CHART / "values.yaml").read_text())
 CH_IMAGE = f"{VALUES['image']['repository']}:{VALUES['image']['tag']}"
@@ -154,6 +157,7 @@ with tempfile.TemporaryDirectory() as tmp:
         return r.returncode == 0, (r.stdout + r.stderr).strip()
 
     try:
+        images.pull_images([CH_IMAGE, SSL_IMAGE, BAO_IMAGE])
         sh("docker", "network", "create", NET)
         # ClickHouse
         sh("docker", "run", "-d", "--name", CH, "--network", NET, "-e", f"TZ={TZ}", "-e", "CLICKHOUSE_USER=e2e", "-e", f"CLICKHOUSE_PASSWORD={CHPW}",

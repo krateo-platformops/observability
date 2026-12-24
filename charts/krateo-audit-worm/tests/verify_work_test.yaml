@@ -27,3 +27,20 @@ tests:
           path: spec.jobTemplate.spec.template.spec.containers[0].volumeMounts
           content: {name: work, mountPath: /work}
           count: 1
+---
+suite: the seal Job keeps the error text of a failed query too, and set_status has somewhere to write
+templates:
+  - templates/cronjob-seal.yaml
+tests:
+  - it: the seal Job mounts a small writable /work in memory, with the default values (read-only root)
+    asserts:
+      - hasDocuments: {count: 1}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].volumeMounts
+          content: {name: work, mountPath: /work}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.volumes
+          content: {name: work, emptyDir: {medium: Memory, sizeLimit: 4Mi}}
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true

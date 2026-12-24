@@ -19,6 +19,9 @@ import uuid
 
 import yaml
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import images  # noqa: E402  (one place that pulls the test images, with a second source for the ones that have it)
+
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parents[3]).resolve()
 CHART, OBS = ROOT / "charts/krateo-audit-worm", ROOT / "charts/krateo-observability"
 VALUES = yaml.safe_load((CHART / "values.yaml").read_text())
@@ -84,6 +87,7 @@ with tempfile.TemporaryDirectory() as tmp:
                   **{u: {"password": pw, "profile": USERS[u]["profile"], "grants": USERS[u]["grants"]} for u, pw in users.items()}}}))
     (tmp / "users.yaml").chmod(0o644)
     try:
+        images.pull_images([SERVER, CLIENT])
         sh("docker", "network", "create", net)
         sh("docker", "run", "-d", "--name", srv, "--network", net, "-v", f"{tmp}/users.yaml:/etc/clickhouse-server/users.d/t.yaml:ro", SERVER)
 

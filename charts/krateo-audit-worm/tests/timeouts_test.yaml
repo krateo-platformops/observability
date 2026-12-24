@@ -1,0 +1,66 @@
+suite: no query of either job waits without a limit, and a verify pass cannot outlast its Job
+templates:
+  - templates/cronjob-seal.yaml
+  - templates/cronjob-verify.yaml
+tests:
+  - it: the seal Job gets the connect and the query limit from the values
+    template: templates/cronjob-seal.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: CH_CONNECT_TIMEOUT, value: "30"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: CH_QUERY_TIMEOUT, value: "120"}
+  - it: both verify Jobs get the limits, and a budget of their own deadline less the longest query and 30 s
+    template: templates/cronjob-verify.yaml
+    documentIndex: 0
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: CH_QUERY_TIMEOUT, value: "120"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: CH_CONNECT_TIMEOUT, value: "30"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: VERIFY_BUDGET_SECONDS, value: "150"}
+  - it: the full run's budget follows its own, longer deadline
+    template: templates/cronjob-verify.yaml
+    documentIndex: 1
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: VERIFY_BUDGET_SECONDS, value: "14250"}
+  - it: the limits follow the values
+    set:
+      seal.queryTimeoutSeconds: 60
+      verify.queryTimeoutSeconds: 90
+      clickhouse.connectTimeoutSeconds: 5
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: CH_CONNECT_TIMEOUT, value: "5"}
+  - it: a seal limit whose double reaches the Job's deadline is refused
+    template: templates/cronjob-seal.yaml
+    set:
+      seal.queryTimeoutSeconds: 150
+    asserts:
+      - failedTemplate:
+          errorPattern: "seal.queryTimeoutSeconds is 150"
+  - it: a verify limit that leaves the fast run less than 30 s of budget is refused
+    template: templates/cronjob-verify.yaml
+    set:
+      verify.queryTimeoutSeconds: 250
+    asserts:
+      - failedTemplate:
+          errorPattern: "verify.queryTimeoutSeconds is 250"
+  - it: a verify limit that leaves exactly 30 s of budget is accepted
+    template: templates/cronjob-verify.yaml
+    documentIndex: 0
+    set:
+      verify.queryTimeoutSeconds: 240
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: VERIFY_BUDGET_SECONDS, value: "30"}

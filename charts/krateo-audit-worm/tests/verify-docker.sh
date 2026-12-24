@@ -20,6 +20,8 @@ FAILS=0
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
 expect() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (got '$1', want '$2')"; fi; }
+# the images: the refusal words and the pins are what they should be, and a wrong digest is refused by the second source (tests/images.py; SKIP when the mirror cannot be reached)
+while IFS= read -r _l; do case "$_l" in PASS*) pass "${_l#PASS  }" ;; FAIL*) fail "${_l#FAIL  }" ;; *) echo "$_l" ;; esac; done < <(python3 "$HERE/images.py" selftest; python3 "$HERE/images.py" control)
 
 mkdir -p "$W/scripts"
 helm template t "$CHART" --set seal.lagSeconds=0 --show-only templates/configmap-scripts.yaml > "$W/cm.yaml"
@@ -29,6 +31,7 @@ w = sys.argv[1]
 for name, body in yaml.safe_load(open(f"{w}/cm.yaml"))["data"].items():
     open(f"{w}/scripts/{name}", "w").write(body)
 PY
+python3 "$HERE/images.py" pull "$IMAGE" || { echo "FAIL  the image $IMAGE could not be pulled"; exit 1; }   # one place for the second source (tests/images.py)
 docker run -d --name "$NAME" -e TZ="${SERVER_TZ:-UTC}" -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 -v "$W/scripts:/scripts:ro" "$IMAGE" >/dev/null
 # Every docker exec of this test goes through dx: a time limit, and when it is hit a line that says WHAT hung (the last argument: the query or the script) and what the container
 # was running, instead of a job that stays silent until somebody cancels it. No stdin is attached (no -i): nothing here feeds a command through stdin.
@@ -535,6 +538,120 @@ if mutated stale8 verify.sh 's/INTERVAL 5400 SECOND/INTERVAL 8 SECOND/'; then
     restore_script verify.sh
   fi
   expect "$(longrun 0 10)" "unsealed" "and rows that were already older than staleAfterSeconds when the run began, with nothing sealing them, are still unsealed"
+fi
+cp "$W/verify.sh.keep" "$W/scripts/verify.sh"
+
+echo "== time limits, and a pass that runs past its budget (0.2.3) =="
+# vout ENV...: the verifier's whole output; the exit code is the caller's $?
+vout() { dx -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$@" "$NAME" sh /scripts/verify.sh 2>&1; }
+vsay() { # TEXT NAME VALUE: the line says "krateo.audit...":"value"
+  printf '%s\n' "$1" | grep '"krateo.audit.status"' | tail -1 | grep -q "\"$2\":\"$3\""
+}
+mini
+expect "$(vrun -e CH_QUERY_TIMEOUT=5 | cut -d' ' -f1-2)" "0 ok" "CONTROL a query limit of 5 s on a healthy chain: ok (the limits do no harm by themselves)"
+# 1. the server answers, but ONE query runs past its limit: a query that would take hours, stopped by the server at 1 s
+if mutated slowquery verify.sh "/^ *AGE=\$(CHQ /i CHQ -q \"SELECT count() FROM numbers(1000000000000) WHERE sipHash64(number) = 1\" >/dev/null"; then
+  TA=$(date +%s); OUT=$(vout -e CH_QUERY_TIMEOUT=1); RC=$?; TB=$(date +%s)
+  expect "$RC" "1" "a query past its limit ends the run with exit 1"
+  vsay "$OUT" krateo.audit.status store_unreachable && pass "...and the status is store_unreachable (not unreadable, not ok)" || fail "...the status is not store_unreachable: $(printf '%s\n' "$OUT" | tail -2 | cut -c1-300)"
+  vsay "$OUT" krateo.audit.timeout true && pass "...and the line says timeout true" || fail "...no timeout true on the line"
+  vsay "$OUT" krateo.audit.timeout.code 159 && vsay "$OUT" krateo.audit.timeout.name TIMEOUT_EXCEEDED && pass "...with the server's code 159 and name" || fail "...no code 159 / TIMEOUT_EXCEEDED on the line"
+  [ $((TB - TA)) -lt 40 ] && pass "...in $((TB - TA)) s, not at a Job deadline" || fail "...it took $((TB - TA)) s"
+  printf '%s\n' "$OUT" | grep '"krateo.audit.status"' | tail -1 | python3 -c 'import json,sys; json.loads(sys.stdin.read())' 2>/dev/null && pass "...and the line is one parseable JSON line" || fail "...the line does not parse"
+  restore_script verify.sh
+fi
+# 2. a server that accepts the connection and never answers (a listener that reads and says nothing): the client's own limit (the query limit and ten seconds)
+# one listener per run, on its own port: each accepts ONE connection and then says nothing, and keeps its end open (its input is a pipe that stays open for two minutes; with
+# the input at end of file nc closes the connection at once, and the client then sees a reset, which is not silence)
+dx -d "$NAME" sh -c 'sleep 120 | nc -l -p 9997 >/dev/null 2>&1' || fail "could not start the listener for the verifier"
+sleep 1
+TA=$(date +%s); OUT=$(dx -e CH_HOST=127.0.0.1 -e CH_PORT=9997 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 -e CH_QUERY_TIMEOUT=1 -e CH_CONNECT_TIMEOUT=3 "$NAME" sh /scripts/verify.sh 2>&1); RC=$?; TB=$(date +%s)
+expect "$RC" "1" "a server that never answers: the verifier ends with exit 1"
+vsay "$OUT" krateo.audit.status store_unreachable && vsay "$OUT" krateo.audit.timeout true && pass "...status store_unreachable and timeout true" || fail "...no store_unreachable with timeout true: $(printf '%s\n' "$OUT" | tail -2 | cut -c1-300)"
+[ $((TB - TA)) -lt 40 ] && pass "...in $((TB - TA)) s" || fail "...it took $((TB - TA)) s"
+dx -d "$NAME" sh -c 'sleep 120 | nc -l -p 9998 >/dev/null 2>&1' || fail "could not start the listener for the sealer"
+sleep 1
+TA=$(date +%s); OUT=$(dx -e CH_HOST=127.0.0.1 -e CH_PORT=9998 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 -e CH_QUERY_TIMEOUT=1 -e CH_CONNECT_TIMEOUT=3 "$NAME" sh /scripts/seal.sh 2>&1); RC=$?; TB=$(date +%s)
+expect "$RC" "1" "the same for the seal job: exit 1"
+vsay "$OUT" krateo.audit.status store_unreachable && vsay "$OUT" krateo.audit.timeout true && vsay "$OUT" service.name krateo-audit-sealer && pass "...the sealer's line is store_unreachable with timeout true" || fail "...the sealer's line: $(printf '%s\n' "$OUT" | tail -2 | cut -c1-300)"
+[ $((TB - TA)) -lt 40 ] && pass "...in $((TB - TA)) s" || fail "...it took $((TB - TA)) s"
+dx "$NAME" pkill -f "sleep 120" >/dev/null 2>&1 || true
+# 2b. a server that greeted and then goes silent (a paused container) in the middle of a query: the client's receive limit, and the wall-clock cap around the client, end it.
+# The measured gap behind this (0.2.3): without --handshake_timeout_ms the client waited for a server that never greeted until the other end closed.
+PN="$NAME-paused"
+docker run -d --name "$PN" -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e "$IMAGE" >/dev/null 2>&1 || fail "could not start the second server"
+PIP=""
+for _ in $(seq 1 60); do
+  PIP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$PN" 2>/dev/null)
+  [ -n "$PIP" ] && dx "$NAME" clickhouse-client --host "$PIP" --user e2e --password e2e -q "SELECT 1" >/dev/null 2>&1 && break
+  sleep 1
+done
+(sleep 3; docker pause "$PN" >/dev/null 2>&1) &
+PAUSER=$!
+TA=$(date +%s); OUT=$(dx -e CH_HOST="$PIP" -e CH_PORT=9000 -e CH_DB=default -e CH_QUERY_TIMEOUT=1 -e CH_CONNECT_TIMEOUT=3 -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e "$NAME" sh -c '. /scripts/lib.sh; CHQ -q "SELECT sleepEachRow(1) FROM numbers(40) SETTINGS max_block_size=1 FORMAT Null"; echo "client_rc=$?"' 2>&1); TB=$(date +%s)
+wait "$PAUSER" 2>/dev/null
+printf '%s\n' "$OUT" | grep -q 'client_rc=0' && fail "a paused server: the client returned success" || pass "a paused server: the client did not return success"
+[ $((TB - TA)) -lt 40 ] && pass "...in $((TB - TA)) s (the server was paused after 3 s; without the cap it waited for the unpause)" || fail "...it took $((TB - TA)) s: $(printf '%s\n' "$OUT" | tail -2 | cut -c1-200)"
+# the same through a whole job: the verifier ends with store_unreachable and timeout true
+TA=$(date +%s); OUT=$(dx -e CH_HOST="$PIP" -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 -e CH_QUERY_TIMEOUT=1 -e CH_CONNECT_TIMEOUT=3 "$NAME" sh /scripts/verify.sh 2>&1); RC=$?; TB=$(date +%s)
+expect "$RC" "1" "a paused server: the verifier ends with exit 1"
+vsay "$OUT" krateo.audit.status store_unreachable && vsay "$OUT" krateo.audit.timeout true && pass "...status store_unreachable and timeout true" || fail "...no store_unreachable with timeout true: $(printf '%s\n' "$OUT" | tail -2 | cut -c1-300)"
+[ $((TB - TA)) -lt 40 ] && pass "...in $((TB - TA)) s" || fail "...it took $((TB - TA)) s"
+docker unpause "$PN" >/dev/null 2>&1; docker rm -f "$PN" >/dev/null 2>&1
+# CONTROL: a port nobody listens on is refused at once and is not called a timeout
+OUT=$(noport verify); RC=$?
+printf '%s\n' "$OUT" | grep '"krateo.audit.status"' | tail -1 | grep -q '"krateo.audit.timeout"' && fail "CONTROL a refused connection is called a timeout" || pass "CONTROL a refused connection is store_unreachable without the timeout attribute"
+# 3. a pass that runs past its budget has checked only the first seals, and says so: unknown, never ok, and nothing it did not read is called unsealed
+mini
+OUT=$(vout -e VERIFY_BATCH_SEALS=1 -e VERIFY_BATCH_SLEEP_SECONDS=2 -e VERIFY_BUDGET_SECONDS=1); RC=$?
+expect "$RC" "1" "a full pass past its budget exits 1"
+vsay "$OUT" krateo.audit.status unknown && vsay "$OUT" krateo.audit.verify.unknown_reason budget && pass "...status unknown, reason budget (not ok, not unsealed)" || fail "...the line: $(printf '%s\n' "$OUT" | grep '"krateo.audit.status"' | tail -1 | cut -c1-200)"
+vsay "$OUT" krateo.audit.verify.complete 0 && vsay "$OUT" krateo.audit.checked_seals 1 && pass "...complete 0, one seal checked" || fail "...complete/checked_seals wrong"
+OUT=$(vout -e VERIFY_BATCH_SEALS=1 -e VERIFY_BATCH_SLEEP_SECONDS=0 -e VERIFY_BUDGET_SECONDS=1000); RC=$?
+expect "$RC" "0" "CONTROL the same pass with a budget it does not reach: exit 0"
+vsay "$OUT" krateo.audit.status ok && vsay "$OUT" krateo.audit.verify.complete 1 && vsay "$OUT" krateo.audit.checked_seals 3 && pass "...ok, complete 1, all three seals" || fail "...the control line is not ok/complete/3"
+# damage found in the part that WAS read still wins over the budget
+CH -q "ALTER TABLE krateo_audit_worm UPDATE Body = 'edited' WHERE ingested_at = toDateTime64('2026-01-01 00:00:01', 9) SETTINGS mutations_sync = 2"
+OUT=$(vout -e VERIFY_BATCH_SEALS=1 -e VERIFY_BATCH_SLEEP_SECONDS=2 -e VERIFY_BUDGET_SECONDS=1); RC=$?
+vsay "$OUT" krateo.audit.status tampered && vsay "$OUT" krateo.audit.verify.complete 0 && pass "a changed row in the part that was read: tampered, even though the pass was cut short (complete 0)" || fail "tampered did not win over the budget: $(printf '%s\n' "$OUT" | grep '"krateo.audit.status"' | tail -1 | cut -c1-200)"
+mini
+# the fast run has a budget too
+OUT=$(vout -e VERIFY_MODE=fast -e VERIFY_FAST_WINDOW_HOURS=1000000 -e VERIFY_BATCH_SEALS=1 -e VERIFY_BATCH_SLEEP_SECONDS=2 -e VERIFY_BUDGET_SECONDS=1); RC=$?
+vsay "$OUT" krateo.audit.status unknown && vsay "$OUT" krateo.audit.verify.mode fast && pass "the fast run past its budget is unknown too" || fail "the fast run past its budget: $(printf '%s\n' "$OUT" | grep '"krateo.audit.status"' | tail -1 | cut -c1-200)"
+# 3b. a batch that BEGINS just before the budget ends and runs on past it still gives a line (the budget leaves room for one query; the pass starts no second batch)
+mini
+if mutated slowbatch verify.sh "/^ *RANGE=\$(CHQ /i CHQ -q \"SELECT sleep(3) FORMAT Null\" >/dev/null"; then
+  OUT=$(vout -e VERIFY_BATCH_SEALS=1 -e VERIFY_BUDGET_SECONDS=2); RC=$?
+  expect "$RC" "1" "a slow batch begun before the budget ended: the run still ends with exit 1"
+  vsay "$OUT" krateo.audit.status unknown && vsay "$OUT" krateo.audit.verify.unknown_reason budget && vsay "$OUT" krateo.audit.checked_seals 1 && pass "...and gives its line: unknown, budget, one seal checked" || fail "...no budget line after a slow batch: $(printf '%s\n' "$OUT" | tail -2 | cut -c1-300)"
+  restore_script verify.sh
+fi
+# 3c. nothing is written after a verdict: an earlier query that ran past its limit and was put up with leaves its text in CHERR, and the run then ends with tampered: the LAST line must be tampered
+mini
+CH -q "ALTER TABLE krateo_audit_worm UPDATE Body = 'edited' WHERE ingested_at = toDateTime64('2026-01-01 00:00:01', 9) SETTINGS mutations_sync = 2"
+if mutated tolerated verify.sh "/^ *AGE=\$(CHQ /i CHQ -q \"SELECT count() FROM numbers(1000000000000) WHERE sipHash64(number) = 1\" >/dev/null 2>&1 || true"; then
+  OUT=$(vout -e CH_QUERY_TIMEOUT=1); RC=$?
+  expect "$RC" "1" "a tolerated timeout and then a tampered chain: exit 1"
+  expect "$(printf '%s\n' "$OUT" | grep -c '"krateo.audit.status"')" "1" "...and exactly one status line (none added after the verdict)"
+  vsay "$OUT" krateo.audit.status tampered && pass "...and it is tampered" || fail "...the last line is not tampered: $(printf '%s\n' "$OUT" | grep '"krateo.audit.status"' | tail -1 | cut -c1-200)"
+  restore_script verify.sh
+fi
+mini
+# the same for the seal job: a verdict line (an ERROR line of its own) and then the end of the run: the tolerated timeout adds no second line
+if mutated sealverdict seal.sh '/^require_store krateo-audit-sealer/a CHQ -q "SELECT count() FROM numbers(1000000000000) WHERE sipHash64(number) = 1" >/dev/null 2>&1 || true; emit krateo-audit-sealer seal_not_written ERROR 17 "t" ""; exit 1'; then
+  OUT=$(dx -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 -e CH_QUERY_TIMEOUT=1 "$NAME" sh /scripts/seal.sh 2>&1); RC=$?
+  expect "$RC" "1" "the seal job: a verdict line, then the end of the run: exit 1"
+  expect "$(printf '%s\n' "$OUT" | grep -c '"krateo.audit.status"')" "1" "...and exactly one status line"
+  vsay "$OUT" krateo.audit.status seal_not_written && pass "...and it is the sealer's own" || fail "...the last line is not seal_not_written: $(printf '%s\n' "$OUT" | grep '"krateo.audit.status"' | tail -1 | cut -c1-200)"
+  restore_script seal.sh
+fi
+# 4. set_status never changes an exit code: a status that cannot be written is lost, and the script goes on
+OUT=$(dx "$NAME" sh -c 'set -eu; . /scripts/lib.sh; set_status ../nonexistent/x fail why "some text"; echo "went on"' 2>&1); RC=$?
+expect "$RC:$(printf '%s' "$OUT" | tail -1)" "0:went on" "set_status with nowhere to write: the script goes on, exit 0"
+if mutated plainstatus lib.sh 's/^      ( printf /      printf /; s/ ) 2>\/dev\/null || true$//'; then
+  OUT=$(dx "$NAME" sh -c 'set -eu; . /scripts/lib.sh; set_status ../nonexistent/x fail why "some text"; echo "went on"' 2>&1); RC=$?
+  [ "$RC" != "0" ] && ! printf '%s' "$OUT" | grep -q "went on" && pass "MUTATION set_status writes with a plain redirect: the script stops (so the test above covers it)" || fail "MUTATION set_status plain: rc=$RC out=$OUT"
+  restore_script lib.sh
 fi
 cp "$W/verify.sh.keep" "$W/scripts/verify.sh"
 

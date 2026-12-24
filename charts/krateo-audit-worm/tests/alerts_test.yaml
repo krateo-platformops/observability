@@ -9,10 +9,10 @@ set:
   checkpoint.signer.transit.auth.verifyRole: verify
   checkpoint.signer.transit.auth.audience: audit-worm
 tests:
-  - it: renders exactly eleven Alerts
+  - it: renders exactly twelve Alerts
     asserts:
       - hasDocuments:
-          count: 11
+          count: 12
       - isKind:
           of: Alert
         documentIndex: 0
@@ -35,12 +35,12 @@ tests:
           path: spec.where
           pattern: krateo.audit.verify.mode'\) IN \('full', ''\)
         documentIndex: 7
-  - it: renders the chain Alerts, the store Alert, the full-pass Alert, the unreadable Alert and the sealer Alert when checkpoints are off (the default)
+  - it: renders the chain Alerts, the store Alert, the full-pass Alert, the unreadable Alert, the out-of-time Alert and the sealer Alert when checkpoints are off (the default)
     set:
       checkpoint.enabled: false
     asserts:
       - hasDocuments:
-          count: 7
+          count: 8
   - it: every Alert has a severity in the CRD's enum
     asserts:
       - matchRegex:
@@ -195,7 +195,7 @@ tests:
     asserts:
       - matchRegex:
           path: spec.where
-          pattern: "^\\(SELECT argMax\\(JSONExtractString\\(Body, 'attributes', 'krateo.audit.status'\\), Timestamp\\) FROM otel_logs WHERE .* INTERVAL 86400 SECOND\\) IN"
+          pattern: "^\\(SELECT argMax\\((if\\()?JSONExtractString\\(Body, 'attributes', 'krateo.audit.status'\\).*, Timestamp\\) FROM otel_logs WHERE .* INTERVAL 86400 SECOND\\) IN"
         documentIndex: 0
       - matchRegex:
           path: spec.where

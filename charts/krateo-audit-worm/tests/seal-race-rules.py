@@ -61,6 +61,20 @@ def verdict(table, outs):
     return "ok race" if races or same_instant else "ok late"
 
 
+def has_reason(text):
+    """A sealer that exits non-zero must say why in its own output: an ERROR line that carries a krateo.audit.status."""
+    for line in text.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        if o.get("severity_text") == "ERROR" and (o.get("attributes") or {}).get("krateo.audit.status"):
+            return True
+    return False
+
+
 def self_test():
     def out(seq, h, we, status="ok", name="krateo.audit.seal"):
         ev = json.dumps({"attributes": {"event.name": name, "krateo.audit.status": status, "krateo.audit.seal_seq": seq, "krateo.audit.seal_hash": h}})
@@ -78,13 +92,24 @@ def self_test():
              ("a seal nobody reported", two, [first, "", lost], "BAD"),
              ("a report of a seal that is not there", one, [first, out("2", "h2", "00:02"), ""], "BAD")]
     bad = [(n, want, got) for n, t, o, want in cases for got in [verdict(t, o)] if not got.startswith(want)]
+    err = lambda st, sev: json.dumps({"severity_text": sev, "attributes": {"krateo.audit.status": st}}) + "\n"  # noqa: E731
+    reasons = [("an ERROR line with a status", err("seal_not_unique", "ERROR"), True),
+               ("a WARN line only", err("seal_race", "WARN"), False),
+               ("an INFO line only", err("ok", "INFO"), False),
+               ("no line at all", "", False),
+               ("plain text only (a shell error)", "sh: cat: can't open '/work/ch.err.now'\n", False),
+               ("an ERROR line without a status", json.dumps({"severity_text": "ERROR", "attributes": {}}) + "\n", False),
+               ("a broken JSON line, then an ERROR line", "{not json\n" + err("store_unreachable", "ERROR"), True)]
+    bad += [(n, want, has_reason(t)) for n, t, want in reasons if has_reason(t) != want]
     for b in bad:
         print("FAIL  rule self-test:", *b)
-    print(f"rule self-test: {len(cases) - len(bad)} of {len(cases)}")
+    print(f"rule self-test: {len(cases) + len(reasons) - len(bad)} of {len(cases) + len(reasons)}")
     return 1 if bad else 0
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--self-test"]:
         sys.exit(self_test())
+    if sys.argv[1:2] == ["--reason"]:
+        sys.exit(0 if has_reason(open(sys.argv[2], errors="replace").read()) else 1)
     print(verdict(open(sys.argv[1]).read(), [open(p, errors="replace").read() for p in sys.argv[2:]]))

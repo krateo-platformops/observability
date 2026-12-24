@@ -14,6 +14,9 @@
 {{- $name := include "krateo-audit-worm.fullname" . }}
 {{- $image := printf "%s:%s" .Values.image.repository .Values.image.tag }}
 {{- $cp := .Values.checkpoint.enabled }}
+{{- if ge (mul 2 (int .Values.seal.queryTimeoutSeconds)) (int .Values.activeDeadlineSeconds) }}
+{{- fail (printf "seal.queryTimeoutSeconds is %d, but activeDeadlineSeconds is %d: a query may run that long and the job still needs time to say what happened, so twice the first must stay below the second" (int .Values.seal.queryTimeoutSeconds) (int .Values.activeDeadlineSeconds)) }}
+{{- end }}
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -76,7 +79,7 @@ spec:
                 - name: LAG_SECONDS
                   value: {{ .Values.seal.lagSeconds | quote }}
                 {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
-                {{- include "krateo-audit-worm.chEnv" (dict "root" . "secret" .Values.seal.credentialsSecret) | nindent 16 }}
+                {{- include "krateo-audit-worm.chEnv" (dict "root" . "secret" .Values.seal.credentialsSecret "qt" .Values.seal.queryTimeoutSeconds) | nindent 16 }}
               volumeMounts:
                 - name: scripts
                   mountPath: /scripts
@@ -146,7 +149,7 @@ spec:
               command: [sh, /scripts/copy.sh]
               env:
                 {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
-                {{- include "krateo-audit-worm.chEnv" (dict "root" . "secret" .Values.seal.credentialsSecret) | nindent 16 }}
+                {{- include "krateo-audit-worm.chEnv" (dict "root" . "secret" .Values.seal.credentialsSecret "qt" .Values.seal.queryTimeoutSeconds) | nindent 16 }}
               volumeMounts:
                 - name: scripts
                   mountPath: /scripts
@@ -166,7 +169,7 @@ spec:
               command: [sh, /scripts/finish.sh]
               env:
                 {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
-                {{- include "krateo-audit-worm.chEnv" (dict "root" . "secret" .Values.seal.credentialsSecret) | nindent 16 }}
+                {{- include "krateo-audit-worm.chEnv" (dict "root" . "secret" .Values.seal.credentialsSecret "qt" .Values.seal.queryTimeoutSeconds) | nindent 16 }}
                 {{- with .Values.status.labels.keyService }}
                 - name: LABEL_KEY_SERVICE
                   value: {{ . | quote }}
@@ -199,11 +202,13 @@ spec:
                 - name: LAG_SECONDS
                   value: {{ .Values.seal.lagSeconds | quote }}
                 {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
-                {{- include "krateo-audit-worm.chEnv" (dict "root" . "secret" .Values.seal.credentialsSecret) | nindent 16 }}
+                {{- include "krateo-audit-worm.chEnv" (dict "root" . "secret" .Values.seal.credentialsSecret "qt" .Values.seal.queryTimeoutSeconds) | nindent 16 }}
               volumeMounts:
                 - name: scripts
                   mountPath: /scripts
                   readOnly: true
+                - name: work
+                  mountPath: /work
               resources:
                 {{- toYaml .Values.resources | nindent 16 }}
               {{- with .Values.containerSecurityContext }}
@@ -215,4 +220,9 @@ spec:
               configMap:
                 name: {{ $name }}-scripts
                 defaultMode: 0555
+            # seal.sh keeps the error text of a failed query here (a timeout is told from another failure by it), and set_status writes here
+            - name: work
+              emptyDir:
+                medium: Memory
+                sizeLimit: 4Mi
           {{- end }}

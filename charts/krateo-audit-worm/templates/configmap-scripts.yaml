@@ -174,15 +174,32 @@ data:
 
   lib.sh: |
     # Shared by seal.sh and verify.sh.
-    # With CHERR set (verify.sh does, when /work is writable) a failed query leaves its error text there, so that finalize can say WHICH table could not be read and with what
+    # With CHERR set (seal.sh and verify.sh do, when /work is writable) a failed query leaves its error text there, so that finalize can say WHICH table could not be read and with what
     # ClickHouse error code (the status `unreadable`). The text still goes to stderr, as before; a successful query leaves CHERR as it was.
+    # TIME LIMITS (0.2.3): no query of either job waits without a limit. The server stops a query after CH_QUERY_TIMEOUT seconds (max_execution_time: error 159, which names the
+    # query), the client waits ten seconds longer for that answer and then gives up on its own (error 209: a server that accepted the connection and says nothing), and a
+    # connection that cannot be made ends after CH_CONNECT_TIMEOUT. The chart sets all three from its values; these are the defaults when it does not. finalize says which happened.
+    CH_QUERY_TIMEOUT=${CH_QUERY_TIMEOUT:-120}
+    CH_CONNECT_TIMEOUT=${CH_CONNECT_TIMEOUT:-30}
+    # --handshake_timeout_ms: without it a server that accepts the connection and never greets waits past connect/send/receive limits (measured: the client sat until the other end
+    # closed). The wall-clock cap below is the backstop for a server that greets and then goes silent (a paused container) or anything else the client's own limits miss.
+    CHT="--connect_timeout=$CH_CONNECT_TIMEOUT --handshake_timeout_ms=$((CH_CONNECT_TIMEOUT * 1000)) --send_timeout=$((CH_QUERY_TIMEOUT + 10)) --receive_timeout=$((CH_QUERY_TIMEOUT + 10)) --max_execution_time=$CH_QUERY_TIMEOUT"
+    CH_HARD=$(( (CH_QUERY_TIMEOUT > CH_CONNECT_TIMEOUT ? CH_QUERY_TIMEOUT : CH_CONNECT_TIMEOUT) + 15 ))
+    CHW=""
+    if command -v timeout >/dev/null 2>&1; then CHW="timeout -k 5 $CH_HARD"; fi
+    CHTXT="Code: 209. Timeout exceeded: the client was stopped after $CH_HARD seconds without an answer (SOCKET_TIMEOUT)"
     CHQ() {
       if [ -z "${CHERR:-}" ]; then
-        clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB" --history_file=/dev/null "$@"
-        return
+        _cq=0
+        # shellcheck disable=SC2086
+        $CHW clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB" --history_file=/dev/null $CHT "$@" || _cq=$?
+        case "$_cq" in 124|137|143) echo "$CHTXT" >&2 ;; esac
+        return "$_cq"
       fi
       _cq=0
-      clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB" --history_file=/dev/null "$@" 2>"$CHERR.now" || _cq=$?
+      # shellcheck disable=SC2086
+      $CHW clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB" --history_file=/dev/null $CHT "$@" 2>"$CHERR.now" || _cq=$?
+      case "$_cq" in 124|137|143) echo "$CHTXT" >>"$CHERR.now" ;; esac
       if [ -s "$CHERR.now" ]; then cat "$CHERR.now" >&2; fi
       if [ "$_cq" != "0" ]; then cp "$CHERR.now" "$CHERR" 2>/dev/null || true; fi
       rm -f "$CHERR.now"
@@ -211,17 +228,22 @@ data:
     # comma-led list of literal map entries built only from internal values
     # (status names, counts, seal numbers) — never from audit-row content.
     emit() {
-      CHQ -q "SELECT concat('{\"timestamp\":\"', formatDateTime(now(),'%Y-%m-%dT%H:%i:%SZ','UTC'), '\",\"trace_id\":\"', lower(hex(rand64())), lower(hex(rand64())), '\",\"span_id\":\"', lower(hex(rand64())), '\",\"severity_text\":\"$3\",\"severity_number\":$4,\"body\":\"$5\",\"attributes\":', toJSONString(map('event.name','${EVENT:-krateo.audit.integrity}','service.name','$1','krateo.audit.status','$2'${6:-})), '}') FORMAT TSVRaw"
+      CHQ -q "SELECT concat('{\"timestamp\":\"', formatDateTime(now(),'%Y-%m-%dT%H:%i:%SZ','UTC'), '\",\"trace_id\":\"', lower(hex(rand64())), lower(hex(rand64())), '\",\"span_id\":\"', lower(hex(rand64())), '\",\"severity_text\":\"$3\",\"severity_number\":$4,\"body\":\"$5\",\"attributes\":', toJSONString(map('event.name','${EVENT:-krateo.audit.integrity}','service.name','$1','krateo.audit.status','$2'${6:-})), '}') FORMAT TSVRaw" || return $?
+      # a line that is a verdict ends the story of the run: finalize adds nothing after it (a WARN line is a note, the run goes on)
+      [ "$3" = "WARN" ] || LINE_WRITTEN=1
     }
 
 
     # emit_local SERVICE STATUS SEV_TEXT SEV_NUM BODY ERROR: one OTel-shaped JSON line built WITHOUT the database (emit asks ClickHouse to build it,
     # which is the one thing that cannot work while ClickHouse is down). Every value is a name or a number the script chose, ERROR is cut to safe characters.
+    # A seventh argument is a literal attribute fragment the script itself built (leading comma, no audit data), put after the others.
     emit_local() {
       _e=$(printf '%s' "${6:-}" | tr -c 'A-Za-z0-9 ._:/=,-' ' ' | tr -s ' ' | cut -c1-200)
       _m=""; [ "$1" != "krateo-audit-verifier" ] || _m=$(printf ',"krateo.audit.verify.mode":"%s"' "${VERIFY_MODE:-full}")
+      _m="$_m${7:-}"
       printf '{"timestamp":"%s","trace_id":"%s","span_id":"%s","severity_text":"%s","severity_number":%s,"body":"%s","attributes":{"event.name":"krateo.audit.integrity","service.name":"%s","krateo.audit.status":"%s","krateo.audit.store.error":"%s"%s}}\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(od -An -N 16 -tx1 /dev/urandom | tr -d ' \n')" "$(od -An -N 8 -tx1 /dev/urandom | tr -d ' \n')" "$3" "$4" "$5" "$1" "$2" "$_e" "$_m"
+      LINE_WRITTEN=1
     }
 
     # require_store SERVICE: the first thing a job does with the database. If the database cannot be asked a question at all (ClickHouse down, scaled to zero,
@@ -232,15 +254,21 @@ data:
       if _o=$(CHQ -q "SELECT 1" 2>&1); then return 0; fi
       STORE_REPORTED=1
       echo "the audit database cannot be reached: $_o" >&2
-      emit_local "$1" store_unreachable ERROR 17 "audit database unreachable; nothing was done" "$_o"
+      if is_timeout "$_o"; then
+        emit_local "$1" store_unreachable ERROR 17 "audit database did not answer within the time limit; nothing was done" "a time limit ended a query" "$(timeout_attrs "$_o")"
+      else
+        emit_local "$1" store_unreachable ERROR 17 "audit database unreachable; nothing was done" "$_o"
+      fi
       exit 1
     }
 
     # set_status STEP STATE REASON TEXT: what a pod step that talks to an outside service reports. The step itself never fails the pod
     # (so the seal is never blocked); the last step reads these files and decides. STATE is ok or fail; TEXT is whatever the service
     # said, cut to safe characters and 200 of them, never a value that came from an audit row.
+    # A status that cannot be written (no /work, a full one) is lost, and nothing else changes: it never stops the script, so it never changes an exit code. The chart
+    # mounts /work in every job; this is for the day it does not.
     set_status() {
-      printf '%s\n%s\n%s\n' "$2" "$3" "$(printf '%s' "${4:-}" | tr -c 'A-Za-z0-9 ._:/=,-' ' ' | tr -s ' ' | cut -c1-200)" > "/work/$1.status"
+      ( printf '%s\n%s\n%s\n' "$2" "$3" "$(printf '%s' "${4:-}" | tr -c 'A-Za-z0-9 ._:/=,-' ' ' | tr -s ' ' | cut -c1-200)" > "/work/$1.status" ) 2>/dev/null || true
     }
 
     # cp_message_expr KIND KEY_ID KEY_FP SIGNED_NS PREV_SEQ PREV_DIGEST [ALIAS.]: a SQL expression for the canonical message a signed head is, built from the
@@ -321,11 +349,49 @@ data:
     # finalize: the EXIT trap of seal.sh and verify.sh. A job that ends non-zero because the database went away AFTER its first query (a restart in the middle of a
     # run) says so as its own status, store_unreachable, written without the database, exactly as a database that was down at the start does. A job that fails for
     # any other reason says nothing here: it already reported, or the missing line is itself the signal (verifier-silent).
+    #
+    # A TIMEOUT (0.2.3) is told apart first, from the error text the failed query left in CHERR (read before anything else overwrites it): the server stopped a query at its
+    # time limit (159) or the server did not answer within it (209). Either is store_unreachable with krateo.audit.timeout true, the code and name of the error and the
+    # table the text mentions, and exit 1: not tampered, not ok, and not a silence the Job deadline would have ended without a line. Only a code, a name and a table
+    # name are passed on, never the error text.
+    is_timeout() { # TEXT: 0 when the error text says a time limit ended the query
+      printf '%s\n' "$1" | grep -q -E 'Code: (159|209)[^0-9]|[(](TIMEOUT_EXCEEDED|SOCKET_TIMEOUT)[)]|Timeout exceeded|timed out'
+    }
+    timeout_attrs() { # TEXT: the attributes of a timeout line, picked out of the error text
+      _tc=$(printf '%s\n' "$1" | sed -n 's/.*Code: \([0-9][0-9]*\).*/\1/p' | head -1); [ -n "$_tc" ] || _tc=none
+      _tn=$(printf '%s\n' "$1" | grep -o '([A-Z][A-Z_0-9]*)' | tail -1 | tr -d '()'); [ -n "$_tn" ] || _tn=none
+      _tt=none
+      for _tb in {{ .Values.sealTable }} {{ .Values.wormTable }} {{ .Values.checkpointTable }} {{ .Values.sourceTable }}; do
+        if printf '%s\n' "$1" | grep -q "$_tb"; then _tt=$_tb; break; fi
+      done
+      printf ',"krateo.audit.timeout":"true","krateo.audit.timeout.seconds":"%s","krateo.audit.timeout.code":"%s","krateo.audit.timeout.name":"%s","krateo.audit.timeout.table":"%s"' "$CH_QUERY_TIMEOUT" "$_tc" "$_tn" "$_tt"
+    }
     finalize() {
       _rc=$?
       trap - EXIT
+      _to=0; _tx=""
+      # Nothing is added after a verdict: CHERR may hold the text of an earlier failed query the script put up with, and a run that wrote its status line (tampered, ok, a seal line)
+      # and then ends non-zero has said what it had to say; the Alerts read the newest line.
+      if [ "${LINE_WRITTEN:-0}" = "1" ]; then STORE_REPORTED=1; fi
+      if [ "$_rc" != "0" ] && [ "${STORE_REPORTED:-0}" != "1" ] && [ -n "${CHERR:-}" ] && [ -s "$CHERR" ]; then
+        _tx=$(head -c 4000 "$CHERR" 2>/dev/null || true)
+        if is_timeout "$_tx"; then _to=1; fi
+      fi
       if [ "$_rc" != "0" ] && [ "${STORE_REPORTED:-0}" != "1" ] && command -v clickhouse-client >/dev/null 2>&1 && ! _o=$(CHQ -q "SELECT 1" 2>&1); then
-        emit_local "${SVC:-krateo-audit-worm}" store_unreachable ERROR 17 "audit database unreachable during the run" "$_o"
+        STORE_REPORTED=1
+        # the answer to SELECT 1 may be the timeout itself (a server that says nothing): that text counts too
+        if [ "$_to" = "0" ] && is_timeout "$_o"; then _to=1; _tx=$_o; fi
+        if [ "$_to" = "1" ]; then
+          emit_local "${SVC:-krateo-audit-worm}" store_unreachable ERROR 17 "audit database did not answer within the time limit; nothing was concluded" "a time limit ended a query" "$(timeout_attrs "$_tx")"
+          [ "$_rc" = "2" ] || _rc=1
+        else
+          emit_local "${SVC:-krateo-audit-worm}" store_unreachable ERROR 17 "audit database unreachable during the run" "$_o"
+        fi
+      elif [ "$_to" = "1" ]; then
+        # the server answers, but a query of this run was stopped at its time limit: no chain was read to the end
+        STORE_REPORTED=1
+        emit_local "${SVC:-krateo-audit-worm}" store_unreachable ERROR 17 "a query ran past its time limit; nothing was concluded" "a time limit ended a query" "$(timeout_attrs "$_tx")"
+        [ "$_rc" = "2" ] || _rc=1
       fi
       # The verifier ended without a status line although the database answers: some table could not be read (a damaged part, a failed or empty query). That is neither a
       # clean chain nor a tampered one, and without this line only the silence Alert would notice, an hour later. The line names the table and ClickHouse's error code and
@@ -359,6 +425,8 @@ data:
     # deterministic set hash); seal_hash = SHA256(segment_hash || prev_seal_hash).
     set -eu
     . /scripts/lib.sh
+    # A failed query leaves its error text here, so that finalize can tell a query that ran past its time limit from another failure.
+    if [ -w /work ]; then CHERR=/work/ch.err; rm -f "$CHERR" "$CHERR.now" "$CHERR.timeout"; fi
 
     # prepare_head (checkpoint.enabled): runs AFTER the seal is committed, so nothing here can stop a seal. The seals are a hash chain, so a signature over the
     # NEWEST seal attests every seal before it: there is one piece of signer state, the SIGNED HEAD, a record the key service keeps (the signed message of the
@@ -559,7 +627,7 @@ data:
     set -eu
     . /scripts/lib.sh
     # A failed query leaves its error text here (lib.sh's CHQ), for the status `unreadable`.
-    if [ -w /work ]; then CHERR=/work/ch.err; rm -f "$CHERR" "$CHERR.now"; fi
+    if [ -w /work ]; then CHERR=/work/ch.err; rm -f "$CHERR" "$CHERR.now" "$CHERR.timeout"; fi
 
     # A RESTORED copy (AUDIT_VERIFY_RESTORED=true, default off, so the CronJob is unchanged): the question is only "is this the chain that was sealed". The seal chain (sequence,
     # window, segment hash, seal hash, linkage) and the hash of every row are checked; the mirroring view, staleness, unsealed rows, checkpoints, the signed head and the signer are
@@ -688,6 +756,10 @@ data:
     BATCH=${VERIFY_BATCH_SEALS:-1000}
     FASTH=${VERIFY_FAST_WINDOW_HOURS:-26}
     BATCH_SLEEP=${VERIFY_BATCH_SLEEP_SECONDS:-0}
+    # The pass stops BETWEEN two batches once this many seconds have gone by (0 = no budget; the chart sets nine tenths of the Job's deadline), so that it can say what it did: a Job
+    # that the deadline kills writes no line at all. A pass stopped here has checked only the seals so far, and says so: status unknown, reason budget, complete 0. It never says ok.
+    BUDGET=${VERIFY_BUDGET_SECONDS:-0}
+    INCOMPLETE=0
     case "$MODE" in fast|full) ;; *) echo "unknown VERIFY_MODE '$MODE'" >&2; exit 2 ;; esac
     STARTED_AT=$(date +%s)
     CHECKED=0
@@ -751,6 +823,11 @@ data:
       fi
       # Assigned first: set -e can't see a failure inside the here-document, and a failed query must fail the run, never report an empty chain as ok.
       while [ "$PREV_SEQ" -lt "$MAXSEQ" ]; do
+        if [ "$BUDGET" != "0" ] && [ "$BATCHES" -gt 0 ] && [ $(( $(date +%s) - STARTED_AT )) -ge "$BUDGET" ]; then
+          echo "the time budget of $BUDGET s is used up after $BATCHES batches ($CHECKED seals); the rest of the chain ($((MAXSEQ - PREV_SEQ)) seals) was not read in this run"
+          INCOMPLETE=1
+          break
+        fi
         if [ "$BATCHES" -gt 0 ]; then
           # The seal this run carries is gone, with every older one: the oldest windows were removed while it ran. That is an expiry only if front_check says so (a configured
           # retention that covers every missing window); otherwise the oldest evidence was deleted: front_missing. A seal missing from the MIDDLE is not this (the carried seal is
@@ -789,10 +866,14 @@ data:
       [ "$CHAIN_PROBLEM_COUNT" = "0" ] || PROBLEMS="$PROBLEMS $CHAIN_PROBLEMS"
     fi
 
-    # The rows after the last seal (the ones not sealed yet) are rehashed too: the batches read only the rows of sealed windows.
+    # The rows after the last seal (the ones not sealed yet) are rehashed too: the batches read only the rows of sealed windows. A pass that stopped on its budget did not
+    # reach the last window, so the rows after the last window it read are not "after the last seal": it leaves them (and the unsealed count below) to a complete pass.
+    # What the batches found stays found whether or not the pass was cut short (a changed row in the part that was read is tampered): only the tail query is left out.
     if [ "$HAS_WORM" = "1" ]; then
-      TAIL=$(CHQ -q "SELECT countIf(row_hash != {{ include "krateo-audit-worm.rowHash" . }}) FROM {{ .Values.wormTable }} WHERE ingested_at > toDateTime64('$LAST_END', 9)"); need_num TAIL "$TAIL"
-      MISMATCHED=$((MISMATCHED + TAIL))
+      if [ "$INCOMPLETE" = "0" ]; then
+        TAIL=$(CHQ -q "SELECT countIf(row_hash != {{ include "krateo-audit-worm.rowHash" . }}) FROM {{ .Values.wormTable }} WHERE ingested_at > toDateTime64('$LAST_END', 9)"); need_num TAIL "$TAIL"
+        MISMATCHED=$((MISMATCHED + TAIL))
+      fi
       [ "$MISMATCHED" != "0" ] && PROBLEMS="$PROBLEMS rows:$MISMATCHED"
     fi
     DURATION=$(( $(date +%s) - STARTED_AT ))
@@ -805,7 +886,9 @@ data:
     # otherwise verify as "ok" or merely "stale". A fresh install has no such rows.
     UNSEALED=0
     if [ "$HAS_WORM" = "1" ]; then
-      UNSEALED=$(CHQ -q "SELECT count() FROM {{ .Values.wormTable }} WHERE ingested_at > '$LAST_END' AND ingested_at < $RUN_T - INTERVAL {{ .Values.verify.staleAfterSeconds }} SECOND")
+      if [ "$INCOMPLETE" = "0" ]; then
+        UNSEALED=$(CHQ -q "SELECT count() FROM {{ .Values.wormTable }} WHERE ingested_at > '$LAST_END' AND ingested_at < $RUN_T - INTERVAL {{ .Values.verify.staleAfterSeconds }} SECOND")
+      fi
       # ingested_at is the MV's now64(9), so a row before the first window or from the future
       # was not written by the mirror, however valid its row_hash is. A row past the last window
       # can be waiting for the next seal, but neither of these can.
@@ -899,7 +982,8 @@ data:
       STATUS=unprotected; SEV_TEXT=ERROR; SEV_NUM=17   # mirroring is off: new audit rows are not being sealed
     elif [ "$UNSEALED" != "0" ]; then
       STATUS=unsealed; SEV_TEXT=ERROR; SEV_NUM=17      # old rows outside every seal: sealing stopped or seals were removed
-    elif [ -n "$UNKNOWN_REASON" ]; then
+    elif [ "$INCOMPLETE" = "1" ] || [ -n "$UNKNOWN_REASON" ]; then
+      [ -n "$UNKNOWN_REASON" ] || UNKNOWN_REASON=budget
       STATUS=unknown; SEV_TEXT=ERROR; SEV_NUM=17       # a missing front that only the clock calls an expiry: not ok, not expired, not proven tampered
     elif [ "$CP_MID" = "1" ]; then
       STATUS=$CP_STATUS; SEV_TEXT=ERROR; SEV_NUM=17
@@ -916,7 +1000,7 @@ data:
 
     # head_seal_seq/head_seal_hash put the chain head into the log stream on every
     # run: an out-of-band trail in which a full wipe shows as the head going back.
-    emit krateo-audit-verifier "$STATUS" "$SEV_TEXT" "$SEV_NUM" "audit seal chain $STATUS" ",'krateo.audit.verify.mode','$MODE','krateo.audit.verify.chain_from_seq','$CHAIN_FROM','krateo.audit.verify.batches','$BATCHES','krateo.audit.verify.expired_from_seq','$EXPIRED_FROM','krateo.audit.verify.front_missing_seq','$FRONT_MISSING','krateo.audit.verify.unknown_reason','$UNKNOWN_REASON','krateo.audit.verify.duration_seconds','$DURATION','krateo.audit.checked_seals','$CHECKED','krateo.audit.problem_seals','$PROBLEMS_TRIM','krateo.audit.problem_seal_count','$CHAIN_PROBLEM_COUNT','krateo.audit.newest_seal_age_seconds','$AGE','krateo.audit.head_seal_seq','$HEAD_SEQ','krateo.audit.head_seal_hash','$HEAD_HASH','krateo.audit.unsealed_rows','$UNSEALED','krateo.audit.mismatched_rows','$MISMATCHED','krateo.audit.last_seal_at','$LAST_SEAL_AT','krateo.audit.checkpoints','$CHECKPOINTS','krateo.audit.checkpoint.signed','$CP_SIGNED','krateo.audit.checkpoint.head_seq','$H_SEQ','krateo.audit.checkpoint.head_key_id','$CP_HEAD_KEY','krateo.audit.checkpoint.behind','$CP_BEHIND','krateo.audit.checkpoint.pending','$CP_PENDING','krateo.audit.checkpoint.copies','$CP_COPIES','krateo.audit.checkpoint.copies_ignored','$CP_IGNORED','krateo.audit.checkpoint.mismatched','$CP_MISMATCH','krateo.audit.signer.reason','$SIGNER_REASON'${LABEL_DATABASE:+,'krateo.audit.location.database','$LABEL_DATABASE'}${LABEL_KEY_SERVICE:+,'krateo.audit.location.key_service','$LABEL_KEY_SERVICE'}"
+    emit krateo-audit-verifier "$STATUS" "$SEV_TEXT" "$SEV_NUM" "audit seal chain $STATUS" ",'krateo.audit.verify.mode','$MODE','krateo.audit.verify.chain_from_seq','$CHAIN_FROM','krateo.audit.verify.batches','$BATCHES','krateo.audit.verify.expired_from_seq','$EXPIRED_FROM','krateo.audit.verify.front_missing_seq','$FRONT_MISSING','krateo.audit.verify.unknown_reason','$UNKNOWN_REASON','krateo.audit.verify.complete','$([ "$INCOMPLETE" = "0" ] && echo 1 || echo 0)','krateo.audit.verify.duration_seconds','$DURATION','krateo.audit.checked_seals','$CHECKED','krateo.audit.problem_seals','$PROBLEMS_TRIM','krateo.audit.problem_seal_count','$CHAIN_PROBLEM_COUNT','krateo.audit.newest_seal_age_seconds','$AGE','krateo.audit.head_seal_seq','$HEAD_SEQ','krateo.audit.head_seal_hash','$HEAD_HASH','krateo.audit.unsealed_rows','$UNSEALED','krateo.audit.mismatched_rows','$MISMATCHED','krateo.audit.last_seal_at','$LAST_SEAL_AT','krateo.audit.checkpoints','$CHECKPOINTS','krateo.audit.checkpoint.signed','$CP_SIGNED','krateo.audit.checkpoint.head_seq','$H_SEQ','krateo.audit.checkpoint.head_key_id','$CP_HEAD_KEY','krateo.audit.checkpoint.behind','$CP_BEHIND','krateo.audit.checkpoint.pending','$CP_PENDING','krateo.audit.checkpoint.copies','$CP_COPIES','krateo.audit.checkpoint.copies_ignored','$CP_IGNORED','krateo.audit.checkpoint.mismatched','$CP_MISMATCH','krateo.audit.signer.reason','$SIGNER_REASON'${LABEL_DATABASE:+,'krateo.audit.location.database','$LABEL_DATABASE'}${LABEL_KEY_SERVICE:+,'krateo.audit.location.key_service','$LABEL_KEY_SERVICE'}"
     VERIFY_LINE=1
 
     case "$STATUS" in ok|anchor_pending|signer_unavailable) exit 0 ;; *) exit 1 ;; esac

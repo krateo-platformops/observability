@@ -89,6 +89,27 @@ From 0.1.4 the chart ships two, both on the verifier's line; 0.2.0 adds `store-u
 From 0.1.14 each carries `spec.severity`, which incidents copy; it needs alert-provider-crd 0.2.94 or later.
 `helm unittest` fails if an Alert of this chart has none.
 
+### Maintenance windows (0.2.3)
+
+alert-provider lets a declared `MaintenanceWindow` hold back the incident of every Alert that does not set `spec.maintenancePolicy: Ignore`. A window must never hold back
+damage, so the Alerts that report it say `Ignore`; the others keep the default, because a restart or a slow database is their ordinary cause. The field needs
+alert-provider-crds **0.2.97 or later**. On an older CRD the field is pruned and every Alert behaves as before.
+
+| Alert | `maintenancePolicy` | Why |
+|---|---|---|
+| `chain-not-ok` | Ignore | Reports `tampered`, `unprotected`, `unsealed`, `stale` and `unknown`. A restart can cause the last three (`unsealed`: the sealer was down, `stale`: sealing stopped, `unknown`: the head could not be read); it stays Ignore anyway, because an extra incident costs less than a held-back one |
+| `chain-shorter` | Ignore | The chain is shorter than it was: a dropped or restored table, not downtime |
+| `chain-unreadable` | Ignore | A table the verifier cannot read (a damaged part); downtime does not do that |
+| `sealer-error` | Ignore | The sealer found its own seal missing or doubled |
+| `checkpoint-invalid` (checkpoints on) | Ignore | A wrong or missing signature, a rewritten or rolled-back chain |
+| `checkpoint-key-unpinned` (checkpoints on) | Ignore | The head names a key that is not pinned: a trust question, not an outage |
+| `verifier-silent` | Suppress | A restart or a paused Job is the ordinary cause |
+| `store-unreachable` | Suppress | The database is away: restart, upgrade, a slow query |
+| `verifier-full-pass-stale` | Suppress | The daily pass did not run or finish: a roll in its slot |
+| `verifier-out-of-time` | Suppress | A slow database during a pass |
+| `signer-unavailable` (checkpoints on) | Suppress | The key service was away |
+| `head-stale` (checkpoints on) | Suppress | The signed head is old because the signer or the sealer was away |
+
 Before 0.1.4 this README told you to create them by hand, and nobody had. On a production cluster the verifier
 timed out from 2026-11-01 for 5 days with no signal.
 
@@ -252,17 +273,44 @@ A part that was **detached** (not damaged: taken out of the table, as an operato
 `tampered` with the seals whose segment no longer matches, and that can be damage and not forgery. `SELECT name, reason FROM system.detached_parts WHERE table = '<table>'` says whether a part is waiting; attaching
 it back (`ALTER TABLE <table> ATTACH PART '<name>'`) makes the next run `ok` if that was all.
 
+### Time limits, and a pass that runs out of time (0.2.3)
+
+No query of either Job waits without a limit. The server stops a query after `seal.queryTimeoutSeconds` / `verify.queryTimeoutSeconds` (default 120 s, `max_execution_time`); the client waits ten seconds longer for
+that answer and then gives up itself, which is what ends a call to a server that accepted the connection and says nothing; a connection that cannot be made ends after `clickhouse.connectTimeoutSeconds` (30 s). The same value limits the wait for the server's first answer (`--handshake_timeout_ms`), and every call runs under a wall-clock cap of the larger of the two limits plus 15 s (`timeout`, when the image has it), which ends a server that greeted and then went silent; such a call is reported as a timeout with code 209.
+The chart refuses a limit whose double reaches the Job's deadline: the Job needs the time to say what happened. The login must be allowed to set `max_execution_time` (`readonly` 2, as the platform's profiles are).
+
+A run that ends on one of these limits writes `store_unreachable` with `krateo.audit.timeout` `true` and the code, name and table of the query (`krateo.audit.timeout.code`, `.name`, `.table`, `.seconds`), exit 1. It is
+neither `tampered` nor `ok`, and the Alert `store-unreachable` covers it: a server that is up but too slow or stuck. Before 0.2.3 such a run stood still until the Job's deadline killed it and wrote no line, so only
+`verifier-silent` noticed, an hour later, and said nothing about why.
+
+The verifier also has a **budget**: the Job's own deadline less the longest a query may run and less 30 s for the Job's start-up and its line (`VERIFY_BUDGET_SECONDS`: 150 s for the hourly run, 14250 s for the
+daily full pass, with the defaults). The deadline counts scheduling and image pull, which the script's clock does not, and a query begun just before the budget ends may run for its whole limit; the 30 s and the
+limit are what keep the Job from being killed before it writes its line. The chart refuses values that leave less than 30 s of budget. A pass that has not reached the newest seal by then starts no new batch
+and says so: status `unknown`, `krateo.audit.verify.unknown_reason` `budget`, `krateo.audit.verify.complete` `0`, `krateo.audit.checked_seals` the seals it did read. It never says `ok`, and it does
+not call the rows of the part it did not read `unsealed`. If the part it read already holds damage the status is `tampered`, as always.
+
+That line is not tamper evidence, so it does not ring `chain-not-ok`: the Alert `verifier-out-of-time` (High) reads it, per mode, and says what to do: the pass needs more time (`verify.full.activeDeadlineSeconds`,
+or `activeDeadlineSeconds` for the hourly run), a smaller `verify.batchSeals`, or the database is slow or overloaded. An unfinished pass does not count for `verifier-full-pass-stale`: that Alert still counts from
+the last COMPLETE pass with a clean chain, so a full pass that keeps running out of time ends in that Alert too after `verify.full.maxAgeHours`.
+
+A run that has written its status line (a verdict such as `tampered`, or the sealer's `ok`) writes nothing after it: a timeout that an earlier step put up with leaves no second line behind the verdict.
+
+One consequence for the sealer: a seal that has been written and reported `ok` stays the last word of its run. If the database goes away afterwards, while the signed head is being made (checkpoints on), no `store_unreachable` line follows; the missing signature is what the checkpoint Alerts see.
+
+Both Jobs now mount a small writable `/work` (in memory): the error text of a failed query is kept there so that `unreadable` names the table and a timeout is told from another failure. A status file that cannot be
+written there is lost without stopping the script (it never changes an exit code).
+
 ### Statuses and events
 
 `krateo.audit.status` on the verifier's line, and the same field on the sealer's event lines. One table; the Alerts are `chain-not-ok` (Critical, the chain's own),
 `checkpoint-invalid` (Critical, the head and copy statuses of BOTH Jobs), `checkpoint-key-unpinned` (High), `head-stale` (High), `signer-unavailable` (High, the
-verifier's own read of the key service failed), `store-unreachable` (High, the database), `verifier-silent` (High, no fast verifier line), `verifier-full-pass-stale` (High, no clean full pass for `verify.full.maxAgeHours`), `chain-unreadable` (High, the verifier could not read a table), `sealer-error` (High, the sealer's own check after an insert failed) and `chain-shorter` (Critical, the chain's head is lower than it was in the last seven days).
+verifier's own read of the key service failed), `store-unreachable` (High, the database), `verifier-silent` (High, no fast verifier line), `verifier-full-pass-stale` (High, no clean full pass for `verify.full.maxAgeHours`), `chain-unreadable` (High, the verifier could not read a table), `verifier-out-of-time` (High, a pass ran out of its time budget; nothing suspicious in the part it read), `sealer-error` (High, the sealer's own check after an insert failed) and `chain-shorter` (Critical, the chain's head is lower than it was in the last seven days).
 
 | status / event | emitted by | exit code | Alert | means |
 |---|---|---|---|---|
 | `ok` | verify | 0 | none | everything verified |
 | `checkpoints=off` (a field, not a status) | verify | 0 | none | checkpoints are not configured: the chain is unsigned |
-| `store_unreachable` | seal, verify (any step; the first query, or the database going away in the middle) | 1 | `store-unreachable` | the audit database could not be asked a question. **An outage: never tampering, and never the key service**; the line is written without the database |
+| `store_unreachable` | seal, verify (any step; the first query, or the database going away in the middle) | 1 | `store-unreachable` | the audit database could not be asked a question, or a query ran past its time limit (`krateo.audit.timeout` `true`). **An outage or a stuck server: never tampering, and never the key service**; the line is written without the database |
 | `unreadable` | verify (also written without the database) | 1 | `chain-unreadable` | the verifier ended without a verdict although the database answers: a table could not be read. The line carries `table`, ClickHouse's error `code` and `name`, and no data. **Not tamper evidence and not an outage**: see "When the chain cannot be read" |
 | (any status; the head in the line) | verify | - | `chain-shorter` | the newest verifier line's `krateo.audit.head_seal_seq` (absent or not a number counts as 0, the "not initialized yet" line too) is lower than the highest one of the last seven days: see "When the chain is shorter than before"; only lines where the verifier reached a verdict count (they carry `krateo.audit.checked_seals`): `store_unreachable` and `unreadable` are left out |
 | `seal_not_written`, `seal_not_unique` | seal (event) | 1 (seal) | `sealer-error` | after its insert the sealer found its seal missing from the table, or more than once; the verifier decides whether the chain holds |
@@ -806,7 +854,7 @@ Secret), `sourceTable`/`wormTable`/`sealTable`, `seal.{schedule,lagSeconds}`,
 `verify.{schedule,staleAfterSeconds}`.
 See `values.yaml` and `values.schema.json` (every object is closed). Key knobs: `clickhouse.*` (connection + the credentials
 Secret), `sourceTable`/`wormTable`/`sealTable`/`checkpointTable`, `seal.{schedule,lagSeconds}`,
-`verify.{schedule,staleAfterSeconds}`, and for checkpoints `checkpoint.{enabled,graceSeconds}`,
+`verify.{schedule,staleAfterSeconds}`, the limits `clickhouse.connectTimeoutSeconds`, `seal.queryTimeoutSeconds`, `verify.queryTimeoutSeconds`, and for checkpoints `checkpoint.{enabled,graceSeconds}`,
 `checkpoint.signer.transit.{address,mountPath,keyName,namespace,auth.*,tls.*}`, `checkpoint.publicKeys`, `images.*`, `workVolume`,
 `status.labels`.
 
