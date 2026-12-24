@@ -54,7 +54,13 @@ cat > "$W/call.sh" <<'SH'
 #!/bin/sh
 # call.sh BLOCKFILE FUNCTION [args]: env CH_* come from the caller
 blk=$1; fn=$2; shift 2
-export CH_HOST=${CH_HOST:-127.0.0.1} CH_PORT=${CH_PORT:-9997} CH_USER=default CH_PASSWORD="" CH_DB=default HOST=${CH_HOST:-127.0.0.1} CLICKHOUSE_PASSWORD=""
+export CH_HOST=${CH_HOST:-127.0.0.1}
+export CH_PORT=${CH_PORT:-9997}
+export CH_USER=default
+export CH_PASSWORD=
+export CH_DB=default
+export HOST=${CH_HOST:-127.0.0.1}
+export CLICKHOUSE_PASSWORD=
 rm -f "${CH_WORK:-/work}/ch-timeout" 2>/dev/null   # every call of this runner is a run of its own
 . "$blk"
 a=$(date +%s); "$fn" "$@"; rc=$?; b=$(date +%s)
