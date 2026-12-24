@@ -208,7 +208,7 @@ jobs:
   clickstack-upgrade:
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    # Seven old charts, one job each, each with the intended changes its release implies, named with
+    # Old charts, one job each, each with the intended changes its release implies, named with
     # --expect-change (tests/clickstack-upgrade-kind.py, the CHANGES allow-list): the CR a change touches
     # must restart exactly once and its spec must be the old one plus exactly those changes; every other CR
     # must not restart and must be identical; Keeper never has a change.
@@ -275,6 +275,11 @@ jobs:
     # gains its suffix (SELECT on krateo_maintenance_windows; for slo_rollup also ALTER ADD COLUMN and ALTER ORDER BY on krateo_slo_daily and
     # DROP VIEW on its view). It adds no variable and rides the restart of the other named changes. Named FIRST: its snowplow_reader
     # suffix is the outermost, after portal-rollup's and ops-users' own.
+    # 78ee874 is 0.1.120 (observability 3.1.200), the release the installer pins before 0.1.122: the ONLY ClickHouse change up to 0.1.122 is collector-tables
+    # (chart_ddl's one grants item gains the rights to create krateo_audit and the trace-id lookup table and view). It adds no env variable, so
+    # `--expect-no-roll` asserts what the other entries cannot show because each of them also carries a restart for an older change: that ClickHouse is NOT
+    # restarted (same pod, no container restart, 0 disruptions over a 240 s quiet period), the CR spec equals the old one plus exactly that grants string,
+    # MongoDB and Keeper stay, and the schema Job still completes. A restart here fails the entry and is the answer to "does 0.1.120 -> 0.1.122 restart ClickHouse".
     # faa3b9d is 0.1.114, the release the demo runs before this one (clickstack 3.8.0, HyperDX 2.46.0): the only ClickHouse changes up to 0.1.117 are
     # crash-reports and audit-sealer-setting (0.1.116), so ClickHouse restarts once and nothing else rolls; the run prints how long the restart took.
     # Every old chart with --expect-change flags also gets assistants-login-grant (0.1.119): mcp_reader's one grants item is the logs, the traces and the
@@ -317,6 +322,9 @@ jobs:
           - old: faa3b9d855405f2b58d6bd557a4d11630c944ba7
             old-tag: "2.46.0"
             flags: "--expect-change crash-reports --expect-change audit-sealer-setting --expect-change assistants-login-grant --expect-change portal-wait-end --expect-change collector-tables"
+          - old: 78ee874d856ba84ddd921b18bb2ee759284ee43a
+            old-tag: "2.46.0"
+            flags: "--expect-change collector-tables --expect-no-roll"
     steps:
       - uses: actions/checkout@v7
         with:
