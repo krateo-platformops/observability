@@ -138,6 +138,7 @@ about whether your cluster has that problem.
 | `sre-certificate-probe-not-running` | core | logs, the probe's run line: last run failed, or none in 13 h | above 1 | 15m | n/a (0.1.117) |
 | `sre-collector-audit-records-lost` | core | logs, a gate on `otel_metrics_sum`: a series of `krateo_collector_audit_records_lost` rose in the last 24 h | above 1 | 15m | n/a (needs otel-collector-daemonset 0.1.60) |
 | `sre-collector-losing-data` | core | logs, a gate on `otel_metrics_sum`: a series of `krateo_collector_records_lost` rose in the last 24 h | above 1 | 15m | n/a (needs otel-collector-daemonset 0.1.60) |
+| `sre-collector-queue-filling` | core | logs, a gate on `otel_metrics_gauge`: an exporter's `otelcol_exporter_queue_size` / `queue_capacity` stayed above 0.5 for 15 minutes (12 of 15 readings) | above 1 | 15m | n/a (needs otel-collector-daemonset 0.1.64; cannot be evaluated while ClickHouse is away) |
 | `sre-collector-export-copies-dropped` | core | logs, a gate on `otel_metrics_sum`: a series of `krateo_collector_records_lost` of an export exporter rose in the last hour | above 1 | 15m | n/a (0.1.117) |
 | `sre-jwt-in-telemetry` | core | logs | above 1 | 15m | 0 (see below) |
 | `sre-jwt-in-traces` | core | traces | above 1 | 15m | 0 of 45,180 spans |
