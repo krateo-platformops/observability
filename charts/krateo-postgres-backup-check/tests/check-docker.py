@@ -69,8 +69,14 @@ def win(success=None, failed=None, raw=None):
     return w
 
 
-def archiving(ok):
-    return {"conditions": [{"type": "ContinuousArchiving", "status": "True" if ok else "False"}]}
+def archiving(ok, since_minutes=None, raw_time=None):
+    """The ContinuousArchiving condition; since_minutes = how long ago it changed, raw_time = a lastTransitionTime written as it is (to test an unreadable one)."""
+    c = {"type": "ContinuousArchiving", "status": "True" if ok else "False"}
+    if since_minutes is not None:
+        c["lastTransitionTime"] = (NOW - datetime.timedelta(minutes=since_minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if raw_time is not None:
+        c["lastTransitionTime"] = raw_time
+    return {"conditions": [c]}
 
 
 CONFIG = {"maxAgeHours": 26, "graceHours": None,
@@ -96,7 +102,22 @@ MAIN_CLUSTERS = [
     cluster("a", "daily", plugin="st-daily"),
     cluster("a", "excluded", plugin="st-ok"),
     cluster("a", "noarch", plugin="st-noarch", noarch=True),
-    cluster("a", "noarch-young", created=2, plugin="st-noarch-young", noarch=True),
+    cluster("a", "noarch-young", created=0.5, plugin="st-noarch-young", noarch=True),
+    # archiving_grace (60 minutes): a NEW database whose archiving failed from the start (storage login too narrow): the first base backup never finishes
+    cluster("a", "newfail-late", created=3, plugin="st-newfail", status=archiving(False, since_minutes=170)),          # failing 170 min: archiving_failed, not young
+    cluster("a", "newfail-early", created=0.4, plugin="st-newfail-early", status=archiving(False, since_minutes=24)),   # failing 24 min: still young
+    cluster("a", "newfail-created", created=3, plugin="st-newfail-created", status=archiving(False, since_minutes=2000)),  # transition older than the Cluster: counted from creation (180 min)
+    cluster("a", "newfail-recreated", created=0.5, plugin="st-newfail-recreated", status=archiving(False, since_minutes=2000)),  # created 30 min ago: from creation = 30 min: young
+    cluster("a", "newfail-notime", created=3, plugin="st-newfail-notime", status=archiving(False)),                   # no lastTransitionTime: from creation (180 min): archiving_failed
+    cluster("a", "newfail-notime-early", created=0.4, plugin="st-newfail-notime-early", status=archiving(False)),      # no time, created 24 min ago: young
+    cluster("a", "newfail-badtime", created=3, plugin="st-newfail-badtime", status=archiving(False, raw_time="soon-ish")),  # unreadable time on a young database: unknown, never young
+    cluster("a", "oldnever-failing", created=500, plugin="st-oldnever", status=archiving(False, since_minutes=300)),   # old, no backup, archiving failing long: archiving_failed, not never
+    cluster("a", "oldnever-failing-short", created=500, plugin="st-oldnever-short", status=archiving(False, since_minutes=10)),  # failing 10 min only: never (a symptom, as before)
+    cluster("a", "newok-young", created=3, plugin="st-newok", status=archiving(True, since_minutes=170)),               # archiving fine, no backup yet: young
+    cluster("a", "noarch-backup-late", created=2, plugin="st-noarch-backup-late", noarch=True),                          # has a backup, silent 120 min (inside graceHours 26): unknown
+    cluster("a", "noarch-young-late", created=2, plugin="st-noarch-young-late", noarch=True),                          # no condition for 120 min, no backup: unknown
+    cluster("a", "noarch-young-early", created=0.4, plugin="st-noarch-young-early", noarch=True),                       # no condition for 24 min, no backup: young
+    cluster("a", "failed-with-backup", created=500, plugin="st-fwb", status=archiving(False, since_minutes=5)),         # has a backup, failing 5 min: archiving_failed at once (unchanged)
     cluster("a", "future", plugin="st-future"),
     cluster("a", "ahead", plugin="st-ahead"),
     cluster("a", "disabled", plugin="st-ok", enabled=False),
@@ -125,6 +146,12 @@ MAIN_STORES = [
     store("a", "st-daily", {"daily": win(100)}),
     store("a", "st-noarch", {"noarch": win(3)}),
     store("a", "st-noarch-young", {"noarch-young": win(1)}),
+    store("a", "st-newfail", {}), store("a", "st-newfail-early", {}), store("a", "st-newfail-created", {}), store("a", "st-newfail-recreated", {}),
+    store("a", "st-newfail-notime", {}), store("a", "st-newfail-notime-early", {}), store("a", "st-newfail-badtime", {}),
+    store("a", "st-oldnever", {"oldnever-failing": {}}), store("a", "st-oldnever-short", {"oldnever-failing-short": {}}),
+    store("a", "st-noarch-backup-late", {"noarch-backup-late": win(1)}),
+    store("a", "st-newok", {}), store("a", "st-noarch-young-late", {}), store("a", "st-noarch-young-early", {}),
+    store("a", "st-fwb", {"failed-with-backup": win(3)}),
     store("a", "st-future", {"future": win(-2)}),
     store("a", "st-ahead", {"ahead": win(-0.5)}),
 ]
@@ -151,6 +178,12 @@ scenario("paged", MAIN_CLUSTERS, MAIN_STORES)          # clusters.json gets a co
 scenario("garbage-list", MAIN_CLUSTERS, MAIN_STORES)   # clusters.json is not JSON below
 scenario("bad-config", MAIN_CLUSTERS, MAIN_STORES)     # CONFIG_JSON is not JSON below
 scenario("short-evaluator", MAIN_CLUSTERS, MAIN_STORES)  # an evaluator that drops a Cluster: the count must not pass
+scenario("arch-grace-zero", [cluster("a", "early", created=0.4, plugin="st-newfail-early", status=archiving(False, since_minutes=24)),
+                           cluster("a", "noarch", created=0.01, plugin="st-n", noarch=True)], [store("a", "st-newfail-early", {}), store("a", "st-n", {})],
+         config=dict(CONFIG, archivingGraceMinutes=0))
+scenario("arch-grace-long", [cluster("a", "late", created=3, plugin="st-newfail", status=archiving(False, since_minutes=170)),
+                           cluster("a", "noarch", created=3, plugin="st-n", noarch=True)], [store("a", "st-newfail", {}), store("a", "st-n", {})],
+         config=dict(CONFIG, archivingGraceMinutes=240))
 scenario("no-grace", [cluster("a", "young", created=2, plugin="st-young")], [store("a", "st-young", {})], config=dict(CONFIG, graceHours=1))
 
 
@@ -254,7 +287,11 @@ def assert_cases(res):
         ("a", "nostore"): "unknown", ("a", "garbage"): "unknown", ("a", "named"): "ok", ("a", "deprecated"): "never", ("a", "weekly"): "ok",
         ("a", "daily"): "stale", ("a", "excluded"): "excluded", ("a", "disabled"): "not_configured", ("b", "intree-ok"): "ok",
         ("b", "intree-stale"): "stale", ("b", "intree-never"): "never", ("b", "nobackup"): "not_configured", ("b", "nobackup-young"): "young",
-        ("b", "noname"): "unknown", ("a", "noarch"): "unknown", ("a", "noarch-young"): "ok", ("a", "future"): "unknown", ("a", "ahead"): "ok",
+        ("b", "noname"): "unknown", ("a", "noarch"): "unknown", ("a", "noarch-young"): "ok",
+        ("a", "newfail-late"): "archiving_failed", ("a", "newfail-early"): "young", ("a", "newfail-created"): "archiving_failed", ("a", "newfail-recreated"): "young",
+        ("a", "newfail-notime"): "archiving_failed", ("a", "newfail-notime-early"): "young", ("a", "newfail-badtime"): "unknown",
+        ("a", "oldnever-failing"): "archiving_failed", ("a", "oldnever-failing-short"): "never", ("a", "newok-young"): "young",
+        ("a", "noarch-young-late"): "unknown", ("a", "noarch-backup-late"): "unknown", ("a", "noarch-young-early"): "young", ("a", "failed-with-backup"): "archiving_failed", ("a", "future"): "unknown", ("a", "ahead"): "ok",
     }
     for k, v in want.items():
         got = m.get(k, {}).get("result")
@@ -263,8 +300,8 @@ def assert_cases(res):
     if len(m) != len(MAIN_CLUSTERS):
         bad("main: %d check lines for %d Clusters" % (len(m), len(MAIN_CLUSTERS)))
     nbad = sum(1 for v in want.values() if v not in ("ok", "young", "excluded"))
-    if run.get("checked") != len(MAIN_CLUSTERS) or run.get("bad") != nbad or run.get("result") != "success" or run.get("excluded") != 1 or run.get("young") != 2:
-        bad("main: run line %s, want checked %d bad %d excluded 1 young 2 success" % (run, len(MAIN_CLUSTERS), nbad))
+    if run.get("checked") != len(MAIN_CLUSTERS) or run.get("bad") != nbad or run.get("result") != "success" or run.get("excluded") != 1 or run.get("young") != 7:
+        bad("main: run line %s, want checked %d bad %d excluded 1 young 7 success" % (run, len(MAIN_CLUSTERS), nbad))
     # fields
     def f(k, key):
         return m.get(k, {}).get(key)
@@ -281,6 +318,14 @@ def assert_cases(res):
     gu = f(("a", "young"), "grace_until")
     if not gu or gu != (NOW - datetime.timedelta(hours=2) + datetime.timedelta(hours=26)).strftime("%Y-%m-%dT%H:%M:%SZ"):
         bad("main a/young: grace_until %s" % gu)
+    if m.get(("a", "newfail-badtime"), {}).get("detail") != "archiving_time_unreadable" or m.get(("a", "noarch-young-late"), {}).get("detail") != "archiving_not_reported":
+        bad("main: the detail of the two new unknown results in a young database")
+    if f(("a", "newfail-late"), "archiving_since") != (NOW - datetime.timedelta(minutes=170)).strftime("%Y-%m-%dT%H:%M:%SZ"):
+        bad("main a/newfail-late: archiving_since is the condition's time, got %s" % f(("a", "newfail-late"), "archiving_since"))
+    if f(("a", "newfail-created"), "archiving_since") != (NOW - datetime.timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ"):
+        bad("main a/newfail-created: a transition older than the Cluster counts from the Cluster's creation, got %s" % f(("a", "newfail-created"), "archiving_since"))
+    if f(("a", "newfail-late"), "result") == "young" or f(("a", "newfail-late"), "grace_until") is not None:
+        bad("main a/newfail-late: failing archiving must not read young")
     if f(("a", "recovered"), "last_failed") is None:
         bad("main a/recovered: an old failure stays in the line")
     if f(("a", "archiving"), "archiving") != "failed" or f(("a", "ok"), "archiving") != "ok" or f(("a", "noarch"), "archiving") != "not_reported" \
@@ -317,6 +362,12 @@ def assert_cases(res):
             bad("%s: want run unknown/%s, exit 1, checked 0; got %s rc %s" % (name, detail, r, res[name]["rc"]))
         if checks_of(name):
             bad("%s: check lines were written for a run that could not read everything" % name)
+    c = checks_of("arch-grace-zero")
+    if c.get(("a", "early"), {}).get("result") != "archiving_failed" or c.get(("a", "noarch"), {}).get("result") != "unknown":
+        bad("arch-grace-zero: archivingGraceMinutes 0 judges failing and missing archiving at once: %s" % c)
+    c = checks_of("arch-grace-long")
+    if c.get(("a", "late"), {}).get("result") != "young" or c.get(("a", "noarch"), {}).get("result") != "young":
+        bad("arch-grace-long: archivingGraceMinutes 240 keeps a 170 minute failure and a 180 minute silence young: %s" % c)
     r = run_of("no-grace")
     c = checks_of("no-grace")
     if c.get(("a", "young"), {}).get("result") != "never":
@@ -339,6 +390,16 @@ MUTANTS = [
     ("evaluate.jq", "an old backup is never stale", "($now - $succ) > ($limit * 3600)", "false"),
     ("evaluate.jq", "a failure after the last success is ignored", "($fail != null and $fail > $succ)", "false"),
     ("evaluate.jq", "a stopped WAL archive is ignored", 'elif $archiving == "failed" then {result: "archiving_failed"}', 'elif false then {result: "archiving_failed"}'),
+    ("evaluate.jq", "failing archiving never beats young or never", 'if $archiving == "failed" and $archLong then {result: "archiving_failed"}', 'if false then {result: "archiving_failed"}'),
+    ("evaluate.jq", "failing archiving counts from the condition only, never from the Cluster's creation", "(if ($created | known) and $created > $lt then $created else $lt end)", "$lt"),
+    ("evaluate.jq", "a missing transition time counts from the creation as never", "elif ($created | known) then $created\n   else null end) as $since", "else null end) as $since"),
+    ("evaluate.jq", "failing archiving beats young at once (no grace minutes)", "(($now - $since) > ($archGrace * 60))", "true"),
+    ("evaluate.jq", "an unreadable archiving time is read as long failing", 'elif $lt == "bad" then "bad"', 'elif $lt == "bad" then $created'),
+    ("evaluate.jq", "an unreadable archiving time on a young database stays young", 'elif $young and $archiving == "failed" and (($since | known) | not) then {result: "unknown", detail: "archiving_time_unreadable"}', 'elif false then {result: "unknown", detail: "archiving_time_unreadable"}'),
+    ("evaluate.jq", "a silent young Cluster stays young for ever", 'elif $young and $notReportedLong then {result: "unknown", detail: "archiving_not_reported"}', 'elif false then {result: "unknown", detail: "archiving_not_reported"}'),
+    ("evaluate.jq", "a missing condition is judged only after graceHours", "elif $notReportedLong then", 'elif ($archiving == "not_reported" and ($young | not)) then'),
+    ("evaluate.jq", "the archiving grace minutes are ignored", "else $cfg.archivingGraceMinutes end) as $archGrace", "else 60 end) as $archGrace"),
+    ("evaluate.jq", "the archiving time is not in the line", "archiving_since: (if ($since | known) then ($since | todate) else null end),", ""),
     ("evaluate.jq", "no grace period", "(($graceEnd != null) and ($now < $graceEnd))", "false"),
     ("evaluate.jq", "the override is ignored", "(if $override then $override.maxAgeHours else $default end)", "$default"),
     ("evaluate.jq", "the exclusion is ignored", '(if $excluded != null then {result: "excluded"}', '(if false then {result: "excluded"}'),

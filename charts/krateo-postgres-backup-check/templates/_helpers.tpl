@@ -29,7 +29,7 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 
 {{/* The config the script reads, as one JSON document. */}}
 {{- define "krateo-postgres-backup-check.config" -}}
-{{- dict "maxAgeHours" .Values.maxAgeHours "graceHours" .Values.graceHours "exclude" .Values.exclude "overrides" .Values.overrides | toJson -}}
+{{- dict "maxAgeHours" .Values.maxAgeHours "graceHours" .Values.graceHours "archivingGraceMinutes" .Values.archivingGraceMinutes "exclude" .Values.exclude "overrides" .Values.overrides | toJson -}}
 {{- end -}}
 
 {{/* Every refusal, once. */}}
@@ -39,6 +39,9 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- end -}}
 {{- if and (not (kindIs "invalid" .Values.graceHours)) (lt (float64 .Values.graceHours) 0.0) -}}
 {{- fail "krateo-postgres-backup-check: graceHours must be 0 or more, or null" -}}
+{{- end -}}
+{{- if lt (float64 .Values.archivingGraceMinutes) 0.0 -}}
+{{- fail "krateo-postgres-backup-check: archivingGraceMinutes must be 0 or more" -}}
 {{- end -}}
 {{- $seen := dict -}}
 {{- range .Values.exclude -}}

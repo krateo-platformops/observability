@@ -34,10 +34,10 @@ One flat JSON object per line on stdout, nothing else. Unknown values are left o
 | `stale` | the newest good backup is older than the limit (`limit_hours`, `age_hours`) | yes |
 | `never` | no good backup is recorded: the ObjectStore has no entry or an entry with no success time (or the Cluster has none, in-tree), and the database is older than the grace period | yes |
 | `last_failed` | a backup failed AFTER the last success (an early warning: the last success may still be young). It turns `ok` with the next success; both times are in the line | yes |
-| `archiving_failed` | the Cluster's `ContinuousArchiving` condition is `False`: the backups exist but the log between them is not being kept | yes |
+| `archiving_failed` | the Cluster's `ContinuousArchiving` condition is `False`: the log between the backups is not being kept. With a good backup on record: at once. With none (a new database, or `never`): once it has failed for more than `archivingGraceMinutes` (60), counted from the condition's `lastTransitionTime` or the Cluster's creation if that is later or missing; the line carries `archiving_since`. **Look first at the storage login's rights, see below** | yes |
 | `not_configured` | the database has no backup setup at all (no barman plugin, no built-in object store), and it is not new | yes |
-| `unknown` | something could not be read or does not add up: the ObjectStore the plugin names does not exist (`detail: object_store_not_found`), names none (`no_object_store_name`), a time does not parse (`time_unreadable`) or is more than an hour in the future (`time_in_future`), or the Cluster does not report the `ContinuousArchiving` condition at all (`archiving_not_reported`, after the grace period). Never read as fine | yes |
-| `young` | the database is younger than `graceHours` and has no good backup yet; the line says until when (`grace_until`) | no |
+| `unknown` | something could not be read or does not add up: the ObjectStore the plugin names does not exist (`detail: object_store_not_found`), names none (`no_object_store_name`), a time does not parse (`time_unreadable`) or is more than an hour in the future (`time_in_future`), or the Cluster does not report the `ContinuousArchiving` condition at all and is older than `archivingGraceMinutes` (`archiving_not_reported`, young or not), or the condition is `False` on a young database and its change time does not parse (`archiving_time_unreadable`: a failure that cannot be measured is not hidden behind `young`). Never read as fine | yes |
+| `young` | the database is younger than `graceHours`, has no good backup yet and its archiving is not failing for longer than `archivingGraceMinutes`; the line says until when (`grace_until`) | no |
 | `excluded` | listed in `exclude`; the line carries the `reason` | no |
 
 The run line is written exactly once per run, also when the program dies. `result`:
@@ -48,9 +48,27 @@ The run line is written exactly once per run, also when the program dies. `resul
 
 If the ObjectStore kind is not served but Clusters are, plugin databases are `unknown` (their ObjectStore cannot be there) and built-in ones are judged.
 
+## When a new database's archiving fails from the start
+
+A database that is created with a storage login too narrow to write the first log file reports `healthy`, but its `ContinuousArchiving` condition is `False` from the first minute and the first base backup stays in phase `started` for ever. For `graceHours` (26) it used to read `young`. Now it reads `archiving_failed` after `archivingGraceMinutes` (60: long enough for a new database to start its first base backup and report the condition, short enough that nobody waits a day).
+
+- **never** (old database, no backup, archiving failing) reads `archiving_failed` once the archiving has failed for longer than `archivingGraceMinutes`: it names the cause, `never` is only the symptom. Under that time it stays `never`.
+- **not reporting the condition** (`archiving_not_reported`): CloudNativePG writes it as soon as the primary runs and its log archive has been looked at, normally within minutes of creation. Longer than `archivingGraceMinutes` (60) without it is `unknown`, young or not. This is a judgement, not a measurement: raise `archivingGraceMinutes` if a platform's databases start slowly (the same number covers both).
+- A with-backup database whose archiving fails is still `archiving_failed` at once (an hourly check sees a failure of one minute only by luck, and a real one lasts).
+- The time of the **last archived log file** is not in the Cluster's status (CloudNativePG keeps only the condition there; the time lives in `pg_stat_archiver` and in metrics, which this check does not read). The line carries what the Cluster does say: `archiving_since`, when the condition last changed.
+
+### Rights the storage login needs (look here first for `archiving_failed`)
+
+The barman-cloud plugin's ObjectStore names a Secret with the storage login. For archiving and backups it must be allowed, on the bucket named in `destinationPath`:
+
+- **list the bucket and read its location (`s3:ListBucket`, `s3:GetBucketLocation`) WITHOUT a prefix condition**: a policy that limits listing to a prefix makes the plugin's first check fail even when writing under the prefix is allowed;
+- **read, write and delete objects (`s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`) under the database's prefix**: delete is needed for retention and for the plugin's own clean-up.
+
+Compare with the ObjectStore's events and the instance pod's `plugin-barman-cloud` sidecar log (when this is the cause the sidecar logs `Barman cloud WAL archive check exception: Permission denied when accessing bucket '<bucket>'. Verify that the configured credentials have sufficient permissions: Forbidden`; another storage may word it differently).
+
 ## Values worth knowing
 
-- `maxAgeHours` (26): a daily base backup plus a margin. `graceHours` (null = `maxAgeHours`): how long a new database may have no backup.
+- `maxAgeHours` (26): a daily base backup plus a margin. `graceHours` (null = `maxAgeHours`): how long a new database may have no backup. `archivingGraceMinutes` (60): how long archiving may fail (or the condition be missing) before it is bad even for a young database or one with no backup.
 - `exclude: [{namespace, cluster, reason}]`: databases that are not judged (a throwaway, a copy restored from elsewhere, a replica cluster that is not meant to back up). Empty by default; all three fields required; no patterns; the same Cluster twice is refused. Excluded databases keep their line.
 - `overrides: [{namespace, cluster, maxAgeHours, reason}]`: another limit for ONE database, for example 192 for a weekly base backup. All four fields required; no patterns. The line carries the `limit_hours` that was applied, so a weekly backup is visible as such.
 - `networkPolicy.apiServerCidrs` is **required** (the check reaches only DNS and the Kubernetes API server): name the API server's address, or switch the policy off and provide your own.
@@ -69,7 +87,7 @@ Nothing in the chart names a namespace, a cluster or an address of ours. `networ
 
 ## What it does not prove
 
-That a backup exists and is recent; not that it restores. A database's restore needs its own test. A Cluster that makes no backups of its own (a replica cluster, or a hibernated one) is reported like any other without a recent backup; that is what `exclude` with a reason is for.
+That a backup exists and is recent, and that the Cluster says its log archive works; not that it restores, and not that the log files are really in the bucket (the condition is the Cluster's own word, and the last archived file's time is not read). A database that is `young` or `ok` here can still be unrestorable. A database's restore needs its own test. A Cluster that makes no backups of its own (a replica cluster, or a hibernated one) is reported like any other without a recent backup; that is what `exclude` with a reason is for.
 
 ## Tests
 
