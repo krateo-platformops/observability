@@ -208,7 +208,13 @@ if ! load_chpw; then unk "ClickHouse: Secret clickhouse-default-password cannot 
   case $rc in
     0) if [ "$ROW" = "$(st CH_ROW)" ]; then ok "ClickHouse: the row is there and the same"
        elif [ -z "$ROW" ]; then diff_ "ClickHouse: table default.update_fixture exists, the row $MARK is gone"
-       else diff_ "ClickHouse: the row differs from what was written"; fi ;;
+       else
+         WROW=$(st CH_ROW); COLS=""; i=1
+         for c in id n payload; do
+           [ "$(printf '%s' "$ROW" | cut -f"$i")" = "$(printf '%s' "$WROW" | cut -f"$i")" ] || COLS="$COLS $c"; i=$((i + 1))
+         done
+         diff_ "ClickHouse: the row differs from what was written, in column(s):${COLS:- (none by name; extra or missing columns)}"
+       fi ;;
     10) diff_ "ClickHouse: table default.update_fixture is gone" ;;
     12) diff_ "ClickHouse: the server refuses the login of Secret clickhouse-default-password" ;;
     *) unk "ClickHouse: could not be asked for the row: $(ch_err)" ;;
