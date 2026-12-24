@@ -1194,7 +1194,7 @@ opentelemetry-collector:
               - >-
                 set(attributes["krateo.gateway_audit.class"], "excluded")
                 where attributes["krateo.gateway_audit.class"] == "projected" and attributes["protocol"] == "a2a"
-                and attributes["a2a.method"] == nil
+                and (attributes["a2a.method"] == nil or attributes["a2a.method"] == "")
               - >-
                 set(attributes["krateo.gateway_audit.class"], "excluded")
                 where attributes["krateo.gateway_audit.class"] == "projected" and attributes["protocol"] == "llm"
