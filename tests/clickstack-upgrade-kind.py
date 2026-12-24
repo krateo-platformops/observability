@@ -1865,6 +1865,16 @@ ANALYST_SLO_SUFFIX = ", SELECT ON default.krateo_slo_daily, SELECT ON default.kr
 ANALYST_SLO_GRANTS = {"analyst": ANALYST_SLO_SUFFIX}
 
 
+def _granted(text):
+    """{(privilege, table)} of a GRANT statement or of a part of one: "SELECT, INSERT ON a, CREATE TABLE ON b" is three pairs. A privilege is
+    compared together with its table: a bare "SELECT" stands in every statement."""
+    out = set()
+    for privs, table in re.findall(r"((?:[A-Z][A-Z ]*(?:\([^)]*\))?\s*,\s*)*[A-Z][A-Z ]*(?:\([^)]*\))?)\s+ON\s+([\w.*]+)", text):
+        for priv in re.split(r",(?![^(]*\))", privs):
+            out.add((re.sub(r"^GRANT\s+", "", priv.strip()), table))
+    return out
+
+
 def _strip_end_suffix_grants(old, new, suffixes):
     """For each user in suffixes: both specs have it, each with ONE grants item, the new statement ends with the suffix, the old one does not
     already hold what the suffix grants, and nothing else of the user changes. The suffix is stripped from the new statement."""
@@ -1878,7 +1888,7 @@ def _strip_end_suffix_grants(old, new, suffixes):
         og, ng = o.get("grants") or [], n.get("grants") or []
         if len(og) != 1 or len(ng) != 1:
             problems.append(f"{user} must have one GRANT statement on both sides")
-        elif any(t.strip() in og[0].get("query", "") for t in suffix.split(",") if t.strip()):
+        elif _granted(og[0].get("query", "")) & _granted(suffix):
             problems.append(f"the old {user} statement already holds part of {suffix!r}")
         elif not ng[0].get("query", "").endswith(suffix):
             problems.append(f"{user}.grants is {json.dumps(ng)[:200]}, want a statement that ends with {suffix!r}")
@@ -2354,12 +2364,17 @@ def self_test():
     ct_users = lambda n: n["settings"]["extraUsersConfig"]["users"]
     ct_old = copy.deepcopy(ch47)
     ct_users(ct_old).update({"chart_ddl": {"password_sha256_hex": {"@from_env": "D"}, "profile": "default",
-                                           "grants": [{"query": "GRANT CREATE DATABASE ON cmp.*, CREATE TABLE ON default.krateo_maintenance_windows"}]}})
+                                           "grants": [{"query": "GRANT CREATE DATABASE ON cmp.*, SELECT, INSERT ON default.otel_logs, CREATE TABLE ON default.krateo_maintenance_windows"}]}})
 
     def with_ct(fn=lambda n: None, base=None):
         n = copy.deepcopy(base or ct_old)
         ct_users(n)["chart_ddl"]["grants"][0]["query"] += COLLECTOR_TABLES_SUFFIX
         fn(n)
+        return n
+
+    def with_right(base, right):
+        n = copy.deepcopy(base)
+        ct_users(n)["chart_ddl"]["grants"][0]["query"] += right
         return n
     SMG = ["slo-maintenance-grants"]
     smg_users = lambda n: n["settings"]["extraUsersConfig"]["users"]
@@ -2727,6 +2742,8 @@ def self_test():
         ("collector-tables: changed, not named", "clickhouse", ct_old, with_ct(), [], False),
         ("collector-tables: named, no change", "clickhouse", ct_old, ct_old, CT, False),
         ("collector-tables: the old spec already has them", "clickhouse", with_ct(), with_ct(), CT, False),
+        ("collector-tables: the old statement already holds one of the rights, on that table", "clickhouse",
+         ct_with := with_right(ct_old, ", INSERT ON default.otel_traces_trace_id_ts"), with_ct(base=ct_with), CT, False),
         ("collector-tables: also DROP TABLE", "clickhouse", ct_old, with_ct(lambda n: ct_users(n)["chart_ddl"]["grants"][0].update({"query": ct_users(n)["chart_ddl"]["grants"][0]["query"] + ", DROP TABLE ON default.krateo_audit"})), CT, False),
         ("collector-tables: a second grants item", "clickhouse", ct_old, with_ct(lambda n: ct_users(n)["chart_ddl"]["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), CT, False),
         ("collector-tables: chart_ddl changed beyond its grants", "clickhouse", ct_old, with_ct(lambda n: ct_users(n)["chart_ddl"].update({"profile": "other"})), CT, False),
