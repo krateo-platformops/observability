@@ -72,7 +72,9 @@ jobs:
           version: v3.19.0
       - name: Install PyYAML
         run: pip install --quiet pyyaml
+      # Not in the release candidate: it runs only `checkout`, and a release of the collector makes the pin old without any change here.
       - name: The published-artifact pin is the newest published otel-collector-daemonset (with controls)
+        if: ${{ inputs.ref == '' }}
         run: python3 tests/tenant-shipper-pin.py .
       - name: Install kind
         uses: ./.github/actions/install-kind

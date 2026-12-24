@@ -107,7 +107,9 @@ def pull_images(images):
 
 
 def control():
-    """A wrong digest is refused. Online: only the manifest is asked for, no layer is fetched."""
+    """A wrong digest is refused. Online: only the manifest is asked for, no layer is fetched.
+    The mirror mostly says "not found". Now and then it answers an unknown digest with something else (seen in CI on 2026-12-24, seconds after it had served the pinned digest):
+    no image is a refusal too, provided the mirror still serves the pinned digest. If it doesn't, the second source is gone, and that must be seen on a runner."""
     wrong = "sha256:" + "0" * 64
     img = "clickhouse/clickhouse-server:24.8.14.39-alpine"
     try:
@@ -117,10 +119,17 @@ def control():
         if text.startswith("the mirror does not hold"):
             print("PASS  a wrong digest is refused by the mirror")
             return 0
+        words = text[-300:]   # the registry's own words are at the END of docker's message
+        repo = img.rsplit(":", 1)[0]
+        r = _run("docker", "manifest", "inspect", f"{MIRROR}/{repo}@{PINS[img]}")
+        if r.returncode == 0:
+            print(f"PASS  a wrong digest gives no image, and the mirror still serves the pinned one (its words for the wrong one: {words})")
+            return 0
+        pinned = ((r.stderr or "") + (r.stdout or ""))[-300:]
         if os.environ.get("GITHUB_ACTIONS"):   # on a runner the mirror is the whole point: the day it stops answering us must be seen
-            print(f"FAIL  the mirror could not be reached from this runner, so the second source is gone: {text[:200]}")
+            print(f"FAIL  the mirror does not serve the pinned digest to this runner, so the second source is gone: {pinned}")
             return 1
-        print(f"SKIP  the mirror could not be reached, so a refusal is not shown: {text[:200]}")
+        print(f"SKIP  the mirror could not be reached, so a refusal is not shown: {pinned}")
         return 0
     print("FAIL  a wrong digest was ACCEPTED")
     return 1
@@ -154,6 +163,19 @@ def proof(img, unpinned="busybox:1.36.1-musl"):
     return 1 if fails else 0
 
 
+def _control_with(pull, serves):
+    """control() on a runner with a made-up docker: `pull` is what a pull by the wrong digest gives (exit, words), `serves` the exit of asking for the pinned digest."""
+    import contextlib
+    import io
+    from unittest import mock
+
+    def fake(*args):
+        code, words = pull if args[1] == "pull" else (serves, "") if args[1] == "manifest" else (0, "sha256:" + "0" * 64)
+        return subprocess.CompletedProcess(args, code, words, "")
+    with mock.patch(f"{__name__}._run", fake), mock.patch("time.sleep"), mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), contextlib.redirect_stdout(io.StringIO()):
+        return control()
+
+
 def selftest():
     fails = 0
 
@@ -169,6 +191,10 @@ def selftest():
     check(_bare("docker.io/clickhouse/clickhouse-server:1") == "clickhouse/clickhouse-server:1" and _bare("quay.io/openbao/openbao:2.7.3") is None and _bare("cgr.dev/x/y@sha256:1") is None,
           "only Docker Hub names have a mirror name")
     check(all(re.fullmatch(r"sha256:[0-9a-f]{64}", d) for d in PINS.values()), "every pin is a sha256 digest")
+    for name, pull, serves, want in (("the mirror says not found", (1, "manifest unknown"), 0, 0), ("another answer, the pinned digest is served", (1, "unexpected status 500"), 0, 0),
+                                     ("another answer, the pinned digest is not served", (1, "unexpected status 500"), 1, 1), ("a wrong digest is accepted", (0, ""), 0, 1)):
+        got = _control_with(pull, serves)
+        check(got == want, f"the control, {name}: exit {want}")
     try:
         import yaml
         root = pathlib.Path(__file__).resolve().parents[3]
