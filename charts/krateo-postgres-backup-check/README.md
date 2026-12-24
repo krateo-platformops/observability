@@ -64,7 +64,7 @@ The barman-cloud plugin's ObjectStore names a Secret with the storage login. For
 - **list the bucket and read its location (`s3:ListBucket`, `s3:GetBucketLocation`) WITHOUT a prefix condition**: a policy that limits listing to a prefix makes the plugin's first check fail even when writing under the prefix is allowed;
 - **read, write and delete objects (`s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`) under the database's prefix**: delete is needed for retention and for the plugin's own clean-up.
 
-Compare with the ObjectStore's events and the instance pod's `plugin-barman-cloud` sidecar log (the error says `AccessDenied` or `403` when this is the cause).
+Compare with the ObjectStore's events and the instance pod's `plugin-barman-cloud` sidecar log (when this is the cause the sidecar logs `Barman cloud WAL archive check exception: Permission denied when accessing bucket '<bucket>'. Verify that the configured credentials have sufficient permissions: Forbidden`; another storage may word it differently).
 
 ## Values worth knowing
 
