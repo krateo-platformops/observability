@@ -234,7 +234,7 @@ def logs_body(records, kind):
     now = time.time_ns()
     for i, (rid, attrs, ev) in enumerate(records):
         lr = {"timeUnixNano": str(now + i), "severityText": "INFO", "body": {"stringValue": attrs.get("_body", rid)},
-              "attributes": [kv("test.id", rid), kv("test.kind", kind)] + [kv(k, v) for k, v in attrs.items() if not k.startswith("_")]}
+              "attributes": [kv("test.id", rid), kv("test.kind", attrs.get("_kind", kind))] + [kv(k, v) for k, v in attrs.items() if not k.startswith("_")]}
         if ev:
             lr["eventName"] = ev
         out.append(lr)
@@ -247,12 +247,13 @@ class Client:
 
     def __init__(self, rig):
         self.rig, self.lock = rig, threading.Lock()
-        self.accepted = {"audit": set(), "event": set(), "metric": set(), "trace": set(), "flood": set()}
+        self.accepted = {"audit": set(), "event": set(), "metric": set(), "trace": set(), "flood": set(), "floodevt": set()}
         self.outcomes = {"ok": 0, "refused": 0, "timeout": 0, "gave_up": 0}
         self.statuses = {}  # HTTP status -> answers
         self.refused_log_records = 0  # log records in the requests that were refused (each is sent again)
         self.file_n = 0
         self.wide_n = 0
+        self.zline = False
 
     def send(self, path, body, timeout=15, n_records=1):
         for _ in range(self.TRIES):
@@ -264,6 +265,8 @@ class Client:
                     self.refused_log_records += n_records
             if st == 200:
                 return True
+            if st == 413:  # a sender does not repeat this one: the limit, not the queue, said no
+                break
             time.sleep(1)
         with self.lock:
             self.outcomes["gave_up"] += 1
@@ -279,6 +282,24 @@ class Client:
             if self.send("/v1/logs", logs_body([(big, {"event.name": "audit", "_body": "b" * 1_000_000}, None)], "aud")):
                 with self.lock:
                     self.accepted["audit"].add(big)
+        if n == 7:  # the largest audit record (121 kB as JSON), alone, and 64 of them in one request (what the audit library sends at most)
+            one = f"A-{RUN}-r121"
+            if self.send("/v1/logs", logs_body([(one, {"event.name": "audit", "_body": "r" * 121000}, None)], "aud")):
+                with self.lock:
+                    self.accepted["audit"].add(one)
+            recs = [(f"A-{RUN}-r64-{i}", {"event.name": "audit", "_body": "r" * 121000}, None) for i in range(64)]
+            if self.send("/v1/logs", logs_body(recs, "aud"), n_records=64):
+                with self.lock:
+                    self.accepted["audit"].update(r[0] for r in recs)
+        if n == 9:  # a request near the limit made of ordinary records (2.7 kB each, 2500 of them: about 7.3 MB)
+            recs = [(f"A-{RUN}-m8-{i}", {"event.name": "audit", "_body": "m" * 2700}, None) for i in range(2500)]
+            if self.send("/v1/logs", logs_body(recs, "aud"), n_records=2500):
+                with self.lock:
+                    self.accepted["audit"].update(r[0] for r in recs)
+        if n == 15:  # a file line of 2 MiB: cut by the receiver (1 MiB) and the merge cap (128 KiB), never dropped
+            with open(self.rig.work / "logs/ns_pod_uid/ctr/0.log", "a") as f:
+                f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime())}.{now % 10**9:09d}Z stdout F FZ-{RUN}-{n} {'q' * 2097152}\n")
+            self.zline = True
         if n % 10 == 0:  # an event record: event_name "audit" and NO attribute
             if self.send("/v1/logs", logs_body([(rid("E"), {}, "audit")], "evt")):
                 with self.lock:
@@ -313,9 +334,13 @@ class Client:
             seq = 0
             while time.time() < end:
                 recs = [(f"FL-{RUN}-{t}-{seq}-{i}", {"event.name": "audit", "_body": "x" * body_bytes}, None) for i in range(per_request)]
-                if self.send("/v1/logs", logs_body(recs, "flood"), timeout=15, n_records=per_request):
+                # one event record rides along: it goes to otel_logs (another pipeline, another queue) while the rest goes to the audit queue, so a
+                # request the audit queue refuses and sends again stores this one twice. Counted, not judged.
+                ev = (f"FE-{RUN}-{t}-{seq}", {"_kind": "evt"}, "audit")
+                if self.send("/v1/logs", logs_body(recs + [ev], "flood"), timeout=15, n_records=per_request + 1):
                     with self.lock:
                         self.accepted["flood"].update(r[0] for r in recs)
+                        self.accepted["floodevt"].add(ev[0])
                 seq += 1
                 counter[0] += 1
         ts = [threading.Thread(target=worker, args=(t,)) for t in range(threads)]
@@ -377,6 +402,17 @@ def verify(rig, client, files_expected, flood_files=0):
     nw = int(rig.q(f"SELECT count() FROM otel_logs WHERE Body LIKE 'FW-{RUN}-%' AND length(Body) > 16000").strip() or 0)
     uw = int(rig.q(f"SELECT uniqExact(Body) FROM otel_logs WHERE Body LIKE 'FW-{RUN}-%' AND length(Body) > 16000").strip() or 0)
     check(client.wide_n > 0 and nw == client.wide_n and uw == client.wide_n, f"the 16 kB file lines: {client.wide_n} written, {nw} stored whole, {uw} different")
+    if client.zline:
+        # every q written (2 MiB) must be stored: in the first piece (after its prefix) and in the pieces the cut leaves, which start with q
+        qn = int(rig.q(f"SELECT sum(countSubstrings(Body, 'q')) FROM otel_logs WHERE Body LIKE 'FZ-{RUN}-%' OR match(Body, '^q+$')").strip() or 0)
+        check(qn == 2097152, f"the 2 MiB file line is cut, not dropped: {qn} of 2097152 characters stored")
+    fe = rig.q(f"SELECT count(), uniqExact(LogAttributes['test.id']) FROM otel_logs WHERE LogAttributes['test.id'] LIKE 'FE-{RUN}-%'").strip().split("\t")
+    if len(fe) == 2 and client.accepted["floodevt"]:
+        miss = len(client.accepted["floodevt"]) - int(fe[1])
+        check(miss == 0, f"the event records that rode along with the flood: {len(client.accepted['floodevt'])} accepted, {miss} missing")
+        ad = rig.q("SELECT count() - uniqExact(LogAttributes['test.id']) FROM krateo_audit").strip() or "0"
+        print(f"     DUPLICATES (a figure, no pass or fail): otel_logs holds {int(fe[0]) - int(fe[1])} extra rows of {fe[1]} event records that rode along with "
+              f"refused flood requests; krateo_audit holds {ad} extra rows", flush=True)
     if flood_files:
         n = int(rig.q(f"SELECT count() FROM otel_logs WHERE Body LIKE 'FF-{RUN}-%'").strip() or 0)
         u = int(rig.q(f"SELECT uniqExact(Body) FROM otel_logs WHERE Body LIKE 'FF-{RUN}-%'").strip() or 0)
@@ -580,9 +616,54 @@ def phase_validate_deployment():
         work.rmdir()
 
 
+def phase_poison():
+    print("--- 4. one batch that ClickHouse keeps refusing must not stop the others (the exporter batches; 10 workers export, read in exporterhelper v0.158.0)")
+    rig = Rig("poi")
+    try:
+        if not check(rig.start_ch(), "ClickHouse started"):
+            return
+        rc, log = chart_schema.make_tables(rig.ch, ROOT)
+        check(rc == 0, "the chart's schema Job made the tables")
+        # A constraint the poison record violates: the insert of any block that holds it fails, as a bad value would.
+        rig.q("ALTER TABLE krateo_audit ADD CONSTRAINT nopoison CHECK NOT (LogAttributes['poison'] = '1')")
+        cfg, image = collector_config(False, f"tcp://{rig.alias}:9000")
+        r = rig.start_collector(cfg, image)
+        if r.returncode != 0 and not check(False, f"the collector container started ({r.stderr[-300:]})"):
+            return
+        for _ in range(60):
+            if rig.ready():
+                break
+            time.sleep(1)
+        client = Client(rig)
+        sent_at = {}
+        t0 = time.time()
+        poison_at = 10
+        for n in range(1, 91):
+            if n == poison_at:
+                client.send("/v1/logs", logs_body([(f"P-{RUN}-poison", {"event.name": "audit", "poison": "1"}, None)], "aud"))
+            rid = f"A-{RUN}-g{n}"
+            if client.send("/v1/logs", logs_body([(rid, {"event.name": "audit"}, None)], "aud")):
+                sent_at[n] = time.time() - t0
+            time.sleep(max(0, n - (time.time() - t0)))
+        time.sleep(30)
+        got = {l for l in rig.q(f"SELECT LogAttributes['test.id'] FROM krateo_audit WHERE LogAttributes['test.id'] LIKE 'A-{RUN}-g%'").split()}
+        late = [n for n in sent_at if n >= poison_at + 8]
+        stuck_late = [n for n in late if f"A-{RUN}-g{n}" not in got]
+        near = [n for n in sent_at if poison_at - 1 <= n < poison_at + 8]
+        stuck_near = [n for n in near if f"A-{RUN}-g{n}" not in got]
+        check(not stuck_late and len(late) > 50, f"records sent 8 s or more after the poison arrive ({len(late) - len(stuck_late)} of {len(late)}; stuck {stuck_late[:5]})")
+        pc = rig.q(f"SELECT count() FROM krateo_audit WHERE LogAttributes['test.id'] = 'P-{RUN}-poison'").strip()
+        print(f"     records sent within the batch window of the poison record (a batch that holds it is retried as a whole): {len(near) - len(stuck_near)} of {len(near)} stored, "
+              f"{len(stuck_near)} held with it; the poison record itself stored: {'yes' if pc != '0' else 'no'}", flush=True)
+        st = rig.status()
+        check(st[0] == "running" and st[3] == "0", f"the collector kept running ({st})")
+    finally:
+        rig.close()
+
+
 def main():
     which = [a for a in sys.argv[1:] if a.startswith("--only=")]
-    only = which[0].split("=", 1)[1].split(",") if which else ["control", "outage", "install", "validate"]
+    only = which[0].split("=", 1)[1].split(",") if which else ["control", "outage", "install", "validate", "poison"]
     if "control" in only:
         phase_control()
     if "validate" in only:
@@ -591,6 +672,8 @@ def main():
         phase_outage()
     if "install" in only:
         phase_install()
+    if "poison" in only:
+        phase_poison()
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0
 

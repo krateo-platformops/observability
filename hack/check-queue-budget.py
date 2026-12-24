@@ -6,13 +6,14 @@ Renders the three collector charts that own ClickHouse exporters and asserts, pe
   2. every one retries for 6 h and has a queue sized in BYTES where the image can (core >= 0.158), in requests where it cannot (the
      deployment chart's image is core v0.118.0: `blocking`, no sizer, a queue of 600 requests that no request can exceed). A byte queue
      REFUSES when full (block_on_overflow false; the tail sampler's queue, called by its own decision loop and never by a sender, blocks),
-     batches in the exporter (sending_queue.batch, bytes, max_size at most a quarter of the queue) and has NO batch processor in front:
+     batches in the exporter (sending_queue.batch, bytes, max_size between the request limit and the queue) and has NO batch processor in front:
      a batch processor accepts a request and answers the sender before the queue has taken it, so a refusal there loses the data;
   3. the record's event name is copied to the attribute event.name only in pipelines that write otel_logs, never in an audit pipeline;
   4. no exporter that is not ClickHouse blocks: a destination that is down must not stop our own storage;
-  5. what one request may weigh stays far below the queue it lands in (a request larger than a whole queue is refused for ever): the OTLP
-     receivers' limits (HTTP body, gRPC message) and the filelog receiver's worst batch (100 entries of the recombine cap) are at most a
-     quarter (receivers) or half (filelog) of the smallest byte queue of any pipeline they feed;
+  5. the ORDER request limit < exporter batch max_size < queue, for every OTLP receiver that feeds a byte queue (HTTP body, gRPC message): a
+     record larger than max_size is dropped when a batch is cut, so every record of an accepted request must fit it; a request larger than a
+     whole queue is refused for ever; and the limit is at most half the smallest queue (what a request may grow inside the collector). The
+     filelog receiver's worst batch (100 entries of the recombine cap) is at most half of the smallest queue it feeds;
   6. the sum of the byte queues of one pod, counted at HEAP_FACTOR times their size and added to BASE_MIB, stays under 90 % of the container
      memory limit (no out-of-memory kill). HEAP_FACTOR and BASE_MIB are estimates: the flood test of the release measures them.
 Needs helm. Run from the repository root."""
@@ -63,8 +64,8 @@ def main():
                 blocks = chart == "otel-collector-tailsampling"
                 check(q.get("enabled") is True and q.get("sizer") == "bytes" and qs > 0 and q.get("block_on_overflow") is blocks,
                       f"{chart}/{name}: byte queue that {'blocks' if blocks else 'refuses'} when full")
-                check(bt.get("sizer") == "bytes" and 0 < int(bt.get("min_size", 0)) <= int(bt.get("max_size", 0)) <= qs // 4 and bt.get("flush_timeout") == "5s",
-                      f"{chart}/{name}: batches in the exporter (bytes, max_size at most a quarter of the queue)")
+                check(bt.get("sizer") == "bytes" and 0 < int(bt.get("min_size", 0)) <= int(bt.get("max_size", 0)) < qs and bt.get("flush_timeout") == "5s",
+                      f"{chart}/{name}: batches in the exporter (bytes, max_size between the request limit and the queue)")
                 total += qs / 1048576
             else:
                 check(q.get("enabled") is True and q.get("blocking") is True and "sizer" not in q and 0 < int(q.get("queue_size", 0)) <= 5000,
@@ -82,12 +83,14 @@ def main():
                    and not all(r in conns for r in p["receivers"])]
             check(not bad, f"{chart}: no batch processor in front of a ClickHouse exporter, unless fed by a connector ({', '.join(bad) or 'none'})")
             # What one request may weigh: the smallest queue any pipeline fed by the receiver writes to.
-            fed = {}
+            fed, fed_max = {}, {}
             for n, p in pl.items():
                 qs = [queue_of[e] for e in p["exporters"] if e in ch]
+                ms = [int(((ch[e].get("sending_queue") or {}).get("batch") or {}).get("max_size", 0)) for e in p["exporters"] if e in ch]
                 for r in p["receivers"]:
                     if qs and r not in conns:
                         fed[r] = min(fed.get(r, 1 << 60), min(qs))
+                        fed_max[r] = min(fed_max.get(r, 1 << 60), min(ms))
             rc = cfg["receivers"]
             if "otlp" in fed:
                 prot = rc["otlp"]["protocols"]
@@ -95,7 +98,8 @@ def main():
                        "http": int(prot.get("http", {}).get("max_request_body_size", 0)) if "http" in prot else None}
                 for proto, v in lim.items():
                     if v is not None:
-                        check(0 < v <= fed["otlp"] // 4, f"{chart}: otlp {proto} request limit {v} is at most a quarter of the smallest queue it feeds ({fed['otlp']})")
+                        check(0 < v < fed_max["otlp"] < fed["otlp"] and 2 * v <= fed["otlp"],
+                              f"{chart}: otlp {proto}: request limit {v} < batch max_size {fed_max['otlp']} < smallest queue {fed['otlp']}, and at most half of it")
             if "filelog" in fed:
                 rec = [o for o in rc["filelog"]["operators"] if o.get("type") == "recombine"]
                 cap = int(rec[0].get("max_log_size", 1048576)) if rec else 1048576

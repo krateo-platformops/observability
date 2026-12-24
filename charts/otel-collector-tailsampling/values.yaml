@@ -127,8 +127,8 @@ opentelemetry-collector:
         protocols:
           grpc:
             endpoint: ${env:MY_POD_IP}:4317
-            # Below the queue below (64 MiB) by a wide margin; gRPC's own default is the same 4 MiB, written down so it stays.
-            max_recv_msg_size_mib: 4
+            # 8 MiB (gRPC's default is 4): the daemonset's loadbalancing exporter sends what one writer sent, up to 8 MiB. Below the exporter's max_size (10 MiB) and the queue (64 MiB).
+            max_recv_msg_size_mib: 8
     processors:
       memory_limiter:
         check_interval: 1s
@@ -344,7 +344,7 @@ opentelemetry-collector:
           # for ever. Still lost: what a pod's memory holds when the pod is deleted during an outage, an outage longer than
           # 6 h, a log file rotated away before it was read.
           max_elapsed_time: 6h
-        # NO BATCH PROCESSOR IN FRONT OF THIS EXPORTER: the exporter batches (batch below: bytes, 1 to 4 MiB, flushed after 5 s), so a
+        # NO BATCH PROCESSOR IN FRONT OF THIS EXPORTER: the exporter batches (batch below: bytes, 1 to 10 MiB, flushed after 5 s), so a
         # decided trace is never one request larger than the queue (64 MiB) that holds it. The queue is SIZED IN BYTES; the sum over this
         # pod's ClickHouse queues is checked by hack/check-queue-budget.py.
         sending_queue:
@@ -357,7 +357,7 @@ opentelemetry-collector:
           batch:
             sizer: bytes
             min_size: 1048576
-            max_size: 4194304
+            max_size: 10485760
             flush_timeout: 5s
     service:
       # Traces only: upstream's default logs and metrics pipelines are left out
