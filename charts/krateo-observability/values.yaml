@@ -500,12 +500,14 @@ defaultAlerts:
       interval: 5m
       description: A container was stopped because it used more memory than its limit allows.
     - name: sre-image-pull-failure
-      # the pod cannot start at all until the image or its credentials are fixed.
+      # the pod cannot start at all until the image or its credentials are fixed. A wrong tag writes "Failed to pull image" five times in the first minutes and then only the
+      # back-off rows ("Back-off pulling image", "Error: ImagePullBackOff", every 5 minutes at most), so those count too; the reason BackOff alone does not (a container that crashes
+      # writes "Back-off restarting failed container"), and neither does the ordinary "Pulling image" row of every successful pull.
       severity: High
       tier: core
       skipsForeignWorkloads: true
       displayName: Image pull failing
-      where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('Failed', 'ErrImagePull', 'ImagePullBackOff') AND positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'pull image') > 0
+      where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('Failed', 'ErrImagePull', 'ImagePullBackOff', 'BackOff') AND (positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'pull image') > 0 OR positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'pulling image') > 0 OR positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'ImagePullBackOff') > 0)
       threshold: 1
       thresholdType: above
       interval: 5m
