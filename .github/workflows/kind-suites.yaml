@@ -286,6 +286,9 @@ jobs:
     # three metrics tables. It adds no variable and rides the restart of the other named changes.
     # Every old chart with --expect-change flags also gets portal-wait-end (0.1.120): the profile portal_reader_snowplow gains http_wait_end_of_query 1 and
     # http_response_buffer_size 4194304. It adds no variable and users.d is reloaded live, so it rides the restart of the other named changes.
+    # 267f7fc is 0.1.122: the entry has no flags because nothing in the ClickHouse CR changes from it to this tree
+    # (the schema Job's time limits and the HyperDX webhook allow list are not part of that CR).
+    # Every entry prints the last 60 lines of the schema Job's pod log (values after password/token/secret/key words masked).
     # Every entry also reads mongod's WiredTiger cache from the server after the install and after the upgrade
     # (256 MiB, the default under the memory limit).
     strategy:
@@ -325,6 +328,9 @@ jobs:
           - old: 78ee874d856ba84ddd921b18bb2ee759284ee43a
             old-tag: "2.46.0"
             flags: "--expect-change collector-tables --expect-no-roll"
+          - old: 267f7fc5d8638034b52e3bc71ca33f9c8a2be266
+            old-tag: "2.46.0"
+            flags: ""
     steps:
       - uses: actions/checkout@v7
         with:
