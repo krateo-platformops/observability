@@ -1318,7 +1318,7 @@ defaultAlerts:
       tier: core
       signal: containerLogs
       displayName: A collector's sending queue stays more than half full
-      where: '(SELECT count() FROM (SELECT 1 FROM (SELECT ResourceAttributes[''k8s.pod.name''] AS pod, Attributes[''exporter''] AS exporter, toStartOfMinute(TimeUnix) AS minute, maxIf(Value, MetricName = ''otelcol_exporter_queue_size'') AS used, maxIf(Value, MetricName = ''otelcol_exporter_queue_capacity'') AS capacity FROM otel_metrics_gauge WHERE MetricName IN (''otelcol_exporter_queue_size'', ''otelcol_exporter_queue_capacity'') AND Attributes[''exporter''] NOT IN (''otlp_grpc/export'', ''otlp_grpc/export-audit'', ''otlp/export'') AND TimeUnix > now() - INTERVAL 900 SECOND GROUP BY pod, exporter, minute HAVING capacity > 0) GROUP BY pod, exporter HAVING count() >= 12 AND min(used / capacity) > 0.5)) > 0'
+      where: '(SELECT count() FROM (SELECT 1 FROM (SELECT ResourceAttributes[''k8s.pod.name''] AS pod, Attributes[''exporter''] AS exporter, toStartOfMinute(TimeUnix) AS minute, maxIf(Value, MetricName = ''otelcol_exporter_queue_size'') AS used, maxIf(Value, MetricName = ''otelcol_exporter_queue_capacity'') AS capacity FROM otel_metrics_gauge WHERE MetricName IN (''otelcol_exporter_queue_size'', ''otelcol_exporter_queue_capacity'') AND Attributes[''exporter''] NOT IN (''otlp_grpc/export'', ''otlp_grpc/export-audit'', ''otlp/export'') AND TimeUnix > now() - INTERVAL 900 SECOND GROUP BY pod, exporter, minute HAVING capacity > 0 AND countIf(MetricName = ''otelcol_exporter_queue_size'') > 0) GROUP BY pod, exporter HAVING count() >= 12 AND min(used / capacity) > 0.5)) > 0'
       threshold: 1
       thresholdType: above
       interval: 15m

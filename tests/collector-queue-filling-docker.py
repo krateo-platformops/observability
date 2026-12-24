@@ -10,7 +10,7 @@ over three log rows that are always in the window.
 Cases: full for the whole 15 minutes is red; full for 11 of 15 (the rest low) is off; only 11 readings exist, all full (too thin) is off, 12 readings
 all full is red; two exporters in one pod, only one full: red, both low: off; two pods, one full and one empty (a sum or an average would hide it):
 red; exactly half is off; capacity row missing, or capacity 0: off, and no division error (a minute without a capacity is left out, so a queue
-whose capacity is not reported is NOT alerted: the alert needs both readings); no data: off; the export-copy exporters full: off; a queue full
+whose capacity is not reported is NOT alerted: the alert needs both readings); one minute without a size reading: left out, not read as empty; no data: off; the export-copy exporters full: off; a queue full
 only 20 minutes ago: off.
 Run: python3 tests/collector-queue-filling-docker.py [repo-root]   (needs docker and PyYAML)"""
 import pathlib
@@ -49,13 +49,15 @@ def q(ch, sql):
     return r.stdout.strip()
 
 
-def put(ch, pod, exporter, minutes_ago, used, cap=100, with_cap=True):
-    """One reading each at the given ages (minutes) of queue_size `used` and (unless with_cap is False) queue_capacity `cap`."""
-    for name, val in (("otelcol_exporter_queue_size", used), ("otelcol_exporter_queue_capacity", cap)):
-        if name.endswith("capacity") and not with_cap:
-            continue
-        for m in minutes_ago:
-            q(ch, f"INSERT INTO otel_metrics_gauge VALUES (map('k8s.pod.name','{pod}'), map('exporter','{exporter}'), now64(9) - toIntervalSecond({m * 60 + 20}), '{name}', {val})")
+def put(ch, pod, exporter, minutes_ago, used, cap=100, with_cap=True, with_size=True):
+    """One reading each at the given ages (minutes) of queue_size `used` and queue_capacity `cap`, unless with_size / with_cap leaves one out.
+    All rows go in with ONE statement and one clock reading: the two readings of a minute carry the same time, as one scrape gives them. (Written
+    one by one, a change of the minute in the middle put them into different minutes and the case failed about once in ten runs.)"""
+    now = time.time_ns()
+    rows = [f"(map('k8s.pod.name','{pod}'), map('exporter','{exporter}'), fromUnixTimestamp64Nano({now - (m * 60 + 20) * 10**9}), '{name}', {val})"
+            for name, val, use in (("otelcol_exporter_queue_size", used, with_size), ("otelcol_exporter_queue_capacity", cap, with_cap)) if use
+            for m in minutes_ago]
+    q(ch, "INSERT INTO otel_metrics_gauge VALUES " + ", ".join(rows))
 
 
 def red(ch, where):
@@ -95,6 +97,9 @@ def main():
         check(R(), "two pods, one full and one empty (their average is below half): red")
         reset(); put(name, "p1", CH, ALL, 90, with_cap=False); check(not R(), "no capacity row at all: off, no error (the alert needs both readings)")
         reset(); put(name, "p1", CH, ALL, 90, cap=0); check(not R(), "capacity 0: off, no division error")
+        reset(); put(name, "p1", CH, ALL[1:], 80); put(name, "p1", CH, ALL[:1], 0, with_size=False)
+        check(R(), "one minute has a capacity but no size reading: that minute is left out, not read as an empty queue: red")
+        reset(); put(name, "p1", CH, ALL, 0, with_size=False); check(not R(), "no size row at all: off")
         for ex in ("otlp_grpc/export", "otlp_grpc/export-audit", "otlp/export"):
             reset(); put(name, "p1", ex, ALL, 95); check(not R(), f"the export copy {ex} full: left out")
         reset(); put(name, "p1", CH, list(range(20, 40)), 95); check(not R(), "full only 20 to 40 minutes ago: off")
