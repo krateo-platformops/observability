@@ -243,6 +243,7 @@ metadata:
     {{- include "krateo-audit-worm.labels" . | nindent 4 }}
 spec:
   displayName: "The audit chain is shorter than before"
+  # A pass that ran out of time (krateo.audit.verify.complete 0) reports the head of the part it read, not the chain's: its lines are left out of both sides, or every budget stop would look like a shorter chain.
   # The newest verifier line reports a chain head (krateo.audit.head_seal_seq) lower than the highest one of the last seven days. Dropping the log, its mirroring view and the seal table
   # together leaves new, EMPTY tables: that looks like a new installation to both jobs and the verifier says ok, so the length is the only trace. A line without the number counts as 0
   # (the "not initialized yet" line too); a number that is not a number counts as 0 and never raises an error. A real new installation has no higher number before it, so it stays quiet.
@@ -252,7 +253,7 @@ spec:
   severity: Critical
   # A declared MaintenanceWindow must never hold back this one: it reports damage that planned downtime does not cause (alert-provider-crds 0.2.97 or later).
   maintenancePolicy: Ignore
-  where: {{ printf "(SELECT argMax(toUInt64OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.head_seal_seq')), Timestamp) FROM otel_logs WHERE %s AND JSONHas(Body, 'attributes', 'krateo.audit.checked_seals') AND Timestamp >= now() - INTERVAL 604800 SECOND) < (SELECT max(toUInt64OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.head_seal_seq'))) FROM otel_logs WHERE %s AND JSONHas(Body, 'attributes', 'krateo.audit.checked_seals') AND Timestamp >= now() - INTERVAL 604800 SECOND)" $verifier $verifier | quote }}
+  where: {{ printf "(SELECT argMax(toUInt64OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.head_seal_seq')), Timestamp) FROM otel_logs WHERE %s AND JSONHas(Body, 'attributes', 'krateo.audit.checked_seals') AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.complete') != '0' AND Timestamp >= now() - INTERVAL 604800 SECOND) < (SELECT max(toUInt64OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.head_seal_seq'))) FROM otel_logs WHERE %s AND JSONHas(Body, 'attributes', 'krateo.audit.checked_seals') AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.complete') != '0' AND Timestamp >= now() - INTERVAL 604800 SECOND)" $verifier $verifier | quote }}
   threshold: 1
   thresholdType: above
   interval: 15m

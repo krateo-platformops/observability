@@ -327,4 +327,9 @@ for label, args, want_ign, want_sup in (("default", [], IGNORE, SUPPRESS), ("sig
     check(got_ign == want_ign and set(al) == want_ign | want_sup and got_other == got_ign,
           f"{label}: Ignore on exactly {sorted(want_ign)}, not on {sorted(want_sup)} (rendered {sorted(al)}, Ignore {sorted(got_ign)})")
 
+docs0, _ = render()
+# 0.2.3: a pass cut short by its budget reports the head of the part it read; chain-shorter leaves such lines out of both of its sides
+cs = next(d for d in docs0 if d["kind"] == "Alert" and d["metadata"]["name"].endswith("-chain-shorter"))
+check(cs["spec"]["where"].count("krateo.audit.verify.complete') != '0'") == 2, "chain-shorter leaves lines of a cut-short pass out of both sides")
+
 sys.exit(1 if FAILS else 0)
