@@ -1,5 +1,5 @@
 ---
-type: Reference
+type: Configuration
 title: observability — the audit collector's memory with the queue on disk
 description: >-
   What the audit collector (otel-collector-daemonset, auditCollector) gets when its queue is kept on a volume: a 1 GiB memory limit, a Go memory

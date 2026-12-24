@@ -562,8 +562,8 @@ def verify(work, cases, binary, logs):
         check(len(got) == 1 and got[0].get("krateo.audit.incomplete") == "source_ips" and ips_of(ua) == [["10.0.0.5"]],
               f"{ua}: marked source_ips (the chain was left out of the row), source_ips is the last hop only ({[g.get('krateo.audit.incomplete') for g in got]}, {ips_of(ua)})")
     got = recs(lambda a: a.get("user_agent.original") == "facts-test/xff-short")
-    check(len(got) == 1 and not got[0].get("krateo.audit.incomplete") and ips_of("facts-test/xff-short") == [["203.0.113.9", "198.51.100.4", "10.0.0.5"]],
-          f"a short chain with no flag: no mark, the whole chain ({ips_of('facts-test/xff-short')})")
+    check(len(got) == 1 and not got[0].get("krateo.audit.incomplete") and ips_of("facts-test/xff-short") == [["203.0.113.0/24", "198.51.100.0/24", "10.0.0.5"]],
+          f"a short chain with no flag: no mark, every entry kept (the public ones as networks, as for every action outside exactAddress.actions) ({ips_of('facts-test/xff-short')})")
 
     # user.roles: exactly the `groups` list, or the team split when there is no usable one; "[]" writes none.
     def roles_of(ua):
