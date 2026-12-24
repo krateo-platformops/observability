@@ -40,6 +40,8 @@ EXCLUDED = {
     "release-notes.yaml": "publishes the release body and CHANGELOG; a gate must not publish",
     "security.yml": "org-wide shared scan: takes no ref (scans the triggering commit), needs the org's credentials, "
                     "and has no path filter, so it is present on every push",
+    "run-suites.yaml": "proof of the scripts that run the heavy suites on a throwaway machine (hack/run-suites.sh): started by hand "
+                       "or by a change to those scripts, it tests the runner, not a commit to be tagged",
     "check-vendored-upstream.yaml": "weekly provenance job that pulls every subchart from its upstream registry: "
                                     "a check of external systems, not of this commit (check-vendored-subcharts is called)",
 }
