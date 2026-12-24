@@ -14,6 +14,11 @@
   This Service adds a named port "api" to reach that backend directly, enabling Composition
   RESTDefinitions and other in-cluster clients to use the stateless Bearer auth instead of the
   session-cookie flow.
+
+  The portal also lists Services and takes this NAME as the sign that this chart is installed (it never reads
+  Secrets). Keep the name, keep it without a condition and in the release's namespace, next to Secret
+  clickhouse-portal-endpoint; before changing any of that, tell the portal's maintainers.
+  Held by tests/portal_marker_test.yaml.
 */}}
 apiVersion: v1
 kind: Service

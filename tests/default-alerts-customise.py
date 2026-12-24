@@ -144,8 +144,13 @@ def main():
 
     print("\n== 7. about-composition annotation (0.1.119)")
     key = "observability.krateo.io/about-composition"
-    check(all(d["metadata"].get("annotations") == {key: "false"} for d in every.values()),
-          f"every shipped alert ({len(every)}) carries exactly {key}: \"false\"")
+    # Since 0.1.120 seven of them also carry the mark that their OK means recovered (hack/check-ok-means-recovered.py decides which).
+    mark = "observability.krateo.io/ok-means-recovered"
+    marked = {a["name"] for a in da["alerts"] if (a.get("metadataAnnotations") or {}).get(mark) == "true"}
+    want = {n: {key: "false", **({mark: "true"} if n in marked else {})} for n in every}
+    check(all(d["metadata"].get("annotations") == want[n] for n, d in every.items()),
+          f"every shipped alert ({len(every)}) carries {key}: \"false\", {len(marked)} of them also {mark}, and nothing else")
+    check(0 < len(marked) < len(every), f"some alerts carry the mark and some don't ({len(marked)} of {len(every)})")
     got = alerts(root, *js("extraAlerts", [extra("x-plain"), extra("x-own", metadataAnnotations={"a/b": "c"}),
                                            extra("x-about", metadataAnnotations={key: "true"})]))
     check("annotations" not in got["x-plain"]["metadata"], "an extraAlerts entry gets no chart annotation")
@@ -154,7 +159,7 @@ def main():
     own = [{**a, "metadataAnnotations": {key: "true", "x/y": "z"}} for a in da["alerts"][:1]]
     check(alerts(root, *js("alerts", own))[own[0]["name"]]["metadata"]["annotations"] == {key: "true", "x/y": "z"},
           "a shipped entry's own metadataAnnotations win over the chart's")
-    check(all(got[n]["metadata"]["annotations"] == {key: "false"} for n in base), "adding extras leaves every shipped alert's annotation as it was")
+    check(all(got[n]["metadata"]["annotations"] == want[n] for n in base), "adding extras leaves every shipped alert's annotation as it was")
     check(helm(root, *js("extraAlerts", [extra("x-badann", metadataAnnotations={"a": 1})])).returncode != 0, "a non-string annotation value is refused by the schema")
 
     print(f"\n{len(failures)} failure(s)")

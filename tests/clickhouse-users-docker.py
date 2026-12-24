@@ -48,6 +48,8 @@
    the right password (and no other) over 127.0.0.1 and ::1; a rename inside a mounted users.d (what the kubelet's symlink swap does)
    flips it both ways while uptime keeps counting; a failed uptime query or a restart is a failure, and
    a red run prints the server's error log.
+   Then snowplow_reader's answers (check_portal_wait_end, 0.1.120): a query the time limit stops after its first bytes is a clean 408 with no data
+   (control: the same login with the setting off in the URL gets a 200 whose body breaks off), a 200-row answer and one over the 4 MiB buffer come back whole.
    Passwords are generated here and never printed.
 
 Run: python3 tests/clickhouse-users-docker.py [repo-root]   (--render-only skips step 2)
@@ -280,7 +282,8 @@ def caps(met, threads=None, conc=None, mem=None, ro=2, cancel=True):
 
 PROFILES = {
     "portal_reader": caps(8, 2, 16),
-    "portal_reader_snowplow": caps(15, 4, 16),
+    # 0.1.120: the portal's login holds an answer back until the query has finished (a stopped query is a clean 408, not a broken 200)
+    "portal_reader_snowplow": {**caps(9, 4, 16), "http_wait_end_of_query": 1, "http_response_buffer_size": 4 * 1024 ** 2},
     "analyst": caps(30, 4, 4, 4 * GiB),
     "mcp_reader": caps(30, 2, 4, 2 * GiB, ro=0, cancel=False),
     "batch_reader": caps(60, 2, 2),
@@ -1433,6 +1436,66 @@ def check_assistants_login(port, pws, usersd):
     check_assistants_open_session(port, pws, usersd)
 
 
+def portal_get(port, user, key, sql, **params):
+    """One statement the way snowplow sends it: HTTP GET, the statement in the URL, the login in the headers. Returns (status, body);
+    an answer that the server breaks off (no final chunk) comes back as far as it arrived."""
+    import http.client
+    import urllib.parse
+    url = f"http://127.0.0.1:{port}/?" + urllib.parse.urlencode({"query": sql, **params})
+    req = urllib.request.Request(url, method="GET", headers={"X-ClickHouse-User": user, "X-ClickHouse-Key": key})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            try:
+                return r.status, r.read().decode(errors="replace")
+            except http.client.IncompleteRead as e:
+                return r.status, e.partial.decode(errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode(errors="replace")
+
+
+def check_portal_wait_end(port, pws):
+    """0.1.120: snowplow_reader (the portal's login) holds an answer back until the query has finished. A query that the time limit stops AFTER
+    its first bytes were sent is a clean 408 with no data for this login (the control: the SAME login with both settings turned off in the URL
+    gives the old answer, HTTP 200 and a JSON body that breaks off, then the exception). A 200-row answer and one larger than the 4 MiB
+    buffer (held in a temporary file) come back whole; another profile's login is not changed."""
+    k = pws["snowplow_reader"]
+    check(ch(port, "SELECT toUInt8(getSetting('http_wait_end_of_query')), getSetting('http_response_buffer_size')", "snowplow_reader", k)
+          == (True, "1\t4194304"), "[ch] snowplow_reader: http_wait_end_of_query 1, http_response_buffer_size 4194304")
+    check(ch(port, "SELECT toUInt8(getSetting('http_wait_end_of_query')), getSetting('http_response_buffer_size')", "sse_proxy", pws["sse_proxy"])
+          == (True, "0\t0"), "[ch] control: sse_proxy keeps the defaults (0, 0)")
+    # About 2 MB leave at once (more than the 1 MiB the server writes before it sends the first bytes), then one row a second until the
+    # 3 s limit. `if(number >= 10, sleep(1), 0)` sleeps per row because max_block_size is 1.
+    slow = ("SELECT repeat('x', 200000) AS pad, number AS n, if(number >= 10, sleep(1), 0) AS s FROM numbers(40) "
+            "SETTINGS max_block_size = 1 FORMAT JSON")
+    st, body = portal_get(port, "snowplow_reader", k, slow, max_execution_time=3)
+    check(st == 408 and "Code: 159" in body and '"data"' not in body,
+          f"[ch] snowplow_reader: a query stopped by its time limit after its first bytes is a clean 408 with no data (status {st}, {len(body)} bytes)")
+    st, body = portal_get(port, "snowplow_reader", k, slow, max_execution_time=3, http_wait_end_of_query=0, http_response_buffer_size=0)
+
+    def whole(b):
+        try:
+            json.loads(b)
+            return True
+        except ValueError:
+            return False
+    check(st == 200 and not whole(body) and len(body) > 1024 ** 2 and '"data"' in body,
+          f"[ch] control: the same login with both settings off in the URL gives a 200 whose body breaks off ({st}, whole JSON {whole(body)}, {len(body)} bytes)")
+    # The profile's own limit, no URL parameter: 9 s (snowplow's page step waits 10), so the same slow query ends in a clean 408 after 9 to 10 s;
+    # and the constraint holds the number: a URL parameter asking for 15 is refused (Code 452, SETTING_CONSTRAINT_VIOLATION).
+    t0 = time.time()
+    st, body = portal_get(port, "snowplow_reader", k, slow)
+    took = time.time() - t0
+    check(st == 408 and "Code: 159" in body and '"data"' not in body and 8.5 <= took <= 10.0,
+          f"[ch] snowplow_reader: the profile's own limit stops a slow query at 9 s with a clean 408 (status {st}, {took:.1f} s)")
+    st, body = portal_get(port, "snowplow_reader", k, "SELECT 1", max_execution_time=15)
+    check(st != 200 and "452" in body, f"[ch] snowplow_reader: a URL parameter max_execution_time=15 is refused by the constraint (status {st})")
+    st, body = portal_get(port, "snowplow_reader", k, "SELECT number, repeat('y', 600) AS pad FROM numbers(200) FORMAT JSON")
+    check(st == 200 and whole(body) and len(json.loads(body)["data"]) == 200, f"[ch] snowplow_reader: a 200-row answer comes back whole ({st}, {len(body)} bytes)")
+    st, body = portal_get(port, "snowplow_reader", k, "SELECT number, repeat('z', 1000) AS pad FROM numbers(6000) FORMAT JSON")
+    check(st == 200 and whole(body) and len(json.loads(body)["data"]) == 6000 and len(body) > 4 * 1024 ** 2,
+          f"[ch] snowplow_reader: an answer over the 4 MiB buffer (held in a temporary file) comes back whole ({st}, {len(body)} bytes)")
+
+
 def check_assistants_open_session(port, pws, usersd):
     """An OPEN connection follows a changed grant: users.d is reloaded while the server runs, and a kept-alive HTTP connection, which is what
     clickhouse-mcp-server's client holds, gets the new rights with its next query (every request is authenticated again), like a new login.
@@ -1521,6 +1584,7 @@ def check_clickhouse(euc, schema_data):
         check_audit_immutability(port, pws)
         check_audit_export_users(port, pws)
         check_assistants_login(port, pws, usersd)
+        check_portal_wait_end(port, pws)
         check_backup_user(port, pws["backup"])
         check_published_refused(port, pws)
         # upstream's app and otelcollector log in with the password in the rendered config.

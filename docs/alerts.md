@@ -268,7 +268,7 @@ in `values.yaml` and in this table:
 | `cmp-slo-api-error-ratio` | core | High | users are getting failed requests above the objective over 1h. |
 | `cmp-slo-metrics-overflow` | core | Low | the SLI metrics under-count until the cap is raised; hygiene of the measurement, not of the service. |
 | `sre-rbac-denied-burst` | extended | Low | a burst of permission-denied responses, mostly users or tools hitting a boundary; informational. |
-| `sre-snowplow-credential-refused` | extended | Medium | the Kubernetes API refuses snowplow's own account on background work; a missing permission to fix within a day. |
+| `sre-snowplow-credential-refused` | extended | Medium | an upstream (the API server or another service) refuses snowplow on background work; a missing permission or a stale credential to fix within a day. |
 | `sre-upstream-timeouts` | extended | Medium | calls between services time out more than usual; a baseline-relative signal to look at within a day. |
 | `sre-volume-resize-issue` | extended | Low | a resize waiting for a restart or stuck; the volume keeps working. |
 | `sre-krateo-external-resource-failure` | extended | Medium | providers fail on their external resources far above normal; a baseline-relative signal. |
@@ -308,7 +308,7 @@ without it. No Metric is dropped: none is read only by these rules. Pair `false`
 | `sre-collector-audit-records-lost`, `sre-collector-losing-data` | core | gate | a gate on `otel_metrics_sum` (a counter series rose in the last 24 h); the rows counted are any log rows. Marked `containerLogs` so that an install with no log collection (a child cluster) does not render them (and, with the marker, they carry the container-log `evidenceWhere`) |
 | `sre-rbac-denied-burst` | extended | container-log | permission-denied text in any container's stdout, and snowplow's `err` object with status 403 from a user's request (`work_origin` `customer`, 0.1.75), `telemetry.source = ''` |
 | `sre-upstream-timeouts` | extended | container-log | timeout text in any container's stdout, and snowplow's `err` object with status 504 or 429 (0.1.73), `telemetry.source = ''` |
-| `sre-snowplow-credential-refused` | extended | container-log | snowplow's `err` object with status 401 or 403 and `err.deny_by` `apiserver` on a non-`customer` `work_origin` (0.1.76); no `telemetry.source` predicate |
+| `sre-snowplow-credential-refused` | extended | container-log | snowplow's `err` object with status 401 or 403 and `err.deny_by` `apiserver` on a non-`customer` `work_origin` (0.1.76), without the message `prewarm.engine.seed.expected_deny` (0.1.120); or the message `prewarm.seed_loopback_token_unavailable` with an `err` text that begins `authn returned 401: ` or `authn returned 403: ` (0.1.120); no `telemetry.source` predicate |
 | `sre-telemetry-pipeline-stalled` | core | not | counts every log row of any source (k8s-objects and OTLP included), not container lines; `below 100` |
 | `sre-jwt-in-telemetry` | core | not | a redaction detector over every log row and attribute, whatever its source; it stays where logs exist |
 | the 15 core event rules (`sre-pod-crashloop` to `sre-loadbalancer-failure`, `sre-krateo-provider-connection-failure`) and the 4 extended event rules (`sre-volume-resize-issue`, `sre-krateo-external-resource-failure`, `sre-kubernetes-warning-burst`, `sre-kubernetes-events-missing`) | core, extended | not | `telemetry.source = 'k8s-events'`, written by the k8s-events collector, not read from a container |
@@ -1243,9 +1243,20 @@ Two values exist:
 user's denied request is `sre-rbac-denied-burst`'s. So an `apiserver` refusal on any other origin means snowplow's OWN
 credential was refused on background work: a missing RBAC grant, or a stale service-account token. The owner is snowplow.
 
+From 0.1.120 the alert says what is certain: an upstream (the API server or another service) refused snowplow with 401 or 403, not that
+snowplow's own credential certainly was. The display name changed with it ("An upstream refused Snowplow (401 or 403)"); the Alert's name
+stays, so nothing is recreated. Two changes to the where:
+
+- The message `prewarm.engine.seed.expected_deny` is left out. A later snowplow release writes `err` as a group there, 401 or 403 with
+  `deny_by` `apiserver`, and that refusal is normal.
+- The message `prewarm.seed_loopback_token_unavailable` counts when `err` is TEXT that begins `authn returned 401: ` or `authn returned 403: `
+  (`work_origin` `unknown`): the authentication service refused snowplow's service account. The beginning of the text is matched exactly on
+  purpose: if snowplow rewords it, the alert goes quiet and the test that holds the old beginning fails in review, instead of the change
+  passing unseen. The runbook names the message and the first 20 characters of that text.
+
 | Alert | where | threshold |
 |---|---|---|
-| `sre-snowplow-credential-refused` (extended, `containerLogs`) | `ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (401, 403) AND JSONExtractString(Body, 'err', 'deny_by') = 'apiserver' AND JSONExtractString(Body, 'work_origin') != 'customer'` | above 1 in 15m (any occurrence; above is >=, and 0 was refused by alert-provider as true for every window, until 0.1.115) |
+| `sre-snowplow-credential-refused` (extended, `containerLogs`) | `ServiceName = 'snowplow' AND ((JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (401, 403) AND JSONExtractString(Body, 'err', 'deny_by') = 'apiserver' AND JSONExtractString(Body, 'msg') != 'prewarm.engine.seed.expected_deny') OR (JSONExtractString(Body, 'msg') = 'prewarm.seed_loopback_token_unavailable' AND (startsWith(JSONExtractString(Body, 'err'), 'authn returned 401: ') OR startsWith(JSONExtractString(Body, 'err'), 'authn returned 403: ')))) AND JSONExtractString(Body, 'work_origin') != 'customer'` | above 1 in 15m (any occurrence; above is >=, and 0 was refused by alert-provider as true for every window, until 0.1.115) |
 
 The runbook groups by `work_origin`, `err.status` and the line's `restaction_namespace`, `restaction_name` and `path`. It
 prints no error text: the lines carry only `msg_sha256`. A line without `deny_by` (snowplow before 1.12.91) is not

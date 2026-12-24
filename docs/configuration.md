@@ -180,7 +180,9 @@ top-level `global` propagates into clickstack and all its subcharts
   `otel_metrics_histogram`, `krateo_audit` and, from `0.1.57`, `krateo_slo_daily`; from `0.1.78` also the five `krateo_portal_*` rollup tables of krateo-portal-rollup, see [portal-rollups](portal-rollups.md)), under
   `clickstack.clickhouse.cluster.spec.settings.extraUsersConfig`. Both profiles set `readonly: 2` and
   cancel-on-close, with constraints so a query can't raise the limits: `portal_reader` 8 s, 2 threads,
-  16 at a time; `portal_reader_snowplow` 15 s, 4 threads, 16 at a time (8 s, 2 and 8 up to `0.1.56`).
+  16 at a time; `portal_reader_snowplow` 15 s (9 s from `0.1.120`: snowplow's page step waits 10 s and then answers 504, and a 5xx GET is sent once more, so ClickHouse must stop first), 4 threads, 16 at a time (8 s, 2 and 8 up to `0.1.56`), and from `0.1.120` it holds an answer
+  back until the query has finished (`http_wait_end_of_query: 1`, `http_response_buffer_size: 4194304`: up to 4 MiB in memory, more in a temporary
+  file), so a query stopped by its time limit gives a clean 408 instead of a 200 whose JSON breaks off.
   Each password hash comes from
   `containerTemplate.env` (`@from_env`), so overriding `containerTemplate.env` through
   componentValues must repeat the chart's two entries, or the render fails. Grants stay ONE

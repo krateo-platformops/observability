@@ -500,12 +500,14 @@ defaultAlerts:
       interval: 5m
       description: A container was stopped because it used more memory than its limit allows.
     - name: sre-image-pull-failure
-      # the pod cannot start at all until the image or its credentials are fixed.
+      # the pod cannot start at all until the image or its credentials are fixed. A wrong tag writes "Failed to pull image" five times in the first minutes and then only the
+      # back-off rows ("Back-off pulling image", "Error: ImagePullBackOff", every 5 minutes at most), so those count too; the reason BackOff alone does not (a container that crashes
+      # writes "Back-off restarting failed container"), and neither does the ordinary "Pulling image" row of every successful pull.
       severity: High
       tier: core
       skipsForeignWorkloads: true
       displayName: Image pull failing
-      where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('Failed', 'ErrImagePull', 'ImagePullBackOff') AND positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'pull image') > 0
+      where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('Failed', 'ErrImagePull', 'ImagePullBackOff', 'BackOff') AND (positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'pull image') > 0 OR positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'pulling image') > 0 OR positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'ImagePullBackOff') > 0)
       threshold: 1
       thresholdType: above
       interval: 5m
@@ -714,6 +716,8 @@ defaultAlerts:
       interval: 15m
       description: Kubernetes cannot create, update or delete a cloud load balancer.
     - name: sre-telemetry-pipeline-stalled
+      metadataAnnotations:
+        observability.krateo.io/ok-means-recovered: "true"
       # ingestion has stopped, so telemetry is being lost and the other alerts are blind.
       severity: Critical
       tier: core
@@ -735,6 +739,8 @@ defaultAlerts:
     # A below alert also fires when these rows stop arriving for any reason, the log pipeline included;
     # sre-telemetry-pipeline-stalled fires with it then, and the runbook says how to tell them apart.
     - name: sre-alert-provider-stalled
+      metadataAnnotations:
+        observability.krateo.io/ok-means-recovered: "true"
       # no Alert is evaluated while it holds, so every other alert is blind.
       severity: Critical
       tier: core
@@ -875,6 +881,8 @@ defaultAlerts:
     # (CRD rule `!has(self.groupBy) || has(self.metricRef)`), so this is one series and its rows name
     # the definition (the runbook's query lists them). On a production cluster on 2026-11-28 all 79 are Ready=True.
     - name: sre-krateo-definition-not-ready
+      metadataAnnotations:
+        observability.krateo.io/ok-means-recovered: "true"
       # a CompositionDefinition is not Ready for a reason outside start-up, so its compositions cannot be created or updated.
       severity: High
       tier: core
@@ -901,6 +909,8 @@ defaultAlerts:
     # subquery needs the table unqualified, as `otel_logs`, which the default database resolves.
     # threshold 1: the rows that count are already the held ones, 3 per 15 minutes each.
     - name: sre-krateo-definition-stuck-converging
+      metadataAnnotations:
+        observability.krateo.io/ok-means-recovered: "true"
       # a spec change older than 30 minutes is not acted on; the old version keeps serving.
       severity: Medium
       tier: core
@@ -925,6 +935,8 @@ defaultAlerts:
     # that is then edited is counted by neither for the few pulls until the stuck alert's 25 minutes.
     # One row per pull is old enough, so threshold 1: the age is already the filter.
     - name: sre-krateo-definition-converging-too-long
+      metadataAnnotations:
+        observability.krateo.io/ok-means-recovered: "true"
       # a definition stays creating or deleting past its bound; the existing one keeps serving.
       severity: Medium
       tier: core
@@ -1071,6 +1083,8 @@ defaultAlerts:
       description: "krateo-postgres-backup-check found a database whose newest good backup is too old, missing, failed after the last success, or whose WAL archiving stopped, or it could not read what it needed (result unknown, never read as fine)."
       runbook: "The lines name the database: SELECT Timestamp, JSONExtractString(Body, 'namespace') AS ns, JSONExtractString(Body, 'cluster') AS cluster, JSONExtractString(Body, 'result') AS result, JSONExtractString(Body, 'detail') AS detail, JSONExtractFloat(Body, 'age_hours') AS age_hours, JSONExtractFloat(Body, 'limit_hours') AS limit_hours, JSONExtractString(Body, 'archiving') AS archiving, ResourceAttributes['k8s.namespace.name'] AS pod_namespace FROM otel_logs WHERE ServiceName = 'krateo-postgres-backup-check' AND JSONExtractString(Body, 'event') = 'krateo.postgres.backup.check' AND JSONExtractString(Body, 'result') NOT IN ('ok', 'young', 'excluded') AND Timestamp >= now() - INTERVAL 2 HOUR ORDER BY Timestamp DESC. stale: the newest good backup is older than limit_hours (a weekly base backup needs an override in the check's values); never: the plugin's ObjectStore has no success time for that server name; last_failed: a backup failed after the last success, see the backup job's events; archiving_failed: the Cluster condition ContinuousArchiving is not True; not_configured: no backup setup (list the database in the check's exclude with a reason if that is intended); unknown: detail says what could not be read (object_store_not_found, no_object_store_name, time_unreadable, time_in_future, archiving_not_reported). pod_namespace is where the check runs: a customer platform's check is a copy in its own namespace."
     - name: sre-postgres-backup-check-silent
+      metadataAnnotations:
+        observability.krateo.io/ok-means-recovered: "true"
       # the check that watches the backups is not running, so nobody knows; look within the day.
       severity: Medium
       tier: core
@@ -1683,17 +1697,17 @@ defaultAlerts:
     # stale service-account token. Needs snowplow 1.12.91 (krateo.io/requires-snowplow); before it no line has
     # deny_by and the rule counts 0. The lines carry no error text, only msg_sha256, and the runbook prints none.
     - name: sre-snowplow-credential-refused
-      # the Kubernetes API refuses snowplow's own account on background work; a missing permission to fix within a day.
+      # an upstream (the API server or another service) refuses snowplow on background work; a missing permission or a stale credential to fix within a day.
       severity: Medium
       tier: extended
       signal: containerLogs
-      displayName: Snowplow's own credential was refused
-      where: "ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (401, 403) AND JSONExtractString(Body, 'err', 'deny_by') = 'apiserver' AND JSONExtractString(Body, 'work_origin') != 'customer'"
+      displayName: An upstream refused Snowplow (401 or 403)
+      where: "ServiceName = 'snowplow' AND ((JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (401, 403) AND JSONExtractString(Body, 'err', 'deny_by') = 'apiserver' AND JSONExtractString(Body, 'msg') != 'prewarm.engine.seed.expected_deny') OR (JSONExtractString(Body, 'msg') = 'prewarm.seed_loopback_token_unavailable' AND (startsWith(JSONExtractString(Body, 'err'), 'authn returned 401: ') OR startsWith(JSONExtractString(Body, 'err'), 'authn returned 403: ')))) AND JSONExtractString(Body, 'work_origin') != 'customer'"
       threshold: 1
       thresholdType: above
       interval: 15m
-      description: "The Kubernetes API refused snowplow's own service account (401 or 403) on background work (any work_origin other than customer; a user's denied request is sre-rbac-denied-burst's). Snowplow marks the lines err.deny_by apiserver; its own by-design per-identity denials are deny_by snowplow and never count. Usually a missing RBAC grant on snowplow's ClusterRole or a stale service-account token. The owner is snowplow. Needs snowplow 1.12.91."
-      runbook: "1. Name the work and the status, without any error text (the lines carry only msg_sha256): SELECT JSONExtractString(Body, 'work_origin') AS work_origin, JSONExtractInt(Body, 'err', 'status') AS status, JSONExtractString(Body, 'restaction_namespace') AS restaction_namespace, JSONExtractString(Body, 'restaction_name') AS restaction_name, JSONExtractString(Body, 'path') AS path, count() AS lines FROM otel_logs WHERE ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (401, 403) AND JSONExtractString(Body, 'err', 'deny_by') = 'apiserver' AND JSONExtractString(Body, 'work_origin') != 'customer' AND Timestamp > now() - INTERVAL 15 MINUTE GROUP BY work_origin, status, restaction_namespace, restaction_name, path ORDER BY lines DESC. 2. Status 403: the API refused snowplow's service account, so a grant is missing; read the ClusterRole bound to the snowplow ServiceAccount for the resource named by restaction_namespace and restaction_name. Status 401: the token is stale or rejected; restart the snowplow Deployment and check that the ServiceAccount still exists. 3. The owner is snowplow; do not widen RBAC from this alert alone."
+      description: "An upstream refused snowplow with 401 or 403 on background work (any work_origin other than customer; a user's denied request is sre-rbac-denied-burst's). Two shapes: (1) the Kubernetes API refused it (snowplow marks the lines err.deny_by apiserver; its own by-design per-identity denials are deny_by snowplow and never count; the expected refusal of the prewarm seed, message prewarm.engine.seed.expected_deny, is left out), usually a missing RBAC grant on snowplow's ClusterRole or a stale service-account token; (2) the message prewarm.seed_loopback_token_unavailable with an err text that begins with \"authn returned 401: \" or \"authn returned 403: \": authn refused snowplow's service account. It is not certain that the credential is snowplow's own: the runbook names the message. The owner is snowplow. Needs snowplow 1.12.91."
+      runbook: "1. Name the message, the work and the status, without any error text (the lines carry only msg_sha256; the authn text is cut to its first 20 characters): SELECT JSONExtractString(Body, 'msg') AS message, JSONExtractString(Body, 'work_origin') AS work_origin, if(JSONType(Body, 'err') = 'Object', JSONExtractInt(Body, 'err', 'status'), toInt64(0)) AS status, if(JSONType(Body, 'err') = 'String', substring(JSONExtractString(Body, 'err'), 1, 20), '') AS err_start, JSONExtractString(Body, 'restaction_namespace') AS restaction_namespace, JSONExtractString(Body, 'restaction_name') AS restaction_name, JSONExtractString(Body, 'path') AS path, count() AS lines FROM otel_logs WHERE ServiceName = 'snowplow' AND ((JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (401, 403) AND JSONExtractString(Body, 'err', 'deny_by') = 'apiserver' AND JSONExtractString(Body, 'msg') != 'prewarm.engine.seed.expected_deny') OR (JSONExtractString(Body, 'msg') = 'prewarm.seed_loopback_token_unavailable' AND (startsWith(JSONExtractString(Body, 'err'), 'authn returned 401: ') OR startsWith(JSONExtractString(Body, 'err'), 'authn returned 403: ')))) AND JSONExtractString(Body, 'work_origin') != 'customer' AND Timestamp > now() - INTERVAL 15 MINUTE GROUP BY message, work_origin, status, err_start, restaction_namespace, restaction_name, path ORDER BY lines DESC. 2. err_start authn returned 4xx (message prewarm.seed_loopback_token_unavailable): authn refused snowplow's service account; the owner of that answer is authn, so read its log for the same time and check that the ServiceAccount still exists. 3. Status 403 from the API: a grant is missing; read the ClusterRole bound to the snowplow ServiceAccount for the resource named by restaction_namespace and restaction_name. Status 401: the token is stale or rejected; restart the snowplow Deployment and check that the ServiceAccount still exists. 4. The owner is snowplow; do not widen RBAC from this alert alone."
     # The last arm of the where reads snowplow's error shape: its log lines carry an apiserver Status as the
     # OBJECT `err` {status, reason, msg_sha256, service_accounts} and never the Status text, so the text arms
     # cannot see them. Snowplow's own faults stay strings and the text arms still match them. Needs a
@@ -1751,6 +1765,8 @@ defaultAlerts:
     # days had 718 events; an idle child Krateo without CronJobs had 36 in 28 minutes, 32 of them from one
     # looping composition, so without it an idle cluster would fire this with nothing wrong. A row count below 1 is an empty window, which HyperDX does fire on.
     - name: sre-kubernetes-events-missing
+      metadataAnnotations:
+        observability.krateo.io/ok-means-recovered: "true"
       # no event has been stored for 30 minutes, so every event-based alert is blind.
       severity: Medium
       tier: extended
@@ -2127,22 +2143,37 @@ clickstack:
                     max: 2
                   max_concurrent_queries_for_user:
                     const: true
-              # snowplow's admin widgets: 4 threads (the server's CPU limit), 15 s, 16 queries at a time
+              # snowplow's admin widgets: 4 threads (the server's CPU limit), 15 s (9 s from 0.1.120, see below), 16 queries at a time
               # (Diego, 2026-11-24). Measured on a production cluster over 3 days, 10,650 queries: p99 up to 1.0 s,
               # max 6.8 s, at most 6 at once; the slowest cost 9 to 13 CPU-seconds, which 2 threads and
               # 8 s (up to 0.1.56) would have refused. Written out in full on purpose. `profile: portal_reader` (inheritance) does not work here: the
               # operator writes this map with its keys sorted, so `profile` lands after the
               # override and the inherited 16 wins (measured on kind: getSetting gave 16).
               # snowplow can't send settings per query, so this profile is all it gets.
+              # (0.1.120) http_wait_end_of_query 1: the server holds an answer back until the query has finished. Without it a query that
+              # is stopped after its first bytes (the time limit, a memory limit) leaves HTTP 200 and a JSON body that breaks off, and the
+              # caller may take half an answer for a whole one; with it the same query gives a clean error status (408 for the time limit)
+              # and no data. http_response_buffer_size 4194304 (4 MiB): the answer is held in memory up to that size, above it in a temporary
+              # file on the server's disk. The largest answer measured on the page's own queries is 131 KB (200 rows), so one query holds a
+              # 1 MiB chunk (the buffer's first chunk) and an answer over 4 MiB goes to disk. Source: ClickHouse 26.10.3.7,
+              # src/Server/HTTPHandler.cpp (the settings are read after the user's profile; a URL parameter `wait_end_of_query` still
+              # overrides it when the setting itself is not in the URL).
+              # (0.1.120) max_execution_time 9, and its constraint's max 9 (both were 15): a page step of snowplow (1.12.98) waits 10 s at most
+              # and then answers 504, and a GET that was answered with 5xx is sent once more. A query between 10 and 15 s therefore never reached
+              # a person, ran twice and its reason was lost. At 9 s ClickHouse stops first (overshoot measured: at most 60 ms) and, with
+              # http_wait_end_of_query, a clean 408 (Code 159) is what snowplow sees. Keep it under snowplow's 10 s; the constraint's max is the
+              # same number so a URL parameter cannot raise it.
               portal_reader_snowplow:
                 readonly: 2
                 cancel_http_readonly_queries_on_client_close: 1
-                max_execution_time: 15
+                http_wait_end_of_query: 1
+                http_response_buffer_size: 4194304
+                max_execution_time: 9
                 max_threads: 4
                 max_concurrent_queries_for_user: 16
                 constraints:
                   max_execution_time:
-                    max: 15
+                    max: 9
                   max_threads:
                     max: 4
                   max_concurrent_queries_for_user:

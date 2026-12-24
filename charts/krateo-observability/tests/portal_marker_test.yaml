@@ -1,0 +1,35 @@
+suite: the Service the portal takes as the sign that this chart is installed
+release:
+  name: some-release
+  namespace: some-namespace
+templates:
+  - templates/hyperdx-api-service.yaml
+  - templates/clickhouse-user-credentials.yaml
+tests:
+  - it: renders krateo-clickstack-api under its fixed name, in the release's namespace
+    template: templates/hyperdx-api-service.yaml
+    asserts:
+      - hasDocuments: {count: 1}
+      - isKind: {of: Service}
+      - equal: {path: metadata.name, value: krateo-clickstack-api}
+      - notExists: {path: metadata.namespace}
+  - it: renders it with ClickHouse and HyperDX switched off too (it has no condition)
+    template: templates/hyperdx-api-service.yaml
+    set:
+      clickstack.clickhouse.enabled: false
+      clickstack.hyperdx.enabled: false
+    asserts:
+      - hasDocuments: {count: 1}
+      - equal: {path: metadata.name, value: krateo-clickstack-api}
+  - it: renders the portal's login Secret in the same namespace
+    template: templates/clickhouse-user-credentials.yaml
+    documentSelector: {path: metadata.name, value: clickhouse-portal-endpoint}
+    asserts:
+      - isKind: {of: Secret}
+      - notExists: {path: metadata.namespace}
+  - it: has no login Secret when ClickHouse is off
+    template: templates/clickhouse-user-credentials.yaml
+    set:
+      clickstack.clickhouse.enabled: false
+    asserts:
+      - hasDocuments: {count: 0}
