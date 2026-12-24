@@ -286,12 +286,14 @@ def main():
           "every pipeline, audit included, runs filter/scope, so the rule covers all four signals")
     r3 = render(root, {"destinations": [dest(signals=["logs"])]})
     c3 = relay(docs_of(r3))
-    check(sorted(c3["service"]["pipelines"]) == ["logs"] and list(c3["receivers"]) == ["otlp"],
-          "a destination that lists only logs: one pipeline, no otlp/audit receiver (a signal nobody lists has no pipeline)")
+    check(sorted(c3["service"]["pipelines"]) == ["logs", "metrics", "traces"] and list(c3["receivers"]) == ["otlp"]
+          and c3["service"]["pipelines"]["metrics"]["exporters"] == ["nop"] and c3["service"]["pipelines"]["traces"]["exporters"] == ["nop"],
+          "a destination that lists only logs: no otlp/audit receiver; metrics and traces have a pipeline of their own that ends in nop (a signal nobody lists is accepted and discarded)")
     r4 = render(root, {"destinations": [grpc(signals=["audit"], headers=[], tls={"insecure": True})]})
     c4 = relay(docs_of(r4))
-    check(sorted(c4["service"]["pipelines"]) == ["logs/audit"] and list(c4["receivers"]) == ["otlp/audit"] and c4["exporters"]["otlp_grpc/second"]["tls"] == {"insecure": True},
-          "a plaintext grpc destination with no headers renders; audit-only: only logs/audit and otlp/audit")
+    check(sorted(c4["service"]["pipelines"]) == ["logs", "logs/audit", "metrics", "traces"] and sorted(c4["receivers"]) == ["otlp", "otlp/audit"]
+          and c4["exporters"]["otlp_grpc/second"]["tls"] == {"insecure": True} and c4["service"]["pipelines"]["logs/audit"]["exporters"] == ["otlp_grpc/second"],
+          "a plaintext grpc destination with no headers renders; audit-only: logs/audit goes to it, logs, metrics and traces end in nop")
     dep = kind(docs, "Deployment")[0]
     pod = dep["spec"]["template"]["spec"]
     c = pod["containers"][0]
@@ -665,6 +667,28 @@ def main():
     check(on7f["service"]["pipelines"]["logs"]["processors"] == ["memory_limiter", "filter/unverified", "filter/scope", "transform/fields-logs", "batch"],
           "with a field list the order is marker count, scope, fields, batch")
     check(render(root, {"destinations": [dest()], "separateUnverifiedFilter": "yes"}).returncode != 0, "separateUnverifiedFilter must be a boolean (the schema refuses a string)")
+
+    print("== 8. a signal no destination lists is accepted and discarded: a pipeline of its own that ends in nop")
+    for unlisted in ("logs", "metrics", "traces"):
+        listed8 = [x for x in ("logs", "metrics", "traces") if x != unlisted]
+        r8 = render(root, {"destinations": [dest(signals=listed8)], "separateUnverifiedFilter": True,
+                           "scope": {"include": [{"attribute": "service.name", "matches": "a"}]}, "fields": {listed8[0]: {"resourceAttributes": ["service.name"], **({"names": ["k8s\\.pod\\..*"]} if listed8[0] == "metrics" else {})}}})
+        check(r8.returncode == 0, f"CONTROL: a destination that lists {listed8} (not {unlisted}) renders, with a filter, an include and a field list" + ("" if r8.returncode == 0 else f": {r8.stderr[-300:]}"))
+        c8 = relay(docs_of(r8))
+        pp8 = c8["service"]["pipelines"]
+        dest_ex = {k for k in c8["exporters"] if k != "nop"}
+        check(pp8[unlisted]["exporters"] == ["nop"] and pp8[unlisted]["receivers"] == ["otlp"],
+              f"{unlisted} (unlisted): receiver otlp, exporter nop only")
+        check(not (set(pp8[unlisted]["exporters"]) & dest_ex), f"{unlisted} (unlisted): no pipeline of it holds a destination's exporter")
+        check(pp8[unlisted]["processors"] == ["memory_limiter"], f"{unlisted} (unlisted): no filter or transform, so it hangs on no pattern (processors {pp8[unlisted]['processors']})")
+        check(all(pp8[x]["exporters"] == [i for i in c8["exporters"] if i != "nop"] and "nop" not in pp8[x]["exporters"] for x in listed8),
+              f"the listed signals {listed8} keep their destination exporter and have no nop")
+        check(all(not (set(p["exporters"]) & dest_ex) for n, p in pp8.items() if "nop" in p["exporters"]), "no pipeline that ends in nop also holds a destination exporter (for any signal)")
+    all3 = relay(docs_of(render(root, {"destinations": [dest(signals=["logs", "metrics", "traces"])]})))
+    check("nop" not in all3["exporters"] and all("nop" not in p["exporters"] for p in all3["service"]["pipelines"].values()),
+          "all three signals listed: no nop exporter, in no pipeline (the render is what it was)")
+    two = relay(docs_of(render(root, {"destinations": [dest(name="a", signals=["logs"]), dest(name="b", signals=["metrics", "traces"])]})))
+    check(all("nop" not in p["exporters"] for p in two["service"]["pipelines"].values()), "two destinations that together list all three: no nop")
 
     print(f"{len(failures)} failure(s)")
     return 1 if failures else 0

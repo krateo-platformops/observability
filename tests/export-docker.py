@@ -23,8 +23,9 @@ The export collector sends to them as destinations `primary` (protocol http; log
      record with no namespace while unscoped is true
   3. audit: what is sent to 4319 arrives only at the destination that lists audit and never at the other;
      the same record sent to 4317 (the logs pipeline) never reaches it
-  4. a signal no destination lists is refused (gRPC Unimplemented, or connection refused when the port's receiver is not
-     started at all), and 4319 with no audit destination too
+  4. a signal no destination lists is accepted and discarded (a pipeline of its own that ends in the nop exporter: the sender
+     gets no error, nothing reaches a destination; run 4c plants a word in logs that no destination lists); 4319 with no
+     audit destination is still refused (connection refused: that receiver is not started)
   5. a dead destination costs the senders nothing: the sender's calls succeed for the whole run while the exporter
      queue overflows and drops (measured: the counters), so a slow or dead export endpoint cannot push back on the
      platform's collectors
@@ -522,26 +523,59 @@ def main():
               + ", ".join(f"{k}={total(m, f'otelcol_exporter_send_failed_{k}'):.0f}" for k in ("log_records", "metric_points", "spans")))
         exp.stop()
 
-        print("== run 4: a signal nobody lists is refused")
+        print("== run 4: a signal nobody lists is accepted and discarded (a pipeline of its own that ends in the nop exporter)")
         only_audit = {"destinations": [destinations()[1]], "scope": base["scope"]}
         exp = Export(root, net, work, secrets, only_audit, "run4")
         created.append(exp)
         for sig in ("logs", "metrics", "traces"):
             rc, _ = send(net, sig, 4317, f"r4-{sig}", "team-a")
-            check("connection refused" in send.last_output,
-                  f"{sig} sent to 4317 when the only destination lists audit: refused, the receiver is not started (exit {rc})")
+            check(rc == 0 and "unimplemented" not in send.last_output and "connection refused" not in send.last_output,
+                  f"{sig} sent to 4317 when the only destination lists audit: accepted, not refused (exit {rc})")
         rc, _ = send(net, "logs", 4319, "r4-audit", "team-a", audit_shape=True)
         check(rc == 0, "audit sent to 4319 is accepted when a destination lists audit (control)")
         exp.stop()
         logs_only = {"destinations": [{**destinations()[0], "signals": ["logs"]}], "scope": base["scope"]}
+        h4 = http_in.offset()
         exp = Export(root, net, work, secrets, logs_only, "run4b")
         created.append(exp)
         for sig in ("metrics", "traces"):
             rc, _ = send(net, sig, 4317, f"r4b-{sig}", "team-a")
-            check("code = unimplemented" in send.last_output,
-                  f"{sig} sent to 4317 when only logs are listed: the sender gets gRPC Unimplemented (exit {rc}; telemetrygen's trace exporter does not turn it into an exit code)")
+            check(rc == 0 and "unimplemented" not in send.last_output,
+                  f"{sig} sent to 4317 when only logs are listed: accepted, the sender gets no Unimplemented (exit {rc})")
         rc, _ = send(net, "logs", 4317, "r4b-logs", "team-a")
         check(rc == 0, "logs sent to 4317 are accepted when a destination lists logs (control)")
+        ok = wait_for(lambda: "r4b-logs" in http_in.arrived(h4)["logs"], 60)
+        time.sleep(7)
+        a4 = http_in.arrived(h4)
+        check(ok, "the listed signal (logs) arrived at the destination (control)")
+        check("r4b-metrics" not in a4["metrics"] and "r4b-traces" not in a4["traces"],
+              "the unlisted signals (metrics, traces) did NOT arrive at the destination")
+        exp.stop()
+        print("== run 4c: the shape of the 28 December test: metrics and traces listed, logs not; logs carrying a planted word never arrive")
+        mt_only = {"destinations": [{**destinations()[0], "signals": ["metrics", "traces"]}], "scope": base["scope"]}
+        h4c = http_in.offset()
+        exp = Export(root, net, work, secrets, mt_only, "run4c")
+        created.append(exp)
+        m4c0 = exp.metrics()
+        rc, _ = send(net, "logs", 4317, "r4c-logs", "team-a", attrs={"planted.word": "PLANTEDWORDXYZ"}, count=5)
+        check(rc == 0 and "unimplemented" not in send.last_output, f"logs sent to 4317 when logs are not listed: accepted, no failure for the sender (exit {rc})")
+        for sig in ("metrics", "traces"):
+            rc, _ = send(net, sig, 4317, f"r4c-{sig}", "team-a")
+            check(rc == 0, f"{sig} are accepted (control)")
+        ok = wait_for(lambda: "r4c-metrics" in http_in.arrived(h4c)["metrics"] and "r4c-traces" in http_in.arrived(h4c)["traces"], 60)
+        time.sleep(7)
+        a4c = http_in.arrived(h4c)
+        raw4c = (http_in.out / "received.json").read_bytes()[h4c:] if (http_in.out / "received.json").exists() else b""
+        check(ok, "metrics and traces arrived at the destination (positive control)")
+        check("r4c-logs" not in a4c["logs"] and b"PLANTEDWORDXYZ" not in raw4c and b"r4c-logs" not in raw4c,
+              "0 log records, and not the planted word, at the destination")
+        m4c1 = exp.metrics()
+        acc = total(m4c1, "otelcol_receiver_accepted_log_records") - total(m4c0, "otelcol_receiver_accepted_log_records")
+        check(acc >= 5, f"the collector accepted the log records (otelcol_receiver_accepted_log_records +{acc:.0f}) and discarded them")
+        check(total(m4c1, "otelcol_receiver_refused_log_records") == 0, "it refused no log record")
+        check(total(m4c1, "otelcol_exporter_send_failed_log_records") == 0, "no failed log send is counted")
+        check(not any(k.startswith("otelcol_exporter_sent_log_records") and 'exporter="otlp_http/' in k for k in m4c1),
+              "no destination exporter ever carried a log record")
         exp.stop()
         no_audit = {"destinations": [destinations()[0]], "scope": base["scope"]}
         exp = Export(root, net, work, secrets, no_audit, "run5")
