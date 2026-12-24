@@ -180,7 +180,7 @@ def read_out(path):
     recs = []
     if not path.exists():
         return recs
-    for line in path.read_text().splitlines():
+    for line in path.read_text().rpartition("\n")[0].splitlines():  # whole lines only: the collector may be writing the last one
         if not line.strip():
             continue
         for rl in json.loads(line).get("resourceLogs", []):
@@ -195,7 +195,7 @@ def read_full(path, tid):
     """The scope name and attribute keys of the record tagged tid, as the collector wrote it."""
     if not path.exists():
         return None
-    for line in path.read_text().splitlines():
+    for line in path.read_text().rpartition("\n")[0].splitlines():  # whole lines only: the collector may be writing the last one
         if not line.strip():
             continue
         for rl in json.loads(line).get("resourceLogs", []):

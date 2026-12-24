@@ -94,7 +94,7 @@ def read_jsonl(path):
 
     def flat(attrs):
         return {a["key"]: next(iter(a["value"].values()), None) for a in attrs or []}
-    for line in path.read_text().splitlines():
+    for line in path.read_text().rpartition("\n")[0].splitlines():  # whole lines only: the collector may be writing the last one
         if not line.strip():
             continue
         doc = json.loads(line)

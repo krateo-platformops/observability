@@ -219,7 +219,7 @@ def export_rows():
     got = {"main": [], "audit": []}
     for port in got:
         txt = kc("exec", "deploy/export", "-c", "reader", "--", "sh", "-c", f"cat /out/{port}.jsonl 2>/dev/null || true")
-        for line in txt.splitlines():
+        for line in txt.rpartition("\n")[0].splitlines():  # whole lines only: the stand-in may be writing the last one
             if not line.strip():
                 continue
             doc = json.loads(line)

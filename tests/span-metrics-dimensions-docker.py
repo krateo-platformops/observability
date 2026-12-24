@@ -112,7 +112,7 @@ def read_rows(path):
     rows = {}
     if not path.exists():
         return rows
-    for line in path.read_text().splitlines():
+    for line in path.read_text().rpartition("\n")[0].splitlines():  # whole lines only: the collector may be writing the last one
         for rm in json.loads(line).get("resourceMetrics", []):
             for sm in rm.get("scopeMetrics", []):
                 for m in sm.get("metrics", []):

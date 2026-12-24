@@ -97,7 +97,7 @@ def read(path):
     got = []
     if not path.exists():
         return got
-    for line in path.read_text().splitlines():
+    for line in path.read_text().rpartition("\n")[0].splitlines():  # whole lines only: the collector may be writing the last one
         for rm in json.loads(line).get("resourceMetrics", []):
             res = {a["key"]: next(iter(a["value"].values())) for a in rm["resource"].get("attributes", [])}
             for sm in rm.get("scopeMetrics", []):

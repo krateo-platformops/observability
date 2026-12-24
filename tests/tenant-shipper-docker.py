@@ -279,7 +279,7 @@ class Env:
         raw = self.helper("import sys,os\nif os.path.exists('/o/logs.jsonl'): sys.stdout.write(open('/o/logs.jsonl').read())",
                           mounts=[(out, "/o")])
         recs = []
-        for line in raw.splitlines():
+        for line in raw.rpartition("\n")[0].splitlines():  # whole lines only: the collector may be writing the last one
             for rl in json.loads(line).get("resourceLogs", []):
                 res = {a["key"]: next(iter(a["value"].values())) for a in rl.get("resource", {}).get("attributes", [])}
                 for sl in rl.get("scopeLogs", []):

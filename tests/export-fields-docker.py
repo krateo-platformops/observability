@@ -222,7 +222,7 @@ class Rig:
         """Everything the stand-in has written, after the batch timeout (5 s) and the file flush."""
         time.sleep(settle)
         f = self.out / "received.json"
-        text = f.read_text() if f.exists() else ""
+        text = f.read_text().rpartition("\n")[0] if f.exists() else ""  # whole lines only: the collector may be writing the last one
         return text, [json.loads(l) for l in text.splitlines() if l.strip()]
 
     def stop(self):
