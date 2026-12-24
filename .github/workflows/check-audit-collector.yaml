@@ -1,5 +1,7 @@
 # The replicated audit collector (0.1.38) keeps every record through a roll and a pod deletion, in kind
-# with a real ClickHouse; one copy must lose some.
+# with a real ClickHouse; one copy must lose some. A sender's identity (namespace, pod, uid, no unverified mark)
+# is the same through the collector's Service as through its node's agent (kind's own network plugin here;
+# the test also runs on canal and cilium by hand, see its head).
 #
 # A separate workflow on purpose: lint.yaml is the org-wide canonical chart-repo lint.
 
@@ -10,6 +12,8 @@ on:
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/audit-collector-kind.py"
+      - "tests/audit-identity-service-kind.py"
+      - "tests/fixtures/gateway-access-log.otlp.jsonl"
       - "tests/vendored.py"
       - ".github/workflows/check-audit-collector.yaml"
       - ".github/actions/install-kind/**"
@@ -18,6 +22,8 @@ on:
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/audit-collector-kind.py"
+      - "tests/audit-identity-service-kind.py"
+      - "tests/fixtures/gateway-access-log.otlp.jsonl"
       - "tests/vendored.py"
       - ".github/actions/install-kind/**"
   workflow_dispatch:
@@ -58,3 +64,6 @@ jobs:
         uses: ./.github/actions/install-kind
       - name: Roll and delete copies under load and count the records
         run: python3 tests/audit-collector-kind.py .
+      - name: Identity through the Service, same as through the node agent
+        timeout-minutes: 25
+        run: PHASES=identity,controls,churn CHART_REF=work CNI=kindnet python3 tests/audit-identity-service-kind.py .
