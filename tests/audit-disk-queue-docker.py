@@ -234,6 +234,22 @@ def body(ids, size=0):
     return {"resourceLogs": [{"resource": {"attributes": [kv("service.name", f"adq-{RUN}")]}, "scopeLogs": [{"scope": {"name": "adq"}, "logRecords": recs}]}]}
 
 
+NETERR = ("timeout", "refused", "reset", "net-error")
+
+
+def net_error(e):
+    """What a request that got no HTTP answer was: the sender's own time limit ran out (timeout), nobody listened (refused), the connection was cut (reset), anything else."""
+    import socket
+    r = getattr(e, "reason", e)
+    if isinstance(r, (socket.timeout, TimeoutError)) or "timed out" in str(r):
+        return "timeout"
+    if isinstance(r, ConnectionRefusedError):
+        return "refused"
+    if isinstance(r, (ConnectionResetError, BrokenPipeError)) or "reset" in str(r).lower() or "RemoteDisconnected" in type(r).__name__ or "Remote end closed" in str(r):
+        return "reset"
+    return "net-error"
+
+
 def post(port, data, timeout=10):
     req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/logs", data=json.dumps(data).encode(), headers={"Content-Type": "application/json"})
     try:
@@ -242,8 +258,8 @@ def post(port, data, timeout=10):
             return r.status
     except urllib.error.HTTPError as e:
         return e.code
-    except Exception:
-        return "refused-or-timeout"
+    except Exception as e:
+        return net_error(e)
 
 
 class Sender:
@@ -252,13 +268,14 @@ class Sender:
     def __init__(self, stack, rate=20, size=0, prefix="A", clients=2):
         self.s, self.rate, self.size, self.prefix, self.clients = stack, rate, size, prefix, clients
         self.created, self.accepted, self.statuses = set(), set(), {}
+        self.abandon = False  # set before stop(): a request being repeated is given up (NODECRASH: the collector is gone for good)
         self.lock, self.stop_flag, self.threads, self.n = threading.Lock(), threading.Event(), [], 0
 
     def _one(self, rid):
         data = body([rid], self.size)
         end = time.time() + 20 * 60
         k = 0
-        while time.time() < end:
+        while time.time() < end and not self.abandon:
             port = self.s.cols[k % len(self.s.cols)]["port"]
             st = post(port, data)
             with self.lock:
@@ -558,6 +575,8 @@ def h(st):
 def cost(st):
     """The cost of fsync: 2000 requests of one small record, 40 requests of one 7.5 MB record, with fsync true and false, and the memory variant."""
     rows = []
+    odd = []  # (label, sequential|parallel, kind, seconds waited, the sender's limit) of every big request that got NO HTTP answer
+    refusals = []  # (label, status) of every big request that was not accepted
     for label, disk, extra in (("memory", False, ()), ("disk fsync false", True, ("--set", "auditCollector.queue.disk.fsync=false")), ("disk fsync true", True, ())):
         st.stop(0)
         st.set_variant(disk, *extra)
@@ -573,17 +592,29 @@ def cost(st):
         t0 = time.time()
         okb = 0
         for i in range(40):
-            okb += post(st.cols[0]["port"], body([f"COST-{RUN}-b{i}"], 7_500_000), timeout=60) == 200
+            t1 = time.time()
+            code = post(st.cols[0]["port"], body([f"COST-{RUN}-b{i}"], 7_500_000), timeout=60)
+            okb += code == 200
+            if code != 200:
+                refusals.append((label, code))
+                if code in NETERR:
+                    odd.append((label, "sequential", code, round(time.time() - t1, 1), 60))
         t_big = time.time() - t0
         # SEVERAL SENDERS AT THE SAME TIME: 20 in parallel, each 100 one-record requests and 2 requests of 7.5 MB (every accepted request waits for the disk)
         lock, cnt = threading.Lock(), {"s": 0, "b": 0}
 
         def par(kind):
             for i in range(100 if kind == "s" else 2):
+                t2 = time.time()
                 st_ = post(st.cols[0]["port"], body([f"COSTP-{RUN}-{kind}{threading.get_ident()}-{i}"], 0 if kind == "s" else 7_500_000), timeout=120)
                 if st_ == 200:
                     with lock:
                         cnt[kind] += 1
+                elif kind == "b":
+                    with lock:
+                        refusals.append((label, st_))
+                        if st_ in NETERR:
+                            odd.append((label, "parallel", st_, round(time.time() - t2, 1), 120))
         pt = {}
         for kind in ("s", "b"):
             t0 = time.time()
@@ -595,7 +626,18 @@ def cost(st):
         rows.append((label, okc, t_small, okb, t_big))
     for label, okc, ts, okb, tb in rows:
         print(f"     COST {label}: 2000 one-record requests ({okc} accepted) {ts:.1f} s = {1000 * ts / 2000:.2f} ms each; 40 requests of 7.5 MB ({okb} accepted) {tb:.1f} s = {1000 * tb / 40:.0f} ms each", flush=True)
-    check(all(r[1] == 2000 and r[3] == 40 for r in rows), "COST: every request of the measurement was accepted")
+    # The one-record requests must all be accepted. The 7.5 MB ones (20 senders x 2 = 300 MB at once) may exceed what the queue holds: then the answer must be a refusal the sender may repeat (503 or 429), never a timeout or another status.
+    check(all(r[1] == 2000 for r in rows), "COST: every one-record request of the measurement was accepted")
+    for o in odd:
+        print(f"     COST no answer: {o[0]}, {o[1]}: {o[2]} after {o[3]} s (the sender's limit was {o[4]} s)", flush=True)
+    if odd:
+        ins = sh("docker", "inspect", "-f", "restarts {{.RestartCount}} exit {{.State.ExitCode}} oom {{.State.OOMKilled}} status {{.State.Status}}", st.cols[0]["name"]).stdout.strip()
+        print(f"     COST collector after the run: {ins}; last log lines:", flush=True)
+        for ln in st.logs(0, 12).rpartition("\n")[0].splitlines():
+            print("       " + ln[:220], flush=True)
+    bad = [x for x in refusals if x[1] not in (503, 429)]
+    print(f"     COST big requests refused: {len(refusals)} (statuses {sorted(set(x[1] for x in refusals), key=str)})", flush=True)
+    check(not bad, f"COST: every refusal of a big request was a 503 or 429 the sender may repeat ({bad[:3]})")
     print("     fsync against a NODE crash: see NODECRASH (a container kill leaves the page cache; this case measures only the cost)", flush=True)
 
 
@@ -612,14 +654,14 @@ def a_full_file(st, sd):
     st.ch_down()
     t0 = time.time()
     while time.time() - t0 < sec(240):
-        if sum(v for k, v in sd.statuses.items() if k != 200 and k != "refused-or-timeout") > 20:
+        if sum(v for k, v in sd.statuses.items() if k != 200 and k not in NETERR) > 20:
             break
         time.sleep(3)
     print("     F2 the answers while the file was full: " + str({str(k): v for k, v in sd.statuses.items()}), flush=True)
     print("     F2 the queue directory:\n" + st.volume_files(0), flush=True)
     st.ch_up()
     check(st.ready(0), "F2: the collector is still ready with a full file")
-    odd = sorted(str(k) for k in sd.statuses if k not in (200, 429, 503, "refused-or-timeout"))
+    odd = sorted(str(k) for k in sd.statuses if k not in (200, 429, 503, *NETERR))
     check(not odd, f"F2: every answer is 200 or a refusal a sender repeats (429, 503, connection refused); others: {odd}")
     sd.full_file_statuses = {k: v for k, v in sd.statuses.items() if k != 200}
 
@@ -684,9 +726,10 @@ def nodecrash():
                 acc = set(sd.accepted)
                 sudo("dmsetup", "suspend", "--noflush", "--nolockfs", name)
                 sudo("dd", f"if={loop}", f"of={snap}", "bs=1M", "status=none")
+                sudo("dmsetup", "resume", name)  # the copy is the power cut; resume BEFORE the kill, or docker kill waits for a process stuck in disk I/O
                 stack.kill(0)
+                sd.abandon = True
                 sd.stop()
-                sudo("dmsetup", "resume", name)
                 detach(loop, name, mnt)
                 sudo("chown", f"{os.getuid()}", str(snap))
                 name2 = name + "r"; mnt2 = base / f"r-{tag}"

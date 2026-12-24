@@ -32,6 +32,8 @@ on:
       - "tests/collector-child-validate-docker.py"
       - "tests/collector-child-pss-kind.py"
       - "tests/clickhouse-disk-scrape-docker.py"
+      - "tests/refused-requests-docker.py"
+      - "tests/address-idp-actions-render.py"
       - "tests/fixtures/collector-child-values.yaml"
       - "tests/fixtures/collector-child-gateway-values.yaml"
       - "tests/fixtures/collector-sandbox-values.yaml"
@@ -56,6 +58,8 @@ on:
       - "tests/collector-child-validate-docker.py"
       - "tests/collector-child-pss-kind.py"
       - "tests/clickhouse-disk-scrape-docker.py"
+      - "tests/refused-requests-docker.py"
+      - "tests/address-idp-actions-render.py"
       - "tests/fixtures/collector-child-values.yaml"
       - "tests/fixtures/collector-child-gateway-values.yaml"
       - "tests/fixtures/collector-sandbox-values.yaml"
@@ -115,6 +119,9 @@ jobs:
       - name: The keys for changes to role bindings and roles are deleted from records that are not audit records, and from nothing else
         if: ${{ !cancelled() }}
         run: python3 tests/audit-rights-keys-render.py .
+      - name: Every identity provider action of the audit library keeps the exact client address
+        if: ${{ !cancelled() }}
+        run: python3 tests/address-idp-actions-render.py .
       - name: The child config passes the pinned image's validate
         if: ${{ !cancelled() }}
         run: python3 tests/collector-child-validate-docker.py .
@@ -125,6 +132,10 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 15
         run: python3 tests/collector-login-docker.py .
+      - name: A refused request (unreadable or over the size limit) is counted by status in one series, whatever Host or method name the caller sends
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: python3 tests/refused-requests-docker.py .
 
   pss:
     runs-on: ubuntu-latest

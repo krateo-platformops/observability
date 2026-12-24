@@ -386,7 +386,7 @@ opentelemetry-collector:
             - membership.join
             - membership.leave
             - grant.exchange
-            # an identity provider's own events (audit 0.27.0): sign-in and sign-out, an account's credential or profile changes, the
+            # an identity provider's own events (audit 0.27.0, and the three of 0.32.0: an account created, an outside provider linked or unlinked): sign-in and sign-out, an account's credential or profile changes, the
             # administrator's changes of users, groups and clients. They keep the exact address by decision.
             - idp.signin
             - idp.signout
@@ -397,6 +397,9 @@ opentelemetry-collector:
             - idp.account.email_verified
             - idp.account.profile_changed
             - idp.account.setup_link_used
+            - idp.account.created
+            - idp.account.provider_linked
+            - idp.account.provider_unlinked
             - idp.admin.create
             - idp.admin.update
             - idp.admin.delete

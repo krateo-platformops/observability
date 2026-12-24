@@ -29,6 +29,8 @@ import yaml
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else ".").resolve()
 failures = []
+# the gRPC sender runs in this image, by digest (python:3.12-slim)
+PY_IMAGE = "python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76"
 
 
 def check(ok, msg):
@@ -73,7 +75,7 @@ def build_config(relay):
                       "otlp/self": relay["receivers"]["otlp/self"]},
         "processors": {k: relay["processors"][k] for k in need_proc},
         "exporters": {"file/metrics": {"path": "/out/metrics.json", "flush_interval": "1s"},
-                      "otlp_grpc/dead": {"endpoint": "dead-host.invalid:4317", "tls": {"insecure": True}, "retry_on_failure": {"enabled": False}, "sending_queue": {"enabled": False}, "timeout": "2s"}},
+                      "otlp_grpc/dead": {"endpoint": "dead-host.invalid:4317", "tls": {"insecure": True}, "retry_on_failure": {"enabled": False}, "sending_queue": {"enabled": True, "queue_size": 10}, "timeout": "2s"}},
         "service": {"extensions": ["health_check"], "telemetry": yaml.safe_load(yaml.safe_dump(relay["service"]["telemetry"])), "pipelines": {}},
     }
     for n, p in pipes.items():
@@ -84,7 +86,12 @@ def build_config(relay):
     for r in readers:  # an export every 5 s, not 60 s
         if "periodic" in r:
             r["periodic"]["interval"] = 5000
-    readers.append({"pull": {"exporter": {"prometheus": {"host": "0.0.0.0", "port": 8888}}}})
+    # the chart's own pull reader listens on the pod's address (an environment value of the pod); here on every address, and never two readers on one port
+    pull = [x for x in readers if "pull" in x]
+    for x in pull:
+        x["pull"]["exporter"]["prometheus"].update({"host": "0.0.0.0", "port": 8888})
+    if not pull:
+        readers.append({"pull": {"exporter": {"prometheus": {"host": "0.0.0.0", "port": 8888}}}})
     return cfg
 
 
@@ -175,11 +182,13 @@ def main():
     net, name = f"rreq-net-{int(time.time())}", f"rreq-{int(time.time())}"
     sh("docker", "network", "create", net)
     try:
-        sh("docker", "pull", "python:3.12-slim")
-        pr = sh("docker", "run", "--rm", "-v", f"{pip}:/pip", "python:3.12-slim", "pip", "install", "-q", "--target", "/pip", "grpcio", "opentelemetry-proto")
+        sh("docker", "pull", PY_IMAGE)
+        pr = sh("docker", "run", "--rm", "-v", f"{pip}:/pip", PY_IMAGE, "pip", "install", "-q", "--target", "/pip", "grpcio", "opentelemetry-proto")
         print(f"  pip install of the sender's libraries: rc {pr.returncode} {pr.stderr[-200:]}", flush=True)
         http_p, hp, mp = free_port(), free_port(), free_port()
-        r = sh("docker", "run", "-d", "--name", name, "--network", net, "--network-alias", name, "--user", "10001", "-p", f"127.0.0.1:{http_p}:4318", "-p", f"127.0.0.1:{hp}:13133",
+        # the pod variables the chart's config reads (the pull reader's host and the resource attributes)
+        envs = [x for n in ("MY_POD_IP", "OTEL_K8S_NODE_NAME", "OTEL_K8S_NAMESPACE", "OTEL_K8S_NODE_IP", "OTEL_K8S_POD_IP", "OTEL_K8S_POD_NAME") for x in ("-e", f"{n}={'127.0.0.1' if n.endswith('IP') else 'test'}")]
+        r = sh("docker", "run", "-d", *envs, "--name", name, "--network", net, "--network-alias", name, "--user", "10001", "-p", f"127.0.0.1:{http_p}:4318", "-p", f"127.0.0.1:{hp}:13133",
                "-p", f"127.0.0.1:{mp}:8888", "-v", f"{work}/otel.yaml:/cfg/otel.yaml:ro", "-v", f"{out}:/out", image, "--config=/cfg/otel.yaml")
         if not check(r.returncode == 0, f"the collector started ({r.stderr[-200:]})"):
             return 1
@@ -195,7 +204,7 @@ def main():
         mem0 = mem(name)
 
         def grpc(mode):
-            rr = sh("docker", "run", "--rm", "--network", net, "-v", f"{work}/sender.py:/s/sender.py:ro", "-v", f"{pip}:/pip", "-e", "PYTHONPATH=/pip", "python:3.12-slim", "python", "/s/sender.py", f"{name}:4317", mode)
+            rr = sh("docker", "run", "--rm", "--network", net, "-v", f"{work}/sender.py:/s/sender.py:ro", "-v", f"{pip}:/pip", "-e", "PYTHONPATH=/pip", PY_IMAGE, "python", "/s/sender.py", f"{name}:4317", mode)
             m = re.search(r"GRPC-CODES (.*)", rr.stdout)
             if not m:
                 print(f"  sender {mode}: stdout {rr.stdout[-200:]!r} stderr {rr.stderr[-300:]!r}", flush=True)
@@ -254,13 +263,22 @@ def main():
         with urllib.request.urlopen(f"http://127.0.0.1:{mp}/metrics", timeout=10) as r:
             body = r.read().decode()
         lines = [ln for ln in body.rpartition("\n")[0].splitlines() if ln and not ln.startswith("#")]
-        sa = [ln for ln in lines if "server_address" in ln or "server_port" in ln]
+        # only the servers' own families: the exporters' series carry server.address of OUR configured target (the dead exporter), which is not the caller's
+        sa = [ln for ln in lines if ln.startswith(("http_server", "rpc_server")) and ("server_address" in ln or "server_port" in ln)]
+        hits = {}
+        for ln in lines:
+            if "server_address" in ln or "server_port" in ln:
+                hits[re.match(r"^(\S+?)[{ ]", ln).group(1)] = hits.get(re.match(r"^(\S+?)[{ ]", ln).group(1), 0) + 1
+        print(f"  series with a server_address or server_port label, by name: {hits}", flush=True)
+        made_up = re.findall(r"(?:host-\d+\.example|many-\d+\.example)", body) + re.findall(r"(?:host-\d+\.example|many-\d+\.example)", (out / "metrics.json").read_text() if (out / "metrics.json").exists() else "")
+        check(not made_up, f"7: none of the 2,200 made-up Host names appears on the pull endpoint or in the stored metrics ({len(made_up)} hits)")
         names = {}
         for ln in lines:
             n = re.match(r"^(\S+?)[{ ]", ln).group(1)
             names[n] = names.get(n, 0) + 1
         print(f"  pull endpoint: {len(lines)} series; http_server_*/rpc_server_*: {sum(c for n, c in names.items() if n.startswith(('http_server', 'rpc_server')))}; per name (top 12): " + ", ".join(f"{n}={c}" for n, c in sorted(names.items(), key=lambda x: -x[1])[:12]), flush=True)
-        check(not sa, f"7: no series on the pull endpoint carries server_address or server_port ({len(sa)})")
+        check(not sa, f"7: no http_server_* / rpc_server_* series carries server_address or server_port ({len(sa)})")
+        check(n_not["http 200"] == 200 and n_not["grpc normal"] == "OK", f"4: the controls: a normal HTTP request is answered 200 and a normal gRPC call OK ({n_not['http 200']}, {n_not['grpc normal']}), and neither is stored (above)")
     finally:
         sh("docker", "logs", "--tail", "5", name)
         sh("docker", "rm", "-f", name)
