@@ -221,6 +221,8 @@ def self_test():
         repo = os.path.join(tmp, name)
         os.makedirs(repo)
         git(repo, "init", "-q", "-b", "main")
+        for k, v in (("user.name", "test"), ("user.email", "test@example.invalid"), ("tag.gpgsign", "false"), ("commit.gpgsign", "false")):
+            git(repo, "config", k, v)
         _chart(repo, "alpha", **kw)
         _chart(repo, "beta")
         _commit(repo, "start")
