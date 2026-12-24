@@ -70,6 +70,11 @@ def main():
             time.sleep(1)
         else:
             raise SystemExit("clickhouse never answered")
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        import chart_schema  # krateo_audit comes from the chart's schema Job: the chart's audit exporter creates no table
+        rc_schema, log_schema = chart_schema.make_tables(ch, pathlib.Path(__file__).resolve().parent.parent)
+        if rc_schema != 0:
+            raise SystemExit("the chart's schema Job failed: " + log_schema[-300:])
         G.sh("docker", "run", "-d", "--name", col, "--network", net, "-p", "127.0.0.1::4318", "-v", f"{work}:/cfg:ro", image, "--config=/cfg/otel.yaml")
         port = G.sh("docker", "port", col, "4318/tcp").stdout.split(":")[-1].strip()
         for _ in range(120):

@@ -300,10 +300,10 @@ def created_ttl_days(chname, table, pw):
 
 
 def test_created_ttl(root):
-    """The chart's own clickhouse and clickhouse/audit exporters, unchanged but for the endpoint and the credentials, run
-    against a real ClickHouse and CREATE their tables (create_schema). krateo_audit is created with a 732-day TTL, otel_logs
-    with 7, each read back from the server."""
-    print("--- tables created by the chart's exporters: the TTL the server holds")
+    """The chart's schema Job makes the tables (krateo-observability, global.otelRetention); the chart's own clickhouse and clickhouse/audit
+    exporters, unchanged but for the endpoint and the credentials, create nothing (create_schema false) and run against them.
+    krateo_audit is created with a 732-day TTL, otel_logs with 7, each read back from the server."""
+    print("--- tables created by the chart's schema Job: the TTL the server holds")
     relay, image = render(root, False)
     net = "ttlnet-" + uuid.uuid4().hex[:6]
     ch = "ttlch-" + uuid.uuid4().hex[:6]
@@ -320,6 +320,10 @@ def test_created_ttl(root):
             time.sleep(1)
         else:
             return check(False, "ClickHouse answered")
+        import chart_schema
+        rc, log = chart_schema.make_tables(ch, root, "ttl", pw)
+        if not check(rc == 0, f"the chart's schema Job made the collector tables ({log.strip().splitlines()[-1:] if rc else 'ok'})"):
+            return
         exporters = {}
         for name in ("clickhouse", "clickhouse/audit"):
             e = copy.deepcopy(relay["exporters"][name])
@@ -328,7 +332,8 @@ def test_created_ttl(root):
             (e.get("sending_queue") or {}).pop("storage", None)
             exporters[name] = e
         check(exporters["clickhouse/audit"].get("logs_table_name") == "krateo_audit"
-              and exporters["clickhouse/audit"].get("create_schema") is True, "the audit exporter is the chart's, writes krateo_audit, creates its schema")
+              and exporters["clickhouse/audit"].get("create_schema") is False and "ttl" not in exporters["clickhouse/audit"],
+              "the audit exporter is the chart's, writes krateo_audit, creates no table and carries no ttl")
         cfg = {"receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}}, "exporters": exporters,
                "service": {"pipelines": {"logs": {"receivers": ["otlp"], "exporters": ["clickhouse", "clickhouse/audit"]}}}}
         (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False)); os.chmod(work / "otel.yaml", 0o644)
@@ -341,8 +346,8 @@ def test_created_ttl(root):
             time.sleep(1)
         else:
             print(sh("docker", "logs", "--tail", "40", col, check=False).stderr[-3000:])
-        check(got.get("krateo_audit") == 732, f"krateo_audit was created with a 732-day TTL, as the server reports it ({got.get('krateo_audit')})")
-        check(got.get("otel_logs") == 7, f"otel_logs was created with a 7-day TTL, as the server reports it ({got.get('otel_logs')})")
+        check(got.get("krateo_audit") == 732, f"krateo_audit was created by the Job with a 732-day TTL, as the server reports it ({got.get('krateo_audit')})")
+        check(got.get("otel_logs") == 7, f"otel_logs was created by the Job with a 7-day TTL, as the server reports it ({got.get('otel_logs')})")
     finally:
         sh("docker", "rm", "-f", col, ch, check=False)
         sh("docker", "network", "rm", net, check=False)
