@@ -72,7 +72,7 @@ metadata:
     {{- include "krateo-audit-worm.labels" . | nindent 4 }}
 spec:
   displayName: "Audit export: an object in the store differs"
-  # the evidence copy no longer matches what was written, or a key is held by other content: possible tampering with the store.
+  # the exported copy no longer matches what was written, or a key is held by other content: possible tampering with the store.
   severity: Critical
   where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.reason') IN ('object_differs', 'readback_mismatch', 'repair_ceiling', 'repair_mismatch', 'window_in_future', 'lock_date_out_of_range') AND Timestamp >= now() - INTERVAL %d SECOND AND Timestamp > (SELECT max(Timestamp) FROM otel_logs WHERE %s)) > 0" $failed $look $healthy | quote }}
   threshold: 1

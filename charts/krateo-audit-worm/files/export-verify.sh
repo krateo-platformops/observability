@@ -9,7 +9,7 @@
 #   unreadable  the store could not be read: never verified, never a reason to upload anything
 #   differs     a recorded object has no version with the recorded sha256 (missing or squatted): the next export run puts it again
 #   retention   a version's retain-until or mode is not what was recorded (earlier, later, none, weaker)
-#   foreign     everything recorded is there and right, other versions exist too: the evidence is intact, an incident is open
+#   foreign     everything recorded is there and right, other versions exist too: the stored copy is intact, an incident is open
 #   incomplete  a check the store could not answer (not_checked lists which): never counted as passed unless allowUnchecked says so
 #   verified    every recorded object is there, right, locked as recorded, and nothing else
 #
@@ -161,7 +161,7 @@ while IFS="$TAB" read -r DAY MSHA OBJS _LSTATE LMODE RET; do
       MISSING="${MISSING:+$MISSING;}$_key"
       [ "$RES" = unreadable ] || RES=differs
     elif [ "$((_re + _rl + _rn + _rw))" -gt 0 ] && [ "${_rok:-0}" = 0 ]; then
-      # (an extra identical version with another lock does not matter while one version has the recorded lock: that one is the evidence)
+      # (an extra identical version with another lock does not matter while one version has the recorded lock: that one counts)
       DETAIL="${DETAIL:+$DETAIL, }$_key retain early $_re later $_rl none $_rn weaker $_rw"
       [ "$RES" = verified ] || [ "$RES" = foreign ] || [ "$RES" = incomplete ] && RES=retention
     elif [ "$_f" -gt 0 ]; then

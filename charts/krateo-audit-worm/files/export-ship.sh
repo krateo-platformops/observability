@@ -26,7 +26,9 @@ Q=$W/q
 BUCKET=$S3_BUCKET
 PFX=""
 [ -z "$S3_PREFIX" ] || PFX="$S3_PREFIX/"
-export AWS_EC2_METADATA_DISABLED=true AWS_MAX_ATTEMPTS=5 AWS_RETRY_MODE=standard AWS_PAGER="" HOME=$W/ship-home
+export AWS_EC2_METADATA_DISABLED=true AWS_PAGER="" HOME=$W/ship-home
+# The CLI's own attempts and mode, and our loop by time (STORE_RETRY_SECONDS, STORE_RETRY_PAUSE), come from the Job (export.s3.retry); the defaults here are the chart's.
+export AWS_MAX_ATTEMPTS="${AWS_MAX_ATTEMPTS:-3}" AWS_RETRY_MODE="${AWS_RETRY_MODE:-standard}"
 export AWS_DEFAULT_REGION="${S3_REGION:-us-east-1}"
 export AWS_CONFIG_FILE=$W/ship-home/config
 mkdir -p "$HOME"
@@ -36,8 +38,54 @@ mkdir -p "$HOME"
 } >"$AWS_CONFIG_FILE"
 
 trap 'touch "$W/ship.exited"' EXIT
+exec 4>&2
+trap '[ -z "${SC_PID:-}" ] || kill "$SC_PID" 2>/dev/null; exit 143' TERM INT
+STORE_NOTE_FD=4 # the notes of the store loop go to the container's log, not into the error file of the call
 
-S3() { aws --endpoint-url "$S3_ENDPOINT" --cli-connect-timeout 10 --cli-read-timeout 300 --no-cli-pager "$@"; }
+# --- store_call begin: the same text in krateo-audit-worm files/export-ship.sh and krateo-store-backup lib.sh (hack/check-store-call.py compares them) ---
+# store_retriable ERRFILE: 0 when the CLI's error is one that may pass: HTTP 500, 502, 503 or 504, SlowDown, ServiceUnavailable, InternalError, RequestTimeout,
+# a throttle, a timeout, a refused or reset connection, a name that does not resolve. Anything else (AccessDenied, NoSuchKey, any other 4xx, a bad
+# signature) is an answer and ends the call at once.
+store_retriable() {
+  grep -Eq 'An error occurred \((500|502|503|504|InternalError|ServiceUnavailable|SlowDown|RequestTimeout|Throttling|ThrottlingException|TooManyRequestsException)\)|Could not connect to the endpoint|[Cc]onnect timeout|[Rr]ead timeout|[Cc]onnection (was closed|reset|aborted)|Connection refused|EndpointConnectionError|Temporary failure in name resolution|Name or service not known|Broken pipe|IncompleteRead' "$1" 2>/dev/null
+}
+# store_call ERRFILE CMD ARGS...: runs CMD, and the standard output of the attempt that worked comes out. A failed attempt that store_retriable accepts is
+# repeated every STORE_RETRY_PAUSE seconds (default 3) until STORE_RETRY_SECONDS (default 60) have passed since the call began; each repeat adds a line to
+# $W/store_retries and a note to file descriptor STORE_NOTE_FD (default 2). Anything else ends the call at once with the exit code of CMD. The standard error of the last attempt is
+# in ERRFILE. CMD runs in the background and the shell waits for it: bash runs a trap only after a foreground child has ended, and a TERM must be taken at once.
+store_call() {
+  local err=$1 rc n=0 start=$SECONDS pause=${STORE_RETRY_PAUSE:-3} limit=${STORE_RETRY_SECONDS:-60}
+  shift
+  while :; do
+    "$@" >"$err.out" 2>"$err" &
+    SC_PID=$!
+    wait "$SC_PID"
+    rc=$?
+    SC_PID=""
+    if [ "$rc" -eq 0 ]; then cat "$err.out"; return 0; fi
+    store_retriable "$err" || return "$rc"
+    [ $((SECONDS - start + pause)) -le "$limit" ] || return "$rc"
+    n=$((n + 1))
+    echo x >>"$W/store_retries"
+    echo "store: attempt $n failed (exit $rc): $(head -c 200 "$err" | tr '\n' ' '); trying again in ${pause}s" >&"${STORE_NOTE_FD:-2}"
+    sleep "$pause" &
+    wait $!
+  done
+}
+# --- store_call end ---
+# The one way to the store. A small call (head, list, retention, lock configuration, head-bucket) waits 30 s for an answer; put-object and get-object, which move a
+# day's files, wait 300 s: the wait is for the store's answer, not for the upload. A refusal that may pass is repeated by time (store_call).
+S3() {
+  local rc rt=30 e="$W/s3call.$BASHPID.err"
+  case "${1:-} ${2:-}" in "s3api put-object" | "s3api get-object") rt=300 ;; esac
+  # `s3 cp ... -` streams an object through a pipe (the read-back): a stream cannot be started again halfway, so it makes the CLI's own attempts only.
+  if [ "${1:-} ${2:-}" = "s3 cp" ]; then aws --endpoint-url "$S3_ENDPOINT" --cli-connect-timeout 10 --cli-read-timeout 300 --no-cli-pager "$@"; return $?; fi
+  store_call "$e" aws --endpoint-url "$S3_ENDPOINT" --cli-connect-timeout 10 --cli-read-timeout "$rt" --no-cli-pager "$@"
+  rc=$?
+  cat "$e" >&2 2>/dev/null
+  rm -f "$e" "$e.out"
+  return "$rc"
+}
 sanitize() { printf '%s' "$1" | tr -c 'A-Za-z0-9 ._:/=,|-' '_' | cut -c1-200; }
 ERR=$W/ship.err
 ERR_CLASS="" ERR_TEXT="" AR_FAIL="" LK_MODE="" LK_UNTIL="" LK_EPOCH=0

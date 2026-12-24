@@ -51,7 +51,7 @@ spec:
             - name: plan
               image: "{{ $.Values.image.s3cli.repository }}:{{ $.Values.image.s3cli.tag }}"
               imagePullPolicy: {{ $.Values.image.pullPolicy }}
-              command: [bash, /scripts/plan.sh]
+              command: [bash, /scripts/supervise.sh, plan]
               env:
                 {{- include "krateo-store-backup.env" (dict "root" $ "s" $s) | nindent 16 }}
                 {{- include "krateo-store-backup.keysEnv" (dict "s" $s) | nindent 16 }}
@@ -66,7 +66,7 @@ spec:
             - name: backup
               image: "{{ $.Values.image.clickhouse.repository }}:{{ $.Values.image.clickhouse.tag }}"
               imagePullPolicy: {{ $.Values.image.pullPolicy }}
-              command: [bash, /scripts/backup.sh]
+              command: [bash, /scripts/supervise.sh, backup]
               env:
                 {{- include "krateo-store-backup.env" (dict "root" $ "s" $s) | nindent 16 }}
                 {{- include "krateo-store-backup.keysEnv" (dict "s" $s) | nindent 16 }}
@@ -104,7 +104,7 @@ spec:
             - name: finalize
               image: "{{ $.Values.image.s3cli.repository }}:{{ $.Values.image.s3cli.tag }}"
               imagePullPolicy: {{ $.Values.image.pullPolicy }}
-              command: [bash, /scripts/finalize.sh]
+              command: [bash, /scripts/supervise.sh, finalize]
               env:
                 {{- include "krateo-store-backup.env" (dict "root" $ "s" $s) | nindent 16 }}
                 {{- include "krateo-store-backup.keysEnv" (dict "s" $s) | nindent 16 }}

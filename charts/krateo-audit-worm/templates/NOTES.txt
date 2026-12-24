@@ -1,6 +1,6 @@
 krateo-audit-worm {{ .Chart.Version }} installed as {{ include "krateo-audit-worm.fullname" . }}.
 
-Tamper-evidence for the audit trail is now active:
+Sealing of the audit records is now active:
   - WORM table : {{ .Values.clickhouse.database }}.{{ .Values.wormTable }}  (append-only, ingestion-stamped copy of {{ .Values.sourceTable }})
   - seal chain : {{ .Values.clickhouse.database }}.{{ .Values.sealTable }}
   - seal   every {{ .Values.seal.schedule }} (watermark lag {{ .Values.seal.lagSeconds }}s)

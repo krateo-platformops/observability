@@ -88,6 +88,12 @@ conditional and no nested `required` (a custom resource built from it is sparse)
 {{- if or (lt $bt 60) (gt $bt (sub $deadline 900)) -}}
 {{- fail (printf "krateo-store-backup: set %q: backupTimeoutSeconds %d must be at least 60 and at least 900 s below activeDeadlineSeconds (%d): past the deadline the pod is killed with no failed line" $name $bt $deadline) -}}
 {{- end -}}
+{{- /* The longest one call of the CLI: the retry time and the pause, then one more call begun just before it ended: maxAttempts attempts of read + connect timeout each plus 10 s for the CLI's own waits between its attempts (measured at most 2.08 s for three attempts against 503 SlowDown, 0.22 s against 503 ServiceUnavailable, ten runs each). The 900 s between backupTimeoutSeconds and the deadline must cover it. */ -}}
+{{- $r := $root.Values.s3.retry -}}
+{{- $longest := add ($r.seconds | int64) ($r.pauseSeconds | int64) (mul ($r.maxAttempts | int64) (add ($r.readTimeoutSeconds | int64) ($r.connectTimeoutSeconds | int64))) 10 -}}
+{{- if ge $longest 900 -}}
+{{- fail (printf "krateo-store-backup: s3.retry allows one store call to take %d s (seconds + pauseSeconds + maxAttempts x (readTimeoutSeconds + connectTimeoutSeconds)); it must stay below 900 s, the room kept before activeDeadlineSeconds" $longest) -}}
+{{- end -}}
 {{- $maxAge := include "krateo-store-backup.seconds" ($set.maxAge | default $root.Values.alerting.maxAge) | int -}}
 {{- $logKeep := include "krateo-store-backup.seconds" $root.Values.alerting.logRetention | int -}}
 {{- if and $root.Values.alerting.enabled (not ($set.suspend | default false)) (ge $maxAge $logKeep) -}}
@@ -186,6 +192,16 @@ conditional and no nested `required` (a custom resource built from it is sparse)
   value: {{ .s.region | quote }}
 - name: S3_PATH_STYLE
   value: {{ .s.pathStyle | quote }}
+- name: AWS_MAX_ATTEMPTS
+  value: {{ .root.Values.s3.retry.maxAttempts | int64 | quote }}
+- name: STORE_RETRY_SECONDS
+  value: {{ .root.Values.s3.retry.seconds | int64 | quote }}
+- name: STORE_RETRY_PAUSE
+  value: {{ .root.Values.s3.retry.pauseSeconds | int64 | quote }}
+- name: S3_READ_TIMEOUT
+  value: {{ .root.Values.s3.retry.readTimeoutSeconds | int64 | quote }}
+- name: S3_CONNECT_TIMEOUT
+  value: {{ .root.Values.s3.retry.connectTimeoutSeconds | int64 | quote }}
 - name: BACKUP_TIMEOUT_SECONDS
   value: {{ .s.backupTimeoutSeconds | quote }}
 - name: COUNT_MAX_SECONDS

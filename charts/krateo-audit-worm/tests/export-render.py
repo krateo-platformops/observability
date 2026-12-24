@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Render-level properties of the export that helm-unittest cannot say. Needs helm and PyYAML.
 
-  * nothing of the export renders unless export.enabled; the default render is the seal, the two verifiers (fast and full), scripts and four Alerts, as before
+  * nothing of the export renders unless export.enabled; the default render is the seal, the two verifiers (fast and full), scripts, the two ServiceAccounts (always rendered and always named) and eight Alerts
   * the database container and the store container hold apart: the first has no store variable, the second no database one
   * no Secret value is inline anywhere in the render, and no command or argument carries one
   * the pre-image the export streams is the one the chart's row_hash hashes
@@ -36,7 +36,7 @@ ENABLED = ["-f", str(CHART / "ci" / "enabled-values.yaml")]
 docs, _ = render()
 names = sorted(f"{d['kind']}/{d['metadata']['name']}" for d in docs)
 check(names == ["Alert/krateo-audit-worm-chain-not-ok", "Alert/krateo-audit-worm-chain-shorter", "Alert/krateo-audit-worm-chain-unreadable", "Alert/krateo-audit-worm-sealer-error", "Alert/krateo-audit-worm-store-unreachable", "Alert/krateo-audit-worm-verifier-full-pass-stale", "Alert/krateo-audit-worm-verifier-out-of-time", "Alert/krateo-audit-worm-verifier-silent",
-                "ConfigMap/krateo-audit-worm-scripts", "CronJob/krateo-audit-worm-seal", "CronJob/krateo-audit-worm-verify", "CronJob/krateo-audit-worm-verify-full"], f"the default render is the seal, verify, scripts and eight Alerts: {names}")
+                "ConfigMap/krateo-audit-worm-scripts", "CronJob/krateo-audit-worm-seal", "CronJob/krateo-audit-worm-verify", "CronJob/krateo-audit-worm-verify-full", "ServiceAccount/krateo-audit-worm-seal", "ServiceAccount/krateo-audit-worm-verify"], f"the default render is the seal, verify, scripts, their two ServiceAccounts and eight Alerts: {names}")
 check(not any("export" in n for n in names), "nothing named export in the default render")
 
 docs, _ = render(*ENABLED)
@@ -55,8 +55,21 @@ for c in (produce, ship):
           f"{c['name']}: a fixed command with no arguments that could carry a key: {c['command']}")
     check(c["securityContext"]["readOnlyRootFilesystem"] and c["securityContext"]["runAsNonRoot"] and c["securityContext"]["capabilities"]["drop"] == ["ALL"],
           f"{c['name']}: read-only root, non-root, no capabilities")
-check(pod.get("serviceAccountName") in (None, "default") and not any(d["kind"] in ("Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding") for d in docs),
-      "no service account and no RBAC")
+check(pod.get("serviceAccountName", "").endswith("-export") and pod.get("automountServiceAccountToken") is False
+      and not any(d["kind"] in ("Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding") for d in docs),
+      "its own ServiceAccount, always named, no token mounted, and no RBAC")
+
+
+def always_named(ds, what):
+    """Every CronJob names a ServiceAccount that the same render has."""
+    sas = {d["metadata"]["name"] for d in ds if d["kind"] == "ServiceAccount"}
+    for d in ds:
+        if d["kind"] == "CronJob":
+            n = d["spec"]["jobTemplate"]["spec"]["template"]["spec"].get("serviceAccountName")
+            check(n in sas, f"{what}: the CronJob {d['metadata']['name']} names a ServiceAccount that is rendered ({n})")
+
+
+always_named(docs, "export on, signing off")
 rendered = yaml.safe_dump_all(docs)
 check(not re.search(r"-----BEGIN|AKIA[0-9A-Z]{12}", rendered), "no key material in the render")
 
@@ -174,10 +187,12 @@ pod0 = next(d for d in dsign if d["kind"] == "CronJob" and d["metadata"]["name"]
 check([c["name"] for c in pod0["containers"]] == ["produce", "ship"], f"signing off: the export pod is the two containers it was: {[c['name'] for c in pod0['containers']]}")
 check(not any(d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-export-keys") for d in dsign) and not any(d["kind"] == "Alert" and d["metadata"]["name"].endswith("export-unsigned") for d in dsign),
       "signing off: no pinned-keys ConfigMap and no unsigned-day Alert")
-check("serviceAccountName" not in pod0, "signing off: the pod has no ServiceAccount of its own")
+check(pod0.get("serviceAccountName", "").endswith("-export") and not any(v["name"] == "token" for v in pod0.get("volumes", [])), "signing off: the pod still names its ServiceAccount, and has no token volume")
+always_named(dsign, "signing off (enabled export)")
 env0 = {c["name"]: {e["name"]: e.get("value", "") for e in c.get("env", [])} for c in pod0["containers"]}
 check(env0["produce"].get("SIGN_ENABLED") == "0", "signing off: SIGN_ENABLED=0 in the producer")
 dsg, esg = render(*SIGNED)
+always_named(dsg, "signing on")
 check(dsg is not None, f"the signed render works {esg[:300]}")
 if dsg is not None:
     pod = next(d for d in dsg if d["kind"] == "CronJob" and d["metadata"]["name"].endswith("-export"))["spec"]["jobTemplate"]["spec"]["template"]["spec"]

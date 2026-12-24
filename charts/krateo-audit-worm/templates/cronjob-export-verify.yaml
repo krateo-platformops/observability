@@ -39,6 +39,8 @@ spec:
             {{- include "krateo-audit-worm.labels" . | nindent 12 }}
         spec:
           restartPolicy: Never
+          # The kubelet sends TERM when the Job's time limit is reached and kills after this many seconds: the scripts write their last line in that time.
+          terminationGracePeriodSeconds: 60
           {{- with .Values.podSecurityContext }}
           securityContext:
             {{- toYaml . | nindent 12 }}
@@ -103,6 +105,12 @@ spec:
                   value: {{ $e.s3.region | quote }}
                 - name: S3_PATH_STYLE
                   value: {{ $e.s3.pathStyle | quote }}
+                - name: AWS_MAX_ATTEMPTS
+                  value: {{ $e.s3.retry.attempts | int64 | quote }}
+                - name: STORE_RETRY_SECONDS
+                  value: {{ $e.s3.retry.seconds | int64 | quote }}
+                - name: STORE_RETRY_PAUSE
+                  value: {{ $e.s3.retry.pauseSeconds | int64 | quote }}
                 - name: S3_CONDITIONAL
                   value: "false"
                 - name: LOCK_ENABLED

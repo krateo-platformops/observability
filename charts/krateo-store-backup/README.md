@@ -190,7 +190,7 @@ One JSON line on stdout per run, which the node collector ships to `otel_logs`:
 ```
 
 `result` is `success` or `failed`. `reason` is empty on success and on failure one of `store_unreachable`,
-`store_credentials`, `clickhouse_unreachable`, `backup_failed`, `backup_timeout`, `query_limit`, `metadata_failed`, `secret_in_definition`, `table_missing`. `rows` and `bytes` are 0 on a failure. `store_retries` is how many times a store call was repeated (see below); it is 0 on a healthy run.
+`store_credentials`, `clickhouse_unreachable`, `backup_failed`, `backup_timeout`, `query_limit`, `metadata_failed`, `secret_in_definition`, `table_missing`, `deadline`. `rows` and `bytes` are 0 on a failure. `store_retries` counts the repeats of store calls in the run (see "Store retries"). Reason `deadline`: the Job's time limit (`activeDeadlineSeconds`) stopped the run; the stage that was running writes this line itself when the pod gets TERM (the log says which stage). A backup that ClickHouse was still writing is not cancelled by that; the next run starts from the store's own state.
 
 ## A table or database that is not there
 
@@ -211,12 +211,15 @@ A set that is to survive an older audit-worm lists only the tables that exist th
 
 ## Store retries
 
-The plan stage's reads of the store and the write of `metadata.json` are tried up to three times, with pauses of 2 s and then 6 s: one
-hiccup of the store must not throw away a backup that took hours. A refusal (`AccessDenied`, an invalid key, a bad signature) and a key that is not
-there are final answers and are never repeated. Every failed attempt is logged with its error (`store: attempt 1 of 3 failed (exit 255): ...`),
-and the run line's `store_retries` counts them, so a store that needs its retries is visible in the log and can be alerted on. When
-every attempt fails the reason is the same as without a retry (`store_unreachable`, or `metadata_failed` for the put). The ClickHouse
-calls and the prune are not retried. `tests/backup-retry-docker.py` fails the calls of a shimmed client; in every other suite a run that needed a retry fails the suite.
+Requests the store refuses for a short time are repeated for at least `s3.retry.seconds` (default 60). Every call the chart makes with the AWS CLI (the plan stage's reads, the write of `metadata.json`, the prune) that fails with an error that may pass (HTTP 500, 502, 503 or 504, SlowDown, ServiceUnavailable, InternalError, a timeout, a refused or reset connection) is tried again every `s3.retry.pauseSeconds` (default 3) until that time has passed since the call began; then it fails with the store's own error. Inside each attempt the CLI makes `s3.retry.maxAttempts` of its own (default 3, the CLI's standard mode; its legacy mode was measured not to repeat a 503 at all, so the mode is not a value), each with a read timeout of `s3.retry.readTimeoutSeconds` (30) and a connect timeout of `s3.retry.connectTimeoutSeconds` (10). The longest one call can take is `seconds` + `pauseSeconds` + `maxAttempts` x (`readTimeoutSeconds` + `connectTimeoutSeconds`) + 10 s, 193 s with the defaults, 10 s of it an allowance for the CLI's own waits between its attempts (measured at most 2.08 s for three attempts against a store answering 503 SlowDown, 0.22 s against 503 ServiceUnavailable, ten runs each); the render refuses values that allow 900 s or more, the room kept before `activeDeadlineSeconds`.
+
+A refusal (`AccessDenied`, an invalid key, a bad signature), a key that is not there and any other 4xx are final answers and are never repeated. When a call fails the reason is `store_unreachable` (a read) or `metadata_failed` (the put), or `store_credentials` for a refusal, and the failure is logged once with the CLI's error (`store: the call failed (exit 255): ...`). Every repeat is logged (`store: attempt N failed ...`) and counted: the run line's `store_retries` is the number of repeats in the run, a true count.
+
+Before 0.1.7 the chart wrapped these calls in three attempts of its own, with pauses of 2 s and 6 s; they are now the time loop above.
+
+What bounds a backup's data upload is not a value of the CLI's: it is `backupTimeoutSeconds` (the chart cancels the backup and logs `backup_timeout`) and, last, `activeDeadlineSeconds`, which ends the Job with a last line (`deadline`).
+
+The data upload of a backup (`BACKUP ... TO S3`) is not the CLI. It is ClickHouse's own S3 client, which reads none of these values and has its own retry settings. `tests/store-refusal-docker.py` lists the server's settings whose names contain `retry` and shows what a real small backup does when the store refuses for 12 s; read its output before relying on either. `tests/backup-retry-docker.py` fails the calls of a shimmed client.
 
 ## Time limit
 
@@ -252,8 +255,8 @@ growing and is the newest complete chain, which pruning never deletes whatever i
 the bound above holds only while full backups succeed (the `failed` and `maxAge` alerts are what tell you when they do not). The
 leftovers of a failed full (no `metadata.json`) are removed after two days and do not count.
 A long `retentionDays`, or a bucket lock for as long as the data's own retention, therefore does not
-shorten anything, it lengthens how long data that should be gone can still be read. Long-term evidence belongs in a separate
-write-once export of the rows themselves, not in backups. Choose `retentionDays` for the longest time back you would restore to
+shorten anything, it lengthens how long data that should be gone can still be read. Rows that must be kept longer than their retention belong in
+the audit-worm export, not in backups. Choose `retentionDays` for the longest time back you would restore to
 (plus `fullEvery`, because a chain is only pruned whole), and lock a bucket, if at all, for that time.
 
 ## One destination per set

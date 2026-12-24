@@ -129,7 +129,12 @@ print("== checkpoints off (the default) ==")
 docs3 = render(on=False)
 seal3 = pod_of(docs3, "seal")
 check(not seal3.get("initContainers") and [c["name"] for c in seal3["containers"]] == ["seal"], "off: the seal pod is the single seal container")
-check(not [d for d in docs3 if d["kind"] == "ServiceAccount"] and "serviceAccountName" not in seal3, "off: no ServiceAccount")
+sas3 = [d for d in docs3 if d["kind"] == "ServiceAccount"]
+check(sorted(d["metadata"]["name"] for d in sas3) == ["krateo-audit-worm-seal", "krateo-audit-worm-verify"] and all(d["automountServiceAccountToken"] is False for d in sas3)
+      and seal3.get("serviceAccountName") == "krateo-audit-worm-seal" and not any(v["name"] == "token" for v in seal3.get("volumes", [])),
+      "off: both ServiceAccounts are still rendered and the seal pod still names its own, with no token volume (switching the signature off must not remove what a live CronJob points to)")
+for who in ("seal", "verify"):
+    check(pod_of(docs3, who).get("serviceAccountName") == f"krateo-audit-worm-{who}", f"off: the {who} CronJob names krateo-audit-worm-{who}")
 check(not any(i for d in docs3 for i in [d] if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("checkpoint-keys")), "off: no checkpoint-keys ConfigMap")
 
 def render_fails(*args, on=True):

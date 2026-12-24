@@ -13,6 +13,7 @@
 #   D. seals deleted while the sealer is stopped: verify reports ok while the rows are
 #      younger than verify.staleAfterSeconds (no false positive), then unsealed and fails
 #      once they are older (0.1.2 reported ok here forever)
+#   F. the signature switched off and on again with real helm upgrades (a real seal Job each time)
 #   E. signed checkpoints (A to D run with checkpoint.enabled=false, so they test the chain alone):
 #      an OpenBao dev server on the cluster, its Kubernetes auth method set up with the minimal role and policy of the README, and the
 #      chart's REAL seal and verify pods logging in with their own projected service-account token. The seal pod signs and the verifier
@@ -256,6 +257,27 @@ expect "$(run verify e-v4)" "Complete ok" "verify: ok with no copy in the databa
 CH "TRUNCATE TABLE krateo_audit_checkpoint"; CH "INSERT INTO krateo_audit_checkpoint SELECT * FROM cp_keep"; CH "DROP TABLE cp_keep"
 sleep 3; insert 1; sleep 8
 expect "$(run seal e-s9 | cut -d' ' -f1)" "Complete" "the copies restored: signing resumes"
+
+step "F. The signature switched off and on again with real helm upgrades: every CronJob names a ServiceAccount that exists"
+# Every CronJob names a ServiceAccount that the same render has, with the signature on or off.
+upg() { # upg on|off
+  local extra=()
+  if [ "$1" = on ]; then
+    extra=(--set checkpoint.enabled=true --set checkpoint.graceSeconds=60 --set "checkpoint.signer.transit.address=http://openbao.$NS.svc:8200" --set "checkpoint.signer.transit.keyName=$KEYN"
+      --set checkpoint.signer.transit.auth.sealRole=audit-seal --set checkpoint.signer.transit.auth.verifyRole=audit-verify --set "checkpoint.signer.transit.auth.audience=$AUD"
+      --set "checkpoint.publicKeys[0].keyId=$KEYN.v1" --set-file checkpoint.publicKeys[0].pem="$W/key1.pem")
+  fi
+  helm upgrade --install $REL "$CHART" -n $NS --wait --set clickhouse.host=clickhouse.$NS.svc --set seal.lagSeconds=5 --set verify.staleAfterSeconds=$STALE \
+    --set clickhouse.credentialsSecret.name=otel-clickhouse-credentials --set alerts.enabled=false --set seal.schedule="$NEVER" --set verify.schedule="$NEVER" "${extra[@]}" >/dev/null 2>"$W/h.err" \
+    && pass "helm upgrade, signature $1" || { fail "helm upgrade, signature $1"; cat "$W/h.err"; }
+}
+n=0
+for state in off on off on; do
+  upg $state; n=$((n+1)); insert 1; sleep 8
+  expect "$(run seal "e-t$n" | cut -d' ' -f1)" "Complete" "signature $state (step $n): a real seal Job runs to the end"
+  expect "$(k get cronjob $REL-seal -o jsonpath='{.spec.jobTemplate.spec.template.spec.serviceAccountName}')" "$REL-seal" "signature $state (step $n): the seal CronJob names its ServiceAccount"
+  expect "$(k get sa $REL-seal -o name 2>/dev/null | wc -l | tr -d ' ')" "1" "signature $state (step $n): and that ServiceAccount exists"
+done
 
 echo
 [ "$FAILS" -gt 0 ] && { echo "$FAILS check(s) failed"; exit 1; }

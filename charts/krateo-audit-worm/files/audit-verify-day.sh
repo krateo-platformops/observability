@@ -14,7 +14,7 @@
 #             from the oldest directory given ("chain verified from <day>"). Without it, a missing earlier day is only noted.
 #             Lock records (lock-*.json) are checked against it too. --now is for tests: the clock to use.
 # WHICH VERSION COUNTS. A store with versions can hold several copies of manifest.json and of each file, and neither the newest nor the oldest
-# is the evidence (the hash chain has no key: anyone with write access can recompute a consistent one). The evidence is the version of
+# is the one that counts (the hash chain has no key: anyone with write access can recompute a consistent one). The version that counts is the version of
 # manifest.json whose sha256 equals the one the database RECORDED for the day, and of each file the version the manifest names by sha256;
 # every other version is an incident (`version_differs`). Get the recorded hashes from the database, not from the bucket:
 #   SELECT day, argMax(manifest_sha256, recorded_at) FROM krateo_audit_export GROUP BY day ORDER BY day FORMAT TSV
@@ -28,7 +28,7 @@
 # THE SIGNATURE. An export written with export.signing has, beside each day, manifest.<sha256 of the manifest>.<16 hex>.sig: a signature, made by a key in a
 # key service that is not the database, over a short message that names the day, the manifest's sha256, the chain's origin (the seal_hash of seal 1) and an
 # optional installation label. With --manifest-pubkey (the PEM public key of that key, from YOUR pinned copy; repeat it for every version) this script checks
-# it offline with openssl, and then the manifest it names is the evidence: no database, no recorded hash. A day whose manifest has no signature that verifies
+# it offline with openssl, and then the manifest it names is the record of this check: no database, no recorded hash. A day whose manifest has no signature that verifies
 # is `signature`, so a consistent false day written by someone who can write to the bucket fails. The script compares the chain origin across the days given
 # (and with --chain-origin HASH, the origin you know: the seal_hash of seal 1) and the installation label (--installation ID). What the signature proves: the
 # export job, with access to the key service, made this manifest at the latest on the time in the message, which is not before the day's end. Whoever controls that
@@ -156,8 +156,8 @@ sig_valid_for() {
   done
   [ "$found" = 1 ]
 }
-# evidence_ok DIR MANIFEST_FILE HASH: the version of the manifest that counts: the recorded one, and/or the one a pinned key signed
-evidence_ok() {
+# counts_ok DIR MANIFEST_FILE HASH: the version of the manifest that counts: the recorded one, and/or the one a pinned key signed
+counts_ok() {
   if [ -n "$EXPECT_SHA$RECORDED" ]; then recorded_ok "$3" || return 1; fi
   if [ "${#MPUBKEYS[@]}" -gt 0 ]; then sig_valid_for "$1" "$2" "$3" || return 1; fi
   return 0
@@ -176,15 +176,15 @@ verify_day() {
   for cand in "$d"/manifest.json "$d"/manifest.json.v-*; do
     [ -f "$cand" ] || continue
     h=$(sha_file "$cand")
-    if evidence_ok "$d" "$cand" "$h"; then chosen=$cand; break; fi
+    if counts_ok "$d" "$cand" "$h"; then chosen=$cand; break; fi
   done
   if [ -z "$chosen" ]; then
-    if [ "${#MPUBKEYS[@]}" -gt 0 ]; then bad signature "$d" "no version of manifest.json is signed by a pinned manifest key and, where a hash was given, recorded: this is not the evidence ($SIG_WHY)"
-    else bad manifest "$d" "no version of manifest.json has a sha256 the database recorded: this is not the evidence"; fi
+    if [ "${#MPUBKEYS[@]}" -gt 0 ]; then bad signature "$d" "no version of manifest.json is signed by a pinned manifest key and, where a hash was given, recorded: this is not the record of this check ($SIG_WHY)"
+    else bad manifest "$d" "no version of manifest.json has a sha256 the database recorded: this is not the record of this check"; fi
     return
   fi
   ln -s "$(cd "$(dirname "$chosen")" && pwd)/$(basename "$chosen")" "$view/manifest.json"
-  echo "info $d: the evidence is ${chosen##*/} ($h)$([ "$ORIGIN_DB" = 1 ] && echo ', the version of the manifest the database recorded')$([ "$ORIGIN_SIG" = 1 ] && echo ', signed by a pinned key'); any other version is an incident"
+  echo "info $d: the record of this check is ${chosen##*/} ($h)$([ "$ORIGIN_DB" = 1 ] && echo ', the version of the manifest the database recorded')$([ "$ORIGIN_SIG" = 1 ] && echo ', signed by a pinned key'); any other version is an incident"
   local day_in_manifest
   day_in_manifest=$(jq -r '.day // empty' "$chosen" 2>/dev/null || true)
   if [ -n "$RECORDED" ] && ! grep -Fxq "$day_in_manifest $h" "$RECORDED"; then
