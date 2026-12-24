@@ -197,7 +197,8 @@ fi
 
 # ================================================================ read
 [ -f "$STATE" ] || { echo "not measured: no state file $STATE: run write first"; exit 2; }
-st() { awk -F'\t' -v k="$1" '$1==k{print $2}' "$STATE"; }
+# the whole rest of the line: a remembered row holds tabs itself
+st() { awk -v k="$1" 'index($0, k "\t")==1{print substr($0, length(k)+2)}' "$STATE"; }
 MARK=$(st MARK); mark_check "$MARK" || { echo "not measured: the state file has no usable marker"; exit 2; }
 echo "state: written $(st WROTE_AT), marker $MARK"
 
