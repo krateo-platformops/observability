@@ -337,6 +337,11 @@ defaultAlerts:
 
   # The certificate probe (charts/krateo-certificate-probe) is off by default. sre-certificate-probe-not-running fires on "no run for 13 hours" only where the probe has
   # written a run line in the last 6 days; set this true where the probe is installed, and it fires from the first missing run on, also where it has never run.
+  # How long a planned maintenance window may stay open before sre-maintenance-window-open-too-long fires (0.1.121). A window with no end, or an end still ahead, that started
+  # more than this many hours ago. A window that is long on purpose is a reason to raise the value, not to switch the alert off. At least 1.
+  maintenanceWindows:
+    openMaxHours: 24
+
   certificateProbe:
     expected: false
     # How old the probe's latest line of an address, or its latest run line, may be before the certificate alerts stop trusting it and sre-certificate-probe-not-running
@@ -405,6 +410,13 @@ defaultAlerts:
   # user-facing outage or data/billing loss in progress; High a degradation, or a risk that becomes an outage
   # without action; Medium needs attention within a day; Low is informational or hygiene. Every default below
   # carries one, with its reason on the line above; an entry without one renders no spec.severity.
+
+  # maintenancePolicy (optional, an extraAlerts item may set it too): Suppress | Ignore, copied to the Alert's spec.maintenancePolicy
+  # (alert-provider-crds 0.2.97 or later; an older CRD drops it). What a declared MaintenanceWindow does to the alert: unset (or Suppress) holds
+  # its incident back while a window reaches it; Ignore does not consult windows, for an alert that planned downtime cannot cause and that must be
+  # heard (tampering, refused access, rights, secrets, cost, certificates, a refused Alert, a full volume). The 29 alerts below that set Ignore, and
+  # the reason for every other one, are in hack/maintenance-policy.yaml; hack/check-maintenance-policy.py (lint) turns red for a default alert
+  # without a line there, or one whose value here differs from it. docs/maintenance-windows.md, "Alerts and windows".
 
   # disabled: names of default alerts (entries of `alerts`) to leave out. The render FAILS when a
   # name matches no default alert, so a typo cannot pass for a suppressed alert. It applies to the
@@ -606,6 +618,7 @@ defaultAlerts:
     - name: sre-volume-filling
       # a volume is filling and is not yet full; growing it now is a planned change instead of an outage.
       severity: High
+      maintenancePolicy: Ignore
       tier: core
       displayName: A volume is 80 percent full or more
       metricRef: volume-used-percent
@@ -622,6 +635,7 @@ defaultAlerts:
     - name: sre-volume-almost-full
       # a volume is about to fill; writes fail soon after.
       severity: Critical
+      maintenancePolicy: Ignore
       tier: core
       displayName: A volume is 90 percent full or more
       metricRef: volume-used-percent
@@ -1055,6 +1069,7 @@ defaultAlerts:
     - name: sre-certificate-expiry-warning
       # an expiring or untrusted certificate becomes an outage only when it lapses; fix within a day.
       severity: Medium
+      maintenancePolicy: Ignore
       tier: core
       signal: containerLogs
       displayName: Certificate expiry or TLS verification failure
@@ -1072,6 +1087,7 @@ defaultAlerts:
     - name: sre-postgres-backup-bad
       # a database without a recent good backup cannot be restored to today; fix within the day. One bad line per database per hour.
       severity: High
+      maintenancePolicy: Ignore
       tier: core
       signal: containerLogs
       gate: gates.postgresBackupCheck
@@ -1117,6 +1133,7 @@ defaultAlerts:
     - name: sre-certificate-expires-soon
       # Reads the lines of the certificate probe (charts/krateo-observability: krateo-certificate-probe, off by default, one run every 6 hours). Nothing fires where the probe is not installed. The state is the LATEST line of each address in the last defaultAlerts.certificateProbe.maxAgeHours hours (13 by default), so an address that is fixed returns to OK at the next run, at most one probe interval later.
       severity: Medium
+      maintenancePolicy: Ignore
       tier: core
       signal: containerLogs
       displayName: A public certificate expires in 14 days or less
@@ -1129,6 +1146,7 @@ defaultAlerts:
     - name: sre-certificate-expires-very-soon
       # Reads the lines of the certificate probe (charts/krateo-observability: krateo-certificate-probe, off by default, one run every 6 hours). Nothing fires where the probe is not installed. The state is the LATEST line of each address in the last defaultAlerts.certificateProbe.maxAgeHours hours (13 by default), so an address that is fixed returns to OK at the next run, at most one probe interval later. Beside sre-certificate-expires-soon, the same state at a nearer date.
       severity: High
+      maintenancePolicy: Ignore
       tier: core
       signal: containerLogs
       displayName: A public certificate expires in 3 days or less
@@ -1141,6 +1159,7 @@ defaultAlerts:
     - name: sre-certificate-wrong-name-or-chain
       # Reads the lines of the certificate probe (charts/krateo-observability: krateo-certificate-probe, off by default, one run every 6 hours). Nothing fires where the probe is not installed. The state is the LATEST line of each address in the last defaultAlerts.certificateProbe.maxAgeHours hours (13 by default), so an address that is fixed returns to OK at the next run, at most one probe interval later.
       severity: High
+      maintenancePolicy: Ignore
       tier: core
       signal: containerLogs
       displayName: A public address serves a certificate for another name or from an untrusted chain
@@ -1153,6 +1172,7 @@ defaultAlerts:
     - name: sre-certificate-not-served
       # Reads the lines of the certificate probe (charts/krateo-observability: krateo-certificate-probe, off by default, one run every 6 hours). Nothing fires where the probe is not installed. The state is the LATEST line of each address in the last defaultAlerts.certificateProbe.maxAgeHours hours (13 by default), so an address that is fixed returns to OK at the next run, at most one probe interval later. Two runs in a row, because a brand-new customer's address has no certificate for the first minutes, and a run can hit it. This is also where a listener whose certificate never appears is seen (the gateway warning alert leaves listener warnings out).
       severity: High
+      maintenancePolicy: Ignore
       tier: core
       signal: containerLogs
       displayName: A public address has had no certificate in two probe runs in a row
@@ -1178,6 +1198,7 @@ defaultAlerts:
       # a proxy refused a whole configuration: it keeps running the previous one, so a change (a new route, a
       # guard) is not in force; a degradation that becomes an outage on the next restart.
       severity: High
+      maintenancePolicy: Ignore
       tier: core
       signal: containerLogs
       displayName: Gateway refused a configuration (ADS ACK ERROR)
@@ -1190,6 +1211,7 @@ defaultAlerts:
     - name: sre-gateway-config-skipped
       # a policy shows Accepted but the proxy skips part of it, so a protection the policy promises is missing.
       severity: Medium
+      maintenancePolicy: Ignore
       tier: core
       signal: containerLogs
       displayName: Gateway skipped part of a configuration (ADS CONFIG WARNING)
@@ -1205,6 +1227,7 @@ defaultAlerts:
     - name: sre-gateway-config-rejected-metric
       # the same refusal as sre-gateway-config-rejected, from the controller's counter. OFF by default (defaultAlerts.gates.gatewayRejectsMetric).
       severity: High
+      maintenancePolicy: Ignore
       tier: core
       gate: gates.gatewayRejectsMetric
       displayName: Gateway refused a configuration (xDS rejects counter rose)
@@ -1222,6 +1245,7 @@ defaultAlerts:
       # the counter cannot say which object the warning was about, so it also rises for a customer's TLS certificate that does not exist yet
       # (a listener warning, seconds before the certificate is issued), which the log alert leaves out by the key.
       severity: Medium
+      maintenancePolicy: Ignore
       tier: core
       gate: gates.gatewayWarningsMetric
       displayName: Gateway skipped part of a configuration (xDS warnings counter rose)
@@ -1246,6 +1270,7 @@ defaultAlerts:
     # has SELECT on it (clickhouse users, below). It cannot fire while no log row arrives in the window (collection down).
     - name: sre-collector-audit-records-lost
       severity: Critical
+      maintenancePolicy: Ignore
       tier: core
       signal: containerLogs
       displayName: Audit records were lost
@@ -1257,6 +1282,7 @@ defaultAlerts:
       runbook: "The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); this query is: SELECT ResourceAttributes['k8s.pod.name'] AS pod, Attributes['reason'] AS reason, Attributes['exporter'] AS exporter, Attributes['receiver'] AS receiver, StartTimeUnix AS counter_started, maxIf(Value, TimeUnix <= now() - INTERVAL 86400 SECOND) AS before, max(Value) AS now_value, now_value - before AS lost, maxIf(TimeUnix, Value <= before) AS last_reading_at_old_value, minIf(TimeUnix, Value > before) AS first_reading_at_new_value FROM otel_metrics_sum WHERE MetricName = 'krateo_collector_audit_records_lost' AND Attributes['exporter'] NOT IN ('otlp_grpc/export', 'otlp_grpc/export-audit', 'otlp/export') AND TimeUnix > now() - INTERVAL 172800 SECOND GROUP BY pod, reason, exporter, receiver, counter_started HAVING now_value > before ORDER BY lost DESC. The loss happened between last_reading_at_old_value and first_reading_at_new_value (the counter is read every minute, so the span is the width of that gap, or of an outage); `lost` is the number of audit records missing, a lower bound (records dropped just before a collector restarted during a ClickHouse outage are in no counter). Put the count and that span in the audit documents: the records are gone: compare that span with the programs' own counts (their log lines recordsLost / recordsDropped, see sre-audit-export-failing) and with their own logs. The sealed audit table cannot show them: it seals only what arrived, and its check stays ok. Reason: send_failed = ClickHouse was unreachable longer than the retry window (5 minutes); enqueue_failed = the exporter's queue was full; refused = an audit-only receiver refused the sender. Then: read the pod's log around last_reading_at_old_value (kubectl logs --previous if it restarted), check ClickHouse (sre-telemetry-pipeline-stalled, pod Ready, disk). The loss is not recoverable: record it in the incident log."
     - name: sre-collector-losing-data
       severity: High
+      maintenancePolicy: Ignore
       tier: core
       signal: containerLogs
       displayName: A collector is losing data
@@ -1296,6 +1322,7 @@ defaultAlerts:
     - name: sre-jwt-in-telemetry
       # an access token is stored unredacted in the logs, a credential leak in progress that must be rotated now.
       severity: Critical
+      maintenancePolicy: Ignore
       tier: core
       # A firing means a token got past both collectors. Its incident goes to a person: no RCA,
       # so no agent reads the row. Needs alert-provider 0.2.61; older ones ignore the label.
@@ -1314,6 +1341,7 @@ defaultAlerts:
     - name: sre-jwt-in-traces
       # an access token is stored unredacted in the traces, a credential leak in progress that must be rotated now.
       severity: Critical
+      maintenancePolicy: Ignore
       tier: core
       metadataLabels:
         observability.krateo.io/analysis: human
@@ -1335,6 +1363,7 @@ defaultAlerts:
     - name: sre-credential-header-in-traces
       # a credential header got past redaction into the traces, a leak in progress that must be rotated now.
       severity: Critical
+      maintenancePolicy: Ignore
       tier: core
       metadataLabels:
         observability.krateo.io/analysis: human
@@ -1404,6 +1433,7 @@ defaultAlerts:
     - name: sre-alert-refused
       # an Alert object exists but nobody evaluates it: what it watches is unwatched, and looks healthy.
       severity: Medium
+      maintenancePolicy: Ignore
       tier: core
       signal: containerLogs
       displayName: An Alert is refused and not evaluated
@@ -1432,6 +1462,7 @@ defaultAlerts:
     - name: sre-audit-export-failing
       # audit records are being lost: the loss is silent otherwise and has to be named in the audit documents.
       severity: High
+      maintenancePolicy: Ignore
       tier: core
       signal: containerLogs
       displayName: A program's audit records do not reach the OTLP endpoint
@@ -1468,6 +1499,7 @@ defaultAlerts:
     - name: sre-clickhouse-disk-headroom
       # the telemetry database's disk is about to fill, which stops ingestion.
       severity: Critical
+      maintenancePolicy: Ignore
       tier: core
       displayName: ClickHouse disk below 20% free
       metricRef: clickhouse-disk-available
@@ -1477,6 +1509,20 @@ defaultAlerts:
       interval: 15m
       description: "The telemetry database's disk has had less than 3 GiB free for the whole last 15 minutes (the highest reading in the window is below 3 GiB); a window with no reading does not fire it, and a sudden fill is seen up to one window late, and one restart's zero reading does not fire it. Audit partitions must never be dropped to free space."
       runbook: "1. Confirm the disk is the problem. A Ready ClickHouse pod is not evidence of a healthy disk. The definitive symptom is Code: 243 or 'Not enough space' in the ClickHouse log (kubectl logs -n krateo-system -l clickhouse.altinity.com/chi=krateo-clickstack-clickhouse --tail=200). 2. Find and stop the source first, or the disk fills again within the hour: SELECT ServiceName, count() FROM default.otel_logs WHERE Timestamp > now() - INTERVAL 1 HOUR GROUP BY ServiceName ORDER BY 2 DESC LIMIT 10 (works with the shipped otelcollector credentials). Rule out your own diagnostic Jobs, whose output the collectors scrape back into otel_logs. 3. Make room. Expand the volume through the Installer CR, componentValues krateo-observability clickstack.clickhouse.cluster.spec.dataVolumeClaimSpec.resources.requests.storage, never by editing the PVC (the reconciler reverts it). Expansion is one-way; FileSystemResizePending clears when the pod restarts. Or, with an ops principal, drop the oldest partition of otel_logs or otel_traces. 4. NEVER drop a partition of krateo_audit, krateo_audit_seal or krateo_audit_worm: the audit trail is sealed, and removing rows is indistinguishable from tampering. If the audit tables filled the disk, escalate instead. Full runbook: docs/clickhouse-disk-full.md in krateo-platformops/observability."
+    - name: sre-maintenance-window-open-too-long
+      # a planned maintenance window that nobody closed holds back the incidents of every alert that does not set Ignore. Reads krateo_maintenance_windows (the sync's table), so it renders only with maintenanceSync and the schema applier.
+      severity: Medium
+      maintenancePolicy: Ignore
+      tier: core
+      gate: maintenanceSync
+      signal: containerLogs
+      displayName: A maintenance window has been open too long
+      where: '(SELECT count() FROM (SELECT argMax(`start`, synced_at) AS w_start, argMax(isNull(`end`), synced_at) AS w_open, argMax(ifNull(`end`, `start`), synced_at) AS w_end FROM default.krateo_maintenance_windows GROUP BY uid HAVING NOT argMax(deleted, synced_at)) WHERE w_start <= now() - INTERVAL %MAINTENANCE_OPEN_MAX_HOURS% HOUR AND (w_open OR w_end > now())) > 0 AND ResourceAttributes[''telemetry.source''] = '''''
+      threshold: 1
+      thresholdType: above
+      interval: 1h
+      description: "The query in this alert's where only checks that a planned maintenance window is still open, or has an end still ahead, more than defaultAlerts.maintenanceWindows.openMaxHours hours (24 by default) after it started, so the rows shown with it are not the cause; the evidence is the query in the runbook. While a window is open, every alert that does not set maintenancePolicy Ignore has its incidents held back, so a window nobody closed hides a real fault of the platform until it is closed. A window planned for several days fires it too: raise the value for that. The windows are read from the table the sync fills every 5 minutes, so a window closed a moment ago may still read open for that long."
+      runbook: "1. The query shows the windows that started more than 24 hours ago (the limit is the value defaultAlerts.maintenanceWindows.openMaxHours) and are open or end later: SELECT argMax(name, synced_at) AS name, argMax(`start`, synced_at) AS started, argMax(isNull(`end`), synced_at) AS open, argMax(`end`, synced_at) AS ends, argMax(reason, synced_at) AS reason FROM krateo_maintenance_windows GROUP BY uid HAVING NOT argMax(deleted, synced_at) AND argMax(`start`, synced_at) <= now() - INTERVAL 24 HOUR AND (open OR argMax(ifNull(`end`, `start`), synced_at) > now()). 2. Read the window: kubectl get maintenancewindow NAME -o yaml (spec.start, spec.end, spec.reason). 3. If the work is over, set the end to now: kubectl patch maintenancewindow NAME --type merge -p '{\"spec\":{\"end\":\"TIME-NOW-RFC3339\"}}'. Once set the end can only move earlier, never later and never be removed; a window declared by mistake is deleted (kubectl delete maintenancewindow NAME). 4. A window that is long on purpose is a reason to raise the value, not to switch this alert off: it is the one that tells you the window is still holding things back. 5. Until it is closed, every alert that does not set maintenancePolicy Ignore is held back (docs/maintenance-windows.md, Alerts and windows)."
     # THE SESSION RELAY ALERTS (0.1.105): four metric alerts over what the session relay pushes about its billing records and
     # its credit state. Each reads one metric of the relay, picked by the resource attribute service.name
     # (defaultAlerts.sessionRelay.serviceName, token %SESSION_RELAY_SERVICE%). The relay exports every 60 s,
@@ -1492,6 +1538,7 @@ defaultAlerts:
     - name: sre-session-relay-metering-dropped
       # billing records are being lost.
       severity: Critical
+      maintenancePolicy: Ignore
       tier: core
       displayName: Session relay lost billing records
       metricRef: relay-metering-dropped
@@ -1506,6 +1553,7 @@ defaultAlerts:
     - name: sre-session-relay-creditstate-missing
       # without credit state a suspension cannot be enforced, so billing control is lost.
       severity: Critical
+      maintenancePolicy: Ignore
       tier: core
       displayName: Session relay lost its credit state
       metricRef: relay-creditstate-missing
@@ -1520,6 +1568,7 @@ defaultAlerts:
     - name: sre-session-relay-creditstate-corrupt
       # an owner whose credit entry is corrupt cannot be suspended or credited correctly, so billing control is lost.
       severity: Critical
+      maintenancePolicy: Ignore
       tier: core
       displayName: Session relay credit state has corrupt entries
       metricRef: relay-creditstate-corrupt-entries
@@ -1540,6 +1589,7 @@ defaultAlerts:
     - name: sre-session-relay-creditstate-unhealthy
       # a relay pod is refusing new sessions, a user-facing outage in progress.
       severity: Critical
+      maintenancePolicy: Ignore
       tier: core
       displayName: Session relay refuses new sessions (credit state unhealthy)
       metricRef: relay-creditstate-unhealthy
@@ -1584,6 +1634,7 @@ defaultAlerts:
     - name: sre-session-relay-permissions-unhealthy
       # the relay cannot tell which tenants may use an outside provider: nobody is permitted, running sessions end and new ones are refused.
       severity: Critical
+      maintenancePolicy: Ignore
       tier: core
       signal: containerLogs
       gate: sessionRelay
@@ -1600,6 +1651,7 @@ defaultAlerts:
     - name: sre-session-relay-permissions-corrupt
       # an entry meant to withdraw a permission does not do so without its tenant uid.
       severity: High
+      maintenancePolicy: Ignore
       tier: core
       gate: sessionRelay
       displayName: Session relay has permission entries without a tenant uid
@@ -1681,6 +1733,7 @@ defaultAlerts:
     - name: sre-rbac-denied-burst
       # a burst of permission-denied responses, mostly users or tools hitting a boundary; informational.
       severity: Low
+      maintenancePolicy: Ignore
       tier: extended
       signal: containerLogs
       displayName: Users are being denied access
@@ -1699,6 +1752,7 @@ defaultAlerts:
     - name: sre-snowplow-credential-refused
       # an upstream (the API server or another service) refuses snowplow on background work; a missing permission or a stale credential to fix within a day.
       severity: Medium
+      maintenancePolicy: Ignore
       tier: extended
       signal: containerLogs
       displayName: An upstream refused Snowplow (401 or 403)

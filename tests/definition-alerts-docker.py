@@ -75,6 +75,14 @@ metadata.name, namespace, generation and status.observedGeneration, conditions.
          not (no other rule counts the background lines); the threshold is above 1 (>=: one line); the runbook query runs and
          prints no error text
 
+   maintenance window left open (0.1.121: sre-maintenance-window-open-too-long, read from krateo_maintenance_windows)
+     (m) an open window started 30 hours ago fires, one started 2 hours ago does not; a window with its end in the
+         past, a deleted one (the latest row of a uid wins) and one whose latest row has an end do not; an end still
+         ahead of a window that started 30 hours ago fires (it is active past the limit); a window planned for the
+         future does not; a window declared late (started 30 hours ago, no end) fires; two windows, one old, fires;
+         no windows, and no container-log row at all, do not; the hours are a value (48: 30 hours does not fire, 50 does);
+         the render is gated on maintenanceSync and the schema applier, and the value has a minimum of 1
+
    composition observe failures (0.1.74: sre-krateo-composition-observe-failure took the
          CannotObserveExternalResource arm out of sre-krateo-composition-reconcile-error, which never matched it:
          the arm sat in a clause that requires telemetry.source = '', and every such row carries 'k8s-events')
@@ -102,6 +110,8 @@ from vendored import require as require_vendored
 
 IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
 DDL = "tests/fixtures/otel_logs.sql"
+SCHEMA = "charts/krateo-observability/files/clickhouse-schema.yaml"
+MAINT = "sre-maintenance-window-open-too-long"
 CHART = "charts/krateo-observability"
 NOT_READY = "sre-krateo-definition-not-ready"
 STUCK = "sre-krateo-definition-stuck-converging"
@@ -237,6 +247,7 @@ def pulls(now, minutes, every=5, skip=()):
 
 class DB:
     def __init__(self, root):
+        self.root = root
         self.ddl = (root / DDL).read_text()
         self.port = free_port()
         self.name = f"definition-alerts-test-{self.port}"
@@ -257,6 +268,10 @@ class DB:
         ch(self.port, "CREATE TABLE otel_metrics_sum (ResourceAttributes Map(LowCardinality(String), String), ServiceName LowCardinality(String), "
                       "Attributes Map(LowCardinality(String), String), StartTimeUnix DateTime64(9), TimeUnix DateTime64(9), MetricName String, Value Float64) "
                       "ENGINE = MergeTree ORDER BY (ServiceName, MetricName, TimeUnix)")
+        # the maintenance alert reads krateo_maintenance_windows: the table's own DDL from the chart's schema file, empty
+        for step in yaml.safe_load((self.root / SCHEMA).read_text()):
+            if step.get("name") == "table-krateo_maintenance_windows":
+                ch(self.port, step["query"])
         return self
 
     def __exit__(self, *a):
@@ -266,6 +281,11 @@ class DB:
         ch(self.port, "TRUNCATE TABLE otel_logs")
         for i in range(0, len(rows), 20000):
             ch(self.port, "INSERT INTO otel_logs FORMAT JSONEachRow", "\n".join(json.dumps(r) for r in rows[i:i + 20000]))
+
+    def windows(self, rows):
+        ch(self.port, "TRUNCATE TABLE krateo_maintenance_windows")
+        if rows:
+            ch(self.port, "INSERT INTO krateo_maintenance_windows FORMAT JSONEachRow", "\n".join(json.dumps(r) for r in rows))
 
     def count(self, where, windowed=True):
         extra = f" AND Timestamp >= now() - {WINDOW}" if windowed else ""
@@ -794,6 +814,69 @@ def main():
         check("msg_sha256" in rbk and not re.search(r"JSONExtractString\(Body, 'error'", rbk) and "'msg_sha256'" not in q
               and "substring(JSONExtractString(Body, 'err'), 1, 20)" in rbk,
               "(j) the runbook selects no error text beyond the first 20 characters of the authn text (the other lines carry only msg_sha256)")
+
+        # (m) a maintenance window left open (0.1.121): sre-maintenance-window-open-too-long reads krateo_maintenance_windows
+        mw = alerts.get(MAINT)
+        check(mw is not None, f"{MAINT} renders with the default values")
+        if mw is not None:
+            check(mw.get("maintenancePolicy") == "Ignore" and mw.get("severity") == "Medium" and mw.get("interval") == "1h"
+                  and mw.get("thresholdType") == "above" and mw.get("threshold") == 1,
+                  f"(m) {MAINT}: Medium, Ignore, 1h, above 1")
+            check("%MAINTENANCE_OPEN_MAX_HOURS%" not in mw["where"] and "INTERVAL 24 HOUR" in mw["where"],
+                  "(m) the where carries the default 24 hours")
+            mrb = mw.get("runbook", "")
+            check(bool(mrb) and "{{" not in mrb and not re.search(r"(^|\s)@[A-Za-z]", mrb)
+                  and len(mw.get("description", "")) + 2 + len(mrb) <= 4096, "(m) the runbook is set and HyperDX-safe")
+            check("maintenancewindow" in mrb.lower() and "openMaxHours" in mrb,
+                  "(m) the runbook says how to set the end and names the value")
+            fmt = "%Y-%m-%d %H:%M:%S.%f"
+
+            def win(uid, start_h, end_h=None, deleted=0, synced_h=0.0, late=0):
+                at = lambda h: (now - dt.timedelta(hours=h)).strftime(fmt)[:-3]
+                return {"name": f"w-{uid}", "uid": uid, "start": at(start_h), "end": None if end_h is None else at(end_h),
+                        "settle_seconds": 600, "reason": "test", "declared_at": at(start_h), "declared_late": late,
+                        "deleted": deleted, "synced_at": at(synced_h)}
+
+            logs = [log_row(now - dt.timedelta(minutes=5), "line", service="x") for _ in range(3)]
+            mwhere = mw["where"]
+
+            def mfires(label, windows, want, where=mwhere, rows=None):
+                db.load(logs if rows is None else rows)
+                db.windows(windows)
+                n = db.count(where)
+                check((n >= mw["threshold"]) == want, f"(m) {label}: {n} rows, {'fires' if n >= mw['threshold'] else 'does not fire'}"
+                      + ("" if (n >= mw["threshold"]) == want else f", want {'fires' if want else 'silent'}"))
+
+            mfires("open since 30 hours", [win("a", 30)], True)
+            mfires("open since 2 hours", [win("a", 2)], False)
+            mfires("started 30 hours ago, ended 6 hours ago", [win("a", 30, end_h=6)], False)
+            mfires("open since 30 hours, then deleted (the latest row of the uid wins)", [win("a", 30, synced_h=30), win("a", 30, deleted=1, synced_h=1)], False)
+            mfires("open since 30 hours, then its end was set 1 hour ago", [win("a", 30, synced_h=30), win("a", 30, end_h=1, synced_h=1)], False)
+            mfires("an older row closed, a later row of the same uid open again", [win("a", 30, end_h=6, synced_h=6), win("a", 30, synced_h=1)], True)
+            mfires("started 30 hours ago, its end still 2 hours ahead", [win("a", 30, end_h=-2)], True)
+            mfires("planned for the future, not started (3 hours ahead, no end)", [win("a", -3)], False)
+            mfires("planned for the future with an end", [win("a", -3, end_h=-5)], False)
+            mfires("declared late: started 30 hours ago, no end", [win("a", 30, late=1)], True)
+            mfires("two windows, a fresh one and an old open one", [win("a", 1), win("b", 40)], True)
+            mfires("two old windows, both closed", [win("a", 40, end_h=30), win("b", 50, end_h=45)], False)
+            mfires("no window", [], False)
+            mfires("an old open window and no container-log row (the telemetry.source of a row is not empty)",
+                   [win("a", 30)], False, rows=[log_row(now - dt.timedelta(minutes=5), "line", service="x", source="k8s-events")])
+            m48 = render(root, "--set", "defaultAlerts.maintenanceWindows.openMaxHours=48")[MAINT]["where"]
+            check("INTERVAL 48 HOUR" in m48 and m48 == mwhere.replace("INTERVAL 24 HOUR", "INTERVAL 48 HOUR"),
+                  "(m) the hours are a value: 48 changes that term of the where and no other")
+            mfires("48 hours: open since 30 hours", [win("a", 30)], False, where=m48)
+            mfires("48 hours: open since 50 hours", [win("a", 50)], True, where=m48)
+            # the render is gated on what the table needs, and the value has a minimum of 1
+            check(MAINT not in render(root, "--set", "maintenanceSync.enabled=false"), "(m) not rendered with maintenanceSync.enabled=false")
+            check(MAINT not in render(root, "--set", "schemaApplier.enabled=false"), "(m) not rendered with schemaApplier.enabled=false")
+            check(MAINT not in render(root, "--set", "clickstack.clickhouse.enabled=false"), "(m) not rendered with clickstack.clickhouse.enabled=false")
+            check(MAINT not in render(root, "--set", "defaultAlerts.containerLogs=false"), "(m) not rendered with defaultAlerts.containerLogs=false (no container-log rows to count)")
+            try:
+                render(root, "--set", "defaultAlerts.maintenanceWindows.openMaxHours=0")
+                check(False, "(m) openMaxHours=0 is refused by the schema")
+            except subprocess.CalledProcessError:
+                check(True, "(m) openMaxHours=0 is refused by the schema")
     print(f"\n{FAILS} failure(s)")
     sys.exit(1 if FAILS else 0)
 

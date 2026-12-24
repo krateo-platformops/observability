@@ -1372,3 +1372,11 @@ Limits, stated and tested:
 - `otel-collector-deployment` ships with `selfTelemetry.enabled: false`: its default image (ghcr.io/krateo-platformops/otel-collector up to 1.0.11, core v0.118.0) compiles in no otlp receiver, and the render fails when it is turned on with that image. **As long as that collector (the events collector) runs on that image its own losses are only on its port 8888: no alert and no table of this chart reads them.**
 - `otel-collector-export` has no ClickHouse and writes only to outside destinations, so its own statistics stay on its port 8888 and are not collected by this.
 - While ClickHouse is away nothing is written, so the alerts are blind then and read the loss after recovery.
+
+## `sre-maintenance-window-open-too-long` (0.1.121)
+
+A planned `MaintenanceWindow` that nobody closes holds back the incidents of every alert that does not set `maintenancePolicy: Ignore`. This alert (Medium, `Ignore`, 1h)
+fires when a window started more than `defaultAlerts.maintenanceWindows.openMaxHours` hours ago (24 by default, at least 1) and has no end, or an end still ahead. Its
+`where` only gates on a subquery of `krateo_maintenance_windows` (the table the maintenance sync fills every 5 minutes, which `hyperdx` can read) and on container-log
+rows being present, so it is rendered only with `defaultAlerts.containerLogs` and the new gate `maintenanceSync` (ClickHouse, the schema applier and `maintenanceSync` on).
+The runbook query lists the windows; how to close one is in [maintenance-windows.md](maintenance-windows.md#a-window-nobody-closed).

@@ -1,0 +1,110 @@
+suite: maintenancePolicy of the default alerts (0.1.121)
+# A declared MaintenanceWindow holds back the incident of an alert unless the alert sets spec.maintenancePolicy: Ignore.
+# hack/check-maintenance-policy.py holds the table of which default alert sets it; this suite holds the template: the value is passed through,
+# unset renders nothing, and an extraAlerts entry may set it.
+templates:
+  - default-alerts.yaml
+release:
+  name: krateo-observability
+  namespace: krateo-system
+tests:
+  - it: a default alert that planned downtime cannot cause sets Ignore
+    template: default-alerts.yaml
+    documentSelector:
+      path: metadata.name
+      value: sre-volume-almost-full
+    asserts:
+      - equal:
+          path: spec.maintenancePolicy
+          value: Ignore
+  - it: a default alert a restart commonly causes sets nothing
+    template: default-alerts.yaml
+    documentSelector:
+      path: metadata.name
+      value: sre-pod-crashloop
+    asserts:
+      - notExists:
+          path: spec.maintenancePolicy
+  - it: an extraAlerts entry may set Suppress or Ignore
+    template: default-alerts.yaml
+    set:
+      defaultAlerts.extraAlerts:
+        - name: custom-ignore
+          displayName: custom
+          where: "SeverityText = 'error'"
+          interval: 5m
+          threshold: 1
+          thresholdType: above
+          maintenancePolicy: Ignore
+        - name: custom-suppress
+          displayName: custom
+          where: "SeverityText = 'error'"
+          interval: 5m
+          threshold: 1
+          thresholdType: above
+          maintenancePolicy: Suppress
+    asserts:
+      - equal:
+          path: spec.maintenancePolicy
+          value: Ignore
+        documentSelector:
+          path: metadata.name
+          value: custom-ignore
+      - equal:
+          path: spec.maintenancePolicy
+          value: Suppress
+        documentSelector:
+          path: metadata.name
+          value: custom-suppress
+  - it: a value other than Suppress and Ignore is refused by the schema
+    template: default-alerts.yaml
+    set:
+      defaultAlerts.extraAlerts:
+        - name: custom-bad
+          displayName: custom
+          where: "SeverityText = 'error'"
+          interval: 5m
+          threshold: 1
+          thresholdType: above
+          maintenancePolicy: Never
+    asserts:
+      - failedTemplate: {}
+  - it: sre-maintenance-window-open-too-long is one of 56 default Alerts, Medium and Ignore, with the default 24 hours in its where
+    template: default-alerts.yaml
+    documentSelector:
+      path: metadata.name
+      value: sre-maintenance-window-open-too-long
+    asserts:
+      - hasDocuments: {count: 56}
+      - equal: {path: spec.maintenancePolicy, value: Ignore}
+      - equal: {path: spec.severity, value: Medium}
+      - equal: {path: spec.interval, value: 1h}
+      - matchRegex: {path: spec.where, pattern: "INTERVAL 24 HOUR"}
+      - notMatchRegex: {path: spec.where, pattern: "%MAINTENANCE_OPEN_MAX_HOURS%"}
+  - it: the hours are a value
+    template: default-alerts.yaml
+    set:
+      defaultAlerts.maintenanceWindows.openMaxHours: 48
+    documentSelector:
+      path: metadata.name
+      value: sre-maintenance-window-open-too-long
+    asserts:
+      - matchRegex: {path: spec.where, pattern: "INTERVAL 48 HOUR"}
+  - it: "it is not rendered where the table it reads is not made (maintenanceSync off, 55 Alerts)"
+    template: default-alerts.yaml
+    set:
+      maintenanceSync.enabled: false
+    asserts:
+      - hasDocuments: {count: 55}
+  - it: "it is not rendered with the schema applier off (55 Alerts)"
+    template: default-alerts.yaml
+    set:
+      schemaApplier.enabled: false
+    asserts:
+      - hasDocuments: {count: 55}
+  - it: openMaxHours below 1 is refused by the schema
+    template: default-alerts.yaml
+    set:
+      defaultAlerts.maintenanceWindows.openMaxHours: 0
+    asserts:
+      - failedTemplate: {}

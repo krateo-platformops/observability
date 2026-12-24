@@ -1,0 +1,76 @@
+# Per default alert: what a MaintenanceWindow does to it (spec.maintenancePolicy). Read by hack/check-maintenance-policy.py.
+#   Ignore   the alert sets maintenancePolicy: Ignore: planned downtime cannot cause it and missing it would hurt.
+#   Suppress the alert sets nothing (a window holds its incident back): a restart is an ordinary cause of it.
+#   decide   to be decided by the owner; the alert sets nothing until then (the same as Suppress).
+# The reason is one short sentence. A new default alert without a line here turns the check red.
+
+sre-pod-crashloop: {policy: Suppress, why: "a restart is the ordinary cause"}
+sre-pod-oomkilled: {policy: Suppress, why: "a restart or a rollout makes pods restart and be killed at start"}
+sre-image-pull-failure: {policy: Suppress, why: "rollouts pull images; a window hides the noise of the roll"}
+sre-pod-unschedulable: {policy: Suppress, why: "a drain or a roll leaves pods unschedulable for a while"}
+sre-pod-evicted: {policy: Suppress, why: "a drain evicts pods"}
+sre-pod-sandbox-failure: {policy: Suppress, why: "nodes and pods being restarted cause it"}
+sre-probe-failing: {policy: Suppress, why: "probes fail while a pod restarts"}
+sre-container-not-ready: {policy: Suppress, why: "not ready is what a restart is"}
+sre-job-failed: {policy: Suppress, why: "a job fails if the store it uses is down"}
+sre-volume-filling: {policy: Ignore, why: "a volume that fills is not caused by planned downtime, and a full volume stops writes"}
+sre-volume-almost-full: {policy: Ignore, why: "a full volume stops writes; a restart does not fill a disk"}
+sre-volume-attach-failure: {policy: Suppress, why: "a pod moving between nodes re-attaches its volume"}
+sre-pvc-provisioning-failure: {policy: Suppress, why: "provisioning is retried across a node roll"}
+sre-node-not-ready: {policy: Suppress, why: "a node roll is a planned not-ready"}
+sre-node-resource-pressure: {policy: Suppress, why: "a roll packs pods on fewer nodes"}
+sre-node-preempted: {policy: Suppress, why: "a planned node removal is a preemption to this alert"}
+sre-loadbalancer-failure: {policy: Suppress, why: "a gateway roll reconciles the load balancer again"}
+sre-telemetry-pipeline-stalled: {policy: Suppress, why: "no data is what a store restart gives"}
+sre-alert-provider-stalled: {policy: Suppress, why: "the provider is one of the pods being restarted"}
+sre-krateo-composition-reconcile-error: {policy: Suppress, why: "controllers fail while their targets restart"}
+sre-krateo-composition-observe-failure: {policy: Suppress, why: "same: a target is down"}
+sre-krateo-provider-connection-failure: {policy: Suppress, why: "a restart of the target system is an ordinary cause, and an expired credential still fires after the window"}
+sre-krateo-definition-not-ready: {policy: Suppress, why: "definitions go not Ready while their controller restarts"}
+sre-krateo-definition-stuck-converging: {policy: Suppress, why: "definitions go not Ready while their controller restarts"}
+sre-krateo-definition-converging-too-long: {policy: Suppress, why: "definitions converge slowly while their controller restarts"}
+sre-rest-controller-vendor-5xx: {policy: Suppress, why: "a vendor API behind a roll answers 5xx"}
+sre-rest-controller-vendor-5xx-persistent: {policy: Suppress, why: "same, for an hour"}
+sre-app-panic: {policy: Suppress, why: "programs panic when their store is down"}
+sre-app-out-of-memory: {policy: Suppress, why: "a roll can start many pods at once"}
+sre-certificate-expiry-warning: {policy: Ignore, why: "an expired or untrusted certificate in a log line is not caused by downtime, and an outage follows it"}
+sre-postgres-backup-bad: {policy: Ignore, why: "it reads the last day's backups: a restart does not make a backup bad, and a missing backup is data at risk"}
+sre-postgres-backup-check-silent: {policy: Suppress, why: "no data is what a restart gives"}
+sre-certificate-expires-soon: {policy: Ignore, why: "the date of expiry does not move with downtime; missing it ends in an outage"}
+sre-certificate-expires-very-soon: {policy: Ignore, why: "the date of expiry does not move with downtime; 3 days left is urgent"}
+sre-certificate-wrong-name-or-chain: {policy: Ignore, why: "a certificate for another name or an untrusted chain is tampering or a mistake, never downtime"}
+sre-certificate-not-served: {policy: Ignore, why: "it needs two probe runs in a row (hours) with no certificate: a short window cannot cause it"}
+sre-certificate-probe-not-running: {policy: Suppress, why: "a probe job fails while the cluster is rolling"}
+sre-gateway-config-rejected: {policy: Ignore, why: "the gateway refused the configuration it was sent: a content fault, not downtime, and the change is not in force"}
+sre-gateway-config-skipped: {policy: Ignore, why: "the gateway skipped part of a configuration: a content fault, not downtime"}
+sre-gateway-config-rejected-metric: {policy: Ignore, why: "the counter of refused configurations: a content fault, not downtime"}
+sre-gateway-config-skipped-metric: {policy: Ignore, why: "the counter of skipped configuration parts: a content fault, not downtime"}
+sre-collector-audit-records-lost: {policy: Ignore, why: "audit records are gone and that must be heard; a loss that happens inside a window is still a loss"}
+sre-collector-losing-data: {policy: Ignore, why: "records lost after the retries: a loss that happens inside a window is still a loss"}
+sre-collector-export-copies-dropped: {policy: Suppress, why: "the copy is dropped while the export collector restarts; the data is not lost"}
+sre-jwt-in-telemetry: {policy: Ignore, why: "a secret in telemetry is a leak, not downtime"}
+sre-jwt-in-traces: {policy: Ignore, why: "a secret in traces is a leak, not downtime"}
+sre-credential-header-in-traces: {policy: Ignore, why: "a credential in traces is a leak, not downtime"}
+sre-widget-request-loop: {policy: Suppress, why: "a portal fault; a hold of settle + interval delays it and hides nothing for good"}
+sre-incident-checks-unknown: {policy: Suppress, why: "checks read the cluster while it restarts"}
+sre-alert-refused: {policy: Ignore, why: "an Alert nobody evaluates can never fire; a restart does not cause it, and it must be heard"}
+sre-audit-export-failing: {policy: Ignore, why: "audit records not reaching the OTLP endpoint must be heard through a window too"}
+sre-clickhouse-disk-headroom: {policy: Ignore, why: "the telemetry store's disk running out is not caused by planned downtime and loses data when it fills"}
+sre-maintenance-window-open-too-long: {policy: Ignore, why: "it is the reminder that a window is still holding alerts back, so a window must not hold it back too"}
+sre-session-relay-metering-dropped: {policy: Ignore, why: "billing records dropped after the retries are lost billing data, also inside a window"}
+sre-session-relay-creditstate-missing: {policy: Ignore, why: "the credit state vanished, so a suspension cannot be enforced; not caused by a restart"}
+sre-session-relay-creditstate-corrupt: {policy: Ignore, why: "corrupt credit entries are data damage, not downtime"}
+sre-session-relay-creditstate-unhealthy: {policy: Ignore, why: "it needs 5 minutes of refused sessions; the seconds of a restart are already left out by the rule"}
+sre-session-relay-silent: {policy: Suppress, why: "no heartbeat is what a relay restart gives"}
+sre-session-relay-permissions-unhealthy: {policy: Ignore, why: "rights: who may use an outside provider is unknown; not caused by a restart"}
+sre-session-relay-permissions-corrupt: {policy: Ignore, why: "rights: entries without a tenant are data damage, not downtime"}
+cmp-slo-api-p95: {policy: Suppress, why: "latency rises while pods restart (the SLO figures leave a window out already)"}
+cmp-slo-api-error-ratio: {policy: Suppress, why: "errors rise while pods restart (the SLO figures leave a window out already)"}
+cmp-slo-metrics-overflow: {policy: Suppress, why: "a cardinality cap hit by a roll's burst of new series; Low"}
+sre-rbac-denied-burst: {policy: Ignore, why: "refused or abused access is not caused by downtime"}
+sre-snowplow-credential-refused: {policy: Ignore, why: "an upstream refused snowplow's credential (401 or 403): rights or a stale credential, not downtime"}
+sre-upstream-timeouts: {policy: Suppress, why: "timeouts are what a restart looks like"}
+sre-volume-resize-issue: {policy: Suppress, why: "a resize waits for a pod restart"}
+sre-krateo-external-resource-failure: {policy: Suppress, why: "operations fail while their targets restart"}
+sre-kubernetes-warning-burst: {policy: Suppress, why: "a roll writes many warnings"}
+sre-kubernetes-events-missing: {policy: Suppress, why: "no data is what a restart gives"}
