@@ -379,7 +379,7 @@ jobs:
   # references more than 50 others, nested ones included, and going through the local file would add one.
   preflight-refs:
     needs: resolve
-    uses: krateo-platformops/.github/.github/workflows/preflight-refs.yaml@d8135248a0e3513e97c2ddf7384a2dcc20149c4f # 3.16.0
+    uses: krateo-platformops/.github/.github/workflows/preflight-refs.yaml@ce36739d7816d33c3169a60e0b806981116dcdbd # 3.17.0
     with:
       ref: ${{ needs.resolve.outputs.sha }}
       min-charts: 3
