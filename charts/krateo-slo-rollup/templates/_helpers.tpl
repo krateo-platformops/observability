@@ -25,6 +25,10 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
   value: {{ .Values.clickhouse.host | quote }}
 - name: CH_PORT
   value: {{ .Values.clickhouse.port | quote }}
+- name: CH_CONNECT_TIMEOUT
+  value: {{ .Values.clickhouse.connectTimeoutSeconds | quote }}
+- name: CH_QUERY_TIMEOUT
+  value: {{ .Values.clickhouse.queryTimeoutSeconds | quote }}
 - name: CH_DB
   value: {{ .Values.clickhouse.database | quote }}
 - name: CH_USER

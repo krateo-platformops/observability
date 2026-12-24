@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Time limits of the clickhouse-client calls in the Jobs of krateo-slo-rollup, krateo-portal-rollup, krateo-llm-usage-writer,
+# krateo-store-backup and krateo-observability (the schema applier and the maintenance sync).
+#
+# The scripts are rendered by helm; the limit block of each (CH_QUERY_TIMEOUT= .. the closing brace of the function) is cut out of the
+# rendered script and run, as the Job runs it, in the ClickHouse image:
+#   1. a listener that accepts the connection and stays silent            -> the call ends within its cap, with a Code 209 line
+#   2. a real server, a query that outlasts max_execution_time            -> the server stops it (Code 159)
+#   3. the same server paused (the client is connected and gets nothing)  -> the wall-clock cap ends it, Code 209 line
+#   4. a stub client that prints its arguments                            -> CH_QT, CH_NOSRV and the defaults reach the command line
+# Needs docker, helm, python3 with PyYAML. Output: one PASS/FAIL line per check; exit 1 when any FAIL.
+# IMAGE=<clickhouse image> overrides the image (default: the digest-pinned one of krateo-slo-rollup's values).
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"; REPO="$(cd "$HERE/.." && pwd)"
+W=$(mktemp -d /tmp/chlimits.XXXXXX); trap 'docker rm -f chl-listen chl-server >/dev/null 2>&1 </dev/null; rm -rf "$W"' EXIT
+IMAGE=${IMAGE:-$(sed -n 's/^  tag: "\(26[^"]*\)"/\1/p' "$REPO/charts/krateo-slo-rollup/values.yaml" | head -1 | sed 's|^|clickhouse/clickhouse-server:|')}
+FAILS=0
+ok()   { echo "PASS $*"; }
+fail() { echo "FAIL $*"; FAILS=$((FAILS + 1)); }
+
+# --- 1. render the scripts and cut the limit blocks out of them
+cat > "$W/extract.py" <<'PY'
+import sys, subprocess, yaml, re
+chart, out, extra = sys.argv[1], sys.argv[2], sys.argv[3:]
+docs = list(yaml.safe_load_all(subprocess.check_output(["helm", "template", "t", chart] + extra, stderr=subprocess.DEVNULL)))
+n = 0
+for d in docs:
+    if d and d.get("kind") == "ConfigMap":
+        for k, v in (d.get("data") or {}).items():
+            if k.endswith(".sh") and "CH_QUERY_TIMEOUT=" in v:
+                m = re.search(r"^CH_QUERY_TIMEOUT=.*?^\}\n", v, re.S | re.M)
+                if m:
+                    open("%s.%s.block.sh" % (out, k[:-3]), "w").write(m.group(0)); n += 1
+                else:
+                    print("no function end in", k, file=sys.stderr)
+print(n)
+PY
+declare -a CASES=()   # file:function
+add() { # chart outprefix function [helm args]
+  local chart=$1 pre=$2 fn=$3; shift 3
+  local n; n=$(python3 -I "$W/extract.py" "$REPO/charts/$chart" "$W/$pre" "$@" 2>"$W/$pre.err") || { fail "render $chart: $(head -c 300 "$W/$pre.err")"; return; }
+  [ "$n" -ge 1 ] || { fail "render $chart: no script carries the limit block"; return; }
+  for f in "$W/$pre".*.block.sh; do CASES+=("$(basename "$f"):$fn"); done
+}
+add krateo-slo-rollup slo CHQ
+add krateo-portal-rollup portal CHQ
+add krateo-llm-usage-writer llm CHQ --set enabled=true
+add krateo-store-backup backup CHQ --set 's3.endpoint=http://store.example:9000' --set s3.bucket=bk --set credentials.existingSecret.name=s3keys --set clickhouse.credentialsSecret.name=chcreds --set networkPolicy.enabled=false --set 'sets[0].name=audit' --set 'sets[0].databases={db1}' --set 'sets[0].schedule=0 * * * *' --set sets[0].retentionDays=30
+# the schema applier's function is `ch`, in a file helm puts into a ConfigMap built from files/ (apply.sh)
+add krateo-observability schema ch
+[ "${#CASES[@]}" -ge 5 ] || fail "only ${#CASES[@]} limit blocks found (expected at least 5: slo, portal, llm ddl+run, backup, schema)"
+printf 'cases: %s\nimage: %s\n' "${CASES[*]}" "$IMAGE"
+
+# --- 2. the in-container runner: sources a block, calls the function once, prints rc and elapsed
+cat > "$W/call.sh" <<'SH'
+#!/bin/sh
+# call.sh BLOCKFILE FUNCTION [args]: env CH_* come from the caller
+blk=$1; fn=$2; shift 2
+export CH_HOST=${CH_HOST:-127.0.0.1} CH_PORT=${CH_PORT:-9997} CH_USER=default CH_PASSWORD="" CH_DB=default HOST=${CH_HOST:-127.0.0.1} CLICKHOUSE_PASSWORD=""
+. "$blk"
+a=$(date +%s); "$fn" "$@"; rc=$?; b=$(date +%s)
+echo "RC=$rc ELAPSED=$((b - a))"
+SH
+chmod +x "$W/call.sh"; chmod 755 "$W"
+
+dx() { timeout 120 docker exec "$@" 2>&1 </dev/null; }
+
+# --- 3. the silent listener
+docker rm -f chl-listen >/dev/null 2>&1 </dev/null
+docker run -d --name chl-listen --entrypoint sleep -v "$W:/w:ro" "$IMAGE" 3000 >/dev/null 2>&1 </dev/null || { fail "cannot start the listener container ($IMAGE)"; exit 1; }
+docker exec -d chl-listen sh -c 'sleep 600 | nc -l -p 9997 >/dev/null 2>&1; sleep 600 | nc -l -p 9997 >/dev/null 2>&1' </dev/null
+sleep 2
+for c in "${CASES[@]}"; do
+  f=${c%%:*}; fn=${c##*:}
+  # a fresh listener per case: nc takes one connection
+  docker exec chl-listen sh -c 'pkill nc; sleep 1; (sleep 600 | nc -l -p 9997 >/dev/null 2>&1 &)' >/dev/null 2>&1 </dev/null; sleep 2
+  out=$(dx -e CH_QUERY_TIMEOUT=1 -e CH_CONNECT_TIMEOUT=3 chl-listen /w/call.sh "/w/$f" "$fn" -q 'SELECT 1')
+  rc=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\) ELAPSED=.*/\1/p'); el=$(printf '%s\n' "$out" | sed -n 's/^RC=.* ELAPSED=\([0-9]*\)/\1/p')
+  if [ -n "$rc" ] && [ "$rc" != "0" ] && [ "${el:-99}" -le 25 ] && printf '%s' "$out" | grep -qE 'Code: 209|Code: 210|Timeout|timeout'; then
+    ok "silent listener: $f ends after ${el}s (rc $rc) with a timeout line"
+  else
+    fail "silent listener: $f rc=${rc:-?} elapsed=${el:-?}s: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
+  fi
+done
+
+# --- 4. a real server: the server's own limit, then a paused server
+docker rm -f chl-server >/dev/null 2>&1 </dev/null
+docker run -d --name chl-server -v "$W:/w:ro" "$IMAGE" >/dev/null 2>&1 </dev/null || { fail "cannot start the ClickHouse server"; }
+for _ in $(seq 1 60); do docker exec chl-server clickhouse-client -q 'SELECT 1' >/dev/null 2>&1 </dev/null && break; sleep 2; done
+if docker exec chl-server clickhouse-client -q 'SELECT 1' >/dev/null 2>&1 </dev/null; then
+  for c in "${CASES[@]}"; do
+    f=${c%%:*}; fn=${c##*:}
+    out=$(dx -e CH_PORT=9000 -e CH_QUERY_TIMEOUT=2 -e CH_CONNECT_TIMEOUT=3 chl-server /w/call.sh "/w/$f" "$fn" -q 'SELECT sleepEachRow(1) FROM numbers(5) SETTINGS max_block_size = 1 FORMAT Null')
+    if printf '%s' "$out" | grep -q 'Code: 159' && ! printf '%s' "$out" | grep -q 'RC=0'; then ok "server limit: $f the server stops the query (Code 159)"
+    else fail "server limit: $f: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"; fi
+  done
+  # paused server: the client is connected, the server never answers
+  c=${CASES[0]}; f=${c%%:*}; fn=${c##*:}
+  ( dx -e CH_PORT=9000 -e CH_QUERY_TIMEOUT=2 -e CH_CONNECT_TIMEOUT=3 chl-server /w/call.sh "/w/$f" "$fn" -q 'SELECT sleepEachRow(1) FROM numbers(30) SETTINGS max_block_size = 1, max_execution_time = 0 FORMAT Null' > "$W/paused.out" ) &
+  sleep 2; docker pause chl-server >/dev/null 2>&1 </dev/null
+  wait; docker unpause chl-server >/dev/null 2>&1 </dev/null
+  el=$(sed -n 's/^RC=.* ELAPSED=\([0-9]*\)/\1/p' "$W/paused.out")
+  # the block adds its own --max_execution_time after "$@"; the later setting wins for the server, the wall-clock cap is what this checks
+  if grep -qE 'Code: 209|Timeout' "$W/paused.out" && [ "${el:-99}" -le 40 ]; then ok "paused server: $f ends after ${el}s with a timeout line"
+  else fail "paused server: $f elapsed=${el:-?}: $(tr '\n' ' ' < "$W/paused.out" | cut -c1-300)"; fi
+fi
+
+# --- 5. a stub client prints its arguments: per-call limit, no server limit, defaults
+mkdir -p "$W/stub"; printf '#!/bin/sh\necho "ARGS $*"\n' > "$W/stub/clickhouse-client"; chmod 755 "$W/stub/clickhouse-client"
+for c in "${CASES[@]}"; do
+  f=${c%%:*}; fn=${c##*:}
+  case $fn in CHQ) ;; *) continue;; esac
+  a=$(docker exec -e PATH="/w/stub:/usr/bin:/bin" -e CH_QUERY_TIMEOUT=9 -e CH_CONNECT_TIMEOUT=4 chl-listen /w/call.sh "/w/$f" "$fn" -q 'SELECT 1' 2>&1 </dev/null)
+  case $a in *--max_execution_time=9*--*|*--max_execution_time=9\ *) ok "stub: $f sends --max_execution_time=9 and --connect_timeout=4";; *) fail "stub default: $f: $a";; esac
+  printf '%s' "$a" | grep -q -- '--connect_timeout=4 ' || fail "stub: $f lacks --connect_timeout=4: $a"
+  printf '%s' "$a" | grep -q -- '--handshake_timeout_ms=4000' || fail "stub: $f lacks --handshake_timeout_ms=4000: $a"
+  a=$(docker exec -e PATH="/w/stub:/usr/bin:/bin" -e CH_QUERY_TIMEOUT=9 -e CH_CONNECT_TIMEOUT=4 -e CH_QT=77 chl-listen /w/call.sh "/w/$f" "$fn" -q 'SELECT 1' 2>&1 </dev/null)
+  case $a in *--max_execution_time=77\ *) ok "stub: $f CH_QT=77 overrides the query limit";; *) fail "stub CH_QT: $f: $a";; esac
+  a=$(docker exec -e PATH="/w/stub:/usr/bin:/bin" -e CH_QUERY_TIMEOUT=9 -e CH_CONNECT_TIMEOUT=4 -e CH_NOSRV=1 chl-listen /w/call.sh "/w/$f" "$fn" -q 'SELECT 1' 2>&1 </dev/null)
+  case $a in *max_execution_time*) fail "stub CH_NOSRV: $f still sends max_execution_time: $a";; *) ok "stub: $f CH_NOSRV=1 sends no max_execution_time";; esac
+done
+
+echo "failures: $FAILS"
+[ "$FAILS" -eq 0 ]

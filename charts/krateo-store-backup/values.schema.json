@@ -143,6 +143,14 @@
           "minimum": 1,
           "maximum": 65535
         },
+        "connectTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "queryTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
         "user": {
           "type": "string"
         },

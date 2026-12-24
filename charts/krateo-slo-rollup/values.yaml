@@ -8,6 +8,11 @@
 clickhouse:
   host: krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc
   port: 9000
+  # Seconds a job waits for a connection to be made, and the longest ONE query may run (the server stops it; the client
+  # gives up ten seconds later). Without them a ClickHouse that accepts a connection and never answers holds the job until
+  # activeDeadlineSeconds kills it without a word; now the run ends with a ClickHouse error text (Code 209 or 159).
+  connectTimeoutSeconds: 10
+  queryTimeoutSeconds: 45
   # The database the collector's clickhouse exporter writes. The rollup is created here too.
   database: default
   # krateo-observability's `slo_rollup` user, which exists for this chart: SELECT on the two source

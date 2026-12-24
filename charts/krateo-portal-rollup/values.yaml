@@ -7,6 +7,11 @@
 clickhouse:
   host: krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc
   port: 9000
+  # Seconds a job waits for a connection to be made, and the longest ONE query may run (the server stops it; the client
+  # gives up ten seconds later). Without them a ClickHouse that accepts a connection and never answers holds the job until
+  # activeDeadlineSeconds kills it without a word; now the run ends with a ClickHouse error text (Code 209 or 159).
+  connectTimeoutSeconds: 30
+  queryTimeoutSeconds: 120
   # The database the collector's clickhouse exporter writes. The rollup tables are created here too.
   database: default
   # krateo-observability's `portal_rollup` user, which exists for this chart: SELECT on the three
@@ -39,6 +44,9 @@ backfill:
   # The cutover is the next minute boundary at least this many seconds ahead of the run that
   # creates the views, so every row at or after it is inserted after the views exist.
   cutoverAheadSeconds: 120
+  # The longest ONE call of the delete and the copy-in may run (they replace clickhouse.queryTimeoutSeconds for those calls: a copy of
+  # eight days of source rows takes minutes). Twice this must stay below activeDeadlineSeconds.
+  queryTimeoutSeconds: 1500
 
 image:
   repository: clickhouse/clickhouse-server

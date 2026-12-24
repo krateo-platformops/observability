@@ -68,7 +68,7 @@ type: application
 # 0.3.3: the CronJob renders `suspend: false`. A field a chart does not render keeps a value set by hand, so a writer suspended for a restore stayed off after the
 # composition was resumed. The ClickHouse login reaches clickhouse-client as CLICKHOUSE_USER and CLICKHOUSE_PASSWORD in its environment, not as --user and --password arguments
 # (an argument is visible in the process list). Nothing else in the render changes.
-version: 0.3.3
+version: 0.3.4
 keywords:
   - llm
   - usage

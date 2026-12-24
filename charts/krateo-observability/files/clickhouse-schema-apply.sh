@@ -15,7 +15,22 @@ DIR=${SCHEMA_DIR:-/schema}
 ATTEMPTS=${SCHEMA_ATTEMPTS:-12}
 BACKOFF=${SCHEMA_BACKOFF:-5}
 
-ch() { clickhouse-client --host "$CH_HOST" --port "${CH_PORT:-9000}" --user "$CH_USER" "$@"; }
+# TIME LIMITS: no call waits without a limit. The server stops a query after CH_QUERY_TIMEOUT seconds (max_execution_time: error 159), the client
+# waits ten seconds longer for that answer and gives up on its own, a connection that cannot be made ends after CH_CONNECT_TIMEOUT
+# (--handshake_timeout_ms covers a server that accepts the connection and never greets), and a wall-clock cap around the client covers a
+# server that greets and then goes silent. A call that ends this way prints a ClickHouse-style line (Code: 209, SOCKET_TIMEOUT) and is
+# retried like any other transient error, so one hung attempt no longer takes the Job's whole deadline.
+CH_QUERY_TIMEOUT=${CH_QUERY_TIMEOUT:-300}
+CH_CONNECT_TIMEOUT=${CH_CONNECT_TIMEOUT:-30}
+ch() {
+  _hard=$(( (CH_QUERY_TIMEOUT > CH_CONNECT_TIMEOUT ? CH_QUERY_TIMEOUT : CH_CONNECT_TIMEOUT) + 15 ))
+  _cw=""
+  if command -v timeout >/dev/null 2>&1; then _cw="timeout -k 5 $_hard"; fi
+  _cq=0
+  $_cw clickhouse-client --host "$CH_HOST" --port "${CH_PORT:-9000}" --user "$CH_USER" --connect_timeout="$CH_CONNECT_TIMEOUT" --handshake_timeout_ms=$((CH_CONNECT_TIMEOUT * 1000)) --send_timeout=$((CH_QUERY_TIMEOUT + 10)) --receive_timeout=$((CH_QUERY_TIMEOUT + 10)) --max_execution_time="$CH_QUERY_TIMEOUT" "$@" || _cq=$?
+  case "$_cq" in 124|137|143) echo "Code: 209. Timeout exceeded: the client was stopped after $_hard seconds without an answer (SOCKET_TIMEOUT)" >&2 ;; esac
+  return "$_cq"
+}
 
 # retry <step> <what> <file>: runs the file's query; prints its output on success.
 retry() {

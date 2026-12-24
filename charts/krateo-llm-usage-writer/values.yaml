@@ -8,6 +8,13 @@ enabled: false
 clickhouse:
   host: krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc
   port: 9000
+  # Seconds a job waits for a connection to be made, and the longest ONE query may run (the server stops it; the client
+  # gives up ten seconds later). Without them a ClickHouse that accepts a connection and never answers holds the job until
+  # activeDeadlineSeconds kills it without a word; now the run ends with a ClickHouse error text (Code 209 or 159).
+  # The writer's ClickHouse user (llm_usage_writer) has the batch_reader profile, whose constraint refuses a max_execution_time above 60:
+  # a higher queryTimeoutSeconds is refused by the server (code 452) until that profile is raised in krateo-observability.
+  connectTimeoutSeconds: 15
+  queryTimeoutSeconds: 60
   # krateo-observability's `llm_usage_writer` user (0.1.83): ONE grant, SELECT on `view`. It can not read
   # otel_logs. The Secret is created with the user, in krateo-observability's namespace. Mounted in the main
   # container only.

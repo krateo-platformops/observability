@@ -68,6 +68,16 @@
           "type": "boolean",
           "description": "false renders neither the Job nor the CronJob, and nothing creates the chart's databases, billing tables and views or the collector tables with their deduplication window."
         },
+        "connectTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Seconds a schema job waits for a connection to ClickHouse to be made."
+        },
+        "queryTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The longest one guard or statement of a schema job may run; the server stops it, the client gives up ten seconds later and the step is retried. Twice this must stay below 1800 (the CronJob's deadline)."
+        },
         "cronjob": {
           "type": "object",
           "additionalProperties": false,

@@ -1,3 +1,6 @@
+{{- if or (ge (mul 2 (int .Values.clickhouse.queryTimeoutSeconds)) (int .Values.activeDeadlineSeconds)) (ge (mul 2 (int .Values.clickhouse.connectTimeoutSeconds)) (int .Values.activeDeadlineSeconds)) }}
+{{- fail (printf "krateo-slo-rollup: clickhouse.queryTimeoutSeconds is %d and clickhouse.connectTimeoutSeconds is %d, but activeDeadlineSeconds is %d: one ClickHouse call may run that long and the job still needs time to say what happened, so twice each of the first two must stay below the third" (int .Values.clickhouse.queryTimeoutSeconds) (int .Values.clickhouse.connectTimeoutSeconds) (int .Values.activeDeadlineSeconds)) }}
+{{- end }}
 apiVersion: batch/v1
 kind: CronJob
 metadata:

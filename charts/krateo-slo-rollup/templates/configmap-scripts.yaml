@@ -52,7 +52,28 @@ data:
     # Owns the schema: there is no Helm hook. Every run creates what is missing (it sends no DDL when nothing is), brings the TTL
     # to the configured value, and checks that the view is still refreshing.
     set -eu
-    CHQ() { clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --user "$CH_USER" --password "$CH_PASSWORD" --database "$CH_DB" --history_file=/dev/null "$@"; }
+    # TIME LIMITS: no ClickHouse call of this job waits without a limit. The server stops a query after CH_QUERY_TIMEOUT seconds
+    # (max_execution_time: error 159), the client waits ten seconds longer for that answer and then gives up on its own, and a connection
+    # that cannot be made ends after CH_CONNECT_TIMEOUT (--handshake_timeout_ms: a server that accepts the connection and never greets).
+    # The wall-clock cap around the client is the backstop for a server that greets and then goes silent. The chart sets both from
+    # clickhouse.queryTimeoutSeconds and clickhouse.connectTimeoutSeconds; CH_QT sets another query limit for one call (CH_NOSRV=1 sends no
+    # max_execution_time: a BACKUP statement hands its settings to the backup it starts). A cap that fires prints a ClickHouse-style
+    # line (Code: 209, SOCKET_TIMEOUT), so the caller's own error handling sees a normal error text.
+    CH_QUERY_TIMEOUT=${CH_QUERY_TIMEOUT:-120}
+    CH_CONNECT_TIMEOUT=${CH_CONNECT_TIMEOUT:-30}
+    CHQ() {
+      _qt=${CH_QT:-$CH_QUERY_TIMEOUT}
+      _hard=$(( (_qt > CH_CONNECT_TIMEOUT ? _qt : CH_CONNECT_TIMEOUT) + 15 ))
+      _srv="--max_execution_time=$_qt"
+      if [ -n "${CH_NOSRV:-}" ]; then _srv=""; fi
+      _cw=""
+      if command -v timeout >/dev/null 2>&1; then _cw="timeout -k 5 $_hard"; fi
+      _cq=0
+      # shellcheck disable=SC2086
+      $_cw clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --user "$CH_USER" --password "$CH_PASSWORD" --database "$CH_DB" --history_file=/dev/null --connect_timeout="$CH_CONNECT_TIMEOUT" --handshake_timeout_ms=$((CH_CONNECT_TIMEOUT * 1000)) --send_timeout=$((_qt + 10)) --receive_timeout=$((_qt + 10)) $_srv "$@" || _cq=$?
+      case "$_cq" in 124|137|143) echo "Code: 209. Timeout exceeded: the client was stopped after $_hard seconds without an answer (SOCKET_TIMEOUT)" >&2 ;; esac
+      return "$_cq"
+    }
     # has NAME -> 1 if a table or view NAME exists in CH_DB, 0 if not; anything else is an error.
     has() {
       _n=$(CHQ -q "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name = '$1'") || return 1
