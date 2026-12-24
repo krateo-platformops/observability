@@ -71,6 +71,21 @@ def sh(*args, ok=True, **kw):
     return r
 
 
+def fetch(image):
+    """The browser image is large and comes from a public registry: only its download is tried again, never a scenario."""
+    for attempt in (1, 2, 3):
+        if sh("docker", "image", "inspect", image, ok=False).returncode == 0:
+            return
+        r = sh("docker", "pull", "-q", image, ok=False)
+        if r.returncode == 0:
+            return
+        # a download address in the message is signed, so only its beginning is printed
+        print(f"     the download of {image} failed (attempt {attempt} of 3): {r.stderr.strip().split('https://')[0][-200:]}", flush=True)
+        if attempt < 3:
+            time.sleep(20 * attempt)
+    sys.exit(f"NOT RUN: {image} could not be downloaded in 3 attempts; this says nothing about the chart")
+
+
 def render(values):
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
         yaml.safe_dump(values, f)
@@ -87,6 +102,7 @@ class Pod:
         cm = next(d for d in docs if d["kind"] == "ConfigMap")
         cs = {c["name"]: c for c in deploy["spec"]["template"]["spec"]["containers"]}
         self.image = cs["browser"]["image"]
+        fetch(self.image)
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="pm-"))
         scripts, run_dir = self.tmp / "scripts", self.tmp / "run"
         scripts.mkdir()

@@ -523,7 +523,8 @@
                 "sink": {"type": "string", "pattern": "^$|^[A-Za-z0-9_]+(/[A-Za-z0-9_-]+)?$", "description": "The metrics exporter the three pipelines end in. Empty = clickhouse/metrics, else clickhouse."},
                 "auditExporters": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_]+(/[A-Za-z0-9_-]+)?$"}, "description": "Exporter ids whose lost log records are lost AUDIT records (krateo_collector_audit_records_lost). Unset = [clickhouse/audit]."},
                 "auditReceivers": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_]+(/[A-Za-z0-9_-]+)?$"}, "description": "Receiver ids that carry audit records only; their refusals count as audit records lost. The shared otlp receiver is not one of them."},
-                "toExportCollector": {"type": "boolean", "description": "Also send the three pipelines to the export collector (exporter otlp_grpc/export, when exportCollector.endpoint is set), for a backend outside ClickHouse. Off by default."}
+                "toExportCollector": {"type": "boolean", "description": "Also send the three pipelines to the export collector (exporter otlp_grpc/export, when exportCollector.endpoint is set), for a backend outside ClickHouse. Off by default."},
+                "refusedRequests": {"type": "object", "additionalProperties": false, "description": "Requests a receiver refused as unreadable or over the size limit (HTTP 400, 413; gRPC RESOURCE_EXHAUSTED, INVALID_ARGUMENT), stored as krateo_collector_requests_refused. Sets the collector's telemetry level to detailed, with views that keep only the request duration's count by status.", "properties": {"enabled": {"type": "boolean"}}}
               }
             },
             "extraOtlpLogSources": {
@@ -759,6 +760,34 @@
         "resources": {
           "type": "object",
           "additionalProperties": true
+        },
+        "queue": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "disk": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "The audit collector's sending queues on a volume of their own (a StatefulSet). Off by default.",
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "size": {"type": "string", "pattern": "^[1-9][0-9]*(Mi|Gi|Ti)$"},
+                "storageClassName": {"type": "string"},
+                "queueBytes": {"type": "integer", "minimum": 33554432},
+                "fsync": {"type": "boolean"},
+                "memory": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "Memory while the queue is on disk: the container's limit, GOMEMLIMIT and the memory limiter's check interval. Applies only when enabled is true.",
+                  "properties": {
+                    "limit": {"type": "string", "pattern": "^[1-9][0-9]*(Mi|Gi)$"},
+                    "goMemLimit": {"type": "string", "pattern": "^$|^[1-9][0-9]*(MiB|GiB)$", "description": "Empty: no GOMEMLIMIT."},
+                    "limiterCheckInterval": {"type": "string", "pattern": "^[1-9][0-9]*(ms|s)$"}
+                  }
+                }
+              }
+            }
+          }
         }
       }
     },

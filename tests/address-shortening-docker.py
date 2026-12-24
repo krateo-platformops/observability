@@ -333,7 +333,7 @@ PUB4, PUB6, INT4, INT6 = "203.0.113.9", "2001:db8:1::5", "10.1.2.3", "fd00::5"
 PUBLIC_NEEDLES = (PUB4, "2001:db8:1::5", "198.51.100.77", "2001:db8:ffff::9")
 LISTED = ["authn.login.basic", "authn.login.ldap", "authn.login.oidc", "authn.login.oauth", "authn.login.serviceaccount", "authn.stepup.oidc",
           "pam.request", "pam.stream", "pam.replay", "membership.join", "membership.leave", "grant.exchange",
-          "idp.signin", "idp.signout", "idp.account.credential_set", "idp.account.credential_removed", "idp.account.reset_requested", "idp.account.email_changed", "idp.account.email_verified", "idp.account.profile_changed", "idp.account.setup_link_used", "idp.admin.create", "idp.admin.update", "idp.admin.delete", "idp.admin.action",
+          "idp.signin", "idp.signout", "idp.account.credential_set", "idp.account.credential_removed", "idp.account.reset_requested", "idp.account.email_changed", "idp.account.email_verified", "idp.account.profile_changed", "idp.account.setup_link_used", "idp.account.created", "idp.account.provider_linked", "idp.account.provider_unlinked", "idp.admin.create", "idp.admin.update", "idp.admin.delete", "idp.admin.action",
           "authn.delegate", "token.exchange", "authn.session.end", "authn.session.unblock", "authn.username.reserve", "authn.username.release",
           "group.create", "group.describe", "group.delete"]
 RESOURCES = [{"group": "", "resource": "secrets", "verbs": ["get"]},

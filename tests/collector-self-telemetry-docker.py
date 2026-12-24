@@ -190,7 +190,7 @@ def lost(ch, pw, metric="krateo_collector_audit_records_lost", reason=None):
     cond = f" AND Attributes['reason']='{reason}'" if reason else ""
     # cumulative: the largest value of each series, summed
     q = (f"SELECT sum(v) FROM (SELECT max(Value) AS v FROM otel_metrics_sum WHERE MetricName='{metric}'{cond} "
-         "GROUP BY ResourceAttributes['k8s.pod.name'], Attributes['reason'], Attributes['exporter'], Attributes['receiver'])")
+         "GROUP BY cityHash64(ResourceAttributes, Attributes), StartTimeUnix)")
     out = ch_query(ch, pw, q).strip()
     try:
         return float(out)

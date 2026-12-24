@@ -67,6 +67,43 @@ auditCollector:
     requests:
       cpu: 50m
       memory: 128Mi
+  # THE QUEUE ON DISK (0.1.65, off by default; off, the render is 0.1.64's, a Deployment). On: a StatefulSet with one volume per copy, and every
+  # ClickHouse exporter of this pod keeps its sending queue in a file on it. A record that was accepted is still there after the pod is replaced,
+  # killed or moved. Not after the loss of the VOLUME (a node's disk, a zone): there is no second copy, and the records on a volume that cannot be
+  # attached wait for it. At-least-once: a batch being sent when the pod dies is sent again, so a record can be stored twice (krateo_audit has no
+  # id to drop one by). A full queue or a full file REFUSES: the sender gets Unavailable and repeats. A damaged file
+  # (a storage fault: with fsync on a killed pod leaves a readable file) STOPS the collector at start, loudly: it never starts a new empty queue by itself
+  # and never deletes the file. Senders are refused and repeat meanwhile. A person looks at the volume, moves the file aside (never deletes it),
+  # starts the pod and keeps the file as evidence; the records in it are not in the table (templates/NOTES.txt has the steps).
+  # An accepted record survives a node crash only with fsync on (the default); that is tested with a device that drops writes (tests/audit-disk-queue-docker.py NODECRASH).
+  # SWITCHING ON: do it while ClickHouse is healthy.
+  # SWITCHING OFF or scaling down: the volumes stay (they hold accepted records) and nothing drains them by itself. See templates/NOTES.txt.
+  queue:
+    disk:
+      enabled: false
+      # One volume per copy. At least 3 x (ClickHouse exporters in the pod) x file limit (3 x queueBytes): the file may grow to its limit,
+      # compaction writes a copy next to it, and a file a person moved aside after damage stays on the volume until they remove it, so room for one
+      # such set. The render refuses a smaller volume. A whole number of Mi, Gi or Ti.
+      size: 20Gi
+      # Empty: the cluster's default class. Name one that can be expanded and that binds late (volumeBindingMode WaitForFirstConsumer), so the
+      # volume is made in the zone where the pod can run.
+      storageClassName: ""
+      # The size of EACH exporter's queue, in bytes (the audit exporter, the gateway's, the metrics one: each has its own file). Above the
+      # exporters' batch max_size (10 MiB); safely smaller than a third of the volume.
+      # The file's size limit is THREE TIMES this (the file also grows while the queue is read, so it needs room beyond the queue; at the queue size, new requests are refused with 503 and the sender sends them again), and compaction's thresholds follow it (a tenth of the file, at most 100 MiB, to rebound; a tenth of that to trigger): the collector
+      # refuses to start when the rebound threshold is above the file's max size, so the render refuses a queueBytes under 4 MiB (the schema's minimum is 32 MiB).
+      queueBytes: 536870912
+      # fsync after every write: an accepted record survives a node crash, not only the end of the process. Costs time per request.
+      fsync: true
+      # MEMORY while the queue is on disk (sized for 20 requests of 7.5 MB at the same moment; measured, docs/audit-collector-memory.md).
+      # Only applies when `enabled` is true; off, everything above (auditCollector.resources) stays as it is.
+      #   limit                 the container's memory LIMIT (the request stays what auditCollector.resources says).
+      #   goMemLimit            GOMEMLIMIT of the process: the Go runtime collects harder before it reaches the limit. Below `limit`.
+      #   limiterCheckInterval  how often the memory limiter reads the memory.
+      memory:
+        limit: 1Gi
+        goMemLimit: 800MiB
+        limiterCheckInterval: 100ms
 
 # THE NODE AGENT'S PRIORITY (templates/priorityclass.yaml). A node agent has to land on every node, so
 # it runs above ordinary workloads: when a node is full, the scheduler preempts a normal pod to place it
@@ -277,6 +314,12 @@ opentelemetry-collector:
       auditExporters: [clickhouse/audit]
       auditReceivers: []
       toExportCollector: false
+      # REFUSED REQUESTS (0.1.65; templates/_refused-requests.tpl): a request the receiver refuses as unreadable or over the size limit
+      # (HTTP 400 or 413, gRPC RESOURCE_EXHAUSTED or INVALID_ARGUMENT) is counted from the HTTP and gRPC servers' own metrics. This turns the
+      # collector's telemetry level to detailed with views that keep only the request duration's COUNT by status (no Host, no port, no
+      # method name as a label: a caller chooses those), and stores it as krateo_collector_requests_refused{transport, status}. Alert: sre-collector-requests-refused.
+      refusedRequests:
+        enabled: true
     # ADDRESS MINIMISATION (0.1.59). This chart's own key, like krateoGateway: templates/_collector-config.tpl reads it and takes it
     # out of the config. A visitor's address is personal data, so a PUBLIC address in the gateway's ordinary log rows and lines
     # (client.address, src.addr, raw_peer_address, verified_client_address, source_xff, and `src.addr=<address>` in free text, port
@@ -351,7 +394,7 @@ opentelemetry-collector:
             - membership.join
             - membership.leave
             - grant.exchange
-            # an identity provider's own events (audit 0.27.0): sign-in and sign-out, an account's credential or profile changes, the
+            # an identity provider's own events (audit 0.27.0, and the three of 0.32.0: an account created, an outside provider linked or unlinked): sign-in and sign-out, an account's credential or profile changes, the
             # administrator's changes of users, groups and clients. They keep the exact address by decision.
             - idp.signin
             - idp.signout
@@ -362,6 +405,9 @@ opentelemetry-collector:
             - idp.account.email_verified
             - idp.account.profile_changed
             - idp.account.setup_link_used
+            - idp.account.created
+            - idp.account.provider_linked
+            - idp.account.provider_unlinked
             - idp.admin.create
             - idp.admin.update
             - idp.admin.delete
@@ -691,6 +737,15 @@ opentelemetry-collector:
             statements:
               - 'delete_matching_keys(attributes, "^gen_ai\\.(prompt|completion|input\\.messages|output\\.messages|system_instructions|tool_calls|tool\\.definitions|tool\\.call\\.(arguments|result)|retrieval\\.(query\\.text|documents))($|\\.)")'
               - 'delete_matching_keys(attributes, "^(mcp\\.request\\.argument\\.|traceloop\\.entity\\.(input|output)($|\\.)|llm\\.(prompts|completions)($|\\.))")'
+          # 0.1.65: the keys the audit library writes for changes to role bindings and roles name people and groups. They belong to the audit
+          # table only: every record that is not an audit record loses them here, so they reach no other stream (logs, traces, metrics). An
+          # EXPLICIT LIST, not the whole krateo.audit.* family: the audit check's own lines (event.name krateo.audit.integrity) carry other
+          # krateo.audit.* keys in the plain log and the alerts of krateo-audit-worm read them there (tests/audit-rights-keys-render.py holds both).
+          - context: log
+            conditions:
+              - 'attributes["event.name"] != "audit"'
+            statements:
+              - 'delete_matching_keys(attributes, "^krateo\\.audit\\.(access\\.(recipients|recipients_before|role_name)|account\\.groups(_before)?|invitation\\.groups|origin_ref\\.(namespace|name)|affected_user\\.(name|uid)|acted_by\\.name|membership\\.group)$")'
           - context: log
             statements:
               - 'replace_pattern(body, "\\x1b\\[[0-9;]*[mGKHFABCDsu]", "")'
@@ -1343,7 +1398,7 @@ opentelemetry-collector:
       #   session.id           <- baggage_session, only if of format session_id (^[A-Za-z0-9._-]{1,128}$)
       #   gateway.route / gateway.mcp_tool / asserted.agent_host   route / tool / agent
       #   krateo.audit.incomplete   the missing markers in the library's order (schema_gen.go
-      #                        schemaMarkers): actor, actor_class, action, verb, method, preview, target
+      #                        schemaMarkers): actor, actor_class, action, verb, method, preview, source_ips, target
       # krateo.request.uri is NOT written: the schema allows it for G only once the gateway proves
       # no credential reaches the URI (#1251), which is not proven yet.
       transform/gateway-audit:
@@ -1453,6 +1508,9 @@ opentelemetry-collector:
               - 'set(cache["gaps"], Concat([cache["gaps"], ",actor_class"], "")) where attributes["krateo.audit.actor_class"] == nil'
               - 'set(cache["gaps"], Concat([cache["gaps"], ",verb"], "")) where attributes["krateo.audit.verb"] == nil'
               - 'set(cache["gaps"], Concat([cache["gaps"], ",method"], "")) where attributes["http.request.method"] == nil'
+              # source_ips (library order: after method, before target). The gateway leaves source_xff out of the row and sets source_xff_omitted when the chain is longer than
+              # 1000 bytes. Written for true, as a bool or as text.
+              - 'set(cache["gaps"], Concat([cache["gaps"], ",source_ips"], "")) where attributes["source_xff_omitted"] != nil and String(attributes["source_xff_omitted"]) == "true"'
               - 'set(cache["gaps"], Concat([cache["gaps"], ",target"], "")) where attributes["server.address"] == nil'
               - 'replace_pattern(cache["gaps"], "^,", "")'
               - 'set(attributes["krateo.audit.incomplete"], cache["gaps"]) where cache["gaps"] != ""'

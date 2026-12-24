@@ -8,10 +8,10 @@ What it adds to a finished collector config (a YAML string in .config; the resul
     127.0.0.1:4327 (loopback only: no container port, no Service). It is a receiver of its own, with no memory_limiter in
     its way, so the counters are not refused under memory pressure, which is when they matter;
   - three pipelines, each ending in the chart's metrics exporter (.st.sink, or clickhouse/metrics, or clickhouse):
-      metrics/self-audit  krateo_collector_audit_records_lost{reason}: the records of an AUDIT exporter that are gone
+      metrics/self-audit  krateo_collector_audit_records_lost{reason, signal}: the records of an AUDIT exporter that are gone
                           (otelcol_exporter_send_failed_log_records, otelcol_exporter_enqueue_failed_log_records of .st.auditExporters)
                           and the refusals of .st.auditReceivers (an audit-only receiver)
-      metrics/self-loss   krateo_collector_records_lost{reason}: every other exporter's send_failed / enqueue_failed counter and the
+      metrics/self-loss   krateo_collector_records_lost{reason, signal}: every other exporter's send_failed / enqueue_failed counter and the
                           refusals of every other receiver
       metrics/self-queue  otelcol_exporter_queue_size and otelcol_exporter_queue_capacity, as the collector names them
   - nothing else of the ~100 families the SDK emits survives the filters.
@@ -68,7 +68,12 @@ auditReceivers (default []), toExportCollector (copy the three pipelines to expo
 {{- $reasons := list
       `set(attributes["reason"], "send_failed") where IsMatch(metric.name, "_send_failed_")`
       `set(attributes["reason"], "enqueue_failed") where IsMatch(metric.name, "_enqueue_failed_")`
-      `set(attributes["reason"], "refused") where IsMatch(metric.name, "_refused_")` }}
+      `set(attributes["reason"], "refused") where IsMatch(metric.name, "_refused_")`
+      `set(attributes["signal"], "logs") where IsMatch(metric.name, "_log_records$")`
+      `set(attributes["signal"], "metrics") where IsMatch(metric.name, "_metric_points$")`
+      `set(attributes["signal"], "traces") where IsMatch(metric.name, "_spans$")` }}
+{{- /* The rename below (in the metric context, which runs AFTER these data point statements: the list order is the run order) erases which
+       signal a counter was about. So the signal is written first, as an attribute of its own, and every signal is a series of its own. */}}
 {{- /* The SDK's reader, next to whatever readers the config has (upstream's pull reader on :8888 stays as it is). */}}
 {{- $service := $cfg.service | default dict }}
 {{- $tel := $service.telemetry | default dict }}

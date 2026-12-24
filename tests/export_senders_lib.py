@@ -629,3 +629,55 @@ def undo_a2a_empty_method(relay):
             return {k: walk(v) for k, v in x.items()}
         return x
     return walk(relay)
+
+
+RIGHTS_DELETE = r'delete_matching_keys(attributes, "^krateo\\.audit\\.(access\\.(recipients|recipients_before|role_name)|'  # the statement's own text: two backslashes before each dot
+
+
+def undo_audit_release_3_1_203(relay):
+    """0.1.65 (otel-collector-daemonset), three changes of that release, applied to BOTH sides so a base that has them loses nothing:
+    (1) the keys for changes to role bindings and roles are deleted from records that are not audit records (one block of the shared log
+    `transform`: the block whose statement starts with RIGHTS_DELETE); (2) the `source_ips` marker for a gateway audit record whose forwarded
+    chain was left out (every statement that names source_xff_omitted); (3) refused requests: the SDK's level and views, the processors
+    filter/self-refused-* and transform/self-refused-*, and the pipeline metrics/self-refused. Nothing else is touched."""
+    cfg = copy.deepcopy(relay)
+    procs = cfg.get("processors") or {}
+    for name in [n for n in procs if n.startswith(("filter/self-refused-", "transform/self-refused-"))]:
+        del procs[name]
+    for conf in procs.values():
+        if not isinstance(conf, dict):
+            continue
+        for key in ("log_statements", "metric_statements"):
+            blocks = conf.get(key)
+            if not isinstance(blocks, list):
+                continue
+            kept = []
+            for block in blocks:
+                if isinstance(block, dict) and isinstance(block.get("statements"), list):
+                    if any(isinstance(x, str) and x.startswith(RIGHTS_DELETE) for x in block["statements"]):
+                        continue
+                    block["statements"] = [x for x in block["statements"] if not (isinstance(x, str) and "source_xff_omitted" in x)]
+                kept.append(block)
+            conf[key] = kept
+    pipes = (cfg.get("service") or {}).get("pipelines") or {}
+    pipes.pop("metrics/self-refused", None)
+    metrics = (((cfg.get("service") or {}).get("telemetry") or {}).get("metrics") or {})
+    metrics.pop("views", None)
+    if metrics.get("level") == "detailed":
+        metrics.pop("level")
+    return cfg
+
+
+def undo_signal_attribute(relay):
+    """0.1.65 (otel-collector-daemonset; the same statements in the deployment, gateway and tailsampling charts): the collector's loss counters carry the attribute `signal`: the three
+    `set(attributes["signal"], ...)` statements in the data point statements of transform/self-audit and transform/self-loss. Undone as exactly
+    those statements; nothing else is touched."""
+    cfg = copy.deepcopy(relay)
+    for name in ("transform/self-audit", "transform/self-loss"):
+        conf = (cfg.get("processors") or {}).get(name)
+        if not isinstance(conf, dict):
+            continue
+        for block in conf.get("metric_statements") or []:
+            if isinstance(block, dict) and isinstance(block.get("statements"), list):
+                block["statements"] = [x for x in block["statements"] if not (isinstance(x, str) and x.startswith('set(attributes["signal"], '))]
+    return cfg

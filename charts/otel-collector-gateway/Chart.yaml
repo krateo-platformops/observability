@@ -34,7 +34,8 @@ type: application
 # 0.1.6: the collector's own statistics. config.selfTelemetry (default on) makes the SDK push the collector's own metrics over OTLP to a receiver of its own (otlp/self on 127.0.0.1:4327, loopback only) and adds three pipelines that keep only the loss counters (send_failed, enqueue_failed, receiver_refused) as krateo_collector_records_lost{reason} and the exporter queue's size and capacity, written to the ClickHouse exporter. Until now a collector that dropped records said nothing. The pods roll once (the ConfigMap changes). templates/_self-telemetry.tpl is the one definition the collector charts share.
 # 0.1.7: a configuration that isn't valid YAML is refused by name: the render failure names the setting (opentelemetry-collector.config). Nothing else changes: the render with default values is byte-identical to the previous version.
 # 0.1.8: a comment in values.yaml says where the metrics tables come from now (krateo-observability's schema Job, 0.1.122 and later). Comment only; no template, value or rendered object changes.
-version: 0.1.8
+# 0.1.9: the collector's own loss counters (krateo_collector_records_lost, krateo_collector_audit_records_lost) carry the attribute `signal` (logs, metrics, traces), written from the counter's name BEFORE the rename that gives the three one name. config.selfTelemetry only (hack/templates/_self-telemetry.tpl, copied to the four collector charts); no other value or default changes. Handover: a restart of the collector pods on the roll (their config changes), the counters start again at 0 (a new series, as after any restart); records are buffered by the senders and the queues as in every roll; the way back is the previous chart version.
+version: 0.1.9
 # The collector this chart renders: keep equal to the other collector charts' appVersion.
 appVersion: "0.158.0"
 dependencies:

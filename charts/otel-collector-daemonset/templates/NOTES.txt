@@ -1,0 +1,19 @@
+{{- if and .Values.auditCollector.enabled (((.Values.auditCollector.queue | default dict).disk | default dict).enabled) }}
+THE AUDIT COLLECTOR KEEPS ITS QUEUE ON DISK ({{ .Release.Name }}-audit, a StatefulSet, one volume per copy).
+Accepted records survive the crash of a pod or a node; they do not survive the loss of the volume.
+A record can be stored twice after a kill (at-least-once).
+
+Switching on: do it while ClickHouse is healthy; the old Deployment's copies flush the records in their memory while they stop.
+
+Scaling down, switching off, or removing the release: the volumes (claims named queue-{{ .Release.Name }}-audit-<ordinal>) are KEPT and hold accepted
+records. Nothing drains them by itself. Before you remove a volume:
+  1. Start a pod with the same name and the same claim again (scale back up to cover the ordinal, or run the chart again with the disk queue on).
+  2. Wait until its queue is empty: the metric otelcol_exporter_queue_size of that pod is 0 for every ClickHouse exporter.
+  3. Only then scale down or switch off, and delete the claim.
+A DAMAGED QUEUE FILE (a storage fault) stops the collector at start, with an error such as "invalid database", "file size too small" or a panic ("Page expected to be"). It never starts a new empty queue by itself and never deletes the file. The pod loops and is refused by its probes; senders are refused and repeat. What to do:
+  1. Look at the volume first (events, the storage class, the node's disk). A damaged file after an ordinary kill is NOT expected: with fsync on, a killed pod leaves a readable file.
+  2. Move the file aside, never delete it: in a pod with the claim mounted, mv /var/lib/otelcol/queue/<file> /var/lib/otelcol/queue/<file>.damaged-<date>. Start the pod; it makes a new empty queue.
+  3. Keep the moved file as evidence and for repair. The records in it are NOT in the table. Remove it only when a person has dealt with them; the volume has room for one set.
+When the queue is full, new requests are refused with 503 and the sender sends them again. The queue file may grow to three times the queue size, and the volume must hold that for every exporter: the file also grows while the queue is read, so it needs room beyond the queue; the render refuses such values. Keep an eye on the volume (alert sre-volume-almost-full) and on the queue (sre-collector-queue-filling) and act before they fill.
+Storage class: the pod runs as user 10001 and relies on fsGroup 10001 to write to the volume. A class whose volumes ignore fsGroup (some NFS and CSI drivers) leaves the directory unwritable: the pod then fails at start with "permission denied" on /var/lib/otelcol/queue and accepts nothing. Pick a class that honours fsGroup, or make the volume writable for group 10001.
+{{- end }}
