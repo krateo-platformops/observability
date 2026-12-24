@@ -70,6 +70,16 @@ def agent_config(root):
     cfg = L.reduce_config(relay, ["logs", "metrics/otlp"])
     cfg["exporters"] = {k: v for k, v in cfg["exporters"].items() if k.startswith("otlp_grpc/export")}
     cfg["exporters"]["nop"] = {}
+    # reduce_config takes k8sattributes out (it needs the API server), so no sender would resolve to a pod, the agent would mark the metric
+    # as unverified and the export collector would drop it, as it must. A stand-in at the place of k8sattributes plays the resolved
+    # connection: it sets the pod uid and the namespace k8sattributes would set. The identity steps around it stay as rendered.
+    procs = cfg["service"]["pipelines"]["metrics/otlp"]["processors"]
+    if "transform/identity-claim" not in procs or "transform/identity-verify" not in procs:
+        raise SystemExit(f"the identity steps are not in metrics/otlp: {procs}")
+    cfg["processors"]["transform/stand-in-k8sattributes"] = {"metric_statements": [{"context": "resource", "statements": [
+        'set(attributes["k8s.pod.uid"], "6f1c8a52-0b3d-4c1e-9a77-2d5e8b1f0a11")',
+        f'set(attributes["k8s.namespace.name"], "{L.NAMESPACE}")']}]}
+    procs.insert(procs.index("transform/identity-claim") + 1, "transform/stand-in-k8sattributes")
     for p in cfg["service"]["pipelines"].values():
         p["exporters"] = list(dict.fromkeys(e if e.startswith("otlp_grpc/export") else "nop" for e in p["exporters"]))
     return cfg, image
