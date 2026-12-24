@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Time limits of the clickhouse-client calls in the Jobs of krateo-slo-rollup, krateo-portal-rollup, krateo-llm-usage-writer,
-# krateo-store-backup and krateo-observability (the schema applier and the maintenance sync).
+# Time limits of the clickhouse-client calls in the Jobs of krateo-slo-rollup, krateo-portal-rollup, krateo-llm-usage-writer
+# and krateo-store-backup (krateo-observability follows on top of its own pending release).
 #
 # The scripts are rendered by helm; the limit block of each (CH_QUERY_TIMEOUT= .. the closing brace of the function) is cut out of the
 # rendered script and run, as the Job runs it, in the ClickHouse image:
@@ -46,9 +46,7 @@ add krateo-slo-rollup slo CHQ
 add krateo-portal-rollup portal CHQ
 add krateo-llm-usage-writer llm CHQ --set enabled=true
 add krateo-store-backup backup CHQ --set 's3.endpoint=http://store.example:9000' --set s3.bucket=bk --set credentials.existingSecret.name=s3keys --set clickhouse.credentialsSecret.name=chcreds --set networkPolicy.enabled=false --set 'sets[0].name=audit' --set 'sets[0].databases={db1}' --set 'sets[0].schedule=0 * * * *' --set sets[0].retentionDays=30
-# the schema applier's function is `ch`, in a file helm puts into a ConfigMap built from files/ (apply.sh)
-add krateo-observability schema ch
-[ "${#CASES[@]}" -ge 5 ] || fail "only ${#CASES[@]} limit blocks found (expected at least 5: slo, portal, llm ddl+run, backup, schema)"
+[ "${#CASES[@]}" -ge 5 ] || fail "only ${#CASES[@]} limit blocks found (expected at least 5: slo, portal, llm ddl+run, backup)"
 printf 'cases: %s\nimage: %s\n' "${CASES[*]}" "$IMAGE"
 
 # --- 2. the in-container runner: sources a block, calls the function once, prints rc and elapsed
@@ -81,6 +79,27 @@ for c in "${CASES[@]}"; do
   else
     fail "silent listener: $f rc=${rc:-?} elapsed=${el:-?}s: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
   fi
+done
+
+# --- 3b. a whole run against the silent listener: the first call that gets no answer ends the run's waiting, the rest return at once
+cat > "$W/dump.py" <<'PY'
+import sys, subprocess, yaml, os
+chart, out = sys.argv[1], sys.argv[2]
+os.makedirs(out, exist_ok=True)
+for d in yaml.safe_load_all(subprocess.check_output(["helm", "template", "t", chart], stderr=subprocess.DEVNULL)):
+    if d and d.get("kind") == "ConfigMap" and d["metadata"]["name"].endswith("-scripts"):
+        for k, v in d["data"].items(): open(os.path.join(out, k), "w").write(v)
+PY
+chmod -R a+rX "$W"
+for spec in "krateo-slo-rollup slo" "krateo-portal-rollup portal"; do
+  set -- $spec; chart=$1; pre=$2
+  python3 -I "$W/dump.py" "$REPO/charts/$chart" "$W/run-$pre" || { fail "render $chart scripts"; continue; }
+  chmod -R a+rX "$W"
+  docker exec chl-listen sh -c 'pkill nc; sleep 1; (sleep 600 | nc -l -p 9997 >/dev/null 2>&1 &)' >/dev/null 2>&1 </dev/null; sleep 2
+  out=$(timeout 150 docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9997 -e CH_USER=default -e CH_PASSWORD=x -e CH_DB=default -e CH_QUERY_TIMEOUT=1 -e CH_CONNECT_TIMEOUT=3 chl-listen sh -c 'a=$(date +%s); sh /w/run-'"$pre"'/apply.sh; echo "RC=$? TOTAL=$(( $(date +%s) - a ))"' 2>&1 </dev/null)
+  tot=$(printf '%s\n' "$out" | sed -n 's/.*TOTAL=\([0-9]*\)$/\1/p'); n=$(printf '%s\n' "$out" | grep -c 'the client was stopped after')
+  if [ -n "$tot" ] && [ "$tot" -le 30 ] && [ "$n" = "1" ] && ! printf '%s' "$out" | grep -q 'RC=0 '; then ok "whole run: $chart ends after ${tot}s against a silent server, one wait (a call per wait would be 11 or 12 x 18 s)"
+  else fail "whole run: $chart total=${tot:-?}s waits=$n: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)"; fi
 done
 
 # --- 4. a real server: the server's own limit, then a paused server

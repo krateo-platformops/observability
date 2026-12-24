@@ -149,12 +149,6 @@ sloDashboard:
 # on an install or an upgrade that changes the DDL, the image or the chart version.
 schemaApplier:
   enabled: true
-  # Seconds the job waits for a connection to be made, and the longest ONE statement or guard may run (the server stops it; the client
-  # gives up ten seconds later and the step is retried like any other transient error). Without them a ClickHouse that accepts a
-  # connection and never answers holds the job until its deadline (3600 s for the Job, 1800 s for the CronJob) kills it without a word.
-  # Twice queryTimeoutSeconds must stay below the CronJob's 1800 s.
-  connectTimeoutSeconds: 30
-  queryTimeoutSeconds: 300
   cronjob:
     enabled: true
     schedule: "*/15 * * * *"

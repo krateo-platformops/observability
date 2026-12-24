@@ -39,6 +39,9 @@ spec:
                 - name: scripts
                   mountPath: /scripts
                   readOnly: true
+                # The marker a call that got no answer leaves (scripts: CHQ), so the rest of the run makes no further call.
+                - name: work
+                  mountPath: /work
               resources:
                 {{- toYaml .Values.resources | nindent 16 }}
               {{- with .Values.containerSecurityContext }}
@@ -46,6 +49,9 @@ spec:
                 {{- toYaml . | nindent 16 }}
               {{- end }}
           volumes:
+            - name: work
+              emptyDir:
+                sizeLimit: 1Mi
             - name: scripts
               configMap:
                 name: {{ include "krateo-slo-rollup.fullname" . }}-scripts

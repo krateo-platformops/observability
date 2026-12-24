@@ -288,7 +288,11 @@ data:
     while :; do
       status=$(CHQ -q "SELECT status FROM system.backups WHERE id = '$BACKUP_ID'" 2>"$W/ch.err") || status="?"
       case "$status" in
-        CREATING_BACKUP|"?") [ "$status" = "?" ] && gone=$((gone+1)) || gone=0 ;;
+        CREATING_BACKUP) gone=0 ;;
+        # No answer at all (the call timed out or the server is unreachable): the backup may well still be running on the server, so ask
+        # again until backupTimeoutSeconds. It is not "gone" and never a reason to give up on it, or to start another one.
+        "?") ;;
+        # The server answered and does not know the id.
         "") gone=$((gone+1)) ;;
         *) break ;;
       esac
@@ -302,7 +306,8 @@ data:
           [ "$st" = "CREATING_BACKUP" ] || break
           sleep 5
         done
-        put CANCEL_STATUS "${st:-?}" "$W/result.env"
+        # CANCEL_STATUS: "?" = the server gave no answer, "gone" = it answered and does not know the id. With "?" or CREATING_BACKUP finalize leaves the objects alone.
+        put CANCEL_STATUS "${st:-gone}" "$W/result.env"
         fail backup_timeout "the backup $BACKUP_ID did not finish in ${BACKUP_TIMEOUT_SECONDS} s; after the cancel system.backups says: ${st:-?}"
       fi
       sleep "${POLL_SECONDS:-10}"
@@ -422,7 +427,11 @@ data:
              else { echo "writing metadata.json to the store failed:"; cat "$W/aws.err"; } > "$W/detail.txt"; fi; }
     fi
 
-    if [ "$RESULT" = "failed" ] && [ -n "${BACKUP_ID:-}" ] && [ -z "${STAGE_FAIL:-}" ]; then
+    if [ "$RESULT" = "failed" ] && [ -n "${BACKUP_ID:-}" ] && [ -z "${STAGE_FAIL:-}" ] && { [ "${CANCEL_STATUS:-}" = "?" ] || [ "${CANCEL_STATUS:-}" = "CREATING_BACKUP" ]; }; then
+      # The server did not confirm that the backup stopped (it did not answer, or it is still creating it): what is under the backup's prefix
+      # may still be being written, so nothing is deleted. It is not a base (no metadata.json); the next run's plan and the prune ignore it.
+      log "cleanup skipped: the server did not confirm that backup $BACKUP_ID stopped (CANCEL_STATUS ${CANCEL_STATUS:-?}); its objects are left as they are"
+    elif [ "$RESULT" = "failed" ] && [ -n "${BACKUP_ID:-}" ] && [ -z "${STAGE_FAIL:-}" ]; then
       # What a failed backup left. Not a base: no metadata.json, so plan.sh never picks it. A refused delete (a locked bucket) is logged and does not matter.
       list_keys "$SETP/$CHAIN/$BACKUP_ID/" > "$W/partial.keys" || : > "$W/partial.keys"
       if [ -s "$W/partial.keys" ]; then

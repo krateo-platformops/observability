@@ -173,11 +173,14 @@ data:
     # The wall-clock cap around the client is the backstop for a server that greets and then goes silent. The chart sets both from
     # clickhouse.queryTimeoutSeconds and clickhouse.connectTimeoutSeconds; CH_QT sets another query limit for one call (CH_NOSRV=1 sends no
     # max_execution_time: a BACKUP statement hands its settings to the backup it starts). A cap that fires prints a ClickHouse-style
-    # line (Code: 209, SOCKET_TIMEOUT), so the caller's own error handling sees a normal error text.
+    # line (Code: 209, SOCKET_TIMEOUT), so the caller's own error handling sees a normal error text, and it leaves a marker in /work:
+    # every later call of the run returns 209 at once, so a server that never answers costs the run ONE wait, not one per call.
     CH_QUERY_TIMEOUT=${CH_QUERY_TIMEOUT:-120}
     CH_CONNECT_TIMEOUT=${CH_CONNECT_TIMEOUT:-30}
     BACKFILL_QUERY_TIMEOUT=${BACKFILL_QUERY_TIMEOUT:-1500}
     CHQ() {
+      # After one call that got no answer at all, no other call of this run is made: they would each wait the same time for the same silence.
+      if [ -f "${CH_WORK:-/work}/ch-timeout" ]; then echo "Code: 209. ClickHouse did not answer an earlier call of this run; this call was not made (SOCKET_TIMEOUT)" >&2; return 209; fi
       _qt=${CH_QT:-$CH_QUERY_TIMEOUT}
       _hard=$(( (_qt > CH_CONNECT_TIMEOUT ? _qt : CH_CONNECT_TIMEOUT) + 15 ))
       _srv="--max_execution_time=$_qt"
@@ -187,7 +190,7 @@ data:
       _cq=0
       # shellcheck disable=SC2086
       $_cw clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --user "$CH_USER" --password "$CH_PASSWORD" --database "$CH_DB" --history_file=/dev/null --connect_timeout="$CH_CONNECT_TIMEOUT" --handshake_timeout_ms=$((CH_CONNECT_TIMEOUT * 1000)) --send_timeout=$((_qt + 10)) --receive_timeout=$((_qt + 10)) $_srv "$@" || _cq=$?
-      case "$_cq" in 124|137|143) echo "Code: 209. Timeout exceeded: the client was stopped after $_hard seconds without an answer (SOCKET_TIMEOUT)" >&2 ;; esac
+      case "$_cq" in 124|137|143) echo "Code: 209. Timeout exceeded: the client was stopped after $_hard seconds without an answer (SOCKET_TIMEOUT); the run makes no further ClickHouse call" >&2; : > "${CH_WORK:-/work}/ch-timeout" 2>/dev/null || true ;; esac
       return "$_cq"
     }
     has() { CHQ -q "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name = '$1'"; }
