@@ -78,7 +78,7 @@ def agent_config(root):
 def run_once(root, label, export_cfg, export_image, agent_cfg, agent_image, expect_new):
     print(f"--- {label}", flush=True)
     with L.Rig("expnop") as rig:
-        work, out, sdir = rig.tmpdir(), rig.tmpdir(True), rig.tmpdir()
+        work, out, sdir, pods = rig.tmpdir(), rig.tmpdir(True), rig.tmpdir(), rig.tmpdir()
         (work / "agent.yaml").write_text(yaml.safe_dump(agent_cfg, sort_keys=False))
         (work / "export.yaml").write_text(yaml.safe_dump(export_cfg, sort_keys=False))
         (sdir / "standin.yaml").write_text(yaml.safe_dump(STAND_IN))
@@ -88,14 +88,17 @@ def run_once(root, label, export_cfg, export_image, agent_cfg, agent_image, expe
                       mounts=[f"{work}:/cfg:ro"], user="10001")
         time.sleep(4)
         agent = rig.run("agent", agent_image, "--config=/cfg/agent.yaml", ports=(4318, 8888), env=L.collector_env(None),
-                        mounts=[f"{work}:/cfg:ro"])
+                        mounts=[f"{work}:/cfg:ro", f"{pods}:/var/log/pods:ro"])
         otlp, tel = rig.host_port(agent, 4318), rig.host_port(agent, 8888)
         L.wait_until(lambda: L.port_open(otlp), "the agent's OTLP port", 60)
         time.sleep(3)
-        rec = {"timeUnixNano": L.now_ns(), "observedTimeUnixNano": L.now_ns(), "severityNumber": 9, "body": L.sv("reconciling " + PLANTED),
-               "attributes": [L.kv("planted", PLANTED)]}
+        # The agent's own path for ordinary logs to the export collector is the container log FILE (its `logs` pipeline has the filelog
+        # receiver only): CRI lines under /var/log/pods/<namespace>_<pod>_<uid>/<container>/, as tests/export-senders-routing-docker.py writes them.
+        d = pods / "testns_filepod_6f1c8a52-0b3d-4c1e-9a77-2d5e8b1f0a11" / "app"
+        d.mkdir(parents=True)
         for i in range(5):
-            L.post(otlp, "/v1/logs", L.log_req("core-provider", "github.com/krateo-platformops/core-provider", [dict(rec)]))
+            with open(d / "0.log", "a") as fh:
+                fh.write(time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + f".000000000Z stdout F reconciling {PLANTED} {i}\n")
             L.post(otlp, "/v1/metrics", L.gauge_req("export.test.gauge", i + 1))
             time.sleep(1)
 
@@ -107,6 +110,8 @@ def run_once(root, label, export_cfg, export_image, agent_cfg, agent_image, expe
                     ("send_failed_log_records", "send_failed_metric_points", "send_failed_spans", "sent_log_records", "sent_metric_points")}
         # past the batch windows of the agent and of the export collector
         L.wait_until(lambda: counters()["sent_metric_points"] > 0, "the agent to have sent metrics to the export collector", 90)
+        L.wait_until(lambda: counters()["sent_log_records"] + counters()["send_failed_log_records"] > 0,
+                     "the agent to have sent (or failed to send) the file log lines to the export collector", 90)
         time.sleep(12)
         c = counters()
         raw = (out / "received.jsonl").read_text() if (out / "received.jsonl").exists() else ""
