@@ -14,6 +14,10 @@ character, a missing value. These refuse the combinations.
 */}}
 {{- define "otel-collector-daemonset.guards" -}}
 {{- $ts := .Values.tenantShipper }}
+{{- $cht := ((index .Values "opentelemetry-collector").config).clickhouseTls | default dict }}
+{{- if and .Values.hostAgent.enabled (not $ts.enabled) }}
+{{- include "krateo-collector.clickhouseTlsPodGuard" (dict "ct" $cht "oc" (index .Values "opentelemetry-collector") "where" "the node agent") }}
+{{- end }}
 {{- if $ts.enabled }}
 {{- if .Values.hostAgent.enabled }}
 {{- fail "tenantShipper.enabled and hostAgent.enabled are both true. The shipper replaces the node agent (hostPorts, hostPath /, a ClusterRole) and must not render beside it: set hostAgent.enabled to false." }}

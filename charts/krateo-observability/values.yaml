@@ -115,6 +115,55 @@ otelCredentials:
   username: otelcollector
   password: ""
 
+# TLS BETWEEN CLICKHOUSE (AND KEEPER) AND THEIR CLIENTS, AS AN OPTION. OFF: nothing below is read and the render is the one without it.
+#
+# The switches are the custom resources' own (clickhouse-operator 0.0.7) and live where the resources' values live. They are NOT set here, so
+# that an install which does not use them renders byte for byte what it rendered before. Set them in your values:
+#
+#   clickstack:
+#     clickhouse:
+#       cluster:
+#         spec:
+#           settings:
+#             tls:
+#               enabled: true            # adds 9440 (native, TLS) and 8443 (HTTPS) beside 9000 and 8123
+#               required: false          # true closes 9000 and 8123 (needs enabled: true); set it last, on its own
+#               serverCertSecret: {name: clickhouse-server-tls}   # keys tls.crt and tls.key
+#               caBundle: {name: clickhouse-server-tls, key: ca.crt}   # what the server trusts: needed when Keeper has TLS on
+#       keeper:
+#         spec:
+#           settings:
+#             tls: {enabled: true, required: false, serverCertSecret: {name: keeper-tls}}   # Keeper's secure port is 2281
+#
+# Refused (schema and render guards): a value that is not true or false, `required` without `enabled`, `enabled` without serverCertSecret.name.
+# Turning any of it on or off, and changing `required`, changes ports, volumes and server configuration: the pods of that resource ROLL.
+# The plain ports stay open while `required` is false, so a client that has not moved keeps working. ClickHouse's liveness probe moves to
+# the secure port with `required`. A new certificate in the same Secret is picked up by the server without a restart.
+#
+# The server certificate is yours (an existing Secret) or, with certificate.enabled, a cert-manager Certificate from the issuer named here:
+# one per resource whose tls.enabled is true, written to the Secret that resource names in serverCertSecret.name. ECDSA P-256, usages
+# server auth and digital signature, the key renewed with the certificate. Its names are the headless Service of the resource, in the
+# forms a client may use (short, with the namespace, with .svc, with .svc.<clusterDomain>), the same under a wildcard for the pods, and localhost.
+clickhouseTls:
+  # With a ClickHouse or Keeper tls.enabled, the render looks up the Secret named in its serverCertSecret and refuses when it does not exist or lacks tls.crt,
+  # tls.key or ca.crt (a missing Secret closes every port of that server until it exists). A render without a cluster to ask (helm template) finds nothing:
+  # set this to true there, to say you have checked that the Secrets are in place. Left false, the render stays refused rather than pass silently.
+  serverSecretsExist: false
+  certificate:
+    enabled: false
+    issuerRef:
+      name: ""
+      kind: ClusterIssuer
+      group: cert-manager.io
+    # cert-manager's own defaults when empty (duration 90 days, renewal at two thirds). A Go duration, e.g. 2160h.
+    duration: ""
+    renewBefore: ""
+    clusterDomain: cluster.local
+    clickhouse:
+      extraDnsNames: []
+    keeper:
+      extraDnsNames: []
+
 # HyperDX external access. The upstream chart only emits a ClusterIP Service
 # (krateo-clickstack-app); enabling this renders an ADDITIONAL LoadBalancer Service
 # for the HyperDX UI (no hardcoded IP — the cloud assigns one).
@@ -174,6 +223,19 @@ schemaApplier:
   cronjob:
     enabled: true
     schedule: "*/15 * * * *"
+
+# clickhouseClient: how this chart's own clickhouse-client jobs (the schema Job and CronJob, the maintenance sync) reach the server. tls is the value every chart that
+# runs clickhouse-client shares (hack/templates/_clickhouse-client-tls.tpl): false = the render is exactly what it was without it (port 9000); true = the jobs
+# connect to tls.port with secure on, the CA from the ConfigMap caConfigMap.name in this release's namespace (key caConfigMap.key) mounted at mountPath,
+# verificationMode strict, no other CA trusted. The server must listen on tls.port (clickstack.clickhouse.cluster.spec settings.tls) first.
+clickhouseClient:
+  tls:
+    enabled: false
+    port: 9440
+    mountPath: /etc/clickhouse-ca
+    caConfigMap:
+      name: ""
+      key: ca.crt
 
 # maintenanceSync (0.1.109): the CronJob that copies the declared MaintenanceWindow objects (observability.krateo.io/v1alpha1, a
 # cluster-scoped kind shipped by the alert-provider-crds chart) into ClickHouse, table krateo_maintenance_windows, which the

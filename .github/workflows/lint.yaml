@@ -81,6 +81,11 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 hack/sync-self-telemetry.py --check
 
+      # clickhouse.tls of every chart that runs clickhouse-client has ONE definition (hack/templates/_clickhouse-client-tls.tpl); each chart carries a copy.
+      - name: clickhouse-client TLS copies are in step with their source
+        if: ${{ !cancelled() }}
+        run: python3 hack/sync-clickhouse-client.py --check
+
       # kind and helm plugins come from pinned, sha256-verified downloads (.github/actions/install-*), never
       # from helm/kind-action or a plugin install hook, which failed intermittently on their checksum fetch.
       - name: No unpinned kind or helm-plugin install

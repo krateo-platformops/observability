@@ -68,7 +68,8 @@ type: application
 # 0.3.3: the CronJob renders `suspend: false`. A field a chart does not render keeps a value set by hand, so a writer suspended for a restore stayed off after the
 # composition was resumed. The ClickHouse login reaches clickhouse-client as CLICKHOUSE_USER and CLICKHOUSE_PASSWORD in its environment, not as --user and --password arguments
 # (an argument is visible in the process list). Nothing else in the render changes.
-version: 0.3.4
+# 0.3.5: clickhouse.tls (false by default; the render is then byte for byte what it was): the jobs connect to the encrypted native port with the CA from a ConfigMap, the client config is secure and strict and trusts only that CA. One definition for every chart that runs clickhouse-client (hack/templates/_clickhouse-client-tls.tpl).
+version: 0.3.5
 keywords:
   - llm
   - usage

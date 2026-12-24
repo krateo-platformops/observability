@@ -27,7 +27,13 @@ on:
   pull_request:
     paths:
       - "charts/krateo-observability/**"
+      - "charts/krateo-slo-rollup/**"
+      - "charts/krateo-portal-rollup/**"
+      - "charts/krateo-llm-usage-writer/**"
+      - "charts/krateo-store-backup/**"
       - "charts/krateo-sse-proxy/**"
+      - "tests/clickhouse-client-tls-render.py"
+      - "tests/clickhouse-client-tls-docker.py"
       - "charts/otel-collector-deployment/**"
       - "charts/otel-collector-tailsampling/**"
       - "charts/otel-collector-gateway/**"
@@ -36,6 +42,8 @@ on:
       - "tests/helm4-render.py"
       - "tests/reports-to-makers-render.py"
       - "tests/collector-helm4-render.py"
+      - "tests/collector-clickhouse-tls-render.py"
+      - "tests/collector-clickhouse-tls-docker.py"
       - "tests/tenant-shipper-render.py"
       - "tests/export_senders_lib.py"
       - "tests/vendored.py"
@@ -46,7 +54,13 @@ on:
     branches: [main]
     paths:
       - "charts/krateo-observability/**"
+      - "charts/krateo-slo-rollup/**"
+      - "charts/krateo-portal-rollup/**"
+      - "charts/krateo-llm-usage-writer/**"
+      - "charts/krateo-store-backup/**"
       - "charts/krateo-sse-proxy/**"
+      - "tests/clickhouse-client-tls-render.py"
+      - "tests/clickhouse-client-tls-docker.py"
       - "charts/otel-collector-deployment/**"
       - "charts/otel-collector-tailsampling/**"
       - "charts/otel-collector-gateway/**"
@@ -55,6 +69,8 @@ on:
       - "tests/helm4-render.py"
       - "tests/reports-to-makers-render.py"
       - "tests/collector-helm4-render.py"
+      - "tests/collector-clickhouse-tls-render.py"
+      - "tests/collector-clickhouse-tls-docker.py"
       - "tests/tenant-shipper-render.py"
       - "tests/export_senders_lib.py"
       - "tests/vendored.py"
@@ -122,9 +138,56 @@ jobs:
           python3 tests/collector-helm4-render.py .
           "$RUNNER_TEMP/helm3/linux-amd64/helm"
           "$RUNNER_TEMP/helm4/linux-amd64/helm"
+      - name: ClickHouse over TLS in the collector chart (every exporter moves, a lone ca_pem is refused)
+        if: ${{ !cancelled() }}
+        run: python3 tests/collector-clickhouse-tls-render.py . "$RUNNER_TEMP/helm3/linux-amd64/helm"
+      - name: clickhouse.tls of every chart that runs clickhouse-client (off = nothing, on = every container, no CA name = refused)
+        if: ${{ !cancelled() }}
+        run: python3 tests/clickhouse-client-tls-render.py . "$RUNNER_TEMP/helm3/linux-amd64/helm"
       - name: Render the tenant shipper under both and compare
         if: ${{ !cancelled() }}
         run: >-
           HELM="$RUNNER_TEMP/helm3/linux-amd64/helm" BASE_REF=HEAD
           python3 tests/tenant-shipper-render.py .
           --helm4 "$RUNNER_TEMP/helm4/linux-amd64/helm"
+
+  # A rendered chart proves nothing about arrival (a lone tls.ca_pem rendered and nothing arrived): the collector charts' own images,
+  # their own rendered config, a ClickHouse that listens only on the encrypted port; 50 records of each kind counted per exporter, a wrong CA must give 0.
+  counted-record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: A counted record per ClickHouse exporter over the encrypted port
+        run: python3 tests/collector-clickhouse-tls-docker.py . --results "$RUNNER_TEMP/counted"
+
+  # Every clickhouse-client chart against a ClickHouse with ONLY the encrypted ports: the job's own rendered container does its work, a wrong CA fails it.
+  clients-counted:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: The clients over the encrypted port, wrong CA as the control
+        run: python3 tests/clickhouse-client-tls-docker.py . --results "$RUNNER_TEMP/clients"

@@ -265,3 +265,10 @@ back). `tests/apply-docker.py` holds the same against a plain ClickHouse in dock
   connector's cardinality cap is hit, those calls count as successes of no route.
 - **Route cardinality is the connector's**: one row per day per surviving combination. Page-level
   RUM routes are client-supplied, so the cap in the collector is what bounds them.
+
+## ClickHouse over TLS
+
+`clickhouse.tls` (default `enabled: false`; the render is then exactly what it was without it). When enabled, the jobs of this chart connect to `clickhouse.tls.port` (9440) instead of `clickhouse.port`,
+with `secure` on and the CA from the ConfigMap `clickhouse.tls.caConfigMap.name` (key `ca.crt`, in the release's namespace) mounted at `clickhouse.tls.mountPath`. The chart renders a client config
+(`/etc/clickhouse-client/config.xml`) that is secure, `verificationMode: strict` and trusts no other CA; the scripts are not changed, they already pass `--port "$CH_PORT"`. The server's certificate must come from that CA; its name is not checked by clickhouse-client (measured, also with strict), so any server of that CA is accepted.
+An enabled switch with no CA name is refused at render. The server must listen on the encrypted port first (the platform chart's ClickHouse settings.tls).

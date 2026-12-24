@@ -1,0 +1,7 @@
+{{- /* clickhouseClient.tls: the client config the schema Job and the maintenance sync read (see _clickhouse-client-tls.tpl). Renders nothing while it is off. */ -}}
+{{- $ch := dict "port" 9000 "tls" .Values.clickhouseClient.tls }}
+{{- include "krateo-clickhouse-client.guard" (dict "ch" $ch "who" "krateo-observability") }}
+{{- if .Values.clickhouseClient.tls.enabled }}
+---
+{{ include "krateo-clickhouse-client.configMap" (dict "name" "krateo-observability-clickhouse-client" "namespace" .Release.Namespace "labels" (printf "app.kubernetes.io/managed-by: %s\napp.kubernetes.io/part-of: krateo-observability-stack" .Release.Service) "ch" $ch) }}
+{{- end }}

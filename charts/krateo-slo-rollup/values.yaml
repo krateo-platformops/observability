@@ -13,6 +13,17 @@ clickhouse:
   # activeDeadlineSeconds kills it without a word; now the run ends with a ClickHouse error text (Code 209 or 159).
   connectTimeoutSeconds: 10
   queryTimeoutSeconds: 45
+  # CLICKHOUSE OVER TLS (value shared by every chart that runs clickhouse-client, hack/templates/_clickhouse-client-tls.tpl). false = the render is exactly what it
+  # was without this key. true = the jobs connect to `tls.port` with `secure` on, the CA from the ConfigMap caConfigMap.name (in this release's namespace, key
+  # caConfigMap.key) mounted at mountPath, verificationMode strict and no other CA trusted; clickhouse.port is not used while it is on. The server must listen on
+  # tls.port (krateo-observability's ClickHouse CR: settings.tls) before this is turned on.
+  tls:
+    enabled: false
+    port: 9440
+    mountPath: /etc/clickhouse-ca
+    caConfigMap:
+      name: ""
+      key: ca.crt
   # The database the collector's clickhouse exporter writes. The rollup is created here too.
   database: default
   # krateo-observability's `slo_rollup` user, which exists for this chart: SELECT on the two source

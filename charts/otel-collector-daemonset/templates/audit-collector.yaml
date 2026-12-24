@@ -262,9 +262,20 @@ spec:
             {{- if $disk.enabled }}
             - {name: queue, mountPath: /var/lib/otelcol}
             {{- end }}
+            {{- include "krateo-collector.clickhouseCaMount" ($sub.Values.config.clickhouseTls | default dict) | nindent 12 }}
+            {{- /* the agent's own clickhouse-ca mount (the guard asks for it there) is replaced by this pod's, from the same switch */}}
+            {{- $em := list }}{{ range $m := ($sub.Values.extraVolumeMounts | default list) }}{{ if not (and ($sub.Values.config.clickhouseTls).enabled (eq $m.name "clickhouse-ca")) }}{{ $em = append $em $m }}{{ end }}{{ end }}
+            {{- with $em }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: config
           configMap: {name: {{ $name }}, items: [{key: relay, path: relay.yaml}]}
+        {{- include "krateo-collector.clickhouseCaVolume" ($sub.Values.config.clickhouseTls | default dict) | nindent 8 }}
+        {{- $ev := list }}{{ range $v := ($sub.Values.extraVolumes | default list) }}{{ if not (and ($sub.Values.config.clickhouseTls).enabled (eq $v.name "clickhouse-ca")) }}{{ $ev = append $ev $v }}{{ end }}{{ end }}
+        {{- with $ev }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
   {{- if $disk.enabled }}
   volumeClaimTemplates:
     - metadata:

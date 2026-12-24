@@ -16,6 +16,7 @@ on:
     paths:
       - "charts/**"
       - "tests/clickhouse-image-pin.py"
+      - "tests/collector-clickhouse-tls-docker.py"
       - "tests/chart-images.py"
       - "tests/vendored.py"
       - ".github/workflows/check-clickhouse-image-pin.yaml"
@@ -24,6 +25,7 @@ on:
     paths:
       - "charts/**"
       - "tests/clickhouse-image-pin.py"
+      - "tests/collector-clickhouse-tls-docker.py"
       - "tests/chart-images.py"
       - "tests/vendored.py"
   workflow_dispatch:

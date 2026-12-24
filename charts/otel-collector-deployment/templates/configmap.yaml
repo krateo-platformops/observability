@@ -1,2 +1,4 @@
 {{- /* The collector's ConfigMap; see _collector-config.tpl. */ -}}
+{{- $sub := index .Subcharts "opentelemetry-collector" }}
+{{- include "krateo-collector.clickhouseTlsPodGuard" (dict "ct" ($sub.Values.config.clickhouseTls | default dict) "oc" $sub.Values "addr" (eq (($sub.Values.image | default dict).repository | default "") "ghcr.io/krateo-platformops/otel-collector") "where" "otel-collector-deployment") }}
 {{- include "otel-collector-deployment.configMap" (index .Subcharts "opentelemetry-collector") }}

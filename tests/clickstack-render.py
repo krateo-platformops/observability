@@ -46,6 +46,13 @@ What it holds:
      containerTemplate.image.tag, clickstack.deployment.readinessProbe), with bounds that reject a bad value; the
      default values.yaml validates; a values file that sets clickhouse.persistence fails the render with 3.8.0's
      removed-key message. clickstack.hyperdx.deployment stays declared: 3.8.0 still reads that deprecated key.
+  9. TLS between ClickHouse (and Keeper) and their clients, as an option. Off, nothing of it is rendered: no settings.tls in either custom
+     resource and no Certificate, and the block absent, null or its parts null renders every object but the Secrets as the default does. On: ClickHouse
+     only, Keeper only, `required` written as set and `required: false` written as false; the spec differs from the default in settings.tls alone. Refused,
+     each beside its valid control: `required` without `enabled` (or with it false), `enabled` without a Secret name or with an empty one, a string where
+     true or false belongs, an unknown key (skipVerify), a caBundle without its key; the certificate option without an issuer name, with nothing to issue,
+     with an unknown issuer kind. The Certificate option: one per resource with TLS on, written to the Secret that resource names, the issuer, usages,
+     ECDSA P-256 with rotationPolicy Always, the names (bare, short, wildcard for the pods, localhost, the extra ones, the cluster domain).
 """
 import argparse
 import json
@@ -73,9 +80,10 @@ def check(ok, msg):
     return ok
 
 
-def helm_template(chart, *sets):
+def helm_template(chart, *sets, secrets_exist=True):
+    """secrets_exist: helm template has no cluster to look the Secrets up in, so the render says so (clickhouseTls.serverSecretsExist); False leaves the lookup guard in force."""
     args = ["helm", "template", "obs", str(chart), "-n", "krateo-system"]
-    for s in sets:
+    for s in (*sets, *(["clickhouseTls.serverSecretsExist=true"] if secrets_exist else [])):
         args += ["--set", s]
     r = subprocess.run(args, capture_output=True, text=True)
     docs = [d for d in yaml.safe_load_all(r.stdout) if d] if r.returncode == 0 else []
@@ -384,6 +392,144 @@ def main():
         app = next(d for d in ok_docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "krateo-clickstack")
         check(app["spec"]["template"]["spec"]["containers"][0]["readinessProbe"]["periodSeconds"] == 55, "clickstack.clickstack.deployment.readinessProbe.periodSeconds reaches the HyperDX container")
         check(spec(ok_docs, "ClickHouseCluster")["dataVolumeClaimSpec"]["resources"]["requests"]["storage"] == "20Gi", "the storage size reaches the ClickHouseCluster")
+
+    # 9. TLS between ClickHouse (and Keeper) and their clients, as an option
+    print("\n== 9. TLS of ClickHouse and Keeper, off by default")
+    CHT, KPT = "clickstack.clickhouse.cluster.spec.settings.tls", "clickstack.clickhouse.keeper.spec.settings.tls"
+    KP_KEY = ("KeeperCluster", "", "krateo-clickstack-keeper")
+    CAB = [f"{CHT}.caBundle.name=ch-server-tls", f"{CHT}.caBundle.key=ca.crt"]   # ClickHouse needs a caBundle once Keeper has TLS on (measured)
+    rc, off_docs, err = helm_template(chart)
+    check(rc == 0, "the default render succeeds" + ("" if rc == 0 else f": {err[:300]}"))
+    check("tls" not in (spec(off_docs, "ClickHouseCluster").get("settings") or {}) and "tls" not in (spec(off_docs, "KeeperCluster").get("settings") or {}),
+          "off: neither custom resource has a settings.tls (the operator's default, no TLS, applies)")
+    check(not [d for d in off_docs if d["kind"] == "Certificate"], "off: no Certificate is rendered")
+    # the block absent, null, or its parts null render the same objects as the default (Secrets hold generated passwords: left out)
+    plain = lambda ds: {k: v for k, v in by_key(ds).items() if k[0] != "Secret"}
+    for label, extra in (("clickhouseTls: null", ["clickhouseTls=null"]), ("clickhouseTls.certificate: null", ["clickhouseTls.certificate=null"]),
+                         ("certificate.enabled: false", ["clickhouseTls.certificate.enabled=false"])):
+        rc, d_docs, err = helm_template(chart, *extra, secrets_exist=False)  # nothing is switched on here, so no lookup is needed (and a null block cannot take a sub-key)
+        check(rc == 0 and plain(d_docs) == plain(off_docs), f"{label}: every object but the Secrets is the default's" + ("" if rc == 0 else f" (render failed: {err[:200]})"))
+    # ON: ClickHouse only
+    rc, on_docs, err = helm_template(chart, f"{CHT}.enabled=true", f"{CHT}.serverCertSecret.name=ch-server-tls")
+    check(rc == 0, "ClickHouse tls.enabled with a Secret renders" + ("" if rc == 0 else f": {err[:300]}"))
+    if rc == 0:
+        want = {"enabled": True, "serverCertSecret": {"name": "ch-server-tls"}}
+        check(spec(on_docs, "ClickHouseCluster")["settings"].get("tls") == want, f"on: ClickHouseCluster settings.tls is {want} and nothing more (required is not written)")
+        diff_ = spec_diff(by_key(off_docs)[CH_KEY]["spec"], by_key(on_docs)[CH_KEY]["spec"])
+        check(len(diff_) == 1 and diff_[0].startswith(".settings.tls:"), f"on: the ClickHouseCluster spec differs from the default only in settings.tls ({[l[:60] for l in diff_]})")
+        check(by_key(off_docs)[KP_KEY]["spec"] == by_key(on_docs)[KP_KEY]["spec"], "on (ClickHouse only): the KeeperCluster spec is the default's")
+        check(plain({k: v for k, v in by_key(on_docs).items() if k != CH_KEY}.values()) == plain({k: v for k, v in by_key(off_docs).items() if k != CH_KEY}.values()),
+              "on: no other object changes")
+        check(not [d for d in on_docs if d["kind"] == "Certificate"], "on with an existing Secret: no Certificate (the Secret is yours)")
+    # required is a value of its own
+    rc, rq_docs, err = helm_template(chart, f"{CHT}.enabled=true", f"{CHT}.required=true", f"{CHT}.serverCertSecret.name=ch-server-tls",
+                                     f"{CHT}.caBundle.name=ch-server-tls", f"{CHT}.caBundle.key=ca.crt")
+    check(rc == 0 and spec(rq_docs, "ClickHouseCluster")["settings"]["tls"] == {"enabled": True, "required": True, "serverCertSecret": {"name": "ch-server-tls"},
+          "caBundle": {"name": "ch-server-tls", "key": "ca.crt"}}, "required true with enabled, a Secret and a caBundle renders them all, as set")
+    rc, nr_docs, err = helm_template(chart, f"{CHT}.enabled=true", f"{CHT}.required=false", f"{CHT}.serverCertSecret.name=ch-server-tls")
+    check(rc == 0 and spec(nr_docs, "ClickHouseCluster")["settings"]["tls"].get("required") is False, "required false is written as false (the plain ports stay)")
+    # Keeper
+    rc, kp_docs, err = helm_template(chart, f"{KPT}.enabled=true", f"{KPT}.serverCertSecret.name=kp-tls", *CAB)
+    check(rc == 0 and spec(kp_docs, "KeeperCluster")["settings"]["tls"] == {"enabled": True, "serverCertSecret": {"name": "kp-tls"}}, "Keeper: tls.enabled with a Secret renders in the KeeperCluster")
+    if rc == 0:
+        check((spec(kp_docs, "ClickHouseCluster").get("settings") or {}).get("tls") == {"caBundle": {"name": "ch-server-tls", "key": "ca.crt"}}, "Keeper only: the ClickHouseCluster carries only the caBundle it needs to trust Keeper (no enabled)")
+        check(spec(kp_docs, "KeeperCluster")["containerTemplate"] == spec(off_docs, "KeeperCluster")["containerTemplate"], "Keeper: the image pin is untouched")
+    # refusals, each with its positive control above or below
+    for label, sets, needle in (
+            ("required without enabled", [f"{CHT}.required=true", f"{CHT}.serverCertSecret.name=s"], f"{CHT}.required is true but"),
+            ("required true, enabled false", [f"{CHT}.enabled=false", f"{CHT}.required=true", f"{CHT}.serverCertSecret.name=s"], f"{CHT}.required is true but"),
+            ("enabled without a Secret", [f"{CHT}.enabled=true"], f"{CHT}.serverCertSecret.name is not set"),
+            ("enabled with an empty Secret name", [f"{CHT}.enabled=true", f"{CHT}.serverCertSecret.name="], "serverCertSecret/name"),
+            ("Keeper: required without enabled", [f"{KPT}.required=true", f"{KPT}.serverCertSecret.name=s"], f"{KPT}.required is true but"),
+            ("Keeper: enabled without a Secret", [f"{KPT}.enabled=true"], f"{KPT}.serverCertSecret.name is not set")):
+        rc, _, err = helm_template(chart, *sets)
+        check(rc != 0 and needle in err, f"refused: {label}, naming {needle!r}" + ("" if rc != 0 else " (it rendered)"))
+    # The Secret must exist before the switch: a render that cannot look it up refuses unless told, explicitly, that the Secrets are there.
+    for label, key in (("ClickHouse", CHT), ("Keeper", KPT)):
+        extra = [*CAB] if key == KPT else []
+        rc, _, err = helm_template(chart, *extra, f"{key}.enabled=true", f"{key}.serverCertSecret.name=nothere", secrets_exist=False)
+        check(rc != 0 and "does not exist in namespace" in err and "nothere" in err and "clickhouseTls.serverSecretsExist: true" in err,
+              f"refused: {label} enabled with a Secret the render cannot find, and the message names the way out" + ("" if rc != 0 else " (it rendered)"))
+        rc, _, err = helm_template(chart, *extra, f"{key}.enabled=true", f"{key}.serverCertSecret.name=nothere")
+        check(rc == 0, f"{label}: enabled with a Secret named renders once clickhouseTls.serverSecretsExist says the Secret is there" + ("" if rc == 0 else f": {err[:200]}"))
+        rc, _, err = helm_template(chart, *extra, f"{key}.serverCertSecret.name=nothere", secrets_exist=False)
+        check(rc == 0, f"{label}: a Secret name with enabled unset renders without a lookup (a name alone restarts nothing)")
+    rc, _, err = helm_template(chart, f"{KPT}.enabled=true", f"{KPT}.required=true", f"{KPT}.serverCertSecret.name=kp-tls")
+    check(rc != 0 and "has no clickstack.clickhouse.cluster.spec.settings.tls.caBundle" in err, "refused: Keeper required (and enabled) without caBundle on ClickHouse, which leaves replicated writes failing with the pod Ready")
+    r = subprocess.run(["helm", "template", "obs", str(chart), "-n", "krateo-system", "--set-string", f"{CHT}.enabled=true", "--set", f"{CHT}.serverCertSecret.name=s"],
+                       capture_output=True, text=True)
+    check(r.returncode != 0 and "want boolean" in r.stderr, "refused: enabled as the string \"true\" (strict true or false)")
+    r = subprocess.run(["helm", "template", "obs", str(chart), "-n", "krateo-system", "--set", f"{CHT}.enabled=true", "--set-string", f"{CHT}.required=yes", "--set", f"{CHT}.serverCertSecret.name=s"],
+                       capture_output=True, text=True)
+    check(r.returncode != 0 and "want boolean" in r.stderr, "refused: required as the string yes")
+    rc, _, err = helm_template(chart, f"{CHT}.enabled=true", f"{CHT}.serverCertSecret.name=s", f"{CHT}.skipVerify=true")
+    check(rc != 0 and "skipVerify" in err, "refused: a key the schema does not know (skipVerify)")
+    rc, _, err = helm_template(chart, f"{CHT}.enabled=true", f"{CHT}.serverCertSecret.name=s", f"{CHT}.caBundle.name=x")
+    check(rc != 0 and "caBundle" in err, "refused: a caBundle without its key")
+    # the Certificate option
+    ISS = ["clickhouseTls.certificate.enabled=true", "clickhouseTls.certificate.issuerRef.name=krateo-private-ca"]
+    both = [*CAB, f"{CHT}.enabled=true", f"{CHT}.serverCertSecret.name=ch-server-tls", f"{KPT}.enabled=true", f"{KPT}.serverCertSecret.name=kp-tls"]
+    rc, c_docs, err = helm_template(chart, *ISS, *both, "clickhouseTls.certificate.duration=2160h", "clickhouseTls.certificate.renewBefore=720h",
+                                    "clickhouseTls.certificate.clickhouse.extraDnsNames[0]=clickhouse.example.internal")
+    check(rc == 0, "certificate.enabled with an issuer and both resources on renders" + ("" if rc == 0 else f": {err[:300]}"))
+    if rc == 0:
+        certs = {d["metadata"]["name"]: d for d in c_docs if d["kind"] == "Certificate"}
+        check(sorted(certs) == ["krateo-clickstack-clickhouse-tls", "krateo-clickstack-keeper-tls"], f"two Certificates: {sorted(certs)}")
+        ch_c = certs.get("krateo-clickstack-clickhouse-tls", {}).get("spec", {})
+        kp_c = certs.get("krateo-clickstack-keeper-tls", {}).get("spec", {})
+        check(ch_c.get("secretName") == "ch-server-tls" and kp_c.get("secretName") == "kp-tls", "each Certificate writes the Secret its resource names in serverCertSecret")
+        check(ch_c.get("issuerRef") == {"name": "krateo-private-ca", "kind": "ClusterIssuer", "group": "cert-manager.io"}, f"the issuer is the one named ({ch_c.get('issuerRef')})")
+        check(ch_c.get("duration") == "2160h" and ch_c.get("renewBefore") == "720h", "duration and renewBefore are passed")
+        check(ch_c.get("usages") == ["server auth", "digital signature"] and ch_c.get("privateKey") == {"algorithm": "ECDSA", "size": 256, "rotationPolicy": "Always"},
+              "usages server auth and digital signature; ECDSA P-256 with the key renewed (rotationPolicy Always)")
+        H = "krateo-clickstack-clickhouse-clickhouse-headless"
+        want_names = [H, H + ".krateo-system", H + ".krateo-system.svc", H + ".krateo-system.svc.cluster.local",
+                      "*." + H + ".krateo-system.svc", "*." + H + ".krateo-system.svc.cluster.local", "localhost", "clickhouse.example.internal"]
+        check(ch_c.get("dnsNames") == want_names, f"ClickHouse names: the bare and short forms, the wildcard for the pods, localhost, the extra one ({len(ch_c.get('dnsNames') or [])} names)")
+        K = "krateo-clickstack-keeper-keeper-headless"
+        check(kp_c.get("dnsNames", [None])[0] == K and "*." + K + ".krateo-system.svc" in kp_c.get("dnsNames", []) and "clickhouse.example.internal" not in kp_c.get("dnsNames", []),
+              "Keeper names: its own headless Service, bare and wildcard, without the ClickHouse extras")
+        check(kp_c.get("duration") == "2160h" and kp_c.get("renewBefore") == "720h", "Keeper's Certificate takes the same duration and renewBefore")
+    rc, d_docs, err = helm_template(chart, *ISS, *CAB, f"{KPT}.enabled=true", f"{KPT}.serverCertSecret.name=kp-tls", "clickhouseTls.certificate.clusterDomain=cluster.example")
+    check(rc == 0 and [d["metadata"]["name"] for d in d_docs if d["kind"] == "Certificate"] == ["krateo-clickstack-keeper-tls"], "Keeper only: one Certificate")
+    check(rc == 0 and any(n.endswith(".svc.cluster.example") for d in d_docs if d["kind"] == "Certificate" for n in d["spec"]["dnsNames"]), "clusterDomain is used in the names")
+    rc, _, err = helm_template(chart, "clickhouseTls.certificate.enabled=true", *both)
+    check(rc != 0 and "issuerRef.name" in err, "refused: certificate.enabled without an issuer name")
+    rc, _, err = helm_template(chart, *ISS)
+    check(rc != 0 and "nothing to issue" in err, "refused: certificate.enabled while no resource names a Secret")
+    rc, _, err = helm_template(chart, "clickhouseTls.certificate.issuerRef.kind=Other")
+    check(rc != 0 and "kind" in err, "refused: an issuer kind that is neither Issuer nor ClusterIssuer")
+    rc, c_off, err = helm_template(chart, "clickhouseTls.certificate.issuerRef.name=krateo-private-ca")
+    check(rc == 0 and not [d for d in c_off if d["kind"] == "Certificate"], "an issuer named but certificate.enabled false: no Certificate")
+    # the certificate comes first: a Secret named, tls.enabled still false -> the Certificate renders and the resource is not switched on
+    rc, f_docs, err = helm_template(chart, *ISS, f"{CHT}.serverCertSecret.name=ch-server-tls")
+    check(rc == 0, "certificate.enabled with a Secret named and tls.enabled unset renders" + ("" if rc == 0 else f": {err[:300]}"))
+    if rc == 0:
+        f_certs = [d for d in f_docs if d["kind"] == "Certificate"]
+        check([d["metadata"]["name"] for d in f_certs] == ["krateo-clickstack-clickhouse-tls"] and f_certs[0]["spec"]["secretName"] == "ch-server-tls",
+              "certificate first: one Certificate, for the resource that names a Secret, writing that Secret")
+        check(spec(f_docs, "ClickHouseCluster")["settings"]["tls"] == {"serverCertSecret": {"name": "ch-server-tls"}},
+              "certificate first: the custom resource carries only the Secret name, no enabled (the operator's default: no TLS)")
+    rc, f2_docs, err = helm_template(chart, *ISS, f"{CHT}.enabled=false", f"{CHT}.serverCertSecret.name=ch-server-tls")
+    check(rc == 0 and [d["metadata"]["name"] for d in f2_docs if d["kind"] == "Certificate"] == ["krateo-clickstack-clickhouse-tls"], "certificate first, with enabled: false written out: the same Certificate")
+    # one Secret named by both, with the certificate option: refused; two different names, or no certificate option: fine
+    rc, _, err = helm_template(chart, *ISS, f"{CHT}.serverCertSecret.name=same", f"{KPT}.serverCertSecret.name=same")
+    check(rc != 0 and "same Secret" in err, "refused: ClickHouse and Keeper name one Secret while certificate.enabled (two Certificates would write it)" + ("" if rc != 0 else " (it rendered)"))
+    rc, s_docs, err = helm_template(chart, *CAB, f"{CHT}.enabled=true", f"{CHT}.serverCertSecret.name=same", f"{KPT}.enabled=true", f"{KPT}.serverCertSecret.name=same")
+    check(rc == 0 and not [d for d in s_docs if d["kind"] == "Certificate"], "one Secret named by both without certificate.enabled (your own Secret with every name): renders, no Certificate")
+    # old values with null at every level the option reads render as the default (they rendered before the option existed)
+    for label, extra in (("keeper.spec.settings: null", ["clickstack.clickhouse.keeper.spec.settings=null"]),
+                         ("cluster.spec.settings.tls: null", [f"{CHT}=null"]), ("keeper.spec.settings.tls: null", [f"{KPT}=null"])):
+        rc, n_docs, err = helm_template(chart, *extra)
+        if rc == 0:
+            # the null the user wrote is passed to the custom resource as written (it was before the option existed); nothing else differs
+            same = all(v == by_key(off_docs).get(k) for k, v in plain(n_docs).items() if k not in (CH_KEY, KP_KEY)) and len(plain(n_docs)) == len(plain(off_docs))
+            dl = [l for k in (CH_KEY, KP_KEY) for l in spec_diff(by_key(off_docs)[k]["spec"], by_key(n_docs)[k]["spec"])]
+            check(same and all(l.startswith(".settings") for l in dl), f"{label}: renders; every object but the Secrets is the default's, the two custom resources differ only in the null written ({[l[:50] for l in dl]})")
+        else:
+            check(False, f"{label}: renders (failed: {err[:200]})")
+        rc, n2, err = helm_template(chart, *extra, *ISS)
+        check(rc != 0 and "nothing to issue" in err, f"{label} with certificate.enabled: refused with 'nothing to issue', not a template error" + ("" if rc != 0 else " (it rendered)"))
 
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0

@@ -1,4 +1,57 @@
 {
+  "definitions": {
+    "serverTls": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "TLS of the ClickHouse or Keeper server, written to spec.settings.tls of the custom resource as it stands (clickhouse-operator 0.0.7). Unset, nothing is written and the render is the one without TLS. enabled adds the secure ports beside the plain ones (ClickHouse 9440 and 8443, Keeper 2281); required, a value of its own, removes the plain ports. Either one rolls the pods. The rules that tie the fields together (required needs enabled; enabled needs serverCertSecret.name) are render guards in templates/clickhouse-tls.yaml.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Open the secure ports. A Secret with tls.crt and tls.key must be named in serverCertSecret."
+        },
+        "required": {
+          "type": "boolean",
+          "description": "Close the plain ports (ClickHouse 9000 and 8123). Only with enabled true. Set it last and separately: every client has to be on the secure ports first."
+        },
+        "serverCertSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A Secret in the release namespace with the keys tls.crt and tls.key (the layout cert-manager writes)."
+            }
+          }
+        },
+        "caBundle": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "key"
+          ],
+          "description": "The certificate authority the server trusts for the other side (for ClickHouse: the Keeper certificate, when Keeper has TLS on).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    }
+  },
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "krateo-observability values",
   "type": "object",
@@ -258,6 +311,39 @@
                               }
                             }
                           }
+                        }
+                      }
+                    },
+                    "settings": {
+                      "type": "object",
+                      "additionalProperties": true,
+                      "properties": {
+                        "tls": {
+                          "$ref": "#/definitions/serverTls"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "keeper": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "spec": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "properties": {
+                    "settings": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "additionalProperties": true,
+                      "properties": {
+                        "tls": {
+                          "$ref": "#/definitions/serverTls"
                         }
                       }
                     }
@@ -568,7 +654,6 @@
             "expected": {
               "type": "boolean",
               "description": "true where krateo-certificate-probe is installed: sre-certificate-probe-not-running then fires on a missing run also where the probe has never run. false: only where it ran in the last 6 days."
-
             },
             "namespace": {
               "type": "string",
@@ -731,6 +816,120 @@
         "resources": {
           "type": "object",
           "description": "Resources of the sync container."
+        }
+      }
+    },
+    "clickhouseTls": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "A cert-manager Certificate for the server certificate of ClickHouse and Keeper, as an option. Off by default; the TLS switches themselves are clickstack.clickhouse.cluster.spec.settings.tls and clickstack.clickhouse.keeper.spec.settings.tls.",
+      "properties": {
+        "serverSecretsExist": {
+          "type": "boolean",
+          "description": "Says the Secrets named in serverCertSecret exist and are filled, for a render that cannot look them up (helm template). Left false, a render with tls.enabled looks the Secret up and refuses when it is missing or lacks tls.crt, tls.key or ca.crt."
+        },
+        "certificate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "issuerRef": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "Issuer",
+                    "ClusterIssuer"
+                  ]
+                },
+                "group": {
+                  "type": "string"
+                }
+              }
+            },
+            "duration": {
+              "type": "string"
+            },
+            "renewBefore": {
+              "type": "string"
+            },
+            "clusterDomain": {
+              "type": "string",
+              "minLength": 1
+            },
+            "clickhouse": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "extraDnsNames": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "description": "Names added to the ones the chart derives."
+                }
+              }
+            },
+            "keeper": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "extraDnsNames": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "description": "Names added to the ones the chart derives."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "clickhouseClient": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "mountPath": {
+              "type": "string",
+              "pattern": "^/.+"
+            },
+            "caConfigMap": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          }
         }
       }
     }

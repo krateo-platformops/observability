@@ -35,7 +35,7 @@ spec:
         {{- toYaml .Values.networkPolicy.clickhousePeers | nindent 8 }}
       ports:
         - protocol: TCP
-          port: {{ .Values.clickhouse.port }}
+          port: {{ include "krateo-clickhouse-client.port" .Values.clickhouse }}
     {{- range .Values.networkPolicy.egress }}
     - to:
         - ipBlock:

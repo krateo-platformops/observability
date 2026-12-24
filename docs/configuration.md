@@ -628,7 +628,7 @@ All under `opentelemetry-collector:` (the upstream dep):
   'compositiondefinitions'`. A failed Ready on a definition emits no Kubernetes Event, so the two
   `sre-krateo-definition-*` alerts read the condition from these rows. `transform/definitions` trims
   the Body to `metadata.name`, `namespace`, `generation` and `status.observedGeneration`,
-  `conditions` (`keep_keys`), then redacts JWTs. They sit in their own pipeline so the `k8s-events` tag
+  `conditions` and `scaleToZero` with only its `waitingSince` (`keep_keys`, since core-provider 2.13.193 writes it), then redacts JWTs. They sit in their own pipeline so the `k8s-events` tag
   stays on events alone: `sre-kubernetes-events-missing` would otherwise read them as events. Volume
   on a production cluster (79 definitions, 2026-11-28): 22,752 rows a day, about 1.2 KB each trimmed (4.3 KB
   untrimmed, before `managedFields`), about 27 MB a day uncompressed. **The receiver needs the resource

@@ -131,6 +131,13 @@ After the upgrade it checks:
                      ClickHouse (0.1.116, from any release): settings.extraConfig gains exactly send_crash_reports {enabled: "false", send_logical_errors:
                      "false"} (the server's default configuration sends a crash report to the maker's error-tracking service); nothing else of the spec
                      changes. extraConfig is a file the server reads at start, so ClickHouse rolls once. It is refused when the old spec already has the key.
+       clickhouse-tls
+                     ClickHouse (with --tls, which turns TLS on in the upgrade; named alone, from a release that has the schema Job): settings.tls is
+                     added with exactly enabled true and serverCertSecret.name (no `required`: the plain ports stay) and nothing else of the spec changes.
+                     The secure ports, the Secret's mount and the server's openSSL block change the pod: ClickHouse rolls once, Keeper and MongoDB do not.
+                     --tls then runs the TLS phase after the other checks (plain clients keep working, a client with the right CA is accepted, a wrong
+                     CA, no CA and a wrong name are refused, a renewed certificate is served without a restart, `required` closes 9000 and 8123, the way
+                     back). It is refused when the old spec already has settings.tls;
        audit-sealer-setting
                      ClickHouse (0.1.116, from any older release with audit_sealer): audit_sealer's ONE grants item gains exactly
                      ALTER MODIFY SETTING ON default.krateo_audit_seal (krateo-audit-worm 0.2.1 sets the seal table's deduplication window with it),
@@ -248,6 +255,7 @@ import pathlib
 import re
 import secrets
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -1982,7 +1990,27 @@ def _strip_schema_job(old, new):
 
 
 # The allow-list of intended changes: name -> (the CR it touches, the function that checks and strips it).
+TLS_SECRET = "ch-server-tls"
+TLS_EXPECT = {"enabled": True, "serverCertSecret": {"name": TLS_SECRET}}
+TLS_SET = "clickstack.clickhouse.cluster.spec.settings.tls"
+
+
+def _strip_clickhouse_tls(old, new):
+    """TLS as an option (with --tls). ClickHouseCluster settings.tls is added with enabled true and the Secret's name, and
+    `required` absent or false (the API server writes the CRD's default, false): the secure ports 9440 and 8443 open beside 9000 and 8123, and the pod rolls once."""
+    problems = []
+    if "tls" in (old.get("settings") or {}):
+        problems.append(f"the old settings already has tls ({json.dumps(old['settings']['tls'])})")
+    got = (new.get("settings") or {}).get("tls")
+    if got not in (TLS_EXPECT, {**TLS_EXPECT, "required": False}):
+        problems.append(f"settings.tls is {json.dumps(got)}, want {json.dumps(TLS_EXPECT)}")
+    if not problems:
+        del new["settings"]["tls"]
+    return problems
+
+
 CHANGES = {
+    "clickhouse-tls": ("clickhouse", _strip_clickhouse_tls),
     "schema-job": ("clickhouse", _strip_schema_job),
     "showback-user": ("clickhouse", _strip_showback_user),
     "otel-dedup-window": ("clickhouse", _strip_otel_dedup_window),
@@ -2451,8 +2479,25 @@ def self_test():
         n.setdefault("settings", {}).setdefault("extraConfig", {})["send_crash_reports"] = dict(CRASH_REPORTS)
         fn(n)
         return n
+    TLSC = ["clickhouse-tls"]
+
+    def ch_with_tls(fn=lambda n: None, base=None, tls=None):
+        n = copy.deepcopy(base or ch_old)
+        n.setdefault("settings", {})["tls"] = copy.deepcopy(TLS_EXPECT if tls is None else tls)
+        fn(n)
+        return n
     cases = [
         # (name, cr, old, new, changes named, should be accepted)
+        ("clickhouse-tls: exactly the new block", "clickhouse", ch_old, ch_with_tls(), TLSC, True),
+        ("clickhouse-tls: beside the logger change", "clickhouse", ch_old, ch_with_tls(base=ch_new(user=False)), TLSC + SL, True),
+        ("clickhouse-tls: changed, not named", "clickhouse", ch_old, ch_with_tls(), [], False),
+        ("clickhouse-tls: named, no change", "clickhouse", ch_old, ch_old, TLSC, False),
+        ("clickhouse-tls: the old spec already has it", "clickhouse", ch_with_tls(), ch_with_tls(), TLSC, False),
+        ("clickhouse-tls: required false, as the API server writes it", "clickhouse", ch_old, ch_with_tls(tls={**TLS_EXPECT, "required": False}), TLSC, True),
+        ("clickhouse-tls: required written too", "clickhouse", ch_old, ch_with_tls(tls={**TLS_EXPECT, "required": True}), TLSC, False),
+        ("clickhouse-tls: another Secret", "clickhouse", ch_old, ch_with_tls(tls={"enabled": True, "serverCertSecret": {"name": "other"}}), TLSC, False),
+        ("clickhouse-tls: enabled false", "clickhouse", ch_old, ch_with_tls(tls={"enabled": False, "serverCertSecret": {"name": TLS_SECRET}}), TLSC, False),
+        ("clickhouse-tls: an extra change beside it", "clickhouse", ch_old, ch_with_tls(lambda n: n.update(replicas=2)), TLSC, False),
         ("default-user: exactly the two intended changes", "clickhouse", ch_old, ch_new(logger=False), DU, True),
         ("default-user: an extra env var", "clickhouse", ch_old, ch_new(lambda n: n["containerTemplate"]["env"].append({"name": "B", "value": "2"}), logger=False), DU, False),
         ("default-user: an extra user", "clickhouse", ch_old, ch_new(lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}}), logger=False), DU, False),
@@ -2978,6 +3023,274 @@ def self_test():
     return 1 if bad else 0
 
 
+# ---- TLS as an option: the certificates, the handshakes and the phase that runs after the upgrade (--tls) ----
+
+def openssl(*args, input_=None):
+    return run("openssl", *args, input_=input_).stdout
+
+
+def tls_ca(tmp, name):
+    """A CA that satisfies strict verification (basicConstraints, keyUsage, key identifier): (cert path, key path)."""
+    crt, key = tmp / f"{name}.crt", tmp / f"{name}.key"
+    run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", str(key), "-out", str(crt),
+        "-days", "2", "-subj", f"/CN={name}", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        "-addext", "subjectKeyIdentifier=hash")
+    return crt, key
+
+
+def tls_leaf(tmp, name, ca, names, serial):
+    """A server certificate for `names` signed by `ca`, with the serial `serial`: (cert path, key path)."""
+    crt, key, csr, ext = tmp / f"{name}.crt", tmp / f"{name}.key", tmp / f"{name}.csr", tmp / f"{name}.ext"
+    run("openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", str(key), "-out", str(csr), "-subj", "/CN=clickhouse")
+    ext.write_text("basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\n"
+                   "authorityKeyIdentifier=keyid\nsubjectAltName=" + ",".join(f"DNS:{n}" for n in names) + "\n")
+    run("openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca[0]), "-CAkey", str(ca[1]), "-set_serial", str(serial), "-days", "2", "-out", str(crt), "-extfile", str(ext))
+    return crt, key
+
+
+def tls_names(chart):
+    """The names of the server Certificate the chart would ask cert-manager for (the chart's own list, rendered here), so the test certificate
+    has exactly those."""
+    import yaml
+    r = run("helm", "template", "obs", str(chart), "-n", NS, "--set", "defaultAlerts.enabled=false", "--set", f"{TLS_SET}.enabled=true",
+            "--set", f"{TLS_SET}.serverCertSecret.name={TLS_SECRET}", "--set", "clickhouseTls.certificate.enabled=true",
+            "--set", "clickhouseTls.certificate.issuerRef.name=test-issuer",
+            # this render asks no cluster and comes before the Secret; the upgrades below do not set it, so the chart looks the Secret up there
+            "--set", "clickhouseTls.serverSecretsExist=true")
+    certs = [d for d in yaml.safe_load_all(r.stdout) if d and d.get("kind") == "Certificate"]
+    return certs[0]["spec"]["dnsNames"]
+
+
+def tls_secret(kube, leaf, ca):
+    """(Re)write Secret TLS_SECRET: tls.crt, tls.key, ca.crt."""
+    out = kube.kn("create", "secret", "generic", TLS_SECRET, f"--from-file=tls.crt={leaf[0]}", f"--from-file=tls.key={leaf[1]}",
+                  f"--from-file=ca.crt={ca[0]}", "--dry-run=client", "-o", "yaml").stdout
+    kube.kn("apply", "-f", "-", input_=out)
+
+
+def serial_of(crt):
+    return openssl("x509", "-in", str(crt), "-noout", "-serial").strip().split("=")[1].lstrip("0").upper()
+
+
+def handshake(port, host, cafile=None):
+    """A verified TLS handshake to 127.0.0.1:port (a port-forward), checking the certificate against `host` and, when given, only the CA in
+    `cafile` (else the system roots). TLS 1.2 or later. Returns the peer certificate's serial and the protocol; raises ssl.SSLError when refused."""
+    ctx = ssl.create_default_context(cafile=str(cafile) if cafile else None)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    with socket.create_connection(("127.0.0.1", port), timeout=30) as s, ctx.wrap_socket(s, server_hostname=host) as t:
+        der = t.getpeercert(binary_form=True)
+        t.sendall(b"GET /ping HTTP/1.0\r\nHost: x\r\n\r\n")
+        body = b""
+        while True:
+            c = t.recv(4096)
+            if not c:
+                break
+            body += c
+        pem = ssl.DER_cert_to_PEM_cert(der)
+        serial = run("openssl", "x509", "-noout", "-serial", input_=pem).stdout.strip().split("=")[1].lstrip("0").upper()
+        return serial, t.version(), body.split(b"\r\n\r\n", 1)[-1].decode(errors="replace").strip()
+
+
+def refused(fn):
+    """True when fn raises a TLS or connection error (the handshake was refused); the error's text, else None."""
+    try:
+        fn()
+    except (ssl.SSLError, ConnectionError, OSError) as e:
+        return str(e)[:160]
+    return None
+
+
+def secure_client(kube, host, port, ca_pem, password, secure=True):
+    """clickhouse-client in the server pod, as otelcollector: (rc, stdout, stderr). Secure: --secure with only `ca_pem` as the CA."""
+    if secure:
+        kube.kn("exec", "-i", CH_POD, "-c", "clickhouse-server", "--", "sh", "-c",
+                "cat > /tmp/tls-ca.crt && printf '%s' '<clickhouse><openSSL><client><caConfig>/tmp/tls-ca.crt</caConfig></client></openSSL></clickhouse>' > /tmp/tls-client.xml",
+                input_=ca_pem)
+    args = ["--config-file", "/tmp/tls-client.xml", "--secure"] if secure else []
+    r = kube.kn("exec", CH_POD, "-c", "clickhouse-server", "--", "sh", "-c",
+                'h=$1; p=$2; w=$3; shift 3; clickhouse-client "$@" --host "$h" --port "$p" --user otelcollector --password "$w" -q "SELECT currentUser()"',
+                "sh", host, str(port), password, *args, check_=False)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()[-600:]
+
+
+def port_open(kube, port):
+    """Inside the server pod: does a TCP connect to 127.0.0.1:port succeed?"""
+    r = kube.kn("exec", CH_POD, "-c", "clickhouse-server", "--", "bash", "-c", f"exec 3<>/dev/tcp/127.0.0.1/{port}", check_=False)
+    return r.returncode == 0
+
+
+def roll_to(kube, uid_before, what):
+    wait(f"{what}: a new ClickHouse pod, Ready", lambda: (lambda u: bool(u) and u[0] != uid_before and pod_ready(kube, CH_POD))(pod_uids(kube).get(CH_POD)), timeout=900)
+    time.sleep(15)
+
+
+def tls_phase(kube, new, values, tmp, ca, wrong_ca, names, leaf):
+    """After the upgrade with tls.enabled (class clickhouse-tls): plain clients still work, a client with the right CA is accepted and one
+    with a wrong or no CA is refused, a renewed certificate is served without a restart, `required` closes the plain ports, and the way back."""
+    H = "krateo-clickstack-clickhouse-clickhouse-headless"
+    pw = secret_password(kube, "otel-clickhouse-credentials")
+    ca_pem = ca[0].read_text()
+    upgrade = lambda *extra, **kw: kube.helm("upgrade", REL, str(new), "-n", NS, *values, *extra, "--timeout", "15m", **kw)
+    on = ["--set", f"{TLS_SET}.enabled=true", "--set", f"{TLS_SET}.serverCertSecret.name={TLS_SECRET}"]
+
+    spec_start = cr_specs(kube)["clickhouse"]
+    step("TLS 1. enabled, required not set: plain clients keep working, both ports answer")
+    check(bool(pw), "the otelcollector password is read from its Secret")
+    uids = pod_uids(kube)[CH_POD]
+    st = wait("ClickHouse ports", lambda: port_open(kube, 9440) and port_open(kube, 8443), timeout=300)
+    check(port_open(kube, 9000) and port_open(kube, 8123), "9000 and 8123 are open (plain)")
+    check(st and port_open(kube, 9440) and port_open(kube, 8443), "9440 and 8443 are open (TLS)")
+    rc, out, err = secure_client(kube, H, 9000, ca_pem, pw, secure=False)
+    check(rc == 0 and out == "otelcollector", f"a plain native client on 9000 as otelcollector (rc {rc}, {out or err})")
+    pf_plain = PortForward(kube, f"pod/{CH_POD}", 8123)
+    try:
+        st_, body, _ = req(pf_plain.port, "GET", "/ping")
+        check(st_ == 200, f"a plain HTTP client on 8123: /ping HTTP {st_}")
+    finally:
+        pf_plain.close()
+
+    step("TLS 2. a client with the right CA is accepted")
+    pf = PortForward(kube, f"pod/{CH_POD}", 8443)
+    try:
+        ca_file = ca[0]
+        short, fqdn = H, f"{H}.{NS}.svc"
+        pod_dns = f"{CH_POD}.{H}.{NS}.svc"
+        for host in (short, f"{H}.{NS}", fqdn, f"{fqdn}.cluster.local", pod_dns, "localhost"):
+            try:
+                serial, ver, body = handshake(pf.port, host, ca_file)
+                check(serial == serial_of(leaf[0]) and ver in ("TLSv1.2", "TLSv1.3") and body == "Ok.", f"HTTPS on 8443 as {host}: certificate {serial[:12]}, {ver}, /ping {body!r}")
+            except (ssl.SSLError, OSError) as e:
+                check(False, f"HTTPS on 8443 as {host}: refused ({str(e)[:140]})")
+        rc, out, err = secure_client(kube, H, 9440, ca_pem, pw)
+        check(rc == 0 and out == "otelcollector", f"clickhouse-client --secure on 9440 with the right CA, as otelcollector (rc {rc}, {out or err})")
+
+        step("TLS 3. a client with a wrong CA, no CA or a wrong name is refused (each next to the positive control above)")
+        e = refused(lambda: handshake(pf.port, H, wrong_ca[0]))
+        check(e is not None and "verify" in e.lower(), f"HTTPS with a wrong CA is refused ({e})")
+        e = refused(lambda: handshake(pf.port, H, None))
+        check(e is not None and "verify" in e.lower(), f"HTTPS with the system roots only (no CA given) is refused ({e})")
+        e = refused(lambda: handshake(pf.port, "other.example", ca_file))
+        check(e is not None and ("hostname" in e.lower() or "verify" in e.lower()), f"HTTPS to a name the certificate does not carry is refused ({e})")
+        rc, out, err = secure_client(kube, H, 9440, wrong_ca[0].read_text(), pw)
+        check(rc != 0 and "verify" in err.lower(), f"clickhouse-client --secure with a wrong CA is refused (rc {rc}, {err[-160:]})")
+        # NOT an assertion: does clickhouse-client check the NAME? (the certificate carries no IP: 127.0.0.1 is a name it does not carry)
+        rc, out, err = secure_client(kube, "127.0.0.1", 9440, ca_pem, pw)
+        print(f"     RESULT clickhouse-client --secure to 127.0.0.1 (the certificate carries no IP), right CA, the client's default verification: rc {rc} ({out or err[-140:]})")
+
+        step("TLS 4. a renewed certificate is served without a restart")
+        before = pod_uids(kube)[CH_POD]
+        up0 = int(ch(kube, "SELECT uptime()").strip())
+        leaf2 = tls_leaf(tmp, "server2", ca, names, 4242)
+        tls_secret(kube, leaf2, ca)
+        want = serial_of(leaf2[0])
+
+        def served():
+            try:
+                return handshake(pf.port, H, ca_file)[0] == want
+            except (ssl.SSLError, OSError):
+                return False
+        t0 = time.time()
+        wait("the renewed certificate is presented on 8443", served, timeout=420, every=10)
+        print(f"     the renewed certificate was presented {int(time.time() - t0)} s after the Secret changed")
+        after = pod_uids(kube)[CH_POD]
+        check(after == before, f"the ClickHouse pod did not restart (uid and restartCount {before[1]} -> {after[1]})")
+        check(int(ch(kube, "SELECT uptime()").strip()) > up0, "the server's uptime kept counting (no restart)")
+        old = refused(lambda: handshake(pf.port, H, wrong_ca[0]))
+        check(old is not None, "a client that trusts another CA is still refused after the renewal")
+        rc, out, err = secure_client(kube, H, 9440, ca_pem, pw)
+        check(rc == 0 and out == "otelcollector", f"clickhouse-client --secure on 9440 with the CA after the renewal (rc {rc}, {out or err})")
+    finally:
+        pf.close()
+
+    step("TLS 5. required: the plain ports close, TLS keeps working")
+    uid = pod_uids(kube)[CH_POD][0]
+    r = upgrade(*on, "--set", f"{TLS_SET}.required=true", check_=False)
+    check(r.returncode == 0, "helm upgrade with required=true succeeds" + ("" if r.returncode == 0 else f": {r.stderr.strip()[-300:]}"))
+    roll_to(kube, uid, "required=true")
+    spec_now = cr_specs(kube)["clickhouse"]
+    check((spec_now.get("settings") or {}).get("tls") == {**TLS_EXPECT, "required": True}, f"the CR holds tls.required true ({json.dumps((spec_now.get('settings') or {}).get('tls'))})")
+    check(not port_open(kube, 9000) and not port_open(kube, 8123), "9000 and 8123 are closed")
+    check(port_open(kube, 9440) and port_open(kube, 8443), "9440 and 8443 are open")
+    rc, out, err = secure_client(kube, H, 9000, ca_pem, pw, secure=False)
+    check(rc != 0, f"a plain native client on 9000 is refused (rc {rc}, {err[-120:]})")
+    rc, out, err = secure_client(kube, H, 9440, ca_pem, pw)
+    check(rc == 0 and out == "otelcollector", f"clickhouse-client --secure on 9440 with the right CA still works (rc {rc}, {out or err})")
+    pf = PortForward(kube, f"pod/{CH_POD}", 8443)
+    try:
+        s2, v2, b2 = handshake(pf.port, H, ca[0])
+        check(b2 == "Ok.", f"HTTPS on 8443 with the right CA: /ping {b2!r}")
+    finally:
+        pf.close()
+    check(bool(pod_ready(kube, CH_POD)), "the pod is Ready with the plain ports closed (its probe moved to the secure port)")
+
+    step("TLS 6. the way back: required off, then TLS off")
+    uid = pod_uids(kube)[CH_POD][0]
+    r = upgrade(*on, check_=False)
+    check(r.returncode == 0, "helm upgrade without required succeeds")
+    roll_to(kube, uid, "required off")
+    check(port_open(kube, 9000) and port_open(kube, 8123) and port_open(kube, 9440) and port_open(kube, 8443), "all four ports are open again")
+    rc, out, err = secure_client(kube, H, 9000, ca_pem, pw, secure=False)
+    check(rc == 0 and out == "otelcollector", f"a plain native client on 9000 works again (rc {rc}, {out or err})")
+    uid = pod_uids(kube)[CH_POD][0]
+    r = upgrade(check_=False)
+    check(r.returncode == 0, "helm upgrade with the TLS values removed succeeds")
+    roll_to(kube, uid, "TLS off")
+    spec_now = cr_specs(kube)["clickhouse"]
+    check("tls" not in (spec_now.get("settings") or {}), "the CR has no settings.tls again")
+    check(port_open(kube, 9000) and port_open(kube, 8123), "9000 and 8123 are open")
+    check(not port_open(kube, 9440) and not port_open(kube, 8443), "9440 and 8443 are closed")
+    import copy
+    start_wo = copy.deepcopy(spec_start)
+    del start_wo["settings"]["tls"]
+    d = spec_diff(start_wo, spec_now)
+    check(not d, f"the ClickHouseCluster spec is the one from before TLS was turned on ({d[:3] or 'no difference'})")
+
+    step("TLS 7. the certificate first: the Secret NAME written with tls.enabled unset, then enabled (does the first change roll the pods?)")
+    name_only = ["--set", f"{TLS_SET}.serverCertSecret.name={TLS_SECRET}"]
+    uid0 = pod_uids(kube)[CH_POD]
+    r = upgrade(*name_only, check_=False)
+    check(r.returncode == 0, "helm upgrade with only serverCertSecret.name succeeds")
+    time.sleep(120)
+    uid1 = pod_uids(kube)[CH_POD]
+    rolled = uid1[0] != uid0[0]
+    print(f"     RESULT name only, enabled unset: the ClickHouse pod {'WAS REPLACED' if rolled else 'was not replaced'} (uid {uid0[0][:8]} -> {uid1[0][:8]}, restarts {uid0[1]} -> {uid1[1]})")
+    print(f"     RESULT the CR holds settings.tls = {json.dumps((cr_specs(kube)['clickhouse'].get('settings') or {}).get('tls'))}; ports 9440/8443 open: {port_open(kube, 9440)}/{port_open(kube, 8443)}")
+    check(not port_open(kube, 9440) and not port_open(kube, 8443), "with the name only, the secure ports stay closed (the operator's default: no TLS)")
+    check(bool(pod_ready(kube, CH_POD)), "the pod is Ready")
+    if rolled:
+        roll_to(kube, uid0[0], "name only")
+    uid = pod_uids(kube)[CH_POD][0]
+    r = upgrade(*on, check_=False)
+    check(r.returncode == 0, "helm upgrade with enabled true succeeds")
+    roll_to(kube, uid, "enabled after the name")
+    check(port_open(kube, 9440) and port_open(kube, 8443), "enabled after the name: 9440 and 8443 open")
+
+    step("TLS 8. enabled with a Secret that does not exist (what happens to the running pod?)")
+    uid = pod_uids(kube)[CH_POD]
+    r = upgrade("--set", f"{TLS_SET}.enabled=true", "--set", f"{TLS_SET}.serverCertSecret.name=ch-missing-tls", check_=False)
+    check(r.returncode != 0 and "does not exist in namespace" in (r.stderr or r.stdout or ""), "helm upgrade with a Secret name that does not exist is refused by the chart (the lookup finds no Secret)")
+    # The measurement itself stays: what the server does when the name is wrong anyway (the chart told it is there), as it was measured before the guard.
+    r = upgrade("--set", f"{TLS_SET}.enabled=true", "--set", f"{TLS_SET}.serverCertSecret.name=ch-missing-tls", "--set", "clickhouseTls.serverSecretsExist=true", check_=False)
+    check(r.returncode == 0, "helm upgrade with a Secret name that does not exist succeeds once clickhouseTls.serverSecretsExist is set")
+    for t in (60, 120, 240):
+        time.sleep(t if t == 60 else t // 2)
+        pods = kube.json("get", "pods")["items"]
+        ch_p = [p for p in pods if p["metadata"]["name"].startswith(CH_POD[:-2])]
+        print(f"     RESULT t+{t}s: " + "; ".join(f"{p['metadata']['name']} uid {p['metadata']['uid'][:8]} phase {p['status'].get('phase')} ready {pod_ready(kube, p['metadata']['name']) and 'True' or 'False'} "
+              f"({[ (c.get('state') or {}).get('waiting', {}).get('reason') for c in p['status'].get('containerStatuses', [])] or [w.get('reason') for w in p['status'].get('conditions', []) if w.get('status') == 'False'][:1]})" for p in ch_p))
+    print("     RESULT the running pod's secure ports: 9440 open: %s, 8443 open: %s, 9000 open: %s" % (port_open(kube, 9440), port_open(kube, 8443), port_open(kube, 9000)))
+    ev = kube.kn("get", "events", "--sort-by=.lastTimestamp", check_=False).stdout.strip().splitlines()[-12:]
+    print("     RESULT last events:\n       " + "\n       ".join(e[:200] for e in ev))
+    r = upgrade(*on, check_=False)
+    check(r.returncode == 0, "helm upgrade back to the right Secret succeeds")
+    wait("ClickHouse Ready with the right Secret again", lambda: pod_ready(kube, CH_POD) and port_open(kube, 9440), timeout=900)
+    check(True, "the server is back with the right Secret")
+    r = upgrade(check_=False)
+    check(r.returncode == 0, "helm upgrade with the TLS values removed succeeds")
+    uid = pod_uids(kube)[CH_POD][0]
+    wait("ClickHouse Ready, plain", lambda: pod_ready(kube, CH_POD) and port_open(kube, 9000) and not port_open(kube, 9440), timeout=900)
+
+
 def wait_stack(kube):
     wait("ClickHouse Ready", lambda: pod_ready(kube, CH_POD))
     wait("Keeper Ready", lambda: pod_ready(kube, "krateo-clickstack-keeper-keeper-0-0"))
@@ -3005,9 +3318,15 @@ def main():
     ap.add_argument("--expect-no-roll", action="store_true",
                     help="with --expect-change: the named changes must NOT restart the CR they touch (users.d is reloaded live): the pod is not "
                          "replaced, no container restarts, 0 disruptions are observed, and the spec still equals the old one plus exactly the named changes")
+    ap.add_argument("--tls", action="store_true",
+                    help="turn ClickHouse's TLS option on in the upgrade (settings.tls.enabled with a Secret this run makes) and run the TLS phase after the "
+                         "other checks: plain clients keep working, the right CA is accepted, a wrong or missing one refused, a renewed certificate served "
+                         "without a restart, `required` closes the plain ports, and the way back. Needs --expect-change clickhouse-tls, and the reverse.")
     a = ap.parse_args()
     if a.expect_no_roll and not a.expect_change:
         ap.error("--expect-no-roll needs --expect-change")
+    if a.tls != ("clickhouse-tls" in a.expect_change):
+        ap.error("--tls and --expect-change clickhouse-tls go together")
     if a.expect_no_restart and a.expect_change:
         ap.error("--expect-no-restart and --expect-change exclude each other")
     if len(set(a.expect_change)) != len(a.expect_change):
@@ -3117,10 +3436,22 @@ def main():
         hx.close()
         hx = None
 
+        tls_state = None
+        up_values = list(values)
+        if a.tls:
+            step("TLS material: a CA, a server certificate with the names the chart's Certificate carries, a wrong CA")
+            names = tls_names(new)
+            ca, wrong_ca = tls_ca(tmp, "test-ca"), tls_ca(tmp, "wrong-ca")
+            leaf = tls_leaf(tmp, "server1", ca, names, 4141)
+            tls_secret(kube, leaf, ca)
+            print(f"     {len(names)} names: {', '.join(names)}")
+            up_values += ["--set", f"{TLS_SET}.enabled=true", "--set", f"{TLS_SET}.serverCertSecret.name={TLS_SECRET}"]
+            tls_state = (ca, wrong_ca, names, leaf)
+
         step(f"upgrade to the new chart ({new})")
         tracker = Tracker(kube)
         tracker.start()
-        r = kube.helm("upgrade", REL, str(new), "-n", NS, *values, "--timeout", "15m", check_=False)
+        r = kube.helm("upgrade", REL, str(new), "-n", NS, *up_values, "--timeout", "15m", check_=False)
         check(r.returncode == 0, "helm upgrade succeeds" + ("" if r.returncode == 0 else f": {r.stderr.strip()[-400:]}"))
         t_applied = time.time()
         reload_seen = []
@@ -3605,6 +3936,9 @@ def main():
         check("prometheus" not in (cr.get("settings", {}).get("extraConfig") or {}), "extraConfig has no prometheus element")
         check("CREATE TEMPORARY TABLE" not in after["grants"].get("app", ""), "`app` has no CREATE TEMPORARY TABLE grant")
         check(not [x for x in srcs2 if x.get("kind") == "promql" or x.get("name") == "PromQL"], "no PromQL source appeared")
+
+        if tls_state:
+            tls_phase(kube, new, values, tmp, *tls_state)
 
     finally:
         if hx:

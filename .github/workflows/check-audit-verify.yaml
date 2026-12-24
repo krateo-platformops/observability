@@ -321,6 +321,8 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Backup, incremental, restore
         run: python3 charts/krateo-store-backup/tests/backup-flow-docker.py
+      - name: The same over the encrypted port (clickhouse.tls), wrong CA as the control
+        run: python3 charts/krateo-store-backup/tests/backup-tls-docker.py
 
   store-backup-failures:
     runs-on: ubuntu-latest

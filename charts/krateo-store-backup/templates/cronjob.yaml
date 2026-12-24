@@ -73,7 +73,7 @@ spec:
                 - name: CH_HOST
                   value: {{ $.Values.clickhouse.host | quote }}
                 - name: CH_PORT
-                  value: {{ $.Values.clickhouse.port | quote }}
+                  value: {{ include "krateo-clickhouse-client.port" $.Values.clickhouse | quote }}
                 - name: CH_CONNECT_TIMEOUT
                   value: {{ $.Values.clickhouse.connectTimeoutSeconds | quote }}
                 - name: CH_QUERY_TIMEOUT
@@ -94,6 +94,9 @@ spec:
                       key: {{ $.Values.clickhouse.credentialsSecret.passwordKey | quote }}
               volumeMounts:
                 {{- include "krateo-store-backup.mounts" $ | nindent 16 }}
+                {{- with (include "krateo-clickhouse-client.mounts" $.Values.clickhouse) }}
+                {{- . | nindent 16 }}
+                {{- end }}
               resources:
                 {{- toYaml $.Values.resources | nindent 16 }}
               {{- with $.Values.containerSecurityContext }}
@@ -124,4 +127,7 @@ spec:
             - name: work
               emptyDir:
                 sizeLimit: 256Mi
+            {{- with (include "krateo-clickhouse-client.volumes" (dict "ch" $.Values.clickhouse "cmName" (printf "%s-clickhouse-client" (include "krateo-store-backup.fullname" $)))) }}
+            {{- . | nindent 12 }}
+            {{- end }}
 {{- end }}
