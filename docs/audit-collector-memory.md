@@ -60,6 +60,7 @@ the record's id, not by rows.
 
 ## The test
 
-`tests/audit-collector-final-docker.py` runs the cases above. The short form runs in CI: the control for up to 8 rounds, stopping at its first death (one round in five survives, so a fixed few rounds could be red by chance; if all 8 survive the test is red because the fault could no longer be produced), the shipped
-settings for 2 rounds of 20 requests of 7.5 MB, and one restart with a full queue. `LONG=1` runs every case 5 times, plus storage away and the
+`tests/audit-collector-final-docker.py` runs the cases above. The short form runs in CI: the control for up to 3 rounds of 40
+requests of 7.5 MB, stopping at its first death (if all of them survive, the test is red because the fault could no longer be produced), the shipped settings for
+2 rounds each of 20 and of 40 requests of 7.5 MB, and one restart with a full queue. `LONG=1` runs every case 5 times, plus storage away and the
 gRPC and ordinary-load cases, and is meant for a machine.

@@ -5,7 +5,7 @@ goMemLimit 800MiB, the memory limiter every 100 ms). The pod's limit, GOMEMLIMIT
 Variants: disk-final (the chart's defaults) and the MUTANT disk (the chart with the memory block set back to what it was: limit 512Mi, no GOMEMLIMIT, limiter 1s).
 Sections (SECTION=1,2,3,4,5; default all):
   1 REPEAT   7.5 MB x 20, 7.5 MB x 40 and 4 MB x 40 simultaneous requests, 5 times each (a fresh collector each time). Goal: nobody dies (no OOM, still running), every answer is
-             200, 503 or 429, a small request is accepted within 10 s afterwards. The mutant runs 7.5 MB x 20 five times: it is expected to die at least once.
+             200, 503 or 429, a small request is accepted within 10 s afterwards. The mutant runs 7.5 MB x 40, a load the final variant runs too: it is expected to die.
   2 AWAY     ClickHouse away, a sender keeps sending 1 MB records (they repeat when refused, so the queue grows) until the queue is about 40 % full; then 20 x 7.5 MB at once;
              then on until the queue is full (refusals 503/429, not death); then ClickHouse comes back: every accepted record is stored, exactly those (difference 0, extra 0).
              The queue is 128 MiB here (queueBytes 134217728) to fill in minutes.
@@ -31,12 +31,12 @@ spec.loader.exec_module(load)
 adq = load.adq
 sh, check, post, body, NETERR = adq.sh, adq.check, adq.post, adq.body, adq.NETERR
 
-# SHORT (the default, what CI runs): section 1 with the mutant up to 8 rounds (stops at its first death) and the final 2 rounds of 7.5 MB x 20, and section 3 once. LONG=1 (machines): every
-# section, every case, 5 rounds. SECTION=... picks sections in either form.
+# SHORT (the default, what CI runs): section 1 with the mutant up to 3 rounds of 7.5 MB x 40 (stops at its first death) and the final 2 rounds each of 7.5 MB x 20 and x 40, and section 3 once.
+# LONG=1 (machines): every section, every case, 5 rounds. SECTION=... picks sections in either form.
 LONG = os.environ.get("LONG") == "1"
 SECTIONS = [s for s in os.environ.get("SECTION", "1,2,3,4,5,6,7" if LONG else "1,3").split(",") if s]
 ROUNDS_FINAL = 5 if LONG else 2
-ROUNDS_MUTANT = 8  # at most: the control stops at its first death (one round in five survives, so a fixed few rounds would be red by chance about 1 run in 125)
+ROUNDS_MUTANT = 3  # at most. Measured on GitHub's runners on 2026-12-24: at 7.5 MB x 40 the mutant died in 16 of 16 rounds, at x 20 only in 4 of 16; the final variant in 0 of 10 at each
 MUTANT_SETS = ("--set", "auditCollector.queue.disk.memory.limit=512Mi", "--set", "auditCollector.queue.disk.memory.goMemLimit=", "--set", "auditCollector.queue.disk.memory.limiterCheckInterval=1s")
 RELAY0 = adq.render(True)[0]
 
@@ -149,7 +149,7 @@ def sec1(name):
     try:
         if not st.start_ch():
             return
-        cases = [(7.5, 20)] if (mutant or not LONG) else [(7.5, 20), (7.5, 40), (4, 40)]
+        cases = [(7.5, 40)] if mutant else [(7.5, 20), (7.5, 40)] + ([(4, 40)] if LONG else [])
         died = 0
         for size, conc in cases:
             for rep in range(1, (ROUNDS_MUTANT if mutant else ROUNDS_FINAL) + 1):
@@ -172,7 +172,7 @@ def sec1(name):
                 if mutant and died:
                     break  # the fault was produced: the test can see it
         if mutant:
-            check(died >= 1, f"{name}: the MUTANT (the memory block set back) dies within {ROUNDS_MUTANT} rounds of 20 x 7.5 MB, stopping at the first death" + (f" (it died in round {rep})" if died else f": ALL {ROUNDS_MUTANT} rounds survived, the fault could no longer be produced, so this test proves nothing about the remedy"))
+            check(died >= 1, f"{name}: the MUTANT (the memory block set back) dies within {ROUNDS_MUTANT} rounds of 40 x 7.5 MB, stopping at the first death" + (f" (it died in round {rep})" if died else f": ALL {ROUNDS_MUTANT} rounds survived, the fault could no longer be produced, so this test proves nothing about the remedy"))
     finally:
         st.close()
 
